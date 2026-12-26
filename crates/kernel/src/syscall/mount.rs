@@ -311,6 +311,7 @@ fn filesystem(
         b"ext4" | b"vfat" => (),
         b"overlay" => return overlay(Asked::parse(options, &layer)?, &cred),
         b"fuse" => return fs::fuse::mount(options, subtype, None, read_only),
+        b"nfs4" | b"nfs" => return fs::nfs::mount(kind, source, options, read_only),
         b"fuseblk" => {
             let (device, _) = disk_at(source, read_only)?;
             return fs::fuse::mount(options, subtype, Some(device), read_only);

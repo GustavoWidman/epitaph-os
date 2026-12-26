@@ -1,0 +1,475 @@
+//! The files of a server that the kernel knows: what it knows of each, and for
+//! how long that is taken for right.
+
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use core::any::Any;
+
+use abi::{Errno, Timespec};
+use cred::Cred;
+use nfs::{
+    attr::{Attribute, Attributes, Bitmap, Kind, Owner, Time},
+    handle::Handle,
+    ops::{access, Listing, Operation, Verifier},
+};
+use vfs::{
+    Access, Dev, DirEntry, FileType, FileUsage, Inode, Metadata, Refresh, SetAttr, Shown, Tag,
+};
+
+use super::mount::{bytes_of, read_found, Export};
+use crate::{process, sync::SpinLock, time};
+
+type Result<T> = core::result::Result<T, Errno>;
+
+const SECOND: u64 = 1_000_000_000;
+/// Whom a server means that names an owner by something else than a number.
+const NOBODY: u32 = 65534;
+/// What a listing asks for of each entry.
+const LISTED: Bitmap = Bitmap::of(&[
+    Attribute::RDATTR_ERROR,
+    Attribute::TYPE,
+    Attribute::FILEID,
+    Attribute::MOUNTED_ON_FILEID,
+]);
+/// How long one reply with the names of a directory may be.
+const LIST_SIZE: u32 = 1 << 17;
+
+/// What a name leads to.
+struct Child {
+    /// `None` if there is no such file.
+    node: Option<Arc<Node>>,
+    /// The number of the change that the directory was at.
+    change: u64,
+}
+
+/// What a user may do with a file, as the server said.
+struct Rights {
+    uid: u32,
+    gid: u32,
+    groups: Arc<[u32]>,
+    granted: u32,
+    /// They go with the attributes of this change.
+    changed: Time,
+    until: u64,
+}
+
+struct State {
+    attributes: Attributes,
+    /// How long they hold, on the clock of [`time::now`].
+    until: u64,
+    /// How long they are to hold when the server says the same once more.
+    age: u64,
+    /// Of whom asked last.
+    rights: Option<Rights>,
+    /// What came with the names of the directory that were read last. The
+    /// server wants it back with a cookie, and may refuse the cookie if the
+    /// directory is another one by then.
+    listing: Verifier,
+}
+
+pub struct Node {
+    pub export: Arc<Export>,
+    pub handle: Handle,
+    file_type: FileType,
+    state: SpinLock<State>,
+    children: SpinLock<BTreeMap<Box<[u8]>, Child>>,
+    usage: FileUsage,
+    tag: Tag,
+}
+
+fn now() -> u64 {
+    time::now().as_nanos()
+}
+
+fn timespec(time: Time) -> Timespec {
+    Timespec {
+        tv_sec: time.seconds,
+        tv_nsec: i64::from(time.nanoseconds),
+    }
+}
+
+fn number(owner: Owner) -> u32 {
+    match owner {
+        Owner::Number(number) => number,
+        Owner::Named => NOBODY,
+    }
+}
+
+fn file_type(kind: Kind) -> FileType {
+    match kind {
+        Kind::Regular | Kind::NamedAttribute => FileType::Regular,
+        Kind::Directory | Kind::AttributeDirectory => FileType::Directory,
+        Kind::BlockDevice => FileType::BlockDevice,
+        Kind::CharacterDevice => FileType::CharDevice,
+        Kind::Link => FileType::Symlink,
+        Kind::Socket => FileType::Socket,
+        Kind::Fifo => FileType::Fifo,
+    }
+}
+
+impl Node {
+    /// `EIO` if the server did not even say what it is.
+    pub fn new(
+        export: &Arc<Export>,
+        handle: &Handle,
+        attributes: &Attributes,
+    ) -> Result<Arc<Node>> {
+        if !attributes.has.has(Attribute::TYPE) {
+            return Err(Errno::EIO);
+        }
+        let node = Arc::new(Node {
+            export: export.clone(),
+            handle: *handle,
+            file_type: file_type(attributes.kind),
+            state: SpinLock::new(State {
+                attributes: *attributes,
+                until: 0,
+                age: 0,
+                rights: None,
+                listing: Verifier::default(),
+            }),
+            children: SpinLock::new(BTreeMap::new()),
+            usage: FileUsage::default(),
+            tag: Tag::default(),
+        });
+        node.take(attributes);
+        Ok(node)
+    }
+
+    fn is_dir(&self) -> bool {
+        self.file_type == FileType::Directory
+    }
+
+    /// Takes what the server just said of the file. It holds the longer the
+    /// longer the file has not changed.
+    pub fn take(&self, new: &Attributes) {
+        let options = &self.export.options;
+        let ages = match self.is_dir() {
+            true => options.directory_ages,
+            false => options.file_ages,
+        };
+        let (least, most) = match options.caches_attributes {
+            true => (u64::from(ages.least), u64::from(ages.most)),
+            false => (0, 0),
+        };
+        let mut state = self.state.lock();
+        let is_same = state.age != 0 && state.attributes.change == new.change;
+        let age = match is_same {
+            true => state.age.saturating_mul(2),
+            false => least * SECOND,
+        };
+        state.age = age.min(most * SECOND);
+        state.until = now().saturating_add(state.age);
+        state.attributes = *new;
+    }
+
+    fn is_fresh(&self) -> bool {
+        let state = self.state.lock();
+        state.age != 0 && now() < state.until
+    }
+
+    fn change(&self) -> u64 {
+        self.state.lock().attributes.change
+    }
+
+    /// Asks for the attributes.
+    fn update(&self) -> Result<()> {
+        let new = self.export.ask(
+            &process::cred(),
+            |compound| {
+                compound.put(&self.handle);
+                compound.attributes(Attributes::ALL);
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                answers.attributes()
+            },
+        )?;
+        self.take(&new);
+        Ok(())
+    }
+
+    fn freshen(&self) -> Result<()> {
+        match self.is_fresh() {
+            true => Ok(()),
+            false => self.update(),
+        }
+    }
+
+    /// What is remembered of `name`, if the directory has not changed since.
+    fn remembered(&self, name: &[u8]) -> Option<Option<Arc<Node>>> {
+        let change = self.change();
+        let children = self.children.lock();
+        let child = children.get(name).filter(|child| child.change == change)?;
+        Some(child.node.clone())
+    }
+
+    fn find(&self, name: &[u8]) -> Result<Arc<Node>> {
+        if !self.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        self.freshen()?;
+        if let Some(found) = self.remembered(name) {
+            return found.ok_or(Errno::ENOENT);
+        }
+        // The change comes first: what is found is at least as new.
+        let change = Bitmap::of(&[Attribute::CHANGE]);
+        let answer = self.export.ask(
+            &process::cred(),
+            |compound| {
+                compound.put(&self.handle);
+                compound.attributes(change);
+                compound.look_up(name);
+                compound.handle();
+                compound.attributes(Attributes::ALL);
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                let change = answers.attributes()?.change;
+                let found = match answers.done(Operation::LOOKUP) {
+                    Err(nfs::status::Failure::Status(nfs::status::Status::NOENT)) => None,
+                    outcome => outcome.and_then(|()| read_found(answers).map(Some))?,
+                };
+                Ok((change, found))
+            },
+        )?;
+        let (change, found) = answer;
+        let node = found.map(|found| self.export.node(&found)).transpose()?;
+        let child = Child {
+            node: node.clone(),
+            change,
+        };
+        let old = self.children.lock().insert(name.into(), child);
+        drop(old);
+        node.ok_or(Errno::ENOENT)
+    }
+
+    /// What `cred` may do with the file, in the bits of [`access`].
+    fn rights(&self, cred: &Cred) -> Result<u32> {
+        self.freshen()?;
+        {
+            let state = self.state.lock();
+            let known = state.rights.as_ref().filter(|rights| {
+                (rights.uid, rights.gid) == (cred.fsuid, cred.fsgid)
+                    && rights.groups == cred.groups
+                    && rights.changed == state.attributes.changed
+                    && now() < rights.until
+            });
+            if let Some(rights) = known {
+                return Ok(rights.granted);
+            }
+        }
+        let all = access::READ
+            | access::LOOKUP
+            | access::MODIFY
+            | access::EXTEND
+            | access::DELETE
+            | access::EXECUTE;
+        let (granted, attributes) = self.export.ask(
+            cred,
+            |compound| {
+                compound.put(&self.handle);
+                compound.access(all);
+                compound.attributes(Attributes::ALL);
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                Ok((answers.access()?.granted, answers.attributes()?))
+            },
+        )?;
+        self.take(&attributes);
+        let mut state = self.state.lock();
+        let rights = Rights {
+            uid: cred.fsuid,
+            gid: cred.fsgid,
+            groups: cred.groups.clone(),
+            granted,
+            changed: attributes.changed,
+            until: state.until,
+        };
+        let old = state.rights.replace(rights);
+        drop(state);
+        drop(old);
+        Ok(granted)
+    }
+
+    fn may_use(&self, cred: &Cred, wanted: Access) -> Result<()> {
+        if wanted.rights() == Access::NONE {
+            return Ok(());
+        }
+        let granted = self.rights(cred)?;
+        let changes = match self.is_dir() {
+            true => access::MODIFY | access::EXTEND,
+            false => access::MODIFY,
+        };
+        let runs = match self.is_dir() {
+            true => access::LOOKUP,
+            false => access::EXECUTE,
+        };
+        let needs = [
+            (Access::READ, access::READ),
+            (Access::WRITE, changes),
+            (Access::EXEC, runs),
+        ];
+        let is_missing =
+            |&(right, bits): &(Access, u32)| wanted.contains(right) && granted & bits != bits;
+        match needs.iter().any(is_missing) {
+            true => Err(Errno::EACCES),
+            false => Ok(()),
+        }
+    }
+
+    /// Hands the entries of the directory from `cookie` on to `emit`, as long as
+    /// that takes them.
+    fn list(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        let known = self.state.lock().listing;
+        let mut at = cookie;
+        let mut verifier = match at {
+            0 => Verifier::default(),
+            _ => known,
+        };
+        loop {
+            let listing = Listing {
+                cookie: at,
+                verifier,
+                names: LIST_SIZE / 4,
+                most: LIST_SIZE.min(self.export.agreed.read_size),
+                attributes: LISTED,
+            };
+            let (entries, new, is_end) = self.export.ask(
+                &process::cred(),
+                |compound| {
+                    compound.put(&self.handle);
+                    compound.list(&listing);
+                },
+                |answers| {
+                    answers.done(Operation::PUTFH)?;
+                    let mut entries = answers.clone().list()?;
+                    let mut all = Vec::new();
+                    while let Some(entry) = entries.read()? {
+                        let has = entry.attributes.has;
+                        let kind = has.has(Attribute::TYPE).then_some(entry.attributes.kind);
+                        let ino = match has.has(Attribute::MOUNTED_ON_FILEID) {
+                            true => entry.attributes.mounted_on,
+                            false => entry.attributes.fileid,
+                        };
+                        all.push((entry.cookie, ino, kind, bytes_of(entry.name)));
+                    }
+                    Ok((all, entries.verifier, entries.is_end()))
+                },
+            )?;
+            self.state.lock().listing = new;
+            for (next, ino, kind, name) in &entries {
+                let entry = DirEntry {
+                    ino: *ino,
+                    file_type: kind.map(file_type),
+                    name,
+                    next: *next,
+                };
+                if !emit(entry) {
+                    return Ok(());
+                }
+                at = *next;
+            }
+            if is_end || entries.is_empty() {
+                return Ok(());
+            }
+            verifier = new;
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.export.forget(&self.handle);
+    }
+}
+
+impl Inode for Node {
+    fn metadata(&self) -> Metadata {
+        let attributes = self.state.lock().attributes;
+        let (major, minor) = attributes.device;
+        Metadata {
+            ino: attributes.fileid,
+            file_type: self.file_type,
+            perm: attributes.mode,
+            nlink: attributes.links,
+            uid: number(attributes.owner),
+            gid: number(attributes.group),
+            may_have_acl: false,
+            is_decided_elsewhere: true,
+            rdev: Dev::new(major, minor),
+            size: attributes.size,
+            blocks: attributes.space_used.div_ceil(512),
+            atime: timespec(attributes.accessed),
+            mtime: timespec(attributes.modified),
+            ctime: timespec(attributes.changed),
+        }
+    }
+
+    fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {
+        match how {
+            _ if mask == 0 => {}
+            Refresh::Never => {}
+            Refresh::Always => self.update()?,
+            Refresh::AsNeeded => self.freshen()?,
+        }
+        Ok(Shown::All)
+    }
+
+    fn block_size(&self) -> u32 {
+        self.export.agreed.write_size
+    }
+
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Err(Errno::EROFS)
+    }
+
+    fn decides(&self, cred: &Cred, access: Access) -> Option<Result<()>> {
+        Some(self.may_use(cred, access))
+    }
+
+    fn hands_down_acls(&self) -> bool {
+        false
+    }
+
+    fn tag(&self) -> Option<&Tag> {
+        Some(&self.tag)
+    }
+
+    fn usage(&self) -> Option<&FileUsage> {
+        Some(&self.usage)
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        Ok(self.find(name)?)
+    }
+
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        match self.is_dir() {
+            true => self.list(cookie, emit),
+            false => Err(Errno::ENOTDIR),
+        }
+    }
+
+    fn readlink(&self) -> Result<Vec<u8>> {
+        self.export.ask(
+            &process::cred(),
+            |compound| {
+                compound.put(&self.handle);
+                compound.read_link();
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                answers.read_link().map(bytes_of)
+            },
+        )
+    }
+}
+
+impl Node {
+    /// The node behind `inode`, if it is one.
+    pub fn of(inode: &dyn Inode) -> Option<&Node> {
+        let any: &dyn Any = inode;
+        any.downcast_ref::<Node>()
+    }
+}
