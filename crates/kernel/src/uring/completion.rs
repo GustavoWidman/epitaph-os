@@ -6,10 +6,14 @@
 //! posted, for another ring or to say that a file or a buffer is free again,
 //! is kept only as long as a submission would be taken.
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{
+    pin::pin,
+    sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
+};
 
 use abi::{uring::*, Errno};
+use line::{Line, Place};
 use uring::setup::{at, unread};
 use vfs::PollEvents;
 
@@ -43,7 +47,7 @@ struct State {
 
 const SIZE: u64 = size_of::<Completion>() as u64;
 
-/// A thread that waits for results.
+/// A thread that waits for results, with its place on its stack.
 struct Waiter {
     task: Arc<Task>,
     /// The index of the last one it waits for.
@@ -62,7 +66,7 @@ pub(super) struct Completions {
     /// goes on waiting.
     timeouts: AtomicU64,
     is_overflown: AtomicBool,
-    waiters: IrqSpinLock<Vec<Waiter>>,
+    waiters: IrqSpinLock<Line<Waiter>>,
     waiting: AtomicU32,
 }
 
@@ -79,7 +83,7 @@ impl Completions {
             begun: AtomicI64::new(0),
             timeouts: AtomicU64::new(0),
             is_overflown: AtomicBool::new(false),
-            waiters: IrqSpinLock::new(Vec::new()),
+            waiters: IrqSpinLock::new(Line::new()),
             waiting: AtomicU32::new(0),
         }
     }
@@ -354,15 +358,16 @@ impl Ring {
         deadline: Option<Instant>,
         ready: impl Fn() -> Option<()>,
     ) -> Result<Option<()>> {
-        let task = sched::current();
         let waiter = Waiter {
-            task: task.clone(),
+            task: sched::current(),
             until,
             least,
         };
+        let place = pin!(Place::new());
+        let place = place.as_ref();
         {
             let mut waiters = self.completions.waiters.lock();
-            waiters.push(waiter);
+            waiters.push(place, waiter);
             self.completions
                 .waiting
                 .store(waiters.len() as u32, Ordering::Relaxed);
@@ -370,7 +375,7 @@ impl Ring {
         fence(Ordering::SeqCst);
         let result = work::through(|| poll::block(deadline, Some(Restart::Never), &ready));
         let mut waiters = self.completions.waiters.lock();
-        waiters.retain(|waiter| !Arc::ptr_eq(&waiter.task, &task));
+        waiters.remove(place);
         self.completions
             .waiting
             .store(waiters.len() as u32, Ordering::Relaxed);
