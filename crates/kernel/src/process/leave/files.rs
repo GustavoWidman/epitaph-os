@@ -25,6 +25,7 @@ use crate::{
         written::{self, OfGroup, Written},
     },
     inet::{
+        icmp::RawSocket,
         tcp::{self, TcpSocket},
         udp::UdpSocket,
     },
@@ -64,6 +65,7 @@ pub struct Behind {
     timerfds: Shared<TimerFd>,
     tcp_sockets: Shared<TcpSocket>,
     udp_sockets: Shared<UdpSocket>,
+    raw_sockets: Shared<RawSocket>,
     epolls: Shared<Epoll>,
     unix: Shared<unix::Socket>,
 }
@@ -122,6 +124,7 @@ impl Behind {
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             tcp_sockets: sockets(all().filter_map(|file| file.ops_as()))?,
             udp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            raw_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
@@ -168,6 +171,13 @@ impl Behind {
         if self.udp_sockets.len() != 0 {
             let places = Net::INITIAL.inet.udp.places()?;
             for (number, socket) in self.udp_sockets.all() {
+                socket.record(number, &places, record)?;
+                reschedule_if_needed();
+            }
+        }
+        if self.raw_sockets.len() != 0 {
+            let places = Net::INITIAL.inet.raw.places()?;
+            for (number, socket) in self.raw_sockets.all() {
                 socket.record(number, &places, record)?;
                 reschedule_if_needed();
             }
@@ -330,6 +340,8 @@ impl Numbers<'_> {
             To::TcpSocket(self.behind.tcp_sockets.number_of(&socket)?)
         } else if let Some(socket) = file.ops_as::<UdpSocket>() {
             To::UdpSocket(self.behind.udp_sockets.number_of(&socket)?)
+        } else if let Some(socket) = file.ops_as::<RawSocket>() {
+            To::RawSocket(self.behind.raw_sockets.number_of(&socket)?)
         } else if let Some(epoll) = file.ops_as::<Epoll>() {
             To::Epoll(self.behind.epolls.number_of(&epoll)?)
         } else if let Some(pidfd) = file.ops_as::<PidFd>() {

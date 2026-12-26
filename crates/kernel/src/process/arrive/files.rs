@@ -26,6 +26,7 @@ use crate::{
         written::{self, Arriving},
     },
     inet::{
+        icmp::{self, RawSocket},
         tcp::{self, TcpSocket},
         udp::{self, UdpSocket},
     },
@@ -305,6 +306,7 @@ impl Needs<'_> {
                 | To::PidFd(_)
                 | To::TcpSocket(_)
                 | To::UdpSocket(_)
+                | To::RawSocket(_)
                 | To::Unix(_)
                 | To::Watcher(_)
                 | To::BpfProgram(_)
@@ -346,6 +348,7 @@ impl Needs<'_> {
             To::Signals(mask) => without_place(SignalFd::new(*mask), flags),
             To::TcpSocket(number) => without_place(self.behind.tcp_sockets.get(*number)?, flags),
             To::UdpSocket(number) => without_place(self.behind.udp_sockets.get(*number)?, flags),
+            To::RawSocket(number) => without_place(self.behind.raw_sockets.get(*number)?, flags),
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
@@ -515,6 +518,7 @@ pub struct Behind {
     timerfds: Numbered<Arc<TimerFd>>,
     tcp_sockets: Numbered<Arc<TcpSocket>>,
     udp_sockets: Numbered<Arc<UdpSocket>>,
+    raw_sockets: Numbered<Arc<RawSocket>>,
     epolls: Numbered<Arc<Epoll>>,
     unix: Numbered<Arc<unix::Socket>>,
     bpf: bpf::record::Arrived,
@@ -554,6 +558,15 @@ impl Behind {
             udp::record::enter(record, &made.0)?;
             Ok(made)
         });
+        let raw_sockets = Numbered::of(
+            &record.raw_sockets,
+            |left| left.number,
+            |left| RawSocket::arrived(left, record),
+        );
+        let raw_sockets = raw_sockets.and_then(|made| {
+            icmp::record::enter(record, &made.0)?;
+            Ok(made)
+        });
         let epolls = Numbered::of(
             &record.epolls,
             |left| left.number,
@@ -562,6 +575,7 @@ impl Behind {
         Ok(Self {
             tcp_sockets: tcp_sockets.map_err(of("tcp socket"))?,
             udp_sockets: udp_sockets.map_err(of("udp socket"))?,
+            raw_sockets: raw_sockets.map_err(of("raw socket"))?,
             pipes: pipes.map_err(of("pipe"))?,
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
@@ -576,6 +590,7 @@ impl Behind {
             timers: self.timerfds,
             tcp_sockets: self.tcp_sockets,
             udp_sockets: self.udp_sockets,
+            raw_sockets: self.raw_sockets,
         }
     }
 }
@@ -586,6 +601,7 @@ pub struct Waiting {
     /// Also those that no file is of.
     pub tcp_sockets: Numbered<Arc<TcpSocket>>,
     pub udp_sockets: Numbered<Arc<UdpSocket>>,
+    pub raw_sockets: Numbered<Arc<RawSocket>>,
 }
 
 /// The UNIX sockets, which lead to each other.

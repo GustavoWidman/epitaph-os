@@ -76,7 +76,7 @@ const COSTS: Costs = Costs {
     // With its place in the epoll, at the file, and among those who wait.
     interest: 512,
     // The same as for one of TCP.
-    udp_socket: 2560,
+    datagram_socket: 2560,
     // With its place in a queue that may be twice as long.
     datagram: 768,
     // With twice the room while the list of them grows.

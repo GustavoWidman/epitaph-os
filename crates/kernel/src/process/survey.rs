@@ -23,6 +23,7 @@ use crate::{
     eventfd::EventFd,
     fs::{self, written},
     inet::{
+        icmp::RawSocket,
         tcp::{self, TcpSocket},
         udp::UdpSocket,
     },
@@ -457,9 +458,11 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     if is_kept(file) {
         let (kind, why) = if let Some(socket) = file.ops_as::<TcpSocket>() {
             ("TCP", socket.why_not_kept())
-        } else {
-            let socket = file.ops_as::<UdpSocket>()?;
+        } else if let Some(socket) = file.ops_as::<UdpSocket>() {
             ("UDP", socket.why_not_kept())
+        } else {
+            let socket = file.ops_as::<RawSocket>()?;
+            ("raw", socket.why_not_kept())
         };
         return why.map(|why| format!("leads to a {kind} socket that {why}"));
     }
@@ -510,6 +513,7 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<SignalFd>()
         || file.is_ops::<TcpSocket>()
         || file.is_ops::<UdpSocket>()
+        || file.is_ops::<RawSocket>()
         || file.is_ops::<Epoll>();
     (has_place || bpf::record::behind(file).is_some()) && file.path().is_none()
 }

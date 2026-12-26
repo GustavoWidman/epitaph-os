@@ -757,7 +757,7 @@ fn in_order(record: &Record) -> Record {
             // `sockets` has its own.
             To::Unix(_) => {}
             // And `datagrams`.
-            To::UdpSocket(_) => {}
+            To::UdpSocket(_) | To::RawSocket(_) => {}
         }
     }
     sockets::put_in_order(&mut record, &mut files);
@@ -920,6 +920,7 @@ fn by_name(record: &Record) -> Record {
             | To::PidFd(_)
             | To::TcpSocket(_)
             | To::UdpSocket(_)
+            | To::RawSocket(_)
             | To::Unix(_)
             | To::Watcher(_)
             | To::BpfProgram(_)
@@ -969,6 +970,7 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             "other connections",
         ),
         (again.udp_sockets == record.udp_sockets, "other UDP sockets"),
+        (again.raw_sockets == record.raw_sockets, "other raw sockets"),
         (again.datagrams == record.datagrams, "other datagrams"),
         (
             again.sent_datagrams == record.sent_datagrams,

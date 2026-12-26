@@ -8,6 +8,7 @@
 //! that.
 
 mod datagrams;
+mod raw_sockets;
 mod streams;
 
 use std::fs::{self, File};
@@ -47,11 +48,19 @@ const SOL_SOCKET: u64 = 1;
 const TCP: u64 = 6;
 const UDP: u64 = 17;
 const IPV6: u64 = 41;
+const ICMP: u64 = 1;
+const ICMP6: u64 = 58;
+const OSPF: u64 = 89;
+/// `SOL_RAW`
+const RAW: u64 = 255;
+const DATAGRAMS: u64 = 2;
 const SO_REUSEADDR: Name = (SOL_SOCKET, 2);
 const SO_REUSEPORT: Name = (SOL_SOCKET, 15);
 const SO_RCVTIMEO: Name = (SOL_SOCKET, 20);
 const IP_BIND_ADDRESS_NO_PORT: Name = (IP, 24);
 const IPV6_V6ONLY: Name = (IPV6, 26);
+const IP_HDRINCL: Name = (IP, 3);
+const ICMP6_FILTER: Name = (ICMP6, 1);
 const TCP_MAXSEG: Name = (TCP, 2);
 
 /// An option by its level and its number.
@@ -95,18 +104,29 @@ impl Socket {
     /// One of TCP.
     fn new(host: IpAddr) -> Self {
         const STREAM: u64 = 1;
-        Self::of(STREAM, host)
+        Self::of(STREAM, host, 0)
     }
 
     /// One of UDP.
     fn datagrams(host: IpAddr) -> Self {
-        const DATAGRAMS: u64 = 2;
-        Self::of(DATAGRAMS, host)
+        Self::of(DATAGRAMS, host, 0)
     }
 
-    fn of(kind: u64, host: IpAddr) -> Self {
+    /// One of `protocol` alone.
+    fn raw(host: IpAddr, protocol: u64) -> Self {
+        const RAW: u64 = 3;
+        Self::of(RAW, host, protocol)
+    }
+
+    /// One for echo requests of ICMP, if the settings let root have one.
+    fn pings(host: IpAddr) -> Self {
+        let protocol = if host.is_ipv4() { ICMP } else { ICMP6 };
+        Self::of(DATAGRAMS, host, protocol)
+    }
+
+    fn of(kind: u64, host: IpAddr, protocol: u64) -> Self {
         let family = if host.is_ipv4() { 2 } else { 10 };
-        let made = call(Sys::socket, [family, kind | CLOEXEC, 0]);
+        let made = call(Sys::socket, [family, kind | CLOEXEC, protocol]);
         // SAFETY: the call made it for the caller alone.
         Self(unsafe { OwnedFd::from_raw_fd(must(made, "socket") as i32) })
     }
@@ -215,7 +235,7 @@ struct Shown {
     /// Inode number, mode, user, group.
     inode: [u64; 4],
     options: Vec<(Name, Result<Vec<u8>, i32>)>,
-    /// Its line in `/proc/net/tcp`, `/proc/net/udp` or one of those of IPv6.
+    /// Its line in `/proc/net/tcp`, or in one of those for the other sockets.
     line: Option<Vec<String>>,
 }
 
@@ -223,12 +243,14 @@ impl Shown {
     /// While `/proc` is mounted.
     fn of(socket: &Socket) -> Self {
         /// The highest number that an option of each level has.
-        const LEVELS: [(u64, u64); 5] = [
+        const LEVELS: [(u64, u64); 7] = [
             (SOL_SOCKET, 90),
             (IP, 60),
             (IPV6, 90),
             (TCP, 45),
             (UDP, 110),
+            (RAW, 7),
+            (ICMP6, 1),
         ];
         let names = LEVELS
             .into_iter()
@@ -260,7 +282,8 @@ impl Shown {
 /// The line of the socket with this inode: its addresses, its state, its user
 /// and the inode. The others are times and places.
 fn line_of(inode: u64) -> Option<Vec<String>> {
-    let files = ["tcp", "tcp6", "udp", "udp6"].map(|name| format!("/proc/net/{name}"));
+    let files = ["tcp", "tcp6", "udp", "udp6", "raw", "raw6", "icmp", "icmp6"];
+    let files = files.map(|name| format!("/proc/net/{name}"));
     let text = files.map(|path| must(fs::read_to_string(&path), &path));
     let lines = text.iter().flat_map(|text| text.lines().skip(1));
     let mut lines = lines.map(|line| line.split_whitespace().collect::<Vec<_>>());
@@ -289,6 +312,9 @@ const UDP_NEW: &str = "a new socket of UDP";
 const UDP_BOUND: &str = "a socket of UDP with a port";
 const UDP_BOTH: &str = "a socket of UDP for IPv6 and IPv4";
 const UDP_PEER: &str = "a socket of UDP with a peer";
+const RAW_WHOLE: &str = "a raw socket";
+const RAW_ICMP: &str = "a raw socket of ICMPv6";
+const PINGS: &str = "a socket for echo requests";
 
 /// Which address a socket without a port of its own has.
 const OTHER_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -312,6 +338,12 @@ impl Kept {
         let udp_both = Socket::datagrams(LOCALHOST6).bound(EVERYWHERE6, 0);
         let udp_peer = Socket::datagrams(LOCALHOST6);
         udp_peer.connect((LOCALHOST6, udp_both.port()).into());
+        let whole = Socket::raw(LOCALHOST, OSPF).bound(LOCALHOST, 0);
+        whole.set(IP_HDRINCL, &1);
+        let of_icmp = Socket::raw(LOCALHOST6, ICMP6);
+        of_icmp.set(ICMP6_FILTER, &[!0u32, 0, 1, 2, !2, 4, 5, 6]);
+        let pings = Socket::pings(LOCALHOST);
+        pings.connect((LOCALHOST, 0).into());
         let all = [
             (NEW, Socket::new(LOCALHOST)),
             (NEW6, Socket::new(LOCALHOST6)),
@@ -329,6 +361,9 @@ impl Kept {
             (UDP_BOUND, udp.bound(LOCALHOST, 0)),
             (UDP_BOTH, udp_both),
             (UDP_PEER, udp_peer),
+            (RAW_WHOLE, whole),
+            (RAW_ICMP, of_icmp),
+            (PINGS, pings),
         ];
         let all: Vec<_> = all
             .into_iter()
@@ -628,6 +663,7 @@ fn go_on() -> ! {
     let mut asking = datagrams::Endless::new(&mut words);
     waiters.extend(streams::waiters());
     waiters.extend(datagrams::waiters());
+    with_proc(raw_sockets::allow_pings);
     let mut kept = Kept::new();
     let used = words.used();
     let mut moments_rng = Rng(6);

@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Datagrams, Holder, Pipe, SentDatagram, SocketFilter, TcpConnection, TcpSocket, UdpSocket,
-        UnixSocket, Waiting,
+        Datagrams, Holder, Pipe, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket,
+        UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
     Bytes, Error, Record, Why,
@@ -145,6 +145,13 @@ impl Holder {
         }
     }
 
+    pub fn raw(number: u32) -> Self {
+        Self {
+            kind: RawSocket::KIND,
+            number,
+        }
+    }
+
     pub fn unix(number: u32) -> Self {
         Self {
             kind: UnixSocket::KIND,
@@ -196,11 +203,19 @@ impl Record {
         sort_by_key(&mut self.waiting, |part| (part.holder.key(), part.part));
     }
 
+    /// The sockets that take datagrams, with how many bytes those have, in the
+    /// order of their keys.
+    pub(crate) fn takers_of_datagrams(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
+        let of_udp = |socket: &UdpSocket| (Holder::udp(socket.number), socket.waiting);
+        let of_raw = |socket: &RawSocket| (Holder::raw(socket.number), socket.waiting);
+        let raw = self.raw_sockets.iter().map(of_raw);
+        self.udp_sockets.iter().map(of_udp).chain(raw)
+    }
+
     /// Everybody who may have bytes that wait, with how many.
     fn holders(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
         let of_pipe = |pipe: &Pipe| (Holder::pipe(pipe.number), pipe.waiting);
         let of_socket = |socket: &UnixSocket| (Holder::unix(socket.number), socket.waiting);
-        let of_datagrams = |socket: &UdpSocket| (Holder::udp(socket.number), socket.waiting);
         let of_connection = |connection: &TcpConnection| {
             let bytes = connection.queues().map(u64::from).sum();
             (Holder::connection(connection.socket), bytes)
@@ -208,8 +223,10 @@ impl Record {
         let pipes = self.pipes.iter().map(of_pipe);
         let sockets = self.unix_sockets.iter().map(of_socket);
         let connections = self.tcp_connections.iter().map(of_connection);
-        let datagrams = self.udp_sockets.iter().map(of_datagrams);
-        pipes.chain(sockets).chain(connections).chain(datagrams)
+        pipes
+            .chain(sockets)
+            .chain(connections)
+            .chain(self.takers_of_datagrams())
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing

@@ -31,7 +31,7 @@ fn address(host: Host, port: u16) -> Address {
     }
 }
 
-fn arrival() -> DatagramArrival {
+pub fn arrival() -> DatagramArrival {
     DatagramArrival {
         to: v6(1),
         port: 5353,
@@ -47,7 +47,7 @@ fn arrival() -> DatagramArrival {
     }
 }
 
-fn datagram(len: u32) -> Datagram {
+pub fn datagram(len: u32) -> Datagram {
     Datagram {
         len,
         from: address(v6(2), 5353),
@@ -161,10 +161,12 @@ pub fn add(record: &mut Record) {
     writer.add(b"firstit").unwrap();
 }
 
-/// Takes the bytes out of `socket`.
+/// Takes the datagrams out of all sockets.
 pub fn empty(record: &mut Record) {
     record.datagrams.clear();
     let sockets = record.udp_sockets.iter_mut();
+    sockets.for_each(|socket| socket.waiting = 0);
+    let sockets = record.raw_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
 }
 
@@ -268,7 +270,12 @@ fn two_have_no_one_place() {
 #[test]
 fn a_socket_has_one_file() {
     let wanted = "file: not one file for each socket";
-    let last = |to: fn() -> To| after(move |record| record.files.last_mut().unwrap().to = to());
+    let last = |to: fn() -> To| {
+        after(move |record| {
+            let of_last = |file: &&mut File| file.to == To::UdpSocket(2);
+            record.files.iter_mut().find(of_last).unwrap().to = to();
+        })
+    };
     assert_eq!(last(|| To::UdpSocket(1)), wanted);
     assert_eq!(last(|| To::UdpSocket(3)), wanted);
     assert_eq!(last(|| To::Signals(0)), wanted);
@@ -295,7 +302,7 @@ fn datagrams_are_those_of_a_socket() {
             let rest = record.datagrams[0].datagrams.split_off(1);
             let socket = Holder::udp(1);
             let datagrams = rest;
-            record.datagrams.push(Datagrams { socket, datagrams });
+            record.datagrams.insert(1, Datagrams { socket, datagrams });
         }),
         ("sent datagram: no such socket", |record| {
             record.sent_datagrams[0].socket = Holder::udp(3)
@@ -335,12 +342,13 @@ fn sockets_and_datagrams_count() {
     // Names of events count by themselves.
     record.heard.clear();
     let count = |change: fn(&mut Costs)| record.bytes_to_go_on(&Costs::of(change));
-    assert_eq!(count(|costs| costs.udp_socket = 1), 2);
-    // Three that wait and one that was sent, and two groups with one source.
-    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3);
+    assert_eq!(count(|costs| costs.datagram_socket = 1), 2 + 2);
+    // Three that wait and one that was sent, and two groups with one source. The
+    // raw ones have one that waits and one group.
+    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2);
     let mut without = record.clone();
     without.sent_datagrams.clear();
     empty(&mut without);
     let bytes = |record: &Record| record.bytes_to_go_on(&Costs::of(|costs| costs.byte = 1));
-    assert_eq!(bytes(&record) - bytes(&without), 7 + 9);
+    assert_eq!(bytes(&record) - bytes(&without), 7 + 9 + 3);
 }

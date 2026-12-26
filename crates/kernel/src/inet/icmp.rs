@@ -5,12 +5,15 @@
 //! sends echo requests and sees the replies to them. Neighbor Discovery goes
 //! to `netdev`.
 
+pub mod record;
+
 use alloc::{
     format,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
+    ffi::CStr,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicI32, AtomicU16, AtomicUsize, Ordering},
 };
@@ -43,6 +46,7 @@ use super::{
     Arrival, Asked, Common, Family, Owner, Path, Queue, Seen, Sender, TooLong,
 };
 use crate::{
+    cgroup::PacketFilters,
     fs::nameless::socket_inode,
     mm::asked,
     namespace::{Net, NetNs},
@@ -522,6 +526,15 @@ pub const RAW_PROTOCOL: u8 = 255;
 /// Where the header of ICMP has its checksum.
 const ICMP_CHECKSUM: u32 = 2;
 
+fn protocol_name(family: Family, ping: bool) -> &'static CStr {
+    match (family, ping) {
+        (Family::V4, false) => c"RAW",
+        (Family::V6, false) => c"RAWv6",
+        (Family::V4, true) => c"PING",
+        (Family::V6, true) => c"PINGv6",
+    }
+}
+
 fn echo_request(family: Family) -> u8 {
     match family {
         Family::V4 => icmp::v4::ECHO_REQUEST,
@@ -648,7 +661,7 @@ pub struct RawSocket {
     /// zero until it has one.
     ident: AtomicU16,
     pub net: NetNs,
-    group: Arc<crate::cgroup::PacketFilters>,
+    group: Arc<PacketFilters>,
     groups: Option<Arc<[u32]>>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
@@ -675,7 +688,8 @@ impl RawSocket {
         owner: Owner,
         net: NetNs,
     ) -> Result<Arc<RawSocket>, Errno> {
-        RawSocket::of(family, protocol, false, owner, net)
+        let (group, groups) = Self::of_program();
+        RawSocket::opened(family, protocol, false, owner, net, group, groups)
     }
 
     /// A socket for echo requests and their replies.
@@ -684,15 +698,24 @@ impl RawSocket {
             Family::V4 => ip::ICMP,
             Family::V6 => ip::ICMPV6,
         };
-        RawSocket::of(family, protocol, true, owner, net)
+        let (group, groups) = Self::of_program();
+        RawSocket::opened(family, protocol, true, owner, net, group, groups)
     }
 
-    fn of(
+    /// The control group and the other groups of the program that opens one.
+    fn of_program() -> (Arc<PacketFilters>, Option<Arc<[u32]>>) {
+        (PacketFilters::current(), super::supplementary_groups())
+    }
+
+    /// One that a program in `group` and in these `groups` opens.
+    pub fn opened(
         family: Family,
         protocol: u8,
         ping: bool,
         owner: Owner,
         net: NetNs,
+        group: Arc<PacketFilters>,
+        groups: Option<Arc<[u32]>>,
     ) -> Result<Arc<RawSocket>, Errno> {
         let head = Arc::new(Head::new());
         let socket = Arc::new(RawSocket {
@@ -701,8 +724,8 @@ impl RawSocket {
             ping,
             ident: AtomicU16::new(0),
             net,
-            group: crate::cgroup::PacketFilters::current(),
-            groups: super::supplementary_groups(),
+            group,
+            groups,
             state: IrqSpinLock::new(State {
                 local: None,
                 bound: false,
@@ -720,12 +743,7 @@ impl RawSocket {
                 filter: Filter::default(),
                 errors: Errors::default(),
             }),
-            inode: socket_inode(match (family, ping) {
-                (Family::V4, false) => c"RAW",
-                (Family::V6, false) => c"RAWv6",
-                (Family::V4, true) => c"PING",
-                (Family::V6, true) => c"PINGv6",
-            }),
+            inode: socket_inode(protocol_name(family, ping)),
             buffer: SendBuffer::new(&head),
             head,
         });
@@ -1209,7 +1227,7 @@ impl RawSocket {
         SocketAddr::new(local.unwrap_or_else(|| self.family.any()), self.ident())
     }
 
-    pub fn group(&self) -> &Arc<crate::cgroup::PacketFilters> {
+    pub fn group(&self) -> &Arc<PacketFilters> {
         &self.group
     }
 

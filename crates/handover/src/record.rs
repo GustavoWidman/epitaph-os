@@ -10,10 +10,10 @@ use crate::{
         InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
         MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Neighbor, Network, NextNumbers, Nexthop, Object, Owner,
-        Payers, Pipe, Places, Process, ProcessTimer, Requests, Route, RouteRule, Routing, Run,
-        Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket,
-        Terminal, Thread, TimedRoute, TimerFd, UdpSocket, UnixSocket, Unread, VariableFile,
-        Waiting, Watches, X86Registers, READS,
+        Payers, Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route, RouteRule,
+        Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection,
+        TcpSocket, Terminal, Thread, TimedRoute, TimerFd, UdpSocket, UnixSocket, Unread,
+        VariableFile, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -63,6 +63,7 @@ pub struct Record {
     pub tcp_connections: Vec<TcpConnection>,
     pub tcp_closed: Vec<TcpClosed>,
     pub udp_sockets: Vec<UdpSocket>,
+    pub raw_sockets: Vec<RawSocket>,
     pub epolls: Vec<Epoll>,
     pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
@@ -169,6 +170,7 @@ impl Record {
             tcp_connections: Vec::new(),
             tcp_closed: Vec::new(),
             udp_sockets: Vec::new(),
+            raw_sockets: Vec::new(),
             epolls: Vec::new(),
             unix_sockets: Vec::new(),
             files: Vec::new(),
@@ -271,6 +273,7 @@ impl Record {
         all(taker, &self.tcp_connections)?;
         all(taker, &self.tcp_closed)?;
         all(taker, &self.udp_sockets)?;
+        all(taker, &self.raw_sockets)?;
         all(taker, &self.epolls)?;
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
@@ -455,6 +458,7 @@ pub(crate) struct Parts {
     tcp_connections: Vec<TcpConnection>,
     tcp_closed: Vec<TcpClosed>,
     udp_sockets: Vec<UdpSocket>,
+    raw_sockets: Vec<RawSocket>,
     epolls: Vec<Epoll>,
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
@@ -534,6 +538,7 @@ impl Parts {
             TcpConnection::KIND => push(&mut self.tcp_connections, found),
             TcpClosed::KIND => push(&mut self.tcp_closed, found),
             UdpSocket::KIND => push(&mut self.udp_sockets, found),
+            RawSocket::KIND => push(&mut self.raw_sockets, found),
             Epoll::KIND => push(&mut self.epolls, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
@@ -632,6 +637,7 @@ impl Parts {
             tcp_connections: self.tcp_connections,
             tcp_closed: self.tcp_closed,
             udp_sockets: self.udp_sockets,
+            raw_sockets: self.raw_sockets,
             epolls: self.epolls,
             unix_sockets: self.unix_sockets,
             files: self.files,
