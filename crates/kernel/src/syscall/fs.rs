@@ -13,7 +13,9 @@ use vfs::{
     Access, FdTable, FileType, LastWrites, OpenFile, Path, Refresh, Shown, TrimRange, Whence,
 };
 
-use super::{mount_ids, net::AnySocket, read_path, rw::is_append_only, with_caller, Result};
+use super::{
+    by_name, mount_ids, net::AnySocket, read_path, rw::is_append_only, with_caller, Result,
+};
 use crate::{
     fs::vfs,
     locks,
@@ -198,9 +200,12 @@ pub fn newfstatat(personality: Personality, dirfd: i32, path: u64, buf: u64, fla
     if let Some(file) = descriptor_itself(dirfd, &path, flags)? {
         return stat_open(personality, &file, buf);
     }
-    let location = with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?;
-    let inode = location.inode();
-    inode.refresh(STATX_BASIC_STATS, Refresh::AsNeeded)?;
+    let location = by_name(|caller| {
+        let location = vfs().lookup(caller, dirfd, &path, flags)?;
+        let inode = location.inode();
+        inode.refresh(STATX_BASIC_STATS, Refresh::AsNeeded)?;
+        Ok(location)
+    })?;
     write_stat(personality, buf, location.stat())
 }
 
@@ -262,8 +267,11 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
             (shown, file.statx(mask))
         }
         None => {
-            let location = with_caller(|caller| vfs().visit(caller, dirfd, path, flags))?;
-            let shown = location.inode().refresh(mask, how)?;
+            let (location, shown) = by_name(|caller| {
+                let location = vfs().visit(caller, dirfd, path, flags)?;
+                let shown = location.inode().refresh(mask, how)?;
+                Ok((location, shown))
+            })?;
             (shown, location.statx(mask))
         }
     };
@@ -306,18 +314,14 @@ pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: i64) -> Result {
         return Err(Errno::EINVAL);
     }
     let path = read_path(path)?;
-    let location = with_caller(|caller| {
-        vfs().lookup(
-            caller,
-            dirfd,
-            &path,
-            AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH,
-        )
+    let target = by_name(|caller| {
+        let flags = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH;
+        let location = vfs().lookup(caller, dirfd, &path, flags)?;
+        if path.is_empty() && location.file_type() != FileType::Symlink {
+            return Err(Errno::ENOENT);
+        }
+        location.readlink()
     })?;
-    if path.is_empty() && location.file_type() != FileType::Symlink {
-        return Err(Errno::ENOENT);
-    }
-    let target = location.readlink()?;
     let len = target.len().min(size as usize);
     uaccess::copy_to_user(buf, &target[..len])?;
     Ok(len as u64)
@@ -335,7 +339,7 @@ pub fn getcwd(buf: u64, size: u64) -> Result {
 
 pub fn chdir(path: u64) -> Result {
     let path = read_path(path)?;
-    with_caller(|caller| {
+    by_name(|caller| {
         let to = vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty())?;
         caller.fs.chdir(caller.cred, to)
     })?;
@@ -344,7 +348,7 @@ pub fn chdir(path: u64) -> Result {
 
 pub fn chroot(path: u64) -> Result {
     let path = read_path(path)?;
-    with_caller(|caller| {
+    by_name(|caller| {
         let to = vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty())?;
         caller.fs.chroot(caller.cred, to)
     })?;
@@ -399,7 +403,7 @@ pub fn faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
     }
     let access = Access::from_bits(mode).ok_or(Errno::EINVAL)?;
     let path = read_path(path)?;
-    with_caller(|caller| {
+    by_name(|caller| {
         let location = vfs().lookup(caller, dirfd, &path, flags & !AtFlags::AT_EACCESS)?;
         if flags.contains(AtFlags::AT_EACCESS) {
             vfs().access(&location, caller.cred, access)

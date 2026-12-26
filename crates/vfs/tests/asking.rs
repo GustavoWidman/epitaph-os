@@ -369,7 +369,9 @@ fn nobody_hears_of_a_file_that_was_not_opened() {
     *node.refuses.lock().unwrap() = true;
     said(&log);
     assert_eq!(world.open("/far/file", RDWR, 0), Err(Errno::ESTALE));
-    assert_eq!(said(&log), ["decide 1", "decide 6", "open"]);
+    // The name may lead to another file, so it is tried once more.
+    let once = ["decide 1", "decide 6", "open"];
+    assert_eq!(said(&log), [once, once].concat());
     assert_eq!(watches.read(&mut [0; 64]), None);
     // It does not count as open for writing either.
     let running = file.run().unwrap();

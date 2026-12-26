@@ -56,6 +56,16 @@ impl Found {
     }
 }
 
+/// Does `attempt`, which finds a file by its name, once more if the file is
+/// gone. A filesystem that others change goes by the names that it remembers
+/// for a while, and asks for them anew after it saw that.
+pub fn past_stale<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    match attempt() {
+        Err(Errno::ESTALE) => attempt(),
+        done => done,
+    }
+}
+
 /// The parts of the calling task a name lookup needs.
 #[derive(Clone, Copy)]
 pub struct Caller<'a> {
@@ -220,7 +230,7 @@ impl Vfs {
     /// look at an existing file or change it. Honors `AT_SYMLINK_NOFOLLOW`
     /// and `AT_EMPTY_PATH`. A mount there that waits for a visitor gets none.
     pub fn lookup(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
-        self.find(caller, dirfd, path, flags, false)
+        past_stale(|| self.find(caller, dirfd, path, flags, false))
     }
 
     /// Resolves a name like [`Vfs::lookup`] for `statx`, `statfs`, `execve`,
@@ -228,7 +238,7 @@ impl Vfs {
     /// has something mounted for, unless `flags` have `AT_NO_AUTOMOUNT`.
     pub fn visit(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
         let asks = !flags.contains(AtFlags::AT_NO_AUTOMOUNT);
-        self.find(caller, dirfd, path, flags, asks)
+        past_stale(|| self.find(caller, dirfd, path, flags, asks))
     }
 
     fn find(
@@ -287,6 +297,18 @@ impl Vfs {
     /// Opens as [`Vfs::open`] does, following `path` only where the
     /// `RESOLVE_*` flags in `rules` let it.
     pub fn open_within(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u32,
+        checks: OpenChecks,
+    ) -> Result<Arc<OpenFile>> {
+        past_stale(|| self.open_once(caller, dirfd, path, flags, mode, checks))
+    }
+
+    fn open_once(
         &self,
         caller: &Caller,
         dirfd: i32,
@@ -662,6 +684,16 @@ impl Vfs {
     /// permission on it and not read permission. Fails with `EACCES` for
     /// anything but a regular file, and on a mount that runs no programs.
     pub fn open_program(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: AtFlags,
+    ) -> Result<Arc<OpenFile>> {
+        past_stale(|| self.open_program_once(caller, dirfd, path, flags))
+    }
+
+    fn open_program_once(
         &self,
         caller: &Caller,
         dirfd: i32,
