@@ -6,9 +6,20 @@ use crate::common::world::World;
 use crate::common::Tree;
 use unit::config::{Body, Dep, Load};
 use unit::generate::{fstab, Generated};
-use unit::manager::{Device, Event, JobResult};
+use unit::manager::{Device, Event, JobResult, SwapArea};
 use unit::name::Name;
 use unit::value::{Exit, SEC};
+
+/// What the kernel's table has: its path of each area, that of the unit, and
+/// the priority.
+fn areas(areas: &[(&str, &str, i32)]) -> Event {
+    let area = |&(area, path, priority): &(&str, &str, i32)| SwapArea {
+        area: area.into(),
+        path: path.into(),
+        priority,
+    };
+    Event::Swaps(areas.iter().map(area).collect())
+}
 
 fn finish(world: &mut World, unit: &str, exit: Exit) {
     let pid = world.running(unit)[0].pid;
@@ -148,7 +159,7 @@ fn a_discovered_swap_orders_existing_targets_and_links_new_ones() {
         ("extra.swap", "[Swap]\nWhat=/extra"),
     ]);
     world.manager.look_up(&Name::new("storage.target"));
-    world.event(Event::Swaps(vec![("/existing".into(), 1)]));
+    world.event(areas(&[("/existing", "/existing", 1)]));
     world.start("swap.target");
     assert_eq!(world.state("extra.swap"), "activating (activating)");
     assert_eq!(world.property("storage.target", "After"), "existing.swap");
@@ -157,9 +168,9 @@ fn a_discovered_swap_orders_existing_targets_and_links_new_ones() {
 #[test]
 fn external_changes_and_reload_preserve_the_kernel_state() {
     let mut world = World::new(&[("file.swap", "[Swap]\nWhat=/file")]);
-    world.event(Event::Swaps(vec![
-        ("/file".into(), 9),
-        ("/dev/vdb".into(), -2),
+    world.event(areas(&[
+        ("/file", "/file", 9),
+        ("/dev/vdb", "/dev/vdb", -2),
     ]));
     world.event(Event::DaemonReload);
     world.set_mounts(&["/"]);
@@ -246,6 +257,36 @@ fn a_mapped_disk_is_there_once_udev_says_so() {
             assert_eq!(world.started.len(), 2);
         }
     }
+}
+
+/// The kernel names a mapped disk by its node, to which udev's link leads.
+#[test]
+fn an_area_keeps_its_unit_without_the_link() {
+    let unit = "dev-mapper-a.swap";
+    let mut world = World::new(&[(unit, "[Swap]\nWhat=/dev/mapper/a")]);
+    world.devices.push("/dev/mapper/a".into());
+    world.start(unit);
+    finish(&mut world, unit, Exit::SUCCESS);
+    world.event(areas(&[("/dev/dm-0", "/dev/mapper/a", 5)]));
+    world.event(areas(&[
+        ("/dev/dm-0", "/dev/dm-0", 7),
+        ("/dev/vdb", "/dev/vdb", -2),
+    ]));
+    assert_eq!(world.state(unit), "active (active)");
+    assert_eq!(world.property(unit, "Priority"), "7");
+    assert_eq!(world.state("dev-vdb.swap"), "active (active)");
+    assert_eq!(world.state(r"dev-dm\x2d0.swap"), "inactive (dead)");
+
+    world.stop(unit);
+    assert_eq!(world.running(unit)[0].command, "swapoff /dev/dm-0");
+    finish(&mut world, unit, Exit::SUCCESS);
+    world.event(areas(&[("/dev/vdb", "/dev/vdb", -2)]));
+    assert_eq!(world.state(unit), "inactive (dead)");
+
+    // The next area on the node has nothing to do with the unit.
+    world.event(areas(&[("/dev/dm-0", "/dev/dm-0", 1)]));
+    assert_eq!(world.state(unit), "inactive (dead)");
+    assert_eq!(world.state(r"dev-dm\x2d0.swap"), "active (active)");
 }
 
 #[test]

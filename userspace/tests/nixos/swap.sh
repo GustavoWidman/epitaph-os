@@ -45,3 +45,35 @@ if [ "$(cat /proc/1/comm)" != systemd ]; then
         exit 1
     fi
 fi
+
+# Udev that missed the event of a mapped disk takes its link away when it
+# goes through all devices. The area is still in use, so it stays.
+cryptsetup=$(systemctl cat mkswap-dev-vda2.service | sed -n 's/^ExecStop=\([^ ]*\) .*/\1/p' | head -n 1)
+test -x "$cryptsetup"
+sockets='systemd-udevd-kernel.socket systemd-udevd-control.socket systemd-udevd-varlink.socket'
+systemctl stop "$unit" mkswap-dev-vda2.service
+udevadm settle
+systemctl stop systemd-udevd.service $sockets
+rm -f /run/udev/control
+DM_DISABLE_UDEV=1 "$cryptsetup" plainOpen -c aes-xts-plain64 -d /dev/urandom /dev/vda2 dev-vda2
+mkswap "$volume"
+node=$(readlink -f "$volume")
+systemctl start $sockets systemd-udevd.service
+udevadm trigger --settle "$node"
+# Without the service, which would make the volume again.
+systemctl start --job-mode=ignore-dependencies "$unit"
+udevadm trigger --settle --action=add "$node"
+if [ -e "$volume" ]; then echo "udev kept the link"; exit 1; fi
+sleep 1
+grep "^$node[[:space:]]" /proc/swaps
+state=$(systemctl show -P ActiveState "$unit")
+if [ "$state" != active ]; then echo "the unit is $state"; exit 1; fi
+# Systemd turns the area off by the link alone.
+if [ "$(cat /proc/1/comm)" = systemd ]; then udevadm trigger --settle "$node"; fi
+systemctl stop "$unit"
+if grep "^$node[[:space:]]" /proc/swaps; then exit 1; fi
+# Libdevmapper removes the node of a disk that udev does not name.
+"$cryptsetup" close dev-vda2
+udevadm settle
+systemctl start "$unit"
+used

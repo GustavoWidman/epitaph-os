@@ -5,6 +5,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use unit::config::EmergencyAction;
+use unit::manager::SwapArea;
 use unit::mount_table;
 use unit::value::{SIGKILL, SIGTERM};
 
@@ -37,9 +38,9 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
     unsafe { libc::sync() };
     // A forced shutdown may have skipped umount.target. Release any
     // remaining areas while their backing files are still reachable.
-    for (what, _) in super::swaps().unwrap_or_default() {
-        if let Err(error) = sys::swapoff(&what) {
-            log.say(manager, None, 3, format!("swapoff {what}: {error}"));
+    for SwapArea { area, .. } in super::swaps().unwrap_or_default() {
+        if let Err(error) = sys::swapoff(&area) {
+            log.say(manager, None, 3, format!("swapoff {area}: {error}"));
         }
     }
     unmount_all(log, manager);

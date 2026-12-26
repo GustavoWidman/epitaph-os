@@ -59,7 +59,7 @@ use unit::load::snapshot::Snapshot;
 use unit::load::Loader;
 use unit::manager::{
     Action, Boot, Clock, Event, Group, InheritedLimits, Manager, Notification, Pid, Request, Spawn,
-    Store, Task, UnitId, Whom,
+    Store, SwapArea, Task, UnitId, Whom,
 };
 use unit::mount_table;
 use unit::name::{Kind, Name};
@@ -1262,9 +1262,11 @@ impl Init {
                 let Ok(real) = fs::canonicalize(&path) else {
                     continue;
                 };
-                if let Some((what, _)) = areas.iter_mut().find(|(what, _)| Path::new(what) == real)
+                if let Some(found) = areas
+                    .iter_mut()
+                    .find(|found| Path::new(&found.area) == real)
                 {
-                    *what = path;
+                    found.path = path;
                 }
             }
         }
@@ -1895,17 +1897,19 @@ impl systemctl::System for Machine<'_> {
 }
 
 /// The first field of /proc/swaps uses the same octal escapes as mountinfo.
-fn swaps() -> io::Result<Vec<(String, i32)>> {
+fn swaps() -> io::Result<Vec<SwapArea>> {
     let table = fs::read_to_string("/proc/swaps")?;
     Ok(table
         .lines()
         .skip(1)
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            Some((
-                mount_table::unescape(fields.next()?),
-                fields.nth(3)?.parse().ok()?,
-            ))
+            let area = mount_table::unescape(fields.next()?);
+            Some(SwapArea {
+                path: area.clone(),
+                area,
+                priority: fields.nth(3)?.parse().ok()?,
+            })
         })
         .collect())
 }

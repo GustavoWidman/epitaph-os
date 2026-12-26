@@ -745,8 +745,18 @@ pub enum Event {
     },
     /// What changed in the kernel's table, starting with an empty one.
     Mounts(Changes),
-    /// Paths and priorities from /proc/swaps.
-    Swaps(Vec<(String, i32)>),
+    /// All of /proc/swaps.
+    Swaps(Vec<SwapArea>),
+}
+
+/// A swap area that the kernel uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapArea {
+    /// The path that the kernel has for it.
+    pub area: String,
+    /// The path of the unit that leads to it, or else the kernel's.
+    pub path: String,
+    pub priority: i32,
 }
 
 impl Event {
