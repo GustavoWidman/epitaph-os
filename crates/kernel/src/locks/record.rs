@@ -158,7 +158,10 @@ impl Leaving<'_> {
                 first: lock.span.first,
                 last: lock.span.last,
                 is_exclusive: lock.kind == LockKind::Exclusive,
-                process: lock.owner.pid,
+                process: match is_whole {
+                    true => lock.owner.taker,
+                    false => lock.owner.pid,
+                },
             };
             push(&mut all.last_mut().expect("one was added").locks, left)?;
         }
@@ -220,10 +223,15 @@ pub fn go_on(
             true => LockKind::Exclusive,
             false => LockKind::Shared,
         };
+        let (pid, taker) = match is_whole {
+            true => (-1, lock.process),
+            false => (lock.process, -1),
+        };
         let lock = Lock {
             owner: Owner {
                 address,
-                pid: lock.process,
+                pid,
+                taker,
             },
             kind,
             span: Span {

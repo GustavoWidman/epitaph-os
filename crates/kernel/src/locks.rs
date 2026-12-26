@@ -40,7 +40,7 @@ use crate::{
         signal::{self, Restart},
     },
     procfs::Piece,
-    sched::WaitQueue,
+    sched::{self, WaitQueue},
     sync::SpinLock,
     walk::MOST,
 };
@@ -181,6 +181,9 @@ struct Owner {
     address: usize,
     /// The process that took the lock, or -1 for a description's.
     pid: i32,
+    /// The process that took a description's lock with `flock`, or -1. The
+    /// lock is not this process's, which may be gone: `/proc/locks` names it.
+    taker: i32,
 }
 
 impl PartialEq for Owner {
@@ -208,6 +211,7 @@ impl Owner {
         Self {
             address: (&raw const *file).addr(),
             pid: -1,
+            taker: -1,
         }
     }
 
@@ -215,6 +219,7 @@ impl Owner {
         Self {
             address: (&raw const *table).addr(),
             pid: current().thread().process().pid(),
+            taker: -1,
         }
     }
 
@@ -401,7 +406,13 @@ fn ask(keeper: &Arc<dyn Inode>, lock: &LockRequest, waits: bool) -> Result<(), E
 /// `flock`. A lock of the other kind is given up before the new one is
 /// taken, as on Linux, so a conversion that fails loses it.
 pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
-    let owner = Owner::description(file);
+    // The kernel's own tests lock files from a kernel thread.
+    let taker = sched::current();
+    let taker = taker.user().map_or(-1, |thread| thread.process().pid());
+    let owner = Owner {
+        taker,
+        ..Owner::description(file)
+    };
     let wait = operation & FlockOp::LOCK_NB.0 == 0;
     let kind = match FlockOp(operation & !FlockOp::LOCK_NB.0) {
         FlockOp::LOCK_SH => Some(LockKind::Shared),
@@ -488,6 +499,7 @@ pub fn fcntl(
                 owner: Owner {
                     address: 0,
                     pid: if of_description { -1 } else { held.owner },
+                    taker: -1,
                 },
                 kind: held.kind,
                 span: held.span,
@@ -620,6 +632,7 @@ pub fn descriptor_closed(table: &FdTable, file: &OpenFile) {
         let owner = Owner {
             address: (&raw const *table).addr(),
             pid: 0,
+            taker: -1,
         };
         entry.unlock(Space::Records, owner, Span::FILE);
     }
@@ -664,7 +677,12 @@ fn list(entry: &Entry, piece: &mut Piece) {
             let last = (last.at == at && last.within == kind).then(|| {
                 let [address, first] = last.key;
                 let address = address as usize;
-                (Owner { address, pid: 0 }, first as u64)
+                let owner = Owner {
+                    address,
+                    pid: 0,
+                    taker: -1,
+                };
+                (owner, first as u64)
             });
             let some: Vec<_> = {
                 let mut state = file.state.lock();
@@ -691,7 +709,10 @@ fn list(entry: &Entry, piece: &mut Piece) {
 
 /// Writes one of them, unless its owner is of no process that the reader sees.
 fn show(file: &FileLocks, space: Space, held: &Lock<Owner>, piece: &mut Piece) {
-    let owner = shown_owner(held.owner.pid);
+    let owner = shown_owner(match space {
+        Space::Whole => held.owner.taker,
+        Space::Records => held.owner.pid,
+    });
     if owner == 0 {
         return;
     }
