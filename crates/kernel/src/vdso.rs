@@ -11,10 +11,14 @@
 //! The members of a time namespace other than the initial one have another
 //! copy, whose `clock_gettime` is the system call, as only the kernel knows
 //! what their clocks say.
+//!
+//! A program that went on from an earlier kernel keeps the vDSO of that one, as
+//! it has looked up the functions in it, and in a time namespace it gets a copy
+//! of the same.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
-    ptr, slice,
+    iter, ptr, slice,
     sync::atomic::{fence, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -24,7 +28,10 @@ use spin::Once;
 
 use crate::{
     mm::{
-        user::{arrive::KeptPages, AddressSpace, KernelPages, MemoryObject, Placement, VmaName},
+        user::{
+            arrive::KeptPages, AddressSpace, Backing, KernelPages, MemoryObject, Placement, Vma,
+            VmaName,
+        },
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
     random,
@@ -144,6 +151,28 @@ const CLOCK_GETTIME: &[u32] = &[
     0xc305_0f00, // the rest of it; syscall; ret
 ];
 
+/// What programs look that function up by.
+#[cfg(target_arch = "aarch64")]
+const CLOCK_GETTIME_NAME: &str = "__kernel_clock_gettime";
+#[cfg(target_arch = "x86_64")]
+const CLOCK_GETTIME_NAME: &str = "__vdso_clock_gettime";
+
+/// Puts [`CLOCK_GETTIME`] at `place` in the image of `pages`, which nothing runs
+/// yet. Reports whether there is room.
+fn ask(pages: &KernelPages, place: usize) -> bool {
+    let (page, at) = (1 + place / PAGE_SIZE, place % PAGE_SIZE);
+    if page >= pages.len() || at + size_of_val(CLOCK_GETTIME) > PAGE_SIZE {
+        return false;
+    }
+    let to = pages.frame(page).to_virt().as_ptr::<u8>();
+    // SAFETY: the function is longer than this, and starts at a multiple of 16.
+    unsafe {
+        let to = to.add(at).cast::<u32>();
+        ptr::copy_nonoverlapping(CLOCK_GETTIME.as_ptr(), to, CLOCK_GETTIME.len());
+    }
+    true
+}
+
 struct Vdso {
     /// The data page, then the image.
     pages: Arc<KernelPages>,
@@ -193,18 +222,10 @@ pub fn init() {
         let pages = copy()?;
         let asking = copy()?;
         let place = &raw const vdso_clock_gettime as usize - &raw const vdso_image_start as usize;
-        let at = place % PAGE_SIZE;
         assert!(
-            at + size_of_val(CLOCK_GETTIME) <= PAGE_SIZE,
+            ask(&asking, place),
             "the vDSO's clock_gettime starts at the end of a page"
         );
-        let to = asking.frame(1 + place / PAGE_SIZE).to_virt().as_ptr::<u8>();
-        // SAFETY: the function is longer than this, and nothing runs the
-        // copy before it is whole.
-        unsafe {
-            let to = to.add(at).cast::<u32>();
-            ptr::copy_nonoverlapping(CLOCK_GETTIME.as_ptr(), to, CLOCK_GETTIME.len());
-        }
         Some(Vdso {
             pages: Arc::new(pages),
             asking: Arc::new(asking),
@@ -214,8 +235,19 @@ pub fn init() {
     });
 }
 
-/// Those of earlier kernels that programs have mapped since.
-static KEPT: Once<Vec<(Arc<KeptPages>, &'static Data)>> = Once::new();
+/// One of an earlier kernel that programs have mapped since.
+struct Kept {
+    pages: Arc<KeptPages>,
+    data: &'static Data,
+    /// The same for time namespaces, if there was memory for it.
+    asking: Option<Arc<KernelPages>>,
+}
+
+static KEPT: Once<Vec<Kept>> = Once::new();
+
+fn kept() -> impl Iterator<Item = &'static Kept> {
+    KEPT.get().into_iter().flatten()
+}
 
 /// Whether this kernel can write the data page of `pages`.
 pub fn knows(pages: &KeptPages) -> bool {
@@ -234,7 +266,15 @@ pub fn keep<'a>(all: impl Iterator<Item = &'a Arc<KeptPages>>) {
         let seq = data.seq.load(Ordering::Relaxed);
         data.seq.store(seq.next_multiple_of(2), Ordering::Relaxed);
         data.write_raw();
-        Some((pages.clone(), data))
+        let asking = asking_of(pages).map(|asking| {
+            Data::of(&asking).write_raw();
+            Arc::new(asking)
+        });
+        Some(Kept {
+            pages: pages.clone(),
+            data,
+            asking,
+        })
     });
     KEPT.call_once(|| kept.collect());
     time::wall::tell_vdso();
@@ -244,11 +284,34 @@ pub fn keep<'a>(all: impl Iterator<Item = &'a Arc<KeptPages>>) {
     }
 }
 
+/// A copy of `pages`, the vDSO of an earlier kernel, for time namespaces.
+fn asking_of(pages: &KeptPages) -> Option<KernelPages> {
+    let count = pages.bytes() as usize / PAGE_SIZE;
+    let copy = KernelPages::new(count)?;
+    let mut image = vec![0; count.checked_sub(1)? * PAGE_SIZE];
+    pages.frames_in(1..count as u64, &mut |index, frame| {
+        let index = index as usize;
+        let from = frame.to_virt().as_ptr::<u8>();
+        // SAFETY: nobody writes to the image, and nobody else has the copy.
+        unsafe {
+            let own = &mut image[(index - 1) * PAGE_SIZE..][..PAGE_SIZE];
+            ptr::copy_nonoverlapping(from, own.as_mut_ptr(), PAGE_SIZE);
+            ptr::copy_nonoverlapping(from, copy.frame(index).to_virt().as_ptr(), PAGE_SIZE);
+        }
+    });
+    let place = kexec::vdso::function(&image, CLOCK_GETTIME_NAME)?;
+    ask(&copy, place).then_some(copy)
+}
+
 /// The data pages of the copies, once there are any.
 fn data() -> impl Iterator<Item = &'static Data> {
     let vdso = VDSO.get().and_then(Option::as_ref).into_iter();
     let own = vdso.flat_map(|vdso| [&vdso.pages, &vdso.asking].map(|pages| Data::of(pages)));
-    own.chain(KEPT.get().into_iter().flatten().map(|(_, data)| *data))
+    let earlier = kept().flat_map(|kept| {
+        let asking = kept.asking.as_ref().map(|pages| Data::of(pages));
+        iter::once(kept.data).chain(asking)
+    });
+    own.chain(earlier)
 }
 
 /// Tells the programs that the kernel's generation of random keys is now
@@ -261,6 +324,17 @@ pub(crate) fn set_random_generation(generation: u64) {
 /// one caller at a time.
 pub fn update(params: Params) {
     data().for_each(|data| data.write(params));
+}
+
+impl Kept {
+    /// Whether `vma` has it or its copy.
+    fn is_in(&self, vma: &Vma) -> bool {
+        let Backing::Object { object, .. } = &vma.backing else {
+            return false;
+        };
+        let asking = self.asking.as_ref().map(|pages| pages.serial());
+        object.serial() == self.pages.serial() || asking == Some(object.serial())
+    }
 }
 
 fn get() -> Result<&'static Vdso, Errno> {
@@ -292,8 +366,7 @@ pub fn recorded(serial: u64) -> Option<(u32, u64)> {
 
 /// The versions of the data pages that programs may have.
 pub fn versions() -> Vec<u16> {
-    let kept = KEPT.get().into_iter().flatten();
-    let kept = kept.filter_map(|(pages, _)| u16::try_from(pages.version()).ok());
+    let kept = kept().filter_map(|kept| u16::try_from(kept.pages.version()).ok());
     kept.chain([VDSO_DATA.newest]).collect()
 }
 
@@ -307,16 +380,26 @@ pub fn map(
     get()?.map(space, clocks_apart, placement)
 }
 
-/// Puts the vDSO that [`map`] would in the place of the one in `space`, if
-/// that is still where `execve` put it.
+/// Puts the copy for time namespaces, or without `clocks_apart` the other one, in
+/// the place of the vDSO in `space`, if that is still where `execve` put it. It
+/// is one of the same kernel, whose functions the program knows.
 pub fn change(space: &mut AddressSpace, clocks_apart: bool) -> Result<(), Errno> {
     let Some(image) = space.vdso() else {
         return Ok(());
     };
     let data = VirtAddr::new(image.as_u64() - PAGE_SIZE as u64);
-    let is = |at, name| space.vma_at(at).is_some_and(|vma| vma.name == name);
-    if is(data, VmaName::Vvar) && is(image, VmaName::Vdso) {
-        get()?.map(space, clocks_apart, Placement::Fixed(data))?;
-    }
+    let named = |at, name| space.vma_at(at).filter(|vma| vma.name == name);
+    let (Some(_), Some(vma)) = (named(data, VmaName::Vvar), named(image, VmaName::Vdso)) else {
+        return Ok(());
+    };
+    let sigreturn = space.sigreturn().map(|at| at.as_u64() - image.as_u64());
+    let pages: Arc<dyn MemoryObject> = match (kept().find(|kept| kept.is_in(vma)), clocks_apart) {
+        (Some(kept), true) => kept.asking.clone().ok_or(Errno::ENOMEM)?,
+        (Some(kept), false) => kept.pages.clone(),
+        (None, true) => get()?.asking.clone(),
+        (None, false) => get()?.pages.clone(),
+    };
+    let image_pages = (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+    space.map_vdso(pages, image_pages, sigreturn, Placement::Fixed(data))?;
     Ok(())
 }

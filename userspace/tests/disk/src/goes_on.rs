@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE, MAP_SHARED};
+use cases::namespaces::{enter, put, unshare, CLONE_NEWTIME};
 use cases::pty::{self, TIOCGSID, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, ENOMEM};
 #[cfg(target_arch = "x86_64")]
@@ -374,7 +375,44 @@ impl State {
         self.last_child = child;
         let there = thread::spawn(|| OWN.get()).join();
         expect(there.ok(), Some(1), "a second thread");
+        with_proc(check_time_namespace);
     }
+}
+
+/// A child in a time namespace has another vDSO, and the functions of that are
+/// where the program looked them up.
+fn check_time_namespace() {
+    const AHEAD: Duration = Duration::from_secs(86_400);
+    let is_near = |after: Duration, what| {
+        let (start, now) = (after, monotonic());
+        let range = start..start + Duration::from_secs(60);
+        expect(range.contains(&now), true, what);
+    };
+    let start = monotonic();
+    let child = sys::spawn(|| {
+        must(unshare(CLONE_NEWTIME), "unshare");
+        let offsets = format!("monotonic {} 0", AHEAD.as_secs());
+        must(put("self", "timens_offsets", &offsets), "the offsets");
+        let inside = sys::spawn(|| {
+            is_near(start + AHEAD, "the clock of a child in a time namespace");
+            0
+        });
+        expect(sys::exit_code(sys::wait(inside)), Some(0), "that child");
+        is_near(start, "the clock beside it");
+        must(
+            enter("/proc/self/ns/time_for_children", CLONE_NEWTIME),
+            "setns",
+        );
+        is_near(start + AHEAD, "the clock in there");
+        must(enter("/proc/1/ns/time", CLONE_NEWTIME), "the way back");
+        is_near(start, "the clock after that");
+        0
+    });
+    expect(
+        sys::exit_code(sys::wait(child)),
+        Some(0),
+        "a child with clocks",
+    );
 }
 
 fn check_signals(number: u32, alarms: u32) {

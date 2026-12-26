@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+pub mod vdso;
+
 use alloc::vec::Vec;
 use core::ops::Range;
 

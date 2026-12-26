@@ -256,12 +256,13 @@ impl AddressSpace {
 
     /// Maps the vDSO's data page read-only at `placement`, with its image
     /// after it, read-only and executable.
-    /// Page 0 of `pages` is the data page and the rest the image;
+    /// Page 0 of `pages` is the data page and the rest the image, which has
+    /// `image_pages`;
     /// `sigreturn` is where in the image a signal handler whose action names
     /// no restorer returns. Returns the start of the image.
     pub fn map_vdso(
         &mut self,
-        pages: Arc<KernelPages>,
+        pages: Arc<dyn MemoryObject>,
         image_pages: u64,
         sigreturn: Option<u64>,
         placement: Placement,
