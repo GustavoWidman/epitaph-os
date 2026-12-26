@@ -4,15 +4,11 @@
 use alloc::sync::Arc;
 
 use abi::Errno;
-use vfs::WriteErrors;
 
-use super::{connection::Connection, node::Node, open::View};
+use super::{connection::Connection, node::Node};
 use crate::{
     cgroup::memory::{Account, Choice},
-    fs::{
-        clock::Clocked,
-        served::{Data, Served, Unsaved},
-    },
+    fs::{clock::Clocked, served::Served},
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -41,41 +37,11 @@ impl Connection {
 }
 
 impl Node {
-    pub fn data(&self) -> Result<&Arc<Data>> {
-        self.check()?;
-        match &self.data {
-            Some(data) => Ok(data),
-            None if self.is_dir() => Err(Errno::EISDIR),
-            None => Err(Errno::EINVAL),
-        }
-    }
-
     /// Writes back the pages that changed and when that was, and waits for the
     /// server, which knows the open file as `handle`.
     pub fn save(self: &Arc<Self>, handle: Option<u64>) -> Result<()> {
         self.write_back()?;
         self.flush_times(handle)
-    }
-}
-
-impl Served for Node {
-    type Open = View;
-
-    fn contents(&self) -> Option<&Arc<Data>> {
-        self.data.as_ref()
-    }
-
-    fn unsaved(&self) -> &Unsaved<Node> {
-        &self.connection.unsaved
-    }
-
-    fn lost_by_mount(&self) -> &WriteErrors {
-        &self.connection.lost
-    }
-
-    fn write_limit(&self) -> Option<usize> {
-        let session = self.connection.session_now()?;
-        Some(session.write_limit())
     }
 }
 
