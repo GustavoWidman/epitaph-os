@@ -105,6 +105,7 @@ impl Export {
         let patience = Patience {
             limit: options.limit(),
             error: options.recovery.error().unwrap_or(Errno::EIO),
+            is_first: true,
         };
         let agreed = Agreed {
             minor: server.place.minor,
@@ -131,6 +132,7 @@ impl Export {
         let found = export.walk(path)?;
         export.devs.lock().insert(found.1.fsid, dev);
         export.agree(&found.0)?;
+        export.patience.is_first = false;
         let export = Arc::new(export);
         let root = export.node(&found)?;
         Ok((export, root))
