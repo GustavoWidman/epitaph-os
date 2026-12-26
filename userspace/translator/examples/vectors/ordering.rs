@@ -1,8 +1,14 @@
 //! Litmus tests. Two host threads execute generated code on distinct
-//! states. Only the setup and collection of results have a barrier.
+//! states. They block for each other only between batches of rounds.
 
 use super::{host, translate, Arch, Code, Exit, State, DATA, HOST};
-use std::sync::Barrier;
+use std::sync::{
+    atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
+    Barrier,
+};
 use translate::Features;
 
 const X: u64 = DATA as u64;
@@ -260,7 +266,7 @@ fn run(rounds: usize, features: Mode) {
         };
         let left = function(guest, &send, features);
         let right = function(guest, &receive, features);
-        together(&left, &right, rounds, false);
+        Litmus::Passing.check([&left, &right], rounds);
         if guest == Arch::X86 {
             // The same through vector registers.
             let send = [
@@ -276,30 +282,13 @@ fn run(rounds: usize, features: Mode) {
             ];
             let left = function(guest, &send, features);
             let right = function(guest, &receive, features);
-            together(&left, &right, rounds, false);
+            Litmus::Passing.check([&left, &right], rounds);
         }
-        // Store buffering with a full fence (STLR then LDAR on Arm)
-        // must not let both loads see the old value.
         let code = function(guest, &buffer, features);
-        together(&code, &code, rounds, true);
+        Litmus::Buffering.check([&code, &code], rounds);
         let add = function(guest, &add, features);
-        clear();
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    let mut s = State::default();
-                    s.r[0] = 1;
-                    s.r[6] = X;
-                    for _ in 0..rounds {
-                        // SAFETY: Both guest sequences only perform an
-                        // atomic increment at X. Each call owns its state.
-                        unsafe { add.run(&mut s) }
-                    }
-                });
-            }
-        });
-        // SAFETY: The workers have joined and the test page still exists.
-        assert_eq!(unsafe { (X as *const u64).read() }, 2 * rounds as u64)
+        let lost = lost(&add, rounds);
+        assert_eq!(lost, 0, "of {} additions", 2 * rounds);
     }
 }
 
@@ -312,37 +301,117 @@ fn clear() {
     }
 }
 
-fn together(left: &Program, right: &Program, rounds: usize, buffer: bool) {
-    let barrier = Barrier::new(2);
-    std::thread::scope(|scope| {
-        let worker = |code: &Program, first: bool| {
-            let mut results = Vec::with_capacity(rounds);
-            for _ in 0..rounds {
-                let mut s = State::default();
-                s.r[0] = 1;
-                (s.r[6], s.r[2]) = if !first && buffer { (Y, X) } else { (X, Y) };
-                if first {
-                    clear()
+/// After so many rounds the two threads wait for each other, if one was left
+/// behind.
+const BATCH: usize = 256;
+/// How often a thread looks for the other one before a round.
+const PATIENCE: usize = 1000;
+
+/// A word on a cache line of its own.
+#[repr(align(128))]
+#[derive(Default)]
+struct Word(AtomicU64);
+
+/// What two threads do with the words X and Y at the same time.
+#[derive(Clone, Copy, Debug)]
+enum Litmus {
+    /// One stores X and then Y, the other one loads Y and then X. It must not
+    /// see the new Y and the old X.
+    Passing,
+    /// Each stores one word and loads the other, with a full fence between
+    /// (STLR then LDAR on Arm). They must not both see the old value.
+    Buffering,
+}
+
+impl Litmus {
+    fn check(self, codes: [&Program; 2], rounds: usize) {
+        let count = self.forbidden(codes, rounds);
+        assert_eq!(count, 0, "{self:?}: forbidden in {count} of {rounds}");
+    }
+
+    /// Counts the rounds with an outcome that is forbidden.
+    ///
+    /// The threads meet before each round without a system call: one that has to
+    /// be woken comes when the other one is long through. Each round has words of
+    /// its own, so none waits after it. If the machine has no CPU for one of
+    /// them, the other one does the rest of the batch alone.
+    fn forbidden(self, codes: [&Program; 2], rounds: usize) -> usize {
+        let words: Vec<[Word; 2]> = (0..rounds).map(|_| Default::default()).collect();
+        let (barrier, arrived) = (Barrier::new(2), <[Word; 2]>::default());
+        let worker = |side: usize| {
+            let mut state = State::default();
+            let mut loaded = Vec::with_capacity(rounds);
+            let mut meets = true;
+            for (round, [x, y]) in words.iter().enumerate() {
+                if round % BATCH == 0 {
+                    barrier.wait();
+                    meets = true;
                 }
-                barrier.wait();
-                // SAFETY: The translated sequences touch only X and Y,
-                // with native aligned loads and stores, and private states.
-                unsafe { code.run(&mut s) }
-                barrier.wait();
-                results.push((s.r[0], s.r[1]));
+                // The word that this side comes to last is in its cache already.
+                // Without anything that orders the two accesses the last one is
+                // then often done first.
+                let last = match (self, side) {
+                    (Litmus::Passing, 0) => {
+                        y.0.store(0, Relaxed);
+                        y
+                    }
+                    (Litmus::Buffering, 0) => y,
+                    _ => x,
+                };
+                std::hint::black_box(last.0.load(Relaxed));
+                let [x, y] = [x, y].map(|word| word.0.as_ptr() as u64);
+                (state.r[6], state.r[2]) = match (self, side) {
+                    (Litmus::Buffering, 1) => (y, x),
+                    _ => (x, y),
+                };
+                (state.r[0], state.r[1]) = (1, 0);
+                arrived[side].0.store(round as u64 + 1, Release);
+                meets = meets
+                    && (0..PATIENCE).any(|_| {
+                        std::hint::spin_loop();
+                        arrived[1 - side].0.load(Acquire) > round as u64
+                    });
+                // SAFETY: The translated sequences touch only the two words of
+                // this round, with native aligned atomic accesses, and private
+                // states.
+                unsafe { codes[side].run(&mut state) }
+                loaded.push([state.r[0], state.r[1]]);
             }
-            results
+            loaded
         };
-        let peer = scope.spawn(move || worker(right, false));
-        let own = worker(left, true);
-        for ((a, _), (b, c)) in own.into_iter().zip(peer.join().unwrap()) {
-            if buffer {
-                assert_ne!((a, b), (0, 0))
-            } else {
-                assert_ne!((b, c), (1, 0))
-            }
+        let [left, right] = std::thread::scope(|scope| {
+            let peer = scope.spawn(|| worker(1));
+            [worker(0), peer.join().unwrap()]
+        });
+        let is_forbidden = |(left, right): &([u64; 2], [u64; 2])| match self {
+            Litmus::Passing => *right == [1, 0],
+            Litmus::Buffering => left[0] == 0 && right[0] == 0,
+        };
+        left.into_iter().zip(right).filter(is_forbidden).count()
+    }
+}
+
+/// Has two threads run `add`, which adds one to a word, `rounds` times each,
+/// and returns how many of the additions are missing.
+fn lost(add: &Program, rounds: usize) -> usize {
+    let (sum, start) = (Word::default(), Barrier::new(2));
+    let worker = || {
+        let mut state = State::default();
+        state.r[0] = 1;
+        state.r[6] = sum.0.as_ptr() as u64;
+        // One alone would be through before the other one exists.
+        start.wait();
+        for _ in 0..rounds {
+            // SAFETY: The guest sequence only adds to the word, which outlives
+            // the threads. Each thread owns its state.
+            unsafe { add.run(&mut state) }
         }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(worker);
+        worker();
     });
+    2 * rounds - sum.0.load(Relaxed) as usize
 }
 
 #[cfg(test)]
