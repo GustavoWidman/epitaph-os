@@ -126,6 +126,21 @@ impl Queue {
         Some(Letter { priority, data })
     }
 
+    /// The message that follows the one in the place `last`, or the first one, in
+    /// the order of [`Self::receive`], with its own place: its priority, and how
+    /// many of that are older.
+    pub fn following(&self, last: Option<(u32, usize)>) -> Option<((u32, usize), &[u8])> {
+        let (priority, at) = last.map_or((u32::MAX, 0), |(priority, at)| (priority, at + 1));
+        let mut rest = self.letters.range(..=priority).rev();
+        let (&highest, same) = rest.next()?;
+        if highest == priority && at >= same.len() {
+            let (&lower, same) = rest.next()?;
+            return Some(((lower, 0), same.front()?));
+        }
+        let at = if highest == priority { at } else { 0 };
+        Some(((highest, at), same.get(at)?))
+    }
+
     /// Counts one more who waits for a message, until it calls
     /// [`Self::stop_waiting`].
     pub fn start_waiting(&mut self) {
@@ -153,6 +168,32 @@ mod tests {
     fn letter(priority: u32, data: &[u8]) -> Letter {
         let data = data.to_vec();
         Letter { priority, data }
+    }
+
+    #[test]
+    fn each_follows_the_one_that_is_received_before() {
+        let mut queue = Queue::new(Room {
+            messages: 100,
+            size: 8,
+        });
+        assert_eq!(queue.following(None), None);
+        for at in 0..60u8 {
+            queue.send(Letter {
+                priority: [7, 0, PRIORITIES - 1, 7][usize::from(at % 4)],
+                data: alloc::vec![at; usize::from(at % 3)],
+            });
+        }
+        let (mut last, mut all) = (None, Vec::new());
+        while let Some((place, data)) = queue.following(last) {
+            all.push(Letter {
+                priority: place.0,
+                data: data.to_vec(),
+            });
+            last = Some(place);
+        }
+        assert_eq!(all.len(), 60);
+        let received: Vec<_> = core::iter::from_fn(|| queue.receive()).collect();
+        assert_eq!(all, received);
     }
 
     #[test]
