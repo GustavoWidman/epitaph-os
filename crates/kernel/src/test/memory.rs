@@ -17,12 +17,12 @@ use crate::{
     time,
 };
 
-/// How far apart the looks are before a test, and how many in a row have to find
-/// what the one before them did. On a busy host a thread that ends may stand
+/// How far apart the looks are, and how many in a row have to find what the one
+/// before them did before a test. On a busy host a thread that ends may stand
 /// still for some milliseconds with memory in its hands.
 const APART: Duration = Duration::from_millis(5);
 const SAME: u32 = 10;
-/// How long what others began before a test may go on.
+/// How long others may take and give back memory before a test, and after it.
 const LIMIT: Duration = Duration::from_secs(2);
 
 const SLABS: &str = "slabs";
@@ -83,34 +83,46 @@ impl Memory {
     }
 
     /// Fails unless as much memory is free as when this was taken, but for
-    /// pages of slabs that no more objects are in, with the uses that have more
-    /// or fewer pages. What none of them has belongs to one that nobody counts.
+    /// pages of slabs, and as many objects are in the slabs, with the uses that
+    /// have more or fewer pages. What none of them has belongs to one that
+    /// nobody counts.
+    ///
+    /// Another thread may have some for a moment, so this looks again for a
+    /// while. What a test left behind stays.
     pub(super) fn is_back(&self) -> TestResult {
-        match self.missing() {
-            None => Ok(()),
-            // The text stays for good, as the reasons of all tests do.
-            Some(text) => Err(String::leak(text)),
+        let deadline = time::now() + LIMIT;
+        while let Some(text) = self.missing() {
+            if time::now() >= deadline {
+                // The text stays for good, as the reasons of all tests do.
+                return Err(String::leak(text));
+            }
+            // It is no part of what the next look finds.
+            drop(text);
+            sched::sleep(APART);
         }
+        Ok(())
     }
 
-    /// Why [`Memory::is_back`] would fail.
+    /// What one look finds that [`Memory::is_back`] would fail for.
     pub(super) fn missing(&self) -> Option<String> {
         let now = Memory::now();
-        let is_back = now.free == self.free || self.is_only_spread(&now);
+        // An object may be left in a page that was there before.
+        let is_back =
+            self.has_the_objects_of(&now) && (now.free == self.free || self.is_only_spread(&now));
         (!is_back).then(|| self.changes(&now))
+    }
+
+    fn has_the_objects_of(&self, now: &Memory) -> bool {
+        let mut slabs = self.slabs.iter().zip(&now.slabs);
+        slabs.all(|(before, now)| before.objects == now.objects)
     }
 
     /// Whether the difference is only in how many pages the slabs have for the
     /// same objects. A slab keeps its page while one object is left in it, which
-    /// may be another thread's. A leak has an object more.
+    /// may be another thread's.
     fn is_only_spread(&self, now: &Memory) -> bool {
-        let mut slab_pages = 0;
-        for (before, now) in self.slabs.iter().zip(&now.slabs) {
-            if now.objects > before.objects {
-                return false;
-            }
-            slab_pages += now.pages - before.pages;
-        }
+        let slabs = self.slabs.iter().zip(&now.slabs);
+        let slab_pages: i64 = slabs.map(|(before, now)| now.pages - before.pages).sum();
         self.free as i64 - now.free as i64 == slab_pages
             && self
                 .uses
