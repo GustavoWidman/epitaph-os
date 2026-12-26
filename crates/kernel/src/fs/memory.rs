@@ -157,6 +157,13 @@ impl Arrived {
         self.with_dev(MEMFD_DEV)
     }
 
+    /// Its number in the record.
+    pub(super) fn number_of_nameless(&self) -> Option<u32> {
+        let mut all = self.0.iter();
+        let own = all.find(|(_, own)| own.filesystem().dev() == MEMFD_DEV);
+        own.map(|(number, _)| *number)
+    }
+
     /// That of `/dev`.
     pub(super) fn devices(&self) -> Option<Arc<Tmpfs>> {
         self.with_dev(DEVFS_DEV)

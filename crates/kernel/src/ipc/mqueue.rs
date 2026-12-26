@@ -6,6 +6,8 @@
 //! Lock order: the names, a queue. Nobody is told of a message under
 //! either.
 
+pub mod record;
+
 use alloc::{
     collections::BTreeMap,
     format,
@@ -14,12 +16,11 @@ use alloc::{
 };
 use core::{
     any::Any,
-    ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub use ::ipc::mq::{Letter, Room};
-use abi::{Errno, MqAttr, OpenFlags, Siginfo, WatchMask};
+use abi::{Errno, MqAttr, OpenFlags, Siginfo, Signal, WatchMask};
 use cred::{Capability, Cred, UserNs, OVERFLOW_ID};
 use spin::Once;
 use vfs::{
@@ -41,6 +42,8 @@ use crate::{
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
+/// The type of the filesystem.
+pub const NAME: &str = "mqueue";
 const ROOT_INO: u64 = 1;
 /// The size a queue has as a file.
 const FILE_SIZE: u64 = 80;
@@ -50,6 +53,9 @@ pub const COOKIE: usize = 32;
 /// The last byte of a cookie that comes back: why it does.
 const NOTIFY_WOKENUP: u8 = 1;
 const NOTIFY_REMOVED: u8 = 2;
+
+/// The `si_code` of a signal that tells of a message.
+const SI_MESGQ: i32 = -3;
 
 /// The queues of a namespace, which are a filesystem.
 pub struct Queues {
@@ -69,32 +75,8 @@ pub struct Queues {
     pub size: Limit,
     /// The most queues.
     pub count: Limit,
-}
-
-/// The queues of the first namespace.
-pub(super) fn first() -> Arc<Queues> {
-    static FIRST: Once<Arc<Queues>> = Once::new();
-    FIRST.call_once(|| Queues::new(&UserNs::INITIAL)).clone()
-}
-
-/// The same with the number `dev`, unless somebody has asked for its own.
-pub fn arrived(dev: Dev) -> Arc<dyn FileSystem> {
-    let first = first();
-    first.dev.call_once(|| dev);
-    first
-}
-
-/// Why the next kernel cannot make `filesystem` again, if it cannot.
-pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
-    let first = first();
-    if !ptr::addr_eq(filesystem, &*first) {
-        return Some("the message queues of another namespace");
-    }
-    if !first.is_empty() {
-        return Some("message queues");
-    }
-    let is_new = first.root.attributes.are_new(0o1777, 0, 0);
-    (!is_new).then_some("a directory of message queues with another owner or mode")
+    /// The namespace is gone, and only a mount or a file has them.
+    is_nobodys: AtomicBool,
 }
 
 impl Queues {
@@ -117,6 +99,7 @@ impl Queues {
             messages: Limit::new(10),
             size: Limit::new(8192),
             count: Limit::new(256),
+            is_nobodys: AtomicBool::new(false),
         })
     }
 
@@ -132,9 +115,9 @@ impl Queues {
         ]
     }
 
-    /// One that lost its name counts for as long as it is open.
-    pub fn is_empty(&self) -> bool {
-        self.existing.load(Ordering::Relaxed) == 0
+    /// Nobody finds them by a namespace any more.
+    pub(super) fn leave(&self) {
+        self.is_nobodys.store(true, Ordering::Relaxed);
     }
 
     /// The room `attr` asks for. Only `CAP_SYS_RESOURCE` gets more than the
@@ -188,7 +171,7 @@ impl Queues {
                 told: None,
             }),
             head: Arc::new(Head::new()),
-            _counted: counted,
+            counted,
         });
         names.insert(name.to_vec(), queue.clone());
         drop(names);
@@ -218,7 +201,7 @@ impl FileSystem for Queues {
     }
 
     fn name(&self) -> &'static str {
-        "mqueue"
+        NAME
     }
 }
 
@@ -324,7 +307,7 @@ pub struct Queue {
     state: IrqSpinLock<State>,
     /// Receivers wait for `IN`, senders for `OUT`.
     head: Arc<Head>,
-    _counted: Counted,
+    counted: Counted,
 }
 
 struct State {
@@ -333,6 +316,7 @@ struct State {
 }
 
 /// Who `mq_notify` has told of the next message in the empty queue.
+#[derive(Clone)]
 pub struct Told {
     process: Weak<Process>,
     /// [`Process::execs`] when it asked. A signal is for the program that
@@ -342,6 +326,7 @@ pub struct Told {
 }
 
 /// How a process hears of a message.
+#[derive(Clone)]
 pub enum How {
     /// It sees in the file that it was told, and nowhere else.
     Nothing,
@@ -350,6 +335,13 @@ pub enum How {
     /// On a netlink socket, where a thread of the C library waits for the
     /// cookie.
     Cookie(Arc<NetlinkSocket>, [u8; COOKIE]),
+}
+
+/// How a process hears of a message that asked for `signal` with `value`.
+pub fn with_signal(signal: Signal, value: u64) -> How {
+    let mut info = signal::info(signal, SI_MESGQ);
+    info._sifields[1] = value;
+    How::Signal(info)
 }
 
 impl Told {

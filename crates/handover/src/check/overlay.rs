@@ -75,6 +75,7 @@ fn check_opened(record: &Record, files: &Files<'_>, file: &File) -> Checked {
         To::Master(master) => (&master.node, false),
         To::Written(written) => (&written.node, false),
         To::Fifo(fifo) => (&fifo.node, false),
+        To::Queue(own) => (&own.node, false),
         To::Tun(opening) => (&opening.node, false),
         To::Pipe(_)
         | To::EventFd(_)

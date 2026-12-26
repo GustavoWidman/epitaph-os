@@ -29,6 +29,8 @@ fn with_waiting(len: usize, piece: usize) -> Record {
     }
     record.messages.clear();
     record.message_queues.clear();
+    record.posix_queues.clear();
+    record.files.retain(|file| !matches!(file.to, To::Queue(_)));
     let sockets = record.unix_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
     record.waiting = parts;

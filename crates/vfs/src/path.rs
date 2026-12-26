@@ -442,6 +442,18 @@ impl Path {
         }
     }
 
+    /// The location of this file under its name with `inode` instead, which
+    /// reads as unlinked. A root stays as it is.
+    pub fn unlinked_as(&self, inode: Arc<dyn Inode>) -> Path {
+        let Some(directory) = self.dentry.parent() else {
+            return self.clone();
+        };
+        Path {
+            mount: self.mount.clone(),
+            dentry: Dentry::unnamed(&directory, &self.dentry.name(), inode),
+        }
+    }
+
     /// A location in the same mount for `inode`, which is in no directory
     /// and prints as `name` alone. It may be bound into any tree.
     pub fn standing_alone(&self, name: &[u8], inode: Arc<dyn Inode>) -> Path {

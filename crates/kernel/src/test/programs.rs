@@ -165,6 +165,11 @@ pub(super) const TESTS: &[Test] = &[
         "objects_of_system_v_come_back",
         ipc::objects_of_system_v_come_back,
     ),
+    ("queues_of_posix_come_back", ipc::queues_of_posix_come_back),
+    (
+        "a_queue_tells_the_program_that_asked",
+        ipc::a_queue_tells_the_program_that_asked,
+    ),
     ("watches_come_back", watches::watches_come_back),
     ("a_card_is_known_again", network::a_card_is_known_again),
     (

@@ -12,11 +12,12 @@ use crate::{
         MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
         MountedFilesystem, NamedFile, Namespace, Neighbor, NetlinkSocket, Network, NextNumbers,
         Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers,
-        Pipe, Places, Process, ProcessTimer, PseudoTerminal, RawSocket, Requests, Route, RouteRule,
-        Routing, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
-        Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
-        TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket,
-        Unread, UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
+        Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket,
+        Requests, Route, RouteRule, Routing, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo,
+        SemaphoreWait, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection,
+        TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue,
+        UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View, Waiting, Watches,
+        X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -144,6 +145,8 @@ pub struct Record {
     pub segments: Vec<Segment>,
     pub semaphore_sets: Vec<SemaphoreSet>,
     pub message_queues: Vec<MessageQueue>,
+    pub queue_directories: Vec<QueueDirectory>,
+    pub posix_queues: Vec<PosixQueue>,
     /// In the order of their sets and owners.
     pub semaphore_undos: Vec<SemaphoreUndo>,
     pub semaphore_waits: Vec<SemaphoreWait>,
@@ -271,6 +274,8 @@ impl Record {
             segments: Vec::new(),
             semaphore_sets: Vec::new(),
             message_queues: Vec::new(),
+            queue_directories: Vec::new(),
+            posix_queues: Vec::new(),
             semaphore_undos: Vec::new(),
             semaphore_waits: Vec::new(),
             waiting: Vec::new(),
@@ -320,6 +325,8 @@ impl Record {
         all(taker, &self.segments)?;
         all(taker, &self.semaphore_sets)?;
         all(taker, &self.message_queues)?;
+        all(taker, &self.queue_directories)?;
+        all(taker, &self.posix_queues)?;
         all(taker, self.network.as_slice())?;
         all(taker, self.all_interfaces.as_slice())?;
         all(taker, &self.interfaces)?;
@@ -609,6 +616,8 @@ pub(crate) struct Parts {
     segments: Vec<Segment>,
     semaphore_sets: Vec<SemaphoreSet>,
     message_queues: Vec<MessageQueue>,
+    queue_directories: Vec<QueueDirectory>,
+    posix_queues: Vec<PosixQueue>,
     semaphore_undos: Vec<SemaphoreUndo>,
     semaphore_waits: Vec<SemaphoreWait>,
     waiting: Vec<Waiting>,
@@ -714,6 +723,8 @@ impl Parts {
             Segment::KIND => push(&mut self.segments, found),
             SemaphoreSet::KIND => push(&mut self.semaphore_sets, found),
             MessageQueue::KIND => push(&mut self.message_queues, found),
+            QueueDirectory::KIND => push(&mut self.queue_directories, found),
+            PosixQueue::KIND => push(&mut self.posix_queues, found),
             SemaphoreUndo::KIND => push(&mut self.semaphore_undos, found),
             SemaphoreWait::KIND => push(&mut self.semaphore_waits, found),
             Waiting::KIND => push(&mut self.waiting, found),
@@ -838,6 +849,8 @@ impl Parts {
             segments: self.segments,
             semaphore_sets: self.semaphore_sets,
             message_queues: self.message_queues,
+            queue_directories: self.queue_directories,
+            posix_queues: self.posix_queues,
             semaphore_undos: self.semaphore_undos,
             semaphore_waits: self.semaphore_waits,
             waiting: self.waiting,

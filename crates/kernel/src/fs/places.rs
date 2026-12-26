@@ -43,7 +43,10 @@ use super::{
 };
 use crate::{
     cgroup,
-    ipc::{self, mqueue},
+    ipc::{
+        self,
+        mqueue::{self, Queue, Queues},
+    },
     kexec::{
         kept::Kept,
         memory::{bytes_of, list_of, push},
@@ -108,6 +111,8 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         (!sys.is_of_host()).then_some("a sysfs of another network namespace")
     } else if let Some(autofs) = any.downcast_ref::<Autofs>() {
         autofs.why_not_left()
+    } else if let Some(queues) = any.downcast_ref::<Queues>() {
+        mqueue::record::why_not_left(queues)
     } else {
         match filesystem.name() {
             // There are no files in the last unless something in the way is
@@ -115,7 +120,6 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" | "proc" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
-            "mqueue" => mqueue::why_not_left(&**filesystem),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
     };
@@ -202,7 +206,9 @@ impl Filesystems {
         is_internal: bool,
     ) -> Result<Known, Why> {
         let dev = filesystem.dev();
-        if is_internal && MEMFD.get().is_none_or(|(own, _)| own.dev() != dev) {
+        let is_of_queues = filesystem.name() == mqueue::NAME;
+        let is_nameless = || MEMFD.get().is_some_and(|(own, _)| own.dev() == dev);
+        if is_internal && !is_of_queues && !is_nameless() {
             return Err(Why::Value("a file that only this kernel has"));
         }
         let (number, is_made) = match way_of(filesystem).map_err(Why::Value)? {
@@ -359,12 +365,12 @@ impl<'a> Places<'a> {
         self.0.number_of(filesystem, inode)
     }
 
-    /// The number of the devpts `terminals`, which may be mounted nowhere any
-    /// more.
-    pub fn number_of_terminals(&mut self, terminals: &Arc<DevPts>) -> Result<u32, Errno> {
-        let filesystem: Arc<dyn FileSystem> = terminals.clone();
-        let known = self.0.known(&filesystem);
-        let known = known.map_err(|why| refused(&format_args!("a devpts: {why}")))?;
+    /// The number of a `filesystem` whose files the kernel makes itself, which
+    /// may be mounted nowhere.
+    pub fn number_of_made(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Errno> {
+        let known = self.0.known(filesystem);
+        let name = filesystem.name();
+        let known = known.map_err(|why| refused(&format_args!("a filesystem {name}: {why}")))?;
         Ok(known.number)
     }
 
@@ -423,6 +429,10 @@ pub struct Arrived {
     overlays: overlays::Arrived,
     /// Those with a master, by their numbers, until who has them open does.
     terminals: BTreeMap<u32, Arc<Terminal>>,
+    /// The queues of `mq_open`, by their numbers.
+    queues: BTreeMap<u32, Arc<Queue>>,
+    /// The filesystems of those, and the namespaces that they belong to.
+    directories: Vec<(u32, Arc<ipc::Namespace>)>,
     tree: Option<places::Arrived>,
     users: Arc<record::Arrived>,
     first: First,
@@ -459,6 +469,8 @@ impl Arrived {
             made: Vec::new(),
             overlays: overlays::Arrived::default(),
             terminals: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            directories: Vec::new(),
             tree: None,
             users: Arc::new(users),
             ..Self::default()
@@ -496,6 +508,9 @@ impl Arrived {
 
     /// The namespace of System V with this number in the record.
     pub fn ipc(&self, number: u32) -> Result<Arc<ipc::Namespace>, Why> {
+        if number == INITIAL {
+            return Ok(self.first.ipc().clone());
+        }
         let at = self.ipcs.binary_search_by_key(&number, |(own, _)| *own);
         let at = at.map_err(|_| Why::Value("no such IPC namespace"))?;
         Ok(self.ipcs[at].1.clone())
@@ -588,7 +603,7 @@ impl Arrived {
                 Shows::All | Shows::Groups(_) => Ok(PidNs::INITIAL),
                 Shows::Processes(number) => self.pids(number),
             };
-            let made = shown.and_then(|shown| make(part, record, shown, &mut self.terminals));
+            let made = shown.and_then(|shown| make(part, record, shown, self));
             let made = made.map_err(|why| Error {
                 part: "kernel filesystem",
                 why,
@@ -613,6 +628,11 @@ impl Arrived {
                 "Epitaph has nothing at {}, so what was mounted there is gone",
                 name.escape_debug()
             );
+        }
+        for (filesystem, namespace) in &self.directories {
+            if let Some(id) = tree.internal_mount(*filesystem) {
+                namespace.has_queues_at(id);
+            }
         }
         self.tree = Some(tree);
         self.shown.clear();
@@ -655,9 +675,16 @@ impl Arrived {
         self.terminals.remove(&number)
     }
 
+    /// The queue of `mq_open` with this number in the record.
+    pub fn queue(&self, number: u32) -> Result<Arc<Queue>, Why> {
+        let queue = self.queues.get(&number).cloned();
+        queue.ok_or(Why::Value("no such message queue"))
+    }
+
     /// The id of the mount of files without a name, if somebody has one.
     pub fn internal_mount(&self) -> Option<u64> {
-        self.tree.as_ref()?.internal_mount()
+        let filesystem = self.in_memory.number_of_nameless()?;
+        self.tree.as_ref()?.internal_mount(filesystem)
     }
 
     /// The file with this number in the filesystem with that one.
@@ -703,6 +730,10 @@ impl Files for Arrived {
     }
 
     fn internal(&self, filesystem: u32) -> Option<Path> {
+        let mut directories = self.directories.iter();
+        if let Some((_, own)) = directories.find(|(own, _)| *own == filesystem) {
+            return Some(own.queues_root().clone());
+        }
         let memory = self.in_memory.with_number(filesystem)?;
         let (own, root) = MEMFD.get()?;
         Arc::ptr_eq(own, memory.filesystem()).then(|| root.clone())
@@ -731,14 +762,15 @@ impl Files for Arrived {
     }
 }
 
-/// The filesystem `part` of `record` as the last kernel had it. Those of its
-/// files that are `terminals` are there with it, as something may be mounted on
-/// one. If it is a procfs, it shows the processes of `shown`.
+/// The filesystem `part` of `record` as the last kernel had it. Its terminals and
+/// message queues are there with it, as something may be mounted on one, and join
+/// those that have `arrived`. If it is a procfs, it shows the processes of
+/// `shown`.
 fn make(
     part: &KernelFilesystem,
     record: &Record,
     shown: PidNs,
-    terminals: &mut BTreeMap<u32, Arc<Terminal>>,
+    arrived: &mut Arrived,
 ) -> Result<Arc<dyn FileSystem>, Why> {
     let KernelFilesystem {
         number,
@@ -758,7 +790,7 @@ fn make(
             let left = all.find(|own| own.filesystem == *number);
             let left = left.ok_or(Why::Value("a devpts without its state"))?;
             let all = &record.pseudo_terminals;
-            DevPts::arrived(dev, options, left, all, terminals).map(|made| made as _)
+            DevPts::arrived(dev, options, left, all, &mut arrived.terminals).map(|made| made as _)
         }
         cgroup::files::NAME => {
             let group = match shows {
@@ -775,8 +807,18 @@ fn make(
             efivars::arrived(options, dev, changed)
         }
         "fusectl" => Ok(fuse::control(|| dev)),
-        "mqueue" => Ok(mqueue::arrived(dev)),
         "nsfs" => Ok(nsfs::filesystem()),
+        mqueue::NAME => {
+            let mut all = record.queue_directories.iter();
+            let left = all.find(|own| own.filesystem == *number);
+            let left = left.ok_or(Why::Value("message queues without their directory"))?;
+            let namespace = arrived.ipc(left.namespace)?;
+            let queues = &namespace.mqueue;
+            queues.go_on_as(left, dev, record, &mut arrived.queues)?;
+            let made = queues.clone();
+            push(&mut arrived.directories, (*number, namespace)).map_err(|_| Why::NoMemory)?;
+            Ok(made as _)
+        }
         _ => return Err(Why::Value("no such kind of filesystem")),
     };
     let made = made.map_err(|_| Why::Value("options that are not known"))?;

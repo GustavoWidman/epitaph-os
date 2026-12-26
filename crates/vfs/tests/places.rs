@@ -363,10 +363,10 @@ impl Kernel {
         let mut internal = internal.filter(|at| at.dev().minor == INTERNAL);
         let internal = internal.next().unwrap().clone();
         let mut mounted = record.mounted_filesystems.iter();
-        let id = mounted.find_map(|mounted| mounted.internal);
+        let kept = mounted.find_map(|own| Some((own.filesystem, own.internal?)));
         let mut next = Next {
-            internal: match id {
-                Some(id) => Vfs::detached_as(id, internal),
+            internal: match kept {
+                Some((_, id)) => Vfs::detached_as(id, internal),
                 None => Vfs::detached(internal),
             },
             made: Making::new(without),
@@ -377,7 +377,10 @@ impl Kernel {
         let others = record.namespaces.iter();
         let others = others.map(|left| arrived.with_number(left.number).unwrap().clone());
         let others = others.collect();
-        assert_eq!(arrived.internal_mount(), id);
+        if let Some((number, id)) = kept {
+            assert_eq!(arrived.internal_mount(number), Some(id));
+            assert_eq!(arrived.internal_mount(u32::MAX), None);
+        }
         let let_go = arrived.let_go().iter();
         let let_go = let_go.map(|name| String::from_utf8(name.clone()).unwrap());
         let let_go = let_go.collect();

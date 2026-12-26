@@ -10,7 +10,7 @@ use super::{time::read_duration, with_caller, Result};
 use crate::{
     fs::vfs,
     ipc::{
-        mqueue::{How, Letter, Queue, Told, COOKIE},
+        mqueue::{self, How, Letter, Queue, Told, COOKIE},
         Namespace,
     },
     netdev::netlink::NetlinkSocket,
@@ -22,9 +22,6 @@ use crate::{
 const SIGEV_SIGNAL: i32 = 0;
 const SIGEV_NONE: i32 = 1;
 const SIGEV_THREAD: i32 = 2;
-
-/// The `si_code` of a signal that tells of a message.
-const SI_MESGQ: i32 = -3;
 
 /// Runs `f` for a caller who is in the directory of the queues of
 /// `namespace`.
@@ -174,9 +171,7 @@ fn notification(event: &Sigevent) -> Result<How> {
             if number != 0 && !signal::valid(number) {
                 return Err(Errno::EINVAL);
             }
-            let mut info = signal::info(Signal(number), SI_MESGQ);
-            info._sifields[1] = event.sigev_value;
-            Ok(How::Signal(info))
+            Ok(mqueue::with_signal(Signal(number), event.sigev_value))
         }
         SIGEV_THREAD => {
             let mut cookie = [0; COOKIE];

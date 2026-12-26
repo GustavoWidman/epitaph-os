@@ -40,6 +40,7 @@ use crate::{
     },
     inet::tcp,
     ipc::{
+        mqueue,
         record::{self as ipc_record, Segments},
         sem::Undo,
     },
@@ -200,6 +201,7 @@ impl Numbers {
         views.add_trees(places)?;
         let undos = Shared::of(threads().filter_map(Thread::live_undo))?;
         let segments = ipc_record::add(views.ipcs(), &undos, threads(), places, record)?;
+        let queues = mqueue::record::add(views.ipcs(), &files, places, record)?;
         let numbers = files::Numbers {
             files: &files,
             tables: &tables,
@@ -208,6 +210,7 @@ impl Numbers {
             processes: &all.processes,
             views: &views,
             named: &named,
+            queues: &queues,
         };
         numbers.add(places, users, record)?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;

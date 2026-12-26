@@ -23,6 +23,7 @@ use cases::{
     ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
     landlock::{Rules, MAKE_SYM},
     memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
+    mqueue::{event, notify, open_with, unlink, CREAT, THREAD},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
         CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, MS_BIND, MS_PRIVATE, MS_REC,
@@ -187,7 +188,7 @@ fn look_at_mounts() {
         let found = lines(1);
         let found = found.iter().find_map(|line| line.strip_prefix(&start));
         // Another test may have some of these just then.
-        if found != wanted && found != Some("message queues") {
+        if found != wanted {
             fail(format!(
                 "of {place} the survey says {found:?}, not {wanted:?}"
             ));
@@ -200,9 +201,12 @@ fn look_at_mounts() {
     });
     with_mount("proc", CLONE_NEWPID, |place| sees(place, "proc", None));
     with_mount("sysfs", 0, |place| sees(place, "sysfs", None));
-    let other = "the message queues of another namespace";
     with_mount("mqueue", CLONE_NEWIPC, |place| {
-        sees(place, "mqueue", Some(other))
+        sees(
+            place,
+            "mqueue",
+            Some("the message queues of an IPC namespace that nobody is in"),
+        )
     });
     for kind in [
         "proc",
@@ -215,26 +219,14 @@ fn look_at_mounts() {
         with_mount(kind, 0, |place| sees(place, kind, None));
     }
 
-    for (kind, usual, other) in [
-        (
-            "configfs",
-            0o755,
-            "configfs with other owners or permissions",
-        ),
-        (
-            "mqueue",
-            0o1777,
-            "a directory of message queues with another owner or mode",
-        ),
-    ] {
-        with_mount(kind, 0, |place| {
-            sees(place, kind, None);
-            in_first(|| mode(place, 0o700));
-            sees(place, kind, Some(other));
-            in_first(|| mode(place, usual));
-            sees(place, kind, None);
-        });
-    }
+    let other = "configfs with other owners or permissions";
+    with_mount("configfs", 0, |place| {
+        sees(place, "configfs", None);
+        in_first(|| mode(place, 0o700));
+        sees(place, "configfs", Some(other));
+        in_first(|| mode(place, 0o755));
+        sees(place, "configfs", None);
+    });
 
     with_mount("debugfs", 0, |place| {
         let file = format!("{place}/provoke-crash/DIRECT");
@@ -247,9 +239,15 @@ fn look_at_mounts() {
 
     with_mount("mqueue", 0, |place| {
         let queue = format!("{place}/handover-survey");
-        in_first(|| drop(must(File::create(&queue), &queue)));
-        sees(place, "mqueue", Some("message queues"));
-        in_first(|| must(fs::remove_file(&queue), &queue));
+        in_first(|| {
+            drop(must(File::create(&queue), &queue));
+            mode(place, 0o700);
+        });
+        sees(place, "mqueue", None);
+        in_first(|| {
+            mode(place, 0o1777);
+            must(fs::remove_file(&queue), &queue);
+        });
     });
 
     with_mount("efivarfs", 0, |place| {
@@ -511,8 +509,8 @@ fn sent_by(make: impl FnOnce() -> OwnedFd) -> OwnedFd {
     receive_files(&other, &mut [0], 24, 0).2.remove(0)
 }
 
-/// Objects of System V go on, unless there are too many in one, and queues of
-/// POSIX do not. Nobody but a file keeps the namespaces.
+/// Objects of System V go on, unless there are too many in one, and so do
+/// queues of POSIX. Nobody but a file keeps the namespaces.
 fn look_at_ipc() {
     let own = std::process::id();
     let before = lines(own);
@@ -564,13 +562,67 @@ fn look_at_ipc() {
     let says = "there is a message queue with more than 65536 messages";
     assert_eq!(told(&messages), [says]);
     let queue = || {
-        const O_CREAT: u64 = 0o100;
-        let name = text("handover");
-        let args = [at(&name), O_CREAT, 0o600, 0];
-        must(call(Sys::mq_open, args), "mq_open");
+        must(open_with("handover", CREAT, 0o600, None), "mq_open");
     };
-    let says = "there are message queues of mq_open";
-    assert_eq!(told(&queue), [says]);
+    assert_eq!(told(&queue), nothing, "a queue");
+}
+
+/// The next kernel has the message queues of a namespace that somebody is in, and
+/// tells nobody of messages through a socket.
+fn look_at_queues() {
+    let own = std::process::id();
+    let before = lines(own);
+    let created = || {
+        must(unshare(CLONE_NEWIPC), "a new namespace");
+        must(open_with("handover", CREAT, 0o600, None), "mq_open")
+    };
+    let [one, other] = pair(SOCK_STREAM);
+    let pid = sys::spawn(|| {
+        // SAFETY: nothing else has the descriptor.
+        let queue = unsafe { OwnedFd::from_raw_fd(created()) };
+        send_files(&one, b".", &[&queue]);
+        0
+    });
+    expect_success(pid, "with a queue");
+    let _queue = receive_files(&other, &mut [0], 24, 0).2.remove(0);
+    let mut all = lines(own);
+    all.retain(|line| !before.contains(line));
+    let says = "leads to /handover, on the message queues of an IPC namespace that nobody is in";
+    let [found] = &all[..] else {
+        fail(format!(
+            "of a queue that only a file has, the survey says {all:?}"
+        ));
+    };
+    assert!(found.ends_with(says), "{found}");
+
+    let [mut one, mut other] = [one, other].map(File::from);
+    // One that lost its name is found by the descriptor.
+    for (start, is_unlinked) in [("there is", false), ("leads to", true)] {
+        let pid = sys::spawn(|| {
+            const AF_NETLINK: u64 = 16;
+            const SOCK_DGRAM: u64 = 2;
+            let queue = created();
+            let socket = must(call(Sys::socket, [AF_NETLINK, SOCK_DGRAM, 0]), "a socket");
+            let cookie = [7u8; 32];
+            let mut event = event(THREAD, socket as i32);
+            event.value = cookie.as_ptr() as u64;
+            must(notify(queue, Some(event)), "mq_notify");
+            if is_unlinked {
+                must(unlink("handover"), "mq_unlink");
+            }
+            must(one.write_all(b"."), "telling of it");
+            loop {
+                std::thread::park();
+            }
+        });
+        must(other.read_exact(&mut [0]), "hearing of it");
+        let found = lines(pid as u32);
+        must(call(Sys::kill, [pid as u64, 9]), "kill");
+        sys::wait(pid);
+        let says = format!("{start} a message queue that tells a thread of messages");
+        let own = found.iter().filter(|line| line.ends_with(&says));
+        assert_eq!(own.count(), 1, "{found:?}");
+    }
 }
 
 /// A mount in the directory of a process.
@@ -1402,6 +1454,7 @@ fn main() {
         look_at_mount_of_process();
         look_at_kept_namespaces();
         look_at_ipc();
+        look_at_queues();
         look_at_watches();
         look_at_written();
         look_at_mappings();

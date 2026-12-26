@@ -190,7 +190,7 @@ fn files_go_on_without_a_program() {
                 ..all.kernel_filesystems[0].clone()
             }],
             user_namespaces: all.user_namespaces,
-            // So does an overlay.
+            // So do an overlay and message queues.
             mounted_filesystems: all.mounted_filesystems[..4].to_vec(),
             named_files: all.named_files[..12].to_vec(),
             mounts: all.mounts[..4].to_vec(),
@@ -206,7 +206,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 46] = [
+    let of_a_program: [fn(&mut Record); 48] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -253,6 +253,8 @@ fn files_go_on_without_a_program() {
         |record| record.message_queues = sample::x86().message_queues,
         |record| record.semaphore_undos = sample::x86().semaphore_undos,
         |record| record.semaphore_waits = sample::x86().semaphore_waits,
+        |record| record.queue_directories = sample::x86().queue_directories,
+        |record| record.posix_queues = sample::x86().posix_queues,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -879,6 +881,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.group_openings.clear();
             record.mapped_files.clear();
             record.segments.clear();
+            record.posix_queues.clear();
             record.spaces[1]
                 .mappings
                 .retain(|mapping| !mapping.is_shared);
@@ -1397,13 +1400,13 @@ fn mounts_make_a_tree() {
         }),
         ("mount: a file of a process", |record| {
             let file = NamedFile {
-                number: 16,
+                number: 19,
                 name: Bytes(b"98".to_vec()),
                 is_gone: false,
                 ..record.named_files[9].clone()
             };
             record.named_files.push(file);
-            record.mounts[2].place = Some(Place { mount: 2, file: 16 });
+            record.mounts[2].place = Some(Place { mount: 2, file: 19 });
         }),
         ("mount: no such flags", |record| record.mounts[1].flags = 16),
         ("mount: no such flags", |record| {
@@ -3280,11 +3283,15 @@ fn an_overlay_may_have_layers_below_alone() {
 /// Adds an overlay with the number `filesystem` whose only layers are the root
 /// of the last one and `/srv`.
 fn add_overlay(record: &mut Record, filesystem: u32) {
-    let last = record.kernel_filesystems.last().unwrap().clone();
-    let below = record.mounted_filesystems.last().unwrap().clone();
-    let mut root = record.named_files.iter().rev();
-    let root = root.find(|file| file.directory == 0).unwrap().clone();
-    let mounted = below.number + 1;
+    let mut last = record.kernel_filesystems.iter().rev();
+    let last = last.find(|own| own.kind.0 == OVERLAY).unwrap().clone();
+    let mut below = record.mounted_filesystems.iter();
+    let below = below.find(|own| own.filesystem == last.number);
+    let below = below.unwrap().clone();
+    let mut root = record.named_files.iter();
+    let root = root.find(|file| file.mounted == below.number);
+    let root = root.unwrap().clone();
+    let mounted = record.mounted_filesystems.last().unwrap().number + 1;
     let (mount, file) = (
         record.mounts.len() as u32 + 1,
         record.named_files.len() as u32 + 1,
@@ -3345,10 +3352,10 @@ fn add_overlay(record: &mut Record, filesystem: u32) {
 
 #[test]
 fn two_overlays_may_be_on_top_of_each_other() {
-    assert_eq!(after(|record| add_overlay(record, 13)), "fits");
+    assert_eq!(after(|record| add_overlay(record, 14)), "fits");
     let three = after(|record| {
-        add_overlay(record, 13);
         add_overlay(record, 14);
+        add_overlay(record, 15);
     });
     assert_eq!(three, "overlay: too many overlays on top of each other");
 }
@@ -3524,7 +3531,7 @@ fn open_below(record: &mut Record) {
     record.mounts.push(mount);
     record.next_numbers.as_mut().unwrap().mount = 41;
     let file = NamedFile {
-        number: 16,
+        number: 19,
         name: Bytes(b"hosts".to_vec()),
         directory: 15,
         inode: Some(7),
@@ -3533,7 +3540,7 @@ fn open_below(record: &mut Record) {
     record.named_files.push(file);
     of_layers(record, 2).is_whole = true;
     node(record).is_from_below = true;
-    move_to(record, 16);
+    move_to(record, 19);
 }
 
 /// Has it lead to this `file` of the overlay, as what is mapped through it.
@@ -3693,6 +3700,161 @@ fn a_pseudo_terminal_has_both_its_ends() {
     line(&mut record, 1).is_hung_up = true;
     line(&mut record, 1).outlives_hangup = false;
     assert_eq!(sample::check(&record), Ok(()));
+}
+
+#[test]
+fn a_queue_of_posix_is_in_one_directory() {
+    let cases: [(&str, Damage); 32] = [
+        (
+            "directory of message queues: numbers out of order",
+            |record| {
+                let another = record.queue_directories[0].clone();
+                record.queue_directories.push(another)
+            },
+        ),
+        (
+            "directory of message queues: no such IPC namespace",
+            |record| record.queue_directories[0].namespace = 2,
+        ),
+        (
+            "directory of message queues: no such filesystem",
+            |record| record.queue_directories[0].filesystem = 8,
+        ),
+        (
+            "directory of message queues: no such filesystem",
+            |record| record.queue_directories[0].filesystem = 10,
+        ),
+        (
+            "directory of message queues: no such permissions",
+            |record| record.queue_directories[0].root.mode = 0o41_777,
+        ),
+        (
+            "directory of message queues: not one for each filesystem of message queues",
+            |record| record.queue_directories.clear(),
+        ),
+        (
+            "directory of message queues: not one for each filesystem of message queues",
+            |record| {
+                let another = QueueDirectory {
+                    namespace: 6,
+                    ..record.queue_directories[0].clone()
+                };
+                record.queue_directories.push(another)
+            },
+        ),
+        ("POSIX message queue: numbers out of order", |record| {
+            record.posix_queues.swap(0, 1)
+        }),
+        ("POSIX message queue: a queue in no directory", |record| {
+            record.posix_queues[1].namespace = 3
+        }),
+        (
+            "POSIX message queue: an inode that it cannot have",
+            |record| record.posix_queues[0].inode = 1,
+        ),
+        (
+            "POSIX message queue: an inode that it cannot have",
+            |record| record.posix_queues[1].inode = 16,
+        ),
+        (
+            "POSIX message queue: an inode that is there twice",
+            |record| record.posix_queues[1].inode = 14,
+        ),
+        ("POSIX message queue: a time past its second", |record| {
+            record.posix_queues[0].file.modified.nanos = 1_000_000_000
+        }),
+        ("POSIX message queue: no such name", |record| {
+            record.posix_queues[0].name = Some(Bytes(b"a/b".to_vec()))
+        }),
+        ("POSIX message queue: no such name", |record| {
+            record.posix_queues[0].name = Some(Bytes(b"..".to_vec()))
+        }),
+        ("POSIX message queue: no such name", |record| {
+            record.posix_queues[0].name = Some(Bytes(vec![b'x'; 256]))
+        }),
+        (
+            "POSIX message queue: a name that is there twice",
+            |record| record.posix_queues[1].name = record.posix_queues[0].name.clone(),
+        ),
+        ("POSIX message queue: no such room", |record| {
+            record.posix_queues[1].most_messages = 0
+        }),
+        ("POSIX message queue: no such room", |record| {
+            record.posix_queues[1].most_messages = 65537
+        }),
+        ("POSIX message queue: no such room", |record| {
+            record.posix_queues[1].most_bytes = 0
+        }),
+        ("POSIX message queue: no such room", |record| {
+            record.posix_queues[1].most_bytes = (16 << 20) + 1
+        }),
+        (
+            "POSIX message queue: more messages than it has room for",
+            |record| record.posix_queues[0].most_messages = 2,
+        ),
+        (
+            "POSIX message queue: more messages than it has room for",
+            |record| record.posix_queues[0].most_bytes = 4,
+        ),
+        ("POSIX message queue: messages out of order", |record| {
+            record.posix_queues[0].letters.swap(0, 1)
+        }),
+        ("POSIX message queue: messages out of order", |record| {
+            record.posix_queues[0].letters[0].priority = 32768
+        }),
+        ("POSIX message queue: no such process", |record| {
+            told(record).process = 99
+        }),
+        ("POSIX message queue: no such signal", |record| {
+            told(record).signal = Some(Signalled {
+                signal: 65,
+                value: 0,
+            })
+        }),
+        ("POSIX message queue: one that nobody can find", |record| {
+            queue_file(record).queue = 2;
+            record.posix_queues[0].name = None
+        }),
+        ("file: no such message queue", |record| {
+            queue_file(record).queue = 3
+        }),
+        ("file: a message queue in another directory", |record| {
+            queue_file(record).node.place = Place { mount: 0, file: 9 }
+        }),
+        ("file: no such file", |record| {
+            queue_file(record).node.place.file = 99
+        }),
+        ("waiting bytes: a part is missing", |record| {
+            record.waiting.pop();
+        }),
+    ];
+    for (why, change) in cases {
+        assert_eq!(after(change), why);
+    }
+    // A file that is open is enough, and so is a name.
+    let closed = after(|record| {
+        let is_other = |file: &File| !matches!(&file.to, To::Queue(own) if own.queue == 1);
+        record.files.retain(is_other);
+        let there: Vec<u32> = record.files.iter().map(|file| file.number).collect();
+        for table in &mut record.descriptors {
+            table.descriptors.retain(|own| there.contains(&own.file));
+        }
+    });
+    assert_eq!(closed, "fits");
+}
+
+fn told(record: &mut Record) -> &mut Told {
+    record.posix_queues[0].told.as_mut().unwrap()
+}
+
+/// That of the first queue.
+fn queue_file(record: &mut Record) -> &mut QueueFile {
+    let mut files = record.files.iter_mut();
+    let found = files.find_map(|file| match &mut file.to {
+        To::Queue(own) => Some(own),
+        _ => None,
+    });
+    found.unwrap()
 }
 
 fn master(record: &mut Record) -> &mut Master {

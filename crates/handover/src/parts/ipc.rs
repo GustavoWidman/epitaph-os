@@ -1,9 +1,16 @@
-//! The objects of System V that the members of an IPC namespace share.
+//! The objects of System V and the message queues of POSIX that the members of
+//! an IPC namespace share.
 
 use alloc::vec::Vec;
 
-use super::Place;
-use crate::wire::{choices, fields};
+use super::{Node, Owned, Place};
+use crate::{
+    wire::{choices, fields},
+    Bytes,
+};
+
+/// The type of the [`super::KernelFilesystem`] that each [`QueueDirectory`] is.
+pub const MQUEUE: &[u8] = b"mqueue";
 
 fields! {
     /// The tables of an IPC namespace, without the objects in them.
@@ -150,6 +157,65 @@ fields! {
         pub kind: i64,
         pub len: u32,
     }
+
+    /// The directory with the queues of `mq_open` in a namespace, once there was
+    /// one of those or somebody saw it.
+    pub struct QueueDirectory {
+        /// That of an [`Ipc`].
+        pub namespace: u32,
+        /// The [`super::KernelFilesystem`] that it is.
+        pub filesystem: u32,
+        pub root: Owned,
+        /// The inode number of the next queue.
+        pub next_inode: u64,
+    }
+
+    /// A queue of `mq_open`.
+    pub struct PosixQueue {
+        pub number: u32,
+        /// That of a [`QueueDirectory`].
+        pub namespace: u32,
+        pub inode: u64,
+        /// Nothing for one that was removed and that somebody has open.
+        pub name: Option<Bytes>,
+        pub file: Owned,
+        /// The user who made it, whose `RLIMIT_MSGQUEUE` it counts for.
+        pub counts_for: u32,
+        /// How many messages it has room for, and how many bytes each may have.
+        pub most_messages: u64,
+        pub most_bytes: u64,
+        pub told: Option<Told>,
+        /// In the order in which somebody receives them. Their bytes follow each
+        /// other in [`super::Waiting`].
+        pub letters: Vec<PosixLetter>,
+    }
+
+    /// An open file of a [`PosixQueue`].
+    pub struct QueueFile {
+        pub node: Node,
+        pub queue: u32,
+    }
+
+    /// Whom `mq_notify` has told of the next message.
+    pub struct Told {
+        pub process: i32,
+        /// It has run another program since, which gets no signal.
+        pub is_another_program: bool,
+        /// The signal and its value, or nothing for one that asks itself.
+        pub signal: Option<Signalled>,
+    }
+
+    pub struct Signalled {
+        /// May be 0.
+        pub signal: u32,
+        pub value: u64,
+    }
+
+    /// One message, without its bytes.
+    pub struct PosixLetter {
+        pub priority: u32,
+        pub len: u32,
+    }
 }
 
 choices! {
@@ -171,6 +237,16 @@ impl MessageQueue {
     /// The most messages that a record has of one queue.
     pub const MOST: usize = 1 << 16;
 
+    /// How many bytes the messages have together.
+    pub fn waiting(&self) -> u64 {
+        self.letters
+            .iter()
+            .map(|letter| u64::from(letter.len))
+            .sum()
+    }
+}
+
+impl PosixQueue {
     /// How many bytes the messages have together.
     pub fn waiting(&self) -> u64 {
         self.letters
