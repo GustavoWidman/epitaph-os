@@ -127,6 +127,8 @@ struct Server {
     /// How many opens were asked for.
     openings: usize,
     renewals: usize,
+    /// How many states were asked after.
+    tests: usize,
     /// What is said with every SEQUENCE while opens are gone.
     flags: u32,
     /// Fails the next SEQUENCE with this.
@@ -162,6 +164,7 @@ impl Server {
             removed: Vec::new(),
             openings: 0,
             renewals: 0,
+            tests: 0,
             flags: nfs::answer::lost::SOME,
             refuses: None,
             postpones: 0,
@@ -599,6 +602,7 @@ impl Server {
             }
             Operation::TEST_STATEID => {
                 assert_eq!(reader.u32(), Ok(1));
+                self.tests += 1;
                 let state = state(reader);
                 let mut opens = self.opens.values();
                 let held = opens.find(|held| held.state.other == state.other);
@@ -1203,6 +1207,49 @@ fn what_was_taken_away_is_freed_though_nobody_wants_it() {
         assert!(machine.server.revoked.is_empty());
         assert!(machine.server.opens.is_empty() && machine.client.is_ready());
     }
+}
+
+/// The server takes opens away again right after the client has set things
+/// right, and the next reply to anything tells.
+#[test]
+fn what_is_taken_away_again_is_noticed_at_once() {
+    let mut machine = Machine::ready(4);
+    let open = machine.open(1, b'a', share::READ);
+    for _ in 0..3 {
+        machine.now += SECOND / 1000;
+        machine.server.revoke();
+        let renewals = machine.server.renewals;
+        let other = Wish::Open {
+            owner: 2,
+            file: b'b',
+            access: share::READ,
+        };
+        machine.ask(other).unwrap();
+        while machine.serve() || machine.hear() {
+            machine.now += SECOND / 1000;
+            machine.poll();
+        }
+        assert_eq!(machine.held(1, b'a'), Some(share::READ));
+        assert!(machine.client.state(open).is_ok());
+        assert!(machine.server.revoked.is_empty());
+        assert_eq!(machine.server.renewals, renewals);
+    }
+}
+
+/// The server goes on to say that something is lost of which the client does
+/// not know. It is looked for once in a while.
+#[test]
+fn what_the_client_does_not_know_is_not_looked_for_all_the_time() {
+    let mut machine = Machine::ready(4);
+    let open = machine.open(1, b'a', share::READ);
+    machine.server.revoked.insert([0xff; 12]);
+    let tests = machine.server.tests;
+    for _ in 0..100 {
+        machine.now += LEASE * SECOND / 50;
+        machine.ask(Wish::Write { open, offset: 0 }).unwrap();
+        machine.settle();
+    }
+    assert!((2..=3).contains(&(machine.server.tests - tests)));
 }
 
 /// The server cannot give anything back, and opens nothing for as long as

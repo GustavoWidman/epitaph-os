@@ -333,6 +333,9 @@ pub struct Client {
     is_complete: bool,
     /// What the server says of lost state counts for requests sent after this.
     trusts_after: u64,
+    /// Until then it may go on to say so, as the client has looked for what was
+    /// lost.
+    repeats_until: u64,
     /// Nothing of the client's own is sent before.
     not_before: u64,
     /// The last one after something of its own failed.
@@ -374,6 +377,7 @@ impl Client {
             rebind_after: 0,
             is_complete: false,
             trusts_after: 0,
+            repeats_until: 0,
             not_before: 0,
             pause: 0,
             failure: None,
@@ -1044,18 +1048,28 @@ impl Client {
             self.wants_calls_back = true;
             self.rebind_after = self.heard + self.lease;
         }
-        // It says so until the client has set things right, also in replies that
-        // were on their way then.
-        if sent <= self.trusts_after || !self.is_complete || self.opens.are_ill() {
+        if sent <= self.trusts_after {
+            return;
+        }
+        // It says so until the client has set things right, or forever if that is
+        // about something that the client does not know. After a reply without
+        // it, it is about something else.
+        let some = lost::ALL | lost::SOME | lost::BY_ADMINISTRATOR;
+        if flags & (lost::RESTARTED | some) == 0 {
+            (self.trusts_after, self.repeats_until) = (sent, 0);
+            return;
+        }
+        if sent <= self.repeats_until || !self.is_complete || self.opens.are_ill() {
             return;
         }
         if flags & lost::RESTARTED != 0 {
             self.is_complete = false;
             self.opens.lose(Loss::Restart);
             self.trusts_after = self.heard;
-        } else if flags & (lost::ALL | lost::SOME | lost::BY_ADMINISTRATOR) != 0 {
+        } else {
             self.opens.lose(Loss::Some);
-            self.trusts_after = self.heard + self.lease;
+            self.trusts_after = self.heard;
+            self.repeats_until = self.heard + self.lease;
         }
     }
 
