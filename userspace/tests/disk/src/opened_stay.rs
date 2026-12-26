@@ -171,6 +171,7 @@ fn children() -> Vec<Child> {
         Child::new("that sets something", reading::settings),
         Child::new("that looks into memory", reading::memory),
         Child::new("with files that are gone", reading::gone),
+        Child::new("with files about descriptors", reading::descriptors),
         Child::new("that reads the log", logging::reads_on),
         Child::new("with a reader of the log that waits", logging::waits),
         Child::new("that reads lines of the log", logging::reads_lines),

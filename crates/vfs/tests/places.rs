@@ -880,6 +880,28 @@ fn files_of_a_process_are_there() {
     }
 }
 
+/// A name in the directory of a process may come back, as that of a descriptor
+/// does. A thread is another one then.
+#[test]
+fn a_file_of_a_process_may_come_back() {
+    let kernel = a_few_mounts();
+    kernel.mount_made("/c");
+    let paths = ["/c/on/42/status", "/c/on/42/fd"].map(|path| kernel.at(path));
+    kernel.made.remove("on/42/status");
+    kernel.made.remove("on/42/fd");
+    let (record, places) = kernel.leave(&paths.each_ref()).unwrap();
+    let next = |without| {
+        kernel
+            .next_without(record.clone(), &places, without)
+            .unwrap()
+    };
+    let is_gone = |path: &Path| Gone::at(path.inode()).is_some();
+    let (_, found, _) = next(&[]);
+    assert!(!is_gone(&found[0]) && is_gone(&found[1]));
+    let (_, found, _) = next(&["on/42/status"]);
+    assert!(is_gone(&found[0]) && is_gone(&found[1]));
+}
+
 /// A mount on a file that the next kernel does not make goes, with all that is
 /// on it, and its files stay with those who have them.
 #[test]

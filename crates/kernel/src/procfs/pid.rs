@@ -349,6 +349,17 @@ pub(super) fn files(pid: Pid) -> Result<Arc<FdTable>> {
     with_thread(pid, |_, thread| thread.live_files().ok_or(Errno::ENOENT))
 }
 
+/// `ENOENT` if the process has no descriptor `fd`. A name that a file of the
+/// last kernel had is there while the files come, as the table gets them once
+/// all are open.
+pub(super) fn need_descriptor(pid: Pid, fd: i32) -> Result<()> {
+    let files = files(pid)?;
+    if process::rest::is_opening() {
+        return Ok(());
+    }
+    files.get(fd).map(|_| ()).map_err(|_| Errno::ENOENT)
+}
+
 /// What the process sees as the root.
 fn root(pid: Pid) -> Result<vfs::Path> {
     with_thread(pid, |_, thread| {

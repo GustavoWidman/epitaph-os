@@ -15,7 +15,7 @@ use crate::{
     hold::Hold,
     mount::{self, Mount, MountFlags, Mounted},
     propagation::{self, Group},
-    Errno, FileSystem, Inode, MountNs, NewMount, Path,
+    Errno, FileSystem, FileType, Inode, MountNs, NewMount, Path,
 };
 
 /// Where a kernel has the files of the filesystems that go on.
@@ -242,6 +242,9 @@ fn named(directory: &Arc<Dentry>, name: &[u8]) -> Result<Option<Arc<Dentry>>, Wh
 
 /// The same of a file that each kernel makes itself, or what is left of it if
 /// this one has none. The last one had none any more if it `is_gone`.
+///
+/// A file in the directory of a process that is there still leads to what has
+/// its name. A descriptor that was closed may be open again later.
 fn made_again(
     directory: &Arc<Dentry>,
     name: &[u8],
@@ -249,14 +252,18 @@ fn made_again(
     is_gone: bool,
 ) -> Result<Arc<Dentry>, Why> {
     let gone = Gone::new(made)?;
-    if !is_gone {
-        let kind = gone.metadata().file_type;
+    let kind = gone.metadata().file_type;
+    let is_in_process = made.is_of_process
+        && directory.inode().is_of_process()
+        && Gone::at(directory.inode()).is_none();
+    // Another thread may have the number of one that ended.
+    if !is_gone || is_in_process && kind != FileType::Directory {
         let found = named(directory, name)?.filter(|found| found.file_type() == kind);
         if let Some(found) = found {
             return Ok(found);
         }
         // Its process is there, so something is wrong here.
-        if made.is_of_process {
+        if made.is_of_process && !is_gone {
             return Err(NO_NAME);
         }
     }

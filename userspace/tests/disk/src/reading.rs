@@ -9,16 +9,23 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::{self, Command};
 
-use cases::ev::{epoll_add, epoll_events};
+use cases::ev::{epoll_add, epoll_events, O_CLOEXEC};
 use cases::identity::{capset, expect, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty;
-use cases::raw::{call, Sys, ENODEV, ESRCH};
+use cases::raw::{at, call, text as text_of, Sys, ENODEV, ESRCH};
 use cases::sys::{self, Pid, SIGUSR1};
 use disk::stay::{make, mount, unmount};
 use disk::written::PAGE;
 
-use crate::{open, KERNELS, WAIT};
+use crate::{open, KERNELS, O_PATH, WAIT};
+
+/// The flag of the architecture that opens a link itself.
+const O_NOFOLLOW: u64 = if cfg!(target_arch = "aarch64") {
+    0o100_000
+} else {
+    0o400_000
+};
 
 /// A file of which somebody reads some bytes under each kernel.
 struct Reader {
@@ -350,6 +357,61 @@ pub fn gone() -> impl FnMut() {
             expect(start(file), Ok(Vec::new()), path);
         }
         expect(start(&vector) == Ok(bytes.clone()), true, "an old vector");
+    }
+}
+
+/// Files that are about descriptors, one about its own and one about a
+/// descriptor that is closed, and open now and then.
+pub fn descriptors() -> impl FnMut() {
+    let options = &mut File::options();
+    let mut about = open("/proc/self/limits", options.read(true));
+    let of = |file: &File, directory: &str| {
+        let number = file.as_raw_fd();
+        format!("/proc/self/{directory}/{number}")
+    };
+    let read = |path: &str| open(path, File::options().read(true));
+    let info = read(&of(&about, "fdinfo"));
+    let place = must(pty::open(&of(&about, "fd"), O_PATH | O_NOFOLLOW), "a link");
+    let own = open("/dev/null", File::options().read(true));
+    let on_itself = read(&of(&own, "fdinfo"));
+    let [from, to] = [&on_itself, &own].map(|file| file.as_raw_fd() as u64);
+    must(call(Sys::dup3, [from, to, 0]), "dup3");
+    let closed = open("/dev/null", File::options().read(true));
+    let of_closed = read(&of(&closed, "fdinfo"));
+    let number_of_closed = closed.as_raw_fd() as u64;
+    drop(closed);
+    let start = |file: &File| {
+        let mut text = vec![0; 1024];
+        let len = file.read_at(&mut text, 0);
+        let len = len.map_err(|why| why.raw_os_error().unwrap_or(0))?;
+        Ok::<_, i32>(String::from_utf8_lossy(&text[..len]).into_owned())
+    };
+    let before = start(&of_closed);
+    let mut number = 0;
+    move || {
+        number += 1;
+        must(about.read_exact(&mut [0]), "a byte");
+        let text_of_about = must(start(&info), "what a descriptor is");
+        let text = &text_of_about;
+        let position = text.lines().next().map(|line| line.replace('\t', " "));
+        expect(position, Some(format!("pos: {number}")), "a position");
+        let mut target = [0u8; 100];
+        let (none, len) = (text_of(""), target.len() as u64);
+        let args = [place as u64, at(&none), target.as_mut_ptr() as u64, len];
+        let len = must(call(Sys::readlinkat, args), "readlinkat") as usize;
+        let target = String::from_utf8_lossy(&target[..len]);
+        expect(target.ends_with("/limits"), true, "where a link leads");
+        let text = must(start(&own), "what is about itself");
+        expect(text.starts_with("pos:\t0\n"), true, "its own position");
+        expect(start(&of_closed), before.clone(), "a closed descriptor");
+        let again = [about.as_raw_fd() as u64, number_of_closed, O_CLOEXEC as u64];
+        must(call(Sys::dup3, again), "dup3");
+        expect(
+            start(&of_closed),
+            Ok(text_of_about),
+            "one that is open again",
+        );
+        must(call(Sys::close, [number_of_closed]), "close");
     }
 }
 
