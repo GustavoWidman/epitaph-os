@@ -1304,6 +1304,14 @@ Both server boots check that Vector resumes at its saved cursor through a rotati
 
 With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and comparing Epitaph's with Linux's shows what a service of either did without.
 
+### A test with mail servers
+
+A shell script `userspace/tests/mail/<name>.sh` is the test `mail::<name>`, and `mail-epitaph::<name>` in the boot with Epitaph as PID 1. `nixos/mail.nix` has two mail servers on one machine that deliver to each other, `mx.one.test` and `mx.two.test`: Postfix twice, Dovecot, Rspamd with Valkey, and AdGuard Home for the names. Their addresses are on the loopback device and come from the ranges for documentation. The first boot makes an authority, the certificates and the DKIM keys. Both boots run only when a filter names them.
+
+`receive` sends mail as the server that a domain names and as another one, and reads what Rspamd found out about both. `submission` logs in over 587 and 465, and has the other server check the signature. `imap` hears of a delivery with `IDLE` and works on a thousand messages from two sessions. `quota` fills a mailbox, and `sieve` uploads a script that sorts and answers. `queue` has a next hop that says nothing, then refuses, then takes mail, and sends 20 MB through both servers. `burst` sends 200 messages over 20 connections. `restarts` ends and reloads each service while mail comes in, and `sandbox` reads from `/proc` that the hardening of nixpkgs is in force. `bench` prints how many messages a second reach a maildir and how long a thousand take over IMAP.
+
+`reset` has a boot of its own. It sends mail and notes on disk each message that the server answered with 250, and the host resets the machine in the middle: during a burst, during deliveries, or while a queue of 200 is delivered, whichever comes up. In the next boot `look.py` runs before the servers start and looks for each of those messages in the maildir and in the queue, byte for byte. A message that nobody was told of may be there in part. Then `look.py` removes Dovecot's locks and indexes, which Dovecot does not sync, and the servers have to go on with the rest. `--repeat 10` tries more moments.
+
 #### Comparing the node exporter
 
 Run `server::metrics` on both kernels. To compare the two copies of `/tmp/metrics`, drop comments, labels and values and count each sample name once.
