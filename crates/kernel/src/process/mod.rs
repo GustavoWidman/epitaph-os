@@ -579,7 +579,7 @@ pub struct Process {
     signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
     threads: IrqSpinLock<Row<Arc<Task>>>,
     /// Kernel threads that work for those: workers and the pollers of rings.
-    helpers: IrqSpinLock<Vec<Arc<Task>>>,
+    helpers: IrqSpinLock<Row<Arc<Task>>>,
     membership: Membership,
     /// The last thread in its user's count, from its end until the parent
     /// reaps the process.
@@ -733,7 +733,7 @@ impl Process {
             rlimits: Limits::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Row::new()),
-            helpers: IrqSpinLock::new(Vec::new()),
+            helpers: IrqSpinLock::new(Row::new()),
             membership: Membership::new(),
             counted: IrqSpinLock::new(None),
             last_comm: IrqSpinLock::new([0; COMM_LEN]),
