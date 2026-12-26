@@ -20,7 +20,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
     pool::Pool,
-    served::{Bell, Connection, Gate, Served, What, READABLE},
+    served::{Connection, Gate, Served, What, READABLE},
 };
 use crate::{
     epoll::Epoll,
@@ -87,8 +87,6 @@ struct State {
     starved: Vec<u32>,
     /// Listeners whose connections found no free handle.
     crowded: Vec<u32>,
-    /// Empty, to swap for what is in the gate.
-    called: Vec<Arc<Bell>>,
     /// By block, up to the last that the program had something of.
     lent: Vec<Lent>,
     /// The block that the queue fills.
@@ -447,7 +445,6 @@ impl Queue {
             return Err(Errno::EMFILE);
         }
         let index = state.place();
-        self.gate.reserve(state.slots.len());
         let slot = &mut state.slots[index as usize];
         match Served::new(index, &self.gate, &self.pool, what) {
             Ok(served) => slot.served = Some(served),
@@ -713,15 +710,11 @@ impl Queue {
                 self.trim();
             }
         }
-        let mut called = core::mem::take(&mut state.called);
-        // For those that call from interrupts, as in `serve`.
-        called.reserve(state.slots.len());
-        self.gate.swap(&mut called);
-        for bell in called.drain(..) {
+        let mut called = self.gate.take();
+        while let Some(bell) = called.take_first() {
             bell.was_heard();
             state.look_soon(bell.index);
         }
-        state.called = called;
     }
 
     fn trim(&self) {

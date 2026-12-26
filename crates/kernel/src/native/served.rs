@@ -1,15 +1,14 @@
 //! What a queue serves, and how it hears that there is something to do.
 
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::sync::{Arc, Weak};
 use core::{
+    mem,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::Errno;
+use line::{Line, Place};
 use vfs::{OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::pool::Pool;
@@ -24,7 +23,7 @@ pub const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNOR
 
 /// Where those that have something for the queue say so, from interrupts too.
 pub struct Gate {
-    called: IrqSpinLock<Vec<Arc<Bell>>>,
+    called: IrqSpinLock<Line<Arc<Bell>>>,
     count: AtomicU32,
     /// The queue should look at what it put off.
     is_due: AtomicBool,
@@ -37,7 +36,7 @@ pub struct Gate {
 impl Gate {
     pub fn new() -> Arc<Gate> {
         Arc::new(Gate {
-            called: IrqSpinLock::new(Vec::new()),
+            called: IrqSpinLock::new(Line::new()),
             count: AtomicU32::new(0),
             is_due: AtomicBool::new(false),
             waker: AtomicU64::new(0),
@@ -53,18 +52,11 @@ impl Gate {
             || (waker != 0 && waker != call)
     }
 
-    /// Makes room for `count` to call at once, so that none has to allocate.
-    pub fn reserve(&self, count: usize) {
+    /// Takes out those that called.
+    pub fn take(&self) -> Line<Arc<Bell>> {
         let mut called = self.called.lock();
-        let room = count.saturating_sub(called.len());
-        called.reserve(room);
-    }
-
-    /// Swaps those that called for `empty`.
-    pub fn swap(&self, empty: &mut Vec<Arc<Bell>>) {
-        let mut called = self.called.lock();
-        core::mem::swap(&mut *called, empty);
         self.count.store(0, Ordering::Relaxed);
+        mem::take(&mut called)
     }
 
     /// Has the queue look again even if nobody calls.
@@ -99,6 +91,8 @@ pub struct Bell {
     is_called: AtomicBool,
     /// Among the watchers of what it is of.
     place: WatchPlace,
+    /// Among those in the gate, which takes no memory then.
+    place_in_gate: Place<Arc<Bell>>,
 }
 
 impl Bell {
@@ -108,12 +102,18 @@ impl Bell {
             gate: gate.clone(),
             is_called: AtomicBool::new(false),
             place: WatchPlace::new(),
+            place_in_gate: Place::new(),
         })
     }
 
     fn place(&self) -> Pin<&WatchPlace> {
         // SAFETY: `new` makes each in an `Arc`, which none leaves.
         unsafe { Pin::new_unchecked(&self.place) }
+    }
+
+    fn place_in_gate(&self) -> Pin<&Place<Arc<Bell>>> {
+        // SAFETY: as above.
+        unsafe { Pin::new_unchecked(&self.place_in_gate) }
     }
 
     pub fn ring(self: Arc<Self>) {
@@ -123,7 +123,7 @@ impl Bell {
         let gate = self.gate.clone();
         let is_first = {
             let mut called = gate.called.lock();
-            called.push(self);
+            called.push(self.place_in_gate(), self.clone());
             gate.count.store(called.len() as u32, Ordering::Release);
             called.len() == 1
         };
