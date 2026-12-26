@@ -930,12 +930,12 @@ impl Inode for ProcInode {
             }
             Node::Dir(Dir::Fds(pid)) => {
                 let fd = parse_pid(name).ok_or(Errno::ENOENT)?;
-                pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
+                pid::need_descriptor(pid, fd)?;
                 Node::Link(Link::Fd(pid, fd))
             }
             Node::Dir(Dir::FdInfos(pid)) => {
                 let fd = parse_pid(name).ok_or(Errno::ENOENT)?;
-                pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
+                pid::need_descriptor(pid, fd)?;
                 Node::File(File::FdInfo(pid, fd))
             }
             Node::Dir(Dir::Namespaces(pid)) => pid::namespace_links(pid)

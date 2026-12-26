@@ -159,6 +159,7 @@ impl Arrived {
             threads: &self.threads,
             contexts: &self.contexts,
         };
+        let _opening = rest::Opening::begin();
         needs.open(files)
     }
 

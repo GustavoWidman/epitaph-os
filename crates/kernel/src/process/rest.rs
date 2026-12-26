@@ -17,7 +17,7 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     mem,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -212,6 +212,30 @@ pub(super) fn came() {
 /// Programs come that rested under the last kernel.
 pub(super) fn arrive() {
     ROUND.fetch_max(1, Ordering::Relaxed);
+}
+
+/// While it is there, open files come to programs that go on from the last
+/// kernel, whose tables have none of them yet.
+pub(super) struct Opening(());
+
+static OPENING: AtomicBool = AtomicBool::new(false);
+
+impl Opening {
+    pub(super) fn begin() -> Self {
+        OPENING.store(true, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether there is an [`Opening`].
+pub fn is_opening() -> bool {
+    OPENING.load(Ordering::Relaxed)
 }
 
 /// Whether programs ever came to rest under this kernel, or go on from the
