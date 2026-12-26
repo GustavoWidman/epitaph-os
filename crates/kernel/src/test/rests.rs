@@ -9,6 +9,7 @@ use core::{
 };
 
 use abi::{Errno, Signal};
+use cgroup::cpu::{Limit, Settings};
 
 use super::{
     check,
@@ -22,7 +23,7 @@ use crate::{
         rest::{self, Freeze, GoesOn},
         signal,
     },
-    sched::{self, WaitQueue},
+    sched::{self, Group, Place, WaitQueue},
     time::{self, Instant},
 };
 
@@ -32,6 +33,7 @@ pub(super) const TESTS: &[Test] = &[
     ("one_that_ends_is_missed", one_that_ends_is_missed),
     ("one_between_its_end", one_between_its_end),
     ("one_that_starts_others", one_that_starts_others),
+    ("one_without_time", one_without_time),
     ("no_memory_for_the_list", no_memory_for_the_list),
 ];
 
@@ -271,6 +273,60 @@ fn rests_while_it_starts(end: Instant) -> Result<bool, &'static str> {
         }
     })?;
     Ok(met)
+}
+
+/// Its group has a millisecond in each second, and it is far beyond that. It
+/// rests all the same, without a wait for time.
+fn one_without_time() -> TestResult {
+    const BEYOND: Duration = Duration::from_millis(50);
+    let group = Group::new(u64::MAX - 5, None);
+    group.configure(Settings {
+        limit: Limit {
+            quota: Some(1000),
+            period: 1_000_000,
+        },
+        ..Settings::DEFAULT
+    });
+    with(2, |programs| {
+        let shared = programs.shared.clone();
+        programs.add(move || {
+            let current = current();
+            let start = time::now();
+            while since(start) < BEYOND {
+                core::hint::spin_loop();
+            }
+            // As on the way back to user mode.
+            while !shared.is_over.load(Ordering::Acquire) {
+                if sched::is_wanted_back() {
+                    sched::before_user_mode();
+                } else if rest::is_due(current.thread()) {
+                    rest::stand(current.thread(), GoesOn::ToUser(None));
+                    shared.rests.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        })?;
+        let place = Place {
+            group: group.clone(),
+            weighed: Some(group.clone()),
+        };
+        let task = programs.all[2].task.clone();
+        sched::set_place(&task, Some(place));
+        let result = (1..=3).try_for_each(|times| {
+            soon("it has time", || task.sleeps())?;
+            let start = time::now();
+            let freeze = programs.freeze().map_err(|_| "they do not rest")?;
+            check(
+                since(start) < Duration::from_millis(500),
+                "it waits for time",
+            )?;
+            drop(freeze);
+            programs.have_gone_on(times, 0)
+        });
+        sched::set_place(&task, None);
+        group.configure(Settings::DEFAULT);
+        group.retire();
+        result
+    })
 }
 
 fn no_memory_for_the_list() -> TestResult {
