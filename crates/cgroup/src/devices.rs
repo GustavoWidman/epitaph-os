@@ -25,6 +25,22 @@ pub enum Hook {
 pub(crate) const HOOKS: usize = 11;
 
 impl Hook {
+    /// Each hook there is.
+    pub fn all() -> impl Iterator<Item = Hook> {
+        const KINDS: [Kind; HOOKS - 3] = [
+            Kind::Create,
+            Kind::Release,
+            Kind::Bind4,
+            Kind::Bind6,
+            Kind::Connect4,
+            Kind::Connect6,
+            Kind::Send4,
+            Kind::Send6,
+        ];
+        let others = [Hook::Ingress, Hook::Egress, Hook::Device];
+        others.into_iter().chain(KINDS.map(Hook::Socket))
+    }
+
     fn index(self) -> usize {
         match self {
             Hook::Ingress => 0,
@@ -144,6 +160,21 @@ pub struct Attached {
     pub sharing: Sharing,
     pub filters: Vec<Arc<Filter>>,
     pub revision: u64,
+}
+
+/// What another kernel needs to have the same programs attached to a group.
+#[derive(Debug)]
+pub struct KeptPrograms<'a> {
+    pub sharing: Sharing,
+    pub revision: u64,
+    attached: &'a [Attachment],
+}
+
+impl KeptPrograms<'_> {
+    /// The numbers of the programs, in the order that they run in.
+    pub fn numbers(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        self.attached.iter().map(|one| one.filter.id)
+    }
 }
 
 impl<T: Clone> Tree<T> {
@@ -297,6 +328,42 @@ impl<T: Clone> Tree<T> {
             filters: filters.programs().cloned().collect(),
             revision: filters.revision(),
         })
+    }
+
+    /// The same of a group that may be removed, for the next kernel to go on
+    /// with. This takes no memory. `EBUSY` if a link holds one of them.
+    pub fn kept_filters(&self, id: Id, hook: Hook) -> Result<KeptPrograms<'_>> {
+        let filters = &self.group(id).filters[hook.index()];
+        if filters.attached.iter().any(|one| one.link.is_some()) {
+            return Err(Errno::EBUSY);
+        }
+        Ok(KeptPrograms {
+            sharing: filters.sharing,
+            revision: filters.revision(),
+            attached: &filters.attached,
+        })
+    }
+
+    /// Goes on with those of another kernel, before anybody is in a group.
+    /// `EINVAL` if one is not for `hook`.
+    pub fn go_on_with_filters(&mut self, id: Id, hook: Hook, attached: Attached) -> Result<()> {
+        let Attached {
+            sharing,
+            filters,
+            revision,
+        } = attached;
+        if !filters.iter().all(|filter| filter.program.fits(hook)) {
+            return Err(Errno::EINVAL);
+        }
+        let attached = filters.into_iter();
+        self.group_mut(id).filters[hook.index()] = Filters {
+            sharing,
+            attached: attached
+                .map(|filter| Attachment { filter, link: None })
+                .collect(),
+            changes: revision.saturating_sub(1),
+        };
+        Ok(())
     }
 
     /// The programs that have to allow what a process of group `id` does.
