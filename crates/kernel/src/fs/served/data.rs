@@ -14,7 +14,7 @@ use abi::Errno;
 use vfs::{
     ahead::{Faults, Marks, Reads},
     spans::Spans,
-    Cached, Page, PageSet, Watcher, WriteErrors, PAGE_SIZE,
+    Arrival, Cached, Page, PageSet, Watcher, WriteErrors, PAGE_SIZE,
 };
 
 use super::turns::{wait_for_changes, Turns};
@@ -296,6 +296,43 @@ impl Data {
             let len = (range.end - range.start) as usize;
             contents::fill(page, start..start + len, |bytes| bytes.fill(0));
         });
+    }
+
+    /// See [`vfs::Inode::arrival`].
+    pub fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
+        match self.pages.get(offset / PAGE) {
+            Lookup::Ready(_) => Arrival::Here,
+            Lookup::Loading(_, done) if done.watch(watcher.clone()) => Arrival::Coming,
+            Lookup::Loading(..) => Arrival::Here,
+            Lookup::Absent => Arrival::Unknown,
+        }
+    }
+
+    /// Hands `visit` the page at `index` of the file, which has `size` bytes.
+    /// `EAGAIN` if it is not in memory.
+    pub fn with_page(
+        &self,
+        size: u64,
+        index: u64,
+        visit: &mut dyn FnMut(Option<&Page>),
+    ) -> Result<()> {
+        if index >= size.div_ceil(PAGE) {
+            return Err(Errno::ENXIO);
+        }
+        self.pages.with_ready(index, |page| match page {
+            Some(page) => {
+                visit(Some(page));
+                Ok(())
+            }
+            None => Err(Errno::EAGAIN),
+        })
+    }
+
+    /// Hands `visit` the pages of `range` that are in memory, up to the end of
+    /// the file, which has `size` bytes.
+    pub fn with_pages(&self, size: u64, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) {
+        let range = range.start..range.end.min(size.div_ceil(PAGE));
+        self.pages.each_ready(range, visit);
     }
 
     /// Drops the pages of `range` that the server has and nobody uses.
