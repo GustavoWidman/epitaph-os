@@ -4,7 +4,7 @@ use abi::Errno;
 use core::net::IpAddr;
 use net::netlink::AttributeWriter;
 
-use super::{Build, Expression};
+use super::{Build, Expression, Keeps};
 use crate::{
     context::{family, Context},
     data::{Reg, Registers, Verdict},
@@ -67,6 +67,10 @@ impl Expression for Send {
         } else {
             "fwd"
         }
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

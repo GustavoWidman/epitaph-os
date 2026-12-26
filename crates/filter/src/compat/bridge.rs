@@ -16,7 +16,7 @@ use super::{families, known, Fields, Info, Known, OUTPUT, POSTROUTING, PREROUTIN
 use crate::{
     context::{packet_type as kind, Context, Hook},
     data::{Registers, Verdict},
-    expr::{packet_type, state::Bucket, Build, Expression, Place},
+    expr::{packet_type, state::Bucket, Build, Expression, Keeps, Place},
     ruleset::Table,
     wire::{Attrs, Result},
 };
@@ -110,10 +110,10 @@ pub(super) static TARGETS: &[Known] = &[
 /// ARP target revisions and structure lengths in bytes.
 pub(super) static ARP: &[Known] = &[known("mangle", &[(0, 48)]).of(families::ARP)];
 
-struct Rule {
-    info: Info,
-    target: bool,
-    bucket: Bucket,
+pub(super) struct Rule {
+    pub(super) info: Info,
+    pub(super) target: bool,
+    pub(super) bucket: Bucket,
 }
 
 /// Decodes the xtables extension and checks its masks and verdict.
@@ -185,6 +185,25 @@ impl Expression for Rule {
         } else {
             "match"
         }
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.known.name
+    }
+
+    fn keeps(&self) -> Keeps {
+        match self.info.known.name {
+            "limit" => self.bucket.keeps(),
+            "802_3" | "among" | "arp" | "arpreply" | "dnat" | "ip" | "ip6" | "mangle" | "mark"
+            | "mark_m" | "nflog" | "pkttype" | "redirect" | "snat" | "stp" | "vlan" => {
+                Keeps::Nothing
+            }
+            _ => Keeps::Unknown,
+        }
+    }
+
+    fn resume(&mut self, number: u64) {
+        self.bucket.resume(number);
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

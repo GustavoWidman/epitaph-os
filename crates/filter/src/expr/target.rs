@@ -8,7 +8,7 @@ use net::{
     wire::{icmp, protocol},
 };
 
-use super::{need, Build, Expression, Kind, Place};
+use super::{need, Build, Expression, Keeps, Kind, Place};
 use crate::{
     conntrack::{
         nat::{flag, End, Range},
@@ -135,6 +135,10 @@ impl Expression for Masquerade {
         "masq"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         if self.flags != 0 {
             out.be32(Self::FLAGS, self.flags);
@@ -182,6 +186,10 @@ impl Redirect {
 impl Expression for Redirect {
     fn name(&self) -> &'static str {
         "redir"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
@@ -284,6 +292,10 @@ impl Expression for Nat {
         "nat"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be32(Self::KIND, (self.end == End::Destination).into());
         out.be32(Self::FAMILY, self.family.into());
@@ -373,6 +385,10 @@ impl Reject {
 impl Expression for Reject {
     fn name(&self) -> &'static str {
         "reject"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

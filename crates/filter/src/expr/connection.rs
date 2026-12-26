@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use abi::Errno;
 use net::netlink::AttributeWriter;
 
-use super::{need, Build, Expression};
+use super::{need, Build, Expression, Keeps};
 use crate::{
     conntrack::zone::{Template, Zone},
     context::{family, Context, State, Track},
@@ -245,6 +245,10 @@ impl Expression for Ct {
         "ct"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         let register = match self.sets {
             true => Self::SOURCE,
@@ -296,6 +300,10 @@ impl Notrack {
 impl Expression for Notrack {
     fn name(&self) -> &'static str {
         Notrack::NAME
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, _: &mut AttributeWriter, _: &Table, _: bool) {}

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use abi::Errno;
 use net::netlink::AttributeWriter;
 
-use super::{need, Build, Expression, Op, Use};
+use super::{need, Build, Expression, Keeps, Op, Use};
 use crate::{
     conntrack::List,
     context::{Context, State},
@@ -93,6 +93,10 @@ impl Expression for Counted {
         "counter"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, reset: bool) {
         self.0.write(out, reset);
     }
@@ -127,6 +131,14 @@ impl Bucket {
                 (full - now <= size).then_some(full)
             })
             .is_ok()
+    }
+
+    pub fn keeps(&self) -> Keeps {
+        Keeps::Number(self.full.load(Relaxed))
+    }
+
+    pub fn resume(&mut self, full: u64) {
+        self.full = AtomicU64::new(full);
     }
 }
 
@@ -213,6 +225,14 @@ impl Expression for Limit {
         "limit"
     }
 
+    fn keeps(&self) -> Keeps {
+        self.bucket.keeps()
+    }
+
+    fn resume(&mut self, number: u64) {
+        self.bucket.resume(number);
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be64(Self::RATE, self.rate);
         out.be64(Self::UNIT, self.unit);
@@ -271,6 +291,14 @@ impl Quota {
 impl Expression for Quota {
     fn name(&self) -> &'static str {
         "quota"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Number(self.used.load(Relaxed))
+    }
+
+    fn resume(&mut self, number: u64) {
+        self.used = AtomicU64::new(number);
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, reset: bool) {
@@ -358,6 +386,10 @@ impl Expression for Connections {
         "connlimit"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Unknown
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be32(Self::COUNT, self.most);
         out.be32(Self::FLAGS, self.inverted.into());
@@ -411,6 +443,22 @@ impl Last {
 impl Expression for Last {
     fn name(&self) -> &'static str {
         "last"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Number(self.at.load(Relaxed))
+    }
+
+    fn resume(&mut self, number: u64) {
+        self.at = AtomicU64::new(number);
+    }
+
+    /// Without how long ago the last packet was, which grows: the time of it
+    /// says that as well.
+    fn record(&self, out: &mut AttributeWriter, _: &Table) {
+        let before = self.before.filter(|_| self.at.load(Relaxed) == 0);
+        out.be32(Self::SET, before.is_some().into());
+        out.be64(Self::MILLISECONDS, before.unwrap_or(0));
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
@@ -480,6 +528,10 @@ impl ObjectRef {
 impl Expression for ObjectRef {
     fn name(&self) -> &'static str {
         "objref"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, table: &Table, _: bool) {

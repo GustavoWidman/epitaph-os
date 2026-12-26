@@ -91,11 +91,36 @@ pub mod need {
     pub const GROUPS: u32 = 8;
 }
 
+/// What an expression has besides its attributes, which a
+/// [record](crate::record) has to tell the next kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    /// Its attributes say everything, or they say how it finds the rest.
+    Nothing,
+    /// A number that packets change or that no program sees, as
+    /// [`Expression::resume`] takes it. A time is one since the machine
+    /// started, in nanoseconds: the next kernel counts on.
+    Number(u64),
+    /// Something that no record has a form for.
+    Unknown,
+}
+
 pub trait Expression: Send + Sync {
     fn name(&self) -> &'static str;
+    /// What a person knows it by.
+    fn title(&self) -> &'static str {
+        self.name()
+    }
+    fn keeps(&self) -> Keeps;
+    /// Goes on with the number that one like it kept.
+    fn resume(&mut self, _number: u64) {}
     /// Writes the attributes. `reset` makes counters zero once they are
     /// written.
     fn write(&self, out: &mut AttributeWriter, table: &Table, reset: bool);
+    /// Writes the attributes for a record, the same whenever it does.
+    fn record(&self, out: &mut AttributeWriter, table: &Table) {
+        self.write(out, table, false);
+    }
     /// Runs on a packet. [`Verdict::Continue`] goes on with the next
     /// expression.
     fn run(&self, registers: &mut Registers, context: &mut Context, table: &Table) -> Verdict;

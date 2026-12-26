@@ -10,7 +10,7 @@ use super::Info;
 use crate::{
     context::{Context, Hook, Origin},
     data::{Registers, Verdict},
-    expr::{Build, Expression, Place},
+    expr::{Build, Expression, Keeps, Place},
     recent::{flag, List, Question},
     ruleset::Table,
     wire::Result,
@@ -90,6 +90,14 @@ fn ttl(context: &Context) -> u8 {
 impl Expression for Rule {
     fn name(&self) -> &'static str {
         "match"
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.known.name
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

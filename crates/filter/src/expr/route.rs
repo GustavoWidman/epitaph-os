@@ -5,7 +5,7 @@ use core::net::IpAddr;
 use abi::Errno;
 use net::{netlink::AttributeWriter, wire::protocol};
 
-use super::{Build, Expression, Place};
+use super::{Build, Expression, Keeps, Place};
 use crate::{
     context::{Context, Hook, Query},
     data::{Reg, Registers, Verdict},
@@ -73,6 +73,10 @@ pub fn segment_size(context: &Context) -> u16 {
 impl Expression for Rt {
     fn name(&self) -> &'static str {
         "rt"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
@@ -296,6 +300,10 @@ impl Expression for Fib {
         "fib"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be32(Self::DESTINATION, self.reg.raw());
         out.be32(Self::RESULT, self.result);
@@ -376,6 +384,10 @@ impl Socket {
 impl Expression for Socket {
     fn name(&self) -> &'static str {
         "socket"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

@@ -22,7 +22,7 @@ use crate::{
     },
     context::{family, Context, Reject},
     data::{Registers, Verdict},
-    expr::{need, target, Build, Expression, Notrack, Place},
+    expr::{need, target, Build, Expression, Keeps, Notrack, Place},
     log,
     ruleset::Table,
     wire::{Attrs, Result},
@@ -104,8 +104,8 @@ pub static KNOWN: &[Known] = &[
 ];
 
 pub struct Target {
-    info: Info,
-    v6: bool,
+    pub(super) info: Info,
+    pub(super) v6: bool,
 }
 
 impl Target {
@@ -307,6 +307,19 @@ fn ended(passes: bool) -> Verdict {
 impl Expression for Target {
     fn name(&self) -> &'static str {
         "target"
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.known.name
+    }
+
+    fn keeps(&self) -> Keeps {
+        match self.info.known.name {
+            "CHECKSUM" | "CONNMARK" | "CT" | "DNAT" | "DSCP" | "LOG" | "MARK" | "MASQUERADE"
+            | "NETMAP" | "NFLOG" | "NOTRACK" | "REDIRECT" | "REJECT" | "SNAT" | "TCPMSS"
+            | "TOS" => Keeps::Nothing,
+            _ => Keeps::Unknown,
+        }
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

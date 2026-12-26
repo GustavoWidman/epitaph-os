@@ -3,7 +3,7 @@
 use abi::Errno;
 use net::{netlink::AttributeWriter, wire::ethernet::Mac};
 
-use super::{Build, Expression, Op};
+use super::{Build, Expression, Keeps, Op};
 use crate::{
     context::{Context, Hook, Id, Origin},
     data::{Reg, Registers, Verdict},
@@ -290,6 +290,10 @@ impl Meta {
 impl Expression for Meta {
     fn name(&self) -> &'static str {
         "meta"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

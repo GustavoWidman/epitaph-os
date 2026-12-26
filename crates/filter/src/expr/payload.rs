@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use abi::Errno;
 use net::{netlink::AttributeWriter, wire::protocol};
 
-use super::{need_length, Build, Expression, Op};
+use super::{need_length, Build, Expression, Keeps, Op};
 use crate::{
     context::{fix, Context},
     data::{Reg, Registers, Verdict},
@@ -175,6 +175,10 @@ impl Expression for Payload {
         "payload"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be32(DESTINATION, self.reg.raw());
         out.be32(BASE, self.base as u32);
@@ -260,6 +264,10 @@ impl Write {
 impl Expression for Write {
     fn name(&self) -> &'static str {
         "payload"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
