@@ -6,7 +6,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
-    parts::{self, Line, LogReader, Messages, Node, To, UnixSocket, Written},
+    parts::{self, GroupOpening, Line, LogReader, Messages, Node, To, UnixSocket, Written},
     section::Section,
     Error, Record, Why,
 };
@@ -137,6 +137,12 @@ impl Needs<'_> {
             reader
                 .and_then(|reader| reader.go_on_at(left))
                 .map_err(of(LogReader::NAME))?;
+        }
+        for left in &record.group_openings {
+            files
+                .get(left.file)
+                .and_then(|file| written::go_on_with(&file, left, record))
+                .map_err(of(GroupOpening::NAME))?;
         }
         let socket = |number| self.behind.unix.get(number);
         let file = |number| files.get(number);

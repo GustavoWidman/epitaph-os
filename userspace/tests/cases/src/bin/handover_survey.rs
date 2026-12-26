@@ -708,8 +708,8 @@ fn look_at_watches() {
     fs::remove_file(path).unwrap();
 }
 
-/// Openings of files that the kernel writes, which the next one cannot go on
-/// with.
+/// Openings of files that the kernel writes. The next one cannot go on with
+/// some.
 fn look_at_written() {
     let sees = |pid: u32, file: &File, wanted: Option<&str>| {
         let start = format!("descriptor {} leads to ", file.as_raw_fd());
@@ -727,7 +727,7 @@ fn look_at_written() {
     let trigger = must(options.read(true).write(true).open(PRESSURE), PRESSURE);
     sees(own, &trigger, None);
     must((&trigger).write_all(b"some 150000 1000000\0"), PRESSURE);
-    sees(own, &trigger, Some("/proc/pressure/cpu, with a trigger"));
+    sees(own, &trigger, None);
 
     let (here, there) = turns();
     let pid = sys::spawn(|| {

@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Descriptor, Interests, Line, Node, To, Unread},
+    parts::{self, Descriptor, GroupOpening, Interests, Line, Node, To, Unread},
     Record, Why,
 };
 use vfs::{FdTable, OpenFile};
@@ -22,7 +22,7 @@ use crate::{
     fs::{
         autofs,
         places::Places,
-        written::{self, Written},
+        written::{self, OfGroup, Written},
     },
     inet::tcp::{self, TcpSocket},
     inotify::Inotify,
@@ -343,6 +343,14 @@ fn leave_written(
     for text in left.reading.unread.chunks(Unread::MOST) {
         let text = bytes_of(text)?;
         push(&mut record.unread, Unread { file, text })?;
+    }
+    if let Some(OfGroup { peak, trigger }) = left.of_group {
+        let opening = GroupOpening {
+            file,
+            peak,
+            trigger,
+        };
+        push(&mut record.group_openings, opening)?;
     }
     Ok(parts::Written {
         node,

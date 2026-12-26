@@ -11,15 +11,20 @@ use alloc::{
 use core::{
     mem,
     ops::Bound,
+    ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use abi::Errno;
-use cgroup::{Id, ROOT};
+use cgroup::{cpu::Group as _, Id, ROOT};
 use cred::{Capability, Cred};
-use handover::parts::GroupPressure;
+use handover::{
+    parts::{GroupPressure, PressureTrigger},
+    Record, Why,
+};
 use pressure::{
     Averages, Kept, Line, Resource, State, States, Threshold, Totals, Trigger, Watch, PERIOD,
+    STALLS,
 };
 use spin::Once;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, SleepyMutex};
@@ -27,7 +32,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, SleepyMutex};
 use crate::{
     fs::{
         text::Text,
-        written::{Left, Written},
+        written::{Left, OfGroup, Written},
     },
     mm::asked,
     percpu,
@@ -452,15 +457,153 @@ pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
     file.ops_as::<Opened>().map(|it| it as _)
 }
 
+/// Has `file` go on with its trigger. `record` has what the triggers of the
+/// group look at.
+pub fn go_on_with(
+    file: &OpenFile,
+    left: &PressureTrigger,
+    record: &Record,
+) -> core::result::Result<(), Why> {
+    let opened = file.ops_as::<Opened>();
+    let opened = opened.ok_or(Why::Value("a file without a trigger"))?;
+    let id = opened
+        .monitor
+        .group
+        .as_ref()
+        .map_or(ROOT, |group| group.id());
+    let groups = &record.control_groups;
+    let at = groups.binary_search_by_key(&id, |group| group.number);
+    let times = at
+        .ok()
+        .and_then(|at| groups[at].pressure.as_ref()?.fast_times);
+    opened.go_on_with(left, times)
+}
+
+impl Opened {
+    /// The one that somebody set through it.
+    fn trigger(&self) -> Option<PressureTrigger> {
+        if !self.installed.load(Ordering::Acquire) {
+            return None;
+        }
+        let data = self.monitor.data.lock();
+        let is_own = |of: &&Registration| ptr::eq(of.signal.as_ptr(), Arc::as_ptr(&self.signal));
+        let Registration { trigger, fast, .. } = data.triggers.iter().find(is_own)?;
+        let Trigger {
+            limit:
+                Threshold {
+                    state,
+                    threshold,
+                    window,
+                },
+            start,
+            initial,
+            previous,
+            seen,
+            last_growth,
+            allowed,
+            pending,
+        } = *trigger;
+        Some(PressureTrigger {
+            state: state as u32,
+            threshold,
+            window,
+            is_fast: *fast,
+            start,
+            initial,
+            previous,
+            seen,
+            grown_at: last_growth,
+            allowed,
+            is_pending: pending,
+            has_news: self.signal.ready.load(Ordering::Acquire),
+        })
+    }
+
+    /// Goes on with the trigger `left`, which looks at `times` if it is one that
+    /// looks often. Nobody has set one through this since.
+    fn go_on_with(
+        &self,
+        left: &PressureTrigger,
+        times: Option<[u64; STALLS]>,
+    ) -> core::result::Result<(), Why> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let PressureTrigger {
+            state,
+            threshold,
+            window,
+            is_fast,
+            start,
+            initial,
+            previous,
+            seen,
+            grown_at,
+            allowed,
+            is_pending,
+            has_news,
+        } = *left;
+        let states = self.resource.states().into_iter();
+        let state = states.clone().find(|own| *own as u32 == state);
+        let limit = Threshold {
+            state: state.ok_or(Why::Value("a trigger for something else"))?,
+            threshold,
+            window,
+        };
+        let no_memory = |_| Why::NoMemory;
+        let mut data = self.monitor.data.lock();
+        let room = data.triggers.len() + 1;
+        asked::grow(&mut data.triggers, 1).map_err(no_memory)?;
+        asked::grow(&mut data.raised, room).map_err(no_memory)?;
+        if is_fast && data.fast.is_none() {
+            let times = times.ok_or(Why::Value("a trigger without the times of its group"))?;
+            let totals = Totals::try_new(percpu::all().count());
+            let mut totals = totals.map_err(|_| Why::NoMemory)?;
+            let at = now();
+            let read = |cpu| source::read(self.monitor.group.as_deref(), cpu, at);
+            totals.go_on(times, read);
+            data.fast = Some(totals);
+        }
+        let lost = match &data.fast {
+            Some(fast) if is_fast => fast.time(limit.state),
+            _ => data.avg.time(limit.state),
+        };
+        data.triggers.push(Registration {
+            signal: Arc::downgrade(&self.signal),
+            trigger: Trigger {
+                limit,
+                start,
+                // The last kernel may have looked once more after it wrote down
+                // what the group had lost.
+                initial: initial.min(lost),
+                previous,
+                seen: seen.min(lost),
+                last_growth: grown_at,
+                allowed,
+                pending: is_pending,
+            },
+            fast: is_fast,
+        });
+        self.signal.ready.store(has_news, Ordering::Release);
+        self.installed.store(true, Ordering::Release);
+        // The sampler looks at once, which rearms the watch.
+        data.next = 0;
+        drop(data);
+        changed();
+        Ok(())
+    }
+}
+
 impl Written for Opened {
     fn why_not_left(&self) -> Option<&'static str> {
-        let is_set = self.installed.load(Ordering::Acquire);
-        is_set.then_some("with a trigger")
+        None
     }
 
     fn leave(&self) -> Result<Left> {
         Ok(Left {
             reading: self.text.leave()?,
+            of_group: self.trigger().map(|trigger| OfGroup {
+                peak: None,
+                trigger: Some(trigger),
+            }),
             ..Left::default()
         })
     }
