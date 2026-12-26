@@ -373,6 +373,15 @@ pub fn later_in_step() -> (Duration, Step) {
     (since_1970, Step::of(time, now, read))
 }
 
+/// Whole seconds since the Unix epoch. Every read of a file asks for them to
+/// see if its access time is a day old, so the counter is read as cheaply as
+/// for [`timestamp`]. A step of that may still be in the second before.
+#[inline]
+pub fn seconds() -> i64 {
+    let (params, ticks) = CURRENT.read_at(CurrentArch::timing);
+    wall_time(&params, ticks).as_secs() as i64
+}
+
 /// Time since the Unix epoch (CLOCK_REALTIME).
 pub fn realtime() -> Duration {
     let (params, ticks) = CURRENT.read();

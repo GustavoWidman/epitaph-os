@@ -34,6 +34,11 @@ pub trait Host: Send + Sync {
         self.now()
     }
 
+    /// Whole seconds of the wall clock, for what need not know more.
+    fn seconds(&self) -> i64 {
+        self.now().tv_sec
+    }
+
     /// A page for a write to fill, whose bytes are whatever its memory last
     /// held.
     fn page(&self) -> Result<Page> {
