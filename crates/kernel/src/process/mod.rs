@@ -489,7 +489,7 @@ struct State {
     tracer: Option<Weak<Process>>,
     /// The threads that have ended, but for the first, and that their
     /// tracer has yet to collect. The process is no zombie before that.
-    lingering: Vec<Pid>,
+    lingering: Row<Pid>,
     /// Every thread has ended.
     over: bool,
     /// `SIGKILL` came while it was ending already.
@@ -746,7 +746,7 @@ impl Process {
                 stops: 0,
                 last_stop: Signal::SIGSTOP,
                 tracer: None,
-                lingering: Vec::new(),
+                lingering: Row::new(),
                 over: false,
                 hurried: false,
                 randomized: false,
