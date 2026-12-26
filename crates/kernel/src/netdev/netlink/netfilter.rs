@@ -11,6 +11,7 @@ use filter::{
     ruleset::{self, run_batch, Ack, Ruleset},
     wire,
 };
+use handover::parts;
 use net::netlink::{messages, Header, Message, Writer};
 
 use super::{
@@ -58,9 +59,18 @@ fn groups(net: &Net) -> u64 {
 
 /// Says to the connections who listens, as the sockets of `net` changed.
 pub(super) fn groups_changed(net: &Net) {
-    // Bit `n - 1` is for group `n`, and the events have bit `n`.
-    let groups = (groups(net) << 1) as u32;
-    net.netfilter.space.listen(groups);
+    net.netfilter.space.listen(events_of(groups(net)));
+}
+
+/// Bit `n - 1` is for group `n`, and the events have bit `n`.
+fn events_of(groups: u64) -> u32 {
+    (groups << 1) as u32
+}
+
+/// The events of connections that some of the `sockets` of a record hear of.
+pub fn listening<'a>(sockets: impl Iterator<Item = &'a parts::NetlinkSocket>) -> u32 {
+    let of_filter = sockets.filter(|socket| socket.protocol == Protocol::Netfilter as u32);
+    events_of(of_filter.fold(0, |groups, socket| groups | socket.groups))
 }
 
 impl NetlinkSocket {

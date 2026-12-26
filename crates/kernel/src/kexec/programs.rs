@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Interface, Interfaces, Network, PacketFilter, Payer, Run, RunMarks},
+    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks},
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
 };
@@ -31,7 +31,9 @@ use super::{
 #[cfg(feature = "handover")]
 use crate::cmdline;
 use crate::{
-    cgroup, log,
+    cgroup,
+    inet::netfilter,
+    log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     netdev::config::record::routes::Paths,
     percpu,
@@ -244,9 +246,10 @@ impl Holding {
         self
     }
 
-    /// Adds the packet filter.
-    pub fn with_filter(mut self, filter: Vec<PacketFilter>) -> Self {
-        self.record.packet_filter = filter;
+    /// Adds the packet filter and the connections that it knows of.
+    pub fn with_filter(mut self, left: netfilter::record::Left) -> Self {
+        self.record.packet_filter = left.filter;
+        self.record.tracked_connections = left.connections;
         self
     }
 

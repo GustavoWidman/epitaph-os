@@ -63,7 +63,7 @@ use crate::{
         self,
         timer::{self, Expiry, TimerKey},
     },
-    sync::{Mutex, MutexGuard, Published},
+    sync::{IrqSpinLock, Mutex, MutexGuard, Published},
     time,
 };
 
@@ -131,6 +131,11 @@ pub struct Netfilter {
     pub recent: filter::recent::Lists,
     /// The timer that takes away what timed out runs.
     sweeping: AtomicBool,
+    /// Held while it does, and until it has told of that.
+    sweeper: IrqSpinLock<()>,
+    /// Another kernel is to go on, or this one has not all that the last one
+    /// left: see [`rest`].
+    rests: AtomicBool,
     /// The namespace went.
     ended: AtomicBool,
 }
@@ -239,11 +244,16 @@ struct Sweep {
 impl Expiry for Sweep {
     fn expire(self: Arc<Self>, _: TimerKey) {
         let filter = &self.net.netfilter;
-        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
-        filter.space.sweep(now(), turn as usize);
-        filter.ruleset().sweep(now());
-        filter.ipsets.sweep(now(), turn as usize);
-        tell(&self.net);
+        {
+            let _sweeper = filter.sweeper.lock();
+            if !filter.rests.load(Ordering::Acquire) {
+                let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+                filter.space.sweep(now(), turn as usize);
+                filter.ruleset().sweep(now());
+                filter.ipsets.sweep(now(), turn as usize);
+                tell(&self.net);
+            }
+        }
         let is_idle = || {
             filter.active.load(Ordering::Relaxed) == 0
                 && filter.space.count() == 0
@@ -261,13 +271,34 @@ impl Expiry for Sweep {
     }
 }
 
-/// Tells who listens what became of connections.
+/// Has nothing change any more in the filter of a namespace without packets, once
+/// all who listen have heard of it. The next kernel has the same until its
+/// sockets and interfaces are what they were: nobody would hear what timed out
+/// meanwhile, and the connections by an address would seem to have lost it.
+pub fn rest(net: &Net) {
+    let filter = &net.netfilter;
+    filter.rests.store(true, Ordering::Release);
+    drop(filter.sweeper.lock());
+    deliver(net);
+}
+
+/// The end of a [`rest`]. Does what was left until then.
+pub fn go_on(net: &Net) {
+    net.netfilter.rests.store(false, Ordering::Release);
+    addresses_changed(net);
+    tell(net);
+}
+
+/// Tells who listens what became of connections, unless the filter rests.
 pub fn tell(net: &Net) {
-    let space = &net.netfilter.space;
-    if !space.has_events() {
-        return;
+    let filter = &net.netfilter;
+    if filter.space.has_events() && !filter.rests.load(Ordering::Acquire) {
+        deliver(net);
     }
-    for (event, message) in space.events() {
+}
+
+fn deliver(net: &Net) {
+    for (event, message) in net.netfilter.space.events() {
         netlink::filter_event(net, message, Event::group(event));
     }
 }
@@ -276,7 +307,7 @@ pub fn tell(net: &Net) {
 /// no longer has.
 pub fn addresses_changed(net: &Net) {
     let space = &net.netfilter.space;
-    if space.count() == 0 {
+    if space.count() == 0 || net.netfilter.rests.load(Ordering::Acquire) {
         return;
     }
     let config = net.config();

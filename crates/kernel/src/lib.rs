@@ -290,7 +290,7 @@ fn expect_what_was_left(record: &Record) {
         }
     }
     // No packet comes before the filter is whole, as no card is there.
-    if let Err(why) = inet::netfilter::record::go_on(&record.packet_filter) {
+    if let Err(why) = inet::netfilter::record::go_on(record) {
         fail(format_args!("cannot go on with the packet filter: {why}"));
     }
 }
