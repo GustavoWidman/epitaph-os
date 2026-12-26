@@ -56,8 +56,15 @@ fn named(record: &Record, number: u64) -> Result<&Group, &'static str> {
 /// Whether `number` is that of a group, or 0 for one that nobody remembers.
 pub fn is_there_or_forgotten(record: &Record, number: u64) -> Checked {
     match number {
+        0 => Ok(()),
+        number => is_there(record, number),
+    }
+}
+
+pub fn is_there(record: &Record, number: u64) -> Checked {
+    match number {
         // It is there without a section, as nobody can take it away.
-        0 | Group::ROOT => Ok(()),
+        Group::ROOT => Ok(()),
         number => named(record, number).map(drop),
     }
 }

@@ -146,6 +146,8 @@ fn check_file(record: &Record, file: &File) -> Checked {
             true => Err("a descriptor below 0"),
             false => Ok(()),
         },
+        To::BpfProgram(number) => super::bpf::is_program(record, *number),
+        To::BpfMap(number) => super::bpf::is_map(record, *number),
     }
 }
 
@@ -202,7 +204,9 @@ pub(super) fn is_node(record: &Record, number: u32) -> Checked {
         | To::TcpSocket(_)
         | To::UdpSocket(_)
         | To::Unix(_)
-        | To::Watcher(_) => Err("a file without a place"),
+        | To::Watcher(_)
+        | To::BpfProgram(_)
+        | To::BpfMap(_) => Err("a file without a place"),
     }
 }
 
@@ -221,7 +225,9 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::UdpSocket(_)
         | To::Unix(_)
         | To::Node(_)
-        | To::Written(_) => Err("a file that watches nothing"),
+        | To::Written(_)
+        | To::BpfProgram(_)
+        | To::BpfMap(_) => Err("a file that watches nothing"),
     }
 }
 
@@ -314,6 +320,8 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         | To::UdpSocket(_)
         | To::Unix(_)
         | To::Node(_)
-        | To::Watcher(_) => Err("a text of another file"),
+        | To::Watcher(_)
+        | To::BpfProgram(_)
+        | To::BpfMap(_) => Err("a text of another file"),
     }
 }

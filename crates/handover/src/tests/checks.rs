@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 26] = [
+    let of_a_program: [fn(&mut Record); 30] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -228,6 +228,10 @@ fn files_go_on_without_a_program() {
         |record| record.udp_sockets = sample::x86().udp_sockets,
         |record| record.datagrams = sample::x86().datagrams,
         |record| record.sent_datagrams = sample::x86().sent_datagrams,
+        |record| record.bpf_numbers = sample::x86().bpf_numbers,
+        |record| record.bpf_maps = sample::x86().bpf_maps,
+        |record| record.bpf_programs = sample::x86().bpf_programs,
+        |record| record.group_programs = sample::x86().group_programs,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -1866,6 +1870,7 @@ fn who_is_in_a_control_group_names_one() {
         record.control_groups.clear();
         record.group_files.clear();
         record.payers.clear();
+        record.group_programs.clear();
         for process in &mut record.processes {
             process.control_group = Group::ROOT;
         }
@@ -1877,6 +1882,108 @@ fn who_is_in_a_control_group_names_one() {
         }
     });
     assert_eq!(alone, "fits");
+}
+
+#[test]
+fn bpf_maps_and_programs_are_whole() {
+    const SIZE: &str = "BPF map: entries of another size";
+    const MAP: &str = "BPF map: no such map";
+    const ORDER: &str = "BPF programs of a control group: programs out of order";
+    const MANY: &str = "BPF programs of a control group: too many programs";
+    let cases: [(&str, Damage); 33] = [
+        ("BPF map: numbers out of order", |record| {
+            record.bpf_maps.swap(0, 1)
+        }),
+        ("BPF map: a name without an end", |record| {
+            record.bpf_maps[0].name = [b'x'; 16]
+        }),
+        (MAP, |record| record.bpf_maps[0].key = 8),
+        (MAP, |record| record.bpf_maps[0].value = 0),
+        (MAP, |record| record.bpf_maps[0].most_entries = 0),
+        (SIZE, |record| record.bpf_maps[0].most_entries = 1),
+        (SIZE, |record| record.bpf_maps[0].most_entries = 3),
+        (SIZE, |record| record.bpf_maps[0].value = 17),
+        ("fits", |record| record.bpf_maps[0].value = 16),
+        (MAP, |record| record.bpf_maps[1].key = 0),
+        (MAP, |record| record.bpf_maps[1].key = 513),
+        (MAP, |record| record.bpf_maps[1].value = 65_537),
+        (SIZE, |record| {
+            record.bpf_maps[1].entries.0.pop();
+        }),
+        (SIZE, |record| record.bpf_maps[1].most_entries = 1),
+        ("fits", |record| record.bpf_maps[1].most_entries = 3),
+        ("fits", |record| record.bpf_maps[1].entries.0.clear()),
+        (MAP, |record| record.bpf_maps[2].key = 4),
+        (MAP, |record| record.bpf_maps[2].key = 21),
+        (MAP, |record| record.bpf_maps[2].value = 65_537),
+        (SIZE, |record| record.bpf_maps[2].most_entries = 1),
+        ("BPF program: numbers out of order", |record| {
+            record.bpf_programs[1].number = 9
+        }),
+        ("BPF program: a name without an end", |record| {
+            record.bpf_programs[1].name = [b'x'; 16]
+        }),
+        ("BPF program: no such instructions", |record| {
+            record.bpf_programs[1].instructions.0.clear()
+        }),
+        ("BPF program: no such instructions", |record| {
+            record.bpf_programs[1].instructions.0.pop();
+        }),
+        ("BPF program: no such instructions", |record| {
+            record.bpf_programs[1].instructions.0 = vec![0; 8 * 65_537]
+        }),
+        ("BPF program: no such map", |record| {
+            record.bpf_maps.remove(0);
+        }),
+        (
+            "BPF programs of a control group: no such control group",
+            |record| record.group_programs[1].group = 6,
+        ),
+        (
+            "BPF programs of a control group: no such program",
+            |record| record.group_programs[1].programs[1] = 14,
+        ),
+        (MANY, |record| record.group_programs[0].programs.push(9)),
+        (MANY, |record| {
+            record.group_programs[1].programs = vec![9; 65]
+        }),
+        (
+            "BPF programs of a control group: no such revision",
+            |record| record.group_programs[2].revision = 0,
+        ),
+        (ORDER, |record| record.group_programs.swap(0, 1)),
+        (ORDER, |record| {
+            record.group_programs[2].hook = GroupHook::Sent
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+    let to = |to: fn() -> To| after(move |record| record.files[0].to = to());
+    assert_eq!(to(|| To::BpfMap(4)), "file: no such map");
+    assert_eq!(to(|| To::BpfProgram(10)), "file: no such program");
+}
+
+#[test]
+fn bpf_comes_with_the_last_numbers() {
+    let mut record = sample::x86();
+    record.bpf_numbers = None;
+    let (bytes, sum) = bytes_of(&record);
+    let why = read(&bytes, sum).unwrap_err();
+    assert_eq!(why.to_string(), "numbers of BPF: not there once");
+    record.bpf_maps.clear();
+    record.bpf_programs.clear();
+    let (bytes, sum) = bytes_of(&record);
+    assert_eq!(read(&bytes, sum), Ok(record));
+}
+
+#[test]
+fn a_section_has_room_for_as_much_of_a_map() {
+    let mut record = sample::x86();
+    record.bpf_maps[1].entries.0 = vec![1; BpfMap::MOST];
+    assert!(record.write(Whole::default()).is_ok());
+    record.bpf_maps[1].entries.0.push(1);
+    assert!(record.write(Whole::default()).is_err());
 }
 
 #[test]

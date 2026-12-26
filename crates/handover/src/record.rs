@@ -4,15 +4,16 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Datagrams, Descriptors,
-        DiskFilesystem, Epoll, EventFd, File, Gone, Group, GroupFile, GroupOpening, Groups,
-        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem,
-        Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem,
-        MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor,
-        Network, NextNumbers, Nexthop, Object, Owner, Payers, Pipe, Places, Process, ProcessTimer,
-        Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting, Space, TcpClosed,
-        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, UdpSocket, UnixSocket,
-        Unread, VariableFile, Waiting, Watches, X86Registers, READS,
+        Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, Clock, Credentials,
+        Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd, File, Gone, Group, GroupFile,
+        GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests, Interface,
+        InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
+        MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
+        MountedFilesystem, NamedFile, Neighbor, Network, NextNumbers, Nexthop, Object, Owner,
+        Payers, Pipe, Places, Process, ProcessTimer, Route, RouteRule, Routing, Run, Runs,
+        SentDatagram, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
+        TimedRoute, TimerFd, UdpSocket, UnixSocket, Unread, VariableFile, Waiting, Watches,
+        X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -30,6 +31,11 @@ pub struct Record {
     pub groups: Option<Groups>,
     pub control_groups: Vec<Group>,
     pub group_files: Vec<GroupFile>,
+    /// There if there are maps or programs.
+    pub bpf_numbers: Option<BpfNumbers>,
+    pub bpf_maps: Vec<BpfMap>,
+    pub bpf_programs: Vec<BpfProgram>,
+    pub group_programs: Vec<GroupPrograms>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
     /// There if there are any.
@@ -134,6 +140,10 @@ impl Record {
             groups: None,
             control_groups: Vec::new(),
             group_files: Vec::new(),
+            bpf_numbers: None,
+            bpf_maps: Vec::new(),
+            bpf_programs: Vec::new(),
+            group_programs: Vec::new(),
             network: None,
             all_interfaces: None,
             interfaces: Vec::new(),
@@ -223,6 +233,10 @@ impl Record {
         all(taker, self.groups.as_slice())?;
         all(taker, &self.control_groups)?;
         all(taker, &self.group_files)?;
+        all(taker, self.bpf_numbers.as_slice())?;
+        all(taker, &self.bpf_maps)?;
+        all(taker, &self.bpf_programs)?;
+        all(taker, &self.group_programs)?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
@@ -408,6 +422,10 @@ pub(crate) struct Parts {
     groups: Vec<Groups>,
     control_groups: Vec<Group>,
     group_files: Vec<GroupFile>,
+    bpf_numbers: Vec<BpfNumbers>,
+    bpf_maps: Vec<BpfMap>,
+    bpf_programs: Vec<BpfProgram>,
+    group_programs: Vec<GroupPrograms>,
     networks: Vec<Network>,
     all_interfaces: Vec<Interfaces>,
     interfaces: Vec<Interface>,
@@ -481,6 +499,10 @@ impl Parts {
             Groups::KIND => push(&mut self.groups, found),
             Group::KIND => push(&mut self.control_groups, found),
             GroupFile::KIND => push(&mut self.group_files, found),
+            BpfNumbers::KIND => push(&mut self.bpf_numbers, found),
+            BpfMap::KIND => push(&mut self.bpf_maps, found),
+            BpfProgram::KIND => push(&mut self.bpf_programs, found),
+            GroupPrograms::KIND => push(&mut self.group_programs, found),
             Network::KIND => push(&mut self.networks, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
             Interface::KIND => push(&mut self.interfaces, found),
@@ -552,6 +574,10 @@ impl Parts {
         let clock = one(self.clocks)?.ok_or(NOT_ONCE.of(Clock::NAME))?;
         let (log, network) = (one(self.logs)?, one(self.networks)?);
         let groups = one(self.groups)?;
+        let bpf_numbers = one(self.bpf_numbers)?;
+        if bpf_numbers.is_none() && !(self.bpf_maps.is_empty() && self.bpf_programs.is_empty()) {
+            return Err(NOT_ONCE.of(BpfNumbers::NAME));
+        }
         let all_interfaces = one(self.all_interfaces)?;
         let routing = one(self.routing)?;
         let next_numbers = one(self.next_numbers)?;
@@ -569,6 +595,10 @@ impl Parts {
             groups,
             control_groups: self.control_groups,
             group_files: self.group_files,
+            bpf_numbers,
+            bpf_maps: self.bpf_maps,
+            bpf_programs: self.bpf_programs,
+            group_programs: self.group_programs,
             network,
             all_interfaces,
             routing,
