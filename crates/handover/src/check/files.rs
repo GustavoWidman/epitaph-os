@@ -277,7 +277,11 @@ fn check_locks(record: &Record, locks: &Locks) -> Checked {
         exists(&record.descriptors, |at| at.number, number, "no such table")?;
     }
     let all = &locks.locks[..];
-    if all.iter().any(|lock| (lock.process == NOBODY) != is_own) {
+    let has_owner = |lock: &Lock| match locks.is_whole {
+        true => lock.process == NOBODY || lock.process > 0,
+        false => (lock.process == NOBODY) == is_own,
+    };
+    if !all.iter().all(has_owner) {
         return Err("a lock of another owner");
     }
     let covers_all = |lock: &Lock| lock.first == 0 && lock.last == LAST_BYTE;

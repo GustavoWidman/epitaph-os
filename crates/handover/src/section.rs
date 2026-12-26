@@ -24,7 +24,9 @@ pub(crate) const TOO_LONG: Why = Why::Value("longer than a section may be");
 pub trait Section: Field {
     const KIND: u32;
     const NAME: &'static str;
-    /// Goes up when the bytes change, and at no other time.
+    /// Goes up when the bytes change, or when they may say what a kernel that
+    /// reads the version before refuses or takes for something else. At no
+    /// other time.
     const VERSION: u16;
     /// The first version that [`Section::older`] reads, if it reads any.
     const OLDEST: u16 = Self::VERSION;

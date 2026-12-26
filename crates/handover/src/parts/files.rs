@@ -101,8 +101,9 @@ fields! {
         pub first: u64,
         pub last: u64,
         pub is_exclusive: bool,
-        /// The process that took it, which may have ended, or -1 for one of the
-        /// file's own.
+        /// The process that took it, which may have ended. It is -1 for one that
+        /// `fcntl` took for the open file, and for one of `flock` in version 1,
+        /// which did not say.
         pub process: i32,
     }
 

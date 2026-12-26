@@ -419,7 +419,8 @@ fn heard() -> Vec<Heard> {
     }]
 }
 
-/// The file's own, and what the first process has on a part of it.
+/// The file's own, by a process that has ended, and what the first process has
+/// on a part of it.
 fn locks() -> Vec<Locks> {
     let of = |descriptors, is_whole, locks| Locks {
         file: 20,
@@ -435,7 +436,7 @@ fn locks() -> Vec<Locks> {
     };
     const END: u64 = i64::MAX as u64;
     vec![
-        of(0, true, vec![lock(0, END, -1)]),
+        of(0, true, vec![lock(0, END, 7)]),
         of(1, false, vec![lock(0, 9, 1), lock(10, 99, 1)]),
         of(1, false, vec![lock(4096, END, 2)]),
     ]
