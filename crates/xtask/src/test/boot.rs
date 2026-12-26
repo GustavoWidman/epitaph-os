@@ -1093,10 +1093,11 @@ impl Session {
             let text = String::from_utf8_lossy(&console).replace('\r', "");
             let complete = text.rfind('\n').map_or(0, |end| end + 1);
             for line in text[parsed.min(complete)..complete].lines() {
-                if let (Some(suite), Some(record)) = (suite.as_mut(), protocol::parse(line)) {
-                    match record {
-                        Ok(record) => suite.apply(record),
-                        Err(err) => suite.errors.push(err),
+                if let Some(suite) = suite.as_mut() {
+                    match protocol::parse(line) {
+                        Some(Ok(record)) => suite.apply(record),
+                        Some(Err(err)) => suite.errors.push(err),
+                        None => suite.hear(line),
                     }
                 }
                 if fatal.is_none() && is_fatal(boot.kernel, line) && !driver.resets() {
