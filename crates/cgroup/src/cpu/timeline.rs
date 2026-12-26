@@ -5,8 +5,10 @@
 //! whoever is furthest behind had the least of what it is due. Positions are
 //! in nanoseconds of a task that weighs [`TASK_SHARES`] and may wrap.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use paged::Pieces;
 
 use super::{queue::Task, TASK_SHARES};
 
@@ -133,7 +135,7 @@ impl<T> Entry<T> {
 /// The tasks that wait on a timeline: a binary heap, in which no entry goes
 /// before the one at half its place.
 pub(super) struct Waiting<T> {
-    entries: Vec<Entry<T>>,
+    entries: Pieces<Entry<T>>,
     /// How many have come so far.
     came: u64,
 }
@@ -141,7 +143,7 @@ pub(super) struct Waiting<T> {
 impl<T: Task> Waiting<T> {
     pub(super) const fn new() -> Waiting<T> {
         Waiting {
-            entries: Vec::new(),
+            entries: Pieces::new(),
             came: 0,
         }
     }
@@ -152,7 +154,7 @@ impl<T: Task> Waiting<T> {
 
     /// The position of the one furthest behind.
     pub(super) fn first(&self) -> Option<u64> {
-        self.entries.first().map(|entry| entry.position)
+        self.entries.get(0).map(|entry| entry.position)
     }
 
     pub(super) fn push(&mut self, task: Arc<T>) {
@@ -172,8 +174,8 @@ impl<T: Task> Waiting<T> {
     /// The tasks with their places, in no order but that the last ones are
     /// not next.
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = (usize, &T)> {
-        let entries = self.entries.iter().enumerate();
-        entries.map(|(place, entry)| (place, &*entry.task))
+        let places = 0..self.entries.len();
+        places.map(|place| (place, &*self.entries[place].task))
     }
 
     /// Takes the task at `place`.

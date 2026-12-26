@@ -11,13 +11,10 @@
 //! Tasks that give way are next only when their group has nothing else to
 //! run, or has kept them waiting for long.
 
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use paged::{Pieces, Row};
 
 use super::{
     timeline::{behind, distance, foremost, resume, Standing, Waiting},
@@ -110,7 +107,7 @@ struct Node<G, T> {
     /// The group's own tasks that wait.
     tasks: Waiting<T>,
     /// Those of them that give way to the others.
-    idlers: VecDeque<Arc<T>>,
+    idlers: Row<Arc<T>>,
     /// Since when others went before those.
     passed_over: Option<u64>,
     /// How many tasks here and below wait or run, and what they weigh.
@@ -129,7 +126,7 @@ struct Node<G, T> {
     counted: u64,
     below_counted: u64,
     /// The groups directly below with waiting tasks.
-    below: Vec<usize>,
+    below: Row<usize>,
     /// Where the group is among those it competes with.
     position: u64,
     /// The number of the timeline here.
@@ -145,7 +142,7 @@ impl<G, T: Task> Node<G, T> {
             above,
             depth,
             tasks: Waiting::new(),
-            idlers: VecDeque::new(),
+            idlers: Row::new(),
             passed_over: None,
             count: 0,
             weight: 0,
@@ -155,7 +152,7 @@ impl<G, T: Task> Node<G, T> {
             busy_at: 0,
             counted: 0,
             below_counted: 0,
-            below: Vec::new(),
+            below: Row::new(),
             position: 0,
             timeline,
             floor: 0,
@@ -189,12 +186,12 @@ static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1 << 32);
 /// which group a task is in, the same each time, with `None` for the root.
 pub struct RunQueue<G, T> {
     top: Node<G, T>,
-    groups: Vec<Option<Node<G, T>>>,
+    groups: Pieces<Option<Node<G, T>>>,
     /// Which of those are nobody's.
-    free: Vec<usize>,
+    free: Pieces<usize>,
     places: BTreeMap<Id, usize>,
     /// The groups with busy tasks, in no order.
-    busy: Vec<usize>,
+    busy: Pieces<usize>,
     /// How many of those were counted anew, and how many were looked through
     /// for a task to move.
     counted: usize,
@@ -206,10 +203,10 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     pub const fn new(number: u32) -> RunQueue<G, T> {
         RunQueue {
             top: Node::new(None, None, 0, number as u64),
-            groups: Vec::new(),
-            free: Vec::new(),
+            groups: Pieces::new(),
+            free: Pieces::new(),
             places: BTreeMap::new(),
-            busy: Vec::new(),
+            busy: Pieces::new(),
             counted: 0,
             looked: 0,
         }
@@ -257,7 +254,8 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// call itself for them.
     #[cold]
     fn make_places(&mut self, group: &Arc<G>) -> At {
-        let mut new = vec![group];
+        let mut new = Pieces::new();
+        new.push(group);
         let mut at = None;
         while let Some(above) = new[new.len() - 1].above() {
             if let Some(&known) = self.places.get(&above.id()) {
@@ -266,7 +264,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             }
             new.push(above);
         }
-        for group in new.into_iter().rev() {
+        while let Some(group) = new.pop() {
             at = Some(self.make_place(group, at));
         }
         at
@@ -411,7 +409,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             };
             at = node.above;
             if first {
-                self.node_mut(at).below.push(here);
+                self.node_mut(at).below.push_back(here);
             }
         }
     }
@@ -438,7 +436,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     fn furthest_behind(&self, at: At) -> Option<(u64, At)> {
         let node = self.node(at);
         let mut found = node.tasks.first().map(|position| (position, None));
-        for &below in &node.below {
+        for &below in node.below.iter() {
             let position = self.node(Some(below)).position;
             if found.is_none_or(|(first, _)| behind(position, first)) {
                 found = Some((position, Some(below)));
@@ -574,8 +572,8 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         let task = match found.map(|(place, _)| place) {
             Some(place) => node.tasks.take(place),
             None => {
-                let place = node.idlers.iter().rposition(|task| fits(task))?;
-                node.idlers.remove(place)?
+                let behind = node.idlers.iter().rev().position(|task| fits(task))?;
+                node.idlers.remove(node.idlers.len() - 1 - behind)?
             }
         };
         Some(self.taken(at, task))
@@ -598,7 +596,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
 
     /// A waiting task that `is`, which stays in the queue.
     pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
-        let mut left = Vec::new();
+        let mut left = Pieces::new();
         let mut node = &self.top;
         loop {
             let own = node.tasks.iter().map(|(_, task)| task);
@@ -607,9 +605,10 @@ impl<G: Group, T: Task> RunQueue<G, T> {
                 return Some(found);
             }
             // A line of groups with one below each takes no memory.
-            let next = match node.below.split_first() {
-                Some((&first, others)) => {
-                    left.extend_from_slice(others);
+            let mut below = node.below.iter();
+            let next = match below.next() {
+                Some(&first) => {
+                    below.for_each(|&other| left.push(other));
                     first
                 }
                 None => left.pop()?,
