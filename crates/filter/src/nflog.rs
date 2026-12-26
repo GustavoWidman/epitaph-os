@@ -106,6 +106,12 @@ impl<Socket> Groups<Socket> {
         Ok(Answer::Done)
     }
 
+    /// Whether a group is bound by `socket`.
+    pub fn is_bound(&self, socket: &Socket) -> bool {
+        let is_it = |listener: &Listener<Socket>| core::ptr::eq(listener.socket.as_ptr(), socket);
+        self.0.lock().values().any(is_it)
+    }
+
     /// Releases every group bound by a socket.
     pub fn closed(&self, socket: &Socket) {
         self.0

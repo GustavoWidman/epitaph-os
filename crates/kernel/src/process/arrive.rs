@@ -54,7 +54,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     namespace::Namespaces,
-    netdev::{config::record::routes, packet},
+    netdev::{config::record::routes, netlink, packet},
     percpu::{self, CpuSet},
     pidfd::record::Targets,
     sched::{self, Task},
@@ -226,6 +226,11 @@ impl Entered {
         }
         udp::record::go_on(record, &self.waiting.udp_sockets.0);
         icmp::record::go_on(record, &self.waiting.raw_sockets.0);
+        // The last, as those who listen need not hear of all this.
+        let of_netlink = &self.waiting.netlink_sockets.0;
+        if let Err(why) = netlink::record::go_on(record, of_netlink) {
+            crate::fail(format_args!("cannot go on with netlink: {why:?}"));
+        }
     }
 }
 
@@ -324,7 +329,7 @@ pub fn all(
     let processes = processes(record, &credentials, &handlers, &terminals, &mut making)
         .map_err(of("process"))?;
     let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
-    let behind = files::Behind::of(record, &targets)?;
+    let behind = files::Behind::of(record, &targets, &credentials)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,

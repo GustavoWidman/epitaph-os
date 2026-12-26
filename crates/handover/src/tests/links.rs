@@ -1,16 +1,15 @@
-//! Sockets of the link layer for the samples, and what the checks say of
-//! others.
+//! Sockets of the link layer and of netlink for the samples, and what the
+//! checks say of others.
 
 use alloc::{
     string::{String, ToString},
     vec,
-    vec::Vec,
 };
 
 use super::sample;
 use crate::{
     parts::*,
-    section::{Section, MOST_BYTES},
+    section::MOST_BYTES,
     waiting::Writer,
     wire::{Field, Output},
     Costs, Record,
@@ -94,6 +93,62 @@ pub fn add(record: &mut Record) {
     writer.add(b"a frame and it").unwrap();
 }
 
+/// Gives `record` a socket of netlink with two messages, one of which another
+/// program sent.
+pub fn add_netlink(record: &mut Record) {
+    let options = socket(record).options;
+    record.netlink_sockets = vec![NetlinkSocket {
+        number: 1,
+        file: Nameless {
+            inode: 87,
+            user: 0,
+            group: 0,
+            mode: 0o777,
+        },
+        is_raw: true,
+        protocol: 15,
+        opener: record.credentials[0].number,
+        port: 1 << 31,
+        groups: 0b11,
+        peer: Some(NetlinkPeer { port: 7, group: 64 }),
+        options,
+        tells_groups: true,
+        fails_senders: false,
+        hides_losses: true,
+        has_short_answers: false,
+        explains_errors: true,
+        is_strict: false,
+        room: 32_768,
+        is_congested: true,
+        error: 105,
+        last_event: 4000,
+        waiting: 8,
+    }];
+    let sender = Sender {
+        process: record.processes[0].serial,
+        user: 1000,
+        group: 100,
+    };
+    let message = |len, port, sender| NetlinkMessage {
+        len,
+        group: 2,
+        port,
+        sender,
+    };
+    record.notices = vec![Notices {
+        socket: Holder::netlink(1),
+        notices: vec![message(5, 0, None), message(3, 9, Some(sender))],
+    }];
+    record.files.push(File {
+        number: record.files.len() as u32 + 1,
+        flags: 0o2,
+        notice: None,
+        to: To::NetlinkSocket(1),
+    });
+    let mut writer = Writer::new(&mut record.waiting, Holder::netlink(1));
+    writer.add(b"links---").unwrap();
+}
+
 fn after(change: impl FnOnce(&mut Record)) -> String {
     let mut record = sample::x86();
     change(&mut record);
@@ -155,7 +210,8 @@ fn frames_are_those_of_a_socket() {
             record.frames.push(Frames { socket, frames });
         }),
         ("file: not one file for each socket", |record| {
-            record.files.last_mut().unwrap().to = To::PacketSocket(2)
+            let of_it = |file: &&mut File| file.to == To::PacketSocket(1);
+            record.files.iter_mut().find(of_it).unwrap().to = To::PacketSocket(2)
         }),
         ("fits", |record| {
             record.socket_filters[1].socket = Holder::packet(1)
@@ -166,24 +222,122 @@ fn frames_are_those_of_a_socket() {
     }
 }
 
+#[test]
+fn a_netlink_socket_fits_itself() {
+    let cases: [(&str, Damage<NetlinkSocket>); 7] = [
+        ("netlink socket: no such error", |one| one.error = 4096),
+        ("netlink socket: one that nobody opened", |one| {
+            one.opener = 0
+        }),
+        ("netlink socket: no such credentials", |one| one.opener = 99),
+        ("netlink socket: no such group", |one| {
+            one.peer = Some(NetlinkPeer { port: 0, group: 65 })
+        }),
+        ("fits", |one| one.peer = None),
+        ("fits", |one| (one.port, one.groups) = (0, 0)),
+        ("waiting bytes: a part out of place", |one| one.waiting = 9),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        let said = after(|record| change(&mut record.netlink_sockets[0]));
+        assert_eq!(said, wanted, "case {at}");
+    }
+}
+
+#[test]
+fn messages_are_those_of_a_socket() {
+    /// Another socket with the port of the first one.
+    fn double(record: &mut Record, protocol: u32) {
+        let first = &record.netlink_sockets[0];
+        let other = NetlinkSocket {
+            number: 2,
+            protocol,
+            waiting: 0,
+            ..first.clone()
+        };
+        record.netlink_sockets.push(other);
+        record.files.push(File {
+            number: record.files.len() as u32 + 1,
+            flags: 0o2,
+            notice: None,
+            to: To::NetlinkSocket(2),
+        });
+    }
+    let order = "netlink messages: messages out of order";
+    let bytes = "waiting bytes: not the bytes of the messages";
+    let cases: [(&str, Damage<Record>); 11] = [
+        (bytes, |record| record.notices.clear()),
+        ("netlink socket: numbers out of order", |record| {
+            double(record, 0);
+            record.netlink_sockets.swap(0, 1)
+        }),
+        (order, |record| record.notices[0].notices.clear()),
+        ("netlink messages: no such socket", |record| {
+            record.notices[0].socket = Holder::netlink(2)
+        }),
+        ("netlink messages: one that takes no messages", |record| {
+            record.notices[0].socket = Holder::packet(1)
+        }),
+        ("fits", |record| {
+            let notices = record.notices[0].notices.split_off(1);
+            let socket = Holder::netlink(1);
+            record.notices.push(Notices { socket, notices });
+        }),
+        ("netlink messages: a sender whom nobody knows", |record| {
+            let sender = record.notices[0].notices[1].sender.as_mut();
+            sender.unwrap().process = record.machine.next_serial
+        }),
+        ("file: not one file for each socket", |record| {
+            let of_it = |file: &&mut File| file.to == To::NetlinkSocket(1);
+            record.files.iter_mut().find(of_it).unwrap().to = To::NetlinkSocket(2)
+        }),
+        ("netlink socket: two at one port", |record| {
+            double(record, 15)
+        }),
+        ("fits", |record| double(record, 0)),
+        ("fits", |record| {
+            let last = record.socket_filters.last_mut().unwrap();
+            last.socket = Holder::netlink(1)
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "case {at}");
+    }
+}
+
 /// However many of its values each has, a section takes that many.
 #[test]
 fn a_section_has_room_for_the_most() {
-    let all = Frames {
+    let is_full = |section: &dyn Fn(&mut Output), most: usize| {
+        let mut body = Output::default();
+        section(&mut body);
+        body.len() <= MOST_BYTES && body.len() + body.len() / most > MOST_BYTES
+    };
+    let frames = Frames {
         socket: Holder::packet(1),
         frames: vec![frame(0, Some([0; 2])); Frames::MOST],
     };
-    let mut body = Output::default();
-    all.put(&mut body).unwrap();
-    assert!(body.len() <= MOST_BYTES);
-    assert!(body.len() + body.len() / Frames::MOST > MOST_BYTES);
-    assert_eq!(Frames::NAME, "frames");
+    assert!(is_full(&|body| frames.put(body).unwrap(), Frames::MOST));
+    let notice = NetlinkMessage {
+        len: 0,
+        group: 0,
+        port: 0,
+        sender: Some(Sender {
+            process: 0,
+            user: 0,
+            group: 0,
+        }),
+    };
+    let notices = Notices {
+        socket: Holder::netlink(1),
+        notices: vec![notice; Notices::MOST],
+    };
+    assert!(is_full(&|body| notices.put(body).unwrap(), Notices::MOST));
 }
 
 #[test]
 fn sockets_count() {
     let record = sample::x86();
     let count = record.bytes_to_go_on(&Costs::of(|costs| costs.link_socket = 1));
-    let sockets: Vec<_> = record.packet_sockets.iter().collect();
-    assert_eq!(count, sockets.len() as u64);
+    let sockets = record.packet_sockets.len() + record.netlink_sockets.len();
+    assert_eq!(count, sockets as u64);
 }

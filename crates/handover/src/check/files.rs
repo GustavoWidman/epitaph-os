@@ -140,7 +140,11 @@ fn check_file(record: &Record, file: &File) -> Checked {
         // Whoever has it is looked for with the serial numbers.
         To::PidFd(_) => Ok(()),
         // Each has one file, which is looked for with the sockets.
-        To::Unix(_) | To::UdpSocket(_) | To::RawSocket(_) | To::PacketSocket(_) => Ok(()),
+        To::Unix(_)
+        | To::UdpSocket(_)
+        | To::RawSocket(_)
+        | To::PacketSocket(_)
+        | To::NetlinkSocket(_) => Ok(()),
         To::Node(node) => check_node(record, node),
         To::Written(written) => {
             // It goes by who opened it.
@@ -204,7 +208,7 @@ fn check_node(record: &Record, node: &Node) -> Checked {
 }
 
 /// `number` may be 0, for none.
-fn has_credentials(record: &Record, number: u32) -> Checked {
+pub(super) fn has_credentials(record: &Record, number: u32) -> Checked {
     match number {
         0 => Ok(()),
         _ => exists(&record.credentials, |at| at.number, number, NO_CREDENTIALS),
@@ -249,6 +253,7 @@ pub(super) fn is_node(record: &Record, number: u32) -> Checked {
         | To::UdpSocket(_)
         | To::RawSocket(_)
         | To::PacketSocket(_)
+        | To::NetlinkSocket(_)
         | To::Unix(_)
         | To::Watcher(_)
         | To::BpfProgram(_)
@@ -271,6 +276,7 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::UdpSocket(_)
         | To::RawSocket(_)
         | To::PacketSocket(_)
+        | To::NetlinkSocket(_)
         | To::Unix(_)
         | To::Node(_)
         | To::Written(_)
@@ -369,6 +375,7 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         | To::UdpSocket(_)
         | To::RawSocket(_)
         | To::PacketSocket(_)
+        | To::NetlinkSocket(_)
         | To::Unix(_)
         | To::Node(_)
         | To::Watcher(_)

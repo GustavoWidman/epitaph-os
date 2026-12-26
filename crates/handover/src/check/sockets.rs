@@ -38,6 +38,10 @@ impl Record {
         each(&self.messages, |some| {
             let mut senders = some.messages.iter().flat_map(|message| &message.sender);
             senders.try_for_each(|sender| is_known(sender.process))
+        })?;
+        each(&self.notices, |some| {
+            let mut senders = some.notices.iter().flat_map(|one| &one.sender);
+            senders.try_for_each(|sender| is_known(sender.process))
         })
     }
 

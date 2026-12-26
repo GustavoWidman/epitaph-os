@@ -35,7 +35,10 @@ use crate::{
     locks,
     log::kmsg::Kmsg,
     namespace::Namespaces,
-    netdev::packet::{self, PacketSocket},
+    netdev::{
+        netlink::NetlinkSocket,
+        packet::{self, PacketSocket},
+    },
     pidfd::record::Targets,
     pipe::Pipe,
     poll::Head,
@@ -309,6 +312,7 @@ impl Needs<'_> {
                 | To::UdpSocket(_)
                 | To::RawSocket(_)
                 | To::PacketSocket(_)
+                | To::NetlinkSocket(_)
                 | To::Unix(_)
                 | To::Watcher(_)
                 | To::BpfProgram(_)
@@ -353,6 +357,9 @@ impl Needs<'_> {
             To::RawSocket(number) => without_place(self.behind.raw_sockets.get(*number)?, flags),
             To::PacketSocket(number) => {
                 without_place(self.behind.packet_sockets.get(*number)?, flags)
+            }
+            To::NetlinkSocket(number) => {
+                without_place(self.behind.netlink_sockets.get(*number)?, flags)
             }
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
@@ -525,13 +532,18 @@ pub struct Behind {
     udp_sockets: Numbered<Arc<UdpSocket>>,
     raw_sockets: Numbered<Arc<RawSocket>>,
     packet_sockets: Numbered<Arc<PacketSocket>>,
+    netlink_sockets: Numbered<Arc<NetlinkSocket>>,
     epolls: Numbered<Arc<Epoll>>,
     unix: Numbered<Arc<unix::Socket>>,
     bpf: bpf::record::Arrived,
 }
 
 impl Behind {
-    pub fn of(record: &Record, targets: &Targets) -> Result<Self, Error> {
+    pub fn of(
+        record: &Record,
+        targets: &Targets,
+        credentials: &Numbered<Arc<Cred>>,
+    ) -> Result<Self, Error> {
         // A socket looks for the programs of its control group.
         let bpf = bpf::record::Arrived::of(record)?;
         let pipes = Numbered::of(
@@ -582,6 +594,14 @@ impl Behind {
             packet::record::enter(record, &made.0)?;
             Ok(made)
         });
+        let netlink_sockets = Numbered::of(
+            &record.netlink_sockets,
+            |left| left.number,
+            |left| {
+                let opener = credentials.get(left.opener)?;
+                NetlinkSocket::arrived(left, opener, record, targets)
+            },
+        );
         let epolls = Numbered::of(
             &record.epolls,
             |left| left.number,
@@ -592,6 +612,7 @@ impl Behind {
             udp_sockets: udp_sockets.map_err(of("udp socket"))?,
             raw_sockets: raw_sockets.map_err(of("raw socket"))?,
             packet_sockets: packet_sockets.map_err(of("packet socket"))?,
+            netlink_sockets: netlink_sockets.map_err(of("netlink socket"))?,
             pipes: pipes.map_err(of("pipe"))?,
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
@@ -608,6 +629,7 @@ impl Behind {
             udp_sockets: self.udp_sockets,
             raw_sockets: self.raw_sockets,
             packet_sockets: self.packet_sockets,
+            netlink_sockets: self.netlink_sockets,
         }
     }
 }
@@ -620,6 +642,7 @@ pub struct Waiting {
     pub udp_sockets: Numbered<Arc<UdpSocket>>,
     pub raw_sockets: Numbered<Arc<RawSocket>>,
     pub packet_sockets: Numbered<Arc<PacketSocket>>,
+    pub netlink_sockets: Numbered<Arc<NetlinkSocket>>,
 }
 
 /// The UNIX sockets, which lead to each other.

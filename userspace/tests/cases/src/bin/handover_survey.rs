@@ -70,6 +70,8 @@ const KEPT: [&str; 14] = [
     "anon_inode:bpf-prog",
     "anon_inode:bpf-map",
 ];
+/// What [`not_kept`] leads to.
+const NOT_KEPT: &str = "anon_inode:[fanotify]";
 const FILTERED: &str = "seccomp filters its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;
 const LOOP_CLR_FD: c_ulong = 0x4c01;
@@ -77,6 +79,13 @@ const LOOP_CTL_GET_FREE: c_ulong = 0x4c82;
 
 extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+}
+
+/// A file of a kind that has no place in a record.
+fn not_kept() -> OwnedFd {
+    let group = must(call(Sys::fanotify_init, [0, 0]), "fanotify_init");
+    // SAFETY: the call just made it, and nobody else has it.
+    unsafe { OwnedFd::from_raw_fd(group as i32) }
 }
 
 /// The lines about the process `pid`, without its number and name.
@@ -749,12 +758,8 @@ fn look_at_sockets() {
     look_for(&of_datagrams, &[&format!("{of_datagrams}{line}")]);
     drop(datagrams);
 
-    let netlink = netlink::open_of(netlink::NETLINK_ROUTE, 0);
-    let inode = fs::read_link(format!("/proc/self/fd/{}", netlink.as_raw_fd()));
-    let inode = inode.unwrap().into_os_string().into_string().unwrap();
-    send_files(&other, b".", &[&netlink]);
-    drop(netlink);
-    let line = format!("a file on its way through descriptor {number} leads to {inode}");
+    send_files(&other, b".", &[&not_kept()]);
+    let line = format!("a file on its way through descriptor {number} leads to {NOT_KEPT}");
     look_for(&on_way, &[&line]);
 
     let path = "/tmp/handover-survey-lock";
@@ -797,13 +802,12 @@ fn wait() {
 
 /// A process gets its lines, and a thread those in which it differs.
 fn look_at_threads() {
-    let socket = netlink::open_of(netlink::NETLINK_ROUTE, 0);
     // A program with many tests in it knows by its name which one it is.
     let own = std::env::args_os().next().unwrap();
     let mut child = Command::new("/proc/self/exe")
         .arg0(own)
         .arg("wait")
-        .stdin(socket)
+        .stdin(not_kept())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -813,13 +817,13 @@ fn look_at_threads() {
     let thread = format!(", thread {}", u32::from_ne_bytes(number));
     let (of_child, of_thread) = (lines(child.id()), lines_with(child.id(), &thread));
     let has = |lines: &[String], line: &str| lines.iter().any(|one| one.starts_with(line));
-    let on_socket = "descriptor 0 leads to socket:[";
+    let on_input = &format!("descriptor 0 leads to {NOT_KEPT}");
     let on_pipe = "descriptor 1 ";
-    if !has(&of_child, on_socket) || has(&of_child, on_pipe) || has(&of_child, FILTERED) {
+    if !has(&of_child, on_input) || has(&of_child, on_pipe) || has(&of_child, FILTERED) {
         fail(format!("of a child the survey says {of_child:?}"));
     }
     // The descriptors are those of the process.
-    if !has(&of_thread, FILTERED) || has(&of_thread, on_socket) {
+    if !has(&of_thread, FILTERED) || has(&of_thread, on_input) {
         fail(format!("of its thread the survey says {of_thread:?}"));
     }
     child.kill().unwrap();

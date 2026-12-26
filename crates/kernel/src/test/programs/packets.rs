@@ -1,15 +1,17 @@
 //! Packet sockets that go on: one with frames, a filter and all else that a
-//! program can set, and the one that sent them.
+//! program can set, and the one that sent them. And sockets of netlink, one with
+//! messages.
 
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::{
-    socket::{AF_PACKET, MSG_DONTWAIT},
+    socket::{AF_NETLINK, AF_PACKET, MSG_DONTWAIT, SOCK_DGRAM, SOCK_RAW},
     OpenFlags,
 };
 use bpf::{Instruction, Program};
+use cred::Cred;
 use handover::{
-    parts::{Holder, PacketMember, To},
+    parts::{Holder, NetlinkPeer, PacketMember, To},
     Record,
 };
 use net::Bytes;
@@ -22,6 +24,7 @@ use super::{
 use crate::{
     namespace::NetNs,
     netdev::{
+        netlink::{NetlinkSocket, Protocol},
         packet::{PacketSocket, SOL_PACKET},
         socket::LinkSocket,
         LOOPBACK,
@@ -49,6 +52,11 @@ const NO_KIND: u16 = 9;
 
 /// Adds the sockets to `files`.
 pub fn add(files: &FdTable) -> TestResult {
+    add_packet_sockets(files)?;
+    add_netlink(files)
+}
+
+fn add_packet_sockets(files: &FdTable) -> TestResult {
     let new = |protocol| {
         let made = PacketSocket::opened(true, protocol, USER, NetNs::INITIAL);
         let socket = made.map_err(|_| "no packet socket")?;
@@ -123,8 +131,83 @@ fn send(sender: &PacketSocket, len: usize) -> TestResult {
     sent.map_err(|_| "a frame is not sent")
 }
 
+/// The port and the group of the sockets for programs.
+const PORT: u32 = 4712;
+const GROUP: u32 = 7;
+const SOL_NETLINK: u32 = 270;
+const NETLINK_PKTINFO: u32 = 3;
+const NETLINK_EXT_ACK: u32 = 11;
+
+/// One that programs send to each other through, which nobody but this test does,
+/// with messages, and one that nobody has bound.
+fn add_netlink(files: &FdTable) -> TestResult {
+    let new = |kind, protocol| {
+        let opener = Arc::new(Cred::root());
+        let made = NetlinkSocket::opened(kind, protocol, opener, NetNs::INITIAL);
+        let socket = made.map_err(|_| "no socket of netlink")?;
+        add_file(files, socket.clone(), OpenFlags::O_RDWR)?;
+        Ok::<_, &str>(socket)
+    };
+    let (socket, _) = (
+        new(SOCK_RAW, Protocol::User)?,
+        new(SOCK_DGRAM, Protocol::Uevent)?,
+    );
+    let address = |port: u32| {
+        let family = (AF_NETLINK as u16).to_ne_bytes();
+        let groups = 1u32 << (GROUP - 1);
+        let words = [port.to_ne_bytes(), groups.to_ne_bytes()];
+        [&family[..], &[0; 2], &words.concat()].concat()
+    };
+    let bound = socket.bind(&address(PORT));
+    bound.map_err(|_| "a socket of netlink is not bound")?;
+    let connected = socket.connect(&address(PORT + 1));
+    connected.map_err(|_| "a socket of netlink has no peer")?;
+    for name in [NETLINK_PKTINFO, NETLINK_EXT_ACK] {
+        let set = socket.set_option(SOL_NETLINK, name, &1u32.to_ne_bytes());
+        set.map_err(|_| "a socket of netlink without an option")?;
+    }
+    for text in [&b"one"[..], b"", b"another"] {
+        socket.post(text.to_vec());
+    }
+    let first = socket.recv(9, MSG_DONTWAIT, true, &mut |bytes| Ok(bytes.len()));
+    check(first.is_ok_and(|got| got.copied == 3), "a message is lost")
+}
+
+fn netlink_is_in(record: &Record) -> TestResult {
+    let [socket, new] = &by_number(record, |to| match to {
+        To::NetlinkSocket(number) => record.netlink_sockets.get(*number as usize - 1),
+        _ => None,
+    })[..] else {
+        return Err("other sockets of netlink");
+    };
+    check(
+        (socket.port, socket.groups) == (PORT, 1 << (GROUP - 1)) && socket.is_raw,
+        "a socket of netlink at another place",
+    )?;
+    let peer = NetlinkPeer {
+        port: PORT + 1,
+        group: GROUP,
+    };
+    check(socket.peer.as_ref() == Some(&peer), "another peer")?;
+    check(
+        socket.tells_groups && socket.explains_errors && !socket.is_strict,
+        "other options of netlink",
+    )?;
+    let notices = record.notices_in(&Holder::netlink(socket.number));
+    let lens = notices.iter().flat_map(|some| &some.notices);
+    check(
+        lens.map(|one| one.len).eq([0, 7]) && socket.waiting == 7,
+        "other messages of netlink wait",
+    )?;
+    check(
+        (new.port, new.groups, new.is_raw) == (0, 0, false) && new.opener != 0,
+        "another new socket of netlink",
+    )
+}
+
 /// Whether `record` has what [`add`] made.
 pub fn are_in(record: &Record) -> TestResult {
+    netlink_is_in(record)?;
     let [receiver, sender] = &by_number(record, |to| match to {
         To::PacketSocket(number) => record.packet_sockets.get(*number as usize - 1),
         _ => None,
@@ -185,25 +268,34 @@ pub fn are_in(record: &Record) -> TestResult {
     )
 }
 
-/// Numbers the packet sockets of `record` in the order of its files, which are
-/// in theirs.
+/// Numbers these sockets of `record` in the order of its files, which are in
+/// theirs.
 pub fn put_in_order(record: &mut Record) {
-    let mut sockets = Order::default();
+    let (mut sockets, mut netlink) = <(Order, Order)>::default();
     for file in &mut record.files {
-        if let To::PacketSocket(number) = &mut file.to {
-            sockets.put(number);
+        match &mut file.to {
+            To::PacketSocket(number) => sockets.put(number),
+            To::NetlinkSocket(number) => netlink.put(number),
+            _ => {}
         }
     }
+    let own = record.netlink_sockets.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| netlink.put(number));
+    record.netlink_sockets.sort_by_key(|one| one.number);
     let own = record.packet_sockets.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| sockets.put(number));
     record.packet_sockets.sort_by_key(|one| one.number);
     let frames = record.frames.iter_mut().map(|some| &mut some.socket);
     let bytes = record.waiting.iter_mut().map(|part| &mut part.holder);
     let filters = record.socket_filters.iter_mut().map(|one| &mut one.socket);
-    for holder in frames.chain(bytes).chain(filters) {
+    let notices = record.notices.iter_mut().map(|some| &mut some.socket);
+    for holder in frames.chain(notices).chain(bytes).chain(filters) {
         if *holder == Holder::packet(holder.number) {
             sockets.put(&mut holder.number);
+        } else if *holder == Holder::netlink(holder.number) {
+            netlink.put(&mut holder.number);
         }
     }
     record.frames.sort_by_key(|some| some.socket.number);
+    record.notices.sort_by_key(|some| some.socket.number);
 }
