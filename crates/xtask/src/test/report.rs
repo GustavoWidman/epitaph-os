@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::catalog::Kernel;
+use super::handover::{self, Changes};
 use crate::platform::Target;
 use crate::utils::workspace_root;
 
@@ -27,6 +28,8 @@ pub(crate) struct Raw {
     pub(crate) reason: Option<String>,
     /// The last lines on the console while a test ran that failed.
     pub(crate) said: Vec<String>,
+    /// Only of a test under which kernels were to change.
+    pub(crate) changes: Option<Changes>,
 }
 
 impl Raw {
@@ -37,6 +40,7 @@ impl Raw {
             duration: Some(duration),
             reason: None,
             said: Vec::new(),
+            changes: None,
         }
     }
 
@@ -47,6 +51,7 @@ impl Raw {
             duration,
             reason: Some(reason),
             said: Vec::new(),
+            changes: None,
         }
     }
 }
@@ -60,6 +65,10 @@ pub(crate) enum Outcome {
     XPass,
     /// Failed on Linux, and passed in a second boot.
     Flaky,
+    /// Passed, but no other kernel could take over while it ran.
+    Refused,
+    /// Passed, and was over before another kernel could.
+    Short,
 }
 
 impl Outcome {
@@ -71,6 +80,8 @@ impl Outcome {
             Self::XFail => "xfail",
             Self::XPass => "XPASS",
             Self::Flaky => "flaky",
+            Self::Refused => "refused",
+            Self::Short => "short",
         }
     }
 
@@ -166,7 +177,7 @@ const NAME_WIDTH: usize = 36;
 
 pub(crate) fn line(entry: &Entry) -> String {
     let mut line = format!(
-        "{:<6} {:<7} {:<7} {:<5} {:<NAME_WIDTH$} {:>8}",
+        "{:<7} {:<7} {:<7} {:<5} {:<NAME_WIDTH$} {:>8}",
         entry.outcome.as_str(),
         entry.kernel.as_str(),
         entry.target.as_str(),
@@ -210,6 +221,7 @@ pub(crate) fn summary(entries: &[Entry], elapsed: Duration, boots: usize) -> Str
     });
     list("failures", Outcome::failed);
     out.push_str(&comparison(entries));
+    out.push_str(&handover::table(entries));
     let count = |outcome| entries.iter().filter(|e| e.outcome == outcome).count();
     let _ = write!(
         out,
@@ -222,6 +234,14 @@ pub(crate) fn summary(entries: &[Entry], elapsed: Duration, boots: usize) -> Str
         count(Outcome::XPass),
         elapsed.as_secs_f64(),
     );
+    if entries.iter().any(|entry| entry.raw.changes.is_some()) {
+        let _ = write!(
+            out,
+            "\n{} passed without another kernel, as none could take over, and {} were over before one could",
+            count(Outcome::Refused),
+            count(Outcome::Short),
+        );
+    }
     out
 }
 
@@ -358,6 +378,7 @@ mod tests {
             duration: None,
             reason: None,
             said: Vec::new(),
+            changes: None,
         };
         let outcome = |kernel, status| list.outcome(kernel, Target::X86_64, &raw(status));
         assert!(outcome(Kernel::Epitaph, Status::Fail) == Outcome::XFail);
@@ -398,6 +419,7 @@ mod tests {
                 duration: None,
                 reason: None,
                 said: vec![format!("why {name}")],
+                changes: None,
             },
             outcome,
             log: PathBuf::new(),

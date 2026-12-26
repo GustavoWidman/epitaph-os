@@ -268,7 +268,13 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         let log = log.with_extension(format!("{short}.log"));
         let name = name.to_string();
         let result = run(&ordinary, &work_dir.join(short), &log);
-        let result = result.and_then(|()| spares_leaving_stacks(&log));
+        let result = result.and_then(|()| {
+            let text =
+                fs::read(&log).map_err(|err| format!("failed to read {}: {err}", log.display()))?;
+            let text = String::from_utf8_lossy(&text);
+            starts_every_cpu(&text)?;
+            spares_leaving_stacks(&text)
+        });
         report.results.push(match result {
             Ok(()) => Raw::pass(name, start.elapsed()),
             Err(why) => Raw::fail(name, Some(start.elapsed()), why),
@@ -964,6 +970,10 @@ impl Session {
             .variant
             .rests
             .then(|| "epitaph.handover=rest".to_string());
+        let handover = boot
+            .variant
+            .handover
+            .map(|seed| format!("epitaph.handover=suite:{seed}"));
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
         // The services fixture is no NixOS system, which would have journal
@@ -982,6 +992,7 @@ impl Session {
             .chain(first)
             .chain(mounts)
             .chain(rests)
+            .chain(handover)
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");
@@ -1405,6 +1416,11 @@ impl Session {
             },
         });
         let stopped = stopped.and_then(|()| spares_interrupt_stacks(&output));
+        // A test of the kernel's own puts a CPU off, in a boot with one kernel.
+        let stopped = stopped.and_then(|()| match boot.variant.handover {
+            Some(_) => starts_every_cpu(&output),
+            None => Ok(()),
+        });
         let stopped = stopped.and_then(|()| match boot.variant.disks {
             Some(kind) => kind.check(work_dir, &output),
             None => Ok(()),
@@ -1571,12 +1587,25 @@ fn spares_interrupt_stacks(output: &str) -> Result<(), String> {
     }
 }
 
+/// Fails if a kernel had to do without one of the machine's CPUs: the tests
+/// may pass on fewer, but not for the machine that they are said to pass on.
+fn starts_every_cpu(output: &str) -> Result<(), String> {
+    let failure = |line: &str| {
+        let (_, failure) = line.split_once("Epitaph cpu ")?;
+        let (number, why) = failure.split_once(" failed ")?;
+        number.parse::<usize>().ok()?;
+        Some(format!("CPU {number} failed: {}", why.trim_end()))
+    };
+    match output.lines().find_map(failure) {
+        Some(failure) => Err(failure),
+        None => Ok(()),
+    }
+}
+
 /// Fails if a thread that started the next kernel came close to the end of its
 /// stack, by what the `log` of the boot says.
-fn spares_leaving_stacks(log: &Path) -> Result<(), String> {
-    let text = fs::read(log).map_err(|err| format!("failed to read {}: {err}", log.display()))?;
-    let text = String::from_utf8_lossy(&text);
-    match stacks::least_left(text.lines(), "leaving") {
+fn spares_leaving_stacks(log: &str) -> Result<(), String> {
+    match stacks::least_left(log.lines(), "leaving") {
         Some(left) if left < SPARE_LEAVING_STACK => Err(format!(
             "a thread that started the next kernel left {left} bytes of its stack"
         )),
@@ -1935,4 +1964,18 @@ fn last_line(text: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .map(|line| format!("; last line: {}", line.trim().replace('\x1e', "")))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_every_cpu;
+
+    #[test]
+    fn says_which_cpu_is_missing() {
+        let up = "[    0.1] Epitaph cpu 1 up hardware_id=0x1 clock_skew_ns=0\r\n";
+        assert_eq!(starts_every_cpu(up), Ok(()));
+        let failed = "[    1.2] Epitaph cpu 2 failed hardware_id=0x2: it did not start\r\n";
+        let why = "CPU 2 failed: hardware_id=0x2: it did not start";
+        assert_eq!(starts_every_cpu(&[up, failed].concat()), Err(why.into()));
+    }
 }
