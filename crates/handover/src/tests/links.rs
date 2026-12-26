@@ -247,9 +247,10 @@ fn a_netlink_socket_fits_itself() {
 fn messages_are_those_of_a_socket() {
     /// Another socket with the port of the first one.
     fn double(record: &mut Record, protocol: u32) {
+        let number = record.netlink_sockets.len() as u32 + 1;
         let first = &record.netlink_sockets[0];
         let other = NetlinkSocket {
-            number: 2,
+            number,
             protocol,
             waiting: 0,
             ..first.clone()
@@ -259,7 +260,7 @@ fn messages_are_those_of_a_socket() {
             number: record.files.len() as u32 + 1,
             flags: 0o2,
             notice: None,
-            to: To::NetlinkSocket(2),
+            to: To::NetlinkSocket(number),
         });
     }
     let order = "netlink messages: messages out of order";
@@ -267,12 +268,11 @@ fn messages_are_those_of_a_socket() {
     let cases: [(&str, Damage<Record>); 11] = [
         (bytes, |record| record.notices.clear()),
         ("netlink socket: numbers out of order", |record| {
-            double(record, 0);
             record.netlink_sockets.swap(0, 1)
         }),
         (order, |record| record.notices[0].notices.clear()),
         ("netlink messages: no such socket", |record| {
-            record.notices[0].socket = Holder::netlink(2)
+            record.notices[0].socket = Holder::netlink(9)
         }),
         ("netlink messages: one that takes no messages", |record| {
             record.notices[0].socket = Holder::packet(1)

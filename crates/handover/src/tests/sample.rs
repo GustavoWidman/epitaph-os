@@ -2001,6 +2001,7 @@ fn machine_and_program() -> Record {
         packet_sockets: Vec::new(),
         frames: Vec::new(),
         netlink_sockets: Vec::new(),
+        packet_filter: Vec::new(),
         notices: Vec::new(),
         epolls: vec![
             Epoll { number: 1, user: 0 },
@@ -2142,6 +2143,7 @@ fn with_sockets() -> Record {
     super::links::add(&mut record);
     super::links::add_netlink(&mut record);
     super::filters::add(&mut record);
+    super::netfilter::add(&mut record);
     record
 }
 

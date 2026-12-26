@@ -12,6 +12,7 @@
 mod filters;
 mod interfaces;
 mod links;
+mod netfilter;
 mod raw;
 mod routes;
 mod tcp;
@@ -22,6 +23,7 @@ use alloc::vec::Vec;
 pub use filters::*;
 pub use interfaces::*;
 pub use links::*;
+pub use netfilter::*;
 pub use raw::*;
 pub use routes::*;
 pub use tcp::*;
@@ -123,6 +125,7 @@ sections! {
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
     87 NetlinkSocket "netlink socket" version 1,
+    81 PacketFilter "packet filter" version 1,
     7 File "file" version 13,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,

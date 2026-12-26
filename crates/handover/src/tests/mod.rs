@@ -4,6 +4,7 @@ mod damage;
 mod examples;
 mod filters;
 mod links;
+mod netfilter;
 mod note;
 mod order;
 mod pages;
