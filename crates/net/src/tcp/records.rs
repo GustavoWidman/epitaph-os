@@ -1,9 +1,6 @@
 //! When each part of what is on its way was sent.
 
-use alloc::{
-    collections::{TryReserveError, VecDeque},
-    vec::Vec,
-};
+use alloc::{collections::VecDeque, vec::Vec};
 
 use super::seq::Seq;
 use crate::time::Instant;
@@ -39,13 +36,6 @@ impl Records {
 
     pub fn iter(&self) -> impl Iterator<Item = &Record> {
         self.first.iter().chain(&self.more)
-    }
-
-    pub fn to_vec(&self) -> Result<Vec<Record>, TryReserveError> {
-        let mut records = Vec::new();
-        records.try_reserve_exact(self.len())?;
-        records.extend(self.iter());
-        Ok(records)
     }
 
     pub fn len(&self) -> usize {

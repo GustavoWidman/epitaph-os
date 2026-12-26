@@ -6,7 +6,7 @@
 
 pub mod connection;
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{net::SocketAddr, sync::atomic::Ordering};
 
 use abi::Errno;
@@ -19,7 +19,7 @@ use handover::{
     Record, Why,
 };
 use net::{
-    tcp::{parts::Parts, State as TcpState},
+    tcp::{parts::Parts, Room, State as TcpState},
     Instant,
 };
 use vfs::SetAttr;
@@ -27,8 +27,8 @@ use vfs::SetAttr;
 pub(super) use self::connection::{clock, clock_again};
 use self::connection::{Around, Queues};
 use super::{
-    now, orphans::Orphan, table::Key, Choice, Connection, Listen, Options, Parent, Phase, State,
-    TcpSocket,
+    now, orphans::Orphan, table::Key, Choice, Connection, Listen, Locked, Options, Parent, Phase,
+    State, TcpSocket,
 };
 use crate::{
     cgroup::PacketFilters,
@@ -40,7 +40,7 @@ use crate::{
         Common, Family, Queue,
     },
     kexec::{
-        memory::{list_of, push},
+        memory::{ask, gather, list_of, push},
         programs::refused,
     },
     namespace::{Net, NetNs},
@@ -107,12 +107,12 @@ impl TcpSocket {
 
     /// The connections in its accept queue.
     pub fn accept_queue(&self) -> Result<Vec<Arc<Self>>, Errno> {
-        let state = self.state.lock();
-        let Phase::Listening(listen) = &state.phase else {
-            return Ok(Vec::new());
-        };
-        let mut queue = list_of(listen.queue.len())?;
-        queue.extend(listen.queue.iter().cloned());
+        let mut queue = Vec::new();
+        gather(&mut queue, |take| {
+            if let Phase::Listening(listen) = &self.state.lock().phase {
+                listen.queue.iter().for_each(take);
+            }
+        })?;
         Ok(queue)
     }
 
@@ -129,13 +129,14 @@ impl TcpSocket {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
-        match self.record_socket(number, places, numbers, &mut record.tcp_sockets)? {
-            Some((parts, around)) => leave(parts, around, record),
-            None => Ok(()),
-        }
+        let sockets = &mut record.tcp_sockets;
+        leave(
+            self.record_socket(number, places, numbers, sockets)?,
+            record,
+        )
     }
 
-    /// Adds the socket to `sockets`, and returns what it has of a connection.
+    /// Adds the socket to `sockets`, and returns its connection if it has one.
     #[inline(never)]
     fn record_socket(
         &self,
@@ -143,7 +144,7 @@ impl TcpSocket {
         places: &Places<Self>,
         numbers: &impl Numbers,
         sockets: &mut Vec<handover::parts::TcpSocket>,
-    ) -> Result<Option<(Box<Parts>, Around)>, Errno> {
+    ) -> Result<Vec<(Parts, Around)>, Errno> {
         let Self {
             family,
             state: _,
@@ -173,8 +174,13 @@ impl TcpSocket {
         };
         let group = self.state.lock().group.clone();
         let place = places.of(self);
-        // What came without segments is in the queue then.
-        let state = self.look();
+        let mut waiting = Vec::new();
+        for child in &self.accept_queue()? {
+            push(&mut waiting, numbers.number_of(child)?)?;
+        }
+        // From here on nothing may ask for memory, as interrupts wait for the
+        // lock: the timers of connections go on.
+        let (state, parts) = self.taken_apart()?;
         let State {
             groups,
             phase,
@@ -215,7 +221,7 @@ impl TcpSocket {
                 return Err(refused(&"a socket with something left of a connection"));
             }
             Phase::Idle => TcpLife::New,
-            Phase::Listening(listen) => TcpLife::Listens(listen.recorded(numbers)?),
+            Phase::Listening(listen) => TcpLife::Listens(listen.recorded(waiting)?),
         };
         let hold = match (port, place, state.address()) {
             (None, None, _) => None,
@@ -244,36 +250,53 @@ impl TcpSocket {
             }
             _ => return Err(refused(&"a socket that is not among those at its port")),
         };
-        let mut other_groups = list_of(groups.as_deref().map_or(0, <[u32]>::len))?;
-        other_groups.extend(groups.iter().flat_map(|groups| groups.iter()));
-        let connection = match phase {
-            Phase::Connected(connection) => {
-                let around = Around {
-                    socket: number,
-                    stage: state.stage(numbers)?,
-                    marks: state.marks(),
-                    found_at: hashed.map(ends),
-                };
-                let parts = connection.parts(now()).map_err(|_| Errno::ENOMEM)?;
-                Some((Box::new(parts), around))
-            }
-            Phase::Idle | Phase::Listening(_) => None,
+        let around = Around {
+            socket: number,
+            stage: state.stage(numbers)?,
+            marks: state.marks(),
+            found_at: hashed.map(ends),
         };
-        let socket = handover::parts::TcpSocket {
+        let groups = groups.clone();
+        let mut socket = handover::parts::TcpSocket {
             number,
             file,
             is_v6: *family == Family::V6,
             options: options.common.recorded(),
             own_options: options.recorded(),
-            groups: other_groups,
+            groups: Vec::new(),
             local: local.map(address),
             hold,
             has_chosen_port: *chosen,
             life,
             control_group: group.number(),
         };
+        drop(state);
+        let groups = groups.as_deref().unwrap_or_default();
+        socket.groups = list_of(groups.len())?;
+        socket.groups.extend_from_slice(groups);
         push(sockets, socket)?;
+        let mut connection = Vec::new();
+        if let Some(parts) = parts {
+            push(&mut connection, (parts, around))?;
+        }
         Ok(connection)
+    }
+
+    /// Its state, with what came without segments taken in, and the parts of its
+    /// connection as it is then.
+    fn taken_apart(&self) -> Result<(Locked<'_>, Option<Parts>), Errno> {
+        let mut room = Room::default();
+        loop {
+            let state = self.look();
+            let Phase::Connected(connection) = &state.phase else {
+                return Ok((state, None));
+            };
+            if let Some(parts) = connection.parts(now(), &mut room) {
+                return Ok((state, Some(parts)));
+            }
+            drop(state);
+            ask(|| room.grow())?;
+        }
     }
 
     /// The socket `left`, whose connection is `connection` if it has one, with
@@ -357,13 +380,13 @@ impl TcpSocket {
     }
 }
 
-/// Adds the connection that consists of `parts` to `record`, with its bytes.
+/// Adds the connections that consist of `parts` to `record`, with their bytes.
 /// The next kernel has to be able to make one of that, so this one does so
 /// first.
 ///
-/// A connection is large and the stack is not, so each step has it for itself
-/// alone.
-fn leave(parts: Box<Parts>, around: Around, record: &mut Record) -> Result<(), Errno> {
+/// A connection is large and the stack is not, so they are in a list, and each
+/// step has one for itself alone.
+fn leave(mut parts: Vec<(Parts, Around)>, record: &mut Record) -> Result<(), Errno> {
     let errno = |why| match why {
         Why::NoMemory => Errno::ENOMEM,
         why => refused(&handover::Error {
@@ -371,24 +394,32 @@ fn leave(parts: Box<Parts>, around: Around, record: &mut Record) -> Result<(), E
             why,
         }),
     };
-    let (socket, connections) = (around.socket, &mut record.tcp_connections);
-    let queues = add(parts, around, connections).map_err(errno)?;
-    let holder = handover::parts::Holder::connection(socket);
-    let mut writer = Writer::new(&mut record.waiting, holder);
-    for piece in queues.pieces() {
-        writer.add(piece.as_slice()).map_err(errno)?;
-        reschedule_if_needed();
+    let connections = &mut record.tcp_connections;
+    while let Some(queues) = add(&mut parts, connections).map_err(errno)? {
+        let left = connections.last().ok_or(Errno::EINVAL)?;
+        let holder = handover::parts::Holder::connection(left.socket);
+        let mut writer = Writer::new(&mut record.waiting, holder);
+        for piece in queues.pieces() {
+            writer.add(piece.as_slice()).map_err(errno)?;
+            reschedule_if_needed();
+        }
+        can_be_made(left, queues).map_err(errno)?;
     }
-    let left = connections.last().ok_or(Errno::EINVAL)?;
-    can_be_made(left, queues).map_err(errno)
+    Ok(())
 }
 
-/// Adds the connection to `all`, and returns its bytes.
+/// Adds the last connection of `parts` to `all`, and returns its bytes.
 #[inline(never)]
-fn add(parts: Box<Parts>, around: Around, all: &mut Vec<TcpConnection>) -> Result<Queues, Why> {
-    let (left, queues) = connection::recorded(*parts, around)?;
+fn add(
+    parts: &mut Vec<(Parts, Around)>,
+    all: &mut Vec<TcpConnection>,
+) -> Result<Option<Queues>, Why> {
+    let Some((parts, around)) = parts.pop() else {
+        return Ok(None);
+    };
+    let (left, queues) = connection::recorded(parts, around)?;
     push(all, left).map_err(|_| Why::NoMemory)?;
-    Ok(queues)
+    Ok(Some(queues))
 }
 
 #[inline(never)]
@@ -745,7 +776,8 @@ pub(super) fn rights_again(left: &PortRights, family: Family) -> (Rights, u32) {
 }
 
 impl Listen {
-    fn recorded(&self, numbers: &impl Numbers) -> Result<TcpListener, Errno> {
+    /// What it is, with the numbers of those in its queue, which are `waiting`.
+    fn recorded(&self, waiting: Vec<u32>) -> Result<TcpListener, Errno> {
         let Self {
             backlog,
             queue,
@@ -754,9 +786,8 @@ impl Listen {
             // It follows from the others.
             gate: _,
         } = self;
-        let mut waiting = list_of(queue.len())?;
-        for child in queue {
-            waiting.push(numbers.number_of(child)?);
+        if waiting.len() != queue.len() {
+            return Err(Errno::EAGAIN);
         }
         Ok(TcpListener {
             backlog: u32::try_from(*backlog).unwrap_or(u32::MAX),
