@@ -1,9 +1,10 @@
 //! What others do to a traced thread: attach to it, reach into it while it
 //! stands, let it go on, collect its end, and let go of it.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::{mem, sync::atomic::Ordering};
 
+use ::paged::Row;
 use abi::{ptrace::TraceOptions, Errno, Signal};
 use cred::Capability;
 
@@ -73,7 +74,7 @@ fn join(
     if thread.tid() == process.pid() {
         process.state.lock().tracer = Some(tracer);
     }
-    family.tracees.push(task.clone());
+    family.tracees.push_back(task.clone());
     Ok(true)
 }
 
@@ -402,14 +403,18 @@ pub(in crate::process) fn retire(task: &Arc<Task>) {
         if family.tracees.is_empty() {
             return;
         }
-        let (mine, others): (Vec<_>, Vec<_>) = mem::take(&mut family.tracees)
-            .into_iter()
-            .partition(|tracee| is_traced_by(thread_of(tracee), task));
-        family.tracees = others;
+        let mut all = mem::take(&mut family.tracees);
+        let mut mine = Row::new();
+        while let Some(tracee) = all.pop_front() {
+            match is_traced_by(thread_of(&tracee), task) {
+                true => mine.push_back(tracee),
+                false => family.tracees.push_back(tracee),
+            }
+        }
         mine
     };
-    for tracee in mine {
-        let thread = thread_of(&tracee);
+    for tracee in &mine {
+        let thread = thread_of(tracee);
         let process = thread.process();
         if thread.trace().has_option(TraceOptions::PTRACE_O_EXITKILL) {
             let kill = signal::info(Signal::SIGKILL, SI_KERNEL);
@@ -425,10 +430,10 @@ pub(in crate::process) fn retire(task: &Arc<Task>) {
                 },
                 _ => 0,
             };
-            let zombie = unlink_locked(&tracee, &mut state, signal);
+            let zombie = unlink_locked(tracee, &mut state, signal);
             (state.end, zombie)
         };
-        signal::wake(&tracee);
+        signal::wake(tracee);
         if zombie {
             exit::tell_parent(process);
         } else if thread.tid() != process.pid() && matches!(end, End::Gone(_)) {
@@ -519,8 +524,8 @@ pub(in crate::process) fn forget_leader(process: &Arc<Process>) {
             let thread = thread_of(task);
             Arc::ptr_eq(thread.process(), process) && thread.tid() == process.pid()
         };
-        if let Some(index) = family.tracees.iter().position(leads) {
-            let leader = family.tracees.swap_remove(index);
+        let place = family.tracees.iter().position(leads);
+        if let Some(leader) = place.and_then(|at| family.tracees.remove(at)) {
             unlink(&leader);
         }
     }

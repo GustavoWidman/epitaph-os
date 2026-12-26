@@ -58,10 +58,10 @@ use core::{
 };
 
 use ::cred::{Cred, UserNs};
-use ::sched::Parked;
 use abi::{Errno, KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
 use vfs::{FdTable, ForCall, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
+use ::{paged::Row, sched::Parked};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, forks, CloneArgs};
@@ -529,7 +529,7 @@ struct Family {
     children: Vec<Arc<Process>>,
     /// The threads that a thread of this process traces, with those that
     /// have ended and that it has yet to collect.
-    tracees: Vec<Arc<Task>>,
+    tracees: Row<Arc<Task>>,
     /// The process has ended and takes no more children.
     closed: bool,
 }
@@ -722,7 +722,7 @@ impl Process {
                 exit_signal,
                 parent_execs,
                 children: Vec::new(),
-                tracees: Vec::new(),
+                tracees: Row::new(),
                 closed: false,
             }),
             mother: IrqSpinLock::new(mother),
