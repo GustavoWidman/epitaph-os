@@ -10,7 +10,7 @@ use handover::{
     Bytes, Record, Why,
 };
 
-use super::{with, Event, Identity, Instance, Mark, Queue, State, BATCH, COOKIE, KEPT};
+use super::{with, Event, Identity, Instance, Mark, Queue, State, COOKIE, KEPT};
 use crate::{pause, propagation, FileSystem, Inode, NAME_MAX};
 
 /// A file with the filesystem that it is in.
@@ -19,6 +19,10 @@ pub type Watched = (Arc<dyn FileSystem>, Arc<dyn Inode>);
 /// Finds a file for [`Instance::take_watches`]: by the number of its filesystem
 /// in the record, and by its own there.
 pub type FileOf<'a> = dyn FnMut(u32, u64) -> Result<Watched, Why> + 'a;
+
+/// How many watches are read with the registry locked. They lie on the stack, of
+/// which a thread that starts another kernel has little.
+const AT_ONCE: usize = 16;
 
 impl Instance {
     /// Calls `visit` for each file that it watches, with its filesystem, in the
@@ -30,7 +34,7 @@ impl Instance {
     ) -> Result<(), E> {
         let mut last = Bound::Unbounded;
         loop {
-            let mut some = [const { None }; BATCH];
+            let mut some = [const { None }; AT_ONCE];
             with(|registry, _| {
                 let state = self.queue.state.lock();
                 let rest = state.watches.range((last, Bound::Unbounded));
@@ -41,7 +45,7 @@ impl Instance {
                     *place = Some((wd, mark.mask, filesystem, mark.inode.clone()));
                 }
             });
-            for (wd, mask, filesystem, inode) in some.into_iter().flatten() {
+            for (wd, mask, filesystem, inode) in some.iter_mut().filter_map(Option::take) {
                 last = Bound::Excluded(wd);
                 if let Some(filesystem) = filesystem.upgrade() {
                     visit(wd, mask, &filesystem, &inode)?;
