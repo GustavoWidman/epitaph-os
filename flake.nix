@@ -247,7 +247,13 @@
           pkgs.e2fsprogs
           pkgs.xz
         ];
-        scriptTestPackages = [ pkgs.shfmt pkgs.bash ];
+        scriptTestPackages = [
+          pkgs.shfmt
+          pkgs.bash
+          # What apps/run/run.sh takes, but for QEMU.
+          pkgs.curl
+          pkgs.zstd
+        ];
         lintPackages = [ pkgs.actionlint pkgs.shellcheck ];
         # The C compiler for the `abi` tests and the translator's test inputs.
         clangShellHook = ''
@@ -344,6 +350,9 @@
             shell = self.devShells.${system}.epitaph;
           };
         };
+
+        # Boots the latest release in QEMU.
+        apps.default = import ./apps/run { pkgs = nixpkgs.legacyPackages.${system}; };
 
         # What `cargo xtask test` and the lints need, and nothing that only a
         # person does.
