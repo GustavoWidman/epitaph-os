@@ -40,6 +40,8 @@ pub struct Log {
     /// important.
     status: u8,
     console_name: Option<String>,
+    /// Whether every process that could use the console has ended.
+    is_console_free: bool,
     /// Forwarding before the writer reports its policy, or without a writer.
     forward_console: bool,
     /// The least important priority that the console gets of others.
@@ -180,6 +182,7 @@ impl Log {
             console_name: std::fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
+            is_console_free: false,
             status: show_status(settings, command_line),
             forward_console: config.forward_console,
             console_level: config.max_level_console,
@@ -192,6 +195,12 @@ impl Log {
             buffer: vec![0; 256 << 10],
             pending: None,
         }
+    }
+
+    /// Has the console get messages whatever unit uses it by its state: a
+    /// forced shutdown ends the processes of units without a change of that.
+    pub fn free_console(&mut self) {
+        self.is_console_free = true;
     }
 
     /// The terminals that messages may wait for.
@@ -257,7 +266,7 @@ impl Log {
             };
             let status = if record.quiet { 0 } else { self.status };
             if entry.show_on_console(status, forward, || {
-                manager.uses_console(self.console_name.as_deref())
+                !self.is_console_free && manager.uses_console(self.console_name.as_deref())
             }) {
                 if entry.origin != Origin::Manager {
                     console.show(&entry.console_line(self.console_time));
