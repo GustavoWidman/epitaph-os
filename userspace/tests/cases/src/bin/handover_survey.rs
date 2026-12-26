@@ -14,6 +14,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use cases::{
+    aio::{Context, Iocb, POLL},
     autofs::mount_autofs,
     cputime::clock_of,
     fail,
@@ -493,6 +494,57 @@ fn look_at_sockets_of_gone() {
     }
 }
 
+/// A request may wait for a file, but not for the signals of a thread that has
+/// ended, and not with too many others.
+fn look_at_requests() {
+    /// How many of one context a record has room for.
+    const MOST: u32 = 32_766;
+    const TOO_MANY: &str = "a context of io_setup has too many requests that wait";
+    const LINE: &str = "a request of io_submit waits for the signals of a thread that has ended";
+    let own = std::process::id();
+    let context = Context::new(4);
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let signals = 1u64 << (sys::SIGUSR2 - 1);
+    let signals = call(Sys::signalfd4, [u64::MAX, &raw const signals as u64, 8, 0]);
+    let signals = must(signals, "signalfd4") as i32;
+    let poll = |file| Iocb {
+        buf: 1,
+        ..Iocb::new(POLL, file, 0)
+    };
+    let mut polls = [reader.as_raw_fd(), signals].map(poll);
+    let expect = |wanted: &[&str], when| {
+        let found = lines(own);
+        let found: Vec<_> = found
+            .iter()
+            .filter(|line| line.contains("io_s"))
+            .map(String::as_str)
+            .collect();
+        if found != wanted {
+            fail(format!("{when}: {found:?} and not {wanted:?}"));
+        }
+    };
+    must(context.submit(&mut polls), "io_submit");
+    expect(&[], "with requests that wait");
+    let from_another = || must(context.submit(&mut polls[1..]), "io_submit");
+    std::thread::scope(|scope| scope.spawn(from_another).join().unwrap());
+    expect(&[LINE], "with one of a thread that has ended");
+    must(context.destroy(), "io_destroy");
+    expect(&[], "once they are gone");
+    cases::supervise::close(signals);
+
+    let context = Context::new(MOST + 1);
+    let mut polls: Vec<_> = (0..=MOST).map(|_| poll(reader.as_raw_fd())).collect();
+    let (most, one_more) = polls.split_at_mut(MOST as usize);
+    let submitted = context.submit(most);
+    if submitted != Ok(MOST.into()) {
+        fail(format!("io_submit of {MOST} requests: {submitted:?}"));
+    }
+    expect(&[], "with as many as may wait");
+    must(context.submit(one_more), "io_submit");
+    expect(&[TOO_MANY], "with one more");
+    must(context.destroy(), "io_destroy");
+}
+
 /// What no process has for itself is told with the first one.
 fn look_at_machine() {
     let look_for = |line: &str| {
@@ -943,6 +995,7 @@ fn main() {
         look_at_machine();
         look_at_bpf();
         look_at_sockets_of_gone();
+        look_at_requests();
         look_at_network();
         look_at_disks();
         look_at_mounts();
