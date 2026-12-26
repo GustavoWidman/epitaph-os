@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """checked.py REPOSITORY COMMIT TREE: waits until `check` has passed for the
-tree of a commit of `main`, and fails if it does not.
+tree of a commit of `main` and prints the address of that run. It fails if the
+check does.
 
 A pull request that `main` has not moved away from is merged with the tree
 that its checks ran on, so there is mostly nothing to wait for. Otherwise the
-check of the commit on `main` has to pass.
+check of the commit on `main` has to pass. GitHub cancels that one if the next
+merge comes before it began. Then the release of the next merge looks for the
+version, and nothing is printed here.
 
 GitHub says which run had which tree. Anybody can have `check` run by opening
 a pull request, and give an artifact any name, so nothing that a run left
@@ -20,15 +23,25 @@ WORKFLOW = ".github/workflows/check.yml"
 LOOKS = 60
 
 
-def runs(repository, query):
-    path = f"repos/{repository}/actions/workflows/check.yml/runs?per_page=100&{query}"
+class Overtaken(Exception):
+    """The check was cancelled for that of a later commit of `main`."""
+
+
+def ask(repository, path):
     for wait in (15, 30, None):
-        answer = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+        answer = subprocess.run(
+            ["gh", "api", f"repos/{repository}/{path}"], capture_output=True, text=True
+        )
         if answer.returncode == 0:
-            return json.loads(answer.stdout)["workflow_runs"]
+            return json.loads(answer.stdout)
         if wait:
             time.sleep(wait)
-    raise SystemExit(f"GitHub does not tell the runs of check: {answer.stderr}")
+    raise SystemExit(f"GitHub does not answer {path}: {answer.stderr}")
+
+
+def runs(repository, query):
+    path = f"actions/workflows/check.yml/runs?per_page=100&{query}"
+    return ask(repository, path)["workflow_runs"]
 
 
 def passed(run, repository, tree):
@@ -53,6 +66,10 @@ def find(repository, commit, tree):
         if passed(run, repository, tree):
             return run
     if own and all(run["status"] == "completed" for run in own):
+        if all(run["conclusion"] == "cancelled" for run in own):
+            tip = ask(repository, "branches/main")["commit"]["sha"]
+            if tip != commit:
+                raise Overtaken(f"{tip} came before the check of {commit} began")
         ends = ", ".join(f"{run['html_url']} ({run['conclusion']})" for run in own)
         raise SystemExit(f"check has not passed for {commit}: {ends}")
     return None
@@ -60,8 +77,13 @@ def find(repository, commit, tree):
 
 def main(repository, commit, tree):
     for _ in range(LOOKS):
-        if run := find(repository, commit, tree):
-            print(f"{run['html_url']} passed for the tree {tree}")
+        try:
+            run = find(repository, commit, tree)
+        except Overtaken as why:
+            print(why, file=sys.stderr)
+            return
+        if run:
+            print(run["html_url"])
             return
         time.sleep(60)
     raise SystemExit(f"check has not ended for {commit}")

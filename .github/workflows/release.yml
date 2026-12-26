@@ -59,16 +59,22 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      run: ${{ steps.wait.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Wait for a run of check that passed
+        id: wait
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/checked.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')"
+        run: |
+          run=$(.github/scripts/checked.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')")
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
 
   package:
     name: Package for ${{ matrix.arch }}
     needs: checked
+    if: ${{ needs.checked.outputs.run != '' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
