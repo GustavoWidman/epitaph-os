@@ -7,6 +7,7 @@ use alloc::{
 };
 use core::sync::atomic::{fence, Ordering};
 
+use ::paged::Row;
 use abi::{KernelSigaction, Pod, SigactionFlags, Siginfo, Signal};
 use vfs::PollEvents;
 
@@ -197,7 +198,7 @@ impl Process {
             matches!(state.life, Life::Zombie(_)) && state.tracer.is_none()
         };
         let place = family.children.iter().position(ended)?;
-        Some(family.children.remove(place))
+        family.children.remove(place)
     }
 
     /// Makes `reaper` the parent, whose children end `alone` or do not. The
@@ -430,8 +431,9 @@ pub(super) fn end_info((pid, uid): (Pid, u32), signal: Signal, status: ExitStatu
     signal::info_child(signal, code, pid, uid, value)
 }
 
-/// How many orphans go to a new parent at once, which holds off interrupts.
-const ORPHANS_AT_ONCE: usize = 256;
+/// How many orphans go to a new parent at once, which holds off interrupts. What
+/// is left to do for each is noted meanwhile, in no more than a page.
+const ORPHANS_AT_ONCE: usize = 128;
 
 /// Sends `orphan` the signal it asked for at the end of its parent, `process`,
 /// as if the thread that is ending sent it, which it may have lost the right
@@ -452,11 +454,11 @@ fn warn(process: &Process, orphan: &Arc<Process>, death_signal: Signal) {
 /// Calls `end`, which ends `process`, along with the last of them. A new
 /// parent that is the old one of `process` finds that before them among its
 /// children, and so reaps it first.
-fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
+fn hand_on(process: &Process, orphans: &Row<Arc<Process>>, end: impl FnOnce()) {
     let ns = process.pid_ns();
-    let init = match orphans {
-        [] => None,
-        _ => ns.reaper().or_else(|| super::find(1)),
+    let init = match orphans.is_empty() {
+        true => None,
+        false => ns.reaper().or_else(|| super::find(1)),
     };
     let Some(init) = init else {
         return end();
@@ -472,8 +474,8 @@ fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
     };
     let mut reaper = nearest(process.parent());
     let mut end = Some(end);
-    let mut left = orphans;
-    while !left.is_empty() {
+    let mut left = orphans.iter().peekable();
+    while left.peek().is_some() {
         let mut ended = Vec::new();
         let mut warned = Vec::new();
         {
@@ -487,8 +489,7 @@ fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
                 reaper = nearest(reaper.parent());
                 continue;
             }
-            let (these, others) = left.split_at(left.len().min(ORPHANS_AT_ONCE));
-            for orphan in these {
+            for orphan in left.by_ref().take(ORPHANS_AT_ONCE) {
                 let (death_signal, status) = orphan.pass_on(&reaper, alone);
                 if death_signal != Signal(0) {
                     warned.push((orphan, death_signal));
@@ -496,12 +497,11 @@ fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
                 if let Some(status) = status {
                     ended.push((orphan, status));
                 }
-                family.children.push(orphan.clone());
+                family.children.push_back(orphan.clone());
             }
-            left = others;
             // The first process of a namespace keeps those that it has not
             // waited for, and `end` takes the lock of its family.
-            if left.is_empty() && reaper.pid != process.pid {
+            if left.peek().is_none() && reaper.pid != process.pid {
                 end.take().into_iter().for_each(|end| end());
             }
         }
