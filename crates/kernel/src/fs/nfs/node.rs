@@ -1,10 +1,15 @@
 //! The files of a server that the kernel knows: what it knows of each, and for
 //! how long that is taken for right.
 
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
-use core::any::Any;
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{any::Any, mem, ops::Range, sync::atomic::Ordering};
 
-use abi::{Errno, Timespec};
+use abi::{Errno, OpenFlags, Timespec};
 use cred::Cred;
 use nfs::{
     attr::{Attribute, Attributes, Bitmap, Kind, Owner, Time},
@@ -12,11 +17,21 @@ use nfs::{
     ops::{access, Listing, Operation, Verifier},
 };
 use vfs::{
-    Access, Dev, DirEntry, FileType, FileUsage, Inode, Metadata, Refresh, SetAttr, Shown, Tag,
+    ahead::Nearby, Access, Arrival, Cached, Dev, DirEntry, FileType, FileUsage, Inode, Metadata,
+    Page, Refresh, SetAttr, Shown, Tag, Watcher, WriteErrors,
 };
 
-use super::mount::{bytes_of, read_found, Export};
-use crate::{process, sync::SpinLock, time};
+use super::{
+    mount::{bytes_of, read_found, Export},
+    open::View,
+};
+use crate::{
+    block::pages::Lookup,
+    fs::served::{Data, Served, Sink, Unsaved},
+    process,
+    sync::SpinLock,
+    time,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -52,6 +67,8 @@ struct Rights {
     until: u64,
 }
 
+type Children = BTreeMap<Box<[u8]>, Child>;
+
 struct State {
     attributes: Attributes,
     /// How long they hold, on the clock of [`time::now`].
@@ -67,13 +84,20 @@ struct State {
 }
 
 pub struct Node {
+    this: Weak<Node>,
+    /// Its place in [`Export`].
+    number: u64,
     pub export: Arc<Export>,
     pub handle: Handle,
     file_type: FileType,
     state: SpinLock<State>,
-    children: SpinLock<BTreeMap<Box<[u8]>, Child>>,
+    children: SpinLock<Children>,
+    /// Of a regular file.
+    data: Option<Arc<Data>>,
     usage: FileUsage,
     tag: Tag,
+    /// The next one of those that go away together with a directory.
+    next_gone: SpinLock<Option<Arc<Node>>>,
 }
 
 fn now() -> u64 {
@@ -110,16 +134,20 @@ impl Node {
     /// `EIO` if the server did not even say what it is.
     pub fn new(
         export: &Arc<Export>,
+        number: u64,
         handle: &Handle,
         attributes: &Attributes,
     ) -> Result<Arc<Node>> {
         if !attributes.has.has(Attribute::TYPE) {
             return Err(Errno::EIO);
         }
-        let node = Arc::new(Node {
+        let file_type = file_type(attributes.kind);
+        let node = Arc::new_cyclic(|this| Node {
+            this: this.clone(),
+            number,
             export: export.clone(),
             handle: *handle,
-            file_type: file_type(attributes.kind),
+            file_type,
             state: SpinLock::new(State {
                 attributes: *attributes,
                 until: 0,
@@ -128,8 +156,10 @@ impl Node {
                 listing: Verifier::default(),
             }),
             children: SpinLock::new(BTreeMap::new()),
+            data: (file_type == FileType::Regular).then(Data::new),
             usage: FileUsage::default(),
             tag: Tag::default(),
+            next_gone: SpinLock::new(None),
         });
         node.take(attributes);
         Ok(node)
@@ -137,6 +167,10 @@ impl Node {
 
     fn is_dir(&self) -> bool {
         self.file_type == FileType::Directory
+    }
+
+    pub fn arc(&self) -> Result<Arc<Node>> {
+        self.this.upgrade().ok_or(Errno::EIO)
     }
 
     /// Takes what the server just said of the file. It holds the longer the
@@ -151,15 +185,44 @@ impl Node {
             true => (u64::from(ages.least), u64::from(ages.most)),
             false => (0, 0),
         };
-        let mut state = self.state.lock();
-        let is_same = state.age != 0 && state.attributes.change == new.change;
-        let age = match is_same {
-            true => state.age.saturating_mul(2),
-            false => least * SECOND,
+        let old = {
+            let mut state = self.state.lock();
+            let is_same = state.age != 0 && state.attributes.change == new.change;
+            let age = match is_same {
+                true => state.age.saturating_mul(2),
+                false => least * SECOND,
+            };
+            state.age = age.min(most * SECOND);
+            state.until = now().saturating_add(state.age);
+            mem::replace(&mut state.attributes, *new)
         };
-        state.age = age.min(most * SECOND);
-        state.until = now().saturating_add(state.age);
-        state.attributes = *new;
+        if old.change != new.change {
+            self.follow(&old, new);
+        }
+    }
+
+    /// Drops the pages of `old`, now that the file is `new`.
+    fn follow(&self, old: &Attributes, new: &Attributes) {
+        let Some((data, node)) = self.data.as_ref().zip(self.this.upgrade()) else {
+            return;
+        };
+        if data.pages.is_empty() {
+            return;
+        }
+        if new.size < old.size {
+            node.cut(new.size);
+        }
+        node.drop_pages(0..u64::MAX);
+    }
+
+    /// The file ended at `end` for a read that was asked for at `change`.
+    pub fn ends_at(&self, end: u64, change: u64) {
+        let mut state = self.state.lock();
+        if state.attributes.change == change && end < state.attributes.size {
+            state.attributes.size = end;
+            // Something else about it changed as well.
+            state.until = 0;
+        }
     }
 
     fn is_fresh(&self) -> bool {
@@ -167,12 +230,12 @@ impl Node {
         state.age != 0 && now() < state.until
     }
 
-    fn change(&self) -> u64 {
+    pub fn change(&self) -> u64 {
         self.state.lock().attributes.change
     }
 
     /// Asks for the attributes.
-    fn update(&self) -> Result<()> {
+    pub fn update(&self) -> Result<()> {
         let new = self.export.ask(
             &process::cred(),
             |compound| {
@@ -188,7 +251,7 @@ impl Node {
         Ok(())
     }
 
-    fn freshen(&self) -> Result<()> {
+    pub fn freshen(&self) -> Result<()> {
         match self.is_fresh() {
             true => Ok(()),
             false => self.update(),
@@ -378,9 +441,84 @@ impl Node {
     }
 }
 
+impl Node {
+    /// Has the children of a directory go away, and theirs, without a call for
+    /// each level: a server has them as deep as it likes.
+    fn bury(mut children: Children) {
+        let mut gone: Option<Arc<Node>> = None;
+        loop {
+            while let Some((_, child)) = children.pop_first() {
+                let Some(node) = child.node else { continue };
+                if node.is_dir() && Arc::strong_count(&node) == 1 {
+                    // Whoever finds it meanwhile finds a directory whose names
+                    // are forgotten, which does no harm.
+                    let next = gone.take();
+                    *node.next_gone.lock() = next;
+                    gone = Some(node);
+                }
+            }
+            let Some(node) = gone.take() else { return };
+            gone = node.next_gone.lock().take();
+            children = node.take_children();
+        }
+    }
+
+    fn take_children(&self) -> Children {
+        mem::take(&mut *self.children.lock())
+    }
+
+    /// Forgets the names in the directory.
+    pub fn forget_names(&self) {
+        Node::bury(self.take_children());
+    }
+}
+
 impl Drop for Node {
     fn drop(&mut self) {
-        self.export.forget(&self.handle);
+        self.forget_names();
+        if let Some(data) = &self.data {
+            data.forget();
+        }
+        self.export.forget(self.number, &self.handle);
+    }
+}
+
+impl Served for Node {
+    type Open = View;
+
+    fn contents(&self) -> Option<&Arc<Data>> {
+        self.data.as_ref()
+    }
+
+    fn data(&self) -> Result<&Arc<Data>> {
+        match &self.data {
+            Some(data) => Ok(data),
+            None if self.is_dir() => Err(Errno::EISDIR),
+            None => Err(Errno::EINVAL),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.state.lock().attributes.size
+    }
+
+    fn grows_to(&self, end: u64) {
+        let mut state = self.state.lock();
+        state.attributes.size = state.attributes.size.max(end);
+    }
+
+    fn touched(&self) {}
+
+    fn unsaved(&self) -> &Unsaved<Node> {
+        &self.export.unsaved
+    }
+
+    fn lost_by_mount(&self) -> &WriteErrors {
+        &self.export.lost
+    }
+
+    fn write_limit(&self) -> Option<usize> {
+        Some(self.export.agreed.write_size as usize)
     }
 }
 
@@ -432,12 +570,91 @@ impl Inode for Node {
         false
     }
 
+    fn heeds_sticky(&self) -> bool {
+        false
+    }
+
+    fn heeds_owner(&self) -> bool {
+        false
+    }
+
     fn tag(&self) -> Option<&Tag> {
         Some(&self.tag)
     }
 
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
+    }
+
+    fn open_view(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
+        match self.file_type {
+            FileType::Regular => Ok(Some(View::open(self.arc()?)?)),
+            FileType::Directory if self.export.options.close_to_open => {
+                self.update()?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // Who has no opening of the file gets one for each call.
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        View::open(self.arc()?)?.read_at(offset, buf)
+    }
+
+    fn read_to(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        View::open(self.arc()?)?.read_to(offset, len, sink)
+    }
+
+    fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
+        if matches!(self.data()?.pages.get(index), Lookup::Ready(_)) {
+            return Ok(());
+        }
+        View::open(self.arc()?)?.load_page(index, nearby)
+    }
+
+    fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
+        self.data()
+            .map_or(Arrival::Unknown, |data| data.arrival(offset, watcher))
+    }
+
+    fn with_page(
+        &self,
+        index: u64,
+        _create: bool,
+        visit: &mut dyn FnMut(Option<&Page>),
+    ) -> Result<()> {
+        let data = self.data.as_ref().ok_or(Errno::ENODEV)?;
+        data.with_page(self.size(), index, visit)
+    }
+
+    fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
+        let data = self.data.as_ref().ok_or(Errno::ENODEV)?;
+        data.with_pages(self.size(), range, visit);
+        Ok(())
+    }
+
+    fn will_map(&self, _shared: bool) -> Result<()> {
+        self.data.as_ref().ok_or(Errno::ENODEV)?.will_map();
+        Ok(())
+    }
+
+    fn will_run(&self) {
+        if let Some(data) = &self.data {
+            data.runs.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn wont_need(&self, range: Range<u64>) {
+        if let Some(data) = &self.data {
+            data.drop_unused(range);
+        }
+    }
+
+    fn cached(&self, range: Range<u64>) -> Result<Cached> {
+        let data = self.data.as_ref();
+        Ok(data.map_or_else(Cached::default, |data| data.cached(range)))
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {

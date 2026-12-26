@@ -6,11 +6,20 @@
 
 mod mount;
 mod node;
+mod open;
 mod server;
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
+    iter,
     net::SocketAddr,
+    ops::Bound,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -26,9 +35,11 @@ use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock};
 use self::{
     mount::Export,
     node::Node,
+    open::View,
     server::{Place, Server},
 };
-use crate::{log, namespace::Net, process};
+use super::{clock::Clocked, served::Served};
+use crate::{cgroup::memory::Choice, log, namespace::Net, process, sync::SpinLock};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -39,6 +50,9 @@ const NEWEST: u32 = 2;
 
 /// Counts the servers, as each knows the client by a name of its own.
 static SERVERS: AtomicU64 = AtomicU64::new(0);
+
+/// Every export that is mounted, in the order in which they were.
+static EXPORTS: SpinLock<BTreeMap<u64, Weak<Export>>> = SpinLock::new(BTreeMap::new());
 
 struct NfsFs {
     export: Arc<Export>,
@@ -91,6 +105,7 @@ pub fn mount(
     let owner = process::cred();
     let found = Export::find(server.clone(), options, path, super::next_dev(), owner);
     let (export, root) = found.inspect_err(|_| server.leave())?;
+    remember(&export);
     Ok(Arc::new(NfsFs {
         export,
         root,
@@ -102,9 +117,70 @@ pub fn mount(
     }))
 }
 
+/// Has [`exports`] find `export`.
+fn remember(export: &Arc<Export>) {
+    let mut all = EXPORTS.lock();
+    all.retain(|_, known| known.strong_count() > 0);
+    let last = all.last_key_value().map_or(0, |(&last, _)| last);
+    all.insert(last + 1, Arc::downgrade(export));
+}
+
+/// The exports that are mounted. Holds no lock from one to the next, and
+/// allocates nothing.
+fn exports() -> impl Iterator<Item = Arc<Export>> {
+    let mut last = 0;
+    iter::from_fn(move || {
+        let all = EXPORTS.lock();
+        let mut later = all.range((Bound::Excluded(last), Bound::Unbounded));
+        let (place, export) = later.find_map(|(&place, known)| Some((place, known.upgrade()?)))?;
+        last = place;
+        Some(export)
+    })
+}
+
+/// What the exports have for the clock of mapped pages.
+pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
+    exports().map(|export| export as Arc<dyn Clocked>)
+}
+
+/// Unmaps up to about `want` pages of `choice` that servers have, and returns
+/// how many.
+pub fn unmap_of(choice: &Choice, want: usize) -> usize {
+    let mut unmapped = 0;
+    for export in exports() {
+        export.each_node(|node| {
+            if node.has_pages_of(choice.account()) {
+                unmapped += node.unmap_of(choice, want.saturating_sub(unmapped));
+            }
+            unmapped < want
+        });
+        if unmapped >= want {
+            break;
+        }
+    }
+    unmapped
+}
+
+/// Lets go of every name that the kernel remembers of servers' files, and so
+/// of the files that nobody uses. Allocates nothing.
+pub fn forget_names() {
+    for export in exports() {
+        export.each_node(|node| {
+            node.forget_names();
+            true
+        });
+    }
+}
+
 impl Drop for NfsFs {
     fn drop(&mut self) {
         self.export.server.leave();
+        // A server that has a directory below itself has the names keep each
+        // other.
+        self.export.each_node(|node| {
+            node.forget_names();
+            true
+        });
     }
 }
 
@@ -154,7 +230,8 @@ impl FileSystem for NfsFs {
     }
 
     fn stats_at(&self, file: &dyn Inode) -> Result<Option<FsStats>> {
-        let node = Node::of(file).unwrap_or(&self.root);
+        let node = Node::of(file).or_else(|| Some(View::of(file)?.node()));
+        let node = node.unwrap_or(&self.root);
         let cred: Arc<Cred> = process::cred();
         let room = self.export.ask(
             &cred,

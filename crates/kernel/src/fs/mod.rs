@@ -570,6 +570,7 @@ pub fn forget_names() {
     vfs().forget_dentries();
     overlay::forget_names();
     fuse::forget_names();
+    nfs::forget_names();
 }
 
 /// Drops the cached pages no one maps or reads, of every mounted
