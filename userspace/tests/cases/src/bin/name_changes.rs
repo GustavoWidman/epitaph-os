@@ -37,6 +37,14 @@ fn names() {
     must(fs::write("/proc/sys/kernel/hostname", "two\n"), "a write");
     expect(ask(&host), CHANGED, "a name that was written");
 
+    let elsewhere = sys::spawn(|| {
+        must(unshare(CLONE_NEWUTS), "names of its own");
+        c_int::from(fs::write("/proc/sys/kernel/hostname", "five\n").is_err())
+    });
+    expect(sys::exit_code(sys::wait(elsewhere)), Some(0), "the writer");
+    expect(ask(&host), CHANGED, "a name of another namespace");
+    expect(ask(&host), POLLIN, "a change there that was told");
+
     ask(&domain);
     must(
         fs::write("/proc/sys/kernel/domainname", "three\n"),
