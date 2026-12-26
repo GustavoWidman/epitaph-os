@@ -767,6 +767,16 @@ impl Session {
             // QEMU gives such a card no vectors.
             let nic = "user,restrict=on,model=virtio-net-pci,mac=52:54:00:12:34:57";
             disks.extend(["-nic", nic].map(str::to_string));
+            let others = (2..).zip([Model::E1000e, Model::Igb, Model::UsbNet]);
+            disks.extend(others.flat_map(|(index, model)| {
+                let card = Card {
+                    model,
+                    index,
+                    isolated: true,
+                    ..Card::default()
+                };
+                card.args()
+            }));
         }
         let card = match image {
             // Its driver's tests need no more than the gateway.

@@ -346,6 +346,14 @@ pub trait Device: Send + Sync {
         None
     }
 
+    /// How many buffers a card has to receive into, if it goes on with fewer
+    /// where there is no memory for others. One that says `None` drops the
+    /// frame instead and has as many as ever.
+    #[cfg(feature = "ktest")]
+    fn receive_buffers(&self) -> Option<usize> {
+        None
+    }
+
     /// Has a card receive the frames to `mac` in place of those to the
     /// address it has. When it fails, it still receives the latter.
     fn set_mac(&self, _mac: Mac) -> Result<(), Errno> {
