@@ -9,7 +9,7 @@ use std::{
 use abi::Errno;
 
 use super::{
-    amount, limit, line, Account, Batch, Bytes, Kind, Looks, Loose, Protection, Reclaimer,
+    amount, limit, line, Account, Batch, Bytes, Counted, Kind, Looks, Loose, Protection, Reclaimer,
     Settings, Stock, SwapEvent, BATCH, NO_LIMIT,
 };
 
@@ -103,6 +103,57 @@ fn peaks_stay() {
     assert_eq!(group.watch_peak(), 2);
     group.charge(3);
     assert_eq!((group.peak(), group.recent_peak()), (7, 5));
+}
+
+#[test]
+fn an_account_goes_on_from_what_it_counted() {
+    let old = account("old", None);
+    old.charge(9);
+    old.uncharge(7, |_| {});
+    old.watch_peak();
+    old.charge(1);
+    assert!(old.try_charge_swap().is_ok());
+    old.uncharge_swap(|_| {});
+    old.count_swap(SwapEvent::Max);
+    (0..2).for_each(|_| old.count_swap(SwapEvent::Fail));
+    (0..4).for_each(|cpu| old.faulted(cpu));
+    (1..4).for_each(|cpu| old.read(cpu));
+    for (cpu, by) in [Reclaimer::Background, Reclaimer::Direct, Reclaimer::Asked]
+        .into_iter()
+        .enumerate()
+    {
+        (0..=cpu).for_each(|_| old.reclaimed(cpu, by, Looks::SCANNED));
+        old.reclaimed(cpu, by, Looks::TAKEN.and(Looks::AGED));
+    }
+    let counted = old.counted();
+    let expected = (9, 3, 1, [1, 2], 4, 3);
+    let Counted {
+        peak,
+        recent_peak,
+        swap_peak,
+        swap_events,
+        reclaimed,
+        faults,
+        major_faults,
+    } = counted;
+    let found = (
+        peak,
+        recent_peak,
+        swap_peak,
+        swap_events,
+        faults,
+        major_faults,
+    );
+    assert_eq!(found, expected);
+    assert_eq!((reclaimed.scanned, reclaimed.taken), ([1, 2, 3], [1; 3]));
+    let new = Account::new("new", None, 1);
+    new.go_on(counted);
+    assert_eq!(new.counted(), counted);
+    assert_eq!(new.pages(), 0);
+    new.charge(4);
+    new.faulted(0);
+    let now = new.counted();
+    assert_eq!((now.peak, now.recent_peak, now.faults), (9, 4, 5));
 }
 
 #[test]

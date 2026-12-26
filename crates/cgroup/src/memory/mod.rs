@@ -14,7 +14,7 @@ use core::fmt::Write;
 
 use abi::Errno;
 
-pub use self::account::{Account, Kind, SwapEvent, Tally, MOST_SWAP};
+pub use self::account::{Account, Counted, Kind, SwapEvent, Tally, MOST_SWAP};
 pub use self::bytes::{Bytes, Loose};
 pub use self::protection::{Protection, Spare};
 pub use self::reclaim::{Batch, Looks, Reclaimed, Reclaimer, Reclaims};

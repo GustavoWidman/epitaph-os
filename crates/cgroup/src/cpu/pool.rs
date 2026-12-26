@@ -32,6 +32,19 @@ pub struct Pool {
     pub throttled_time: u64,
 }
 
+/// A pool on its way to another kernel, with what CPUs have of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// Below zero if a CPU ran on without time, which comes off what it gets
+    /// next.
+    pub left: i64,
+    pub end: Option<u64>,
+    pub used: bool,
+    pub periods: u64,
+    pub throttled_periods: u64,
+    pub throttled_time: u64,
+}
+
 impl Pool {
     pub const fn new() -> Pool {
         Pool {
@@ -57,6 +70,41 @@ impl Pool {
         self.left = self.quota;
         self.end = None;
         self.release(now)
+    }
+
+    /// What another kernel goes on with, where the CPUs have `parts` of the
+    /// time together. Nobody waits for more from `now` on.
+    pub fn kept(&mut self, parts: i64, now: u64) -> Kept {
+        self.count_throttled(now);
+        Kept {
+            left: self.left as i64 + parts,
+            end: self.end,
+            used: self.used,
+            periods: self.periods,
+            throttled_periods: self.throttled_periods,
+            throttled_time: self.throttled_time,
+        }
+    }
+
+    /// Goes on with the pool of another kernel under the same `limit`. Returns
+    /// what one CPU has of it, which is a debt or nothing.
+    pub fn go_on(&mut self, limit: Limit, kept: Kept, now: u64) -> i64 {
+        let Kept {
+            left,
+            end,
+            used,
+            periods,
+            throttled_periods,
+            throttled_time,
+        } = kept;
+        self.set(limit, now);
+        self.left = (left.max(0) as u64).min(self.quota);
+        self.end = end;
+        self.used = used;
+        self.periods = periods;
+        self.throttled_periods = throttled_periods;
+        self.throttled_time = throttled_time;
+        left.min(0)
     }
 
     /// Goes on to the period that `now` is in, which has the whole quota.
