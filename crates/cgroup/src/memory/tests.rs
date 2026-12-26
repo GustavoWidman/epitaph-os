@@ -92,6 +92,22 @@ fn a_limit_above_stops_a_charge_below() {
 }
 
 #[test]
+fn the_nearest_limit_says_how_much_room_is_left() {
+    let top = account("top", None);
+    let middle = account("middle", Some(&top));
+    let low = account("low", Some(&middle));
+    top.configure(limited(100, NO_LIMIT));
+    middle.configure(limited(10, NO_LIMIT));
+    middle.charge(4);
+    assert_eq!([&top, &middle, &low].map(|a| a.room()), [96, 6, 6]);
+    low.configure(limited(3, NO_LIMIT));
+    low.charge(1);
+    assert_eq!([&top, &middle, &low].map(|a| a.room()), [95, 5, 2]);
+    low.charge(4);
+    assert_eq!([&top, &middle, &low].map(|a| a.room()), [91, 1, 0]);
+}
+
+#[test]
 fn peaks_stay() {
     let group = account("group", None);
     group.charge(7);

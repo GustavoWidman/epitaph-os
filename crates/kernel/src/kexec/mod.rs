@@ -320,7 +320,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         bytes.map(u64::from).sum::<u64>(),
         programs.record().tcp_closed.len()
     );
-    programs.with_network(network).with_log()
+    let programs = programs.with_network(network).with_payers()?;
+    programs.with_log()
 }
 
 /// Fails with `EBUSY` if the network does not come to rest.

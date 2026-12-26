@@ -21,7 +21,7 @@ use handover::{
     page::{self, Handover, Piece, Place, LISTED},
     parts::{Network, Payer, Run, RunMarks},
     section::{Sink, Sum},
-    Costs, Record, Surroundings, Why,
+    sort_by_key, Costs, Record, Surroundings, Why,
 };
 
 use super::{
@@ -31,7 +31,7 @@ use super::{
 #[cfg(feature = "handover")]
 use crate::cmdline;
 use crate::{
-    log,
+    cgroup, log,
     mm::{self, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     percpu,
     process::Mm,
@@ -199,6 +199,19 @@ impl Holding {
     /// Adds what the log has by now.
     pub fn with_log(mut self) -> Result<Self, Errno> {
         self.record.log = Some(log::record::recorded()?);
+        Ok(self)
+    }
+
+    /// Adds which control groups pay for the pages.
+    pub fn with_payers(mut self) -> Result<Self, Errno> {
+        let groups = &self.record.control_groups;
+        if groups.iter().all(|group| group.memory.counted.is_none()) {
+            return Ok(self);
+        }
+        let mut frames = list_of(self.frames().count())?;
+        frames.extend(self.frames());
+        sort_by_key(&mut frames, |frames| frames.start);
+        cgroup::record::leave_payers(&mut self.record, frames.into_iter())?;
         Ok(self)
     }
 
