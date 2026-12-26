@@ -1636,6 +1636,10 @@ impl Shared {
 }
 
 impl OnDisk for Shared {
+    fn all() -> &'static SpinLock<Vec<Weak<Self>>> {
+        &MOUNTED
+    }
+
     fn mounts(&self) -> &Mounts<Self> {
         &self.mounts
     }
@@ -1902,6 +1906,16 @@ impl Clocked for Shared {
     }
 }
 
+/// Runs `work` as a reclaim that has come to the filesystem mounted last.
+#[cfg(feature = "ktest")]
+pub(crate) fn at_the_last(work: impl FnOnce()) {
+    let mounted = MOUNTED.lock();
+    let held = mounted.iter().rev().find_map(Weak::upgrade);
+    work();
+    drop(held);
+    drop(mounted);
+}
+
 /// What the mounted filesystems have for the clock of mapped pages.
 pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
     mounted()
@@ -2057,7 +2071,7 @@ pub fn mount_with(
     read_only: bool,
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
-    let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, read_only)? {
+    let _one = match mounts::find::<Shared>(&MOUNTING, &device, read_only)? {
         Found::Nothing(one) => one,
         Found::Mounted(shared) => {
             let root = Node::get(shared.filesystem(), ROOT_INO).map_err(report)?;
@@ -2079,7 +2093,7 @@ pub fn mount_with(
 /// Whether the filesystem that is mounted on `device` is read-only, or `None`
 /// if none is.
 pub(super) fn is_read_only_on(device: &Arc<BlockDevice>) -> Option<bool> {
-    mounts::is_read_only_on(&MOUNTED, device)
+    mounts::is_read_only_on::<Shared>(device)
 }
 
 /// Opens the filesystem on `device` for [`mount`]: replays the journal

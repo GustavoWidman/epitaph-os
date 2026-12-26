@@ -8,6 +8,7 @@ use alloc::{
 };
 use core::{
     ops::Deref,
+    ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -21,6 +22,10 @@ use crate::{
 
 /// A filesystem on a disk.
 pub(super) trait OnDisk: Sized + 'static {
+    /// Where every mounted filesystem of this kind is. Whoever looks through
+    /// them with the lock held may hold one of them for as long.
+    fn all() -> &'static SpinLock<Vec<Weak<Self>>>;
+
     fn mounts(&self) -> &Mounts<Self>;
 
     fn is_read_only(&self) -> bool;
@@ -154,6 +159,11 @@ impl<T: OnDisk> Mount<T> {
         }
         self.of.shut_down();
         mounts.let_go();
+        // From here on no look through all of them holds this one. A reclaim
+        // is such a look, and would let go of it in the middle of an
+        // allocation if it was the last to hold it.
+        let mut all = T::all().lock();
+        all.retain(|one| !ptr::eq(one.as_ptr(), Arc::as_ptr(&self.of)));
     }
 }
 
@@ -177,19 +187,18 @@ pub(super) enum Found<T: OnDisk> {
     Nothing(MutexGuard<'static, ()>),
 }
 
-/// Looks among `all` for the filesystem that has `device`, and waits for one
-/// that is shutting down. `mounting` is held by whoever mounts one of these.
+/// Looks for the filesystem that has `device`, and waits for one that is
+/// shutting down. `mounting` is held by whoever mounts one of these.
 /// Fails with `EBUSY` if only one of the two mounts is read-only. The caller
 /// holds nothing that an unmount needs.
 pub(super) fn find<T: OnDisk>(
-    all: &SpinLock<Vec<Weak<T>>>,
     mounting: &'static Mutex<()>,
     device: &Arc<BlockDevice>,
     read_only: bool,
 ) -> Result<Found<T>, Errno> {
     loop {
         let turn = mounting.lock();
-        let Some(holder) = holder_of(all, device) else {
+        let Some(holder) = holder_of::<T>(device) else {
             return Ok(Found::Nothing(turn));
         };
         if let Some(mount) = Mount::another(&holder) {
@@ -204,18 +213,15 @@ pub(super) fn find<T: OnDisk>(
     }
 }
 
-/// Whether the filesystem among `all` that has `device` is read-only, or `None`
+/// Whether the filesystem that has `device` is read-only, or `None`
 /// if none has it.
-pub(super) fn is_read_only_on<T: OnDisk>(
-    all: &SpinLock<Vec<Weak<T>>>,
-    device: &Arc<BlockDevice>,
-) -> Option<bool> {
-    holder_of(all, device).map(|holder| holder.is_read_only())
+pub(super) fn is_read_only_on<T: OnDisk>(device: &Arc<BlockDevice>) -> Option<bool> {
+    holder_of::<T>(device).map(|holder| holder.is_read_only())
 }
 
-fn holder_of<T: OnDisk>(all: &SpinLock<Vec<Weak<T>>>, device: &Arc<BlockDevice>) -> Option<Arc<T>> {
+fn holder_of<T: OnDisk>(device: &Arc<BlockDevice>) -> Option<Arc<T>> {
     let filesystems: Vec<Arc<T>> = {
-        let mut all = all.lock();
+        let mut all = T::all().lock();
         all.retain(|filesystem| filesystem.strong_count() > 0);
         all.iter().filter_map(Weak::upgrade).collect()
     };

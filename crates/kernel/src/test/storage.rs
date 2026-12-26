@@ -10,6 +10,7 @@ mod resume;
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
+    hint::spin_loop,
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
@@ -37,6 +38,7 @@ use crate::{
     fs::{self, ext4 as ext4fs},
     mm::{self, frame, PhysAddr},
     pci::Function,
+    percpu::{self, CpuSet},
     sched,
     sync::IrqSpinLock,
     time,
@@ -70,6 +72,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_commit_under_way", ext4_commit_under_way),
     ("ext4_sync_beside_commits", ext4_sync_beside_commits),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
+    ("ext4_unmount_beside_a_look", ext4_unmount_beside_a_look),
     ("ext4_room_beside_others", ext4_room_beside_others),
     ("ext4_inode_beside_others", ext4_inode_beside_others),
     ("ext4_label_beside_a_remount", ext4_label_beside_a_remount),
@@ -1581,6 +1584,43 @@ fn ext4_sync_beside_commits() -> TestResult {
     check(
         lost.fsync(false).is_err(),
         "a transaction counts as durable after its commit failed",
+    )
+}
+
+/// An unmount waits for a look through all filesystems that has come to its own,
+/// as the look would otherwise be the last to hold it.
+fn ext4_unmount_beside_a_look() -> TestResult {
+    const LASTS: Duration = Duration::from_millis(50);
+    let me = percpu::this().id;
+    let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
+        return Ok(());
+    };
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let steps = Arc::new(AtomicUsize::new(0));
+    let (join, step) = (Join::new(), steps.clone());
+    join.spawn_on(CpuSet(1 << other), move || {
+        ext4fs::at_the_last(|| {
+            step.store(1, Ordering::Release);
+            let end = time::now() + LASTS;
+            while time::now() < end {
+                spin_loop();
+            }
+            step.store(2, Ordering::Release);
+        });
+        Ok(())
+    })?;
+    while steps.load(Ordering::Acquire) == 0 {
+        spin_loop();
+    }
+    fs.unmounted();
+    let is_over = steps.load(Ordering::Acquire) == 2;
+    join.wait(1)?;
+    check(
+        is_over,
+        "an unmount did not wait for who holds the filesystem",
     )
 }
 
