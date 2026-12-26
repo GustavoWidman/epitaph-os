@@ -529,7 +529,7 @@ fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
     if !context.allow_cancel(poll.clone()) {
         return Err(Errno::EINVAL);
     }
-    poll.head.watch(poll.place(), poll.clone(), poll.events);
+    poll.listen();
     poll.look_first();
     Ok(())
 }
@@ -590,10 +590,20 @@ impl Poll {
     /// Waits from now on. The thread that submitted it has not run yet, and
     /// looks at the file itself, as that may depend on who does.
     pub fn go_on(self: &Arc<Self>) {
-        self.head.watch(self.place(), self.clone(), self.events);
+        self.listen();
         match &self.owner {
             Some(owner) => work::leave_ahead(owner, Arc::new(FirstLook(self.clone()))),
             None => self.look_first(),
+        }
+    }
+
+    /// Hears of the file from now on, unless somebody ended the request since it
+    /// could be called off.
+    fn listen(self: &Arc<Self>) {
+        self.head.watch(self.place(), self.clone(), self.events);
+        // Who ends it takes the reply first, and then leaves the head.
+        if self.reply.lock().is_none() {
+            self.head.unwatch(self.place());
         }
     }
 
@@ -631,8 +641,9 @@ impl Poll {
     }
 
     fn end(self: &Arc<Self>, ready: PollEvents) {
-        self.head.unwatch(self.place());
         let reply = self.reply.lock().take();
+        // After that, as `listen` may be on its way.
+        self.head.unwatch(self.place());
         if let Some(reply) = reply {
             let request: Arc<dyn Cancel> = self.clone();
             reply.context.disallow_cancel(&request);
