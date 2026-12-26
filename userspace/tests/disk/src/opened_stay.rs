@@ -3,10 +3,10 @@
 //! directories that are half read, devices, locks and leases, also those that
 //! somebody waits for, FIFOs, sockets with a path, requests of `io_submit`, what
 //! `inotify` watches, what the kernel writes as somebody reads it, its log,
-//! files that are mapped, pseudo-terminals, and what `shmget`, `semget` and
-//! `msgget` made. Each looks itself whether all is as it was. The first process
-//! looks whether the kernel says the same of all of them, and starts the next
-//! one.
+//! files that are mapped, pseudo-terminals, message queues of `mq_open`, and
+//! what `shmget`, `semget` and `msgget` made. Each looks itself whether all is
+//! as it was. The first process looks whether the kernel says the same of all of
+//! them, and starts the next one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -34,6 +34,7 @@ mod fifos;
 mod logging;
 mod mapped;
 mod ptys;
+mod queues;
 mod reading;
 mod requests;
 mod sysv;
@@ -142,6 +143,7 @@ fn mount_all() {
     mount("run", "/run", "tmpfs", NOSUID | NODEV, "");
     mount(DISK, "/disk", "ext4", 0, "");
     ptys::mount_first();
+    queues::mount_first();
     PLACES.into_iter().for_each(make);
     LAYERS.into_iter().chain([OVERLAY]).for_each(make);
     let [lower, upper, work] = LAYERS;
@@ -224,6 +226,10 @@ fn children() -> Vec<Child> {
         Child::new("whose waits fail", waits::give_up),
         Child::new("whose threads share semaphores", waits::share),
         Child::new("with IPC namespaces", sysv::apart),
+        Child::new("with message queues", queues::kept),
+        Child::new("with queues that somebody waits for", queues::waited_for),
+        Child::new("with queues that tell of messages", queues::told),
+        Child::new("with queues of its own namespace", queues::apart),
         Child::new("with many files", many),
         Child::new("with requests that wait", requests::waits),
         Child::new("that unmapped a ring", requests::unmapped),
@@ -829,6 +835,7 @@ fn describe(children: &[Child]) -> Vec<(String, String)> {
         let text = must(fs::read_to_string(&path), &path);
         all.push((path, text));
     }
+    all.extend(queues::listed());
     for child in children {
         let directory = format!("/proc/{}/fd", child.pid);
         for name in names(&directory) {
