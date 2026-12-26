@@ -29,10 +29,13 @@ use crate::{
 mod batch;
 mod element;
 mod get;
+mod record;
 mod write;
 
 pub use batch::{is_batch, run as run_batch, Ack, Batch, Outcome};
 pub use get::request;
+pub(crate) use record::{name, Reader as Recorded};
+pub(crate) use write::ITEM;
 
 /// `NFNL_SUBSYS_NFTABLES`
 pub const SUBSYSTEM: u8 = 10;
@@ -184,6 +187,8 @@ pub struct Rule {
     pub handle: u64,
     pub expressions: Vec<Arc<dyn Expression>>,
     pub userdata: Blob,
+    /// What [`Build::compat`](crate::expr::Build::compat) was for it.
+    compat: Option<(u16, bool)>,
     uses: Vec<Use>,
     /// What it counts for against the most of the namespace.
     cost: usize,
@@ -363,7 +368,8 @@ pub struct Ruleset {
     pub hooks: Arc<Hooks>,
 }
 
-/// What a namespace may have.
+/// What a namespace may have. It counts for what programs and packets add, not
+/// for what a [record](crate::record) has.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Bytes, about.

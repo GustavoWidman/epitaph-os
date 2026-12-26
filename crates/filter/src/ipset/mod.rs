@@ -24,8 +24,10 @@ use crate::lock::{Lock, PerCpu};
 
 mod netlink;
 mod packet;
+mod record;
 pub use netlink::{Dump, Reply, SUBSYSTEM};
 pub(crate) use packet::{flag, Options, Selector, INVERTED};
+pub(crate) use record::{name, Reader as Recorded};
 
 type Result<T> = core::result::Result<T, i32>;
 const MEMORY: i32 = Errno::ENOMEM as i32;
@@ -318,6 +320,17 @@ impl Allowance {
     }
 }
 
+impl Allowance {
+    /// Counts `bytes` even if that is too much, for what the kernel before had.
+    pub fn must_charge(&self, bytes: usize) -> Charge {
+        self.budget.used.fetch_add(bytes, Relaxed);
+        Charge {
+            allowance: self.clone(),
+            bytes,
+        }
+    }
+}
+
 pub(crate) struct Charge {
     allowance: Allowance,
     bytes: usize,
@@ -408,6 +421,30 @@ impl Set {
 
     fn part(&self, hash: u64) -> &Lock<Map<Element>> {
         &self.parts[(hash >> 32) as usize & (self.parts.len() - 1)]
+    }
+
+    /// Adds an element that was in the set of the kernel before.
+    fn put(&self, element: Element) -> Result<()> {
+        let key = element.key;
+        let hash = key.hash(self.secret);
+        let mut state = self.state.lock();
+        let mut map = self.part(hash).lock();
+        if map.get(hash, |e| e.key == key).is_some() {
+            return Err(EXIST);
+        }
+        self.hold(&mut state, &element);
+        map.insert(hash, element);
+        Ok(())
+    }
+
+    /// Counts an element that comes in, however much there is.
+    fn hold(&self, state: &mut State, e: &Element) {
+        if e.key.prefix != Prefix::default() {
+            *state.prefixes.entry(e.key.prefix).or_default() += 1;
+        }
+        state.count += 1;
+        state.cost += e.cost();
+        self.budget.used.fetch_add(e.cost(), Relaxed);
     }
 
     fn forget(&self, state: &mut State, e: &Element) {

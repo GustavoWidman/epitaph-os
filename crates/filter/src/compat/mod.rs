@@ -34,7 +34,8 @@ const IS_TARGET: u16 = 3;
 const LONGEST: usize = 29;
 /// `XT_DSCP_MAX`
 const MOST_DSCP: u8 = 63;
-/// The most bytes of one struct.
+/// The most bytes of one struct. It never gets lower, for the sake of
+/// [records](crate::record).
 const MOST: usize = 1024;
 
 /// What names an extension, and its struct to hand back.

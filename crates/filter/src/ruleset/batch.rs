@@ -48,7 +48,8 @@ const BEGIN: u16 = 16;
 const END: u16 = 17;
 /// `NFNL_BATCH_GENID`
 const GENERATION: u16 = 1;
-/// The most chains on the way of a packet, `NFT_JUMP_STACK_SIZE`.
+/// The most chains on the way of a packet, `NFT_JUMP_STACK_SIZE`. It never gets
+/// lower, for the sake of [records](crate::record).
 pub const DEEPEST: usize = 16;
 /// What a change of a live set takes until the batch is whole.
 const STAGED: usize = 2 * size_of::<((u32, u32, Value, bool), Option<Arc<Element>>)>();
@@ -56,7 +57,8 @@ const STAGED: usize = 2 * size_of::<((u32, u32, Value, bool), Option<Arc<Element
 const ASKED: usize = 32 << 10;
 /// How many rules or elements go at a time.
 const STEP: usize = 32;
-/// The most that the expressions of one rule take in a message.
+/// The most that the expressions of one rule take in a message. It never gets
+/// lower, for the sake of [records](crate::record).
 const MOST_EXPRESSIONS: usize = 1 << 16;
 
 /// What answers one message of a batch.
@@ -1181,6 +1183,7 @@ impl<'a> Batch<'a> {
             handle: 0,
             expressions,
             userdata,
+            compat,
             uses,
             cost,
         })

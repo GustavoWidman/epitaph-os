@@ -11,15 +11,13 @@ use crate::{
     context::{Context, Hook, Origin},
     data::{Registers, Verdict},
     expr::{Build, Expression, Keeps, Place},
-    recent::{flag, List, Question},
+    recent::{flag, List, Question, MOST_TIMES},
     ruleset::Table,
     wire::Result,
 };
 
 /// `XT_RECENT_NAME_LEN`
 const NAME: usize = 200;
-/// Rules count fewer packets than this.
-const MOST_HITS: u32 = 65536;
 
 pub(super) struct Rule {
     info: Info,
@@ -46,7 +44,7 @@ impl Rule {
             || does.count_ones() != 1
             || changes && counts
             || flags & flag::REAP != 0 && question.seconds == 0
-            || hits >= MOST_HITS
+            || hits >= MOST_TIMES
         {
             return Err(Errno::EINVAL.into());
         }

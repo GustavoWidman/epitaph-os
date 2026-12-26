@@ -9,8 +9,9 @@ use net::netlink::AttributeWriter;
 use crate::{
     context::{Context, Hook},
     data::{Reg, Registers, Stored, Value, Verdict, DATA_VALUE},
-    ruleset::{Batch, Table},
-    wire::{Attrs, Result},
+    record::attribute,
+    ruleset::{Batch, Table, ITEM},
+    wire::{Attrs, Put, Result},
 };
 
 mod basic;
@@ -189,7 +190,8 @@ impl Build<'_, '_> {
     }
 }
 
-/// The most expressions of a rule, `NFT_RULE_MAXEXPRS`.
+/// The most expressions of a rule, `NFT_RULE_MAXEXPRS`. It never gets lower,
+/// for the sake of [records](crate::record).
 pub const MOST: usize = 128;
 
 /// `NFTA_EXPR_*`
@@ -253,6 +255,32 @@ pub fn write(
             out.nested(DATA, |out| expression.write(out, table, reset));
         }
     });
+}
+
+/// Writes `expression` as [`write`] does, with the number that it keeps.
+pub fn record(expression: &dyn Expression, out: &mut AttributeWriter, table: &Table) {
+    out.nested(ITEM, |out| {
+        out.string(NAME, expression.name().as_bytes());
+        if expression.name() != Notrack::NAME {
+            out.nested(DATA, |out| expression.record(out, table));
+        }
+        if let Keeps::Number(number) = expression.keeps() {
+            out.be64(attribute::NUMBER, number);
+        }
+    });
+}
+
+/// Has expressions that nobody else has yet go on with the numbers in the list
+/// that they were read from.
+pub fn resume(expressions: &mut [Arc<dyn Expression>], list: &Attrs) -> Result<()> {
+    for (expression, (_, one)) in expressions.iter_mut().zip(list.iter()) {
+        if let Some(number) = Attrs::new(one).be64(attribute::NUMBER)? {
+            Arc::get_mut(expression)
+                .ok_or(Errno::EINVAL)?
+                .resume(number);
+        }
+    }
+    Ok(())
 }
 
 /// A value of exactly `length` bytes in attribute `kind`.

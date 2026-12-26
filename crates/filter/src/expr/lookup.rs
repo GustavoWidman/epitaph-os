@@ -174,7 +174,8 @@ impl Dynset {
     const DELETE: u32 = 2;
     const INVERTED: u32 = 1;
     const HAS_EXPRESSION: u32 = 2;
-    /// The most of one element, `NFT_SET_EXPR_MAX`.
+    /// The most of one element, `NFT_SET_EXPR_MAX`. It never gets lower, for
+    /// the sake of [records](crate::record).
     const MOST: usize = 2;
 
     pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Dynset> {

@@ -726,6 +726,34 @@ impl Fixed {
         }
     }
 
+    /// The elements of a set that a record tells of, without any so far. The
+    /// start at `open` waits for its end.
+    pub(crate) fn recorded(open: Option<Value>) -> Fixed {
+        Fixed {
+            open,
+            ..Fixed::default()
+        }
+    }
+
+    pub(crate) fn open(&self) -> Option<Value> {
+        self.open
+    }
+
+    /// Adds an element that was in the set of the kernel before. Programs may
+    /// have added its neighbours in an order that [`Fixed::add`] would need to
+    /// know, so only an element in its very place is in its way.
+    pub(crate) fn put(&mut self, element: Arc<Element>) -> Result<()> {
+        note_expiry(&mut self.expires, &element);
+        let old = match element.is_catch_all() {
+            true => self.catch_all.replace(element),
+            false => self.tree.insert(&Order::of(&element), element),
+        };
+        match old {
+            None => Ok(()),
+            Some(_) => Err(Errno::EEXIST.into()),
+        }
+    }
+
     /// The element with the key of `like`.
     pub fn find(&self, like: &Element) -> Option<Arc<Element>> {
         if like.is_catch_all() {
@@ -987,6 +1015,27 @@ impl View {
             live: Arc::new(live),
             state: 0,
         }
+    }
+
+    /// What the order of the elements depends on.
+    pub(crate) fn secret(&self) -> Secret {
+        self.live.secret
+    }
+
+    /// Adds an element that was in the set of the kernel before.
+    pub(crate) fn put(&self, element: Arc<Element>) -> Result<()> {
+        let live = &*self.live;
+        if live.find(&element, |_| true).is_some() {
+            return Err(Errno::EEXIST.into());
+        }
+        live.hold(&element);
+        if element.is_catch_all() {
+            live.catch_all.lock().push(element);
+        } else {
+            let (hash, part) = live.part(&element.key);
+            part.lock().insert(hash, element);
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

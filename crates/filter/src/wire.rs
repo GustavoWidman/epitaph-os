@@ -131,6 +131,15 @@ impl<'a> Attrs<'a> {
         Ok(self.array(kind)?.map(u64::from_be_bytes))
     }
 
+    /// Two numbers in one attribute.
+    pub fn words64(&self, kind: u16) -> Result<Option<[u64; 2]>> {
+        let Some(both) = self.array::<16>(kind)? else {
+            return Ok(None);
+        };
+        let (words, _) = both.as_chunks();
+        Ok(Some([words[0], words[1]].map(u64::from_be_bytes)))
+    }
+
     /// A number that the request cannot do without.
     pub fn need32(&self, kind: u16) -> Result<u32> {
         self.be32(kind)?.ok_or(Errno::EINVAL.into())
@@ -154,6 +163,7 @@ pub trait Put {
     fn be16(&mut self, kind: u16, value: u16);
     fn be32(&mut self, kind: u16, value: u32);
     fn be64(&mut self, kind: u16, value: u64);
+    fn words64(&mut self, kind: u16, values: &[u64; 2]);
 }
 
 impl Put for AttributeWriter<'_> {
@@ -167,6 +177,14 @@ impl Put for AttributeWriter<'_> {
 
     fn be64(&mut self, kind: u16, value: u64) {
         self.bytes(kind, &value.to_be_bytes());
+    }
+
+    fn words64(&mut self, kind: u16, values: &[u64; 2]) {
+        let mut bytes = [0; 16];
+        for (bytes, value) in bytes.as_chunks_mut().0.iter_mut().zip(values) {
+            *bytes = value.to_be_bytes();
+        }
+        self.bytes(kind, &bytes);
     }
 }
 
