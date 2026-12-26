@@ -27,6 +27,7 @@ pub mod name;
 pub mod networks;
 pub mod notify;
 pub mod pattern;
+pub mod progress;
 pub mod quota;
 pub mod root;
 pub mod seccomp;

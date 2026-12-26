@@ -1,12 +1,16 @@
 //! The end of the system, once its units have stopped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use unit::config::EmergencyAction;
 use unit::manager::SwapArea;
 use unit::mount_table;
+use unit::progress::{self, Progress};
 use unit::value::{SIGKILL, SIGTERM};
 
 use super::log::Log;
@@ -18,6 +22,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 /// How long the console has to take the last messages.
 const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// How often to look whether a step still gets anywhere.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// What the log says of a step that [`patiently`] gave up.
+const STUCK: &str = "given up, as nothing moves any more";
 
 /// What cannot be unmounted, as it is where this process or the kernel is.
 const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
@@ -31,19 +41,26 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
         }
         let deadline = Instant::now() + patience;
         while any_left() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         }
     }
-    // SAFETY: no pointers.
-    unsafe { libc::sync() };
+    let synced = sync(log, manager);
     // A forced shutdown may have skipped umount.target. Release any
     // remaining areas while their backing files are still reachable.
     for SwapArea { area, .. } in super::swaps().unwrap_or_default() {
-        if let Err(error) = sys::swapoff(&area) {
-            log.say(manager, None, 3, format!("swapoff {area}: {error}"));
-        }
+        let what = area.clone();
+        let problem = match patiently(move || sys::swapoff(&what)) {
+            Some(Ok(())) => continue,
+            Some(Err(error)) => error.to_string(),
+            None => STUCK.to_string(),
+        };
+        log.say(manager, None, 3, format!("swapoff {area}: {problem}"));
     }
-    unmount_all(log, manager);
+    let unmounted = unmount_all(log, manager);
+    // One that got nowhere would not now.
+    if synced && unmounted {
+        sync(log, manager);
+    }
 
     let (command, what) = match action {
         EmergencyAction::Reboot | EmergencyAction::RebootForce => {
@@ -91,9 +108,52 @@ fn any_left() -> bool {
     result >= 0
 }
 
+/// Does `work`, which may wait for a disk that no longer answers. `None` once
+/// nothing has got any less for a while: a thread of its own hangs in it then.
+fn patiently<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let left = || progress::left(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let begin = Instant::now();
+    let mut progress = Progress::new(left(), begin.elapsed());
+    let (done, end) = mpsc::channel();
+    let work = Arc::new(Mutex::new(Some(work)));
+    let its = work.clone();
+    let take = |work: &Mutex<Option<_>>| work.lock().ok()?.take();
+    let thread = thread::Builder::new().spawn(move || {
+        if let Some(work) = take(&its) {
+            let _ = done.send(work());
+        }
+    });
+    if thread.is_err() {
+        // Without memory for a thread it has to do without a limit.
+        return take(&work).map(|work| work());
+    }
+    loop {
+        match end.recv_timeout(LOOK) {
+            Ok(result) => return Some(result),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !progress.goes_on(left(), begin.elapsed()) {
+            return None;
+        }
+    }
+}
+
+/// Writes out what is in memory. Returns whether that came to an end.
+fn sync(log: &mut Log, manager: &Units) -> bool {
+    // SAFETY: no pointers.
+    let done = patiently(|| unsafe { libc::sync() }).is_some();
+    if !done {
+        log.say(manager, None, 3, format!("sync: {STUCK}"));
+    }
+    done
+}
+
 /// Closes disk filesystems and unmounts what can be, newest mount first.
-fn unmount_all(log: &mut Log, manager: &Units) {
+/// Leaves a disk alone once a step for it got stuck. Returns whether none did.
+fn unmount_all(log: &mut Log, manager: &Units) -> bool {
     let mut failed = HashMap::new();
+    let mut silent = HashSet::new();
     // What one mount hides may show once it is gone.
     for _ in 0..4 {
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -106,17 +166,36 @@ fn unmount_all(log: &mut Log, manager: &Units) {
             let Some(place) = fields.nth(1) else {
                 continue;
             };
+            if silent.contains(device) {
+                continue;
+            }
             let place = mount_table::unescape(place);
             // A busy bind may be all we see of the disk under an overlay.
             // Omit MS_BIND so the filesystem itself closes its journal.
             if !device.starts_with("0:") {
                 let flags = libc::MS_REMOUNT | libc::MS_RDONLY;
-                if let Err(error) = sys::mount("", &place, "", flags, "") {
-                    failed.insert(device.to_owned(), error);
+                let at = place.clone();
+                match patiently(move || sys::mount("", &at, "", flags, "")) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => {
+                        failed.insert(device.to_owned(), error);
+                    }
+                    None => {
+                        silent.insert(device.to_owned());
+                        let text = format!("remount {place} read-only: {STUCK}");
+                        log.say(manager, None, 3, text);
+                    }
                 }
             }
-            if !KEPT.contains(&place.as_str()) {
-                any |= sys::unmount(&place, 0).is_ok();
+            if !KEPT.contains(&place.as_str()) && !silent.contains(device) {
+                let at = place.clone();
+                match patiently(move || sys::unmount(&at, 0)) {
+                    Some(result) => any |= result.is_ok(),
+                    None => {
+                        silent.insert(device.to_owned());
+                        log.say(manager, None, 3, format!("umount {place}: {STUCK}"));
+                    }
+                }
             }
         }
         if !any {
@@ -152,6 +231,5 @@ fn unmount_all(log: &mut Log, manager: &Units) {
             }
         }
     }
-    // SAFETY: no pointers.
-    unsafe { libc::sync() };
+    silent.is_empty()
 }
