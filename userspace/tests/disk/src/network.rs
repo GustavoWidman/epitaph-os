@@ -703,8 +703,8 @@ fn go_on() -> ! {
                 start_next(Err(ECANCELED));
             }
         }
-        // They wait by the time that the next kernel starts.
-        thread::sleep(Duration::from_millis(300));
+        // They wait by the time that this returns.
+        let short_address = netlink_sockets::with_a_short_address(number);
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[0].take_asleep()));
         let busy = start_next(Ok(0));
         let after = now();
@@ -715,6 +715,7 @@ fn go_on() -> ! {
             before.compare(after);
         }
         with_proc(|| moments.look());
+        short_address();
         kept.look();
         client.look();
         endless.look();

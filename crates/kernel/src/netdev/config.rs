@@ -2584,8 +2584,17 @@ pub struct Current {
     is_sweeping: AtomicBool,
     /// A kernel thread goes on with them.
     is_left: AtomicBool,
+    armed: IrqSpinLock<Armed>,
+}
+
+/// The timer of a configuration.
+#[derive(Default)]
+struct Armed {
     /// The next address probe, regeneration or expiry, or route expiry.
-    armed: IrqSpinLock<Option<TimerKey>>,
+    next: Option<TimerKey>,
+    /// Nothing runs out, as whoever listens for it stands still or is not
+    /// there yet.
+    is_held: bool,
 }
 
 impl Net {
@@ -2615,8 +2624,8 @@ impl Net {
             draft.end();
             Ok::<_, Errno>(())
         });
-        if let Some(armed) = self.config.armed.lock().take() {
-            timer::cancel(armed);
+        if let Some(next) = self.config.armed.lock().next.take() {
+            timer::cancel(next);
         }
     }
 
@@ -2924,13 +2933,28 @@ impl Net {
     fn arm_expiry(&self, deadline: net::Instant) {
         let at = inet::kernel_instant(deadline);
         let mut armed = self.config.armed.lock();
-        if armed.is_some_and(|key| key.deadline() <= at) {
+        if armed.is_held || armed.next.is_some_and(|key| key.deadline() <= at) {
             return;
         }
-        if let Some(old) = armed.take() {
+        if let Some(old) = armed.next.take() {
             timer::cancel(old);
         }
-        *armed = Some(timer::arm(at, Arc::new(Expiration(self.clone()))));
+        armed.next = Some(timer::arm(at, Arc::new(Expiration(self.clone()))));
+    }
+
+    /// Has no address and no route run out until [`Net::release_expiry`]. One
+    /// may still do so until the configuration changes once more.
+    pub fn hold_expiry(&self) {
+        self.config.armed.lock().is_held = true;
+    }
+
+    /// Ends what ran out meanwhile, which those who listen by now hear of.
+    pub fn release_expiry(&self) {
+        // Whoever publishes a configuration sees this, or this sees that one.
+        self.config.armed.lock().is_held = false;
+        if let Some(next) = self.config().next_deadline() {
+            self.arm_expiry(next);
+        }
     }
 }
 
@@ -2958,13 +2982,17 @@ impl Expiry for Expiration {
     fn expire(self: Arc<Self>, key: TimerKey) {
         {
             let mut armed = self.0.config.armed.lock();
-            if *armed == Some(key) {
-                *armed = None;
+            if armed.next == Some(key) {
+                armed.next = None;
             }
         }
         let _ = self.0.change(|draft| {
+            // Only here, with the configuration locked, it stays as it is.
+            if self.0.config.armed.lock().is_held {
+                return Err(Errno::EBUSY);
+            }
             draft.expire(inet::now());
-            Ok::<_, Errno>(())
+            Ok(())
         });
         // If the earliest address went away or was refreshed, the old
         // deadline can pass without publishing anything to rearm the timer.

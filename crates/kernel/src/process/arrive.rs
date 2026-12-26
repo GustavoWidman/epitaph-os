@@ -53,7 +53,7 @@ use crate::{
         user::arrive::{self, Copied, Own},
         VirtAddr, PAGE_SIZE,
     },
-    namespace::Namespaces,
+    namespace::{Namespaces, Net},
     netdev::{config::record::routes, netlink, packet},
     percpu::{self, CpuSet},
     pidfd::record::Targets,
@@ -216,6 +216,7 @@ impl Entered {
         // The sockets have to be there, as whoever sends to one that is not
         // gets told that there is none.
         if record.routing.is_some() {
+            Net::INITIAL.hold_expiry();
             if let Err(why) = routes::go_on(record) {
                 crate::fail(format_args!("cannot go on with the network: {why:?}"));
             }
@@ -231,6 +232,7 @@ impl Entered {
         if let Err(why) = netlink::record::go_on(record, of_netlink) {
             crate::fail(format_args!("cannot go on with netlink: {why:?}"));
         }
+        Net::INITIAL.release_expiry();
     }
 }
 

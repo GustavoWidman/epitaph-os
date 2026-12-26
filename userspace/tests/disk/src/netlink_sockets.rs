@@ -2,20 +2,22 @@
 //! kernel starts the next.
 
 use std::ffi::c_int;
-use std::net::UdpSocket;
+use std::net::{Ipv6Addr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::thread;
 use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::{
-    if_index, set_int, set_opt, Timeval, AF_INET, AF_NETLINK, MSG_DONTWAIT, MSG_PEEK, SOL_SOCKET,
-    SO_RCVTIMEO,
+    if_index, set_int, set_opt, Timeval, AF_INET, AF_INET6, AF_NETLINK, MSG_DONTWAIT, MSG_PEEK,
+    SOL_SOCKET, SO_RCVTIMEO,
 };
 use cases::netlink::{
-    ask, ask_for_senders, hear, ifaddrmsg, open, open_of, parse, tell, Request, SockaddrNl, Told,
-    IFA_LOCAL, NETLINK_KOBJECT_UEVENT, NETLINK_USERSOCK, NLMSG_DONE, NLM_F_ACK, NLM_F_CREATE,
-    NLM_F_DUMP, NLM_F_EXCL, RTMGRP_IPV4_IFADDR, RTM_DELADDR, RTM_NEWADDR, RT_SCOPE_HOST,
+    ask, ask_for_senders, hear, ifaddrmsg, open, open_of, parse, tell, Message, Request,
+    SockaddrNl, Told, IFA_ADDRESS, IFA_CACHEINFO, IFA_LOCAL, NETLINK_KOBJECT_UEVENT,
+    NETLINK_USERSOCK, NLMSG_DONE, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
+    RTMGRP_IPV4_IFADDR, RTMGRP_IPV6_IFADDR, RTM_DELADDR, RTM_NEWADDR, RT_SCOPE_HOST,
 };
 use cases::packet::{attach, insn, JGE_K, LD_LEN, RET_K};
 use cases::raw::EAGAIN;
@@ -295,6 +297,35 @@ pub fn with_a_part() -> (OwnedFd, Vec<UdpSocket>) {
         "whether a list is over after its first part",
     );
     (socket, listed)
+}
+
+/// One hears of an address that runs out while kernels change. This returns
+/// shortly before that, by some time that `number` says.
+pub fn with_a_short_address(number: u32) -> impl FnOnce() {
+    const SECOND: Duration = Duration::from_secs(1);
+    let socket = open(RTMGRP_IPV6_IFADDR);
+    let host = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, number as u16);
+    let fixed = ifaddrmsg(AF_INET6 as u8, 128, RT_SCOPE_HOST, if_index("lo"));
+    // `struct ifa_cacheinfo`: preferred and valid for a second.
+    let mut info = [0; 16];
+    info[..4].copy_from_slice(&1u32.to_ne_bytes());
+    info[4..8].copy_from_slice(&1u32.to_ne_bytes());
+    let flags = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    let request = Request::new(RTM_NEWADDR, flags, 1, &fixed);
+    let request = request.attr(IFA_LOCAL, &host.octets());
+    let request = request.attr(IFA_CACHEINFO, &info);
+    expect(ask(&open(0), request, RTM_NEWADDR, 1), 0, "a short address");
+    thread::sleep(SECOND - Duration::from_millis(20) * number);
+    move || loop {
+        let told = next(&socket, "the end of an address");
+        let is_end = |message: &Message| {
+            let whose = message.attr(8, IFA_ADDRESS);
+            message.kind == RTM_DELADDR && whose.as_deref() == Some(&host.octets()[..])
+        };
+        if parse(&told.data).iter().any(is_end) {
+            break;
+        }
+    }
 }
 
 /// One that waits for a message for as long as the test runs.
