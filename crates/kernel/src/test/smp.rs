@@ -81,6 +81,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
+    ("wait_queue_without_memory", wait_queue_without_memory),
     ("head_without_memory", head_without_memory),
     ("futexes_without_memory", futexes_without_memory),
     ("pressure_without_memory", pressure_without_memory),
@@ -618,7 +619,21 @@ fn sleep_without_memory() -> TestResult {
     join.wait(MANY_WAITERS + 1)
 }
 
-/// Nor does waiting for a file that many others watch as well.
+/// Nor does it take memory to wait for others to change something.
+fn wait_queue_without_memory() -> TestResult {
+    let (queue, is_open) = (Arc::new(WaitQueue::new()), Arc::new(AtomicBool::new(false)));
+    let (waits, opens) = ((queue.clone(), is_open.clone()), (queue, is_open));
+    let open = move |work: &dyn Fn()| {
+        work();
+        opens.1.store(true, Ordering::Release);
+        opens.0.wake_all();
+    };
+    let is_open = move || waits.1.load(Ordering::Acquire).then_some(());
+    let queue = waits.0;
+    wait_without_memory(open, move || queue.wait_until(&is_open))
+}
+
+/// Nor to wait for a file, which many others watch as well.
 fn head_without_memory() -> TestResult {
     let (head, is_open) = (Arc::new(Head::new()), Arc::new(AtomicBool::new(false)));
     let (opened, opens) = (is_open.clone(), head.clone());
