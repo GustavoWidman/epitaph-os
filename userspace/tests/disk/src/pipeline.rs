@@ -6,7 +6,6 @@
 //! them, each in another state, and looks under each kernel whether they are as
 //! it left them.
 
-use std::any::Any;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{PipeReader, PipeWriter, Read};
@@ -17,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::raw::{call, Sys, CWD, EAGAIN, EBUSY, ECANCELED, EPIPE};
+use cases::raw::{call, Sys, EAGAIN, EBUSY, ECANCELED, EPIPE};
 use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::objects::{
@@ -754,27 +753,9 @@ fn pattern(first: usize, count: usize) -> Vec<u8> {
 
 /// With such a file open they cannot go on, and all stays as it is.
 fn refuse() {
-    type Open = fn() -> Box<dyn Any>;
-    let cases: [(&str, Open); 2] = [
-        ("a FIFO", || {
-            const FIFO: u64 = 0o010_600;
-            let node = [CWD, c"/fifo".as_ptr() as u64, FIFO, 0];
-            must(call(Sys::mknodat, node), "a FIFO");
-            let mut options = OpenOptions::new();
-            let options = options.read(true).write(true);
-            let fifo = must(options.open("/fifo"), "a FIFO");
-            must(fs::remove_file("/fifo"), "removing a FIFO");
-            Box::new(fifo)
-        }),
-        ("a group of fanotify", || {
-            Box::new(file(call(Sys::fanotify_init, [0, 0]), "fanotify_init"))
-        }),
-    ];
-    for (name, open) in cases {
-        let held = open();
-        expect(next::reboot(), Err(EBUSY), name);
-        drop(held);
-    }
+    let group = file(call(Sys::fanotify_init, [0, 0]), "fanotify_init");
+    expect(next::reboot(), Err(EBUSY), "a group of fanotify");
+    drop(group);
 }
 
 fn go_on() -> ! {

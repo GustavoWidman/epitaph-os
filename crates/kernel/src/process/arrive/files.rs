@@ -6,7 +6,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
-    parts::{self, GroupOpening, Line, LogReader, Messages, Node, To, UnixSocket, Written},
+    parts::{self, Fifo, GroupOpening, Line, LogReader, Messages, Node, To, UnixSocket, Written},
     section::Section,
     Error, Record, Why,
 };
@@ -281,7 +281,7 @@ impl Needs<'_> {
                 let pipe = self.behind.pipes.get(end.pipe)?;
                 without_place(pipe.end_again(end, flags)?, flags)
             }
-            To::Fifo(_) => Err(wrong(NOT_OPEN)),
+            To::Fifo(fifo) => self.on_fifo(fifo, flags, among),
             To::EventFd(number) => without_place(self.behind.eventfds.get(*number)?, flags),
             To::TimerFd(number) => without_place(self.behind.timerfds.get(*number)?, flags),
             To::Signals(mask) => without_place(SignalFd::new(*mask), flags),
@@ -303,6 +303,24 @@ impl Needs<'_> {
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;
         Ok(file)
+    }
+
+    fn on_fifo(
+        &self,
+        left: &Fifo,
+        flags: OpenFlags,
+        among: &mut places::Arrived,
+    ) -> Made<Arc<OpenFile>> {
+        let Fifo { node, end } = left;
+        let path = among.path(&node.place)?;
+        if path.file_type() != FileType::Fifo {
+            return Err(wrong("a file that is no FIFO"));
+        }
+        let pipe = self.behind.pipes.get(end.pipe)?;
+        pipe.is_of(&path);
+        let ops = pipe.end_again(end, flags)?;
+        let opener = opener(node, self.credentials)?;
+        opened(OpenFile::go_on(path, Some(ops), flags, opener, node))
     }
 
     fn on_line(
@@ -378,11 +396,15 @@ fn at_place(
         }
         _ => return Err(wrong(NOT_OPEN)),
     };
-    let opener = match left.opener {
-        0 => None,
-        number => Some(credentials.get(number)?),
-    };
+    let opener = opener(left, credentials)?;
     opened(OpenFile::go_on(path, ops, flags, opener, left))
+}
+
+fn opener(left: &Node, credentials: &Numbered<Arc<Cred>>) -> Made<Option<Arc<Cred>>> {
+    match left.opener {
+        0 => Ok(None),
+        number => credentials.get(number).map(Some),
+    }
 }
 
 fn opened(file: Result<OpenFile, Errno>) -> Made<Arc<OpenFile>> {

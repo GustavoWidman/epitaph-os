@@ -294,7 +294,7 @@ fn look_at_autofs() {
         must(fs::remove_file(FIFO), FIFO);
         file.into_raw_fd()
     });
-    assert_eq!(fifo.as_deref(), Some("an autofs that writes to a FIFO"));
+    assert_eq!(fifo, None);
 }
 
 /// A mount in the directory of a process.
