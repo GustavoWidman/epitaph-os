@@ -28,6 +28,7 @@ pub(super) const TESTS: &[Test] = &[
     ("masked_report", masked_report),
     ("interrupted_holder", interrupted_holder),
     ("hung_holder", hung_holder),
+    ("awaited_beside_hung", awaited_beside_hung),
     ("paused_holder", paused_holder),
     ("stuck_port", stuck_port),
     ("echo", echo),
@@ -355,6 +356,37 @@ fn hung_holder() -> TestResult {
         let start = tap::count();
         say("after");
         check(sent_since(start)? == ["after"], "the port was left stuck")
+    })
+}
+
+/// A program waits for the end of its output, and a report is made, while
+/// another CPU holds the port for good. This one goes on, and the program
+/// hears of the end once the port is free.
+fn awaited_beside_hung() -> TestResult {
+    beside_another(|other| {
+        let came = in_time(|| {
+            sent_since(tap::count())?;
+            while_port_hangs(other, || {
+                let before = count::kicks(percpu::this().id);
+                console::port::await_end();
+                console::with_output(|out| writeln!(out, "{MARK}report"));
+                // The report has the CPU interrupt itself for the program.
+                while tap::is_asked() {
+                    sync::relax();
+                }
+                count::kicks(percpu::this().id) - before
+            })
+        })?;
+        check(came < 100, "a CPU interrupted itself over and over")?;
+        let deadline = time::now() + PATIENCE;
+        while tap::is_awaited() {
+            check(
+                time::now() < deadline,
+                "nobody was told that the output is sent",
+            )?;
+            sched::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     })
 }
 
