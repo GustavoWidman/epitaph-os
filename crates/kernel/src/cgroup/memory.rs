@@ -144,10 +144,11 @@ fn find(number: u32) -> Option<Arc<Account>> {
     }
 }
 
-/// How many accounts there are.
+/// How many accounts there are. The look at all numbers takes a while, and a
+/// test that waits looks again and again. It does without the lock, which it
+/// would leave to no CPU that has to share one of the host's with it.
 #[cfg(feature = "ktest")]
 pub fn accounts() -> usize {
-    let _last = LAST.lock();
     let places = (0..(PARTS * PART) as u32).filter_map(place);
     places
         .filter(|place| !place.load(Ordering::Relaxed).is_null())
