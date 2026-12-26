@@ -14,7 +14,7 @@ use core::{
 
 use abi::{Errno, OpenFlags};
 use order::store_first;
-use vfs::{OpenFile, PollEvents, PollHead, SleepyMutex, WatchPlace};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead, SleepyMutex, WatchPlace};
 
 use super::{
     check,
@@ -1648,10 +1648,12 @@ fn sampler_waits() -> TestResult {
     let (Some(one), Some(two)) = (online.next(), online.next()) else {
         return Ok(());
     };
-    // The test holds up its CPU around the sampler's tick, so the timer of a
-    // sampler that sleeps there comes late. So does that of one on an idle CPU,
-    // which waits for the lock of each other CPU before it halts. So the sampler
-    // shares its CPU with a thread that always has work, and yields to it.
+    // An idle CPU waits for the lock of each other CPU before it halts, with its
+    // interrupts masked. While the test has one of those locks, nothing runs there
+    // that a timer or another CPU wakes: neither the sampler nor a thread that
+    // waited for the sampler to be done with a group. So those whom the test
+    // waits for share a CPU with a thread that always has work, and yields to
+    // them.
     let over = Arc::new(AtomicBool::new(false));
     let (ends, tells) = (over.clone(), over.clone());
     join.spawn_on(two, move || {
@@ -1662,10 +1664,9 @@ fn sampler_waits() -> TestResult {
     })?;
     psi::sample_on(two);
     let spawned = join.spawn_on(one, move || {
-        let tested = clock_waits();
+        let tested = clock_waits().and_then(|()| trigger_waits(two));
         tells.store(true, Ordering::Release);
-        tested?;
-        trigger_waits()
+        tested
     });
     if spawned.is_err() {
         over.store(true, Ordering::Release);
@@ -1698,49 +1699,27 @@ fn clock_waits() -> TestResult {
     Err("the clock did not arm its watch")
 }
 
-fn trigger_waits() -> TestResult {
+/// `beside` is the CPU of the sampler, which always has work.
+fn trigger_waits(beside: CpuSet) -> TestResult {
     const ROUNDS: usize = 100;
-    let here = percpu::this().id;
+    const TRIES: usize = 20;
     let watch = source::machine_watch();
-    let opened = psi::machine()
-        .open(
-            pressure::Resource::Memory,
-            &cred::Cred::root(),
-            psi::Interface::Proc,
-            crate::fs::text::Text::new(&cred::Cred::root()),
-        )
-        .map_err(|_| "cannot open the pressure of memory")?;
-
-    let flag = || Arc::new(AtomicBool::new(false));
-    let (ready, start, set) = (flag(), flag(), flag());
-    let join = Join::new();
-    let others = CpuSet(percpu::online().0 & !only(here).0);
-    let (runs, starts, sets, file) = (ready.clone(), start.clone(), set.clone(), opened.clone());
-    join.spawn_on(others, move || {
-        runs.store(true, Ordering::Release);
-        check(
-            spin_until(|| starts.load(Ordering::Acquire)),
-            "nobody waits for the trigger",
-        )?;
-        let written = file.write_at(0, b"some 1000 10000\0");
-        sets.store(true, Ordering::Release);
-        check(written.is_ok(), "cannot set a trigger")
-    })?;
-    let is_ready = spin_until(|| ready.load(Ordering::Acquire));
-    check(is_ready, "nobody came to set the trigger")?;
-    let starts = || start.store(true, Ordering::Release);
-    let is_set = || set.load(Ordering::Acquire);
-    let (armed, went_on) = arms_beside_a_change(watch, PATIENCE, starts, is_set);
-    join.wait(1)?;
-    check(armed, "setting a trigger did not arm its watch")?;
-    check(
-        !went_on,
-        "a trigger was set beside a CPU that made a change",
-    )?;
+    let done = || watch.states().is_empty();
+    // The trigger is there for as long as its file.
+    let mut set = None;
+    for _ in 0..TRIES {
+        set = sets_beside_a_change(watch, beside)?;
+        if set.is_some() {
+            break;
+        }
+        // The sampler lets go of the watch of a trigger that is gone.
+        psi::sample_on(beside);
+        comes_within(PATIENCE, done);
+    }
+    check(set.is_some(), "nobody set a trigger beside a change")?;
 
     // While a task is stalled the sampler looks again and again, and lets go
     // of the watch as it finds the stall.
-    let done = || watch.states().is_empty();
     sched::memory_stall(|| {
         for _ in 0..ROUNDS {
             comes_within(Duration::from_millis(1), done);
@@ -1754,6 +1733,54 @@ fn trigger_waits() -> TestResult {
         }
         Err("the sampler did not arm the watch of a trigger")
     })
+}
+
+/// Has a thread on `cpus` set a trigger while the calling CPU makes a change,
+/// and returns its file, or `None` if the thread came too late to that.
+fn sets_beside_a_change(
+    watch: &pressure::Watch,
+    cpus: CpuSet,
+) -> Result<Option<Arc<dyn FileOps>>, &'static str> {
+    /// The host may run the CPU of the thread late.
+    const LATE: Duration = Duration::from_millis(100);
+    let opened = psi::machine()
+        .open(
+            pressure::Resource::Memory,
+            &cred::Cred::root(),
+            psi::Interface::Proc,
+            crate::fs::text::Text::new(&cred::Cred::root()),
+        )
+        .map_err(|_| "cannot open the pressure of memory")?;
+
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (start, set) = (flag(), flag());
+    let (starts, sets, file) = (start.clone(), set.clone(), opened.clone());
+    let join = Join::new();
+    join.spawn_on(cpus, move || {
+        while !starts.load(Ordering::Acquire) {
+            sched::yield_now();
+        }
+        let written = file.write_at(0, b"some 1000 10000\0");
+        sets.store(true, Ordering::Release);
+        check(written.is_ok(), "cannot set a trigger")
+    })?;
+    let starts = || start.store(true, Ordering::Release);
+    let is_set = || set.load(Ordering::Acquire);
+    let (armed, went_on) = arms_beside_a_change(watch, LATE, starts, is_set);
+    // It may have found the watch armed, and begun nothing.
+    starts();
+    join.wait(1)?;
+    check(
+        !went_on,
+        "a trigger was set beside a CPU that made a change",
+    )?;
+    // However late the thread was, nothing takes the watch away again while
+    // nobody is stalled.
+    check(
+        !watch.states().is_empty(),
+        "setting a trigger did not arm its watch",
+    )?;
+    Ok(armed.then_some(opened))
 }
 
 /// A lock that is held stays so, whoever fails to take it.
