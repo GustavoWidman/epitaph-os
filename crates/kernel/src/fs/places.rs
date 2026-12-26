@@ -26,7 +26,7 @@ use super::{
     devpts::DevPts,
     efivars,
     ext4::Ext4Fs,
-    fuse, memory,
+    fuse, memory, nsfs,
     pseudo::{self, Huge},
     resume::Resumed,
     vfat, vfs, DEVFS, MEMFD, NEXT_MINOR,
@@ -282,6 +282,9 @@ impl<'a> Places<'a> {
     ) -> Result<Nameless, Errno> {
         let device = NEXT_MINOR.load(Ordering::Relaxed);
         let nameless = self.0.finish(record, users, device);
+        if let Some(next) = &mut record.next_numbers {
+            next.namespace_files = nsfs::mount_id();
+        }
         nameless.map_err(|why| refused_at(&namespace.root(), why))
     }
 }
@@ -361,6 +364,9 @@ impl Arrived {
         }
         if let Some(next) = &record.next_numbers {
             NEXT_MINOR.fetch_max(next.device, Ordering::Relaxed);
+            if let Some(id) = next.namespace_files {
+                nsfs::go_on_as(id);
+            }
         }
         let tree = places::Arrived::build(record, &*self, &self.users);
         let tree = tree.map_err(|why| Error { part: "mount", why })?;

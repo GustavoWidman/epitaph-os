@@ -2339,9 +2339,10 @@ fn machine_and_program() -> Record {
         named_files: named_files(),
         mounts: mounts(),
         next_numbers: Some(NextNumbers {
-            mount: 25,
+            mount: 26,
             group: 7,
             device: 29,
+            namespace_files: Some(25),
         }),
         waiting: waiting(),
     }

@@ -130,5 +130,8 @@ fields! {
         pub group: u32,
         /// The minor number of a filesystem without a disk.
         pub device: u32,
+        /// The id of the mount that the files of namespaces are in, once
+        /// there was one of them.
+        pub namespace_files: Option<u64>,
     }
 }

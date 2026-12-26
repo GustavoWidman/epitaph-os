@@ -107,7 +107,7 @@ sections! {
     38 MountedFilesystem "mounted filesystem" version 3,
     39 NamedFile "named file" version 2,
     40 Mount "mount" version 3,
-    41 NextNumbers "next numbers" version 1,
+    41 NextNumbers "next numbers" version 2,
     64 Network "network" version 2,
     71 Interfaces "interfaces" version 1,
     65 Interface "interface" version 1,

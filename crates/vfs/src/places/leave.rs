@@ -176,6 +176,7 @@ impl<'a> Leaving<'a> {
             mount: mount::NEXT_ID.load(Ordering::Relaxed),
             group: propagation::NEXT_GROUP.load(Ordering::Relaxed),
             device,
+            namespace_files: None,
         });
         Ok(nameless)
     }
