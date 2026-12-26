@@ -67,11 +67,16 @@ fn most_dirty(run: impl FnOnce()) -> u64 {
     thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             let mut most = 0;
-            while !over.load(Ordering::Relaxed) {
+            loop {
+                // The most is often there at the end, and a fast machine writes
+                // a quarter of it between two looks.
+                let is_last = over.load(Ordering::Relaxed);
                 most = most.max(meminfo("Dirty") / 1024);
+                if is_last {
+                    break most;
+                }
                 thread::sleep(Duration::from_millis(5));
             }
-            most
         });
         run();
         over.store(true, Ordering::Relaxed);
@@ -138,11 +143,17 @@ fn write_with_limits_set() {
     set("dirty_background_ratio", 100);
     set("dirty_ratio", 100);
     // What happens to be written back meanwhile is not there at the end.
-    let stays = (0..5).any(|_| {
+    let mut most = [0; 5];
+    let stays = most.iter_mut().any(|most| {
         must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop caches");
-        write_files(1, ALONE_MIB) >= ALONE_MIB as u64 * 9 / 10
+        *most = write_files(1, ALONE_MIB);
+        *most >= ALONE_MIB as u64 * 9 / 10
     });
-    expect(stays, true, "the data stays in memory without limits");
+    if !stays {
+        fail(format!(
+            "without limits {most:?} MiB of {ALONE_MIB} waited for the disk"
+        ));
+    }
     set("dirty_background_ratio", 10);
     set("dirty_ratio", 20);
 }
