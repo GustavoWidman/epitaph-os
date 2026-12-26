@@ -79,6 +79,8 @@ pub struct Export {
     known: SpinLock<Known>,
     /// Counts the times that somebody asked for attributes.
     asks: AtomicU64,
+    /// The attributes that were asked for up to this one are in doubt.
+    doubted: AtomicU64,
     clock: Clock,
 }
 
@@ -134,6 +136,7 @@ impl Export {
             patience,
             known: SpinLock::new(Known::default()),
             asks: AtomicU64::new(0),
+            doubted: AtomicU64::new(0),
             clock: Clock::new(),
         };
         let found = export.walk(path)?;
@@ -285,6 +288,17 @@ impl Export {
     /// comes first.
     pub fn next_ask(&self) -> u64 {
         self.asks.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Has all attributes asked for anew before they are used, as a name turned
+    /// out to lead to a file that is gone.
+    pub fn doubt(&self) {
+        self.doubted.store(self.next_ask(), Ordering::Release);
+    }
+
+    /// Whether the attributes that were asked for at `asked` are in doubt.
+    pub fn doubts(&self, asked: u64) -> bool {
+        asked < self.doubted.load(Ordering::Acquire)
     }
 
     /// The node of a file that the server found, which was asked at `asked`.

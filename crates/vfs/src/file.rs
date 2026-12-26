@@ -744,7 +744,11 @@ impl OpenFile {
         // not happen to a program that runs. There is no description before
         // the view, as watches would hear one that nobody got close.
         let writes = OpenFile::count(&path, access.writable(), flags)?;
-        let view = path.inode().open_view(flags).inspect_err(|_| {
+        let by = || {
+            let (dir, name) = path.dentry.place()?;
+            Some((dir.inode().clone(), name))
+        };
+        let view = path.inode().open_view_by(flags, &by).inspect_err(|_| {
             OpenFile::uncount(&path, access.writable(), writes);
         })?;
         let backing = view.as_ref().unwrap_or(path.inode()).backing();

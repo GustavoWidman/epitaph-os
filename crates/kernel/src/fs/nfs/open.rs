@@ -14,13 +14,16 @@ use core::{
 use abi::{Errno, Statx};
 use cred::Cred;
 use nfs::{
+    answer::{Answer, Answers},
     attr::Attributes,
     client::{owner_name, Opening},
+    handle::Handle,
     opens::OpenId,
     ops::{share, Claim, Open, Operation},
+    status::{Failure, Status},
 };
 use vfs::{
-    ahead::Nearby, notify::Identity, Access, Arrival, Cached, Dev, DirectIo, FileUsage, Inode,
+    ahead::Nearby, notify::Identity, Access, Arrival, By, Cached, Dev, DirectIo, FileUsage, Inode,
     Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, PAGE_SIZE,
 };
 
@@ -88,15 +91,40 @@ impl Filling {
     }
 }
 
+/// Whether the name that the server looked up last leads to the file with
+/// `handle`, as far as it says.
+fn leads_to(answers: &mut Answers<'_>, handle: &Handle) -> Answer<bool> {
+    let found = answers
+        .done(Operation::PUTFH)
+        .and_then(|()| answers.done(Operation::LOOKUP))
+        .and_then(|()| answers.handle());
+    match found {
+        Ok(found) => Ok(found == *handle),
+        Err(Failure::Status(status)) => Ok(!matches!(status, Status::NOENT | Status::STALE)),
+        Err(error) => Err(error),
+    }
+}
+
 impl View {
     /// Has the server open `node` for the caller to read. What was written
     /// before others closed it is there then.
-    pub fn open(node: Arc<Node>) -> Result<Arc<View>> {
+    ///
+    /// The name [by](By) which it was found may be older than that. The server
+    /// says in the same answer what it leads to, and if that is another file the
+    /// name is forgotten.
+    pub fn open(node: Arc<Node>, by: By<'_>) -> Result<Arc<View>> {
         let cred = process::cred();
         let opening = Opening {
             owner: u64::from(cred.fsuid),
             access: share::READ,
         };
+        let by = by().filter(|(dir, name)| {
+            let dir = Node::of(&**dir);
+            dir.is_some_and(|dir| dir.remembers(name, &node))
+        });
+        let by = by
+            .as_ref()
+            .and_then(|(dir, name)| Some((Node::of(&**dir)?, &name[..])));
         let asked = node.export.next_ask();
         let opened = node.export.try_ask(
             &cred,
@@ -111,15 +139,23 @@ impl View {
                 });
                 compound.handle();
                 compound.attributes(Attributes::ALL);
+                if let Some((dir, name)) = by {
+                    compound.put(&dir.handle);
+                    compound.look_up(name);
+                    compound.handle();
+                }
             },
             |answers| {
                 answers.done(Operation::PUTFH)?;
                 answers.open()?;
                 answers.handle()?;
-                answers.attributes()
+                let attributes = answers.attributes()?;
+                let is_there = by.is_none() || leads_to(answers, &node.handle)?;
+                Ok((attributes, is_there))
             },
         )?;
-        let (attributes, open) = opened.map_err(|status| status.errno())?;
+        let opened = node.heard(opened.map_err(|status| status.errno()))?;
+        let ((attributes, is_there), open) = opened;
         // The client had no memory for it.
         let open = open.ok_or(Errno::ENOMEM)?;
         let view = Arc::new_cyclic(|this| View {
@@ -129,6 +165,10 @@ impl View {
             open,
         });
         view.node.take(&attributes, asked);
+        if let Some((dir, name)) = by.filter(|_| !is_there) {
+            dir.forget_name(name);
+            return Err(Errno::ESTALE);
+        }
         Ok(view)
     }
 
@@ -167,7 +207,7 @@ impl View {
                         return Err(Errno::EIO);
                     }
                 }
-                Err(status) => return Err(status.errno()),
+                Err(status) => return self.node.heard(Err(status.errno())),
             }
         }
     }

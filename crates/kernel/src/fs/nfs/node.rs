@@ -7,7 +7,13 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{any::Any, mem, ops::Range, sync::atomic::Ordering};
+use core::{
+    any::Any,
+    mem,
+    ops::Range,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use abi::{Errno, OpenFlags, Statx, Timespec};
 use cred::Cred;
@@ -17,8 +23,8 @@ use nfs::{
     ops::{access, Listing, Operation, Verifier},
 };
 use vfs::{
-    ahead::Nearby, flags::STATX_BTIME, Access, Arrival, Cached, Dev, DirEntry, FileType, FileUsage,
-    Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, WriteErrors,
+    ahead::Nearby, flags::STATX_BTIME, Access, Arrival, By, Cached, Dev, DirEntry, FileType,
+    FileUsage, Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, WriteErrors,
 };
 
 use super::{
@@ -100,6 +106,8 @@ pub struct Node {
     data: Option<Arc<Data>>,
     usage: FileUsage,
     tag: Tag,
+    /// The server does not know it any more. No name leads to it then.
+    is_gone: AtomicBool,
     /// The next one of those that go away together with a directory.
     next_gone: SpinLock<Option<Arc<Node>>>,
 }
@@ -166,6 +174,7 @@ impl Node {
             data: (file_type == FileType::Regular).then(Data::new),
             usage: FileUsage::default(),
             tag: Tag::default(),
+            is_gone: AtomicBool::new(false),
             next_gone: SpinLock::new(None),
         });
         node.take(attributes, asked);
@@ -203,6 +212,8 @@ impl Node {
                 return;
             }
             state.asked = asked;
+            // A server may have been without the filesystem for a while.
+            self.is_gone.store(false, Ordering::Release);
             let is_same = state.age != 0 && state.attributes.change == new.change;
             let age = match is_same {
                 true => state.age.saturating_mul(2),
@@ -243,7 +254,17 @@ impl Node {
 
     fn is_fresh(&self) -> bool {
         let state = self.state.lock();
-        state.age != 0 && now() < state.until
+        state.age != 0 && now() < state.until && !self.export.doubts(state.asked)
+    }
+
+    /// Notes if the server does not know the file any more. The names that led
+    /// to it are looked up anew then.
+    pub fn heard<T>(&self, answer: Result<T>) -> Result<T> {
+        let is_gone = matches!(answer, Err(Errno::ESTALE));
+        if is_gone && !self.is_gone.swap(true, Ordering::AcqRel) {
+            self.export.doubt();
+        }
+        answer
     }
 
     pub fn change(&self) -> u64 {
@@ -263,8 +284,8 @@ impl Node {
                 answers.done(Operation::PUTFH)?;
                 answers.attributes()
             },
-        )?;
-        self.take(&new, asked);
+        );
+        self.take(&self.heard(new)?, asked);
         Ok(())
     }
 
@@ -280,7 +301,9 @@ impl Node {
         let change = self.change();
         let children = self.children.lock();
         let child = children.get(name).filter(|child| child.change == change)?;
-        Some(child.node.clone())
+        let is_gone = |node: &Arc<Node>| node.is_gone.load(Ordering::Acquire);
+        let node = child.node.clone();
+        (!node.as_ref().is_some_and(is_gone)).then_some(node)
     }
 
     fn find(&self, name: &[u8]) -> Result<Arc<Node>> {
@@ -312,8 +335,8 @@ impl Node {
                 };
                 Ok((change, found))
             },
-        )?;
-        let (change, found) = answer;
+        );
+        let (change, found) = self.heard(answer)?;
         let node = found.map(|found| self.export.node(&found, asked));
         let node = node.transpose()?;
         let child = Child {
@@ -347,7 +370,7 @@ impl Node {
             | access::DELETE
             | access::EXECUTE;
         let asked = self.export.next_ask();
-        let (granted, attributes) = self.export.ask(
+        let answer = self.export.ask(
             cred,
             |compound| {
                 compound.put(&self.handle);
@@ -358,7 +381,8 @@ impl Node {
                 answers.done(Operation::PUTFH)?;
                 Ok((answers.access()?.granted, answers.attributes()?))
             },
-        )?;
+        );
+        let (granted, attributes) = self.heard(answer)?;
         self.take(&attributes, asked);
         let mut state = self.state.lock();
         let rights = Rights {
@@ -418,7 +442,7 @@ impl Node {
                 most: LIST_SIZE.min(self.export.agreed.read_size),
                 attributes: LISTED,
             };
-            let (entries, new, is_end) = self.export.ask(
+            let answer = self.export.ask(
                 &process::cred(),
                 |compound| {
                     compound.put(&self.handle);
@@ -439,7 +463,8 @@ impl Node {
                     }
                     Ok((all, entries.verifier, entries.is_end()))
                 },
-            )?;
+            );
+            let (entries, new, is_end) = self.heard(answer)?;
             self.state.lock().listing = new;
             for (next, ino, kind, name) in &entries {
                 let entry = DirEntry {
@@ -619,9 +644,13 @@ impl Inode for Node {
         Some(&self.usage)
     }
 
-    fn open_view(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
+    fn open_view(&self, flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
+        self.open_view_by(flags, &|| None)
+    }
+
+    fn open_view_by(&self, _flags: OpenFlags, by: By<'_>) -> Result<Option<Arc<dyn Inode>>> {
         match self.file_type {
-            FileType::Regular => Ok(Some(View::open(self.arc()?)?)),
+            FileType::Regular => Ok(Some(View::open(self.arc()?, by)?)),
             FileType::Directory if self.export.options.close_to_open => {
                 self.update()?;
                 Ok(None)
@@ -633,18 +662,18 @@ impl Inode for Node {
     // Who has no opening of the file gets one for each call.
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        View::open(self.arc()?)?.read_at(offset, buf)
+        self.view()?.read_at(offset, buf)
     }
 
     fn read_to(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
-        View::open(self.arc()?)?.read_to(offset, len, sink)
+        self.view()?.read_to(offset, len, sink)
     }
 
     fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
         if matches!(self.data()?.pages.get(index), Lookup::Ready(_)) {
             return Ok(());
         }
-        View::open(self.arc()?)?.load_page(index, nearby)
+        self.view()?.load_page(index, nearby)
     }
 
     fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
@@ -702,7 +731,7 @@ impl Inode for Node {
     }
 
     fn readlink(&self) -> Result<Vec<u8>> {
-        self.export.ask(
+        self.heard(self.export.ask(
             &process::cred(),
             |compound| {
                 compound.put(&self.handle);
@@ -712,11 +741,28 @@ impl Inode for Node {
                 answers.done(Operation::PUTFH)?;
                 answers.read_link().map(bytes_of)
             },
-        )
+        ))
     }
 }
 
 impl Node {
+    fn view(&self) -> Result<Arc<View>> {
+        View::open(self.arc()?, &|| None)
+    }
+
+    /// Whether `name` is remembered in the directory as one of `node`.
+    pub fn remembers(&self, name: &[u8], node: &Node) -> bool {
+        let children = self.children.lock();
+        let child = children.get(name).and_then(|child| child.node.as_ref());
+        child.is_some_and(|child| ptr::eq(&**child, node))
+    }
+
+    /// Has `name` looked up anew.
+    pub fn forget_name(&self, name: &[u8]) {
+        let gone = self.children.lock().remove(name);
+        drop(gone);
+    }
+
     /// The node behind `inode`, if it is one.
     pub fn of(inode: &dyn Inode) -> Option<&Node> {
         let any: &dyn Any = inode;
