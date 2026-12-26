@@ -4,7 +4,7 @@
 use core::{
     ops::Range,
     ptr,
-    sync::atomic::{AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
 use epitaph_boot::{
@@ -16,6 +16,7 @@ use ram::Runs;
 
 use super::{cache, left::Left, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
     cgroup::memory,
     sync::{relax, IrqSpinLock, IrqSpinLockGuard},
 };
@@ -219,8 +220,8 @@ struct FreeLists {
     total_pages: usize,
     free_pages: usize,
     /// The machine is short of memory with fewer free pages than this. Half
-    /// of them are not for programs, and a quarter not for files either: the
-    /// kernel cannot do without what it asks for.
+    /// of them are not for programs, a quarter not for files either, and an
+    /// eighth not for packets: the kernel cannot do without what it asks for.
     low: usize,
 }
 
@@ -232,6 +233,10 @@ pub enum Purpose {
     /// What a file, a pipe or a socket holds, and the stack of a program's
     /// thread, so that programs that only start others leave some, too.
     Contents,
+    /// What its owner can go on without for a while, such as a packet on its way
+    /// ([`super::alloc_if_spare`]). It goes before files, whose pages may have
+    /// to get through the network to their disk before others can have them.
+    Spare,
     /// Memory of a program, and what it has the kernel take at a size of its
     /// choice ([`super::asked`]).
     Program,
@@ -243,6 +248,22 @@ static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
     free_pages: 0,
     low: 0,
 });
+
+/// Whether there are pages for a [`Purpose::Spare`]. It changes under the lock
+/// of the lists, and seldom, so it has a cache line of its own.
+static HAS_SPARE: Apart = Apart(AtomicBool::new(false));
+
+#[repr(align(128))]
+struct Apart(AtomicBool);
+
+/// Whether the machine has pages for a [`Purpose::Spare`]. If not, what the
+/// kernel gave back of its last ones is not for that either: neither a page
+/// that a CPU keeps nor an object of the heap. Those would go to packets one
+/// by one otherwise, and the kernel would take the next page each time.
+#[inline]
+pub(super) fn has_spare() -> bool {
+    HAS_SPARE.0.load(Ordering::Relaxed)
+}
 
 /// The first page of those that the allocator never hands out.
 static LOW_RUN: AtomicUsize = AtomicUsize::new(0);
@@ -474,13 +495,13 @@ pub fn shortage() -> usize {
 /// are none, the cache gives clean pages back and the allocation tries
 /// once more.
 pub fn alloc_frames(order: usize) -> Option<PhysAddr> {
-    reclaiming(order, || alloc_frames_once(order))
+    reclaiming(order, Purpose::Kernel, || alloc_frames_once(order))
 }
 
 /// A single frame like those of [`alloc_frames`], unless only those are left
 /// that are not for `purpose`.
 pub fn alloc_frame(purpose: Purpose) -> Option<PhysAddr> {
-    reclaiming(0, || alloc_frame_once(purpose))
+    reclaiming(0, purpose, || alloc_frame_once(purpose))
 }
 
 /// Like [`alloc_frame`], filled with zeroes.
@@ -500,7 +521,7 @@ pub(super) fn set_aside(pages: usize, purpose: Purpose) -> bool {
         let stocked = cache::with_frames(|frames| stock(frames, pages, purpose));
         stocked.unwrap_or_else(serves).then_some(())
     };
-    reclaiming(order, promised).is_some()
+    reclaiming(order, purpose, promised).is_some()
 }
 
 /// For how many pages a CPU's cache has room when a refill is done.
@@ -522,16 +543,30 @@ fn stock(
     added == wanted
 }
 
-fn reclaiming<T>(order: usize, alloc: impl Fn() -> Option<T>) -> Option<T> {
+/// What `alloc` returns, with reclaims in between until that is something. A
+/// packet is not worth one where nobody may wait.
+pub(super) fn reclaiming<T>(
+    order: usize,
+    purpose: Purpose,
+    alloc: impl Fn() -> Option<T>,
+) -> Option<T> {
     for _ in 0..RECLAIM_TRIES {
         if let Some(frames) = alloc() {
             return Some(frames);
         }
-        if !reclaim_for(order) {
+        if purpose == Purpose::Spare && !may_wait() || !reclaim_for(order) {
             return None;
         }
     }
     alloc()
+}
+
+/// Whether interrupts are let in, which they are not under a lock that a
+/// handler may take, nor in a handler.
+fn may_wait() -> bool {
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    CurrentArch::cpu().restore_interrupts(enabled);
+    enabled
 }
 
 /// How many reclaims an allocation waits for before it fails.
@@ -553,6 +588,9 @@ pub(super) fn alloc_block_once(order: usize, purpose: Purpose) -> Option<PhysAdd
 }
 
 fn alloc_frame_once(purpose: Purpose) -> Option<PhysAddr> {
+    if purpose == Purpose::Spare && !has_spare() {
+        return None;
+    }
     let cached = cache::with_frames(|frames| take_cached(frames, purpose));
     let Some(pfn) = cached.flatten() else {
         return allocate(0, purpose, FreeLists::allocate);
@@ -783,6 +821,7 @@ impl FreeLists {
     fn serves(&self, purpose: Purpose, pages: usize) -> bool {
         let kept = match purpose {
             Purpose::Kernel => 0,
+            Purpose::Spare => self.low / 8,
             Purpose::Contents => self.low / 4,
             Purpose::Program => self.low / 2,
         };
@@ -801,6 +840,15 @@ impl FreeLists {
 
     fn set_low(&mut self) {
         self.low = (self.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
+        self.note_spare();
+    }
+
+    /// Keeps [`HAS_SPARE`] right after a change.
+    fn note_spare(&self) {
+        let has = self.serves(Purpose::Spare, 1);
+        if has_spare() != has {
+            HAS_SPARE.0.store(has, Ordering::Relaxed);
+        }
     }
 
     /// Adds the frames in `range` that are in none of the `holes`, which are in
@@ -842,6 +890,7 @@ impl FreeLists {
         info.prev.store(NO_PFN, Ordering::Relaxed);
         info.refcount.store(1, Ordering::Release);
         self.free_pages -= 1 << order;
+        self.note_spare();
         Some(pfn)
     }
 
@@ -870,6 +919,7 @@ impl FreeLists {
     /// Puts a block on the free lists, merging it with free buddies.
     fn release(&mut self, mut pfn: usize, mut order: usize) {
         self.free_pages += 1 << order;
+        self.note_spare();
         while order < MAX_ORDER {
             let buddy = pfn ^ (1 << order);
             match entry_of(buddy) {
