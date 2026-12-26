@@ -541,7 +541,7 @@ fn damage_is_seen() -> TestResult {
 fn no_memory_leaves_all_as_it_was() -> TestResult {
     let mut page = page()?;
     drop(leave(&mut page)?);
-    let before = Before::now();
+    let before = Before::at_rest()?;
     each_request_fails(&mut page, holding, || before.is_back())
 }
 
@@ -559,7 +559,7 @@ fn leaves_alone(program: &Program, holding: impl Fn() -> Result<Holding, Errno>)
         .map_err(|_| "the program cannot be kept")?;
     drop(Programs::leave(first, &mut page, &room(u64::MAX)).map_err(|_| "leaving it failed")?);
     let owners = program.owners();
-    let before = Before::now();
+    let before = Before::at_rest()?;
     let is_back = || {
         before.is_back()?;
         check(program.owners() == owners, "a page has other owners")

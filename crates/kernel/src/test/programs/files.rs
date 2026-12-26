@@ -79,7 +79,7 @@ fn has_all(fs: &Tmpfs) -> Result<bool, Errno> {
 /// The next kernel has the files with their bytes in the same pages, takes
 /// more, and frees all of it with the last use.
 pub fn files_in_memory_come_back() -> TestResult {
-    let before = Before::now();
+    let before = Before::at_rest()?;
     let failed = |_| "a call failed";
     {
         let old = filled().map_err(failed)?;
@@ -114,7 +114,7 @@ pub fn no_memory_leaves_files_alone() -> TestResult {
     let mut page = page()?;
     let first = holding(&fs).map_err(|_| "it cannot be left")?;
     drop(Programs::leave(first, &mut page, &room(u64::MAX)).map_err(|_| "leaving it failed")?);
-    let before = Before::now();
+    let before = Before::at_rest()?;
     let is_back = || {
         before.is_back()?;
         check(has_all(&fs[0]) == Ok(true), "it has other files")

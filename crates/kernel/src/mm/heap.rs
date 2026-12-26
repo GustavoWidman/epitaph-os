@@ -403,7 +403,7 @@ pub(crate) const SLAB_SIZES: usize = SIZE_CLASSES.len();
 
 /// What the slabs of a class have.
 #[cfg(feature = "ktest")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Slabs {
     /// Of one object, in bytes.
     pub size: usize,

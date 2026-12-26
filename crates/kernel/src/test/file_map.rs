@@ -425,7 +425,7 @@ fn returns_memory() -> TestResult {
     // stay for good, so they come before the baseline.
     shared_and_private()?;
     page_outlives_its_file()?;
-    let before = Memory::now();
+    let before = Memory::at_rest()?;
     shared_and_private()?;
     page_outlives_its_file()?;
     before.is_back()
