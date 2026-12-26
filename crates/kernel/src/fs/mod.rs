@@ -14,6 +14,8 @@ pub mod fuse;
 pub mod memory;
 mod mounts;
 pub mod nameless;
+#[expect(dead_code, reason = "for a mount to come")]
+pub mod nfs;
 pub mod nsfs;
 pub mod places;
 mod pseudo;
