@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{expect, must};
+use cases::net::{get_opt, TcpInfo, IPPROTO_TCP, TCP_INFO};
 use cases::networks::Machine;
 use cases::raw::{call, Sys};
 use cases::sys;
@@ -40,8 +41,10 @@ const ECHO: u16 = 7;
 const DEAF: u16 = 9;
 const CALLS: u16 = 10;
 const CALLED: u16 = 8000;
-/// The port of UDP at which it hears that a kernel runs.
+/// Ports of UDP: at one it hears that a kernel runs, and at the other that a
+/// connection does not go on, so that it says what it knows of all.
 const SPOKEN_TO: u16 = 11;
+const TOLD: u16 = 12;
 /// How often it hears that, which it waits for three times as long.
 const OFTEN: Duration = Duration::from_millis(50);
 
@@ -100,6 +103,32 @@ impl Far {
         };
         expect(is_it, true, "whether the other machine connects");
         stream
+    }
+
+    /// What this end of `streams` is like. The other machine says it of its own
+    /// ends as the test fails.
+    fn state(&self, streams: &[(&str, TcpStream)]) -> String {
+        let told = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0));
+        let told = told.and_then(|socket| socket.send_to(b"look", (FAR, TOLD)));
+        let files = ["/proc/net/tcp", "/proc/net/tcp6"];
+        let rows = with_proc(|| files.map(|file| must(std::fs::read_to_string(file), file)));
+        let mut all = format!("\nthe other machine is asked: {told:?}");
+        for (name, stream) in streams {
+            let port = |end: std::io::Result<SocketAddr>| must(end, "the address of an end").port();
+            let ports = [port(stream.local_addr()), port(stream.peer_addr())];
+            let ends = ports.map(|port| format!(":{port:04X}"));
+            let is_its = |row: &&str| {
+                let mut fields = row.split_whitespace().skip(1);
+                ends.iter()
+                    .all(|end| fields.next().is_some_and(|field| field.ends_with(end)))
+            };
+            let row = rows.iter().flat_map(|rows| rows.lines()).find(is_its);
+            let info: std::io::Result<TcpInfo> = get_opt(stream, IPPROTO_TCP, TCP_INFO);
+            all += &format!("\n{name}, {ports:?}: {row:?} {info:?}");
+        }
+        // The other machine answers nothing, and has to hear it before a reset.
+        thread::sleep(Duration::from_millis(200));
+        all
     }
 }
 
@@ -211,6 +240,9 @@ fn go_on() -> ! {
         ("was called by IPv4", far.called(0, &listener)),
         ("was called on the link", far.called(2, &listener)),
     ];
+    let kept = streams
+        .each_ref()
+        .map(|(name, stream)| (*name, must(stream.try_clone(), "dup")));
     let mut workers = streams.map(|(name, stream)| {
         let mut rng = Rng(name.len() as u64);
         Worker::new(name, &mut words, move || {
@@ -223,7 +255,9 @@ fn go_on() -> ! {
         next.load(number);
         let moment = Moment::new(&far, &mut rng);
         expect(next::reboot(), Ok(0), "starting the next kernel");
-        workers.iter_mut().for_each(Worker::look);
+        for worker in &mut workers {
+            worker.look_or(|| far.state(&kept));
+        }
         moment.look();
         for which in 0..far.all.len() {
             let stream = far.called(which, &listener);

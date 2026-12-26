@@ -41,6 +41,8 @@ const DEAF_FOR: Duration = Duration::from_secs(4);
 /// bytes back as well.
 const CALLS: u16 = 10;
 const CALLED: u16 = 8000;
+/// The machine sends a datagram of UDP here if a connection does not go on.
+const TOLD: u16 = 12;
 
 /// One of so many segments is lost, either way.
 const ONE_LOST_OF: u64 = 50;
@@ -317,6 +319,7 @@ impl Machine {
                         let remote = SocketAddr::new(datagram.src, segment.header.src_port);
                         self.segment((local, remote), &segment);
                     }
+                    (protocol::UDP, _) if datagram.udp()?.0.dst_port == TOLD => self.tell(),
                     (protocol::ICMP, _) if upper.first() == Some(&icmp::v4::DEST_UNREACHABLE) => {
                         self.wrong("the machine says that something is out of reach");
                     }
@@ -349,6 +352,21 @@ impl Machine {
             self.send_packet(&answer);
         }
         Ok(())
+    }
+
+    /// Says what its ends of the connections are like that are not over.
+    fn tell(&mut self) {
+        let now = self.now();
+        let mut all = String::from("a connection does not go on");
+        for ((local, remote), known) in &self.connections {
+            let connection = &known.connection;
+            if connection.is_over() {
+                continue;
+            }
+            let (timer, info) = (connection.timer(now), connection.info(now));
+            all += &format!("\n{remote} to {local}: {timer:?} {info:?}\n");
+        }
+        self.wrong(all);
     }
 
     fn wrong(&mut self, what: impl Into<String>) {

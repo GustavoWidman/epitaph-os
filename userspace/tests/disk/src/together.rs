@@ -174,11 +174,16 @@ impl Worker {
 
     /// It went on since it was last looked at.
     pub fn look(&mut self) {
+        self.look_or(String::new);
+    }
+
+    /// As [`Worker::look`], and if it did not, tells what `state` says too.
+    pub fn look_or(&mut self, state: impl FnOnce() -> String) {
         let start = Instant::now();
         let last = self.count.load(Ordering::Relaxed);
         while self.count.load(Ordering::Relaxed) < last + 2 {
             if start.elapsed() > Duration::from_secs(20) {
-                fail(format!("{} does not go on", self.name));
+                fail(format!("{} does not go on{}", self.name, state()));
             }
             thread::sleep(Duration::from_millis(1));
         }
