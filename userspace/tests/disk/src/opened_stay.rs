@@ -3,10 +3,10 @@
 //! directories that are half read, devices, locks and leases, also those that
 //! somebody waits for, FIFOs, sockets with a path, requests of `io_submit`, what
 //! `inotify` watches, what the kernel writes as somebody reads it, its log,
-//! files that are mapped, pseudo-terminals, message queues of `mq_open`, and
-//! what `shmget`, `semget` and `msgget` made. Each looks itself whether all is
-//! as it was. The first process looks whether the kernel says the same of all of
-//! them, and starts the next one.
+//! files that are mapped, pseudo-terminals, message queues of `mq_open`, what
+//! `shmget`, `semget` and `msgget` made, and what Landlock allows. Each looks
+//! itself whether all is as it was. The first process looks whether the kernel
+//! says the same of all of them, and starts the next one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -30,6 +30,7 @@ use disk::stay::{
 };
 
 mod bound;
+mod domains;
 mod fifos;
 mod logging;
 mod mapped;
@@ -237,11 +238,17 @@ fn children() -> Vec<Child> {
         Child::new("with queues of its own namespace", queues::apart),
         Child::new("that makes calls of Epitaph's own", native::calls),
         Child::new("with a translator", native::translator),
+        Child::new("with limits on files of a disk", || domains::files(disk)),
+        Child::new("with limits on files in memory", || domains::files(memory)),
+        Child::new("with limits on whom it reaches", domains::scoped),
         Child::new("with many files", many),
         Child::new("with requests that wait", requests::waits),
         Child::new("that unmapped a ring", requests::unmapped),
         Child::new("with threads in io_getevents", requests::hears),
         Child::new("that submits transfers", || requests::transfers(disk)),
+        Child::new("with limits on files of an overlay", || {
+            domains::files(OVERLAY)
+        }),
         Child::new("that writes to an overlay", || bytes(OVERLAY)),
         Child::new("that lists a directory of one", || listing(OVERLAY)),
         Child::new("with locks on one", || locked(OVERLAY)),
