@@ -24,7 +24,7 @@ use core::{
 
 use ::pressure::{Cpu as Pressure, Watch};
 use cgroup::{
-    cpu::{Pool, Settings, Share, SLICE as PORTION},
+    cpu::{self, Pool, Settings, Share, SLICE as PORTION},
     Id,
 };
 
@@ -92,6 +92,15 @@ pub struct Throttling {
     pub periods: u64,
     pub throttled_periods: u64,
     pub throttled_time: u64,
+}
+
+/// A group on its way to the next kernel.
+pub struct Kept {
+    pub pool: cpu::Kept,
+    /// What its own tasks used, and groups that were below it.
+    pub used: Sample,
+    /// What it was last said to have used.
+    pub shown: Split,
 }
 
 impl Drop for Group {
@@ -193,6 +202,40 @@ impl Group {
             throttled_periods: budget.pool.throttled_periods,
             throttled_time: budget.pool.throttled_time,
         }
+    }
+
+    pub fn kept(&self) -> Kept {
+        let pool = {
+            let mut budget = self.budget.lock();
+            let parts = self.parts.iter();
+            let parts = parts.map(|part| part.left.load(Ordering::Relaxed));
+            // Without a limit those are what the last one left.
+            let parts = match self.limited.load(Ordering::Relaxed) {
+                true => parts.sum(),
+                false => 0,
+            };
+            budget.pool.kept(parts, time::now().as_nanos())
+        };
+        Kept {
+            pool,
+            used: self.time(),
+            shown: *self.shown.lock(),
+        }
+    }
+
+    /// Goes on by `settings` from what the last kernel `kept`, before a task is
+    /// in the group.
+    pub fn go_on(&self, settings: Settings, kept: &Kept) {
+        self.configure(settings);
+        let debt = {
+            let mut budget = self.budget.lock();
+            let now = time::now().as_nanos();
+            budget.pool.go_on(settings.limit, kept.pool, now)
+        };
+        // Whichever CPU has it, the next slice there is shorter.
+        self.parts[0].left.store(debt, Ordering::Relaxed);
+        *self.gone.lock() = kept.used;
+        *self.shown.lock() = kept.shown;
     }
 
     /// Whether a task here that found the group out of time may go on

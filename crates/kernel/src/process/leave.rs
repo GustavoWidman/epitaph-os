@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, UserFrame},
-    eventfd,
+    cgroup, eventfd,
     fs::{
         autofs, nameless,
         places::{Filesystems, Places},
@@ -256,6 +256,7 @@ pub fn programs(
     let mut record = machine_only(uts);
     record.settings = settings;
     record.disk_filesystems = on_disks;
+    cgroup::record::leave(&mut record)?;
     with_files(record, mounts, |places, record| add(all, places, record))
 }
 

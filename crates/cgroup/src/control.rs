@@ -23,8 +23,10 @@ impl Controllers {
     pub const MEMORY: Controllers = Controllers(2);
     pub const PIDS: Controllers = Controllers(4);
     pub const CPUSET: Controllers = Controllers(8);
+    /// How many there are.
+    pub const COUNT: usize = 4;
     /// Each with its name, in the order Linux lists them.
-    const NAMED: [(Controllers, &'static str); 4] = [
+    const NAMED: [(Controllers, &'static str); Controllers::COUNT] = [
         (Controllers::CPUSET, "cpuset"),
         (Controllers::CPU, "cpu"),
         (Controllers::MEMORY, "memory"),
