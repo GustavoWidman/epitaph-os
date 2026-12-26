@@ -18,15 +18,12 @@ use cases::net::*;
 use cases::networks::Machine;
 use cases::packet::*;
 
-const SO_DETACH_FILTER: c_int = 27;
-const SO_LOCK_FILTER: c_int = 44;
 const ENOENT: i32 = 2;
 
 const IPPROTO_ICMP: c_int = 1;
 const IPPROTO_ICMPV6: c_int = 58;
 
 /// More instructions, and the offsets that ask about a packet.
-const LD_W_LEN: u16 = 0x80;
 const LD_W_ABS: u16 = 0x20;
 const SKF_AD_PROTOCOL: u32 = 0xffff_f000;
 const SKF_AD_PKTTYPE: u32 = SKF_AD_PROTOCOL + 4;
@@ -100,7 +97,7 @@ fn refusals() {
         let fd = must(socket(AF_INET, kind), "socket");
         must_fail(detach(&fd), ENOENT, "detaching no filter");
         must_fail(
-            attach(&fd, &[insn(LD_W_LEN, 0, 0, 0)]),
+            attach(&fd, &[insn(LD_LEN, 0, 0, 0)]),
             EINVAL,
             "a program that does not return",
         );
@@ -122,7 +119,7 @@ fn udp() {
         };
         let header = [
             (LD_H_ABS, 2, u32::from(to.port())),
-            (LD_W_LEN, 0, 8 + 5),
+            (LD_LEN, 0, 8 + 5),
             (LD_B_ABS, 8, u32::from(b'h')),
             (LD_W_ABS, SKF_AD_PROTOCOL, ethertype),
             (LD_W_ABS, SKF_AD_PKTTYPE, PACKET_HOST.into()),

@@ -16,10 +16,11 @@ use cases::net::*;
 use cases::netlink::{IFA_LOCAL, RTM_DELADDR};
 use cases::networks::Machine;
 use cases::nftables::{self, count, packets, to_port, verdict, Batch, DROP, INPUT, OUTPUT};
-use cases::packet::{attach, bound, insn, receive, ETH_HEADER, ETH_P_ALL, RET_K, WAIT_MS};
+use cases::packet::{
+    attach, bound, insn, receive, ETH_HEADER, ETH_P_ALL, RET_K, SO_DETACH_FILTER, WAIT_MS,
+};
 
 const TCP: u8 = 6;
-const SO_DETACH_FILTER: i32 = 27;
 const QUIET: Duration = Duration::from_millis(100);
 
 fn main() {

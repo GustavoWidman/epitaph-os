@@ -7,7 +7,10 @@ use alloc::vec::Vec;
 
 use crate::{
     order::sort_by_key,
-    parts::{Datagrams, Holder, Pipe, SentDatagram, TcpConnection, UdpSocket, UnixSocket, Waiting},
+    parts::{
+        Datagrams, Holder, Pipe, SentDatagram, SocketFilter, TcpConnection, TcpSocket, UdpSocket,
+        UnixSocket, Waiting,
+    },
     section::Section,
     Bytes, Error, Record, Why,
 };
@@ -128,6 +131,13 @@ impl Holder {
         }
     }
 
+    pub fn tcp(number: u32) -> Self {
+        Self {
+            kind: TcpSocket::KIND,
+            number,
+        }
+    }
+
     pub fn udp(number: u32) -> Self {
         Self {
             kind: UdpSocket::KIND,
@@ -173,6 +183,11 @@ impl Record {
     /// What the socket `holder` is told of the datagrams that it sent.
     pub fn sent_by(&self, holder: &Holder) -> &[SentDatagram] {
         run_of(&self.sent_datagrams, |sent| sent.socket.key(), holder.key())
+    }
+
+    /// The filter of the socket `holder`, if it has one.
+    pub fn filter_of(&self, holder: &Holder) -> Option<&SocketFilter> {
+        run_of(&self.socket_filters, |own| own.socket.key(), holder.key()).first()
     }
 
     /// Puts the parts in the order of their holders, in which everybody looks

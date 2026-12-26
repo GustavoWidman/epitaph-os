@@ -2010,6 +2010,7 @@ fn machine_and_program() -> Record {
         messages: messages(),
         datagrams: Vec::new(),
         sent_datagrams: Vec::new(),
+        socket_filters: Vec::new(),
         credentials: vec![Credentials {
             number: 1,
             users: [0, 1, 2, 3],
@@ -2132,6 +2133,7 @@ fn with_sockets() -> Record {
     let mut record = machine_and_program();
     super::tcp::add(&mut record);
     super::udp::add(&mut record);
+    super::filters::add(&mut record);
     record
 }
 

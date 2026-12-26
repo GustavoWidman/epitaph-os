@@ -12,8 +12,8 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 use handover::{
     parts::{
-        PortHold, PortShare, TcpConnection, TcpEnds, TcpHandshake, TcpLife, TcpListener, TcpMarks,
-        TcpOptions, TcpStage,
+        Holder as Socket, PortHold, PortShare, TcpConnection, TcpEnds, TcpHandshake, TcpLife,
+        TcpListener, TcpMarks, TcpOptions, TcpStage,
     },
     waiting::Writer,
     Record, Why,
@@ -32,6 +32,7 @@ use super::{
 use crate::{
     cgroup::PacketFilters,
     inet::{
+        filter::Filter,
         pair::Pair,
         ports::{Held, Hold, Holder, Place, Places},
         record::{address, address_again, file, inode_again, port_rights, rights_again, rights_of},
@@ -92,11 +93,8 @@ impl TcpSocket {
             return Some("keeps to the BPF programs of a control group that is gone");
         }
         let state = self.state.lock();
-        if state.parent.as_ref().is_some_and(|own| !own.listens()) {
-            return Some("begins at one that does not listen any more");
-        }
-        let has_filter = state.filter.is_set() || state.filter.locked();
-        has_filter.then_some("has a filter")
+        let is_late = state.parent.as_ref().is_some_and(|own| !own.listens());
+        is_late.then_some("begins at one that does not listen any more")
     }
 
     /// The connections in its accept queue.
@@ -123,6 +121,7 @@ impl TcpSocket {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
+        self.filter().record(&Socket::tcp(number), record)?;
         let sockets = &mut record.tcp_sockets;
         leave(
             self.record_socket(number, places, numbers, sockets)?,
@@ -178,8 +177,9 @@ impl TcpSocket {
             options,
             hashed,
             group: _,
-            // The file has neither a notice nor a filter.
+            // The file has no notice.
             notice: _,
+            // It is in a section of its own.
             filter: _,
             // A socket with a file has it until that is closed.
             hold: _,
@@ -312,10 +312,12 @@ impl TcpSocket {
         let groups = (!groups.is_empty()).then(|| Arc::from(&groups[..]));
         let net = NetNs::INITIAL;
         let inode = inode_again(file, family.protocol_name())?;
+        let filter = Filter::arrived(&Socket::tcp(*number), record)?;
         let group = PacketFilters::of_group(*control_group);
         let socket = Self::with_inode(family, &net, options, group, groups, inode);
         {
             let mut state = socket.state.lock();
+            state.filter = filter;
             state.local = local.as_ref().map(address_again);
             state.chosen = *has_chosen_port;
             match life {

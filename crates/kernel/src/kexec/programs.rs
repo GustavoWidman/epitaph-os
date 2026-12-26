@@ -79,6 +79,8 @@ const COSTS: Costs = Costs {
     udp_socket: 2560,
     // With its place in a queue that may be twice as long.
     datagram: 768,
+    // With twice the room while the list of them grows.
+    instruction: 32,
     unix_socket: 1024,
     // With its place in the queue and the name of who sent it.
     message: 512,

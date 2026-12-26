@@ -39,6 +39,8 @@ pub struct Costs {
     /// A datagram that waits in one or that it is told of, without its bytes, or
     /// a group that it is in or a source of one.
     pub datagram: u64,
+    /// An instruction of the filter of a socket.
+    pub instruction: u64,
     /// A UNIX socket, without its extended attributes and its messages.
     pub unix_socket: u64,
     /// A message or an attribute, and a file that goes with a message.
@@ -250,6 +252,8 @@ impl Record {
         });
         let of_udp = self.udp_sockets.iter().map(|socket| socket.waiting);
         let of_udp = of_udp.chain(of_sent).sum::<u64>();
+        let filters = self.socket_filters.iter();
+        let instructions: usize = filters.map(|filter| filter.program.len()).sum();
         let on_their_way = self.messages.iter().flat_map(|some| &some.messages);
         let on_their_way: usize = on_their_way.map(|message| message.files.len()).sum();
         let interests: usize = self.interests.iter().map(|some| some.interests.len()).sum();
@@ -311,6 +315,7 @@ impl Record {
             + self.udp_sockets.len() as u64 * costs.udp_socket
             + (datagrams + joined) as u64 * costs.datagram
             + of_udp * costs.byte
+            + instructions as u64 * costs.instruction
             + self.unix_sockets.len() as u64 * costs.unix_socket
             + (of_messages.sum::<usize>() + attributes) as u64 * costs.message
             + of_sockets.sum::<u64>() * costs.byte
@@ -437,6 +442,7 @@ impl Costs {
             socket: 0,
             udp_socket: 0,
             datagram: 0,
+            instruction: 0,
             unix_socket: 0,
             message: 0,
             message_file: 0,
@@ -583,6 +589,7 @@ mod tests {
         let groups = record.control_groups.len() as u64;
         assert_eq!(count(|costs| costs.control_group = 1), groups);
         assert_eq!(count(|costs| costs.payer = 1), 3);
+        assert_eq!(count(|costs| costs.instruction = 1), 2);
         assert_eq!(count(|costs| costs.interest = 1), 5);
         assert_eq!(
             count(|costs| costs.group = 1),

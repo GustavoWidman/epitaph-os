@@ -9,6 +9,7 @@
 //! Times are in nanoseconds of the monotonic clock, unless they say
 //! otherwise. Pages and frames are numbers and not addresses.
 
+mod filters;
 mod interfaces;
 mod routes;
 mod tcp;
@@ -16,6 +17,7 @@ mod udp;
 
 use alloc::vec::Vec;
 
+pub use filters::*;
 pub use interfaces::*;
 pub use routes::*;
 pub use tcp::*;
@@ -138,6 +140,7 @@ sections! {
     30 Messages "messages" version 1,
     78 Datagrams "datagrams" version 1,
     80 SentDatagram "sent datagram" version 1,
+    84 SocketFilter "socket filter" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     34 MemoryInodes "memory inodes" version 1,

@@ -22,6 +22,7 @@ use crate::{
 mod autofs;
 mod bpf;
 mod files;
+mod filters;
 mod groups;
 mod interfaces;
 mod log;
@@ -86,6 +87,7 @@ impl Record {
         self.check_files_of_sockets()?;
         self.check_sockets()?;
         udp::check(self)?;
+        filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
@@ -139,7 +141,8 @@ impl Record {
             && self.unix_sockets.is_empty()
             && self.messages.is_empty()
             && self.datagrams.is_empty()
-            && self.sent_datagrams.is_empty();
+            && self.sent_datagrams.is_empty()
+            && self.socket_filters.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }

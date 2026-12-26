@@ -18,8 +18,6 @@ const PACKET_ADD_MEMBERSHIP: c_int = 1;
 const PACKET_DROP_MEMBERSHIP: c_int = 2;
 const PACKET_STATISTICS: c_int = 6;
 const PACKET_MR_PROMISC: u16 = 1;
-const SO_DETACH_FILTER: c_int = 27;
-const SO_LOCK_FILTER: c_int = 44;
 
 /// Frames sent to a socket with no room for a quarter of them.
 const FLOOD: u32 = 200;

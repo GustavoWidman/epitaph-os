@@ -974,6 +974,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             again.sent_datagrams == record.sent_datagrams,
             "other datagrams that were sent",
         ),
+        (
+            again.socket_filters == record.socket_filters,
+            "other filters",
+        ),
         (again.epolls == record.epolls, "other epolls"),
         (again.interests == record.interests, "other files in epolls"),
         (again.spaces == record.spaces, "another address space"),
