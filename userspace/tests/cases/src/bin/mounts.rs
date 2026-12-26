@@ -7,11 +7,12 @@ use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-use cases::fail;
 use cases::identity::expect;
 use cases::memory::{Region, MAP_SHARED, PAGE, PROT_RW};
+use cases::namespaces::{turns, unshare, CLONE_NEWNS};
 use cases::net::poll_one;
 use cases::raw::{at, call, text, Sys, CWD, EACCES, EBUSY, EINVAL, EPERM, EROFS};
+use cases::{fail, sys};
 
 const MS_RDONLY: u64 = 1;
 const MS_NOEXEC: u64 = 8;
@@ -205,6 +206,35 @@ fn watched() {
         unmount(&path("shown"));
         expect(ask(), POLLIN | POLLPRI | POLLERR, "the table after umount");
     }
+}
+
+/// The table of another process tells of the mounts that this one sees.
+fn watched_of_another() {
+    let shown = path("shown");
+    let mount_here = || must(mount("tmpfs", &shown, "tmpfs", 0), "a mount to notice");
+    let (here, there) = turns();
+    let pid = sys::spawn(|| {
+        must(unshare(CLONE_NEWNS), "a mount namespace");
+        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+        there.pass();
+        mount_here();
+        there.give();
+        // The other looks at it as long as there is this one.
+        there.take();
+        0
+    });
+    here.take();
+    let table = format!("/proc/{pid}/mountinfo");
+    let file = must(fs::File::open(&table), &table);
+    let ask = || must(poll_one(&file, POLLIN | POLLPRI, 0), "poll");
+    mount_here();
+    expect(ask(), POLLIN, "a mount of the caller alone");
+    unmount(&shown);
+    here.pass();
+    expect(ask(), POLLIN | POLLPRI | POLLERR, "one of the other");
+    expect(ask(), POLLIN, "the same change again");
+    here.give();
+    expect(sys::exit_code(sys::wait(pid)), Some(0), "its end");
 }
 
 /// A mount that moves keeps its place in the table.
@@ -423,6 +453,7 @@ fn main() {
     trees();
     moved_away();
     watched();
+    watched_of_another();
     in_order();
     listed();
     owned();

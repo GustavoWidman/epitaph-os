@@ -63,7 +63,7 @@ impl Written for Opened {
         };
         Ok(Left {
             reading: reading?,
-            has_news: self.seen.load(Ordering::Relaxed) != node.changes(),
+            has_news: (node.changes()).is_some_and(|now| self.seen.load(Ordering::Relaxed) != now),
             ..Left::default()
         })
     }
