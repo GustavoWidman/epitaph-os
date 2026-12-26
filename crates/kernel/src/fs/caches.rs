@@ -60,6 +60,11 @@ pub fn dirty_thresholds() -> Thresholds {
     DIRTY_LIMITS.thresholds(dirtyable, reserve as usize)
 }
 
+/// Whether `pages` more may be dirty before their writers have to wait.
+pub(super) fn may_be_dirty(pages: usize) -> bool {
+    dirty_for_disks() + pages <= dirty_thresholds().most
+}
+
 /// Frees memory when it runs low, so that the cache can have `pages` more:
 /// drops about as many clean pages that no one maps. No more than that, as
 /// what others just read ahead is among them.

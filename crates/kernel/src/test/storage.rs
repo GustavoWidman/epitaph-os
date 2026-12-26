@@ -67,6 +67,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
+    ("ext4_stores_in_order", ext4_stores_in_order),
     ("ext4_failing_disk", ext4_failing_disk),
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
@@ -1140,6 +1141,13 @@ pub(super) fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
         gid: 0,
         acls: vfs::Acls::default(),
     }
+}
+
+fn ext4_stores_in_order() -> TestResult {
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    super::file_map::stores_in_order(fs)
 }
 
 /// Direct transfers of a disk and of a file find their data in a large

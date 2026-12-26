@@ -6,14 +6,16 @@ use alloc::sync::Arc;
 
 use abi::{OpenFlags, Timespec, AT_FDCWD};
 use vfs::{
-    tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode, OpenFile, Vfs,
+    tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode, OpenFile,
+    PageSet, Vfs,
 };
 
 use super::{check, memory::Memory, Test, TestResult};
 use crate::{
     dev,
     mm::{
-        self, frame, paging,
+        self, frame,
+        paging::{self, PageFlags},
         user::{
             Access, AddressSpace, Backing, Fault, FileObject, MemoryObject, Placement, Protection,
             Sharing, Traits, VmaName,
@@ -313,6 +315,109 @@ fn faults_in_order() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// Which pages of a file on the disk of `fs`, with blocks of a page, get
+/// ready for stores by one, and take them without a fault: 16 and then 64
+/// once a program stored to as many before in order, and no more than a store
+/// needs otherwise.
+pub(super) fn stores_in_order(fs: Arc<dyn FileSystem>) -> TestResult {
+    const PAGES: u64 = 300;
+    const DROPPED: u64 = 140;
+    const HOLE: u64 = 200;
+    let vfs = Vfs::new(fs, Arc::new(dev::Devices));
+    let file = create_in(&vfs, b"file")?;
+    let node = inode(&file);
+    for page in (0..PAGES).filter(|page| *page != HOLE) {
+        // The last page is not whole.
+        let len = if page == PAGES - 1 { 100 } else { PAGE_SIZE };
+        file.pwrite(&[1; PAGE_SIZE][..len], (page * PAGE) as i64)
+            .map_err(|_| "writing the file failed")?;
+    }
+    let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+    let object = FileObject::new(file.clone(), true).map_err(|_| "a file has no pages to map")?;
+    let base = 8 * 512 * PAGE;
+    let backing = Backing::Object {
+        object: Arc::new(object),
+        first_page: 0,
+    };
+    let place = Placement::Fixed(VirtAddr::new(base));
+    let len = PAGES as usize * PAGE_SIZE;
+    space
+        .map(place, len, RW, Sharing::Shared, backing, VmaName::Anonymous)
+        .map_err(|_| "mapping the file failed")?;
+
+    // Stores to `pages`, after which those of `wanted` differ from the disk.
+    let store = |space: &mut AddressSpace,
+                 pages: &mut dyn Iterator<Item = u64>,
+                 wanted: &dyn Fn(u64) -> bool| {
+        for page in pages {
+            let virt = VirtAddr::new(base + page * PAGE);
+            while let Err(fault) = space.handle_fault(virt, Access::Write) {
+                let missing = space.take_missing().filter(|_| fault == Fault::Missing);
+                let missing = missing.ok_or("a store to the mapping failed")?;
+                missing.resolve().map_err(|_| "a page takes no stores")?;
+            }
+        }
+        for page in 0..PAGES {
+            let virt = VirtAddr::new(base + page * PAGE);
+            let entry = paging::query(space.root().table(), virt);
+            let takes = entry.is_some_and(|(_, flags)| flags.contains(PageFlags::WRITE));
+            if node.page_writable(page) != wanted(page) || takes != wanted(page) {
+                crate::log!(
+                    Error,
+                    "page {page} is ready for stores or not, takes: {takes}"
+                );
+                return Err("other pages are ready for stores than should be");
+            }
+        }
+        Ok(())
+    };
+    let clean = |space: &mut AddressSpace| {
+        // The writeback does so where a process has the file mapped.
+        let mut all = PageSet::new();
+        all.insert(0..PAGES);
+        space.write_protect_file(node, &all);
+        node.fsync(false).map_err(|_| "fsync failed")?;
+        // Nobody has the page mapped the first time, so it goes.
+        node.wont_need(DROPPED..DROPPED + 1);
+        Ok::<_, &str>(())
+    };
+    clean(&mut space)?;
+    store(&mut space, &mut (0..1), &|page| page == 0)?;
+    store(&mut space, &mut (1..16), &|page| page < 16)?;
+    for (page, end) in [
+        (16, 32),
+        (32, 48),
+        (48, 64),
+        (64, 128),
+        (128, DROPPED),
+        (DROPPED, DROPPED + 1),
+        (141, 142),
+        (142, 143),
+        (143, 144),
+        (144, 160),
+        (160, 176),
+        (176, 192),
+        (192, HOLE),
+        (HOLE, HOLE + 1),
+    ] {
+        store(&mut space, &mut (page..page + 1), &|page| page < end)?;
+    }
+    store(&mut space, &mut (HOLE + 1..208), &|page| page < 208)?;
+    for (page, end) in [(208, 224), (224, 240), (240, 256), (256, PAGES - 1)] {
+        store(&mut space, &mut (page..page + 1), &|page| page < end)?;
+    }
+    // One page of each few, none of which begins to go in order.
+    for step in [16, 17, 64, 65] {
+        clean(&mut space)?;
+        store(&mut space, &mut (0..PAGES).step_by(step), &|page| {
+            page.is_multiple_of(step as u64)
+        })?;
+    }
+    clean(&mut space)?;
+    space.change_traits(base..base + PAGES * PAGE, Traits::RANDOM, Traits::NONE);
+    store(&mut space, &mut (0..33), &|page| page < 33)
 }
 
 fn returns_memory() -> TestResult {
