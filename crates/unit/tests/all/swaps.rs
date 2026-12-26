@@ -228,6 +228,7 @@ fn a_mapped_disk_is_there_once_udev_says_so() {
         let device = |ready| Device {
             ready,
             wants: vec![],
+            disk: None,
         };
         let mut devices = BTreeMap::from([(Name::new("dev-vda.device"), device(true))]);
         devices.extend(ready.map(|ready| (Name::new("dev-mapper-a.device"), device(ready))));

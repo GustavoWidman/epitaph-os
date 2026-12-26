@@ -516,6 +516,17 @@ fn is_descriptor_name(text: &str) -> bool {
 pub struct Device {
     pub ready: bool,
     pub wants: Vec<Name>,
+    /// What it is, if it is a disk or a part of one.
+    pub disk: Option<Disk>,
+}
+
+/// A disk or a part of one, as the kernel tells it from others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Disk {
+    /// The major and the minor number, which another disk may get later.
+    pub number: (u32, u32),
+    /// The number of the medium, which no other gets.
+    pub sequence: u64,
 }
 
 #[derive(Clone, Debug)]

@@ -572,6 +572,7 @@ fn udev_readiness_releases_jobs_and_removal_stops_bound_units() {
         let device = Device {
             ready,
             wants: wants.iter().map(|s| Name::new(s)).collect(),
+            disk: None,
         };
         Event::Udev([(Name::new("dev-x.device"), device)].into())
     };
@@ -1026,6 +1027,7 @@ fn udev_takes_over_an_outstanding_node_watch() {
                 Device {
                     ready,
                     wants: vec![],
+                    disk: None,
                 },
             )]
             .into(),
@@ -1058,6 +1060,7 @@ fn udev_supplies_wants_after_an_early_node_start() {
                 Device {
                     ready: true,
                     wants: vec![Name::new(want)],
+                    disk: None,
                 },
             )]
             .into(),

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::manager::Device;
+use crate::manager::{Device, Disk};
 use crate::name::{Kind, Name};
 use crate::value::boolean;
 use crate::words;
@@ -30,11 +30,11 @@ pub fn target(link: &str, text: &str) -> Option<PathBuf> {
 
 /// The names that a record gives its device: the directory in `/sys`, which
 /// `path` finds, the node, the links and the aliases. None without the tag of
-/// systemd. `uevent` reads the file of that name in the directory.
+/// systemd. `file` reads a file in `/sys`.
 fn names(
     data: &str,
     path: impl FnOnce() -> Option<PathBuf>,
-    uevent: impl FnOnce(&Path) -> Option<String>,
+    file: impl Fn(&Path) -> Option<String>,
 ) -> BTreeMap<Name, Device> {
     let mut devices = BTreeMap::new();
     // G tags persist across events. Newer databases distinguish the Q tags
@@ -56,6 +56,8 @@ fn names(
             .unwrap_or("")
     };
     let ready = boolean(property("E:SYSTEMD_READY=")) != Some(false);
+    let uevent = file(&path.join("uevent")).unwrap_or_default();
+    let disk = disk(&path, &uevent, &file);
     let mut alias = |s: &str| {
         if let Some(name) = Name::from_path(s, Kind::Device) {
             devices
@@ -63,17 +65,13 @@ fn names(
                 .or_insert(Device {
                     ready,
                     wants: Vec::new(),
+                    disk,
                 })
                 .ready |= ready;
         }
     };
-    if let Some(uevent) = uevent(&path) {
-        if let Some(node) = uevent
-            .lines()
-            .find_map(|line| line.strip_prefix("DEVNAME="))
-        {
-            alias(&format!("/dev/{node}"));
-        }
+    if let Some(node) = field(&uevent, "DEVNAME=") {
+        alias(&format!("/dev/{node}"));
     }
     for link in data.lines().filter_map(|line| line.strip_prefix("S:")) {
         alias(&format!("/dev/{link}"));
@@ -97,8 +95,27 @@ fn names(
             }
         }
     }
-    devices.insert(primary, Device { ready, wants });
+    devices.insert(primary, Device { ready, wants, disk });
     devices
+}
+
+fn field<'a>(uevent: &'a str, name: &str) -> Option<&'a str> {
+    uevent.lines().find_map(|line| line.strip_prefix(name))
+}
+
+/// What the device in the directory `path` is, if it is a disk or a partition,
+/// which is in the directory of its disk.
+fn disk(path: &Path, uevent: &str, file: impl Fn(&Path) -> Option<String>) -> Option<Disk> {
+    let whole = match field(uevent, "DEVTYPE=")? {
+        "disk" => path,
+        "partition" => path.parent()?,
+        _ => return None,
+    };
+    let number = |name| field(uevent, name)?.parse().ok();
+    Some(Disk {
+        number: (number("MAJOR=")?, number("MINOR=")?),
+        sequence: file(&whole.join("diskseq"))?.trim().parse().ok()?,
+    })
 }
 
 /// Keep the names of each tagged record together. Replacing one record
@@ -116,9 +133,9 @@ impl Records {
         key: String,
         data: Option<&str>,
         path: impl FnOnce() -> Option<PathBuf>,
-        uevent: impl FnOnce(&Path) -> Option<String>,
+        file: impl Fn(&Path) -> Option<String>,
     ) -> bool {
-        let devices = data.map_or_else(BTreeMap::new, |data| names(data, path, uevent));
+        let devices = data.map_or_else(BTreeMap::new, |data| names(data, path, file));
         if self
             .records
             .get(&key)
