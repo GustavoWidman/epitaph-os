@@ -9,7 +9,7 @@ use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
 use handover::{
-    parts::{self, KernelFilesystem, Place, VARIABLES},
+    parts::{self, KernelFilesystem, Place, CONTROL_GROUPS, VARIABLES},
     Error, Record, Why,
 };
 use vfs::{
@@ -142,7 +142,11 @@ impl Filesystems {
             Way::Made => (self.number_made(&**filesystem), true),
         };
         let number = number.map_err(|_| Why::NoMemory)?;
-        Ok(Known { number, is_made })
+        Ok(Known {
+            number,
+            is_made,
+            keeps_numbers: !is_made || is_of_groups(filesystem),
+        })
     }
 
     fn number_in_memory(&mut self, filesystem: &Arc<Tmpfs>) -> Result<u32, Errno> {
@@ -234,9 +238,16 @@ impl<'a> Places<'a> {
 pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str> {
     match way_of(filesystem) {
         Ok(Way::Disk | Way::Memory(_)) => None,
+        Ok(Way::Made) if is_of_groups(filesystem) => None,
         Ok(Way::Made) => Some(places::MADE),
         Err(why) => Some(why),
     }
+}
+
+/// Whether `filesystem` has the files of control groups, which are made anew but
+/// have the same numbers under the next kernel.
+fn is_of_groups(filesystem: &Arc<dyn FileSystem>) -> bool {
+    filesystem.name().as_bytes() == CONTROL_GROUPS
 }
 
 /// Says why the file at `path` has no place in the record.
@@ -369,7 +380,12 @@ impl Files for Arrived {
         if let Some((_, disk)) = self.on_disks.iter().find(|(own, _)| *own == filesystem) {
             return disk.inode(inode);
         }
-        self.in_memory.with_number(filesystem)?.inode(inode)
+        if let Some(memory) = self.in_memory.with_number(filesystem) {
+            return memory.inode(inode);
+        }
+        let made = self.made.iter().find(|(own, _)| *own == filesystem)?;
+        let is_groups = made.1.name() == cgroup::files::NAME;
+        is_groups.then(|| cgroup::files::with_number(inode))?
     }
 }
 

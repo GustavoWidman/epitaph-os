@@ -3,7 +3,7 @@
 //! a file through a mapping may.
 
 use super::{
-    each, exists, find, mounts::is_disk_or_memory, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE,
+    each, exists, find, mounts::keeps_numbers, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE,
     NO_OBJECT, NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
 };
 use crate::{
@@ -235,7 +235,7 @@ fn check_watches(record: &Record, own: &Watches) -> Checked {
         if watch.mask & !(EVENTS | WAYS) != 0 {
             return Err("no such events");
         }
-        if !is_disk_or_memory(record, watch.filesystem) {
+        if !keeps_numbers(record, watch.filesystem) {
             return Err("no such filesystem");
         }
         let mut mounted = record.mounted_filesystems.iter();

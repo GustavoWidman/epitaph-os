@@ -6,7 +6,8 @@ use super::{each, find, list_of, rising, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
-        Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile, VARIABLES,
+        Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile,
+        CONTROL_GROUPS, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -65,9 +66,16 @@ fn check_variable(record: &Record, file: &VariableFile) -> Checked {
 }
 
 /// Whether a filesystem of a disk or in memory has this number.
-pub fn is_disk_or_memory(record: &Record, number: u32) -> bool {
+fn is_disk_or_memory(record: &Record, number: u32) -> bool {
     find(&record.disk_filesystems, |at| at.number, number).is_some()
         || find(&record.memory_filesystems, |at| at.number, number).is_some()
+}
+
+/// Whether the next kernel finds the files of the filesystem by their inode
+/// numbers.
+pub fn keeps_numbers(record: &Record, number: u32) -> bool {
+    let made = find(&record.kernel_filesystems, |at| at.number, number);
+    made.is_some_and(|at| at.kind.0 == CONTROL_GROUPS) || is_disk_or_memory(record, number)
 }
 
 /// Whether the kernel makes the files of the filesystem itself.

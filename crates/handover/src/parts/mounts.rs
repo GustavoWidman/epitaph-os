@@ -4,6 +4,9 @@ use crate::wire::{fields, Bytes};
 
 /// The type of the [`KernelFilesystem`] that has the variables of the firmware.
 pub const VARIABLES: &[u8] = b"efivarfs";
+/// That of one that has the control groups, whose files are the only ones there
+/// with the same inode numbers under each kernel.
+pub const CONTROL_GROUPS: &[u8] = b"cgroup2";
 
 fields! {
     /// A filesystem whose files the kernel makes itself, as `proc` does. The
