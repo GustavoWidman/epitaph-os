@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::boot::{copy_disk, data_drive, Report, Session};
+use super::boot::{copy_disk, data_drive, Report, Session, DISK};
 use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
 use super::stacks;
@@ -135,6 +135,77 @@ fn crash_and_check(
         synced.len()
     ));
     Ok(())
+}
+
+/// Runs the one test of `boot`, which says when the host may reset the machine,
+/// goes on writing, and looks at what is left once the machine is up again.
+pub(super) fn reset(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    const READY: &str = "reset: ready";
+    let limit = scaled(2 * boot.time_limit());
+    let work = |output: &mut String| {
+        let mut session = Session::start(boot, work_dir)?;
+        let mut console = Console::default();
+        let start = Instant::now();
+        let mut was_reset = false;
+        let result = loop {
+            if super::soak::interrupted() {
+                break Err("interrupted".to_string());
+            }
+            if !console.poll(&session.rx) {
+                break Ok(());
+            }
+            if let Some(line) = console.fatal() {
+                break Err(format!("the kernel failed: {line}"));
+            }
+            if start.elapsed() > limit {
+                break Err("the machine did not power off".to_string());
+            }
+            if !was_reset && console.has(READY) {
+                was_reset = true;
+                // QEMU was told to exit instead.
+                let commands = [
+                    r#"{"execute":"set-action","arguments":{"reboot":"reset"}}"#,
+                    r#"{"execute":"system_reset"}"#,
+                ];
+                let mut commands = commands.iter();
+                let sent = session
+                    .monitor
+                    .connect()
+                    .and_then(|mut monitor| commands.try_for_each(|line| monitor.run(line)));
+                if let Err(why) = sent {
+                    break Err(why);
+                }
+            }
+        };
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+        output.push_str(&console.text());
+        result?;
+        if !was_reset {
+            return Err(format!("the test never said `{READY}`"));
+        }
+        let test = boot.variant.alone.unwrap_or_default();
+        let short = test.rsplit("::").next().unwrap_or(test);
+        if let Some(line) = console.line_with(&format!("EPT test {short} fail")) {
+            return Err(line);
+        }
+        if !console.has(&format!("EPT test {short} pass")) {
+            return Err("the test did not end after the reset".to_string());
+        }
+        boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    };
+    let mut done = report(boot, log, work);
+    // The boot has one test, which ends as it does.
+    let test = boot.only.iter().zip(&done.results).map(|(name, raw)| Raw {
+        name: name.clone(),
+        status: raw.status,
+        duration: raw.duration,
+        reason: raw.reason.clone(),
+        said: Vec::new(),
+    });
+    let test: Vec<Raw> = test.collect();
+    done.results.extend(test);
+    done
 }
 
 /// The machine's network card, which nothing uses: its driver starts before the

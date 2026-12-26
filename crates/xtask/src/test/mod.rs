@@ -797,16 +797,18 @@ mod tests {
             let (alone, ordinary): (Vec<_>, Vec<_>) =
                 boots.partition(|boot| boot.variant.alone.is_some());
             let tests: Vec<_> = alone.iter().flat_map(|boot| &boot.only).collect();
-            let wanted = match filters.len() {
-                2 => &catalog::OWN_BOOT[..1],
-                _ => &catalog::OWN_BOOT[..],
+            let own = || {
+                let own = catalog::OWN_BOOT.into_iter();
+                own.filter(|name| name.starts_with("user::"))
+            };
+            let wanted: Vec<_> = match filters.len() {
+                2 => own().take(1).collect(),
+                _ => own().collect(),
             };
             assert_eq!(tests, wanted);
             assert_eq!(ordinary.len(), 1);
             let without = &ordinary[0].without;
-            assert!(catalog::OWN_BOOT
-                .iter()
-                .all(|own| without.iter().any(|name| name == own)));
+            assert!(own().all(|own| without.iter().any(|name| name == own)));
         }
     }
 
