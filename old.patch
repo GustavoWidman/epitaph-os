@@ -1,0 +1,96 @@
+diff --git b/crates/kernel/src/test/sched.rs a/crates/kernel/src/test/sched.rs
+index 869884d54f..7bd4726910 100644
+--- b/crates/kernel/src/test/sched.rs
++++ a/crates/kernel/src/test/sched.rs
+@@ -330,57 +330,28 @@ fn waits_for_one_that_slept() -> TestResult {
+     const WORK: Duration = Duration::from_millis(1);
+     /// How long after the one that works the other wakes up.
+     const LATER: Duration = Duration::from_micros(100);
+-    /// What `began` says while the first one sleeps.
+-    const RESTS: u64 = u64::MAX;
++    /// Of the 400 us that are left of what the first one runs at the least.
++    const LEAST: Duration = Duration::from_micros(200);
+     let here = CpuSet(1 << percpu::this().id);
+     let start = time::now() + PERIOD;
+     let join = Join::new();
+-    let began = Arc::new(AtomicU64::new(RESTS));
+-    let begins = began.clone();
+-    let worker = join.spawn_on(here, move || {
++    join.spawn_on(here, move || {
+         for round in 0..ROUNDS {
+             sched::sleep_until(start + PERIOD * round);
+-            let now = time::now();
+-            begins.store(now.as_nanos(), Ordering::Release);
+-            compute_until(now + WORK);
+-            begins.store(RESTS, Ordering::Release);
++            compute_until(time::now() + WORK);
+         }
+         Ok(())
+     })?;
+     join.spawn_on(here, move || {
+-        // That it runs soon is no sign: if the machine stood still, both wake
+-        // up at once, and it goes first without a CPU to take from anyone.
+-        let interrupts = |round: &u32| {
+-            sched::sleep_until(start + PERIOD * *round + LATER);
+-            let now = time::now().as_nanos();
+-            let since = now.checked_sub(began.load(Ordering::Acquire));
+-            let is_new = since.is_some_and(|nanos| Duration::from_nanos(nanos) < AT_ONCE);
+-            is_new && !worker.was_found_busy()
+-        };
+-        let mut tally = [0u32; 4];
+-        let mut late = Vec::new();
+-        let interrupts = |round: &u32| {
+-            let wrong = interrupts(round);
+-            let now = time::now();
+-            let after = now.saturating_duration_since(start + PERIOD * *round + LATER);
+-            late.push(after);
+-            if after < Duration::from_micros(200) {
+-                let works = began.load(Ordering::Acquire) != RESTS;
+-                let kind = match (works, worker.was_found_busy()) {
+-                    (false, _) => 0,
+-                    (true, true) => 1,
+-                    (true, false) => 2,
+-                };
+-                tally[kind] += 1;
+-            }
+-            wrong
+-        };
+-        let count = (0..ROUNDS).filter(interrupts).count();
++        let mut late: Vec<_> = (0..ROUNDS)
++            .map(|round| {
++                let due = start + PERIOD * round + LATER;
++                sched::sleep_until(due);
++                time::now().saturating_duration_since(due)
++            })
++            .collect();
+         late.sort_unstable();
+-        crate::console::print_unlocked(format_args!(
+-            "DIAG slept median_us={} soon: other_not_begun={} other_busy={} other_interrupted={} count={}\n",
+-            late[50].as_micros(), tally[0], tally[1], tally[2], count));
+-        check(count <= ROUNDS as usize / 10, "it interrupted the other")
++        check(late[late.len() / 2] >= LEAST, "it interrupted the other")
+     })?;
+     join.wait(2)
+ }
+@@ -402,16 +373,14 @@ pub(super) struct Wakes {
+ }
+ 
+ impl Wakes {
+-    /// Whether the thread goes first at once each time. How long the other one
+-    /// goes on says nothing on a machine whose host does not tell what it takes
+-    /// from it, such as an emulated one.
++    /// Whether the thread goes first at once each time. An emulated machine
++    /// does not know what its host takes from it, so how long the other one
++    /// goes on there says nothing.
+     pub(super) fn go_first(self) -> TestResult {
+-        crate::console::print_unlocked(format_args!(
+-            "DIAG first late_us={} again={} gate={:?} host_tells={}\n",
+-            self.late.as_micros(), self.again, sched::gate(), plant::host_tells()));
+         check(self.again > 0, "it cut in only now and then")?;
++        let is_told = sched::gate().is_some();
+         check(
+-            !plant::host_tells() || self.late < AT_ONCE,
++            !is_told || self.late < AT_ONCE,
+             "it waited for the busy one",
+         )
+     }

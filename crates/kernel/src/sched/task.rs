@@ -366,6 +366,12 @@ impl Task {
         self.cut_in.load(Ordering::Relaxed)
     }
 
+    /// Whether a tick found the task running since it last blocked.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn was_found_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+
     /// Enters a scope of [`Task::works_for_all`], or leaves one. Only the task
     /// itself does.
     pub(crate) fn work_for_all(&self, enters: bool) {
