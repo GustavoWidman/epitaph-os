@@ -139,7 +139,7 @@ impl CpuSched {
     #[cold]
     pub(super) fn leave_realtime(&mut self) {
         if self.realtime.is_empty() {
-            self.realtime.relief.clear();
+            self.realtime.relief.pause(self.switched_at.as_nanos());
         }
     }
 
@@ -376,6 +376,7 @@ fn reclass(task: &Arc<Task>, new: Scheduling, lent: Rank) {
         let runs = ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task));
         let mut queued = None;
         let mut starving = Starving::default();
+        let slice_end = sched.slice_end;
         if runs {
             sched.charge(task, moment);
             starving = sched.leave(task);
@@ -391,10 +392,18 @@ fn reclass(task: &Arc<Task>, new: Scheduling, lent: Rank) {
         if runs {
             sched.join(task);
             cpu.set_rank(cpu.rank(), rank);
-            if rank.is_realtime() && !sched.queue.is_empty() {
-                sched.realtime.relief.begin(now.as_nanos());
+            if !sched.queue.is_empty() {
+                if rank.is_realtime() {
+                    sched.realtime.relief.resume(now.as_nanos());
+                } else if was.is_realtime() {
+                    cpu.ask_to_switch();
+                }
             }
             sched.slice_end = sched.unusual_slice(task, now);
+            if rank == was && slice_end.is_some() {
+                // A new nice value does not begin a new slice.
+                sched.slice_end = sched.slice_end.min(slice_end);
+            }
             // Its next tick finds out what limits the task has.
             sched.runs_out = None;
             if sched.has_above(rank) {
