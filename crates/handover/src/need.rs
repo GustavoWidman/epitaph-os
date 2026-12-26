@@ -48,8 +48,8 @@ pub struct Costs {
     /// A message or an attribute, and a file that goes with a message.
     pub message: u64,
     pub message_file: u64,
-    /// A byte of a message, a name, an attribute, a link, an access list or a
-    /// text. Those are in blocks of their own, which may have more room.
+    /// A byte of a message, a name, an attribute, a link, an access list, a key
+    /// or a text. Those are in blocks of their own, which may have more room.
     pub byte: u64,
     /// The rest of a socket that has a connection, and one without a socket,
     /// each with its place in the table.
@@ -73,6 +73,10 @@ pub struct Costs {
     pub descriptor: u64,
     /// One of the other groups in credentials, or of a socket.
     pub group: u64,
+    /// A key, but for the bytes of its description and its payload, and its
+    /// place in a keyring.
+    pub key: u64,
+    pub link: u64,
     /// A signal that waits.
     pub signal: u64,
     /// Pages in a row of a file, or that several address spaces have.
@@ -320,6 +324,10 @@ impl Record {
         let watches: usize = self.watches.iter().map(|own| own.watches.len()).sum();
         let events = self.heard.iter().flat_map(|own| &own.events);
         let events = events.map(|event| costs.event + event.name.0.len() as u64 * costs.byte);
+        let of_keys = self.keys.iter().map(|key| {
+            let bytes = key.description.0.len() + key.payload.0.len();
+            costs.key + key.links.len() as u64 * costs.link + bytes as u64 * costs.byte
+        });
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
@@ -349,6 +357,7 @@ impl Record {
             + interests as u64 * costs.interest
             + watches as u64 * costs.watch
             + events.sum::<u64>()
+            + of_keys.sum::<u64>()
             + unread.sum::<u64>() * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
@@ -480,6 +489,8 @@ impl Costs {
             event: 0,
             descriptor: 0,
             group: 0,
+            key: 0,
+            link: 0,
             signal: 0,
             run: 0,
             shared_page: 0,
@@ -549,6 +560,10 @@ mod tests {
         }
         record.group_files.clear();
         record.bpf_maps.clear();
+        for key in &mut record.keys {
+            key.description.0.clear();
+            key.payload.0.clear();
+        }
         record
     }
 
@@ -585,6 +600,10 @@ mod tests {
         assert_eq!(more(&named), 30);
         named.unread = crate::tests::sample::x86().unread;
         assert_eq!(more(&named), 30 + 11);
+        named.keys = crate::tests::sample::x86().keys;
+        assert_eq!(more(&named), 30 + 11 + 36);
+        assert_eq!(count(|costs| costs.key = 1), record.keys.len() as u64);
+        assert_eq!(count(|costs| costs.link = 1), 3);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,

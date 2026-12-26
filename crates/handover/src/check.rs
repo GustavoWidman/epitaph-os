@@ -26,6 +26,7 @@ mod files;
 mod filters;
 mod groups;
 mod interfaces;
+mod keys;
 mod links;
 mod log;
 mod mounts;
@@ -99,6 +100,7 @@ impl Record {
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
+        keys::check(self)?;
         self.check_timers()?;
         self.check_serials()?;
         self.check_interests()?;
@@ -111,6 +113,8 @@ impl Record {
     pub fn check_without_programs(&self, take: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
         let has_none = self.processes.is_empty()
             && self.threads.is_empty()
+            && self.keys.is_empty()
+            && self.keyrings.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()

@@ -101,6 +101,10 @@ const COSTS: Costs = Costs {
     // They and the pages of files are in one block, which may be twice as
     // long.
     group: 2 * size_of::<u32>() as u64,
+    // With its place among all keys, its user, and who has it.
+    key: 768,
+    // Its place in a tree, whose nodes may be half empty.
+    link: 96,
     signal: 256,
     run: 2 * size_of::<Run>() as u64,
     // A node of the tree has 7 of them, and takes 224 bytes. Those above it
