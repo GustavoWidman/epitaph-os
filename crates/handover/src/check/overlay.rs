@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::{
-    check_synchrony, each, exists, find, list_of,
+    check_synchrony, each, find, list_of,
     mounts::{filesystem_of, inode_at, keeps_numbers},
     rising,
     tmpfs::LONGEST_NAME,
@@ -124,12 +124,11 @@ fn find_overlay(record: &Record, number: u32) -> Option<&Overlay> {
 fn check_overlay(record: &Record, own: &Overlay) -> Checked {
     let at = find(&record.kernel_filesystems, |at| at.number, own.filesystem);
     at.filter(|at| is_overlay(at)).ok_or(NO_FILESYSTEM)?;
-    exists(
-        &record.credentials,
-        |at| at.number,
-        own.mounter,
-        "no such credentials",
-    )?;
+    let mounter = find(&record.credentials, |at| at.number, own.mounter);
+    let mounter = mounter.ok_or("no such credentials")?;
+    if mounter.domain != 0 {
+        return Err("one that somebody within a domain mounted");
+    }
     check_synchrony(own.synchrony)?;
     check_numbers(own)?;
     let layers = own.layers.len();

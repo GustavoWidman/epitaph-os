@@ -2,6 +2,7 @@
 //! same kernel.
 
 mod bpf;
+mod confined;
 mod datagrams;
 mod files;
 mod filter;
@@ -185,6 +186,7 @@ pub(super) const TESTS: &[Test] = &[
         "a_place_has_no_number_of_its_turn",
         network::a_place_has_no_number_of_its_turn,
     ),
+    ("domains_come_back", confined::domains_come_back),
     ("settings_come_back", settings::settings_come_back),
     (
         "a_filter_is_left_as_it_was_seen",

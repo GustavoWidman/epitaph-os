@@ -28,6 +28,7 @@ mod groups;
 mod interfaces;
 mod ipc;
 mod keys;
+mod landlock;
 mod links;
 mod log;
 mod mounts;
@@ -68,10 +69,12 @@ impl Record {
         interfaces::check(self)?;
         routes::check(self)?;
         namespaces::check(self)?;
-        each(&self.credentials, |own| {
-            namespaces::exists(self, own.user_namespace)
-        })?;
         self.check_filesystems()?;
+        landlock::check(self)?;
+        each(&self.credentials, |own| {
+            namespaces::exists(self, own.user_namespace)?;
+            landlock::is_domain(self, own.domain)
+        })?;
         self.check_places()?;
         each(&self.spaces, |space| {
             self.check_space(space, around.user_end)
@@ -185,6 +188,9 @@ impl Record {
             && self.interests.is_empty()
             && self.timers.is_empty()
             && self.gone.is_empty()
+            && self.rulesets.is_empty()
+            && self.landlock_rules.is_empty()
+            && self.layers.is_empty()
             && self.unix_sockets.is_empty()
             && self.messages.is_empty()
             && self.datagrams.is_empty()
@@ -258,6 +264,7 @@ impl Record {
             space.executable.iter().try_for_each(is_there)
         })?;
         each(&self.unix_sockets, |socket| {
+            landlock::is_domain(self, socket.domain)?;
             socket.bound.iter().try_for_each(is_there)
         })?;
         each(&self.files, |file| match &file.to {

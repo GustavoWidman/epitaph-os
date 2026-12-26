@@ -15,7 +15,7 @@ use handover::{
 };
 use vfs::{Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 
-use super::{of, views::Views, wrong, Made, Numbered};
+use super::{confine::Domains, of, views::Views, wrong, Made, Numbered};
 use crate::{
     aio, dev,
     epoll::Epoll,
@@ -650,6 +650,7 @@ impl Behind {
         record: &Record,
         targets: &Targets,
         credentials: &Numbered<Arc<Cred>>,
+        domains: &Domains,
     ) -> Result<Self, Error> {
         // A socket looks for the programs of its control group.
         let bpf = bpf::record::Arrived::of(record)?;
@@ -734,7 +735,7 @@ impl Behind {
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
             epolls: epolls.map_err(of("epoll"))?,
-            unix: unix_sockets(record, targets).map_err(of(UnixSocket::NAME))?,
+            unix: unix_sockets(record, targets, domains).map_err(of(UnixSocket::NAME))?,
             bpf,
         })
     }
@@ -763,11 +764,15 @@ pub struct Waiting {
 }
 
 /// The UNIX sockets, which lead to each other.
-fn unix_sockets(record: &Record, targets: &Targets) -> Made<Numbered<Arc<unix::Socket>>> {
+fn unix_sockets(
+    record: &Record,
+    targets: &Targets,
+    domains: &Domains,
+) -> Made<Numbered<Arc<unix::Socket>>> {
     let all = Numbered::of(
         &record.unix_sockets,
         |left| left.number,
-        unix::Socket::arrived,
+        |left| unix::Socket::arrived(left, domains.get(left.domain)?),
     )?;
     for ((_, socket), left) in all.0.iter().zip(&record.unix_sockets) {
         socket.go_on_as(left, |number| all.get(number), targets)?;

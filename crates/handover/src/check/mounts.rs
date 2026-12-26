@@ -126,6 +126,17 @@ fn named(record: &Record, number: u32) -> Result<&NamedFile, &'static str> {
     find(&record.named_files, |at| at.number, number).ok_or(NO_FILE)
 }
 
+/// Whether there is a file with this number, which no process has to be there
+/// for.
+pub fn exists(record: &Record, number: u32) -> Checked {
+    let file = named(record, number)?;
+    let is_of_process = file.made.as_ref().is_some_and(|made| made.is_of_process);
+    match is_of_process && !file.is_gone {
+        true => Err("a file of a process"),
+        false => Ok(()),
+    }
+}
+
 fn check_file(record: &Record, file: &NamedFile, all: &ByInode) -> Checked {
     let mounted = mounted(record, file.mounted)?;
     if file.is_of_namespace() {

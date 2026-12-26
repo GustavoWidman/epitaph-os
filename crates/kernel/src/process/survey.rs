@@ -8,7 +8,13 @@
 //! compile until it stands with those that the record has, with those that
 //! get a line, or with those that the next kernel makes anew.
 
-use alloc::{collections::BTreeSet, format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
     fmt::{self, Display, Formatter},
     iter, mem,
@@ -16,7 +22,8 @@ use core::{
 
 use abi::Errno;
 use handover::parts::{Requests, Space};
-use vfs::{Cred, FdTable, MountNs, OpenFile, Path};
+use landlock::{Domain, Ruleset};
+use vfs::{FdTable, MountNs, OpenFile, Path};
 
 use super::{leave::files, translator, Controls, Life, Mm, Pid, Process, Thread};
 use crate::{
@@ -114,6 +121,7 @@ pub fn report() -> Result<String, Errno> {
             about: About::Thread(&process, last),
         };
         look_at(&process, &mut lines);
+        look_at_domain(process.cred().domain.as_ref(), &mut seen, &mut lines);
         let threads = process.with_threads(|threads| {
             let mut all = list_of(threads.len())?;
             all.extend(threads.iter().cloned());
@@ -124,6 +132,7 @@ pub fn report() -> Result<String, Errno> {
         for thread in threads.iter().filter_map(|task| task.user()) {
             lines.about = About::Thread(&process, thread.tid());
             look_at_thread(thread, &mut lines);
+            look_at_domain(thread.cred().domain.as_ref(), &mut seen, &mut lines);
             look_at_files(thread, &mut seen, &mut lines);
             look_at_memory(thread, &mut seen, &mut lines)?;
             if let Some(namespaces) = thread.live_namespaces() {
@@ -166,6 +175,8 @@ struct Seen {
     is_looking: bool,
     /// The numbers of IPC namespaces.
     ipcs: BTreeSet<u64>,
+    /// The layers of Landlock domains, by their addresses, which stay theirs.
+    layers: BTreeMap<usize, Arc<Ruleset>>,
 }
 
 /// Whether `last` is another one than `this`, which takes its place.
@@ -390,7 +401,6 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         end: _,
     } = thread;
     keeps_thread(thread).for_each(|what| lines.add(what));
-    lines.add_if(thread.cred().domain.is_some(), "Landlock confines it");
     lines.add_if(
         !store_bypass.is_default() || !branches.is_default(),
         "it chose how its CPU speculates",
@@ -495,6 +505,24 @@ fn look_at_network(lines: &mut Lines<'_>) {
     }
 }
 
+/// The files of rules that the next kernel cannot find, with the first process
+/// that has the domain, or a file or socket of one that had it.
+fn look_at_domain(domain: Option<&Domain>, seen: &mut Seen, lines: &mut Lines<'_>) {
+    for layer in domain.map_or(&[][..], Domain::layers) {
+        let address = Arc::as_ptr(layer).addr();
+        if seen.layers.insert(address, layer.clone()).is_some() {
+            continue;
+        }
+        for (pin, _) in layer.files() {
+            if let Some((name, why)) = fs::places::rule_in_the_way(pin) {
+                let name = shown(&name);
+                lines.add(format_args!("a Landlock rule is on {name}, in {why}"));
+            }
+            reschedule_if_needed();
+        }
+    }
+}
+
 fn look_at_filter(lines: &mut Lines<'_>) {
     if let Some(why) = netfilter::record::in_the_way() {
         lines.add(why);
@@ -565,6 +593,7 @@ fn look_through(
         if let Some(why) = socket.why_not() {
             lines.add(format_args!("{whose} leads to {why}"));
         }
+        look_at_domain(socket.domain(), seen, lines);
         let Some(bound) = socket.found_at() else {
             continue;
         };
@@ -577,8 +606,11 @@ fn look_through(
 }
 
 /// The same as [`look_at_mounts`] and [`look_at_ipc`] for the namespace that
-/// `file` keeps.
+/// `file` keeps, and [`look_at_domain`] for those whose credentials it has.
 fn look_at_kept(file: &OpenFile, seen: &mut Seen, lines: &mut Lines<'_>) {
+    for cred in files::credentials(file) {
+        look_at_domain(cred.domain.as_ref(), seen, lines);
+    }
     if let Some(own) = file.ops_as::<NsFile>() {
         match own.namespace() {
             Namespace::Mount(mounts) => look_at_mounts(mounts, seen, lines),
@@ -603,10 +635,6 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 /// What the record has no place for in an open file, whose name is as seen from
 /// `top`. It is one of a program whose root is `root`.
 fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<String> {
-    let by_another = files::credentials(file).any(|cred| !goes_on(&cred));
-    if by_another {
-        return Some("was opened by somebody that the next kernel does not know".into());
-    }
     if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
         if on_terminal.terminal().is_virtual() {
             return Some("is on a virtual terminal".into());
@@ -679,11 +707,6 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     Some(format!("leads to {}, on {why}", name()))
 }
 
-/// Whether the record has all of `cred`.
-fn goes_on(cred: &Cred) -> bool {
-    cred.domain.is_none()
-}
-
 /// Whether the record has a place for what `file` leads to, which is not a
 /// terminal and has no place in a filesystem.
 fn is_kept(file: &OpenFile) -> bool {
@@ -725,11 +748,12 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
         has_grown: _,
         threads: _,
     } = &*mm;
-    let (mut count, mut has_segments) = (0, false);
+    let (mut count, mut has_segments, mut has_domains) = (0, false, false);
     let (mappings, swapped) = mm.with(|space| {
         let odd = space.vmas().filter_map(|vma| {
             count += 1;
             has_segments |= matches!(vma.name, VmaName::Segment(_));
+            has_domains |= domains_of(vma).next().is_some();
             let why = why_not(vma)?;
             Some((vma.start.as_u64(), vma.end.as_u64(), why))
         });
@@ -737,6 +761,15 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
     });
     let is_full = count > Space::MOST_MAPPINGS;
     lines.add_if(is_full, "it has more mappings than the next kernel takes");
+    let mut domains = Vec::new();
+    if has_domains {
+        gather(&mut domains, |take| {
+            mm.with(|space| space.vmas().flat_map(domains_of).for_each(|own| take(&own)));
+        })?;
+    }
+    for domain in &domains {
+        look_at_domain(Some(domain), seen, lines);
+    }
     let mut shown = Vec::new();
     if has_segments {
         gather(&mut shown, |take| {
@@ -780,12 +813,20 @@ fn look_at_requests(
             if let Some(why) = why_no_file(&waiting.file, &top, root.as_ref()) {
                 lines.add(format_args!("{WHOSE} waits for what {why}"));
             }
+            look_at_kept(&waiting.file, seen, lines);
             if waiting.file.is_ops::<unix::Socket>() {
                 look_through(waiting.file, &WHOSE, &top, root.as_ref(), seen, lines);
             }
         }
     }
     Ok(())
+}
+
+/// Those of whoever opened the file that a mapping keeps open.
+fn domains_of(vma: &Vma) -> impl Iterator<Item = Domain> + '_ {
+    let all = vma.keeps_open().into_iter();
+    let all = all.flat_map(|open| files::credentials(open));
+    all.filter_map(|cred| cred.domain.clone())
 }
 
 /// What the record has no place for in a mapping.
@@ -818,11 +859,6 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
         return Some("maps what is no file");
     };
     if let Some(open) = vma.keeps_open() {
-        if files::credentials(open).any(|cred| !goes_on(&cred)) {
-            return Some(
-                "maps a file that was opened by somebody that the next kernel does not know",
-            );
-        }
         if open.why_not_left().is_some() {
             return Some("maps a file that the next kernel cannot open");
         }

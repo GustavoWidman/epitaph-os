@@ -20,8 +20,9 @@ use cases::{
     fail,
     filter::{add_filter, ret, ALLOW, NEW_LISTENER},
     groups::Group,
+    identity::expect,
     ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
-    landlock::{Rules, MAKE_SYM},
+    landlock::{add_beneath, open_path, Rules, SIGNAL, TRUNCATE},
     memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     mqueue::{event, notify, open_with, unlink, CREAT, THREAD},
     namespaces::{
@@ -1005,56 +1006,122 @@ fn look_at_tunnels() {
     look("no tunnel", &[]);
 }
 
-/// A file remembers who opened it, and the record has no domain of Landlock.
+/// A file remembers who opened it, and the domain of Landlock that they had.
+/// A rule on the directory of a process is in the way of that.
 fn look_at_openers() {
     let own = std::process::id();
-    let taken = opened_by_another("/dev/null");
-    let line = format!(
-        "descriptor {} was opened by somebody that the next kernel does not know",
-        taken.as_raw_fd()
-    );
-    let is_told = || lines(own).contains(&line);
-    if !is_told() {
-        fail(format!("{line}: that should be in {:?}", lines(own)));
-    }
-    drop(taken);
-    if is_told() {
-        fail(format!("{line}, after it was closed"));
-    }
     let before = lines(own);
-    let taken = opened_after("/dev/null", || {
-        must(unshare(CLONE_NEWUSER | CLONE_NEWUTS), "other namespaces");
-    });
-    assert_eq!(lines(own), before, "with a file of another user namespace");
-    drop(taken);
-    look_at_mapping_of_another();
-}
-
-/// The same of a file that nothing but a mapping has open.
-fn look_at_mapping_of_another() {
-    let line = "maps a file that was opened by somebody that the next kernel does not know";
-    must(fs::write(FILE_OF_ANOTHER, [1; PAGE]), FILE_OF_ANOTHER);
-    let file = opened_by_another(FILE_OF_ANOTHER);
-    let mapped = Region::map(1, PROT_READ, MAP_SHARED, file.as_raw_fd());
-    let mapped = must(mapped, "mmap");
-    drop(file);
-    let is_told = || {
-        let mut lines = lines(std::process::id()).into_iter();
-        lines.any(|found| found.ends_with(line))
+    let own_place = &format!("/proc/{own}");
+    let line = format!("a Landlock rule is on /{own}, in the directory of a process");
+    let has_line = || lines(own).contains(&line);
+    let looks = |what: &str, close: &mut dyn FnMut()| {
+        if !has_line() {
+            fail(format!(
+                "with {what}, {line}: that should be in {:?}",
+                lines(own)
+            ));
+        }
+        close();
+        if has_line() {
+            fail(format!("{line}, after {what} went"));
+        }
     };
-    if !is_told() {
-        fail(format!("nothing says that somebody {line}"));
+
+    let mut taken = Some(opened_by_another("/dev/null", own_place));
+    looks("a file", &mut || drop(taken.take()));
+    let [one, other] = pair(SOCK_STREAM);
+    let taken = opened_by_another("/dev/null", own_place);
+    send_files(&other, b".", &[&taken]);
+    drop(taken);
+    let mut on_way = Some((one, other));
+    looks("a file on its way", &mut || drop(on_way.take()));
+
+    must(fs::write(FILE_OF_ANOTHER, [1; PAGE]), FILE_OF_ANOTHER);
+    let map = |rule_on: &str| {
+        let file = opened_by_another(FILE_OF_ANOTHER, rule_on);
+        let mapped = Region::map(1, PROT_READ, MAP_SHARED, file.as_raw_fd());
+        must(mapped, "mmap")
+    };
+    let mut mapped = Some(map(own_place));
+    looks("a mapping", &mut || drop(mapped.take()));
+
+    let others = (
+        map("/tmp"),
+        opened_by_another("/dev/null", "/proc/version"),
+        opened_after("/dev/null", || {
+            must(unshare(CLONE_NEWUSER | CLONE_NEWUTS), "other namespaces");
+        }),
+    );
+    let with_others = lines(own);
+    if with_others != before {
+        fail(format!(
+            "with files of others the survey says {with_others:?}, not {before:?}"
+        ));
     }
-    drop(mapped);
-    if is_told() {
-        fail(format!("somebody {line}, after it went"));
-    }
+    drop(others);
     must(fs::remove_file(FILE_OF_ANOTHER), FILE_OF_ANOTHER);
 }
 
-/// A file that a child opened whose files Landlock keeps an eye on.
-fn opened_by_another(path: &str) -> OwnedFd {
-    opened_after(path, || Rules::files(MAKE_SYM).enforce())
+/// A rule on a file that the kernel has without a mount as well counts after
+/// that is gone. An overlay keeps the domain of who mounted it.
+fn look_at_domains() {
+    const PLACE: &str = "/tmp/handover-confined";
+    let (here, there) = turns();
+    let pid = sys::spawn(|| {
+        must(fs::create_dir_all(PLACE), PLACE);
+        must(unshare(CLONE_NEWNS), "a mount namespace");
+        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+        must(mount("devtmpfs", PLACE, "devtmpfs", 0), "a devtmpfs");
+        let rules = Rules::files(TRUNCATE);
+        allow(&rules, &format!("{PLACE}/null"));
+        there.pass();
+        must(umount(PLACE, 0), PLACE);
+        must(mount("tmpfs", PLACE, "tmpfs", 0), "a tmpfs");
+        let [lower, upper, work, on] =
+            ["lower", "upper", "work", "on"].map(|name| format!("{PLACE}/{name}"));
+        for directory in [&lower, &upper, &work, &on] {
+            must(fs::create_dir(directory), directory);
+        }
+        Rules::new(0, 0, SIGNAL).enforce();
+        let options = format!("lowerdir={lower},upperdir={upper},workdir={work}");
+        must(overlays::mount(&on, &options), "an overlay");
+        there.pass();
+        rules.enforce();
+        drop(rules);
+        there.pass();
+        0
+    });
+    let told = || {
+        let mut all = lines(pid as u32);
+        all.retain(|line| line.starts_with(PLACE) || line.contains("Landlock"));
+        all
+    };
+    let overlay = format!(
+        "{PLACE}/on, of type overlay, is an overlay that somebody within a Landlock domain mounted"
+    );
+    let gone = "a Landlock rule is on a file, in a filesystem that is not mounted there any more";
+    for wanted in [&[][..], &[&*overlay], &[gone, &*overlay]] {
+        here.take();
+        assert_eq!(told(), wanted);
+        here.give();
+    }
+    expect_success(pid, "within a domain");
+    must(fs::remove_dir(PLACE), PLACE);
+}
+
+fn allow(rules: &Rules, path: &str) {
+    let (ruleset, place) = (rules.0.as_raw_fd(), open_path(path));
+    let added = add_beneath(ruleset, place.as_raw_fd(), TRUNCATE);
+    expect(added, Ok(0), path);
+}
+
+/// A file that a child opened which may truncate what is at `rule_on` only.
+fn opened_by_another(path: &str, rule_on: &str) -> OwnedFd {
+    opened_after(path, || {
+        let rules = Rules::files(TRUNCATE);
+        allow(&rules, rule_on);
+        rules.enforce();
+    })
 }
 
 /// A file that a child opened after it did `begin`.
@@ -1158,11 +1225,6 @@ fn look_at_sockets() {
     send_files(&other, b".", &[&locked]);
     drop(locked);
     look_for(&on_way, &[&line]);
-    send_files(&other, b".", &[&opened_by_another("/dev/null")]);
-    let of_another = format!(
-        "a file on its way through descriptor {number} was opened by somebody that the next kernel does not know"
-    );
-    look_for(&on_way, &[&line, &of_another]);
     drop((one, other));
 
     let path = "/tmp/handover-survey-socket";
@@ -1439,6 +1501,7 @@ fn main() {
         look_at_traced_thread();
         look_at_sockets();
         look_at_openers();
+        look_at_domains();
         look_at_timers();
         look_at_filter();
         look_at_bpf();

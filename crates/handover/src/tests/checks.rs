@@ -132,7 +132,7 @@ fn what_is_named_is_there() {
             record.processes[0].tracer = 7
         }),
         ("process: no such credentials", |record| {
-            record.processes[2].credentials = 2
+            record.processes[2].credentials = 3
         }),
         ("process: no such handlers", |record| {
             record.processes[0].handlers = 2
@@ -144,7 +144,7 @@ fn what_is_named_is_there() {
             record.descriptors[0].descriptors[3].file = 99
         }),
         ("thread: no such credentials", |record| {
-            record.threads[0].credentials = 2
+            record.threads[0].credentials = 3
         }),
         ("thread: no such places", |record| {
             record.threads[1].places = 2
@@ -1676,10 +1676,10 @@ fn open_files_name_what_is_there() {
             let To::Line(line) = &mut record.files[0].to else {
                 unreachable!()
             };
-            line.node.opener = 2;
+            line.node.opener = 3;
         }),
         ("file: no such credentials", |record| {
-            node(record).opener = 2
+            node(record).opener = 3
         }),
         ("file: no such error", |record| {
             node(record).errors[1] = 4096
@@ -1692,7 +1692,7 @@ fn open_files_name_what_is_there() {
             notice(record).to = Hearer::Thread(3)
         }),
         ("file: no such credentials", |record| {
-            notice(record).chooser.as_mut().unwrap().credentials = 2
+            notice(record).chooser.as_mut().unwrap().credentials = 3
         }),
         ("file: no such process", |record| {
             notice(record).chooser.as_mut().unwrap().process = 9
@@ -1787,6 +1787,111 @@ fn a_section_has_room_for_so_many_locks() {
     record.locks[1].locks.push(lock);
     let error = record.write(Whole::default()).err().unwrap().to_string();
     assert_eq!(error, "locks: longer than a section may be");
+}
+
+#[test]
+fn domains_have_layers_and_rules() {
+    let cases: [(&str, Damage); 20] = [
+        ("Landlock ruleset: numbers out of order", |record| {
+            record.rulesets[1].number = 1
+        }),
+        ("Landlock ruleset: no such rights", |record| {
+            record.rulesets[0].files |= 1 << 17
+        }),
+        ("Landlock ruleset: no such rights", |record| {
+            record.rulesets[0].ports |= 1 << 4
+        }),
+        ("Landlock ruleset: no such rights", |record| {
+            record.rulesets[1].scoped |= 1 << 2
+        }),
+        ("Landlock ruleset: one that takes nothing", |record| {
+            record.rulesets[1].scoped = 0
+        }),
+        ("Landlock rules: no such ruleset", |record| {
+            record.landlock_rules[1].ruleset = 3
+        }),
+        ("Landlock rules: no rules", |record| {
+            record.landlock_rules[0].files.clear()
+        }),
+        ("Landlock rules: no such file", |record| {
+            record.landlock_rules[0].files[1].file = 99
+        }),
+        ("Landlock rules: a file of a process", |record| {
+            // As one that is not gone.
+            record.named_files[9].is_gone = false;
+            record.landlock_rules[0].files[1].file = 10
+        }),
+        ("Landlock rules: rights that it does not take", |record| {
+            record.landlock_rules[0].files[0].rights = 1 << 3
+        }),
+        ("Landlock rules: rights that it does not take", |record| {
+            record.landlock_rules[1].ports[1].rights = 1 << 2
+        }),
+        ("Landlock rules: rights that it does not take", |record| {
+            record.landlock_rules[1].ports[1].rights = 0
+        }),
+        ("Landlock rules: rules out of order", |record| {
+            record.rulesets[1].files = 7;
+            record.landlock_rules[0].ruleset = 2;
+            record.landlock_rules[0].files[1].rights = 1
+        }),
+        ("Landlock layer: numbers out of order", |record| {
+            record.layers.swap(0, 1)
+        }),
+        ("Landlock layer: no such ruleset", |record| {
+            record.layers[0].ruleset = 3
+        }),
+        ("Landlock layer: one before that around it", |record| {
+            record.layers[1].outer = 3
+        }),
+        ("Landlock layer: no such domain", |record| {
+            record.layers[1].number = 5;
+            record.layers[2].number = 6;
+            record.layers[2].outer = 4
+        }),
+        ("Landlock layer: one that is too deep", |record| {
+            let more = (4..=19).map(|number| Layer {
+                number,
+                outer: number - 1,
+                ruleset: 2,
+            });
+            record.layers.extend(more.collect::<Vec<_>>())
+        }),
+        ("credentials: no such domain", |record| {
+            record.credentials[0].domain = 4
+        }),
+        ("UNIX socket: no such domain", |record| {
+            record.unix_sockets[6].domain = 4
+        }),
+    ];
+    for (error, change) in cases {
+        assert_eq!(after(change), error);
+    }
+    // One less is as deep as it gets.
+    let deep = after(|record| {
+        let more = (4..=19).map(|number| Layer {
+            number,
+            outer: if number == 4 { 0 } else { number - 1 },
+            ruleset: 2,
+        });
+        record.layers.extend(more.collect::<Vec<_>>())
+    });
+    assert_eq!(deep, "fits");
+}
+
+#[test]
+fn a_section_has_room_for_so_many_rules() {
+    let mut record = sample::x86();
+    record.landlock_rules[0].files = vec![Beneath { file: 6, rights: 4 }; Rules::MOST];
+    assert!(record.write(Whole::default()).is_ok());
+    record.landlock_rules[0]
+        .files
+        .push(Beneath { file: 6, rights: 4 });
+    record.landlock_rules[0]
+        .files
+        .push(Beneath { file: 6, rights: 4 });
+    let error = record.write(Whole::default()).err().unwrap().to_string();
+    assert_eq!(error, "Landlock rules: longer than a section may be");
 }
 
 fn watch(record: &mut Record) -> &mut Watch {
@@ -3132,7 +3237,7 @@ fn of_layers(record: &mut Record, at: usize) -> &mut OverlayFile {
 
 #[test]
 fn an_overlay_has_its_layers() {
-    let cases: [(&str, Damage); 30] = [
+    let cases: [(&str, Damage); 31] = [
         (
             "kernel filesystem: an overlay without its state",
             |record| record.overlays.clear(),
@@ -3154,8 +3259,12 @@ fn an_overlay_has_its_layers() {
             record.overlays.insert(0, another);
         }),
         ("overlay: no such credentials", |record| {
-            on_top(record).mounter = 2
+            on_top(record).mounter = 3
         }),
+        (
+            "overlay: one that somebody within a domain mounted",
+            |record| on_top(record).mounter = 2,
+        ),
         ("overlay: no such synchrony", |record| {
             on_top(record).synchrony = 2
         }),

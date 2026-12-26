@@ -8,7 +8,7 @@ use ::sched::{Policy, Scheduling};
 use abi::SigaltStack;
 use handover::parts;
 
-use super::{call, wrong, Made, Registration, Resources, UserNamespaces};
+use super::{call, confine::Domains, wrong, Made, Registration, Resources, UserNamespaces};
 use crate::{
     arch::UserContext,
     process::{
@@ -136,7 +136,11 @@ pub fn pending(waiting: &[parts::Signal], cred: &Cred) -> Made<Pending> {
     signal::arrived(waiting, cred.uid).ok_or(wrong("no such signal"))
 }
 
-pub fn credentials(left: &parts::Credentials, namespaces: &UserNamespaces) -> Made<Cred> {
+pub fn credentials(
+    left: &parts::Credentials,
+    namespaces: &UserNamespaces,
+    domains: &Domains,
+) -> Made<Cred> {
     // Without `..`, as whoever adds a field has to see to it here.
     let parts::Credentials {
         number: _,
@@ -150,6 +154,7 @@ pub fn credentials(left: &parts::Credentials, namespaces: &UserNamespaces) -> Ma
         ambient,
         securebits,
         user_namespace,
+        domain,
     } = left;
     if !others.is_sorted() {
         return Err(wrong("groups out of order"));
@@ -172,7 +177,7 @@ pub fn credentials(left: &parts::Credentials, namespaces: &UserNamespaces) -> Ma
         ambient: CapSet::from_bits(*ambient),
         securebits: securebits.ok_or(wrong("no such securebits"))?,
         user_ns: namespaces.get(*user_namespace)?,
-        domain: None,
+        domain: domains.get(*domain)?,
     })
 }
 

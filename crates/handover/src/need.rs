@@ -91,6 +91,11 @@ pub struct Costs {
     pub namespace: u64,
     /// The number that somebody has in a PID namespace.
     pub number: u64,
+    /// A layer of a Landlock domain, a ruleset without its rules, and one of
+    /// those.
+    pub landlock_layer: u64,
+    pub ruleset: u64,
+    pub landlock_rule: u64,
     /// What a thread sees the system through.
     pub view: u64,
     /// The tables of an IPC namespace, and an object of System V in one of them.
@@ -420,6 +425,8 @@ impl Record {
         let said = self.pseudo_terminals.iter().map(|own| own.output.0.len());
         let in_terminals = typed.chain(said).sum::<usize>() as u64;
         let in_ipc = self.bytes_for_ipc(costs);
+        let rules = self.landlock_rules.iter();
+        let rules = rules.map(|own| own.files.len() + own.ports.len());
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
@@ -456,6 +463,9 @@ impl Record {
             + self.namespaces.len() as u64 * costs.namespace
             + numbers.sum::<usize>() as u64 * costs.number
             + self.views.len() as u64 * costs.view
+            + self.layers.len() as u64 * costs.landlock_layer
+            + self.rulesets.len() as u64 * costs.ruleset
+            + rules.sum::<usize>() as u64 * costs.landlock_rule
             + in_ipc
             + self.pseudo_terminals.len() as u64 * costs.terminal
             + lines.sum::<usize>() as u64 * costs.line
@@ -638,6 +648,9 @@ impl Costs {
             extent: 0,
             namespace: 0,
             number: 0,
+            landlock_layer: 0,
+            ruleset: 0,
+            landlock_rule: 0,
             ipc: 0,
             ipc_object: 0,
             semaphore: 0,
@@ -806,6 +819,10 @@ mod tests {
         let of_queues = queued.bytes_to_go_on(&Costs::of(messages)) - count(messages);
         assert_eq!(of_queues, 2 + 3 * 10);
         assert_eq!(count(|costs| costs.view = 1), 2);
+        assert_eq!(count(|costs| costs.landlock_layer = 1), 3);
+        assert_eq!(count(|costs| costs.ruleset = 1), 2);
+        // Two for files and two for ports.
+        assert_eq!(count(|costs| costs.landlock_rule = 1), 4);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,

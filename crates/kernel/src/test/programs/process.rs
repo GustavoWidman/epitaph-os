@@ -26,7 +26,7 @@ use handover::{
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
-    by_use, copy_of, datagrams, each_request_fails, ipc, leaves_alone, machine, name_at,
+    by_use, confined, copy_of, datagrams, each_request_fails, ipc, leaves_alone, machine, name_at,
     of_programs, packets, page, pages_in, room, sockets, Before, Next, Program,
 };
 use crate::{
@@ -915,6 +915,7 @@ fn in_order(mut record: Box<Record>) -> Box<Record> {
     let own = record.credentials.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut credentials, number));
     record.credentials.sort_unstable_by_key(|one| one.number);
+    confined::put_in_order(&mut record);
     let own = record.handlers.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut handlers, number));
     record.handlers.sort_unstable_by_key(|one| one.number);
@@ -977,6 +978,10 @@ fn by_name(mut record: Box<Record>) -> Box<Record> {
         new(&mut file.directory);
     }
     record.named_files.sort_unstable_by_key(|file| file.number);
+    for rules in &mut record.landlock_rules {
+        rules.files.iter_mut().for_each(|rule| new(&mut rule.file));
+        rules.files.sort_unstable_by_key(|rule| rule.file);
+    }
     for mount in &mut record.mounts {
         new(&mut mount.root);
         mount
@@ -1037,6 +1042,9 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.timers == record.timers, "other timers"),
         (again.gone == record.gone, "others are gone"),
         (again.credentials == record.credentials, "other credentials"),
+        (again.layers == record.layers, "other layers of domains"),
+        (again.rulesets == record.rulesets, "other rulesets"),
+        (again.landlock_rules == record.landlock_rules, "other rules"),
         (
             again.user_namespaces == record.user_namespaces,
             "other user namespaces",
