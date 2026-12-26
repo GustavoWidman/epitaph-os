@@ -1,0 +1,46 @@
+name: rest without time
+
+on:
+  push:
+    branches: [proof/rest-without-time]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GC_INITIAL_HEAP_SIZE: 4G
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: lint
+      - name: Format and lints
+        run: cargo xtask lint
+
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        test: ["ktest", "without"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: x86_64-disk
+      - if: matrix.test == 'without'
+        run: sed -i 's/stop_if_starved(|| current().user().is_some_and(rest::is_due));/stop_if_starved(|| current().user().is_none());/; s/process::{rest, Thread}/process::Thread/' crates/kernel/src/sched/mod.rs && git diff --stat
+      - run: cargo xtask test ktest --arch x86_64
