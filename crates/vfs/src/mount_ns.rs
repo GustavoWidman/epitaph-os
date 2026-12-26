@@ -252,8 +252,16 @@ impl MountNs {
     /// mount after the one it is on.
     pub(crate) fn arrived(tree: &[Arc<Mount>]) -> Result<Arc<MountNs>> {
         let ns = MountNs::new(&Arc::default(), INITIAL_INODE, UserNs::INITIAL, None);
-        ns.settle(tree, &mut Stock::default())?;
+        ns.settle_again(tree)?;
         Ok(ns)
+    }
+
+    /// Gives the namespace the `tree` that it had under an earlier kernel, which
+    /// is no change to anybody who saw it there.
+    fn settle_again(self: &Arc<Self>, tree: &[Arc<Mount>]) -> Result<()> {
+        self.settle(tree, &mut Stock::default())?;
+        self.changes.store(0, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The mount that has no other below it.

@@ -374,6 +374,12 @@ fn mounts(pid: Pid) -> Result<Arc<MountNs>> {
     Ok(namespaces.mounts.clone())
 }
 
+/// How often the mounts that the process sees have changed, as long as it is
+/// there.
+pub(super) fn mount_changes(pid: Pid) -> Option<u64> {
+    mounts(pid).ok().map(|mounts| mounts.changes())
+}
+
 /// The time namespace of the children of the process, whose clocks it may
 /// set.
 fn time_for_children(pid: Pid) -> Result<Arc<TimeNs>> {

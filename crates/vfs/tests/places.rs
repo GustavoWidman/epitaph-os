@@ -515,6 +515,7 @@ fn mounts_are_where_they_were() {
     let mounts = &kernel.world.mounts;
     mounts.set_flags(&at, false, None, |_| flags).unwrap();
     let (next, _) = go_on(&kernel, &[]);
+    assert_eq!(next.world.mounts.changes(), 0);
     // One more kernel finds the same, and no new mount has the id of another.
     let (mut last, _) = go_on(&next, &[]);
     let ids: Vec<u64> = last.mounts().iter().map(|mount| mount.id).collect();

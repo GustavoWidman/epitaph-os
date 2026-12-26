@@ -562,27 +562,32 @@ impl Node {
     }
 
     /// How often what the file shows has changed, if it is one whose changes
-    /// `poll` tells.
-    fn changes(self) -> u64 {
+    /// `poll` tells and what it is about is there.
+    fn changes(self) -> Option<u64> {
         self.changes_in(|| current().thread().namespaces())
     }
 
     /// The same for who has these namespaces.
-    fn changes_in(self, namespaces: impl FnOnce() -> Arc<Namespaces>) -> u64 {
+    fn changes_in(self, namespaces: impl FnOnce() -> Arc<Namespaces>) -> Option<u64> {
         match self {
-            Node::File(File::Name { which, .. }) => which(&namespaces().uts).changes(),
-            node if node.shows_mounts() => namespaces().mounts.changes(),
+            Node::File(File::Name { which, .. }) => Some(which(&namespaces().uts).changes()),
+            Node::File(File::Pid(pid, _)) if self.shows_mounts() => pid::mount_changes(pid),
             Node::File(File::System { ino, .. }) if system::is_swaps(ino) => {
-                crate::mm::swap::changes()
+                Some(crate::mm::swap::changes())
             }
-            _ => 0,
+            _ => None,
         }
     }
 
-    /// What an opening has seen of the [changes](Node::changes) if it `has_news`
-    /// to tell or not.
+    /// What an opening from the last kernel has seen of the
+    /// [changes](Node::changes) if it `has_news` to tell or not.
     fn seen(self, namespaces: &Arc<Namespaces>, has_news: bool) -> u64 {
-        let changes = self.changes_in(|| namespaces.clone());
+        let changes = match self.shows_mounts() {
+            // The process comes later, and mounts of all namespaces came without
+            // a change.
+            true => 0,
+            false => self.changes_in(|| namespaces.clone()).unwrap_or(0),
+        };
         changes.wrapping_sub(has_news.into())
     }
 
@@ -863,7 +868,7 @@ impl Inode for ProcInode {
         Ok(Some(Arc::new(Opened {
             inode: self.clone(),
             text: Text::new(cred),
-            seen: AtomicU64::new(self.node.changes()),
+            seen: AtomicU64::new(self.node.changes().unwrap_or(0)),
             opener: Opener::of_caller(self.node),
         })))
     }
@@ -1242,7 +1247,7 @@ impl FileOps for Opened {
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let ready = PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
         let changes = self.inode.node.changes();
-        if self.seen.swap(changes, Ordering::Relaxed) != changes {
+        if changes.is_some_and(|now| self.seen.swap(now, Ordering::Relaxed) != now) {
             ready | PollEvents::PRI | PollEvents::ERR
         } else {
             ready
