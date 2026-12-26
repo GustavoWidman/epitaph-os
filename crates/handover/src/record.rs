@@ -1,7 +1,6 @@
 //! All objects of a record at once.
 
 use alloc::vec::Vec;
-use core::mem;
 
 use crate::{
     parts::{
@@ -257,29 +256,22 @@ impl Record {
         Self::parse(pieces)
     }
 
-    /// Whether these `pieces`, which `sum` is of, read as this very record. The
-    /// bytes that wait somewhere may be many, so only one part of them is there
-    /// a second time.
+    /// Whether these `pieces`, which `sum` is of, read as this very record. That
+    /// takes one section at a time, so neither the memory for a second record
+    /// nor a stack with room for its lists.
     pub fn is_in<'a>(
-        &mut self,
+        &self,
         pieces: impl Iterator<Item = &'a [u8]> + Clone,
         sum: Sum,
     ) -> Result<bool, Error> {
         check_sum(pieces.clone(), sum)?;
-        let waiting = mem::take(&mut self.waiting);
-        let (mut parts, mut wanted) = (Parts::default(), waiting.iter());
-        let mut is_same = true;
-        let read = for_each_section(pieces, |found| {
-            if found.kind == Waiting::KIND {
-                is_same &= wanted.next() == Some(&found.read()?);
-                return Ok(());
-            }
-            parts.take(found)
-        });
-        is_same &= wanted.next().is_none();
-        let read = read.and_then(|()| parts.are_of(self));
-        self.waiting = waiting;
-        Ok(read? && is_same)
+        check_companions(&self.mounts, &self.next_numbers)?;
+        let mut same = Same {
+            source: Source::new(pieces),
+            so_far: true,
+        };
+        self.each(&mut same)?;
+        Ok(same.so_far && same.source.is_at_end())
     }
 
     pub(crate) fn parse<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> Result<Self, Error> {
@@ -327,6 +319,27 @@ trait Taker {
 impl<S: Sink> Taker for Writer<S> {
     fn take<T: Section>(&mut self, section: &T) -> Result<(), Error> {
         self.add(section)
+    }
+}
+
+/// Compares sections with those of a source.
+struct Same<'a, I> {
+    source: Source<'a, I>,
+    so_far: bool,
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Taker for Same<'a, I> {
+    /// Never inlined, or whoever hands out all kinds has room on its stack for
+    /// one of each.
+    #[inline(never)]
+    fn take<T: Section>(&mut self, section: &T) -> Result<(), Error> {
+        if self.so_far {
+            self.so_far = !self.source.is_at_end() && {
+                let found = Found::next(&mut self.source)?;
+                found.kind == T::KIND && found.read::<T>()? == *section
+            };
+        }
+        Ok(())
     }
 }
 
@@ -463,31 +476,23 @@ impl Parts {
         }
     }
 
-    /// Whether they make up `record`.
-    #[inline(never)]
-    fn are_of(self, record: &Record) -> Result<bool, Error> {
-        Ok(self.whole()? == *record)
-    }
-
     fn whole(self) -> Result<Record, Error> {
+        // All that can fail comes first, so that the lists move once.
+        let machine = one(self.machines)?.ok_or(NOT_ONCE.of(Machine::NAME))?;
+        let clock = one(self.clocks)?.ok_or(NOT_ONCE.of(Clock::NAME))?;
+        let (log, network) = (one(self.logs)?, one(self.networks)?);
+        let groups = one(self.groups)?;
+        let next_numbers = one(self.next_numbers)?;
+        check_companions(&self.mounts, &next_numbers)?;
         Ok(Record {
-            machine: only(self.machines)?,
-            clock: only(self.clocks)?,
+            machine,
+            clock,
             settings: self.settings,
-            log: match self.logs.is_empty() {
-                true => None,
-                false => Some(only(self.logs)?),
-            },
-            groups: match self.groups.is_empty() {
-                true => None,
-                false => Some(only(self.groups)?),
-            },
+            log,
+            groups,
             control_groups: self.control_groups,
             group_files: self.group_files,
-            network: match self.networks.is_empty() {
-                true => None,
-                false => Some(only(self.networks)?),
-            },
+            network,
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,
@@ -533,10 +538,7 @@ impl Parts {
             kernel_filesystems: self.kernel_filesystems,
             mounted_filesystems: self.mounted_filesystems,
             named_files: self.named_files,
-            next_numbers: match self.mounts.is_empty() && self.next_numbers.is_empty() {
-                true => None,
-                false => Some(only(self.next_numbers)?),
-            },
+            next_numbers,
             mounts: self.mounts,
             waiting: self.waiting,
         })
@@ -555,9 +557,22 @@ fn push<T: Section>(sections: &mut Vec<T>, found: Found<'_>) -> Result<(), Error
     Ok(())
 }
 
-fn only<T: Section>(mut sections: Vec<T>) -> Result<T, Error> {
+const NOT_ONCE: Why = Why::Value("not there once");
+
+/// The section of which there may be one. Never inlined, as those that a record
+/// has once are large together.
+#[inline(never)]
+fn one<T: Section>(mut sections: Vec<T>) -> Result<Option<T>, Error> {
     match (sections.pop(), sections.is_empty()) {
-        (Some(section), true) => Ok(section),
-        _ => Err(Why::Value("not there once").of(T::NAME)),
+        (section, true) => Ok(section),
+        _ => Err(NOT_ONCE.of(T::NAME)),
+    }
+}
+
+/// Fails if mounts are without what comes once with all of them.
+fn check_companions(mounts: &[Mount], next_numbers: &Option<NextNumbers>) -> Result<(), Error> {
+    match !mounts.is_empty() && next_numbers.is_none() {
+        true => Err(NOT_ONCE.of(NextNumbers::NAME)),
+        false => Ok(()),
     }
 }

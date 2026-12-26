@@ -63,7 +63,7 @@ impl<'a> Left<'a> {
     }
 
     /// Whether it reads as this one.
-    pub fn has(&self, record: &mut Record) -> Result<bool, Error> {
+    pub fn has(&self, record: &Record) -> Result<bool, Error> {
         let place = self.handover.record;
         record.is_in(self.bytes_in("record", place)?, place.sum)
     }

@@ -150,18 +150,22 @@ fn a_record_is_told_from_another() {
     let is_in = |change: fn(&mut Record)| {
         let mut other = own.clone();
         change(&mut other);
-        let before = other.clone();
-        let is_same = other.is_in(bytes.chunks(100), sum).unwrap();
-        assert_eq!(other, before);
-        is_same
+        other.is_in(bytes.chunks(100), sum).unwrap()
     };
     assert!(is_in(|_| ()));
     assert!(!is_in(|other| other.waiting[0].data.0[0] ^= 1));
     assert!(!is_in(|other| other.waiting.clear()));
     assert!(!is_in(|other| other.waiting.push(other.waiting[0].clone())));
     assert!(!is_in(|other| other.pipes[0].readers_ever += 1));
-    let mut own = own.clone();
+    // One kind less, and one more, at the end of the record and before it.
+    assert!(!is_in(|other| other.pipes.clear()));
+    assert!(!is_in(|other| other.gone.push(other.gone[0].clone())));
     let error = own.is_in(bytes[..bytes.len() - 1].chunks(100), sum);
     assert_eq!(error.unwrap_err().why, Why::Checksum);
-    assert!(!own.waiting.is_empty());
+    // Nobody could read it.
+    let mut other = own.clone();
+    other.next_numbers = None;
+    let (bytes, sum) = written(&other);
+    let error = other.is_in([&bytes[..]].into_iter(), sum).unwrap_err();
+    assert_eq!(error.to_string(), "next numbers: not there once");
 }

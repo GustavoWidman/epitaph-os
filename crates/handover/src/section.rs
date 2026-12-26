@@ -21,7 +21,7 @@ pub const MOST_BYTES: usize = 1 << 20;
 pub(crate) const TOO_LONG: Why = Why::Value("longer than a section may be");
 
 /// An object with a section of its own.
-pub trait Section: Field {
+pub trait Section: Field + PartialEq {
     const KIND: u32;
     const NAME: &'static str;
     /// Goes up when the bytes change, or when they may say what a kernel that
