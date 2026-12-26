@@ -4,6 +4,7 @@
 mod bpf;
 mod datagrams;
 mod files;
+mod filter;
 mod network;
 mod opened;
 mod packets;
@@ -161,6 +162,10 @@ pub(super) const TESTS: &[Test] = &[
         network::a_place_has_no_number_of_its_turn,
     ),
     ("settings_come_back", settings::settings_come_back),
+    (
+        "a_filter_is_left_as_it_was_seen",
+        filter::a_filter_is_left_as_it_was_seen,
+    ),
 ];
 
 fn machine() -> Box<Record> {

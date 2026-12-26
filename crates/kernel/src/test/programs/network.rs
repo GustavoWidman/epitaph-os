@@ -447,7 +447,7 @@ pub fn a_card_is_known_again() -> TestResult {
 
 /// What `record` returns once it has all the memory that it asks for. Before
 /// that each of its requests is refused once, which are `least` or more.
-fn with_each_refused<T>(
+pub(super) fn with_each_refused<T>(
     least: usize,
     record: impl Fn() -> Result<T, Errno>,
 ) -> Result<T, &'static str> {
