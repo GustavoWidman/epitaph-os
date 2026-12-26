@@ -100,6 +100,11 @@ pub mod attribute {
         pub const ID: u16 = 9;
         pub const POSITION_ID: u16 = 10;
         pub const CHAIN_ID: u16 = 11;
+        /// In `COMPAT`.
+        pub const COMPAT_PROTOCOL: u16 = 1;
+        pub const COMPAT_FLAGS: u16 = 2;
+        /// Of `COMPAT_FLAGS`.
+        pub const COMPAT_INVERTED: u32 = 2;
     }
     pub mod set {
         pub const TABLE: u16 = 1;
@@ -192,21 +197,23 @@ pub fn header(header: Header, kind: u8) -> Header {
 }
 
 pub fn table(writer: &mut Writer, header: Header, body: Generic, table: &Table) -> bool {
-    writer.message(header, &body, |out| {
-        out.string(a::table::NAME, &table.name);
-        out.be32(a::table::USE, table.uses());
-        out.be64(a::table::HANDLE, table.handle);
-        if is_farewell(header) {
-            return;
-        }
-        out.be32(a::table::FLAGS, table.flags & table_flag::ALL);
-        if let Some(owner) = table.owner {
-            out.be32(a::table::OWNER, owner);
-        }
-        if !table.userdata.is_empty() {
-            out.bytes(a::table::USERDATA, &table.userdata);
-        }
-    })
+    writer.message(header, &body, |out| describe_table(out, header, table))
+}
+
+pub(super) fn describe_table(out: &mut AttributeWriter, header: Header, table: &Table) {
+    out.string(a::table::NAME, &table.name);
+    out.be32(a::table::USE, table.uses());
+    out.be64(a::table::HANDLE, table.handle);
+    if is_farewell(header) {
+        return;
+    }
+    out.be32(a::table::FLAGS, table.flags & table_flag::ALL);
+    if let Some(owner) = table.owner {
+        out.be32(a::table::OWNER, owner);
+    }
+    if !table.userdata.is_empty() {
+        out.bytes(a::table::USERDATA, &table.userdata);
+    }
 }
 
 fn counters(out: &mut AttributeWriter, counter: &Counter) {
@@ -221,55 +228,64 @@ pub fn chain(
     chain: &Chain,
 ) -> bool {
     writer.message(header, &body, |out| {
-        out.string(a::chain::TABLE, &table.name);
-        out.string(a::chain::NAME, &chain.name);
-        out.be64(a::chain::HANDLE, chain.handle);
-        if is_farewell(header) {
-            return;
-        }
-        let mut flags = 0;
-        if chain.bound {
-            flags |= a::chain::IS_BOUND;
-        }
-        if let Some(base) = &chain.base {
-            flags |= a::chain::IS_BASE;
-            out.nested(a::chain::HOOK, |out| {
-                out.be32(a::chain::NUMBER, base.hook.number(table.family));
-                out.be32(a::chain::PRIORITY, base.priority as u32);
-                if !base.devices.is_empty() {
-                    out.nested(a::chain::DEVICES, |out| {
-                        for device in &*base.devices {
-                            out.string(
-                                if device.prefix {
-                                    a::device::PREFIX
-                                } else {
-                                    a::device::NAME
-                                },
-                                &device.name,
-                            );
-                        }
-                    });
-                    if let [device] = &*base.devices {
-                        if !device.prefix {
-                            out.string(a::chain::DEVICE, &device.name);
-                        }
+        describe_chain(out, header, table, chain)
+    })
+}
+
+pub(super) fn describe_chain(
+    out: &mut AttributeWriter,
+    header: Header,
+    table: &Table,
+    chain: &Chain,
+) {
+    out.string(a::chain::TABLE, &table.name);
+    out.string(a::chain::NAME, &chain.name);
+    out.be64(a::chain::HANDLE, chain.handle);
+    if is_farewell(header) {
+        return;
+    }
+    let mut flags = 0;
+    if chain.bound {
+        flags |= a::chain::IS_BOUND;
+    }
+    if let Some(base) = &chain.base {
+        flags |= a::chain::IS_BASE;
+        out.nested(a::chain::HOOK, |out| {
+            out.be32(a::chain::NUMBER, base.hook.number(table.family));
+            out.be32(a::chain::PRIORITY, base.priority as u32);
+            if !base.devices.is_empty() {
+                out.nested(a::chain::DEVICES, |out| {
+                    for device in &*base.devices {
+                        out.string(
+                            if device.prefix {
+                                a::device::PREFIX
+                            } else {
+                                a::device::NAME
+                            },
+                            &device.name,
+                        );
+                    }
+                });
+                if let [device] = &*base.devices {
+                    if !device.prefix {
+                        out.string(a::chain::DEVICE, &device.name);
                     }
                 }
-            });
-            out.be32(a::chain::POLICY, base.accepts.into());
-            out.string(a::chain::KIND, kind_name(base.kind).as_bytes());
-            if let Some(counter) = &base.counter {
-                counters(out, counter);
             }
+        });
+        out.be32(a::chain::POLICY, base.accepts.into());
+        out.string(a::chain::KIND, kind_name(base.kind).as_bytes());
+        if let Some(counter) = &base.counter {
+            counters(out, counter);
         }
-        if flags != 0 {
-            out.be32(a::chain::FLAGS, flags);
-        }
-        out.be32(a::chain::USE, chain.uses());
-        if !chain.userdata.is_empty() {
-            out.bytes(a::chain::USERDATA, &chain.userdata);
-        }
-    })
+    }
+    if flags != 0 {
+        out.be32(a::chain::FLAGS, flags);
+    }
+    out.be32(a::chain::USE, chain.uses());
+    if !chain.userdata.is_empty() {
+        out.bytes(a::chain::USERDATA, &chain.userdata);
+    }
 }
 
 /// What a message about a rule names besides it.
@@ -307,61 +323,75 @@ pub fn rule(
 }
 
 pub fn set(writer: &mut Writer, header: Header, body: Generic, table: &Table, set: &Set) -> bool {
+    let count = Some(set.count());
     writer.message(header, &body, |out| {
-        out.string(a::set::TABLE, &table.name);
-        out.string(a::set::NAME, &set.name);
-        out.be64(a::set::HANDLE, set.handle);
-        if is_farewell(header) {
-            return;
-        }
-        if set.flags != 0 {
-            out.be32(a::set::FLAGS, set.flags);
-        }
-        out.be32(a::set::KEY_TYPE, set.key_type);
-        out.be32(a::set::KEY_LENGTH, set.key_length as u32);
-        if set.is(flag::MAP) {
-            out.be32(a::set::DATA_TYPE, set.data_type);
-            out.be32(a::set::DATA_LENGTH, set.data_length as u32);
-        }
-        if set.is(flag::OBJECT) {
-            out.be32(a::set::OBJECT_TYPE, set.object_type);
-        }
-        if set.timeout != 0 {
-            out.be64(a::set::TIMEOUT, set.timeout);
-        }
-        if set.gc_interval != 0 {
-            out.be32(a::set::GC_INTERVAL, set.gc_interval);
-        }
-        if set.policy != 0 {
-            out.be32(a::set::POLICY, set.policy);
-        }
-        if !set.userdata.is_empty() {
-            out.bytes(a::set::USERDATA, &set.userdata);
-        }
-        out.nested(a::set::DESCRIPTION, |out| {
-            if set.size != 0 {
-                out.be32(a::set::SIZE, set.size);
-            }
-            if set.fields.len() > 1 {
-                out.nested(a::set::FIELDS, |out| {
-                    for &length in &*set.fields {
-                        out.nested(ITEM, |out| out.be32(1, length.into()));
-                    }
-                });
-            }
-        });
-        out.string(a::set::BACKEND, set.backend().as_bytes());
-        out.be32(a::set::COUNT, set.count() as u32);
-        match &*set.expressions {
-            [] => {}
-            [one] => expr::write(&**one, out, a::set::EXPRESSION, table, false),
-            several => out.nested(a::set::EXPRESSIONS, |out| {
-                for one in several {
-                    expr::write(&**one, out, ITEM, table, false);
-                }
-            }),
-        }
+        describe_set(out, header, table, set, count);
     })
+}
+
+/// Writes what a set is, without the elements in it.
+pub(super) fn describe_set(
+    out: &mut AttributeWriter,
+    header: Header,
+    table: &Table,
+    set: &Set,
+    count: Option<usize>,
+) {
+    out.string(a::set::TABLE, &table.name);
+    out.string(a::set::NAME, &set.name);
+    out.be64(a::set::HANDLE, set.handle);
+    if is_farewell(header) {
+        return;
+    }
+    if set.flags != 0 {
+        out.be32(a::set::FLAGS, set.flags);
+    }
+    out.be32(a::set::KEY_TYPE, set.key_type);
+    out.be32(a::set::KEY_LENGTH, set.key_length as u32);
+    if set.is(flag::MAP) {
+        out.be32(a::set::DATA_TYPE, set.data_type);
+        out.be32(a::set::DATA_LENGTH, set.data_length as u32);
+    }
+    if set.is(flag::OBJECT) {
+        out.be32(a::set::OBJECT_TYPE, set.object_type);
+    }
+    if set.timeout != 0 {
+        out.be64(a::set::TIMEOUT, set.timeout);
+    }
+    if set.gc_interval != 0 {
+        out.be32(a::set::GC_INTERVAL, set.gc_interval);
+    }
+    if set.policy != 0 {
+        out.be32(a::set::POLICY, set.policy);
+    }
+    if !set.userdata.is_empty() {
+        out.bytes(a::set::USERDATA, &set.userdata);
+    }
+    out.nested(a::set::DESCRIPTION, |out| {
+        if set.size != 0 {
+            out.be32(a::set::SIZE, set.size);
+        }
+        if set.fields.len() > 1 {
+            out.nested(a::set::FIELDS, |out| {
+                for &length in &*set.fields {
+                    out.nested(ITEM, |out| out.be32(1, length.into()));
+                }
+            });
+        }
+    });
+    out.string(a::set::BACKEND, set.backend().as_bytes());
+    if let Some(count) = count {
+        out.be32(a::set::COUNT, count as u32);
+    }
+    match &*set.expressions {
+        [] => {}
+        [one] => expr::write(&**one, out, a::set::EXPRESSION, table, false),
+        several => out.nested(a::set::EXPRESSIONS, |out| {
+            for one in several {
+                expr::write(&**one, out, ITEM, table, false);
+            }
+        }),
+    }
 }
 
 fn element(

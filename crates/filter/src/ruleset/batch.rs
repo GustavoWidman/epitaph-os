@@ -178,7 +178,7 @@ enum Release {
 
 /// A ruleset that changes.
 pub struct Batch<'a> {
-    ruleset: Ruleset,
+    pub(super) ruleset: Ruleset,
     /// The places of what the batch made, by the ids it gave.
     chain_ids: BTreeMap<(u32, u32), u32>,
     set_ids: BTreeMap<(u32, u32), u32>,
@@ -189,7 +189,7 @@ pub struct Batch<'a> {
     changes: BTreeMap<(u32, u32), (usize, usize)>,
     coming_cost: usize,
     /// Tables whose rules may lead packets another way.
-    touched: BTreeSet<u32>,
+    pub(super) touched: BTreeSet<u32>,
     events: LinkedList<(Vec<u8>, bool)>,
     /// The events that tell of what the batch made, in their order.
     made: LinkedList<Made>,
@@ -199,7 +199,7 @@ pub struct Batch<'a> {
     /// What events about new things repeat of the flags of the message.
     flags: u16,
     reply: Header,
-    limits: Limits,
+    pub(super) limits: Limits,
     /// For what rules keep outside of the ruleset.
     allowance: Option<Allowance>,
     host: &'a dyn Host,
@@ -207,7 +207,7 @@ pub struct Batch<'a> {
     taken: usize,
     /// Why whoever asked for the batch is to have no more of it.
     ends: Option<Errno>,
-    secret: Secret,
+    pub(super) secret: Secret,
 }
 
 /// Whether `data` starts a batch.
@@ -455,7 +455,7 @@ fn known_family(family: u8) -> bool {
 }
 
 impl<'a> Batch<'a> {
-    fn new(
+    pub(super) fn new(
         ruleset: &Ruleset,
         asker: &Asker,
         host: &'a dyn Host,
@@ -514,7 +514,7 @@ impl<'a> Batch<'a> {
         self.ruleset.tables.get(place).expect("a table")
     }
 
-    fn table_mut(&mut self, place: u32) -> &mut Table {
+    pub(super) fn table_mut(&mut self, place: u32) -> &mut Table {
         self.ruleset.tables.get_mut(place).expect("a table")
     }
 
@@ -551,7 +551,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Counts what something new takes, or fails when it is too much.
-    fn charge(&mut self, cost: usize) -> Result<()> {
+    pub(super) fn charge(&mut self, cost: usize) -> Result<()> {
         if self.ruleset.cost + cost > self.limits.memory {
             return Err(Errno::ENOMEM.into());
         }
@@ -905,7 +905,7 @@ impl<'a> Batch<'a> {
         }
         let base = match attrs.nested(HOOK) {
             Some(hook) => {
-                let mut base = read_base(family, attrs, &hook)?;
+                let mut base = read_base(family, attrs, &hook, hook.get(DEVICE))?;
                 base.accepts = accepts.unwrap_or(true);
                 base.counter = counter;
                 self.ruleset.hooked += 1;
@@ -959,7 +959,7 @@ impl<'a> Batch<'a> {
             let Some(base) = &chain.base else {
                 return blame(Errno::EEXIST, attrs.get(NAME));
             };
-            let wanted = read_base(self.table(table).family, attrs, &hook)?;
+            let wanted = read_base(self.table(table).family, attrs, &hook, hook.get(DEVICE))?;
             let same = (base.kind, base.hook, base.priority)
                 == (wanted.kind, wanted.hook, wanted.priority);
             if !same || base.devices != wanted.devices {
@@ -1096,7 +1096,9 @@ impl<'a> Batch<'a> {
             (None, None) if flags & nlm::APPEND != 0 => count,
             (None, None) => 0,
         };
-        let rule = Arc::new(self.build_rule(table, family, chain, attrs)?);
+        let mut rule = self.build_rule(table, family, chain, attrs)?;
+        rule.handle = self.table_mut(table).next_handle();
+        let rule = Arc::new(rule);
         if let Some(id) = attrs.be32(ID)? {
             self.rule_ids.insert((table, id), (chain, rule.handle));
         }
@@ -1117,18 +1119,24 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Makes the rule that a message describes, and counts what it uses.
-    fn build_rule(&mut self, table: u32, family: u8, chain: u32, attrs: &Attrs) -> Result<Rule> {
+    /// Makes the rule that a message describes, still without a handle, and
+    /// counts what it uses.
+    pub(super) fn build_rule(
+        &mut self,
+        table: u32,
+        family: u8,
+        chain: u32,
+        attrs: &Attrs,
+    ) -> Result<Rule> {
         use a::rule::*;
         let compat = match attrs.nested(COMPAT) {
             Some(compat) => {
-                const INVERTED: u32 = 2;
-                let flags = compat.need32(2)?;
-                if flags & !INVERTED != 0 {
+                let flags = compat.need32(COMPAT_FLAGS)?;
+                if flags & !COMPAT_INVERTED != 0 {
                     return Err(Errno::EINVAL.into());
                 }
-                let proto = compat.need32(1)?;
-                Some((proto as u16, flags & INVERTED != 0))
+                let proto = compat.need32(COMPAT_PROTOCOL)?;
+                Some((proto as u16, flags & COMPAT_INVERTED != 0))
             }
             None => None,
         };
@@ -1170,7 +1178,7 @@ impl<'a> Batch<'a> {
             self.count_use(table, used, true);
         }
         Ok(Rule {
-            handle: self.table_mut(table).next_handle(),
+            handle: 0,
             expressions,
             userdata,
             uses,
@@ -1475,7 +1483,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Counts what an element of a fixed set uses.
-    fn hold(&mut self, table: u32, element: &Element) -> Result<()> {
+    pub(super) fn hold(&mut self, table: u32, element: &Element) -> Result<()> {
         self.charge(element.cost())?;
         if let Some(chain) = element.chain() {
             self.count_use(table, Use::Chain(chain), true);
@@ -1786,7 +1794,7 @@ impl<'a> Batch<'a> {
     /// Whether the rules of every table that changed make sense in the
     /// chains that packets come to them from, and no packet can go round in
     /// them.
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         for &place in &self.touched {
             let Some(table) = self.ruleset.tables.get(place) else {
                 continue;
@@ -1821,7 +1829,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Makes the ruleset that [`Batch::seal`] made ready the next one.
-    fn commit(mut self) -> (Ruleset, LinkedList<(Vec<u8>, bool)>, Leaving) {
+    pub(super) fn commit(mut self) -> (Ruleset, LinkedList<(Vec<u8>, bool)>, Leaving) {
         let mut leaving = Leaving::default();
         let staged = core::mem::take(&mut self.staged);
         let sets: BTreeSet<(u32, u32)> = staged.keys().map(|key| (key.0, key.1)).collect();
@@ -1848,7 +1856,7 @@ impl<'a> Batch<'a> {
 
     /// Builds what packets run through, before anything changes that others
     /// see: there may be no room for it.
-    fn seal(&mut self) -> Result<()> {
+    pub(super) fn seal(&mut self) -> Result<()> {
         let places: LinkedList<u32> = self.ruleset.tables.iter().map(|(at, _)| at).collect();
         for place in places {
             self.seal_table(place)?;
@@ -1904,7 +1912,7 @@ fn forgive(result: Result<()>, forgiving: bool) -> Result<()> {
     }
 }
 
-fn object_name(kind: u32) -> Option<&'static [u8]> {
+pub(super) fn object_name(kind: u32) -> Option<&'static [u8]> {
     Some(match kind {
         1 => b"counter",
         2 => b"quota",
@@ -1916,8 +1924,7 @@ fn object_name(kind: u32) -> Option<&'static [u8]> {
 
 /// NFTA_HOOK_DEV and NFTA_HOOK_DEVS. Overlapping bindings would run
 /// one chain twice on a packet.
-fn bindings(hook: &Attrs) -> Result<Arc<[Binding]>> {
-    use a::chain::{DEVICE, DEVICES};
+fn bindings(name: Option<&[u8]>, list: Option<Attrs>) -> Result<Arc<[Binding]>> {
     let mut devices = Vec::<Binding>::new();
     let mut add = |kind, bytes: &[u8]| -> Result<()> {
         let prefix = match kind {
@@ -1945,7 +1952,7 @@ fn bindings(hook: &Attrs) -> Result<Arc<[Binding]>> {
         devices.push(binding);
         Ok(())
     };
-    match (hook.get(DEVICE), hook.nested(DEVICES)) {
+    match (name, list) {
         (Some(name), None) => add(a::device::NAME, name)?,
         (None, Some(list)) => {
             for (kind, bytes) in list.iter() {
@@ -1960,8 +1967,13 @@ fn bindings(hook: &Attrs) -> Result<Arc<[Binding]>> {
     Ok(devices.into())
 }
 
-/// The hook of a base chain.
-fn read_base(family: u8, attrs: &Attrs, hook: &Attrs) -> Result<Base> {
+/// The hook of a base chain, on the device `name` or those of a list in `hook`.
+pub(super) fn read_base(
+    family: u8,
+    attrs: &Attrs,
+    hook: &Attrs,
+    name: Option<&[u8]>,
+) -> Result<Base> {
     use a::chain::*;
     let kind = match attrs.string(KIND, 32)? {
         None | Some(b"filter") => Kind::Filter,
@@ -1984,7 +1996,7 @@ fn read_base(family: u8, attrs: &Attrs, hook: &Attrs) -> Result<Base> {
         _ => return Err(unsupported.into()),
     };
     let devices = if matches!(point, Hook::Ingress | Hook::Egress) {
-        bindings(hook)?
+        bindings(name, hook.nested(DEVICES))?
     } else if hook.has(DEVICE) || hook.has(DEVICES) {
         return Err(unsupported.into());
     } else {
@@ -2013,7 +2025,7 @@ fn read_base(family: u8, attrs: &Attrs, hook: &Attrs) -> Result<Base> {
 }
 
 /// The set that a message describes, still without a name.
-fn read_set(attrs: &Attrs, secret: Secret, live: &Arc<AtomicUsize>) -> Result<Set> {
+pub(super) fn read_set(attrs: &Attrs, secret: Secret, live: &Arc<AtomicUsize>) -> Result<Set> {
     use a::set::*;
     let invalid = || Refused::from(Errno::EINVAL);
     let flags = attrs.be32(FLAGS)?.unwrap_or(0);
