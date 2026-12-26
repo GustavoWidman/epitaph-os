@@ -36,6 +36,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("silent_device", silent_device),
     ("rest_beside_a_silent_device", rest_beside_a_silent_device),
     ("flood_beside_a_program", flood_beside_a_program),
+    ("interrupts_beside_a_program", interrupts_beside_a_program),
     ("no_vectors", no_vectors),
     ("unclaimed_pin", unclaimed_pin),
 ];
@@ -220,5 +221,17 @@ fn flood_beside_a_program() -> TestResult {
     sched_test::shares_cpu_in_flood(receiver, pair.cpu, || {
         pair.polling.store(true, Ordering::Release);
         sched::wake(receiver);
+    })
+}
+
+/// A program gets a part of the CPU that serves the interrupts of a card.
+fn interrupts_beside_a_program() -> TestResult {
+    let net = CARD.get().ok_or("no virtio network card")?;
+    let pair = net.pairs().first().ok_or("no queues")?;
+    let receiver = pair.poller.get().ok_or("no receive thread")?;
+    let card = net.clone();
+    sched_test::shares_cpu_with_interrupts(receiver, pair.cpu, move || {
+        card.rx_interrupt(0);
+        !card.pairs()[0].polling.load(Ordering::Acquire)
     })
 }

@@ -4,7 +4,7 @@ use super::{
     F_MRG_RXBUF, LARGE_FROM, NET_HEADER, QUEUE_SIZE, RX_LARGE,
 };
 use crate::{
-    dma, mm,
+    dma, irq, mm,
     netdev::{doorbell, qdisc},
     sched,
 };
@@ -224,7 +224,7 @@ impl Net {
     /// only once every frame taken has been handed on, so one cannot hand
     /// on a newer frame first.
     fn poll(&self, pair: &Pair, budget: usize, poller: bool) -> Left {
-        crate::irq::count::receive();
+        irq::count::receive();
         let mut frames = Vec::with_capacity(budget);
         let mut left = budget;
         while left > 0 {
@@ -265,7 +265,8 @@ impl Net {
         Left::Frames
     }
 
-    /// A receive interrupt: polls once, and leaves the rest to the thread.
+    /// A receive interrupt: polls once, and leaves the rest to the thread. It
+    /// leaves all to it when a task there has to get its share of the CPU.
     pub(super) fn rx_interrupt(&self, index: usize) {
         let Some(pair) = self.pairs().get(index) else {
             return;
@@ -277,7 +278,8 @@ impl Net {
                 return;
             }
         }
-        if self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), false) != Left::Nothing {
+        let budget = qdisc::budget(usize::from(QUEUE_SIZE));
+        if irq::time::starve_a_task() || self.poll(pair, budget, false) != Left::Nothing {
             pair.polling.store(true, Ordering::Release);
             if let Some(task) = pair.poller.get() {
                 sched::wake(task);
@@ -287,9 +289,10 @@ impl Net {
 
     /// The receive thread of pair `index`, on its CPU: polls while frames
     /// keep coming, a budget at a time, then sleeps until the interrupt
-    /// finds more than one budget, or no memory for buffers. Between budgets
-    /// others run once its slice is over. To give way after each would leave
-    /// it one budget for every slice of a program that never rests.
+    /// finds more than one budget, no memory for buffers or a task that has to
+    /// get its share. Between budgets others run once its slice is over. To give
+    /// way after each would leave it one budget for every slice of a program
+    /// that never rests.
     pub(super) fn poll_forever(&self, index: usize) {
         let pair = &self.pairs()[index];
         sched::current().count_as_deferred();

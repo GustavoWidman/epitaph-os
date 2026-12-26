@@ -67,6 +67,12 @@ impl PerCpu {
         Rank::from_bits(self.rank.load(Ordering::Relaxed))
     }
 
+    /// Whether the CPU runs no task.
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.rank() == Rank::NOTHING
+    }
+
     /// The CPU goes from a task of rank `was` to one of `rank`.
     pub(super) fn set_rank(&self, was: Rank, rank: Rank) {
         self.rank.store(rank.to_bits(), Ordering::Relaxed);

@@ -3,7 +3,7 @@
 use super::{Net, Pair};
 use crate::{
     dma::{self, Shared},
-    mm,
+    irq, mm,
     netdev::{doorbell, ethernet, qdisc, Count},
     sched,
 };
@@ -134,7 +134,8 @@ impl Net {
         if !self.irq.msix {
             self.irq.receive(&self.io, index, false);
         }
-        if self.poll(pair, index) {
+        // Beside the thread a task gets its share of the CPU.
+        if irq::time::starve_a_task() || self.poll(pair, index) {
             pair.scheduled.store(true, Ordering::Release);
             if let Some(task) = pair.worker.get() {
                 sched::wake(task);
@@ -143,7 +144,7 @@ impl Net {
     }
 
     fn poll(&self, pair: &Pair, index: usize) -> bool {
-        crate::irq::count::receive();
+        irq::count::receive();
         let budget = qdisc::budget(COUNT);
         let mut frames = Vec::with_capacity(budget);
         let mut taken = 0;
