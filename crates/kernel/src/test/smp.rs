@@ -29,7 +29,9 @@ use crate::{
         mapper::workers::{self, Shared},
         Completion,
     },
-    console, futex, irq, kprintln,
+    console,
+    eventfd::EventFd,
+    futex, irq, kprintln,
     mm::{
         self, frame,
         paging::{self, PageFlags},
@@ -38,7 +40,10 @@ use crate::{
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
-    native::served::{Bell, Gate},
+    native::{
+        queue::Queue,
+        served::{Bell, Gate, What},
+    },
     percpu::{self, CpuSet, PerCpu},
     poll::Head,
     process::work::{self, By, Work},
@@ -97,6 +102,7 @@ pub(super) const TESTS: &[Test] = &[
     ("echoes_without_memory", echoes_without_memory),
     ("echoes_of_one_head", echoes_of_one_head),
     ("bells_without_memory", bells_without_memory),
+    ("bells_of_a_closed_queue", bells_of_a_closed_queue),
     ("helpers_without_memory", helpers_without_memory),
     ("clock_set_without_memory", clock_set_without_memory),
     ("completion_in_few_pages", completion_in_few_pages),
@@ -975,6 +981,34 @@ fn clock_set_without_memory() -> TestResult {
     result.map_err(|_| "the clock was not set")?;
     let heard = |one: &Arc<Hears>| one.0.load(Ordering::Acquire) == 2;
     check(all.iter().all(heard), "one did not hear of it")
+}
+
+/// A queue that closes before it hears who called keeps none of them, nor the
+/// gate that they called at.
+fn bells_of_a_closed_queue() -> TestResult {
+    let (gone, join) = (Arc::new(Gone::default()), Join::new());
+    let ends = join.clone();
+    // How much a queue may serve is a limit of its process.
+    let lone = Lone::new(&gone, move || ends.end(close_a_queue()))?;
+    sched::wake(&lone.task);
+    let result = join.wait(1);
+    lone.end();
+    result
+}
+
+fn close_a_queue() -> TestResult {
+    let watched =
+        OpenFile::anonymous(EventFd::new(0, false), OpenFlags::O_RDWR).map_err(|_| "no file")?;
+    let what = What::Watched {
+        head: watched.poll_head().ok_or("nothing to watch")?,
+        file: Arc::downgrade(&watched),
+    };
+    let (queue, gate) = Queue::serving(what).map_err(|_| "no queue")?;
+    let has_called = gate.upgrade().is_some_and(|gate| gate.has_some(0));
+    check(has_called, "what is new in a queue did not call")?;
+    let file = OpenFile::anonymous(queue, OpenFlags::O_RDWR).map_err(|_| "no file")?;
+    drop(file);
+    check(gate.strong_count() == 0, "the gate of a closed queue stays")
 }
 
 fn move_waiters(word: u64) -> TestResult {

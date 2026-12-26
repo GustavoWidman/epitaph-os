@@ -6,6 +6,8 @@
 //! has it until it says that it is done with it, and may send it on from
 //! there: then nobody copies it.
 
+#[cfg(feature = "ktest")]
+use alloc::sync::Weak;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::SocketAddr,
@@ -141,12 +143,7 @@ pub fn make(bytes: u64, place: u64) -> Result<u64, Errno> {
         base: base.as_u64(),
         len: len as u64,
     };
-    let queue = Queue {
-        base: shown.base,
-        gate: Gate::new(),
-        state: Mutex::new(State::default()),
-        pool,
-    };
+    let queue = Queue::new(pool, shown.base);
     let made = uaccess::write(place, &shown).and_then(|()| {
         let file = OpenFile::anonymous(Arc::new(queue), OpenFlags::O_RDWR)?;
         process::install(file, true)
@@ -439,6 +436,26 @@ impl State {
 }
 
 impl Queue {
+    /// A queue whose `pool` the program sees at `base`.
+    fn new(pool: Arc<Pool>, base: u64) -> Queue {
+        Queue {
+            pool,
+            base,
+            gate: Gate::new(),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// A queue without memory that serves `what` and has not looked at it yet,
+    /// and its gate.
+    #[cfg(feature = "ktest")]
+    pub fn serving(what: What) -> Result<(Arc<Queue>, Weak<Gate>), Errno> {
+        let queue = Queue::new(Pool::new(1), 0);
+        queue.serve(&mut queue.state.lock(), what)?;
+        let gate = Arc::downgrade(&queue.gate);
+        Ok((Arc::new(queue), gate))
+    }
+
     /// Serves `what` from now on and returns its handle.
     fn serve(&self, state: &mut State, what: What) -> Result<u32, Errno> {
         if state.is_full() {
@@ -1078,6 +1095,8 @@ impl FileOps for Queue {
         for served in state.slots.drain(..).filter_map(|slot| slot.served) {
             served.end();
         }
+        // Nobody calls any more. Those that did have the gate, and it has them.
+        drop(self.gate.take());
         for lent in &mut state.lent {
             while lent.count > 0 {
                 let Some(share) = &lent.share else { break };
