@@ -532,7 +532,10 @@ fn timers(record: &Record, processes: &[Arc<Process>], threads: &[Arc<Task>]) ->
     Ok(())
 }
 
-/// The thread `left` of `process`, with its registers in its frame.
+/// The thread `left` of `process`, with its registers in its frame. Never
+/// inlined, as those and the thread are large, and ordering all threads has
+/// lists of its own on the stack.
+#[inline(never)]
 fn one(
     record: &Record,
     left: &parts::Thread,
