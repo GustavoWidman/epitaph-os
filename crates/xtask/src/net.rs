@@ -13,6 +13,7 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -59,6 +60,18 @@ impl Model {
     pub(crate) const ALL: [Self; 4] = [Self::Virtio, Self::E1000e, Self::Igb, Self::UsbNet];
 }
 
+/// The other end of the cable of a card, which is not on QEMU's user network
+/// then.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Cable {
+    /// A port of 127.0.0.1 that somebody has.
+    Port(u16),
+    /// The machine that waits at the Unix socket with this path.
+    To(PathBuf),
+    /// Another machine, for which this one waits there.
+    At(PathBuf),
+}
+
 /// A network card on QEMU's user network, with host ports forwarded
 /// into the guest and guest connections forwarded out.
 #[derive(Default)]
@@ -78,9 +91,7 @@ pub(crate) struct Card {
     /// The guest gets its address and reaches nothing: not the host, and not
     /// the world.
     pub(crate) isolated: bool,
-    /// The port of 127.0.0.1 that has the other end of its cable, instead of
-    /// QEMU's user network.
-    pub(crate) cable: Option<u16>,
+    pub(crate) cable: Option<Cable>,
 }
 
 impl Card {
@@ -107,10 +118,17 @@ impl Card {
         if let Some(port) = self.dns {
             let _ = write!(netdev, ",guestfwd=tcp:{DNS_SERVER}:53-tcp:127.0.0.1:{port}");
         }
-        if let Some(port) = self.cable {
-            netdev = format!(
-                "stream,id=net{index},server=off,addr.type=inet,addr.host=127.0.0.1,addr.port={port}"
-            );
+        if let Some(cable) = &self.cable {
+            let unix = |path: &Path| format!("addr.type=unix,addr.path={}", path.display());
+            let (waits, end) = match cable {
+                Cable::Port(port) => (
+                    "off",
+                    format!("addr.type=inet,addr.host=127.0.0.1,addr.port={port}"),
+                ),
+                Cable::To(path) => ("off", unix(path)),
+                Cable::At(path) => ("on", unix(path)),
+            };
+            netdev = format!("stream,id=net{index},server={waits},{end}");
         }
         let device = match self.model {
             Model::Virtio => "virtio-net-pci,mq=on",

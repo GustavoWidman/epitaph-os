@@ -12,6 +12,7 @@ use super::host_console::LAST_WORDS_TEST;
 use super::installed::Life;
 use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
+use crate::net::Cable;
 use crate::nixos::{self, System};
 use crate::platform::{Accel, Board, ExceptionKind, Target};
 use crate::utils::workspace_root;
@@ -1383,6 +1384,9 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 /// them, so each has a boot of its own.
 pub(super) const OWN_BOOT: [&str; 4] = [NO_SCREEN, LAST_WORDS_TEST, MAIL_RESETS[0], MAIL_RESETS[1]];
 
+/// This test uses the files of a server, which is Linux on a machine beside.
+pub(super) const NFS_TEST: &str = "user::nfs_files";
+
 /// The host resets the machine in the middle of these, and they go on after
 /// the next boot.
 pub(super) const MAIL_RESETS: [&str; 2] = ["mail::reset", "mail-epitaph::reset"];
@@ -1474,8 +1478,8 @@ pub(crate) struct Variant {
     /// Whether all programs come to rest over and over, which takes a kernel
     /// that lets them.
     pub(crate) rests: bool,
-    /// The port of the [`super::far_end`] of the cable of its first card.
-    pub(super) far_end: Option<u16>,
+    /// Where the cable of its first card goes, if to another machine.
+    pub(super) cable: Option<Cable>,
     /// The seed of the moments at which another kernel is to take over while
     /// tests run, if one is.
     pub(crate) handover: Option<u64>,
@@ -1637,6 +1641,7 @@ impl Boot<'_> {
             BootKind::Crash(crash) | BootKind::Replay(crash) => {
                 vec![crash.writer, crash.checker]
             }
+            _ if self.variant.alone == Some(NFS_TEST) => vec![self.kernel, Kernel::Linux],
             _ => vec![self.kernel],
         }
     }

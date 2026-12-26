@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::beside;
 use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, Kernels, PROXY_BENCH,
 };
@@ -16,8 +17,8 @@ use super::catalog::{
     Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST,
     EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST,
     INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST,
-    NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
-    SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    NETWORK_TEST, NFS_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
+    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
     VOLUME_TEST, XFSTESTS_DISKS,
 };
@@ -46,7 +47,7 @@ use crate::elf::loadable_kernel;
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
-use crate::net::{tap_args, Card, Model};
+use crate::net::{tap_args, Cable, Card, Model};
 use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
 use crate::utils::{copy_file, path_as_str, workspace_root};
@@ -183,6 +184,11 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                 .is_some_and(|name| MAIL_RESETS.contains(&name)) =>
         {
             return super::crash::reset(boot, work_dir, log);
+        }
+        BootKind::Image(_)
+            if boot.variant.alone == Some(NFS_TEST) && boot.variant.cable.is_none() =>
+        {
+            return beside::run(boot, work_dir, log);
         }
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
@@ -486,7 +492,7 @@ fn run_with(
 ) -> Result<(), String> {
     let far_end = FarEnd::start(serve)?;
     let mut boot = boot.clone();
-    boot.variant.far_end = Some(far_end.port());
+    boot.variant.cable = Some(Cable::Port(far_end.port()));
     let result = run_until(&boot, options, last, work_dir, log);
     match (result, far_end.end()) {
         (Ok(text), Ok(seen)) => fs::write(log, format!("{text}\n{seen}\n"))
@@ -832,7 +838,7 @@ impl Session {
                 disks.extend(drive_args(boot.target, device, &[drive])?);
             }
             let mut cards: Vec<Card> = every_card().collect();
-            cards[0].cable = boot.variant.far_end;
+            cards[0].cable = boot.variant.cable.clone();
             disks.extend(cards.iter().flat_map(Card::args));
         }
         if image == Image::Usb {
@@ -905,6 +911,12 @@ impl Session {
             | Image::Mail
             | Image::MailEpitaph => Some(Card {
                 isolated: true,
+                ..Card::default()
+            }),
+            Image::User => boot.variant.cable.as_ref().map(|cable| Card {
+                // Two machines on a cable have different addresses.
+                index: matches!(cable, Cable::At(_)).into(),
+                cable: Some(cable.clone()),
                 ..Card::default()
             }),
             _ => host
@@ -1171,7 +1183,7 @@ impl Session {
         Some(hang::describe(snapshot, &printed, kernel))
     }
 
-    fn run(mut self, boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    pub(super) fn run(mut self, boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         let start = Instant::now();
         let BootKind::Image(image) = boot.kind else {
             unreachable!("exception and crash boots have their own drivers")

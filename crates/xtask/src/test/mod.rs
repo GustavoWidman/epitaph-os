@@ -3,6 +3,7 @@
 //! `docs/testing.md`.
 
 mod bench;
+mod beside;
 mod boot;
 mod build;
 mod cairn;
