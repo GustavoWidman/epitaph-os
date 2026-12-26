@@ -14,11 +14,11 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
-    FAMILY_TEST, FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST,
-    MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
-    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
-    VOLUME_TEST, XFSTESTS_DISKS,
+    FAMILY_TEST, FULL_STORE_TEST, GROUPS_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS,
+    MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST,
+    PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST,
+    SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
+    SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -250,6 +250,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (NETWORK_TEST, run_network),
         (OPENED_TEST, run_opened),
         (VOLUME_TEST, run_volume),
+        (GROUPS_TEST, run_groups),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -425,6 +426,14 @@ fn run_volume(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     run_until(boot, options, DONE, work_dir, log)?;
     let volume = work_dir.join(format!("{}.img", DiskDevice::Nvme.as_str()));
     disk::fsck_volume(&volume)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has control groups go on with those in them.
+fn run_groups(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: groups went on under 6 kernels";
+    let options = "init=/libexec/groups_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
