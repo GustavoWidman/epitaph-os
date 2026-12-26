@@ -895,9 +895,10 @@ impl Tables {
     /// joins another.
     pub fn put_back(&mut self, route: Route) {
         self.note(&route);
+        let order = route.order();
         self.edit(route.table, route.dst, |list| {
-            let at = list.partition_point(|held| held.order() <= route.order());
-            list.insert(at, route);
+            // The way there does not get longer with the list.
+            list.insert_new(|held| held.order() <= order, |_| false, route);
         });
     }
 
