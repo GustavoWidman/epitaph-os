@@ -146,6 +146,49 @@ impl Process {
         self.follow_time(task);
     }
 
+    /// Has the process be in group `id`, where the last kernel had it. Its
+    /// threads come [later](Process::go_on_with), and one that `has_ended` has
+    /// none.
+    pub(super) fn go_on_in(&self, id: Id, has_ended: bool) {
+        if id == ROOT {
+            return;
+        }
+        cgroup::with_tree(|tree| {
+            self.membership.group.store(id, Ordering::Release);
+            self.membership.freeze(tree);
+            tree.charge_moved(id, 1);
+            if !has_ended {
+                self.membership.payer.set(cgroup::account(tree, id));
+            }
+        });
+    }
+
+    /// Adds `task`, which another kernel left and which has not run yet, to
+    /// the threads. In a frozen group it counts as one that rests, as it did
+    /// there, so nobody sees the group thaw.
+    pub(super) fn go_on_with(&self, task: &Arc<Task>) {
+        let thread = task.user().expect("a user task");
+        self.with_place(|threads, place| {
+            let is_first = threads.is_empty();
+            add(threads, task);
+            self.follow_time(task);
+            let Some(tree) = place.tree else {
+                return;
+            };
+            sched::set_place(task, cgroup::place(tree, place.id));
+            sched::grant(task, cgroup::cpus(tree, place.id));
+            let rests = tree.freezing(place.id);
+            thread.resting.store(rests, Ordering::Relaxed);
+            let members = Members {
+                processes: u32::from(is_first),
+                threads: 1,
+                resting: u32::from(rests),
+            };
+            tree.join(place.id, members);
+            tree.charge_moved(place.id, u64::from(thread.tid() != self.pid));
+        });
+    }
+
     /// Takes `task`, which is ending, out of the threads; reports whether
     /// it was the last. The process stays counted until it is reaped. A thread
     /// that `lingers` keeps its number until its tracer has collected it.
@@ -165,7 +208,7 @@ impl Process {
                 let members = Members {
                     processes: u32::from(last),
                     threads: 1,
-                    resting: 0,
+                    resting: u32::from(thread.resting.load(Ordering::Relaxed)),
                 };
                 if last {
                     self.membership.payer.set(None);
@@ -318,10 +361,16 @@ impl Thread {
         result
     }
 
+    /// Whether its group counts it as one that rests.
+    pub(super) fn is_resting(&self) -> bool {
+        self.resting.load(Ordering::Relaxed)
+    }
+
     fn set_resting(&self, resting: bool) {
         self.process.with_place(|_, place| {
-            self.resting.store(resting, Ordering::Relaxed);
-            if let Some(tree) = place.tree {
+            // One that another kernel left may rest already.
+            let is_new = self.resting.swap(resting, Ordering::Relaxed) != resting;
+            if let Some(tree) = place.tree.filter(|_| is_new) {
                 tree.rest(place.id, resting);
             }
         });

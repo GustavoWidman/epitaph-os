@@ -42,10 +42,12 @@ const CONTROLLERS: [(Controllers, GroupControllers); Controllers::COUNT] = [
 pub fn leave(record: &mut Record) -> Result<(), Errno> {
     let mut next = Some(ROOT);
     while let Some(id) = next {
-        let (kept, dir, is_at_rest) =
-            with_tree(|tree| (tree.kept(id), tree.handle(id), tree.is_at_rest(id)));
-        if !is_at_rest {
+        let (kept, dir) = with_tree(|tree| (tree.kept(id), tree.handle(id)));
+        if !with_tree(|tree| tree.is_at_rest(id)) {
             return Err(refused(&"a control group that something else names"));
+        }
+        if !with_tree(|tree| tree.is_settled(id)) {
+            return Err(refused(&"a control group that has not frozen yet"));
         }
         if !kept.is_removed {
             dir.leave_files(&mut record.group_files)?;

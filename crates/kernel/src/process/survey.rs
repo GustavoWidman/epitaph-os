@@ -11,7 +11,6 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Display, iter, mem};
 
-use ::cgroup::ROOT;
 use abi::Errno;
 use vfs::{Cred, FdTable, OpenFile, Path};
 
@@ -27,7 +26,7 @@ use crate::{
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
     netdev::config,
-    pidfd::{PidFd, Target},
+    pidfd::PidFd,
     pipe,
     sched::reschedule_if_needed,
     signalfd::SignalFd,
@@ -146,13 +145,13 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         alarm: _,
         account: _,
         controlling: _,
+        membership: _,
         last_comm: _,
         last_guard: _,
         last_login: _,
         // These get a line, or what is in them does.
         is_native: _,
         timers: _,
-        membership,
         state,
         threads: _,
         // Those of the first process are always the same, and so are those of
@@ -199,7 +198,6 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         process.times_the_gone(),
         "it has a timer on the CPU time of something that is gone",
     );
-    lines.add_if(membership.group() != ROOT, "it is in a control group");
     let is_elsewhere = job::of(process).is_some_and(|terminal| !terminal.is_on_line());
     lines.add_if(is_elsewhere, "its terminal is not a serial line");
 }
@@ -414,13 +412,6 @@ fn look_through(
             lines.add(format_args!("descriptor {number} leads to {why}"));
         }
     }
-    let senders = unix::record::senders(reached.sockets.iter()).unwrap_or_default();
-    let mut senders = senders.into_iter().map(Target::from);
-    if senders.any(|sender| sender.is_of_another_group()) {
-        lines.add(format_args!(
-            "descriptor {number} leads to a socket that names a process that ended in a control group"
-        ));
-    }
 }
 
 /// The descriptors in `files` that are open, and what they are open for.
@@ -438,10 +429,6 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 /// What the record has no place for in an open file, whose name is as seen from
 /// `top`. It is one of a program whose root is `root`.
 fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<String> {
-    let named = file.ops_as::<PidFd>();
-    if named.is_some_and(|pidfd| pidfd.target().is_of_another_group()) {
-        return Some("names a process that ended in a control group".into());
-    }
     let by_another = files::credentials(file).any(|cred| !goes_on(&cred));
     if by_another {
         return Some("was opened by somebody that the next kernel does not know".into());

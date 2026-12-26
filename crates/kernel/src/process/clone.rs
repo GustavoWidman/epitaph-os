@@ -17,7 +17,7 @@ use super::{
     trace, Birth, Completion, Life, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
-    arch::{CurrentArch, TrapFrame, User, UserFrame},
+    arch::{Arch, Cpu, CurrentArch, TrapFrame, User, UserFrame},
     cgroup::memory,
     mm::{stack::KernelStack, VirtAddr},
     namespace::{self, PidNs},
@@ -598,7 +598,15 @@ pub(super) fn go_on() -> ! {
     // SAFETY: the frame is in the stack of the task itself, and whoever
     // filled it in is done.
     let frame = unsafe { &mut *sched::current().trap_frame() };
-    let restart = current().thread().take_restart();
+    let current = current();
+    let thread = current.thread();
+    let restart = thread.take_restart();
+    // First, so that a thaw meanwhile finds it at rest.
+    if thread.is_resting() {
+        CurrentArch::cpu().enable_interrupts();
+        signal::wait_while_frozen(thread, GoesOn::ToUser(restart));
+    }
+    drop(current);
     crate::trap::go_on(frame, restart);
     // SAFETY: the frame is the task's own, and complete.
     unsafe { CurrentArch::enter_user(frame) }
