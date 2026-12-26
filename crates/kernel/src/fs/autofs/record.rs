@@ -7,7 +7,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    mem, ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ::autofs::{
     names::{Named, Names},
@@ -41,23 +44,38 @@ use crate::{
 
 const _: () = assert!(ROOT == AUTOFS_ROOT);
 
-/// All that are there, by their device numbers.
-static ALL: IrqSpinLock<BTreeMap<u64, Weak<Shared>>> = IrqSpinLock::new(BTreeMap::new());
+/// All that are there with their device numbers, the newest last. Nobody asks
+/// for memory with the lock held.
+static ALL: IrqSpinLock<Vec<(u64, Weak<Shared>)>> = IrqSpinLock::new(Vec::new());
 
-pub(super) fn enter(autofs: &Arc<Shared>) {
-    let weak = Arc::downgrade(autofs);
-    let before = ALL.lock().insert(autofs.dev.encode(), weak);
-    drop(before);
+pub(super) fn enter(autofs: &Arc<Shared>) -> Result<(), Errno> {
+    let own = (autofs.dev.encode(), Arc::downgrade(autofs));
+    let mut room = Vec::new();
+    loop {
+        let count = {
+            let mut all = ALL.lock();
+            if all.len() == all.capacity() && room.capacity() > all.len() {
+                room.append(&mut all);
+                mem::swap(&mut *all, &mut room);
+            }
+            if all.len() < all.capacity() {
+                all.push(own);
+                return Ok(());
+            }
+            all.len()
+        };
+        room = list_of(2 * count + 1)?;
+    }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
         let mut all = ALL.lock();
-        let number = self.dev.encode();
-        // Another one may have the number by now.
-        let is_own = |own: &Weak<Shared>| core::ptr::eq(own.as_ptr(), self);
-        if all.get(&number).is_some_and(is_own) {
-            all.remove(&number);
+        let is_own = |(_, own): &(u64, Weak<Shared>)| ptr::eq(own.as_ptr(), self);
+        // There is none if there was no memory for it.
+        if let Some(at) = all.iter().position(is_own) {
+            // It has no memory to give back, as there still is `self`.
+            all.remove(at);
         }
     }
 }
@@ -66,7 +84,9 @@ impl Drop for Shared {
 /// nowhere else.
 pub fn pipes() -> Result<Vec<Arc<OpenFile>>, Errno> {
     let mut known = Vec::new();
-    gather(&mut known, |take| ALL.lock().values().for_each(take))?;
+    gather(&mut known, |take| {
+        ALL.lock().iter().for_each(|(_, own)| take(own))
+    })?;
     let mut pipes = list_of(known.len())?;
     for autofs in known.iter().filter_map(Weak::upgrade) {
         let daemon = autofs.now.lock().daemon.clone();
@@ -85,7 +105,13 @@ pub fn leave(
         if at.kind.0 != AUTOFS {
             continue;
         }
-        let own = ALL.lock().get(&at.device).and_then(Weak::upgrade);
+        let own = {
+            let all = ALL.lock();
+            // An older one may have had the same number.
+            let mut newest = all.iter().rev();
+            let own = newest.find(|(number, _)| *number == at.device);
+            own.and_then(|(_, own)| own.upgrade())
+        };
         let own = own.ok_or(Errno::EIO)?;
         push(&mut record.autofs, own.recorded(at.number, &number_of)?)?;
         own.leave_files(at.number, &mut record.autofs_files)?;
@@ -370,7 +396,7 @@ impl Autofs {
         let sections = record.autofs_files.iter();
         let sections = sections.filter(|section| section.filesystem == filesystem);
         shared.take_files(sections.flat_map(|section| &section.files))?;
-        Ok(Autofs::of(shared))
+        Autofs::of(shared)
     }
 
     /// Has the daemon that it `left` hear of visitors again through `pipe`,
@@ -382,15 +408,17 @@ impl Autofs {
         mounts: &Arc<MountNs>,
     ) -> Result<(), Why> {
         let pipe = Outlet::new(pipe).ok_or(Why::Value("a daemon without a pipe to write to"))?;
+        let pgrp = self.shared.now.lock().pgrp;
+        let daemon = Arc::new(Daemon {
+            pipe,
+            fd: left.descriptor,
+            pgrp,
+            mounts: Arc::downgrade(mounts),
+        });
         let mut now = self.shared.now.lock();
         let gained = now.state.gain_daemon();
         gained.map_err(|_| Why::Value("two daemons"))?;
-        now.daemon = Some(Arc::new(Daemon {
-            pipe,
-            fd: left.descriptor,
-            pgrp: now.pgrp,
-            mounts: Arc::downgrade(mounts),
-        }));
+        now.daemon = Some(daemon);
         Ok(())
     }
 }

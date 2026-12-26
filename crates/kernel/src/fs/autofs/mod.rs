@@ -121,17 +121,17 @@ impl Autofs {
                 daemon: Some(Arc::new(daemon)),
             }),
         });
-        Ok(Autofs::of(shared))
+        Autofs::of(shared)
     }
 
-    fn of(shared: Arc<Shared>) -> Arc<Autofs> {
-        record::enter(&shared);
+    fn of(shared: Arc<Shared>) -> Result<Arc<Autofs>> {
+        record::enter(&shared)?;
         let root = Arc::new(Node::root(shared.clone()));
-        Arc::new(Autofs {
+        Ok(Arc::new(Autofs {
             shared,
             root,
             name_lock: NameLock::new(),
-        })
+        }))
     }
 }
 
