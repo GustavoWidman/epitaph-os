@@ -553,6 +553,9 @@ fn waiters() -> Vec<Waiter> {
         let mut polled = [socket.number() as u32, POLLIN as u32];
         let count = call(Sys::ppoll, [out(&mut polled), 1, 0, 0, 0])?;
         expect(count, 1, "how many files are ready");
+        // Nobody may close the listener with the connection in it, which resets
+        // that before the client's `connect` returns.
+        socket.accept(0)?;
         Ok(u64::from(polled[1]) >> 16)
     }
     fn accept_beside_another(socket: &Socket) -> Answer {
