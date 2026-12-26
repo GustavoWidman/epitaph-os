@@ -577,7 +577,7 @@ pub struct Process {
     /// Shared with other processes only through `CLONE_SIGHAND` without
     /// `CLONE_THREAD`.
     signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
-    threads: IrqSpinLock<Vec<Arc<Task>>>,
+    threads: IrqSpinLock<Row<Arc<Task>>>,
     /// Kernel threads that work for those: workers and the pollers of rings.
     helpers: IrqSpinLock<Vec<Arc<Task>>>,
     membership: Membership,
@@ -732,7 +732,7 @@ impl Process {
             is_native: AtomicBool::new(is_native),
             rlimits: Limits::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
-            threads: IrqSpinLock::new(Vec::new()),
+            threads: IrqSpinLock::new(Row::new()),
             helpers: IrqSpinLock::new(Vec::new()),
             membership: Membership::new(),
             counted: IrqSpinLock::new(None),
@@ -1045,7 +1045,7 @@ impl Process {
     }
 
     /// Runs `f` on the tasks of the living threads.
-    pub fn with_threads<R>(&self, f: impl FnOnce(&[Arc<Task>]) -> R) -> R {
+    pub fn with_threads<R>(&self, f: impl FnOnce(&Row<Arc<Task>>) -> R) -> R {
         f(&self.threads.lock())
     }
 
@@ -1066,7 +1066,7 @@ impl Process {
     /// may end meanwhile, and leave the last of its other namespaces here,
     /// whose mounts take more than the lock of the threads allows.
     pub fn net(&self) -> Option<NetNs> {
-        let first = |threads: &[Arc<Task>]| threads.first()?.user()?.live_namespaces();
+        let first = |threads: &Row<Arc<Task>>| threads.first()?.user()?.live_namespaces();
         let namespaces = self.with_threads(first)?;
         Some(namespaces.net.clone())
     }
@@ -1129,9 +1129,9 @@ impl Process {
     /// [`Process::with_threads`] for a report on a kernel that may hang.
     pub(crate) fn with_threads_patiently<R>(
         &self,
-        f: impl FnOnce(&[Arc<Task>]) -> R,
+        f: impl FnOnce(&Row<Arc<Task>>) -> R,
     ) -> Result<R, Held> {
-        Ok(f(&self.threads.lock_patiently().ok_or(Held)?))
+        Ok(f(&*self.threads.lock_patiently().ok_or(Held)?))
     }
 }
 
