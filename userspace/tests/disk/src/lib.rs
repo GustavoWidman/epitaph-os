@@ -11,6 +11,7 @@ pub mod settings;
 pub mod stay;
 pub mod steering;
 pub mod together;
+pub mod tracked;
 
 /// The length of `/fixtures/random`.
 pub const RANDOM_BYTES: u64 = 100 * 1024 * 1024;

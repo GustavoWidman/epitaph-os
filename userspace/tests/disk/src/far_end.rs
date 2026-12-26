@@ -23,7 +23,7 @@ use cases::raw::{call, Sys};
 use cases::sys;
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::settle;
-use disk::together::{at, Words, Worker};
+use disk::together::{around, at, comes_back, Words, Worker};
 use disk::written::Rng;
 
 /// How many kernels they go on under.
@@ -156,21 +156,6 @@ fn listen() -> TcpListener {
     ];
     must(call(Sys::setsockopt, args), "SO_BINDTODEVICE");
     listener
-}
-
-/// What `stream` has next is `sent`.
-fn comes_back(mut stream: &TcpStream, sent: &[u8], what: &str) {
-    let mut came = vec![0; sent.len()];
-    must(stream.read_exact(&mut came), what);
-    if let Some(at) = came.iter().zip(sent).position(|(a, b)| a != b) {
-        fail(format!("{what}: byte {at} of {} is another", sent.len()));
-    }
-}
-
-/// Sends `bytes`, and gets them back.
-fn around(mut stream: &TcpStream, bytes: &[u8], what: &str) {
-    must(stream.write_all(bytes), what);
-    comes_back(stream, bytes, what);
 }
 
 /// Closes this end, and has the end of the other.

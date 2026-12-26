@@ -8,10 +8,15 @@ table inet wire {
 	counter one_rule { }
 	counter ranges { }
 	counter refused { }
+	chain calls {
+		tcp dport 8000 ct state new counter accept
+	}
 	chain input {
 		type filter hook input priority filter - 10; policy drop;
 		iifname "lo" accept
+		ct state established,related counter accept
 		meta l4proto { icmp, ipv6-icmp } accept
+		jump calls
 		udp dport 7000 counter accept
 		meta l4proto { tcp, udp } th dport 7001 counter name "one_rule" drop
 		meta l4proto { tcp, udp } th dport @closed counter name "ranges" drop

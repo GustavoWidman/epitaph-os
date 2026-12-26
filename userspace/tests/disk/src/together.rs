@@ -2,6 +2,8 @@
 //! after another: those that wait in a call, and those that never stop.
 
 use std::any::Any;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -91,6 +93,21 @@ pub fn now() -> Duration {
     let args = [MONOTONIC, out(&mut now)];
     must(call(Sys::clock_gettime, args), "the time");
     Duration::new(now[0], now[1] as u32)
+}
+
+/// What `stream` has next is `sent`.
+pub fn comes_back(mut stream: &TcpStream, sent: &[u8], what: &str) {
+    let mut came = vec![0; sent.len()];
+    must(stream.read_exact(&mut came), what);
+    if let Some(at) = came.iter().zip(sent).position(|(a, b)| a != b) {
+        fail(format!("{what}: byte {at} of {} is another", sent.len()));
+    }
+}
+
+/// Sends `bytes`, and gets them back.
+pub fn around(mut stream: &TcpStream, bytes: &[u8], what: &str) {
+    must(stream.write_all(bytes), what);
+    comes_back(stream, bytes, what);
 }
 
 /// One whose call ends once the first process gives it what it waits for.
