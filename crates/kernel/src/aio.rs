@@ -6,6 +6,8 @@
 //! to itself and only writes it there; the head is the program's, and
 //! whatever it says only decides which events the program gets to see.
 
+pub mod record;
+
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,6 +18,7 @@ use abi::{
 use uring::aio::Events;
 use vfs::PollEvents;
 
+use self::record::Waiting;
 use crate::{
     eventfd::EventFd,
     mm::{
@@ -67,6 +70,9 @@ pub trait Cancel: Send + Sync {
 
     /// Ends it with no result; `false` if it is ending already.
     fn cancel(self: Arc<Self>) -> bool;
+
+    /// What it waits for, or `None` if it is over.
+    fn waiting(&self) -> Option<Waiting>;
 }
 
 fn key(request: &Arc<dyn Cancel>) -> (u64, usize) {
@@ -160,7 +166,7 @@ impl Context {
         let cpus = percpu::online().iter().count() as u32;
         let events = Events::sized(wanted, cpus)?;
         let share = Share::take(wanted)?;
-        let pages = Arc::new(KernelPages::new(events.pages()).ok_or(Errno::ENOMEM)?);
+        let pages = Arc::new(KernelPages::new_ring(events.pages()).ok_or(Errno::ENOMEM)?);
         let current = current();
         let mm = current.thread().mm();
         let start = mm.with(|space| {
@@ -238,6 +244,11 @@ impl Context {
         Room::take(&self.user, bytes)
     }
 
+    /// [`Context::room`] for a request that waited before.
+    pub(crate) fn room_insisted(&self, bytes: u64) -> Room {
+        Room::insisted(&self.user, bytes)
+    }
+
     /// The most requests that one call submits.
     pub fn slots(&self) -> u32 {
         self.state.lock().events.slots()
@@ -256,6 +267,12 @@ impl Context {
         }
         state.under_way += 1;
         Ok(())
+    }
+
+    /// [`Context::begin`] for a request that was under way before, whatever the
+    /// program says of its events.
+    pub fn begin_again(&self) {
+        self.state.lock().under_way += 1;
     }
 
     /// A request that [`Context::begin`] counted comes to nothing.

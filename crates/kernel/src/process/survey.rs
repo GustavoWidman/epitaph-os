@@ -12,10 +12,12 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Display, iter, mem};
 
 use abi::Errno;
+use handover::parts::Requests;
 use vfs::{Cred, FdTable, OpenFile, Path};
 
 use super::{leave::files, seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
+    aio::{record::TOO_MANY, Contexts},
     block, dev,
     epoll::Epoll,
     eventfd::EventFd,
@@ -384,16 +386,17 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
         if file.is_ops::<unix::Socket>() {
-            look_through(file, number, &top, root.as_ref(), seen, lines);
+            let whose = format_args!("descriptor {number}");
+            look_through(file, &whose, &top, root.as_ref(), seen, lines);
         }
     }
 }
 
-/// What is on its way through the socket behind descriptor `number`, or through
-/// one that this leads to. Each gets its line once.
+/// What is on its way through the socket behind `whose` file, or through one that
+/// this leads to. Each gets its line once.
 fn look_through(
     file: Arc<OpenFile>,
-    number: i32,
+    whose: &dyn Display,
     top: &Path,
     root: Option<&Path>,
     seen: &mut Seen,
@@ -405,19 +408,17 @@ fn look_through(
     // The files that descriptors lead to have a line there.
     if reached.add(file, &mut seen.reached).is_err() {
         lines.add(format_args!(
-            "descriptor {number} leads to more sockets than there is memory for"
+            "{whose} leads to more sockets than there is memory for"
         ));
     }
     for file in reached.files.iter().skip(1) {
         if let Some(why) = why_no_file(file, top, root) {
-            lines.add(format_args!(
-                "a file on its way through descriptor {number} {why}"
-            ));
+            lines.add(format_args!("a file on its way through {whose} {why}"));
         }
     }
     for socket in &reached.sockets {
         if let Some(why) = socket.why_not() {
-            lines.add(format_args!("descriptor {number} leads to {why}"));
+            lines.add(format_args!("{whose} leads to {why}"));
         }
     }
 }
@@ -546,7 +547,41 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         lines.add(format_args!("{start:x}-{end:x} {why}"));
     }
     lines.add_if(swapped != 0, "it has pages in swap");
-    lines.add_if(!aio.is_empty(), "it uses io_setup");
+    if !aio.is_empty() && look_at_requests(thread, aio, seen, lines).is_err() {
+        lines.add("it has more requests of io_submit than there is memory for");
+    }
+}
+
+/// The requests of io_submit that wait for a file, which no descriptor may lead
+/// to. The others are over before the thread rests.
+fn look_at_requests(
+    thread: &Thread,
+    contexts: &Contexts,
+    seen: &mut Seen,
+    lines: &mut Lines<'_>,
+) -> Result<(), Errno> {
+    const WHOSE: &str = "a request of io_submit";
+    let Some(namespaces) = thread.live_namespaces() else {
+        return Ok(());
+    };
+    let top = namespaces.mounts.root();
+    let root = thread.live_fs().map(|fs| fs.root());
+    for (_, context) in contexts.all()? {
+        let all = context.waiting()?;
+        lines.add_if(all.len() > Requests::MOST, TOO_MANY);
+        for waiting in all {
+            if let Some(why) = waiting.why_not() {
+                lines.add(format_args!("{WHOSE} {why}"));
+            }
+            if let Some(why) = why_no_file(&waiting.file, &top, root.as_ref()) {
+                lines.add(format_args!("{WHOSE} waits for what {why}"));
+            }
+            if waiting.file.is_ops::<unix::Socket>() {
+                look_through(waiting.file, &WHOSE, &top, root.as_ref(), seen, lines);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the record has no place for in a mapping.
@@ -572,7 +607,7 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
             return (*sharing == Sharing::Shared).then_some("is mapped as shared")
         }
     };
-    if object.memory().is_some() || object.kept().is_some() {
+    if object.memory().is_some() || object.kept().is_some() || object.ring().is_some() {
         return None;
     }
     let (Some(place), Some(_)) = (object.file(), object.open_file()) else {

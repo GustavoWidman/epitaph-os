@@ -104,6 +104,7 @@ static USERS: IrqSpinLock<BTreeMap<(u32, bool), Weak<User>>> = IrqSpinLock::new(
 /// Who has the memory of rings, by the real user of whoever made them. What
 /// they made with privileges counts for itself.
 pub(crate) struct User {
+    uid: u32,
     is_privileged: bool,
     taken: AtomicU64,
 }
@@ -112,18 +113,32 @@ impl User {
     /// The user of the calling thread.
     pub fn of_caller() -> Arc<User> {
         let is_privileged = capable(Capability::SysResource) || capable(Capability::SysAdmin);
-        let name = (with_cred(|cred| cred.uid), is_privileged);
+        User::of(with_cred(|cred| cred.uid), is_privileged)
+    }
+
+    /// The user `uid`, who is privileged or not.
+    pub fn of(uid: u32, is_privileged: bool) -> Arc<User> {
+        let name = (uid, is_privileged);
         let mut users = USERS.lock();
         if let Some(user) = users.get(&name).and_then(Weak::upgrade) {
             return user;
         }
         users.retain(|_, user| user.strong_count() > 0);
         let user = Arc::new(User {
+            uid,
             is_privileged,
             taken: AtomicU64::new(0),
         });
         users.insert(name, Arc::downgrade(&user));
         user
+    }
+
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    pub fn is_privileged(&self) -> bool {
+        self.is_privileged
     }
 
     /// Whether more is taken than there is for the user.
@@ -212,6 +227,13 @@ impl Room {
         let mut room = Room::none(user);
         room.grow(bytes)?;
         Ok(room)
+    }
+
+    /// `bytes` even if there are none left, for what somebody has already.
+    pub fn insisted(user: &Arc<User>, bytes: u64) -> Room {
+        let mut room = Room::none(user);
+        room.insist(bytes);
+        room
     }
 
     fn grow(&mut self, bytes: u64) -> Result<()> {

@@ -8,6 +8,7 @@ mod network;
 mod opened;
 mod process;
 mod reading;
+mod requests;
 mod settings;
 mod sockets;
 mod watches;
@@ -77,6 +78,11 @@ pub(super) const TESTS: &[Test] = &[
         no_memory_leaves_a_program_alone,
     ),
     ("bpf_maps_come_back", bpf::bpf_maps_come_back),
+    ("contexts_come_back", requests::contexts_come_back),
+    (
+        "a_ready_file_ends_a_request",
+        requests::a_ready_file_ends_a_request,
+    ),
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),

@@ -21,7 +21,7 @@ use super::{
     file::FileObject,
     layout::{Layout, STACK_LIMIT},
     leave::MARKS,
-    object::{guard_page, shared_ref, zero_page, SharedAnonymous},
+    object::{guard_page, shared_ref, zero_page, KernelPages, SharedAnonymous},
     page_flags, AddressSpace, Backing, Counts, Fault, Image, MemoryObject, Protection, Resident,
     Sharing, Traits, Vma, VmaName,
 };
@@ -150,6 +150,7 @@ pub struct Objects(Vec<(u32, One)>);
 enum One {
     Vdso(Arc<KeptPages>),
     Memory(Arc<SharedAnonymous>),
+    Ring(Arc<KernelPages>),
     File(Arc<FileObject>),
 }
 
@@ -158,8 +159,17 @@ impl Objects {
     pub fn vdsos(&self) -> impl Iterator<Item = &Arc<KeptPages>> {
         self.0.iter().filter_map(|(_, object)| match object {
             One::Vdso(pages) => Some(pages),
-            One::Memory(_) | One::File(_) => None,
+            One::Memory(_) | One::Ring(_) | One::File(_) => None,
         })
+    }
+
+    /// The ring of `io_setup` with this number.
+    pub fn ring(&self, number: u32) -> Option<Arc<KernelPages>> {
+        let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
+        match &self.0[at.ok()?].1 {
+            One::Ring(ring) => Some(ring.clone()),
+            One::Vdso(_) | One::Memory(_) | One::File(_) => None,
+        }
     }
 
     fn get(&self, number: u32) -> Result<Arc<dyn MemoryObject>, Errno> {
@@ -167,6 +177,7 @@ impl Objects {
         Ok(match &self.0[at.map_err(|_| Errno::EINVAL)?].1 {
             One::Vdso(pages) => pages.clone(),
             One::Memory(memory) => memory.clone(),
+            One::Ring(ring) => ring.clone(),
             One::File(file) => file.clone(),
         })
     }
@@ -196,8 +207,14 @@ pub fn objects(
                 let memory = SharedAnonymous::arrived(pages, *writable, frames);
                 One::Memory(Arc::new(memory))
             }
-            // No kernel leaves one yet.
-            Contents::Ring => return Err(Errno::EINVAL),
+            Contents::Ring => {
+                let mut frames = list_of((object.len / PAGE) as usize)?;
+                for frame in runs().flatten().flat_map(frames_of) {
+                    own(frame, Kind::Buffer);
+                    frames.push(frame);
+                }
+                One::Ring(Arc::new(KernelPages::arrived_ring(frames)))
+            }
             Contents::File(place) => {
                 let mapped = &record.mapped_files;
                 let through = mapped.binary_search_by_key(&object.number, |own| own.object);

@@ -16,7 +16,7 @@ use vfs::{OpenFile, Path};
 
 use super::{
     layout::Layout,
-    object::{is_guard, zero_page, SharedAnonymous},
+    object::{is_guard, zero_page, KernelPages, SharedAnonymous},
     AddressSpace, Backing, Image, MemoryObject, Sharing, Traits, Vma, VmaName,
 };
 use crate::{
@@ -89,6 +89,11 @@ impl<'a> Objects<'a> {
         }
     }
 
+    /// The number of a `ring` of `io_setup`.
+    pub fn ring(&self, ring: &KernelPages) -> Option<u32> {
+        self.number_of(ring, Sharing::Shared)
+    }
+
     /// The number of what a mapping shows.
     fn number_of(&self, object: &dyn MemoryObject, sharing: Sharing) -> Option<u32> {
         let (serial, way) = (object.serial(), self.way(object, sharing));
@@ -158,6 +163,12 @@ pub fn objects<'a>(
                 added?;
             }
             (Contents::Vdso(version), len)
+        } else if let Some(ring) = object.ring() {
+            for index in 0..ring.len() {
+                let page = Page::Frame(ring.frame(index));
+                kept.add(&owner, index as u64, page, false)?;
+            }
+            (Contents::Ring, ring.len() as u64 * PAGE)
         } else if let (Some(name), Some(_)) = (object.file(), object.open_file()) {
             (Contents::File(places.place(name)?), 0)
         } else {
@@ -210,8 +221,8 @@ fn keep_memory(memory: &SharedAnonymous, owner: &Owner, kept: &mut Kept) -> Resu
 /// What a mapping shows, and whether others see what is stored there.
 type Seen = (Arc<dyn MemoryObject>, Sharing);
 
-/// What the mappings show, by [`MemoryObject::serial`] and with many of them
-/// more than once.
+/// What the mappings show, and the rings of `io_setup`, whose programs may have
+/// unmapped them. By [`MemoryObject::serial`], and many of them more than once.
 fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Seen>, Errno> {
     let mut all: Vec<Seen> = Vec::new();
     for mm in spaces {
@@ -222,6 +233,9 @@ fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Seen>, Errno> {
                 Backing::Anonymous => Ok(()),
             })
         })?;
+        for (_, context) in mm.aio.all()? {
+            push(&mut all, (context.ring().clone(), Sharing::Shared))?;
+        }
         reschedule_if_needed();
     }
     sort_by_key(&mut all, |(object, _)| object.serial());

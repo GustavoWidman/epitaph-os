@@ -29,6 +29,7 @@ use crate::{
     sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
     syscall::between_steps,
+    time::Instant,
 };
 
 /// Who does a piece of work.
@@ -180,6 +181,21 @@ fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) {
     orphan(work);
 }
 
+/// Leaves `work` for `task`, which has not run yet and does it before it goes
+/// to user mode.
+pub fn leave_ahead(task: &Arc<Task>, work: Arc<dyn Work>) {
+    let thread = task.user().expect("a user task");
+    thread.work.left.lock().work.push_back(work);
+    thread.work.any.store(true, Ordering::Release);
+    thread.notify();
+}
+
+/// Whether the thread of `task` has ended and does no more work.
+pub fn is_over(task: &Task) -> bool {
+    let thread = task.user();
+    thread.is_none_or(|thread| thread.work.left.lock().closed)
+}
+
 /// The calling thread is in the kernel until this is dropped, and finds what
 /// is left for it on its way out. Another CPU that leaves work wakes it if it
 /// sleeps, and sends it no interrupt: that would cost both of them, and the
@@ -320,9 +336,19 @@ pub fn attend<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> T {
 /// Waits for the transfers under way that need the calling thread, and does
 /// the work they leave without beginning what was to follow it.
 pub fn settle() {
+    settle_by(By::Leaver);
+}
+
+/// Waits for the transfers under way that need the calling thread, and does all
+/// the work that is left for it.
+pub fn finish_transfers() {
+    settle_by(By::Owner);
+}
+
+fn settle_by(by: By) {
     let current = current();
     let queue = &current.thread().work;
-    while run_by(By::Leaver) || queue.expected.load(Ordering::Acquire) > 0 {
+    while run_by(by) || queue.expected.load(Ordering::Acquire) > 0 {
         let ready =
             || (queue.has_any() || queue.expected.load(Ordering::Acquire) == 0).then_some(());
         poll::block(None, None, ready).expect("nothing interrupts it");
@@ -342,18 +368,61 @@ pub(super) fn finish() {
 
 /// Work left for the kernel thread, including by interrupts.
 struct Orphans {
-    work: IrqSpinLock<VecDeque<Arc<dyn Work>>>,
+    left: IrqSpinLock<LeftToKernel>,
     come: WaitQueue,
+    /// Announces that the thread is done with a piece.
+    done: WaitQueue,
+}
+
+struct LeftToKernel {
+    work: VecDeque<Arc<dyn Work>>,
+    /// The thread is at a piece.
+    is_busy: bool,
+    /// It is not to begin another one.
+    is_held: bool,
 }
 
 static ORPHANS: Orphans = Orphans {
-    work: IrqSpinLock::new(VecDeque::new()),
+    left: IrqSpinLock::new(LeftToKernel {
+        work: VecDeque::new(),
+        is_busy: false,
+        is_held: false,
+    }),
     come: WaitQueue::new(),
+    done: WaitQueue::new(),
 };
+
+impl LeftToKernel {
+    fn next(&mut self) -> Option<Arc<dyn Work>> {
+        let work = (!self.is_held).then(|| self.work.pop_front()).flatten();
+        self.is_busy = work.is_some();
+        work
+    }
+}
+
+/// Nobody does the work of threads that have ended until this is dropped.
+pub struct Held(());
+
+/// Has the kernel thread stop between two pieces of work, or gives up at
+/// `deadline`. One at a time may ask.
+pub fn hold_orphans(deadline: Instant) -> Option<Held> {
+    ORPHANS.left.lock().is_held = true;
+    let held = Held(());
+    let is_idle = || (!ORPHANS.left.lock().is_busy).then_some(());
+    let idle = ORPHANS.done.wait_until_deadline(Some(deadline), is_idle);
+    idle.map(|()| held)
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        ORPHANS.left.lock().is_held = false;
+        ORPHANS.come.wake_one();
+    }
+}
 
 /// Leaves `work` for a kernel thread. May be called from an interrupt.
 pub fn orphan(work: Arc<dyn Work>) {
-    ORPHANS.work.lock().push_back(work);
+    ORPHANS.left.lock().work.push_back(work);
     ORPHANS.come.wake_one();
 }
 
@@ -363,8 +432,10 @@ pub fn start_orphans() {
     static STARTED: Once<()> = Once::new();
     STARTED.call_once(|| {
         let started = sched::spawn_large("orphaned_work", || loop {
-            let work = ORPHANS.come.wait_until(|| ORPHANS.work.lock().pop_front());
+            let work = ORPHANS.come.wait_until(|| ORPHANS.left.lock().next());
             run_each([work], By::Kernel);
+            ORPHANS.left.lock().is_busy = false;
+            ORPHANS.done.wake_all();
         });
         if started.is_err() {
             kprintln!("Epitaph no memory for the thread of orphaned work");
