@@ -73,6 +73,7 @@ Builds for either architecture run in Nix's sandbox with its syscall filter on. 
 | `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager, registers the store paths and configures Nix for the translator. |
 | `nixos/run.nix` | Combines the modules given to `run --nixos` with `epitaph.nix` and the settings for the root disk and network. |
 | `nixos/server.nix` | What the `server` and `server-epitaph` boots add: databases, monitoring, logs, a VPN and containers. |
+| `nixos/mail.nix` | What the `mail` and `mail-epitaph` boots add: two mail servers, their filter and their names. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
 | `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
 

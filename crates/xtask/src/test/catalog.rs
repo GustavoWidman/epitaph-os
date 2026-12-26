@@ -148,12 +148,17 @@ pub(crate) enum Image {
     Server,
     /// The server under Epitaph's manager, with the container and monitoring tests.
     ServerEpitaph,
+    /// Two mail servers on one machine, under systemd. A service of it runs
+    /// the tests under `userspace/tests/mail`. Only runs when a filter names it.
+    Mail,
+    /// The mail servers under Epitaph's manager, with the same tests.
+    MailEpitaph,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 37] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -188,6 +193,8 @@ impl Image {
         Self::NixosSystemd,
         Self::Server,
         Self::ServerEpitaph,
+        Self::Mail,
+        Self::MailEpitaph,
         Self::Default,
     ];
 
@@ -227,6 +234,8 @@ impl Image {
             Self::NixosSystemd => System::Systemd.suite(),
             Self::Server => System::Server.suite(),
             Self::ServerEpitaph => System::ServerEpitaph.suite(),
+            Self::Mail => System::Mail.suite(),
+            Self::MailEpitaph => System::MailEpitaph.suite(),
             Self::Default => "default",
         }
     }
@@ -263,9 +272,12 @@ impl Image {
             Self::NixosBeside | Self::NixosFallback | Self::NixosMixed | Self::NixosMixedBash => {
                 Some(System::Epitaph.suite())
             }
-            Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
-                Some(self.as_str())
-            }
+            Self::Nixos
+            | Self::NixosSystemd
+            | Self::Server
+            | Self::ServerEpitaph
+            | Self::Mail
+            | Self::MailEpitaph => Some(self.as_str()),
             Self::Default | Self::NixosLogin => None,
         }
     }
@@ -283,6 +295,8 @@ impl Image {
                 | Self::NixosSystemd
                 | Self::Server
                 | Self::ServerEpitaph
+                | Self::Mail
+                | Self::MailEpitaph
         )
     }
 
@@ -334,7 +348,9 @@ impl Image {
             | Self::NixosMixed
             | Self::NixosMixedBash
             | Self::NixosLogin
-            | Self::NixosSystemd => "2G".to_string(),
+            | Self::NixosSystemd
+            | Self::Mail
+            | Self::MailEpitaph => "2G".to_string(),
             Self::User => "1G".to_string(),
             Self::Server | Self::ServerEpitaph | Self::Xfstests => "3G".to_string(),
             // On `x86_64` a part of it is above 4 GiB.
@@ -360,9 +376,12 @@ impl Image {
             | Self::NixosSystemd => Duration::from_secs(120),
             Self::Hello => Duration::from_secs(660),
             Self::Xfstests => XFSTESTS_DEADLINE + Duration::from_secs(60),
-            Self::Apps | Self::Server | Self::ServerEpitaph | Self::Swap => {
-                Duration::from_secs(300)
-            }
+            Self::Apps
+            | Self::Server
+            | Self::ServerEpitaph
+            | Self::Mail
+            | Self::MailEpitaph
+            | Self::Swap => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         }
     }
@@ -390,7 +409,9 @@ impl Image {
             Self::Pressure | Self::Swap | Self::Firmware => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
             Self::Xfstests => XFSTESTS_DEADLINE,
-            Self::Apps | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
+            Self::Apps | Self::Server | Self::ServerEpitaph | Self::Mail | Self::MailEpitaph => {
+                Duration::from_secs(60)
+            }
             _ => Duration::from_secs(10),
         }
     }
@@ -400,9 +421,12 @@ impl Image {
     /// last.
     pub(crate) fn idle_timeout(self) -> Duration {
         match self {
-            Self::Nixos | Self::NixosSystemd | Self::Server | Self::ServerEpitaph => {
-                Duration::from_secs(90)
-            }
+            Self::Nixos
+            | Self::NixosSystemd
+            | Self::Server
+            | Self::ServerEpitaph
+            | Self::Mail
+            | Self::MailEpitaph => Duration::from_secs(90),
             // The script ends one of the tests after two minutes, and says so.
             Self::Xfstests => Duration::from_secs(180),
             _ => self.test_deadline() + Duration::from_secs(5),
@@ -415,7 +439,9 @@ impl Image {
     pub(crate) fn shutdown_timeout(self) -> Duration {
         match self {
             // Loki takes about 40 seconds to stop on either server.
-            Self::NixosSystemd | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
+            Self::NixosSystemd | Self::Server | Self::ServerEpitaph | Self::Mail => {
+                Duration::from_secs(60)
+            }
             _ => Duration::from_secs(20),
         }
     }
@@ -452,6 +478,8 @@ impl Image {
             Self::NixosSystemd => Some(nixos::disk_path(target, System::Systemd)),
             Self::Server => Some(nixos::disk_path(target, System::Server)),
             Self::ServerEpitaph => Some(nixos::disk_path(target, System::ServerEpitaph)),
+            Self::Mail => Some(nixos::disk_path(target, System::Mail)),
+            Self::MailEpitaph => Some(nixos::disk_path(target, System::MailEpitaph)),
             Self::Ktest | Self::User | Self::Rust | Self::Nix | Self::Services | Self::Default => {
                 None
             }
@@ -510,6 +538,8 @@ impl Image {
             Self::NixosBeside => &["nixos::beside_disk"],
             Self::Server => &["server::fsck"],
             Self::ServerEpitaph => &["server-epitaph::fsck"],
+            Self::Mail => &["mail::fsck"],
+            Self::MailEpitaph => &["mail-epitaph::fsck"],
             _ => &[],
         }
     }
@@ -1316,6 +1346,7 @@ impl BootKind {
                         | Image::NixosMixed
                         | Image::NixosMixedBash
                         | Image::ServerEpitaph
+                        | Image::MailEpitaph
                 )
             )
     }
@@ -1620,6 +1651,8 @@ pub(crate) struct Suites {
     pub(crate) server: Vec<UserTest>,
     /// The scripts of `userspace/tests/server-epitaph`.
     pub(crate) server_epitaph: Vec<UserTest>,
+    /// The scripts of `userspace/tests/mail`.
+    pub(crate) mail: Vec<UserTest>,
     /// The scripts of `userspace/tests/services`.
     pub(crate) services: Vec<UserTest>,
 }
@@ -1662,6 +1695,7 @@ impl Suites {
             nixos: suite(None, &dir.join("nixos"))?,
             server: suite(None, &dir.join("server"))?,
             server_epitaph: suite(None, &dir.join("server-epitaph"))?,
+            mail: suite(None, &dir.join("mail"))?,
             services: suite(None, &dir.join("services"))?,
         })
     }
@@ -1684,6 +1718,7 @@ impl Suites {
             Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Server => &self.server,
             Image::ServerEpitaph => &self.server_epitaph,
+            Image::Mail | Image::MailEpitaph => &self.mail,
             Image::Ktest
             | Image::Cairn
             | Image::Scsi
