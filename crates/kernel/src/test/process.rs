@@ -770,8 +770,15 @@ pub(super) fn on_cpu(cpu: usize, body: impl FnOnce() -> TestResult + Send + 'sta
     result
 }
 
-/// How long the thread of [`registers_stay`] sleeps at a time.
-const NAP: Duration = Duration::from_millis(1);
+/// Has the thread of [`registers_stay`] sleep until `done`, up to a hundred
+/// times. After a pause of the whole machine a nap may be over before it began,
+/// and the thread never leaves its CPU.
+fn nap_until(mut done: impl FnMut() -> bool) -> bool {
+    (0..100).any(|_| {
+        sched::sleep(Duration::from_millis(1));
+        done()
+    })
+}
 
 /// A thread finds the registers that it left. It loads them only if another
 /// thread ran on its CPU meanwhile or it ran on another CPU itself, and one that
@@ -812,9 +819,9 @@ fn registers_stay() -> TestResult {
         let has = |own: u64, what| check(CurrentArch::tls() == own, what);
         CurrentArch::set_tls(5);
         let before = kept();
-        (0..NAPS).for_each(|_| sched::sleep(NAP));
+        let is_kept = nap_until(|| kept() - before >= NAPS);
         has(5, "other registers after a sleep")?;
-        check(kept() - before >= NAPS, "registers loaded that were there")?;
+        check(is_kept, "registers loaded that were there")?;
 
         start(6).map(drop)?;
         has(5, "the registers of another thread")?;
@@ -825,8 +832,8 @@ fn registers_stay() -> TestResult {
         for (own, to) in (7..).zip([other, cpu, other, cpu]) {
             CurrentArch::set_tls(own);
             sched::set_affinity(current().task(), CpuSet(1 << to));
-            sched::sleep(NAP);
-            check(percpu::this().id == to, "a thread that did not move")?;
+            let has_moved = nap_until(|| percpu::this().id == to);
+            check(has_moved, "a thread that did not move")?;
             has(own, "registers from before a move")?;
         }
         Ok(())
