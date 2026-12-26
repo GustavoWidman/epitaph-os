@@ -9,9 +9,9 @@ use handover::{
     waiting::Writer,
     Record, Why,
 };
-use vfs::{AccessMode, OpenFile, SetAttr};
+use vfs::{AccessMode, OpenFile, Path, SetAttr};
 
-use super::{add_pages, end, End, Pipe, Ring, LARGEST_SIZE, PIPE_PAGES};
+use super::{add_pages, address_of, end, End, Pipe, Ring, FIFOS, LARGEST_SIZE, PIPE_PAGES};
 use crate::{
     fs::nameless::kept_pipe_inode,
     kexec::{memory::list_of, programs::refused},
@@ -184,6 +184,13 @@ impl Pipe {
             }),
             head: Arc::new(Head::new()),
         }))
+    }
+
+    /// Has whoever opens the FIFO at `path` get this pipe, which has a file
+    /// there.
+    pub fn is_of(self: &Arc<Self>, path: &Path) {
+        let mut fifos = FIFOS.lock();
+        fifos.insert(address_of(path), Arc::downgrade(self));
     }
 
     /// The end `left` of the pipe, for a file with these `flags`. It was

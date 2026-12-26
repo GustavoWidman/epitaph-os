@@ -353,6 +353,10 @@ pub fn new() -> Result<Ends, Errno> {
 /// the open files hold.
 static FIFOS: IrqSpinLock<BTreeMap<usize, Weak<Pipe>>> = IrqSpinLock::new(BTreeMap::new());
 
+fn address_of(fifo: &Path) -> usize {
+    Arc::as_ptr(fifo.inode()).cast::<u8>() as usize
+}
+
 /// Opens an end of the pipe that the FIFO at `fifo` names. A reader waits
 /// for a writer and a writer for a reader, but for one that opens both
 /// ends. With `O_NONBLOCK` neither waits, and a writer without a reader
@@ -370,7 +374,7 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
     let pipe = {
         let mut fifos = FIFOS.lock();
         fifos.retain(|_, pipe| pipe.strong_count() > 0);
-        let address = Arc::as_ptr(fifo.inode()).cast::<u8>() as usize;
+        let address = address_of(fifo);
         match fifos.get(&address).and_then(Weak::upgrade) {
             Some(open) => open,
             None => {

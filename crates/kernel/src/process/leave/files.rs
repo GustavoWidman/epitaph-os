@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Descriptor, GroupOpening, Interests, Line, Node, To, Unread},
+    parts::{self, Descriptor, Fifo, GroupOpening, Interests, Line, Node, To, Unread},
     Record, Why,
 };
 use vfs::{FdTable, OpenFile};
@@ -294,6 +294,14 @@ impl Numbers<'_> {
             let node = self.node(file, place(places)?)?;
             match written::of(file) {
                 Some(opened) => To::Written(leave_written(&*opened, number, node, record)?),
+                None if pipe::is_pipe(file) => {
+                    let pipe = pipe::record::behind(file).ok_or(Errno::EAGAIN)?;
+                    let end = end_of(file, self.behind.pipes.number_of(&pipe)?);
+                    To::Fifo(Fifo {
+                        node,
+                        end: end.ok_or(Errno::EAGAIN)?,
+                    })
+                }
                 None => {
                     if let Some(reader) = file.ops_as::<Kmsg>() {
                         push(&mut record.log_readers, reader.recorded(number))?;

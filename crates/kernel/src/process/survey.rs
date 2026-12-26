@@ -481,7 +481,11 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {
-        Some(path) if file.ops().is_none() || written.is_some() || has_ops() => path,
+        Some(path)
+            if file.ops().is_none() || written.is_some() || pipe::is_pipe(file) || has_ops() =>
+        {
+            path
+        }
         _ => return Some(format!("leads to {}", name())),
     };
     let why = fs::places::in_the_way(path).or_else(|| file.why_not_left())?;
@@ -494,7 +498,7 @@ fn goes_on(cred: &Cred) -> bool {
 }
 
 /// Whether the record has a place for what `file` leads to, which is not a
-/// terminal. A pipe with a path is a FIFO.
+/// terminal and has no place in a filesystem.
 fn is_kept(file: &OpenFile) -> bool {
     let has_place = pipe::is_pipe(file)
         || file.is_ops::<EventFd>()
