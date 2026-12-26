@@ -2037,7 +2037,11 @@ impl transmit::Card for Lanes {
 
 impl Device for Lanes {
     fn transmit(&self, frame: Frame) {
-        transmit::send(self, frame);
+        // A card that goes up also asks about its new IPv6 address and tells
+        // of it, up to seconds later and from any CPU.
+        if segment_in(&frame).is_some() {
+            transmit::send(self, frame);
+        }
     }
 
     fn ring(&self, queue: usize) {
