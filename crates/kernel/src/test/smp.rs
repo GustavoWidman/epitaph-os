@@ -25,7 +25,10 @@ use super::{
 };
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Paging, Platform},
-    block::mapper::workers::{self, Shared},
+    block::{
+        mapper::workers::{self, Shared},
+        Completion,
+    },
     console, futex, irq, kprintln,
     mm::{
         self, frame,
@@ -96,6 +99,7 @@ pub(super) const TESTS: &[Test] = &[
     ("bells_without_memory", bells_without_memory),
     ("helpers_without_memory", helpers_without_memory),
     ("clock_set_without_memory", clock_set_without_memory),
+    ("completion_in_few_pages", completion_in_few_pages),
     ("pressure_without_memory", pressure_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -530,6 +534,54 @@ fn without_memory(work: impl FnOnce(&mut Taken)) -> TestResult {
     work(&mut taken);
     drop(taken);
     check(is_all, "small objects were left")
+}
+
+/// Runs `work` while this CPU has no more memory than `pages` pages.
+fn with_few_pages(pages: usize, work: impl FnOnce()) -> TestResult {
+    let mut taken = Taken::nothing();
+    let is_all = taken.take();
+    let rest = taken.frames.len().saturating_sub(pages);
+    for frame in taken.frames.drain(rest..) {
+        frame::free_frames(frame, 0);
+    }
+    work();
+    drop(taken);
+    check(is_all, "small objects were left")
+}
+
+/// Any number may wait for the end of a transfer, and the pages that it reads
+/// into may all be unwanted before that. Both are noted in little more memory
+/// than the notes take: a list that moves to twice the room does not fit here.
+fn completion_in_few_pages() -> TestResult {
+    /// They take 21 pages, and 48 while they move.
+    const WATCHERS: usize = 5200;
+    const ROOM: usize = 36;
+    struct Counts(AtomicUsize);
+
+    impl vfs::Watcher for Counts {
+        fn wake(self: Arc<Self>, _: PollEvents) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let pages: Result<Vec<_>, _> = (0..MANY_WAITERS)
+        .map(|_| vfs::Page::new().map(Arc::new))
+        .collect();
+    let pages = pages.map_err(|_| "no memory")?;
+    let counts = Arc::new(Counts(AtomicUsize::new(0)));
+    let done = Completion::new();
+    let mut all_wait = true;
+    with_few_pages(ROOM, || {
+        pages.iter().for_each(|page| done.keep(page.clone()));
+        all_wait = (0..WATCHERS).all(|_| done.watch(counts.clone()));
+    })?;
+    check(all_wait, "a transfer was over before its end")?;
+    let is_kept = |page: &Arc<vfs::Page>| Arc::strong_count(page) == 2;
+    check(pages.iter().all(is_kept), "a page was not kept")?;
+    done.complete(true);
+    let heard = counts.0.load(Ordering::Relaxed);
+    check(heard == WATCHERS, "not every one heard of the end")?;
+    check(!done.watch(counts), "a transfer that is over is waited for")
 }
 
 /// Waiting for a lock takes no memory: many threads that begin to when there
