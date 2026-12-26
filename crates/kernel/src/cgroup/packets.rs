@@ -9,10 +9,7 @@ use core::{
 };
 
 use bpf::skb::{self, Action, Flow};
-use cgroup::{
-    devices::{Filter, Hook, Program},
-    ROOT,
-};
+use cgroup::devices::{Filter, Hook, Program};
 use net::{ip::Datagram, tcp::Seq, Bytes, Packet};
 
 use super::{with_tree, Id, Tree};
@@ -168,6 +165,8 @@ impl Direct {
 #[derive(Default)]
 #[repr(align(128))]
 pub struct PacketFilters {
+    /// The number of the group, or 0 for one that nobody remembers.
+    group: Id,
     ingress: Chain,
     egress: Chain,
     /// What runs when something happens to a socket.
@@ -180,9 +179,21 @@ impl PacketFilters {
         Self::of(|| process.membership().group())
     }
 
-    /// Those of the group that all others are in.
-    pub fn of_root() -> Arc<Self> {
-        Self::of(|| ROOT)
+    /// Those of the group with this [number](PacketFilters::number), which
+    /// is there if it is not 0. Of one that nobody remembers there are none.
+    pub fn of_group(number: Id) -> Arc<Self> {
+        match number {
+            0 => Arc::default(),
+            id => Self::of(|| id),
+        }
+    }
+
+    /// The number of the group, or 0 once it is gone and nobody finds it.
+    pub fn number(&self) -> Id {
+        match with_tree(|tree| tree.has_group(self.group)) {
+            true => self.group,
+            false => 0,
+        }
     }
 
     /// `group` is asked while the groups stay as they are.
@@ -192,7 +203,10 @@ impl PacketFilters {
             let dir = tree.handle(id);
             dir.packets
                 .call_once(|| {
-                    let filters = Arc::new(Self::default());
+                    let filters = Arc::new(Self {
+                        group: id,
+                        ..Self::default()
+                    });
                     filters
                         .ingress
                         .replace(tree.effective_filters(id, Hook::Ingress));
