@@ -198,6 +198,7 @@ impl fmt::Debug for Program {
 }
 
 impl Program {
+    /// They name each map by its number.
     pub fn instructions(&self) -> &[Instruction] {
         &self.raw
     }
@@ -208,7 +209,7 @@ impl Program {
     /// Every edge is forward. By the time an instruction is decoded, all
     /// incoming states are known, including both sides of a null check.
     pub fn check(
-        raw: Vec<Instruction>,
+        mut raw: Vec<Instruction>,
         mut resolve: impl FnMut(i32) -> Option<Arc<dyn Map>>,
     ) -> Result<Self, Refused> {
         use Holds::*;
@@ -355,6 +356,7 @@ impl Program {
                         return Err(Operation(at));
                     }
                     let map = resolve(value).ok_or(Refused::Descriptor(value))?;
+                    raw[at].value = map.id() as i32;
                     let slot = maps
                         .iter()
                         .position(|m| m.id() == map.id())

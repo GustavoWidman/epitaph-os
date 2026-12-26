@@ -22,7 +22,7 @@ pub fn bpf(command: u64, attributes: &mut Attributes) -> Result<u64, i32> {
     call(Sys::bpf, [command, attributes.as_mut_ptr() as u64, size])
 }
 
-pub fn put(attributes: &mut Attributes, at: usize, address: u64) {
+pub fn put(attributes: &mut [u32], at: usize, address: u64) {
     attributes[at / 4] = address as u32;
     attributes[at / 4 + 1] = (address >> 32) as u32;
 }
@@ -82,6 +82,20 @@ pub fn info(fd: i32) -> [u32; 64] {
     put(&mut a, 8, info.as_mut_ptr() as u64);
     must(bpf(15, &mut a), "object info");
     info
+}
+
+/// The first instructions of a program, which must have as many.
+pub fn instructions<const N: usize>(fd: i32) -> [[u8; 8]; N] {
+    let mut read = [[0; 8]; N];
+    let mut info = [0; 64];
+    info[5] = size_of_val(&read) as u32;
+    put(&mut info, 32, read.as_mut_ptr() as u64);
+    let mut a = [0; 36];
+    a[0] = fd as u32;
+    a[1] = size_of_val(&info) as u32;
+    put(&mut a, 8, info.as_mut_ptr() as u64);
+    must(bpf(15, &mut a), "the instructions of a program");
+    read
 }
 
 // systemd 262.2, bpf-firewall.c. The map load occupies two instruction slots.

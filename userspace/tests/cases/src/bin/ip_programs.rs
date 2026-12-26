@@ -163,6 +163,11 @@ fn attached() {
         let fields = info(program);
         assert_eq!(fields[0], 8);
         assert_eq!(fields[13], 3);
+        // Nobody else has the descriptors that it was loaded with.
+        let [first, second] = allow.map(|fd| info(fd)[1] as i32);
+        let read = instructions::<26>(program);
+        assert_eq!(read[10], instruction(0x18, 1, 1, 0, first));
+        assert_eq!(read[25], instruction(0x18, 1, 1, 0, second));
         change(8, &top, program, hook, MULTI).unwrap();
         assert_eq!(query(&below, hook), [fields[1]]);
         close(program);

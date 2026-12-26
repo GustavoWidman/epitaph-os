@@ -106,6 +106,21 @@ fn refused(kind: Kind, raw: &[Instruction]) -> Refused {
     check(kind, raw).unwrap_err()
 }
 
+/// Whoever reads a program back has none of its loader's descriptors.
+#[test]
+fn a_program_names_its_maps_by_number() {
+    let maps = [1, 2].map(|byte| Array::with(8, &[&[byte; 8]]));
+    let value = |fd| [i(0x18, 2, 2, 0, fd), i(0, 0, 0, 0, 4)];
+    let ends = [i(0xb7, 0, 0, 0, 1), EXIT];
+    let of = |first, second| [&map(1, first)[..], &value(second), &ends].concat();
+    let loaded = check_with(Kind::Create, &of(0, 1), &maps).unwrap();
+    let [first, second] = [0, 1].map(|at: usize| maps[at].id() as i32);
+    assert_eq!(loaded.instructions(), of(first, second));
+    let by_number = |id| maps.iter().find(|map| map.id() as i32 == id).cloned();
+    let again = Program::check(of(first, second), Kind::Create, by_number);
+    assert_eq!(again.unwrap().instructions(), loaded.instructions());
+}
+
 const TCP: u32 = 6;
 const UDP: u32 = 17;
 
