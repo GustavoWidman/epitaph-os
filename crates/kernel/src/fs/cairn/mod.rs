@@ -1005,6 +1005,10 @@ pub(super) fn sync_all() {
 }
 
 impl OnDisk for Shared {
+    fn all() -> &'static SpinLock<Vec<Weak<Self>>> {
+        &MOUNTED
+    }
+
     fn mounts(&self) -> &Mounts<Self> {
         &self.mounts
     }
@@ -1080,7 +1084,7 @@ pub fn mount(
     source: Vec<u8>,
     read_only: bool,
 ) -> Result<Arc<CairnFs>, Errno> {
-    let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, read_only)? {
+    let _one = match mounts::find::<Shared>(&MOUNTING, &device, read_only)? {
         Found::Nothing(one) => one,
         Found::Mounted(shared) => {
             let root = Node::get(shared.filesystem(), cairn::ROOT)?;

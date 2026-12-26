@@ -287,7 +287,7 @@ pub fn mount(
     ro: bool,
     options: Options,
 ) -> Result<Arc<dyn FileSystem>> {
-    let _one = match mounts::find(&MOUNTED, &MOUNTING, &device, ro)? {
+    let _one = match mounts::find::<Volume>(&MOUNTING, &device, ro)? {
         Found::Nothing(one) => one,
         Found::Mounted(volume) => return Ok(Arc::new(Mounted(volume))),
     };
@@ -355,6 +355,10 @@ pub(super) fn sync_all() {
 }
 
 impl OnDisk for Volume {
+    fn all() -> &'static SpinLock<Vec<Weak<Self>>> {
+        &MOUNTED
+    }
+
     fn mounts(&self) -> &Mounts<Self> {
         &self.mounts
     }
