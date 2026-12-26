@@ -248,6 +248,7 @@ fn scan_tracees(
             }
             Event::Exited(_) if !options.nowait => {
                 let task = family.tracees.remove(index);
+                let task = task.expect("the tracee just looked at");
                 let remains = take_end(family, &task);
                 Found::Ended(task, remains)
             }
