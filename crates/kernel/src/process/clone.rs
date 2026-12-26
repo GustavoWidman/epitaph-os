@@ -527,7 +527,7 @@ fn join_family(child: &Arc<Process>, mut parent: Arc<Process>, caller: &Arc<Proc
             let still = Arc::ptr_eq(&parent, caller)
                 || family.children.iter().any(|one| Arc::ptr_eq(one, caller));
             if still {
-                family.children.push(child.clone());
+                family.children.push_back(child.clone());
                 return;
             }
         }

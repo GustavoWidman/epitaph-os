@@ -10,6 +10,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
+use ::paged::Row;
 use abi::{Errno, OpenFlags, Signal};
 use cred::Capability;
 use vfs::OpenFile;
@@ -266,7 +267,7 @@ pub fn hang_up(terminal: &Arc<Terminal>, session_ends: bool) {
 /// that no shell is left to continue, since this process was or had the
 /// last one, gets `SIGHUP` and `SIGCONT`.
 /// `children` are the process's, still its own.
-pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
+pub fn process_ends(process: &Arc<Process>, children: &Row<Arc<Process>>) {
     super::vt::switch::departed(process);
     let group = process.group();
     if group.sid == process.pid() {
@@ -290,7 +291,7 @@ pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
     }) {
         groups.push(group.pgid);
     }
-    for child in children {
+    for child in children.iter() {
         let of_child = child.group();
         let looked_after = of_child.sid == group.sid && of_child.pgid != group.pgid;
         if looked_after && !groups.contains(&of_child.pgid) {

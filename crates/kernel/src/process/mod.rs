@@ -526,7 +526,7 @@ struct Family {
     parent_execs: u64,
     /// Living children and zombies nobody has reaped. Whoever takes a zombie
     /// out reaps it, which makes it one alone.
-    children: Vec<Arc<Process>>,
+    children: Row<Arc<Process>>,
     /// The threads that a thread of this process traces, with those that
     /// have ended and that it has yet to collect.
     tracees: Row<Arc<Task>>,
@@ -538,7 +538,7 @@ impl Family {
     /// Takes `child` out of the children; reports whether it was there.
     fn remove(&mut self, child: &Arc<Process>) -> bool {
         let place = self.children.iter().position(|one| Arc::ptr_eq(one, child));
-        place.map(|at| self.children.remove(at)).is_some()
+        place.and_then(|at| self.children.remove(at)).is_some()
     }
 }
 
@@ -721,7 +721,7 @@ impl Process {
                 parent,
                 exit_signal,
                 parent_execs,
-                children: Vec::new(),
+                children: Row::new(),
                 tracees: Row::new(),
                 closed: false,
             }),
