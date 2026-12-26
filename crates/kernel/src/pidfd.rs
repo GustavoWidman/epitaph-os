@@ -137,11 +137,7 @@ impl Target {
             return Err(Errno::EREMOTE);
         }
         let mut info = PidfdInfo::zeroed();
-        let group = match self {
-            Target::Process(process) | Target::Thread(process, _) => process.membership().group(),
-            Target::Gone(_) => cgroup::ROOT,
-        };
-        info.cgroupid = cgroup::files::inode_number(group);
+        info.cgroupid = cgroup::files::inode_number(self.group());
         info.mask = CGROUP;
         if let (Some(id), Ok(process)) = (self.id(), self.process()) {
             let cred = self

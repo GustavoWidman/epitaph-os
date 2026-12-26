@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Network, Run, RunMarks},
+    parts::{Network, Payer, Run, RunMarks},
     section::{Sink, Sum},
     Costs, Record, Surroundings, Why,
 };
@@ -33,6 +33,7 @@ use crate::cmdline;
 use crate::{
     log,
     mm::{self, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
+    percpu,
     process::Mm,
     sched::reschedule_if_needed,
 };
@@ -45,7 +46,7 @@ const WORD: usize = size_of::<u64>();
 /// block may be twice as long as what is in it.
 const READING: u64 = 3;
 
-/// What it takes for each thing.
+/// What it takes for each thing on a machine with one CPU.
 const COSTS: Costs = Costs {
     once: 64 * PAGE,
     // The stack, and what the kernel and the CPU keep of the thread.
@@ -103,7 +104,25 @@ const COSTS: Costs = Costs {
     mount: 1536,
     // One on a disk has an inode as well.
     named_file: 2048,
+    // Its directory, its account, its pressure and its place in the tree, with
+    // what it has for each CPU.
+    control_group: 4096 + GROUP_ON_CPU,
+    // Its place in the list, which may be twice as long.
+    payer: 2 * size_of::<Payer>() as u64,
 };
+
+/// What each CPU has of a control group: the time that it used, its pressure
+/// and what it counts of its memory.
+const GROUP_ON_CPU: u64 = 1024;
+
+/// What it takes for each thing here.
+fn costs() -> Costs {
+    let others = percpu::all().count() as u64 - 1;
+    Costs {
+        control_group: COSTS.control_group + others * GROUP_ON_CPU,
+        ..COSTS
+    }
+}
 
 /// How many pages a kernel takes to make the programs in `record`, which has
 /// been read.
@@ -113,7 +132,7 @@ pub fn pages_to_make(record: &Record) -> u64 {
         true => 0,
         false => COSTS.thread + COSTS.process,
     };
-    (record.bytes_to_go_on(&COSTS) + settings).div_ceil(PAGE)
+    (record.bytes_to_go_on(&costs()) + settings).div_ceil(PAGE)
 }
 
 /// What a mounted ext4 filesystem takes at most, in bytes: 128 KiB of it are
@@ -140,7 +159,7 @@ pub fn pages_to_mount(record: &Record) -> u64 {
         });
         FILESYSTEM + of_disk + of_volume + part.unnamed.len() as u64 * UNNAMED_FILE
     });
-    (bytes.sum::<u64>() + record.bytes_for_files(&COSTS)).div_ceil(PAGE)
+    (bytes.sum::<u64>() + record.bytes_for_files(&costs())).div_ceil(PAGE)
 }
 
 /// A record that has a reference to each frame that it names, and the address

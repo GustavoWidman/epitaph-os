@@ -523,6 +523,7 @@ fn process() -> Process {
         }),
         serial: 86,
         dump: None,
+        control_group: 7,
     }
 }
 
@@ -550,6 +551,7 @@ fn processes() -> Vec<Process> {
         Process {
             space: 0,
             dump: Some(dump()),
+            control_group: 9,
             ..child(3, Life::Ended(0x8b))
         },
     ]
@@ -879,6 +881,7 @@ fn listener() -> TcpSocket {
             arrived_type_of_service: 16,
         },
         groups: vec![10, 20],
+        control_group: 7,
         local: Some(Address {
             host: Host::V6([0; 16]),
             port: 443,
@@ -907,6 +910,7 @@ fn new_socket() -> TcpSocket {
             ..listener.file
         },
         is_v6: false,
+        control_group: 0,
         local: Some(Address {
             host: Host::V4([127, 0, 0, 1]),
             port: 0,
@@ -918,6 +922,185 @@ fn new_socket() -> TcpSocket {
         life: TcpLife::New,
         ..listener
     }
+}
+
+fn group_inode(mode: u32) -> GroupInode {
+    let time = |seconds| FileTime { seconds, nanos: 9 };
+    GroupInode {
+        mode,
+        user: 1000,
+        group: 100,
+        accessed: time(1),
+        modified: time(2),
+        changed: time(3),
+        attributes: vec![Attribute {
+            name: bytes(b"user.delegate"),
+            value: bytes(b"1"),
+        }],
+    }
+}
+
+/// One with the first number, and what no other says is as in a new one.
+fn control_group() -> Group {
+    Group {
+        number: Group::ROOT,
+        above: 0,
+        name: bytes(b""),
+        is_removed: false,
+        directory: GroupInode {
+            attributes: Vec::new(),
+            ..group_inode(0o555)
+        },
+        owner: [0, 0],
+        controllers: GroupControllers::MEMORY.with(GroupControllers::PIDS),
+        most_levels: None,
+        most_groups: None,
+        is_to_freeze: false,
+        time: GroupTime {
+            shares: 1024,
+            quota: None,
+            period: 100_000_000,
+            left: 0,
+            period_end: None,
+            was_used: false,
+            periods: 0,
+            throttled_periods: 0,
+            throttled: 0,
+            used: [0; 3],
+            shown: [0; 2],
+        },
+        cpus: GroupCpus {
+            cpus: 0,
+            nodes: 0,
+            exclusive: 0,
+            partition: GroupPartition::Member,
+        },
+        memory: GroupMemory {
+            most: None,
+            high: None,
+            least: Some(0),
+            low: Some(0),
+            most_swap: None,
+            ends_whole: false,
+            events: [0, 0, 0, 0, 1, 0],
+            own_events: [0; 6],
+            // The example of a section is the first one of its kind.
+            counted: Some(group_pages()),
+        },
+        processes: GroupProcesses {
+            most: None,
+            peak: 0,
+            refused: 0,
+            own_refused: 0,
+        },
+        pressure: Some(group_pressure()),
+    }
+}
+
+fn group_pages() -> GroupPages {
+    GroupPages {
+        pages: 12,
+        peak: 0x2fff,
+        recent_peak: 0x2000,
+        swap_peak: 0x700,
+        swap_events: [13, 14],
+        scanned: [15, 16, 17],
+        taken: [18, 19, 20],
+        aged: 21,
+        faults: 22,
+        major_faults: 23,
+    }
+}
+
+fn group_pressure() -> GroupPressure {
+    GroupPressure {
+        is_measured: true,
+        times: [21, 22, 23, 24, 25, 26],
+        sampled: [11, 12, 13, 14, 15, 16],
+        averages: core::array::from_fn(|at| [at as u64, 2047, 100 + at as u64]),
+        last: 6_880_000_000,
+        next: 6_900_000_001,
+        fast_times: Some([31, 32, 33, 34, 35, 36]),
+    }
+}
+
+/// The root, one below it with everything that somebody may set, and two in
+/// that. One of those is removed, but a process that ended is counted in it.
+fn control_groups() -> Vec<Group> {
+    let set = Group {
+        number: 7,
+        above: Group::ROOT,
+        name: bytes(b"system.slice"),
+        is_removed: false,
+        directory: group_inode(0o755),
+        owner: [1000, 100],
+        controllers: GroupControllers::PIDS,
+        most_levels: Some(3),
+        most_groups: Some(12),
+        is_to_freeze: true,
+        time: GroupTime {
+            shares: 2048,
+            quota: Some(20_000_000),
+            period: 50_000_000,
+            left: -1_500_000,
+            period_end: Some(6_910_000_000),
+            was_used: true,
+            periods: 60,
+            throttled_periods: 6,
+            throttled: 61_000,
+            used: [62_000, 63, 64],
+            shown: [60_000, 1_000],
+        },
+        cpus: GroupCpus {
+            cpus: 0b110,
+            nodes: 1,
+            exclusive: 0b100,
+            partition: GroupPartition::Isolated,
+        },
+        memory: GroupMemory {
+            most: Some(0x4000),
+            high: Some(0x3000),
+            least: Some(0x100),
+            low: Some(0x200),
+            most_swap: Some(0x800),
+            ends_whole: true,
+            events: [1, 2, 3, 4, 5, 6],
+            own_events: [7, 8, 9, 10, 11, 12],
+            counted: Some(group_pages()),
+        },
+        processes: GroupProcesses {
+            most: Some(512),
+            peak: 30,
+            refused: 31,
+            own_refused: 32,
+        },
+        pressure: Some(GroupPressure {
+            is_measured: false,
+            fast_times: None,
+            ..group_pressure()
+        }),
+    };
+    let inside = |number, is_removed| Group {
+        number,
+        above: 7,
+        name: bytes(b"epitaph.service"),
+        is_removed,
+        controllers: GroupControllers::default(),
+        pressure: None,
+        ..control_group()
+    };
+    vec![control_group(), set, inside(9, true), inside(10, false)]
+}
+
+/// In two parts, with frames of nobody between those of two groups.
+fn payers() -> Vec<Payers> {
+    let of = |payers: &[(u64, u64)]| Payers {
+        payers: payers
+            .iter()
+            .map(|&(frame, group)| Payer { frame, group })
+            .collect(),
+    };
+    vec![of(&[(0x100, 7), (0x120, 0)]), of(&[(0x130, 9)])]
 }
 
 fn autofs_place(mode: u32) -> AutofsPlace {
@@ -1076,6 +1259,7 @@ fn gone() -> Vec<Gone> {
     vec![
         Gone {
             serial: 70,
+            control_group: 8,
             process: Some(Ended {
                 pid: 37,
                 status: 0x8b,
@@ -1084,6 +1268,7 @@ fn gone() -> Vec<Gone> {
         },
         Gone {
             serial: 71,
+            control_group: 1,
             process: None,
         },
     ]
@@ -1346,6 +1531,13 @@ fn machine_and_program() -> Record {
             },
         ],
         log: Some(log()),
+        groups: Some(Groups { last: 11 }),
+        control_groups: control_groups(),
+        group_files: vec![GroupFile {
+            group: 7,
+            name: bytes(b"cgroup.procs"),
+            inode: group_inode(0o600),
+        }],
         network: Some(Network {
             key: [0x1234, 0x5678],
             quiet_since: 6_895_000_000,
@@ -1379,6 +1571,7 @@ fn machine_and_program() -> Record {
         ],
         spaces: vec![space(), other_space()],
         runs: runs(),
+        payers: payers(),
         terminals: vec![terminal()],
         pipes: vec![pipe(1, 5), pipe(3, 0)],
         eventfds: vec![EventFd {
@@ -1488,6 +1681,24 @@ fn machine_and_program() -> Record {
             since: Some(6_889_000_000),
             spoke: 10,
             missed: 3,
+        }],
+        group_openings: vec![GroupOpening {
+            file: 22,
+            peak: Some(0x31),
+            trigger: Some(PressureTrigger {
+                state: 2,
+                threshold: 150_000_000,
+                window: 2_000_000_000,
+                is_fast: true,
+                start: 6_870_000_000,
+                initial: 41,
+                previous: 42,
+                seen: 43,
+                grown_at: Some(6_860_000_000),
+                allowed: 6_872_000_000,
+                is_pending: true,
+                has_news: false,
+            }),
         }],
         mounted_filesystems: mounted_filesystems(),
         named_files: named_files(),

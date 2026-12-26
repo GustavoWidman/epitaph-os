@@ -87,11 +87,11 @@ fn a_record_may_be_in_pieces() {
 fn an_unknown_section_may_be_left_out_if_it_says_so() {
     let (mut bytes, _) = written(&sample::x86());
     let len = bytes.len();
-    bytes.extend([99, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5]);
+    bytes.extend([255, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5]);
     assert_eq!(parse(&bytes), Ok(sample::x86()));
     bytes[len + 6] = 1;
     let error = parse(&bytes).unwrap_err();
-    assert_eq!(error.to_string(), "a section's head: unknown kind 99");
+    assert_eq!(error.to_string(), "a section's head: unknown kind 255");
 }
 
 /// Whatever names another object comes after it, whichever kind has the lower
