@@ -2,7 +2,7 @@
 //! is read before there is an allocator, through the direct map: what is not
 //! free has to be known before the first page is handed out or written to.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{ops::Range, slice};
 
 use epitaph_boot::{elf::Machine, map, BootInfo, EfiMemoryDescriptor, MEMORY_TYPE_HANDOVER};
@@ -18,11 +18,12 @@ use crate::{fatal, sync::IrqSpinLock};
 
 const WORD: usize = size_of::<u64>();
 
-/// What the last kernel left, until somebody goes on with it.
-static RECORD: IrqSpinLock<Option<Record>> = IrqSpinLock::new(None);
+/// What the last kernel left, until somebody goes on with it. It is some
+/// kilobytes, too much to pass from one stack frame to the next.
+static RECORD: IrqSpinLock<Option<Box<Record>>> = IrqSpinLock::new(None);
 
 /// The record of the last kernel, for the first who asks.
-pub fn take() -> Option<Record> {
+pub fn take() -> Option<Box<Record>> {
     RECORD.lock().take()
 }
 
@@ -95,7 +96,7 @@ impl<'a> Left<'a> {
                 return Err(fail("a page that something else is in"));
             }
         }
-        *RECORD.lock() = Some(record);
+        *RECORD.lock() = Some(Box::new(record));
         Ok(())
     }
 

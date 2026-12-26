@@ -81,6 +81,7 @@ pub mod vdso;
 pub mod virtio_pci;
 mod walk;
 
+use alloc::boxed::Box;
 use core::panic::PanicInfo;
 
 use epitaph_boot::{
@@ -239,7 +240,7 @@ fn interruptibly(part: impl FnOnce()) {
 }
 
 #[cfg(feature = "ktest")]
-fn finish_boot(_left: Option<Record>) {
+fn finish_boot(_left: Option<Box<Record>>) {
     if test::probes() {
         arch::run_probe()
     }
@@ -258,24 +259,13 @@ fn finish_boot(_left: Option<Record>) {
 }
 
 #[cfg(not(feature = "ktest"))]
-fn finish_boot(left: Option<Record>) {
+fn finish_boot(left: Option<Box<Record>>) {
     dev::rtc::set_wall_clock();
     time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
     if let Some(record) = &left {
-        if let Err(why) = block::known::expect(&record.disk_filesystems) {
-            fail(format_args!("cannot go on with the files: {why}"));
-        }
-        if let Some(all) = &record.all_interfaces {
-            if let Err(why) = netdev::known::expect(all, &record.interfaces) {
-                fail(format_args!("cannot go on with the network: {why:?}"));
-            }
-        }
-        // No packet comes before the filter is whole, as no card is there.
-        if let Err(why) = inet::netfilter::record::go_on(&record.packet_filter) {
-            fail(format_args!("cannot go on with the packet filter: {why}"));
-        }
+        expect_what_was_left(record);
     }
     device::probe();
     netdev::backlog::start();
@@ -283,6 +273,26 @@ fn finish_boot(left: Option<Record>) {
     psi::start();
     sched::load::start();
     process::start_init(left)
+}
+
+/// Has the disks and the interfaces of `record` be known once they are found,
+/// and its packet filter go on. It is never inlined, so that what it needs is
+/// not on the stack below the mount of the root.
+#[cfg(not(feature = "ktest"))]
+#[inline(never)]
+fn expect_what_was_left(record: &Record) {
+    if let Err(why) = block::known::expect(&record.disk_filesystems) {
+        fail(format_args!("cannot go on with the files: {why}"));
+    }
+    if let Some(all) = &record.all_interfaces {
+        if let Err(why) = netdev::known::expect(all, &record.interfaces) {
+            fail(format_args!("cannot go on with the network: {why:?}"));
+        }
+    }
+    // No packet comes before the filter is whole, as no card is there.
+    if let Err(why) = inet::netfilter::record::go_on(&record.packet_filter) {
+        fail(format_args!("cannot go on with the packet filter: {why}"));
+    }
 }
 
 /// Has the disk filesystems compute their checksums with the CPU's CRC-32C

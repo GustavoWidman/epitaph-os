@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
@@ -47,26 +48,11 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// console is nobody's controlling terminal until a session leader asks
 /// for it with `TIOCSCTTY`. If the last kernel `left` PID 1, that one goes on
 /// instead.
-pub fn start_init(mut left: Option<Record>) {
+pub fn start_init(mut left: Option<Box<Record>>) {
     work::start_orphans();
-    if let Some(record) = &left {
-        cgroup::record::arrive(record).unwrap_or_else(|error| {
-            crate::fail(format_args!("cannot go on with the groups: {error}"))
-        });
-    }
-    // The root may be on one of their disks, and is that filesystem then.
-    let on_disks = left.as_ref().map(resume::all);
-    let mut paying = left.as_mut().map(Paying::of).unwrap_or_default();
-    // Each frame has one owner so far, for the one place that names it.
-    let mut own = |frame, kind| paying.charge(frame, kind);
-    let arrive = |record| fs::memory::arrive(record, &mut own);
-    let in_memory = left.as_mut().map(arrive).transpose();
-    let in_memory = in_memory.unwrap_or_else(|error| {
-        crate::fail(format_args!("cannot go on with the files: {error}"));
-    });
-    let (on_disks, in_memory) = (on_disks.unwrap_or_default(), in_memory.unwrap_or_default());
-    let mut arrived = Arrived::new(on_disks, in_memory);
-    let (vfs, rdinit) = fs::init(&mut arrived, left.as_mut());
+    let arrived = left.as_deref_mut().map(groups_and_files);
+    let (mut arrived, paying) = arrived.unwrap_or_default();
+    let (vfs, rdinit) = fs::init(&mut arrived, left.as_deref_mut());
     epoll::init();
     inotify::init();
     fanotify::init();
@@ -74,11 +60,29 @@ pub fn start_init(mut left: Option<Record>) {
     start_first(left.map(|record| (record, paying)), arrived, vfs, rdinit);
 }
 
+/// Has the groups and the filesystems of `record` go on, and returns those with
+/// who pays for the memory. It is never inlined, so that what it needs is not
+/// on the stack below the mount of the root.
+#[inline(never)]
+fn groups_and_files(record: &mut Record) -> (Arrived, Paying) {
+    cgroup::record::arrive(record)
+        .unwrap_or_else(|error| crate::fail(format_args!("cannot go on with the groups: {error}")));
+    // The root may be on one of their disks, and is that filesystem then.
+    let on_disks = resume::all(record);
+    let mut paying = Paying::of(record);
+    // Each frame has one owner so far, for the one place that names it.
+    let mut own = |frame, kind| paying.charge(frame, kind);
+    let in_memory = fs::memory::arrive(record, &mut own).unwrap_or_else(|error| {
+        crate::fail(format_args!("cannot go on with the files: {error}"));
+    });
+    (Arrived::new(on_disks, in_memory), paying)
+}
+
 /// Starts the first process, whose root is that of `vfs`. It is never inlined,
 /// so that the process is not in the frame of `start_init`.
 #[inline(never)]
 fn start_first(
-    left: Option<(Record, Paying)>,
+    left: Option<(Box<Record>, Paying)>,
     arrived: Arrived,
     vfs: &'static Vfs,
     rdinit: Option<&'static str>,
@@ -134,7 +138,7 @@ fn start_first(
 
 /// Has the processes go on that the last kernel left in `record`. There is no
 /// way back: their memory is nowhere else.
-fn go_on(record: Record, mut paying: Paying, mut files: Arrived, vfs: &Vfs) {
+fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs) {
     if let Err(why) = known::wait_for_all() {
         crate::fail(format_args!("cannot go on with the network: {why}"));
     }
