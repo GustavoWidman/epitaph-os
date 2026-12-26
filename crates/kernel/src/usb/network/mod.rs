@@ -318,7 +318,9 @@ impl Card {
             }
             if !frames.is_empty() || taken == budget {
                 percpu::this().backlog.squeezed();
-                sched::yield_now();
+                // To give way each time would leave the card one budget for
+                // every slice of a program that never rests.
+                sched::reschedule_if_needed();
             } else {
                 self.wake
                     .wait((self.realtek || f.protocol == Protocol::Rndis).then_some(keepalive));

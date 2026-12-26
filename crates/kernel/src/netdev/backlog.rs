@@ -19,12 +19,17 @@
 //!
 //! Interfaces may also form a loop, a bridge with both ends of a `veth` for
 //! one, in which a frame goes round for ever. After [`BUDGET`] hops a thread
-//! of the CPU goes on with the queue, and shares the CPU with others. Frames
-//! that leave the queueing discipline of an interface count as hops too, and so do
-//! packets that wait for the turn of their connection.
+//! of the CPU goes on with the queue. It looks after as many hops each time
+//! whether its slice is over, so it shares the CPU with others by weight: a
+//! loop does not keep them from it, nor do they leave the frames with one
+//! budget for each slice of a program that never rests. Frames that leave the
+//! queueing discipline of an interface count as hops too, and so do packets
+//! that wait for the turn of their connection.
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use spin::Once;
 
 use super::{above, ethernet, qdisc, tunnel, Count, Frame, Port, What};
 use crate::{
@@ -33,7 +38,7 @@ use crate::{
     irq, log,
     mm::{stack::INTERRUPT_STACK_PAGES, PAGE_SIZE},
     percpu::{self, CpuSet},
-    sched::{self, WaitQueue},
+    sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
 };
 
@@ -43,8 +48,9 @@ use crate::{
 const ROOM: usize = 48 << 10;
 const _: () = assert!(ROOM < INTERRUPT_STACK_PAGES * PAGE_SIZE);
 
-/// How many hops in a row one makes that began to send, or the thread before
-/// it lets others run. Linux's `netdev_budget`.
+/// How many hops in a row one makes that began to send before the thread goes
+/// on, and the thread before it looks whether it is others' turn to run.
+/// Linux's `netdev_budget`.
 const BUDGET: usize = 300;
 
 /// How many frames of a queueing discipline leave it in one go.
@@ -159,9 +165,9 @@ pub(crate) struct Backlog {
     /// cleared with interrupts masked, when none wait. Only an interrupt finds
     /// it set while none wait.
     emptied: AtomicBool,
-    /// The CPU's thread runs, and waits in `work` until it is to empty `hops`
-    /// in place of who began.
-    has_thread: AtomicBool,
+    /// The CPU's thread once it runs. It waits in `work` until it is to empty
+    /// `hops` in place of who began.
+    thread: Once<Arc<Task>>,
     is_handed_over: AtomicBool,
     work: WaitQueue,
 }
@@ -180,7 +186,7 @@ impl Backlog {
             }),
             waiting: AtomicBool::new(false),
             emptied: AtomicBool::new(false),
-            has_thread: AtomicBool::new(false),
+            thread: Once::new(),
             is_handed_over: AtomicBool::new(false),
             work: WaitQueue::new(),
         }
@@ -322,18 +328,30 @@ impl Backlog {
 
     /// The thread of the CPU, which is the only one it runs on.
     fn run(&self) {
-        self.has_thread.store(true, Ordering::Release);
-        sched::current().count_as_deferred();
+        self.thread.call_once(sched::current).count_as_deferred();
         let is_mine = || self.is_handed_over.swap(false, Ordering::Acquire);
         sched::serve(
             || self.work.wait_until(|| is_mine().then_some(Some(()))),
-            |()| {
-                while self.go_on() {
-                    sched::yield_now();
+            |()| loop {
+                let waiting = self.go_on();
+                #[cfg(feature = "ktest")]
+                let waiting = crate::test::sched::flood(waiting);
+                if !waiting {
+                    break;
                 }
+                sched::reschedule_if_needed();
             },
         );
     }
+}
+
+/// While hops never end, the thread that makes them shares its CPU with a
+/// thread that never rests, and neither has it for itself.
+#[cfg(feature = "ktest")]
+pub(crate) fn flood_beside_a_program() -> crate::test::TestResult {
+    let cpu = percpu::this();
+    let thread = cpu.backlog.thread.get().ok_or("no network thread")?;
+    crate::test::sched::shares_cpu_in_flood(thread, cpu.id, || cpu.backlog.hand_over())
 }
 
 /// Starts the thread of each CPU.
@@ -419,7 +437,7 @@ fn take(port: &Arc<Port>, work: Work) {
     });
     while waiting {
         waiting = backlog.go_on();
-        if waiting && backlog.has_thread.load(Ordering::Acquire) {
+        if waiting && backlog.thread.is_completed() {
             return backlog.hand_over();
         }
     }
