@@ -564,9 +564,18 @@ fn terminal() -> Terminal {
 /// One of each, the terminal a second time, a file on the disk that no table has,
 /// an instance of `inotify`, and a file of `proc` that is half read.
 fn files() -> Vec<File> {
-    let line = |outlives_hangup| {
+    let line = |outlives_hangup: bool| {
         To::Line(Line {
-            place: Place { mount: 0, file: 9 },
+            node: Node {
+                place: Place { mount: 0, file: 9 },
+                position: 0,
+                listed: bytes(b""),
+                opener: u32::from(!outlives_hangup),
+                rights: 0x3fff,
+                is_writer: false,
+                is_unheard: false,
+                errors: [0, 0],
+            },
             terminal: 1,
             outlives_hangup,
         })

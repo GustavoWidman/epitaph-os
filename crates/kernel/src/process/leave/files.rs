@@ -100,12 +100,10 @@ pub fn of(
     Ok((files, Shared::of(reached.sockets.into_iter())?))
 }
 
-/// Those of `file` that the record has: of who opened it, which nobody asks a
-/// terminal for, of who opened the socket of netlink that it is, and of who chose
-/// whom it signals.
+/// Those of `file` that the record has: of who opened it, of who opened the
+/// socket of netlink that it is, and of who chose whom it signals.
 pub fn credentials(file: &OpenFile) -> impl Iterator<Item = Arc<Cred>> {
-    let is_on_terminal = file.ops_as::<TerminalFile>().is_some();
-    let opener = file.opener().filter(|_| !is_on_terminal).cloned();
+    let opener = file.opener().cloned();
     let socket = file.ops_as::<NetlinkSocket>();
     let of_socket = socket.map(|socket| socket.opener().clone());
     let openers = opener.into_iter().chain(of_socket);
@@ -327,7 +325,7 @@ impl Numbers<'_> {
         };
         let to = if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
             To::Line(Line {
-                place: place(places)?,
+                node: self.node(file, place(places)?)?,
                 terminal: self.behind.terminals.number_of(on_terminal.terminal())?,
                 outlives_hangup: on_terminal.outlives_hangup(),
             })

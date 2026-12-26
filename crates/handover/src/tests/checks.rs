@@ -1257,7 +1257,7 @@ fn programs_have_places() {
         let all = [
             of_object,
             record.spaces[1].executable.as_mut().unwrap(),
-            &mut line.place,
+            &mut line.node.place,
             &mut places.root,
             &mut places.working,
         ];
@@ -1376,8 +1376,14 @@ fn notice(record: &mut Record) -> &mut Notice {
 
 #[test]
 fn open_files_name_what_is_there() {
-    let cases: [(&str, Damage); 11] = [
+    let cases: [(&str, Damage); 12] = [
         ("file: no such file", |record| node(record).place.file = 99),
+        ("file: no such credentials", |record| {
+            let To::Line(line) = &mut record.files[0].to else {
+                unreachable!()
+            };
+            line.node.opener = 2;
+        }),
         ("file: no such credentials", |record| {
             node(record).opener = 2
         }),

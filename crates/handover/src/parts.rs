@@ -136,7 +136,7 @@ sections! {
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
     82 TrackedConnections "tracked connections" version 1,
-    7 File "file" version 13,
+    7 File "file" version 14,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
@@ -754,7 +754,7 @@ fields! {
 
     /// A terminal, on a serial line.
     pub struct Line {
-        pub place: Place,
+        pub node: Node,
         pub terminal: u32,
         /// It goes on after a hangup, as one of `/dev/console` does.
         pub outlives_hangup: bool,

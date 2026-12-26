@@ -116,12 +116,15 @@ fn check_file(record: &Record, file: &File) -> Checked {
         check_notice(record, notice)?;
     }
     match &file.to {
-        To::Line(line) => exists(
-            &record.terminals,
-            |at| at.number,
-            line.terminal,
-            NO_TERMINAL,
-        ),
+        To::Line(line) => {
+            exists(
+                &record.terminals,
+                |at| at.number,
+                line.terminal,
+                NO_TERMINAL,
+            )?;
+            check_node(record, &line.node)
+        }
         To::Pipe(end) => check_end(record, end),
         To::Fifo(fifo) => {
             check_end(record, &fifo.end)?;

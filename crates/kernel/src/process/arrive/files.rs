@@ -301,8 +301,7 @@ impl Needs<'_> {
             all.filter_map(|((_, file), left)| match &left.to {
                 To::Node(node) => Some((file, node)),
                 To::Written(written) => Some((file, &written.node)),
-                To::Line(_)
-                | To::Pipe(_)
+                To::Pipe(_)
                 | To::EventFd(_)
                 | To::TimerFd(_)
                 | To::Signals(_)
@@ -317,6 +316,7 @@ impl Needs<'_> {
                 | To::Watcher(_)
                 | To::BpfProgram(_)
                 | To::BpfMap(_) => None,
+                To::Line(line) => Some((file, &line.node)),
                 To::Fifo(fifo) => Some((file, &fifo.node)),
             })
         };
@@ -404,13 +404,14 @@ impl Needs<'_> {
         among: &mut places::Arrived,
     ) -> Made<Arc<OpenFile>> {
         let Line {
-            place,
+            node,
             terminal,
             outlives_hangup,
         } = left;
         let on_terminal = TerminalFile::arrived(self.terminals.get(*terminal)?, *outlives_hangup);
-        let file = OpenFile::arrived(among.path(place)?, Arc::new(on_terminal), flags);
-        file.map_err(|_| wrong(NOT_OPEN))
+        let opener = opener(node, self.credentials)?;
+        let (path, ops) = (among.path(&node.place)?, Arc::new(on_terminal));
+        opened(OpenFile::go_on(path, Some(ops), flags, opener, node))
     }
 
     /// The file `number`, which the kernel writes as somebody reads it.
