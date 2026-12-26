@@ -4075,11 +4075,14 @@ impl Node {
         let mut run: Option<(u64, Option<u64>, u64)> = None;
         let mut row = Row::default();
         for index in range.clone() {
-            let held = self.pages.get(index);
-            if !matches!(held, Lookup::Absent) {
-                if index == range.start {
-                    slot = held;
+            // Only the first was asked for. Another that is about to go is not
+            // kept for this.
+            if index == range.start {
+                slot = self.pages.get(index);
+                if !matches!(slot, Lookup::Absent) {
+                    continue;
                 }
+            } else if self.pages.holds(index) {
                 continue;
             }
             if raw.is_inline() {
@@ -5491,7 +5494,7 @@ impl Inode for Node {
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
-        self.pages.with_ready(index, |page| match page {
+        self.pages.with_mappable(index, |page| match page {
             Some(page) => {
                 visit(Some(page));
                 Ok(())
@@ -5505,7 +5508,7 @@ impl Inode for Node {
     }
 
     fn read_on(&self, mapped: &Range<u64>) {
-        let holds = |index| !matches!(self.pages.get(index), Lookup::Absent);
+        let holds = |index| self.pages.holds(index);
         let most = self.shared.device.disk.read_ahead();
         let next = {
             let mut faults = self.faults.lock();
@@ -5527,6 +5530,7 @@ impl Inode for Node {
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
+        self.pages.stand_by(index);
         if matches!(self.pages.get(index), Lookup::Absent) {
             let runs = self.runs.load(Ordering::Relaxed);
             let most = self.shared.device.disk.read_ahead();

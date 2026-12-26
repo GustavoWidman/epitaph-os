@@ -1064,7 +1064,7 @@ impl Inode for Node {
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
-        self.pages.with_ready(index, |page| match page {
+        self.pages.with_mappable(index, |page| match page {
             Some(page) => {
                 visit(Some(page));
                 Ok(())
@@ -1078,7 +1078,7 @@ impl Inode for Node {
     }
 
     fn read_on(&self, mapped: &Range<u64>) {
-        let holds = |index| !matches!(self.pages.get(index), Lookup::Absent);
+        let holds = |index| self.pages.holds(index);
         let most = self.shared.device.disk.read_ahead();
         let next = {
             let mut faults = self.faults.lock();
@@ -1100,6 +1100,7 @@ impl Inode for Node {
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
+        self.pages.stand_by(index);
         if matches!(self.pages.get(index), Lookup::Absent) {
             let runs = self.runs.load(Ordering::Relaxed);
             let most = self.shared.device.disk.read_ahead();

@@ -185,7 +185,7 @@ impl Data {
     /// Claims the slots of up to `most` pages from the first absent one of
     /// `range` on, up to the next that is there. `None` if there is none.
     pub fn claim(&self, range: Range<u64>, most: usize) -> Result<Option<Arriving>> {
-        let is_absent = |&index: &u64| matches!(self.pages.get(index), Lookup::Absent);
+        let is_absent = |&index: &u64| !self.pages.holds(index);
         let Some(first) = range.clone().find(is_absent) else {
             return Ok(None);
         };
@@ -308,8 +308,8 @@ impl Data {
         }
     }
 
-    /// Hands `visit` the page at `index` of the file, which has `size` bytes.
-    /// `EAGAIN` if it is not in memory.
+    /// Hands `visit` the page at `index` of the file, which has `size` bytes,
+    /// to map it. `EAGAIN` if it is not in memory or about to go.
     pub fn with_page(
         &self,
         size: u64,
@@ -319,7 +319,7 @@ impl Data {
         if index >= size.div_ceil(PAGE) {
             return Err(Errno::ENXIO);
         }
-        self.pages.with_ready(index, |page| match page {
+        self.pages.with_mappable(index, |page| match page {
             Some(page) => {
                 visit(Some(page));
                 Ok(())
