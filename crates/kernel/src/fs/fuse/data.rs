@@ -20,12 +20,7 @@ use vfs::{
     Cached, Inode, Page, PageSet, Watcher, WriteErrors, PAGE_SIZE,
 };
 
-use super::{
-    connection::{wait_for_changes, Connection, Turns},
-    node::Node,
-    open::View,
-    worker, WRITABLE,
-};
+use super::{connection::Connection, node::Node, open::View, worker, WRITABLE};
 use crate::{
     block::{
         pages::{Lookup, Pages},
@@ -35,6 +30,7 @@ use crate::{
     fs::{
         caches,
         clock::{self, Clocked, InMemory},
+        served::turns::{wait_for_changes, Turns},
     },
     mm::contents,
     poll::Head,

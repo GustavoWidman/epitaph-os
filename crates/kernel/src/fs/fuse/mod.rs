@@ -61,7 +61,7 @@ pub use self::{
     },
     device::{Device, DEV},
 };
-use super::clock::Clocked;
+use super::{clock::Clocked, served::WRITABLE};
 use crate::{
     block::{BlockDevice, BlockFile},
     process::{self, signal},
@@ -73,7 +73,6 @@ use crate::{
 type Result<T> = core::result::Result<T, Errno>;
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
-const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
 /// Held to connect a device, and to mount or let go of a filesystem.
 static MOUNTING: Mutex<()> = Mutex::new(());
