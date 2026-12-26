@@ -140,6 +140,18 @@ impl Ancillary {
             _ => None,
         }
     }
+
+    fn offset(self) -> u32 {
+        let from_start = match self {
+            Ancillary::Protocol => 0,
+            Ancillary::PacketType => 4,
+            Ancillary::Interface => 8,
+            Ancillary::VlanTag => 44,
+            Ancillary::VlanTagPresent => 48,
+            Ancillary::VlanProtocol => 60,
+        };
+        Ancillary::START + from_start
+    }
 }
 
 /// A packet, whose values are in network order.
@@ -238,7 +250,7 @@ enum Op {
 }
 
 /// A program that passed the checks.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Program(Vec<Op>);
 
 impl Program {
@@ -304,6 +316,12 @@ impl Program {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Instructions that the same check makes this program of. What had no
+    /// meaning in those that it was made of is 0.
+    pub fn instructions(&self) -> impl ExactSizeIterator<Item = Instruction> + '_ {
+        self.0.iter().map(|op| encode(*op))
     }
 
     /// Runs the program on `data`. A load past the end and a division by
@@ -398,6 +416,7 @@ const IND: u16 = 0x40;
 const MEM: u16 = 0x60;
 const LEN: u16 = 0x80;
 const MSH: u16 = 0xa0;
+const HALF: u16 = 0x08;
 const BYTE: u16 = 0x10;
 
 fn decode(raw: Instruction, at: usize) -> Result<Op, Refused> {
@@ -409,7 +428,7 @@ fn decode(raw: Instruction, at: usize) -> Result<Op, Refused> {
     };
     let size = || match code & 0x18 {
         0x00 => Ok(Size::Word),
-        0x08 => Ok(Size::Half),
+        HALF => Ok(Size::Half),
         BYTE => Ok(Size::Byte),
         _ => Err(unknown),
     };
@@ -484,6 +503,73 @@ fn decode(raw: Instruction, at: usize) -> Result<Op, Refused> {
         },
         _ => return Err(unknown),
     })
+}
+
+/// What [`decode`] makes `op` of.
+fn encode(op: Op) -> Instruction {
+    let of_size = |size| match size {
+        Size::Word => 0x00,
+        Size::Half => HALF,
+        Size::Byte => BYTE,
+    };
+    let of_source = |source| match source {
+        Source::K(k) => (0, k),
+        Source::X => (SOURCE_X, 0),
+    };
+    let (mut jump_true, mut jump_false) = (0, 0);
+    let (code, k) = match op {
+        Op::LoadA(size, offset) => (LD | ABS | of_size(size), offset),
+        Op::LoadAncillary(what) => (LD | ABS, what.offset()),
+        Op::LoadIndirect(size, offset) => (LD | IND | of_size(size), offset),
+        Op::LoadHeaderLength(offset) => (LDX | MSH | BYTE, offset),
+        Op::SetA(value) => (LD | IMM, value),
+        Op::SetX(value) => (LDX | IMM, value),
+        Op::LengthToA => (LD | LEN, 0),
+        Op::LengthToX => (LDX | LEN, 0),
+        Op::MemoryToA(word) => (LD | MEM, word.into()),
+        Op::MemoryToX(word) => (LDX | MEM, word.into()),
+        Op::StoreA(word) => (ST, word.into()),
+        Op::StoreX(word) => (STX, word.into()),
+        Op::Compute(how, source) => {
+            let how = match how {
+                Arithmetic::Add => 0x00,
+                Arithmetic::Sub => 0x10,
+                Arithmetic::Mul => 0x20,
+                Arithmetic::Div => 0x30,
+                Arithmetic::Or => 0x40,
+                Arithmetic::And => 0x50,
+                Arithmetic::ShiftLeft => 0x60,
+                Arithmetic::ShiftRight => 0x70,
+                Arithmetic::Mod => 0x90,
+                Arithmetic::Xor => 0xa0,
+            };
+            let (from, k) = of_source(source);
+            (ALU | how | from, k)
+        }
+        Op::Negate => (ALU | 0x80, 0),
+        Op::Jump(skip) => (JMP, skip),
+        Op::Branch(test, source, then, otherwise) => {
+            let test = match test {
+                Test::Equal => 0x10,
+                Test::Greater => 0x20,
+                Test::GreaterOrEqual => 0x30,
+                Test::AnyBit => 0x40,
+            };
+            (jump_true, jump_false) = (then, otherwise);
+            let (from, k) = of_source(source);
+            (JMP | test | from, k)
+        }
+        Op::Return(value) => (RET, value),
+        Op::ReturnA => (RET | 0x10, 0),
+        Op::AToX => (MISC, 0),
+        Op::XToA => (MISC | 0x80, 0),
+    };
+    Instruction {
+        code,
+        jump_true,
+        jump_false,
+        k,
+    }
 }
 
 /// Where each way out of the instruction at `at` leads.
