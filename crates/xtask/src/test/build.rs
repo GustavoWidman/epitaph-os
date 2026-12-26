@@ -913,6 +913,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "filter_stays",
     "bpf_stays",
     "confined",
+    "namespaces",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

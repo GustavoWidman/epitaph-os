@@ -212,13 +212,16 @@ jobs:
             filters: >-
               boot::kexec --skip kexec::network --skip kexec::opened
               --skip kexec::far_end --skip kexec::filter --skip kexec::confined
+              --skip kexec::namespaces
             key: "-kexec"
           - arch: aarch64
             root: disk
             kernel: epitaph
             scale: 4
             suffix: " (kexec, network)"
-            filters: kexec::network kexec::opened kexec::far_end kexec::filter kexec::confined
+            filters: >-
+              kexec::network kexec::opened kexec::far_end kexec::filter kexec::confined
+              kexec::namespaces
             key: "-kexec-network"
           - arch: aarch64
             root: disk
