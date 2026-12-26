@@ -31,7 +31,7 @@ use alloc::{
 };
 use core::{
     marker::PhantomData,
-    ptr::null_mut,
+    ptr::{self, null_mut},
     sync::atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
     },
@@ -283,6 +283,10 @@ impl Payer {
             return Ok(Charged::Nobody);
         };
         let most = least.max(BATCH);
+        let makes = ptr::eq(self, MAKES.load(Ordering::Relaxed));
+        if makes && account.room() < LEFT_FREE + u64::from(most) {
+            return Err(account.owner.number());
+        }
         let pages = match account.try_charge(most.into()) {
             Ok(()) => most,
             Err(_) => {
@@ -314,6 +318,37 @@ impl Payer {
         owe_past_limits(thread, account);
         Some(account.owner.number())
     }
+}
+
+/// The payer of the process that makes the programs of the last kernel. That
+/// one leaves [`LEFT_FREE`] below each limit, and nobody pays for what does not
+/// fit. The pages that a program runs from come from the disk again, for its
+/// group to pay for. In a full group without room for one of them the program
+/// would have to end.
+static MAKES: AtomicPtr<Payer> = AtomicPtr::new(null_mut());
+/// 1 MiB, in pages.
+const LEFT_FREE: u64 = (1 << 20) / PAGE_SIZE as u64;
+/// The bytes that nobody paid for, for [`pay_for`] to take.
+static UNPAID: AtomicU64 = AtomicU64::new(0);
+
+/// Has `account` pay for what the calling thread takes from now on, well within
+/// its limits, while that makes the programs of the last kernel. Returns how many
+/// bytes the one before did not pay for. A thread of the kernel takes all for
+/// nobody.
+pub(super) fn pay_for(account: Option<Arc<Account>>) -> u64 {
+    sched::with_current(|task| {
+        let Some(thread) = task.user() else {
+            return;
+        };
+        let payer = thread.process().membership().payer();
+        let makes = match account.is_some() {
+            true => ptr::from_ref(payer).cast_mut(),
+            false => null_mut(),
+        };
+        MAKES.store(makes, Ordering::Relaxed);
+        payer.set(account);
+    });
+    UNPAID.swap(0, Ordering::Relaxed)
 }
 
 /// Leaves it to `thread` to settle what `account` or one above it is past
@@ -445,8 +480,15 @@ fn take(thread: &Thread, kind: Kind, pages: u32) -> u32 {
     }
     let cpu = percpu::this();
     if !cpu.stock.take_all(number, pages) {
-        let Ok(Charged::Pages(account, charged)) = payer.charge(thread, pages, true) else {
-            return 0;
+        let (account, charged) = match payer.charge(thread, pages, true) {
+            Ok(Charged::Pages(account, charged)) => (account, charged),
+            Ok(Charged::Nobody) => return 0,
+            Err(_) => {
+                if kind != Kind::Object {
+                    UNPAID.fetch_add(u64::from(pages) * PAGE_SIZE as u64, Ordering::Relaxed);
+                }
+                return 0;
+            }
         };
         number = account;
         if charged > pages {
@@ -506,10 +548,10 @@ fn take_bytes_of(thread: &Thread, ahead: &Bytes, size: u32) -> u32 {
 #[inline(never)]
 fn take_of_page(thread: &Thread, ahead: &Bytes, size: u32) -> u32 {
     let number = take(thread, Kind::Object, 1);
-    if number != 0 {
-        if let Some((other, bytes)) = ahead.take_of_page(number, size) {
-            loosen(other, bytes);
-        }
+    if number == 0 {
+        UNPAID.fetch_add(size.into(), Ordering::Relaxed);
+    } else if let Some((other, bytes)) = ahead.take_of_page(number, size) {
+        loosen(other, bytes);
     }
     number
 }
@@ -709,6 +751,37 @@ pub fn charge_back(frame: PhysAddr, number: u32) {
         account.add(percpu::this().id, Kind::Private, 1);
         frame::page_info(frame).set_note(note(number, Kind::Private));
     }
+}
+
+/// [`charge`] to `account`, which has charged the page already, or to nobody.
+pub(super) fn charge_ahead(account: Option<&Account>, frame: PhysAddr, kind: Kind) {
+    begin(frame, kind);
+    if let Some(account) = account {
+        account.add(percpu::this().id, kind, 1);
+        frame::page_info(frame).set_note(note(account.owner.number(), kind));
+    }
+}
+
+/// Has `account` pay for `pages` that are still to come, whatever its limits.
+pub(super) fn expect(account: &Account, pages: u64) {
+    account.charge(pages);
+}
+
+/// Gives back `pages` that did not come.
+pub(super) fn expect_no_more(account: &Account, pages: u64) {
+    account.uncharge(pages, forget);
+}
+
+/// The group that pays for the pages of account `number`, which has one: the
+/// nearest that is there still and is counted, or 0.
+pub(super) fn group_of(number: u32) -> Id {
+    let pays = |account: &&Account| {
+        let dir = with_tree(|tree| tree.find(account.owner.group));
+        let own = dir.and_then(|dir| dir.memory());
+        own.is_some_and(|own| ptr::eq(&*own, *account))
+    };
+    let mut upward = held(number).upward();
+    upward.find(pays).map_or(0, |account| account.owner.group)
 }
 
 /// Whether the account of the page at `frame` is `account` or below it,

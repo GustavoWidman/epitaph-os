@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    cgroup::{self, memory},
+    cgroup::{self, record::Paying},
     cmdline, epoll,
     exec::{self, Strings},
     fanotify, fatal,
@@ -55,8 +55,9 @@ pub fn start_init(mut left: Option<Record>) {
     }
     // The root may be on one of their disks, and is that filesystem then.
     let on_disks = left.as_ref().map(resume::all);
+    let mut paying = left.as_mut().map(Paying::of).unwrap_or_default();
     // Each frame has one owner so far, for the one place that names it.
-    let mut own = |frame, kind| memory::charge(frame, kind);
+    let mut own = |frame, kind| paying.charge(frame, kind);
     let arrive = |record| fs::memory::arrive(record, &mut own);
     let in_memory = left.as_mut().map(arrive).transpose();
     let in_memory = in_memory.unwrap_or_else(|error| {
@@ -69,25 +70,27 @@ pub fn start_init(mut left: Option<Record>) {
     inotify::init();
     fanotify::init();
     // What nobody uses is let go of at the end.
-    start_first(left, arrived, vfs, rdinit);
+    start_first(left.map(|record| (record, paying)), arrived, vfs, rdinit);
 }
 
 /// Starts the first process, whose root is that of `vfs`. It is never inlined,
 /// so that the process is not in the frame of `start_init`.
 #[inline(never)]
 fn start_first(
-    left: Option<Record>,
+    left: Option<(Record, Paying)>,
     arrived: Arrived,
     vfs: &'static Vfs,
     rdinit: Option<&'static str>,
 ) {
     let namespaces = Namespaces::initial(vfs.mounts().clone());
-    if let Some(record) = left {
+    if let Some((record, paying)) = left {
         if !record.processes.is_empty() {
             // Whoever pays for memory is a process.
             let number = pid::unused_in(&record);
             let fs = Arc::new(FsContext::new(vfs.root()));
-            let made = run_apart(number, fs, namespaces, move || go_on(record, arrived, vfs));
+            let made = run_apart(number, fs, namespaces, move || {
+                go_on(record, paying, arrived, vfs)
+            });
             return made.unwrap_or_else(|why| {
                 crate::fail(format_args!("cannot make programs: {why:?}"));
             });
@@ -130,12 +133,13 @@ fn start_first(
 
 /// Has the processes go on that the last kernel left in `record`. There is no
 /// way back: their memory is nowhere else.
-fn go_on(record: Record, mut files: Arrived, vfs: &Vfs) {
+fn go_on(record: Record, mut paying: Paying, mut files: Arrived, vfs: &Vfs) {
     let start = time::now();
     #[cfg(feature = "handover")]
-    let (entered, taken) = mm::taken::by(|| make(&record, &mut files, vfs));
+    let (entered, taken) = mm::taken::by(|| make(&record, &mut paying, &mut files, vfs));
     #[cfg(not(feature = "handover"))]
-    let entered = make(&record, &mut files, vfs);
+    let entered = make(&record, &mut paying, &mut files, vfs);
+    drop(paying);
     let took = time::now().saturating_duration_since(start);
     let left = mm::stats().free_bytes;
     let counted = pages_to_make(&record) * PAGE_SIZE as u64;
@@ -236,9 +240,9 @@ pub(crate) fn end_apart(process: Arc<Process>, task: Arc<Task>) {
 }
 
 /// Makes them, up to where nothing but their timers and a wake is missing.
-fn make(record: &Record, files: &mut Arrived, vfs: &Vfs) -> arrive::Entered {
+fn make(record: &Record, paying: &mut Paying, files: &mut Arrived, vfs: &Vfs) -> arrive::Entered {
     // Each frame has one owner so far, for whoever asks for it.
-    let mut own = |frame, kind| memory::charge(frame, kind);
+    let mut own = |frame, kind| paying.charge(frame, kind);
     let made = arrive::all(record, files, vfs, &mut own).and_then(|arrived| {
         vdso::keep(arrived.objects.vdsos());
         arrived.enter(record, files)

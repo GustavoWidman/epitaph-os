@@ -330,6 +330,12 @@ impl<T> Account<T> {
         first.major_faults.store(major_faults, Ordering::Relaxed);
     }
 
+    /// How many pages fit below the limits here and above.
+    pub fn room(&self) -> u64 {
+        let room = |account: &Account<T>| account.max().saturating_sub(account.pages());
+        self.upward().map(room).min().unwrap_or(u64::MAX)
+    }
+
     /// Charges `pages` here and above, or nothing: then returns the first
     /// account whose limit is in the way. The group must not go meanwhile.
     pub fn try_charge(&self, pages: u64) -> Result<(), &Account<T>> {
