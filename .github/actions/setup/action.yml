@@ -60,8 +60,9 @@ runs:
           userspace/init/target
           userspace/tests/target
         key: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
-        # A change to the images need not change the compiler. Cargo checks
-        # the compiler and the inputs of each crate when it sees the build.
+        # A change to the images need not change the compiler. Cargo checks the
+        # Rust compiler and the inputs of each crate when it sees the build, and
+        # `sources age` the C compiler.
         restore-keys: |
           cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
           cargo-${{ inputs.cache }}-

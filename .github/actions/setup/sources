@@ -2,22 +2,38 @@
 # Lets cargo use the builds of an earlier checkout. It rebuilds a crate when a
 # file of it is newer than the build, and a checkout makes every file new.
 #
-#   sources save   records in target/sources what every file holds
+#   sources save   records in target/sources what every file holds, and in
+#                  target/compiler which C compiler the dev shell has
 #   sources age    dates the files that hold what target/sources says long
-#                  before any build, and leaves the others new
+#                  before any build, and leaves the others new. Removes the
+#                  builds if the dev shell has another C compiler: they look for
+#                  its library in the Nix store, and cargo does not see that it
+#                  is not there.
 set -euo pipefail
 export LC_ALL=C
 
 manifest=target/sources
+compiler=target/compiler
+
+# Where it looks for its parts and for the C library.
+compiler_of_shell() {
+  nix develop --inputs-from . /tmp/shell --command cc -print-search-dirs
+}
 
 case "${1:-}" in
   save)
     mkdir -p target
     git ls-files --stage -z | sort -z > "$manifest"
+    compiler_of_shell > "$compiler"
     ;;
   age)
     if [[ ! -f $manifest ]]; then
       echo "No builds to use"
+      exit 0
+    fi
+    if [[ ! -f $compiler || $(< "$compiler") != "$(compiler_of_shell)" ]]; then
+      echo "The builds are of another C compiler"
+      rm -rf target userspace/init/target userspace/tests/target
       exit 0
     fi
     git ls-files --stage -z | sort -z | comm -z -12 "$manifest" - | cut -z -f 2- |
