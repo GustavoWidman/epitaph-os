@@ -17,6 +17,8 @@ use crate::sys;
 
 pub const SERVER: &str = "10.9.0.1";
 pub const CLIENT: &str = "10.9.0.2";
+/// The directory of the export with another filesystem in it.
+pub const BELOW: &str = "below";
 /// Where the server's machine hears what it is to do.
 const PORT: u16 = 4000;
 const CARD: &str = "eth0";
@@ -42,7 +44,8 @@ pub fn serve() {
     // could not say what is open.
     let leases = "/proc/sys/fs/leases-enable";
     must(fs::write(leases, "0"), leases);
-    let server = Nfsd::serving(CLIENT);
+    let mut server = Nfsd::serving(CLIENT);
+    server.export_below(BELOW);
     let listener = must(TcpListener::bind((SERVER, PORT)), "a port for orders");
     must(
         fs::write("/dev/console", "nfs_files: serves\n"),
