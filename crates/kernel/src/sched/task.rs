@@ -5,6 +5,7 @@ use core::{
     sync::atomic::{
         fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
     },
+    time::Duration,
 };
 
 use ::{
@@ -31,6 +32,7 @@ use crate::{
     process::{Thread, COMM_LEN},
     profile::TaskWork,
     sync::IrqSpinLock,
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -163,6 +165,14 @@ pub struct Task {
     /// A tick found the task running since it last blocked. Changes under
     /// the lock of the CPU the task is on.
     pub(super) busy: AtomicBool,
+    /// Whether it gave others something to do since it last woke up. Only the
+    /// task itself writes it.
+    gives: AtomicBool,
+    /// Whether it did before it last went to sleep. Changes under the lock of
+    /// the CPU the task is on, as does the next.
+    gave: AtomicBool,
+    /// When it last took a CPU that another was not done with.
+    pub(super) cut_in: AtomicU64,
     /// Its place among those that wait for a lock; see `sched::locks`.
     link: Link<Task>,
     /// Its place among those that sleep until a time.
@@ -262,6 +272,9 @@ impl Task {
             turns: AtomicU64::new(0),
             queued: Queued::new(),
             busy: AtomicBool::new(false),
+            gives: AtomicBool::new(false),
+            gave: AtomicBool::new(false),
+            cut_in: AtomicU64::new(0),
             link: Link::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
@@ -306,6 +319,9 @@ impl Task {
             turns: AtomicU64::new(0),
             queued: Queued::new(),
             busy: AtomicBool::new(false),
+            gives: AtomicBool::new(false),
+            gave: AtomicBool::new(false),
+            cut_in: AtomicU64::new(0),
             link: Link::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
@@ -317,6 +333,37 @@ impl Task {
             traced: crate::kcov::Traced::new(),
             user: None,
         }
+    }
+
+    /// Notes that the task, which is the caller, gave others something to do.
+    #[inline]
+    pub(super) fn gives(&self) {
+        self.gives.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends what the task, which is the caller, did since it woke up.
+    #[inline]
+    pub(super) fn ends_run(&self) {
+        self.busy.store(false, Ordering::Relaxed);
+        let gives = self.gives.load(Ordering::Relaxed);
+        self.gave.store(gives, Ordering::Relaxed);
+        self.gives.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the task, which wakes up, may take the CPU `now` from one that
+    /// has just got it: if others had something to do from it the last time,
+    /// or else no more than once in `rest`.
+    pub(super) fn may_cut_in(&self, now: Instant, rest: Duration) -> bool {
+        let last = self.cut_in.load(Ordering::Relaxed);
+        self.gave.load(Ordering::Relaxed)
+            || now.as_nanos().saturating_sub(last) >= rest.as_nanos() as u64
+    }
+
+    /// When the task last took a CPU that another was not done with, in
+    /// nanoseconds.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn last_cut_in(&self) -> u64 {
+        self.cut_in.load(Ordering::Relaxed)
     }
 
     /// Enters a scope of [`Task::works_for_all`], or leaves one. Only the task
