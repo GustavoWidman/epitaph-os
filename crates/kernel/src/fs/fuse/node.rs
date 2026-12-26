@@ -1117,15 +1117,8 @@ impl Inode for Node {
     }
 
     fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
-        let Ok(data) = self.data() else {
-            return Arrival::Unknown;
-        };
-        match data.pages.get(offset / PAGE) {
-            Lookup::Ready(_) => Arrival::Here,
-            Lookup::Loading(_, done) if done.watch(watcher.clone()) => Arrival::Coming,
-            Lookup::Loading(..) => Arrival::Here,
-            Lookup::Absent => Arrival::Unknown,
-        }
+        self.data()
+            .map_or(Arrival::Unknown, |data| data.arrival(offset, watcher))
     }
 
     fn with_page(
@@ -1135,22 +1128,12 @@ impl Inode for Node {
         visit: &mut dyn FnMut(Option<&Page>),
     ) -> Result<()> {
         let data = self.data.as_ref().ok_or(Errno::ENODEV)?;
-        if index >= self.size().div_ceil(PAGE) {
-            return Err(Errno::ENXIO);
-        }
-        data.pages.with_ready(index, |page| match page {
-            Some(page) => {
-                visit(Some(page));
-                Ok(())
-            }
-            None => Err(Errno::EAGAIN),
-        })
+        data.with_page(self.size(), index, visit)
     }
 
     fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
         let data = self.data.as_ref().ok_or(Errno::ENODEV)?;
-        let range = range.start..range.end.min(self.size().div_ceil(PAGE));
-        data.pages.each_ready(range, visit);
+        data.with_pages(self.size(), range, visit);
         Ok(())
     }
 
