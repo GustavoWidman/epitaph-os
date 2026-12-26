@@ -9,7 +9,7 @@ use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
 use handover::{
-    parts::{self, KernelFilesystem, Place},
+    parts::{self, KernelFilesystem, Place, VARIABLES},
     Error, Record, Why,
 };
 use vfs::{
@@ -82,12 +82,11 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         autofs.why_not_left()
     } else {
         match filesystem.name() {
-            // There are no files in the second unless something in the way is
+            // There are no files in the last unless something in the way is
             // mounted.
-            NOTHING | "fusectl" => None,
+            NOTHING | "efivarfs" | "fusectl" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
-            "efivarfs" => efivars::why_not_left(&**filesystem),
             "mqueue" => mqueue::why_not_left(&**filesystem),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
@@ -192,6 +191,10 @@ impl Filesystems {
         kept: &mut Kept,
     ) -> Result<(), Errno> {
         record.kernel_filesystems = self.made;
+        let variables = record.kernel_filesystems.iter();
+        for at in variables.filter(|at| at.kind.0 == VARIABLES) {
+            efivars::leave(at.number, &mut record.variable_files)?;
+        }
         memory::leave_all(&self.in_memory, &nameless, record, kept)
     }
 }
@@ -388,7 +391,11 @@ fn make(part: &KernelFilesystem, record: &Record) -> Result<Arc<dyn FileSystem>,
         cgroup::files::NAME => cgroup::files::filesystem(|| dev, options, &CgroupNs::initial()),
         "autofs" => Autofs::arrived(dev, options, *number, record).map(|made| made as _),
         "configfs" | "debugfs" | "tracefs" => pseudo::arrived(kind, options, dev),
-        "efivarfs" => efivars::arrived(options, dev),
+        "efivarfs" => {
+            let files = record.variable_files.iter();
+            let changed = files.filter(|file| file.filesystem == *number);
+            efivars::arrived(options, dev, changed)
+        }
         "fusectl" => Ok(fuse::control(|| dev)),
         "mqueue" => Ok(mqueue::arrived(dev)),
         _ => return Err(Why::Value("no such kind of filesystem")),
