@@ -30,7 +30,11 @@ use net::{
 };
 use spin::Once;
 
-use super::{check, sched::Join, Test, TestResult};
+use super::{
+    check,
+    sched::{wake_beside_a_busy_thread, Join},
+    Test, TestResult,
+};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     inet::{
@@ -63,6 +67,7 @@ use crate::{
         timer::{self, Expiry, TimerKey},
         WaitQueue,
     },
+    smp,
     sync::IrqSpinLock,
     time,
 };
@@ -92,10 +97,12 @@ pub(super) const TESTS: &[Test] = &[
     ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
     ("hops_leave_the_task", hops_leave_the_task),
     ("cards_leave_their_thread", cards_leave_their_thread),
+    ("cards_gather_wakeups", cards_gather_wakeups),
     ("closed_connections_limits", closed_connections_limits),
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
     ("card_leaves_with_segments", card_leaves_with_segments),
+    ("sender_goes_first", sender_goes_first),
     ("segments_leave_in_order", segments_leave_in_order),
     ("order_on_two_cpus", order_on_two_cpus),
     ("turn_of_a_task_is_bounded", turn_of_a_task_is_bounded),
@@ -1431,11 +1438,13 @@ fn told_once_of_a_cut_packet() -> TestResult {
 }
 
 /// A card that sends nothing, and counts the ARP messages that it was given on
-/// the interrupt stack and on that of a task.
+/// the interrupt stack and on that of a task, and those after which an IPI to
+/// another CPU waited.
 #[derive(Default)]
 struct Standing {
     interrupt: AtomicUsize,
     task: AtomicUsize,
+    gathered: AtomicUsize,
 }
 
 impl Device for Standing {
@@ -1446,6 +1455,14 @@ impl Device for Standing {
         };
         let is_counted = frame.header.ethertype == ethertype::ARP;
         messages.fetch_add(usize::from(is_counted), Ordering::Relaxed);
+        let me = percpu::this().id;
+        if let Some(other) = percpu::online().iter().find(|&id| id != me) {
+            // As if it woke a program there.
+            smp::kick(percpu::get(other).expect("a CPU that is up has a block"));
+            let waits = smp::has_waiting_kicks();
+            self.gathered
+                .fetch_add(usize::from(waits), Ordering::Relaxed);
+        }
     }
 
     fn offloads(&self) -> Offloads {
@@ -1524,6 +1541,30 @@ fn cards_leave_their_thread() -> TestResult {
         check(interrupt == before[0] + count, "a frame has no answer")?;
     }
     Ok(())
+}
+
+/// What a card found in one go tells another CPU once of all that it woke there,
+/// when the last frame is through. A CPU that watches for word is told at once
+/// and gets no IPI, so one is kept busy.
+fn cards_gather_wakeups() -> TestResult {
+    let (device, card) = Standing::new()?;
+    super::smp::beside_a_busy_cpu(move |_| {
+        const FRAMES: usize = 8;
+        let request = arp::Message::request(PEER_MAC, Standing::PEER, Standing::ADDRESS);
+        let frame = arp_frame(&request);
+        let found = (0..FRAMES).map(|_| {
+            let frame = Payload::from_bytes(Bytes::copy_from(&frame));
+            (frame, vnet::Header::default())
+        });
+        // No interrupt sends them earlier.
+        let enabled = CurrentArch::cpu().disable_interrupts();
+        link::receive_all(&card.port, found);
+        let is_over = !smp::has_waiting_kicks();
+        CurrentArch::cpu().restore_interrupts(enabled);
+        let gathered = device.gathered.load(Ordering::Relaxed);
+        check(gathered == FRAMES, "a frame sent an IPI of its own")?;
+        check(is_over, "an IPI waits after the last frame")
+    })
 }
 
 /// Those of the first network namespace leave no room for others and take none
@@ -2036,6 +2077,13 @@ fn segments_leave_in_order() -> TestResult {
     let (sent, _, in_order) = talk.peer.data();
     check(sent.len() > WINDOW, "the acknowledgment let nothing go")?;
     check(in_order, "a segment left before one built earlier")
+}
+
+/// A thread that sends something each time it wakes up does not wait for one
+/// that computes on its CPU, though it wakes nobody.
+fn sender_goes_first() -> TestResult {
+    let talk = Talk::new(Box::new(Peer::acknowledge))?;
+    wake_beside_a_busy_thread(move || talk.send(100))?.go_first()
 }
 
 /// One CPU writes while another brings acknowledgments.
