@@ -17,6 +17,10 @@ name = "bpf"
 version = "0.0.0"
 
 [[package]]
+name = "buffer"
+version = "0.0.0"
+
+[[package]]
 name = "cairn-check"
 version = "0.0.0"
 dependencies = [
@@ -40,8 +44,10 @@ name = "cases"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "buffer",
  "epitaph",
  "fuse",
+ "nfs",
 ]
 
 [[package]]
@@ -123,6 +129,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
+name = "nfs"
+version = "0.0.0"
+dependencies = [
+ "abi",
+ "buffer",
+]
+
+[[package]]
 name = "nixos"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +160,7 @@ dependencies = [
  "cases",
  "epitaph",
  "fuse",
+ "nfs",
 ]
 
 [[package]]

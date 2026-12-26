@@ -29,6 +29,8 @@ pub mod name_storm;
 pub mod namespaces;
 pub mod netlink;
 pub mod networks;
+pub mod nfs_mount;
+pub mod nfsd;
 pub mod nftables;
 pub mod overlays;
 pub mod packet;
