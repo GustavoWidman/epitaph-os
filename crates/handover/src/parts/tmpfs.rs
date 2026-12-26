@@ -88,6 +88,18 @@ fields! {
         pub nanos: u32,
     }
 
+    /// What `chmod`, `chown` and `utimensat` change of a file that the kernel
+    /// makes itself.
+    pub struct Owned {
+        /// The permissions, without the type.
+        pub mode: u32,
+        pub user: u32,
+        pub group: u32,
+        pub accessed: FileTime,
+        pub modified: FileTime,
+        pub changed: FileTime,
+    }
+
     pub struct MemoryFile {
         pub len: u64,
         /// `F_SEAL_*`.

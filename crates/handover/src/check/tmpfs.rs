@@ -8,7 +8,7 @@ use crate::{
     order::sort_by_key,
     parts::{
         Contents, FileTime, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInode,
-        MemoryInodes, MemoryName, MemoryNames, MemoryNode,
+        MemoryInodes, MemoryName, MemoryNames, MemoryNode, Owned,
     },
     section::Section,
     Error, Record, Why,
@@ -320,8 +320,20 @@ fn list_of<T>(count: usize) -> Result<Vec<T>, Why> {
     Ok(list)
 }
 
-pub fn is_time(time: &FileTime) -> bool {
+fn is_time(time: &FileTime) -> bool {
     time.nanos < 1_000_000_000
+}
+
+/// What a file that the kernel makes itself has.
+pub fn check_owned(own: &Owned) -> Checked {
+    if own.mode & !0o7777 != 0 {
+        return Err("no such permissions");
+    }
+    let times = [&own.accessed, &own.modified, &own.changed];
+    match times.into_iter().all(is_time) {
+        true => Ok(()),
+        false => Err("a time past its second"),
+    }
 }
 
 const NO_FILESYSTEM: &str = "no such filesystem";

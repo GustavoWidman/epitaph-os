@@ -1356,12 +1356,14 @@ fn new_socket() -> TcpSocket {
 fn group_inode(mode: u32) -> GroupInode {
     let time = |seconds| FileTime { seconds, nanos: 9 };
     GroupInode {
-        mode,
-        user: 1000,
-        group: 100,
-        accessed: time(1),
-        modified: time(2),
-        changed: time(3),
+        own: Owned {
+            mode,
+            user: 1000,
+            group: 100,
+            accessed: time(1),
+            modified: time(2),
+            changed: time(3),
+        },
         attributes: vec![Attribute {
             name: bytes(b"user.delegate"),
             value: bytes(b"1"),
@@ -1604,15 +1606,21 @@ fn payers() -> Vec<Payers> {
     vec![of(&[(0x100, 7), (0x120, 0)]), of(&[(0x130, 9)])]
 }
 
-fn autofs_place(mode: u32) -> AutofsPlace {
+fn owned(mode: u32) -> Owned {
     let time = |seconds| FileTime { seconds, nanos: 7 };
-    AutofsPlace {
+    Owned {
         mode,
         user: 1000,
         group: 100,
         accessed: time(1_700_000_001),
         modified: time(1_700_000_002),
         changed: time(1_700_000_003),
+    }
+}
+
+fn autofs_place(mode: u32) -> AutofsPlace {
+    AutofsPlace {
+        file: owned(mode),
         mounted_for: [1000, 100],
         used_at: 70_000_000_000,
         timeout: (mode != 0o555).then_some(30),

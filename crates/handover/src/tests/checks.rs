@@ -1905,7 +1905,7 @@ fn control_groups_make_a_tree() {
             record.groups = None
         }),
         ("control group: no such permissions", |record| {
-            group(record).directory.mode = 0o40_755
+            group(record).directory.own.mode = 0o40_755
         }),
         ("control group: a period without a length", |record| {
             group(record).time.period = 0
@@ -1990,7 +1990,7 @@ fn who_is_in_a_control_group_names_one() {
             record.group_files[0].name.0.clear()
         }),
         ("file of a control group: no such permissions", |record| {
-            record.group_files[0].inode.mode = 0o10_000
+            record.group_files[0].inode.own.mode = 0o10_000
         }),
         ("file of a control group: files out of order", |record| {
             let one = record.group_files[0].clone();
@@ -2326,7 +2326,7 @@ fn an_autofs_has_all_its_names() {
             record.autofs.insert(0, another);
         }),
         ("autofs: no such permissions", |record| {
-            record.autofs[0].root.mode = 0o40_755
+            record.autofs[0].root.file.mode = 0o40_755
         }),
         ("autofs: a number that is taken", |record| {
             record.autofs[0].next_inode = AUTOFS_ROOT
@@ -2393,7 +2393,7 @@ fn an_autofs_has_all_its_names() {
             in_autofs(record, 1).node = AutofsNode::Link(Bytes(vec![b'x'; 4096]))
         }),
         ("files of an autofs: a time past its second", |record| {
-            in_autofs(record, 2).own.modified.nanos = 1_000_000_000
+            in_autofs(record, 2).own.file.modified.nanos = 1_000_000_000
         }),
         ("files of an autofs: a file that is there twice", |record| {
             in_autofs(record, 1).inode = 5

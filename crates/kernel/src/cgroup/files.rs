@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     fs::{
-        attributes::{recorded_time, time_again, Attributes},
+        attributes::Attributes,
         text::Text,
         written::{Arriving, Left, OfGroup, Written},
     },
@@ -450,14 +450,8 @@ fn inode(
     attributes: &Attributes,
     xattrs: &IrqSpinLock<Xattrs>,
 ) -> core::result::Result<GroupInode, Errno> {
-    let shown = attributes.metadata(0, FileType::Regular, Dev::default());
     Ok(GroupInode {
-        mode: shown.perm,
-        user: shown.uid,
-        group: shown.gid,
-        accessed: recorded_time(shown.atime),
-        modified: recorded_time(shown.mtime),
-        changed: recorded_time(shown.ctime),
+        own: attributes.recorded(),
         attributes: recorded_xattrs(xattrs)?,
     })
 }
@@ -492,16 +486,10 @@ fn go_on_as(
 ) -> core::result::Result<(), Why> {
     // Without `..`, as whoever adds a field has to see to it here.
     let GroupInode {
-        mode,
-        user,
-        group,
-        accessed,
-        modified,
-        changed,
+        own: left,
         attributes,
     } = left;
-    let times = [accessed, modified, changed].map(time_again);
-    own.go_on_as(*mode, *user, *group, times);
+    own.go_on_as(left);
     let mut new = Xattrs::new();
     for Attribute { name, value } in attributes {
         let set = new.set(&name.0, &value.0, 0);
