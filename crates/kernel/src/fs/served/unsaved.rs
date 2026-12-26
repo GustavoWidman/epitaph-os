@@ -7,7 +7,7 @@ use core::{
 };
 
 use abi::Errno;
-use fuse::spans;
+use vfs::spans;
 
 use super::{
     file::{let_go_if_clean, Served},

@@ -8,8 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{mem, ops::Range, sync::atomic::Ordering};
 
 use abi::Errno;
-use fuse::spans;
-use vfs::{Inode, Page, PageSet, WriteErrors, PAGE_SIZE};
+use vfs::{spans, Inode, Page, PageSet, WriteErrors, PAGE_SIZE};
 
 use super::{
     data::{Data, State, DIRTY, PAGE, WRITING},

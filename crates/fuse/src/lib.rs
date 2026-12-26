@@ -19,7 +19,6 @@ pub mod options;
 pub mod proto;
 pub mod queue;
 pub mod request;
-pub mod spans;
 
 #[cfg(test)]
 mod noise;
