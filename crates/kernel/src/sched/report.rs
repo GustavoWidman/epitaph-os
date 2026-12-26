@@ -94,6 +94,7 @@ pub(crate) fn write(out: &mut dyn Write) -> fmt::Result {
 }
 
 fn write_cpu(out: &mut dyn Write, cpu: &PerCpu) -> fmt::Result {
+    super::probe::write(out, cpu)?;
     let Some(sched) = cpu.sched.lock_patiently() else {
         return writeln!(out, "Epitaph cpu {}: its scheduler is locked", cpu.id);
     };
@@ -107,7 +108,26 @@ fn write_cpu(out: &mut dyn Write, cpu: &PerCpu) -> fmt::Result {
         current.id().as_u64(),
         sched.queue.len() + sched.realtime.len(),
         sched.sleepers.len(),
-    )
+    )?;
+    let now = time::now().as_nanos() as i64;
+    writeln!(
+        out,
+        "Epitaph probe cpu {} is armed in {} us",
+        cpu.id,
+        sched.armed.as_nanos().cast_signed().saturating_sub(now) / 1000,
+    )?;
+    let out = core::cell::RefCell::new(out);
+    sched.queue.find(|task| {
+        let since = (now - task.queued.since() as i64) / 1000;
+        let _ = writeln!(
+            out.borrow_mut(),
+            "Epitaph probe cpu {} has task {} wait for {since} us",
+            cpu.id,
+            task.id().as_u64()
+        );
+        false
+    });
+    Ok(())
 }
 
 fn write_task(out: &mut dyn Write, task: &Task) -> fmt::Result {

@@ -145,7 +145,11 @@ impl Drop for HeldKicks {
 fn send_kicks(mut cpus: u64) {
     while cpus != 0 {
         let cpu = percpu::get(cpus.trailing_zeros() as usize);
-        CurrentArch::send_kick(cpu.expect("a CPU to kick is up").hardware_id);
+        let cpu = cpu.expect("a CPU to kick is up");
+        sched::probe::SPOTS[cpu.id]
+            .asked
+            .store(sched::probe::now(), Ordering::Relaxed);
+        CurrentArch::send_kick(cpu.hardware_id);
         cpus &= cpus - 1;
     }
 }
@@ -154,11 +158,17 @@ fn send_kicks(mut cpus: u64) {
 /// on the watch for word from others. With [`HeldKicks`] it goes out later.
 pub fn kick(cpu: &PerCpu) {
     let me = percpu::this();
-    if cpu.id == me.id || cpu.idle.tell() {
+    if cpu.id == me.id {
+        return;
+    }
+    let probe = &sched::probe::SPOTS[cpu.id];
+    if cpu.idle.tell() {
+        probe.told.store(sched::probe::now(), Ordering::Relaxed);
         return;
     }
     let Kicks { held, waiting } = &me.kicks;
     if held.load(Ordering::Relaxed) == 0 {
+        probe.asked.store(sched::probe::now(), Ordering::Relaxed);
         CurrentArch::send_kick(cpu.hardware_id);
     } else {
         let others = waiting.load(Ordering::Relaxed);

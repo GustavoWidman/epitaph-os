@@ -24,7 +24,7 @@ use core::{
 
 use ::sched::{Account, Gate, Spell};
 
-use super::{on_kick, policy, pressure, schedule, steal, stolen_time, IDLE};
+use super::{on_kick, policy, pressure, probe, schedule, steal, stolen_time, IDLE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     mm::tlb,
@@ -209,26 +209,32 @@ pub fn idle() -> ! {
     let cpu = percpu::this();
     loop {
         CurrentArch::cpu().disable_interrupts();
+        probe::at(probe::LOOKS);
         if find_work(cpu) {
+            probe::at(probe::RUNS);
             schedule();
             continue;
         }
         unclaim(cpu);
         let timer = cpu.sched.lock().armed;
+        probe::at(probe::WATCHES);
         if cpu.idle.watch(timer) {
             on_kick();
             continue;
         }
         // A CPU that queued a task and did not find this one on the list yet
         // tells nobody of it.
-        percpu::all().for_each(|cpu| cpu.sched.pass());
+        probe::pass_all();
+        probe::at(probe::LOOKS);
         if find_work(cpu) {
+            probe::at(probe::RUNS);
             schedule();
         } else {
             // Only now, as a short wait for work is no reason to load a root
             // twice. An interrupt that came since is taken by the halt.
             tlb::rest();
             let timer = cpu.sched.lock().armed;
+            probe::at(probe::HALTS);
             cpu.idle.halt(timer);
             #[cfg(feature = "ktest")]
             if time::now() < timer && !cpu.sched.lock().waits() {

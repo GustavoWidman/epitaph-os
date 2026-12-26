@@ -223,6 +223,10 @@ impl Queued {
         }
     }
 
+    pub(super) fn since(&self) -> u64 {
+        self.since.load(Ordering::Relaxed)
+    }
+
     /// The task waits from `now`, unless it waits already: a move to
     /// another CPU's queue does not start its wait again.
     pub(super) fn wait(&self, now: Instant) {

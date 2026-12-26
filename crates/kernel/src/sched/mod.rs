@@ -26,6 +26,7 @@ pub mod load;
 pub mod locks;
 mod policy;
 pub mod pressure;
+pub(crate) mod probe;
 pub(crate) mod report;
 pub(crate) mod stolen_time;
 mod task;
@@ -880,6 +881,9 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         sched.slice_end = None;
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
+    if sched.armed != Instant::NEVER && sched.armed <= now {
+        probe::timer_came(sched.armed.as_nanos());
+    }
     sched.armed = Instant::NEVER;
     let balances = ticked && sched.ticks.is_multiple_of(BALANCE_TICKS);
     let_go(sched);
@@ -895,6 +899,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
 /// that may have filled, and moves the current task on if it may no longer
 /// run here.
 pub(crate) fn on_kick() {
+    probe::here().kick.store(probe::now(), Ordering::Relaxed);
     percpu::this().idle.tell();
     tlb::poll();
     crate::mm::drain_if_asked();

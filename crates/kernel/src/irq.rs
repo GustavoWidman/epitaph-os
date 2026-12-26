@@ -194,6 +194,11 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
     let interrupt = profile::ON.then(|| Interrupt::enter(from));
     let cpu = percpu::this();
     cpu.served.enter(cpu.timing.interrupt());
+    let probe = crate::sched::probe::here();
+    probe.interrupt.store(
+        crate::sched::probe::now(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     // SAFETY: an interrupt masks the others and none is served yet, so the
     // stack is free.
     unsafe { switch_stack(&mut handle) };

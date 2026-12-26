@@ -5,6 +5,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
+    fmt::Write,
     hint::spin_loop,
     ptr,
     sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -703,6 +704,117 @@ fn end_without_memory() -> TestResult {
     join.wait(1)
 }
 
+/// What a CPU did in [`splits`], in nanoseconds since the boot.
+#[derive(Default)]
+struct Took {
+    spawned: AtomicU64,
+    began: AtomicU64,
+    ended: AtomicU64,
+    rounds: AtomicU64,
+    /// The longest time from one round to the next, and when that ended.
+    gap: AtomicU64,
+    gap_end: AtomicU64,
+    /// All the times above a tenth of a millisecond, and how many.
+    gaps: AtomicU64,
+    gap_count: AtomicU64,
+    stolen: AtomicU64,
+}
+
+/// CPUs get in each other's way until a lock is split.
+fn splits(round: u32) -> TestResult {
+    let online = percpu::online();
+    if online.len() < 2 {
+        return Ok(());
+    }
+    sched::probe::begin();
+    let lock = Arc::new(SplitLock::<(u64, u64), AtomicU64>::new((0, 0)));
+    let took: Arc<Vec<Took>> = Arc::new((0..64).map(|_| Took::default()).collect());
+    let has_told = Arc::new(AtomicBool::new(false));
+    let now = || time::now().as_nanos();
+    let start = now();
+    let join = Join::new();
+    for cpu in online.iter() {
+        let (lock, took, has_told) = (lock.clone(), took.clone(), has_told.clone());
+        took[cpu].spawned.store(now(), Ordering::Relaxed);
+        join.spawn_on(only(cpu), move || {
+            let mine = &took[cpu];
+            let stolen = sched::probe::stolen(cpu);
+            let mut last = now();
+            mine.began.store(last, Ordering::Relaxed);
+            let is_split = spin_until(|| {
+                let held = lock.lock();
+                (0..100).for_each(|_| spin_loop());
+                drop(held);
+                let is_split = lock.share().is_some();
+                let at = now();
+                let gap = at - last;
+                last = at;
+                mine.rounds.fetch_add(1, Ordering::Relaxed);
+                if gap > mine.gap.load(Ordering::Relaxed) {
+                    mine.gap.store(gap, Ordering::Relaxed);
+                    mine.gap_end.store(at, Ordering::Relaxed);
+                }
+                if gap > 100_000 {
+                    mine.gaps.fetch_add(gap, Ordering::Relaxed);
+                    mine.gap_count.fetch_add(1, Ordering::Relaxed);
+                }
+                is_split
+            });
+            mine.ended.store(now(), Ordering::Relaxed);
+            let stolen = sched::probe::stolen(cpu) - stolen;
+            mine.stolen.store(stolen, Ordering::Relaxed);
+            if !is_split && !has_told.swap(true, Ordering::SeqCst) {
+                console::with_output(|out| {
+                    writeln!(
+                        out,
+                        "Epitaph probe: split round {round}, cpu {cpu} gave up, {} waits",
+                        lock.waits()
+                    )?;
+                    write_took(out, &took, start)?;
+                    sched::report::write(out)
+                });
+            }
+            Ok(())
+        })?;
+    }
+    join.wait(online.len())?;
+    if !has_told.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    console::with_output(|out| {
+        writeln!(
+            out,
+            "Epitaph probe: split round {round}, all ended, {} waits",
+            lock.waits()
+        )?;
+        write_took(out, &took, start)
+    });
+    Err("CPUs waited and the lock was not split")
+}
+
+fn write_took(out: &mut dyn Write, took: &[Took], start: u64) -> core::fmt::Result {
+    let since = |at: &AtomicU64| (at.load(Ordering::Relaxed) as i64 - start as i64) / 1000;
+    let us = |time: &AtomicU64| time.load(Ordering::Relaxed) / 1000;
+    for cpu in percpu::online().iter() {
+        let took = &took[cpu];
+        writeln!(
+            out,
+            "Epitaph probe split cpu {cpu}: spawned {} us, began {} us, ended {} us, {} rounds, \
+             longest gap {} us until {} us, {} gaps of {} us, stolen {} us",
+            since(&took.spawned),
+            since(&took.began),
+            since(&took.ended),
+            took.rounds.load(Ordering::Relaxed),
+            us(&took.gap),
+            since(&took.gap_end),
+            took.gap_count.load(Ordering::Relaxed),
+            us(&took.gaps),
+            us(&took.stolen),
+        )?;
+    }
+    Ok(())
+}
+
 /// CPUs that share a lock never see what one that has it alone is in the
 /// middle of, and it finds what each of them noted.
 fn split_lock() -> TestResult {
@@ -710,22 +822,26 @@ fn split_lock() -> TestResult {
     let lock = Arc::new(SplitLock::<(u64, u64), AtomicU64>::new((0, 0)));
     check(lock.share().is_none(), "a lock nobody waited for is split")?;
     let online = percpu::online();
-    let join = Join::new();
-    // CPUs get in each other's way until the lock is split.
-    for cpu in online.iter().filter(|_| online.len() > 1) {
-        let lock = lock.clone();
-        join.spawn_on(only(cpu), move || {
-            let is_split = spin_until(|| {
-                let held = lock.lock();
-                (0..100).for_each(|_| spin_loop());
-                drop(held);
-                lock.share().is_some()
-            });
-            check(is_split, "CPUs waited and the lock was not split")
-        })?;
+    for round in 0..500 {
+        splits(round)?;
     }
     if online.len() > 1 {
-        join.wait(online.len())?;
+        while lock.share().is_none() {
+            let join = Join::new();
+            for cpu in online.iter() {
+                let lock = lock.clone();
+                join.spawn_on(only(cpu), move || {
+                    spin_until(|| {
+                        let held = lock.lock();
+                        (0..100).for_each(|_| spin_loop());
+                        drop(held);
+                        lock.share().is_some()
+                    });
+                    Ok(())
+                })?;
+            }
+            join.wait(online.len())?;
+        }
     }
 
     let join = Join::new();
@@ -1191,7 +1307,19 @@ fn arms_beside_a_change(
             return (false, false);
         }
         start();
+        let began = time::now();
         if !comes_within(limit, is_armed) {
+            if limit > Duration::from_millis(100) {
+                console::with_output(|out| {
+                    let took = time::now().saturating_duration_since(began);
+                    writeln!(
+                        out,
+                        "Epitaph probe: no watch on cpu {} in {took:?}",
+                        percpu::this().id
+                    )?;
+                    sched::report::write(out)
+                });
+            }
             return (false, false);
         }
         (true, comes_within(TIME_TO_GO_ON, went_on))
@@ -1208,7 +1336,10 @@ fn sampler_waits() -> TestResult {
     let first = percpu::this().id;
     let join = Join::new();
     join.spawn_on(only(first), || {
-        clock_waits()?;
+        for _ in 0..5 {
+            sched::probe::begin();
+            clock_waits()?;
+        }
         trigger_waits()
     })?;
     join.wait(1)

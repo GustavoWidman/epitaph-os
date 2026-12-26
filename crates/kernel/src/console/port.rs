@@ -147,6 +147,16 @@ pub(crate) mod tap {
         super::serve();
     }
 
+    pub(crate) fn state() -> [u8; 5] {
+        [
+            super::SENDER.load(Ordering::Relaxed),
+            super::AWAITED.load(Ordering::Relaxed),
+            super::ASKED.load(Ordering::Relaxed).into(),
+            super::TIMER.load(Ordering::Relaxed),
+            super::QUEUE.is_empty().into(),
+        ]
+    }
+
     /// Whether nothing waits that may be sent.
     pub(crate) fn is_empty() -> bool {
         super::QUEUE.is_empty()

@@ -4,6 +4,7 @@ use core::{
     hint::spin_loop,
     mem::{self, ManuallyDrop},
     ops::{Deref, DerefMut},
+    ptr,
     sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
@@ -85,6 +86,7 @@ impl<T> IrqSpinLock<T> {
     pub fn pass(&self) {
         fence(Ordering::SeqCst);
         while self.raw.is_held() {
+            crate::sched::probe::waits_for(ptr::from_ref(self).addr());
             relax();
         }
     }
@@ -92,7 +94,10 @@ impl<T> IrqSpinLock<T> {
     #[inline(always)]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
-        self.raw.take(relax);
+        self.raw.take(|| {
+            crate::sched::probe::waits_for(ptr::from_ref(self).addr());
+            relax();
+        });
         IrqSpinLockGuard {
             lock: self,
             interrupts_enabled,
@@ -297,6 +302,10 @@ impl<T, P: Default> SplitLock<T, P> {
             parts: Once::new(),
             value: UnsafeCell::new(value),
         }
+    }
+
+    pub fn waits(&self) -> u32 {
+        self.waits.load(Ordering::Relaxed)
     }
 
     /// Takes the lock alone.

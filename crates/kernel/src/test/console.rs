@@ -1,6 +1,6 @@
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -271,15 +271,74 @@ fn interrupted_holder() -> TestResult {
 /// An interrupt and a report do without the port if another CPU holds it for
 /// good.
 fn hung_holder() -> TestResult {
+    static STAGE: AtomicU32 = AtomicU32::new(0);
+    static ENDED: AtomicBool = AtomicBool::new(false);
+    let online = percpu::online();
+    if online.len() < 3 {
+        return Ok(());
+    }
+    // Those that hang are the first two, wherever this thread goes.
+    let watchers = online.len() - 2;
+    let join: Arc<Join> = Join::new();
+    for cpu in online.iter().skip(2) {
+        join.spawn_on(CpuSet(1 << cpu), || {
+            let (mut seen, mut since, mut told) = (0, time::now(), 0);
+            while !ENDED.load(Ordering::Acquire) {
+                sched::sleep(Duration::from_millis(100));
+                let stage = STAGE.load(Ordering::Relaxed);
+                if stage != seen {
+                    (seen, since, told) = (stage, time::now(), 0);
+                }
+                if time::now().saturating_duration_since(since) > Duration::from_secs(3) && told < 2
+                {
+                    (since, told) = (time::now(), told + 1);
+                    console::with_output(|out| {
+                        let (round, stage, port) = (stage / 10, stage % 10, tap::state());
+                        writeln!(
+                            out,
+                            "Epitaph probe: hung round {round} stage {stage}, port {port:?}"
+                        )?;
+                        sched::report::write(out)
+                    });
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let mut result = Ok(());
+    for round in 0..40 {
+        STAGE.store(round * 10, Ordering::Relaxed);
+        result = sent_since(tap::count()).and_then(|_| hang_once(&STAGE));
+        if result.is_err() {
+            console::with_output(|out| {
+                writeln!(
+                    out,
+                    "Epitaph probe: hung round {round} failed, port {:?}",
+                    tap::state()
+                )
+            });
+            break;
+        }
+    }
+    ENDED.store(true, Ordering::Release);
+    join.wait(watchers)?;
+    result
+}
+
+fn hang_once(stage: &AtomicU32) -> TestResult {
+    let next = || stage.fetch_add(1, Ordering::Relaxed);
     static HOLDS: AtomicBool = AtomicBool::new(false);
     static DONE: AtomicBool = AtomicBool::new(false);
     let me = percpu::this().id;
     let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
         return Ok(());
     };
+    HOLDS.store(false, Ordering::SeqCst);
+    DONE.store(false, Ordering::SeqCst);
     let join: Arc<Join> = Join::new();
     without_interrupts(|| {
         let start = tap::count();
+        next();
         write("program");
         say("kernel");
         join.spawn_on(CpuSet(1 << other), || {
@@ -293,11 +352,16 @@ fn hung_holder() -> TestResult {
         while !HOLDS.load(Ordering::Acquire) {
             sched::yield_now();
         }
+        next();
         tap::interrupt();
+        next();
         console::with_output(|out| writeln!(out, "{MARK}report"));
+        next();
         let lines = lines_since(start);
         DONE.store(true, Ordering::Release);
+        next();
         join.wait(1)?;
+        next();
         check(
             lines == ["program", "kernel", "report"],
             "a hung CPU kept a report or what came before it",
