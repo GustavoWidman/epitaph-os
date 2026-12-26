@@ -47,6 +47,7 @@ mod mounts;
 mod namespaces;
 mod requests;
 mod seccomp;
+mod terminals;
 mod tmpfs;
 
 pub use autofs::*;
@@ -59,6 +60,7 @@ pub use mounts::*;
 pub use namespaces::*;
 pub use requests::*;
 pub use seccomp::*;
+pub use terminals::*;
 pub use tmpfs::*;
 
 macro_rules! sections {
@@ -124,6 +126,7 @@ sections! {
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
     6 Terminal "terminal" version 2,
+    22 PseudoTerminal "pseudo-terminal" version 1,
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
@@ -140,7 +143,7 @@ sections! {
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
     82 TrackedConnections "tracked connections" version 1,
-    7 File "file" version 15,
+    7 File "file" version 16,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
@@ -156,6 +159,7 @@ sections! {
     51 LogReader "reader of the log" version 1,
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 1,
+    31 Devpts "devpts" version 1,
     9 Process "process" version 5,
     107 CallFilter "seccomp filter" version 1,
     111 CallLimits "limits of calls" version 1,
@@ -759,12 +763,14 @@ fields! {
         pub to: To,
     }
 
-    /// A terminal, on a serial line.
+    /// A terminal that programs have open.
     pub struct Line {
         pub node: Node,
         pub terminal: u32,
         /// It goes on after a hangup, as one of `/dev/console` does.
         pub outlives_hangup: bool,
+        /// The terminal hung up since it was opened.
+        pub is_hung_up: bool,
     }
 
     /// An end of a pipe. The flags of the file say which.
@@ -1287,6 +1293,7 @@ choices! {
         /// gone.
         7 => PidFd(u64),
         8 => Unix(u32),
+        9 => Master(Master),
         16 => TcpSocket(u32),
         17 => UdpSocket(u32),
         18 => RawSocket(u32),

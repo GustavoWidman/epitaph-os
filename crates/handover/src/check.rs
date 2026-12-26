@@ -36,6 +36,7 @@ mod raw;
 mod requests;
 mod routes;
 mod seccomp;
+mod terminals;
 mod tmpfs;
 mod tun;
 mod udp;
@@ -96,6 +97,7 @@ impl Record {
         requests::check(self)?;
         log::check(self)?;
         autofs::check(self)?;
+        terminals::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
         udp::check(self)?;
@@ -151,6 +153,7 @@ impl Record {
             && self.bpf_programs.is_empty()
             && self.group_programs.is_empty()
             && self.terminals.is_empty()
+            && self.pseudo_terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
             && self.timerfds.is_empty()
@@ -188,6 +191,7 @@ impl Record {
         each(&self.runs, |runs| self.check_runs(runs))?;
         self.check_filesystems()?;
         autofs::check(self)?;
+        terminals::check(self)?;
         self.check_frames(take)
     }
 
@@ -244,6 +248,7 @@ impl Record {
         })?;
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.node.place),
+            To::Master(master) => is_there(&master.node.place),
             To::Node(node) => is_there(&node.place),
             To::Written(written) => is_there(&written.node.place),
             To::Fifo(fifo) => is_there(&fifo.node.place),

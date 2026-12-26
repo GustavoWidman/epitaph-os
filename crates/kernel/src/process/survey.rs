@@ -38,7 +38,7 @@ use crate::{
     sched::reschedule_if_needed,
     signalfd::SignalFd,
     syscall::bpf,
-    terminal::{job, TerminalFile},
+    terminal::{job, pty::MasterFile, TerminalFile},
     timerfd::TimerFd,
     unix::{self, record::Reached},
 };
@@ -215,8 +215,8 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         process.times_the_gone(),
         "it has a timer on the CPU time of something that is gone",
     );
-    let is_elsewhere = job::of(process).is_some_and(|terminal| !terminal.is_on_line());
-    lines.add_if(is_elsewhere, "its terminal is not a serial line");
+    let is_virtual = job::of(process).is_some_and(|terminal| terminal.is_virtual());
+    lines.add_if(is_virtual, "its terminal is a virtual one");
 }
 
 fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
@@ -473,13 +473,9 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         return Some("was opened by somebody that the next kernel does not know".into());
     }
     if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
-        let why = match on_terminal.terminal().is_on_line() {
-            false => Some("is on a terminal that is no serial line"),
-            true => on_terminal
-                .hung_up()
-                .then_some("is of a terminal that hung up"),
-        };
-        return why.map(String::from);
+        if on_terminal.terminal().is_virtual() {
+            return Some("is on a virtual terminal".into());
+        }
     }
     if let Some(inotify) = file.ops_as::<Inotify>() {
         return inotify.why_not_left();
@@ -521,7 +517,10 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     }
     let has_ops = || {
         let rdev = file.path().map(|path| path.metadata().rdev);
-        file.is_ops::<TunFile>() || rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
+        file.is_ops::<TerminalFile>()
+            || file.is_ops::<MasterFile>()
+            || file.is_ops::<TunFile>()
+            || rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {
         Some(path)

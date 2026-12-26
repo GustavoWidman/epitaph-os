@@ -7,7 +7,7 @@ use core::ops::Range;
 use crate::{
     parts::{
         AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, MemoryNode,
-        NexthopWay, Object, Owner, RouteWay, Run, RunMarks, INSTRUCTION_BYTES,
+        NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Record, PAGE_SIZE,
@@ -91,6 +91,10 @@ pub struct Costs {
     pub namespace: u64,
     /// What a thread sees the system through.
     pub view: u64,
+    /// A pseudo-terminal, without what is typed there and what it says.
+    pub terminal: u64,
+    /// A line that was typed there, without its bytes.
+    pub line: u64,
     /// A signal that waits.
     pub signal: u64,
     /// Pages in a row of a file, or that several address spaces have.
@@ -363,6 +367,19 @@ impl Record {
             let extents = own.users.iter().chain(&own.groups).map(Vec::len);
             costs.user_namespace + extents.sum::<usize>() as u64 * costs.extent
         });
+        let typed = self.terminals.iter().map(|own| match &own.input {
+            Typed::Lines(own) => {
+                let lines = own.lines.iter().map(|line| line.0.len());
+                lines.sum::<usize>() + own.editing.0.len()
+            }
+            Typed::Raw(bytes) => bytes.0.len(),
+        });
+        let lines = self.terminals.iter().map(|own| match &own.input {
+            Typed::Lines(own) => own.lines.len(),
+            Typed::Raw(_) => 0,
+        });
+        let said = self.pseudo_terminals.iter().map(|own| own.output.0.len());
+        let in_terminals = typed.chain(said).sum::<usize>() as u64;
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
@@ -398,7 +415,9 @@ impl Record {
             + namespaces.sum::<u64>()
             + self.namespaces.len() as u64 * costs.namespace
             + self.views.len() as u64 * costs.view
-            + unread.sum::<u64>() * costs.byte
+            + self.pseudo_terminals.len() as u64 * costs.terminal
+            + lines.sum::<usize>() as u64 * costs.line
+            + (unread.sum::<u64>() + in_terminals) * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
             + payers as u64 * costs.payer
@@ -539,6 +558,8 @@ impl Costs {
             extent: 0,
             namespace: 0,
             view: 0,
+            terminal: 0,
+            line: 0,
             signal: 0,
             run: 0,
             shared_page: 0,
@@ -613,6 +634,12 @@ mod tests {
             key.description.0.clear();
             key.payload.0.clear();
         }
+        for terminal in &mut record.terminals {
+            terminal.input = Typed::Raw(Default::default());
+        }
+        for own in &mut record.pseudo_terminals {
+            own.output.0.clear();
+        }
         record
     }
 
@@ -657,6 +684,13 @@ mod tests {
         assert_eq!(count(|costs| costs.call_instruction = 1), 3);
         assert_eq!(count(|costs| costs.limits = 1), 3);
         assert_eq!(count(|costs| costs.limit = 1), 3);
+        // `yes`, an end of file and `half` twice, `raw`, and `login: `.
+        named.terminals = crate::tests::sample::x86().terminals;
+        named.pseudo_terminals = crate::tests::sample::x86().pseudo_terminals;
+        assert_eq!(more(&named), 30 + 11 + 36 + 2 * 8 + 3 + 7);
+        assert_eq!(count(|costs| costs.terminal = 1), 2);
+        let lines = named.bytes_to_go_on(&Costs::of(|costs| costs.line = 1));
+        assert_eq!(lines, 2 * 2);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
         assert_eq!(count(|costs| costs.namespace = 1), 2);

@@ -13,6 +13,7 @@ mod reading;
 mod requests;
 mod settings;
 mod sockets;
+mod terminals;
 mod tuns;
 mod watches;
 
@@ -115,6 +116,7 @@ pub(super) const TESTS: &[Test] = &[
         files::drivers_find_devices_meanwhile,
     ),
     ("no_memory_for_registers", process::no_memory_for_registers),
+    ("terminals_come_back", terminals::terminals_come_back),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),

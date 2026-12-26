@@ -13,7 +13,7 @@ pub const LIMIT: usize = 4 * crate::OUTPUT_CAPACITY;
 /// waiting for the UART.
 #[derive(Debug, Default)]
 pub(crate) struct Output {
-    queue: VecDeque<u8>,
+    pub(crate) queue: VecDeque<u8>,
     /// What a line with a queue of its own took and has yet to send.
     pub(crate) on_line: usize,
     /// The terminal cursor column the queued bytes leave behind, for erasing tabs.

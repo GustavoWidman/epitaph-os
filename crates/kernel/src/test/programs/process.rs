@@ -821,6 +821,7 @@ fn in_order(record: &Record) -> Record {
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
             To::Line(_)
+            | To::Master(_)
             | To::Signals(_)
             | To::PidFd(_)
             | To::Node(_)
@@ -893,6 +894,7 @@ fn in_order(record: &Record) -> Record {
             To::Node(node) => credentials.put(&mut node.opener),
             To::Written(written) => credentials.put(&mut written.node.opener),
             To::Line(line) => credentials.put(&mut line.node.opener),
+            To::Master(master) => credentials.put(&mut master.node.opener),
             To::Fifo(fifo) => credentials.put(&mut fifo.node.opener),
             To::Namespace(own) => credentials.put(&mut own.opener),
             _ => {}
@@ -991,6 +993,7 @@ fn by_name(record: &Record) -> Record {
         .iter_mut()
         .filter_map(|file| match &mut file.to {
             To::Line(line) => Some(&mut line.node.place),
+            To::Master(master) => Some(&mut master.node.place),
             To::Node(node) => Some(&mut node.place),
             To::Written(written) => Some(&mut written.node.place),
             To::Fifo(fifo) => Some(&mut fifo.node.place),

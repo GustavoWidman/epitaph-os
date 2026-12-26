@@ -561,23 +561,57 @@ fn terminal() -> Terminal {
     }
 }
 
+/// One with both ends, and one without a master.
+fn pseudo_terminals() -> Vec<PseudoTerminal> {
+    let own = |terminal, index, node, news, output| PseudoTerminal {
+        terminal,
+        filesystem: 8,
+        index,
+        node,
+        is_locked: index == 0,
+        has_packets: news != 0,
+        news,
+        is_left: false,
+        output: bytes(output),
+        column: output.len() as u32,
+    };
+    vec![
+        own(2, 0x103, Some(owned(0o620)), 0x44, b"login: "),
+        own(3, 0, None, 0, b""),
+    ]
+}
+
 /// One of each, the terminal a second time, a file on the disk that no table has,
 /// an instance of `inotify`, and a file of `proc` that is half read.
 fn files() -> Vec<File> {
+    let opened = |opener| Node {
+        place: Place { mount: 0, file: 9 },
+        position: 0,
+        listed: bytes(b""),
+        opener,
+        rights: 0x3fff,
+        is_writer: false,
+        is_unheard: false,
+        errors: [0, 0],
+    };
+    let on = |terminal, is_hung_up| {
+        To::Line(Line {
+            node: opened(1),
+            terminal,
+            outlives_hangup: false,
+            is_hung_up,
+        })
+    };
+    let master = Master {
+        node: opened(1),
+        terminal: 2,
+    };
     let line = |outlives_hangup: bool| {
         To::Line(Line {
-            node: Node {
-                place: Place { mount: 0, file: 9 },
-                position: 0,
-                listed: bytes(b""),
-                opener: u32::from(!outlives_hangup),
-                rights: 0x3fff,
-                is_writer: false,
-                is_unheard: false,
-                errors: [0, 0],
-            },
+            node: opened(u32::from(!outlives_hangup)),
             terminal: 1,
             outlives_hangup,
+            is_hung_up: false,
         })
     };
     let end = |pipe, alone_since| To::Pipe(End { pipe, alone_since });
@@ -683,6 +717,10 @@ fn files() -> Vec<File> {
         (0o100_000, None, namespace(0x400_0000, 1)),
         (0o100_000, None, namespace(0x1000_0000, 2)),
         (0o100_000, None, namespace(0x4000_0000, INITIAL)),
+        (0o2, None, To::Master(master)),
+        (0o2, None, on(2, false)),
+        (0o2, None, on(2, true)),
+        (0o2, None, on(3, true)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -2199,7 +2237,23 @@ fn machine_and_program() -> Record {
         bpf_programs: bpf_programs(),
         group_programs: group_programs(),
         payers: payers(),
-        terminals: vec![terminal()],
+        terminals: vec![
+            terminal(),
+            Terminal {
+                number: 2,
+                device: 0x10_8803,
+                input: Typed::Raw(bytes(b"raw")),
+                ..terminal()
+            },
+            Terminal {
+                number: 3,
+                device: 0x8800,
+                session: 0,
+                foreground: 0,
+                ..terminal()
+            },
+        ],
+        pseudo_terminals: pseudo_terminals(),
         pipes: vec![pipe(1, 5), pipe(3, 0), pipe(4, 0)],
         eventfds: vec![EventFd {
             number: 1,
@@ -2308,6 +2362,12 @@ fn machine_and_program() -> Record {
                 device: 0x1a,
                 options: bytes(b"gid=5"),
             },
+            KernelFilesystem {
+                number: 8,
+                kind: bytes(b"devpts"),
+                device: 0x1d,
+                options: bytes(b"mode=620,ptmxmode=666"),
+            },
         ],
         variable_files: vec![VariableFile {
             filesystem: 7,
@@ -2316,6 +2376,12 @@ fn machine_and_program() -> Record {
             user: 1000,
             group: 5,
             is_immutable: true,
+        }],
+        devpts: vec![Devpts {
+            filesystem: 8,
+            root: owned(0o755),
+            ptmx: owned(0o666),
+            has_reserve: true,
         }],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),

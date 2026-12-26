@@ -132,9 +132,14 @@ impl<'a> Leaving<'a> {
         })
     }
 
+    /// How the record has `filesystem`, whether or not it is mounted.
+    pub fn known(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<Known, Why> {
+        (self.know)(filesystem, false)
+    }
+
     /// The number of `filesystem`, if the next kernel finds its files by theirs.
     pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
-        let known = (self.know)(filesystem, false)?;
+        let known = self.known(filesystem)?;
         match known.keeps_numbers {
             true => Ok(known.number),
             false => Err(Why::Value(MADE)),

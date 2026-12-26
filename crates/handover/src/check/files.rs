@@ -116,6 +116,9 @@ fn check_file(record: &Record, file: &File) -> Checked {
         check_notice(record, notice)?;
     }
     match &file.to {
+        To::Line(line) if line.is_hung_up && line.outlives_hangup => {
+            Err("a hangup of a file that outlives them")
+        }
         To::Line(line) => {
             exists(
                 &record.terminals,
@@ -125,6 +128,8 @@ fn check_file(record: &Record, file: &File) -> Checked {
             )?;
             check_node(record, &line.node)
         }
+        // Its terminal is looked for with the others.
+        To::Master(master) => check_node(record, &master.node),
         To::Pipe(end) => check_end(record, end),
         To::Fifo(fifo) => {
             check_end(record, &fifo.end)?;
@@ -252,6 +257,7 @@ pub(super) fn is_node(record: &Record, number: u32) -> Checked {
     match file.to {
         To::Node(_) | To::Written(_) | To::Fifo(_) | To::Tun(_) => Ok(()),
         To::Line(_)
+        | To::Master(_)
         | To::Pipe(_)
         | To::EventFd(_)
         | To::TimerFd(_)
@@ -276,6 +282,7 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
     match &file.to {
         To::Watcher(watcher) => Ok(watcher),
         To::Line(_)
+        | To::Master(_)
         | To::Pipe(_)
         | To::EventFd(_)
         | To::TimerFd(_)
@@ -377,6 +384,7 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         To::Written(written) if !written.is_over && !own.text.0.is_empty() => Ok(()),
         To::Written(_) => Err("a text that is over"),
         To::Line(_)
+        | To::Master(_)
         | To::Pipe(_)
         | To::EventFd(_)
         | To::TimerFd(_)

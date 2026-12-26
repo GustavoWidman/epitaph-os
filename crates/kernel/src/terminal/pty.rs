@@ -6,6 +6,7 @@
 use alloc::sync::Arc;
 
 use abi::{Errno, FlushQueue, Ioctl, OpenFlags, PacketStatus, Signal};
+use handover::parts::PseudoTerminal;
 use tty::Tty;
 use vfs::{Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
 
@@ -92,15 +93,21 @@ fn instance(node: &Path) -> Result<(Path, Arc<DevPts>), Errno> {
 pub fn open_master(node: &Path) -> Result<MasterFile, Errno> {
     let (_, instance) = instance(node)?;
     let number = instance.number()?;
+    let terminal = arrived(number);
+    terminal.state.lock().ends.locked = true;
+    instance.add(terminal.dev(), &terminal);
+    Ok(MasterFile { terminal })
+}
+
+/// A new pseudo-terminal, or one of the last kernel before it
+/// [goes on](Terminal::go_on_with_master).
+pub fn arrived(number: Number) -> Arc<Terminal> {
     let dev = Dev::new(MAJOR, number.get());
     let master = Master {
         side: Side::new(),
         number,
     };
-    let terminal = Arc::new(Terminal::new(dev, Line::Pty(master), Tty::pseudo()));
-    terminal.state.lock().ends.locked = true;
-    instance.add(dev, &terminal);
-    Ok(MasterFile { terminal })
+    Arc::new(Terminal::new(dev, Line::Pty(master), Tty::pseudo()))
 }
 
 /// Opens the terminal at `node`, in a devpts.
@@ -114,7 +121,77 @@ pub struct MasterFile {
     terminal: Arc<Terminal>,
 }
 
+impl Terminal {
+    /// The number of its name, if it is a pseudo-terminal.
+    pub fn number(&self) -> Option<&Number> {
+        Some(&self.master()?.number)
+    }
+
+    /// What a pseudo-terminal has besides what [every terminal](Self::recorded)
+    /// has, in the form that the next kernel reads. It has the number
+    /// `terminal`, and its devpts the number `filesystem`. `None` for another
+    /// one.
+    pub fn recorded_with_master(
+        &self,
+        terminal: u32,
+        filesystem: u32,
+    ) -> Option<Result<PseudoTerminal, Errno>> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Master {
+            // Who waits there, which is nobody.
+            side: _,
+            number,
+        } = self.master()?;
+        let state = self.state.lock();
+        let Ends {
+            locked,
+            packet,
+            // It has no name then.
+            master_closed: _,
+            // The record has each.
+            files: _,
+            left,
+        } = state.ends;
+        Some(state.tty.recorded_for_master().map(|tty| PseudoTerminal {
+            terminal,
+            filesystem,
+            index: number.get(),
+            node: number.recorded(),
+            is_locked: locked,
+            has_packets: packet,
+            is_left: left,
+            ..tty
+        }))
+    }
+
+    /// Goes on as the pseudo-terminal that the last kernel recorded as `left`,
+    /// once the files on it are open. Says what is wrong with one that no
+    /// kernel records.
+    pub fn go_on_with_master(&self, left: &PseudoTerminal) -> Result<(), &'static str> {
+        self.change(|state, _| {
+            state.tty.go_on_for_master(left)?;
+            state.ends = Ends {
+                locked: left.is_locked,
+                packet: left.has_packets,
+                master_closed: left.node.is_none(),
+                files: state.ends.files,
+                left: left.is_left,
+            };
+            Ok(())
+        })
+    }
+}
+
 impl MasterFile {
+    /// That which a program had open under the last kernel.
+    pub fn arrived(terminal: Arc<Terminal>) -> Self {
+        Self { terminal }
+    }
+
+    pub fn terminal(&self) -> &Arc<Terminal> {
+        &self.terminal
+    }
+
     fn master(&self) -> &Master {
         self.terminal.master().expect("a master has one")
     }

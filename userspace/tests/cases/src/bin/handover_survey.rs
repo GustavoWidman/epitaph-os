@@ -245,17 +245,11 @@ fn look_at_mounts() {
         sees(place, "cgroup2", None);
     });
 
-    let (other, open) = (
-        "devpts with other owners or permissions",
-        "devpts with terminals",
-    );
     with_mount("devpts", 0, |place| {
         assert_eq!(place, TERMINALS);
         sees(place, "devpts", None);
-        for (path, usual) in [("/tmp/handover-devpts/ptmx", 0), (TERMINALS, 0o755)] {
+        for path in ["/tmp/handover-devpts/ptmx", TERMINALS] {
             in_first(|| mode(path, 0o711));
-            sees(place, "devpts", Some(other));
-            in_first(|| mode(path, usual));
             sees(place, "devpts", None);
         }
         let (here, there) = turns();
@@ -272,10 +266,9 @@ fn look_at_mounts() {
             0
         });
         here.take();
-        sees(place, "devpts", Some(open));
-        here.give();
-        sys::wait(pid);
         sees(place, "devpts", None);
+        here.give();
+        expect_success(pid, "with a terminal");
     });
 }
 
@@ -350,7 +343,7 @@ fn look_at_other_mounts() {
     for more in [
         None,
         None,
-        Some(own("devpts") + "devpts of another mount namespace"),
+        None,
         Some(own("autofs") + "an autofs of another mount namespace"),
     ] {
         here.take();
@@ -377,7 +370,8 @@ fn look_at_kept_namespaces() {
             must(unshare(flags), "new namespaces");
             if kind == "mnt" {
                 must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
-                must(mount("devpts", PLACE, "devpts", 0), "a devpts");
+                let options = format!("fd={},minproto=5,maxproto=5,direct", sys::pipe_pair().1);
+                must(mount_autofs(PLACE, &options), "an autofs");
             }
             send_files(&one, b".", &[&of_own(kind)]);
             0
@@ -408,7 +402,7 @@ fn look_at_kept_namespaces() {
     drop(net);
     let mounts = made(CLONE_NEWNS, "mnt");
     let in_the_way = [format!(
-        "{PLACE}, of type devpts, is devpts of another mount namespace"
+        "{PLACE}, of type autofs, is an autofs of another mount namespace"
     )];
     assert_eq!(told(&mounts), in_the_way);
     let [one, _other] = pair(SOCK_STREAM);
