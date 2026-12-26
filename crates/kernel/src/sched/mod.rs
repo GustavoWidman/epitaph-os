@@ -81,8 +81,12 @@ pub const SLICE: Duration = Duration::from_millis(4);
 const SHORT_SLICE: Duration = Duration::from_millis(1);
 /// How long an ordinary task runs at the least before another that wakes up
 /// takes its CPU, so that those who wake each other do not spend their time
-/// on switches.
-const GUARD: Duration = Duration::from_micros(500);
+/// on switches. One that is as far behind as this does not wait if the other
+/// computes: it is owed more than that one would have yet. But one that gives
+/// nobody anything to do, such as a program that only takes in what comes, has
+/// as much done if it gets that in larger pieces, so it waits every time but
+/// the first in as long as this.
+pub(crate) const GUARD: Duration = Duration::from_micros(500);
 
 /// How many ticks a busy CPU lets pass before it looks for work to take from
 /// a busier one.
@@ -531,12 +535,24 @@ pub fn interrupt(task: &Arc<Task>) {
     }
 }
 
+/// Notes that the caller gave others something to do: it woke a task, or sent
+/// a packet with something in it. What an interrupt does is no task's.
+#[inline]
+pub(crate) fn note_given() {
+    if !crate::irq::on_stack() {
+        with_current(Task::gives);
+    }
+}
+
 /// Does what [`wake`] says; reports whether the task was blocked.
 fn rouse(task: &Arc<Task>) -> bool {
     let roused = {
         let _kicks = smp::hold_kicks();
         rouse_locked(task)
     };
+    if roused {
+        note_given();
+    }
     pressure::tell();
     roused
 }
@@ -658,8 +674,10 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
 
 impl CpuSched {
     /// Queues the ordinary `task` on `cpu`, whose state this is and which runs
-    /// another one. If `task` is further behind, it goes first, though not
-    /// before the other has run for a while. Reports whether it goes first at
+    /// another one. If `task` is further behind, it goes first: at once if
+    /// that is by much, the other computes and [`Task::may_cut_in`] says so,
+    /// else when the other has run for a while. Threads that only pass messages
+    /// on would switch for each of them. Reports whether `task` goes first at
     /// once. The caller took the `moment` under the lock.
     fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>, moment: stolen_time::Moment) -> bool {
         // SAFETY: the current task stays the CPU's until it switches, for
@@ -667,11 +685,19 @@ impl CpuSched {
         let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
         let waits = task.scheduling().policy == Policy::Batch;
         self.charge(current, moment);
-        if !self.add_next_to(current, task) || waits {
+        let lag = self.add_next_to(current, &task);
+        if lag < 0 || waits {
             return false;
         }
         let due = self.began + GUARD;
-        if due <= moment.now {
+        let cuts_in = due > moment.now
+            && Duration::from_nanos(lag as u64) >= GUARD
+            && current.busy.load(Ordering::Relaxed)
+            && task.may_cut_in(moment.now, GUARD);
+        if cuts_in {
+            task.cut_in.store(moment.now.as_nanos(), Ordering::Relaxed);
+        }
+        if cuts_in || due <= moment.now {
             cpu.ask_to_switch();
             return true;
         }
@@ -1045,7 +1071,7 @@ fn switch(yields: bool) {
         }
     } else if !prev_idle {
         sched.leave(&prev).tell(&mut sched, now);
-        prev.busy.store(false, Ordering::Relaxed);
+        prev.ends_run();
         if prev_state == State::Blocked && prev.waits_for_io() {
             sched.wait_for_disk();
         }

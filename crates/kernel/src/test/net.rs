@@ -30,7 +30,11 @@ use net::{
 };
 use spin::Once;
 
-use super::{check, sched::Join, Test, TestResult};
+use super::{
+    check,
+    sched::{wake_beside_a_busy_thread, Join},
+    Test, TestResult,
+};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     inet::{
@@ -98,6 +102,7 @@ pub(super) const TESTS: &[Test] = &[
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
     ("card_leaves_with_segments", card_leaves_with_segments),
+    ("sender_goes_first", sender_goes_first),
     ("segments_leave_in_order", segments_leave_in_order),
     ("order_on_two_cpus", order_on_two_cpus),
     ("turn_of_a_task_is_bounded", turn_of_a_task_is_bounded),
@@ -2072,6 +2077,13 @@ fn segments_leave_in_order() -> TestResult {
     let (sent, _, in_order) = talk.peer.data();
     check(sent.len() > WINDOW, "the acknowledgment let nothing go")?;
     check(in_order, "a segment left before one built earlier")
+}
+
+/// A thread that sends something each time it wakes up does not wait for one
+/// that computes on its CPU, though it wakes nobody.
+fn sender_goes_first() -> TestResult {
+    let talk = Talk::new(Box::new(Peer::acknowledge))?;
+    wake_beside_a_busy_thread(move || talk.send(100))?.go_first()
 }
 
 /// One CPU writes while another brings acknowledgments.
