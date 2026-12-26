@@ -246,6 +246,8 @@ fn install(program: &str) {
 fn children() -> Vec<Child> {
     install(ON_DISK);
     let mut all = vec![
+        // Its changes come before others look at the directory.
+        with_variables(),
         child("in a directory that is gone", || {
             make("/run/gone/below");
             enter("/run/gone/below");
@@ -328,6 +330,66 @@ fn where_one_was() -> Child {
         let first = view();
         expect(first.0[1].is_err(), true, "it is gone");
         move || expect(view(), first, "a directory that is gone")
+    })
+}
+
+const IMMUTABLE: u32 = 0x10;
+
+/// What `ioctl` does with the marks of the file at `path`.
+fn marks(path: &str, request: u64, mut marks: u32) -> u32 {
+    let file = must(File::open(path), path);
+    let args = [file.as_raw_fd() as u64, request, &raw mut marks as u64];
+    must(call(Sys::ioctl, args), path);
+    marks
+}
+
+/// Changes the directory of the firmware's variables and three files there: one
+/// gets a mark that nobody may change it, one loses that, and one gets another
+/// owner.
+fn with_variables() -> Child {
+    const GET: u64 = 0x8008_6601;
+    const SET: u64 = 0x4008_6602;
+    const VARIABLES: &str = "/sys/firmware/efi/efivars";
+    let path = |name: OsString| format!("{VARIABLES}/{}", name.display());
+    let mut paths: Vec<String> = names(VARIABLES).into_iter().map(path).collect();
+    // The firmware of a virtual machine has some of each.
+    let mut take = |wanted: Option<u32>| {
+        let is_it = |path: &String| wanted.is_none_or(|wanted| marks(path, GET, 0) == wanted);
+        let at = paths.iter().position(is_it);
+        paths.swap_remove(at.unwrap_or_else(|| fail("too few variables")))
+    };
+    let [open, closed, other] = [Some(0), Some(IMMUTABLE), None].map(&mut take);
+    let last = marks(&other, GET, 0);
+    marks(&closed, SET, 0);
+    marks(&other, SET, 0);
+    for (path, mode) in [(&open[..], 0o600), (VARIABLES, 0o711)] {
+        must(
+            fs::set_permissions(path, Permissions::from_mode(mode)),
+            path,
+        );
+    }
+    must(
+        std::os::unix::fs::chown(&other, Some(7), Some(8)),
+        "another owner",
+    );
+    // Nobody may change them from there on.
+    marks(&open, SET, IMMUTABLE);
+    marks(&other, SET, last);
+    Child::new("with files of variables", move || {
+        move || {
+            let of = |path: &str| {
+                let found = must(fs::metadata(path), path);
+                (found.mode() & 0o7777, found.uid(), found.gid())
+            };
+            expect(of(VARIABLES), (0o711, 0, 5), "the directory");
+            for (path, own, wanted) in [
+                (&open, (0o600, 0, 5), IMMUTABLE),
+                (&closed, (0o644, 0, 5), 0),
+                (&other, (0o644, 7, 8), last),
+            ] {
+                expect((of(path), marks(path, GET, 0)), (own, wanted), path);
+            }
+        }
     })
 }
 
