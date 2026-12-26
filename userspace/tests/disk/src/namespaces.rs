@@ -1,24 +1,32 @@
 //! Has programs go on in namespaces of their own under one kernel after another:
-//! as somebody else in a user namespace, in one within another, and under names
-//! of the machine that nobody else sees. Each looks itself whether it may do what
-//! it could before and nothing else. The first process looks whether the kernel
-//! says the same of all of them, and starts the next one.
+//! as somebody else in a user namespace, in one within another, under names of
+//! the machine that nobody else sees, and among mounts of their own. Each looks
+//! itself whether it may do what it could before and nothing else. The first
+//! process looks whether the kernel says the same of all of them, and starts the
+//! next one.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{chown, MetadataExt};
-use std::sync::mpsc::{channel, Sender};
+use std::os::unix::fs::{chown, FileExt, MetadataExt};
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
 use cases::identity::{expect, isolated, must, PR_GET_DUMPABLE, PR_SET_DUMPABLE};
 use cases::keys::{add, ctl, data, join, one, two, GET_KEYRING_ID, LINK, SESSION, SETPERM, USER};
-use cases::namespaces::{get, listns, namespace, put, turns, unshare, CLONE_NEWUSER, CLONE_NEWUTS};
+use cases::namespaces::{
+    get, listns, mount_at, mounts_of, namespace, pivot_root, put, turns, unshare, CLONE_NEWNS,
+    CLONE_NEWUSER, CLONE_NEWUTS, MS_PRIVATE, MS_REC,
+};
 use cases::pty;
 use cases::raw::*;
+use cases::supervise::PATIENCE;
 use cases::sys::{self, Pid};
 use disk::next::{self, say, Next};
-use disk::stay::{self, compare, mount, Child, NODEV, NOEXEC, NOSUID};
+use disk::stay::{
+    self, compare, make, mount, unmount, Child, BIND, NODEV, NOEXEC, NOSUID, SHARED, SLAVE,
+};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -30,6 +38,9 @@ const NS_GET_OWNER_UID: u64 = 0xb704;
 const NAME: &str = "/proc/sys/kernel/hostname";
 const DOMAIN: &str = "/proc/sys/kernel/domainname";
 const AT_EMPTY_PATH: u64 = 0x1000;
+/// What the first process mounts goes from here to where children have a copy of
+/// it that takes part.
+const SHARED_PLACE: &str = "/shared";
 /// How an id without a name shows.
 const NOBODY: u32 = 65534;
 /// For `setresuid`: the id that there is.
@@ -45,6 +56,10 @@ fn main() -> ! {
     mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
     mount("proc", "/proc", "proc", bare, "");
     mount("tmpfs", "/tmp", "tmpfs", NOSUID | NODEV, "mode=1777");
+    make(SHARED_PLACE);
+    mount("shared", SHARED_PLACE, "tmpfs", 0, "");
+    mount("none", SHARED_PLACE, "", SHARED, "");
+    mount_for_all(0);
     let children = children();
     let mut last = youngest();
     for number in 1..=KERNELS {
@@ -58,6 +73,7 @@ fn main() -> ! {
         let youngest = youngest();
         expect(youngest > last, true, "a number that no other had");
         last = youngest;
+        mount_for_all(number);
         children.iter().for_each(Child::look);
         say(&format!("namespaces are kept under kernel {number}"));
     }
@@ -72,7 +88,9 @@ fn main() -> ! {
 
 fn children() -> Vec<Child> {
     let names = Child::new("with names of its own", names);
-    let shared = names.pid;
+    let shared_names = names.pid;
+    let with_mounts = Child::new("with mounts of its own", mounts);
+    let shared = with_mounts.pid;
     vec![
         Child::new("that is another user outside", mapped),
         Child::new("that has no name yet", without_maps),
@@ -90,8 +108,15 @@ fn children() -> Vec<Child> {
             || {}
         }),
         names,
-        Child::new("that joined those names", move || joined(shared)),
+        Child::new("that joined those names", move || joined(shared_names)),
         Child::new("whose threads have different names", apart),
+        // Those look at what the one before them did.
+        with_mounts,
+        Child::new("that joined those mounts", move || joined_mounts(shared)),
+        Child::new("that only hears of mounts", hears),
+        Child::new("with a root of its own", with_root),
+        Child::new("that is root among its mounts", master),
+        Child::new("whose threads see different mounts", parted),
     ]
 }
 
@@ -141,14 +166,31 @@ fn describe(children: &[Child]) -> Vec<(String, String)> {
         for thread in must(fs::read_dir(format!("/proc/{pid}/task")), "its threads") {
             let thread = must(thread, "a thread").path();
             let mut text = String::new();
-            for kind in ["user", "uts"] {
+            for kind in ["user", "uts", "mnt"] {
                 let link = thread.join("ns").join(kind);
                 text += &format!("{kind}: {}\n", around(&link.to_string_lossy()));
             }
             all.push((format!("the namespaces of {}", thread.display()), text));
+            all.extend(tables(&thread));
         }
     }
+    let own = tables(Path::new("/proc/self"));
+    // Or nobody would see that they get lost.
+    let is_there = |what: &str| all.iter().chain(&own).any(|(_, text)| text.contains(what));
+    let related = [" shared:", " master:"].map(is_there);
+    expect(related, [true; 2], "groups of mounts");
+    all.extend(own);
     all
+}
+
+/// The mounts that the process or thread of this `directory` sees, line by line,
+/// with the numbers of their groups.
+fn tables(directory: &Path) -> [(String, String); 2] {
+    ["mountinfo", "mounts"].map(|name| {
+        let table = directory.join(name);
+        let text = must(fs::read_to_string(&table), name);
+        (table.display().to_string(), text)
+    })
 }
 
 /// The namespace that `path` names, and the user namespaces around it with their
@@ -409,5 +451,228 @@ fn apart() -> impl FnMut() {
             expect(name(), format!("machine {round}"), "that of the machine");
         }
         round += 1;
+    }
+}
+
+/// The one of the first process under kernel `number`.
+fn for_all(number: u32) -> String {
+    format!("{SHARED_PLACE}/{number}")
+}
+
+fn mount_for_all(number: u32) {
+    let place = for_all(number);
+    make(&place);
+    mount("for all", &place, "tmpfs", 0, "size=64k");
+    must(fs::write(format!("{place}/file"), &place), &place);
+}
+
+/// Finds what the first process has mounted before each round, through whatever
+/// `prefix` leads there.
+fn look_for_shared(prefix: &str, round: u32) {
+    for number in 0..=round {
+        let place = for_all(number);
+        let file = must(fs::read_to_string(format!("{prefix}{place}/file")), &place);
+        expect(file, place, "what the first process has mounted");
+    }
+}
+
+fn is_mounted(place: &str) -> bool {
+    mount_at(place).is_some()
+}
+
+/// Has a copy of all mounts, of which one still takes part, and mounts what goes
+/// to the others and what stays. A thread sleeps in `poll` until something does.
+fn mounts() -> impl FnMut() {
+    must(unshare(CLONE_NEWNS), "mounts of its own");
+    make("/tmp/own");
+    mount("own", "/tmp/own", "tmpfs", 0, "");
+    // It shows a directory of a filesystem whose files the kernel makes itself.
+    make("/tmp/debug");
+    make("/tmp/crashes");
+    mount("debugfs", "/tmp/debug", "debugfs", 0, "");
+    let directory = "/tmp/debug/provoke-crash";
+    mount(directory, "/tmp/crashes", "", BIND, "");
+    let crashes = "/tmp/crashes/DIRECT";
+    let opened = must(File::open(crashes), crashes);
+    let watched = watch_mounts();
+    let mut round = 0;
+    move || {
+        look_for_shared("", round);
+        let mut start = [0; 9];
+        for file in [&opened, &must(File::open(crashes), crashes)] {
+            must(file.read_exact_at(&mut start, 0), crashes);
+            expect(&start, b"Available", "the start of it");
+        }
+        for older in 0..round {
+            let place = format!("/tmp/own/{older}");
+            expect(must(fs::read_to_string(&place), &place), place, "its file");
+        }
+        let place = format!("/tmp/own/{round}");
+        must(fs::write(&place, &place), &place);
+        let from_here = format!("{SHARED_PLACE}/from-here-{round}");
+        make(&from_here);
+        // What others have mounted meanwhile.
+        while watched.try_recv().is_ok() {}
+        mount("from here", &from_here, "tmpfs", 0, "size=64k");
+        must(watched.recv_timeout(PATIENCE), "that the thread wakes");
+        round += 1;
+    }
+}
+
+/// Tells of each time that `poll` does so of the mounts.
+fn watch_mounts() -> Receiver<()> {
+    const POLLPRI: i16 = 2;
+    let (tells, told) = channel();
+    let (begins, begun) = channel();
+    thread::spawn(move || {
+        const TABLE: &str = "/proc/thread-self/mountinfo";
+        let table = must(File::open(TABLE), TABLE);
+        must(begins.send(()), "that it looks");
+        loop {
+            let events = must(cases::net::poll_one(&table, POLLPRI, -1), "poll");
+            expect(events & POLLPRI, POLLPRI, "what it wakes for");
+            must(tells.send(()), "a change");
+        }
+    });
+    must(begun.recv(), "the thread");
+    told
+}
+
+/// Finds what `other`, which looks before this one, has mounted for itself.
+fn joined_mounts(other: Pid) -> impl FnMut() {
+    let path = format!("/proc/{other}/ns/mnt");
+    must(cases::namespaces::enter(&path, CLONE_NEWNS), "setns");
+    let mut round = 0;
+    move || {
+        for number in 0..=round {
+            let place = format!("/tmp/own/{number}");
+            expect(must(fs::read_to_string(&place), &place), place, "its file");
+        }
+        let place = "/tmp/own/below";
+        make(place);
+        mount("below", place, "tmpfs", 0, "");
+        let own = |pid: &str| mounts_of(pid).iter().any(|mount| mount.at == place);
+        expect(own(&other.to_string()), true, "that the other has it, too");
+        expect(own("1"), false, "that the first process has it");
+        must(unmount(place, 0), place);
+        round += 1;
+    }
+}
+
+/// Gets what others mount, and gives them nothing.
+fn hears() -> impl FnMut() {
+    must(unshare(CLONE_NEWNS), "mounts of its own");
+    mount("none", "/", "", SLAVE | MS_REC, "");
+    let mut round = 0;
+    move || {
+        look_for_shared("", round);
+        let from_other = format!("{SHARED_PLACE}/from-here-{round}");
+        expect(is_mounted(&from_other), true, "one of another namespace");
+        let place = format!("{SHARED_PLACE}/quiet");
+        make(&place);
+        mount("quiet", &place, "tmpfs", 0, "");
+        let is_there = mounts_of("1").iter().any(|mount| mount.at == place);
+        expect(is_there, false, "that the first process has it");
+        must(unmount(&place, 0), &place);
+        round += 1;
+    }
+}
+
+/// Has let go of the root of the machine as a container does.
+fn with_root() -> impl FnMut() {
+    const NEW: &str = "/tmp/root";
+    must(unshare(CLONE_NEWNS), "mounts of its own");
+    mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+    make(NEW);
+    mount("root", NEW, "tmpfs", 0, "");
+    for name in ["old", "shared", "proc"] {
+        make(&format!("{NEW}/{name}"));
+    }
+    mount(SHARED_PLACE, &format!("{NEW}/shared"), "", BIND, "");
+    mount("proc", &format!("{NEW}/proc"), "proc", 0, "");
+    must(pivot_root(NEW, &format!("{NEW}/old")), "pivot_root");
+    must(std::env::set_current_dir("/"), "chdir");
+    must(unmount("/old", stay::DETACH), "the old root");
+    let mut round = 0;
+    move || {
+        expect(fs::exists("/libexec").ok(), Some(false), "the old root");
+        let mounts: Vec<String> = mounts_of("self").into_iter().map(|own| own.at).collect();
+        expect(
+            mounts,
+            ["/", "/shared", "/proc"].map(String::from).to_vec(),
+            "its mounts",
+        );
+        // It is no longer the one that takes part.
+        expect(
+            stay::names("/shared").contains(&OsString::from("0")),
+            true,
+            "a file",
+        );
+        for older in 0..round {
+            expect(fs::exists(format!("/{older}")).ok(), Some(true), "its file");
+        }
+        must(fs::write(format!("/{round}"), ""), "a new file");
+        round += 1;
+    }
+}
+
+/// May do what it wants with its own mounts, and nothing with those that came
+/// from a namespace with more rights.
+fn master() -> impl FnMut() {
+    const OWN: &str = "/tmp/its";
+    const READ_ONLY: &str = "/tmp/read-only";
+    for place in [OWN, READ_ONLY] {
+        make(place);
+    }
+    must(unshare(CLONE_NEWNS), "mounts to hand on");
+    mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+    mount("read-only", READ_ONLY, "tmpfs", stay::RDONLY | NOSUID, "");
+    enter("0 400000 1000\n");
+    must(unshare(CLONE_NEWNS), "mounts of its own");
+    mount("its", OWN, "tmpfs", 0, "");
+    let mut round = 0;
+    move || {
+        expect(unmount(READ_ONLY, 0), Err(EINVAL), "one that is locked");
+        let flags = stay::REMOUNT | BIND;
+        let writable = [c"none", c"/tmp/read-only", c""].map(|part| part.as_ptr() as u64);
+        let [from, to, kind] = writable;
+        let writable = call(Sys::mount, [from, to, kind, flags, 0]);
+        expect(writable, Err(EPERM), "to write where it may not");
+        let place = format!("{OWN}/{round}");
+        must(File::create(&place), &place);
+        must(chown(&place, Some(round), Some(7)), "chown");
+        for older in 0..=round {
+            let of = must(fs::metadata(format!("{OWN}/{older}")), "its file");
+            expect([of.uid(), of.gid()], [older, 7], "its owner");
+        }
+        // Its filesystem belongs to its own user namespace, which may change it.
+        mount("none", OWN, "", stay::REMOUNT | NODEV, "size=128k");
+        make("/tmp/its/more");
+        mount("more", "/tmp/its/more", "tmpfs", 0, "");
+        must(unmount("/tmp/its/more", 0), "one more");
+        round += 1;
+    }
+}
+
+/// Its second thread sees a mount that the first one does not.
+fn parted() -> impl FnMut() {
+    const PLACE: &str = "/tmp/of-a-thread";
+    let (asks, asked) = channel::<Sender<bool>>();
+    thread::spawn(move || {
+        must(unshare(CLONE_NEWNS), "mounts of a thread");
+        mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+        make(PLACE);
+        mount("of a thread", PLACE, "tmpfs", 0, "");
+        must(fs::write(format!("{PLACE}/file"), ""), PLACE);
+        for answer in asked {
+            let sees = fs::exists(format!("{PLACE}/file"));
+            must(answer.send(sees.is_ok_and(|it| it)), "an answer");
+        }
+    });
+    move || {
+        let (answer, answers) = channel();
+        must(asks.send(answer), "a question");
+        expect(must(answers.recv(), "an answer"), true, "the thread's");
+        expect(is_mounted(PLACE), false, "that the first thread has it");
     }
 }
