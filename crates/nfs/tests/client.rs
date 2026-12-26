@@ -66,10 +66,31 @@ impl Held {
     }
 }
 
+/// The last request in a slot, and what came of it.
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    number: u32,
+    /// All that came after SEQUENCE.
+    request: Vec<u8>,
+    is_kept: bool,
+    /// How many operations were done, the one that failed included.
+    done: u32,
+    has_failed: bool,
+    reply: Option<Vec<u8>>,
+}
+
+impl Slot {
+    /// Whether a request with the number of the last one passes for the same.
+    fn matches(&self, count: u32, is_kept: bool) -> bool {
+        let is_whole = self.done == count || self.has_failed;
+        self.is_kept == is_kept && self.done <= count && is_whole
+    }
+}
+
 #[derive(Debug, Default)]
 struct Session {
     /// The number of the last request in each slot, and the reply to it.
-    slots: Vec<(u32, Option<Vec<u8>>)>,
+    slots: Vec<Slot>,
 }
 
 /// Files are their names here: the handle of `a` in the root is `a`.
@@ -237,6 +258,9 @@ impl Server {
         let highest = reader.u32().unwrap();
         let is_kept = reader.bool().unwrap();
         assert!(highest >= slot);
+        assert!(count <= CHANNEL.most_operations);
+        let request = reader.clone().raw(reader.left()).unwrap();
+        let request = request.to_vec().unwrap();
         let mut results = Results::default();
         let last = self
             .sessions
@@ -253,17 +277,23 @@ impl Server {
             None => Status::BADSESSION,
             Some(None) => Status::BADSLOT,
             Some(_) if !self.bound.contains(&id) => Status::CONN_NOT_BOUND_TO_SESSION,
-            Some(Some((last, reply))) => {
+            Some(Some(last)) => {
                 let is_new = self.seen.insert((id, slot, sequence));
                 assert!(is_new, "slot {slot} has {sequence} twice on one connection");
-                if *last == sequence {
-                    if let Some(reply) = reply {
+                if last.number.wrapping_add(1) == sequence {
+                    Status::OK
+                } else if last.number != sequence {
+                    Status::SEQ_MISORDERED
+                } else if !last.matches(count, is_kept) {
+                    // Only one that asks for the fate of another differs.
+                    assert_eq!(count, 1);
+                    Status::SEQ_FALSE_RETRY
+                } else {
+                    assert_eq!(last.request, request);
+                    if let Some(reply) = &last.reply {
                         return writer.raw(reply);
                     }
-                }
-                match last.wrapping_add(1) == sequence || *last == sequence {
-                    true => Status::OK,
-                    false => Status::SEQ_MISORDERED,
+                    Status::OK
                 }
             }
         };
@@ -286,14 +316,16 @@ impl Server {
         for number in [sequence, slot, limit, limit, flags] {
             results.writer.u32(number);
         }
-        let is_retry = self.sessions[&id].slots[slot as usize].0 == sequence;
+        let is_retry = self.sessions[&id].slots[slot as usize].number == sequence;
         if count == 1 {
             self.renewals += 1;
         } else if is_retry {
             results.begin(reader.u32().unwrap(), Status::RETRY_UNCACHED_REP);
+            return results.finish(writer);
         } else {
             self.operations(reader, count - 1, &mut results);
         }
+        let (done, has_failed) = (results.count, results.status != Some(Status::OK));
         let mut reply = Writer::new();
         results.finish(&mut reply);
         let reply = reply.finish().unwrap().bytes;
@@ -301,7 +333,14 @@ impl Server {
         let keeps = is_kept || count == 1;
         // The session may have gone with the request.
         if let Some(session) = self.sessions.get_mut(&id) {
-            session.slots[slot as usize] = (sequence, keeps.then_some(reply));
+            session.slots[slot as usize] = Slot {
+                number: sequence,
+                request,
+                is_kept,
+                done,
+                has_failed,
+                reply: keeps.then_some(reply),
+            };
         }
     }
 
@@ -342,8 +381,10 @@ impl Server {
                 for _ in 0..3 {
                     reader.u32().unwrap();
                 }
-                let number = self.number();
-                let client = *self.client.get_or_insert((number, 1, false));
+                // One that has no session yet is another one each time.
+                let new = (self.number(), 1, false);
+                let known = self.client.filter(|(_, _, is_confirmed)| *is_confirmed);
+                let client = *self.client.insert(known.unwrap_or(new));
                 end(Status::OK);
                 results.writer.u64(client.0);
                 results.writer.u32(client.1);
@@ -373,7 +414,7 @@ impl Server {
                     }
                     _ => return end(Status::STALE_CLIENTID),
                 }
-                let slots = vec![(0, None); self.slots as usize];
+                let slots = vec![Slot::default(); self.slots as usize];
                 self.sessions.entry(id).or_insert(Session { slots });
                 self.created = id;
                 self.bound.insert(id);
@@ -450,12 +491,11 @@ impl Server {
                 reader.u32().unwrap();
                 let len = reader.u32().unwrap();
                 assert_eq!(len, 0);
-                if !self
-                    .opens
-                    .values()
-                    .any(|held| held.state.other == state.other)
-                {
-                    return end(self.unknown(&state));
+                let mut opens = self.opens.values();
+                let held = opens.find(|held| held.state.other == state.other);
+                let status = held.map_or(self.unknown(&state), |held| held.check(&state));
+                if status != Status::OK {
+                    return end(status);
                 }
                 self.writes.push(offset);
                 end(Status::OK);
