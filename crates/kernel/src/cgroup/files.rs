@@ -16,7 +16,10 @@ use core::{
 use abi::{Errno, WatchMask};
 use cgroup::{Controllers, File, Id, ROOT};
 use cred::Cred;
-use handover::Why;
+use handover::{
+    parts::{Attribute, GroupFile, GroupInode},
+    sort_by_key, Bytes, Why,
+};
 use spin::Once;
 use vfs::{
     notify::{self, Happened},
@@ -31,10 +34,11 @@ use super::{
 };
 use crate::{
     fs::{
-        attributes::Attributes,
+        attributes::{recorded_time, time_again, Attributes},
         text::Text,
         written::{Arriving, Left, Written},
     },
+    kexec::memory::{bytes_of, gather, list_of, push},
     mm::shared_size,
     namespace::CgroupNs,
     poll::Head,
@@ -118,18 +122,13 @@ pub fn filesystem(
     })
 }
 
-/// Why the next kernel cannot make `filesystem`, which is one of these, as it
-/// is, if it cannot.
+/// Why the next kernel cannot make `filesystem`, which is one of these, from
+/// its options, if it cannot.
 pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
-    let root = with_tree(|tree| tree.is_unused().then(|| tree.handle(ROOT)));
-    let Some(root) = root else {
-        return Some("control groups");
-    };
-    let is_new = root.attributes.are_new(0o555, 0, 0) && root.xattrs.lock().list().is_empty();
     let shows_all = (&*filesystem.root() as &dyn Any)
         .downcast_ref()
         .is_some_and(|shown: &Dir| shown.id == ROOT);
-    (!is_new || !shows_all).then_some("control groups with other owners or attributes")
+    (!shows_all).then_some("the control groups of another namespace")
 }
 
 pub(crate) fn parse(text: &[u8]) -> Result<u32> {
@@ -289,6 +288,54 @@ impl Dir {
         })
     }
 
+    /// The user and the group that the files are of at first, and what programs
+    /// changed of the directory.
+    pub fn recorded(&self) -> core::result::Result<([u32; 2], GroupInode), Errno> {
+        let (user, group) = self.owner;
+        Ok(([user, group], inode(&self.attributes, &self.xattrs)?))
+    }
+
+    /// Has the directory be as the last kernel left it.
+    pub fn go_on_as(&self, left: &GroupInode) -> core::result::Result<(), Why> {
+        go_on_as(&self.attributes, &self.xattrs, left)
+    }
+
+    /// Adds those of the files that programs changed to `all`.
+    pub fn leave_files(&self, all: &mut Vec<GroupFile>) -> core::result::Result<(), Errno> {
+        let mut files = Vec::new();
+        gather(&mut files, |take| self.files.lock().iter().for_each(take))?;
+        sort_by_key(&mut files, |node| node.file.name());
+        for node in files.iter().filter(|node| !node.is_new(self.owner)) {
+            let file = GroupFile {
+                group: self.id,
+                name: bytes_of(node.file.name().as_bytes())?,
+                inode: inode(&node.attributes, &node.xattrs)?,
+            };
+            push(all, file)?;
+        }
+        Ok(())
+    }
+
+    /// Has the file `name` be as the last kernel left it. Reports whether there
+    /// is such a file.
+    pub fn go_on_with_file(
+        &self,
+        name: &[u8],
+        left: &GroupInode,
+    ) -> core::result::Result<bool, Why> {
+        let Some(file) = File::named(name) else {
+            return Ok(false);
+        };
+        let node = self.file(file);
+        go_on_as(&node.attributes, &node.xattrs, left)?;
+        Ok(true)
+    }
+
+    /// Counts one more group directly below.
+    pub fn has_another(&self) {
+        self.children.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The group whose directory is at `path`.
     pub fn of(path: &Path) -> Option<&Dir> {
         let inode: &dyn Any = &**path.inode();
@@ -383,6 +430,71 @@ impl Dir {
             Happened::in_directory(self, file.name().as_bytes()).and_to(node)
         });
     }
+}
+
+fn inode(
+    attributes: &Attributes,
+    xattrs: &IrqSpinLock<Xattrs>,
+) -> core::result::Result<GroupInode, Errno> {
+    let shown = attributes.metadata(0, FileType::Regular, Dev::default());
+    Ok(GroupInode {
+        mode: shown.perm,
+        user: shown.uid,
+        group: shown.gid,
+        accessed: recorded_time(shown.atime),
+        modified: recorded_time(shown.mtime),
+        changed: recorded_time(shown.ctime),
+        attributes: recorded_xattrs(xattrs)?,
+    })
+}
+
+/// Asks for memory without the lock, as others wait for that.
+fn recorded_xattrs(xattrs: &IrqSpinLock<Xattrs>) -> core::result::Result<Vec<Attribute>, Errno> {
+    let mut all = Vec::new();
+    let mut sizes = (0, 0);
+    loop {
+        let (mut name, mut value) = (list_of(sizes.0)?, list_of(sizes.1)?);
+        {
+            let xattrs = xattrs.lock();
+            let Some((its, has)) = xattrs.iter().nth(all.len()) else {
+                return Ok(all);
+            };
+            if (its.len(), has.len()) != sizes {
+                sizes = (its.len(), has.len());
+                continue;
+            }
+            name.extend_from_slice(its);
+            value.extend_from_slice(has);
+        }
+        let (name, value) = (Bytes(name), Bytes(value));
+        push(&mut all, Attribute { name, value })?;
+    }
+}
+
+fn go_on_as(
+    own: &Attributes,
+    xattrs: &IrqSpinLock<Xattrs>,
+    left: &GroupInode,
+) -> core::result::Result<(), Why> {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let GroupInode {
+        mode,
+        user,
+        group,
+        accessed,
+        modified,
+        changed,
+        attributes,
+    } = left;
+    let times = [accessed, modified, changed].map(time_again);
+    own.go_on_as(*mode, *user, *group, times);
+    let mut new = Xattrs::new();
+    for Attribute { name, value } in attributes {
+        let set = new.set(&name.0, &value.0, 0);
+        set.map_err(|_| Why::Value("an attribute that no file has"))?;
+    }
+    *xattrs.lock() = new;
+    Ok(())
 }
 
 impl Inode for Dir {
@@ -591,6 +703,13 @@ impl Node {
             head: Head::new(),
             this: this.clone(),
         })
+    }
+
+    /// Whether nobody changed it since it was made for `owner`, but for its
+    /// times.
+    fn is_new(&self, (uid, gid): Owner) -> bool {
+        let is_new = self.attributes.are_new(self.file.mode(), uid, gid);
+        is_new && self.xattrs.lock().is_empty()
     }
 }
 

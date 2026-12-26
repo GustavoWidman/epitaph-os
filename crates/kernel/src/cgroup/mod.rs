@@ -14,6 +14,7 @@ mod devices;
 pub mod files;
 pub mod memory;
 mod packets;
+pub mod record;
 mod sockets;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};

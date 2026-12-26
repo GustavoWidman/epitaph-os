@@ -141,8 +141,7 @@ fn look_at_mounts() {
         let found = lines(1);
         let found = found.iter().find_map(|line| line.strip_prefix(&start));
         // Another test may have some of these just then.
-        let of_others = ["control groups", "message queues"].map(Some);
-        if found != wanted && !of_others.contains(&found) {
+        if found != wanted && found != Some("message queues") {
             fail(format!(
                 "of {place} the survey says {found:?}, not {wanted:?}"
             ));
@@ -207,12 +206,11 @@ fn look_at_mounts() {
         in_first(|| mode(place, 0o755));
     });
 
-    let other = "control groups with other owners or attributes";
     with_mount("cgroup2", 0, |place| {
         assert_eq!(place, CGROUPS);
         sees(place, "cgroup2", None);
         in_first(|| mode(CGROUPS, 0o700));
-        sees(place, "cgroup2", Some(other));
+        sees(place, "cgroup2", None);
         in_first(|| mode(CGROUPS, 0o555));
         sees(place, "cgroup2", None);
     });

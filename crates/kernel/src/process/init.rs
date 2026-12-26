@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    cgroup::memory,
+    cgroup::{self, memory},
     cmdline, epoll,
     exec::{self, Strings},
     fanotify, fatal,
@@ -42,6 +42,11 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// instead.
 pub fn start_init(mut left: Option<Record>) {
     work::start_orphans();
+    if let Some(record) = &left {
+        cgroup::record::arrive(record).unwrap_or_else(|error| {
+            crate::fail(format_args!("cannot go on with the groups: {error}"))
+        });
+    }
     // The root may be on one of their disks, and is that filesystem then.
     let on_disks = left.as_ref().map(resume::all);
     // Each frame has one owner so far, for the one place that names it.
