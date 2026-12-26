@@ -35,6 +35,7 @@ pub(super) const TESTS: &[Test] = &[
     ("one_that_does_not_come", one_that_does_not_come),
     ("one_that_ends_is_missed", one_that_ends_is_missed),
     ("one_that_is_stopped", one_that_is_stopped),
+    ("one_that_goes_through", one_that_goes_through),
     ("one_between_its_end", one_between_its_end),
     ("one_that_starts_others", one_that_starts_others),
     ("one_without_time", one_without_time),
@@ -231,6 +232,33 @@ fn one_that_is_stopped() -> TestResult {
             failed.load(Ordering::Acquire) == 2,
             "the kernel makes the call again",
         )
+    })
+}
+
+/// A rest may begin at any step of a thread on its way to user mode, also of
+/// one that has just rested. None of them interrupts a call that never
+/// restarts.
+fn one_that_goes_through() -> TestResult {
+    const RESTS: usize = 500;
+    with(0, |programs| {
+        let failed = Arc::new(AtomicU32::new(0));
+        let (told, shared) = (failed.clone(), programs.shared.clone());
+        programs.add(move || {
+            let mut frame = TrapFrame::new_user(0x1000, 0x2000);
+            let number = HOST_PERSONALITY.syscall_number(Sysno::epoll_pwait);
+            frame.set_syscall_number(number.map_or(0, u64::from));
+            while !shared.is_over.load(Ordering::Acquire) {
+                let call = Rested::new(Like::Never);
+                let again = signal::deliver(&mut frame, Some(Restart::Rested(call)));
+                told.fetch_add(u32::from(again != Some(call)), Ordering::Relaxed);
+                sched::reschedule_if_needed();
+            }
+        })?;
+        for _ in 0..RESTS {
+            drop(programs.freeze().map_err(|_| "it does not rest")?);
+        }
+        let failed = failed.load(Ordering::Relaxed);
+        check(failed == 0, "a rest interrupted the call")
     })
 }
 
