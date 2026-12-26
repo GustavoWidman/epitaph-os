@@ -519,7 +519,10 @@ pub(crate) fn add_esp(image: &Path, files: &[(&Path, &str)]) -> Result<(), Strin
     file.set_len(end).map_err(failed)?;
     run_command(
         Command::new("mkfs.fat")
-            .args(["-F", "32", "-n", ESP_LABEL, "--offset"])
+            .args(["-F", "32", "-n", ESP_LABEL])
+            // Clusters of 4 KiB. mkfs.fat goes by the size of the whole disk,
+            // and with larger ones the ESP has too few of them for FAT32.
+            .args(["-s", "8", "--offset"])
             .arg((start / 512).to_string())
             .arg(image),
         "format the ESP",
