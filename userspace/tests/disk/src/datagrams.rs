@@ -96,6 +96,11 @@ pub fn has_nothing(socket: &UdpSocket, what: &str) {
     expect(error, Some(EAGAIN), what);
 }
 
+/// Drops all that waits at `socket`.
+pub fn forget_all(socket: &UdpSocket) {
+    while read_message(socket, &mut [0; 9], MSG_DONTWAIT).is_ok() {}
+}
+
 /// Both send each other something.
 fn exchange(one: &UdpSocket, other: &UdpSocket) {
     for (from, to) in [(one, other), (other, one)] {
