@@ -1,7 +1,7 @@
 //! What an instance of `inotify` watches and heard, on its way to another
 //! kernel.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{ops::Bound, result::Result, sync::atomic::Ordering};
 
 use abi::WatchMask;
@@ -11,7 +11,7 @@ use handover::{
 };
 
 use super::{with, Event, Identity, Instance, Mark, Queue, State, BATCH, COOKIE, KEPT};
-use crate::{pause, propagation, FileSystem, Inode};
+use crate::{pause, propagation, FileSystem, Inode, NAME_MAX};
 
 /// A file with the filesystem that it is in.
 pub type Watched = (Arc<dyn FileSystem>, Arc<dyn Inode>);
@@ -96,31 +96,46 @@ impl Instance {
             user,
             ready: _,
         } = &*self.queue;
-        let State {
-            events,
-            // These follow from the events.
-            bytes: _,
-            share: _,
-            overflowed: _,
-            limit,
-            last,
-            watches,
-        } = &*state.lock();
-        if count != watches.len() {
+        let (watched, limit, last) = {
+            let State {
+                // Each is read below.
+                events: _,
+                // These follow from the events.
+                bytes: _,
+                share: _,
+                overflowed: _,
+                limit,
+                last,
+                watches,
+            } = &*state.lock();
+            (watches.len(), *limit, *last)
+        };
+        if count != watched {
             return Err(Why::Value("its filesystem is gone"));
         }
-        for event in events {
-            let Event {
-                wd,
+        let mut copy = crate::room(NAME_MAX).map_err(|_| Why::NoMemory)?;
+        for place in 0.. {
+            copy.clear();
+            // One at a time, and what asks for memory after that, as others
+            // wait for the lock.
+            let event = state.lock().events.get(place).map(|event| {
+                let Event {
+                    wd,
+                    mask,
+                    cookie,
+                    name,
+                } = event;
+                copy.extend_from_slice(name);
+                (*wd, mask.0, *cookie)
+            });
+            let Some((watch, mask, cookie)) = event else {
+                break;
+            };
+            let event = parts::Event {
+                watch,
                 mask,
                 cookie,
-                name,
-            } = event;
-            let event = parts::Event {
-                watch: *wd,
-                mask: mask.0,
-                cookie: *cookie,
-                name: Bytes(copy_of(name)?),
+                name: Bytes(copy_of(&copy)?),
             };
             let has_room = |own: &&mut Heard| own.file == file && own.events.len() < Heard::MOST;
             match record.heard.last_mut().filter(has_room) {
@@ -134,8 +149,8 @@ impl Instance {
         }
         Ok(Watcher {
             user: *user,
-            limit: u32::try_from(*limit).unwrap_or(u32::MAX),
-            last: *last,
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
+            last,
         })
     }
 
@@ -201,7 +216,20 @@ impl Instance {
 
     /// Has these events for its reader, after those that it has.
     pub fn take_events(&self, left: &Heard) -> Result<(), Why> {
-        let mut state = self.queue.state.lock();
+        // No list grows under the lock.
+        let has = self.queue.state.lock().events.len();
+        let mut room = VecDeque::new();
+        let reserved = room.try_reserve(has + left.events.len());
+        reserved.map_err(|_| Why::NoMemory)?;
+        {
+            let mut state = self.queue.state.lock();
+            if room.capacity() - left.events.len() < state.events.len() {
+                return Err(Why::Value("events before those of the record"));
+            }
+            room.append(&mut state.events);
+            core::mem::swap(&mut room, &mut state.events);
+        }
+        drop(room);
         for event in &left.events {
             // Without `..`, as whoever adds a field has to see to it here.
             let parts::Event {
@@ -213,12 +241,13 @@ impl Instance {
             // Its other half may not be read yet either, and no later rename
             // is to look like one of the two.
             COOKIE.fetch_max(*cookie, Ordering::Relaxed);
-            state.add(Event {
+            let event = Event {
                 wd: *watch,
                 mask: WatchMask(*mask),
                 cookie: *cookie,
                 name: copy_of(&name.0)?,
-            });
+            };
+            self.queue.state.lock().add(event);
         }
         Ok(())
     }
