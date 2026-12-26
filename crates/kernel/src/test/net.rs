@@ -813,16 +813,16 @@ fn ask(port: &Port) {
 }
 
 /// The pages that a test holds for the kernel to have none for packets.
-struct Shortage(Vec<PhysAddr>);
+pub(super) struct Shortage(Vec<PhysAddr>);
 
 impl Shortage {
-    fn new() -> Shortage {
+    pub(super) fn new() -> Shortage {
         let pages = mm::stats().total_bytes as usize / mm::PAGE_SIZE;
         Shortage(Vec::with_capacity(pages))
     }
 
     /// Takes all that there are, with those that came back since.
-    fn take(&mut self) {
+    pub(super) fn take(&mut self) {
         while let Some(frame) = frame::alloc_frame(Purpose::Spare) {
             self.0.push(frame);
         }
@@ -1042,7 +1042,7 @@ fn slow_card_address() -> TestResult {
 }
 
 /// Whether `done` comes to hold in time, while others run.
-fn comes_soon(mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn comes_soon(mut done: impl FnMut() -> bool) -> bool {
     let deadline = time::now() + Duration::from_secs(2);
     while !done() {
         if time::now() >= deadline {

@@ -80,12 +80,14 @@ pub fn bytes_of(bytes: &[u8]) -> Result<Bytes, Errno> {
     Ok(Bytes(copy))
 }
 
-/// The next `len` of `bytes`, in one piece.
+/// The next `len` of `bytes`, in one piece. The kernel before counted the
+/// memory for them, but not what this one keeps from packets, so they may have
+/// that as well.
 pub fn buffer_of(bytes: &mut Reader<'_>, len: usize) -> Result<buffer::Bytes, Why> {
     if len == 0 {
         return Ok(buffer::Bytes::default());
     }
-    let mut buffer = Buffer::try_new(len).ok_or(Why::NoMemory)?;
+    let mut buffer = Buffer::new_or_none(len).ok_or(Why::NoMemory)?;
     bytes.each(len, |piece| buffer.extend(piece))?;
     Ok(buffer.freeze())
 }
