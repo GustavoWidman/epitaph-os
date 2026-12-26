@@ -366,7 +366,7 @@ pub fn all(
         behind: BTreeMap::new(),
         namespaces,
         keyrings: syscall::keys::ALL
-            .arrive(&record.keys, &record.keyrings)
+            .arrive(&record.keys, &record.keyrings, |number| users.get(number))
             .map_err(of("keyrings"))?,
         limits: seccomp::record::Arrived::of(record).map_err(of(CallFilter::NAME))?,
     };

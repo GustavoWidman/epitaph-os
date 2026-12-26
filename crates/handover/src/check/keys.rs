@@ -3,7 +3,9 @@
 
 use alloc::vec::Vec;
 
-use super::{each, exists, find, list_of, rising, Checked, NO_THREAD};
+use super::{
+    each, exists, find, list_of, namespaces::exists as is_there, rising, Checked, NO_THREAD,
+};
 use crate::{
     order::sort_by_key,
     parts::{Key, KeyKind, Keyrings, KEY_PERMISSIONS, LONGEST_KEY_NAME, LONGEST_PAYLOAD},
@@ -23,8 +25,8 @@ pub fn check(record: &Record) -> Result<(), Error> {
     check_order(record).map_err(of_key)?;
     check_circles(record).map_err(of_key)?;
     let place = |own: &Keyrings| match own {
-        Keyrings::OfUser(own) => (1, own.user),
-        Keyrings::OfThread(own) => (2, own.thread as u32),
+        Keyrings::OfUser(own) => (1, own.namespace, own.user),
+        Keyrings::OfThread(own) => (2, 0, own.thread as u32),
     };
     let is_sorted = record
         .keyrings
@@ -58,6 +60,7 @@ fn check_key(record: &Record, key: &Key) -> Checked {
     if !is_name {
         return Err("no such description");
     }
+    key.namespace.map_or(Ok(()), |own| is_there(record, own))?;
     if key.permissions & !KEY_PERMISSIONS != 0 {
         return Err("no such permissions");
     }
@@ -131,6 +134,7 @@ fn check_keyrings(record: &Record, own: &Keyrings) -> Checked {
     };
     match own {
         Keyrings::OfUser(own) => {
+            is_there(record, own.namespace)?;
             for serial in [own.own, own.session] {
                 if !keyring(serial)?.is_of_user {
                     return Err("a keyring that is no user's");

@@ -937,7 +937,7 @@ fn keys() -> Vec<Key> {
         serial,
         kind,
         description: bytes(description),
-        is_of_first: true,
+        namespace: Some(INITIAL),
         is_of_user: false,
         made: 9 - serial as u64,
         counts_for: 1000,
@@ -965,6 +965,7 @@ fn keys() -> Vec<Key> {
             ..key(4, KeyKind::Keyring, b"_uid_ses.1000")
         },
         Key {
+            namespace: Some(2),
             links: vec![7],
             is_restricted: true,
             ..key(5, KeyKind::Keyring, b"_ses")
@@ -973,7 +974,7 @@ fn keys() -> Vec<Key> {
             user: 0,
             expires: Some(1_800_000_000),
             revoked: Some(-1),
-            is_of_first: false,
+            namespace: None,
             is_invalid: true,
             is_negative: true,
             payload: Payload(b"open".to_vec()),
@@ -985,6 +986,7 @@ fn keys() -> Vec<Key> {
 fn keyrings() -> Vec<Keyrings> {
     vec![
         Keyrings::OfUser(UserKeyrings {
+            namespace: INITIAL,
             user: 1000,
             own: 3,
             session: 4,

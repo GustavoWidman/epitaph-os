@@ -7,8 +7,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
 
 use abi::Errno;
-use cred::{Cred, UserNs};
-use handover::parts::{Key, Keyrings};
+use cred::{record as namespaces, Cred, IdKind, UserNs};
+use handover::parts::{Key, Keyrings, INITIAL};
+use handover::Why;
 use keys::record::Leaving;
 use keys::{Held, Keys};
 
@@ -60,6 +61,7 @@ fn serial() -> u32 {
     SERIAL.get() + 100
 }
 
+/// A thread of each of [`USERS`], and one that is root of a namespace of its own.
 struct World {
     keys: Box<Keys>,
     threads: Vec<(Cred, Held)>,
@@ -74,42 +76,60 @@ impl World {
         let keys: Box<Keys> = Box::default();
         // When keys that expired are cleared away is up to each kernel.
         keys.limits.delay.store(u32::MAX, Ordering::Relaxed);
+        let inside = Cred::user(1000, 1000).enter_new_user_ns(5).unwrap();
+        for kind in [IdKind::User, IdKind::Group] {
+            let root = Cred::root();
+            let map = inside.user_ns.set_map(kind, b"0 1000 1", &root, &root);
+            map.unwrap();
+        }
+        let threads = USERS.iter().map(cred).chain([inside]);
         World {
             keys,
-            threads: USERS
-                .iter()
-                .map(|uid| (cred(uid), Held::default()))
-                .collect(),
+            threads: threads.map(|cred| (cred, Held::default())).collect(),
         }
     }
 
     /// What the record gets, whose threads have the ids from 1 on.
     fn left(&self) -> Result<(Vec<Key>, Vec<Keyrings>), Errno> {
+        self.left_with(&mut namespaces::Leaving::default())
+    }
+
+    fn left_with(&self, all: &mut namespaces::Leaving) -> Result<(Vec<Key>, Vec<Keyrings>), Errno> {
+        let number_of = &mut |ns: &UserNs| all.number_of(ns);
         let mut leaving = Leaving::of(self.threads.len())?;
         for (tid, (_, held)) in (1..).zip(&self.threads) {
             leaving.add(tid, held);
         }
-        let (keys, keyrings) = self.keys.leave(leaving)?;
+        let (keys, keyrings) = self.keys.leave(leaving, number_of)?;
         let mut recorded = Vec::new();
         let room = recorded.try_reserve_exact(keys.len());
         room.map_err(|_| Errno::ENOMEM)?;
         for key in keys {
-            recorded.push(key.recorded()?);
+            recorded.push(key.recorded(number_of)?);
         }
         Ok((recorded, keyrings))
     }
 
     /// The same under another kernel.
     fn go_on(&self) -> World {
-        let (keys, keyrings) = self.left().unwrap();
+        let mut all = namespaces::Leaving::default();
+        let creds = self.threads.iter().map(|(cred, _)| {
+            let number = all.number_of(&cred.user_ns).unwrap();
+            (cred.clone(), number)
+        });
+        let creds: Vec<(Cred, u32)> = creds.collect();
+        let (keys, keyrings) = self.left_with(&mut all).unwrap();
+        let there = namespaces::Arrived::of(&all.record().unwrap()).unwrap();
         let next = World::new();
-        let mut arrived = next.keys.arrive(&keys, &keyrings).unwrap();
-        let threads = (1..).zip(next.threads);
+        let arrived = next.keys.arrive(&keys, &keyrings, |at| there.get(at));
+        let mut arrived = arrived.unwrap();
+        let threads = (1..).zip(creds).map(|(tid, (mut cred, number))| {
+            cred.user_ns = there.get(number).unwrap();
+            (cred, arrived.take(tid))
+        });
         World {
+            threads: threads.collect(),
             keys: next.keys,
-            threads: threads
-                .map(|(tid, (cred, _))| (cred, arrived.take(tid)))
-                .collect(),
         }
     }
 
@@ -216,7 +236,8 @@ fn no_thread_sees_a_difference() {
                 most = most.max(other.left().unwrap().0.len());
             }
             now += below(3) as i64;
-            let (thread, step) = (below(4) as usize, Step::any());
+            let thread = below(one.threads.len() as u64) as usize;
+            let step = Step::any();
             let before = SERIAL.get();
             let wanted = one.step(thread, now, &step);
             let after = SERIAL.replace(before);
@@ -230,6 +251,11 @@ fn no_thread_sees_a_difference() {
         }
     }
     assert!(most > 20, "{most} keys at most");
+}
+
+fn only_the_first(number: u32) -> Result<UserNs, Why> {
+    assert_eq!(number, INITIAL);
+    Ok(UserNs::INITIAL)
 }
 
 /// A lower limit does not take keys away, and only keeps new ones out.
@@ -249,7 +275,8 @@ fn keys_past_the_quota_go_on() {
     let (keys, keyrings) = old.left().unwrap();
     let mut new = World::new();
     new.keys.limits.keys.store(1, Ordering::Relaxed);
-    new.threads[1].1 = new.keys.arrive(&keys, &keyrings).unwrap().take(2);
+    let arrived = new.keys.arrive(&keys, &keyrings, only_the_first);
+    new.threads[1].1 = arrived.unwrap().take(2);
     assert_eq!(new.seen(1000), old.seen(1000).replace("/200 ", "/1 "));
     assert_eq!(new.step(1, 1000, &step("d")), Err(Errno::EDQUOT));
 }
@@ -268,16 +295,16 @@ fn a_namespace_that_is_gone_has_no_names() {
     let ring = old.step(0, 1000, &step("work")).unwrap();
     let (mut keys, keyrings) = old.left().unwrap();
     assert!(matches!(&keyrings[..], [Keyrings::OfThread(own)] if own.thread == 1));
-    assert!(keys[0].is_of_first);
+    assert_eq!(keys[0].namespace, Some(INITIAL));
     // Who joins it by its name has to be allowed to search it.
     keys[0].permissions |= 0x0008_0000;
     let join = |keys: &[handover::parts::Key]| {
         let mut new = World::new();
-        let _held = new.keys.arrive(keys, &keyrings).unwrap();
+        let _held = new.keys.arrive(keys, &keyrings, only_the_first).unwrap();
         new.step(0, 1000, &step("work")).unwrap()
     };
     assert_eq!(join(&keys), ring);
-    keys[0].is_of_first = false;
+    keys[0].namespace = None;
     assert_ne!(join(&keys), ring);
 }
 
@@ -286,7 +313,7 @@ fn a_namespace_that_is_gone_has_no_names() {
 fn a_namespace_that_is_gone_has_no_keys() {
     let mut old = World::new();
     let before = old.seen(1000);
-    let inside = old.threads[1].0.enter_new_user_ns(5).unwrap();
+    let inside = old.threads[1].0.enter_new_user_ns(6).unwrap();
     old.threads.push((inside, Held::default()));
     let step = Step {
         what: 0,
@@ -295,7 +322,7 @@ fn a_namespace_that_is_gone_has_no_keys() {
         kind: "user",
         count: 9,
     };
-    old.step(4, 1000, &step).unwrap();
+    old.step(old.threads.len() - 1, 1000, &step).unwrap();
     old.threads.pop();
     // Its keyrings go the next time that somebody looks for such.
     assert_eq!(old.left().unwrap().0.len(), 3);
@@ -317,8 +344,9 @@ fn no_memory_is_an_error() {
     old.step(1, 1000, &step).unwrap();
     step.ids = [-4; 3];
     old.step(2, 1000, &step).unwrap();
+    old.step(4, 1000, &step).unwrap();
     let whole = old.left().unwrap();
-    assert!(!whole.0.is_empty() && whole.1.len() > 1);
+    assert!(!whole.0.is_empty() && whole.1.len() > 2);
     for granted in 0.. {
         LEFT.set(granted);
         let left = old.left();
@@ -333,4 +361,25 @@ fn no_memory_is_an_error() {
             Err(err) => assert_eq!(err, Errno::ENOMEM),
         }
     }
+}
+
+/// A session that goes on is found by its name, but only in its namespace.
+#[test]
+fn a_namespace_keeps_the_names_in_it() {
+    let mut old = World::new();
+    let step = |what: u64, id: i32| Step {
+        what,
+        ids: [id; 3],
+        name: "work".into(),
+        kind: "keyring",
+        count: 0,
+    };
+    let ring = old.step(4, 1000, &step(7, 0)).unwrap();
+    // Who joins it by its name has to be allowed to search it.
+    old.step(4, 1000, &step(12, -3)).unwrap();
+    let mut new = old.go_on();
+    let inside = new.threads[4].0.clone();
+    new.threads.push((inside, Held::default()));
+    assert_eq!(new.step(5, 1000, &step(7, 0)).unwrap(), ring);
+    assert_ne!(new.step(1, 1000, &step(7, 0)).unwrap(), ring);
 }

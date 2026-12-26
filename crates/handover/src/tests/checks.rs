@@ -2522,8 +2522,14 @@ fn rules_are_of_one_family() {
 
 #[test]
 fn keys_are_as_programs_make_them() {
-    let cases: [(&str, Damage); 21] = [
+    let cases: [(&str, Damage); 23] = [
         ("key: numbers out of order", |record| record.keys.swap(0, 1)),
+        ("key: no such user namespace", |record| {
+            record.keys[2].namespace = Some(9)
+        }),
+        ("keyrings: no such user namespace", |record| {
+            of_user(record).namespace = 9
+        }),
         ("key: no such description", |record| {
             record.keys[0].description.0.clear()
         }),
