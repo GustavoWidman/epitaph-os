@@ -12,7 +12,7 @@ use super::{
     config::{record, Draft, Membership, Origin, QUEUE_LEN},
     known,
     macvlan::mode,
-    neighbor, veth, wireguard, Device, Interface, Kind, Link, Name, Place, Port, What,
+    neighbor, tun, veth, wireguard, Device, Interface, Kind, Link, Name, Place, Port, What,
     ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
@@ -194,6 +194,19 @@ fn add_again(
     port.go_on_from(left);
     known::arrived(left);
     Ok(interface)
+}
+
+/// Adds the TUN device of `left`, an interface without a card, as it was under
+/// the last kernel, but down and without queues.
+pub fn add_tun_again(
+    left: &handover::parts::Interface,
+    device: &handover::parts::TunDevice,
+) -> Result<(), Errno> {
+    let (port, wanted) = tun::record::arrived(device, left)?;
+    let _moving = moving();
+    let index = attach(&Net::INITIAL, &port, &wanted, None)?.index;
+    port.go_on_from(left);
+    Net::INITIAL.change(|draft| draft.take_link_again(index, left))
 }
 
 /// Adds the two ends of a `veth`, each with the namespace it goes to: the

@@ -34,7 +34,7 @@ use crate::{
     console, device, fatal, fs,
     fs::rest::{self, Rest},
     inet, kprintln, log,
-    netdev::{config, quiet::Quiet},
+    netdev::{config, quiet::Quiet, tun},
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
@@ -334,8 +334,9 @@ fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> 
     );
     let interfaces = config::record::recorded()?;
     let paths = config::record::routes::recorded()?;
+    let devices = tun::record::recorded()?;
     let programs = programs.with_network(network);
-    let programs = programs.with_interfaces(interfaces, paths);
+    let programs = programs.with_interfaces(interfaces, devices, paths);
     let programs = programs.with_filter(inet::netfilter::record::recorded()?);
     programs.with_payers()?.with_log()
 }

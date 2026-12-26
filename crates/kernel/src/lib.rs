@@ -285,7 +285,7 @@ fn expect_what_was_left(record: &Record) {
         fail(format_args!("cannot go on with the files: {why}"));
     }
     if let Some(all) = &record.all_interfaces {
-        if let Err(why) = netdev::known::expect(all, &record.interfaces) {
+        if let Err(why) = netdev::known::expect(all, &record.interfaces, &record.tun_devices) {
             fail(format_args!("cannot go on with the network: {why:?}"));
         }
     }

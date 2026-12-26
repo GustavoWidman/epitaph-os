@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Descriptor, Fifo, GroupOpening, Interests, Line, Node, To, Unread},
+    parts::{self, Descriptor, Fifo, GroupOpening, Interests, Line, Node, To, TunOpening, Unread},
     Record, Why,
 };
 use vfs::{FdTable, OpenFile};
@@ -38,7 +38,7 @@ use crate::{
     log::kmsg::Kmsg,
     mm::user,
     namespace::Net,
-    netdev::{netlink::NetlinkSocket, packet::PacketSocket},
+    netdev::{netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
     pidfd::{self, PidFd, Target},
     pipe::{
         self,
@@ -69,6 +69,7 @@ pub struct Behind {
     raw_sockets: Shared<RawSocket>,
     packet_sockets: Shared<PacketSocket>,
     netlink_sockets: Shared<NetlinkSocket>,
+    tuns: Shared<TunFile>,
     epolls: Shared<Epoll>,
     unix: Shared<unix::Socket>,
 }
@@ -132,6 +133,7 @@ impl Behind {
             raw_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             packet_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             netlink_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            tuns: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
@@ -197,6 +199,10 @@ impl Behind {
         for (number, socket) in self.netlink_sockets.all() {
             let opener = credentials.number_of(socket.opener())?;
             socket.record(number, opener, record)?;
+            reschedule_if_needed();
+        }
+        for (number, tun) in self.tuns.all() {
+            tun.record(number, record)?;
             reschedule_if_needed();
         }
         for (number, epoll) in self.epolls.all() {
@@ -328,6 +334,11 @@ impl Numbers<'_> {
                 node: self.node(file, place(places)?)?,
                 terminal: self.behind.terminals.number_of(on_terminal.terminal())?,
                 outlives_hangup: on_terminal.outlives_hangup(),
+            })
+        } else if let Some(tun) = file.ops_as::<TunFile>() {
+            To::Tun(TunOpening {
+                node: self.node(file, place(places)?)?,
+                queue: self.behind.tuns.number_of(&tun)?,
             })
         } else if file.path().is_some() {
             let node = self.node(file, place(places)?)?;

@@ -32,7 +32,7 @@ use crate::{
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespace, Namespaces, LINKS},
-    netdev::{config, netlink::NetlinkSocket, packet::PacketSocket},
+    netdev::{config, netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
     pidfd::PidFd,
     pipe,
     sched::reschedule_if_needed,
@@ -459,6 +459,9 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     if let Some(inotify) = file.ops_as::<Inotify>() {
         return inotify.why_not_left();
     }
+    if let Some(why) = file.ops_as::<TunFile>().and_then(|tun| tun.why_not_kept()) {
+        return Some(format!("leads to a TUN device {why}"));
+    }
     if is_kept(file) {
         let (kind, why) = if let Some(socket) = file.ops_as::<TcpSocket>() {
             ("TCP", socket.why_not_kept())
@@ -490,7 +493,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     }
     let has_ops = || {
         let rdev = file.path().map(|path| path.metadata().rdev);
-        rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
+        file.is_ops::<TunFile>() || rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {
         Some(path)
