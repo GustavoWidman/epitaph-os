@@ -1231,6 +1231,7 @@ dependencies = [
  "nvme",
  "order",
  "overlay",
+ "paged",
  "pi",
  "pids",
  "places",
