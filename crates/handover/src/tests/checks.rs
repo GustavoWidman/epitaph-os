@@ -653,6 +653,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
             record.packet_filter.clear();
+            record.tracked_connections.clear();
             record.log_readers.clear();
             record.group_openings.clear();
             record.mapped_files.clear();

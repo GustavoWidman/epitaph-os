@@ -17,3 +17,14 @@ fields! {
         pub messages: Bytes,
     }
 }
+
+fields! {
+    /// A part of the connections that the filter knows of. The parts follow each
+    /// other, and all of them together say which there are.
+    pub struct TrackedConnections {
+        /// How many bytes of memory it takes to make this part.
+        pub memory: u64,
+        /// What only the filter itself reads.
+        pub connections: Bytes,
+    }
+}
