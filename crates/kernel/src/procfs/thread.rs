@@ -71,16 +71,16 @@ pub(super) fn wait_channel(process: &Process, task: &Arc<Task>) -> String {
 /// `/proc/<pid>/stack`: the calls on the kernel stack of a thread that
 /// sleeps, as addresses in the kernel.
 pub(super) fn stack(process: &Process, task: &Arc<Task>) -> String {
-    let words: Vec<u64> = process.with_threads(|threads| {
+    let calls = process.with_threads(|threads| {
         // Only a thread in the list is sure to keep its stack.
         match threads.iter().any(|thread| Arc::ptr_eq(thread, task)) {
-            true => report::stack(task).collect(),
+            true => calls::among(report::stack(task)),
             false => Vec::new(),
         }
     });
     let mut text = String::new();
     let hidden = hides_addresses();
-    for call in calls::among(words.into_iter()) {
+    for call in calls {
         let call = if hidden { 0 } else { call };
         let _ = writeln!(text, "[<0>] {call:#x}");
     }
