@@ -7,6 +7,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
+use ::paged::Row;
 use abi::{Errno, Rlimit, Signal};
 use cred::{Capability, Cred};
 
@@ -297,7 +298,8 @@ impl Process {
             self.watch_cpu_limit();
         }
         if resource == RLIMIT_NOFILE {
-            for task in self.with_threads(|threads| threads.to_vec()) {
+            let threads: Row<_> = self.with_threads(|threads| threads.iter().cloned().collect());
+            for task in &threads {
                 if let Some(files) = task.user().and_then(|thread| thread.live_files()) {
                     files.set_limit(limit.rlim_cur.min(u32::MAX.into()) as u32);
                 }

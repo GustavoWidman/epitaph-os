@@ -4,9 +4,10 @@
 //! every thread. Only the Landlock domain may come from another thread,
 //! which holds the process's list of threads while it sets it.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use ::paged::Row;
 use abi::Errno;
 use cred::{Capability, Cred, UserNs};
 use landlock::Domain;
@@ -224,34 +225,28 @@ pub fn confine(
     loop {
         let outer = thread.own_cred().domain.clone();
         let domain = enter(outer.as_ref())?;
-        let mut replaced = Vec::new();
+        let mut replaced = Row::new();
         let entered = thread.process().with_threads(|threads| {
             // Another thread may have given this one a domain since.
             if thread.own_cred().domain != outer {
-                return Ok(false);
+                return false;
             }
-            let others = match everywhere {
-                true => threads,
-                false => &[],
-            };
-            replaced
-                .try_reserve(others.len() + 1)
-                .map_err(|_| Errno::ENOMEM)?;
             if acquire {
                 thread.set_no_new_privs();
             }
-            let others = others.iter().filter_map(|task| task.user());
+            let others = threads.iter().take_while(|_| everywhere);
+            let others = others.filter_map(|task| task.user());
             for other in others.filter(|other| !core::ptr::eq(*other, thread)) {
                 // A domain stands on the promise that it meets no program
                 // with more privileges.
                 if thread.no_new_privs() {
                     other.set_no_new_privs();
                 }
-                replaced.push(other.limit_to(domain.clone()));
+                replaced.push_back(other.limit_to(domain.clone()));
             }
-            replaced.push(thread.limit_to(domain.clone()));
-            Ok(true)
-        })?;
+            replaced.push_back(thread.limit_to(domain.clone()));
+            true
+        });
         if entered {
             return Ok(());
         }
