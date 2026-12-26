@@ -20,6 +20,7 @@ mod pseudo;
 pub mod rest;
 pub mod resume;
 pub(crate) mod root;
+mod served;
 pub mod text;
 pub mod vfat;
 pub mod written;
