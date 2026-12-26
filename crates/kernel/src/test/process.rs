@@ -297,6 +297,16 @@ impl Lone {
         Lone::with(number, &tree(gone), None, FdTable::new(0), body)
     }
 
+    /// [`Lone::new`] with the memory of `mm`.
+    pub(super) fn in_space(
+        gone: &Arc<Gone>,
+        mm: Arc<Mm>,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<Lone, &'static str> {
+        let number = pid::allocate().map_err(|_| "no id is free")?;
+        Lone::with(number, &tree(gone), Some(mm), FdTable::new(0), body)
+    }
+
     /// One with all of `tree` before it.
     pub(super) fn with(
         number: pid::NewPid,
