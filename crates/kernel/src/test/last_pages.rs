@@ -327,13 +327,18 @@ fn finds_nothing_in(takes: Duration) -> usize {
     0
 }
 
+/// Has this CPU reclaim again from now on. It may rest for long after a reclaim
+/// that [`Held::new`] asked for, which takes its time on a busy host.
+fn end_rest() {
+    percpu::this().next_reclaim.store(0, Ordering::Relaxed);
+}
+
 /// Runs `work` with the last pages alone and nothing to reclaim, and returns
 /// for how many reclaims it asked.
 fn reclaims_of(work: impl FnOnce() -> TestResult) -> Result<usize, &'static str> {
     let held = Held::new()?;
     frame::set_reclaim(finds_nothing);
-    // Until the last one is long ago.
-    sched::sleep(100 * TAKES);
+    end_rest();
     let before = RECLAIMS.load(Ordering::Relaxed);
     let result = work();
     let after = RECLAIMS.load(Ordering::Relaxed);
@@ -402,6 +407,7 @@ fn back_in_a_rest() -> TestResult {
     let lone = {
         let (ends, took, is_back) = (join.clone(), took.clone(), is_back.clone());
         Lone::new(&gone, move || {
+            end_rest();
             let taken = take_some();
             took.store(true, Ordering::Release);
             while !is_back.load(Ordering::Acquire) {
