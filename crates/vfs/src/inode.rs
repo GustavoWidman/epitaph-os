@@ -727,6 +727,9 @@ pub fn copy_pieces(pieces: &[&[u8]], mut skip: usize, to: &mut [u8]) -> usize {
     filled
 }
 
+/// Tells which entry of which directory a file was found by.
+pub type By<'a> = &'a dyn Fn() -> Option<(Arc<dyn Inode>, Vec<u8>)>;
+
 /// A filesystem object. The VFS checks permissions, resolves names, and
 /// handles `.` and `..`; an inode sees only plain names of its own entries.
 ///
@@ -1379,6 +1382,14 @@ pub trait Inode: Any + Send + Sync {
     /// latter. `None` has the description use this one.
     fn open_view(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
         Ok(None)
+    }
+
+    /// [`Inode::open_view`] of a file that was found by a name, for a filesystem
+    /// whose names others change. `by` tells which one, unless it is gone. If
+    /// that leads to another file by now the filesystem may say `ESTALE`, and
+    /// has the next lookup find the other one.
+    fn open_view_by(&self, flags: OpenFlags, _by: By<'_>) -> Result<Option<Arc<dyn Inode>>> {
+        self.open_view(flags)
     }
 
     /// Whether the opening that this is the [`Inode::open_view`] of, with
