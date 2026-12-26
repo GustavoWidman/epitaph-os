@@ -37,7 +37,7 @@ use crate::{
     ipc::sem::Undo,
     kexec::{
         kept::Kept,
-        memory::push,
+        memory::{gather, make_room, push},
         programs::{refused, Holding},
     },
     mm::user,
@@ -196,11 +196,15 @@ struct Families<'a> {
 impl<'a> Families<'a> {
     fn of(processes: &[Arc<Process>], threads: &'a [Leaving]) -> Result<Self, Errno> {
         let mut places = Vec::new();
+        let mut own = Vec::new();
         for process in processes {
-            let family = process.family.lock();
-            for (place, child) in family.children.iter().enumerate() {
-                push(&mut places, (child.pid(), place as u32))?;
-            }
+            gather(&mut own, |take| {
+                let family = process.family.lock();
+                let children = family.children.iter().enumerate();
+                children.for_each(|(place, child)| take(&(child.pid(), place as u32)));
+            })?;
+            make_room(&mut places, own.len())?;
+            places.append(&mut own);
         }
         sort_by_key(&mut places, |place| *place);
         Ok(Self { places, threads })
