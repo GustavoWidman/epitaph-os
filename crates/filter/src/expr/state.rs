@@ -10,7 +10,7 @@ use net::netlink::AttributeWriter;
 
 use super::{need, Build, Expression, Keeps, Op, Use};
 use crate::{
-    conntrack::List,
+    conntrack::{self, Conn, Counts, List, Whose},
     context::{Context, State},
     data::{Reg, Registers, Verdict},
     lock::{self, Lock, PerCpu},
@@ -386,13 +386,36 @@ impl Connections {
     }
 }
 
+impl Counts for Connections {
+    fn some(&self, last: Option<conntrack::Counted>, some: &mut [conntrack::Counted]) -> usize {
+        let Some(from) = last.map_or(Some(0), |last| last.id.checked_add(1)) else {
+            return 0;
+        };
+        let list = self.list.0.lock();
+        let mut count = 0;
+        for (place, conn) in some.iter_mut().zip(list.since(from)) {
+            *place = conntrack::Counted::of((None, 0), conn);
+            count += 1;
+        }
+        count
+    }
+
+    fn count_again(&self, _: Whose, conn: Arc<Conn>) {
+        self.list.0.lock().add(conn);
+    }
+}
+
 impl Expression for Connections {
     fn name(&self) -> &'static str {
         "connlimit"
     }
 
     fn keeps(&self) -> Keeps {
-        Keeps::Unknown
+        Keeps::Connections
+    }
+
+    fn counts(&self) -> Option<&dyn Counts> {
+        Some(self)
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

@@ -123,6 +123,38 @@ impl Ruleset {
         })?;
         tables.since(0).try_for_each(|(_, table)| table.record(out))
     }
+
+    /// Visits whatever counts connections, in an order that is the same in the
+    /// ruleset that a kernel makes of a record of this one.
+    pub(crate) fn counting(
+        &self,
+        visit: &mut dyn FnMut(&Arc<dyn Expression>) -> Recorded,
+    ) -> Recorded {
+        let mut all = |expressions: &[Arc<dyn Expression>]| {
+            let mut counting = expressions.iter().filter(|one| one.counts().is_some());
+            counting.try_for_each(&mut *visit)
+        };
+        for (_, table) in self.tables.since(0) {
+            for (_, object) in table.objects.since(0) {
+                all(core::slice::from_ref(&object.state))?;
+            }
+            for (_, set) in table.sets.since(0) {
+                let mut place = Default::default();
+                while set.needs() & need::TRACK != 0 {
+                    let some = set.some(&mut place);
+                    if some.is_empty() {
+                        break;
+                    }
+                    some.iter().try_for_each(|one| all(&one.expressions))?;
+                }
+            }
+            for (_, chain) in table.chains.since(0) {
+                let mut rules = chain.rules.iter();
+                rules.try_for_each(|rule| all(&rule.expressions))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Table {

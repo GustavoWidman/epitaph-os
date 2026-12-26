@@ -419,7 +419,7 @@ mod tests {
                 let info = some(known, revision);
                 let keeps = match (known.name, target) {
                     // They have types of their own.
-                    ("recent" | "set", false) | ("SET", true) => continue,
+                    ("connlimit" | "recent" | "set", false) | ("SET", true) => continue,
                     (_, true) => targets::Target { info, v6: false }.keeps(),
                     (_, false) => matches::Match::of(info).keeps(),
                 };
@@ -440,7 +440,6 @@ mod tests {
                 unknown.push(known.name);
             }
         }
-        // It counts connections.
-        assert_eq!(unknown, ["connlimit"]);
+        assert!(unknown.is_empty(), "{unknown:?}");
     }
 }

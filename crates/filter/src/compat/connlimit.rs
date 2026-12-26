@@ -1,6 +1,6 @@
 //! xt_connlimit: how many connections an address, or a network, has.
 
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::ops::Bound;
 
 use abi::Errno;
@@ -8,7 +8,7 @@ use net::{netlink::AttributeWriter, Instant};
 
 use super::Info;
 use crate::{
-    conntrack::{Conn, List},
+    conntrack::{self, Conn, Counted, List},
     context::Context,
     data::{Registers, Verdict},
     expr::{need, Build, Expression, Keeps, Place},
@@ -149,6 +149,42 @@ impl Rule {
     }
 }
 
+impl conntrack::Counts for Rule {
+    fn some(&self, last: Option<Counted>, some: &mut [Counted]) -> usize {
+        let counts = self.counts.lock();
+        let last = last.and_then(|last| Some(((last.whose.0?, last.whose.1), last.id)));
+        let lists = match last {
+            Some((whose, _)) => counts.lists.range(whose..),
+            None => counts.lists.range(..),
+        };
+        let conns = lists.flat_map(|(&whose, list)| {
+            let from = match last {
+                Some((of, id)) if of == whose => id.checked_add(1),
+                _ => Some(0),
+            };
+            let conns = from.map(|from| list.since(from)).into_iter().flatten();
+            conns.map(move |conn| Counted::of((Some(whose.0), whose.1), conn))
+        });
+        let mut count = 0;
+        for (place, one) in some.iter_mut().zip(conns) {
+            *place = one;
+            count += 1;
+        }
+        count
+    }
+
+    fn count_again(&self, (address, zone): conntrack::Whose, conn: Arc<Conn>) {
+        let Some(address) = address else {
+            return;
+        };
+        let mut counts = self.counts.lock();
+        counts.held += 1;
+        let cost = counts.held * Counts::COST;
+        counts.charge.must_resize(cost);
+        counts.lists.entry((address, zone)).or_default().add(conn);
+    }
+}
+
 impl Expression for Rule {
     fn name(&self) -> &'static str {
         "match"
@@ -159,7 +195,11 @@ impl Expression for Rule {
     }
 
     fn keeps(&self) -> Keeps {
-        Keeps::Unknown
+        Keeps::Connections
+    }
+
+    fn counts(&self) -> Option<&dyn conntrack::Counts> {
+        Some(self)
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

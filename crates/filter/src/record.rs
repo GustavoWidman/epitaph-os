@@ -1,5 +1,6 @@
 //! The filter of a network namespace in a record, with which the next kernel
 //! goes on: the sets of ipset, the lists of the match `recent` and the ruleset.
+//! Its connections have [another form](crate::conntrack::record).
 //!
 //! The record is made of messages. Those about the ruleset are the ones of a
 //! dump, with attributes of their own for what no program sees, such as the last

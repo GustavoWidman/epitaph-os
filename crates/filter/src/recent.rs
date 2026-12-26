@@ -115,7 +115,7 @@ impl Times {
 
 /// An address of a family, as [`tuple::Address`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Key {
+pub struct Key {
     address: [u8; 16],
     v6: bool,
 }
@@ -126,6 +126,15 @@ impl Key {
             address: tuple::address(address).to_ne_bytes(),
             v6: address.is_ipv6(),
         }
+    }
+
+    /// Its bytes in a record, and whether it is of IPv6.
+    pub(crate) fn parts(self) -> ([u8; 16], bool) {
+        (self.address, self.v6)
+    }
+
+    pub(crate) fn of_parts(address: [u8; 16], v6: bool) -> Key {
+        Key { address, v6 }
     }
 
     pub fn masked(self, mask: [u8; 16]) -> Key {

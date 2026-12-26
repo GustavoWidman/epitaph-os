@@ -14,6 +14,7 @@ use core::{
     time::Duration,
 };
 
+use abi::Errno;
 use net::{
     hash::Secret,
     map::{Map, Place, Room},
@@ -31,6 +32,7 @@ mod conn;
 mod list;
 pub mod nat;
 pub mod netlink;
+pub mod record;
 pub mod settings;
 mod show;
 pub mod tcp;
@@ -38,7 +40,7 @@ pub mod tuple;
 pub mod zone;
 
 pub use conn::{status, Conn, Counter};
-pub use list::List;
+pub use list::{Counted, Counts, List, Whose};
 use settings::{Setting, Settings};
 use tcp::{Seen, Tcp};
 use tuple::Tuple;
@@ -83,6 +85,15 @@ struct Table {
     parts: Box<[Lock<Map<Entry>>]>,
 }
 
+/// Gives a part an array of the `size` that it wants, if any. Nobody waits for
+/// it while that is made.
+fn grow(part: &Lock<Map<Entry>>, size: Option<usize>) {
+    if let Some(room) = size.and_then(Room::new) {
+        let spent = part.lock().grow(room);
+        drop(spent);
+    }
+}
+
 /// What happened to a connection, as `conntrack -E` tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -121,17 +132,22 @@ pub struct Space {
 impl Space {
     /// Makes the table, before the first packet is tracked.
     pub fn open(&self, host: &dyn Host) {
-        self.table.call_once(|| {
-            let half = || u64::from(host.random()) << 32 | u64::from(host.random());
-            let secret = Secret([half(), half()]);
-            Table {
-                secret,
-                parts: (0..PARTS).map(|_| Lock::default()).collect(),
-            }
-        });
+        let half = || u64::from(host.random()) << 32 | u64::from(host.random());
+        self.make(0, || Secret([half(), half()]));
         let _ = self
             .next
             .compare_exchange(0, host.random() | 1, Relaxed, Relaxed);
+    }
+
+    /// The same for about so many connections.
+    fn make(&self, count: usize, secret: impl FnOnce() -> Secret) {
+        // Each is there twice.
+        let of_part = 2 * count / PARTS;
+        let part = |_| Lock::new(Map::for_as_many(of_part));
+        self.table.call_once(|| Table {
+            secret: secret(),
+            parts: (0..PARTS).map(part).collect(),
+        });
     }
 
     pub fn count(&self) -> usize {
@@ -633,12 +649,8 @@ impl Space {
             self.count.fetch_add(1, Relaxed);
             break wanted;
         };
-        // Nobody waits for a part while its new array is made.
         for (part, size) in [a, b].into_iter().zip(wanted) {
-            if let Some(room) = size.and_then(Room::new) {
-                let spent = part.lock().grow(room);
-                drop(spent);
-            }
+            grow(part, size);
         }
         let mut changes = change::NEW;
         if conn.original.protocol == protocol::TCP {
@@ -648,6 +660,29 @@ impl Space {
             changes |= change::MARK;
         }
         self.tell(Event::New, changes, conn, now);
+        Ok(())
+    }
+
+    /// Puts a connection that the kernel before had in the table there again,
+    /// under both its tuples. Nobody hears of it.
+    ///
+    /// Whether another one has either is no question: with zones of one direction
+    /// the answer is up to which of the two came first, and the table does not
+    /// tell that. Fails without a table.
+    fn put_again(&self, conn: &Arc<Conn>) -> Result<(), Errno> {
+        for reply in [false, true] {
+            let hash = self.hash(conn.tuple(reply), conn.zone.of(reply));
+            let (_, part) = self.part(hash).ok_or(Errno::EINVAL)?;
+            let conn = conn.clone();
+            let place = Place::new(hash, Entry { conn, reply });
+            let wanted = {
+                let mut part = part.lock();
+                part.put(place);
+                part.wants()
+            };
+            grow(part, wanted);
+        }
+        self.count.fetch_add(1, Relaxed);
         Ok(())
     }
 
