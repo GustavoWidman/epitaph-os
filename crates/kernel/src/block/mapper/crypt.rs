@@ -6,6 +6,7 @@
 //! [`Pool`]. Threads help with what is large ([`workers`]).
 
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
+use core::pin::Pin;
 
 use ::mapper::{Key, Options, Reply, SECTOR};
 use abi::Errno;
@@ -15,7 +16,7 @@ use vfs::PAGE_SIZE;
 use super::{
     pool::{Pages, Pool},
     table::{Memory, Part},
-    workers::{self, Pieces, Shared},
+    workers::{self, Pieces, Place, Shared},
     Parent,
 };
 use crate::{
@@ -201,6 +202,7 @@ impl Crypt {
             segments: memory.pieces().collect(),
             len: memory.len,
             pieces: Pieces::new(memory.len.div_ceil(PIECE)),
+            place: Place::new(),
             parent: parent.clone(),
         };
         let then = move |ok| reading.arrived(ok);
@@ -234,6 +236,7 @@ impl Crypt {
             source: source.pieces().collect(),
             len,
             pieces: Pieces::new(len.div_ceil(PIECE)),
+            place: Place::new(),
             fua,
             parent: parent.clone(),
         });
@@ -284,6 +287,7 @@ struct Reading {
     segments: Vec<Segment>,
     len: usize,
     pieces: Pieces,
+    place: Place,
     parent: Arc<Parent>,
 }
 
@@ -332,6 +336,11 @@ impl Shared for Reading {
             self.parent.end(true);
         }
     }
+
+    fn place(&self) -> Pin<&Place> {
+        // SAFETY: each asks in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
+    }
 }
 
 /// A write on its way, of as much as its pages hold.
@@ -343,6 +352,7 @@ struct Writing {
     source: Vec<Segment>,
     len: usize,
     pieces: Pieces,
+    place: Place,
     fua: bool,
     parent: Arc<Parent>,
 }
@@ -396,5 +406,10 @@ impl Shared for Writing {
                 batch.submit();
             }
         }
+    }
+
+    fn place(&self) -> Pin<&Place> {
+        // SAFETY: as above.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 }
