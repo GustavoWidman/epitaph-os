@@ -36,6 +36,7 @@ use cases::{
     supervise::put_down,
     sys, timers,
     trace::{own_tid, ptrace, wait_status, SEIZE, WALL},
+    tunnel::{Tunnel, IFF_NO_PI, IFF_TAP},
     turns::is_epitaph,
     unix::{pair, send_files},
     watches::{Inotify, IN_ATTRIB},
@@ -646,6 +647,51 @@ fn look_at_network() {
     look("nothing", &[]);
 }
 
+/// A tunnel of the first network goes on with the file that has it open. It does
+/// not in a bridge, nor in another network.
+fn look_at_tunnels() {
+    const NAME: &str = "handover1";
+    const BRIDGE: &str = "handover2";
+    let own = std::process::id();
+    let all = || [lines(1), lines(own)].concat();
+    let machine = Machine::of(1);
+    let before = all();
+    let look = |what: &str, added: &[String]| {
+        let mut new = all();
+        new.retain(|line| !before.contains(line));
+        if new != added {
+            fail(format!("{what}: {new:?} came and not {added:?}"));
+        }
+    };
+    let tunnel = machine.on(|| Tunnel::new(NAME, IFF_TAP | IFF_NO_PI));
+    machine.raise(NAME);
+    look("a tunnel", &[]);
+
+    let made = machine.add("bridge", BRIDGE, &[], &[]);
+    if (made, machine.enslave(NAME, BRIDGE)) != (0, 0) {
+        fail("no bridge");
+    }
+    let is_in = format!("the network interface {NAME} is in a bridge");
+    let is_none = format!("the network interface {BRIDGE} is no card");
+    look("a tunnel in a bridge", &[is_in, is_none]);
+    if machine.remove(BRIDGE) != 0 {
+        fail("the bridge does not go");
+    }
+    look("a tunnel that was in a bridge", &[]);
+
+    let elsewhere = {
+        let other = Machine::new();
+        other.on(Tunnel::open)
+    };
+    let line = format!(
+        "descriptor {} leads to a TUN device of another network namespace",
+        elsewhere.file.as_raw_fd()
+    );
+    look("one of another network", &[line]);
+    drop((elsewhere, tunnel));
+    look("no tunnel", &[]);
+}
+
 /// A file remembers who opened it, and the record has no domain of Landlock.
 fn look_at_openers() {
     let own = std::process::id();
@@ -1087,6 +1133,7 @@ fn main() {
         look_at_sockets_of_gone();
         look_at_requests();
         look_at_network();
+        look_at_tunnels();
         look_at_disks();
         look_at_mounts();
         look_at_autofs();
