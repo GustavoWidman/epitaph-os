@@ -18,7 +18,7 @@ mod crypt;
 mod log_writes;
 mod pool;
 mod table;
-mod workers;
+pub mod workers;
 
 use alloc::{
     collections::BTreeMap,

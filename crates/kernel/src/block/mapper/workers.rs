@@ -3,10 +3,14 @@
 //! There are as many as CPUs, for all disks together, from the first `crypt`
 //! target on. None of them waits for memory.
 
-use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::sync::Arc;
+use core::{
+    pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use abi::Errno;
+use line::Line;
 
 use crate::{
     percpu,
@@ -15,20 +19,29 @@ use crate::{
 };
 
 /// Work in pieces, which each thread that helps takes until none is left.
-pub(super) trait Shared: Send + Sync {
+pub trait Shared: Send + Sync {
     fn help(self: Arc<Self>);
+
+    /// Where it waits for those that help, so that asking takes no memory: this
+    /// may be how memory is freed.
+    fn place(&self) -> Pin<&Place>;
 }
 
-static QUEUE: IrqSpinLock<VecDeque<Arc<dyn Shared>>> = IrqSpinLock::new(VecDeque::new());
+pub type Place = line::Place<Asked>;
+
+/// Work, and how many threads have yet to take it.
+pub type Asked = (Arc<dyn Shared>, usize);
+
+static QUEUE: IrqSpinLock<Line<Asked>> = IrqSpinLock::new(Line::new());
 static READY: WaitQueue = WaitQueue::new();
 static THREADS: Mutex<usize> = Mutex::new(0);
 
 /// Starts the threads that are not there yet.
-pub(super) fn start() -> Result<(), Errno> {
+pub fn start() -> Result<(), Errno> {
     let mut threads = THREADS.lock();
     while *threads < cpus() {
         let work = || {
-            let next = || READY.wait_until(|| QUEUE.lock().pop_front());
+            let next = || READY.wait_until(next);
             sched::serve(|| Some(next()), |work| work.help());
         };
         sched::spawn("kcryptd", work).map_err(|_| Errno::ENOMEM)?;
@@ -37,15 +50,29 @@ pub(super) fn start() -> Result<(), Errno> {
     Ok(())
 }
 
-pub(super) fn cpus() -> usize {
+pub fn cpus() -> usize {
     percpu::online().iter().count()
 }
 
-/// Has up to `helpers` threads help with `work`. May be called from an
-/// interrupt handler.
-pub(super) fn ask(work: &Arc<impl Shared + 'static>, helpers: usize) {
+/// The work that asked first, for one more thread.
+fn next() -> Option<Arc<dyn Shared>> {
+    let mut queue = QUEUE.lock();
+    let (work, helpers) = queue.iter_mut().next()?;
+    *helpers -= 1;
+    match *helpers {
+        0 => queue.take_first().map(|(work, _)| work),
+        _ => Some(work.clone()),
+    }
+}
+
+/// Has up to `helpers` threads help with `work`, which asks once. May be called
+/// from an interrupt handler.
+pub fn ask(work: &Arc<impl Shared + 'static>, helpers: usize) {
+    if helpers == 0 {
+        return;
+    }
+    QUEUE.lock().push(work.place(), (work.clone(), helpers));
     for _ in 0..helpers {
-        QUEUE.lock().push_back(work.clone());
         READY.wake_one();
     }
 }
