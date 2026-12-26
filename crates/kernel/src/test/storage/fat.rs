@@ -29,6 +29,10 @@ use crate::{
 const OPTIONS: &[u8] = b"uid=7,gid=9,fmask=133,dmask=22,allow_utime=20,\
     shortname=winnt,codepage=850,quiet,noatime,flush";
 
+/// A name that is on the disk in that code page alone. The usual one has another
+/// letter there.
+const IN_CODE_PAGE: &[u8] = "\u{c1}".as_bytes();
+
 const SECTOR: usize = 512;
 /// In sectors.
 const VOLUME: u16 = 1200;
@@ -93,7 +97,8 @@ fn find(root: &Arc<dyn Inode>, path: &[&[u8]]) -> Result<Arc<dyn Inode>, &'stati
 }
 
 /// Files in memory keep their numbers and all else that programs see of them,
-/// and a new one gets none that somebody knows. The mount is as it was.
+/// and a new one gets none that somebody knows. The mount is as it was, and
+/// reads names by the same code page.
 pub(super) fn with_files_in_memory() -> TestResult {
     let data = pattern(1, 9 * PAGE_SIZE + 5);
     let later = pattern(2, 5 * PAGE_SIZE);
@@ -112,6 +117,7 @@ pub(super) fn with_files_in_memory() -> TestResult {
         renamed.map_err(|_| "renaming a file failed")?;
         // Nobody has it, so that it may get another number.
         write(&root, b"others", b"x").map(drop)?;
+        write(&root, IN_CODE_PAGE, b"x").map(drop)?;
         let left = leave(&ram)?;
         let stats = [&root, &directory, &file, &moved].map(|file| file.metadata());
         let last = left.part.fat.as_ref().ok_or("it is no volume")?.last_inode;
@@ -141,6 +147,7 @@ pub(super) fn with_files_in_memory() -> TestResult {
     let new = write(&root, b"new", b"y")?.metadata().ino;
     let others = find(&root, &[b"others"])?.metadata().ino;
     check(new > last && others > last, "a number is used twice")?;
+    find(&root, &[IN_CODE_PAGE]).map_err(|_| "names have another code page")?;
     holds(&find(&root, paths[2])?, &data)?;
     holds(&find(&root, paths[3])?, &later)?;
 
