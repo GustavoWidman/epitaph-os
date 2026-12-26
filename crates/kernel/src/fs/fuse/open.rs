@@ -32,10 +32,12 @@ use vfs::{
 use super::{
     node::{Node, STATX_BLOCKS},
     poll::Watch,
-    read::{Done, Sink},
-    write::Fill,
+    read::{Done, Row},
 };
-use crate::process;
+use crate::{
+    fs::served::{Arriving, Fill, OpenFile, Served, Sink, Span},
+    process,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -226,6 +228,36 @@ impl View {
             offset = next;
         }
         Ok(())
+    }
+}
+
+impl OpenFile for View {
+    type File = Node;
+
+    fn file(&self) -> &Arc<Node> {
+        &self.node
+    }
+
+    fn read_limit(&self) -> Result<usize> {
+        let connection = &self.node.connection;
+        let most = connection.session()?.max_payload();
+        Ok(most.min(connection.rules.options.read_limit() as usize))
+    }
+
+    fn readahead(&self) -> Result<u64> {
+        Ok(u64::from(self.node.connection.session()?.readahead))
+    }
+
+    fn is_congested(&self) -> bool {
+        self.node.connection.with(|queue| queue.is_congested())
+    }
+
+    fn read(self: &Arc<Self>, pages: Arriving, waits: bool) -> Result<()> {
+        self.read_pages(pages, waits)
+    }
+
+    fn write_pages(self: &Arc<Self>, first: u64, pages: Row, span: Span<Node>) {
+        self.send_pages(first, pages, span);
     }
 }
 

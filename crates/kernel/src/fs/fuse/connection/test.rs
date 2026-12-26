@@ -22,12 +22,14 @@ use vfs::PAGE_SIZE;
 
 use super::{super::remember, Body, Connection, Reply, Rules};
 use crate::{
-    fs::fuse::{
-        data::dirty_pages,
-        device::{Device, Link},
-        node::Node,
-        open::View,
-        worker,
+    fs::{
+        fuse::{
+            device::{Device, Link},
+            node::Node,
+            open::View,
+            worker,
+        },
+        served::{dirty_pages, Served},
     },
     namespace::PidNs,
     poll::Head,

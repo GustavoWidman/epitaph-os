@@ -1,31 +1,25 @@
 //! Reading files: through the pages in memory, or straight from the server.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{ops::Range, sync::atomic::Ordering};
 
 use ::fuse::{
     proto::{flags, ReadIn, READ_LOCKOWNER},
     request::Request,
 };
 use abi::Errno;
-use vfs::{ahead::Nearby, DirectIo, Page, Watcher, PAGE_SIZE};
+use vfs::{DirectIo, Page, Watcher, PAGE_SIZE};
 
 use super::{
     connection::Reply,
-    data::{wait_for, Arriving, Data, PAGE},
     node::{own_table, Node, STATX_SIZE},
     open::View,
 };
 use crate::{
-    block::pages::Lookup,
+    fs::served::{Arriving, OpenFile, Served, Sink, PAGE},
     mm::{asked, contents},
 };
 
-/// How many pages a reader has asked for at once, at most.
-const MOST_WANTED: u64 = 256;
-
 type Result<T> = core::result::Result<T, Errno>;
-pub type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<usize>;
 
 /// Pages that a request reads, with what the answer is about.
 struct Reading {
@@ -66,13 +60,6 @@ impl Reading {
 }
 
 impl View {
-    /// How much one request reads at most, in whole pages.
-    fn read_limit(&self) -> Result<usize> {
-        let connection = &self.node.connection;
-        let most = connection.session()?.max_payload();
-        Ok(most.min(connection.rules.options.read_limit() as usize))
-    }
-
     /// The request for `pages`, which goes with what it is about.
     fn request_pages(self: &Arc<Self>, pages: Arriving) -> (Request, Reading) {
         let offset = pages.first * PAGE;
@@ -93,134 +80,33 @@ impl View {
         (Request::read(self.node.id, read), reading)
     }
 
-    /// Starts to read the pages of `range` that are not in memory. Those that
-    /// a change is on its way to are left for who wants them.
-    fn load(self: &Arc<Self>, range: Range<u64>) -> Result<()> {
-        let (node, connection) = (&self.node, &self.node.connection);
-        let data = node.data()?;
-        let range = range.start..range.end.min(node.size().div_ceil(PAGE));
-        if range.is_empty() || data.has_span(&(range.start * PAGE..range.end * PAGE)) {
+    /// Has the server read `pages`. Only a caller that `waits` hears from the
+    /// result how that went.
+    pub fn read_pages(self: &Arc<Self>, pages: Arriving, waits: bool) -> Result<()> {
+        let connection = &self.node.connection;
+        let (request, reading) = self.request_pages(pages);
+        if waits || !connection.has(flags::ASYNC_READ) {
+            reading.take(&connection.ask(request)?);
             return Ok(());
         }
-        let most = (self.read_limit()? / PAGE_SIZE).max(1);
-        let mut next = range.start;
-        while let Some(pages) = data.claim(next..range.end, most)? {
-            next = pages.first + pages.pages.len() as u64;
-            let (request, reading) = self.request_pages(pages);
-            if connection.has(flags::ASYNC_READ) {
-                let then = move |_: &Arc<_>, answer: Reply| {
-                    if let Ok(answer) = answer {
-                        reading.take(&answer);
-                    }
-                };
-                connection.send_ahead(request, Box::new(then))?;
-            } else {
-                reading.take(&connection.ask(request)?);
+        let then = move |_: &Arc<_>, answer: Reply| {
+            if let Ok(answer) = answer {
+                reading.take(&answer);
             }
-        }
-        Ok(())
-    }
-
-    /// Starts to read pages that somebody may want soon, unless the server is
-    /// behind already. One that cannot be read fails who wants it.
-    pub fn load_ahead(self: &Arc<Self>, range: Range<u64>) {
-        let connection = &self.node.connection;
-        if !connection.with(|queue| queue.is_congested()) {
-            let _ = self.load(range);
-        }
-    }
-
-    /// The page at `index`, which is read with others of `wanted` if it is
-    /// not in memory.
-    pub fn page(self: &Arc<Self>, index: u64, wanted: Range<u64>) -> Result<Arc<Page>> {
-        let data = self.node.data()?;
-        let mut was_tried = false;
-        loop {
-            match data.pages.get(index) {
-                Lookup::Ready(page) => return Ok(page),
-                Lookup::Loading(page, done) => {
-                    wait_for(&done)?;
-                    if done.succeeded() {
-                        return Ok(page);
-                    }
-                }
-                Lookup::Absent => {
-                    let end = wanted.end.clamp(index + 1, index + MOST_WANTED);
-                    data.wait_for_spans(index * PAGE..end.saturating_mul(PAGE))?;
-                    // What the server says to one request alone is the error.
-                    if was_tried {
-                        if let Some(page) = self.read_page(data, index)? {
-                            return Ok(page);
-                        }
-                    } else if let Err(err @ (Errno::EINTR | Errno::ENOMEM)) = self.load(index..end)
-                    {
-                        return Err(err);
-                    }
-                    was_tried = true;
-                }
-            }
-        }
-    }
-
-    /// Reads one page, and waits for it. `None` if somebody else does.
-    fn read_page(self: &Arc<Self>, data: &Data, index: u64) -> Result<Option<Arc<Page>>> {
-        let Some(pages) = data.claim(index..index + 1, 1)? else {
-            return Ok(None);
         };
-        let page = pages.pages.first().cloned();
-        let (request, reading) = self.request_pages(pages);
-        reading.take(&self.node.connection.ask(request)?);
-        Ok(page)
+        connection.send_ahead(request, Box::new(then))
     }
 
-    /// Reads through the pages in memory.
-    fn read_cached(self: &Arc<Self>, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+    /// Reads through the pages in memory, once it is known how far the file
+    /// goes.
+    fn read_kept(self: &Arc<Self>, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
         let node = &self.node;
-        let data = node.data()?;
+        node.check()?;
         let session = node.connection.session()?;
         if session.has(flags::AUTO_INVAL_DATA) || offset.saturating_add(len as u64) > node.size() {
             node.update(STATX_SIZE, self.handle)?;
         }
-        let size = node.size();
-        if offset >= size || len == 0 {
-            return Ok(0);
-        }
-        let len = len.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
-        let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
-        let most = u64::from(session.readahead) / PAGE;
-        let (wanted, ahead) = data.reads.lock().plan(first, last, most);
-        if let Some(ahead) = ahead {
-            // First what is wanted now, for a server that does one at a time.
-            let _ = self.load(wanted.clone());
-            self.load_ahead(ahead);
-        }
-        let mut done = 0;
-        while done < len {
-            let at = offset + done as u64;
-            let (index, within) = (at / PAGE, (at % PAGE) as usize);
-            let piece = self.page(index, wanted.clone()).and_then(|page| {
-                // The server may have said by now that the file ends before.
-                let left = node.size().saturating_sub(at);
-                let most = (PAGE_SIZE - within).min(len - done);
-                let chunk = most.min(usize::try_from(left).unwrap_or(usize::MAX));
-                if chunk == 0 {
-                    return Ok((0, true));
-                }
-                sink(contents::bytes(&page, within..within + chunk))
-                    .map(|taken| (taken, taken < chunk))
-            });
-            match piece {
-                Ok((taken, is_over)) => {
-                    done += taken;
-                    if is_over {
-                        break;
-                    }
-                }
-                Err(err) if done == 0 => return Err(err),
-                Err(_) => break,
-            }
-        }
-        Ok(done)
+        self.read_cached(offset, len, sink)
     }
 
     /// Reads from the server, past the pages in memory.
@@ -285,7 +171,7 @@ impl View {
         if done == len || rest >= node.size() {
             return Ok(done);
         }
-        Ok(done + self.read_cached(rest, len - done, sink).unwrap_or(0))
+        Ok(done + self.read_kept(rest, len - done, sink).unwrap_or(0))
     }
 
     pub fn read_somehow(
@@ -296,36 +182,9 @@ impl View {
     ) -> Result<usize> {
         match self.goes_past() {
             true => self.read_past(offset, len, sink),
-            false => self.read_cached(offset, len, sink),
+            false => self.read_kept(offset, len, sink),
         }
     }
-
-    /// Brings the page at `index` into memory for a mapping, with some around
-    /// it.
-    pub fn load_mapped(self: &Arc<Self>, index: u64, nearby: Nearby) -> Result<()> {
-        let node = &self.node;
-        let data = node.data()?;
-        if index >= node.size().div_ceil(PAGE) {
-            return Err(Errno::ENXIO);
-        }
-        let mut wanted = index..index + 1;
-        if matches!(data.pages.get(index), Lookup::Absent) {
-            let runs = data.runs.load(Ordering::Relaxed);
-            let most = u64::from(node.connection.session()?.readahead) / PAGE;
-            (wanted, _) = {
-                let mut faults = data.faults.lock();
-                let (marks, faults) = &mut *faults;
-                faults.plan(marks, index, nearby, runs, most)
-            };
-            let _ = self.load(wanted.clone());
-        }
-        self.page(index, index..index + 1).map(drop)
-    }
-}
-
-/// The pages that `range`, in bytes, has a part of.
-pub fn pages_of(range: Range<u64>) -> Range<u64> {
-    range.start / PAGE..range.end.div_ceil(PAGE)
 }
 
 /// Pages in the order of the file, for a request.

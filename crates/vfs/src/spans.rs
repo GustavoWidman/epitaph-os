@@ -1,4 +1,5 @@
-//! What of a file is on its way to the server, and how much of it may be.
+//! What of a file is on its way to a server that has it, and how much of it
+//! may be.
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::{iter, mem, ops::Range};

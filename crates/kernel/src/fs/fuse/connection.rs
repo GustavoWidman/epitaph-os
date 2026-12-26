@@ -36,24 +36,23 @@ use abi::{Errno, OpenFlags};
 use buffer::Bytes;
 use cred::{Capability, Cred, UserNs};
 use spin::Once;
-use vfs::{Page, PollEvents, PollHead, Watcher, WriteErrors, PAGE_SIZE};
+use vfs::{Page, PollEvents, Watcher, WriteErrors, PAGE_SIZE};
 
-use super::{
-    data::{Span, Unsaved},
-    node::Node,
-    poll::Watches,
-    worker,
-    write::Fill,
-    READABLE, WRITABLE,
-};
+use super::{node::Node, poll::Watches, worker, READABLE, WRITABLE};
 use crate::{
     block::BlockFile,
     cgroup::memory,
-    fs::clock::{Clock, Files},
+    fs::{
+        clock::{Clock, Files},
+        served::{
+            turns::{wait_killably, wait_owing},
+            Fill, Served, Span, Unsaved,
+        },
+    },
     mm::{self, contents, PhysAddr},
     namespace::PidNs,
     poll::Head,
-    process::{signal, Thread},
+    process::signal,
     random, sched,
     sync::{Mutex, SpinLock},
     time,
@@ -148,7 +147,7 @@ pub struct Call {
     pub body: Body,
     /// What of a file it changes, which others keep off until the server is
     /// done with it, whoever still waits for the answer.
-    span: Option<Span>,
+    span: Option<Span<Node>>,
     /// Who waits for the answer.
     waiter: Option<Arc<sched::Task>>,
     then: SpinLock<Option<Then>>,
@@ -193,7 +192,7 @@ pub struct Connection {
     /// it goes all the way up, and lets go of directories that nobody else has.
     pub tree: Mutex<()>,
     /// The pages of files that the server does not have yet.
-    pub unsaved: Unsaved,
+    pub unsaved: Unsaved<Node>,
     /// The writes of pages that failed, for `syncfs` to tell.
     pub lost: WriteErrors,
     pub(in crate::fs) clock: Clock,
@@ -237,7 +236,7 @@ impl Connection {
             key: [word(0), word(4), word(8), word(12)],
             nodes: SpinLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
-            unsaved: Unsaved::new(),
+            unsaved: Unsaved::new(worker::wake),
             lost: WriteErrors::default(),
             clock: Clock::new(),
             disk: Mutex::new(disk),
@@ -493,7 +492,7 @@ impl Connection {
         self: &Arc<Self>,
         request: Request,
         body: Body,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
     ) -> Result<Bytes> {
         let opcode = request.opcode;
         let answer = match self.lacks(opcode) {
@@ -530,7 +529,7 @@ impl Connection {
     pub fn ask_for_change<T>(
         self: &Arc<Self>,
         request: Request,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
         read: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         let asked = request.clone();
@@ -557,7 +556,7 @@ impl Connection {
         self: &Arc<Self>,
         request: Request,
         body: Body,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
         prepare: impl FnOnce() -> Result<()>,
     ) -> Result<Bytes> {
         if !sched::may_wait() {
@@ -589,7 +588,7 @@ impl Connection {
         self: &Arc<Self>,
         request: Request,
         body: Body,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
         ids: Ids,
         closing: Option<Closing>,
     ) -> Result<Bytes> {
@@ -756,7 +755,7 @@ impl Connection {
             if let Ok(answer) = answer {
                 // Before the span ends, which later writes wait for.
                 if let Some(span) = &call.span {
-                    span.node().was_changed_late(&call.request, &answer);
+                    span.file().was_changed_late(&call.request, &answer);
                 }
                 self.give_back(&call.request, &answer);
             }
@@ -984,148 +983,5 @@ impl Files for Connection {
             }
         }
         (most, None)
-    }
-}
-
-/// Waits until `ready` returns a value, which it looks for again whenever
-/// `head` announces something. Only the end of the caller ends the wait, with
-/// `EINTR`; a call that must not wait fails with `EAGAIN`, and one that cannot
-/// settle the memory it owes before it sleeps with `ENOMEM`.
-pub fn wait_killably<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
-    if let Some(value) = ready() {
-        return Ok(value);
-    }
-    if sched::may_wait() {
-        memory::settle_holding()?;
-    }
-    wait_owing(head, ready)
-}
-
-/// [`wait_killably`] for the server to take changes. That is what lets the
-/// pages go, so who cannot make room for what it owes waits all the same.
-pub fn wait_for_changes<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
-    if let Some(value) = ready() {
-        return Ok(value);
-    }
-    if sched::may_wait() {
-        memory::settle_later();
-    }
-    wait_owing(head, ready)
-}
-
-/// [`wait_killably`], whatever the caller owes: for what would be lost if it
-/// did not wait.
-pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
-    if let Some(value) = ready() {
-        return Ok(value);
-    }
-    if !sched::may_wait() {
-        return Err(Errno::EAGAIN);
-    }
-    let task = sched::current();
-    let gives_up = || {
-        task.user()
-            .is_some_and(|thread: &Thread| signal::gives_up(thread))
-    };
-    let watcher: Arc<dyn Watcher> = task.clone();
-    head.watch(watcher.clone(), WRITABLE);
-    let result = loop {
-        task.take_woken();
-        if let Some(value) = ready() {
-            break Ok(value);
-        }
-        if gives_up() {
-            break Err(Errno::EINTR);
-        }
-        sched::sleep_until_woken(None, || task.is_woken() || gives_up());
-    };
-    head.unwatch(&watcher);
-    result
-}
-
-/// A lock whose waiters sleep and can be killed, for what is held while a
-/// server answers. Many hold it together to look, or one alone to change.
-pub struct Turns {
-    state: SpinLock<State>,
-    head: Head,
-}
-
-#[derive(Default)]
-struct State {
-    looking: usize,
-    is_changing: bool,
-    /// How many wait to change something. Nobody comes to look before them.
-    want_change: usize,
-}
-
-/// [`Turns`], held.
-pub struct Turn<'a> {
-    turns: &'a Turns,
-    changes: bool,
-}
-
-impl Turns {
-    pub fn new() -> Turns {
-        Turns {
-            state: SpinLock::new(State::default()),
-            head: Head::new(),
-        }
-    }
-
-    pub fn look(&self) -> Result<Turn<'_>> {
-        wait_killably(&self.head, || {
-            let mut state = self.state.lock();
-            let is_free = !state.is_changing && state.want_change == 0;
-            state.looking += usize::from(is_free);
-            is_free.then_some(())
-        })?;
-        Ok(Turn {
-            turns: self,
-            changes: false,
-        })
-    }
-
-    pub fn change(&self) -> Result<Turn<'_>> {
-        let take = |waited: bool| {
-            let mut state = self.state.lock();
-            let is_free = !state.is_changing && state.looking == 0;
-            if is_free {
-                state.is_changing = true;
-                state.want_change -= usize::from(waited);
-            }
-            is_free.then_some(())
-        };
-        if take(false).is_none() {
-            // Before it keeps others from looking.
-            if sched::may_wait() {
-                memory::settle_holding()?;
-            }
-            self.state.lock().want_change += 1;
-            if let Err(err) = wait_owing(&self.head, || take(true)) {
-                self.state.lock().want_change -= 1;
-                self.head.notify_all(WRITABLE);
-                return Err(err);
-            }
-        }
-        Ok(Turn {
-            turns: self,
-            changes: true,
-        })
-    }
-}
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        {
-            let mut state = self.turns.state.lock();
-            if self.changes {
-                state.is_changing = false;
-            } else {
-                state.looking -= 1;
-            }
-        }
-        if self.turns.head.is_watched() {
-            self.turns.head.notify_all(WRITABLE);
-        }
     }
 }

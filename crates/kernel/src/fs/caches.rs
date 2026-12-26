@@ -10,7 +10,7 @@ use vfs::{
     PAGE_SIZE,
 };
 
-use super::{cairn, clock::Clocked, ext4, fuse, vfat};
+use super::{cairn, clock::Clocked, ext4, fuse, served, vfat};
 use crate::{
     cgroup::memory::{Account, Choice, Reclaimer},
     mm, time,
@@ -24,12 +24,12 @@ pub(super) static WRITING: AtomicUsize = AtomicUsize::new(0);
 
 /// Pages taken off the dirty list until the writeback settles.
 pub fn writeback_pages() -> usize {
-    WRITING.load(Ordering::Relaxed) + fuse::writeback_pages()
+    WRITING.load(Ordering::Relaxed) + served::writeback_pages()
 }
 
 /// How many pages of files changed since the disk or the server had them.
 pub fn dirty_pages() -> usize {
-    DIRTY.load(Ordering::Relaxed) + fuse::dirty_pages()
+    DIRTY.load(Ordering::Relaxed) + served::dirty_pages()
 }
 
 /// Those of them that wait for a disk. Who writes to a disk must not wait for
@@ -84,7 +84,7 @@ fn sweep(choice: &Choice, want: usize) -> usize {
     let mut visits = want.saturating_mul(VISITS);
     let mut dropped = ext4::sweep(choice, want, &mut visits);
     dropped += cairn::sweep(choice, want.saturating_sub(dropped), &mut visits);
-    dropped + fuse::sweep(choice, want.saturating_sub(dropped), &mut visits)
+    dropped + served::sweep(choice, want.saturating_sub(dropped), &mut visits)
 }
 
 /// Drops up to about `want` pages for a machine short of memory of what
@@ -207,7 +207,7 @@ pub fn reclaim(want: usize) -> usize {
             [
                 &|want| ext4::reclaim(&choice, want),
                 &|want| cairn::reclaim(&choice, want),
-                &|want| fuse::reclaim(&choice, want),
+                &|want| served::reclaim(&choice, want),
             ],
         );
         if dropped > 0 || !choice.deepen() {
@@ -224,7 +224,7 @@ pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
         [
             &|want| ext4::reclaim_of(choice, want),
             &|want| cairn::reclaim_of(choice, want),
-            &|want| fuse::reclaim_of(choice, want),
+            &|want| served::reclaim_of(choice, want),
         ],
     )
 }

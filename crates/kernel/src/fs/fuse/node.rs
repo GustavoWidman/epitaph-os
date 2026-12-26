@@ -27,13 +27,16 @@ use vfs::{
 
 use super::{
     connection::{Body, Connection},
-    data::{Data, Span, PAGE},
     names::{Children, Names},
     open::View,
-    read::Sink,
-    write::Fill,
 };
-use crate::{block::pages::Lookup, process, sched, sync::SpinLock, time};
+use crate::{
+    block::pages::Lookup,
+    fs::served::{Data, Fill, Served, Sink, Span, Unsaved, PAGE},
+    process, sched,
+    sync::SpinLock,
+    time,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -245,10 +248,6 @@ impl Node {
         }
     }
 
-    pub fn size(&self) -> u64 {
-        self.state.lock().attr.size
-    }
-
     /// Whether nothing of the file changed after change number `asked_at`.
     pub fn is_as_of(&self, asked_at: u64) -> bool {
         self.state.lock().version <= asked_at
@@ -312,15 +311,6 @@ impl Node {
         }
     }
 
-    /// Bytes up to `end` were written that the server does not have.
-    pub fn grows_to(&self, end: u64) {
-        let mut state = self.state.lock();
-        if end > state.attr.size {
-            state.attr.size = end;
-            state.version = self.connection.changed();
-        }
-    }
-
     /// A read that was asked for after change number `asked_at` found the end
     /// of the file at `end`.
     pub fn ends_at(&self, end: u64, asked_at: u64) {
@@ -338,17 +328,6 @@ impl Node {
     /// The contents changed, but not the size.
     pub fn modified(&self) {
         self.invalidate(CONTENTS);
-    }
-
-    /// The caller changed the contents, for a file whose times the kernel
-    /// keeps.
-    pub fn touched(&self) {
-        if self.keeps_own() {
-            let now = self.now();
-            let mut state = self.state.lock();
-            (state.attr.mtime, state.attr.ctime) = (now, now);
-            state.owes_times = true;
-        }
     }
 
     /// The time, in the steps that the server's go in.
@@ -635,7 +614,7 @@ impl Node {
 
     /// Has the server make `change`, which holds up others as `span` says, and
     /// takes what it says of the file then.
-    fn send_change(&self, change: &SetattrIn, span: Option<Span>) -> Result<()> {
+    fn send_change(&self, change: &SetattrIn, span: Option<Span<Node>>) -> Result<()> {
         if change.valid == 0 {
             return Ok(());
         }
@@ -788,6 +767,57 @@ impl Node {
     /// Forgets the names in the directory.
     pub fn forget_names(&self) {
         Node::bury(self.names.take_all());
+    }
+}
+
+impl Served for Node {
+    type Open = View;
+
+    fn contents(&self) -> Option<&Arc<Data>> {
+        self.data.as_ref()
+    }
+
+    fn data(&self) -> Result<&Arc<Data>> {
+        self.check()?;
+        match &self.data {
+            Some(data) => Ok(data),
+            None if self.is_dir() => Err(Errno::EISDIR),
+            None => Err(Errno::EINVAL),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.state.lock().attr.size
+    }
+
+    fn grows_to(&self, end: u64) {
+        let mut state = self.state.lock();
+        if end > state.attr.size {
+            state.attr.size = end;
+            state.version = self.connection.changed();
+        }
+    }
+
+    fn touched(&self) {
+        if self.keeps_own() {
+            let now = self.now();
+            let mut state = self.state.lock();
+            (state.attr.mtime, state.attr.ctime) = (now, now);
+            state.owes_times = true;
+        }
+    }
+
+    fn unsaved(&self) -> &Unsaved<Node> {
+        &self.connection.unsaved
+    }
+
+    fn lost_by_mount(&self) -> &WriteErrors {
+        &self.connection.lost
+    }
+
+    fn write_limit(&self) -> Option<usize> {
+        let session = self.connection.session_now()?;
+        Some(session.write_limit())
     }
 }
 
