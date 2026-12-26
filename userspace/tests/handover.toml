@@ -7,6 +7,7 @@ refused = [
     # Open files.
     "leads to a file, on a filesystem that the next kernel cannot make again",
     "leads to a file, half read from another root",
+    "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, of another network namespace",
     # A message queue.
     "leads to a file in /",
@@ -35,6 +36,7 @@ refused = [
     "leads to a socket with a path",
     "leads to a TCP socket that has attributes that a program set",
     "leads to a TCP socket that is of another network namespace",
+    "leads to a UDP socket that has a datagram that waits for the rest of it",
     "leads to a UDP socket that has attributes that a program set",
     "leads to a UDP socket that is of another network namespace",
     "leads to a netlink socket that gets what a packet filter logs",
@@ -46,6 +48,7 @@ refused = [
     "leads to a raw socket that has attributes that a program set",
     "leads to a raw socket that is of another network namespace",
     "there is a connection one from N to N of no program, has attributes that a program set",
+    "there is a connection one from N to N of no program, is served by a program that makes calls of Epitaph's own",
 
     # Memory.
     "it has more mappings than the next kernel takes",
@@ -107,6 +110,7 @@ may_fail = [
     "user::futex_wake_op",
     # The same, and they count how often a thread wakes for nothing.
     "user::lock_waiters",
+    "user::message_waiters",
     "user::pipe_waiters",
     # A file that is ready is told once more after a change, also with
     # `EPOLLET`.
@@ -139,9 +143,14 @@ may_fail = [
     "user::long_unmaps",
     "user::nice",
     "user::pidfd",
+    "user::signal_unblock",
+    "user::socket_timeouts",
     "user::timed_restarts",
     "user::timerfd",
     "user::unix_timeouts",
+    # Threads start one after the other under the next kernel, so one may run
+    # before another that goes before it.
+    "user::sched_order",
     # A machine with four emulated CPUs brings a thread to run about as late as
     # this allows, whether its kernel changes or not.
     "user::wakeups",
@@ -151,12 +160,12 @@ may_fail = [
     # A `sendfile` that waits goes on from where another process has moved the
     # position of the file meanwhile.
     "user::splice_shared",
-    # A kernel that goes sends all output, also what a line holds whose output
-    # is stopped.
+    # What a line holds whose output is stopped is lost with its kernel.
     "user::serial_output",
     # Whoever looks at open files holds them for a moment, as the kernel does
     # before it refuses. The name of a socket that a program closes meanwhile
-    # is free only after that.
+    # is free only after that, and so is the room of a watcher's watches.
+    "user::inotify_many",
     "user::landlock_binding",
     "user::unix_datagram_poll",
     "user::unix_name_races",
