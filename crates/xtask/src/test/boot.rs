@@ -784,7 +784,9 @@ impl Session {
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server
-            | Image::ServerEpitaph => Some(Card {
+            | Image::ServerEpitaph
+            | Image::Mail
+            | Image::MailEpitaph => Some(Card {
                 isolated: true,
                 ..Card::default()
             }),
@@ -849,7 +851,7 @@ impl Session {
         // answer terminal queries. An interactive boot has its own TERM.
         let terminal = matches!(
             boot.kind,
-            BootKind::Image(Image::NixosSystemd | Image::Server)
+            BootKind::Image(Image::NixosSystemd | Image::Server | Image::Mail)
         )
         .then(|| "systemd.tty.term.console=dumb".to_string());
         let kexec = boot.kind == BootKind::Image(Image::Kexec);

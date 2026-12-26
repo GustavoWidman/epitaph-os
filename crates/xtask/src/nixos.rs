@@ -28,16 +28,22 @@ pub(crate) enum System {
     Server,
     /// The server, under Epitaph's service manager.
     ServerEpitaph,
+    /// The mail servers, under systemd.
+    Mail,
+    /// The mail servers, under Epitaph's service manager.
+    MailEpitaph,
 }
 
 impl System {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Epitaph,
         Self::Mixed,
         Self::MixedBash,
         Self::Systemd,
         Self::Server,
         Self::ServerEpitaph,
+        Self::Mail,
+        Self::MailEpitaph,
     ];
 
     /// The suite the tests report, and the name of the disk image.
@@ -49,6 +55,8 @@ impl System {
             Self::Systemd => "nixos-systemd",
             Self::Server => "server",
             Self::ServerEpitaph => "server-epitaph",
+            Self::Mail => "mail",
+            Self::MailEpitaph => "mail-epitaph",
         }
     }
 
@@ -61,6 +69,8 @@ impl System {
             Self::Systemd => "-systemd",
             Self::Server => "-server",
             Self::ServerEpitaph => "-server-epitaph",
+            Self::Mail => "-mail",
+            Self::MailEpitaph => "-mail-epitaph",
         };
         format!("nixos-{}{suffix}", target.as_str())
     }

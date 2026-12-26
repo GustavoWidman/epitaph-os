@@ -114,7 +114,9 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::NixosLogin
             | Image::NixosSystemd
             | Image::Server
-            | Image::ServerEpitaph,
+            | Image::ServerEpitaph
+            | Image::Mail
+            | Image::MailEpitaph,
         )
         | BootKind::Crash(_)
         | BootKind::Replay(_) => (KernelBuild::Default, Initramfs::Disk),
@@ -453,6 +455,8 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     System::Systemd => Image::NixosSystemd,
                     System::Server => Image::Server,
                     System::ServerEpitaph => Image::ServerEpitaph,
+                    System::Mail => Image::Mail,
+                    System::MailEpitaph => Image::MailEpitaph,
                 };
                 let tests = files(suites.of(image), &binaries);
                 nixos::build_test_disk(
@@ -948,7 +952,12 @@ mod tests {
     fn compiled_disks_share_an_efi_image_without_an_archive() {
         let target = Target::Aarch64;
         let direct = image_path(target, BootKind::Image(Image::Nixos));
-        for image in [Image::Nixos, Image::NixosFallback, Image::ServerEpitaph] {
+        for image in [
+            Image::Nixos,
+            Image::NixosFallback,
+            Image::ServerEpitaph,
+            Image::MailEpitaph,
+        ] {
             let kind = BootKind::Image(image);
             assert_eq!(image_path(target, kind), direct);
             assert!(initramfs_path(target, Kernel::Epitaph, kind).is_none());
@@ -962,6 +971,7 @@ mod tests {
             Image::NixosLogin,
             Image::NixosSystemd,
             Image::Server,
+            Image::Mail,
         ] {
             let kind = BootKind::Image(image);
             assert_ne!(image_path(target, kind), direct);
