@@ -272,6 +272,10 @@ fn finish_boot(left: Option<Record>) {
                 fail(format_args!("cannot go on with the network: {why:?}"));
             }
         }
+        // No packet comes before the filter is whole, as no card is there.
+        if let Err(why) = inet::netfilter::record::go_on(&record.packet_filter) {
+            fail(format_args!("cannot go on with the packet filter: {why}"));
+        }
     }
     device::probe();
     netdev::backlog::start();

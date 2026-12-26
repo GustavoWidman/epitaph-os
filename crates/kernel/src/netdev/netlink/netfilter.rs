@@ -217,6 +217,9 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
             if filter.ipsets.timed() {
                 filter.sweep(net);
             }
+            if matches!(reply, ipset::Reply::Done | ipset::Reply::Error(_)) {
+                filter.changed();
+            }
             return Ok(match reply {
                 ipset::Reply::Done => Answer::Done,
                 ipset::Reply::Message(data) => Answer::Reply(data),

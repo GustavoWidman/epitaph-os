@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks},
+    parts::{Interface, Interfaces, Network, PacketFilter, Payer, Run, RunMarks},
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
 };
@@ -154,9 +154,10 @@ fn costs() -> Costs {
 }
 
 /// How many pages a kernel takes to read `record`, which is `len` bytes long, and
-/// to have in its tables where packets go.
+/// to have in its tables where packets go and which do.
 pub fn pages_to_read(record: &Record, len: u64) -> u64 {
-    (READING * len + record.bytes_for_paths(&COSTS)).div_ceil(PAGE)
+    let of_network = record.bytes_for_paths(&COSTS) + record.bytes_for_packets();
+    (READING * len + of_network).div_ceil(PAGE)
 }
 
 /// How many pages a kernel takes to make the programs in `record`, which has
@@ -240,6 +241,12 @@ impl Holding {
         paths.add_to(&mut self.record);
         self.record.all_interfaces = Some(all);
         self.record.interfaces = each;
+        self
+    }
+
+    /// Adds the packet filter.
+    pub fn with_filter(mut self, filter: Vec<PacketFilter>) -> Self {
+        self.record.packet_filter = filter;
         self
     }
 
