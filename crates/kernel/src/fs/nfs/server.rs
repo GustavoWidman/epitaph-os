@@ -59,8 +59,13 @@ const SLOTS: u32 = 64;
 const RESERVED: core::ops::RangeInclusive<u16> = 665..=1023;
 /// How long a server has to hear that the client goes.
 const LEAVING: Duration = Duration::from_secs(5);
-/// How much of what arrived the thread takes at a time.
+/// How much of what arrived the thread takes at a time, and how often before it
+/// looks after everything else.
 const ARRIVED: usize = 1 << 18;
+const TAKES: usize = 16;
+/// How many messages wait for the connection at most when the server calls
+/// back. Requests alone are never as many, so it calls and does not listen.
+const MOST_LEFT: usize = 4 * SLOTS as usize;
 const EVENTS: PollEvents =
     PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
 
@@ -504,9 +509,13 @@ impl Server {
             if now() >= ends_at {
                 break;
             }
-            self.receive(&mut link);
+            let has_more = self.receive(&mut link);
             if self.poll(&mut link) {
                 break;
+            }
+            if has_more {
+                sched::reschedule_if_needed();
+                continue;
             }
             let next = {
                 let state = self.state.lock();
@@ -699,15 +708,16 @@ impl Server {
         self.state.lock().client.disconnected(now());
     }
 
-    /// Takes what has arrived.
-    fn receive(&self, link: &mut Option<Link>) {
-        let Some(open) = link else { return };
+    /// Takes what has arrived. Returns whether there may be more.
+    fn receive(&self, link: &mut Option<Link>) -> bool {
+        let Some(open) = link else { return false };
         if !open.is_up {
             match open.socket.go_on_connecting(true) {
-                Some(Err(Errno::EALREADY)) => return,
+                Some(Err(Errno::EALREADY)) => return false,
                 Some(Err(error)) => {
                     self.disconnect(link);
-                    return self.found_no_way(error);
+                    self.found_no_way(error);
+                    return false;
                 }
                 Some(Ok(())) | None => {
                     open.is_up = true;
@@ -717,15 +727,16 @@ impl Server {
                 }
             }
         }
-        if self.hear(open).is_err() {
+        self.hear(open).unwrap_or_else(|_| {
             self.disconnect(link);
-        }
+            false
+        })
     }
 
     /// An error means that the connection is over, or has to be.
-    fn hear(&self, link: &mut Link) -> Result<()> {
+    fn hear(&self, link: &mut Link) -> Result<bool> {
         let most = (MOST_DATA + OVERHEAD) as usize;
-        loop {
+        for _ in 0..TAKES {
             let mut pieces = VecDeque::new();
             match link
                 .socket
@@ -733,7 +744,7 @@ impl Server {
             {
                 Ok(0) => return Err(Errno::ECONNRESET),
                 Ok(_) => {}
-                Err(Errno::EAGAIN) => return Ok(()),
+                Err(Errno::EAGAIN) => return Ok(false),
                 Err(error) => return Err(error),
             }
             while let Some(mut piece) = pieces.pop_front() {
@@ -743,6 +754,7 @@ impl Server {
                 }
             }
         }
+        Ok(true)
     }
 
     fn take(&self, record: Record) -> Result<()> {
@@ -774,7 +786,11 @@ impl Server {
             Err(refused) => refused.write(call.xid),
         };
         let reply = reply.map_err(|_| Errno::ENOMEM)?;
-        self.push(&mut self.out.lock(), reply.bytes);
+        let mut out = self.out.lock();
+        if out.left.len() >= MOST_LEFT {
+            return Err(Errno::ENOBUFS);
+        }
+        self.push(&mut out, reply.bytes);
         Ok(())
     }
 
