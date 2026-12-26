@@ -19,11 +19,11 @@ impl Resource {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Threshold {
     pub state: State,
-    threshold: u64,
-    window: u64,
+    pub threshold: u64,
+    pub window: u64,
 }
 
 impl Threshold {
@@ -62,15 +62,18 @@ impl Threshold {
 }
 
 /// Growth over the current window and the unused fraction of its predecessor.
+/// Another kernel goes on with a copy, where the time that a group lost is the
+/// same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trigger {
     pub limit: Threshold,
-    start: u64,
-    initial: u64,
-    previous: u64,
-    seen: u64,
-    last_growth: Option<u64>,
-    allowed: u64,
-    pending: bool,
+    pub start: u64,
+    pub initial: u64,
+    pub previous: u64,
+    pub seen: u64,
+    pub last_growth: Option<u64>,
+    pub allowed: u64,
+    pub pending: bool,
 }
 
 impl Trigger {
