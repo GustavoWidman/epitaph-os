@@ -12,7 +12,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Display, iter, mem};
 
 use abi::Errno;
-use handover::parts::Requests;
+use handover::parts::{Requests, Space};
 use vfs::{Cred, FdTable, OpenFile, Path};
 
 use super::{leave::files, seccomp::Mode, Controls, Life, Mm, Process, Thread};
@@ -545,6 +545,9 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         has_grown: _,
         threads: _,
     } = &*mm;
+    let count = mm.with(|space| space.vmas().count());
+    let is_full = count > Space::MOST_MAPPINGS;
+    lines.add_if(is_full, "it has more mappings than the next kernel takes");
     let (mappings, swapped) = mm.with(|space| {
         let odd = space.vmas().filter_map(|vma| {
             let why = why_not(vma)?;

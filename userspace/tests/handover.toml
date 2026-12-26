@@ -48,6 +48,7 @@ refused = [
     "there is a connection one from N to N of no program, has attributes that a program set",
 
     # Memory.
+    "it has more mappings than the next kernel takes",
     "N maps shared memory of shmget",
     "N maps what is no file",
 

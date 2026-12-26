@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::iter;
 
 use crate::{
-    parts::{Machine, Runs},
+    parts::{Machine, Runs, Space},
     section::{Section, Sink, Sum, MOST_BYTES},
     Error, Record, Why,
 };
@@ -157,6 +157,15 @@ fn a_section_has_a_most() {
     let error = with_runs(Runs::MOST + 1).write(Whole::default());
     let error = error.err().unwrap().to_string();
     assert_eq!(error, "pages: longer than a section may be");
+}
+
+#[test]
+fn a_space_has_room_for_so_many_mappings() {
+    let mut record = sample::x86();
+    let mappings = &mut record.spaces[0].mappings;
+    let one = mappings[3].clone();
+    mappings.resize(Space::MOST_MAPPINGS, one);
+    assert!(record.write(Whole::default()).is_ok());
 }
 
 /// Even if all of it is there.

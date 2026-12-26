@@ -20,7 +20,7 @@ use cases::{
     fail,
     groups::Group,
     ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
-    memory::{Region, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
+    memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
         CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
@@ -1012,6 +1012,23 @@ fn look_at_mappings() {
     call(Sys::shmctl, [id, IPC_RMID, 0]).unwrap();
     if found.as_deref() != Some("maps shared memory of shmget") {
         fail(format!("of a segment the survey says {found:?}"));
+    }
+
+    let has_too_many = || {
+        let found = lines(std::process::id());
+        let line = "it has more mappings than the next kernel takes";
+        found.iter().any(|found| found == line)
+    };
+    let pages = 40_000;
+    let region = Region::anonymous(pages, MAP_PRIVATE);
+    for (cut, wanted) in [(0..pages / 2, false), (pages / 2..pages, true)] {
+        // Each page then has a mapping of its own.
+        for page in cut.step_by(2) {
+            region.protect(page..page + 1, PROT_READ);
+        }
+        if has_too_many() != wanted {
+            fail(format!("of many mappings the survey says {}", !wanted));
+        }
     }
 }
 

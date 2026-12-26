@@ -1189,6 +1189,13 @@ impl FatVolume {
     pub const MOST: usize = section::MOST_BYTES / 10 * 9 / NumberedFile::LEAST;
 }
 
+impl Space {
+    /// The most mappings that one section has room for beside the names of
+    /// some and what is known of the address space itself, which together take
+    /// less than a tenth of it.
+    pub const MOST_MAPPINGS: usize = section::MOST_BYTES / 10 * 9 / Mapping::LEAST;
+}
+
 impl Runs {
     /// The most runs that one section has room for.
     pub const MOST: usize = {
