@@ -452,7 +452,12 @@ pub fn flush_page(scope: Scope, virt: VirtAddr) {
 /// old one. Another CPU that still uses the old entry faults, and then
 /// comes here too.
 pub fn flush_grant(root: &Root, virt: VirtAddr) {
-    CurrentArch::flush_pages(Entries::User(root.tag), &[virt.as_u64()], Reach::ThisCpu);
+    flush_grants(root, &[virt.as_u64()]);
+}
+
+/// [`flush_grant`] for each page of `virts`.
+pub fn flush_grants(root: &Root, virts: &[u64]) {
+    CurrentArch::flush_pages(Entries::User(root.tag), virts, Reach::ThisCpu);
 }
 
 /// Every other CPU that has to carry out `action` for `scope`. Those that

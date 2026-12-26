@@ -275,6 +275,14 @@ impl LeafTable {
         self.entries(range).all(CurrentArch::is_present)
     }
 
+    /// Whether every page of `range`, which the table covers, takes stores.
+    pub fn takes_stores(&self, range: Range<u64>) -> bool {
+        self.entries(range).all(|entry| {
+            CurrentArch::is_present(entry)
+                && CurrentArch::leaf_flags(entry).contains(PageFlags::WRITE)
+        })
+    }
+
     /// Whether no page of `range`, which the table covers, is mapped or in
     /// swap.
     pub fn is_free(&self, range: Range<u64>) -> bool {
@@ -318,6 +326,23 @@ impl HeldTable {
         CurrentArch::is_present(entry)
             && CurrentArch::entry_address(entry) == frame
             && CurrentArch::leaf_flags(entry) == flags
+    }
+}
+
+impl HeldTable {
+    /// Lets the page at `virt`, which the table covers, take stores as
+    /// `flags` say if it is mapped to `frame` without that. The caller
+    /// flushes it as after [`protect`].
+    pub fn grant_stores(&mut self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) -> bool {
+        let place = &table(self.frame)[index(virt, 1)];
+        let entry = place.load(Ordering::Relaxed);
+        let lacks = CurrentArch::is_present(entry)
+            && CurrentArch::entry_address(entry) == frame
+            && !CurrentArch::leaf_flags(entry).contains(PageFlags::WRITE);
+        if lacks {
+            place.store(leaf_entry(frame, flags), Ordering::Relaxed);
+        }
+        lacks
     }
 }
 

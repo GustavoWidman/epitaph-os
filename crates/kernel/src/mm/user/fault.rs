@@ -14,7 +14,7 @@ use crate::{
     cgroup::memory,
     mm::{
         frame::{self, Purpose},
-        paging::{self, LeafTable, Mapping, PageFlags},
+        paging::{self, HeldTable, LeafTable, Mapping, PageFlags},
         swap::{self, Claim, Found},
         tlb::{self, Root, Scope},
         PhysAddr, VirtAddr, PAGE_SIZE,
@@ -201,7 +201,8 @@ impl AddressSpace {
         if let (Backing::Object { object, first_page }, true) = (&vma.backing, shared) {
             let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
             if object.tracks_writes() && !object.page_stored(index) {
-                return outcome.misses(object, index, Need::Store);
+                let end = index + stores_at_once(&self.root, vma, page);
+                return outcome.misses(object, index, Need::Store(end));
             }
         }
         let table = self.root.table();
@@ -210,7 +211,7 @@ impl AddressSpace {
         let is_ours = |held: u32| shared || frame::page_info(frame).refcount() == held;
         // The mapping is the fault's only hold on the frame, and stays only
         // while its entry is held.
-        let Some(leaves) = LeafTable::find(table, page).map(LeafTable::hold) else {
+        let Some(mut leaves) = LeafTable::find(table, page).map(LeafTable::hold) else {
             return Ok(None);
         };
         if !leaves.still_maps(page, mapped) {
@@ -229,6 +230,9 @@ impl AddressSpace {
         if is_ours(1) {
             let _ = paging::protect(table, page, flags);
             tlb::flush_grant(&self.root, page);
+            if shared {
+                let_stores_on(&self.root, &mut leaves, vma, page, &mut outcome.come);
+            }
             return Ok(Some(frame));
         }
         // The copy is made with no lock held, from the frame as a reference
@@ -339,7 +343,8 @@ impl AddressSpace {
                     let ready = !tracked || write && may_write && object.page_stored(index);
                     if write && may_write && !ready {
                         frame::put_frames(frame);
-                        return outcome.misses(object, index, Need::Store);
+                        let end = index + stores_at_once(&self.root, vma, page);
+                        return outcome.misses(object, index, Need::Store(end));
                     }
                     (frame, may_write && ready)
                 } else if write {
@@ -362,6 +367,9 @@ impl AddressSpace {
             return Ok(None);
         }
         outcome.come.count(frame);
+        if write && vma.sharing == Sharing::Shared {
+            let_stores_on(&self.root, &mut leaves, vma, page, &mut outcome.come);
+        }
         if let (Backing::Object { object, first_page }, false) = (&vma.backing, write) {
             if protection != Protection::NONE {
                 let come = &mut outcome.come;
@@ -425,12 +433,38 @@ const IN_ORDER: u64 = 64;
 /// order: the page is the first of `pages`, aligned to their size, and as
 /// many before them are all mapped.
 fn goes_in_order(root: &Root, vma: &Vma, page: VirtAddr, pages: u64) -> bool {
+    follows(root, vma, page, pages, LeafTable::holds)
+}
+
+/// How many pages from `page` on, to which a program stores through `vma`,
+/// a shared mapping of an object that tracks stores, get ready for that at
+/// once: as many as it went through in order before, 64 or 16, or else the
+/// page alone. The others are written back even if no store gets to them.
+fn stores_at_once(root: &Root, vma: &Vma, page: VirtAddr) -> u64 {
+    let pages = [IN_ORDER, FAULT_AROUND]
+        .into_iter()
+        .find(|&pages| follows(root, vma, page, pages, LeafTable::takes_stores));
+    pages.map_or(1, |pages| {
+        pages.min((vma.end.as_u64() - page.as_u64()) / PAGE_SIZE as u64)
+    })
+}
+
+/// Whether `page` is the first of `pages`, aligned to their size, and `are`
+/// is true of as many before them in `vma`, where the program did not say
+/// that it goes anywhere.
+fn follows(
+    root: &Root,
+    vma: &Vma,
+    page: VirtAddr,
+    pages: u64,
+    are: fn(&LeafTable, Range<u64>) -> bool,
+) -> bool {
     let (start, span) = (page.as_u64(), pages * PAGE_SIZE as u64);
     start.is_multiple_of(span)
         && start - vma.start.as_u64() >= span
         && !vma.traits.contains(Traits::RANDOM)
         && LeafTable::find(root.table(), VirtAddr::new(start - span))
-            .is_some_and(|before| before.holds(start - span..start))
+            .is_some_and(|before| are(&before, start - span..start))
 }
 
 /// Maps new zeroed pages for the whole group that `page` is the first of, if
@@ -479,6 +513,47 @@ fn map_next_group(
         mapped.count(frame);
     }
     Some(row)
+}
+
+/// Lets the program store to the pages after `page` too, to which it stores
+/// through `vma`, a shared mapping: to as many as [`stores_at_once`] says of
+/// those that the object tracks and that are ready for it. `leaves` covers
+/// them all. Counts those in `mapped` that were not there.
+fn let_stores_on(
+    root: &Root,
+    leaves: &mut HeldTable,
+    vma: &Vma,
+    page: VirtAddr,
+    mapped: &mut Resident,
+) {
+    let Backing::Object { object, first_page } = &vma.backing else {
+        return;
+    };
+    let count = stores_at_once(root, vma, page);
+    if count == 1 || !object.tracks_writes() {
+        return;
+    }
+    let flags = page_flags(vma.protection, true);
+    let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+    let (mut granted, mut grants) = ([0; IN_ORDER as usize], 0);
+    // Whoever writes a page back takes stores to it away after it stopped to
+    // count as changed, and waits for this address space to do so.
+    object.frames_in(index + 1..index + count, &mut |at, frame| {
+        let virt = VirtAddr::new(page.as_u64() + (at - index) * PAGE_SIZE as u64);
+        if !object.page_writable(at) {
+            return;
+        }
+        if leaves.map(virt, frame, flags) {
+            shared_ref(frame);
+            mapped.count(frame);
+        } else if leaves.grant_stores(virt, frame, flags) {
+            granted[grants] = virt.as_u64();
+            grants += 1;
+        }
+    });
+    if grants != 0 {
+        tlb::flush_grants(root, &granted[..grants]);
+    }
 }
 
 /// Maps the pages `object` already holds in the aligned group around

@@ -127,8 +127,8 @@ enum From {
 enum Need {
     /// The page, and others near it as they will be used.
     Read(Nearby),
-    /// To store to it.
-    Store,
+    /// To store to it, and then perhaps to those after it, up to this one.
+    Store(u64),
     /// What follows the pages from it to this one, which are mapped.
     Next(u64),
     /// That a read or a write of it ends.
@@ -139,7 +139,7 @@ impl Missing {
     /// Whether the page is in memory and a store is what it is not ready
     /// for.
     pub fn is_write(&self) -> bool {
-        matches!(self.need, Need::Store)
+        matches!(self.need, Need::Store(_))
     }
 
     /// Whether the fault was resolved, and only what the program may get to
@@ -173,7 +173,13 @@ impl Missing {
             }
         };
         match self.need {
-            Need::Store => object.prepare_write(index),
+            Need::Store(end) => {
+                object.prepare_write(index)?;
+                if index + 1 < end {
+                    object.ready_ahead(index + 1..end);
+                }
+                Ok(())
+            }
             Need::Read(nearby) => object.load(index, nearby),
             Need::Next(end) => {
                 object.read_on(&(index..end));

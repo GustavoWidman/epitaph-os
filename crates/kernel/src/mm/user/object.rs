@@ -91,6 +91,10 @@ pub trait MemoryObject: Send + Sync {
         Ok(())
     }
 
+    /// Readies those of `pages` for stores that need nothing for it, as a
+    /// program is about to get to them. May sleep; never called under a lock.
+    fn ready_ahead(&self, _pages: Range<u64>) {}
+
     /// Takes the pages of `range` out, which read as zeroes afterwards, and
     /// gives their memory back. May sleep. The caller unmaps them.
     fn punch(&self, _range: Range<u64>) -> Result<(), Errno> {
