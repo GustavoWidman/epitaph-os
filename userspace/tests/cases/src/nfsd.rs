@@ -56,6 +56,8 @@ pub struct Nfsd {
     known: Arc<Mutex<Known>>,
     /// The address of the one machine that it serves.
     client: &'static str,
+    /// What it exports. The place of each is its number.
+    exports: Vec<String>,
 }
 
 impl Nfsd {
@@ -92,26 +94,35 @@ impl Nfsd {
         while uptime() < 1.0 {
             thread::sleep(Duration::from_millis(10));
         }
-        let server = Nfsd { known, client };
+        let server = Nfsd {
+            known,
+            client,
+            exports: vec![FILES.into()],
+        };
         server.start();
         server
     }
 
     pub fn start(&self) {
         // It forgets these with each stop.
-        for (what, line) in [
-            ("auth.unix.ip", format!("nfsd {} {NEVER} test", self.client)),
-            (
-                "nfsd.export",
-                format!("test {FILES} {NEVER} {FLAGS} 65534 65534 0"),
-            ),
-            ("nfsd.fh", format!("test 1 \\x00000000 {NEVER} {FILES}")),
-        ] {
-            let path = format!("/proc/self/net/rpc/{what}/channel");
-            must(write(&path, &line), &path);
+        tell(
+            "auth.unix.ip",
+            &format!("nfsd {} {NEVER} test", self.client),
+        );
+        for (number, path) in self.exports.iter().enumerate() {
+            export(number, path);
         }
         control("portlist", "tcp 2049");
         control("threads", "8");
+    }
+
+    /// Serves another filesystem as well, at the directory `name` of the first.
+    pub fn export_below(&mut self, name: &str) {
+        let path = format!("{FILES}/{name}");
+        must(fs::create_dir(&path), &path);
+        must(mount("tmpfs", &path, "tmpfs", 0), &path);
+        export(self.exports.len(), &path);
+        self.exports.push(path);
     }
 
     /// What it had for its clients is gone.
@@ -165,6 +176,24 @@ impl Nfsd {
         opened.sort();
         opened
     }
+}
+
+/// Tells the server something that it would ask a program for.
+fn tell(what: &str, line: &str) {
+    let path = format!("/proc/self/net/rpc/{what}/channel");
+    must(write(&path, line), &path);
+}
+
+fn export(number: usize, path: &str) {
+    tell(
+        "nfsd.export",
+        &format!("test {path} {NEVER} {FLAGS} 65534 65534 {number}"),
+    );
+    // Its number as the four bytes that begin the handles of its files.
+    tell(
+        "nfsd.fh",
+        &format!("test 1 \\x{number:02x}000000 {NEVER} {path}"),
+    );
 }
 
 /// Seconds since the boot.

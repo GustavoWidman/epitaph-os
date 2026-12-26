@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{serve, serves, Beside, CLIENT, SERVER};
+use cases::nfs_beside::{serve, serves, Beside, BELOW, CLIENT, SERVER};
 use cases::raw::{call, Sys};
 use cases::sys;
 
@@ -51,6 +51,7 @@ fn main() {
         mount("/", &version(minor));
         shown(minor);
         names(&mut beside);
+        another_filesystem(&mut beside);
         listed(&mut beside);
         rights();
         contents(&mut beside);
@@ -64,7 +65,13 @@ fn main() {
     mount("/d/deep", &version(2));
     assert_eq!(entries(Path::new(AT)), ["er"]);
     must(umount(AT, 0), "umount of a directory below");
-    beside.order("rm -rf d empty many big busybox holes");
+    mount(&format!("/{BELOW}"), &version(2));
+    assert_eq!(entries(Path::new(AT)), ["file"]);
+    must(umount(AT, 0), "umount of another filesystem");
+    let known = must(fs::read_to_string("/proc/filesystems"), "filesystems");
+    for kind in ["nodev\tnfs", "nodev\tnfs4"] {
+        assert!(known.lines().any(|line| line == kind), "no {kind}");
+    }
 }
 
 fn try_mount(path: &str, options: &str, flags: u64) -> Result<u64, i32> {
@@ -150,6 +157,28 @@ fn names(beside: &mut Beside) {
     assert_eq!(up.ino(), look("").ino());
     assert_eq!(error(fs::metadata(at("d/none"))), ENOENT);
     assert_eq!(error(fs::metadata(at("none/none"))), ENOENT);
+}
+
+/// Files of two filesystems of the server may have the same number, so they are
+/// on two devices.
+fn another_filesystem(beside: &mut Beside) {
+    beside.order(&format!("echo below > {BELOW}/file"));
+    let look = |name: &str| {
+        let path = format!("{AT}/{name}");
+        must(fs::symlink_metadata(path), name)
+    };
+    // Linux mounts it once somebody goes there.
+    let file = format!("{BELOW}/file");
+    let inside = look(&file);
+    let (root, below) = (look(""), look(BELOW));
+    assert!(below.is_dir());
+    assert_ne!(root.dev(), below.dev());
+    assert_eq!(root.dev(), look("d/a").dev());
+    assert_eq!(below.dev(), inside.dev());
+    let opened = must(File::open(format!("{AT}/{file}")), &file);
+    assert_eq!(must(opened.metadata(), "fstat").dev(), below.dev());
+    assert_eq!(in_pieces(&opened, 100), b"below\n");
+    assert_eq!(look(&format!("{BELOW}/..")).ino(), root.ino());
 }
 
 fn entries(dir: &Path) -> Vec<String> {
