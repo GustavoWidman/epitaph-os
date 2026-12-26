@@ -7,6 +7,7 @@
 mod common;
 
 mod automounts;
+mod bound;
 mod bus;
 mod bus_random;
 mod clean;
