@@ -452,9 +452,12 @@ impl Verdict {
             Status::CONN_NOT_BOUND_TO_SESSION => Verdict::Unbound,
             Status::BADSLOT | Status::BAD_HIGH_SLOT => Verdict::NoSlot,
             // After the last two the numbers of one side are wrong, and only a
-            // new session has right ones.
+            // new session has right ones. EXPIRED is no answer to SEQUENCE in
+            // RFC 8881. Linux's server gives it for a client that it is about
+            // to forget, once the requests of that client have ended.
             Status::BADSESSION
             | Status::DEADSESSION
+            | Status::EXPIRED
             | Status::SEQ_MISORDERED
             | Status::SEQ_FALSE_RETRY => Verdict::NoSession,
             status => Verdict::Refused(status),

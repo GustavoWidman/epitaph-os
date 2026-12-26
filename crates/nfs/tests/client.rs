@@ -1450,6 +1450,7 @@ fn a_session_that_ends_is_replaced() {
     for status in [
         Status::BADSESSION,
         Status::DEADSESSION,
+        Status::EXPIRED,
         Status::SEQ_MISORDERED,
     ] {
         let mut machine = Machine::ready(4);
@@ -2053,7 +2054,12 @@ fn live_through(seed: u64) {
                 machine.serve_at(noise.below(machine.requests.len()));
             }
             14 if noise.below(10) == 0 => {
-                let all = [Status::DELAY, Status::BADSESSION, Status::SEQ_MISORDERED];
+                let all = [
+                    Status::DELAY,
+                    Status::BADSESSION,
+                    Status::EXPIRED,
+                    Status::SEQ_MISORDERED,
+                ];
                 machine.server.refuses = Some(all[noise.below(all.len())]);
             }
             14 if noise.below(10) == 0 => machine.server.postpones = noise.below(4),
