@@ -106,7 +106,7 @@ static BOOT_NOTE: Note<u32> = Note::new(NOTE_BOOT_VERSION, BOOT_INFO_VERSION);
 #[unsafe(link_section = ".note.epitaph")]
 static HANDOVER_NOTE: Note<handover::note::Accepts> = Note::new(
     epitaph_boot::elf::NOTE_HANDOVER,
-    handover::note::Accepts::new(epitaph_boot::map::FRAME_NOTE_SIZE as u32),
+    handover::note::Accepts::new(epitaph_boot::map::FRAME_NOTE_SIZE as u32, native::REVISION),
 );
 
 /// Tells it which settings of the last kernel this one takes.

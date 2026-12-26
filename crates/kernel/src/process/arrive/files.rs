@@ -42,7 +42,7 @@ use crate::{
     pidfd::record::Targets,
     pipe::Pipe,
     poll::Head,
-    process::{limits::RLIMIT_NOFILE, Pid, Process},
+    process::{limits::RLIMIT_NOFILE, set_translator, Pid, Process},
     sched::{reschedule_if_needed, Task},
     sigio,
     signalfd::SignalFd,
@@ -219,6 +219,13 @@ impl Needs<'_> {
             among
                 .go_on_with_daemon(left, |number| files.get(number))
                 .map_err(of("autofs"))?;
+        }
+        if record.machine.translator != 0 {
+            let file = files
+                .get(record.machine.translator)
+                .map_err(of("machine"))?;
+            let set = set_translator(Some(file));
+            set.map_err(|_| of("machine")(wrong("a translator that cannot run")))?;
         }
         // Once all are open, or that would break them.
         for left in &record.leases {

@@ -16,7 +16,7 @@ A program says that it is one with an ELF note in a `PT_NOTE` segment: the name 
 epitaph::native!();
 ```
 
-`execve` reads the note, and `fork` passes on what it said. In a process without it, or with the note of another revision, the numbers of these calls fail with `ENOSYS` as any unknown number does. Linux ignores the note. So one binary can ask for a queue and fall back to `epoll` where there is none.
+`execve` reads the note, and `fork` passes on what it said. In a process without it, or with the note of another revision, the numbers of these calls fail with `ENOSYS` as any unknown number does. A program goes on to make them under the [next kernel](boot.md), which has to have the same revision for that, but an open queue stands in the way. Linux ignores the note. So one binary can ask for a queue and fall back to `epoll` where there is none.
 
 Numbers are those of the architecture's Linux calls with bit 28 set (`abi::native::CALL`). Registers, results and errors are as for Linux calls. `seccomp` filters and tracers see these calls like all others.
 

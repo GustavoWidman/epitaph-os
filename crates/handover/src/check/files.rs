@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
     parts::{
-        Contents, End, Event, File, Heard, Hearer, Lease, Lock, Locks, MappedFile, Mapping, Node,
-        Notice, Protection, To, Unread, Watch, Watcher, Watches,
+        Contents, End, Event, File, Heard, Hearer, Lease, Lock, Locks, Machine, MappedFile,
+        Mapping, Node, Notice, Protection, To, Unread, Watch, Watcher, Watches,
     },
     section::Section,
     Error, Record, Why,
@@ -50,6 +50,10 @@ pub fn check(record: &Record) -> Result<(), Error> {
         return Err(Why::Value("locks out of order").of(Locks::NAME));
     }
     each(&record.leases, |lease| is_node(record, lease.file))?;
+    match record.machine.translator {
+        0 => Ok(()),
+        file => is_node(record, file).map_err(|what| Why::Value(what).of(Machine::NAME)),
+    }?;
     if !record.leases.is_sorted_by(|one, next| one.file < next.file) {
         return Err(Why::Value("leases out of order").of(Lease::NAME));
     }

@@ -882,6 +882,7 @@ fn process() -> Process {
         credentials: 1,
         handlers: 1,
         machine: 62,
+        is_native: true,
         started: 31_000_000,
         terminal: 1,
         hung_up: Some([8, 9]),
@@ -2415,6 +2416,7 @@ fn machine_and_program() -> Record {
             next_serial: 90,
             next_namespace: 0xf000_0100,
             last_session: 3,
+            translator: 20,
         },
         clock: Clock {
             base_ticks: 7_000_000_000,

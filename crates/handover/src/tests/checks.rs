@@ -32,7 +32,7 @@ type Damage = fn(&mut Record);
 
 #[test]
 fn what_is_named_is_there() {
-    let cases: [(&str, Damage); 36] = [
+    let cases: [(&str, Damage); 37] = [
         ("address space: no such object", |record| {
             record.spaces[0].mappings[0].object = 99
         }),
@@ -115,6 +115,9 @@ fn what_is_named_is_there() {
         ),
         ("something that is gone: numbers out of order", |record| {
             record.gone[0].serial = 0
+        }),
+        ("machine: no such file", |record| {
+            record.machine.translator = 99
         }),
         ("process: no such address space", |record| {
             record.processes[0].space = 3
@@ -849,6 +852,7 @@ fn epolls_may_be_in_one_another_so_deep() {
                 to: To::Epoll(number),
             };
             record.files = numbers.clone().map(file).collect();
+            record.machine.translator = 0;
             record.tcp_sockets.clear();
             record.udp_sockets.clear();
             record.raw_sockets.clear();

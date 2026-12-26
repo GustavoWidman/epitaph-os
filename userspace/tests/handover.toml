@@ -21,6 +21,7 @@ refused = [
     "leads to anon_inode:[fscontext]",
     "leads to anon_inode:[io_uring]",
     "leads to anon_inode:[landlock-ruleset]",
+    "leads to anon_inode:[queue]",
     "leads to anon_inode:seccomp notify",
     "leads to net:[N]",
     "leads to time:[N]",
@@ -43,7 +44,6 @@ refused = [
     "leads to a raw socket that has attributes that a program set",
     "leads to a raw socket that is of another network namespace",
     "there is a connection one from N to N of no program, has attributes that a program set",
-    "there is a connection one from N to N of no program, is served by a program that makes calls of Epitaph's own",
 
     # Objects of an IPC namespace.
     "there is a message queue that tells a thread of messages",
@@ -60,7 +60,6 @@ refused = [
     "it is traced",
     "it has yet to collect a thread that it traced",
     "it stands still for a tracer",
-    "it makes calls of Epitaph's own",
     "it uses io_uring",
     "it is of another architecture",
     "it chose how its CPU speculates",

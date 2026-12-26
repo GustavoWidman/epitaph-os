@@ -28,7 +28,7 @@ use crate::{
     },
     fatal, log,
     mm::{self, frame, PhysAddr},
-    percpu, process, random,
+    native, percpu, process, random,
     sched::reschedule_if_needed,
     vdso,
 };
@@ -135,7 +135,7 @@ pub fn parse(file: &[u8]) -> Result<KernelImage<'_>, Errno> {
 /// Fails if programs cannot go on under the next kernel, which may start
 /// without them all the same.
 pub fn check_programs(kernel: &KernelImage<'_>) -> Result<(), Errno> {
-    kexec::takes_programs(kernel, &vdso::versions()).map_err(|why| {
+    kexec::takes_programs(kernel, &vdso::versions(), native::REVISION).map_err(|why| {
         log!(
             Error,
             "Epitaph cannot keep programs under the next kernel: {why}"

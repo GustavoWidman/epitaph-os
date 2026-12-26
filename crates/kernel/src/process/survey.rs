@@ -18,7 +18,7 @@ use abi::Errno;
 use handover::parts::{Requests, Space};
 use vfs::{Cred, FdTable, MountNs, OpenFile, Path};
 
-use super::{leave::files, Controls, Life, Mm, Pid, Process, Thread};
+use super::{leave::files, translator, Controls, Life, Mm, Pid, Process, Thread};
 use crate::{
     aio::{record::TOO_MANY, Contexts},
     block, dev,
@@ -131,7 +131,7 @@ pub fn report() -> Result<String, Errno> {
                 look_at_mounts(&namespaces.mounts, &mut seen, &mut lines);
                 look_at_ipc(&namespaces.ipc, &mut seen, &mut lines);
                 if !mem::replace(&mut has_machine, true) {
-                    look_at_machine(&mut lines);
+                    look_at_machine(&namespaces, &mut seen, &mut lines);
                 }
             }
             reschedule_if_needed();
@@ -310,7 +310,6 @@ fn keeps_process(process: &Arc<Process>) -> impl Iterator<Item = &'static str> {
             process.waits_for_others(),
             "it ends only once others have waited",
         ),
-        (process.is_native(), "it makes calls of Epitaph's own"),
     ];
     those_there(all)
 }
@@ -426,7 +425,14 @@ fn look_at_places(
     }
 }
 
-fn look_at_machine(lines: &mut Lines<'_>) {
+fn look_at_machine(namespaces: &Namespaces, seen: &mut Seen, lines: &mut Lines<'_>) {
+    if let Some(file) = translator() {
+        let top = namespaces.mounts.root();
+        if let Some(why) = why_no_file(&file, &top, None) {
+            lines.add(format_args!("the translator {why}"));
+        }
+        look_at_kept(&file, seen, lines);
+    }
     look_at_network(lines);
     match bpf::record::maps_too_large() {
         Ok(maps) => maps
