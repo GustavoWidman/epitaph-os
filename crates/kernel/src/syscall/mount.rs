@@ -415,9 +415,9 @@ const CLOEXEC: u32 = OpenFlags::O_CLOEXEC.0;
 const AT_RECURSIVE: u32 = 0x8000;
 
 /// Installs the descriptor of a place in a tree of mounts, which holds the
-/// tree if no namespace does.
-fn install(path: Path, tree: Option<Arc<MountNs>>, cloexec: bool) -> Result {
-    let file = OpenFile::naming(path, Arc::new(tree));
+/// tree, as no namespace does.
+fn install(path: Path, tree: Arc<MountNs>, cloexec: bool) -> Result {
+    let file = OpenFile::naming(path, Some(tree));
     Ok(process::install(file, cloexec)? as u64)
 }
 
@@ -468,7 +468,7 @@ fn open_mounts(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Resul
                 }
                 _ => mounts.copy_apart(&found, recursive)?,
             };
-            (copy, Some(tree))
+            (copy, Some(tree as _))
         }
         None => (found, None),
     };
@@ -477,7 +477,7 @@ fn open_mounts(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Resul
     }
     match namespace {
         true => OpenFile::of_kernel(target, &cred, OpenFlags::O_RDONLY),
-        false => Ok(OpenFile::naming(target, Arc::new(tree))),
+        false => Ok(OpenFile::naming(target, tree)),
     }
 }
 
@@ -937,7 +937,7 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let (root, tree) = mounts.mount_apart(made, with);
     *state = SetupState::new(Phase::Change(root.apart()));
     drop(state);
-    install(root, Some(tree), flags & 1 != 0)
+    install(root, tree, flags & 1 != 0)
 }
 
 /// `struct mount_attr` as it first was.

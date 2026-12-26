@@ -1299,7 +1299,9 @@ fn an_open_file_hears_of_lost_data_once() {
 #[test]
 fn some_open_files_are_refused() {
     let kernel = a_few_mounts();
-    let naming = OpenFile::naming(kernel.at("/c"), Arc::new(()));
+    let whole = OpenFile::naming(kernel.at("/c"), None);
+    assert_eq!(whole.why_not_left(), None);
+    let naming = OpenFile::naming(kernel.at("/c"), Some(Arc::new(())));
     let wanted = "a tree of mounts that is in no place";
     assert_eq!(naming.why_not_left(), Some(wanted));
     let place = Place { mount: 1, file: 1 };

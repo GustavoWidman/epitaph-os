@@ -808,10 +808,10 @@ impl OpenFile {
         Ok(Arc::new(file.with_rights(rights)))
     }
 
-    /// A description of `path` that only names it, and that keeps `with`
-    /// for as long as it is there.
-    pub fn naming(path: Path, with: Arc<dyn Any + Send + Sync>) -> Arc<OpenFile> {
-        let io = Io::Path { _with: Some(with) };
+    /// A description of `path` that only names it, and that keeps `with`, if
+    /// it is in that alone, for as long as it is there.
+    pub fn naming(path: Path, with: Option<Arc<dyn Any + Send + Sync>>) -> Arc<OpenFile> {
+        let io = Io::Path { _with: with };
         Arc::new(OpenFile::new(Some(path), io, OpenFlags::O_PATH))
     }
 
