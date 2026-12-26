@@ -282,7 +282,9 @@ pub fn rest(net: &Net) {
     deliver(net);
 }
 
-/// The end of a [`rest`]. Does what was left until then.
+/// The end of a [`rest`]. Does what was left until then. After a start the cards
+/// are up and have the addresses that they had, those in question among them, so
+/// a connection that goes out with one that is not there has lost it for good.
 pub fn go_on(net: &Net) {
     net.netfilter.rests.store(false, Ordering::Release);
     addresses_changed(net);
