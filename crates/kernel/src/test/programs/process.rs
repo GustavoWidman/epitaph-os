@@ -1161,7 +1161,8 @@ fn leaves_family(
     each_request_fails(&mut page, again, || before.is_back())
 }
 
-/// Has threads that never ran end, and then their processes.
+/// Has threads that never ran end, after their sockets, and then their
+/// processes.
 fn end_all(tasks: Vec<Arc<Task>>, processes: Vec<Arc<process::Process>>) {
     for process in &processes {
         process.set_alarm(Setting::default());
@@ -1169,6 +1170,7 @@ fn end_all(tasks: Vec<Arc<Task>>, processes: Vec<Arc<process::Process>>) {
     }
     for task in tasks {
         let thread = task.user().expect("a user task");
+        sockets::close(&thread.files());
         thread.process().remove_thread(&task, thread, false);
         while Arc::strong_count(&task) > 1 {
             sched::yield_now();
