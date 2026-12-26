@@ -955,6 +955,10 @@ pub struct Manager<F> {
     actions: Vec<Action>,
     /// Units whose jobs may have become runnable.
     queue: VecDeque<JobId>,
+    /// Starts of services from the queue that let sockets go first.
+    held: VecDeque<JobId>,
+    /// Sockets that began to start and may not be open yet.
+    opening: Vec<UnitId>,
     /// Units to look at once the jobs at hand are planned: whether anything
     /// still needs them, or still holds them up.
     doubts: VecDeque<UnitId>,
@@ -1002,6 +1006,8 @@ impl<F: Files> Manager<F> {
             freezers_held: 0,
             actions: Vec::new(),
             queue: VecDeque::new(),
+            held: VecDeque::new(),
+            opening: Vec::new(),
             doubts: VecDeque::new(),
             log_level: 6,
             watchdog: Watchdog::default(),

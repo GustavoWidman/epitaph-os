@@ -3,7 +3,8 @@
 use crate::common::world::World;
 use crate::common::Tree;
 use unit::config::{JobMode, Load};
-use unit::manager::{Event, JobResult, Request};
+use unit::manager::{Action, Event, JobResult, Request};
+use unit::name::Name;
 use unit::value::{Exit, SEC};
 
 const DAEMON: &str = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\n";
@@ -34,6 +35,92 @@ fn a_connection_starts_the_service_with_the_socket() {
     assert_eq!(world.state("a.socket"), "active (listening)");
     world.connect("a.socket");
     assert_eq!(world.started.len(), 2);
+}
+
+/// The sockets that open and the commands that start, in their order, once
+/// `boot.target` pulls in all of `units`.
+fn order_at_boot(world: &mut World, units: &str) -> Vec<String> {
+    world.tree.unit(
+        "boot.target",
+        &format!("[Unit]\nDefaultDependencies=no\nWants={units}"),
+    );
+    let mut order = Vec::new();
+    let start = Event::Request {
+        client: None,
+        request: Request::Start,
+        units: vec![Name::new("boot.target")],
+        mode: JobMode::Replace,
+    };
+    world.observe(start, |manager, action| match action {
+        Action::Listen { name, .. } => order.push(name.to_string()),
+        Action::Spawn(spawn) => order.push(manager.name_of(spawn.unit).to_string()),
+        _ => {}
+    });
+    order
+}
+
+/// Such a service may have the kernel send an event that only a socket gets
+/// that is open already.
+#[test]
+fn sockets_open_before_the_services_that_start_with_them() {
+    let early = "[Unit]\nDefaultDependencies=no\n";
+    let open = format!("{early}ConditionPathIsReadWrite=/sys\n[Socket]\nListenStream=/run/b");
+    let mut world = World::new(&[
+        ("a.service", &format!("{early}[Service]\nExecStart=/a")),
+        ("b.service", "[Service]\nExecStart=/b"),
+        ("b.socket", &open),
+        ("c.service", "[Service]\nExecStart=/c"),
+        ("c.socket", &format!("{early}[Socket]\nListenStream=/run/c")),
+    ]);
+    let order = order_at_boot(&mut world, "a.service b.socket c.socket");
+    assert_eq!(order, ["c.socket", "b.socket", "a.service"]);
+
+    // One that does not open keeps nobody.
+    world = World::new(&[
+        ("a.service", &format!("{early}[Service]\nExecStart=/a")),
+        ("b.service", "[Service]\nExecStart=/b"),
+        ("b.socket", &open),
+    ]);
+    world.holds = false;
+    assert_eq!(
+        order_at_boot(&mut world, "a.service b.socket"),
+        ["a.service"]
+    );
+}
+
+#[test]
+fn a_socket_that_waits_for_a_service_keeps_none() {
+    let early = "[Unit]\nDefaultDependencies=no\n";
+    let mut world = World::new(&[
+        (
+            "a.service",
+            &format!("{early}[Service]\nType=oneshot\nExecStart=/a"),
+        ),
+        ("b.service", "[Service]\nExecStart=/b"),
+        (
+            "b.socket",
+            &format!("{early}After=a.service\n[Socket]\nListenStream=/run/b"),
+        ),
+        ("c.service", "[Service]\nExecStart=/c"),
+        (
+            "c.socket",
+            &format!("{early}[Socket]\nListenStream=/run/c\nExecStartPre=/prepare"),
+        ),
+        (
+            "d.socket",
+            &format!(
+                "{early}Requires=dev-d.device\nAfter=dev-d.device\n[Socket]\nListenStream=/run/d"
+            ),
+        ),
+        ("d.service", "[Service]\nExecStart=/d"),
+    ]);
+    let order = order_at_boot(&mut world, "a.service b.socket c.socket d.socket");
+    assert_eq!(order, ["c.socket", "a.service"]);
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("b.socket"), "active (listening)");
+    let prepare = world.running("c.socket")[0].pid;
+    world.exit_pid(prepare, Exit::SUCCESS);
+    assert_eq!(world.state("c.socket"), "active (listening)");
 }
 
 #[test]

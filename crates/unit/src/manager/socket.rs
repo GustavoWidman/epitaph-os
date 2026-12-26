@@ -75,6 +75,10 @@ pub(super) fn commands_of(socket: &Socket, phase: Phase) -> &[Command] {
 }
 
 impl SocketState {
+    pub fn is_opening(&self) -> bool {
+        self.phase == Phase::Opening
+    }
+
     pub fn active(&self) -> Active {
         match self.phase {
             Phase::Dead => Active::Inactive,
