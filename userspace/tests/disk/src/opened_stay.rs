@@ -1,10 +1,10 @@
 //! Has programs go on with their open files under one kernel after another:
 //! files on a disk and in memory, with and without a name, directories that are
 //! half read, devices, locks and leases, also those that somebody waits for,
-//! FIFOs, requests of `io_submit`, what `inotify` watches, what the kernel
-//! writes as somebody reads it, its log, and files that are mapped. Each looks
-//! itself whether all is as it was. The first process looks whether the kernel
-//! says the same of all of them, and starts the next one.
+//! FIFOs, sockets with a path, requests of `io_submit`, what `inotify` watches,
+//! what the kernel writes as somebody reads it, its log, and files that are
+//! mapped. Each looks itself whether all is as it was. The first process looks
+//! whether the kernel says the same of all of them, and starts the next one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -26,6 +26,7 @@ use disk::stay::{
     REMOUNT,
 };
 
+mod bound;
 mod fifos;
 mod logging;
 mod mapped;
@@ -186,6 +187,8 @@ fn children() -> Vec<Child> {
         }),
         Child::new("that maps a sealed file", mapped::sealed),
         Child::new("with a file in locked memory", || mapped::locked(disk)),
+        Child::new("with sockets on a disk", || bound::at_paths(disk)),
+        Child::new("with sockets in memory", || bound::at_paths(memory)),
         Child::new("with many files", many),
         Child::new("with requests that wait", requests::waits),
         Child::new("that unmapped a ring", requests::unmapped),
