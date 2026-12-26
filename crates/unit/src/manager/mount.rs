@@ -345,8 +345,8 @@ impl<F: Files> Manager<F> {
             changed.insert(self.mount_found(&name, mounted));
             *self.mounts.entry(name).or_default() += 1;
         }
-        for place in &changes.gone {
-            let Some(name) = Name::from_path(place, Kind::Mount) else {
+        for mounted in &changes.gone {
+            let Some(name) = Name::from_path(&mounted.place, Kind::Mount) else {
                 continue;
             };
             changed.extend(self.find(&name));
