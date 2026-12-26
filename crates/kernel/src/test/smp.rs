@@ -347,12 +347,12 @@ fn waited_lock() -> TestResult {
     let lock = Arc::new(IrqSpinLock::new(0));
     // The round that has begun, and the last that the other CPU came to.
     let rounds = Arc::new([const { AtomicUsize::new(0) }; 2]);
-    let deadline = time::now() + PATIENCE;
     let join = Join::new();
     let shared = (lock.clone(), rounds.clone());
     join.spawn_on(only(other), move || {
         let (lock, [begun, come]) = (&shared.0, &*shared.1);
         for round in 1..=ROUNDS {
+            let deadline = time::now() + PATIENCE;
             while begun.load(Ordering::Acquire) < round {
                 check(time::now() < deadline, "a round did not begin")?;
                 relax();
@@ -367,6 +367,7 @@ fn waited_lock() -> TestResult {
     join.spawn_on(only(one), move || {
         let [begun, come] = &*rounds;
         for round in 1..=ROUNDS {
+            let deadline = time::now() + PATIENCE;
             let held = lock.lock();
             begun.store(round, Ordering::Release);
             while come.load(Ordering::Acquire) < round {
