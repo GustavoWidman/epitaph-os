@@ -75,9 +75,16 @@ const STACK: u64 = 0x7f_f000;
 const WAIT: Duration = Duration::from_secs(1000);
 const INTERVAL: Duration = Duration::from_secs(3);
 
+/// [`files_but_sockets`], and then [`add_sockets`].
+fn files(program: &Program) -> Result<FdTable, &'static str> {
+    let files = files_but_sockets(program)?;
+    add_sockets(&files)?;
+    Ok(files)
+}
+
 /// Three descriptors for two open files, one of which goes with `execve`, and
 /// then [`add_objects`].
-fn files(program: &Program) -> Result<FdTable, &'static str> {
+fn files_but_sockets(program: &Program) -> Result<FdTable, &'static str> {
     const CONSOLE: Dev = Dev::new(5, 1);
     let files = FdTable::new(vfs::DEFAULT_NOFILE);
     let opened = as_root(&program.vfs, |caller| {
@@ -91,7 +98,6 @@ fn files(program: &Program) -> Result<FdTable, &'static str> {
     let last = opened.map_err(|_| "the console does not open")?;
     check(last == 2, "other descriptors")?;
     add_objects(&files)?;
-    add_sockets(&files)?;
     Ok(files)
 }
 
@@ -519,7 +525,11 @@ pub fn has_all_of_a_process() -> TestResult {
 
 /// The record of a process that has changed whatever it can, and that is gone.
 fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
-    let lone = first(program, files(program)?)?;
+    left_with(program, files(program)?)
+}
+
+fn left_with(program: &Program, files: FdTable) -> Result<Holding, &'static str> {
+    let lone = first(program, files)?;
     let holding = change(&lone).and_then(|()| {
         let holding = left(&lone, &UtsNs::initial(), &program.vfs);
         holding.map_err(|_| "the process cannot be kept")
@@ -1262,7 +1272,8 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         }),
     ];
     let program = Program::new()?;
-    let holding = left_by_one(&program)?;
+    // A socket whose file nobody opens is closed by nobody.
+    let holding = left_with(&program, files_but_sockets(&program)?)?;
     let before = owners(holding.record());
     let result = wrong.iter().try_for_each(|(what, change)| {
         let mut record = holding.record().clone();
@@ -1273,9 +1284,12 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         }
         check(is_refused, "it takes a process that it cannot run")
     });
+    // So none of the others was refused for what one before it left.
+    let takes_a_good_one = arrive_all(holding.record()).is_ok();
     let after = owners(holding.record());
     drop(holding);
     result?;
+    check(takes_a_good_one, "it takes no good one")?;
     check(after == before, "a page has another count of owners")
 }
 
