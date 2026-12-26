@@ -2,7 +2,7 @@
 
 pub mod pool;
 mod queue;
-mod served;
+pub mod served;
 
 use abi::{native::*, Errno};
 
