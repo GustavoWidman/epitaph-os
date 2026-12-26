@@ -38,7 +38,7 @@ use crate::{
     log::kmsg::Kmsg,
     mm::user,
     namespace::Net,
-    netdev::packet::PacketSocket,
+    netdev::{netlink::NetlinkSocket, packet::PacketSocket},
     pidfd::{self, PidFd, Target},
     pipe::{
         self,
@@ -68,6 +68,7 @@ pub struct Behind {
     udp_sockets: Shared<UdpSocket>,
     raw_sockets: Shared<RawSocket>,
     packet_sockets: Shared<PacketSocket>,
+    netlink_sockets: Shared<NetlinkSocket>,
     epolls: Shared<Epoll>,
     unix: Shared<unix::Socket>,
 }
@@ -100,11 +101,15 @@ pub fn of(
 }
 
 /// Those of `file` that the record has: of who opened it, which nobody asks a
-/// terminal for, and of who chose whom it signals.
+/// terminal for, of who opened the socket of netlink that it is, and of who chose
+/// whom it signals.
 pub fn credentials(file: &OpenFile) -> impl Iterator<Item = Arc<Cred>> {
     let is_on_terminal = file.ops_as::<TerminalFile>().is_some();
     let opener = file.opener().filter(|_| !is_on_terminal).cloned();
-    opener.into_iter().chain(sigio::record::chooser(file))
+    let socket = file.ops_as::<NetlinkSocket>();
+    let of_socket = socket.map(|socket| socket.opener().clone());
+    let openers = opener.into_iter().chain(of_socket);
+    openers.chain(sigio::record::chooser(file))
 }
 
 impl Behind {
@@ -128,6 +133,7 @@ impl Behind {
             udp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             raw_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             packet_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            netlink_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
@@ -137,6 +143,7 @@ impl Behind {
     fn add(
         &self,
         files: &Shared<OpenFile>,
+        credentials: &Shared<Cred>,
         processes: &[Arc<Process>],
         record: &mut Record,
     ) -> Result<(), Errno> {
@@ -187,6 +194,11 @@ impl Behind {
         }
         for (number, socket) in self.packet_sockets.all() {
             socket.record(number, record)?;
+            reschedule_if_needed();
+        }
+        for (number, socket) in self.netlink_sockets.all() {
+            let opener = credentials.number_of(socket.opener())?;
+            socket.record(number, opener, record)?;
             reschedule_if_needed();
         }
         for (number, epoll) in self.epolls.all() {
@@ -267,12 +279,16 @@ pub struct Numbers<'a> {
 impl Numbers<'_> {
     /// Adds the files to `record`, with their tables, terminals and locks.
     pub fn add(&self, places: &mut Places<'_>, record: &mut Record) -> Result<(), Errno> {
-        self.behind.add(self.files, self.processes, record)?;
+        let behind = self.behind;
+        behind.add(self.files, self.credentials, self.processes, record)?;
         let pidfds = self.files.all();
         let pidfds = pidfds.filter_map(|(_, file)| file.ops_as::<PidFd>());
         let pidfds = pidfds.map(|pidfd| pidfd.target().clone());
         let sockets = self.behind.unix.all().map(|(_, socket)| socket);
-        let senders = unix::record::senders(sockets)?;
+        let mut senders = unix::record::senders(sockets)?;
+        for (_, socket) in self.behind.netlink_sockets.all() {
+            socket.senders(&mut senders)?;
+        }
         let senders = senders.into_iter().map(Target::from);
         record.gone = pidfd::record::gone(pidfds.chain(senders))?;
         for (number, file) in self.files.all() {
@@ -351,6 +367,8 @@ impl Numbers<'_> {
             To::RawSocket(self.behind.raw_sockets.number_of(&socket)?)
         } else if let Some(socket) = file.ops_as::<PacketSocket>() {
             To::PacketSocket(self.behind.packet_sockets.number_of(&socket)?)
+        } else if let Some(socket) = file.ops_as::<NetlinkSocket>() {
+            To::NetlinkSocket(self.behind.netlink_sockets.number_of(&socket)?)
         } else if let Some(epoll) = file.ops_as::<Epoll>() {
             To::Epoll(self.behind.epolls.number_of(&epoll)?)
         } else if let Some(pidfd) = file.ops_as::<PidFd>() {

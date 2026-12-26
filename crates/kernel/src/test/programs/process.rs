@@ -758,7 +758,7 @@ fn in_order(record: &Record) -> Record {
             // `sockets` has its own.
             To::Unix(_) => {}
             // And so have `datagrams` and `packets`.
-            To::UdpSocket(_) | To::RawSocket(_) | To::PacketSocket(_) => {}
+            To::UdpSocket(_) | To::RawSocket(_) | To::PacketSocket(_) | To::NetlinkSocket(_) => {}
         }
     }
     sockets::put_in_order(&mut record, &mut files);
@@ -824,6 +824,8 @@ fn in_order(record: &Record) -> Record {
             credentials.put(&mut chooser.credentials);
         }
     }
+    let openers = record.netlink_sockets.iter_mut();
+    openers.for_each(|socket| credentials.put(&mut socket.opener));
     let own = record.credentials.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut credentials, number));
     record.credentials.sort_unstable_by_key(|one| one.number);
@@ -924,6 +926,7 @@ fn by_name(record: &Record) -> Record {
             | To::UdpSocket(_)
             | To::RawSocket(_)
             | To::PacketSocket(_)
+            | To::NetlinkSocket(_)
             | To::Unix(_)
             | To::Watcher(_)
             | To::BpfProgram(_)
@@ -979,6 +982,11 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             "other packet sockets",
         ),
         (again.frames == record.frames, "other frames"),
+        (
+            again.netlink_sockets == record.netlink_sockets,
+            "other sockets of netlink",
+        ),
+        (again.notices == record.notices, "other messages of netlink"),
         (again.datagrams == record.datagrams, "other datagrams"),
         (
             again.sent_datagrams == record.sent_datagrams,

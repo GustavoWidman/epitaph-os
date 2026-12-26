@@ -33,6 +33,7 @@ mod namespace;
 mod neighbor;
 mod netfilter;
 mod nexthop;
+pub mod record;
 mod request;
 mod route;
 mod rule;
@@ -442,11 +443,20 @@ impl NetlinkSocket {
             return Err(Errno::ESOCKTNOSUPPORT);
         }
         let protocol = Protocol::from_raw(protocol).ok_or(Errno::EPROTONOSUPPORT)?;
-        let net = Net::current();
+        Self::opened(kind, protocol, process::cred(), Net::current())
+    }
+
+    /// One that somebody with the credentials `opener` opened in `net`.
+    pub fn opened(
+        kind: u32,
+        protocol: Protocol,
+        opener: Arc<Cred>,
+        net: NetNs,
+    ) -> Result<Arc<Self>, Errno> {
         let socket = Arc::new(NetlinkSocket {
             kind,
             protocol,
-            opener: process::cred().into(),
+            opener: opener.into(),
             net,
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),

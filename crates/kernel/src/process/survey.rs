@@ -31,7 +31,7 @@ use crate::{
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
-    netdev::{config, packet::PacketSocket},
+    netdev::{config, netlink::NetlinkSocket, packet::PacketSocket},
     pidfd::PidFd,
     pipe,
     sched::reschedule_if_needed,
@@ -462,9 +462,11 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
             ("UDP", socket.why_not_kept())
         } else if let Some(socket) = file.ops_as::<RawSocket>() {
             ("raw", socket.why_not_kept())
-        } else {
-            let socket = file.ops_as::<PacketSocket>()?;
+        } else if let Some(socket) = file.ops_as::<PacketSocket>() {
             ("packet", socket.why_not_kept())
+        } else {
+            let socket = file.ops_as::<NetlinkSocket>()?;
+            ("netlink", socket.why_not_kept())
         };
         return why.map(|why| format!("leads to a {kind} socket that {why}"));
     }
@@ -517,6 +519,7 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<UdpSocket>()
         || file.is_ops::<RawSocket>()
         || file.is_ops::<PacketSocket>()
+        || file.is_ops::<NetlinkSocket>()
         || file.is_ops::<Epoll>();
     (has_place || bpf::record::behind(file).is_some()) && file.path().is_none()
 }

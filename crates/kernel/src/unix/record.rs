@@ -353,7 +353,7 @@ impl Peer {
 }
 
 impl Sender {
-    fn recorded(&self) -> parts::Sender {
+    pub fn recorded(&self) -> parts::Sender {
         let Self { process, uid, gid } = self;
         parts::Sender {
             process: Target::from(process.clone()).serial(),
@@ -362,7 +362,7 @@ impl Sender {
         }
     }
 
-    fn arrived(left: &parts::Sender, targets: &Targets) -> Result<Self, Why> {
+    pub fn arrived(left: &parts::Sender, targets: &Targets) -> Result<Self, Why> {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::Sender {
             process,

@@ -66,6 +66,12 @@ pub fn last() -> u64 {
     EVENTS.lock().last
 }
 
+/// Has the next event get a number after `last` as well.
+pub(super) fn go_on_after(last: u64) {
+    let mut events = EVENTS.lock();
+    events.last = events.last.max(last);
+}
+
 pub(super) fn listen(socket: &Arc<NetlinkSocket>) {
     EVENTS.lock().sockets.push(socket.clone());
 }

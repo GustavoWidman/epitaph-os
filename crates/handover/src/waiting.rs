@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Datagrams, Frames, Holder, PacketSocket, Pipe, RawSocket, SentDatagram, SocketFilter,
-        TcpConnection, TcpSocket, UdpSocket, UnixSocket, Waiting,
+        Datagrams, Frames, Holder, NetlinkSocket, Notices, PacketSocket, Pipe, RawSocket,
+        SentDatagram, SocketFilter, TcpConnection, TcpSocket, UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
     Bytes, Error, Record, Why,
@@ -159,6 +159,13 @@ impl Holder {
         }
     }
 
+    pub fn netlink(number: u32) -> Self {
+        Self {
+            kind: NetlinkSocket::KIND,
+            number,
+        }
+    }
+
     pub fn unix(number: u32) -> Self {
         Self {
             kind: UnixSocket::KIND,
@@ -200,6 +207,12 @@ impl Record {
         run_of(&self.frames, |some| some.socket.key(), holder.key())
     }
 
+    /// The messages that wait in the socket of netlink `holder`, in sections of
+    /// which there may be none.
+    pub fn notices_in(&self, holder: &Holder) -> &[Notices] {
+        run_of(&self.notices, |some| some.socket.key(), holder.key())
+    }
+
     /// What the socket `holder` is told of the datagrams that it sent.
     pub fn sent_by(&self, holder: &Holder) -> &[SentDatagram] {
         run_of(&self.sent_datagrams, |sent| sent.socket.key(), holder.key())
@@ -231,6 +244,12 @@ impl Record {
         self.packet_sockets.iter().map(of_one)
     }
 
+    /// The sockets of netlink, with how many bytes wait in each.
+    pub(crate) fn takers_of_notices(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
+        let of_one = |socket: &NetlinkSocket| (Holder::netlink(socket.number), socket.waiting);
+        self.netlink_sockets.iter().map(of_one)
+    }
+
     /// Everybody who may have bytes that wait, with how many.
     fn holders(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
         let of_pipe = |pipe: &Pipe| (Holder::pipe(pipe.number), pipe.waiting);
@@ -247,6 +266,7 @@ impl Record {
             .chain(connections)
             .chain(self.takers_of_datagrams())
             .chain(self.takers_of_frames())
+            .chain(self.takers_of_notices())
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing
