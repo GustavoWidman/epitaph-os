@@ -25,6 +25,13 @@ const FLUSH_DELAY: Duration = Duration::from_secs(12);
 /// What the silent disk still takes, and what the slow one takes in a second.
 const SILENT_AFTER_MIB: u32 = 48;
 const SLOW_MIB_A_SECOND: u32 = 2;
+/// What the disk with the full journal takes in a second. The 10 MiB that the
+/// script's directories are take it 40 s, once into the journal and once to
+/// their places.
+const JOURNAL_KIB_A_SECOND: u32 = 256;
+/// The size of that journal. A quarter of it, the most that a transaction has,
+/// is enough for all the directories.
+const JOURNAL_MIB: u32 = 64;
 /// The size of the file that the script writes to either, as `yes` prints it.
 /// The slow disk takes 50 s for that, longer than PID 1 waits for one that gets
 /// nowhere.
@@ -41,6 +48,8 @@ pub(crate) enum Disks {
     Silent,
     /// Two with an ext4 filesystem, the second of which is slow.
     Slow,
+    /// As [`Disks::Slow`], with a journal that takes long to write.
+    SlowJournal,
 }
 
 impl Disks {
@@ -49,6 +58,7 @@ impl Disks {
             "slow-flush" => Some(Disks::SlowFlush),
             "silent" => Some(Disks::Silent),
             "slow" => Some(Disks::Slow),
+            "slow-journal" => Some(Disks::SlowJournal),
             _ => None,
         }
     }
@@ -58,6 +68,7 @@ impl Disks {
         match self {
             Disks::SlowFlush => Duration::ZERO,
             Disks::Silent | Disks::Slow => Duration::from_secs(90),
+            Disks::SlowJournal => Duration::from_secs(150),
         }
     }
 
@@ -73,10 +84,14 @@ impl Disks {
                 return Ok(args);
             }
             Disks::Silent => Limit::SilentAfterMib(SILENT_AFTER_MIB),
-            Disks::Slow => Limit::MibASecond(SLOW_MIB_A_SECOND),
+            Disks::Slow => Limit::KibASecond(SLOW_MIB_A_SECOND << 10),
+            Disks::SlowJournal => Limit::KibASecond(JOURNAL_KIB_A_SECOND),
         };
         disk::make_small(&kept, 16 * MIB)?;
-        disk::make_small(&other, 256 * MIB)?;
+        match self {
+            Disks::SlowJournal => disk::make_with_journal(&other, 256 * MIB, JOURNAL_MIB)?,
+            _ => disk::make_small(&other, 256 * MIB)?,
+        }
         let limited = Drive {
             id: "limited",
             limit: Some(limit),
@@ -97,12 +112,17 @@ impl Disks {
         }
         disk::fsck_at(&kept, 0)?;
         has_line(&disk::file_of(&kept, "/line", &work.join("line"))?)?;
-        if self == Disks::Slow {
-            if output.contains("given up") {
-                return Err("a disk that is only slow was given up".into());
-            }
-            let other = work.join(OTHER);
-            disk::fsck_at(&other, 0)?;
+        if self == Disks::Silent {
+            return Ok(());
+        }
+        if output.contains("given up") {
+            return Err("a disk that is only slow was given up".into());
+        }
+        let other = work.join(OTHER);
+        disk::fsck_at(&other, 0)?;
+        if self == Disks::SlowJournal {
+            has_line(&disk::file_of(&other, "/line", &work.join("line"))?)?;
+        } else {
             let file = disk::file_of(&other, "/file", &work.join("file"))?;
             if file.len() != FILE_BYTES || !file.chunks(FILE_LINE.len()).eq(repeat_line()) {
                 return Err("the slow disk does not have all that was written to it".into());
@@ -119,6 +139,6 @@ fn repeat_line() -> impl Iterator<Item = &'static [u8]> {
 fn has_line(bytes: &[u8]) -> Result<(), String> {
     match bytes == LINE {
         true => Ok(()),
-        false => Err("the disk that works does not have what was written to it".into()),
+        false => Err("a disk does not have the line that was written to it".into()),
     }
 }

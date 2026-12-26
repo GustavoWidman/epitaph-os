@@ -61,8 +61,8 @@ pub(crate) struct Drive<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Limit {
-    /// How many MiB it moves in a second at most.
-    MibASecond(u32),
+    /// How many KiB it moves in a second at most.
+    KibASecond(u32),
     /// How many MiB it takes until it answers no write any more, but for one
     /// that is on its way.
     SilentAfterMib(u32),
@@ -98,8 +98,8 @@ pub(crate) fn drive_args(
         };
         let speed = match drive.limit {
             None => String::new(),
-            Some(Limit::MibASecond(mib)) => {
-                format!(",throttling.bps-total={}", u64::from(mib) << 20)
+            Some(Limit::KibASecond(kib)) => {
+                format!(",throttling.bps-total={}", u64::from(kib) << 10)
             }
             // A byte a second, once the burst is over.
             Some(Limit::SilentAfterMib(mib)) => format!(
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn a_slow_disk_has_a_limit() {
         let slow = Drive {
-            limit: Some(Limit::MibASecond(100)),
+            limit: Some(Limit::KibASecond(100 << 10)),
             ..drive("slow", false)
         };
         let drives = [slow, drive("data", false)];
