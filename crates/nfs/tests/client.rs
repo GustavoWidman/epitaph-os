@@ -41,8 +41,6 @@ struct Held {
     state: StateId,
     /// Each access that it was opened for since it was last reduced, as a bit.
     modes: u32,
-    /// The server did not reduce it when it was asked to.
-    is_kept: bool,
 }
 
 impl Held {
@@ -116,6 +114,9 @@ struct Server {
     /// Opens may be had back, and no others made.
     in_grace: bool,
     refuses_reclaims: bool,
+    reduces_nothing: bool,
+    /// Why it does not open a file again that the client names by its handle.
+    refuses_handles: Option<Status>,
     has_reclaimed: bool,
     /// Every request of this connection, by session, slot and number.
     seen: BTreeSet<(SessionId, u32, u32)>,
@@ -153,6 +154,8 @@ impl Server {
             is_broken: false,
             in_grace: false,
             refuses_reclaims: false,
+            reduces_nothing: false,
+            refuses_handles: None,
             has_reclaimed: false,
             seen: BTreeSet::new(),
             writes: Vec::new(),
@@ -529,12 +532,14 @@ impl Server {
                     _ => {}
                 }
                 assert!(claim == 1 || self.has_reclaimed);
+                if let Some(status) = self.refuses_handles.filter(|_| claim == 4) {
+                    return end(status);
+                }
                 let mut other = [0; 12];
                 other[..8].copy_from_slice(&self.number().to_be_bytes());
                 let new = Held {
                     state: StateId { sequence: 0, other },
                     modes: 0,
-                    is_kept: false,
                 };
                 let held = self.opens.entry((owner, current.clone())).or_insert(new);
                 held.state.sequence += 1;
@@ -561,8 +566,7 @@ impl Server {
                     return end(status);
                 }
                 assert_eq!(held.access() & access, access);
-                if held.modes & 1 << access == 0 {
-                    held.is_kept = true;
+                if held.modes & 1 << access == 0 || self.reduces_nothing {
                     return end(Status::INVAL);
                 }
                 // What was opened for no more than that stays.
@@ -570,7 +574,6 @@ impl Server {
                     0 => all | 1 << mode,
                     _ => all,
                 });
-                held.is_kept = false;
                 held.state.sequence += 1;
                 let state = held.state;
                 end(Status::OK);
@@ -1052,27 +1055,37 @@ fn an_open_is_shared_and_shrinks() {
 }
 
 /// The server gives both back as one open. It reduces an open only to what
-/// that was once opened for by itself, so it keeps this one as it is.
+/// that was once opened for by itself, so the client opens it for that first.
 #[test]
-fn an_open_that_the_server_does_not_reduce_is_kept() {
-    let mut machine = Machine::ready(4);
-    let open = machine.open(1, b'a', share::READ);
-    assert_eq!(machine.open(1, b'a', share::WRITE), open);
-    machine.server.restart();
-    machine.cut();
-    machine.pass(SECOND);
-    let state = machine.client.state(open).unwrap();
-    machine.client.close(open, share::WRITE);
-    machine.settle();
-    assert_eq!(machine.held(1, b'a'), Some(share::BOTH));
-    assert_eq!(machine.client.state(open), Ok(state));
-    // It asks once only.
-    let sent = machine.sent;
-    machine.pass(machine.now + SECOND);
-    assert_eq!(machine.sent, sent);
-    machine.client.close(open, share::READ);
-    machine.settle();
-    assert_eq!(machine.held(1, b'a'), None);
+fn an_open_that_was_had_back_shrinks() {
+    let ways = [(false, None), (true, None), (false, Some(Status::ACCESS))];
+    for (reduces_nothing, refuses_handles) in ways {
+        let mut machine = Machine::ready(4);
+        let open = machine.open(1, b'a', share::READ);
+        assert_eq!(machine.open(1, b'a', share::WRITE), open);
+        machine.server.restart();
+        machine.cut();
+        machine.pass(SECOND);
+        machine.server.reduces_nothing = reduces_nothing;
+        machine.server.refuses_handles = refuses_handles;
+        let openings = machine.server.openings;
+        machine.client.close(open, share::WRITE);
+        machine.settle();
+        let left = match (reduces_nothing, refuses_handles) {
+            (false, None) => share::READ,
+            _ => share::BOTH,
+        };
+        assert_eq!(machine.held(1, b'a'), Some(left));
+        assert_eq!(machine.server.openings, openings + 1);
+        assert!(machine.client.state(open).is_ok());
+        // It is not asked for without end.
+        let sent = machine.sent;
+        machine.pass(machine.now + SECOND);
+        assert_eq!(machine.sent, sent);
+        machine.client.close(open, share::READ);
+        machine.settle();
+        assert_eq!(machine.held(1, b'a'), None);
+    }
 }
 
 /// The server carried it out, but the reply went down with the connection.
@@ -2045,13 +2058,7 @@ fn live_through(seed: u64) {
     }
     let held = machine.server.opens.values();
     let held: BTreeMap<StateId, u32> = held
-        .map(|held| {
-            let state = held.state.latest();
-            let access = wanted.get(&state).copied().unwrap_or(0);
-            // One that the server keeps for more has to have that at least.
-            let is_enough = held.is_kept && access != 0 && held.access() & access == access;
-            (state, if is_enough { access } else { held.access() })
-        })
+        .map(|held| (held.state.latest(), held.access()))
         .collect();
     assert_eq!(held, wanted);
     assert_eq!(machine.server.outdated, 0);
