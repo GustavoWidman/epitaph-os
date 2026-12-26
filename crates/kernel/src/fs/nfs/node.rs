@@ -53,6 +53,8 @@ const LISTED: Bitmap = Bitmap::of(&[
 ]);
 /// How long one reply with the names of a directory may be.
 const LIST_SIZE: u32 = 1 << 17;
+/// How many such replies a directory keeps for those who go on with its names.
+const LISTS: usize = 4;
 
 /// What a name leads to.
 struct Child {
@@ -71,6 +73,40 @@ struct Rights {
     /// They go with the attributes of this change.
     changed: Time,
     until: u64,
+}
+
+/// Names of a directory that came in one reply. Programs take them in smaller
+/// pieces.
+struct Names {
+    /// The cookie that they follow.
+    from: u64,
+    /// The directory was at this change or a later one.
+    change: u64,
+    verifier: Verifier,
+    entries: Vec<Named>,
+    /// There are no more.
+    is_last: bool,
+}
+
+struct Named {
+    /// The cookie of what follows.
+    next: u64,
+    ino: u64,
+    kind: Option<Kind>,
+    name: Vec<u8>,
+}
+
+impl Names {
+    /// Where the names begin that follow `cookie`, if they are among these.
+    fn after(&self, cookie: u64) -> Option<usize> {
+        if cookie == self.from {
+            return Some(0);
+        }
+        let last = self.entries.iter().position(|entry| entry.next == cookie)?;
+        // What follows the last one is in another reply, if there is more.
+        let start = last + 1;
+        (start < self.entries.len() || self.is_last).then_some(start)
+    }
 }
 
 type Children = BTreeMap<Box<[u8]>, Child>;
@@ -102,6 +138,8 @@ pub struct Node {
     dev: Dev,
     state: SpinLock<State>,
     children: SpinLock<Children>,
+    /// The one that was read last comes first.
+    lists: SpinLock<[Option<Arc<Names>>; LISTS]>,
     /// Of a regular file.
     data: Option<Arc<Data>>,
     usage: FileUsage,
@@ -171,6 +209,7 @@ impl Node {
                 listing: Verifier::default(),
             }),
             children: SpinLock::new(BTreeMap::new()),
+            lists: SpinLock::new([const { None }; LISTS]),
             data: (file_type == FileType::Regular).then(Data::new),
             usage: FileUsage::default(),
             tag: Tag::default(),
@@ -428,65 +467,107 @@ impl Node {
     /// Hands the entries of the directory from `cookie` on to `emit`, as long as
     /// that takes them.
     fn list(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        let known = self.state.lock().listing;
         let mut at = cookie;
-        let mut verifier = match at {
-            0 => Verifier::default(),
-            _ => known,
-        };
+        // A listing that begins shows what is there, and one that goes on may
+        // show what was there when it began.
+        let mut may_keep = cookie != 0 || self.is_fresh();
         loop {
-            let listing = Listing {
-                cookie: at,
-                verifier,
-                names: LIST_SIZE / 4,
-                most: LIST_SIZE.min(self.export.agreed.read_size),
-                attributes: LISTED,
+            let kept = may_keep.then(|| self.kept(at)).flatten();
+            let (names, start) = match kept {
+                Some(kept) => kept,
+                None => (self.names(at)?, 0),
             };
-            let answer = self.export.ask(
-                &process::cred(),
-                |compound| {
-                    compound.put(&self.handle);
-                    compound.list(&listing);
-                },
-                |answers| {
-                    answers.done(Operation::PUTFH)?;
-                    let mut entries = answers.clone().list()?;
-                    let mut all = Vec::new();
-                    while let Some(entry) = entries.read()? {
-                        let has = entry.attributes.has;
-                        let kind = has.has(Attribute::TYPE).then_some(entry.attributes.kind);
-                        let ino = match has.has(Attribute::MOUNTED_ON_FILEID) {
-                            true => entry.attributes.mounted_on,
-                            false => entry.attributes.fileid,
-                        };
-                        all.push((entry.cookie, ino, kind, bytes_of(entry.name)));
-                    }
-                    Ok((all, entries.verifier, entries.is_end()))
-                },
-            );
-            let (entries, new, is_end) = self.heard(answer)?;
-            self.state.lock().listing = new;
-            for (next, ino, kind, name) in &entries {
+            for entry in &names.entries[start..] {
                 let entry = DirEntry {
-                    ino: *ino,
-                    file_type: kind.map(file_type),
-                    name,
-                    next: *next,
+                    ino: entry.ino,
+                    file_type: entry.kind.map(file_type),
+                    name: &entry.name,
+                    next: entry.next,
                 };
                 if !emit(entry) {
                     return Ok(());
                 }
-                at = *next;
+                at = entry.next;
             }
-            if is_end || entries.is_empty() {
+            if names.is_last || names.entries.is_empty() {
                 return Ok(());
             }
-            verifier = new;
+            may_keep = true;
         }
     }
 }
 
 impl Node {
+    /// The names that follow `cookie` if they came with others and the directory
+    /// is still the same, and where they begin.
+    fn kept(&self, cookie: u64) -> Option<(Arc<Names>, usize)> {
+        let change = self.change();
+        let lists = self.lists.lock();
+        let mut same = lists
+            .iter()
+            .flatten()
+            .filter(|names| names.change == change);
+        same.find_map(|names| Some((names.clone(), names.after(cookie)?)))
+    }
+
+    /// Has the server list the names that follow `cookie`.
+    fn names(&self, cookie: u64) -> Result<Arc<Names>> {
+        // It comes first: the names are at least as new.
+        let (change, known) = {
+            let state = self.state.lock();
+            (state.attributes.change, state.listing)
+        };
+        let listing = Listing {
+            cookie,
+            verifier: match cookie {
+                0 => Verifier::default(),
+                _ => known,
+            },
+            names: LIST_SIZE / 4,
+            most: LIST_SIZE.min(self.export.agreed.read_size),
+            attributes: LISTED,
+        };
+        let answer = self.export.ask(
+            &process::cred(),
+            |compound| {
+                compound.put(&self.handle);
+                compound.list(&listing);
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                let mut read = answers.clone().list()?;
+                let mut entries = Vec::new();
+                while let Some(entry) = read.read()? {
+                    let has = entry.attributes.has;
+                    entries.push(Named {
+                        next: entry.cookie,
+                        ino: match has.has(Attribute::MOUNTED_ON_FILEID) {
+                            true => entry.attributes.mounted_on,
+                            false => entry.attributes.fileid,
+                        },
+                        kind: has.has(Attribute::TYPE).then_some(entry.attributes.kind),
+                        name: bytes_of(entry.name),
+                    });
+                }
+                Ok(Names {
+                    from: cookie,
+                    change,
+                    verifier: read.verifier,
+                    entries,
+                    is_last: read.is_end(),
+                })
+            },
+        );
+        let names = Arc::new(self.heard(answer)?);
+        self.state.lock().listing = names.verifier;
+        let mut lists = self.lists.lock();
+        lists.rotate_right(1);
+        let old = lists[0].replace(names.clone());
+        drop(lists);
+        drop(old);
+        Ok(names)
+    }
+
     /// Has the children of a directory go away, and theirs, without a call for
     /// each level: a server has them as deep as it likes.
     fn bury(mut children: Children) {
@@ -514,6 +595,8 @@ impl Node {
 
     /// Forgets the names in the directory.
     pub fn forget_names(&self) {
+        let lists = mem::replace(&mut *self.lists.lock(), [const { None }; LISTS]);
+        drop(lists);
         Node::bury(self.take_children());
     }
 }

@@ -203,6 +203,56 @@ fn listed(beside: &mut Beside) {
     let mut there: Vec<&str> = there.lines().collect();
     there.sort();
     assert_eq!(many, there);
+    // Each piece holds less than a hundred names, and each reply many hundred.
+    drop_caches();
+    let before = asked_for_names(beside);
+    let mut pieces = in_small_pieces("many");
+    pieces.sort();
+    there.extend([".", ".."]);
+    there.sort();
+    assert_eq!(pieces, there);
+    let asked = asked_for_names(beside) - before;
+    assert!(
+        (1..=20).contains(&asked),
+        "{asked} requests for {MANY} names"
+    );
+}
+
+/// How often the server was asked for the names in a directory.
+fn asked_for_names(beside: &mut Beside) -> u64 {
+    const READDIR: usize = 26;
+    let counts = beside.order("grep proc4ops /proc/net/rpc/nfsd");
+    // Two words, and a count for each operation.
+    let count = counts.split_whitespace().nth(2 + READDIR);
+    let count = count.and_then(|count| count.parse().ok());
+    count.unwrap_or_else(|| fail(format!("no count of READDIR: {counts}")))
+}
+
+/// The names in a directory, `.` and `..` too, from calls with room for a few
+/// each.
+fn in_small_pieces(name: &str) -> Vec<String> {
+    // Of an entry: two numbers of 8 bytes, its length of 2, its kind of 1.
+    const NAME: usize = 19;
+    let dir = must(File::open(format!("{AT}/{name}")), name);
+    let (mut room, mut names) = ([0u8; 2048], Vec::new());
+    loop {
+        let args = [
+            dir.as_raw_fd() as u64,
+            room.as_mut_ptr() as u64,
+            room.len() as u64,
+        ];
+        let mut rest = &room[..must(call(Sys::getdents64, args), "getdents64") as usize];
+        if rest.is_empty() {
+            return names;
+        }
+        while !rest.is_empty() {
+            let len = usize::from(u16::from_ne_bytes([rest[16], rest[17]]));
+            let (entry, more) = rest.split_at(len);
+            let name = entry[NAME..].split(|&byte| byte == 0).next();
+            names.push(String::from_utf8_lossy(name.unwrap_or_default()).into_owned());
+            rest = more;
+        }
+    }
 }
 
 /// Runs `check` as a user with no group beside `gid`.
