@@ -27,6 +27,18 @@ use core::{
 /// would not be a whole number of pages, which the kernel's allocator rounds
 /// them to.
 const LARGEST_WHOLE: usize = 3072;
+
+type Alloc = unsafe fn(Layout) -> *mut u8;
+
+#[cfg(target_os = "none")]
+unsafe extern "Rust" {
+    /// The kernel's `alloc` for who can go on without: null if only the memory
+    /// is left that the kernel keeps for who cannot.
+    fn alloc_if_spare(layout: Layout) -> *mut u8;
+}
+#[cfg(not(target_os = "none"))]
+use alloc as alloc_if_spare;
+
 /// In a header's capacity: the header and the bytes go back to their [`Home`].
 const OF_BLOCK: u32 = 1 << 31;
 /// In a header's capacity: the bytes are in the header's own allocation, right
@@ -77,9 +89,9 @@ unsafe impl Sync for Bytes {}
 impl Header {
     const SIZE: usize = size_of::<Header>();
 
-    /// A buffer for `capacity` bytes, which hold nothing yet. `None` if there
-    /// is no memory for it.
-    fn new(capacity: usize) -> Option<NonNull<Header>> {
+    /// A buffer out of `alloc` for `capacity` bytes, which hold nothing yet.
+    /// `None` if there is no memory for it.
+    fn new(capacity: usize, alloc: Alloc) -> Option<NonNull<Header>> {
         let size = u32::try_from(capacity).ok()?;
         if size & FLAGS != 0 {
             return None;
@@ -186,6 +198,13 @@ impl Bytes {
         let mut buffer = Buffer::new(data.len());
         buffer.extend(data);
         buffer.freeze()
+    }
+
+    /// [`Bytes::copy_from`], or `None` as [`Buffer::try_new`] says.
+    pub fn try_copy_from(data: &[u8]) -> Option<Bytes> {
+        let mut buffer = Buffer::try_new(data.len())?;
+        buffer.extend(data);
+        Some(buffer.freeze())
     }
 
     #[inline]
@@ -361,18 +380,23 @@ impl PartialEq for Bytes {
 impl Buffer {
     /// An empty buffer with room for `capacity` bytes.
     pub fn new(capacity: usize) -> Buffer {
-        match Self::try_new(capacity) {
+        match Self::of(capacity, alloc) {
             Some(buffer) => buffer,
             None => handle_alloc_error(Header::apart(capacity)),
         }
     }
 
-    /// [`Buffer::new`], or `None` if there is no memory for it.
+    /// [`Buffer::new`], or `None` if there is no memory for it but what the
+    /// kernel keeps for who cannot go on without.
     pub fn try_new(capacity: usize) -> Option<Buffer> {
+        Self::of(capacity, alloc_if_spare)
+    }
+
+    fn of(capacity: usize, alloc: Alloc) -> Option<Buffer> {
         let bytes = Bytes {
             buffer: match capacity {
                 0 => None,
-                _ => Some(Header::new(capacity)?),
+                _ => Some(Header::new(capacity, alloc)?),
             },
             start: 0,
             end: 0,

@@ -121,14 +121,14 @@ struct KernelAllocator;
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
 impl KernelAllocator {
-    /// One try at an allocation, without reclaiming for a slab.
-    unsafe fn alloc_once(&self, layout: Layout) -> *mut u8 {
+    /// One try at an allocation for `purpose`, without reclaiming for a slab.
+    unsafe fn alloc_once(&self, layout: Layout, purpose: Purpose) -> *mut u8 {
         match size_class(layout) {
             Some(class) => cache::with_objects(class, |magazine, ahead| {
                 let object = magazine.pop().or_else(|| {
                     let mut heap = HEAP.lock();
                     for _ in 0..magazine.refill_count() {
-                        let object = heap.allocate(class);
+                        let object = heap.allocate(class, purpose);
                         if object.is_null() {
                             break;
                         }
@@ -146,15 +146,50 @@ impl KernelAllocator {
                 object
             })
             .unwrap_or_else(|| {
-                let object = HEAP.lock().allocate(class);
+                let object = HEAP.lock().allocate(class, purpose);
                 if !object.is_null() {
                     // SAFETY: as above.
                     unsafe { hand_out(class, object, 0) };
                 }
                 object
             }),
-            None => alloc_large(layout, Purpose::Kernel).map_or(null_mut(), VirtAddr::as_ptr),
+            None => alloc_large(layout, purpose).map_or(null_mut(), VirtAddr::as_ptr),
         }
+    }
+}
+
+/// Memory for `layout`, or null if only that is left which is not for a
+/// [`Purpose::Spare`]. The heap frees it as what it gave itself.
+///
+/// # Safety
+///
+/// As for `GlobalAlloc::alloc`.
+#[unsafe(no_mangle)]
+pub(crate) unsafe fn alloc_if_spare(layout: Layout) -> *mut u8 {
+    let once = || {
+        // SAFETY: the caller's promise.
+        let get = || unsafe { KernelAllocator.alloc_once(layout, Purpose::Spare) };
+        frame::has_spare().then(get).and_then(NonNull::new)
+    };
+    let found = match size_class(layout) {
+        Some(_) => frame::reclaiming(0, Purpose::Spare, once),
+        // That reclaims on its own once there are pages for it at all.
+        None => frame::reclaiming(0, Purpose::Spare, || frame::has_spare().then_some(()))
+            .and_then(|()| once()),
+    };
+    found.map_or(null_mut(), NonNull::as_ptr)
+}
+
+/// `len` zeroes, or `None` as [`alloc_if_spare`] says.
+pub fn zeroes_if_spare(len: usize) -> Option<Vec<u8>> {
+    let layout = Layout::array::<u8>(len).ok().filter(|_| len > 0)?;
+    // SAFETY: the size is not zero.
+    let start = NonNull::new(unsafe { alloc_if_spare(layout) })?;
+    // SAFETY: the memory is new, has room for `len` bytes, and is the heap's in
+    // the layout that a vector frees it with.
+    unsafe {
+        start.write_bytes(0, len);
+        Some(Vec::from_raw_parts(start.as_ptr(), len, len))
     }
 }
 
@@ -171,7 +206,7 @@ pub(crate) fn alloc_at_hand(layout: Layout) -> *mut u8 {
     };
     let mut heap = HEAP.lock();
     heap.caches[class].push(slab_of_block(class, page, 0));
-    let object = heap.allocate(class);
+    let object = heap.allocate(class, Purpose::Kernel);
     drop(heap);
     let size = SIZE_CLASSES[class] as u32;
     let payer = cache::with_objects(class, |_, ahead| memory::take_bytes(ahead, size));
@@ -182,7 +217,7 @@ pub(crate) fn alloc_at_hand(layout: Layout) -> *mut u8 {
 
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let mut object = unsafe { self.alloc_once(layout) };
+        let mut object = unsafe { self.alloc_once(layout, Purpose::Kernel) };
         // A slab that found no frame held the heap's lock; take one of this
         // CPU's, or reclaim and try again, now that nothing here holds it. A
         // large allocation has done so already, in `alloc_large`.
@@ -194,7 +229,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 if !object.is_null() || !frame::reclaim_for(0) {
                     break;
                 }
-                object = unsafe { self.alloc_once(layout) };
+                object = unsafe { self.alloc_once(layout, Purpose::Kernel) };
             }
         }
         object
@@ -259,10 +294,10 @@ unsafe impl GlobalAlloc for KernelAllocator {
 }
 
 impl Heap {
-    fn allocate(&mut self, class: usize) -> *mut u8 {
+    fn allocate(&mut self, class: usize, purpose: Purpose) -> *mut u8 {
         let cache = &mut self.caches[class];
         if cache.partial == NO_PFN {
-            let Some(slab) = new_slab(class) else {
+            let Some(slab) = new_slab(class, purpose) else {
                 return null_mut();
             };
             cache.push(slab);
@@ -365,11 +400,11 @@ fn count_slab(class: usize, pages: i64) {
 
 /// A slab of free objects, linked in order of their addresses. When there is
 /// no block of the size a class asks for, a page has to do.
-fn new_slab(class: usize) -> Option<usize> {
+fn new_slab(class: usize, purpose: Purpose) -> Option<usize> {
     let wanted = usize::from(SLAB_ORDERS[class]);
-    let (slab, order) = match frame::alloc_frames_once(wanted) {
+    let (slab, order) = match frame::alloc_block_once(wanted, purpose) {
         Some(slab) => (slab, wanted),
-        None if wanted > 0 => (frame::alloc_frames_once(0)?, 0),
+        None if wanted > 0 => (frame::alloc_block_once(0, purpose)?, 0),
         None => return None,
     };
     Some(slab_of_block(class, slab, order))
