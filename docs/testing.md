@@ -677,7 +677,7 @@ FAIL   epitaph x86_64  smp1  ktest::sched::sleep                    212 ms  a 50
 xfail  epitaph x86_64  smp4  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
-Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason and log. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
+Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
 
 The full console log of every boot is in `build/test-logs/<kernel>-<arch>-smp<N>-<boot>.log`, such as `epitaph-x86_64-smp1-boot-user.log`. `--json` writes an array of objects with `kernel`, `arch`, `cpus`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
 

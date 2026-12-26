@@ -1402,6 +1402,7 @@ The kernel stopped in:
                 },
                 duration: None,
                 reason: reason.map(str::to_string),
+                said: Vec::new(),
             },
             outcome,
             log: PathBuf::new(),

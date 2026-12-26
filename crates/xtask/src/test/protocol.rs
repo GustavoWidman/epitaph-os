@@ -1,11 +1,14 @@
 //! The result protocol of `docs/testing.md`: line records that start with
 //! `\x1eEPT `, and the state of one suite as its records arrive.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::report::{Raw, Status};
 
 const PREFIX: &str = "\x1eEPT ";
+/// How many lines of a failed test its result has.
+const SAID_LINES: usize = 20;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Record {
@@ -84,6 +87,8 @@ pub(crate) struct Suite {
     started: bool,
     end: Option<End>,
     running: Option<String>,
+    /// The last lines since that one started.
+    said: VecDeque<String>,
     results: Vec<Raw>,
     /// Records that break the protocol; any fails the boot.
     pub(crate) errors: Vec<String>,
@@ -101,6 +106,7 @@ impl Suite {
             started: false,
             end: None,
             running: None,
+            said: VecDeque::new(),
             results: Vec::new(),
             errors: Vec::new(),
         }
@@ -113,6 +119,18 @@ impl Suite {
 
     pub(crate) fn end(&self) -> Option<&End> {
         self.end.as_ref()
+    }
+
+    /// Takes note of a line that is no record.
+    pub(crate) fn hear(&mut self, line: &str) {
+        let line = line.trim_end();
+        if self.running.is_none() || line.is_empty() {
+            return;
+        }
+        if self.said.len() == SAID_LINES {
+            self.said.pop_front();
+        }
+        self.said.push_back(line.to_string());
     }
 
     pub(crate) fn apply(&mut self, record: Record) {
@@ -156,6 +174,7 @@ impl Suite {
             Record::TestStart(name) if self.end.is_none() => {
                 self.started = true;
                 self.running = Some(name);
+                self.said.clear();
             }
             Record::TestEnd {
                 name,
@@ -163,10 +182,17 @@ impl Suite {
                 ms,
                 reason,
             } if self.started && self.end.is_none() => {
-                if self.running.as_deref() == Some(name.as_str()) {
-                    self.running = None;
-                }
+                let said = match self.running.as_deref() == Some(name.as_str()) {
+                    true => {
+                        self.running = None;
+                        std::mem::take(&mut self.said)
+                    }
+                    false => VecDeque::new(),
+                };
                 self.push(name, status, ms, reason);
+                if let (Status::Fail, Some(result)) = (status, self.results.last_mut()) {
+                    result.said = said.into();
+                }
             }
             record => self.errors.push(format!(
                 "unexpected record in suite {}: {record:?}",
@@ -181,6 +207,7 @@ impl Suite {
             status,
             duration: ms.map(Duration::from_millis),
             reason,
+            said: Vec::new(),
         });
     }
 
@@ -249,6 +276,41 @@ mod tests {
             results[1].reason.as_deref(),
             Some("suite aborted: panic in b")
         );
+    }
+
+    #[test]
+    fn a_failed_test_has_its_last_lines() {
+        let mut log = vec![
+            "before all".to_string(),
+            "\x1eEPT suite ktest start".into(),
+            "\x1eEPT test good start".into(),
+            "of a good one".into(),
+            "\x1eEPT test good pass ms=1".into(),
+            "between two".into(),
+            "\x1eEPT test short start".into(),
+            "a queue of others than those that wait\r".into(),
+            "\r".into(),
+            "\x1eEPT test short fail ms=0 reason=leaving it failed".into(),
+            "\x1eEPT test long start".into(),
+        ];
+        log.extend((0..50).map(|number| format!("line {number}")));
+        log.push("\x1eEPT test long fail ms=0 reason=no".into());
+        let mut suite = Suite::new("ktest");
+        for line in &log {
+            match parse(line) {
+                Some(record) => suite.apply(record.unwrap()),
+                None => suite.hear(line),
+            }
+        }
+        assert!(suite.errors.is_empty());
+        let results = suite.finish("powered off");
+        let [good, short, long] = &results[..] else {
+            panic!("not three results");
+        };
+        assert!(good.said.is_empty());
+        assert_eq!(short.said, ["a queue of others than those that wait"]);
+        assert_eq!(long.said.len(), SAID_LINES);
+        assert_eq!(long.said.last().map(String::as_str), Some("line 49"));
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub(crate) struct Raw {
     pub(crate) status: Status,
     pub(crate) duration: Option<Duration>,
     pub(crate) reason: Option<String>,
+    /// The last lines on the console while a test ran that failed.
+    pub(crate) said: Vec<String>,
 }
 
 impl Raw {
@@ -34,6 +36,7 @@ impl Raw {
             status: Status::Pass,
             duration: Some(duration),
             reason: None,
+            said: Vec::new(),
         }
     }
 
@@ -43,6 +46,7 @@ impl Raw {
             status: Status::Fail,
             duration,
             reason: Some(reason),
+            said: Vec::new(),
         }
     }
 }
@@ -194,8 +198,10 @@ pub(crate) fn summary(entries: &[Entry], elapsed: Duration, boots: usize) -> Str
         for entry in listed {
             let _ = writeln!(out, "  {}", line(entry));
             let _ = writeln!(out, "      log: {}", relative(&entry.log));
-            for tail in entry.tail.iter().flat_map(|tail| tail.lines()) {
-                let _ = writeln!(out, "      | {tail}");
+            let said = entry.raw.said.iter().map(String::as_str);
+            let tail = entry.tail.iter().flat_map(|tail| tail.lines());
+            for line in said.chain(tail) {
+                let _ = writeln!(out, "      | {line}");
             }
         }
     };
@@ -351,6 +357,7 @@ mod tests {
             status,
             duration: None,
             reason: None,
+            said: Vec::new(),
         };
         let outcome = |kernel, status| list.outcome(kernel, Target::X86_64, &raw(status));
         assert!(outcome(Kernel::Epitaph, Status::Fail) == Outcome::XFail);
@@ -377,6 +384,32 @@ mod tests {
         forgive(&mut first, &boot(&[("a", fail), ("b", pass), ("c", fail)]));
         let outcomes: Vec<&str> = first.iter().map(|entry| entry.outcome.as_str()).collect();
         assert_eq!(outcomes, ["pass", "flaky", "FAIL", "FAIL"]);
+    }
+
+    #[test]
+    fn the_summary_has_what_a_failed_test_said() {
+        let entry = |name: &str, status, outcome| Entry {
+            kernel: Kernel::Epitaph,
+            target: Target::X86_64,
+            cpus: 1,
+            raw: Raw {
+                name: name.into(),
+                status,
+                duration: None,
+                reason: None,
+                said: vec![format!("why {name}")],
+            },
+            outcome,
+            log: PathBuf::new(),
+            tail: None,
+        };
+        let entries = [
+            entry("ktest::a", Status::Pass, Outcome::Pass),
+            entry("ktest::b", Status::Fail, Outcome::Fail),
+        ];
+        let summary = summary(&entries, Duration::ZERO, 1);
+        assert!(summary.contains("\n      | why ktest::b\n"));
+        assert!(!summary.contains("why ktest::a"));
     }
 
     #[test]
