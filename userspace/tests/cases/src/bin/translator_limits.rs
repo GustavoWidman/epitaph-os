@@ -326,10 +326,10 @@ fn attached() -> Outcome {
 
 /// The kernel ends a program that takes the last memory, when no other may go.
 fn exhausted() -> Outcome {
-    let spare = |pid: &str| {
-        let path = format!("/proc/{pid}/oom_score_adj");
-        must(fs::write(path, "-1000"), "oom_score_adj");
-    };
+    let score = |pid: &str| format!("/proc/{pid}/oom_score_adj");
+    let spare = |pid| must(fs::write(score(pid), "-1000"), "oom_score_adj");
+    // Each later test starts with that of the first process.
+    let before = must(fs::read_to_string(score("1")), "oom_score_adj");
     spare("1");
     spare("self");
     let pid = sys::spawn(|| become_program("exhausted"));
@@ -341,6 +341,7 @@ fn exhausted() -> Outcome {
     if event.is_none() {
         end(pid);
     }
+    must(fs::write(score("1"), before.trim()), "oom_score_adj");
     match event {
         Some(Event::Killed(sys::SIGKILL, _)) => Ok(()),
         // Under two hypervisors, memory that the machine uses for the first
