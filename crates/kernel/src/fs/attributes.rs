@@ -2,10 +2,27 @@
 //! makes its files itself.
 
 use abi::{Errno, Timespec};
+use handover::parts::FileTime;
 use vfs::{Dev, FileType, Host, Metadata, Result, SetAttr, Tag, TimeSet};
 
 use super::Kernel;
 use crate::sync::IrqSpinLock;
+
+/// `time` for a record.
+pub fn recorded_time(time: Timespec) -> FileTime {
+    FileTime {
+        seconds: time.tv_sec,
+        nanos: time.tv_nsec as u32,
+    }
+}
+
+/// The time that a record has.
+pub fn time_again(time: &FileTime) -> Timespec {
+    Timespec {
+        tv_sec: time.seconds,
+        tv_nsec: time.nanos.into(),
+    }
+}
 
 /// What `chmod`, `chown` and `utimensat` change.
 pub struct Attributes {
@@ -48,8 +65,15 @@ impl Attributes {
     /// Those that a file had under the last kernel, with the times of its last
     /// use, of its contents and of its other changes.
     pub fn arrived(perm: u32, uid: u32, gid: u32, times: [Timespec; 3]) -> Attributes {
+        let own = Attributes::new(perm, uid, gid);
+        own.go_on_as(perm, uid, gid, times);
+        own
+    }
+
+    /// Makes them what [`Attributes::arrived`] would.
+    pub fn go_on_as(&self, perm: u32, uid: u32, gid: u32, times: [Timespec; 3]) {
         let [atime, mtime, ctime] = times;
-        let own = Changeable {
+        *self.own.lock() = Changeable {
             perm,
             uid,
             gid,
@@ -57,10 +81,6 @@ impl Attributes {
             mtime,
             ctime,
         };
-        Attributes {
-            own: IrqSpinLock::new(own),
-            tag: Tag::default(),
-        }
     }
 
     /// The tag of the inode that has them.
