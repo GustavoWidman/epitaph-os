@@ -1,7 +1,11 @@
 //! The clocks by which reclaim finds the pages of files that nobody needs,
 //! on every filesystem that keeps its files in memory by their inodes.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -12,7 +16,9 @@ use vfs::{Inode, PageSet};
 use crate::{
     block::pages::{takes, Pages},
     cgroup::memory::Choice,
-    process, sched,
+    mm::user::AddressSpace,
+    process::{self, Mm},
+    sched,
     sync::SpinLock,
     time::{self, Instant},
 };
@@ -271,21 +277,61 @@ fn drop_mapped_of<N: InMemory>(
         return (0, is_over);
     }
     let inode: Arc<dyn Inode> = node.clone();
+    let mut mappers = Mappers::default();
     if any {
         let mut locked = PageSet::new();
-        process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
+        mappers.find(&inode, |space| space.locked_of(&inode, &mut locked));
         pages.retain(|(index, _)| !locked.contains(*index));
     } else {
         used.resize(pages.len(), false);
-        process::for_each_mm(|mm| mm.with(|space| space.age_file(&inode, &pages, &mut used)));
+        mappers.find(&inode, |space| space.age_file(&inode, &pages, &mut used));
         let mut used = used.iter();
         pages.retain(|_| used.next() == Some(&false));
     }
     pages.retain(|(_, page)| takes(choice, page));
-    if pages.is_empty() {
-        return (0, is_over);
+    // Holding them, no other page comes to be at their addresses. Nobody maps
+    // them again from here on, and nothing here sleeps until they are gone.
+    let going = node.pages().begin_to_drop(pages, &keep);
+    if !going.pages().is_empty() {
+        mappers.visit(|space| space.unmap_file(&inode, going.pages()));
     }
-    // Holding them, no other page comes to be at their addresses.
-    process::for_each_mm(|mm| mm.with(|space| space.unmap_file(&inode, &pages)));
-    (node.pages().drop_these(choice, &pages, &keep), is_over)
+    (going.drop_unmapped(choice, &keep), is_over)
+}
+
+/// The address spaces that map a file. One that comes to do so later keeps the
+/// pages that it maps.
+#[derive(Default)]
+struct Mappers {
+    all: Vec<Weak<Mm>>,
+    /// Those visited stay until this goes: the last one to let go of an address
+    /// space frees it, which may have to wait for a disk.
+    held: Vec<Arc<Mm>>,
+}
+
+impl Mappers {
+    /// Hands every address space to `look`, and notes those that map `inode`,
+    /// as far as there is memory for that.
+    fn find(&mut self, inode: &Arc<dyn Inode>, mut look: impl FnMut(&mut AddressSpace)) {
+        process::for_each_mm(|mm| {
+            let is_one = mm.with(|space| {
+                look(space);
+                space.maps_file(inode)
+            });
+            if is_one && self.all.try_reserve(1).is_ok() {
+                self.all.push(Arc::downgrade(mm));
+            }
+        });
+        if self.held.try_reserve_exact(self.all.len()).is_err() {
+            self.all.clear();
+        }
+    }
+
+    /// Hands those that are still there to `visit`, and never sleeps.
+    fn visit(&mut self, mut visit: impl FnMut(&mut AddressSpace)) {
+        for mm in self.all.iter().filter_map(Weak::upgrade) {
+            mm.with(&mut visit);
+            // There is room for all.
+            self.held.push(mm);
+        }
+    }
 }

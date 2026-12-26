@@ -390,6 +390,14 @@ impl AddressSpace {
         });
     }
 
+    /// Whether the file `inode` is mapped here.
+    pub fn maps_file(&self, inode: &Arc<dyn Inode>) -> bool {
+        self.vmas().any(|vma| match &vma.backing {
+            Backing::Object { object, .. } => is_of(object, inode),
+            Backing::Anonymous => false,
+        })
+    }
+
     /// Unmaps `pages` of the file `inode`, which are in order, wherever
     /// they are mapped, nobody may store to them and `mlock` does not keep
     /// them. The next access maps them again.

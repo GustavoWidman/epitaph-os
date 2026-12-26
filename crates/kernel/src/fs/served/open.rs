@@ -158,6 +158,7 @@ pub trait OpenFile: Send + Sync + Sized + 'static {
         if index >= file.size().div_ceil(PAGE) {
             return Err(Errno::ENXIO);
         }
+        data.pages.stand_by(index);
         let mut wanted = index..index + 1;
         if matches!(data.pages.get(index), Lookup::Absent) {
             let runs = data.runs.load(Ordering::Relaxed);

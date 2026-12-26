@@ -621,11 +621,20 @@ impl Node {
         let mut row = Row::default();
         let mut index = range.start;
         while index < range.end {
-            let held = self.pages.get(index);
-            if !matches!(held, Lookup::Absent) {
-                if index == range.start {
-                    *first = held;
+            // Only the first was asked for. Another that is about to go is not
+            // kept for this.
+            let is_there = if index != range.start {
+                self.pages.holds(index)
+            } else {
+                match self.pages.get(index) {
+                    Lookup::Absent => false,
+                    held => {
+                        *first = held;
+                        true
+                    }
                 }
+            };
+            if is_there {
                 index += 1;
                 continue;
             }

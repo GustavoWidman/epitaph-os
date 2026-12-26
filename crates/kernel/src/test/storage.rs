@@ -1145,10 +1145,15 @@ pub(super) fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
 }
 
 fn ext4_stores_in_order() -> TestResult {
+    super::file_map::stores_in_order(writable()?)
+}
+
+/// A filesystem with room for some files, which is mounted.
+pub(super) fn writable() -> Result<Arc<dyn FileSystem>, &'static str> {
     let (device, _) = ram_device(writable_image(), 128);
     let fs = ext4fs::mount(device, b"ram".to_vec(), false)
         .map_err(|_| "the image did not mount read-write")?;
-    super::file_map::stores_in_order(fs)
+    Ok(fs)
 }
 
 /// Pages on their way to the disk are not readied ahead for stores. They are

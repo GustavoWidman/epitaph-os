@@ -753,7 +753,9 @@ impl Inode for Node {
     }
 
     fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
-        if matches!(self.data()?.pages.get(index), Lookup::Ready(_)) {
+        let data = self.data()?;
+        data.pages.stand_by(index);
+        if matches!(data.pages.get(index), Lookup::Ready(_)) {
             return Ok(());
         }
         self.view()?.load_page(index, nearby)

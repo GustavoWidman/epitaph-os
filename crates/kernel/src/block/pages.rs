@@ -9,10 +9,13 @@
 //! Reclaim sweeps the ready pages like a clock: a page used since the hand
 //! last passed it is spared once, and a page nobody else holds or maps is
 //! dropped. The pages that programs map have a hand of their own, which goes
-//! once around in each turn that the filesystem has.
+//! once around in each turn that the filesystem has. A page that this hand is
+//! about to take is marked in its slot before it is unmapped ([`Going`]), so
+//! that nobody maps it again meanwhile.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
+    mem,
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -25,7 +28,7 @@ use crate::{
     cgroup::memory::{self, is_charged_to, Account, Choice, Looks, Payers},
     mm::{contents, frame, PhysAddr},
     sched,
-    sync::IrqSpinLock,
+    sync::{relax, IrqSpinLock},
 };
 
 /// Every cached page has one, so it is no larger than a ready page needs.
@@ -33,6 +36,29 @@ enum Slot {
     Loading(Box<Load>),
     /// In memory, and whether it was used since reclaim's hand passed.
     Ready(Arc<Page>, bool),
+    /// In memory and in a [`Going`]. Whoever maps pages passes it by. Everybody
+    /// else who finds it uses it, and so it stays.
+    Going(Arc<Page>),
+}
+
+impl Slot {
+    /// The page, unless it is still being read.
+    fn page(&self) -> Option<&Arc<Page>> {
+        match self {
+            Slot::Ready(page, _) | Slot::Going(page) => Some(page),
+            Slot::Loading(_) => None,
+        }
+    }
+
+    /// Notes that somebody uses the page if it is there. One that was about to
+    /// go stays.
+    fn note_used(&mut self) {
+        match self {
+            Slot::Ready(_, used) => *used = true,
+            Slot::Going(page) => *self = Slot::Ready(page.clone(), true),
+            Slot::Loading(_) => {}
+        }
+    }
 }
 
 const _: () = assert!(size_of::<Option<Slot>>() == 16);
@@ -290,8 +316,8 @@ impl Pages {
                 }
                 *slot = Slot::Ready(load.page.clone(), true);
             }
-            if let Slot::Ready(page, used) = slot {
-                *used = true;
+            slot.note_used();
+            if let Slot::Ready(page, _) = slot {
                 found.pages[place] = Some(page.clone());
             }
         }
@@ -303,13 +329,41 @@ impl Pages {
     /// no one drops the page while `visit` holds it.
     pub fn with_ready<R>(&self, index: u64, visit: impl FnOnce(Option<&Page>) -> R) -> R {
         let mut slots = self.slots.lock();
-        match settled(&mut slots, index) {
-            Some(Slot::Ready(page, used)) => {
-                *used = true;
-                visit(Some(page))
-            }
-            _ => visit(None),
+        let mut slot = settled(&mut slots, index);
+        if let Some(slot) = &mut slot {
+            slot.note_used();
         }
+        visit_ready(slot, visit)
+    }
+
+    /// [`Pages::with_ready`] for a caller that maps the page. One that is about
+    /// to go counts as absent. The caller may hold the lock of an address space,
+    /// which who drops the page needs, so it cannot wait here: it lets go of
+    /// that and calls [`Pages::stand_by`].
+    pub fn with_mappable<R>(&self, index: u64, visit: impl FnOnce(Option<&Page>) -> R) -> R {
+        visit_ready(settled(&mut self.slots.lock(), index), visit)
+    }
+
+    /// Waits until the page at `index` has gone or stays, if it is about to go.
+    /// That takes as long as its mappings, and nobody sleeps meanwhile. The
+    /// caller holds no spin lock.
+    pub fn stand_by(&self, index: u64) {
+        while matches!(self.slots.lock().get(index), Some(Slot::Going(_))) {
+            relax();
+        }
+    }
+
+    /// Whether the slot at `index` is taken, for a caller that reads what is
+    /// missing around another page. A page that is there counts as used, but
+    /// one that is about to go does so.
+    pub fn holds(&self, index: u64) -> bool {
+        let mut slots = self.slots.lock();
+        let slot = settled(&mut slots, index);
+        let is_taken = slot.is_some();
+        if let Some(Slot::Ready(_, used)) = slot {
+            *used = true;
+        }
+        is_taken
     }
 
     /// The pages from the start of `range` on up to the first that is not
@@ -328,7 +382,8 @@ impl Pages {
         run
     }
 
-    /// Hands `visit` every ready page in `range`, in order, under the lock.
+    /// Hands `visit` every ready page in `range`, in order, under the lock, but
+    /// for those that are about to go.
     pub fn each_ready(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) {
         self.slots.lock().retain(range, |index, slot| {
             if let Slot::Loading(load) = slot {
@@ -471,7 +526,9 @@ impl Pages {
         result?;
         match found {
             _ if !self.checked => Ok(page),
-            Some(Slot::Ready(found, _)) if Arc::ptr_eq(found, &page) => Ok(page),
+            Some(Slot::Ready(found, _) | Slot::Going(found)) if Arc::ptr_eq(found, &page) => {
+                Ok(page)
+            }
             // It was wrong, or left the file.
             _ => Err(Errno::EIO),
         }
@@ -482,7 +539,7 @@ impl Pages {
         let mut dropped = 0;
         self.slots.lock().retain(0..u64::MAX, |_, slot| {
             let unused = match slot {
-                Slot::Ready(page, _) => Arc::strong_count(page) == 1,
+                Slot::Ready(page, _) | Slot::Going(page) => Arc::strong_count(page) == 1,
                 // A page read ahead that no one asked for: once its read
                 // finished, the device no longer writes into it.
                 Slot::Loading(load) => load.done.is_done() && Arc::strong_count(&load.page) == 1,
@@ -497,7 +554,9 @@ impl Pages {
     /// that `keep` does not claim.
     pub fn let_go(&self, range: Range<u64>, keep: &dyn Fn(u64) -> bool) {
         self.slots.lock().retain(range, |index, slot| match slot {
-            Slot::Ready(page, _) => Arc::strong_count(page) > 1 || mapped(page) || keep(index),
+            Slot::Ready(page, _) | Slot::Going(page) => {
+                Arc::strong_count(page) > 1 || mapped(page) || keep(index)
+            }
             Slot::Loading(..) => true,
         });
     }
@@ -511,7 +570,7 @@ impl Pages {
     /// [`Pages::forget`], but for the ready pages that `keep` claims.
     pub fn forget_unless(&self, range: Range<u64>, keep: &dyn Fn(u64) -> bool) {
         self.slots.lock().retain(range, |index, slot| match slot {
-            Slot::Ready(..) => keep(index),
+            Slot::Ready(..) | Slot::Going(_) => keep(index),
             Slot::Loading(load) => {
                 load.done.keep(load.page.clone());
                 false
@@ -525,7 +584,9 @@ impl Pages {
     pub fn keep_only(&self, index: u64, page: Option<&Arc<Page>>) {
         let mut slots = self.slots.lock();
         let is_there = match settled(&mut slots, index) {
-            Some(Slot::Ready(found, _)) => page.is_some_and(|page| Arc::ptr_eq(found, page)),
+            Some(Slot::Ready(found, _) | Slot::Going(found)) => {
+                page.is_some_and(|page| Arc::ptr_eq(found, page))
+            }
             Some(Slot::Loading(_)) => false,
             None => return,
         };
@@ -688,28 +749,28 @@ impl Pages {
         is_over
     }
 
-    /// Drops those of `pages` that nobody but the caller holds, nobody maps
-    /// or looked up since [`Pages::next_mapped`] and `keep` does not claim,
-    /// and returns how many. `choice` is the one they were found with.
-    pub fn drop_these(
+    /// Marks those of `pages`, which [`Pages::next_mapped`] found, that nobody
+    /// but the caller holds or looked up since and `keep` does not claim. The
+    /// others are left out.
+    pub fn begin_to_drop(
         &self,
-        choice: &Choice,
-        pages: &[(u64, Arc<Page>)],
+        mut pages: Vec<(u64, Arc<Page>)>,
         keep: &dyn Fn(u64) -> bool,
-    ) -> usize {
+    ) -> Going<'_> {
         let mut slots = self.slots.lock();
-        let mut dropped = 0;
-        for (index, page) in pages {
-            let is_unused = matches!(slots.get(*index), Some(Slot::Ready(held, false))
-                if Arc::ptr_eq(held, page) && Arc::strong_count(held) == 2);
-            if is_unused && !mapped(page) && !keep(*index) {
-                choice.count(frame_of(page), Looks::TAKEN);
-                self.note_dropped(*index);
-                slots.remove(*index);
-                dropped += 1;
+        pages.retain(|(index, page)| {
+            let Some(slot) = slots.get_mut(*index) else {
+                return false;
+            };
+            let goes = matches!(slot, Slot::Ready(held, false)
+                if Arc::ptr_eq(held, page) && Arc::strong_count(held) == 2)
+                && !keep(*index);
+            if goes {
+                *slot = Slot::Going(page.clone());
             }
-        }
-        dropped
+            goes
+        });
+        Going { of: self, pages }
     }
 
     /// Whether some page may be charged to `account` or below it; with
@@ -725,12 +786,11 @@ impl Pages {
     /// index `wanted` picks.
     pub fn any_of(&self, account: Option<&Account>, wanted: &dyn Fn(u64) -> bool) -> bool {
         let slots = self.slots.lock();
-        let is_it = |(index, slot): (u64, &Slot)| match slot {
-            Slot::Ready(page, _) => {
+        let is_it = |(index, slot): (u64, &Slot)| {
+            slot.page().is_some_and(|page| {
                 account.is_none_or(|account| is_charged_to(frame_of(page), account))
                     && wanted(index)
-            }
-            Slot::Loading(..) => false,
+            })
         };
         self.has_of(account) && slots.range(0..u64::MAX).any(is_it)
     }
@@ -774,7 +834,7 @@ impl Pages {
             .range(0..u64::MAX)
             .filter_map(|(index, slot)| match slot {
                 Slot::Ready(page, _) => Some((index, page)),
-                Slot::Loading(..) => None,
+                Slot::Loading(_) | Slot::Going(_) => None,
             });
         ready
             .filter(|(index, page)| mapped(page) && !keep(*index) && takes(choice, page))
@@ -838,6 +898,78 @@ impl Drop for Pages {
     }
 }
 
+/// Pages of a file that are about to go, in order. From the first mark to the
+/// end of this the caller only unmaps them and never sleeps, as whoever wants
+/// to map one spins meanwhile ([`Pages::stand_by`]). However it ends, no mark
+/// is left: a page has gone, or it stays.
+pub struct Going<'a> {
+    of: &'a Pages,
+    pages: Vec<(u64, Arc<Page>)>,
+}
+
+impl Going<'_> {
+    pub fn pages(&self) -> &[(u64, Arc<Page>)] {
+        &self.pages
+    }
+
+    /// Drops those that nobody wanted, holds or maps by now and `keep` does not
+    /// claim, and returns how many. The others stay. `choice` is the one they
+    /// were found with.
+    pub fn drop_unmapped(mut self, choice: &Choice, keep: &dyn Fn(u64) -> bool) -> usize {
+        self.end(|index, page| {
+            // The slot and this have it.
+            let goes = Arc::strong_count(page) == 2 && !mapped(page) && !keep(index);
+            if goes {
+                choice.count(frame_of(page), Looks::TAKEN);
+            }
+            goes
+        })
+    }
+
+    /// Clears all marks: pages that `goes` picks have gone after that, and the
+    /// others stay. Returns how many went.
+    fn end(&mut self, goes: impl Fn(u64, &Arc<Page>) -> bool) -> usize {
+        // They are freed after the lock is.
+        let pages = mem::take(&mut self.pages);
+        let mut slots = self.of.slots.lock();
+        let mut dropped = 0;
+        for (index, page) in &pages {
+            let marked =
+                |slot: &&mut Slot| matches!(slot, Slot::Going(held) if Arc::ptr_eq(held, page));
+            let Some(slot) = slots.get_mut(*index).filter(marked) else {
+                continue;
+            };
+            if goes(*index, page) {
+                self.of.note_dropped(*index);
+                slots.remove(*index);
+                dropped += 1;
+            } else {
+                *slot = Slot::Ready(page.clone(), false);
+            }
+        }
+        dropped
+    }
+}
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        if !self.pages.is_empty() {
+            self.end(|_, _| false);
+        }
+    }
+}
+
+/// Hands `visit` the page of a settled `slot` that is ready, which it uses.
+fn visit_ready<R>(slot: Option<&mut Slot>, visit: impl FnOnce(Option<&Page>) -> R) -> R {
+    match slot {
+        Some(Slot::Ready(page, used)) => {
+            *used = true;
+            visit(Some(page))
+        }
+        _ => visit(None),
+    }
+}
+
 /// The slot at `index` once a finished read in it has settled: ready, or
 /// gone if the read failed. Looks once whether it is over, as it may end at
 /// any moment: a second look could take one that failed for a page.
@@ -887,13 +1019,13 @@ fn drop_if_unused(
 
 /// What a reader finds in a settled `slot`, which it uses.
 fn found(slot: Option<&mut Slot>) -> Lookup {
+    let Some(slot) = slot else {
+        return Lookup::Absent;
+    };
+    slot.note_used();
     match slot {
-        Some(Slot::Ready(page, used)) => {
-            *used = true;
-            Lookup::Ready(page.clone())
-        }
-        Some(Slot::Loading(load)) => Lookup::Loading(load.page.clone(), load.done.clone()),
-        None => Lookup::Absent,
+        Slot::Ready(page, _) | Slot::Going(page) => Lookup::Ready(page.clone()),
+        Slot::Loading(load) => Lookup::Loading(load.page.clone(), load.done.clone()),
     }
 }
 

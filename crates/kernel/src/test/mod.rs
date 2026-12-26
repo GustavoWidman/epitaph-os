@@ -14,6 +14,7 @@ mod dma;
 mod exec;
 mod file_map;
 mod firmware;
+mod going;
 mod last_pages;
 mod mapper;
 mod memory;
@@ -61,6 +62,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("user_mm", user_mm::TESTS),
     ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
+    ("going", going::TESTS),
     ("walk", walk::TESTS),
     ("exec", exec::TESTS),
     ("process", process::TESTS),

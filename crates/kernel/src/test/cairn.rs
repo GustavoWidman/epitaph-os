@@ -410,6 +410,11 @@ fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'st
     Ok((fs, disk))
 }
 
+/// An empty volume, which is mounted.
+pub(super) fn writable() -> Result<Arc<dyn FileSystem>, &'static str> {
+    Ok(mount(empty()?)?.0)
+}
+
 fn empty() -> Result<Sectors, &'static str> {
     let format = Format {
         uuid: [7; 16],
