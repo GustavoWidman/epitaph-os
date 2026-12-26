@@ -601,6 +601,42 @@ fn a_pool_counts_what_had_to_stop() {
 }
 
 #[test]
+fn a_pool_goes_on_within_its_period() {
+    let limit = Limit {
+        quota: Some(8_000),
+        period: 20_000,
+    };
+    let mut old = Pool::new();
+    old.set(limit, 0);
+    old.take(5 * MS, 0);
+    // A CPU still has 2 ms of these.
+    let kept = old.kept(2 * MS as i64, 6 * MS);
+    assert_eq!((kept.left, kept.end), (5 * MS as i64, Some(20 * MS)));
+    let mut new = Pool::new();
+    assert_eq!(new.go_on(limit, kept, 9 * MS), 0);
+    assert_eq!(new.take(20 * MS, 9 * MS), 5 * MS);
+    assert_eq!(new.take(20 * MS, 20 * MS), 8 * MS);
+    assert_eq!(new.periods, 1);
+
+    // One that ran on without time, while another waits.
+    new.starve(1, 30 * MS);
+    let kept = new.kept(-3 * MS as i64, 34 * MS);
+    let mut again = Pool::new();
+    assert_eq!(again.go_on(limit, kept, 90 * MS), -3 * MS as i64);
+    assert!(!again.is_starving());
+    // The time in which nobody could run counts for nothing.
+    assert_eq!(again.throttled_time, 4 * MS);
+    assert_eq!(again.take(MS, 39 * MS), 0);
+    assert_eq!(again.take(MS, 90 * MS), MS);
+    assert_eq!((again.periods, again.throttled_periods), (2, 0));
+
+    // Without a limit there is nothing but what was counted.
+    let mut free = Pool::new();
+    assert_eq!(free.go_on(Limit::NONE, Kept { left: 0, ..kept }, 0), 0);
+    assert_eq!((free.periods, free.throttled_time), (1, 4 * MS));
+}
+
+#[test]
 fn a_task_is_found_in_any_group_without_leaving() {
     let a = group(2, None, 100);
     let b = group(3, Some(&a), 100);
