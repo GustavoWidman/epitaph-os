@@ -220,7 +220,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
 
 /// Whether the test `name` of the kexec boot is not of the machine that the
 /// others look at.
-fn has_own_machine(name: &str) -> bool {
+pub(super) fn has_own_machine(name: &str) -> bool {
     KEXEC_APART.contains(&name)
 }
 

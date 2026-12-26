@@ -678,6 +678,10 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
         }
         !omit && keep
     });
+    for boot in boots {
+        let is_skipped = |name: &str| boot::has_own_machine(name) && matches_any(name, skip);
+        boot.expected.retain(|name| !is_skipped(name));
+    }
     unmatched
 }
 
@@ -901,6 +905,17 @@ mod tests {
             &["swap::touch".into(), "swap::off".into()],
         );
         assert!(boots.is_empty());
+    }
+
+    #[test]
+    fn a_skipped_test_with_a_machine_of_its_own_does_not_run() {
+        let names = ["kexec::damage", "kexec::network", "kexec::fsck"];
+        let skip = ["kexec::network".into(), "kexec::fsck".into()];
+        for filters in [vec![], vec!["boot::kexec".into()]] {
+            let mut boots = vec![disk_boot(catalog::Image::Kexec, &names)];
+            exclude(&mut boots, &filters, &skip);
+            assert_eq!(boots[0].expected, ["kexec::damage", "kexec::fsck"]);
+        }
     }
 
     #[test]
