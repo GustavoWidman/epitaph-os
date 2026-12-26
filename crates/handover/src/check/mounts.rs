@@ -2,12 +2,12 @@
 
 use alloc::vec::Vec;
 
-use super::{each, find, list_of, rising, Checked};
+use super::{each, find, list_of, namespaces, rising, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
         Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile,
-        CONTROL_GROUPS, VARIABLES,
+        CONTROL_GROUPS, INITIAL, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -145,6 +145,9 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
         if !file.is_gone && file.made.as_ref().is_some_and(|made| made.is_of_process) {
             return Err("a file of a process");
         }
+    }
+    if mount.owners != INITIAL {
+        namespaces::with_maps(record, mount.owners)?;
     }
     if (mount.flags | mount.kept_flags) & !FLAGS != 0 {
         return Err("no such flags");

@@ -4,8 +4,9 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{mem::take, sync::atomic::Ordering};
 
+use cred::record::Arrived as UserNamespaces;
 use handover::{
-    parts::{self, Made, MountedFilesystem, NamedFile, Place},
+    parts::{self, Made, MountedFilesystem, NamedFile, Place, INITIAL},
     Bytes, Record, Why,
 };
 
@@ -44,8 +45,13 @@ pub struct Arrived {
 impl Arrived {
     /// Makes the mounts in `record`, which passed its checks, and takes what is
     /// about them out of it. This comes before the kernel makes any mount
-    /// itself, whose id could be that of one of these.
-    pub fn build(record: &mut Record, files: &dyn Files) -> Result<Arrived, Why> {
+    /// itself, whose id could be that of one of these. Whoever makes its
+    /// programs gives them the same `users`.
+    pub fn build(
+        record: &mut Record,
+        files: &dyn Files,
+        users: &UserNamespaces,
+    ) -> Result<Arrived, Why> {
         let next = record.next_numbers.take();
         let next = next.ok_or(Why::Value("no mounts"))?;
         mount::NEXT_ID.fetch_max(next.mount, Ordering::Relaxed);
@@ -63,6 +69,9 @@ impl Arrived {
         let mut let_go = Vec::new();
         for part in &parts {
             let (mount, place) = make(part, &mut names, &mounts, files)?;
+            if part.owners != INITIAL {
+                mount.set_owners(&users.get(part.owners)?);
+            };
             let is_gone = place
                 .as_ref()
                 .is_some_and(|at| Gone::at(at.inode()).is_some());

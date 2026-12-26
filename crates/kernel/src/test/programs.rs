@@ -20,7 +20,7 @@ use core::{iter, ops::Range};
 
 use abi::{Errno, OpenFlags, AT_FDCWD};
 use buffer::Buffer;
-use cred::UserNs;
+use cred::{record::Arrived as UserNamespaces, UserNs};
 use epitaph_boot::{map, UEFI_MEMORY_TYPE_CONVENTIONAL};
 use handover::{
     parts::{
@@ -205,7 +205,8 @@ impl Next {
         // Here the files of the last kernel have their pages still.
         let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
         let in_memory = memory::arrive(&mut record, &mut own)?;
-        let mut files = places::Arrived::new(Vec::new(), in_memory);
+        let users = UserNamespaces::of(&record.user_namespaces).expect("user namespaces");
+        let mut files = places::Arrived::new(Vec::new(), in_memory, users);
         files.mount(&mut record)?;
         let mounts = files.namespace().expect("it was just made").clone();
         let vfs = Vfs::arrived(mounts, Arc::new(dev::Devices));

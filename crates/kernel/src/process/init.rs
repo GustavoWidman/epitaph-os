@@ -7,7 +7,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{Errno, OpenFlags, AT_FDCWD};
-use cred::Cred;
+use cred::{record::Arrived as UserNamespaces, Cred};
 use handover::Record;
 use vfs::{Caller, FdTable, FsContext, Vfs};
 
@@ -75,7 +75,10 @@ fn groups_and_files(record: &mut Record) -> (Arrived, Paying) {
     let in_memory = fs::memory::arrive(record, &mut own).unwrap_or_else(|error| {
         crate::fail(format_args!("cannot go on with the files: {error}"));
     });
-    (Arrived::new(on_disks, in_memory), paying)
+    let users = UserNamespaces::of(&record.user_namespaces).unwrap_or_else(|why| {
+        crate::fail(format_args!("cannot go on with the user namespaces: {why}"));
+    });
+    (Arrived::new(on_disks, in_memory, users), paying)
 }
 
 /// Starts the first process, whose root is that of `vfs`. It is never inlined,

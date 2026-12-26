@@ -189,6 +189,7 @@ fn files_go_on_without_a_program() {
             mounted_filesystems: all.mounted_filesystems,
             named_files: all.named_files,
             mounts: all.mounts,
+            user_namespaces: all.user_namespaces,
             next_numbers: all.next_numbers,
             ..Record::of_machine(all.machine, all.clock)
         };
@@ -1123,7 +1124,7 @@ fn names_lead_to_files() {
 
 #[test]
 fn mounts_make_a_tree() {
-    let cases: [(&str, Damage); 29] = [
+    let cases: [(&str, Damage); 31] = [
         ("mount: numbers out of order", |record| {
             record.mounts.swap(1, 2)
         }),
@@ -1137,6 +1138,13 @@ fn mounts_make_a_tree() {
         ("mount: a file of another filesystem", |record| {
             record.mounts[1].root = 1
         }),
+        ("mount: no such user namespace", |record| {
+            record.mounts[1].owners = 3
+        }),
+        (
+            "mount: a user namespace without users or groups",
+            |record| record.mounts[1].owners = 2,
+        ),
         ("mount: a file of a process", |record| {
             let made = record.named_files[3].made.as_mut();
             made.expect("the kernel makes it").is_of_process = true;

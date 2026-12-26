@@ -61,6 +61,15 @@ pub fn exists(record: &Record, number: u32) -> Checked {
     }
 }
 
+/// Whether `number` stands for one that has users and groups.
+pub fn with_maps(record: &Record, number: u32) -> Checked {
+    let own = get(record, number).ok_or("no such user namespace")?;
+    match own.users.is_some() && own.groups.is_some() {
+        true => Ok(()),
+        false => Err("a user namespace without users or groups"),
+    }
+}
+
 fn get(record: &Record, number: u32) -> Option<&UserNamespace> {
     find(&record.user_namespaces, |own| own.number, number)
 }

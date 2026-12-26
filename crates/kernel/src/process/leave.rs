@@ -309,7 +309,7 @@ pub fn with_files(
     let (spaces, files) = add(&mut places, &mut namespaces, &mut record)?;
     let mut kept = Kept::default();
     let shown = show(&spaces, &files, &mut places, &mut record, &mut kept)?;
-    let nameless = places.finish(mounts, &mut record)?;
+    let nameless = places.finish(mounts, &mut record, &mut namespaces)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
     tcp::record::check(&record)?;
