@@ -57,7 +57,7 @@ pub fn with_word(registers: &UserRegs, n: usize, value: u64) -> UserRegs {
 const SYSCALL_SIZE: u64 = 2;
 
 /// Whether `address` has copies of bit 47 in the bits above it.
-fn is_canonical(address: u64) -> bool {
+pub fn is_canonical(address: u64) -> bool {
     (address as i64) << 16 >> 16 == address as i64
 }
 
