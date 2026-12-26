@@ -42,6 +42,7 @@ mod groups;
 mod keys;
 mod log;
 mod mounts;
+mod namespaces;
 mod requests;
 mod seccomp;
 mod tmpfs;
@@ -53,6 +54,7 @@ pub use groups::*;
 pub use keys::*;
 pub use log::*;
 pub use mounts::*;
+pub use namespaces::*;
 pub use requests::*;
 pub use seccomp::*;
 pub use tmpfs::*;
@@ -83,7 +85,7 @@ macro_rules! sections {
 }
 
 sections! {
-    1 Machine "machine" version 3,
+    1 Machine "machine" version 4,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     50 Log "log" version 1,
@@ -94,6 +96,7 @@ sections! {
     100 BpfMap "BPF map" version 1,
     101 BpfProgram "BPF program" version 1,
     102 GroupPrograms "BPF programs of a control group" version 1,
+    104 UserNamespace "user namespace" version 1,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
@@ -188,6 +191,8 @@ fields! {
         pub next_eventfd: u64,
         /// The next number that tells processes and threads apart.
         pub next_serial: u64,
+        /// The inode number of the next namespace.
+        pub next_namespace: u64,
     }
 
     /// The clock, by the counter of the CPUs, which runs on through the

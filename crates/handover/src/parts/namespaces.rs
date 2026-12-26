@@ -1,0 +1,47 @@
+//! The namespaces of users.
+
+use alloc::vec::Vec;
+
+use crate::wire::fields;
+
+/// The number of the initial namespace, which has no section.
+pub const INITIAL: u32 = 0;
+/// How deep user namespaces are below the initial one.
+pub const DEEPEST: usize = 33;
+/// The most extents of a map.
+pub const MOST_EXTENTS: usize = 340;
+/// How many kinds of namespaces there are.
+pub const KINDS: usize = 8;
+
+fields! {
+    /// A user namespace that somebody is in, that a mount has, or that is around
+    /// such a one.
+    pub struct UserNamespace {
+        pub number: u32,
+        /// What programs call it by.
+        pub inode: u64,
+        /// The one that it was made in, whose number is lower.
+        pub parent: u32,
+        /// The effective ids of who made it. As all ids of a record they are those
+        /// of the initial namespace.
+        pub owner: u32,
+        pub group: u32,
+        /// Who made it could give files capabilities.
+        pub maker_set_fcaps: bool,
+        /// Whether its members may call `setgroups`.
+        pub allows_setgroups: bool,
+        /// None as long as nobody wrote the map.
+        pub users: Option<Vec<Extent>>,
+        pub groups: Option<Vec<Extent>>,
+        /// How many each user in it may have: user, pid, uts, ipc, net, mount,
+        /// cgroup and time namespaces.
+        pub limits: [u32; KINDS],
+    }
+
+    /// `count` ids from `inside` on, which stand for as many from `outside` on.
+    pub struct Extent {
+        pub inside: u32,
+        pub outside: u32,
+        pub count: u32,
+    }
+}

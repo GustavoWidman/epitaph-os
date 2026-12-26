@@ -44,7 +44,7 @@ use crate::{
         programs::{refused, Holding},
     },
     mm::user,
-    namespace::UtsNs,
+    namespace::{self, UtsNs},
     random,
     sched::{self, Task},
     syscall,
@@ -541,6 +541,7 @@ fn machine(uts: &UtsNs) -> Machine {
         domain_name: Bytes(uts.domain.get()),
         random_generation: random::generation(),
         next_inode: nameless::next(),
+        next_namespace: namespace::next(),
         next_eventfd: eventfd::next(),
         next_serial: NEXT_SERIAL.load(Ordering::Relaxed),
     }

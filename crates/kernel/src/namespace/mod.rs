@@ -81,6 +81,16 @@ pub fn next_inode() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The number that the next one gets.
+pub fn next() -> u64 {
+    NEXT.load(Ordering::Relaxed)
+}
+
+/// Has no number below `next` given out any more.
+pub fn go_on_from(next: u64) {
+    NEXT.fetch_max(next, Ordering::Relaxed);
+}
+
 /// Goes on as if there had been `count` more namespaces.
 #[cfg(feature = "ktest")]
 pub(crate) fn skip_inodes(count: u64) {

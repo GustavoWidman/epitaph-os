@@ -13,6 +13,7 @@ pub fn empty_record() -> Record {
         domain_name: nothing(),
         random_generation: 0,
         next_inode: 1,
+        next_namespace: 1,
         next_eventfd: 0,
         next_serial: 1,
     };

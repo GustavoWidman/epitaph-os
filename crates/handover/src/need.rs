@@ -83,6 +83,9 @@ pub struct Costs {
     pub call_instruction: u64,
     pub limits: u64,
     pub limit: u64,
+    /// A user namespace, and an extent of its maps.
+    pub user_namespace: u64,
+    pub extent: u64,
     /// A signal that waits.
     pub signal: u64,
     /// Pages in a row of a file, or that several address spaces have.
@@ -345,6 +348,10 @@ impl Record {
             };
             costs.limits + filters as u64 * costs.limit
         });
+        let namespaces = self.user_namespaces.iter().map(|own| {
+            let extents = own.users.iter().chain(&own.groups).map(Vec::len);
+            costs.user_namespace + extents.sum::<usize>() as u64 * costs.extent
+        });
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
@@ -377,6 +384,7 @@ impl Record {
             + of_keys.sum::<u64>()
             + of_filters.sum::<u64>()
             + of_limits.sum::<u64>()
+            + namespaces.sum::<u64>()
             + unread.sum::<u64>() * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
@@ -514,6 +522,8 @@ impl Costs {
             call_instruction: 0,
             limits: 0,
             limit: 0,
+            user_namespace: 0,
+            extent: 0,
             signal: 0,
             run: 0,
             shared_page: 0,
@@ -631,6 +641,8 @@ mod tests {
         assert_eq!(count(|costs| costs.call_instruction = 1), 3);
         assert_eq!(count(|costs| costs.limits = 1), 3);
         assert_eq!(count(|costs| costs.limit = 1), 3);
+        assert_eq!(count(|costs| costs.user_namespace = 1), 2);
+        assert_eq!(count(|costs| costs.extent = 1), 4);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,

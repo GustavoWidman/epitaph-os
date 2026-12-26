@@ -53,7 +53,7 @@ use crate::{
         user::arrive::{self, Copied, Own},
         VirtAddr, PAGE_SIZE,
     },
-    namespace::{Namespaces, Net},
+    namespace::{self, Namespaces, Net},
     netdev::{config::record::routes, netlink, packet},
     percpu::{self, CpuSet},
     pidfd::record::Targets,
@@ -302,6 +302,7 @@ pub fn all(
     own: Own<'_>,
 ) -> Result<Arrived, Error> {
     nameless::go_on_from(record.machine.next_inode);
+    namespace::go_on_from(record.machine.next_namespace);
     eventfd::go_on_from(record.machine.next_eventfd);
     NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
     let namespaces = Namespaces::initial(vfs.mounts().clone());
