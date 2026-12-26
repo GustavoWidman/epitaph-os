@@ -33,6 +33,7 @@ mod files;
 mod groups;
 mod log;
 mod mounts;
+mod requests;
 mod tmpfs;
 
 pub use autofs::*;
@@ -41,6 +42,7 @@ pub use files::*;
 pub use groups::*;
 pub use log::*;
 pub use mounts::*;
+pub use requests::*;
 pub use tmpfs::*;
 
 macro_rules! sections {
@@ -97,7 +99,7 @@ sections! {
     76 TimedRoute "timed route" version 1,
     68 RouteRule "rule for routes" version 1,
     69 Neighbor "neighbor" version 1,
-    3 Object "object" version 3,
+    3 Object "object" version 4,
     4 Space "address space" version 3,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
@@ -124,6 +126,7 @@ sections! {
     47 MappedFile "mapped file" version 1,
     48 Autofs "autofs" version 1,
     49 AutofsFiles "files of an autofs" version 1,
+    53 Requests "requests of io_setup" version 1,
     51 LogReader "reader of the log" version 1,
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 1,
@@ -1211,6 +1214,9 @@ choices! {
         /// is in none of the runs is zeroes, and nobody may store to it if this
         /// says no.
         3 => Memory(bool),
+        /// The ring of a context of `io_setup`, all of whose pages are there. A
+        /// program may map it longer than the context lasts.
+        4 => Ring,
     }
 
     /// What an open file leads to.

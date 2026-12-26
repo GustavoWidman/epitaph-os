@@ -435,6 +435,7 @@ fn runs() -> Vec<Runs> {
         of(Owner::Object(2), vec![run(0, 0x161, 1), run(1, 0x160, 1)]),
         of(Owner::Object(3), vec![run(2, 0x170, 1)]),
         of(Owner::Object(4), vec![run(0, 0x174, 2)]),
+        of(Owner::Object(6), vec![run(0, 0x178, 1), run(1, 0x176, 1)]),
     ]
 }
 
@@ -456,6 +457,32 @@ fn signal_of_timer(number: u8, id: u8) -> Signal {
     Signal {
         is_of_timer: true,
         ..signal
+    }
+}
+
+/// A context whose ring has 255 slots.
+fn requests() -> Requests {
+    let poll = |block, file, eventfd, thread| PollRequest {
+        block,
+        data: 0x77,
+        file,
+        events: 0x19,
+        eventfd,
+        thread,
+    };
+    Requests {
+        space: 1,
+        address: Some(0x7fff_e000_0000),
+        ring: 6,
+        tail: 254,
+        wanted: 100,
+        user: 1000,
+        is_privileged: true,
+        polls: vec![
+            poll(0x50_0040, 3, 1, 2),
+            poll(0x50_0080, 3, 0, 0),
+            poll(0x50_0080, 4, 0, 1),
+        ],
     }
 }
 
@@ -1940,6 +1967,11 @@ fn machine_and_program() -> Record {
                 contents: Contents::File(Place { mount: 4, file: 7 }),
                 len: 0,
             },
+            Object {
+                number: 6,
+                contents: Contents::Ring,
+                len: 0x2000,
+            },
         ],
         spaces: vec![space(), other_space()],
         runs: runs(),
@@ -2058,6 +2090,7 @@ fn machine_and_program() -> Record {
         }],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
+        requests: vec![requests()],
         log_readers: vec![LogReader {
             file: 20,
             next: 6,

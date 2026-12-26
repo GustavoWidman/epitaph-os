@@ -10,8 +10,8 @@ use crate::{
         InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
         MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Neighbor, Network, NextNumbers, Nexthop, Object, Owner,
-        Payers, Pipe, Places, Process, ProcessTimer, Route, RouteRule, Routing, Run, Runs,
-        SentDatagram, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
+        Payers, Pipe, Places, Process, ProcessTimer, Requests, Route, RouteRule, Routing, Run,
+        Runs, SentDatagram, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
         TimedRoute, TimerFd, UdpSocket, UnixSocket, Unread, VariableFile, Waiting, Watches,
         X86Registers, READS,
     },
@@ -84,6 +84,7 @@ pub struct Record {
     pub mapped_files: Vec<MappedFile>,
     pub autofs: Vec<Autofs>,
     pub autofs_files: Vec<AutofsFiles>,
+    pub requests: Vec<Requests>,
     pub log_readers: Vec<LogReader>,
     pub variable_files: Vec<VariableFile>,
     pub group_openings: Vec<GroupOpening>,
@@ -185,6 +186,7 @@ impl Record {
             mapped_files: Vec::new(),
             autofs: Vec::new(),
             autofs_files: Vec::new(),
+            requests: Vec::new(),
             log_readers: Vec::new(),
             variable_files: Vec::new(),
             group_openings: Vec::new(),
@@ -281,6 +283,7 @@ impl Record {
         all(taker, &self.mapped_files)?;
         all(taker, &self.autofs)?;
         all(taker, &self.autofs_files)?;
+        all(taker, &self.requests)?;
         all(taker, &self.log_readers)?;
         all(taker, &self.variable_files)?;
         all(taker, &self.group_openings)?;
@@ -467,6 +470,7 @@ pub(crate) struct Parts {
     mapped_files: Vec<MappedFile>,
     autofs: Vec<Autofs>,
     autofs_files: Vec<AutofsFiles>,
+    requests: Vec<Requests>,
     log_readers: Vec<LogReader>,
     variable_files: Vec<VariableFile>,
     group_openings: Vec<GroupOpening>,
@@ -544,6 +548,7 @@ impl Parts {
             MappedFile::KIND => push(&mut self.mapped_files, found),
             Autofs::KIND => push(&mut self.autofs, found),
             AutofsFiles::KIND => push(&mut self.autofs_files, found),
+            Requests::KIND => push(&mut self.requests, found),
             LogReader::KIND => push(&mut self.log_readers, found),
             VariableFile::KIND => push(&mut self.variable_files, found),
             GroupOpening::KIND => push(&mut self.group_openings, found),
@@ -640,6 +645,7 @@ impl Parts {
             mapped_files: self.mapped_files,
             autofs: self.autofs,
             autofs_files: self.autofs_files,
+            requests: self.requests,
             log_readers: self.log_readers,
             variable_files: self.variable_files,
             group_openings: self.group_openings,

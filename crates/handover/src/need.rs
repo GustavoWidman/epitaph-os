@@ -28,9 +28,10 @@ pub struct Costs {
     pub locked: u64,
     /// One of those locks.
     pub lock: u64,
-    /// A pipe, an eventfd, a timerfd, an epoll, a timer, something that is gone
-    /// a request to the daemon of an autofs or an opening that looks at a control
-    /// group, without the bytes in a pipe and what an epoll watches.
+    /// A pipe, an eventfd, a timerfd, an epoll, a timer, a context of `io_setup`,
+    /// one of its requests, something that is gone, a request to the daemon of
+    /// an autofs or an opening that looks at a control group, without the bytes
+    /// in a pipe and what an epoll watches.
     pub object: u64,
     pub socket: u64,
     /// A socket of UDP, without its datagrams.
@@ -296,6 +297,7 @@ impl Record {
         let events = self.heard.iter().flat_map(|own| &own.events);
         let events = events.map(|event| costs.event + event.name.0.len() as u64 * costs.byte);
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
+        let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
         costs.once
             + self.threads.len() as u64 * costs.thread
@@ -326,6 +328,7 @@ impl Record {
             + self.bytes_for_bpf(costs)
             + payers as u64 * costs.payer
             + self.group_openings.len() as u64 * costs.object
+            + requests.sum::<usize>() as u64 * costs.object
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
             + signals as u64 * costs.signal
@@ -558,8 +561,9 @@ mod tests {
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
         // four timers, two that are gone, two requests to an autofs and an
-        // opening that looks at a control group.
-        assert_eq!(count(|costs| costs.object = 1), 16);
+        // opening that looks at a control group, a context of `io_setup` and
+        // three requests of it.
+        assert_eq!(count(|costs| costs.object = 1), 20);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
         assert_eq!(
             count(|costs| costs.unix_socket = 1),
