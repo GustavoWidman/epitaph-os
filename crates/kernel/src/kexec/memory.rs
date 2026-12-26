@@ -48,6 +48,30 @@ pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Has `all` be what `give` hands out, which takes the lock of that itself.
+/// Asks for memory between two such calls, as others wait for the lock.
+pub fn gather<T: Clone>(
+    all: &mut Vec<T>,
+    mut give: impl FnMut(&mut dyn FnMut(&T)),
+) -> Result<(), Errno> {
+    loop {
+        // The last who has something may be this one.
+        all.clear();
+        let mut count = 0;
+        give(&mut |one| {
+            count += 1;
+            if all.len() < all.capacity() {
+                all.push(one.clone());
+            }
+        });
+        if count == all.len() {
+            return Ok(());
+        }
+        all.clear();
+        make_room(all, count)?;
+    }
+}
+
 /// A copy of `bytes` for a record.
 pub fn bytes_of(bytes: &[u8]) -> Result<Bytes, Errno> {
     let mut copy = list_of(bytes.len())?;

@@ -33,7 +33,7 @@ use super::{
 use crate::{
     fs::nameless::kept_socket_inode,
     kexec::{
-        memory::{bytes_of, list_of, make_room, push},
+        memory::{bytes_of, gather, list_of, push},
         programs::refused,
     },
     namespace::NetNs,
@@ -119,31 +119,6 @@ pub fn senders<'a>(sockets: impl Iterator<Item = &'a Arc<Socket>>) -> Result<Vec
 }
 
 impl Socket {
-    /// Has `all` be what `give` takes out of the state, and makes room for that
-    /// without the lock.
-    fn gather<T: Clone>(
-        &self,
-        all: &mut Vec<T>,
-        mut give: impl FnMut(&State, &mut dyn FnMut(&T)),
-    ) -> Result<(), Errno> {
-        loop {
-            // The last who has something may be this one.
-            all.clear();
-            let mut count = 0;
-            give(&self.state.lock(), &mut |one| {
-                count += 1;
-                if all.len() < all.capacity() {
-                    all.push(one.clone());
-                }
-            });
-            if count == all.len() {
-                return Ok(());
-            }
-            all.clear();
-            make_room(all, count)?;
-        }
-    }
-
     /// What the record has no place for in the socket.
     pub fn why_not(&self) -> Option<&'static str> {
         if *self.net != *NetNs::INITIAL {
@@ -192,8 +167,8 @@ impl Socket {
         };
         let messages = self.record_messages(number, numbers, record)?;
         let mut servers = Vec::new();
-        self.gather(&mut servers, |state, take| {
-            if let Role::Listening { pending, .. } = &state.role {
+        gather(&mut servers, |take| {
+            if let Role::Listening { pending, .. } = &self.state.lock().role {
                 pending.iter().for_each(take);
             }
         })?;
@@ -279,11 +254,10 @@ impl Socket {
         let mut counted = Counted::default();
         let mut rights = Vec::new();
         loop {
-            self.gather(&mut rights, |state, take| {
-                let message = state.queue.get(counted.count);
-                message
-                    .iter()
-                    .for_each(|one| one.rights.iter().for_each(&mut *take));
+            gather(&mut rights, |take| {
+                if let Some(message) = self.state.lock().queue.get(counted.count) {
+                    message.rights.iter().for_each(take);
+                }
             })?;
             let (mut recorded, data, from) = {
                 // For one at a time, as interrupts wait for the lock.
@@ -651,19 +625,21 @@ pub fn fill(
             _ => record.waiting_in(&Holder::unix(*number)),
         };
         let own = socket(*number)?;
-        own.state
-            .lock()
-            .queue
-            .try_reserve(messages.len())
-            .map_err(|_| Why::NoMemory)?;
+        // Out of the socket, so that it does not grow under the lock.
+        let mut queue = mem::take(&mut own.state.lock().queue);
+        let room = queue.try_reserve(messages.len());
+        room.map_err(|_| Why::NoMemory)?;
+        let mut cost = 0;
         for left in messages {
             let message = Message::arrived(left, &mut bytes, &socket, &file, targets)?;
-            let mut state = own.state.lock();
-            state.queued += message.cost();
-            state.queue.push_back(message);
-            drop(state);
+            cost += message.cost();
+            queue.push_back(message);
             reschedule_if_needed();
         }
+        let mut state = own.state.lock();
+        state.queued += cost;
+        state.queue = queue;
+        drop(state);
         last = Some((*number, bytes));
     }
     Ok(())

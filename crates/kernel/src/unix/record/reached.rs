@@ -11,7 +11,7 @@ use vfs::OpenFile;
 
 use super::{Role, Socket};
 use crate::{
-    kexec::memory::{list_of, push},
+    kexec::memory::{gather, list_of, push},
     sched::reschedule_if_needed,
 };
 
@@ -129,7 +129,7 @@ impl Reached {
 
     fn look_into(&mut self, socket: &Socket, seen: &mut Seen) -> Result<(), Errno> {
         let mut others = Vec::new();
-        socket.gather(&mut others, |state, take| match &state.role {
+        gather(&mut others, |take| match &socket.state.lock().role {
             Role::Unconnected | Role::Disconnected(_) => {}
             Role::Connected(peer) => take(peer),
             Role::Listening { pending, .. } => pending.iter().for_each(take),
@@ -140,12 +140,13 @@ impl Reached {
         let mut rights = Vec::new();
         for next in 0.. {
             let mut is_there = false;
-            socket.gather(&mut rights, |state, take| {
+            gather(&mut rights, |take| {
+                let state = socket.state.lock();
                 let message = state.queue.get(next);
                 is_there = message.is_some();
-                message
-                    .iter()
-                    .for_each(|one| one.rights.iter().for_each(&mut *take));
+                if let Some(message) = message {
+                    message.rights.iter().for_each(take);
+                }
             })?;
             if !is_there {
                 break;
