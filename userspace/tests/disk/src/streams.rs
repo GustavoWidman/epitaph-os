@@ -22,8 +22,8 @@ use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
 use super::{
-    connect, datagrams, exchange, packet_sockets, raw, raw_sockets, Socket, LOCALHOST, LOCALHOST6,
-    SIGKILL,
+    connect, datagrams, exchange, netlink_sockets, packet_sockets, raw, raw_sockets, Socket,
+    LOCALHOST, LOCALHOST6, SIGKILL,
 };
 
 const POLLOUT: u64 = 4;
@@ -124,6 +124,7 @@ impl Moments {
         let cases = cases.into_iter().chain(datagrams::CASES);
         let cases = cases.chain(raw_sockets::CASES);
         let cases = cases.chain(packet_sockets::CASES);
+        let cases = cases.chain(netlink_sockets::CASES);
         Self(cases.map(|case| case(rng)).collect())
     }
 
