@@ -1,12 +1,14 @@
-//! A directory of an NFS server, mounted read-only: names, attributes and what
-//! a user may do are those that the server has, also once they change there. The
-//! server is Linux on a machine beside.
+//! A directory of an NFS server, mounted read-only: names, attributes, contents
+//! and what a user may do are those that the server has, also once they change
+//! there. The server is Linux on a machine beside.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,6 +41,7 @@ fn main() {
         "mkdir -p d/deep/er empty many; echo hello > d/a; chmod 640 d/a; chown 1000:100 d/a
          touch -d @1000000000 d/a; ln -s a d/link; mkfifo d/pipe; mknod d/null c 1 3
          ln d/a d/again; chmod 1777 empty; i=0
+         seq 1000000 > big; cp /bin/busybox .; dd if=/dev/zero of=holes bs=1 count=1 seek=300000
          while [ $i -lt 3000 ]; do echo many/a_file_with_a_long_name_$i; i=$((i+1)); done | xargs touch",
     );
     must(fs::create_dir_all(AT), AT);
@@ -50,14 +53,18 @@ fn main() {
         names(&mut beside);
         listed(&mut beside);
         rights();
-        news(&mut beside);
+        contents(&mut beside);
         read_only();
+        if minor == 2 {
+            news(&mut beside);
+            restarted(&mut beside);
+        }
         must(umount(AT, 0), "umount");
     }
     mount("/d/deep", &version(2));
     assert_eq!(entries(Path::new(AT)), ["er"]);
     must(umount(AT, 0), "umount of a directory below");
-    beside.order("rm -rf d empty many");
+    beside.order("rm -rf d empty many big busybox holes");
 }
 
 fn try_mount(path: &str, options: &str, flags: u64) -> Result<u64, i32> {
@@ -248,6 +255,162 @@ fn news(beside: &mut Beside) {
     soon("a file that is gone", || {
         error(fs::metadata(at("empty/new"))) == ENOENT
     });
+}
+
+fn numbers(count: usize) -> Vec<u8> {
+    let lines: String = (1..=count).map(|number| format!("{number}\n")).collect();
+    lines.into_bytes()
+}
+
+fn same(what: &str, is: &[u8], wanted: &[u8]) {
+    if is == wanted {
+        return;
+    }
+    let at = is.iter().zip(wanted).position(|(is, wanted)| is != wanted);
+    let (is, wanted) = (is.len(), wanted.len());
+    fail(format!(
+        "{what}: {is} bytes for {wanted}, the first other one at {at:?}"
+    ));
+}
+
+fn drop_caches() {
+    must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop_caches");
+}
+
+/// Reads all of `file` in pieces of `size`.
+fn in_pieces(file: &File, size: usize) -> Vec<u8> {
+    let (mut all, mut piece) = (Vec::new(), vec![0; size]);
+    loop {
+        let count = must(file.read_at(&mut piece, all.len() as u64), "pread");
+        if count == 0 {
+            return all;
+        }
+        all.extend_from_slice(&piece[..count]);
+    }
+}
+
+fn contents(beside: &mut Beside) {
+    const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") {
+        0o40000
+    } else {
+        0o200000
+    };
+    let at = |name: &str| format!("{AT}/{name}");
+    let read = |name: &str| must(fs::read(at(name)), name);
+    let big = numbers(1_000_000);
+    assert_eq!(read("d/a"), b"hello\n");
+    assert_eq!(read("d/link"), b"hello\n");
+    same("all at once", &read("big"), &big);
+    let file = must(File::open(at("big")), "big");
+    assert_eq!(beside.order("opened"), "big 1\n");
+    same("from memory", &in_pieces(&file, 70_001), &big);
+    drop_caches();
+    same("in pieces", &in_pieces(&file, 70_001), &big);
+    drop_caches();
+    // Backwards, so that nobody reads ahead.
+    let mut piece = [0; 100];
+    for start in (0..big.len() - 100).rev().step_by(77_773) {
+        must(file.read_exact_at(&mut piece, start as u64), "backwards");
+        same("backwards", &piece, &big[start..][..100]);
+    }
+    let end = big.len() as u64;
+    assert_eq!(must(file.read_at(&mut piece, end - 5), "the end"), 5);
+    assert_eq!(must(file.read_at(&mut piece, end), "past the end"), 0);
+    let direct = File::options()
+        .read(true)
+        .custom_flags(O_DIRECT)
+        .open(at("big"));
+    same(
+        "past the cache",
+        &in_pieces(&must(direct, "O_DIRECT"), 1 << 20),
+        &big,
+    );
+    drop_caches();
+    same("mapped", Mapped::new(&file, big.len()).bytes(), &big);
+    drop(file);
+    let mut holes = vec![0; 300_000];
+    holes.push(0);
+    same("a hole", &read("holes"), &holes);
+    soon("the end of all openings", || {
+        beside.order("opened").is_empty()
+    });
+
+    drop_caches();
+    thread::scope(|scope| {
+        for part in 0..8 {
+            let big = &big;
+            scope.spawn(move || {
+                let file = must(File::open(format!("{AT}/big")), "big");
+                let mut own = vec![0; big.len() / 8];
+                let start = part * own.len();
+                must(file.read_exact_at(&mut own, start as u64), "a part");
+                same("by many", &own, &big[start..][..own.len()]);
+            });
+        }
+    });
+    drop_caches();
+    let run = Command::new(at("busybox")).args(["echo", "runs"]).output();
+    assert_eq!(must(run, "a program of the server").stdout, b"runs\n");
+
+    // Whoever opens a file finds what was in it when others closed it.
+    beside.order("echo first > turn");
+    assert_eq!(read("turn"), b"first\n");
+    for turn in 0..20 {
+        beside.order(&format!("echo turn {turn:02} > turn"));
+        assert_eq!(read("turn"), format!("turn {turn:02}\n").as_bytes());
+    }
+    beside.order("rm turn");
+}
+
+/// A file that is mapped to be read.
+struct Mapped {
+    start: *const u8,
+    len: usize,
+}
+
+impl Mapped {
+    fn new(file: &File, len: usize) -> Mapped {
+        const PROT_READ: u64 = 1;
+        const MAP_PRIVATE: u64 = 2;
+        let args = [
+            0,
+            len as u64,
+            PROT_READ,
+            MAP_PRIVATE,
+            file.as_raw_fd() as u64,
+            0,
+        ];
+        let start = must(call(Sys::mmap, args), "mmap") as *const u8;
+        Mapped { start, len }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the kernel mapped so many bytes there, and nobody changes the
+        // file meanwhile.
+        unsafe { std::slice::from_raw_parts(self.start, self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let _ = call(Sys::munmap, [self.start as u64, self.len as u64]);
+    }
+}
+
+/// A file that is open goes on after the server went away and came back.
+fn restarted(beside: &mut Beside) {
+    let big = numbers(1_000_000);
+    let file = must(File::open(format!("{AT}/big")), "big");
+    let mut half = vec![0; big.len() / 2];
+    must(file.read_exact_at(&mut half, 0), "the first half");
+    drop_caches();
+    beside.order("stop");
+    let reader = thread::spawn(move || in_pieces(&file, 1 << 16));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!reader.is_finished(), "read without a server");
+    beside.order("start");
+    let all = reader.join().unwrap_or_else(|_| fail("the reader failed"));
+    same("after a restart", &all, &big);
 }
 
 fn read_only() {
