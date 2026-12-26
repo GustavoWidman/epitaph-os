@@ -593,31 +593,6 @@ fn lower_limits_refuse_no_record() {
     assert!(matches!(world.ipset(&add), Reply::Error(_)));
 }
 
-fn why(world: &World) -> String {
-    match world.record() {
-        Err(Unfit::Because(why)) => why,
-        other => panic!("a record: {:?}", other.map(|pieces| pieces.len())),
-    }
-}
-
-#[test]
-fn what_translates_addresses_is_refused_by_name() {
-    let mut world = World::new();
-    let mut batch = Batch::new(IPV6);
-    batch.table();
-    batch.base("p", "nat", (hook::POSTROUTING, 100), ACCEPT);
-    only_load(&mut world, &batch.end());
-    let wanted = "chain p of table ip6 t translates addresses";
-    assert_eq!(why(&world), wanted);
-    let mut world = World::new();
-    let mut batch = Batch::new(IPV4);
-    batch.table().chain("a").rule("a", &[counter()]);
-    batch.rule("a", &[expression("masq", |_| {})]);
-    only_load(&mut world, &batch.end());
-    let wanted = "the rule with handle 3 in chain a of table ip t translates addresses: masq";
-    assert_eq!(why(&world), wanted);
-}
-
 #[test]
 fn an_owned_table_stays_its_owners() {
     const OWNER: u32 = 2;

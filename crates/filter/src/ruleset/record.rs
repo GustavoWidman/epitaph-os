@@ -70,9 +70,6 @@ fn check<'a>(
     expressions: impl IntoIterator<Item = &'a Arc<dyn Expression>>,
 ) -> Recorded {
     for one in expressions {
-        if one.needs() & need::NAT != 0 {
-            return because(format!("{whose} translates addresses: {}", one.title()));
-        }
         if one.keeps() == Keeps::Unknown {
             return because(format!(
                 "{whose} has what no record can say: {}",
@@ -176,16 +173,6 @@ impl Table {
         out.need += TABLE;
         for (_, chain) in chains.since(0) {
             out.need += CHAIN + Counter::size();
-            if chain
-                .base
-                .as_ref()
-                .is_some_and(|base| base.kind == expr::Kind::Nat)
-            {
-                return because(format!(
-                    "chain {} of {of} translates addresses",
-                    text(&chain.name)
-                ));
-            }
             out.message(SUBSYSTEM, kind::NEW_CHAIN, *family, |out| {
                 write::describe_chain(out, header, self, chain);
                 if let Some(base) = &chain.base {
