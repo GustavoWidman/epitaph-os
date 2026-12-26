@@ -63,8 +63,8 @@ pub(super) fn fix_writers(name: &str) {
 }
 
 pub struct Kmsg {
-    next: SpinLock<Cursor>,
-    limit: SpinLock<RateLimit>,
+    pub(super) next: SpinLock<Cursor>,
+    pub(super) limit: SpinLock<RateLimit>,
 }
 
 impl Kmsg {
@@ -78,7 +78,7 @@ impl Kmsg {
         Ok(Kmsg::opened())
     }
 
-    /// One that somebody opened already.
+    /// One that somebody opened already, before the oldest message.
     pub fn opened() -> Kmsg {
         Kmsg {
             next: SpinLock::new(LOG.lock().first()),

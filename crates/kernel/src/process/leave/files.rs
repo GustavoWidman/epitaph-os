@@ -31,6 +31,7 @@ use crate::{
         programs::refused,
     },
     locks,
+    log::kmsg::Kmsg,
     mm::user,
     namespace::Net,
     pidfd::{self, PidFd, Target},
@@ -280,7 +281,12 @@ impl Numbers<'_> {
             let node = self.node(file, place(places)?)?;
             match written::of(file) {
                 Some(opened) => To::Written(leave_written(&*opened, number, node, record)?),
-                None => To::Node(node),
+                None => {
+                    if let Some(reader) = file.ops_as::<Kmsg>() {
+                        push(&mut record.log_readers, reader.recorded(number))?;
+                    }
+                    To::Node(node)
+                }
             }
         } else if let Some(pipe) = pipe::record::behind(file) {
             let end = end_of(file, self.behind.pipes.number_of(&pipe)?);

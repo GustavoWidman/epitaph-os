@@ -479,7 +479,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     }
     let has_ops = || {
         let rdev = file.path().map(|path| path.metadata().rdev);
-        rdev.is_some_and(|rdev| dev::opened_before(rdev, file.flags()).is_some())
+        rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {
         Some(path) if file.ops().is_none() || written.is_some() || has_ops() => path,

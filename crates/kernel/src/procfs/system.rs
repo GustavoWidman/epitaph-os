@@ -81,7 +81,10 @@ pub(super) static ROOT: Table = Table {
         ),
         ("interrupts", Entry::Lines(crate::irq::count::interrupts)),
         ("keys", Entry::Lines(keys::table)),
-        ("kmsg", Entry::Own(|| Ok(Arc::new(syslog::File::open()?)))),
+        (
+            "kmsg",
+            Entry::Own(syslog::check_opener, || Arc::new(syslog::File)),
+        ),
         ("loadavg", Entry::File(loadavg)),
         ("locks", Entry::Long(locks::table)),
         ("meminfo", Entry::Lines(meminfo)),

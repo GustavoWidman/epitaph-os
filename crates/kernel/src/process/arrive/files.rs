@@ -6,7 +6,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
-    parts::{self, Line, Messages, Node, To, UnixSocket, Written},
+    parts::{self, Line, LogReader, Messages, Node, To, UnixSocket, Written},
     section::Section,
     Error, Record, Why,
 };
@@ -26,6 +26,7 @@ use crate::{
     inotify::Inotify,
     kexec::memory::make_room,
     locks,
+    log::kmsg::Kmsg,
     namespace::Namespaces,
     pidfd::record::Targets,
     pipe::Pipe,
@@ -129,6 +130,14 @@ impl Needs<'_> {
         );
         let files = files.map_err(of("file"))?;
         self.tell_of_losses(&files).map_err(of("file"))?;
+        // Before an epoll asks whether there is something to read.
+        for left in &record.log_readers {
+            let file = files.get(left.file).map_err(of(LogReader::NAME))?;
+            let reader = file.ops_as::<Kmsg>().ok_or(wrong("a file without the log"));
+            reader
+                .and_then(|reader| reader.go_on_at(left))
+                .map_err(of(LogReader::NAME))?;
+        }
         let socket = |number| self.behind.unix.get(number);
         let file = |number| files.get(number);
         let filled = unix::record::fill(record, socket, file, self.targets);
@@ -340,7 +349,7 @@ fn at_place(
         _ if flags.contains(OpenFlags::O_PATH) => None,
         FileType::Regular | FileType::Directory => None,
         FileType::CharDevice => {
-            let ops = dev::opened_before(path.metadata().rdev, flags);
+            let ops = dev::opened_before(path.metadata().rdev);
             Some(ops.ok_or(wrong("no such device"))?)
         }
         _ => return Err(wrong(NOT_OPEN)),

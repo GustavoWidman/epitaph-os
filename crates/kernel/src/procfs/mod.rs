@@ -156,7 +156,7 @@ enum Dir {
 
 /// What a write to a control file does with the bytes written.
 type Control = fn(&[u8]) -> Result<()>;
-type Open = fn() -> Result<Arc<dyn FileOps>>;
+type Open = fn() -> Arc<dyn FileOps>;
 
 /// What writes a file: into [`Lines`] if there are names in it, which need not
 /// be UTF-8, or more than a few lines.
@@ -203,6 +203,7 @@ enum File {
     },
     /// A file for root to read, whose openings have operations of their own.
     Own {
+        check: fn() -> Result<()>,
         open: Open,
         ino: u64,
     },
@@ -279,7 +280,8 @@ enum Entry {
     Command(system::Command),
     /// A file that takes nothing but writes.
     Trigger(Control),
-    Own(Open),
+    /// Who may open it, and what they get.
+    Own(fn() -> Result<()>, Open),
     Pressure(pressure::Resource),
     NextId(NextId),
     Name(WhichName),
@@ -361,7 +363,8 @@ impl Table {
                 resource,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
-            Entry::Own(open) => Node::File(File::Own {
+            Entry::Own(check, open) => Node::File(File::Own {
+                check,
                 open,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
@@ -829,7 +832,10 @@ impl Inode for ProcInode {
                     .open(resource, cred, crate::psi::Interface::Proc, Text::new(cred))
                     .map(Some)
             }
-            Node::File(File::Own { open, .. }) => return open().map(Some),
+            Node::File(File::Own { check, open, .. }) => {
+                check()?;
+                return Ok(Some(open()));
+            }
             Node::File(File::Recent(pid, number)) => {
                 self.live()?;
                 return recent::open(pid, number).map(Some);

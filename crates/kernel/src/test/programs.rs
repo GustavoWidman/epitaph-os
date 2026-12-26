@@ -5,6 +5,7 @@ mod files;
 mod network;
 mod opened;
 mod process;
+mod reading;
 mod settings;
 mod sockets;
 mod watches;
@@ -120,6 +121,10 @@ pub(super) const TESTS: &[Test] = &[
     (
         "closed_ones_of_a_card_do_not_go_on",
         network::closed_ones_of_a_card_do_not_go_on,
+    ),
+    (
+        "readers_of_the_log_come_back",
+        reading::readers_of_the_log_come_back,
     ),
     ("watches_come_back", watches::watches_come_back),
     ("settings_come_back", settings::settings_come_back),

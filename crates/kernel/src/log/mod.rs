@@ -3,6 +3,7 @@
 //! bad enough. Any context may say something, with any lock held.
 
 pub mod kmsg;
+pub mod record;
 pub mod syslog;
 
 use core::{

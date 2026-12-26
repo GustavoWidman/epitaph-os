@@ -11,6 +11,7 @@ use vfs::{Errno, FileOps, OpenFile, PollEvents, PollHead, Result, Whence};
 
 use super::{readers, LOG, RESTRICTED};
 use crate::{
+    fs::written::{Left, Written},
     mm::asked,
     process::{self, signal::Restart},
     sync::SpinLock,
@@ -51,6 +52,32 @@ impl Place {
 pub(super) fn cleared() -> Cursor {
     let cleared = *CLEARED.lock();
     LOG.lock().valid(cleared)
+}
+
+/// The number of the first message that nobody cleared, and that of the next one
+/// for the one reader, with how much of it that has.
+pub(super) fn places() -> (u64, u64, usize) {
+    let shown = *CLEARED.lock();
+    let mut reader = READER.lock();
+    reader.settle();
+    let log = LOG.lock();
+    let shown = log.number(log.valid(shown));
+    (shown, log.number(reader.next), reader.had)
+}
+
+/// Goes on at places that the last kernel had.
+pub(super) fn go_on_at(shown: u64, next: u64, had: usize) {
+    let (shown, next, has_part) = {
+        let log = LOG.lock();
+        let place = |number| log.before(number).unwrap_or(log.end());
+        let next = place(next);
+        let message = log.read(next, &mut []);
+        let has_part = message.is_some_and(|(record, _)| had < record.lines_len());
+        (place(shown), next, has_part)
+    };
+    *CLEARED.lock() = shown;
+    let had = if has_part { had } else { 0 };
+    *READER.lock() = Place { next, had };
 }
 
 /// Whether the caller may look at the log.
@@ -171,13 +198,21 @@ pub fn clear_all() {
     clear(end);
 }
 
-/// `/proc/kmsg`.
+/// `/proc/kmsg`, which only who has `CAP_SYSLOG` opens.
 pub struct File;
 
-impl File {
-    pub fn open() -> Result<File> {
-        process::require(Capability::Syslog)?;
-        Ok(File)
+pub fn check_opener() -> Result<()> {
+    process::require(Capability::Syslog)
+}
+
+/// The place of the reader is not that of an opening.
+impl Written for File {
+    fn why_not_left(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn leave(&self) -> Result<Left> {
+        Ok(Left::default())
     }
 }
 

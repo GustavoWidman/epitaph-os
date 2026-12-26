@@ -177,6 +177,12 @@ impl Holding {
         self
     }
 
+    /// Adds what the log has by now.
+    pub fn with_log(mut self) -> Result<Self, Errno> {
+        self.record.log = Some(log::record::recorded()?);
+        Ok(self)
+    }
+
     pub fn record(&self) -> &Record {
         &self.record
     }

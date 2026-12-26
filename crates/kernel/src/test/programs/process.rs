@@ -846,6 +846,9 @@ fn in_order(record: &Record) -> Record {
     let heard = record.heard.iter_mut();
     heard.for_each(|own| files.put(&mut own.file));
     record.heard.sort_by_key(|own| own.file);
+    let readers = record.log_readers.iter_mut();
+    readers.for_each(|own| files.put(&mut own.file));
+    record.log_readers.sort_by_key(|own| own.file);
     let unread = record.unread.iter_mut();
     unread.for_each(|own| files.put(&mut own.file));
     record.unread.sort_by_key(|own| own.file);
@@ -933,6 +936,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.files == record.files, "other files"),
         (again.locks == record.locks, "other locks"),
         (again.leases == record.leases, "other leases"),
+        (
+            again.log_readers == record.log_readers,
+            "other readers of the log",
+        ),
         (again.terminals == record.terminals, "another terminal"),
         (again.pipes == record.pipes, "other pipes"),
         (

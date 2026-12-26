@@ -62,7 +62,7 @@ impl Entry {
             | Entry::Long(_)
             | Entry::Lines(_)
             | Entry::Trigger(_)
-            | Entry::Own(_)
+            | Entry::Own(..)
             | Entry::Pressure(_)
             | Entry::Dir(_) => false,
         }
