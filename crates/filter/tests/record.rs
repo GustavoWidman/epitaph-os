@@ -17,7 +17,7 @@ use filter::{
     context::family::{self, INET, IPV4, IPV6, NETDEV},
     hooks::Outcome,
     ipset::Reply,
-    record::{attribute, Unfit},
+    record::{self, attribute, Unfit},
     ruleset::{self, Limits},
     set::flag,
     wire::{message_type, Generic, Put},
@@ -683,6 +683,32 @@ fn spoiled_records() {
         seen(&other);
     }
     assert!((TIMES / 10..TIMES).contains(&refused), "{refused}");
+}
+
+/// A kernel looks whether it can write a record while programs run, which may
+/// take all memory meanwhile, and asks for no more than there is.
+#[test]
+fn a_check_asks_for_its_memory() {
+    let mut world = World::new();
+    let mut batch = Batch::new(IPV4);
+    batch.table();
+    add_set(&mut batch, "s", 0, 4, &[]);
+    for number in 0..5000_u32 {
+        add_element(&mut batch, "s", &number.to_be_bytes(), |_| {});
+    }
+    only_load(&mut world, &batch.end());
+    let pieces = world.record().unwrap();
+    let host = common::Machine::new();
+    for room in [0, 60 << 10] {
+        host.room.set(room);
+        let result = record::check(&pieces, &host, world.limits);
+        assert_eq!(result, Err(Unfit::Errno(Errno::ENOMEM)));
+    }
+    host.room.set(4 << 20);
+    assert_eq!(record::check(&pieces, &host, world.limits), Ok(()));
+    host.steps.set(10);
+    let result = record::check(&pieces, &host, world.limits);
+    assert_eq!(result, Err(Unfit::Errno(Errno::EINTR)));
 }
 
 /// The start of a piece, or some of its messages, is no record.

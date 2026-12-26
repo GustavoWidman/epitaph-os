@@ -418,8 +418,11 @@ impl Ruleset {
 
     /// Whether a table belongs to the socket with `port`.
     pub fn has_owner(&self, port: u32) -> bool {
-        self.tables
-            .iter()
-            .any(|(_, table)| table.owner == Some(port))
+        self.owners().any(|owner| owner == port)
+    }
+
+    /// The ports of the sockets that tables belong to, one for each table.
+    pub fn owners(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tables.iter().filter_map(|(_, table)| table.owner)
     }
 }
