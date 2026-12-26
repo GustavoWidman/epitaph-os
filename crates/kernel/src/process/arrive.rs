@@ -7,6 +7,7 @@
 //! has does not compile until somebody goes on with it.
 
 mod call;
+mod confine;
 mod files;
 mod process;
 mod thread;
@@ -31,7 +32,7 @@ use handover::{
 };
 use vfs::{FdTable, FsContext, Vfs};
 
-use self::views::Views;
+use self::{confine::Domains, views::Views};
 use super::{
     clone::{self, Behind},
     coredump,
@@ -311,10 +312,11 @@ pub fn all(
     LAST_SESSION.store(record.machine.last_session, Ordering::Relaxed);
     let users = among.users();
     let views = Views::of(record, users.clone(), among, vfs.mounts().clone())?;
+    let domains = Domains::of(record, among)?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,
-        |left| thread::credentials(left, &users).map(Arc::new),
+        |left| thread::credentials(left, &users, &domains).map(Arc::new),
     )
     .map_err(of("credentials"))?;
     let ipc = ipc::record::Arrived::of(record, |number| views.ipc(number), |at| among.path(at));
@@ -351,7 +353,7 @@ pub fn all(
     .map_err(of("process"))?;
     let targets = Targets::of(record, &processes, |number| among.pids(number));
     let targets = targets.map_err(of("pidfd"))?;
-    let behind = files::Behind::of(record, &targets, &credentials)?;
+    let behind = files::Behind::of(record, &targets, &credentials, &domains)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,
@@ -407,12 +409,13 @@ pub fn all(
     })
 }
 
-/// Those with this number in `record`, whose user namespaces are `users`.
+/// Those with this number in `record`, whose user namespaces are `users`, and
+/// which are of no Landlock domain.
 pub fn credentials(record: &Record, number: u32, users: &UserNamespaces) -> Made<Arc<Cred>> {
     let all = &record.credentials;
     let at = all.binary_search_by_key(&number, |own| own.number);
     let left = &all[at.map_err(|_| wrong("no such credentials"))?];
-    thread::credentials(left, users).map(Arc::new)
+    thread::credentials(left, users, &Domains::default()).map(Arc::new)
 }
 
 /// The error that says why there is no section with this name.

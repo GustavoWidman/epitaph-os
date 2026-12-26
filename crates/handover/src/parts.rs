@@ -43,6 +43,7 @@ mod files;
 mod groups;
 mod ipc;
 mod keys;
+mod landlock;
 mod log;
 mod mounts;
 mod namespaces;
@@ -58,6 +59,7 @@ pub use files::*;
 pub use groups::*;
 pub use ipc::*;
 pub use keys::*;
+pub use landlock::*;
 pub use log::*;
 pub use mounts::*;
 pub use namespaces::*;
@@ -148,8 +150,11 @@ sections! {
     86 PacketSocket "packet socket" version 1,
     91 TunQueue "tun queue" version 1,
     20 Epoll "epoll" version 1,
-    21 UnixSocket "UNIX socket" version 2,
-    8 Credentials "credentials" version 2,
+    121 Ruleset "Landlock ruleset" version 1,
+    122 Rules "Landlock rules" version 1,
+    123 Layer "Landlock layer" version 1,
+    21 UnixSocket "UNIX socket" version 3,
+    8 Credentials "credentials" version 3,
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
     82 TrackedConnections "tracked connections" version 1,
@@ -699,6 +704,8 @@ fields! {
         pub options: UnixOptions,
         /// How many bytes its messages have, which are in sections of their own.
         pub waiting: u64,
+        /// The last [`Layer`] of who made it, or 0.
+        pub domain: u32,
     }
 
     pub struct Attribute {
@@ -813,6 +820,8 @@ fields! {
         pub securebits: u32,
         /// The number of the one that they are in.
         pub user_namespace: u32,
+        /// The last [`Layer`] of the Landlock domain, or 0 without one.
+        pub domain: u32,
     }
 
     /// What processes do about signals, which some share.

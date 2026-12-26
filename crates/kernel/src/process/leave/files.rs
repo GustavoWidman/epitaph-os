@@ -14,7 +14,7 @@ use handover::{
 };
 use vfs::{FdTable, OpenFile};
 
-use super::{shared::Shared, views::Views, UserNamespaces};
+use super::{confine::Domains, shared::Shared, views::Views, UserNamespaces};
 use crate::{
     epoll::{
         record::{in_order, Watched},
@@ -149,6 +149,10 @@ impl Behind {
         })
     }
 
+    pub fn unix_sockets(&self) -> &[Arc<unix::Socket>] {
+        self.unix.list()
+    }
+
     /// Those that a pidfd among `files` names, or a message in a socket.
     pub fn named(&self, files: &Shared<OpenFile>) -> Result<Vec<Target>, Errno> {
         let mut all = Vec::new();
@@ -170,12 +174,17 @@ impl Behind {
     /// Adds all to `record`, which `files` lead to.
     fn add(
         &self,
-        files: &Shared<OpenFile>,
-        credentials: &Shared<Cred>,
-        processes: &[Arc<Process>],
+        numbers: &Numbers<'_>,
         places: &mut Places<'_>,
         record: &mut Record,
     ) -> Result<(), Errno> {
+        let Numbers {
+            files,
+            credentials,
+            domains,
+            processes,
+            ..
+        } = *numbers;
         for (number, terminal) in self.terminals.all() {
             let recorded = terminal.recorded(number);
             let recorded = recorded.ok_or_else(|| refused(&"a virtual terminal"))??;
@@ -245,7 +254,7 @@ impl Behind {
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
         unix::record::add(
-            &unix::record::Numbers::of(files, &self.unix)?,
+            &unix::record::Numbers::of(files, &self.unix, domains)?,
             places,
             record,
         )?;
@@ -316,6 +325,7 @@ pub struct Numbers<'a> {
     pub tables: &'a Shared<FdTable>,
     pub behind: &'a Behind,
     pub credentials: &'a Shared<Cred>,
+    pub domains: &'a Domains,
     pub processes: &'a [Arc<Process>],
     pub views: &'a Views,
     /// Whom files name by a serial number.
@@ -334,7 +344,7 @@ impl Numbers<'_> {
         record: &mut Record,
     ) -> Result<(), Errno> {
         let behind = self.behind;
-        behind.add(self.files, self.credentials, self.processes, places, record)?;
+        behind.add(self, places, record)?;
         let number_of = |pids: &_| self.views.number_of_pids(pids);
         record.gone = pidfd::record::gone(self.named, number_of)?;
         for (number, file) in self.files.all() {

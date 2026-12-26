@@ -25,7 +25,6 @@ refused = [
     "leads to anon_inode:seccomp notify",
     "leads to net:[N]",
     "leads to time:[N]",
-    "was opened by somebody that the next kernel does not know",
     "is on a virtual terminal",
 
     # Sockets.
@@ -53,6 +52,8 @@ refused = [
     "N maps what is no file",
 
     # What a process or a thread has for itself.
+    "a Landlock rule is on a file, in the directory of a process",
+    "a Landlock rule is on a file, in a filesystem that is not mounted there any more",
     # One that writes a core dump into a pipe waits for its reader.
     "a thread does not come to rest; they rested for N ms",
     "a process ends only once others have waited; they rested for N ms",
@@ -64,7 +65,6 @@ refused = [
     "it is of another architecture",
     "it chose how its CPU speculates",
     "a supervisor answers for its calls",
-    "Landlock confines it",
     "its terminal is a virtual one",
     "its net namespace is a new one",
     "its time namespace is a new one",
@@ -80,6 +80,7 @@ refused = [
     "a mount of type mqueue, is the message queues of an IPC namespace that nobody is in",
     "a mount of type nfs4, is a filesystem that the next kernel cannot make again",
     "a mount of type nsfs, is the file of a namespace that the next kernel cannot have",
+    "a mount of type overlay, is an overlay that somebody within a Landlock domain mounted",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
     "a mount of type sysfs, is a sysfs of another network namespace",
 

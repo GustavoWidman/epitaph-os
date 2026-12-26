@@ -22,6 +22,7 @@ use handover::{
     section::Section,
     Error, Record, Why,
 };
+use landlock::{Object, Pin};
 use overlay::Overlay;
 use vfs::{
     nothing,
@@ -95,6 +96,9 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     };
     let any = match any.downcast::<Overlay>() {
         Ok(overlay) => {
+            if overlay.mounter().domain.is_some() {
+                return Err("an overlay that somebody within a Landlock domain mounted");
+            }
             let is_there = overlay.layers().all(has_numbers);
             let why = "an overlay with a layer that the next kernel cannot have";
             return is_there.then_some(Way::Overlay(overlay)).ok_or(why);
@@ -355,6 +359,15 @@ impl<'a> Places<'a> {
         place.map_err(|why| refused_at(path, why))
     }
 
+    /// The number of the file that a rule of Landlock with this `pin` is on, or
+    /// nothing if nobody can reach that any more.
+    pub fn ruled(&mut self, pin: &Pin) -> Result<Option<u32>, Errno> {
+        self.0.ruled(pin).map_err(|why| match why {
+            Why::NoMemory => Errno::ENOMEM,
+            why => refused(&format_args!("a Landlock rule: {why}")),
+        })
+    }
+
     /// The number of `filesystem`, whose files have the same numbers under the
     /// next kernel, for who has its file `inode` without a place.
     pub fn number_of(
@@ -389,6 +402,12 @@ impl<'a> Places<'a> {
         }
         held.map_err(|why| refused_at(&namespace.root(), why))
     }
+}
+
+/// What a rule of Landlock with this `pin` is on, and why the next kernel
+/// cannot find that, if it cannot.
+pub fn rule_in_the_way(pin: &Pin) -> Option<(Vec<u8>, &'static str)> {
+    places::rule_in_the_way(pin, |filesystem| way_of(filesystem).err())
 }
 
 /// Why the next kernel cannot watch files of `filesystem`, if it cannot.
@@ -698,11 +717,24 @@ impl Arrived {
 
     /// The location that the last kernel had at `place`.
     pub fn path(&mut self, place: &Place) -> Result<Path, Why> {
+        self.in_tree(|tree, files| tree.path(place, files))
+    }
+
+    /// How a rule of Landlock names the `file` with this number in the record,
+    /// what keeps that, and whether it is a directory.
+    pub fn ruled(&mut self, file: u32) -> Result<(Object, Pin, bool), Why> {
+        self.in_tree(|tree, files| tree.ruled(file, files))
+    }
+
+    fn in_tree<T>(
+        &mut self,
+        find: impl FnOnce(&mut places::Arrived, &mut dyn Files) -> Result<T, Why>,
+    ) -> Result<T, Why> {
         let tree = self.tree.take();
         let mut tree = tree.ok_or(Why::Value("no mounts"))?;
-        let path = tree.path(place, &mut *self);
+        let found = find(&mut tree, &mut *self);
         self.tree = Some(tree);
-        path
+        found
     }
 
     fn made_with(&self, number: u32) -> Option<&Arc<dyn FileSystem>> {

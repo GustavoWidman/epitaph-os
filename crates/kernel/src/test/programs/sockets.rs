@@ -89,6 +89,7 @@ fn sockets(first_inode: u64, sender: Sender) -> Vec<UnixSocket> {
         }),
         options: options(),
         waiting: 0,
+        domain: 0,
     };
     let name = || UnixAddress::Abstract(bytes(b"\0of the kernel's test"));
     let attribute = |name: &[u8], value: &[u8]| Attribute {
@@ -296,7 +297,7 @@ pub fn sockets_are_gone_to_once() -> TestResult {
     let mut left = sockets(nameless::next(), nobody);
     left.truncate(2);
     left.iter_mut().for_each(|one| one.peer = None);
-    let ends = left.iter().map(Socket::arrived);
+    let ends = left.iter().map(|one| Socket::arrived(one, None));
     let ends = ends.collect::<Result<Vec<_>, _>>();
     let ends = ends.map_err(|_| "a socket cannot be made")?;
     let targets =

@@ -2005,6 +2005,82 @@ fn gone() -> Vec<Gone> {
     ]
 }
 
+fn credentials(number: u32, domain: u32) -> Credentials {
+    Credentials {
+        number,
+        users: [0, 1, 2, 3],
+        groups: [4, 5, 6, 7],
+        others: vec![10, 100],
+        inheritable: 1,
+        permitted: 2,
+        effective: 3,
+        bounding: 4,
+        ambient: 5,
+        securebits: 6,
+        user_namespace: 2,
+        domain,
+    }
+}
+
+/// One that has rules and one that needs none.
+fn rulesets() -> Vec<Ruleset> {
+    vec![
+        Ruleset {
+            number: 1,
+            files: 0x1_8007,
+            ports: 3,
+            scoped: 0,
+        },
+        Ruleset {
+            number: 2,
+            files: 0,
+            ports: 0,
+            scoped: 2,
+        },
+    ]
+}
+
+/// On a directory, on a device that is gone and on two ports, in two parts.
+fn rules() -> Vec<Rules> {
+    vec![
+        Rules {
+            ruleset: 1,
+            files: vec![
+                Beneath { file: 6, rights: 4 },
+                Beneath {
+                    file: 11,
+                    rights: 0x8006,
+                },
+            ],
+            ports: Vec::new(),
+        },
+        Rules {
+            ruleset: 1,
+            files: Vec::new(),
+            ports: vec![
+                Port {
+                    port: 443,
+                    rights: 2,
+                },
+                Port {
+                    port: 80,
+                    rights: 3,
+                },
+            ],
+        },
+    ]
+}
+
+/// The first with one in it, and another one of the same ruleset.
+fn layers() -> Vec<Layer> {
+    let layer = |number, outer, ruleset| Layer {
+        number,
+        outer,
+        ruleset,
+    };
+    vec![layer(1, 0, 1), layer(2, 1, 2), layer(3, 0, 1)]
+}
+
 /// A connection, a listener with a connection that nobody has accepted, and a
 /// socket that sends datagrams to one that is closed.
 fn unix_sockets() -> Vec<UnixSocket> {
@@ -2035,6 +2111,7 @@ fn unix_sockets() -> Vec<UnixSocket> {
         peer: None,
         options: unix_options(),
         waiting: 0,
+        domain: 0,
     };
     let service = || UnixAddress::Abstract(bytes(b"service"));
     vec![
@@ -2045,6 +2122,7 @@ fn unix_sockets() -> Vec<UnixSocket> {
             }],
             address: UnixAddress::Path(bytes(b"/run/socket")),
             is_write_shut: true,
+            domain: 2,
             error: 104,
             peer: Some(Peer {
                 sender: sender(70),
@@ -2659,6 +2737,9 @@ fn machine_and_program() -> Record {
                 user: 1000,
             },
         ],
+        rulesets: rulesets(),
+        landlock_rules: rules(),
+        layers: layers(),
         unix_sockets: unix_sockets(),
         files: files(),
         interests: interests(),
@@ -2666,19 +2747,7 @@ fn machine_and_program() -> Record {
         datagrams: Vec::new(),
         sent_datagrams: Vec::new(),
         socket_filters: Vec::new(),
-        credentials: vec![Credentials {
-            number: 1,
-            users: [0, 1, 2, 3],
-            groups: [4, 5, 6, 7],
-            others: vec![10, 100],
-            inheritable: 1,
-            permitted: 2,
-            effective: 3,
-            bounding: 4,
-            ambient: 5,
-            securebits: 6,
-            user_namespace: 2,
-        }],
+        credentials: vec![credentials(1, 0), credentials(2, 3)],
         handlers: vec![handlers()],
         places: vec![Places {
             number: 1,

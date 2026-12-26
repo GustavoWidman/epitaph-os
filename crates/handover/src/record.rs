@@ -8,16 +8,16 @@ use crate::{
         CallLimits, Clock, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, Epoll,
         EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups,
         Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem,
-        Key, Keyrings, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
+        Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
         MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
         MountedFilesystem, NamedFile, Namespace, Neighbor, NetlinkSocket, Network, NextNumbers,
         Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers,
         Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket,
-        Requests, Route, RouteRule, Routing, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo,
-        SemaphoreWait, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection,
-        TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue,
-        UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View, Waiting, Watches,
-        X86Registers, READS,
+        Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Segment, SemaphoreSet,
+        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter, Space, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
+        TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
+        Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -86,6 +86,9 @@ pub struct Record {
     /// By their sockets, and those of one in their order.
     pub notices: Vec<Notices>,
     pub epolls: Vec<Epoll>,
+    pub rulesets: Vec<Ruleset>,
+    pub landlock_rules: Vec<Rules>,
+    pub layers: Vec<Layer>,
     pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
     pub interests: Vec<Interests>,
@@ -224,6 +227,9 @@ impl Record {
             tracked_connections: Vec::new(),
             notices: Vec::new(),
             epolls: Vec::new(),
+            rulesets: Vec::new(),
+            landlock_rules: Vec::new(),
+            layers: Vec::new(),
             unix_sockets: Vec::new(),
             files: Vec::new(),
             interests: Vec::new(),
@@ -355,6 +361,9 @@ impl Record {
         all(taker, &self.packet_sockets)?;
         all(taker, &self.tun_queues)?;
         all(taker, &self.epolls)?;
+        all(taker, &self.rulesets)?;
+        all(taker, &self.landlock_rules)?;
+        all(taker, &self.layers)?;
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
         all(taker, &self.netlink_sockets)?;
@@ -566,6 +575,9 @@ pub(crate) struct Parts {
     tracked_connections: Vec<TrackedConnections>,
     notices: Vec<Notices>,
     epolls: Vec<Epoll>,
+    rulesets: Vec<Ruleset>,
+    landlock_rules: Vec<Rules>,
+    layers: Vec<Layer>,
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
     interests: Vec<Interests>,
@@ -673,6 +685,9 @@ impl Parts {
             TrackedConnections::KIND => push(&mut self.tracked_connections, found),
             Notices::KIND => push(&mut self.notices, found),
             Epoll::KIND => push(&mut self.epolls, found),
+            Ruleset::KIND => push(&mut self.rulesets, found),
+            Rules::KIND => push(&mut self.landlock_rules, found),
+            Layer::KIND => push(&mut self.layers, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
             Interests::KIND => push(&mut self.interests, found),
@@ -799,6 +814,9 @@ impl Parts {
             tracked_connections: self.tracked_connections,
             notices: self.notices,
             epolls: self.epolls,
+            rulesets: self.rulesets,
+            landlock_rules: self.landlock_rules,
+            layers: self.layers,
             unix_sockets: self.unix_sockets,
             files: self.files,
             interests: self.interests,

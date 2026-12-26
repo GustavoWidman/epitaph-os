@@ -1,6 +1,7 @@
 //! What the kernel knows of its programs, in the form that the next one reads.
 
 mod call;
+pub mod confine;
 pub mod files;
 mod process;
 pub mod shared;
@@ -21,7 +22,7 @@ use handover::{
 };
 use vfs::{FdTable, FsContext, MountNs, OpenFile};
 
-use self::{shared::Shared, views::Views};
+use self::{confine::Domains, shared::Shared, views::Views};
 use super::{
     cred::LAST_SESSION,
     following, pid,
@@ -156,6 +157,7 @@ struct Numbers {
     files: Shared<OpenFile>,
     views: Views,
     credentials: Shared<Cred>,
+    domains: Domains,
     handlers: Shared<SignalHandlers>,
     places: Shared<FsContext>,
     tables: Shared<FdTable>,
@@ -199,6 +201,17 @@ impl Numbers {
             name(&mut record.machine, names);
         }
         views.add_trees(places)?;
+        let domains = {
+            let of_credentials = credentials.list().iter();
+            let of_credentials = of_credentials.filter_map(|cred| cred.domain.clone());
+            let of_sockets = behind.unix_sockets().iter();
+            let of_sockets = of_sockets.filter_map(|socket| socket.domain().cloned());
+            let mut all = Vec::new();
+            for domain in of_credentials.chain(of_sockets) {
+                push(&mut all, domain)?;
+            }
+            Domains::add(&all, places, record)?
+        };
         let undos = Shared::of(threads().filter_map(Thread::live_undo))?;
         let segments = ipc_record::add(views.ipcs(), &undos, threads(), places, record)?;
         let queues = mqueue::record::add(views.ipcs(), &files, places, record)?;
@@ -210,6 +223,7 @@ impl Numbers {
             tables: &tables,
             behind: &behind,
             credentials: &credentials,
+            domains: &domains,
             processes: &all.processes,
             views: &views,
             named: &named,
@@ -223,6 +237,7 @@ impl Numbers {
             files,
             views,
             credentials,
+            domains,
             handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
             places: Shared::of(threads().filter_map(Thread::live_fs))?,
             tables,
@@ -355,7 +370,8 @@ fn with_credentials(
         return Ok(*number);
     }
     let number = record.credentials.last().map_or(0, |last| last.number) + 1;
-    let own = thread::credentials(number, cred, namespaces)?;
+    // No overlay that somebody within a domain mounted gets here.
+    let own = thread::credentials(number, cred, &Domains::default(), namespaces)?;
     push(&mut record.credentials, own)?;
     push(known, (cred.clone(), number))?;
     Ok(number)
@@ -419,7 +435,7 @@ fn add_numbered(
     for (number, cred) in numbers.credentials.all() {
         push(
             &mut record.credentials,
-            thread::credentials(number, cred, namespaces)?,
+            thread::credentials(number, cred, &numbers.domains, namespaces)?,
         )?;
     }
     for (number, actions) in numbers.handlers.all() {

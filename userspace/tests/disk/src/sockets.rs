@@ -18,7 +18,7 @@ use std::time::Duration;
 use cases::ev::{epoll_add, epoll_create1, epoll_events, EPOLLET, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::landlock::{Rules, MAKE_SYM};
+use cases::landlock::{add_beneath, open_path, Rules, MAKE_SYM};
 use cases::net::{
     get_int, listen, send, set_int, set_opt, shutdown, MSG_DONTWAIT, SOCK_DGRAM, SOCK_STREAM,
     SOL_SOCKET,
@@ -819,11 +819,15 @@ fn read_all_of(mut from: impl Read) -> String {
 fn refuse() {
     type Open = fn() -> Box<dyn Any>;
     let cases: [(&str, Open); 2] = [
-        ("a socket that Landlock confines", || {
+        ("a socket that a rule on a process confines", || {
             let mut confined = None;
             thread::scope(|scope| {
                 let make = scope.spawn(|| {
-                    Rules::files(MAKE_SYM).enforce();
+                    let rules = Rules::files(MAKE_SYM);
+                    let (ruleset, own) = (rules.0.as_raw_fd(), open_path("/proc/1"));
+                    let added = add_beneath(ruleset, own.as_raw_fd(), MAKE_SYM);
+                    expect(added, Ok(0), "a rule");
+                    rules.enforce();
                     pair(SOCK_STREAM)
                 });
                 confined = make.join().ok();
@@ -856,7 +860,7 @@ fn go_on() -> ! {
     for number in 1..=KERNELS {
         next.load(number);
         if number == 1 {
-            refuse();
+            with_proc(refuse);
         }
         let timed = timed(&mut words);
         // They wait by the time that the next kernel starts.

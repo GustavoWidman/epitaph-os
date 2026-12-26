@@ -121,6 +121,13 @@ const COSTS: Costs = Costs {
     namespace: 512,
     // It is in two trees, whose nodes may be half empty.
     number: 96,
+    // With the list of those around it.
+    landlock_layer: 512,
+    // It has a page of rules for files and one of rules for ports.
+    ruleset: 2 * PAGE + 512,
+    // Its place in one of more such pages, which may be half empty, what keeps
+    // the file, and the place of that among those of its filesystem.
+    landlock_rule: 256,
     view: 256,
     // With the queues of POSIX and their directory.
     ipc: 2048,
