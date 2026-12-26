@@ -91,10 +91,8 @@ impl Database {
             }
             let data = fs::read_to_string(PathBuf::from(DATA).join(&key)).ok();
             let path = || syspath(&key);
-            let uevent = |device: &Path| fs::read_to_string(device.join("uevent")).ok();
-            changed |= self
-                .records
-                .read(key.clone(), data.as_deref(), path, uevent);
+            let file = |path: &Path| fs::read_to_string(path).ok();
+            changed |= self.records.read(key.clone(), data.as_deref(), path, file);
         }
         changed.then(|| Event::Udev(self.records.devices()))
     }

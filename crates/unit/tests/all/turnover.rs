@@ -93,6 +93,7 @@ fn devices_leave_nothing_behind() {
             let device = Device {
                 ready,
                 wants: vec![Name::new(&format!("seen@veth{number}.service"))],
+                disk: None,
             };
             world.event(Event::Udev([(name.clone(), device)].into()));
         }

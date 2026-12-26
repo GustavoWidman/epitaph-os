@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use unit::manager::Device;
+use unit::manager::{Device, Disk};
 use unit::name::Name;
 use unit::udev::{target, Records};
 
@@ -10,11 +10,11 @@ const DISK: &str = "S:disk/by-label/data\nE:ID_MODEL=Disk\nG:systemd\nQ:systemd\
 
 fn read(records: &mut Records, key: &str, data: Option<&str>) -> bool {
     let path = || Some(PathBuf::from(format!("/sys/devices/{key}")));
-    let uevent = |path: &Path| {
-        assert_eq!(path, Path::new(&format!("/sys/devices/{key}")));
+    let file = |path: &Path| {
+        assert_eq!(path, Path::new(&format!("/sys/devices/{key}/uevent")));
         Some(format!("MAJOR=8\nDEVNAME={key}\n"))
     };
-    records.read(key.into(), data, path, uevent)
+    records.read(key.into(), data, path, file)
 }
 
 fn device(records: &Records, name: &str) -> Option<Device> {
@@ -40,6 +40,36 @@ fn a_record_names_the_directory_the_node_and_the_links() {
     );
     read(&mut records, "sda", None);
     assert!(records.devices().is_empty());
+}
+
+#[test]
+fn a_record_tells_which_disk_it_is_of() {
+    let disk = |directory: &str, uevent: &str| {
+        let mut records = Records::default();
+        let file = |path: &Path| match path.to_str().unwrap() {
+            "/sys/devices/sda/diskseq" => Some("7\n".into()),
+            path if path.ends_with("/uevent") => Some(uevent.into()),
+            _ => None,
+        };
+        let path = || Some(PathBuf::from(directory));
+        records.read("b8:1".into(), Some(DISK), path, file);
+        let devices = records.devices();
+        let disk = devices.values().next().unwrap().disk;
+        assert!(devices.values().all(|device| device.disk == disk));
+        disk
+    };
+    let is = |minor| {
+        Some(Disk {
+            number: (8, minor),
+            sequence: 7,
+        })
+    };
+    let whole = "MAJOR=8\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\n";
+    assert_eq!(disk("/sys/devices/sda", whole), is(0));
+    let part = "MAJOR=8\nMINOR=1\nDEVNAME=sda1\nDEVTYPE=partition\n";
+    assert_eq!(disk("/sys/devices/sda/sda1", part), is(1));
+    let line = "MAJOR=4\nMINOR=64\nDEVNAME=ttyS0\n";
+    assert_eq!(disk("/sys/devices/ttyS0", line), None);
 }
 
 #[test]
