@@ -86,6 +86,19 @@ fn file_number(group: Id, file: File) -> u64 {
     inode_number(group) + file as u64 + 1
 }
 
+/// The file with the number `ino`, or one of a group that is gone, which nobody
+/// finds any more but who watched it.
+pub fn with_number(ino: u64) -> Option<Arc<dyn Inode>> {
+    let (group, file) = (ino / INO_STRIDE, ino % INO_STRIDE);
+    let dir = with_tree(|tree| tree.find(group));
+    if file == 0 {
+        return dir.map(|dir| dir as _);
+    }
+    let file = File::all().find(|&own| file_number(group, own) == ino)?;
+    let node = dir.map(|dir| dir.file(file));
+    Some(node.unwrap_or_else(|| Node::new(group, file, (0, 0))))
+}
+
 /// What `/proc/mounts` calls it.
 pub const NAME: &str = "cgroup2";
 

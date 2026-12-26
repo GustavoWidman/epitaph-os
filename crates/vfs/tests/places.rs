@@ -229,7 +229,11 @@ impl Kernel {
             };
             let is_made = [BOTTOM, MADE].contains(&number);
             match is_internal == (number == INTERNAL) {
-                true => Ok(Known { number, is_made }),
+                true => Ok(Known {
+                    number,
+                    is_made,
+                    keeps_numbers: !is_made,
+                }),
                 false => Err(Why::Value("no filesystem of a program")),
             }
         };
@@ -648,6 +652,27 @@ fn files_of_the_kernel_are_in_no_tree() {
 
 /// A group, those that hear from it and from each other, and one mount that
 /// nobody may bind.
+#[test]
+fn only_files_with_the_same_numbers_are_found_by_them() {
+    let filesystem = Tmpfs::new(Dev::new(0, 7), World::new().clock, 0o755);
+    let filesystem: Arc<dyn FileSystem> = filesystem;
+    for (is_made, keeps_numbers) in [(false, true), (true, true), (true, false)] {
+        let mut know = |_: &Arc<dyn FileSystem>, _: bool| {
+            Ok(Known {
+                number: 7,
+                is_made,
+                keeps_numbers,
+            })
+        };
+        let number = Leaving::new(&mut know).number_of(&filesystem);
+        let expected = match keeps_numbers {
+            true => Ok(7),
+            false => Err(Why::Value(vfs::places::MADE)),
+        };
+        assert_eq!(number, expected);
+    }
+}
+
 #[test]
 fn mounts_hear_of_the_same_changes() {
     let mut kernel = Kernel::new();
