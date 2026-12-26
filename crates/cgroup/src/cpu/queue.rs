@@ -505,14 +505,14 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         }
     }
 
-    /// Whether `task` of `group`, which comes to this CPU, is to run before
-    /// `other` of `others`, which it runs: it had no more of what it is due,
-    /// or its group where the two are in different ones.
-    pub fn goes_before(
+    /// How far `task` of `group`, which comes to this CPU, is behind `other`
+    /// of `others`, which it runs, or their groups are where the two are in
+    /// different ones. It is negative for one that had more of what it is due.
+    pub fn lag(
         &self,
         (group, task): (Option<&Arc<G>>, &T),
         (others, other): (Option<&Arc<G>>, &T),
-    ) -> bool {
+    ) -> i64 {
         let find = |group: Option<&Arc<G>>| group.and_then(|group| self.places.get(&group.id()));
         let mut own = (find(group).copied(), task.standing().position());
         let mut theirs = (find(others).copied(), other.standing().position());
@@ -524,7 +524,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             let node = self.node(deeper.0);
             *deeper = (node.above, node.position);
         }
-        !behind(theirs.1, own.1)
+        theirs.1.wrapping_sub(own.1) as i64
     }
 
     /// Lets others go before `task` of `group`, which runs here: those of its

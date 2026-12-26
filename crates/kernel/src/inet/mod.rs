@@ -1295,7 +1295,12 @@ impl<'a> Queue<'a> {
                 None => break,
             };
             let config = config.get_or_insert_with(|| self.net.config());
+            // An acknowledgement gives the other end nothing to do.
+            let gives = own > 0 && !packet.payload.is_empty();
             let left = output(config, packet, sender, &mut Meta::default(), &mut self);
+            if gives {
+                crate::sched::note_given();
+            }
             if own > 0 {
                 own -= 1;
                 if !left {
