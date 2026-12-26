@@ -80,9 +80,8 @@ def look():
         json.dump(report, file)
     # Dovecot does not sync its indexes, may end over what is left of them, and
     # waits minutes for a lock that is nobody's any more. An administrator
-    # has it make new ones. The list of numbers goes with them: a message that
-    # has one below those of a new index counts as deleted.
-    for path in locks + [path for name in ["dovecot.index*", "dovecot-uidlist"] for path in glob.glob(f"/var/vmail/**/{name}", recursive=True)]:
+    # has it make new ones from the maildir and its list of numbers.
+    for path in locks + glob.glob("/var/vmail/**/dovecot.index*", recursive=True):
         os.remove(path)
     for path in glob.glob("/var/vmail/**/fts-flatcurve", recursive=True):
         shutil.rmtree(path)
