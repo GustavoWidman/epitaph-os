@@ -37,6 +37,7 @@ use core::{
     time::Duration,
 };
 
+use ::paged::{Pieces, Row};
 use abi::Errno;
 use vfs::{Dev, Page, PollEvents, Watcher, WriteErrors};
 
@@ -670,9 +671,10 @@ pub struct Completion {
     waiters: WaitQueue,
     /// Pages that the disk may write to until the requests finished, and
     /// that nobody wants any more.
-    unwanted: IrqSpinLock<Vec<Arc<Page>>>,
-    /// What else hears of the end.
-    watchers: IrqSpinLock<Vec<Arc<dyn Watcher>>>,
+    unwanted: IrqSpinLock<Pieces<Arc<Page>>>,
+    /// What else hears of the end, any number of requests that wait for the
+    /// same pages for one.
+    watchers: IrqSpinLock<Row<Arc<dyn Watcher>>>,
 }
 
 impl Completion {
@@ -683,8 +685,8 @@ impl Completion {
             pending: AtomicUsize::new(1),
             failed: AtomicBool::new(false),
             waiters: WaitQueue::new(),
-            unwanted: IrqSpinLock::new(Vec::new()),
-            watchers: IrqSpinLock::new(Vec::new()),
+            unwanted: IrqSpinLock::new(Pieces::new()),
+            watchers: IrqSpinLock::new(Row::new()),
         })
     }
 
@@ -696,7 +698,8 @@ impl Completion {
         }
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.waiters.wake_all();
-            for watcher in self.watchers.lock().drain(..) {
+            let mut watchers = self.watchers.lock();
+            while let Some(watcher) = watchers.pop_front() {
                 watcher.wake(PollEvents::default());
             }
         }
@@ -718,7 +721,7 @@ impl Completion {
         if self.is_done() {
             return false;
         }
-        watchers.push(watcher);
+        watchers.push_back(watcher);
         true
     }
 
