@@ -890,17 +890,21 @@ impl TcpSocket {
             && connection.is_up_to_date()
             && pair.is_open()
             && !self.net.watches_lo()
-            && state.local_path == Some(self.net.generation())
+            && state.local_path >= Some(self.net.generation())
     }
 
     /// Whether `poll` reports the socket writable. One that has no room is
     /// called once it has some.
     fn is_writable(&self, state: &mut State) -> bool {
-        let is_straight = self.goes_straight(state)
-            || state.pair.is_some() && {
-                self.renew_path(state);
-                self.goes_straight(state)
-            };
+        // The configuration may change once more meanwhile.
+        let is_straight = loop {
+            if self.goes_straight(state) {
+                break true;
+            }
+            if state.pair.is_none() || !self.renew_path(state) {
+                break false;
+            }
+        };
         let Phase::Connected(connection) = &state.phase else {
             return true;
         };
@@ -1547,30 +1551,28 @@ impl TcpSocket {
     }
 
     /// Looks again whether the connection stays on this machine once the
-    /// configuration is another.
+    /// configuration is a newer one. Returns whether it does under that one.
     #[inline]
-    fn renew_path(&self, state: &mut State) {
-        if state
-            .local_path
-            .is_some_and(|held| held != self.net.generation())
-        {
-            self.find_path(state);
-        }
+    fn renew_path(&self, state: &mut State) -> bool {
+        let is_old = |held| held < self.net.generation();
+        state.local_path.is_some_and(is_old) && self.find_path(state)
     }
 
     #[cold]
-    fn find_path(&self, state: &mut State) {
+    fn find_path(&self, state: &mut State) -> bool {
         let Phase::Connected(connection) = &state.phase else {
-            return;
+            return false;
         };
         let flow = state
             .options
             .common
             .flow(ip::TCP, connection.local(), connection.remote());
         let path = super::path(&self.net, flow);
-        if let Some(generation) = path.ok().and_then(|path| path.local) {
-            state.local_path = Some(generation);
+        let found = path.ok().and_then(|path| path.local);
+        if found.is_some() {
+            state.local_path = found;
         }
+        found.is_some()
     }
 
     /// Queues what fits of `source`; 0 when nothing fits yet.
