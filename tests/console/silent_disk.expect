@@ -1,0 +1,20 @@
+# A mounted disk that stops to answer in the middle of the last sync does not
+# keep the machine from its restart, nor the other disk from what it is to have.
+# `-f` leaves the unmounts to the last steps of PID 1.
+boot default
+kernel epitaph
+disks silent
+options systemd.show_status=1
+expect / #
+send mkdir /kept /other; mount -t ext4 /dev/vda /kept; echo kept > /kept/line
+expect / #
+send mount -t ext4 /dev/vdb /other && echo mounted
+expect ^mounted$
+send yes epitaph | head -c 104857600 > /other/file; echo written
+expect ^written$
+send systemctl reboot -f
+timeout 60
+expect sync: given up, as nothing moves any more$
+expect remount /other read-only: given up, as nothing moves any more$
+expect restarting the system$
+reset

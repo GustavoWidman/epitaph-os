@@ -8,6 +8,7 @@ mod build;
 mod cairn;
 mod catalog;
 mod crash;
+mod disks;
 mod expect;
 mod firmware;
 mod hang;

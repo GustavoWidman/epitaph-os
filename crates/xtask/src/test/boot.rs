@@ -33,8 +33,8 @@ use crate::commands::build::service_manager;
 use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
-    slow_flush_args, spawn_stderr_reader, spawn_stdout_reader, wait_for_serial_contains,
-    DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY, HEADLESS, HOST_CONSOLE, RNG_ARGS,
+    spawn_stderr_reader, spawn_stdout_reader, wait_for_serial_contains, DiskDevice, Drive, Limit,
+    QemuOutput, DEFAULT_MEMORY, HEADLESS, HOST_CONSOLE, RNG_ARGS,
 };
 use crate::disk::{
     self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
@@ -625,13 +625,8 @@ impl Session {
             }
             disks = drive_args(boot.target, DiskDevice::VirtioBlk, &drives)?;
         }
-        if boot.variant.has_slow_flush {
-            let kept = work_dir.join(KEPT_DISK);
-            blank_file(&kept, 16 << 20)?;
-            disks = drive_args(boot.target, DiskDevice::VirtioBlk, &[data_drive(&kept)])?;
-            let slow = work_dir.join("slow-flush.img");
-            blank_file(&slow, 16 << 20)?;
-            disks.extend(slow_flush_args(&slow, FLUSH_DELAY)?);
+        if let Some(kind) = boot.variant.disks {
+            disks = kind.make(boot.target, work_dir)?;
         }
         if let Some(disk) = image.disk_path(boot.target) {
             let disk = copy_disk(boot, &disk, work_dir)?;
@@ -662,7 +657,7 @@ impl Session {
                     faults: Some(&faults),
                     boots: false,
                     flushes: false,
-                    mib_a_second: None,
+                    limit: None,
                 });
             }
             drives.push(Drive {
@@ -714,7 +709,7 @@ impl Session {
                 blank_file(&slow, SWAP_SLOW_MIB << 20)?;
                 drives.push(Drive {
                     id: "slow",
-                    mib_a_second: Some(SWAP_SLOW_MIB_A_SECOND),
+                    limit: Some(Limit::MibASecond(SWAP_SLOW_MIB_A_SECOND)),
                     ..data_drive(&slow)
                 });
             }
@@ -1091,7 +1086,7 @@ impl Session {
         let BootKind::Image(image) = boot.kind else {
             unreachable!("exception and crash boots have their own drivers")
         };
-        let limit = scaled(image.boot_timeout());
+        let limit = scaled(boot.time_limit());
         let (kernel, _) = paths_of(boot);
         let idle = scaled(image.idle_timeout());
         // A boot that a script has for itself never comes to the end of the
@@ -1339,9 +1334,9 @@ impl Session {
             },
         });
         let stopped = stopped.and_then(|()| spares_interrupt_stacks(&output));
-        let stopped = stopped.and_then(|()| match boot.variant.has_slow_flush {
-            true => check_kept(&work_dir.join(KEPT_DISK)),
-            false => Ok(()),
+        let stopped = stopped.and_then(|()| match boot.variant.disks {
+            Some(kind) => kind.check(work_dir, &output),
+            None => Ok(()),
         });
         let why = stopped.as_ref().err().cloned().unwrap_or_default();
         let mut results: Vec<Raw> = hooked.into_iter().map(|(raw, _)| raw).collect();
@@ -1553,11 +1548,6 @@ fn check_shutdown(output: &str) -> Raw {
 
 /// The disk image's file in a boot's work directory.
 pub(super) const DISK: &str = "disk.img";
-/// The disk that works in a boot with a slow flush beside it.
-const KEPT_DISK: &str = "kept.img";
-/// What makes a flush take 36 s, more than the kernel waits. QEMU does not end
-/// before it is over.
-const FLUSH_DELAY: Duration = Duration::from_secs(12);
 
 /// How the command line names the root partition. A machine's disks need
 /// not come up in the order they are attached in, on Linux above all, so it
@@ -1641,18 +1631,7 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
         faults: None,
         boots: false,
         flushes: false,
-        mib_a_second: None,
-    }
-}
-
-/// That a script with a slow flush wrote its line to the disk at `image`.
-fn check_kept(image: &Path) -> Result<(), String> {
-    const LINE: &[u8] = b"kept\n";
-    let bytes =
-        fs::read(image).map_err(|err| format!("failed to read {}: {err}", image.display()))?;
-    match bytes.starts_with(LINE) {
-        true => Ok(()),
-        false => Err("the disk that works does not have what was written to it".into()),
+        limit: None,
     }
 }
 

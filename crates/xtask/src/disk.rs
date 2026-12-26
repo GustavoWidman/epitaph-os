@@ -692,6 +692,17 @@ pub(crate) fn fsck_at(image: &Path, offset: u64) -> Result<(), String> {
     e2fsck(&fs, "-fn", &[0])
 }
 
+/// The contents of the file `path` of the ext4 filesystem in the file `image`,
+/// by way of `copy`.
+pub(crate) fn file_of(image: &Path, path: &str, copy: &Path) -> Result<Vec<u8>, String> {
+    let _ = fs::remove_file(copy);
+    let command = format!("dump {path} {}\n", path_as_str(copy)?);
+    debugfs(path_as_str(image)?, false, &command)?;
+    let data = fs::read(copy).map_err(|err| format!("failed to read {}: {err}", copy.display()))?;
+    let _ = fs::remove_file(copy);
+    Ok(data)
+}
+
 /// A read-only fsck skips journal replay and can succeed on an unclean
 /// shutdown. Check s_feature_incompat in the primary ext4 superblock too.
 pub(crate) fn fsck(image: &Path) -> Result<(), String> {

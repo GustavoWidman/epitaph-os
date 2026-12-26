@@ -351,7 +351,7 @@ fn until_reset(
         faults: None,
         boots: true,
         flushes: false,
-        mib_a_second: None,
+        limit: None,
     };
     let mut command = qemu_command(
         boot.machine(MEMORY),
