@@ -67,7 +67,7 @@ pub fn made(
         priority: _,
         nice: _,
         is_reset_on_fork: _,
-        affinity: _,
+        wish: _,
     } = left;
     let altstack = SigaltStack {
         ss_sp: *ss_sp,

@@ -138,7 +138,7 @@ pub fn recorded(
         priority: priority.into(),
         nice: nice.into(),
         is_reset_on_fork: reset_on_fork,
-        affinity: task.affinity().0,
+        wish: task.wish().0,
         // As `syscall::numa` packs it: the mode, and whether it names node 0,
         // the only one.
         memory_policy: memory_policy as u32,
