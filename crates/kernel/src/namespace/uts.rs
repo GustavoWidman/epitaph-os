@@ -17,6 +17,9 @@ pub const NAME_MAX: usize = 64;
 /// The number Linux keeps for the initial one.
 const INITIAL: u64 = 0xeffffffe;
 
+static HOST_CHANGES: AtomicU64 = AtomicU64::new(0);
+static DOMAIN_CHANGES: AtomicU64 = AtomicU64::new(0);
+
 pub struct UtsNs {
     pub origin: Origin,
     pub host: Name,
@@ -27,8 +30,8 @@ impl UtsNs {
     pub fn initial() -> Arc<UtsNs> {
         Arc::new(UtsNs {
             origin: Origin::initial(INITIAL),
-            host: Name::new(b"epitaph"),
-            domain: Name::new(b"(none)"),
+            host: Name::new(b"epitaph", &HOST_CHANGES),
+            domain: Name::new(b"(none)", &DOMAIN_CHANGES),
         })
     }
 
@@ -47,8 +50,8 @@ impl UtsNs {
     pub fn copy(&self, cred: &Cred) -> Result<Arc<UtsNs>, Errno> {
         Ok(Arc::new(UtsNs {
             origin: Origin::new(NsKind::Uts, cred)?,
-            host: Name::new(&self.host.get()),
-            domain: Name::new(&self.domain.get()),
+            host: Name::new(&self.host.get(), &HOST_CHANGES),
+            domain: Name::new(&self.domain.get(), &DOMAIN_CHANGES),
         }))
     }
 }
@@ -56,16 +59,16 @@ impl UtsNs {
 /// One of the names, of at most [`NAME_MAX`] bytes.
 pub struct Name {
     text: IrqSpinLock<([u8; NAME_MAX], usize)>,
-    changes: AtomicU64,
+    changes: &'static AtomicU64,
 }
 
 impl Name {
-    fn new(text: &[u8]) -> Name {
+    fn new(text: &[u8], changes: &'static AtomicU64) -> Name {
         let mut name = [0; NAME_MAX];
         name[..text.len()].copy_from_slice(text);
         Name {
             text: IrqSpinLock::new((name, text.len())),
-            changes: AtomicU64::new(0),
+            changes,
         }
     }
 
@@ -86,7 +89,8 @@ impl Name {
         Ok(())
     }
 
-    /// How often it was set.
+    /// How often that name of any namespace was set, as Linux tells who polls
+    /// its file.
     pub fn changes(&self) -> u64 {
         self.changes.load(Ordering::Relaxed)
     }
