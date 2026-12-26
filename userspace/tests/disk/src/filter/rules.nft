@@ -26,7 +26,7 @@ table inet wire {
 		type filter hook forward priority filter; policy drop;
 		meta l4proto ipv6-icmp accept
 		ip daddr 10.8.0.10 counter accept
-		ip6 daddr fd08::10 counter accept
+		ip6 daddr fd08::a counter accept
 	}
 	chain output {
 		type filter hook output priority filter; policy accept;
