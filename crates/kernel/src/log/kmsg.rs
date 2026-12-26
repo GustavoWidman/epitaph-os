@@ -8,12 +8,7 @@ use klog::{Cursor, RateLimit, Record, TEXT_MAX};
 use vfs::{AccessMode, Errno, FileOps, OpenFile, PollEvents, PollHead, Result, Whence};
 
 use super::{readers, say_for_program, syslog, BURST, LOG, PERIOD};
-use crate::{
-    log,
-    process::{current, signal::Restart},
-    sync::SpinLock,
-    time,
-};
+use crate::{log, process::signal::Restart, sched, sync::SpinLock, time};
 
 /// The longest message as a read gives it: each byte as `\xff`, behind the
 /// numbers.
@@ -175,8 +170,11 @@ impl FileOps for Kmsg {
     fn release(&self, _file: &OpenFile) {
         let missed = self.limit.lock().missed;
         if missed > 0 {
-            let name = current().thread().comm();
+            // A kernel thread may be the last to have the file, which a message
+            // of a socket brought there.
+            let name = sched::current().comm();
             let name = String::from_utf8_lossy(&name);
+            let name = name.trim_end_matches('\0');
             log!(Warning, "Epitaph log: dropped {missed} messages of {name}");
         }
     }
