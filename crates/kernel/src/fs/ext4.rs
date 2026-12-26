@@ -3058,7 +3058,7 @@ struct Node {
     /// A modification time not yet in the transaction, and what programs saw
     /// of the times. Writes set it in memory and writeback stores it, as Linux
     /// keeps the inode dirty. Its lock comes before that of `raw`.
-    times: SpinLock<Times<ext4::Time>>,
+    times: SpinLock<Times<ext4::Time, time::Step>>,
     /// The second until which reads leave the access time as it is, or 0
     /// for one that has to look. Whatever changes the inode resets it.
     read_until: AtomicI64,
@@ -3194,7 +3194,7 @@ impl Node {
         shared: &Arc<Shared>,
         fs: &Filesystem<Source>,
         raw: ext4::Inode,
-        times: Times<ext4::Time>,
+        times: Times<ext4::Time, time::Step>,
     ) -> Arc<Node> {
         let sequence = sequence_value(fs.running_sequence());
         let _for_all = ForAll::begin();
@@ -3592,11 +3592,14 @@ impl Node {
     /// Records that the file's data changed, for the writeback to store.
     fn modified(&self) {
         let mut times = self.times.lock();
-        let stored = {
+        let stored = || {
             let raw = self.raw.lock();
             (raw.mtime, raw.ctime)
         };
-        if times.write(stored, now(), later) {
+        let of = |(time, step)| (ext4_time_of(time), step);
+        let now = || of(time::timestamp_in_step());
+        let later = || of(time::later_in_step());
+        if times.write(stored, time::Step::lasts, now, later) {
             self.read_until.store(0, Ordering::Relaxed);
         }
     }
