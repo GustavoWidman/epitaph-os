@@ -15,7 +15,9 @@ let
     } ];
   }).config.networking.firewall;
   service = config.systemd.services.nftables.serviceConfig;
-  rules = builtins.elemAt service.ExecStart 1;
+  # Depending on the release of nixpkgs, this is `nft -f` with the file of
+  # rules or that file on its own.
+  rules = lib.last (lib.splitString " " (builtins.elemAt service.ExecStart 1));
   nft = config.networking.nftables;
   # Check the original definitions before adding lifecycle commands.
   # Evaluating the merged commands here would depend on stage2 itself.
@@ -70,14 +72,17 @@ let
     mkdir "$out"
     ln -s ${nftables} "$out/nft"
     ${lib.optionalString (!iptables) ''
-      # Both includes are private to the NixOS module. Check the preamble
-      # before removing the runtime include, leaving user rules untouched.
-      head -n 5 ${rules} > header
-      grep -Fx '#! ${pkgs.nftables}/bin/nft -f' header
-      test "$(sed -n '3p' header)" = 'include "/run/nftables/deletions.nft"'
-      deletions=$(sed -n '5s|^include "\(/nix/store/[^/]*-nftables-deletions\)"$|\1|p' header)
+      # Both includes are private to the NixOS module and stand before any
+      # rule. Remove the one of the runtime directory and leave the rest.
+      runtime=$(grep -nFxm1 'include "/run/nftables/deletions.nft"' ${rules} | cut -d: -f1 || true)
+      deletions=$(sed -nE '\|^include "/nix/store/[^/"]+-nftables-deletions"$|{s|^include "(.*)"$|\1|p;q}' ${rules})
+      if [ -z "$runtime" ] || [ -z "$deletions" ]; then
+        echo "The rules of nftables.service do not include their deletions as expected:" >&2
+        head -n 8 ${rules} >&2
+        exit 1
+      fi
       cp "$deletions" "$out/deletions.nft"
-      sed '3d' ${rules} > "$out/ruleset.nft"
+      sed "''${runtime}d" ${rules} > "$out/ruleset.nft"
     ''}
     cp ${fallback} "$out/fallback.nft"
     ${lib.optionalString nft.checkRuleset ''
