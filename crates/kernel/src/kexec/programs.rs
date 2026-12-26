@@ -76,13 +76,15 @@ const COSTS: Costs = Costs {
     unix_socket: 1024,
     // With its place in the queue and the name of who sent it.
     message: 512,
-    // Its buffer may be twice as long.
-    message_byte: 2,
     message_file: 16,
+    // The heap has blocks of a power of two pages, and small ones with up to a
+    // quarter more room than was asked for.
+    byte: 2,
     // With the inode that it keeps, and its share of two trees.
     watch: 1536,
-    // They are in one block, which may be twice as long.
-    event: 128,
+    // They are in one block, which may be twice as long, and move to a larger
+    // one now and then.
+    event: 160,
     descriptor: 40,
     // They and the pages of files are in one block, which may be twice as
     // long.
