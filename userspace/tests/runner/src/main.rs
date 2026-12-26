@@ -141,6 +141,7 @@ fn main() {
     let mut left = end::Left::default();
     let options = fs::read_to_string(COMMAND_LINE_PATH).unwrap_or_default();
     let says_last_words = options.split_whitespace().any(|word| word == "last-words");
+    let serves = options.split_whitespace().any(|word| word == "serves");
     let rests = options
         .split_whitespace()
         .any(|word| word == "epitaph.handover=rest");
@@ -170,6 +171,8 @@ fn main() {
             // It sends 670 KB to the serial port. An emulated one may take
             // 40 us for a byte.
             "console_bench" => Duration::from_secs(60),
+            // It serves until the machine beside it is done.
+            "nfs_files" if serves => Duration::from_secs(600),
             _ => Duration::ZERO,
         };
         let rests = rests.as_ref();
