@@ -7,13 +7,14 @@
 //! file itself, or an `epoll` interest. Each brings its place among the
 //! watchers along, a task on its stack, so a head never allocates anything.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     pin::{pin, Pin},
     sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
 };
 
 use abi::Errno;
+use line::{Line, Place};
 use vfs::{PollEvents, PollHead, WatchPlace, Watcher, Watchers};
 
 use crate::{
@@ -43,6 +44,11 @@ pub struct Head {
     watchers: IrqSpinLock<Watchers>,
     /// How many there are. Changed with the lock held.
     count: AtomicU32,
+    /// The events that a CPU has yet to announce, as it put that off. Others
+    /// that put some off meanwhile leave them to it.
+    put_off: AtomicU32,
+    /// Among those that this CPU has yet to announce.
+    place: Place<Arc<Head>>,
 }
 
 impl Head {
@@ -50,7 +56,14 @@ impl Head {
         Head {
             watchers: IrqSpinLock::new(Watchers::new()),
             count: AtomicU32::new(0),
+            put_off: AtomicU32::new(0),
+            place: Place::new(),
         }
+    }
+
+    fn place(self: &Arc<Self>) -> Pin<&Place<Arc<Head>>> {
+        // SAFETY: it is in an `Arc`, which nobody takes a head out of.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 
     /// Whether anybody watches. Who finds nobody after a change need not
@@ -113,7 +126,8 @@ impl Head {
     /// `notify` for a head that a watcher may announce as it is woken: an
     /// eventfd or a ring that another ring watches. What watches what may
     /// then go round in a circle, so that in a watcher this is put off until
-    /// the CPU holds no head.
+    /// the CPU holds no head, or until another one does that put off the same
+    /// head before. `events` are not empty.
     pub fn echo(self: &Arc<Self>, events: PollEvents) {
         let echoes = &percpu::this().echoes;
         if echoes.depth.load(Ordering::Relaxed) == 0 {
@@ -193,7 +207,7 @@ pub struct Echoes {
     waiting: AtomicU32,
     /// Further up the stack, the CPU makes those that wait.
     is_settling: AtomicBool,
-    queue: IrqSpinLock<VecDeque<(Arc<Head>, PollEvents)>>,
+    queue: IrqSpinLock<Line<Arc<Head>>>,
 }
 
 impl Echoes {
@@ -202,25 +216,29 @@ impl Echoes {
             depth: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
             is_settling: AtomicBool::new(false),
-            queue: IrqSpinLock::new(VecDeque::new()),
+            queue: IrqSpinLock::new(Line::new()),
         }
     }
 
     fn put_off(&self, head: &Arc<Head>, events: PollEvents) {
-        let mut queue = self.queue.lock();
-        let same = queue.iter_mut().find(|(other, _)| Arc::ptr_eq(other, head));
-        match same {
-            Some((_, others)) => *others = *others | events,
-            None => queue.push_back((head.clone(), events)),
+        if head.put_off.fetch_or(events.0, Ordering::AcqRel) != 0 {
+            return;
         }
+        let mut queue = self.queue.lock();
+        queue.push(head.place(), head.clone());
         self.waiting.store(queue.len() as u32, Ordering::Relaxed);
     }
 
     fn next(&self) -> Option<(Arc<Head>, PollEvents)> {
-        let mut queue = self.queue.lock();
-        let next = queue.pop_front();
-        self.waiting.store(queue.len() as u32, Ordering::Relaxed);
-        next
+        let head = {
+            let mut queue = self.queue.lock();
+            let next = queue.take_first();
+            self.waiting.store(queue.len() as u32, Ordering::Relaxed);
+            next?
+        };
+        // Only now, as whoever puts it off from here on needs its place.
+        let events = head.put_off.swap(0, Ordering::AcqRel);
+        Some((head, PollEvents(events)))
     }
 
     /// Makes the announcements that the calling CPU has put off, unless it
