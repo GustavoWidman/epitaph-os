@@ -68,6 +68,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
     ("ext4_stores_in_order", ext4_stores_in_order),
+    ("ext4_stores_beside_writeback", ext4_stores_beside_writeback),
     ("ext4_failing_disk", ext4_failing_disk),
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
@@ -1150,6 +1151,47 @@ fn ext4_stores_in_order() -> TestResult {
     super::file_map::stores_in_order(fs)
 }
 
+/// Pages on their way to the disk are not readied ahead for stores. They are
+/// once the disk has them.
+fn ext4_stores_beside_writeback() -> TestResult {
+    const PAGES: u64 = 16;
+    let image = writable_image();
+    let size = image.len() as u64;
+    let driver = Holding::before(image);
+    let fs = ext4fs::mount(driver.device(size), b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let file = fs
+        .root()
+        .create(b"file", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    let write = |byte| {
+        let data = vec![byte; PAGES as usize * PAGE_SIZE];
+        file.write_at(vfs::WriteAt::Offset(0), &data)
+            .map_err(|_| "writing failed")
+    };
+    write(1)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    file.map_writable().map_err(|_| "mapping failed")?;
+
+    write(2)?;
+    driver.holds.store(true, Ordering::Relaxed);
+    let (join, other) = (Join::new(), file.clone());
+    join.spawn(move || other.fsync(true).map_err(|_| "fdatasync failed"))?;
+    driver.wait(1);
+    file.ready_ahead(0..PAGES);
+    let early = (0..PAGES).any(|index| file.page_writable(index));
+    driver.holds.store(false, Ordering::Relaxed);
+    while !driver.held.lock().is_empty() {
+        driver.let_go();
+    }
+    join.wait(1)?;
+    file.ready_ahead(0..PAGES);
+    let after = (0..PAGES).all(|index| file.page_writable(index));
+    file.unmap_writable();
+    check(!early, "pages on their way to the disk took stores ahead")?;
+    check(after, "pages that the disk has did not get ready")
+}
+
 /// Direct transfers of a disk and of a file find their data in a large
 /// buffer that the heap made of single frames.
 fn direct_in_single_frames() -> TestResult {
@@ -2055,60 +2097,76 @@ fn device_short_of_memory() -> TestResult {
     )
 }
 
+/// Holds the writes back, or fails them, while it is told to.
+struct Holding {
+    ram: Arc<RamDisk>,
+    holds: AtomicBool,
+    fails: AtomicBool,
+    held: IrqSpinLock<Vec<Request>>,
+}
+
+impl Driver for Holding {
+    fn submit(&self, requests: Vec<Request>) {
+        for request in requests {
+            if request.op == Op::Write && self.fails.load(Ordering::Relaxed) {
+                request.done.complete(false);
+            } else if request.op == Op::Write && self.holds.load(Ordering::Relaxed) {
+                self.held.lock().push(request);
+            } else {
+                self.ram.submit(vec![request]);
+            }
+        }
+    }
+}
+
+impl Holding {
+    /// One that holds nothing yet, before a disk with `bytes`.
+    fn before(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            ram: Arc::new(RamDisk {
+                bytes: IrqSpinLock::new(bytes),
+                served: IrqSpinLock::new(Vec::new()),
+                limits: spin::Once::new(),
+            }),
+            holds: AtomicBool::new(false),
+            fails: AtomicBool::new(false),
+            held: IrqSpinLock::new(Vec::new()),
+        })
+    }
+
+    /// The device that it serves, of `size` bytes.
+    fn device(self: &Arc<Self>, size: u64) -> Arc<BlockDevice> {
+        let (device, _) = ram_device_with(Vec::new(), size, |disk| {
+            disk.driver = crate::block::Backend::Hardware(self.clone());
+            self.ram.limits.call_once(|| disk.limits);
+        });
+        device
+    }
+
+    /// Waits for `count` writes that it holds.
+    fn wait(&self, count: usize) {
+        while self.held.lock().len() < count {
+            sched::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Lets the oldest of them go on.
+    fn let_go(&self) {
+        let oldest = self.held.lock().remove(0);
+        self.ram.submit(vec![oldest]);
+    }
+}
+
 /// The device cache keeps nothing that a write made old: not a page that was
 /// read ahead while the write was on its way, also when another part of that
 /// page was written from it, and not what a failed write should have brought.
 fn reads_beside_writes() -> TestResult {
-    /// Holds the writes back, or fails them, while it is told to.
-    struct Holding {
-        ram: Arc<RamDisk>,
-        holds: AtomicBool,
-        fails: AtomicBool,
-        held: IrqSpinLock<Vec<Request>>,
-    }
-    impl Driver for Holding {
-        fn submit(&self, requests: Vec<Request>) {
-            for request in requests {
-                if request.op == Op::Write && self.fails.load(Ordering::Relaxed) {
-                    request.done.complete(false);
-                } else if request.op == Op::Write && self.holds.load(Ordering::Relaxed) {
-                    self.held.lock().push(request);
-                } else {
-                    self.ram.submit(vec![request]);
-                }
-            }
-        }
-    }
-    impl Holding {
-        /// Waits for `count` writes that it holds.
-        fn wait(&self, count: usize) {
-            while self.held.lock().len() < count {
-                sched::sleep(Duration::from_millis(1));
-            }
-        }
-        /// Lets the oldest of them go on.
-        fn let_go(&self) {
-            let oldest = self.held.lock().remove(0);
-            self.ram.submit(vec![oldest]);
-        }
-    }
     const HALF: usize = PAGE_SIZE / 2;
     let before = pattern(5, 8 * PAGE_SIZE);
     let after = pattern(6, PAGE_SIZE);
-    let driver = Arc::new(Holding {
-        ram: Arc::new(RamDisk {
-            bytes: IrqSpinLock::new(before.clone()),
-            served: IrqSpinLock::new(Vec::new()),
-            limits: spin::Once::new(),
-        }),
-        holds: AtomicBool::new(true),
-        fails: AtomicBool::new(false),
-        held: IrqSpinLock::new(Vec::new()),
-    });
-    let (device, _) = ram_device_with(Vec::new(), 8 * PAGE, |disk| {
-        disk.driver = crate::block::Backend::Hardware(driver.clone());
-        driver.ram.limits.call_once(|| disk.limits);
-    });
+    let driver = Holding::before(before.clone());
+    driver.holds.store(true, Ordering::Relaxed);
+    let device = driver.device(8 * PAGE);
     // Writes `range` of the bytes of `after` to the page at `index`.
     let write = |index: u64, range: core::ops::Range<usize>| {
         let (device, data) = (device.clone(), after[range.clone()].to_vec());
