@@ -592,6 +592,13 @@ impl Task {
         stack::left_of(self.kernel_stack.lock().as_ref()?)
     }
 
+    /// How far `address`, which is on its kernel stack, is from the end of that.
+    pub(super) fn stack_below(&self, address: usize) -> usize {
+        let stack = self.kernel_stack.lock();
+        // Only the first task of a CPU has none that it knows of.
+        stack.as_ref().map_or(0, |stack| stack.below(address))
+    }
+
     pub fn kernel_stack_top(&self) -> usize {
         self.kernel_stack_top
     }
