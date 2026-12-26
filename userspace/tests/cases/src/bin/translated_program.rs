@@ -11,13 +11,12 @@ use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
 use std::process::Command;
 
 use abi::native::translation::AT_PROGRAM_ENTRY;
+use cases::foreign::{self, elf, INTERPRETER};
 use cases::identity::{become_user, expect, must};
 use cases::raw::{call, Sys};
 use cases::{fail, skip, sys, turns};
 use epitaph::translation::install;
 
-#[path = "translated_program/foreign.rs"]
-mod foreign;
 #[path = "translated_program/program.rs"]
 mod program;
 #[path = "translated_program/signals.rs"]
@@ -26,8 +25,6 @@ mod signals;
 mod start;
 #[path = "translated_program/threads.rs"]
 mod threads;
-
-use foreign::{elf, INTERPRETER};
 
 epitaph::native!();
 
