@@ -1,9 +1,10 @@
 /// How often a source of messages may speak: `most` in each `period`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RateLimit {
     /// When the period began, in nanoseconds.
-    since: Option<u64>,
-    spoke: u32,
+    pub since: Option<u64>,
+    /// How often it spoke in there.
+    pub spoke: u32,
     /// How many messages nobody got.
     pub missed: u32,
 }
