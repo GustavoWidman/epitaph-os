@@ -197,7 +197,7 @@ fn work_goes_on() -> TestResult {
 }
 
 /// Memory of a program with one word in use.
-fn space_with_a_word() -> Result<(Arc<Mm>, u64), &'static str> {
+pub(super) fn space_with_a_word() -> Result<(Arc<Mm>, u64), &'static str> {
     let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
     let page = space.map(
         Placement::Anywhere,

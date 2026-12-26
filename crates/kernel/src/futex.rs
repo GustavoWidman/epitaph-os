@@ -19,11 +19,14 @@ pub mod pi;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    iter,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use abi::{futex::*, Errno, Pod};
-use vfs::{Line, PollEvents, Watcher};
+use line::{Line, Place};
+use vfs::{PollEvents, Watcher};
 
 use crate::{
     cgroup::memory,
@@ -90,8 +93,8 @@ pub struct Ticket {
     /// The bucket the waiter is in, which `requeue` changes under both
     /// buckets' locks.
     bucket: AtomicUsize,
-    /// Its place there, which changes with it.
-    place: AtomicU64,
+    /// Its place there, and then among those that a call wakes.
+    place: Place<Waiter>,
     /// Cleared, under the bucket's lock, when a waker takes the waiter out.
     queued: AtomicBool,
 }
@@ -101,9 +104,14 @@ impl Ticket {
         Arc::new(Ticket {
             sleeper,
             bucket: AtomicUsize::new(key.bucket()),
-            place: AtomicU64::new(0),
+            place: Place::new(),
             queued: AtomicBool::new(true),
         })
+    }
+
+    fn place(&self) -> Pin<&Place<Waiter>> {
+        // SAFETY: `new` makes each in an `Arc`, which none leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 
     /// Whether no wake has reached it, as long as nobody takes it out.
@@ -283,12 +291,12 @@ fn enqueue(
 }
 
 fn push(waiters: &mut Line<Waiter>, key: Key, bitset: u32, ticket: &Arc<Ticket>) {
-    let place = waiters.push(Waiter {
+    let waiter = Waiter {
         key,
         bitset,
         ticket: ticket.clone(),
-    });
-    ticket.place.store(place, Ordering::Relaxed);
+    };
+    waiters.push(ticket.place(), waiter);
 }
 
 /// Has the calls that wake or move waiters on `key` fail, as `task` waits for
@@ -303,7 +311,7 @@ fn mark(key: Key, task: Arc<Task>) -> Arc<Ticket> {
 fn has_plain_waiter(key: Key) -> bool {
     let waiters = WAITERS[key.bucket()].lock();
     let mut waiters = waiters.iter();
-    waiters.any(|(_, waiter)| waiter.key == key && waiter.bitset != MARK)
+    waiters.any(|waiter| waiter.key == key && waiter.bitset != MARK)
 }
 
 /// Takes a waiter that stopped waiting out of its bucket, and reports
@@ -324,7 +332,7 @@ pub fn dequeue(ticket: &Arc<Ticket>) -> bool {
             continue;
         }
         waiters
-            .remove(ticket.place.load(Ordering::Relaxed))
+            .remove(ticket.place())
             .expect("a queued waiter is in its bucket");
         ticket.queued.store(false, Ordering::Release);
         return true;
@@ -346,9 +354,9 @@ pub fn wake(key: Key, count: u32, bitset: u32) -> Result<u64, Errno> {
 /// so that none runs only to wait for it.
 #[derive(Default)]
 struct Taken {
-    first: Option<Arc<Ticket>>,
-    /// Allocates nothing for the one waiter that most wakes are for.
-    others: Vec<Arc<Ticket>>,
+    /// Apart from the others, as most wakes are for one.
+    first: Option<Waiter>,
+    others: Line<Waiter>,
     /// A [`mark`] was among them.
     met_mark: bool,
 }
@@ -370,8 +378,11 @@ impl Taken {
         waiters.extract(count, is_meant, |waiter| {
             waiter.ticket.queued.store(false, Ordering::Release);
             match taken.first {
-                None => taken.first = Some(waiter.ticket),
-                Some(_) => taken.others.push(waiter.ticket),
+                None => taken.first = Some(waiter),
+                Some(_) => {
+                    let ticket = waiter.ticket.clone();
+                    taken.others.push(ticket.place(), waiter);
+                }
             }
         });
         taken.met_mark = met_mark.get();
@@ -380,10 +391,14 @@ impl Taken {
 
     /// Wakes them, and returns how many there are if no [`mark`] was among
     /// them.
-    fn wake(self) -> Result<u64, Errno> {
+    fn wake(mut self) -> Result<u64, Errno> {
         let mut woken = 0;
-        for ticket in self.first.iter().chain(&self.others) {
-            match &ticket.sleeper {
+        let first = self.first.take();
+        for waiter in first
+            .into_iter()
+            .chain(iter::from_fn(|| self.others.take_first()))
+        {
+            match &waiter.ticket.sleeper {
                 Sleeper::Task(task) => sched::wake(task),
                 Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
             }
@@ -434,7 +449,7 @@ pub fn requeue(
     let mut taken = Taken::out_of(source, from, wake_count, MATCH_ANY);
     taken.met_mark |= source
         .iter()
-        .any(|(_, waiter)| waiter.key == from && waiter.bitset == MARK);
+        .any(|waiter| waiter.key == from && waiter.bitset == MARK);
     let requeue_count = if taken.met_mark { 0 } else { requeue_count };
     let is_meant = |waiter: &Waiter| waiter.key == from;
     let moved = match target.as_mut() {
@@ -448,7 +463,7 @@ pub fn requeue(
             waiter.key = to;
             // Whoever takes it out looks at both under the locks held here.
             ticket.bucket.store(to_bucket, Ordering::Release);
-            ticket.place.store(target.push(waiter), Ordering::Relaxed);
+            target.push(ticket.place(), waiter);
         }),
     };
     drop(high);
