@@ -116,7 +116,9 @@ impl Unit {
             Body::Swap(swap) => {
                 if swap.what.starts_with("/dev/") {
                     if let Some(device) = Name::from_path(&swap.what, Kind::Device) {
-                        self.add_dep(Dep::BindsTo, device.clone());
+                        // The kernel uses the area whether or not udev has a
+                        // name for it.
+                        self.add_dep(Dep::Requires, device.clone());
                         self.add_dep(Dep::After, device);
                     }
                 } else {
