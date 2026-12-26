@@ -13,9 +13,21 @@ use std::time::Duration;
 
 use net::gso;
 use net::ip;
-use net::tcp::{self, waiting::Reply, Config, Connection, Events, Segment, Seq, State};
+use net::tcp::{
+    self, parts::Parts, waiting::Reply, Config, Connection, Events, Room, Segment, Seq, State,
+};
 use net::wire::tcp::Flags;
 use net::{Bytes, Instant, Packet};
+
+/// What `connection` consists of. Its lists fit once the room has grown for them.
+pub fn parts_of(connection: &Connection, now: Instant) -> Parts {
+    let mut room = Room::default();
+    let parts = connection.parts(now, &mut room).or_else(|| {
+        room.grow().expect("memory for the parts");
+        connection.parts(now, &mut room)
+    });
+    parts.expect("room for the parts")
+}
 
 /// A deterministic generator, xorshift64*.
 pub struct Rng(u64);
@@ -159,7 +171,7 @@ impl Host {
                 begin = Some(iss);
                 self.connections.remove(&key);
             } else {
-                let parts = connection.parts(now).unwrap();
+                let parts = parts_of(connection, now);
                 let end = segment.seq() + segment.payload.len();
                 let is_inside = !parts.state.synchronized() || end <= parts.rcv_adv;
                 assert!(is_inside || segment.payload.is_empty());
@@ -233,11 +245,11 @@ impl Host {
     /// nothing, whatever happened to it before.
     fn remake(&mut self, now: Instant) {
         for connection in self.connections.values_mut() {
-            let parts = connection.parts(now).unwrap();
+            let parts = parts_of(connection, now);
             let memory = connection.memory();
             let made = Connection::from_parts(parts.clone());
             *connection = made.unwrap_or_else(|wrong| panic!("{wrong}: {parts:#?}"));
-            assert_eq!(connection.parts(now).unwrap(), parts);
+            assert_eq!(parts_of(connection, now), parts);
             assert_eq!(connection.memory(), memory);
         }
     }
@@ -487,7 +499,7 @@ impl Net {
     pub fn restart(&mut self, a: bool, pause: Duration, mut step: impl FnMut(&mut Net)) {
         let quiet = self.now;
         let connections = std::mem::take(&mut self.host(a).connections);
-        let parts = |(key, connection): (Key, Connection)| (key, connection.parts(quiet).unwrap());
+        let parts = |(key, connection): (Key, Connection)| (key, parts_of(&connection, quiet));
         let parts: Vec<_> = connections.into_iter().map(parts).collect();
         // What it sent before is still on its way.
         self.absent = Some(a);

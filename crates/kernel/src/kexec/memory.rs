@@ -1,7 +1,7 @@
 //! Memory for the parts of the next kernel. They are in one piece only as the
 //! next kernel sees them.
 
-use alloc::vec::Vec;
+use alloc::{collections::TryReserveError, vec::Vec};
 use core::{ops::Range, slice};
 
 use abi::Errno;
@@ -36,11 +36,16 @@ pub fn make_room<T>(list: &mut Vec<T>, more: usize) -> Result<(), Errno> {
     if list.capacity() - list.len() >= more {
         return Ok(());
     }
+    ask(|| list.try_reserve(more))
+}
+
+/// Makes a `request` for memory, which may fail.
+pub fn ask(request: impl FnOnce() -> Result<(), TryReserveError>) -> Result<(), Errno> {
     #[cfg(feature = "ktest")]
     if scarce::is_refused() {
         return Err(Errno::ENOMEM);
     }
-    list.try_reserve(more).map_err(|_| Errno::ENOMEM)
+    request().map_err(|_| Errno::ENOMEM)
 }
 
 pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {

@@ -1,14 +1,12 @@
 //! The receive queue: bytes in order, ready for the program, and the
 //! segments that arrived ahead of a gap, kept until it fills.
 
-use alloc::{
-    collections::{TryReserveError, VecDeque},
-    vec::Vec,
-};
+use alloc::{collections::VecDeque, vec::Vec};
 use core::num::NonZeroU32;
 
 use super::{
-    parts::{are_in_order, check, listed, Wrong},
+    parts::{are_in_order, check, Wrong},
+    room::Room,
     seq::Seq,
 };
 use crate::bytes::{Bytes, Payload};
@@ -81,7 +79,16 @@ pub struct ReceiveParts {
 }
 
 impl ReceiveQueue {
-    pub fn parts(&self) -> Result<ReceiveParts, TryReserveError> {
+    pub fn fits(&self, room: &mut Room) -> bool {
+        let fits = [
+            room.ready.fits(self.ready.len()),
+            room.ahead.fits(self.ahead.len()),
+        ];
+        fits == [true; 2]
+    }
+
+    /// What it has, whose lists [fit](ReceiveQueue::fits).
+    pub fn parts(&self, room: &mut Room) -> ReceiveParts {
         let ReceiveQueue {
             ready,
             ready_len: _,
@@ -93,12 +100,12 @@ impl ReceiveQueue {
             dropped,
             latest,
         } = self;
-        Ok(ReceiveParts {
-            ready: listed(ready.iter().cloned())?,
-            ahead: listed(ahead.iter().cloned())?,
+        ReceiveParts {
+            ready: room.ready.take(ready.iter().cloned()),
+            ahead: room.ahead.take(ahead.iter().cloned()),
             dropped: *dropped,
             latest: *latest,
-        })
+        }
     }
 
     /// The queue of a connection whose next byte is `next`.

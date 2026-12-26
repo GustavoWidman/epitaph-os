@@ -1,14 +1,12 @@
 //! The send queue: the bytes from the oldest unacknowledged one on, in the
 //! buffers the program's writes filled.
 
-use alloc::{
-    collections::{TryReserveError, VecDeque},
-    vec::Vec,
-};
+use alloc::{collections::VecDeque, vec::Vec};
 
 use super::{
-    parts::{check, listed, Wrong},
+    parts::{check, Wrong},
     recv::{kept, kept_by},
+    room::Room,
 };
 use crate::bytes::{Bytes, Payload};
 
@@ -35,8 +33,13 @@ impl SendQueue {
         })
     }
 
-    pub fn to_vec(&self) -> Result<Vec<Bytes>, TryReserveError> {
-        listed(self.buffers.iter().cloned())
+    pub fn fits(&self, room: &mut Room) -> bool {
+        room.send.fits(self.buffers.len())
+    }
+
+    /// Its buffers, which [fit](SendQueue::fits).
+    pub fn to_vec(&self, room: &mut Room) -> Vec<Bytes> {
+        room.send.take(self.buffers.iter().cloned())
     }
 
     pub fn len(&self) -> usize {
