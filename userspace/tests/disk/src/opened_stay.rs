@@ -85,8 +85,11 @@ fn main() -> ! {
     for number in 1..=KERNELS {
         next.load(number);
         let before = describe(&children);
+        let waiting = waiters();
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
+        // Each of them asks for its lease again once it runs.
+        pty::expect_soon(waiters, waiting, "who waits for a lease");
         compare(&before, &describe(&children));
         children.iter().for_each(Child::look);
         say(&format!("the files are open under kernel {number}"));
@@ -682,6 +685,13 @@ fn locks() -> Vec<String> {
     let text = must(fs::read_to_string(path), path);
     let mut all: Vec<String> = text.lines().map(without_number).collect();
     all.sort();
+    all
+}
+
+/// The lines of [`locks`] for those who wait for a lease.
+fn waiters() -> Vec<String> {
+    let mut all = locks();
+    all.retain(|line| line.starts_with("-> "));
     all
 }
 
