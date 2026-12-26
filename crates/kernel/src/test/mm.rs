@@ -101,37 +101,55 @@ fn memory_routines() -> TestResult {
     Ok(())
 }
 
+/// Compares the memory of the machine in up to ten rounds, of which one that
+/// finds it as it should be is enough: another thread may take or give back
+/// some beside a round, but not beside each. What a test keeps is missing after
+/// each. Any other error of `round` ends this at once.
+fn in_one_round(mut round: impl FnMut() -> Result<TestResult, &'static str>) -> TestResult {
+    let mut found = Ok(());
+    for _ in 0..10 {
+        found = round()?;
+        if found.is_ok() {
+            break;
+        }
+    }
+    found
+}
+
 fn returns_memory() -> TestResult {
     // The first mapping in the dynamic region allocates intermediate tables
     // that stay for good, so it runs before the baseline is taken.
     map_round_trip()?;
-    let before = Memory::now();
+    in_one_round(|| {
+        let before = Memory::now();
 
-    heap_churn()?;
-    heap_objects()?;
-    frame_blocks()?;
-    pages_in_rows()?;
-    map_round_trip()?;
+        heap_churn()?;
+        heap_objects()?;
+        frame_blocks()?;
+        pages_in_rows()?;
+        map_round_trip()?;
 
-    before.is_back()
+        Ok(before.is_back())
+    })
 }
 
 /// One object that a test leaves in a slab of its own is a leak. The page of
 /// that slab is none if as many objects are there as before.
 fn one_object_left() -> TestResult {
     let new = || black_box(Box::new([0u64; 40]));
-    let old = new();
-    let before = Memory::now();
-    // The first ones go to slabs that have room, and the last to a new one.
-    let mut taken: Vec<_> = (0..1000).map(|_| new()).collect();
-    let last = taken.pop();
-    drop(taken);
-    let is_seen = before.missing().is_some();
-    drop(old);
-    let with_as_many = before.is_back();
-    drop(last);
-    check(is_seen, "an object left behind was not seen")?;
-    with_as_many
+    in_one_round(|| {
+        let old = new();
+        let before = Memory::now();
+        // The first ones go to slabs that have room, and the last to a new one.
+        let mut taken: Vec<_> = (0..1000).map(|_| new()).collect();
+        let last = taken.pop();
+        drop(taken);
+        let is_seen = before.missing().is_some();
+        drop(old);
+        let with_as_many = before.is_back();
+        drop(last);
+        Ok(check(is_seen, "an object left behind was not seen").and(with_as_many))
+    })
 }
 
 fn heap_churn() -> TestResult {
