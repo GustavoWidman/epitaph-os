@@ -86,6 +86,19 @@ fn increment() -> Vec<Instruction> {
     ]
 }
 
+/// Whoever reads a program back has none of its loader's descriptors.
+#[test]
+fn a_program_names_its_maps_by_number() {
+    let array = Arc::new(Array::new(0));
+    let loaded = Program::check(increment(), |fd| (fd == 5).then(|| array.clone() as _));
+    let read = loaded.unwrap().instructions().to_vec();
+    let mut raw = increment();
+    raw[3].value = array.id() as i32;
+    assert_eq!(read, raw);
+    let again = Program::check(read, |id| (id == 1).then(|| array.clone() as _));
+    assert_eq!(again.unwrap().instructions(), raw);
+}
+
 #[test]
 fn joins_keep_only_writes_on_every_path() {
     let array = Arc::new(Array::new(0));

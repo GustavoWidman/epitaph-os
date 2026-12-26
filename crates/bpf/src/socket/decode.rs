@@ -114,27 +114,28 @@ impl Op {
 /// The operations of a program and its maps, which they name by their place.
 type Decoded = (Vec<Op>, Vec<Arc<dyn Map>>);
 
+/// Puts the number of each map in place of its descriptor.
 pub(super) fn decode(
-    raw: &[Instruction],
+    raw: &mut [Instruction],
     mut resolve: impl FnMut(i32) -> Option<Arc<dyn Map>>,
 ) -> Result<Decoded, Refused> {
     let mut ops = Vec::with_capacity(raw.len());
     let mut maps: Vec<Arc<dyn Map>> = Vec::new();
-    while let Some(one) = raw.get(ops.len()) {
+    while let Some(&one) = raw.get(ops.len()) {
         let at = ops.len();
         if usize::from(one.to) >= REGISTERS || usize::from(one.from) >= REGISTERS {
             return Err(Refused::Operation(at));
         }
         if one.code != WIDE_LOAD {
-            ops.push(operation(at, one, raw.len()).ok_or(Refused::Operation(at))?);
+            ops.push(operation(at, &one, raw.len()).ok_or(Refused::Operation(at))?);
             continue;
         }
-        let second = raw.get(at + 1).ok_or(Refused::Operation(at))?;
+        let second = *raw.get(at + 1).ok_or(Refused::Operation(at))?;
         let clear = Instruction {
             value: second.value,
             ..Instruction::default()
         };
-        if *second != clear || one.offset != 0 || usize::from(one.to) == FRAME {
+        if second != clear || one.offset != 0 || usize::from(one.to) == FRAME {
             return Err(Refused::Operation(at));
         }
         let to = one.to.into();
@@ -145,6 +146,7 @@ pub(super) fn decode(
             },
             from @ (1 | 2) => {
                 let map = resolve(one.value).ok_or(Refused::Descriptor(one.value))?;
+                raw[at].value = map.id() as i32;
                 let known = maps.iter().position(|known| known.id() == map.id());
                 let slot = known.unwrap_or_else(|| {
                     maps.push(map);

@@ -178,14 +178,14 @@ impl Program {
     /// Checks a program that is to run where `kind` says. `resolve` finds the
     /// map of a descriptor.
     pub fn check(
-        raw: Vec<Instruction>,
+        mut raw: Vec<Instruction>,
         kind: Kind,
         resolve: impl FnMut(i32) -> Option<Arc<dyn Map>>,
     ) -> Result<Program, Refused> {
         if raw.is_empty() || raw.len() > MAX_INSTRUCTIONS {
             return Err(Refused::Length);
         }
-        let (ops, maps) = decode::decode(&raw, resolve)?;
+        let (ops, maps) = decode::decode(&mut raw, resolve)?;
         verify::verify(kind, &ops, &maps)?;
         Ok(Program {
             kind,
@@ -199,6 +199,7 @@ impl Program {
         self.kind
     }
 
+    /// They name each map by its number.
     pub fn instructions(&self) -> &[Instruction] {
         &self.raw
     }
