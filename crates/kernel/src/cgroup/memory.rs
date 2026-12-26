@@ -1257,6 +1257,26 @@ pub fn wait_for_room(bytes: usize) -> Result<(), Errno> {
     }
 }
 
+/// What `get` returns, for a call that holds nothing. If that is nothing, for
+/// want of memory that it may have, the call waits for the machine to have some
+/// again and tries once more. `ENOMEM` and `EINTR` as for [`wait_for_room`].
+#[inline]
+pub fn with_room<T>(mut get: impl FnMut() -> Option<T>) -> Result<T, Errno> {
+    get().map_or_else(|| after_waiting(get), Ok)
+}
+
+#[cold]
+fn after_waiting<T>(mut get: impl FnMut() -> Option<T>) -> Result<T, Errno> {
+    if !sched::may_wait() {
+        return Err(Errno::ENOMEM);
+    }
+    match wait_for_some(Holds::Nothing) {
+        Waited::Enough => get().ok_or(Errno::ENOMEM),
+        Waited::Ends => Err(signal::interrupted(Restart::Always)),
+        Waited::Never => Err(Errno::ENOMEM),
+    }
+}
+
 /// Waits a little for the machine to have memory again, in a thread that may
 /// hold something that a process needs to end: not past `until`, which the
 /// first wait sets to [`PATIENCE`] from then. `false` if that is over. A

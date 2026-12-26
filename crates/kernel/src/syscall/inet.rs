@@ -28,7 +28,7 @@ use super::{
     Result,
 };
 use crate::{
-    cgroup::watches_sockets,
+    cgroup::{memory, watches_sockets},
     inet::{
         self,
         buffers::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
@@ -1790,7 +1790,12 @@ impl Source<'_> {
     pub(super) fn gather(&self, offset: usize, length: usize) -> Result<Bytes> {
         let mut cursor = self.cursor();
         cursor.skip(offset);
-        vfs::gathered(length, &mut |buffer, length| cursor.append(buffer, length))
+        let mut gather = || {
+            let gathered =
+                vfs::gathered(length, &mut |buffer, length| cursor.append(buffer, length));
+            (!matches!(gathered, Err(Errno::ENOMEM))).then_some(gathered)
+        };
+        memory::with_room(&mut gather)?
     }
 
     fn cursor(&self) -> Cursor<'_> {
