@@ -11,6 +11,7 @@ use core::{
 };
 
 use abi::Errno;
+use buffer::Buffer;
 use net::{
     bytes::{Checksum, PIECES},
     conf::{Whose, V4, V6},
@@ -37,7 +38,12 @@ use crate::{
         tcp::{Count, Data, SendFlags, TcpSocket},
         Family, Owner,
     },
-    irq, mm,
+    irq, kprintln,
+    mm::{
+        self,
+        frame::{self, Purpose},
+        PhysAddr,
+    },
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
         self,
@@ -47,8 +53,8 @@ use crate::{
         ethernet as link, flags, links, macvlan, neighbor,
         qdisc::{self, Outgoing, Pending},
         quiet::Quiet,
-        transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, ETHERNET_MTU,
-        LOOPBACK,
+        transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, Stats,
+        ETHERNET_MTU, LOOPBACK,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -74,6 +80,7 @@ pub(super) const TESTS: &[Test] = &[
     ("config_on_every_cpu", config_on_every_cpu),
     ("card_in_a_namespace", card_in_a_namespace),
     ("card_address", card_address),
+    ("cards_without_memory", cards_without_memory),
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
     ("pile_of_many_namespaces", pile_of_many_namespaces),
@@ -729,6 +736,148 @@ fn card_in_a_namespace() -> TestResult {
     wait_for_work()?;
     check(here(&Net::INITIAL), "it did not come back")?;
     check(!port.is_up(), "it came back up")
+}
+
+/// How the addresses of the cards begin that the machine has for this.
+const CARDS: [u8; 5] = [0x52, 0x54, 0, 0x12, 0x34];
+
+/// Has the card of `port` ask the gateway for its address, and to send as many
+/// bytes back as fill most of a frame.
+fn ask(port: &Port) {
+    const BYTES: usize = 1200;
+    const ECHO: u8 = 8;
+    const ICMP: u8 = 1;
+    let mac = port.permanent_mac().unwrap_or(Mac::ZERO);
+    let (own, gateway) = (Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(10, 0, 2, 2));
+    let mut body = [0; arp::LEN];
+    arp::Message::request(mac, own, gateway).emit(&mut body);
+
+    let mut ping = vec![0; 20 + 8 + BYTES];
+    let length = ping.len() as u16;
+    let (ip, icmp) = ping.split_at_mut(20);
+    (ip[0], ip[8], ip[9]) = (0x45, 64, ICMP);
+    ip[2..4].copy_from_slice(&length.to_be_bytes());
+    ip[12..16].copy_from_slice(&own.octets());
+    ip[16..].copy_from_slice(&gateway.octets());
+    let sum = net::checksum::of(ip);
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    icmp[0] = ECHO;
+    let sum = net::checksum::of(icmp);
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+
+    let (head, data) = ping.split_at(28);
+    let data = Payload::from_bytes(Bytes::copy_from(data));
+    let frames = [
+        (ethertype::ARP, &body[..], Payload::new()),
+        (ethertype::IPV4, head, data),
+    ];
+    for (what, head, data) in frames {
+        let packet = Packet::new(head, data, Checksum::Unchecked);
+        let header = ethernet::Header::new(Mac::BROADCAST, mac, what);
+        if let Some(device) = port.device() {
+            device.transmit(Frame::new(header, packet));
+        }
+    }
+}
+
+/// The pages that a test holds for the kernel to have none for packets.
+struct Shortage(Vec<PhysAddr>);
+
+impl Shortage {
+    fn new() -> Shortage {
+        let pages = mm::stats().total_bytes as usize / mm::PAGE_SIZE;
+        Shortage(Vec::with_capacity(pages))
+    }
+
+    /// Takes all that there are, with those that came back since.
+    fn take(&mut self) {
+        while let Some(frame) = frame::alloc_frame(Purpose::Spare) {
+            self.0.push(frame);
+        }
+    }
+}
+
+impl Drop for Shortage {
+    fn drop(&mut self) {
+        for frame in self.0.drain(..) {
+            frame::free_frames(frame, 0);
+        }
+    }
+}
+
+/// Every card of the machine receives again once there is memory for packets,
+/// after it had none left to receive into. Nobody has to help it, and what the
+/// kernel cannot do without it gets all the while.
+fn cards_without_memory() -> TestResult {
+    /// How many it is asked to receive at a time.
+    const FRAMES: usize = 32;
+    let cards: Vec<_> = {
+        let config = Net::INITIAL.config();
+        let links = config.links.iter();
+        let links = links.filter(|link| {
+            let mac = link.interface.port.permanent_mac();
+            mac.is_some_and(|mac| mac.0.starts_with(&CARDS))
+        });
+        links.map(|link| link.interface.clone()).collect()
+    };
+    check(cards.len() == 5, "the machine lacks a card")?;
+    for card in &cards {
+        let up = Net::INITIAL.change(|draft| draft.set_flags(card.index, flags::UP));
+        up.map_err(|_| "a card does not come up")?;
+    }
+    let received = |card: &Arc<Interface>| card.port.stats().rx_packets;
+    let is_answered = |card: &Arc<Interface>| {
+        let before = received(card);
+        comes_soon(|| {
+            ask(&card.port);
+            sched::sleep(Duration::from_millis(5));
+            received(card) != before
+        })
+    };
+    let all_answer = || match cards.iter().find(|card| !is_answered(card)) {
+        Some(card) => {
+            kprintln!("{} {:?}", card.name, card.port.stats());
+            Err("a card receives nothing")
+        }
+        None => Ok(()),
+    };
+    all_answer()?;
+    let mut shortage = Shortage::new();
+    // In the end each card has no buffer left, or else drops all that it gets.
+    let is_starved = |card: &Arc<Interface>, before: &Stats| {
+        let now = card.port.stats();
+        let left = card.port.device().and_then(|card| card.receive_buffers());
+        let is_out = left.map_or(now.rx_errors > before.rx_errors, |left| left == 0);
+        is_out && now.rx_packets == before.rx_packets
+    };
+    let deadline = time::now() + Duration::from_secs(10);
+    loop {
+        let before: Vec<_> = cards.iter().map(|card| card.port.stats()).collect();
+        for _ in 0..FRAMES {
+            cards.iter().for_each(|card| ask(&card.port));
+            sched::sleep(Duration::from_micros(200));
+        }
+        sched::sleep(Duration::from_millis(10));
+        shortage.take();
+        let mut all = cards.iter().zip(&before);
+        let Some((card, _)) = all.find(|(card, before)| !is_starved(card, before)) else {
+            break;
+        };
+        if time::now() >= deadline {
+            let left = card.port.device().and_then(|card| card.receive_buffers());
+            kprintln!("{} {left:?} {:?}", card.name, card.port.stats());
+            return Err("a card receives without memory for packets");
+        }
+    }
+    // What the kernel used and gave back is not for packets either.
+    let is_kept = || {
+        shortage.take();
+        let used = Vec::<u8>::new().try_reserve_exact(1500);
+        used.is_ok() && Buffer::try_new(1500).is_none()
+    };
+    check(comes_soon(is_kept), "packets have memory of the kernel's")?;
+    drop(shortage);
+    all_answer()
 }
 
 /// No socket asked for a change.

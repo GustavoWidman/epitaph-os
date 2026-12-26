@@ -640,6 +640,12 @@ impl transmit::Card for Net {
 }
 
 impl Device for Net {
+    #[cfg(feature = "ktest")]
+    fn receive_buffers(&self) -> Option<usize> {
+        let held = |pair: &Pair| usize::from(pair.rx.lock().held());
+        Some(self.pairs().iter().map(held).sum())
+    }
+
     fn queue_pairs(&self) -> usize {
         self.pairs().len()
     }
