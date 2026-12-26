@@ -1133,7 +1133,7 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::networkd` runs `systemd-networkd` under Epitaph's manager and under systemd. It configures the network card by DHCP and makes a pair of veth interfaces, a bridge, a VLAN on the bridge, static addresses of both families, a route and a rule. The other end of the pair answers from a network namespace. `networkctl` must describe all of it, a restart of the service must take no address away, and `networkctl reload` must apply a changed file.
 
-`nixos::swap` checks that the file in `swapDevices` is active at boot with the configured priority. It compares the unit with `/proc/swaps`, stops it and starts it again. It does the same with a partition that has `randomEncryption`, on the volume that `cryptsetup` opens for it. It also checks that udev's socket was open at boot before the service that opens the volume began.
+`nixos::swap` checks that the file in `swapDevices` is active at boot with the configured priority. It compares the unit with `/proc/swaps`, stops it and starts it again. It does the same with a partition that has `randomEncryption`, on the volume that `cryptsetup` opens for it. Then it sets the volume up while `systemd-udevd` is stopped and has udev go through the device again, which takes away the link that the unit names. The area has to stay on and the unit active, and a stop has to turn the area off without the link. It also checks that udev's socket was open at boot before the service that opens the volume began.
 
 `nixos::wireguard` starts the units of `networking.wireguard.interfaces`, reaches a peer in another network namespace by the route they add, and stops them again.
 

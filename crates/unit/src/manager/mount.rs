@@ -5,7 +5,9 @@ use std::collections::{hash_map::Entry, BTreeSet};
 use std::rc::Rc;
 
 use super::service::Outcome;
-use super::{Active, JobResult, Manager, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
+use super::{
+    Active, JobResult, Manager, Pid, Role, SpawnWith, State, SwapArea, Task, UnitId, Whom,
+};
 use crate::config::exec::{Exec, Stream};
 use crate::config::service::DEFAULT_TIMEOUT;
 use crate::config::{Body, Load};
@@ -37,6 +39,8 @@ pub(super) struct MountState {
     pub outcome: Outcome,
     /// Priority reported by the kernel while a swap area is active.
     pub priority: Option<i32>,
+    /// The kernel's path of a swap area while it is active.
+    area: Option<String>,
     pub control: Option<Pid>,
     /// Whether a process ran since the unit's group was given back.
     ran: bool,
@@ -178,7 +182,12 @@ impl<F: Files> Manager<F> {
                 place: mount.place.clone(),
             },
             Body::Swap(swap) => Task::Swapoff {
-                what: swap.what.clone(),
+                what: match &self.units[unit].state {
+                    State::Mount(state) => (state.area.clone())
+                        .filter(|area| area.starts_with("/dev/"))
+                        .unwrap_or_else(|| swap.what.clone()),
+                    _ => unreachable!(),
+                },
             },
             _ => unreachable!(),
         };
@@ -388,9 +397,24 @@ impl<F: Files> Manager<F> {
         unit
     }
 
-    pub(super) fn swaps_changed(&mut self, swaps: Vec<(String, i32)>) {
+    pub(super) fn swaps_changed(&mut self, areas: Vec<SwapArea>) {
         let mut present = BTreeSet::new();
-        for (what, priority) in swaps {
+        for SwapArea {
+            area,
+            path: what,
+            priority,
+        } in areas
+        {
+            // The link that a unit names can go while the area is in use.
+            let holder = self.units.ids().into_iter().find(|unit| {
+                matches!(&self.units[*unit].state, State::Mount(state)
+                    if state.area.as_ref() == Some(&area))
+            });
+            if let Some(unit) = holder.filter(|_| what == area) {
+                self.mount_state(unit).priority = Some(priority);
+                present.insert(unit);
+                continue;
+            }
             let Some(name) = Name::from_path(&what, Kind::Swap) else {
                 continue;
             };
@@ -416,7 +440,9 @@ impl<F: Files> Manager<F> {
                     }
                 }
             }
-            self.mount_state(unit).priority = Some(priority);
+            let state = self.mount_state(unit);
+            state.priority = Some(priority);
+            state.area = Some(area);
             present.insert(unit);
         }
         for unit in self.units.ids() {
@@ -435,6 +461,7 @@ impl<F: Files> Manager<F> {
         state.present = here;
         if !here {
             state.priority = None;
+            state.area = None;
         }
         match state.phase {
             Phase::Dead | Phase::Failed if here => {
