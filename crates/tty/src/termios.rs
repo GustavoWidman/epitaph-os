@@ -43,6 +43,31 @@ pub fn default_termios() -> Termios {
     }
 }
 
+/// No lock on any setting.
+pub(crate) const NO_LOCKS: Termios = Termios {
+    c_iflag: 0,
+    c_oflag: 0,
+    c_cflag: 0,
+    c_lflag: 0,
+    c_line: 0,
+    c_cc: [0; ControlChar::NCCS.0],
+};
+
+/// `new` with what `locks` has set as it is in `old`: single flags, and whole
+/// control characters.
+pub(crate) fn locked(locks: &Termios, old: &Termios, new: Termios) -> Termios {
+    let flags = |locks: u32, old: u32, new: u32| new & !locks | old & locks;
+    let byte = |lock: u8, old: u8, new: u8| if lock == 0 { new } else { old };
+    Termios {
+        c_iflag: flags(locks.c_iflag, old.c_iflag, new.c_iflag),
+        c_oflag: flags(locks.c_oflag, old.c_oflag, new.c_oflag),
+        c_cflag: flags(locks.c_cflag, old.c_cflag, new.c_cflag),
+        c_lflag: flags(locks.c_lflag, old.c_lflag, new.c_lflag),
+        c_line: byte(locks.c_line, old.c_line, new.c_line),
+        c_cc: core::array::from_fn(|at| byte(locks.c_cc[at], old.c_cc[at], new.c_cc[at])),
+    }
+}
+
 /// The speeds the codes `B0` to `B38400` and, past [`ControlFlags::BOTHER`],
 /// `B57600` to `B4000000` stand for.
 const SPEEDS: [u32; 16] = [

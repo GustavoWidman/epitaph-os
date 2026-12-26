@@ -102,6 +102,8 @@ pub struct Tty {
     /// What a hangup goes back to.
     initial: Termios,
     termios: Termios,
+    /// What of it no program can change, by the bits that are set.
+    locks: Termios,
     window: Winsize,
     foreground: Option<i32>,
     input: Input,
@@ -150,6 +152,7 @@ impl Tty {
         Tty {
             initial: termios,
             termios,
+            locks: termios::NO_LOCKS,
             window: Winsize {
                 ws_row: 0,
                 ws_col: 0,
@@ -167,11 +170,12 @@ impl Tty {
         }
     }
 
-    /// What a hangup leaves: a new terminal of the same size. A serial line
-    /// goes on to send what others wrote to it.
+    /// What a hangup leaves: a new terminal of the same size and with the same
+    /// settings locked. A serial line goes on to send what others wrote to it.
     pub fn hang_up(&mut self) {
         let mut new = Tty::with(self.initial);
         new.window = self.window;
+        new.locks = self.locks;
         if self.line.is_some() {
             new.line = self.line.take();
             new.output = core::mem::take(&mut self.output);
@@ -739,9 +743,25 @@ impl Tty {
         self.set_termios(new.termios);
     }
 
+    /// `TIOCGLCKTRMIOS`.
+    pub fn locks(&self) -> Termios {
+        self.locks
+    }
+
+    /// `TIOCSLCKTRMIOS`: keeps the settings that `locks` has set as they are.
+    pub fn set_locks(&mut self, locks: Termios) {
+        self.locks = locks;
+    }
+
+    /// The last program that had the terminal open closed it.
+    pub fn unlock(&mut self) {
+        self.locks = termios::NO_LOCKS;
+    }
+
     /// `TCSETS`. For `TCSETSF` the kernel flushes input with [`Tty::flush`]
     /// first. `TOSTOP` is the kernel's to read from [`Tty::termios`].
     pub fn set_termios(&mut self, termios: Termios) {
+        let termios = termios::locked(&self.locks, &self.termios, termios);
         // What a master that does the flow control itself goes by.
         let usual_flow = |t: &Termios| {
             t.iflag(InputFlags::IXON)

@@ -51,6 +51,31 @@ fn raw_mode(tty: &mut Tty, min: u8, time: u8) {
 }
 
 #[test]
+fn locked_settings_stay_as_they_are() {
+    let mut tty = Tty::new();
+    let mut locks = tty.locks();
+    locks.c_lflag = (LocalFlags::ECHO | LocalFlags::TOSTOP).0;
+    locks.c_cc[ControlChar::VINTR.0] = 1;
+    tty.set_locks(locks);
+    let old = tty.termios();
+    update(&mut tty, |t| {
+        t.c_lflag ^= (LocalFlags::ECHO | LocalFlags::TOSTOP | LocalFlags::ISIG).0;
+        t.c_cc[ControlChar::VINTR.0] = b'a';
+        t.c_cc[ControlChar::VQUIT.0] = b'b';
+    });
+    let mut want = old;
+    want.c_lflag ^= LocalFlags::ISIG.0;
+    want.c_cc[ControlChar::VQUIT.0] = b'b';
+    assert_eq!(tty.termios(), want);
+
+    tty.hang_up();
+    assert_eq!((tty.termios(), tty.locks()), (old, locks));
+    tty.unlock();
+    update(&mut tty, |t| t.c_lflag ^= LocalFlags::ECHO.0);
+    assert_eq!(tty.termios().c_lflag, old.c_lflag ^ LocalFlags::ECHO.0);
+}
+
+#[test]
 fn a_new_tty_has_the_linux_defaults() {
     let termios = Tty::new().termios();
     // `stty -g` on a new Linux tty: 500:5:4bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:...

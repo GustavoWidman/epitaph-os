@@ -676,6 +676,18 @@ impl Terminal {
                 let termios: Termios2 = uaccess::read(arg)?;
                 self.set_termios(Ioctl(cmd), |tty| tty.set_termios2(termios))?;
             }
+            Ioctl::TIOCGLCKTRMIOS => {
+                let locks = self.state.lock().tty.locks();
+                uaccess::write(arg, &locks)?;
+            }
+            Ioctl::TIOCSLCKTRMIOS => {
+                let may = [Capability::CheckpointRestore, Capability::SysAdmin];
+                if !may.into_iter().any(process::capable) {
+                    return Err(Errno::EPERM);
+                }
+                let locks: Termios = uaccess::read(arg)?;
+                self.state.lock().tty.set_locks(locks);
+            }
             Ioctl::TIOCGWINSZ => {
                 let window = self.state.lock().tty.window_size();
                 uaccess::write(arg, &window)?;
@@ -809,8 +821,15 @@ impl Terminal {
     /// When it was the last to have a pseudo-terminal open, the master reads
     /// the end, and the terminal stops controlling a session.
     fn closed(&self, hung_up: bool) {
-        if !self.state.lock().ends.closed() {
-            return;
+        {
+            let mut state = self.state.lock();
+            if !state.ends.closed() {
+                return;
+            }
+            // Its master has a pseudo-terminal open still.
+            if !matches!(self.line, Line::Pty(_)) {
+                state.tty.unlock();
+            }
         }
         match &self.line {
             Line::Virtual => {}

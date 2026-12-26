@@ -258,6 +258,7 @@ fn terminal() -> Terminal {
         device: 0x501,
         settings: core::array::from_fn(|at| at as u8),
         initial: core::array::from_fn(|at| at as u8 + 100),
+        locks: core::array::from_fn(|at| at as u8 + 150),
         window: [24, 80, 640, 480],
         session: 1,
         foreground: 2,

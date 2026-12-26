@@ -68,7 +68,7 @@ sections! {
     4 Space "address space" version 3,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
-    6 Terminal "terminal" version 1,
+    6 Terminal "terminal" version 2,
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
@@ -275,6 +275,8 @@ fields! {
         /// `struct termios2`, now and as a hangup leaves it.
         pub settings: [u8; 44],
         pub initial: [u8; 44],
+        /// `struct termios` with what `TIOCSLCKTRMIOS` locked.
+        pub locks: [u8; 36],
         /// Rows, columns, and the size in pixels.
         pub window: [u16; 4],
         /// The session that it controls, and its foreground group, or 0.

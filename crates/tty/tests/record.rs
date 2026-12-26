@@ -62,6 +62,9 @@ fn has_its_settings() {
     termios.termios.c_lflag &= !LocalFlags::ECHO.0;
     (termios.c_ispeed, termios.c_ospeed) = (9600, 9600);
     tty.set_termios2(termios);
+    let mut locks = tty.locks();
+    locks.c_oflag = 1;
+    tty.set_locks(locks);
     tty.set_window_size(Winsize {
         ws_row: 24,
         ws_col: 80,
@@ -74,6 +77,7 @@ fn has_its_settings() {
     assert_eq!(now.initial, first.initial);
     assert_eq!(now.settings, abi::Pod::as_bytes(&tty.termios2()));
     assert_ne!(now.settings, first.settings);
+    assert_eq!(now.locks, abi::Pod::as_bytes(&locks));
     assert_eq!(now.window, [24, 80, 1, 2]);
     assert_eq!(now.foreground, 7);
     assert!(now.is_stopped && now.is_stopped_by_call);
