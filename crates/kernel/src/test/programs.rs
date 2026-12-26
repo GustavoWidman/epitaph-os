@@ -13,6 +13,7 @@ mod reading;
 mod requests;
 mod settings;
 mod sockets;
+mod tuns;
 mod watches;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
@@ -157,6 +158,10 @@ pub(super) const TESTS: &[Test] = &[
     ),
     ("watches_come_back", watches::watches_come_back),
     ("a_card_is_known_again", network::a_card_is_known_again),
+    (
+        "a_tun_device_is_known_again",
+        tuns::a_tun_device_is_known_again,
+    ),
     (
         "paths_are_the_same_again",
         network::paths_are_the_same_again,
