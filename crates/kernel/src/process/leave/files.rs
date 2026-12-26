@@ -68,8 +68,9 @@ pub struct Behind {
     unix: Shared<unix::Socket>,
 }
 
-/// The files that are open in `tables`, on their way through a socket or kept open
-/// by the mappings of `spaces` or by an autofs, and the UNIX sockets that they lead to.
+/// The files that are open in `tables`, on their way through a socket or kept
+/// open by the mappings of `spaces`, by their requests of `io_submit` or by an
+/// autofs, and the UNIX sockets that they lead to.
 pub fn of(
     tables: &Shared<FdTable>,
     spaces: &[Arc<Mm>],
@@ -78,6 +79,13 @@ pub fn of(
     let (mut reached, mut seen) = (Reached::default(), Seen::default());
     for (_, file) in all.flat_map(|(_, table)| survey::open_files(table)) {
         reached.add(file, &mut seen)?;
+    }
+    for mm in spaces {
+        for (_, context) in mm.aio.all()? {
+            for waiting in context.waiting()? {
+                reached.add(waiting.file, &mut seen)?;
+            }
+        }
     }
     drop(seen);
     let mapped = user::leave::kept_open(spaces)?;

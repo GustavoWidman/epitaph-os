@@ -3,7 +3,7 @@
 //! canonical types, in the module for its area.
 
 pub(crate) mod advice;
-mod aio;
+pub(crate) mod aio;
 pub(crate) mod attr;
 mod barrier;
 pub(crate) mod bpf;

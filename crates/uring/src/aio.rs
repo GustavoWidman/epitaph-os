@@ -36,6 +36,14 @@ impl Events {
         })
     }
 
+    /// A ring of `pages` pages whose next event goes to the slot `tail`. `None`
+    /// if there is no such ring.
+    pub fn arrived(pages: usize, tail: u32) -> Option<Events> {
+        let room = (pages as u64 * PAGE).checked_sub(HEADER)?;
+        let slots = u32::try_from(room / EVENT).ok()?;
+        (tail < slots).then_some(Events { slots, tail })
+    }
+
     pub fn slots(&self) -> u32 {
         self.slots
     }
@@ -95,6 +103,20 @@ mod tests {
         let events = Events::sized(128, 4).unwrap();
         assert_eq!((events.slots(), events.pages()), (383, 3));
         assert_eq!(Events::sized(u32::MAX, 1).unwrap_err(), Errno::EINVAL);
+    }
+
+    #[test]
+    fn a_ring_goes_on() {
+        for (wanted, cpus) in [(1, 1), (128, 4), (4096, 64)] {
+            let mut events = Events::sized(wanted, cpus).unwrap();
+            events.push();
+            let mut again = Events::arrived(events.pages(), events.tail()).unwrap();
+            assert_eq!(again.slots(), events.slots());
+            assert_eq!(again.push(), events.push());
+        }
+        assert!(Events::arrived(0, 0).is_none());
+        assert!(Events::arrived(1, 126).is_some());
+        assert!(Events::arrived(1, 127).is_none());
     }
 
     #[test]

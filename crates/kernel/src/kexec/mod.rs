@@ -294,6 +294,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     bpf::record::try_programs()?;
     let current = process::current();
     still.held_from = Some(time::now());
+    // Everybody else sees to that before a rest.
+    process::work::finish_transfers();
     let freeze = Freeze::begin(current.task())?;
     let freeze = still.programs.insert(freeze);
     // Something may have come since.

@@ -14,7 +14,7 @@ use core::{
 use abi::{aio::*, Errno, Pod};
 use cred::Capability;
 use order::store_first;
-use vfs::{OpenFile, PollEvents, Watcher};
+use vfs::{OpenFile, PollEvents, PollHead, Watcher};
 
 use super::{
     between_steps,
@@ -25,7 +25,7 @@ use super::{
     Result,
 };
 use crate::{
-    aio::{Cancel, Context},
+    aio::{record::Waiting, Cancel, Context},
     eventfd::EventFd,
     poll::ALWAYS,
     process::{
@@ -250,8 +250,12 @@ impl Drop for Reply {
 /// find it. `EAGAIN` if there is none left, as Linux says of a request that it
 /// has no memory for.
 fn waiting<T>(reply: &Reply) -> Result<Room> {
-    let bytes = size_of::<T>() as u64 + WAITING_BYTES;
-    reply.context.room(bytes).map_err(|_| Errno::EAGAIN)
+    let room = reply.context.room(waiting_bytes::<T>());
+    room.map_err(|_| Errno::EAGAIN)
+}
+
+const fn waiting_bytes<T>() -> u64 {
+    size_of::<T>() as u64 + WAITING_BYTES
 }
 
 /// Starts the request at `address`. An error is the call's, not an event.
@@ -483,11 +487,15 @@ fn sync(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, data: bool) -> Result<()
 }
 
 /// Waits for a file to be ready, with no thread.
-struct Poll {
+pub struct Poll {
     iocb: u64,
+    data: u64,
     file: Arc<OpenFile>,
+    /// What announces that.
+    head: Arc<dyn PollHead>,
     events: PollEvents,
-    owner: Arc<sched::Task>,
+    /// `None` if it ended under the last kernel.
+    owner: Option<Arc<sched::Task>>,
     /// Whoever sets it ends the request, or clears it again.
     claimed: AtomicBool,
     /// What the file announced when that set `claimed`.
@@ -513,27 +521,85 @@ fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
     };
     let context = reply.context.clone();
     let room = waiting::<Poll>(&reply)?;
-    let poll = Arc::new(Poll {
-        iocb: reply.iocb,
-        file,
-        events,
-        owner: current().task().clone(),
-        claimed: AtomicBool::new(false),
-        announced: AtomicU32::new(0),
-        reply: IrqSpinLock::new(Some(reply)),
-        _room: room,
-    });
+    let owner = Some(current().task().clone());
+    let poll = Poll::new(reply, file, head, events, owner, room);
     if !context.allow_cancel(poll.clone()) {
         return Err(Errno::EINVAL);
     }
-    head.watch(poll.clone(), poll.events);
-    if poll.claim() {
-        poll.look();
-    }
+    poll.head.watch(poll.clone(), poll.events);
+    poll.look_first();
     Ok(())
 }
 
 impl Poll {
+    fn new(
+        reply: Reply,
+        file: Arc<OpenFile>,
+        head: Arc<dyn PollHead>,
+        events: PollEvents,
+        owner: Option<Arc<sched::Task>>,
+        room: Room,
+    ) -> Arc<Poll> {
+        Arc::new(Poll {
+            iocb: reply.iocb,
+            data: reply.data,
+            file,
+            head,
+            events,
+            owner,
+            claimed: AtomicBool::new(false),
+            announced: AtomicU32::new(0),
+            reply: IrqSpinLock::new(Some(reply)),
+            _room: room,
+        })
+    }
+
+    /// The request of `context` that was `left`, which `head` calls. It waits
+    /// for nothing before [`Poll::go_on`].
+    pub fn arrived(
+        context: &Arc<Context>,
+        left: Waiting,
+        head: Arc<dyn PollHead>,
+    ) -> Option<Arc<Poll>> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Waiting {
+            file,
+            block,
+            data,
+            events,
+            signal,
+            owner,
+        } = left;
+        context.begin_again();
+        let reply = Reply {
+            context: context.clone(),
+            iocb: block,
+            data,
+            signal,
+            sent: false,
+        };
+        let room = context.room_insisted(waiting_bytes::<Poll>());
+        let poll = Poll::new(reply, file, head, PollEvents(events), owner, room);
+        context.allow_cancel(poll.clone()).then_some(poll)
+    }
+
+    /// Waits from now on. The thread that submitted it has not run yet, and
+    /// looks at the file itself, as that may depend on who does.
+    pub fn go_on(self: &Arc<Self>) {
+        self.head.watch(self.clone(), self.events);
+        match &self.owner {
+            Some(owner) => work::leave_ahead(owner, Arc::new(FirstLook(self.clone()))),
+            None => self.look_first(),
+        }
+    }
+
+    /// Looks whether the file was ready before anybody announced it.
+    fn look_first(self: &Arc<Self>) {
+        if self.claim() {
+            self.look();
+        }
+    }
+
     fn claim(&self) -> bool {
         !self.claimed.swap(true, Ordering::AcqRel)
     }
@@ -556,10 +622,8 @@ impl Poll {
     }
 
     fn end(self: &Arc<Self>, ready: PollEvents) {
-        if let Some(head) = self.file.poll_head() {
-            let watcher: Arc<dyn Watcher> = self.clone();
-            head.unwatch(&watcher);
-        }
+        let watcher: Arc<dyn Watcher> = self.clone();
+        self.head.unwatch(&watcher);
         let reply = self.reply.lock().take();
         if let Some(reply) = reply {
             let request: Arc<dyn Cancel> = self.clone();
@@ -573,7 +637,10 @@ impl Watcher for Poll {
     fn wake(self: Arc<Self>, events: PollEvents) {
         if self.claim() {
             self.announced.store(events.0, Ordering::Relaxed);
-            work::leave(&self.owner.clone(), self);
+            match self.owner.clone() {
+                Some(owner) => work::leave(&owner, self),
+                None => work::orphan(self),
+            }
         }
     }
 }
@@ -590,6 +657,15 @@ impl Work for Poll {
     }
 }
 
+/// Has the thread that submitted a request look at its file.
+struct FirstLook(Arc<Poll>);
+
+impl Work for FirstLook {
+    fn run(self: Arc<Self>, _by: By) {
+        self.0.look_first();
+    }
+}
+
 impl Cancel for Poll {
     fn name(&self) -> u64 {
         self.iocb
@@ -601,5 +677,17 @@ impl Cancel for Poll {
             self.end(PollEvents(0));
         }
         claimed
+    }
+
+    fn waiting(&self) -> Option<Waiting> {
+        let signal = self.reply.lock().as_ref()?.signal.clone();
+        Some(Waiting {
+            file: self.file.clone(),
+            block: self.iocb,
+            data: self.data,
+            events: self.events.0,
+            signal,
+            owner: self.owner.clone(),
+        })
     }
 }

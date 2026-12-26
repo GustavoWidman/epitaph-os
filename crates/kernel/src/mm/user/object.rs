@@ -120,6 +120,11 @@ pub trait MemoryObject: Send + Sync {
         None
     }
 
+    /// The pages, if they are the ring of a context of `io_setup`.
+    fn ring(&self) -> Option<&KernelPages> {
+        None
+    }
+
     /// The open file that was mapped, if these are the pages of one.
     fn open_file(&self) -> Option<&alloc::sync::Arc<vfs::OpenFile>> {
         None
@@ -332,6 +337,7 @@ pub struct KernelPages {
     /// The objects of a program that the pages came from. They go on counting
     /// as mapped, so that nobody seals a file that the kernel writes to.
     sources: Option<DropInTask<Vec<Arc<dyn MemoryObject>>>>,
+    is_ring: bool,
     serial: Serial,
 }
 
@@ -344,6 +350,26 @@ impl KernelPages {
         }
         pages.charge = Charge::new(Kind::Buffer, count);
         Some(pages)
+    }
+
+    /// `count` zeroed pages for the ring of a context of `io_setup`. Each notes
+    /// who pays for it, as those of programs do, for the next kernel.
+    pub fn new_ring(count: usize) -> Option<KernelPages> {
+        let mut pages = KernelPages::arrived_ring(Vec::new());
+        for _ in 0..count {
+            let frame = frame::alloc_zeroed_frames(0)?;
+            memory::charge_block(frame, Kind::Buffer, 1);
+            pages.frames.push(frame);
+        }
+        Some(pages)
+    }
+
+    /// The ring that has these `frames`, with a reference to each.
+    pub(super) fn arrived_ring(frames: Vec<PhysAddr>) -> KernelPages {
+        let mut pages = KernelPages::default();
+        pages.frames = frames;
+        pages.is_ring = true;
+        pages
     }
 
     /// None yet, for [`KernelPages::push`].
@@ -383,6 +409,10 @@ impl MemoryObject for KernelPages {
             Some(&frame) => Ok(shared_ref(frame)),
             None => Err(Fault::Bus),
         }
+    }
+
+    fn ring(&self) -> Option<&KernelPages> {
+        self.is_ring.then_some(self)
     }
 }
 

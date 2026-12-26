@@ -6,7 +6,10 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
-    parts::{self, Fifo, GroupOpening, Line, LogReader, Messages, Node, To, UnixSocket, Written},
+    parts::{
+        self, Fifo, GroupOpening, Line, LogReader, Messages, Node, PollRequest, Requests, To,
+        UnixSocket, Written,
+    },
     section::Section,
     Error, Record, Why,
 };
@@ -14,7 +17,7 @@ use vfs::{Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 
 use super::{of, wrong, Made, Numbered};
 use crate::{
-    dev,
+    aio, dev,
     epoll::Epoll,
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
@@ -27,7 +30,7 @@ use crate::{
         udp::{self, UdpSocket},
     },
     inotify::Inotify,
-    kexec::memory::make_room,
+    kexec::memory::{make_room, push},
     locks,
     log::kmsg::Kmsg,
     namespace::Namespaces,
@@ -35,10 +38,10 @@ use crate::{
     pipe::Pipe,
     poll::Head,
     process::{limits::RLIMIT_NOFILE, Pid, Process},
-    sched::reschedule_if_needed,
+    sched::{reschedule_if_needed, Task},
     sigio,
     signalfd::SignalFd,
-    syscall::bpf,
+    syscall::{aio::Poll, bpf},
     terminal::{console, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix,
@@ -119,13 +122,17 @@ pub struct Needs<'a> {
     pub namespaces: &'a Arc<Namespaces>,
     /// Those that are open already.
     pub mapped: &'a Mapped,
+    /// In any order.
+    pub threads: &'a [Arc<Task>],
+    pub contexts: &'a aio::record::Arrived,
 }
 
 impl Needs<'_> {
     /// Opens the files, each at its place `among` those that came along, and
     /// gives the tables theirs. Everybody finds the processes and threads by
-    /// now, which a file may be about or signal.
-    pub fn open(&self, among: &mut places::Arrived) -> Result<(), Error> {
+    /// now, which a file may be about or signal. Returns the requests of
+    /// `io_submit` that are to wait for some of them.
+    pub fn open(&self, among: &mut places::Arrived) -> Result<Vec<Arc<Poll>>, Error> {
         let record = self.record;
         let files = Numbered::of(
             &record.files,
@@ -198,7 +205,59 @@ impl Needs<'_> {
             file.and_then(|file| locks::record::go_on_with_lease(left, &file))
                 .map_err(of("lease"))?;
         }
-        Ok(())
+        self.polls(&files).map_err(of(Requests::NAME))
+    }
+
+    /// The requests that wait for `files`, each in its context.
+    fn polls(&self, files: &Numbered<Arc<OpenFile>>) -> Made<Vec<Arc<Poll>>> {
+        let mut polls = Vec::new();
+        let left = || {
+            let all = self.record.requests.iter();
+            all.flat_map(|own| own.polls.iter().map(|poll| (own.ring, poll)))
+        };
+        if left().next().is_none() {
+            return Ok(polls);
+        }
+        let threads = self.threads.iter();
+        let threads = threads.filter_map(|task| Some((task.user()?.tid(), task)));
+        let threads: BTreeMap<Pid, &Arc<Task>> = threads.collect();
+        for (ring, left) in left() {
+            // Without `..`, as whoever adds a field has to see to it here.
+            let PollRequest {
+                block,
+                data,
+                file,
+                events,
+                eventfd,
+                thread,
+            } = *left;
+            let context = self.contexts.get(&ring).ok_or(wrong("no such ring"))?;
+            let file = files.get(file)?;
+            let owner = threads.get(&thread).map(|&task| task.clone());
+            let submitter = owner.as_ref().and_then(|task| task.user());
+            let head: Option<Arc<dyn PollHead>> = match submitter {
+                Some(thread) if file.is_ops::<SignalFd>() => {
+                    Some(thread.process().signal_head().clone())
+                }
+                _ => file.poll_head(),
+            };
+            let waiting = aio::record::Waiting {
+                file,
+                block,
+                data,
+                events,
+                signal: match eventfd {
+                    0 => None,
+                    number => Some(self.behind.eventfds.get(number)?),
+                },
+                owner,
+            };
+            let head = head.ok_or(wrong("a file that nobody can wait for"))?;
+            let poll = Poll::arrived(context, waiting, head);
+            push(&mut polls, poll.ok_or(wrong("a context that is gone"))?)
+                .map_err(|_| Why::NoMemory)?;
+        }
+        Ok(polls)
     }
 
     /// Has the epolls watch those of `files` that they did, another epoll among

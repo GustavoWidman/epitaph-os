@@ -41,6 +41,7 @@ use super::{
     Completion, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, NEXT_SERIAL,
 };
 use crate::{
+    aio,
     arch::{CurrentArch, Debug, Registers},
     cgroup::record::Making,
     eventfd,
@@ -57,6 +58,7 @@ use crate::{
     percpu::{self, CpuSet},
     pidfd::record::Targets,
     sched::{self, Task},
+    syscall::aio::Poll,
     terminal::job,
     vdso,
 };
@@ -82,6 +84,8 @@ pub struct Arrived {
     mapped: files::Mapped,
     /// What they map besides their own pages.
     pub objects: arrive::Objects,
+    /// Their contexts of `io_setup`, still without a request.
+    contexts: aio::record::Arrived,
 }
 
 /// Processes that everybody finds and whose threads do not run yet.
@@ -91,6 +95,8 @@ pub struct Entered {
     /// They run once they are woken.
     pub threads: Vec<Arc<Task>>,
     waiting: files::Waiting,
+    /// Requests of `io_submit`.
+    polls: Vec<Arc<Poll>>,
 }
 
 impl Arrived {
@@ -98,7 +104,7 @@ impl Arrived {
     /// they had among the `files`.
     pub fn enter(self, record: &Record, files: &mut places::Arrived) -> Result<Entered, Error> {
         self.publish(record, files)?;
-        self.open(record, files)?;
+        let polls = self.open(record, files)?;
         // Once the files on them are open, as one may keep others from that.
         self.terminals.go_on(record).map_err(|why| Error {
             part: "terminal",
@@ -109,6 +115,7 @@ impl Arrived {
             processes: self.processes,
             threads: self.threads,
             waiting: self.behind.into_waiting(),
+            polls,
         })
     }
 
@@ -132,8 +139,13 @@ impl Arrived {
         Ok(())
     }
 
-    /// Opens the files that they had open.
-    pub fn open(&self, record: &Record, files: &mut places::Arrived) -> Result<(), Error> {
+    /// Opens the files that they had open, and returns the requests that are to
+    /// wait for some of them.
+    pub fn open(
+        &self,
+        record: &Record,
+        files: &mut places::Arrived,
+    ) -> Result<Vec<Arc<Poll>>, Error> {
         let needs = files::Needs {
             record,
             terminals: &self.terminals,
@@ -144,6 +156,8 @@ impl Arrived {
             tables: &self.tables,
             namespaces: &self.namespaces,
             mapped: &self.mapped,
+            threads: &self.threads,
+            contexts: &self.contexts,
         };
         needs.open(files)
     }
@@ -176,11 +190,13 @@ impl Arrived {
 }
 
 impl Entered {
-    /// Has the timers of the processes and those behind their files go on as
-    /// `record` has them, and then the connections. An alarm that runs out wakes
-    /// a thread for its signal, so nothing that has to come before the programs
-    /// may be left to do.
+    /// Has the requests that wait for files go on, then the timers of the
+    /// processes and those behind their files as `record` has them, and then the
+    /// connections. An alarm that runs out wakes a thread for its signal, so
+    /// nothing that has to come before the programs may be left to do.
     pub fn set_timers(&self, record: &Record) {
+        // The timers may be what they wait for.
+        self.polls.iter().for_each(Poll::go_on);
         let all = || self.processes.iter().zip(&record.processes);
         // Those do not run out before a thread runs, which may set them anew.
         for (process, left) in all() {
@@ -286,7 +302,7 @@ pub fn all(
     let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
     let mut making = Making::default();
     let memory = memory(record, &mapped, among, own, &mut making);
-    let (spaces, objects) = memory.map_err(of("address space"))?;
+    let (spaces, objects, contexts) = memory.map_err(of("address space"))?;
     let handlers = Numbered::of(
         &record.handlers,
         |left| left.number,
@@ -345,6 +361,7 @@ pub fn all(
         namespaces: parts.namespaces,
         mapped,
         objects,
+        contexts,
     })
 }
 
@@ -364,7 +381,7 @@ fn memory(
     among: &mut places::Arrived,
     own: Own<'_>,
     making: &mut Making,
-) -> Made<(Numbered<Arc<Mm>>, arrive::Objects)> {
+) -> Made<(Numbered<Arc<Mm>>, arrive::Objects, aio::record::Arrived)> {
     let why = |errno| match errno {
         Errno::ENOMEM => Why::NoMemory,
         Errno::ENOENT => wrong("a file that is not there"),
@@ -386,6 +403,7 @@ fn memory(
     for process in &record.processes {
         groups.entry(process.space).or_insert(process.control_group);
     }
+    let mut contexts = BTreeMap::new();
     let make = |space: &parts::Space| {
         making.is_for(groups.get(&space.number).copied().unwrap_or(0));
         let made = arrive::space(record, space, &objects, &mut find, own).map_err(why)?;
@@ -394,11 +412,12 @@ fn memory(
         let core = core.ok_or(wrong("no such choice of who may see it"))?;
         mm.core.inherit(&core);
         mm.barriers().store(space.barriers, Ordering::Relaxed);
+        aio::record::arrive(record, space.number, &mm, &objects, &mut contexts)?;
         Ok(mm)
     };
     let spaces = Numbered::of(&record.spaces, |space| space.number, make)?;
     making.is_for(0);
-    Ok((spaces, objects))
+    Ok((spaces, objects, contexts))
 }
 
 /// All processes, without their threads.

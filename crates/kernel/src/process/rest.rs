@@ -23,7 +23,7 @@ use core::{
 
 use abi::Errno;
 
-use super::{following, signal, Life, Pid, Process, Restart, Thread};
+use super::{following, signal, work, Life, Pid, Process, Restart, Thread};
 use crate::{
     arch::UserFrame,
     kexec::memory::{make_room, push},
@@ -163,6 +163,8 @@ pub fn is_due(thread: &Thread) -> bool {
 /// that, and signals wait.
 pub fn stand(thread: &Thread, goes_on: GoesOn) {
     let process = thread.process();
+    // A disk may still write to its program, or needs it to say that it is done.
+    work::finish_transfers();
     let entry = Entry::new(thread.tid(), goes_on);
     let is_over = || {
         let ends = matches!(process.life(), Life::Exiting(_)) || signal::is_to_end(thread);
@@ -224,6 +226,8 @@ pub struct Freeze {
     began: Instant,
     /// [`List::changes`] once all were there.
     changes: u64,
+    /// The work of threads that have ended rests as well.
+    orphans: Option<work::Held>,
 }
 
 /// What a walk over all threads found.
@@ -254,6 +258,7 @@ impl Freeze {
         let mut freeze = Freeze {
             began: time::now(),
             changes: 0,
+            orphans: None,
         };
         let mut quiet = (0, freeze.began);
         loop {
@@ -265,6 +270,11 @@ impl Freeze {
             }
             if walk.missing == 0 && LIST.lock().changes == changes {
                 freeze.changes = changes;
+                freeze.orphans = work::hold_orphans(freeze.began + PATIENCE);
+                if freeze.orphans.is_none() {
+                    freeze.give_up(&"the work of a thread that has ended is not over");
+                    return Err(Errno::EBUSY);
+                }
                 return Ok(freeze);
             }
             if signal::is_killed(caller) {

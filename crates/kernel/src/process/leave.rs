@@ -28,6 +28,7 @@ use super::{
     trace, Mm, Pid, Process, SignalHandlers, Thread, NEXT_SERIAL,
 };
 use crate::{
+    aio,
     arch::{CurrentArch, Debug, Registers, UserFrame},
     cgroup, eventfd,
     fs::{
@@ -288,6 +289,8 @@ pub fn with_files(
     let (spaces, files) = add(&mut places, &mut record)?;
     let mut kept = Kept::default();
     let shown = Shown::by(&spaces, &files, &mut places, &mut record, &mut kept)?;
+    let ring = |ring: &_| shown.objects.ring(ring);
+    aio::record::leave(&spaces, &files, ring, &mut record)?;
     let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
@@ -459,8 +462,9 @@ fn space(
         barriers,
         // The pages and what maps them.
         space: _,
-        // The survey found none, or that it is the first one.
+        // The record has the contexts apart.
         aio: _,
+        // The survey found that it is the first one.
         owner: _,
         // What follows from the above.
         root: _,
