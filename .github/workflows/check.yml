@@ -318,20 +318,25 @@ jobs:
     timeout-minutes: 5
     outputs:
       xfstests: ${{ steps.paths.outputs.xfstests }}
+      mail: ${{ steps.paths.outputs.mail }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - name: Look for changes to filesystems and disks
+      - name: Look for changes to filesystems, disks and the service manager
         id: paths
         shell: bash
         run: |
-          xfstests=true
+          xfstests=true mail=true
           if [ '${{ github.event_name }}' = pull_request ]; then
             git diff --name-only HEAD^1 HEAD > /tmp/changed
             grep -E '^(crates/(ext4|vfs|kernel/src/(fs|block))/|userspace/tests/xfstests/|\.github/workflows/check\.yml$)' /tmp/changed || xfstests=false
+            # What stores the mail, what starts the servers, and they themselves.
+            [ $xfstests = true ] ||
+              grep -v '^nixos/server\.nix$' /tmp/changed |
+              grep -E '^(crates/(activation|dbus|service-script|unit)/|userspace/(epitaph|init|journal|tests/mail)/|(nixos/[^/]+|flake\.lock)$)' || mail=false
           fi
-          echo "xfstests=$xfstests" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "xfstests=$xfstests" "mail=$mail" >> "$GITHUB_OUTPUT"
 
   xfstests:
     name: xfstests on x86_64
@@ -362,6 +367,34 @@ jobs:
         with:
           cache: xfstests
 
+  mail:
+    name: Mail servers on x86_64
+    needs: changes
+    if: ${{ needs.changes.outputs.mail == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: mail
+      - name: Run the mail servers under Epitaph's service manager
+        timeout-minutes: 11
+        env:
+          EPITAPH_TIMEOUT_SCALE: "2"
+          EPITAPH_SHARED_HOST: "1"
+        run: cargo xtask test mail-epitaph --arch x86_64 --kernel epitaph --skip mail-epitaph::bench
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-mail
+          path: build/test-logs/
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save
+        with:
+          cache: mail
+
   # The checks the branch rules ask for, whatever jobs there are. Without
   # `always()` a failed job would skip them, and a skipped check counts as
   # passed.
@@ -377,7 +410,7 @@ jobs:
 
   qemu:
     name: qemu tests
-    needs: [boot, rust, translated-commands, changes, xfstests]
+    needs: [boot, rust, translated-commands, changes, xfstests, mail]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -385,8 +418,11 @@ jobs:
       - shell: bash
         run: |
           test '${{ needs.boot.result }} ${{ needs.rust.result }} ${{ needs.translated-commands.result }} ${{ needs.changes.result }}' = 'success success success success'
-          # It may be skipped only where nothing asks for it.
-          case '${{ needs.changes.outputs.xfstests }} ${{ needs.xfstests.result }}' in
-          'true success' | 'false skipped') ;;
-          *) exit 1 ;;
-          esac
+          # These may be skipped only where nothing asks for them.
+          for job in '${{ needs.changes.outputs.xfstests }} ${{ needs.xfstests.result }}' \
+            '${{ needs.changes.outputs.mail }} ${{ needs.mail.result }}'; do
+            case $job in
+            'true success' | 'false skipped') ;;
+            *) exit 1 ;;
+            esac
+          done
