@@ -1,10 +1,9 @@
 //! The frame around each object: a kind, a version and a length.
 
-use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    wire::{Field, Input, Output},
+    wire::{Field, Input, Output, Passing},
     Error, Why,
 };
 
@@ -143,7 +142,7 @@ pub struct Source<'a, I> {
     pieces: I,
     piece: &'a [u8],
     /// The part that was read last, if it is in more than one of them.
-    joined: Vec<u8>,
+    joined: Passing,
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]>> Source<'a, I> {
@@ -151,7 +150,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Source<'a, I> {
         Self {
             pieces,
             piece: &[],
-            joined: Vec::new(),
+            joined: Passing::default(),
         }
     }
 
@@ -175,24 +174,22 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Source<'a, I> {
             return Ok(taken);
         }
         self.joined.clear();
-        while self.joined.len() < len {
+        loop {
+            let read = self.joined.bytes().len();
+            if read == len {
+                return Ok(self.joined.bytes());
+            }
             if self.is_at_end() {
                 return Err(Why::CutOff);
             }
-            let count = self.piece.len().min(len - self.joined.len());
+            let count = self.piece.len().min(len - read);
             let (part, rest) = self.piece.split_at(count);
-            let read = self.joined.len();
-            if self.joined.capacity() - read < count {
-                // At most twice what is there, whatever the length says, and
-                // never more than that.
-                let more = read.max(count).min(len - read);
-                let room = self.joined.try_reserve_exact(more);
-                room.map_err(|_| Why::NoMemory)?;
-            }
-            self.joined.extend_from_slice(part);
+            // At most twice what is there, whatever the length says, and never
+            // more than that.
+            let more = read.max(count).min(len - read);
+            self.joined.add(part, more)?;
             self.piece = rest;
         }
-        Ok(&self.joined)
     }
 }
 
