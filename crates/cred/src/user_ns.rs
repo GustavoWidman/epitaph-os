@@ -123,6 +123,9 @@ fn give_back(ns: &UserNs, kind: NsKind, mut uid: u32, until: Option<&UserNs>) {
 pub struct WeakUserNs(Option<Weak<Nested>>);
 
 impl WeakUserNs {
+    /// One that nothing keeps any more.
+    pub const GONE: WeakUserNs = WeakUserNs(Some(Weak::new()));
+
     /// Whether it is `ns`.
     pub fn is(&self, ns: &UserNs) -> bool {
         match (&self.0, &ns.0) {

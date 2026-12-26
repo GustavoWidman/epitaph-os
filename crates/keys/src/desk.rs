@@ -893,7 +893,7 @@ impl Desk<'_> {
 }
 
 /// Puts a link to `key` in `ring`, whose owner has room for it.
-fn put(ring: &Key, key: &Arc<Key>) {
+pub(crate) fn put(ring: &Key, key: &Arc<Key>) {
     let replaced = {
         let mut body = ring.body.lock();
         let replaced = body.links.insert(key.index.clone(), key.clone());
