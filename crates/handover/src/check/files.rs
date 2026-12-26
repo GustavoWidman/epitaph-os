@@ -188,7 +188,7 @@ fn check_notice(record: &Record, notice: &Notice) -> Checked {
 }
 
 /// Whether the open file `number` has a place in a filesystem.
-fn is_node(record: &Record, number: u32) -> Checked {
+pub(super) fn is_node(record: &Record, number: u32) -> Checked {
     let file = find(&record.files, |at| at.number, number).ok_or(NO_FILE)?;
     match file.to {
         To::Node(_) | To::Written(_) => Ok(()),

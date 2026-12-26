@@ -21,6 +21,7 @@ use crate::{
 
 mod autofs;
 mod files;
+mod log;
 mod mounts;
 mod tmpfs;
 
@@ -66,6 +67,7 @@ impl Record {
             return Err(Why::Value("no first process").of("record"));
         }
         files::check(self)?;
+        log::check(self)?;
         autofs::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
@@ -94,6 +96,8 @@ impl Record {
             && self.mapped_files.is_empty()
             && self.autofs.is_empty()
             && self.autofs_files.is_empty()
+            && self.log.is_none()
+            && self.log_readers.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
