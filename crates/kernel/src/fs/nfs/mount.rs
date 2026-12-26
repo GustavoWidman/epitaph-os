@@ -6,7 +6,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{ops::Bound, time::Duration};
+use core::{
+    ops::Bound,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use abi::Errno;
 use cred::Cred;
@@ -73,6 +77,8 @@ pub struct Export {
     pub lost: WriteErrors,
     patience: Patience,
     known: SpinLock<Known>,
+    /// Counts the times that somebody asked for attributes.
+    asks: AtomicU64,
     clock: Clock,
 }
 
@@ -127,6 +133,7 @@ impl Export {
             lost: WriteErrors::default(),
             patience,
             known: SpinLock::new(Known::default()),
+            asks: AtomicU64::new(0),
             clock: Clock::new(),
         };
         let found = export.walk(path)?;
@@ -134,7 +141,8 @@ impl Export {
         export.agree(&found.0)?;
         export.patience.is_first = false;
         let export = Arc::new(export);
-        let root = export.node(&found)?;
+        let asked = export.next_ask();
+        let root = export.node(&found, asked)?;
         Ok((export, root))
     }
 
@@ -272,8 +280,15 @@ impl Export {
         *devs.entry(fsid).or_insert_with(next_dev)
     }
 
-    /// The node of a file that the server found.
-    pub fn node(self: &Arc<Self>, found: &Found) -> Result<Arc<Node>> {
+    /// The number of a question for attributes, for who is about to ask it. Of
+    /// two answers the one to the later question is the newer one, whichever
+    /// comes first.
+    pub fn next_ask(&self) -> u64 {
+        self.asks.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The node of a file that the server found, which was asked at `asked`.
+    pub fn node(self: &Arc<Self>, found: &Found, asked: u64) -> Result<Arc<Node>> {
         let (handle, attributes) = found;
         let find = |known: &Known| {
             let node = known.by_handle.get(handle.as_slice());
@@ -281,7 +296,7 @@ impl Export {
         };
         let known = find(&self.known.lock());
         if let Some(node) = known {
-            node.take(attributes);
+            node.take(attributes, asked);
             return Ok(node);
         }
         let number = {
@@ -289,7 +304,7 @@ impl Export {
             known.last += 1;
             known.last
         };
-        let node = Node::new(self, number, handle, attributes)?;
+        let node = Node::new(self, number, handle, attributes, asked)?;
         let key = handle.as_slice().to_vec();
         let mut known = self.known.lock();
         // Somebody else may have found it meanwhile.
