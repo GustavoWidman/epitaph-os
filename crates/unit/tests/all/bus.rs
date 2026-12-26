@@ -812,6 +812,7 @@ fn every_unit_needs_a_reload_once_a_call_changed_unit_files() {
 fn a_mount_that_only_the_table_knows_of_needs_no_reload() {
     let mut world = World::new(&[]);
     let mounted = unit::mount_table::Mounted {
+        number: (0, 1),
         place: "/run/made".into(),
         what: "none".into(),
         kind: "tmpfs".into(),

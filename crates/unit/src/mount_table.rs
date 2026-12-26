@@ -7,6 +7,9 @@ use std::mem;
 /// A mount in the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mounted {
+    /// The major and the minor number of the device. The major one is 0 for a
+    /// filesystem that is on no single disk.
+    pub number: (u32, u32),
     pub place: String,
     pub what: String,
     pub kind: String,
@@ -21,8 +24,7 @@ pub struct Changes {
     /// Whether `came` has all lines there are, whatever was known before.
     pub whole: bool,
     pub came: Vec<Mounted>,
-    /// The place of each.
-    pub gone: Vec<String>,
+    pub gone: Vec<Mounted>,
 }
 
 /// Up to this size a text keeps its memory however little it needs.
@@ -46,11 +48,10 @@ impl Table {
         self.spare.clear();
         read(&mut self.spare)?;
         let (gone, came) = differences(&self.text, &self.spare);
-        let gone = gone.into_iter().filter_map(mount);
         let changes = Changes {
             whole: false,
             came: came.into_iter().filter_map(mount).collect(),
-            gone: gone.map(|mounted| mounted.place).collect(),
+            gone: gone.into_iter().filter_map(mount).collect(),
         };
         mem::swap(&mut self.text, &mut self.spare);
         // A table that was long once does not cost its memory for good.
@@ -159,9 +160,12 @@ fn mount(line: &[u8]) -> Option<Mounted> {
 fn parse(line: &[u8]) -> Option<Mounted> {
     let line = String::from_utf8_lossy(line);
     let (mount, filesystem) = line.split_once(" - ")?;
-    let mut mount = mount.split(' ').skip(4);
+    let mut mount = mount.split(' ').skip(2);
+    let (major, minor) = mount.next()?.split_once(':')?;
+    let mut mount = mount.skip(1);
     let mut filesystem = filesystem.split(' ');
     Some(Mounted {
+        number: (major.parse().ok()?, minor.parse().ok()?),
         place: unescape(mount.next()?),
         options: mount.next()?.to_string(),
         kind: filesystem.next()?.to_string(),
@@ -201,8 +205,8 @@ mod tests {
         };
         let changes = table.update(read).unwrap();
         assert!(!changes.whole);
-        let came = changes.came.into_iter().map(|it| it.place).collect();
-        (came, changes.gone)
+        let places = |mounts: Vec<Mounted>| mounts.into_iter().map(|it| it.place).collect();
+        (places(changes.came), places(changes.gone))
     }
 
     fn many(ids: impl Iterator<Item = usize>) -> String {
@@ -300,6 +304,7 @@ mod tests {
         let came = table.update(read).unwrap().came;
         assert_eq!(came[0].place, "/a b\\\u{fffd}");
         assert_eq!(came[0].what, "a b");
+        assert_eq!(came[0].number, (0, 1));
     }
 
     #[test]
