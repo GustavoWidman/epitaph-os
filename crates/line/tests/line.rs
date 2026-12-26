@@ -108,6 +108,36 @@ fn a_member_goes_on_in_another_line() {
     assert_eq!(from.remove(places[5].as_ref()), Some(5));
 }
 
+/// Members go along with a line that is moved, and one that comes to where it
+/// was has none of them.
+#[test]
+fn members_stay_with_a_line_that_moves() {
+    let places = places(6);
+    let mut line = Line::new();
+    for (number, place) in places[..4].iter().enumerate() {
+        line.push(place.as_ref(), number);
+    }
+    let mut moved = std::mem::take(&mut line);
+    for left in &places {
+        assert_eq!(line.remove(left.as_ref()), None);
+    }
+    for (number, place) in places.iter().enumerate().skip(4) {
+        line.push(place.as_ref(), number);
+    }
+    // The first, one from the middle and the last.
+    for left in [0, 2, 3] {
+        assert_eq!(line.remove(places[left].as_ref()), None);
+        assert_eq!(moved.remove(places[left].as_ref()), Some(left));
+    }
+    assert_eq!((line.len(), moved.len()), (2, 1));
+    std::mem::swap(&mut line, &mut moved);
+    assert_eq!(line.remove(places[5].as_ref()), None);
+    assert!(line.iter().eq(&[1]));
+    assert!(moved.iter().eq(&[4, 5]));
+    // Nor does one that has had none say of a free place that it is there.
+    assert_eq!(Line::<usize>::new().remove(places[0].as_ref()), None);
+}
+
 #[test]
 fn the_places_of_a_line_that_ends_are_free() {
     let one = Arc::new(());
