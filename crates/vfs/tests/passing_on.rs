@@ -2,12 +2,15 @@
 //! woken for each event, and none sleeps on while there is what it waits for,
 //! whether others can use what they were woken for, give up or die.
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    Arc,
+use std::{
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
 };
 
-use vfs::{PollEvents, Watcher, Watchers};
+use vfs::{PollEvents, WatchPlace, Watcher, Watchers};
 
 /// Small deterministic pseudo-random numbers (xorshift).
 struct Random(u64);
@@ -61,6 +64,7 @@ enum Step {
 
 struct Waiter {
     task: Arc<Task>,
+    place: Pin<Box<WatchPlace>>,
     needs: usize,
     step: Step,
     interrupted: bool,
@@ -87,9 +91,11 @@ impl Pipe {
     fn come(&mut self, needs: usize) {
         let task = Arc::new(Task::default());
         let events = PollEvents::IN | PollEvents::SHARED;
-        self.watchers.add(task.clone(), events);
+        let place = Box::pin(WatchPlace::new());
+        self.watchers.add(place.as_ref(), task.clone(), events);
         self.waiters.push(Waiter {
             task,
+            place,
             needs,
             step: Step::Looks,
             interrupted: false,
@@ -114,7 +120,7 @@ impl Pipe {
                 waiter.task.woken.store(false, Relaxed);
                 match self.amount >= waiter.needs {
                     true => {
-                        self.watchers.remove(&watcher);
+                        drop(self.watchers.remove(waiter.place.as_ref()));
                         Step::Takes
                     }
                     false if self.amount > 0 => Step::PassesOn,
@@ -126,7 +132,7 @@ impl Pipe {
                 Step::FallsAsleep
             }
             Step::FallsAsleep if waiter.interrupted => {
-                self.watchers.remove(&watcher);
+                drop(self.watchers.remove(waiter.place.as_ref()));
                 self.wakes += waiter.task.wakes.load(Relaxed);
                 self.waiters.swap_remove(at);
                 return;
@@ -142,7 +148,7 @@ impl Pipe {
             // Somebody who did not wait may have come first.
             Step::Takes if self.amount < waiter.needs => {
                 let events = PollEvents::IN | PollEvents::SHARED;
-                self.watchers.add(watcher, events);
+                self.watchers.add(waiter.place.as_ref(), watcher, events);
                 Step::Looks
             }
             Step::Takes => {

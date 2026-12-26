@@ -75,6 +75,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
+    ("head_without_memory", head_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -608,6 +609,20 @@ fn sleep_without_memory() -> TestResult {
         result
     })?;
     join.wait(MANY_WAITERS + 1)
+}
+
+/// Nor does waiting for a file that many others watch as well.
+fn head_without_memory() -> TestResult {
+    let (head, is_open) = (Arc::new(Head::new()), Arc::new(AtomicBool::new(false)));
+    let (opened, opens) = (is_open.clone(), head.clone());
+    let open = move |work: &dyn Fn()| {
+        work();
+        opened.store(true, Ordering::Release);
+        opens.notify(PollEvents::IN);
+    };
+    let is_open = move || is_open.load(Ordering::Acquire).then_some(());
+    let wait = move || head.wait_kernel(PollEvents::IN, None, &is_open);
+    wait_without_memory(open, move || while wait().is_none() {})
 }
 
 /// The sampler of pressure looks at every group and tells of a stall while

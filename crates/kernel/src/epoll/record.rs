@@ -92,6 +92,7 @@ impl Epoll {
                 is_called: _,
                 placed: _,
                 stirred: _,
+                watch_place: _,
             } = &**interest;
             let look = Look::begin(interest.clone(), state);
             Some(Watched {

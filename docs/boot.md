@@ -200,6 +200,8 @@ How long programs stand still depends on the devices more than on the programs. 
 
 The last row is slow because the record names each page of each address space, and the next kernel fills 200 times the page tables for 1 GiB.
 
+Changed pages of files hardly add to that, as the kernel writes them out while the programs still run. With 1 GiB of them in one file, the last kernel held the programs for 2.4 to 5.3 ms in 9 starts, and for 1.8 to 4.3 ms in 9 with none, on x86_64 machines under KVM with 4 CPUs. A program that writes all the time leaves some for the end: beside one it was 67 to 539 ms.
+
 A program that has read part of a file such as `/proc/<pid>/smaps` reads the rest of the same text under the next kernel, so the last one makes that text while the programs stand still, and looks at every page of the process for it. On an x86_64 host under KVM, the longest of 3 rounds took 0.08 ms for a process with 4 MiB, 0.24 ms for 64 MiB and 0.63 ms for 256 MiB. That is about 2 µs for each MiB, at which rate a process with 50 GiB would hold everybody up for 0.1 s.
 
 The bytes that wait in pipes are copied into the record and out of it again. One process with 64 MiB in 64 pipes stood still for 5.8 s on that host, and for 1.7 s with nothing in pipes. These are medians of 5 starts each, which took from 3.9 to 10.1 s and from 1.2 to 2.8 s. On an Apple M6 under HVF it was 0.76 s and 0.26 s. The copies go to memory that the machine may not have used before, and a virtual machine gets such memory from its host only at the first store: for 400 MiB that took from 4.6 to 19.9 s on the x86_64 host.

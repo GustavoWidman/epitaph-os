@@ -10,6 +10,7 @@ use alloc::{
 };
 use core::{
     any::Any,
+    pin::Pin,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
@@ -25,7 +26,7 @@ use vfs::{
     notify::{self, Happened},
     Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata, NameLock,
     NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
-    Watcher, Xattrs, PAGE_SIZE,
+    WatchPlace, Watcher, Xattrs, PAGE_SIZE,
 };
 
 use super::{
@@ -795,12 +796,12 @@ impl Inode for Node {
 }
 
 impl PollHead for Node {
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        self.head.watch(watcher, events);
+    fn watch(&self, place: Pin<&WatchPlace>, watcher: Arc<dyn Watcher>, events: PollEvents) {
+        self.head.watch(place, watcher, events);
     }
 
-    fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
-        self.head.unwatch(watcher);
+    fn unwatch(&self, place: Pin<&WatchPlace>) {
+        self.head.unwatch(place);
     }
 }
 

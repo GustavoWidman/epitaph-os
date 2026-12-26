@@ -36,10 +36,10 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use core::{any::Any, fmt, ops::Bound, ptr};
+use core::{any::Any, fmt, ops::Bound, pin::Pin, ptr};
 
 use abi::{EpollEvent, EpollFlags, Errno};
-use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use self::{
     list::{Kind, Link, List},
@@ -262,6 +262,8 @@ struct Interest {
     ready: Link,
     /// On the list of the gate.
     called: Link,
+    /// Among the watchers of the head.
+    watch_place: WatchPlace,
     /// Whether it is in the gate. What takes it out looks at its file after
     /// clearing this, and so sees what was announced while it was set.
     is_called: AtomicBool,
@@ -312,6 +314,11 @@ impl Interest {
             .expect("an interest is alive while in use")
     }
 
+    fn watch_place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: an interest is made in its `Arc` and never leaves it.
+        unsafe { Pin::new_unchecked(&self.watch_place) }
+    }
+
     /// The events it waits for now, without the flags.
     fn wanted(&self) -> PollEvents {
         PollEvents(self.events.load(Ordering::Relaxed) & !PRIVATE)
@@ -337,7 +344,8 @@ impl Interest {
             true => PollEvents::SHARED,
             false => PollEvents(0),
         };
-        self.head.watch(self.watcher(), self.wanted() | shared);
+        self.head
+            .watch(self.watch_place(), self.watcher(), self.wanted() | shared);
     }
 
     /// It may be ready: puts it on the ready list unless it is there.
@@ -398,7 +406,7 @@ impl Watcher for Interest {
 
     fn released(self: Arc<Self>) {
         // No event puts it back on the list once the head has let go of it.
-        self.head.unwatch(&self.watcher());
+        self.head.unwatch(self.watch_place());
         if let Some(epoll) = self.epoll.upgrade() {
             epoll.forget(&self);
         }
@@ -540,6 +548,7 @@ impl Epoll {
             data: AtomicU64::new(event.data),
             ready: Link::default(),
             called: Link::default(),
+            watch_place: WatchPlace::new(),
             is_called: AtomicBool::new(false),
             placed: AtomicU64::new(0),
             stirred: AtomicU64::new(0),
@@ -576,9 +585,7 @@ impl Epoll {
         };
         // The head filters by what was asked at `ADD`; watch again for the
         // new events.
-        let watcher = interest.watcher();
-        interest.head.unwatch(&watcher);
-        interest.head.watch(watcher, interest.wanted());
+        interest.listen();
         self.check_now(&interest, file);
         Ok(())
     }
@@ -590,7 +597,7 @@ impl Epoll {
         };
         let watcher = interest.watcher();
         // First, so that no event puts it back on the list.
-        interest.head.unwatch(&watcher);
+        interest.head.unwatch(interest.watch_place());
         file.forget_release(&watcher);
         self.forget(&interest);
         Ok(())
@@ -912,7 +919,7 @@ impl FileOps for Epoll {
         let interests = core::mem::take(&mut self.state.lock().interest);
         for interest in interests.into_values() {
             let watcher = interest.watcher();
-            interest.head.unwatch(&watcher);
+            interest.head.unwatch(interest.watch_place());
             if let Some(file) = interest.file.upgrade() {
                 file.forget_release(&watcher);
             }
