@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks},
+    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks, INSTRUCTION_BYTES},
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
 };
@@ -105,6 +105,12 @@ const COSTS: Costs = Costs {
     key: 768,
     // Its place in a tree, whose nodes may be half empty.
     link: 96,
+    filter: 256,
+    // As it came and as it runs, in two lists that may be twice as long.
+    call_instruction: 2 * (INSTRUCTION_BYTES + bpf::Program::INSTRUCTION_SIZE) as u64,
+    // With its place among all of them.
+    limits: 192,
+    limit: 2 * size_of::<usize>() as u64,
     signal: 256,
     run: 2 * size_of::<Run>() as u64,
     // A node of the tree has 7 of them, and takes 224 bytes. Those above it

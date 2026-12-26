@@ -62,6 +62,7 @@ pub fn made(
         io_priority: _,
         io_context: _,
         semaphores: _,
+        limits: _,
         // The task has them.
         policy: _,
         priority: _,

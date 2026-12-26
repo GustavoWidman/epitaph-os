@@ -152,6 +152,7 @@ pub fn recorded(
             .map_or(Ok(0), |priority| numbers.priorities.number_of(priority))?,
         semaphores: undo.map_or(Ok(0), |undo| numbers.undos.number_of(&undo))?,
         has_no_new_privs: thread.no_new_privs(),
+        limits: 0,
         is_over_limit: over_nproc.load(Ordering::Relaxed),
         persona: persona.load(Ordering::Relaxed),
         login: [uid, session],
