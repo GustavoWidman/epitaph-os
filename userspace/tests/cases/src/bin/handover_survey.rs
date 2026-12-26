@@ -16,10 +16,11 @@ use std::time::Duration;
 use cases::{
     cputime::clock_of,
     fail,
+    groups::Group,
     ip_bpf::{instruction, load_for},
     namespaces::{
-        enter, mount, must, turns, umount, unshare, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-        CLONE_NEWUSER,
+        enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWNET, CLONE_NEWNS,
+        CLONE_NEWPID, CLONE_NEWUSER,
     },
     net::SOCK_STREAM,
     netlink::{self, RTM_NEWNEIGH},
@@ -602,19 +603,29 @@ fn look_at_written() {
     let gone = format!("/proc/{pid}/status, of a process that is gone");
     sees(own, &of_child, Some(&gone));
 
-    // One that goes back to where it was.
-    let pid = sys::spawn(|| {
-        let first = open("/proc/self/ns/net");
-        must(unshare(CLONE_NEWNET), "unshare");
-        let path = "/proc/sys/net/ipv4/ip_forward";
-        let setting = open(path);
-        let back = [first.as_raw_fd() as u64, CLONE_NEWNET];
-        must(call(Sys::setns, back), "setns");
-        let of_other = format!("{path}, of another network namespace");
-        sees(std::process::id(), &setting, Some(&of_other));
-        0
-    });
-    expect_success(pid, "with a setting of another network");
+    // Each goes back to where it was.
+    let controllers = Group::root().at("cgroup.controllers");
+    let places = [
+        (
+            CLONE_NEWNET,
+            "net",
+            "/proc/sys/net/ipv4/ip_forward",
+            "network",
+        ),
+        (CLONE_NEWCGROUP, "cgroup", &controllers, "cgroup"),
+    ];
+    for (kind, file, path, name) in places {
+        let pid = sys::spawn(|| {
+            let first = open(&format!("/proc/self/ns/{file}"));
+            must(unshare(kind), "unshare");
+            let setting = open(path);
+            must(call(Sys::setns, [first.as_raw_fd() as u64, kind]), "setns");
+            let of_other = format!("{path}, of another {name} namespace");
+            sees(std::process::id(), &setting, Some(&of_other));
+            0
+        });
+        expect_success(pid, &format!("with a file of another {name} namespace"));
+    }
 
     let (here, there) = turns();
     let pid = sys::spawn(|| {
