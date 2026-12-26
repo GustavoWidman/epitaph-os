@@ -12,10 +12,16 @@ pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {
     Ok(())
 }
 
-/// The `count` items there are.
-pub fn collect<T>(count: usize, items: impl Iterator<Item = T>) -> Result<Box<[T]>, Errno> {
+/// A list without items, and with room for `count`.
+pub fn list_of<T>(count: usize) -> Result<Vec<T>, Errno> {
     let mut list = Vec::new();
     list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+    Ok(list)
+}
+
+/// The `count` items there are.
+pub fn collect<T>(count: usize, items: impl Iterator<Item = T>) -> Result<Box<[T]>, Errno> {
+    let mut list = list_of(count)?;
     for item in items {
         push(&mut list, item)?;
     }
