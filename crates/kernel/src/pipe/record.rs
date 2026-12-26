@@ -13,8 +13,13 @@ use vfs::{AccessMode, OpenFile, SetAttr};
 
 use super::{add_pages, end, End, Pipe, Ring, LARGEST_SIZE, PIPE_PAGES};
 use crate::{
-    fs::nameless::kept_pipe_inode, kexec::programs::refused, mm::PAGE_SIZE, poll::Head,
-    process::Counted, sched::reschedule_if_needed, sync::IrqSpinLock,
+    fs::nameless::kept_pipe_inode,
+    kexec::{memory::list_of, programs::refused},
+    mm::PAGE_SIZE,
+    poll::Head,
+    process::Counted,
+    sched::reschedule_if_needed,
+    sync::IrqSpinLock,
 };
 
 /// How many ends to read from and to write to are open.
@@ -109,18 +114,18 @@ impl Pipe {
             return Err(refused(&"bytes on their way out of a pipe"));
         }
         let mut writer = Writer::new(waiting, Holder::pipe(number));
+        let mut copy = list_of(PAGE_SIZE)?;
         let mut done = 0;
         while done < left.waiting as usize {
-            {
-                // For a page at a time, as interrupts wait for the lock.
-                let ring = ring.lock();
-                let page = ring.page_from(done);
-                if page.is_empty() {
-                    return Err(Errno::EAGAIN);
-                }
-                writer.add(page).map_err(|_| Errno::ENOMEM)?;
-                done += page.len();
+            copy.clear();
+            // A page at a time, and what asks for memory after that, as
+            // interrupts wait for the lock.
+            copy.extend_from_slice(ring.lock().page_from(done));
+            if copy.is_empty() {
+                return Err(Errno::EAGAIN);
             }
+            writer.add(&copy).map_err(|_| Errno::ENOMEM)?;
+            done += copy.len();
             reschedule_if_needed();
         }
         Ok(left)
