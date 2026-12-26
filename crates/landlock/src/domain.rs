@@ -57,6 +57,12 @@ impl Domain {
         Ok(Domain(Arc::new(layers)))
     }
 
+    /// The rulesets, the outermost first. The last one tells the domain from
+    /// every other.
+    pub fn layers(&self) -> &[Arc<Ruleset>] {
+        &self.0
+    }
+
     /// Whether the domain limits what its threads do with files.
     pub fn handles_fs(&self) -> bool {
         self.0.iter().any(|layer| layer.handled.fs != Fs(0))

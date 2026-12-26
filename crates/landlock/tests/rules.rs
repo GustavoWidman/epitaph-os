@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use abi::Errno;
 use common::*;
-use landlock::{Domain, Fs, Handled, Net, Ruleset, Scope, MAX_LAYERS};
+use landlock::{Anchor, Domain, Fs, Handled, Net, Ruleset, Scope, MAX_LAYERS};
 
 const BIND: Net = Net::LANDLOCK_ACCESS_NET_BIND_TCP;
 const CONNECT: Net = Net::LANDLOCK_ACCESS_NET_CONNECT_TCP;
@@ -177,4 +177,78 @@ fn looking_into_another_takes_a_domain_around_it() {
     assert!(Domain::may_inspect(Some(&outer), Some(&inner)));
     assert!(!Domain::may_inspect(Some(&inner), Some(&outer)));
     assert!(!Domain::may_inspect(Some(&inner), Some(&sibling)));
+}
+
+/// Of a ruleset, whoever writes it down finds what it was made of.
+#[test]
+fn a_ruleset_says_what_is_in_it() {
+    let handled = Handled {
+        fs: READ | WRITE,
+        net: BIND | CONNECT,
+        scoped: SIGNAL,
+    };
+    let mut rules = Ruleset::new(handled, free).unwrap();
+    // One that cannot be reached any more says nothing.
+    struct Fallen;
+    impl Anchor for Fallen {
+        fn stands(&self) -> bool {
+            false
+        }
+    }
+    let gone = Arc::new(Fallen);
+    rules
+        .allow_beneath(object("/gone"), true, gone, READ)
+        .unwrap();
+    for number in 0..1000 {
+        let rights = [READ, WRITE][number % 2];
+        let path = format!("/{number}");
+        rules
+            .allow_beneath(object(&path), true, pin(), rights)
+            .unwrap();
+        rules.allow_port(number as u64, CONNECT).unwrap();
+    }
+    let found = rules.handled();
+    let numbers = [found.fs.0, found.net.0, found.scoped.0];
+    assert_eq!(numbers, [handled.fs.0, handled.net.0, handled.scoped.0]);
+    let of_kind = |rights| {
+        rules
+            .files()
+            .filter(|(_, own)| own.contains(rights))
+            .count()
+    };
+    assert_eq!(
+        [of_kind(READ), of_kind(WRITE), rules.files().count()],
+        [500, 500, 1000]
+    );
+    let ports: Vec<_> = rules.ports().map(|(port, own)| (port, own.0)).collect();
+    let wanted: Vec<_> = (0..1000).map(|port| (port, CONNECT.0)).collect();
+    assert_eq!(ports, wanted);
+}
+
+/// Domains that were made with a ruleset share its rules, until it gets
+/// another.
+#[test]
+fn layers_share_their_rules() {
+    let mut rules = ruleset(READ, &[("/a", READ)]);
+    let outer = Domain::enter(None, &rules).unwrap();
+    let inner = Domain::enter(Some(&outer), &rules).unwrap();
+    rules
+        .allow_beneath(object("/b"), true, pin(), READ)
+        .unwrap();
+    let other = Domain::enter(Some(&outer), &rules).unwrap();
+    let rules_of = |domain: &Domain| {
+        let layers = domain.layers().iter();
+        layers
+            .map(|layer| layer.address_of_rules())
+            .collect::<Vec<_>>()
+    };
+    let [first, second] = rules_of(&inner)[..] else {
+        panic!("it has two layers")
+    };
+    assert_eq!(rules_of(&outer), [first]);
+    assert_eq!(first, second);
+    assert_eq!(rules_of(&other)[0], first);
+    assert_ne!(rules_of(&other)[1], first);
+    assert!(Arc::ptr_eq(&outer.layers()[0], &inner.layers()[0]));
+    assert!(!Arc::ptr_eq(&inner.layers()[0], &inner.layers()[1]));
 }
