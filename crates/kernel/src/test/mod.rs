@@ -123,6 +123,7 @@ pub(crate) fn run() -> ! {
     }
     block::watchdog::settle();
     usb::beginning::wait();
+    intel::settle();
     let start = time::now().as_nanos();
     record(format_args!("suite ktest start"));
     RUNNING.store(true, Ordering::Release);
