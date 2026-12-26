@@ -29,12 +29,11 @@ use super::{
     connection::{Body, Connection},
     names::{Children, Names},
     open::View,
-    read::Sink,
     write::Fill,
 };
 use crate::{
     block::pages::Lookup,
-    fs::served::{Data, Served, Span, PAGE},
+    fs::served::{Data, Served, Sink, Span, Unsaved, PAGE},
     process, sched,
     sync::SpinLock,
     time,
@@ -248,10 +247,6 @@ impl Node {
             true => OWN,
             false => 0,
         }
-    }
-
-    pub fn size(&self) -> u64 {
-        self.state.lock().attr.size
     }
 
     /// Whether nothing of the file changed after change number `asked_at`.
@@ -793,6 +788,40 @@ impl Node {
     /// Forgets the names in the directory.
     pub fn forget_names(&self) {
         Node::bury(self.names.take_all());
+    }
+}
+
+impl Served for Node {
+    type Open = View;
+
+    fn contents(&self) -> Option<&Arc<Data>> {
+        self.data.as_ref()
+    }
+
+    fn data(&self) -> Result<&Arc<Data>> {
+        self.check()?;
+        match &self.data {
+            Some(data) => Ok(data),
+            None if self.is_dir() => Err(Errno::EISDIR),
+            None => Err(Errno::EINVAL),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.state.lock().attr.size
+    }
+
+    fn unsaved(&self) -> &Unsaved<Node> {
+        &self.connection.unsaved
+    }
+
+    fn lost_by_mount(&self) -> &WriteErrors {
+        &self.connection.lost
+    }
+
+    fn write_limit(&self) -> Option<usize> {
+        let session = self.connection.session_now()?;
+        Some(session.write_limit())
     }
 }
 
