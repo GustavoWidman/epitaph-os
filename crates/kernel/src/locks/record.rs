@@ -10,12 +10,12 @@ use vfs::{FdTable, FileUsage, Lock, LockKind, OpenFile, Span};
 use super::{
     description_released, key,
     leases::{break_leases, Lease},
-    Entry, FileLocks, Owner, Space, Table, FILES,
+    Entry, FileLocks, Owner, Space, FILES,
 };
 use crate::{
     fs,
     kexec::{
-        memory::{list_of, push},
+        memory::{gather, list_of, push},
         programs::refused,
     },
     process::leave::shared::Shared,
@@ -83,36 +83,55 @@ impl Leaving<'_> {
             state,
             changed: _,
         } = locks;
-        let mut state = state.lock();
-        state.leases.expire(locks);
-        let super::State {
-            whole,
-            records,
-            leases,
-        } = &*state;
-        for lease in leases.held() {
-            push(&mut record.leases, self.lease(lease)?)?;
+        state.lock().leases.expire(locks);
+        let (mut leases, mut outcome) = (Vec::new(), Ok(()));
+        gather(&mut leases, |take| {
+            for lease in state.lock().leases.held() {
+                match self.lease(lease) {
+                    Ok(lease) => take(&lease),
+                    Err(why) => outcome = Err(why),
+                }
+            }
+        })?;
+        outcome?;
+        for lease in leases {
+            push(&mut record.leases, lease)?;
         }
-        if whole.held.is_empty() && records.held.is_empty() {
+        let held = |is_whole| -> Result<Vec<Lock<Owner>>, Errno> {
+            let mut all = Vec::new();
+            gather(&mut all, |take| {
+                // Without `..`, as whoever adds a field has to see to it here.
+                let super::State {
+                    whole,
+                    records,
+                    leases: _,
+                } = &*state.lock();
+                let table = if is_whole { whole } else { records };
+                table.held.iter().for_each(|lock| take(&lock));
+            })?;
+            Ok(all)
+        };
+        let (whole, records) = (held(true)?, held(false)?);
+        if whole.is_empty() && records.is_empty() {
             return Ok(());
         }
         let at = self.open.partition_point(|&(own, _)| own < key);
         let file = self.open.get(at).filter(|(own, _)| *own == key);
         let &(_, file) = file.ok_or_else(|| refused(&"a lock on a file that nobody has open"))?;
-        self.add_table(whole, true, file, &mut record.locks)?;
-        self.add_table(records, false, file, &mut record.locks)
+        self.add_table(&whole, true, file, &mut record.locks)?;
+        self.add_table(&records, false, file, &mut record.locks)
     }
 
-    /// Adds the locks in `table`, which come by their owners.
+    /// Adds what is `held` of `file`, which comes by its owners.
     fn add_table(
         &self,
-        table: &Table,
+        held: &[Lock<Owner>],
         is_whole: bool,
         file: u32,
         all: &mut Vec<parts::Locks>,
     ) -> Result<(), Errno> {
         let mut last = None;
-        for lock in table.held.iter() {
+        for lock in held {
             let address = lock.owner.address;
             let is_new = last != Some(address);
             if is_new
