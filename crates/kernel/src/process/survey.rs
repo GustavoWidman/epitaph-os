@@ -15,7 +15,7 @@ use abi::Errno;
 use handover::parts::{Requests, Space};
 use vfs::{Cred, FdTable, OpenFile, Path};
 
-use super::{leave::files, seccomp::Mode, Controls, Life, Mm, Process, Thread};
+use super::{leave::files, Controls, Life, Mm, Process, Thread};
 use crate::{
     aio::{record::TOO_MANY, Contexts},
     block, dev,
@@ -273,10 +273,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         end: _,
     } = thread;
     lines.add_if(trace.is_attached(), "it is traced");
-    lines.add_if(
-        thread.seccomp_mode() != Mode::Disabled,
-        "seccomp filters its calls",
-    );
+    lines.add_if(thread.is_supervised(), "a supervisor answers for its calls");
     lines.add_if(thread.cred().domain.is_some(), "Landlock confines it");
     lines.add_if(!rings.is_empty(), "it uses io_uring");
     lines.add_if(thread.is_translated(), "it is of another architecture");

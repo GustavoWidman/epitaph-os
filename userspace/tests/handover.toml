@@ -66,7 +66,7 @@ refused = [
     "it uses io_uring",
     "it is of another architecture",
     "it chose how its CPU speculates",
-    "seccomp filters its calls",
+    "a supervisor answers for its calls",
     "Landlock confines it",
     "its terminal is not a serial line",
     "its cgroup namespace is a new one",

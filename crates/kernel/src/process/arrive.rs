@@ -24,7 +24,7 @@ use core::{
 use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
-    parts::{self, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
+    parts::{self, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -36,7 +36,7 @@ use super::{
     cputime::CpuClock,
     limits, rest,
     rseq::Registration,
-    signal, table, timers,
+    seccomp, signal, table, timers,
     usage::Usage,
     Completion, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, NEXT_SERIAL,
 };
@@ -290,6 +290,7 @@ struct Parts {
     behind: BTreeMap<Pid, Arc<Completion>>,
     namespaces: Arc<Namespaces>,
     keyrings: keys::record::Arrived,
+    limits: seccomp::record::Arrived,
 }
 
 /// All processes in `record`, whose files are among those that have come
@@ -356,6 +357,7 @@ pub fn all(
         keyrings: syscall::keys::ALL
             .arrive(&record.keys, &record.keyrings)
             .map_err(of("keyrings"))?,
+        limits: seccomp::record::Arrived::of(record).map_err(of(CallFilter::NAME))?,
     };
     let threads = threads(record, &processes, &mut parts, &mut making).map_err(of("thread"))?;
     drop(making);
@@ -620,6 +622,7 @@ fn one(
         let shared = shared.or_insert_with(|| Arc::new(priority.into()));
         thread.io_context.call_once(|| shared.clone());
     }
+    parts.limits.limit(&thread, left.limits)?;
     *thread.keyrings().lock() = parts.keyrings.take(left.tid);
     *thread.vfork.lock() = parts.behind.get(&left.tid).cloned();
     *thread.end.lock() = parts.targets.end_of(left.tid);

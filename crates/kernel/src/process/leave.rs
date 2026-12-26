@@ -24,6 +24,7 @@ use self::shared::Shared;
 use super::{
     following, pid,
     rest::{Freeze, GoesOn},
+    seccomp,
     timers::record::Sent,
     trace, Mm, Pid, Process, SignalHandlers, Thread, NEXT_SERIAL,
 };
@@ -154,6 +155,7 @@ struct Numbers {
     /// Those of the I/O of threads.
     priorities: Shared<AtomicU16>,
     undos: Shared<Undo>,
+    limits: seccomp::record::Leaving,
     /// The signals of timers.
     sent: Sent,
 }
@@ -196,6 +198,7 @@ impl Numbers {
                 threads().filter_map(|thread| thread.io_context.get().cloned()),
             )?,
             undos: Shared::of(threads().filter_map(Thread::live_undo))?,
+            limits: seccomp::record::Leaving::of(threads())?,
             sent,
         })
     }
@@ -354,6 +357,7 @@ fn add_numbered(
         };
         push(&mut record.places, own)?;
     }
+    numbers.limits.record(record)?;
     let mut keyrings = keys::record::Leaving::of(all.threads.len())?;
     for thread in all.threads.iter().filter_map(|leaving| leaving.task.user()) {
         keyrings.add(thread.tid(), &thread.keyrings().lock());

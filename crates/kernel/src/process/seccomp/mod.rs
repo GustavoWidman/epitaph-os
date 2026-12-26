@@ -3,6 +3,7 @@
 //! pass it on.
 
 mod listener;
+pub(super) mod record;
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -272,6 +273,12 @@ impl Thread {
 
     pub fn seccomp_filter_count(&self) -> usize {
         self.seccomp.filters().len()
+    }
+
+    /// Whether somebody may still answer for calls of the thread.
+    pub(super) fn is_supervised(&self) -> bool {
+        let filters = self.seccomp.filters();
+        filters.iter().any(|filter| filter.is_supervised())
     }
 
     /// Filter number `index` of the thread, the oldest being 0.
