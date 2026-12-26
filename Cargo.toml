@@ -36,6 +36,7 @@ members = [
   "crates/keys",
   "crates/klog",
   "crates/landlock",
+  "crates/line",
   "crates/loader",
   "crates/lock",
   "crates/mapper",
