@@ -1295,17 +1295,34 @@ fn sampler_waits() -> TestResult {
     if percpu::online().len() < 2 || !source::kept() {
         return Ok(());
     }
-    let first = percpu::this().id;
     let join = Join::new();
-    // The timer of a sampler that sleeps on the CPU of the test does not come
-    // while the watch is looked at.
-    psi::sample_on(CpuSet(percpu::online().0 & !only(first).0));
-    let tested = join
-        .spawn_on(only(first), || {
-            clock_waits()?;
-            trigger_waits()
-        })
-        .and_then(|_| join.wait(1));
+    let mut online = percpu::online().iter().map(only);
+    let (Some(one), Some(two)) = (online.next(), online.next()) else {
+        return Ok(());
+    };
+    // The test holds up its CPU around the sampler's tick, so the timer of a
+    // sampler that sleeps there comes late. So does that of one on an idle CPU,
+    // which waits for the lock of each other CPU before it halts. So the sampler
+    // shares its CPU with a thread that always has work, and yields to it.
+    let over = Arc::new(AtomicBool::new(false));
+    let (ends, tells) = (over.clone(), over.clone());
+    join.spawn_on(two, move || {
+        while !ends.load(Ordering::Acquire) {
+            sched::yield_now();
+        }
+        Ok(())
+    })?;
+    psi::sample_on(two);
+    let spawned = join.spawn_on(one, move || {
+        let tested = clock_waits();
+        tells.store(true, Ordering::Release);
+        tested?;
+        trigger_waits()
+    });
+    if spawned.is_err() {
+        over.store(true, Ordering::Release);
+    }
+    let tested = spawned.and_then(|_| join.wait(2));
     psi::sample_on(CpuSet::ALL);
     tested
 }
