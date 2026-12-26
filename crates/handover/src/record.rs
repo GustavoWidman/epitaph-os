@@ -4,17 +4,17 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, Clock, Credentials,
-        Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd, File, Frames, Gone, Group,
-        GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests, Interface,
-        InterfaceAddress, Interfaces, KernelFilesystem, Key, Keyrings, Lease, Locks, Log,
-        LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
-        MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor, NetlinkSocket,
-        Network, NextNumbers, Nexthop, Notices, Object, Owner, PacketFilter, PacketSocket, Payers,
-        Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route, RouteRule, Routing, Run,
-        Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket,
-        Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, UdpSocket, UnixSocket, Unread,
-        VariableFile, Waiting, Watches, X86Registers, READS,
+        Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, CallFilter,
+        CallLimits, Clock, Credentials, Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd,
+        File, Frames, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard,
+        Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Key, Keyrings, Lease,
+        Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem,
+        MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor,
+        NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object, Owner, PacketFilter,
+        PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route,
+        RouteRule, Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
+        UdpSocket, UnixSocket, Unread, VariableFile, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -103,6 +103,8 @@ pub struct Record {
     pub variable_files: Vec<VariableFile>,
     pub group_openings: Vec<GroupOpening>,
     pub processes: Vec<Process>,
+    pub call_filters: Vec<CallFilter>,
+    pub limits: Vec<CallLimits>,
     pub threads: Vec<Thread>,
     /// In the order of their serial numbers.
     pub keys: Vec<Key>,
@@ -216,6 +218,8 @@ impl Record {
             variable_files: Vec::new(),
             group_openings: Vec::new(),
             processes: Vec::new(),
+            call_filters: Vec::new(),
+            limits: Vec::new(),
             threads: Vec::new(),
             keys: Vec::new(),
             keyrings: Vec::new(),
@@ -320,6 +324,8 @@ impl Record {
         all(taker, &self.variable_files)?;
         all(taker, &self.group_openings)?;
         all(taker, &self.processes)?;
+        all(taker, &self.call_filters)?;
+        all(taker, &self.limits)?;
         all(taker, &self.threads)?;
         all(taker, &self.keys)?;
         all(taker, &self.keyrings)?;
@@ -520,6 +526,8 @@ pub(crate) struct Parts {
     variable_files: Vec<VariableFile>,
     group_openings: Vec<GroupOpening>,
     processes: Vec<Process>,
+    call_filters: Vec<CallFilter>,
+    limits: Vec<CallLimits>,
     threads: Vec<Thread>,
     keys: Vec<Key>,
     keyrings: Vec<Keyrings>,
@@ -608,6 +616,8 @@ impl Parts {
             VariableFile::KIND => push(&mut self.variable_files, found),
             GroupOpening::KIND => push(&mut self.group_openings, found),
             Process::KIND => push(&mut self.processes, found),
+            CallFilter::KIND => push(&mut self.call_filters, found),
+            CallLimits::KIND => push(&mut self.limits, found),
             Thread::KIND => push(&mut self.threads, found),
             Key::KIND => push(&mut self.keys, found),
             Keyrings::KIND => push(&mut self.keyrings, found),
@@ -715,6 +725,8 @@ impl Parts {
             variable_files: self.variable_files,
             group_openings: self.group_openings,
             processes: self.processes,
+            call_filters: self.call_filters,
+            limits: self.limits,
             threads: self.threads,
             keys: self.keys,
             keyrings: self.keyrings,

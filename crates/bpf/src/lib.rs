@@ -254,6 +254,9 @@ enum Op {
 pub struct Program(Vec<Op>);
 
 impl Program {
+    /// The memory that each instruction of a checked program takes, in bytes.
+    pub const INSTRUCTION_SIZE: usize = size_of::<Op>();
+
     /// Checks a program that looks at packets, as `SO_ATTACH_FILTER` does.
     /// Of Linux's loads of what is not in the packet it has those of
     /// [`Ancillary`] and refuses the others, so that a process learns that

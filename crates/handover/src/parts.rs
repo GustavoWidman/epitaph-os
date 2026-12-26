@@ -43,6 +43,7 @@ mod keys;
 mod log;
 mod mounts;
 mod requests;
+mod seccomp;
 mod tmpfs;
 
 pub use autofs::*;
@@ -53,6 +54,7 @@ pub use keys::*;
 pub use log::*;
 pub use mounts::*;
 pub use requests::*;
+pub use seccomp::*;
 pub use tmpfs::*;
 
 macro_rules! sections {
@@ -146,7 +148,9 @@ sections! {
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 1,
     9 Process "process" version 4,
-    10 Thread "thread" version 4 with the bytes of 3,
+    107 CallFilter "seccomp filter" version 1,
+    111 CallLimits "limits of calls" version 1,
+    10 Thread "thread" version 5,
     108 Key "key" version 1,
     109 Keyrings "keyrings" version 1,
     23 ProcessTimer "timer" version 1,
@@ -1007,6 +1011,8 @@ fields! {
         /// back their semaphore operations together, or 0.
         pub semaphores: u32,
         pub has_no_new_privs: bool,
+        /// Those of [`CallLimits`], or 0.
+        pub limits: u32,
         /// It took a user who has more processes than the limit, which its
         /// next `execve` answers for.
         pub is_over_limit: bool,

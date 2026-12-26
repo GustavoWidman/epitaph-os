@@ -2608,6 +2608,46 @@ fn of_thread(record: &mut Record) -> &mut ThreadKeyrings {
     }
 }
 
+#[test]
+fn limits_are_as_programs_set_them() {
+    let cases: [(&str, Damage); 9] = [
+        ("seccomp filter: numbers out of order", |record| {
+            record.call_filters.swap(0, 1)
+        }),
+        ("seccomp filter: no such length", |record| {
+            record.call_filters[0].program.0.clear()
+        }),
+        ("seccomp filter: no such length", |record| {
+            record.call_filters[0].program.0.push(0)
+        }),
+        ("seccomp filter: no such length", |record| {
+            record.call_filters[0].program.0 = vec![0; 4097 * INSTRUCTION_BYTES]
+        }),
+        ("limits of calls: numbers out of order", |record| {
+            record.limits[1].number = 1
+        }),
+        ("limits of calls: no such filter", |record| {
+            record.limits[2].limit = CallLimit::Filters(vec![1, 3])
+        }),
+        ("limits of calls: filters without any", |record| {
+            record.limits[2].limit = CallLimit::Filters(Vec::new())
+        }),
+        ("limits of calls: too many instructions", |record| {
+            record.limits[1].limit = CallLimit::Filters(vec![1; 6555])
+        }),
+        ("thread: no such limits", |record| {
+            record.threads[1].limits = 4
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // The last one of them counts for nothing but its instructions.
+    let mut record = sample::x86();
+    record.limits[1].limit = CallLimit::Filters(vec![1; 6554]);
+    assert_eq!(sample::check(&record), Ok(()));
+}
+
 /// Whoever prints a record does not print secrets.
 #[test]
 fn a_payload_is_not_shown() {

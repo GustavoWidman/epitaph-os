@@ -920,6 +920,7 @@ fn thread() -> Thread {
         io_context: 6,
         semaphores: 7,
         has_no_new_privs: true,
+        limits: 3,
         is_over_limit: false,
         persona: 0x4_0000,
         login: [1000, 3],
@@ -994,6 +995,35 @@ fn keyrings() -> Vec<Keyrings> {
             session: 5,
             default: 3,
         }),
+    ]
+}
+
+/// One that lets all calls through, and one that looks at their numbers first.
+fn call_filters() -> Vec<CallFilter> {
+    let load = [0x20, 0, 0, 0, 0, 0, 0, 0];
+    let allow = [0x06, 0, 0, 0, 0, 0, 0xff, 0x7f];
+    vec![
+        CallFilter {
+            number: 1,
+            knows: CallsOf::X86_64,
+            logs: false,
+            program: bytes(&allow),
+        },
+        CallFilter {
+            number: 2,
+            knows: CallsOf::Aarch64,
+            logs: true,
+            program: bytes(&[load, allow].concat()),
+        },
+    ]
+}
+
+fn limits() -> Vec<CallLimits> {
+    let limits = |number, limit| CallLimits { number, limit };
+    vec![
+        limits(1, CallLimit::Strict),
+        limits(2, CallLimit::Filters(vec![1])),
+        limits(3, CallLimit::Filters(vec![1, 2])),
     ]
 }
 
@@ -2127,6 +2157,8 @@ fn machine_and_program() -> Record {
             takes_stores: true,
         }],
         processes: processes(),
+        call_filters: call_filters(),
+        limits: limits(),
         threads: threads(),
         keys: keys(),
         keyrings: keyrings(),

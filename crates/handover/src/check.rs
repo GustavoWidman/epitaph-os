@@ -34,6 +34,7 @@ mod netfilter;
 mod raw;
 mod requests;
 mod routes;
+mod seccomp;
 mod tmpfs;
 mod udp;
 
@@ -99,6 +100,7 @@ impl Record {
         filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
+        seccomp::check(self)?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         keys::check(self)?;
         self.check_timers()?;
@@ -115,6 +117,8 @@ impl Record {
             && self.threads.is_empty()
             && self.keys.is_empty()
             && self.keyrings.is_empty()
+            && self.call_filters.is_empty()
+            && self.limits.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()
@@ -659,6 +663,7 @@ impl Record {
         exists(&self.places, |at| at.number, number, "no such places")?;
         let number = thread.descriptors;
         exists(&self.descriptors, |at| at.number, number, "no such table")?;
+        seccomp::check_thread(self, thread)?;
         let GoesOn::BehindChild(child) = thread.goes_on else {
             return Ok(());
         };

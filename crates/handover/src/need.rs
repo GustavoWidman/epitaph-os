@@ -6,8 +6,8 @@ use core::ops::Range;
 
 use crate::{
     parts::{
-        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, Contents, MemoryNode, NexthopWay, Object,
-        Owner, RouteWay, Run, RunMarks,
+        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, MemoryNode,
+        NexthopWay, Object, Owner, RouteWay, Run, RunMarks, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Record, PAGE_SIZE,
@@ -77,6 +77,12 @@ pub struct Costs {
     /// place in a keyring.
     pub key: u64,
     pub link: u64,
+    /// A filter of `seccomp`, each of its instructions, and the limits of
+    /// threads with each filter among them.
+    pub filter: u64,
+    pub call_instruction: u64,
+    pub limits: u64,
+    pub limit: u64,
     /// A signal that waits.
     pub signal: u64,
     /// Pages in a row of a file, or that several address spaces have.
@@ -328,6 +334,17 @@ impl Record {
             let bytes = key.description.0.len() + key.payload.0.len();
             costs.key + key.links.len() as u64 * costs.link + bytes as u64 * costs.byte
         });
+        let of_filters = self.call_filters.iter().map(|filter| {
+            let instructions = filter.program.0.len() / INSTRUCTION_BYTES;
+            costs.filter + instructions as u64 * costs.call_instruction
+        });
+        let of_limits = self.limits.iter().map(|limits| {
+            let filters = match &limits.limit {
+                CallLimit::Strict => 0,
+                CallLimit::Filters(filters) => filters.len(),
+            };
+            costs.limits + filters as u64 * costs.limit
+        });
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
@@ -358,6 +375,8 @@ impl Record {
             + watches as u64 * costs.watch
             + events.sum::<u64>()
             + of_keys.sum::<u64>()
+            + of_filters.sum::<u64>()
+            + of_limits.sum::<u64>()
             + unread.sum::<u64>() * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
@@ -491,6 +510,10 @@ impl Costs {
             group: 0,
             key: 0,
             link: 0,
+            filter: 0,
+            call_instruction: 0,
+            limits: 0,
+            limit: 0,
             signal: 0,
             run: 0,
             shared_page: 0,
@@ -604,6 +627,10 @@ mod tests {
         assert_eq!(more(&named), 30 + 11 + 36);
         assert_eq!(count(|costs| costs.key = 1), record.keys.len() as u64);
         assert_eq!(count(|costs| costs.link = 1), 3);
+        assert_eq!(count(|costs| costs.filter = 1), 2);
+        assert_eq!(count(|costs| costs.call_instruction = 1), 3);
+        assert_eq!(count(|costs| costs.limits = 1), 3);
+        assert_eq!(count(|costs| costs.limit = 1), 3);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
