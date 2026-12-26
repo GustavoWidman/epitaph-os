@@ -311,7 +311,7 @@ impl Programs {
         };
         handover.write(page.page(0));
         let [of_record, of_bitmap] = lists;
-        let mut programs = Self {
+        let programs = Self {
             holding,
             bitmap,
             others: [record, of_record, of_bitmap],
@@ -323,8 +323,8 @@ impl Programs {
     /// Reads it all as the next kernel will, and looks at the programs once
     /// more: whatever they have in place has to be among it.
     #[inline(never)]
-    fn check(&mut self, page: &Memory) -> Result<(), Errno> {
-        let own = &mut self.holding.record;
+    fn check(&self, page: &Memory) -> Result<(), Errno> {
+        let own = self.holding.record();
         let is_same = left::Left::at(mm::boot_info(), page.pieces()[0].phys)
             .and_then(|left| left.has(own))
             .map_err(errno_of)?;
@@ -335,7 +335,6 @@ impl Programs {
         if !self.marked().flatten().all(is_marked) {
             return Err(refused(&"a page of the record is not kept"));
         }
-        let own = self.holding.record();
         // No frame is there twice, or its mark would have failed.
         let take = &mut |frame| is_marked(frame);
         let checked = match own.processes.is_empty() {
