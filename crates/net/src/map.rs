@@ -148,6 +148,16 @@ impl<T> Map<T> {
         }
     }
 
+    /// One that has its array for so many values from the start, if there is
+    /// memory for that.
+    pub fn for_as_many(count: usize) -> Map<T> {
+        let mut map = Map::new();
+        if let Some(chains) = Chains::new(count.next_power_of_two().max(LEAST)) {
+            map.chains = chains;
+        }
+        map
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -308,7 +318,12 @@ impl<T> Map<T> {
     /// becomes the hash to go on with. A value that is there from the first
     /// page to the last is read once, whatever else comes and goes. Values with
     /// one hash come together and count as one.
-    pub fn page(&self, from: &mut u64, left: &mut usize, mut visit: impl FnMut(u64, &T)) -> bool {
+    pub fn page<'a>(
+        &'a self,
+        from: &mut u64,
+        left: &mut usize,
+        mut visit: impl FnMut(u64, &'a T),
+    ) -> bool {
         if self.chains.0.is_empty() {
             return true;
         }
