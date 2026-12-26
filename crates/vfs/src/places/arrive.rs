@@ -4,9 +4,9 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{mem::take, sync::atomic::Ordering};
 
-use cred::record::Arrived as UserNamespaces;
+use cred::{record::Arrived as UserNamespaces, UserNs};
 use handover::{
-    parts::{self, Made, MountedFilesystem, NamedFile, Place, INITIAL},
+    parts::{self, Kind, Made, MountedFilesystem, NamedFile, Place, INITIAL},
     Bytes, Record, Why,
 };
 
@@ -36,7 +36,9 @@ pub trait Files {
 /// them: one of the kernel's own may only be there once its programs are. What
 /// nobody took from here is gone with this.
 pub struct Arrived {
+    /// The first one, and the others in the order of their numbers.
     namespace: Arc<MountNs>,
+    others: Vec<(u32, Arc<MountNs>)>,
     names: Names,
     mounts: Vec<(u32, Arc<Mount>)>,
     let_go: Vec<Vec<u8>>,
@@ -56,13 +58,19 @@ impl Arrived {
         let next = next.ok_or(Why::Value("no mounts"))?;
         mount::NEXT_ID.fetch_max(next.mount, Ordering::Relaxed);
         propagation::NEXT_GROUP.fetch_max(next.group, Ordering::Relaxed);
+        let mut owners = room(record.mounted_filesystems.len())?;
+        for part in &record.mounted_filesystems {
+            owners.push(users.get(part.owner)?);
+        }
         let mut names = Names {
+            owners,
             mounted: with_nothing(take(&mut record.mounted_filesystems))?,
             files: with_nothing(take(&mut record.named_files))?,
         };
         let parts = take(&mut record.mounts);
         let mut mounts = room(parts.len())?;
-        let mut tree = room(parts.len())?;
+        // By the number of their namespace.
+        let mut trees: BTreeMap<u32, Vec<Arc<Mount>>> = BTreeMap::new();
         let mut groups = BTreeMap::new();
         // Those whose place is gone, and all that are on one of them.
         let mut out = Vec::new();
@@ -79,7 +87,10 @@ impl Arrived {
             mounts.push((part.number, mount.clone()));
             if is_gone || part.place.as_ref().is_some_and(is_on_one) {
                 propagation::push(&mut out, part.number).map_err(no_memory)?;
-                let place = place.filter(|_| is_gone).zip(tree.first());
+                let tree = part.tree.and_then(|tree| trees.get(&tree));
+                let place = place
+                    .filter(|_| is_gone)
+                    .zip(tree.and_then(|tree| tree.first()));
                 if let Some((place, bottom)) = place {
                     let name = place.name_from(&root_of(bottom));
                     propagation::push(&mut let_go, name).map_err(no_memory)?;
@@ -93,13 +104,25 @@ impl Arrived {
                 mount.put(place);
             }
             relate(&mount, part, &mut groups);
-            if part.is_in_tree {
-                tree.push(mount);
+            if let Some(tree) = part.tree {
+                propagation::push(trees.entry(tree).or_default(), mount).map_err(no_memory)?;
+            }
+        }
+        let tree = |number| trees.get(&number).map_or(&[][..], |tree| tree);
+        let namespace = MountNs::arrived(tree(INITIAL)).map_err(no_memory)?;
+        let mut others = Vec::new();
+        for left in &record.namespaces {
+            if left.kind == Kind::Mounts {
+                let owner = users.get(left.owner)?;
+                let own = namespace.next_arrived(left.inode, owner, left.maker, tree(left.number));
+                let own = (left.number, own.map_err(no_memory)?);
+                propagation::push(&mut others, own).map_err(no_memory)?;
             }
         }
         Ok(Arrived {
             let_go,
-            namespace: MountNs::arrived(&tree).map_err(no_memory)?,
+            namespace,
+            others,
             names,
             mounts,
         })
@@ -107,6 +130,15 @@ impl Arrived {
 
     pub fn namespace(&self) -> &Arc<MountNs> {
         &self.namespace
+    }
+
+    /// The one with this number in the record.
+    pub fn with_number(&self, number: u32) -> Option<&Arc<MountNs>> {
+        if number == INITIAL {
+            return Some(&self.namespace);
+        }
+        let at = self.others.binary_search_by_key(&number, |(own, _)| *own);
+        Some(&self.others[at.ok()?].1)
     }
 
     /// The filesystem with this number in the record as it is mounted, if it is.
@@ -142,6 +174,8 @@ impl Arrived {
 /// The numbers of all rise.
 struct Names {
     mounted: Vec<(MountedFilesystem, Option<Arc<Mounted>>)>,
+    /// The user namespace of each of those.
+    owners: Vec<UserNs>,
     files: Vec<(NamedFile, Option<Arc<Dentry>>)>,
 }
 
@@ -171,6 +205,7 @@ impl Names {
                 let with = NewMount {
                     source: part.source.take().map(|Bytes(source)| source),
                     read_only: part.is_read_only,
+                    owner: self.owners[place].clone(),
                     ..NewMount::default()
                 };
                 let (mounted, _) = Mounted::new(fs.ok_or(Why::Value(NO_FILESYSTEM))?, with);

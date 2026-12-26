@@ -8,7 +8,7 @@ use core::ops::{Deref, RangeInclusive};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use cred::{Capability, Cred, NsCount, UserNs};
+use cred::{Capability, Cred, NsCount, NsKind, UserNs};
 use lock::Mutex;
 use spin::Once;
 
@@ -50,7 +50,7 @@ pub struct MountNs {
     /// Whether somebody ends it who happened to change a tree, and may be
     /// looking at mounts.
     is_left: bool,
-    _counted: Option<NsCount>,
+    counted: Option<NsCount>,
 }
 
 /// The first namespace and those made from it.
@@ -224,7 +224,7 @@ impl MountNs {
             changes: AtomicU64::new(0),
             family: family.clone(),
             is_left: false,
-            _counted: counted,
+            counted,
         });
         let mut all = family.0.lock();
         all.retain(|one| one.strong_count() != 0);
@@ -262,6 +262,21 @@ impl MountNs {
         self.settle(tree, &mut Stock::default())?;
         self.changes.store(0, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The same of one that was made after this one and all that came back so
+    /// far. It counts for the user `maker` of `owner`, whatever the limits are.
+    pub(crate) fn next_arrived(
+        &self,
+        inode: u64,
+        owner: UserNs,
+        maker: u32,
+        tree: &[Arc<Mount>],
+    ) -> Result<Arc<MountNs>> {
+        let counted = owner.count_on(NsKind::Mount, maker).named(inode);
+        let ns = MountNs::new(&self.family, inode, owner, Some(counted));
+        ns.settle_again(tree)?;
+        Ok(ns)
     }
 
     /// The mount that has no other below it.
@@ -318,6 +333,20 @@ impl MountNs {
 
     pub fn inode(&self) -> u64 {
         self.inode
+    }
+
+    /// Those made later have higher ones.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub fn is_initial(&self) -> bool {
+        self.inode == INITIAL_INODE
+    }
+
+    /// The user of the owner for whom it counts.
+    pub fn maker(&self) -> u32 {
+        self.counted.as_ref().map_or(0, NsCount::uid)
     }
 
     /// The user namespace that owns it: a capability over that one is one

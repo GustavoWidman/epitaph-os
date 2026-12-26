@@ -1663,6 +1663,7 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
     let of = |number, filesystem, source: Option<&[u8]>| MountedFilesystem {
         number,
         filesystem,
+        owner: u32::from(number == 3),
         source: source.map(bytes),
         is_read_only: number == 1,
         has_strays: number == 3,
@@ -1711,16 +1712,21 @@ fn named_files() -> Vec<NamedFile> {
     ]
 }
 
-/// A tree of three, and one that is out of it.
+/// A tree of three, one that is out of it, and the tree of another namespace.
 fn mounts() -> Vec<Mount> {
     let on = |mount, file| Some(Place { mount, file });
     let mount = |number, mounted, root, place| Mount {
         number,
-        id: 20 + u64::from(number),
+        // Those of the second tree are older.
+        id: u64::from(number) + if number < 5 { 20 } else { 2 },
         mounted,
         root,
         place,
-        is_in_tree: number < 4,
+        tree: match number {
+            4 => None,
+            5.. => Some(2),
+            _ => Some(INITIAL),
+        },
         flags: 0x1006,
         kept_flags: 6,
         is_locked: number == 3,
@@ -1746,6 +1752,11 @@ fn mounts() -> Vec<Mount> {
             ..mount(3, 1, 7, on(1, 3))
         },
         mount(4, 1, 5, None),
+        mount(5, 2, 1, None),
+        Mount {
+            master: 6,
+            ..mount(6, 1, 6, on(5, 2))
+        },
     ]
 }
 
@@ -2067,24 +2078,35 @@ fn machine_and_program() -> Record {
             inode: group_inode(0o600),
         }],
         user_namespaces: user_namespaces(),
-        namespaces: vec![Namespace {
-            number: 1,
-            inode: 0xf000_00c9,
-            owner: 1,
-            maker: 1000,
-            kind: Kind::Names(Names {
-                host: bytes(b"crypt"),
-                domain: bytes(b"example.org"),
-            }),
-        }],
+        namespaces: vec![
+            Namespace {
+                number: 1,
+                inode: 0xf000_00c9,
+                owner: 1,
+                maker: 1000,
+                kind: Kind::Names(Names {
+                    host: bytes(b"crypt"),
+                    domain: bytes(b"example.org"),
+                }),
+            },
+            Namespace {
+                number: 2,
+                inode: 0xf000_00ca,
+                owner: 2,
+                maker: 1000,
+                kind: Kind::Mounts,
+            },
+        ],
         views: vec![
             View {
                 number: 1,
                 names: 1,
+                mounts: INITIAL,
             },
             View {
                 number: 2,
                 names: INITIAL,
+                mounts: 2,
             },
         ],
         network: Some(Network {

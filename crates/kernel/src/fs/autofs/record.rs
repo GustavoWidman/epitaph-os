@@ -313,8 +313,11 @@ impl Autofs {
             return Some("an autofs of another user namespace");
         }
         let daemon = own.now.lock().daemon.clone()?;
-        let is_gone = daemon.mounts.strong_count() == 0;
-        is_gone.then_some("an autofs of a mount namespace that is gone")
+        match daemon.mounts.upgrade() {
+            None => Some("an autofs of a mount namespace that is gone"),
+            Some(mounts) if mounts.is_initial() => None,
+            Some(_) => Some("an autofs of another mount namespace"),
+        }
     }
 
     /// The options that it goes on with. Others are of its daemon, or are what

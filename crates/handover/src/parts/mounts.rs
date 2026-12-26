@@ -40,6 +40,8 @@ fields! {
         pub number: u32,
         /// Another one may have it too, as each `mount` of `devtmpfs` does.
         pub filesystem: u32,
+        /// The user namespace that it was mounted in.
+        pub owner: u32,
         /// The first field of `/proc/mounts`, if `mount` was given one.
         pub source: Option<Bytes>,
         /// Nothing changes through any mount.
@@ -95,7 +97,8 @@ fields! {
         /// Nothing for the one at the bottom, and for one that is in no tree
         /// any more and that a program still uses.
         pub place: Option<Place>,
-        pub is_in_tree: bool,
+        /// The mount namespace whose tree it is in, if it is in one.
+        pub tree: Option<u32>,
         /// `MNT_*` as `statfs` shows them, and those that stay whatever
         /// `mount` says.
         pub flags: u32,

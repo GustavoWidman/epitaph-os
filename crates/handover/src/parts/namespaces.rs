@@ -54,6 +54,7 @@ fields! {
     pub struct View {
         pub number: u32,
         pub names: u32,
+        pub mounts: u32,
     }
 
     /// `sethostname` and `setdomainname`.
@@ -74,5 +75,8 @@ choices! {
     pub enum Kind {
         /// One of `CLONE_NEWUTS`.
         1 => Names(Names),
+        /// One of `CLONE_NEWNS`, which comes after all that are older. Its mounts
+        /// name it.
+        2 => Mounts,
     }
 }

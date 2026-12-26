@@ -117,8 +117,8 @@ impl Record {
         self.check_frames(around.take)
     }
 
-    /// The same for a record of filesystems alone. `take` is as in
-    /// [`Surroundings`].
+    /// The same for a record of filesystems alone, with the user namespaces that
+    /// those were mounted in. `take` is as in [`Surroundings`].
     pub fn check_without_programs(&self, take: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
         let has_none = self.processes.is_empty()
             && self.threads.is_empty()
@@ -182,7 +182,7 @@ impl Record {
         self.check_clock()?;
         interfaces::check(self)?;
         routes::check(self)?;
-        // A mount may show its files with the owners of one.
+        // Filesystems were mounted in one, and mounts show files with its owners.
         namespaces::check(self)?;
         self.check_order_of_runs()?;
         each(&self.runs, |runs| self.check_runs(runs))?;

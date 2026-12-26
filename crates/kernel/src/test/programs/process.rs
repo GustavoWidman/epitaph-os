@@ -1248,10 +1248,10 @@ fn add_family(record: &mut Record) -> TestResult {
 }
 
 /// Has all be in a user namespace within another one, and the last view have names
-/// that belong to the outer one.
+/// that belong to the outer one and a tree of mounts of the inner one.
 fn add_namespaces(record: &mut Record) {
     let first = record.machine.next_namespace;
-    record.machine.next_namespace += 3;
+    record.machine.next_namespace += 4;
     let extent = Extent {
         inside: 0,
         outside: 100_000,
@@ -1287,18 +1287,46 @@ fn add_namespaces(record: &mut Record) {
     };
     record.user_namespaces = vec![outer, inner];
     record.credentials[0].user_namespace = 2;
-    record.namespaces = vec![Namespace {
-        number: 1,
-        inode: first + 1,
-        owner: 1,
+    let names = Names {
+        host: Bytes(b"crypt".to_vec()),
+        domain: Bytes(Vec::new()),
+    };
+    let kinds = [(1, Kind::Names(names)), (2, Kind::Mounts)].into_iter();
+    let namespaces = kinds.map(|(number, kind)| Namespace {
+        number,
+        inode: first + 1 + 2 * u64::from(number / 2),
+        owner: number,
         maker: 100_004,
-        kind: Kind::Names(Names {
-            host: Bytes(b"crypt".to_vec()),
-            domain: Bytes(Vec::new()),
-        }),
-    }];
-    let number = record.views[0].number + 1;
-    record.views.push(View { number, names: 1 });
+        kind,
+    });
+    record.namespaces = namespaces.collect();
+    record.views.push(View {
+        number: record.views[0].number + 1,
+        names: 1,
+        mounts: 2,
+    });
+    add_tree(record, 2);
+}
+
+/// Adds the lowest two mounts of the first tree once more, as those of the
+/// namespace `tree`.
+fn add_tree(record: &mut Record, tree: u32) {
+    let last = record.mounts.iter().rposition(|mount| mount.tree.is_some());
+    let place = last.map_or(0, |last| last + 1);
+    let next = record.next_numbers.as_mut().expect("a tree");
+    let mut copies: Vec<_> = record.mounts[..2].to_vec();
+    for (mount, number) in copies.iter_mut().zip(place as u32 + 1..) {
+        mount.number = number;
+        mount.id = next.mount;
+        next.mount += 1;
+        mount.tree = Some(tree);
+        mount.is_locked = true;
+        if let Some(below) = &mut mount.place {
+            below.mount = place as u32 + 1;
+        }
+    }
+    assert_eq!(place, record.mounts.len(), "one that is in no tree");
+    record.mounts.append(&mut copies);
 }
 
 /// Processes made from a record leave the same record: parents and children in

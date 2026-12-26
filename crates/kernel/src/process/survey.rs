@@ -8,12 +8,12 @@
 //! compile until it stands with those that the record has, with those that
 //! get a line, or with those that the next kernel makes anew.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Display, iter, mem};
 
 use abi::Errno;
 use handover::parts::{Requests, Space};
-use vfs::{Cred, FdTable, OpenFile, Path};
+use vfs::{Cred, FdTable, MountNs, OpenFile, Path};
 
 use super::{leave::files, Controls, Life, Mm, Process, Thread};
 use crate::{
@@ -75,6 +75,7 @@ pub fn report() -> Result<String, Errno> {
             look_at_memory(thread, &mut seen, &mut lines);
             if let Some(namespaces) = thread.live_namespaces() {
                 look_at_places(&process, thread, &namespaces, &mut lines);
+                look_at_mounts(&namespaces.mounts, &mut seen, &mut lines);
                 if !mem::replace(&mut has_machine, true) {
                     look_at_machine(&namespaces, &mut lines);
                 }
@@ -103,6 +104,8 @@ struct Seen {
     reached: unix::record::Seen,
     files: Option<Arc<FdTable>>,
     memory: Option<Arc<Mm>>,
+    /// The serial numbers of mount namespaces.
+    trees: BTreeSet<u64>,
 }
 
 /// Whether `last` is another one than `this`, which takes its place.
@@ -293,7 +296,7 @@ fn look_at_places(
     let cred = thread.cred();
     for (index, name) in LINKS.iter().enumerate() {
         let goes_on = match namespaces.link(index, process, &cred) {
-            Namespace::User(_) | Namespace::Uts(_) => true,
+            Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) => true,
             other => other.is_initial(),
         };
         lines.add_if(!goes_on, &format!("its {name} namespace is a new one"));
@@ -312,7 +315,6 @@ fn look_at_places(
 }
 
 fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
-    look_at_mounts(namespaces, lines);
     look_at_ipc(namespaces, lines);
     look_at_network(lines);
     match bpf::record::maps_too_large() {
@@ -323,11 +325,15 @@ fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
     }
 }
 
-/// Those that the next kernel cannot make again.
-fn look_at_mounts(namespaces: &Namespaces, lines: &mut Lines<'_>) {
-    let top = &namespaces.mounts.root();
+/// Those of a namespace that the next kernel cannot make again, with the first
+/// thread that is in it.
+fn look_at_mounts(mounts: &Arc<MountNs>, seen: &mut Seen, lines: &mut Lines<'_>) {
+    if !seen.trees.insert(mounts.serial()) {
+        return;
+    }
+    let top = &mounts.root();
     let mut others = Vec::new();
-    namespaces.mounts.visit_roots(|path| {
+    mounts.visit_roots(|path| {
         if let Some(why) = fs::places::in_the_way(path) {
             others.push((path.name_from(top), path.filesystem_name(), why));
         }
