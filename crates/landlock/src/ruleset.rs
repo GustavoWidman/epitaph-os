@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use core::any::Any;
 
 use abi::Errno;
 
@@ -8,9 +9,9 @@ use crate::{
 };
 
 /// Every right that exists.
-pub(crate) const FS_RIGHTS: Fs = Fs((Fs::LANDLOCK_ACCESS_FS_RESOLVE_UNIX.0 << 1) - 1);
-const NET_RIGHTS: Net = Net((Net::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP.0 << 1) - 1);
-const SCOPES: Scope = Scope((Scope::LANDLOCK_SCOPE_SIGNAL.0 << 1) - 1);
+pub const FS_RIGHTS: Fs = Fs((Fs::LANDLOCK_ACCESS_FS_RESOLVE_UNIX.0 << 1) - 1);
+pub const NET_RIGHTS: Net = Net((Net::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP.0 << 1) - 1);
+pub const SCOPES: Scope = Scope((Scope::LANDLOCK_SCOPE_SIGNAL.0 << 1) - 1);
 
 /// The rights that say something about a file that is no directory.
 pub const FILE_RIGHTS: Fs = Fs(Fs::LANDLOCK_ACCESS_FS_EXECUTE.0
@@ -30,7 +31,7 @@ pub struct Handled {
 }
 
 /// Keeps the file that an [`Object`] names, so that no other gets the name.
-pub trait Anchor: Send + Sync {
+pub trait Anchor: Any + Send + Sync {
     /// Whether the file can still be reached. A rule on one that cannot says
     /// nothing any more, whatever goes by its name.
     fn stands(&self) -> bool;
@@ -156,6 +157,30 @@ impl Ruleset {
             });
         }
         Ok(Arc::get_mut(&mut self.rules).expect("the rules are this ruleset's alone"))
+    }
+
+    pub fn handled(&self) -> Handled {
+        self.handled
+    }
+
+    /// The same for two that have the same rules in the same memory.
+    pub fn address_of_rules(&self) -> usize {
+        Arc::as_ptr(&self.rules).addr()
+    }
+
+    /// What is allowed on each file that can still be reached.
+    pub fn files(&self) -> impl Iterator<Item = (&Pin, Fs)> {
+        let all = self.rules.files.entries();
+        let all = all.map(|(_, own)| (&own.pin, own.allowed));
+        all.filter(|(pin, _)| pin.stands())
+    }
+
+    /// What is allowed on each port.
+    pub fn ports(&self) -> impl Iterator<Item = (u16, Net)> + '_ {
+        self.rules
+            .ports
+            .entries()
+            .map(|&(port, allowed)| (port, allowed))
     }
 
     /// What the rule on `object` itself allows.

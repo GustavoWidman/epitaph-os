@@ -42,6 +42,11 @@ impl<K: Copy + Ord, V: Clone> Table<K, V> {
         Some(&page[place].1)
     }
 
+    /// All, in the order of their keys.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &(K, V)> {
+        self.0.iter().flat_map(|page| page.iter())
+    }
+
     /// The value of `key`, for which it gets `new` if it has none.
     pub(crate) fn entry(&mut self, key: K, new: V, charge: Charge) -> Result<&mut V> {
         let (mut at, mut found) = match self.0.is_empty() {
