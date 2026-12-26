@@ -174,13 +174,24 @@ fn written_through() {
 /// With one, writes wait in memory and reach the server together, no later
 /// than `fsync` returns.
 fn written_back() {
-    let server = server(flags::WRITEBACK_CACHE, 0, &noise(10_000));
-    let mut file = open(&server);
     let mut want = noise(10_000);
-    for i in 0..1000usize {
-        let bytes = [i as u8; 7];
-        must(file.write_all(&bytes), "a write");
-        want[i * 7..][..7].copy_from_slice(&bytes);
+    let mut change = || {
+        let server = server(flags::WRITEBACK_CACHE, 0, &noise(10_000));
+        let mut file = open(&server);
+        for i in 0..1000usize {
+            let bytes = [i as u8; 7];
+            must(file.write_all(&bytes), "a write");
+            want[i * 7..][..7].copy_from_slice(&bytes);
+        }
+        (server, file)
+    };
+    let (mut server, mut file) = change();
+    // All mounts write what is old at the same time, and what another one
+    // changed before may be so old just now. Not again for five seconds then.
+    if server.count(Opcode::Write) != 0 {
+        drop(file);
+        server.end();
+        (server, file) = change();
     }
     expect(server.count(Opcode::Write), 0, "writes before anyone waits");
     must(file.sync_all(), "fsync");
