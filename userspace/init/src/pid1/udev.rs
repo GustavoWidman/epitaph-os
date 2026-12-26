@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use unit::manager::Event;
+use unit::manager::{Disk, Event};
 use unit::udev::{target, Records};
 
 pub const DATA: &str = "/run/udev/data";
@@ -47,6 +47,16 @@ fn syspath(key: &str) -> Option<PathBuf> {
         .find_map(|path| directory(&path));
     };
     directory(&path)
+}
+
+/// Whether the kernel still has a disk. Another one may have its number.
+pub fn has_disk(disk: Disk) -> bool {
+    let (major, minor) = disk.number;
+    // A partition is in the directory of its disk.
+    ["", "/.."].iter().any(|whole| {
+        fs::read_to_string(format!("/sys/dev/block/{major}:{minor}{whole}/diskseq"))
+            .is_ok_and(|text| text.trim().parse() == Ok(disk.sequence))
+    })
 }
 
 #[derive(Default)]

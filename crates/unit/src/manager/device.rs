@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{Action, Device, Manager, State, UnitId, Watch};
+use super::{Action, Device, Disk, Manager, State, UnitId, Watch};
 use crate::config::Dep;
 use crate::load::Files;
-use crate::name::Name;
+use crate::name::{Kind, Name};
 
 /// The names of the devices that are only in one of the two or not the same in
 /// both, in order.
@@ -63,10 +63,93 @@ impl<F: Files> Manager<F> {
             // A device can already be up through its node when udev
             // supplies SYSTEMD_WANTS for the first time.
             let early = self.active(unit).is_up() && !previous.contains_key(self.name_of(unit));
+            let name = self.name_of(unit);
+            let disk = self.devices.get(name).and_then(|device| device.disk);
+            if ready {
+                self.kept.retain(|&kept| kept != unit);
+                if let State::Device { disk: last, .. } = &mut self.units[unit].state {
+                    *last = disk;
+                }
+            } else if self.keeps_device(unit, disk) {
+                continue;
+            }
             self.device_found(unit, ready);
             // Spontaneous arrivals already pull in dependencies via changed().
             if (waiting || early) && ready {
                 self.pull_along(unit);
+            }
+        }
+        // Udev may have lost the name long before the disk goes.
+        for &unit in &self.kept {
+            if let State::Device {
+                disk: Some(disk), ..
+            } = self.units[unit].state
+            {
+                self.actions.push(Action::FindDisk { unit, disk });
+            }
+        }
+    }
+
+    /// Whether a device that udev has no name for, or that it calls not ready,
+    /// stays up as long as its disk is there. The kernel goes on with a
+    /// filesystem or a swap area whatever udev says, and so do the units that
+    /// need the device.
+    fn keeps_device(&mut self, unit: UnitId, disk: Option<Disk>) -> bool {
+        let State::Device {
+            present: true,
+            disk: last,
+            ..
+        } = &mut self.units[unit].state
+        else {
+            return false;
+        };
+        let Some(disk) = last.or(disk) else {
+            return false;
+        };
+        *last = Some(disk);
+        if !self.is_in_use(disk) {
+            self.kept.retain(|&kept| kept != unit);
+            return false;
+        }
+        if !self.kept.contains(&unit) {
+            self.kept.push(unit);
+        }
+        true
+    }
+
+    /// Whether the kernel has a filesystem of the disk mounted, or swaps to it.
+    fn is_in_use(&self, disk: Disk) -> bool {
+        let is_disk = |path: &str| {
+            let unit = Name::from_path(path, Kind::Device).and_then(|name| self.find(&name));
+            unit.is_some_and(|unit| {
+                matches!(self.units[unit].state, State::Device { disk: Some(it), .. } if it == disk)
+            })
+        };
+        let is_mounted = self.sources.keys().any(|(number, what)| {
+            *number == disk.number || number.0 == 0 && what.starts_with("/dev/") && is_disk(what)
+        });
+        is_mounted || self.swap_areas().any(is_disk)
+    }
+
+    /// The answer to whether the kernel still has the disk of a device.
+    pub(super) fn disk_found(&mut self, unit: UnitId, present: bool) {
+        if !present && self.kept.contains(&unit) {
+            self.kept.retain(|&kept| kept != unit);
+            self.device_found(unit, false);
+        }
+    }
+
+    /// The kernel's tables changed: takes down the devices that were up for
+    /// what is gone from them.
+    pub(super) fn drop_unused_devices(&mut self) {
+        for unit in std::mem::take(&mut self.kept) {
+            match self.units[unit].state {
+                State::Device {
+                    present: true,
+                    disk: Some(disk),
+                    ..
+                } if self.is_in_use(disk) => self.kept.push(unit),
+                _ => self.device_found(unit, false),
             }
         }
     }

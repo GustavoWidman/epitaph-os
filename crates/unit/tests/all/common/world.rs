@@ -7,8 +7,8 @@ use unit::config::resources::Resources;
 use unit::config::{Condition, JobMode};
 use unit::journal::{Entry, Journal};
 use unit::manager::{
-    Action, Active, Clock, Event, JobId, JobResult, Line, Manager, Notification, Pid, Request,
-    Role, Spawn, Task, UnitId, Whom,
+    Action, Active, Clock, Disk, Event, JobId, JobResult, Line, Manager, Notification, Pid,
+    Request, Role, Spawn, Task, UnitId, Whom,
 };
 use unit::mount_table::Table;
 use unit::name::Name;
@@ -56,6 +56,8 @@ pub struct World {
     /// holds.
     pub holds: bool,
     pub devices: Vec<String>,
+    /// The disks that are gone from the machine.
+    pub pulled: Vec<Disk>,
     pub device_watches: BTreeMap<UnitId, String>,
     pub pid_files: BTreeMap<String, Pid>,
     pub bus_names: BTreeMap<UnitId, String>,
@@ -137,6 +139,7 @@ impl World {
             finished: Vec::new(),
             holds: true,
             devices: Vec::new(),
+            pulled: Vec::new(),
             device_watches: BTreeMap::new(),
             pid_files: BTreeMap::new(),
             bus_names: BTreeMap::new(),
@@ -395,6 +398,12 @@ impl World {
                 return Some(Event::Device {
                     unit,
                     present: self.devices.contains(&path),
+                })
+            }
+            Action::FindDisk { unit, disk } => {
+                return Some(Event::Disk {
+                    unit,
+                    present: !self.pulled.contains(&disk),
                 })
             }
             Action::ReadStamp { unit, name } => {
@@ -830,6 +839,20 @@ impl World {
         let read = |text: &mut Vec<u8>| {
             for place in places {
                 text.extend(format!("1 0 0:1 / {place} rw - tmpfs none rw\n").as_bytes());
+            }
+            Ok(())
+        };
+        let changes = self.table.update(read).unwrap();
+        self.event(Event::Mounts(changes));
+        self.settle();
+    }
+
+    /// Has each device, whose number comes first, mounted at a place.
+    pub fn set_mounted(&mut self, mounts: &[(&str, &str, &str)]) {
+        self.mounts = mounts.iter().map(|(_, _, place)| (*place).into()).collect();
+        let read = |text: &mut Vec<u8>| {
+            for (number, what, place) in mounts {
+                text.extend(format!("1 0 {number} / {place} rw - ext4 {what} rw\n").as_bytes());
             }
             Ok(())
         };
