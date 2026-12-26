@@ -178,7 +178,7 @@ fn main() {
             "nfs_away" => Duration::from_secs(150),
             // The server lets nobody open files for ten seconds after it
             // restarts, however fast the machine is.
-            "nfs_files" => Duration::from_secs(20),
+            "nfs_files" | "nfs_servers" => Duration::from_secs(20),
             _ => Duration::ZERO,
         };
         let rests = rests.as_ref();
