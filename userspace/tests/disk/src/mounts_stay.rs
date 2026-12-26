@@ -11,15 +11,16 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
+use cases::idmapped_mounts::{mount_with, owners};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
-use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT, ESRCH};
+use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT, EOVERFLOW, ESRCH};
 use cases::{fail, sys};
 use disk::automounts::Automounts;
 use disk::next::{self, say, Next};
@@ -41,6 +42,13 @@ const ON_DISK: &str = "/disk/program";
 const IN_MEMORY: &str = "/run/program";
 /// Has this program wait where it is.
 const WAIT: &str = "wait";
+
+/// Directories in memory and on the disk, and where their files have the owners
+/// of a user namespace, in which the first user is 10000.
+const MAPPED: [(&str, &str); 2] = [
+    ("/run/owned", "/mapped/memory"),
+    ("/disk/owned", "/mapped/disk"),
+];
 
 const READ_WRITE: u64 = 2;
 
@@ -102,6 +110,14 @@ fn mount_all() {
     for name in ["lower", "upper"] {
         mount(name, "/alone/twice", "tmpfs", 0, "");
         make(&format!("/alone/twice/{name}"));
+    }
+    // The process that made this namespace is gone before the next kernel.
+    let owners = owners();
+    for (own, mapped) in MAPPED {
+        make(own);
+        make(mapped);
+        must(File::create(format!("{own}/file")), own);
+        mount_with(own, mapped, &owners);
     }
 }
 
@@ -626,6 +642,21 @@ fn use_mounts(number: u32, last: u64) -> u64 {
     id_of(&only).max(ids[2])
 }
 
+/// The mounts with other owners show and take the same ones as before, of whom
+/// each kernel sees another.
+fn use_owners(number: u32) {
+    for (own, mapped) in MAPPED {
+        let [own, mapped] = [own, mapped].map(|directory| format!("{directory}/file"));
+        let owner = |path: &str| must(fs::metadata(path), path).uid();
+        expect(owner(&mapped), 10_000 + number - 1, "an owner there");
+        must(chown(&mapped, Some(10_000 + number), None), &mapped);
+        expect(owner(&own), number, "the owner that the file has");
+        let nobody = chown(&mapped, Some(number), None);
+        let why = nobody.err().and_then(|why| why.raw_os_error());
+        expect(why, Some(EOVERFLOW), "an owner who is nobody there");
+    }
+}
+
 /// A file of the terminal is over once somebody hangs the terminal up, and
 /// those of the console go on.
 fn hang_up(terminal: c_int) {
@@ -658,12 +689,16 @@ fn go_on() -> ! {
         children.iter().for_each(Child::look);
         automounts.answer(waiting);
         last = use_mounts(number, last);
+        use_owners(number);
         say(&format!("the mounts go on under kernel {number}"));
     }
     drop(automounts);
     children.into_iter().for_each(Child::end);
     hang_up(terminal);
-    let left = ["/slave", "/copy", "/run", "/disk", "/alone/part"];
+    let left = MAPPED.map(|(_, mapped)| mapped);
+    let left = left
+        .into_iter()
+        .chain(["/slave", "/copy", "/run", "/disk", "/alone/part"]);
     // Nobody uses it any more, whichever kernel made the ones that did.
     for path in left {
         let flags = if path == "/disk" { 0 } else { DETACH };
@@ -677,7 +712,9 @@ fn go_on() -> ! {
         "a disk that is gone",
     );
     mount(DISK, "/disk", "ext4", 0, "");
-    must(fs::remove_dir_all("/disk/written"), "removing files");
+    for directory in ["/disk/written", "/disk/owned"] {
+        must(fs::remove_dir_all(directory), "removing files");
+    }
     must(fs::remove_file(ON_DISK), "removing a program");
     must(unmount("/disk", 0), "unmounting again");
     // The disk is at rest then, and is looked at once the machine is off.
