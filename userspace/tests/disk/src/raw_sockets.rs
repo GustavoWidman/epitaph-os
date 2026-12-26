@@ -8,7 +8,7 @@ use cases::net::MSG_DONTWAIT;
 use disk::objects::{self, IN};
 use disk::written::Rng;
 
-use super::datagrams::{address, has_nothing, send_to, take};
+use super::datagrams::{address, forget_all, has_nothing, send_to, take};
 use super::streams::Look;
 use super::{Socket, ICMP6, IPV6, LOCALHOST, LOCALHOST6, OSPF, UDP};
 
@@ -141,6 +141,8 @@ fn of_others(_: &mut Rng) -> Look {
     const HEADERS: usize = 28;
     let host = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
     let tap = plain(Socket::raw(host, UDP).bound(host, 0));
+    // Until it had its address it got what anybody sent.
+    forget_all(&tap);
     let socket = must(UdpSocket::bind((host, 0)), "bind");
     let sender = must(UdpSocket::bind((LOCALHOST, 0)), "bind");
     send_to(&sender, b"for both", address(&socket));
