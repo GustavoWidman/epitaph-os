@@ -786,25 +786,36 @@ fn end_without_memory() -> TestResult {
 /// middle of, and it finds what each of them noted.
 fn split_lock() -> TestResult {
     const ALONE_EVERY: u64 = 16;
+    /// How often CPUs may wait for a lock that is not split, at the very most.
+    const OFTEN: u32 = 100;
     let lock = Arc::new(SplitLock::<(u64, u64), AtomicU64>::new((0, 0)));
     check(lock.share().is_none(), "a lock nobody waited for is split")?;
     let online = percpu::online();
     let join = Join::new();
-    // CPUs get in each other's way until the lock is split.
+    // CPUs get in each other's way until the lock is split. One host CPU for all
+    // of them may hardly let them.
     for cpu in online.iter().filter(|_| online.len() > 1) {
         let lock = lock.clone();
         join.spawn_on(only(cpu), move || {
-            let is_split = spin_until(|| {
+            spin_until(|| {
                 let held = lock.lock();
                 (0..100).for_each(|_| spin_loop());
                 drop(held);
                 lock.share().is_some()
             });
-            check(is_split, "CPUs waited and the lock was not split")
+            Ok(())
         })?;
     }
     if online.len() > 1 {
         join.wait(online.len())?;
+        let (waits, was_split) = lock.split_now();
+        let who = if was_split { "itself" } else { "the test" };
+        kprintln!("split_lock: split by {who} after CPUs waited {waits} times");
+        check(waits > 0, "no CPU waited for a lock that all of them want")?;
+        check(
+            was_split || waits < OFTEN,
+            "CPUs waited often and the lock was not split",
+        )?;
     }
 
     let join = Join::new();

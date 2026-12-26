@@ -326,10 +326,24 @@ impl<T, P: Default> SplitLock<T, P> {
     #[cold]
     fn wait_again(&self) {
         if self.waits.fetch_add(1, Ordering::Relaxed) == WAITS {
-            let cpus = percpu::online().iter().max().map_or(1, |last| last + 1);
-            let parts = || (0..cpus).map(|_| Part::default()).collect();
-            self.parts.call_once(parts);
+            self.split();
         }
+    }
+
+    fn split(&self) {
+        let cpus = percpu::online().iter().max().map_or(1, |last| last + 1);
+        let parts = || (0..cpus).map(|_| Part::default()).collect();
+        self.parts.call_once(parts);
+    }
+
+    /// Splits the lock if CPUs have not waited for it often enough. Returns how
+    /// often they have, and whether it was split before.
+    #[cfg(feature = "ktest")]
+    pub fn split_now(&self) -> (u32, bool) {
+        let _alone = self.lock();
+        let was_split = self.parts.get().is_some();
+        self.split();
+        (self.waits.load(Ordering::Relaxed), was_split)
     }
 
     /// Takes the lock together with others that share it, unless it is not
