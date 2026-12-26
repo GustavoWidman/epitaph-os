@@ -185,6 +185,20 @@ pub(crate) unsafe fn alloc_if_spare(layout: Layout) -> *mut u8 {
     found.map_or(null_mut(), NonNull::as_ptr)
 }
 
+/// Room for `len` bytes in one of the heap's objects, or `None` if
+/// it has none and the last pages are left that go to a [`Purpose::Urgent`].
+#[cfg(feature = "ktest")]
+pub(crate) fn object_if_left(len: usize) -> Option<Vec<u8>> {
+    let layout = Layout::array::<u8>(len).ok()?;
+    let class = size_class(layout).filter(|_| len > 0);
+    // SAFETY: the size is not zero.
+    let start = class.map(|_| unsafe { KernelAllocator.alloc_once(layout, Purpose::Kernel) })?;
+    let start = NonNull::new(start)?;
+    // SAFETY: the memory is new, and the heap's in the layout that a vector
+    // frees it with.
+    Some(unsafe { Vec::from_raw_parts(start.as_ptr(), 0, len) })
+}
+
 /// `len` zeroes, or `None` as [`alloc_if_spare`] says.
 pub fn zeroes_if_spare(len: usize) -> Option<Vec<u8>> {
     let layout = Layout::array::<u8>(len).ok().filter(|_| len > 0)?;

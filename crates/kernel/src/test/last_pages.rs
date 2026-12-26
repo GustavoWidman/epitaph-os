@@ -1,0 +1,447 @@
+//! The kernel goes on with the last pages of the machine alone: what it takes
+//! of them is given back by the time it has done what it was asked.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::{
+    array,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use abi::{EpollEvent, EpollFlags, OpenFlags, Signal};
+use buffer::Buffer;
+use cred::UserNs;
+use vfs::{OpenFile, PollEvents, Watcher};
+
+use super::{
+    check,
+    process::{Gone, Lone},
+    sched::Join,
+    storage::ram_device_with,
+    Test, TestResult,
+};
+use crate::{
+    block::BlockDevice,
+    cgroup::memory::{self, Holds},
+    epoll::{self, Control, Epoll},
+    eventfd::EventFd,
+    fs::caches,
+    futex, kprintln,
+    mm::{
+        self,
+        frame::{self, Purpose},
+        user::{Access, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
+        PhysAddr, PAGE_SIZE,
+    },
+    percpu::{self, CpuSet},
+    pipe,
+    process::{signal, Mm},
+    sched::{
+        self,
+        timer::{self, Expiry, TimerKey},
+    },
+    sync::{IrqSpinLock, Mutex},
+    time, uaccess,
+};
+
+pub(super) const TESTS: &[Test] = &[
+    ("work_goes_on", work_goes_on),
+    ("no_reclaim_with_interrupts_masked", taken_at_once),
+    ("reclaims_that_give_little_rest", few_reclaims),
+    ("memory_back_in_a_rest", back_in_a_rest),
+];
+
+/// All memory that the kernel gets as long as it may wait for more.
+struct Held {
+    pages: Vec<PhysAddr>,
+    objects: Arc<IrqSpinLock<Vec<Vec<u8>>>>,
+}
+
+impl Held {
+    fn new() -> Result<Held, &'static str> {
+        let mut held = Held {
+            pages: Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE),
+            objects: Arc::new(IrqSpinLock::new(Vec::with_capacity(1 << 16))),
+        };
+        // The threads that take what the heap has on each CPU start while there
+        // is memory, and take turns after it is gone.
+        let (join, turn) = (Join::new(), Arc::new(AtomicUsize::new(0)));
+        let cpus = percpu::online();
+        for (at, cpu) in (1..).zip(cpus.iter()) {
+            let (objects, turn) = (held.objects.clone(), turn.clone());
+            join.spawn_on(CpuSet(1 << cpu), move || {
+                while turn.load(Ordering::Acquire) != at {
+                    sched::yield_now();
+                }
+                let taken = take_objects(&objects);
+                turn.store(at + 1, Ordering::Release);
+                taken
+            })?;
+        }
+        // What the caches of files can give goes first.
+        while let Some(page) = frame::alloc_frame(Purpose::Spare) {
+            held.pages.push(page);
+        }
+        held.take_rest();
+        turn.store(1, Ordering::Release);
+        join.wait(cpus.len())?;
+        // The stacks of those threads are free again.
+        held.take_rest();
+        Ok(held)
+    }
+
+    fn take_rest(&mut self) {
+        while let Some(page) = frame::alloc_row(0, Purpose::Kernel) {
+            self.pages.push(page);
+        }
+    }
+}
+
+/// Takes what the heap has left of slabs of any size, and what this CPU has.
+fn take_objects(objects: &IrqSpinLock<Vec<Vec<u8>>>) -> TestResult {
+    for size in (16..3072).step_by(16) {
+        while let Some(object) = mm::object_if_left(size) {
+            let mut objects = objects.lock();
+            check(objects.len() < objects.capacity(), "too many objects")?;
+            objects.push(object);
+        }
+    }
+    Ok(())
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        drop(core::mem::take(&mut *self.objects.lock()));
+        for page in self.pages.drain(..) {
+            frame::free_frames(page, 0);
+        }
+    }
+}
+
+const PER_CPU: usize = 4;
+const ROUNDS: usize = 40;
+const TIMERS: usize = 32;
+const MESSAGES: usize = 8;
+const CALL: Signal = Signal(40);
+const DISK_PAGES: usize = 64;
+
+/// What all threads of [`work_goes_on`] meet at.
+struct Shared {
+    lock: Mutex<usize>,
+    disk: Arc<BlockDevice>,
+    page: Vec<u8>,
+    /// The fewest pages that were free.
+    least: AtomicUsize,
+}
+
+struct Counts(AtomicUsize);
+
+impl Expiry for Counts {
+    fn expire(self: Arc<Self>, _: TimerKey) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Watcher for Counts {
+    fn wake(self: Arc<Self>, _: PollEvents) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// With the last pages alone, threads on every CPU arm timers, send and take
+/// signals, wake futexes, wait for each other's locks, tell epolls of events,
+/// fill pipes and write to a disk, all of which takes memory where nobody may
+/// wait for it. Some of the last pages are left all the while.
+fn work_goes_on() -> TestResult {
+    epoll::init();
+    let (disk, _ram) = ram_device_with(
+        vec![0; DISK_PAGES * PAGE_SIZE],
+        (DISK_PAGES * PAGE_SIZE) as u64,
+        |_| (),
+    );
+    let shared = Arc::new(Shared {
+        lock: Mutex::new(0),
+        disk,
+        page: vec![7; PAGE_SIZE],
+        least: AtomicUsize::new(usize::MAX),
+    });
+    let (gone, join) = (Arc::new(Gone::default()), Join::new());
+    let mut threads = Vec::new();
+    for cpu in percpu::online().iter() {
+        for _ in 0..PER_CPU {
+            let (mm, word) = space_with_a_word()?;
+            let number = threads.len();
+            let (shared, ends) = (shared.clone(), join.clone());
+            let lone = Lone::in_space(&gone, mm, move || {
+                let rounds = (0..ROUNDS).try_for_each(|_| shared.round(number, word));
+                ends.end(rounds);
+            })?;
+            sched::set_affinity(&lone.task, CpuSet(1 << cpu));
+            threads.push(lone);
+        }
+    }
+    let count = threads.len();
+    let held = Held::new()?;
+    threads.iter().for_each(|lone| sched::wake(&lone.task));
+    let result = join.wait(count);
+    drop(held);
+    threads.into_iter().for_each(Lone::end);
+    result?;
+    check(
+        *shared.lock.lock() == count * ROUNDS,
+        "a thread went missing",
+    )?;
+    let least = shared.least.load(Ordering::Relaxed);
+    kprintln!("{least} of the last {} pages were left", frame::kept() / 8);
+    check(least > 0, "nothing was left")
+}
+
+/// Memory of a program with one word in use.
+fn space_with_a_word() -> Result<(Arc<Mm>, u64), &'static str> {
+    let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+    let page = space.map(
+        Placement::Anywhere,
+        PAGE_SIZE,
+        Protection::READ.union(Protection::WRITE),
+        Sharing::Private,
+        Backing::Anonymous,
+        VmaName::Anonymous,
+    );
+    let page = page.map_err(|_| "no memory for a word")?;
+    let faulted = space.handle_fault(page, Access::Write);
+    faulted.map_err(|_| "no memory for a word")?;
+    Ok((Mm::new(space, UserNs::INITIAL), page.as_u64()))
+}
+
+impl Shared {
+    fn round(&self, number: usize, word: u64) -> TestResult {
+        let counts = Arc::new(Counts(AtomicUsize::new(0)));
+        self.arm(&counts)?;
+        self.signal()?;
+        self.wake(word)?;
+        self.pipe()?;
+        self.watch()?;
+        let at = (number % DISK_PAGES * PAGE_SIZE) as u64;
+        let written = self.disk.cache.write_many(&self.disk, &[(at, &self.page)]);
+        written.map_err(|_| "a write failed")?;
+        let mut rounds = self.lock.lock();
+        sched::sleep(Duration::from_micros(20));
+        *rounds += 1;
+        Ok(())
+    }
+
+    /// Notes how much memory is left.
+    fn look(&self) {
+        let free = frame::kept().saturating_sub(frame::shortage());
+        self.least.fetch_min(free, Ordering::Relaxed);
+    }
+
+    fn arm(&self, counts: &Arc<Counts>) -> TestResult {
+        let later = time::now() + Duration::from_secs(1000);
+        let armed: [_; TIMERS] = array::from_fn(|_| timer::arm(later, counts.clone()));
+        self.look();
+        let cancelled = armed.into_iter().filter(|&key| timer::cancel(key)).count();
+        check(cancelled == TIMERS, "a timer was not there")
+    }
+
+    fn signal(&self) -> TestResult {
+        let process = crate::process::current().process().clone();
+        for _ in 0..MESSAGES {
+            let sent = signal::send_process(&process, signal::info(CALL, signal::SI_USER));
+            sent.map_err(|_| "a signal was not sent")?;
+        }
+        self.look();
+        let taken = core::iter::from_fn(|| signal::dequeue(0)).count();
+        check(taken == MESSAGES, "a signal was lost")
+    }
+
+    fn wake(&self, word: u64) -> TestResult {
+        uaccess::write(word, &1u32).map_err(|_| "the word is not there")?;
+        let key = futex::key(word, true).map_err(|_| "no key")?;
+        let counts = Arc::new(Counts(AtomicUsize::new(0)));
+        for _ in 0..MESSAGES {
+            let queued = futex::enlist(word, key, 1, futex::MATCH_ANY, counts.clone());
+            queued.map_err(|_| "a waiter was not queued")?;
+        }
+        self.look();
+        let woken = futex::wake(key, MESSAGES as u32, futex::MATCH_ANY);
+        check(woken == Ok(MESSAGES as u64), "a waiter was not woken")
+    }
+
+    fn pipe(&self) -> TestResult {
+        let (reader, writer) = pipe::new().map_err(|_| "no pipe")?;
+        let open = |ops, flags| OpenFile::anonymous(ops, flags).map_err(|_| "no file");
+        let reader = open(reader, OpenFlags::O_RDONLY)?;
+        let writer = open(writer, OpenFlags::O_WRONLY)?;
+        let mut read = [0; 300];
+        for _ in 0..MESSAGES {
+            let written = writer.write(&self.page[..read.len()]);
+            check(written == Ok(read.len()), "a pipe took no bytes")?;
+        }
+        self.look();
+        for _ in 0..MESSAGES {
+            check(reader.read(&mut read) == Ok(read.len()), "bytes were lost")?;
+        }
+        Ok(())
+    }
+
+    fn watch(&self) -> TestResult {
+        let epoll = Epoll::new(0);
+        let open = |ops| OpenFile::anonymous(ops, OpenFlags::O_RDWR).map_err(|_| "no file");
+        let own = open(epoll.clone())?;
+        let counters: [_; MESSAGES] = array::from_fn(|_| open(EventFd::new(0, false)));
+        for (fd, counter) in (0..).zip(&counters) {
+            let counter = counter.as_ref().map_err(|&why| why)?;
+            let events = EpollFlags::EPOLLIN.0;
+            let added = epoll.control(
+                &own,
+                fd,
+                counter,
+                Control::Add(EpollEvent { events, data: 0 }),
+            );
+            added.map_err(|_| "an epoll does not watch a file")?;
+            let told = counter.write(&1u64.to_ne_bytes());
+            check(told == Ok(8), "an eventfd does not count")?;
+        }
+        self.look();
+        let told = epoll.collect(2 * MESSAGES, |_| Ok(()));
+        check(told == Ok(MESSAGES), "an event was lost")
+    }
+}
+
+/// How often memory was to be reclaimed.
+static RECLAIMS: AtomicUsize = AtomicUsize::new(0);
+/// How long that takes each time.
+const TAKES: Duration = Duration::from_micros(100);
+
+fn finds_nothing(_: usize) -> usize {
+    finds_nothing_in(TAKES)
+}
+
+fn finds_nothing_in(takes: Duration) -> usize {
+    RECLAIMS.fetch_add(1, Ordering::Relaxed);
+    let end = time::now() + takes;
+    while time::now() < end {
+        core::hint::spin_loop();
+    }
+    0
+}
+
+/// Runs `work` with the last pages alone and nothing to reclaim, and returns
+/// for how many reclaims it asked.
+fn reclaims_of(work: impl FnOnce() -> TestResult) -> Result<usize, &'static str> {
+    let held = Held::new()?;
+    frame::set_reclaim(finds_nothing);
+    // Until the last one is long ago.
+    sched::sleep(100 * TAKES);
+    let before = RECLAIMS.load(Ordering::Relaxed);
+    let result = work();
+    let after = RECLAIMS.load(Ordering::Relaxed);
+    frame::set_reclaim(caches::reclaim_at_once);
+    drop(held);
+    result.map(|()| after - before)
+}
+
+const TAKEN: usize = 50;
+
+/// Takes pages and objects that the kernel has to have.
+fn take_some() -> TestResult {
+    let mut pages: [Option<PhysAddr>; TAKEN] = [None; TAKEN];
+    let mut objects: [Vec<u8>; TAKEN] = array::from_fn(|_| Vec::new());
+    for (page, object) in pages.iter_mut().zip(&mut objects) {
+        *page = frame::alloc_frame(Purpose::Kernel);
+        let _ = object.try_reserve_exact(1000);
+    }
+    let has_all = pages.iter().all(Option::is_some) && objects.iter().all(|o| o.capacity() > 0);
+    for page in pages.into_iter().flatten() {
+        frame::free_frames(page, 0);
+    }
+    check(has_all, "the kernel did not get its last pages")
+}
+
+/// Where the kernel may not wait, it gets of its last pages at once.
+fn taken_at_once() -> TestResult {
+    let lock = IrqSpinLock::new(());
+    let reclaims = reclaims_of(|| {
+        let _held = lock.lock();
+        take_some()
+    })?;
+    check(reclaims == 0, "it reclaimed with interrupts masked")
+}
+
+/// Where it may, a reclaim that finds nothing is the last one for a while.
+fn few_reclaims() -> TestResult {
+    let mut took = Duration::ZERO;
+    let reclaims = reclaims_of(|| {
+        let began = time::now();
+        let result = take_some();
+        took = time::now().saturating_duration_since(began);
+        result
+    })?;
+    check(reclaims > 0, "it did not try to reclaim")?;
+    // One that takes 100 us rests for 1600.
+    let most = 1 + took.as_micros() / (16 * TAKES.as_micros());
+    check(reclaims as u128 <= most, "it went on with reclaims")
+}
+
+/// How long a reclaim takes in [`back_in_a_rest`], so that nothing else there
+/// lasts as long as the rest that follows it.
+const TAKES_LONG: Duration = Duration::from_millis(50);
+
+fn finds_nothing_for_long(_: usize) -> usize {
+    finds_nothing_in(TAKES_LONG)
+}
+
+/// Memory that comes back while a CPU does without reclaims, as when a process
+/// exits, is there for the next that asks. Who took of the last pages before
+/// owes nothing any more, and nobody ends for them.
+fn back_in_a_rest() -> TestResult {
+    let (gone, join) = (Arc::new(Gone::default()), Join::new());
+    let took = Arc::new(AtomicBool::new(false));
+    let is_back = Arc::new(AtomicBool::new(false));
+    let lone = {
+        let (ends, took, is_back) = (join.clone(), took.clone(), is_back.clone());
+        Lone::new(&gone, move || {
+            let taken = take_some();
+            took.store(true, Ordering::Release);
+            while !is_back.load(Ordering::Acquire) {
+                sched::sleep(Duration::from_micros(100));
+            }
+            ends.end(taken.and_then(|()| goes_on_in_a_rest()));
+        })?
+    };
+    sched::set_affinity(&lone.task, CpuSet(1 << percpu::this().id));
+    let held = Held::new()?;
+    frame::set_reclaim(finds_nothing_for_long);
+    sched::wake(&lone.task);
+    while !took.load(Ordering::Acquire) {
+        sched::sleep(Duration::from_micros(100));
+    }
+    drop(held);
+    is_back.store(true, Ordering::Release);
+    let result = join.wait(1);
+    frame::set_reclaim(caches::reclaim_at_once);
+    lone.end();
+    result
+}
+
+/// What the process of [`back_in_a_rest`] does once there is memory.
+fn goes_on_in_a_rest() -> TestResult {
+    let before = RECLAIMS.load(Ordering::Relaxed);
+    let rests = || {
+        let until = percpu::this().next_reclaim.load(Ordering::Relaxed);
+        time::now().as_nanos() < until
+    };
+    check(rests(), "no reclaim gave little")?;
+    check(Buffer::try_new(1000).is_some(), "there is no memory")?;
+    take_some()?;
+    let settled = memory::settle(Holds::Nothing);
+    check(settled.is_ok(), "it owes for memory that is back")?;
+    check(
+        !signal::caller_is_killed(),
+        "it ended for memory that is back",
+    )?;
+    check(rests(), "all of this took too long")?;
+    let reclaims = RECLAIMS.load(Ordering::Relaxed) - before;
+    check(reclaims == 0, "it reclaimed with memory at hand")
+}
