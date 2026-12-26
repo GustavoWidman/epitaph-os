@@ -22,8 +22,8 @@ use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
 use super::{
-    connect, datagrams, exchange, netlink_sockets, packet_sockets, raw, raw_sockets, Socket,
-    LOCALHOST, LOCALHOST6, SIGKILL,
+    connect, datagrams, exchange, netlink_sockets, packet_sockets, raw, raw_sockets, tunnels,
+    Socket, LOCALHOST, LOCALHOST6, SIGKILL,
 };
 
 const POLLOUT: u64 = 4;
@@ -125,7 +125,12 @@ impl Moments {
         let cases = cases.chain(raw_sockets::CASES);
         let cases = cases.chain(packet_sockets::CASES);
         let cases = cases.chain(netlink_sockets::CASES);
-        Self(cases.map(|case| case(rng)).collect())
+        // Sockets of netlink hear of the addresses that tunnels get and lose, so
+        // the tunnels are there before them, and go after they are looked at.
+        let mut tunnels = tunnels::CASES.map(|case| case(rng)).into();
+        let mut all: Vec<_> = cases.map(|case| case(rng)).collect();
+        all.append(&mut tunnels);
+        Self(all)
     }
 
     /// They go on from there. While `/proc` is mounted.
@@ -527,7 +532,7 @@ pub struct Endless {
 }
 
 /// The length of what a stream repeats, which no round number divides.
-const PERIOD: usize = 65_521;
+pub const PERIOD: usize = 65_521;
 
 impl Endless {
     pub fn new(words: &mut Words) -> Self {
@@ -576,7 +581,7 @@ impl Endless {
     }
 }
 
-fn write_on(mut stream: &TcpStream, table: &[u8]) -> ! {
+pub fn write_on(mut stream: &TcpStream, table: &[u8]) -> ! {
     let (mut rng, mut place) = (Rng(4), 0);
     loop {
         let count = 1 + rng.below(PERIOD * 2);
@@ -588,7 +593,7 @@ fn write_on(mut stream: &TcpStream, table: &[u8]) -> ! {
     }
 }
 
-fn read_some(mut stream: &TcpStream, table: &[u8], rng: &mut Rng, place: &mut usize) {
+pub fn read_some(mut stream: &TcpStream, table: &[u8], rng: &mut Rng, place: &mut usize) {
     let mut came = vec![0; 1 + rng.below(PERIOD * 2)];
     let count = must(stream.read(&mut came), "read of a stream");
     let wanted = &table[*place..][..count];
