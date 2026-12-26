@@ -256,6 +256,12 @@ impl<T: Clone> Tree<T> {
         self.live(id).is_err()
     }
 
+    /// Whether group `id` is there, or was removed and somebody still counts
+    /// in it.
+    pub fn has_group(&self, id: Id) -> bool {
+        self.groups.contains_key(&id)
+    }
+
     /// The handle of group `id`, unless it is gone.
     pub fn find(&self, id: Id) -> Option<T> {
         Some(self.live(id).ok()?.handle.clone())
