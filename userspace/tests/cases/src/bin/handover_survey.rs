@@ -598,10 +598,7 @@ fn look_at_filter() {
         }
     };
     expect(plain(table()), None);
-    expect(
-        rule(plain(table()), "goes", nftables::in_state(NEW)),
-        Some("in chain goes of table inet tests needs tracked connections: ct"),
-    );
+    expect(rule(plain(table()), "goes", nftables::in_state(NEW)), None);
     let translates = table().base("to", ("nat", HOOK.1, HOOK.2), nftables::ACCEPT);
     expect(
         translates,

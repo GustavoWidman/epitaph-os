@@ -62,11 +62,6 @@ fn table_name(family: u8, name: &[u8]) -> String {
     format!("table {} {}", family_name(family), text(name))
 }
 
-/// Why no record can have what needs connections that are looked after.
-fn needs_connections(needs: u32) -> bool {
-    needs & (need::TRACK | need::NAT) != 0
-}
-
 /// Fails, and says that it is because of `whose`, if a record can not say all of
 /// `expressions`. Counts what it takes to make those anew if it can.
 fn check<'a>(
@@ -75,11 +70,8 @@ fn check<'a>(
     expressions: impl IntoIterator<Item = &'a Arc<dyn Expression>>,
 ) -> Recorded {
     for one in expressions {
-        if needs_connections(one.needs()) {
-            return because(format!(
-                "{whose} needs tracked connections: {}",
-                one.title()
-            ));
+        if one.needs() & need::NAT != 0 {
+            return because(format!("{whose} translates addresses: {}", one.title()));
         }
         if one.keeps() == Keeps::Unknown {
             return because(format!(
@@ -207,11 +199,6 @@ impl Table {
             out.need += SET;
             if set.is(flag::INTERVAL) && set.fields.len() > 1 {
                 out.need += set.len() * set.fields.len() * BOX;
-            }
-            if needs_connections(set.needs()) {
-                return because(format!(
-                    "{whose} has elements that need tracked connections"
-                ));
             }
             out.message(SUBSYSTEM, kind::NEW_SET, *family, |out| {
                 // Packets may change how many elements there are meanwhile.

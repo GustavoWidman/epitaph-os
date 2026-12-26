@@ -601,34 +601,20 @@ fn why(world: &World) -> String {
 }
 
 #[test]
-fn what_needs_connections_is_refused_by_name() {
-    let state = expression("ct", |out| {
-        out.be32(1, 1);
-        out.be32(2, 0);
-    });
-    let connlimit = expression("connlimit", |out| out.be32(1, 5));
-    let mut of_iptables = [0; 32];
-    of_iptables[16] = 5;
-    let of_iptables = extension("match", "connlimit", 1, &of_iptables);
-    for (one, what) in [
-        (state, "needs tracked connections: ct"),
-        (connlimit, "needs tracked connections: connlimit"),
-        (of_iptables, "needs tracked connections: connlimit"),
-    ] {
-        let mut world = World::new();
-        let mut batch = Batch::new(IPV4);
-        batch.table().chain("a").rule("a", &[counter()]);
-        batch.rule("a", &[one]);
-        only_load(&mut world, &batch.end());
-        let rule = "the rule with handle 3 in chain a of table ip t";
-        assert_eq!(why(&world), format!("{rule} {what}"));
-    }
+fn what_translates_addresses_is_refused_by_name() {
     let mut world = World::new();
     let mut batch = Batch::new(IPV6);
     batch.table();
     batch.base("p", "nat", (hook::POSTROUTING, 100), ACCEPT);
     only_load(&mut world, &batch.end());
     let wanted = "chain p of table ip6 t translates addresses";
+    assert_eq!(why(&world), wanted);
+    let mut world = World::new();
+    let mut batch = Batch::new(IPV4);
+    batch.table().chain("a").rule("a", &[counter()]);
+    batch.rule("a", &[expression("masq", |_| {})]);
+    only_load(&mut world, &batch.end());
+    let wanted = "the rule with handle 3 in chain a of table ip t translates addresses: masq";
     assert_eq!(why(&world), wanted);
 }
 
