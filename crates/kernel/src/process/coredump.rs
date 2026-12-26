@@ -10,6 +10,7 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use ::paged::Row;
 use abi::{
     coredump::{COREDUMP_KERNEL, COREDUMP_REJECT},
     ptrace::{ElfPrpsinfo, ElfPrstatusHead, NoteType},
@@ -235,7 +236,7 @@ pub(super) struct Dump {
     /// `SIGKILL` came.
     killed: bool,
     /// The other threads, which wait until it is written.
-    threads: Vec<Standing>,
+    threads: Row<Standing>,
 }
 
 impl Dump {
@@ -296,7 +297,7 @@ pub(super) fn park(task: &Arc<Task>) {
         let Some(dump) = &mut state.dump else {
             return;
         };
-        dump.threads.push(standing);
+        dump.threads.push_back(standing);
     }
     process.thread_exited.wake_all();
     process
@@ -426,7 +427,7 @@ fn begin(process: &Process, writer: Pid, signal: Signal) -> bool {
         state.dump_writer = Some(writer);
         state.dump = Some(Box::new(Dump {
             killed: false,
-            threads: Vec::new(),
+            threads: Row::new(),
         }));
     }
     process.resumed.wake_all();
@@ -444,11 +445,12 @@ fn gather(process: &Process, own: Standing) -> Vec<Standing> {
         let dump = state.dump.as_ref().expect("only the writer ends it");
         (dump.threads.len() >= others).then_some(())
     });
+    let mut others = match &mut process.state.lock().dump {
+        Some(dump) => core::mem::take(&mut dump.threads),
+        None => Row::new(),
+    };
     let mut threads = vec![own];
-    let mut state = process.state.lock();
-    if let Some(dump) = &mut state.dump {
-        threads.append(&mut dump.threads);
-    }
+    threads.extend(core::iter::from_fn(|| others.pop_front()));
     threads
 }
 
