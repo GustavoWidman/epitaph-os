@@ -2,6 +2,7 @@ mod bitmap;
 mod checks;
 mod damage;
 mod examples;
+mod filters;
 mod note;
 mod order;
 mod pages;

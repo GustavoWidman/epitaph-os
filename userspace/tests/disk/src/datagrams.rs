@@ -11,7 +11,8 @@ use cases::ev::{EPOLLET, EPOLLIN};
 use cases::identity::{expect, must};
 use cases::net::{set_int, set_opt, shutdown, MSG_DONTWAIT, MSG_PEEK, SHUT_RD, SHUT_WR};
 use cases::networks::{read_message, Got};
-use cases::raw::{call, Sys, EAGAIN, EPIPE};
+use cases::packet::{attach, insn, JEQ_K, LD_B_ABS, RET_K, SO_DETACH_FILTER, SO_LOCK_FILTER};
+use cases::raw::{call, Sys, EAGAIN, EPERM, EPIPE};
 use cases::sys::{self, Pid};
 use disk::objects::{self, epoll, watch, ERR, IN};
 use disk::together::{at, out, send, Answer, Timed, Waiter, Words, Worker, TIMEOUT};
@@ -37,7 +38,7 @@ const MSG_ERRQUEUE: i32 = 0x2000;
 const ECONNREFUSED: i32 = 111;
 
 /// One in each state.
-pub const CASES: [fn(&mut Rng) -> Look; 14] = [
+pub const CASES: [fn(&mut Rng) -> Look; 15] = [
     |rng| waiting(LOCALHOST, rng),
     |rng| waiting(LOCALHOST6, rng),
     |_| with_all_told(LOCALHOST),
@@ -52,6 +53,7 @@ pub const CASES: [fn(&mut Rng) -> Look; 14] = [
     connected,
     shut,
     watched,
+    filtered,
 ];
 
 fn bound(host: IpAddr) -> UdpSocket {
@@ -190,6 +192,44 @@ fn without_room(rng: &mut Rng) -> Look {
     expect((1..SENT).contains(&came), true, "a socket without room");
     send_to(&sender, b"with room", address(&socket));
     as_before(socket, sender, &[(SOCKET, SO_RXQ_OVFL)])
+}
+
+/// Two let through datagrams that begin with a `k`, and four bytes of each. One
+/// of them does so for good.
+fn filtered(_: &mut Rng) -> Look {
+    let [locked, open, sender] = [(); 3].map(|()| bound(LOCALHOST));
+    let program = [
+        // Behind the header.
+        insn(LD_B_ABS, 0, 0, 8),
+        insn(JEQ_K, 0, 1, b'k'.into()),
+        insn(RET_K, 0, 0, 8 + 4),
+        insn(RET_K, 0, 0, 0),
+    ];
+    let send_both = |sender: &UdpSocket, socket: &UdpSocket| {
+        for data in [b"no".as_slice(), b"kept in part"] {
+            send_to(sender, data, address(socket));
+        }
+    };
+    for socket in [&locked, &open] {
+        must(attach(socket, &program), "SO_ATTACH_FILTER");
+        send_both(&sender, socket);
+    }
+    set(&locked, SOCKET, SO_LOCK_FILTER, 1);
+    Box::new(move || {
+        let from = address(&sender);
+        for socket in [&locked, &open] {
+            send_both(&sender, socket);
+            for what in ["what a filter left", "what a filter leaves"] {
+                receive(socket, b"kept", from, what);
+            }
+            has_nothing(socket, "a socket with a filter");
+        }
+        let detach = |socket| set_int(socket, SOCKET, SO_DETACH_FILTER, 0);
+        let error = detach(&locked).err().and_then(|error| error.raw_os_error());
+        expect(error, Some(EPERM), "to detach a locked filter");
+        must(detach(&open), "SO_DETACH_FILTER");
+        exchange(&open, &sender);
+    })
 }
 
 /// Several datagrams came as one, for a program that asked for it.

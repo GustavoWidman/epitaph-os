@@ -13,6 +13,8 @@ use std::time::Duration;
 use cases::ev::{epoll_events, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use cases::fail;
 use cases::identity::{expect, must};
+use cases::net::set_int;
+use cases::packet::{attach, insn, JGE_K, LD_LEN, RET_K, SO_DETACH_FILTER};
 use cases::raw::{call, Sys, EADDRINUSE, EINPROGRESS};
 use cases::sys::{self, Pid};
 use disk::objects::{epoll, watch};
@@ -98,7 +100,7 @@ pub struct Moments(Vec<Look>);
 impl Moments {
     /// They come to be in their states. While `/proc` is mounted.
     pub fn new(rng: &mut Rng) -> Self {
-        let cases: [fn(&mut Rng) -> Look; 15] = [
+        let cases: [fn(&mut Rng) -> Look; 16] = [
             |rng| full(LOCALHOST, rng),
             |rng| full(LOCALHOST6, rng),
             not_accepted,
@@ -114,6 +116,7 @@ impl Moments {
             |_| watched_by_edge(false),
             writable_again,
             in_a_unix_socket,
+            filtered,
         ];
         let cases = cases.into_iter().chain(datagrams::CASES);
         Self(cases.map(|case| case(rng)).collect())
@@ -304,6 +307,31 @@ fn many(rng: &mut Rng) -> Look {
             receive(&server, &bytes, "what came by one that did nothing");
             exchange(client, server);
         }
+    })
+}
+
+/// One end takes only short segments, until its filter is gone.
+fn filtered(rng: &mut Rng) -> Look {
+    const LONG: usize = 1000;
+    let [mut client, server] = pair(LOCALHOST);
+    let program = [
+        insn(LD_LEN, 0, 0, 0),
+        insn(JGE_K, 0, 1, LONG as u32),
+        insn(RET_K, 0, 0, 0),
+        insn(RET_K, 0, 0, u32::MAX),
+    ];
+    must(attach(&server, &program), "SO_ATTACH_FILTER");
+    let epoll = epoll();
+    watch(&epoll, &server, EPOLLIN, 0);
+    let bytes = rng.bytes(LONG);
+    Box::new(move || {
+        must(client.write_all(b"short"), "write");
+        receive(&server, b"short", "what a filter lets through");
+        must(client.write_all(&bytes), "write");
+        expect(told(&epoll, 100), None, "what a filter keeps out");
+        must(set_int(&server, 1, SO_DETACH_FILTER, 0), "SO_DETACH_FILTER");
+        receive(&server, &bytes, "what comes once its filter is gone");
+        exchange(client, server);
     })
 }
 

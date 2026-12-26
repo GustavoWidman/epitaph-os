@@ -20,6 +20,7 @@ use crate::{
     cgroup::PacketFilters,
     inet::{
         errors::Errors,
+        filter::Filter,
         ports::{Holder, Place, Places},
         record::{
             address, address_again, file, host, host_again, inode_again, rights_again, rights_of,
@@ -48,9 +49,6 @@ impl UdpSocket {
             return Some("keeps to the BPF programs of a control group that is gone");
         }
         let state = self.state.lock();
-        if state.filter.is_set() || state.filter.locked() {
-            return Some("has a filter");
-        }
         let is_begun = state.pending.is_some();
         is_begun.then_some("has a datagram that waits for the rest of it")
     }
@@ -72,7 +70,9 @@ impl UdpSocket {
             let mut state = self.state.lock();
             (mem::take(&mut state.inbox), mem::take(&mut state.errors))
         };
-        let left = self.record_with(number, places, (&inbox, &errors), record);
+        let filter = self.filter().record(&parts::Holder::udp(number), record);
+        let left =
+            filter.and_then(|()| self.record_with(number, places, (&inbox, &errors), record));
         let mut state = self.state.lock();
         (state.inbox, state.errors) = (inbox, errors);
         drop(state);
@@ -129,8 +129,9 @@ impl UdpSocket {
             read_shut,
             write_shut,
             drops,
-            // One that is set stands in the way, and so does what is pending.
+            // The same.
             filter: _,
+            // It stands in the way.
             pending: _,
             wildcard,
             picked,
@@ -236,6 +237,7 @@ impl UdpSocket {
         let options = Common::arrived(options)?;
         let inbox = Inbox::arrived(&holder, record)?;
         let errors = Errors::arrived(record.sent_by(&holder), *error, path.as_ref())?;
+        let filter = Filter::arrived(&holder, record)?;
         let inode = inode_again(file, protocol_name(family))?;
         let net = NetNs::INITIAL;
         let socket = Arc::new_cyclic(|me| Self {
@@ -252,6 +254,7 @@ impl UdpSocket {
         {
             let mut state = socket.state.lock();
             state.options = options;
+            state.filter = filter;
             (state.inbox, state.errors) = (inbox, errors);
             state.local = local.as_ref().map(address_again);
             state.remote = remote.as_ref().map(address_again);

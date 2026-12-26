@@ -5,6 +5,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use abi::OpenFlags;
+use bpf::{Instruction, Program};
 use buffer::Bytes;
 use handover::{
     parts::{Holder, To},
@@ -64,6 +65,26 @@ pub fn add(files: &FdTable) -> TestResult {
     let bound = receiver.bind((Ipv6Addr::UNSPECIFIED, 0).into());
     bound.map_err(|_| "no port")?;
     join_groups(&receiver)?;
+    // It lets all through, whatever their length, and nobody changes it.
+    let program = [
+        (0x80, 0, 0),
+        (0x15, 1, 9),
+        (6, 0, u32::MAX),
+        (6, 0, 1 << 17),
+    ];
+    let program = program.map(|(code, jump_false, k)| Instruction {
+        code,
+        jump_true: 0,
+        jump_false,
+        k,
+    });
+    let program = Program::for_packets(&program).map_err(|_| "no filter")?;
+    let program = Arc::new(program);
+    let set = receiver.change_filter(&mut |filter| {
+        filter.set(Some(program.clone()))?;
+        filter.lock(true)
+    });
+    set.map_err(|_| "it takes no filter")?;
     let port = receiver.local_address().port();
     let sender = new(Family::V4)?;
     let to = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -183,6 +204,12 @@ pub fn are_in(record: &Record) -> TestResult {
     )?;
     check(receiver.waiting == LONG as u64 + 3, "other bytes wait")?;
     check(receiver.joined.len() == 2, "other groups")?;
+    let filter = record.filter_of(&holder);
+    let has_all = filter.is_some_and(|filter| filter.is_locked && filter.program.len() == 4);
+    check(
+        has_all && record.socket_filters.len() == 1,
+        "another filter",
+    )?;
     check(
         receiver.takes_batches && receiver.last_read.is_none(),
         "other options",
@@ -226,9 +253,11 @@ pub fn put_in_order(record: &mut Record) {
     let sent = record.sent_datagrams.iter_mut().map(|one| &mut one.socket);
     let bytes = record.waiting.iter_mut().map(|part| &mut part.holder);
     let kind = Holder::udp(0).kind;
-    let own = datagrams.chain(sent).chain(bytes);
+    let filters = record.socket_filters.iter_mut().map(|one| &mut one.socket);
+    let own = datagrams.chain(sent).chain(bytes).chain(filters);
     own.filter(|holder| holder.kind == kind)
         .for_each(|holder| sockets.put(&mut holder.number));
     record.datagrams.sort_by_key(|some| some.socket.number);
     record.sent_datagrams.sort_by_key(|one| one.socket.number);
+    record.socket_filters.sort_by_key(|one| one.socket.number);
 }

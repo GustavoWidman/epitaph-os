@@ -1,6 +1,8 @@
 //! The filter a program puts on a socket with `SO_ATTACH_FILTER`: which
 //! packets reach its queue, and how much of each.
 
+mod record;
+
 use alloc::sync::Arc;
 use core::ops::Range;
 
