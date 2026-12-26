@@ -473,6 +473,8 @@ impl Opens {
             owner,
             handle,
             state,
+            // The server may have had it open before, for others.
+            is_vague: true,
             // It may still be in the queue from its last life.
             is_queued: open.is_queued,
             ..Open::FREE
@@ -893,6 +895,7 @@ impl Open {
             self.state = state;
             self.is_behind = false;
         }
+        self.is_vague &= self.heard < self.state.sequence;
     }
 
     /// Takes over what the server says of it. Returns the state that it had, if
@@ -906,7 +909,6 @@ impl Open {
                 self.is_torn = true;
             }
             self.start_over();
-            self.is_vague = state.sequence > 1;
         }
         self.follow(state);
         // The replies to two opens can come in the other order.

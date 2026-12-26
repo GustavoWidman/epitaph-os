@@ -1692,6 +1692,40 @@ fn nothing_is_left_of_what_was_taken_away_while_replies_were_on_their_way() {
     }
 }
 
+/// The client frees a state that it may have, and before the server answers
+/// that it is in use, somebody opens the file for less. The number of the state
+/// says that there was something before.
+#[test]
+fn an_open_that_was_there_before_shrinks() {
+    let mut machine = Machine::ready(4);
+    let both = Wish::Open {
+        owner: 1,
+        file: b'a',
+        access: share::BOTH,
+    };
+    // The replies to two opens come in the other order, and the first state
+    // was taken away.
+    machine.ask(both).unwrap();
+    machine.ask(both).unwrap();
+    machine.serve();
+    machine.server.revoke();
+    machine.serve();
+    machine.hear_at(1);
+    machine.hear_at(0);
+    machine.server.postpones = 1;
+    machine.settle();
+    machine.close_all(share::BOTH);
+    machine.settle();
+    assert_eq!(machine.held(1, b'a'), Some(share::BOTH));
+
+    let open = machine.open(1, b'a', share::WRITE);
+    machine.pass(SECOND);
+    assert_eq!(machine.held(1, b'a'), Some(share::WRITE));
+    machine.client.close(open, share::WRITE);
+    machine.settle();
+    assert!(machine.server.opens.is_empty() && machine.server.revoked.is_empty());
+}
+
 /// The last reply names a state that is gone. The client closes that one and
 /// forgets it before the server says that it still has the other, which it then
 /// closes, but not if somebody opened it again.
