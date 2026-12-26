@@ -143,7 +143,7 @@ sections! {
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 1,
     9 Process "process" version 4,
-    10 Thread "thread" version 3,
+    10 Thread "thread" version 4 with the bytes of 3,
     23 ProcessTimer "timer" version 1,
     28 Gone "something that is gone" version 3,
     29 Interests "interests" version 1,
@@ -986,8 +986,9 @@ fields! {
         pub priority: u32,
         pub nice: i32,
         pub is_reset_on_fork: bool,
-        /// A bit for each CPU.
-        pub affinity: u64,
+        /// A bit for each CPU that it asked for. Its control group may have
+        /// only some of them.
+        pub wish: u64,
         /// The mode of `set_mempolicy` with its flags, and a bit for each node.
         pub memory_policy: u32,
         pub memory_nodes: u64,

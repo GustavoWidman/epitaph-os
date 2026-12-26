@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::time::Duration;
 
+use cases::cpu;
 use cases::cputime::{clock, clock_of};
 use cases::groups::{hog, map, memfd, spawn_in, touch, usage, Group};
 use cases::identity::{expect, must};
@@ -279,6 +280,11 @@ impl Scene {
         self.ended.end();
         self.busy.end();
         drop(self.watched);
+        // It had one CPU for as long as its group had no more.
+        let cpus_of = |pid| must(cpu::affinity_of(pid), "sched_getaffinity");
+        Group::root().set("cgroup.procs", self.in_service.pid);
+        let cpus = cpus_of(self.in_service.pid);
+        expect(cpus, cpus_of(0), "the CPUs of one that left a group");
         self.in_service.end();
         self.service.remove();
         // The pages of all that ran in it are free, whichever kernel charged

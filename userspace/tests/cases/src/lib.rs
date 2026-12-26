@@ -412,9 +412,14 @@ pub mod cpu {
 
     /// The calling thread's affinity mask.
     pub fn affinity() -> io::Result<Mask> {
+        affinity_of(0)
+    }
+
+    /// The affinity mask of the thread `tid`.
+    pub fn affinity_of(tid: c_int) -> io::Result<Mask> {
         let mut mask = [0; 16];
         // SAFETY: `mask` is a valid out pointer of the size passed.
-        if unsafe { sched_getaffinity(0, size_of::<Mask>(), &mut mask) } != 0 {
+        if unsafe { sched_getaffinity(tid, size_of::<Mask>(), &mut mask) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(mask)

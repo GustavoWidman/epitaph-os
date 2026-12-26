@@ -634,7 +634,7 @@ fn one(
 /// The task of `thread`, which goes on with the registers that its frame has
 /// by then, once it is not `behind` its child any more.
 fn task(thread: Thread, left: &parts::Thread, behind: Option<Behind>) -> Made<Arc<Task>> {
-    let cpus = CpuSet(left.affinity);
+    let cpus = CpuSet(left.wish);
     let is_there = percpu::all().any(|cpu| cpus.contains(cpu.id));
     // As on Linux, where a CPU goes away that was the last one of a thread.
     let cpus = if is_there { cpus } else { CpuSet::ALL };

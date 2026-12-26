@@ -912,7 +912,7 @@ fn thread() -> Thread {
         priority: 7,
         nice: -5,
         is_reset_on_fork: false,
-        affinity: 0b11,
+        wish: 0b11,
         memory_policy: 0x8002,
         memory_nodes: 1,
         timer_slack: [50_000, 60_000],
