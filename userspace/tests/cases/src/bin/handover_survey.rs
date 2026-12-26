@@ -906,8 +906,7 @@ fn look_at_sockets() {
     let listener = UnixListener::bind(path).unwrap();
     fs::remove_file(path).unwrap();
     let behind = format!("descriptor {} ", listener.as_raw_fd());
-    let line = format!("{behind}leads to a socket with a path");
-    look_for(&behind, &[&line]);
+    look_for(&behind, &[]);
 }
 
 /// Has a second thread with a listener for its calls, until it is killed.

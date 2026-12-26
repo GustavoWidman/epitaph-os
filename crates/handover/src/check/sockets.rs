@@ -50,8 +50,12 @@ impl Record {
     }
 
     fn check_socket(&self, socket: &UnixSocket) -> Checked {
-        if socket.is_found && !matches!(socket.address, UnixAddress::Abstract(_)) {
-            return Err("one that is found by no name");
+        match (socket.is_found, &socket.address, &socket.bound) {
+            (false, _, None)
+            | (true, UnixAddress::Abstract(_), None)
+            | (true, UnixAddress::Path(_), Some(_)) => {}
+            (true, ..) => return Err("one that is found by no name"),
+            (false, _, Some(_)) => return Err("the file of one that nobody finds"),
         }
         let is_for_datagrams = socket.kind == SocketKind::Datagram;
         match &socket.role {

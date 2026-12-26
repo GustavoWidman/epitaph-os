@@ -145,6 +145,7 @@ impl Behind {
         files: &Shared<OpenFile>,
         credentials: &Shared<Cred>,
         processes: &[Arc<Process>],
+        places: &mut Places<'_>,
         record: &mut Record,
     ) -> Result<(), Errno> {
         for (number, terminal) in self.terminals.all() {
@@ -209,7 +210,11 @@ impl Behind {
             push(&mut record.epolls, epoll.recorded(number))?;
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
-        unix::record::add(&unix::record::Numbers::of(files, &self.unix)?, record)?;
+        unix::record::add(
+            &unix::record::Numbers::of(files, &self.unix)?,
+            places,
+            record,
+        )?;
         record.sort_waiting();
         Ok(())
     }
@@ -284,7 +289,7 @@ impl Numbers<'_> {
     /// Adds the files to `record`, with their tables, terminals and locks.
     pub fn add(&self, places: &mut Places<'_>, record: &mut Record) -> Result<(), Errno> {
         let behind = self.behind;
-        behind.add(self.files, self.credentials, self.processes, record)?;
+        behind.add(self.files, self.credentials, self.processes, places, record)?;
         let pidfds = self.files.all();
         let pidfds = pidfds.filter_map(|(_, file)| file.ops_as::<PidFd>());
         let pidfds = pidfds.map(|pidfd| pidfd.target().clone());

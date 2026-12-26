@@ -161,6 +161,13 @@ impl Needs<'_> {
                 .and_then(|file| written::go_on_with(&file, left, record))
                 .map_err(of(GroupOpening::NAME))?;
         }
+        for left in &record.unix_sockets {
+            if let Some(place) = &left.bound {
+                let socket = self.behind.unix.get(left.number);
+                let done = socket.and_then(|socket| socket.go_on_at(among.path(place)?));
+                done.map_err(of(UnixSocket::NAME))?;
+            }
+        }
         let socket = |number| self.behind.unix.get(number);
         let file = |number| files.get(number);
         let filled = unix::record::fill(record, socket, file, self.targets);

@@ -1800,6 +1800,7 @@ fn unix_sockets() -> Vec<UnixSocket> {
         kind,
         address: UnixAddress::Unnamed,
         is_found: false,
+        bound: None,
         role,
         is_unaccepted: false,
         is_closed: false,
@@ -1847,6 +1848,9 @@ fn unix_sockets() -> Vec<UnixSocket> {
         },
         socket(5, SocketKind::Packets, Role::Connected(3)),
         UnixSocket {
+            address: UnixAddress::Path(bytes(b"/run/asks")),
+            is_found: true,
+            bound: Some(Place { mount: 4, file: 7 }),
             waiting: 2,
             ..socket(6, SocketKind::Datagram, Role::Connected(7))
         },

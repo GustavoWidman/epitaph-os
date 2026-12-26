@@ -36,7 +36,6 @@ refused = [
 
     # Sockets.
     "leads to a socket of another network namespace",
-    "leads to a socket with a path",
     "leads to a TCP socket that has attributes that a program set",
     "leads to a TCP socket that is of another network namespace",
     "leads to a UDP socket that has a datagram that waits for the rest of it",

@@ -8,7 +8,11 @@
 
 mod reached;
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{btree_map::Entry, VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
     mem,
     sync::atomic::{AtomicUsize, Ordering},
@@ -22,15 +26,15 @@ use handover::{
     waiting::{Reader, Writer},
     Record, Why,
 };
-use vfs::{OpenFile, OwnedInode, SetAttr};
+use vfs::{FileType, OpenFile, OwnedInode, Path, SetAttr};
 
 pub use self::reached::{Reached, Seen};
 use super::{
-    Address, Charge, InFlight, Kind, Message, Passes, Peer, Role, Sender, Settings, Socket, State,
-    IN_FLIGHT,
+    inode_key, Address, Charge, InFlight, Kind, Message, Passes, Peer, Role, Sender, Settings,
+    Socket, State, INODES, IN_FLIGHT,
 };
 use crate::{
-    fs::nameless::kept_socket_inode,
+    fs::{nameless::kept_socket_inode, places::Places},
     kexec::{
         memory::{buffer_of, bytes_of, gather, list_of, push},
         programs::refused,
@@ -83,10 +87,15 @@ fn address(outstanding: &Arc<AtomicUsize>) -> usize {
     Arc::as_ptr(outstanding).addr()
 }
 
-/// Adds all `numbers` to `record`, with their messages.
-pub fn add(numbers: &Numbers<'_>, record: &mut Record) -> Result<(), Errno> {
+/// Adds all `numbers` to `record`, with their messages and with `places` for
+/// the files that they are bound to.
+pub fn add(
+    numbers: &Numbers<'_>,
+    places: &mut Places<'_>,
+    record: &mut Record,
+) -> Result<(), Errno> {
     for (number, socket) in numbers.sockets.all() {
-        let recorded = socket.recorded(number, numbers, record)?;
+        let recorded = socket.recorded(number, numbers, places, record)?;
         push(&mut record.unix_sockets, recorded)?;
         reschedule_if_needed();
     }
@@ -123,12 +132,15 @@ impl Socket {
         if *self.net != *NetNs::INITIAL {
             return Some("a socket of another network namespace");
         }
-        if self.domain.is_some() {
-            return Some("a socket that Landlock confines");
-        }
-        let state = self.state.lock();
-        // The next kernel has no such file yet.
-        state.bound.as_ref().map(|_| "a socket with a path")
+        (self.domain.is_some()).then_some("a socket that Landlock confines")
+    }
+
+    /// The file at which others find it, if it has one.
+    fn found_at(&self) -> Option<Path> {
+        let bound = self.state.lock().bound.clone()?;
+        let inodes = INODES.lock();
+        let found = inodes.get(&inode_key(&bound))?;
+        core::ptr::eq(found.as_ptr(), self).then_some(bound)
     }
 
     /// The socket, whose messages it adds to `record`.
@@ -136,6 +148,7 @@ impl Socket {
         &self,
         number: u32,
         numbers: &Numbers<'_>,
+        places: &mut Places<'_>,
         record: &mut Record,
     ) -> Result<parts::UnixSocket, Errno> {
         if let Some(why) = self.why_not() {
@@ -156,13 +169,15 @@ impl Socket {
             head: _,
             inode,
         } = self;
+        let bound = self.found_at().map(|path| places.place(&path));
+        let bound = bound.transpose()?;
         let is_found = match address.get() {
             Some(Address::Abstract(name)) => {
                 let names = self.names().lock();
                 let found = names.get(name);
                 found.is_some_and(|found| core::ptr::eq(found.as_ptr(), self))
             }
-            _ => false,
+            _ => bound.is_some(),
         };
         let messages = self.record_messages(number, numbers, record)?;
         let mut servers = Vec::new();
@@ -188,6 +203,7 @@ impl Socket {
         let state = state.lock();
         let State {
             role,
+            // One that is closed keeps it, and nobody finds that.
             bound: _,
             // Those are in parts of their own.
             queue,
@@ -231,6 +247,7 @@ impl Socket {
             },
             address: own_address,
             is_found,
+            bound,
             role,
             is_unaccepted: *waiting,
             is_closed: *closed,
@@ -505,6 +522,8 @@ impl Socket {
             kind,
             address,
             is_found,
+            // What `go_on_at` gives it, once there are files.
+            bound: _,
             // What `go_on_as` gives it, for which all others have to be there.
             role: _,
             is_unaccepted,
@@ -549,6 +568,20 @@ impl Socket {
             }
         }
         Ok(socket)
+    }
+
+    /// Has others find it at the file at `path`, which its address was.
+    pub fn go_on_at(&self, path: Path) -> Result<(), Why> {
+        if path.file_type() != FileType::Socket {
+            return Err(Why::Value("a file that is no socket"));
+        }
+        let mut state = self.state.lock();
+        match INODES.lock().entry(inode_key(&path)) {
+            Entry::Occupied(_) => return Err(Why::Value("a file that another has")),
+            Entry::Vacant(place) => place.insert(self.me.clone()),
+        };
+        state.bound = Some(path);
+        Ok(())
     }
 
     /// Gives the socket the role and the peer that `left` has, which `socket`
