@@ -1,7 +1,7 @@
 //! The calls of Epitaph's own, for programs that are made for them.
 
 pub mod pool;
-mod queue;
+pub mod queue;
 pub mod served;
 
 use abi::{native::*, Errno};
