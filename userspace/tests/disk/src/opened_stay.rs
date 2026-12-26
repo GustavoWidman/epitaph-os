@@ -2,9 +2,10 @@
 //! files on a disk and in memory, with and without a name, directories that are
 //! half read, devices, locks and leases, also those that somebody waits for,
 //! FIFOs, sockets with a path, requests of `io_submit`, what `inotify` watches,
-//! what the kernel writes as somebody reads it, its log, and files that are
-//! mapped. Each looks itself whether all is as it was. The first process looks
-//! whether the kernel says the same of all of them, and starts the next one.
+//! what the kernel writes as somebody reads it, its log, files that are mapped,
+//! and pseudo-terminals. Each looks itself whether all is as it was. The first
+//! process looks whether the kernel says the same of all of them, and starts
+//! the next one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -30,6 +31,7 @@ mod bound;
 mod fifos;
 mod logging;
 mod mapped;
+mod ptys;
 mod reading;
 mod requests;
 mod watching;
@@ -128,6 +130,7 @@ fn mount_all() {
     mount("cgroup2", "/sys/fs/cgroup", "cgroup2", bare, "");
     mount("run", "/run", "tmpfs", NOSUID | NODEV, "");
     mount(DISK, "/disk", "ext4", 0, "");
+    ptys::mount_first();
     PLACES.into_iter().for_each(make);
     // Who waits for a lease does so until its holder lets go.
     let path = "/proc/sys/fs/lease-break-time";
@@ -189,6 +192,15 @@ fn children() -> Vec<Child> {
         Child::new("with a file in locked memory", || mapped::locked(disk)),
         Child::new("with sockets on a disk", || bound::at_paths(disk)),
         Child::new("with sockets in memory", || bound::at_paths(memory)),
+        Child::new("with a line that is half typed", ptys::line),
+        Child::new("that waits for a terminal", ptys::polled),
+        Child::new("with a terminal that is full", ptys::full),
+        Child::new("with a terminal that is stopped", ptys::stopped),
+        Child::new("with a master that reads packets", ptys::packets),
+        Child::new("with terminals that others left", ptys::left),
+        Child::new("with jobs on a terminal", ptys::jobs),
+        Child::new("with terminals that have names", ptys::named),
+        Child::new("with a terminal that has no name", ptys::unmounted),
         Child::new("with many files", many),
         Child::new("with requests that wait", requests::waits),
         Child::new("that unmapped a ring", requests::unmapped),
