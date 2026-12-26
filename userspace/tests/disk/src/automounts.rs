@@ -20,6 +20,8 @@ const DIRECT: &str = "/wait/direct";
 const NAMES: &str = "/wait/names";
 /// One whose daemon is gone.
 const SILENT: &str = "/wait/silent";
+/// One whose daemon answers at once.
+const PROMPT: &str = "/wait/prompt";
 /// The files that the daemon made and that stay.
 const MADE: [&str; 5] = [
     NAMES,
@@ -39,14 +41,17 @@ pub struct Automounts {
     direct: Autofs,
     names: Autofs,
     silent: Autofs,
+    prompt: Autofs,
     /// Keep the mounts below from being idle.
     _used: [File; 2],
     /// `/dev/autofs`, which stays open.
     control: File,
     /// Somebody has read a part of the names in here.
     listed: File,
-    /// The highest of a request.
+    /// The highest of a request that waits.
     last_token: u32,
+    /// That of a request which was answered after all of those came.
+    answered: u32,
     seen: Vec<String>,
 }
 
@@ -112,11 +117,17 @@ fn seen() -> Vec<String> {
 impl Automounts {
     /// The caller is the daemon, and can be asked for mounts from here on.
     pub fn mount() -> Self {
-        [DIRECT, NAMES, SILENT].into_iter().for_each(make);
+        [DIRECT, NAMES, SILENT, PROMPT].into_iter().for_each(make);
         let direct = Autofs::new(DIRECT);
         let names = Autofs::indirect(NAMES);
         let silent = Autofs::indirect(SILENT);
+        let prompt = Autofs::new(PROMPT);
         must(silent.control(Control::Catatonic, 0), "CATATONIC");
+        // Which changes one of its times and not the others.
+        must(
+            fs::set_permissions(SILENT, Permissions::from_mode(0o750)),
+            SILENT,
+        );
         must(chown(NAMES, Some(5), Some(6)), NAMES);
         must(
             fs::set_permissions(NAMES, Permissions::from_mode(0o711)),
@@ -145,10 +156,12 @@ impl Automounts {
             direct,
             names,
             silent,
+            prompt,
             _used: used,
             control: must(File::open("/dev/autofs"), "/dev/autofs"),
             listed: must(File::open(NAMES), NAMES),
             last_token: 0,
+            answered: 0,
             seen: Vec::new(),
         }
     }
@@ -178,6 +191,11 @@ impl Automounts {
         ] {
             visitor.expect_waiting(who);
         }
+        let visitor = self.prompt.visitor(|| look(PROMPT));
+        let request = self.prompt.expect(MISSING, "who gets an answer");
+        self.prompt.fail(&request, ENOENT);
+        expect(visitor.finish("prompt"), Err(ENOENT), "a visit for nothing");
+        self.answered = request.token;
         let since = Instant::now();
         mount_at(&path("aged", number));
         set_timeout(names, &format!("aged-{number}"), SHORT.as_secs());
@@ -273,6 +291,8 @@ impl Automounts {
         let request = names.expect(MISSING_NAME, "who is late");
         expect(&request.name, &expirer.1.name, "what was idle");
         expect(request.tgid, late.0, "who is late");
+        let is_new = request.token > self.answered;
+        expect(is_new, true, "a token that nobody had");
         mount_at(&path("idle", number));
         names.ready(&request);
         expect(late.finish("late"), Ok(()), "a mount that came back");
