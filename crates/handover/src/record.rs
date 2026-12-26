@@ -6,12 +6,13 @@ use core::mem;
 use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Descriptors, DiskFilesystem,
-        Epoll, EventFd, File, Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks,
-        Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
-        MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object,
-        Owner, Pipe, Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed,
-        TcpConnection, TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Unread, VariableFile,
-        Waiting, Watches, X86Registers, READS,
+        Epoll, EventFd, File, Gone, Group, GroupFile, GroupOpening, Groups, Handlers, Heard,
+        Interests, KernelFilesystem, Lease, Locks, Log, LogReader, Machine, MappedFile,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
+        MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Payers, Pipe, Places,
+        Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket,
+        Terminal, Thread, TimerFd, UnixSocket, Unread, VariableFile, Waiting, Watches,
+        X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -25,11 +26,16 @@ pub struct Record {
     pub settings: Vec<Setting>,
     /// None if no program goes on.
     pub log: Option<Log>,
+    /// There if there are any but the root.
+    pub groups: Option<Groups>,
+    pub control_groups: Vec<Group>,
+    pub group_files: Vec<GroupFile>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
     pub objects: Vec<Object>,
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
+    pub payers: Vec<Payers>,
     pub terminals: Vec<Terminal>,
     pub pipes: Vec<Pipe>,
     pub eventfds: Vec<EventFd>,
@@ -58,6 +64,7 @@ pub struct Record {
     pub autofs_files: Vec<AutofsFiles>,
     pub log_readers: Vec<LogReader>,
     pub variable_files: Vec<VariableFile>,
+    pub group_openings: Vec<GroupOpening>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
@@ -108,10 +115,14 @@ impl Record {
             clock,
             settings: Vec::new(),
             log: None,
+            groups: None,
+            control_groups: Vec::new(),
+            group_files: Vec::new(),
             network: None,
             objects: Vec::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
+            payers: Vec::new(),
             terminals: Vec::new(),
             pipes: Vec::new(),
             eventfds: Vec::new(),
@@ -138,6 +149,7 @@ impl Record {
             autofs_files: Vec::new(),
             log_readers: Vec::new(),
             variable_files: Vec::new(),
+            group_openings: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
@@ -180,6 +192,9 @@ impl Record {
         taker.take(&self.clock)?;
         all(taker, &self.settings)?;
         all(taker, self.log.as_slice())?;
+        all(taker, self.groups.as_slice())?;
+        all(taker, &self.control_groups)?;
+        all(taker, &self.group_files)?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
@@ -191,6 +206,7 @@ impl Record {
         all(taker, &self.objects)?;
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
+        all(taker, &self.payers)?;
         all(taker, &self.terminals)?;
         all(taker, &self.pipes)?;
         all(taker, &self.eventfds)?;
@@ -215,6 +231,7 @@ impl Record {
         all(taker, &self.autofs_files)?;
         all(taker, &self.log_readers)?;
         all(taker, &self.variable_files)?;
+        all(taker, &self.group_openings)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
@@ -329,10 +346,14 @@ pub(crate) struct Parts {
     clocks: Vec<Clock>,
     settings: Vec<Setting>,
     logs: Vec<Log>,
+    groups: Vec<Groups>,
+    control_groups: Vec<Group>,
+    group_files: Vec<GroupFile>,
     networks: Vec<Network>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
     runs: Vec<Runs>,
+    payers: Vec<Payers>,
     terminals: Vec<Terminal>,
     pipes: Vec<Pipe>,
     eventfds: Vec<EventFd>,
@@ -359,6 +380,7 @@ pub(crate) struct Parts {
     autofs_files: Vec<AutofsFiles>,
     log_readers: Vec<LogReader>,
     variable_files: Vec<VariableFile>,
+    group_openings: Vec<GroupOpening>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
@@ -385,10 +407,14 @@ impl Parts {
             Clock::KIND => push(&mut self.clocks, found),
             Setting::KIND => push(&mut self.settings, found),
             Log::KIND => push(&mut self.logs, found),
+            Groups::KIND => push(&mut self.groups, found),
+            Group::KIND => push(&mut self.control_groups, found),
+            GroupFile::KIND => push(&mut self.group_files, found),
             Network::KIND => push(&mut self.networks, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
+            Payers::KIND => push(&mut self.payers, found),
             Terminal::KIND => push(&mut self.terminals, found),
             Pipe::KIND => push(&mut self.pipes, found),
             EventFd::KIND => push(&mut self.eventfds, found),
@@ -415,6 +441,7 @@ impl Parts {
             AutofsFiles::KIND => push(&mut self.autofs_files, found),
             LogReader::KIND => push(&mut self.log_readers, found),
             VariableFile::KIND => push(&mut self.variable_files, found),
+            GroupOpening::KIND => push(&mut self.group_openings, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
@@ -451,6 +478,12 @@ impl Parts {
                 true => None,
                 false => Some(only(self.logs)?),
             },
+            groups: match self.groups.is_empty() {
+                true => None,
+                false => Some(only(self.groups)?),
+            },
+            control_groups: self.control_groups,
+            group_files: self.group_files,
             network: match self.networks.is_empty() {
                 true => None,
                 false => Some(only(self.networks)?),
@@ -458,6 +491,7 @@ impl Parts {
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,
+            payers: self.payers,
             terminals: self.terminals,
             pipes: self.pipes,
             eventfds: self.eventfds,
@@ -484,6 +518,7 @@ impl Parts {
             autofs_files: self.autofs_files,
             log_readers: self.log_readers,
             variable_files: self.variable_files,
+            group_openings: self.group_openings,
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,

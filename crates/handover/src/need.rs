@@ -26,7 +26,8 @@ pub struct Costs {
     /// One of those locks.
     pub lock: u64,
     /// A pipe, an eventfd, a timerfd, an epoll, a timer, something that is gone
-    /// or a request to the daemon of an autofs, without the bytes in a pipe and what an epoll watches.
+    /// a request to the daemon of an autofs or an opening that looks at a control
+    /// group, without the bytes in a pipe and what an epoll watches.
     pub object: u64,
     pub socket: u64,
     /// A UNIX socket, without its extended attributes and its messages.
@@ -81,6 +82,10 @@ pub struct Costs {
     /// A file that a mount or a program has a place at, but for the bytes of
     /// its name.
     pub named_file: u64,
+    /// A control group, but for the bytes of its name.
+    pub control_group: u64,
+    /// Frames in a row that one of them pays for.
+    pub payer: u64,
 }
 
 /// By how many bits of the number of a page the tables of each level differ,
@@ -227,6 +232,7 @@ impl Record {
         let events = self.heard.iter().flat_map(|own| &own.events);
         let events = events.map(|event| costs.event + event.name.0.len() as u64 * costs.byte);
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
+        let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
         costs.once
             + self.threads.len() as u64 * costs.thread
             + self.processes.len() as u64 * costs.process
@@ -249,12 +255,32 @@ impl Record {
             + watches as u64 * costs.watch
             + events.sum::<u64>()
             + unread.sum::<u64>() * costs.byte
+            + self.bytes_for_groups(costs)
+            + payers as u64 * costs.payer
+            + self.group_openings.len() as u64 * costs.object
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
             + signals as u64 * costs.signal
             + runs as u64 * costs.run
             + shared * costs.shared_page
             + tables.sum::<u64>() * costs.table
+    }
+
+    /// The bytes that a kernel takes to make the control groups.
+    fn bytes_for_groups(&self, costs: &Costs) -> u64 {
+        let groups = self.control_groups.iter();
+        let names = groups.clone().map(|group| 2 * group.name.0.len());
+        let files = self.group_files.iter();
+        let inodes = files.clone().map(|file| &file.inode);
+        let inodes = groups.map(|group| &group.directory).chain(inodes);
+        let attributes = inodes.flat_map(|inode| &inode.attributes);
+        let bytes = attributes
+            .clone()
+            .map(|one| one.name.0.len() + one.value.0.len());
+        self.control_groups.len() as u64 * costs.control_group
+            + files.len() as u64 * costs.inode
+            + attributes.count() as u64 * costs.attribute
+            + (names.sum::<usize>() + bytes.sum::<usize>()) as u64 * costs.byte
     }
 
     /// Whether `owner` is memory without a file. The objects are in the order
@@ -338,6 +364,8 @@ impl Costs {
             attribute: 0,
             mount: 0,
             named_file: 0,
+            control_group: 0,
+            payer: 0,
         };
         change(&mut costs);
         costs
@@ -376,6 +404,11 @@ mod tests {
         let events = record.heard.iter_mut().flat_map(|own| &mut own.events);
         events.for_each(|event| event.name.0.clear());
         record.unread.clear();
+        for group in &mut record.control_groups {
+            group.name.0.clear();
+            group.directory.attributes.clear();
+        }
+        record.group_files.clear();
         record
     }
 
@@ -415,8 +448,9 @@ mod tests {
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
-        // four timers, two that are gone and two requests to an autofs.
-        assert_eq!(count(|costs| costs.object = 1), 14);
+        // four timers, two that are gone, two requests to an autofs and an
+        // opening that looks at a control group.
+        assert_eq!(count(|costs| costs.object = 1), 15);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
         assert_eq!(
             count(|costs| costs.unix_socket = 1),
@@ -432,6 +466,9 @@ mod tests {
             waiting.sum::<u64>() + of_attribute as u64
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
+        let groups = record.control_groups.len() as u64;
+        assert_eq!(count(|costs| costs.control_group = 1), groups);
+        assert_eq!(count(|costs| costs.payer = 1), 3);
         assert_eq!(count(|costs| costs.interest = 1), 5);
         assert_eq!(
             count(|costs| costs.group = 1),
@@ -448,6 +485,30 @@ mod tests {
         let mut pending = pending.chain(record.threads.iter().map(|one| one.pending.len()));
         assert_eq!(count(|costs| costs.signal = 1), lens(&mut pending));
         assert!(count(|costs| costs.table = 1) > record.spaces.len() as u64);
+    }
+
+    #[test]
+    fn what_control_groups_have_counts() {
+        let record = crate::tests::sample::x86();
+        let without = {
+            let mut record = record.clone();
+            record.control_groups.clear();
+            record.group_files.clear();
+            record
+        };
+        let count = |change: fn(&mut Costs)| {
+            let count = |record: &Record| record.bytes_to_go_on(&Costs::of(change));
+            count(&record) - count(&without)
+        };
+        assert_eq!(count(|costs| costs.inode = 1), 1);
+        // A group and one of its files have the same.
+        assert_eq!(count(|costs| costs.attribute = 1), 2);
+        let of_attributes = 2 * ("user.delegate".len() + "1".len());
+        let names = "system.slice".len() + 2 * "epitaph.service".len();
+        assert_eq!(
+            count(|costs| costs.byte = 1),
+            (of_attributes + 2 * names) as u64
+        );
     }
 
     #[test]

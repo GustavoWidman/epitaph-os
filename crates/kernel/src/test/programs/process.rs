@@ -28,6 +28,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
+    cgroup::ROOT,
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
     inet::{
@@ -1011,6 +1012,7 @@ fn add_pidfds(record: &mut Record) {
     record.gone = vec![
         Gone {
             serial: first + 3,
+            control_group: ROOT,
             process: Some(Ended {
                 pid: 20099,
                 status,
@@ -1019,6 +1021,7 @@ fn add_pidfds(record: &mut Record) {
         },
         Gone {
             serial: first + 4,
+            control_group: ROOT,
             process: None,
         },
     ];
@@ -1320,6 +1323,7 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         ("something gone that did not end", |record| {
             record.gone.push(Gone {
                 serial: 1,
+                control_group: ROOT,
                 process: Some(Ended {
                     pid: 7,
                     status: 0x7e,

@@ -51,7 +51,7 @@ pub fn recorded(
         threads: _,
         // The survey found none.
         is_native: _,
-        membership: _,
+        membership,
         helpers: _,
         workers: _,
         pollers: _,
@@ -151,6 +151,7 @@ pub fn recorded(
         first: first_of(process),
         serial: serial.load(Ordering::Relaxed),
         dump: dumped.recorded(),
+        control_group: membership.group(),
     })
 }
 

@@ -21,6 +21,7 @@ use crate::{
 
 mod autofs;
 mod files;
+mod groups;
 mod log;
 mod mounts;
 mod tmpfs;
@@ -57,7 +58,11 @@ impl Record {
         each(&self.pipes, check_pipe)?;
         self.check_waiting()?;
         each(&self.timerfds, |timer| check_countdown(&timer.countdown))?;
-        each(&self.tcp_sockets, check_socket)?;
+        groups::check(self)?;
+        each(&self.tcp_sockets, |socket| {
+            groups::is_there_or_forgotten(self, socket.control_group)?;
+            check_socket(socket)
+        })?;
         self.check_ports()?;
         self.check_connections()?;
         each(&self.handlers, check_handlers)?;
@@ -98,6 +103,11 @@ impl Record {
             && self.autofs_files.is_empty()
             && self.log.is_none()
             && self.log_readers.is_empty()
+            && self.groups.is_none()
+            && self.control_groups.is_empty()
+            && self.group_files.is_empty()
+            && self.payers.is_empty()
+            && self.group_openings.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
@@ -533,6 +543,7 @@ impl Record {
         if process.mother != 0 {
             exists(&self.threads, |at| at.tid, process.mother, NO_THREAD)?;
         }
+        groups::check_process(self, process)?;
         if process.next_timer < 0 {
             return Err("no such id of a timer");
         }

@@ -31,7 +31,7 @@ use super::{
     TcpSocket,
 };
 use crate::{
-    cgroup::PacketFilters,
+    cgroup::{PacketFilters, ROOT},
     fs::nameless::kept_socket_inode,
     inet::{
         pair::Pair,
@@ -271,6 +271,7 @@ impl TcpSocket {
             hold,
             has_chosen_port: *chosen,
             life,
+            control_group: ROOT,
         };
         push(sockets, socket)?;
         Ok(connection)
@@ -291,6 +292,8 @@ impl TcpSocket {
             hold: _,
             has_chosen_port,
             life,
+            // No kernel leaves a socket of another group than the root.
+            control_group: _,
         } = left;
         let family = match is_v6 {
             true => Family::V6,
