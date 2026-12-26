@@ -11,13 +11,13 @@ use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserT
 use crate::commands::build::{
     build_kernel, build_loader, build_translator, helpers, service_manager, Flavor,
 };
-use crate::commands::image::assemble;
+use crate::commands::image::{assemble, loadable};
 use crate::disk::{
     build_disk, build_spare, build_store_disk, store_image_path, write_file, RootFs,
 };
 use crate::initramfs::{
-    build_disk_initramfs, build_initramfs, build_services_initramfs, build_test_initramfs,
-    test_initramfs_path, TestFile,
+    add_files, build_disk_initramfs, build_initramfs, build_services_initramfs,
+    build_test_initramfs, test_initramfs_path, TestFile,
 };
 use crate::installed;
 use crate::linux_modules::{self, FILTER, USER};
@@ -141,16 +141,28 @@ pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
 /// The kernel and the image of `boot`, unless its variant has an image.
 pub(crate) fn paths_of(boot: &Boot) -> (PathBuf, PathBuf) {
     let image = image_path(boot.target, boot.kind);
-    match boot.variant.rests {
-        true => (other_kernel_path(boot.target), resting(&image)),
-        false => (kernel_path(boot.target, boot.kind), image),
+    let kernel = kernel_path(boot.target, boot.kind);
+    match (boot.variant.rests, boot.variant.handover) {
+        (true, _) => (other_kernel_path(boot.target), resting(&image)),
+        (false, Some(_)) => (kernel, changing(&image)),
+        (false, None) => (kernel, image),
     }
 }
 
 /// The image like `image` whose programs come to rest over and over.
 fn resting(image: &Path) -> PathBuf {
-    let name = image.file_name().expect("an image has a name");
-    image.with_file_name(format!("rests-{}", name.to_string_lossy()))
+    beside(image, "rests")
+}
+
+/// The image or initramfs like `file` with the kernels that take over from
+/// each other.
+fn changing(file: &Path) -> PathBuf {
+    beside(file, "handover")
+}
+
+fn beside(file: &Path, what: &str) -> PathBuf {
+    let name = file.file_name().expect("an image has a name");
+    file.with_file_name(format!("{what}-{}", name.to_string_lossy()))
 }
 
 /// The kernel of another layout that the kexec boot starts as well.
@@ -223,21 +235,27 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .map(|boot| boot.kind)
             .collect();
         let rests = boots.iter().any(|boot| boot.variant.rests);
+        let changes = boots.iter().any(|boot| boot.variant.handover.is_some());
         side_by_side(vec![
             Box::new(|| build_roots(target, &boots, suites)),
-            Box::new(|| build_kernels(target, &epitaph, flavor, rests)),
+            Box::new(|| build_kernels(target, &epitaph, flavor, rests, changes)),
         ])?;
         epitaph.sort_by_key(|&kind| image_path(target, kind));
         epitaph.dedup_by_key(|kind| image_path(target, *kind));
         for kind in epitaph {
-            let (kernel, image) = match rests {
-                true => (
-                    other_kernel_path(target),
-                    resting(&image_path(target, kind)),
-                ),
-                false => (kernel_path(target, kind), image_path(target, kind)),
-            };
-            let initramfs = initramfs_path(target, Kernel::Epitaph, kind);
+            let (mut kernel, mut image) = (kernel_path(target, kind), image_path(target, kind));
+            let mut initramfs = initramfs_path(target, Kernel::Epitaph, kind);
+            if rests {
+                (kernel, image) = (other_kernel_path(target), resting(&image));
+            } else if let Some(plain) = initramfs.as_mut().filter(|_| changes) {
+                let kernels = [
+                    ("kernel", loadable(&kernel)?),
+                    ("other-kernel", loadable(&other_kernel_path(target))?),
+                ];
+                let both = changing(plain);
+                add_files(plain, &kernels, &both)?;
+                (*plain, image) = (both, changing(&image));
+            }
             assemble(target, &kernel, initramfs.as_deref(), &image)?;
         }
     }
@@ -256,12 +274,13 @@ fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
 
 /// Builds the loader and every kernel that the boots of `kinds` need.
 /// If they come to rest over and over, `rests`, they all have the one that
-/// lets them.
+/// lets them. With `changes` that one takes turns with theirs.
 fn build_kernels(
     target: Target,
     kinds: &[BootKind],
     flavor: Flavor,
     rests: bool,
+    changes: bool,
 ) -> Result<(), String> {
     if kinds.is_empty() {
         return Ok(());
@@ -270,7 +289,7 @@ fn build_kernels(
     let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
     let mut built = Vec::new();
     let kexec = kinds.contains(&BootKind::Image(Image::Kexec));
-    let other = kexec || rests;
+    let other = kexec || rests || changes;
     let own = kinds.iter().filter(|_| !rests || kexec);
     let kernels = own.map(|&kind| parts(Kernel::Epitaph, kind).0);
     for kernel in kernels.chain(other.then_some(KernelBuild::Other)) {

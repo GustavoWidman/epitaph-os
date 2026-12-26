@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use super::handover::Changes;
 use super::report::{Raw, Status};
 
 const PREFIX: &str = "\x1eEPT ";
@@ -30,6 +31,8 @@ pub(crate) enum Record {
         status: Status,
         ms: Option<u64>,
         reason: Option<String>,
+        /// What it has if other kernels were to take over meanwhile.
+        changes: Option<Changes>,
     },
 }
 
@@ -75,6 +78,13 @@ fn parse_body(body: &str) -> Option<Record> {
             name,
             status,
             ms: field("ms"),
+            changes: field("kernels")
+                .zip(field("refused"))
+                .map(|(kernels, refused)| Changes {
+                    kernels,
+                    refused,
+                    why: reason.clone().filter(|_| status == Status::Pass),
+                }),
             reason,
         },
         _ => return None,
@@ -160,12 +170,7 @@ impl Suite {
             // the end.
             Record::SuiteAbort { reason } if !matches!(self.end, Some(End::Aborted(_))) => {
                 if let Some(name) = self.running.take() {
-                    self.push(
-                        name,
-                        Status::Fail,
-                        None,
-                        Some(format!("suite aborted: {reason}")),
-                    );
+                    self.push_failed(name, format!("suite aborted: {reason}"));
                 }
                 self.end = Some(End::Aborted(reason));
             }
@@ -181,6 +186,7 @@ impl Suite {
                 status,
                 ms,
                 reason,
+                changes,
             } if self.started && self.end.is_none() => {
                 let said = match self.running.as_deref() == Some(name.as_str()) {
                     true => {
@@ -189,7 +195,7 @@ impl Suite {
                     }
                     false => VecDeque::new(),
                 };
-                self.push(name, status, ms, reason);
+                self.push(name, status, ms, reason, changes);
                 if let (Status::Fail, Some(result)) = (status, self.results.last_mut()) {
                     result.said = said.into();
                 }
@@ -201,13 +207,25 @@ impl Suite {
         }
     }
 
-    fn push(&mut self, name: String, status: Status, ms: Option<u64>, reason: Option<String>) {
+    fn push_failed(&mut self, name: String, reason: String) {
+        self.push(name, Status::Fail, None, Some(reason), None);
+    }
+
+    fn push(
+        &mut self,
+        name: String,
+        status: Status,
+        ms: Option<u64>,
+        reason: Option<String>,
+        changes: Option<Changes>,
+    ) {
         self.results.push(Raw {
             name: format!("{}::{name}", self.name),
             status,
             duration: ms.map(Duration::from_millis),
             reason,
             said: Vec::new(),
+            changes,
         });
     }
 
@@ -215,12 +233,7 @@ impl Suite {
     /// the boot stopped.
     pub(crate) fn finish(mut self, ended: &str) -> Vec<Raw> {
         if let Some(name) = self.running.take() {
-            self.push(
-                name,
-                Status::Fail,
-                None,
-                Some(format!("did not finish: {ended}")),
-            );
+            self.push_failed(name, format!("did not finish: {ended}"));
         }
         self.results
     }
@@ -239,6 +252,7 @@ mod tests {
                 status: Status::Pass,
                 ms: Some(31),
                 reason: None,
+                changes: None,
             }))
         );
         assert_eq!(
@@ -248,7 +262,22 @@ mod tests {
                 status: Status::Fail,
                 ms: Some(2),
                 reason: Some("took 3 s, wanted 2".into()),
+                changes: None,
             }))
+        );
+        let Some(Ok(Record::TestEnd { changes, .. })) =
+            parse("\x1eEPT test a pass ms=2 kernels=0 refused=3 reason=it is traced")
+        else {
+            panic!("no record");
+        };
+        let why = Some("it is traced".to_string());
+        assert_eq!(
+            changes,
+            Some(Changes {
+                kernels: 0,
+                refused: 3,
+                why
+            })
         );
         assert_eq!(parse("Epitaph kernel entered"), None);
         assert!(matches!(parse("\x1eEPT test a"), Some(Err(_))));

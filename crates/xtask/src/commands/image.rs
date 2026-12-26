@@ -165,8 +165,13 @@ pub(crate) fn disk(
 /// Writes what the loader needs of `kernel` to `loadable`. The firmware reads
 /// the whole file into memory, at no great speed.
 pub(super) fn write_loadable(kernel: &Path, loadable: &Path) -> Result<(), String> {
+    fs::write(loadable, self::loadable(kernel)?)
+        .map_err(|err| format!("failed to write {}: {err}", loadable.display()))
+}
+
+/// What a loader needs of `kernel`.
+pub(crate) fn loadable(kernel: &Path) -> Result<Vec<u8>, String> {
     let file =
         fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
-    fs::write(loadable, loadable_kernel(&file)?)
-        .map_err(|err| format!("failed to write {}: {err}", loadable.display()))
+    loadable_kernel(&file)
 }

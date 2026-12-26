@@ -319,6 +319,11 @@ impl Image {
         }
     }
 
+    /// Whether the runner is `/init` of an initramfs that holds the tests.
+    pub(super) fn runs_from_memory(self) -> bool {
+        matches!(self, Self::User | Self::Rust | Self::Nix)
+    }
+
     /// The memory of its machine, as QEMU's `-m` takes it. The nix image
     /// holds its store twice while booting: once as the archive and once
     /// unpacked. The disk image caches what it reads of its disk. Linux
@@ -1464,9 +1469,18 @@ pub(crate) struct Variant {
     pub(crate) rests: bool,
     /// The port of the [`super::far_end`] of the cable of its first card.
     pub(super) far_end: Option<u16>,
+    /// The seed of the moments at which another kernel is to take over while
+    /// tests run, if one is.
+    pub(crate) handover: Option<u64>,
 }
 
 impl Boot<'_> {
+    /// Leaves out the test of that name.
+    pub(super) fn leave_out(&mut self, test: &str) {
+        self.without.push(test.to_string());
+        self.expected.retain(|name| name != test);
+    }
+
     /// Whether only the number of CPUs sets it apart from `other`.
     pub(super) fn is_same_but_for_cpus(&self, other: &Boot<'_>) -> bool {
         // Whoever adds a field has to say here whether it counts.
@@ -1505,7 +1519,14 @@ impl Boot<'_> {
     pub(super) fn time_limit(&self) -> Duration {
         match self.kind {
             BootKind::Image(image) => {
-                image.boot_timeout() + self.variant.disks.map_or(Duration::ZERO, Disks::patience)
+                // A test that ends soon starts again a few times.
+                let times = if self.variant.handover.is_some() {
+                    2
+                } else {
+                    1
+                };
+                let patience = self.variant.disks.map_or(Duration::ZERO, Disks::patience);
+                times * image.boot_timeout() + patience
             }
             BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed(_) => {
                 Image::Default.boot_timeout()

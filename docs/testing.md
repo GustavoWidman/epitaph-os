@@ -48,6 +48,8 @@ nix develop -c cargo xtask test --json build/results.json
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--check-heap` | | Boot Epitaph kernels whose heap checks its small objects. See [Soak testing](#soak-testing) |
 | `--rests` | | Boot only Epitaph, and have all programs come to rest and go on every few milliseconds, as they do before another kernel takes over. No test may see it, but for those that measure times, look at the order of waiters or trace others, which run between two rests |
+| `--handover` | | Boot only Epitaph, with the tests in an initramfs, and have another kernel take over up to three times while each test runs. See [Tests under changing kernels](#tests-under-changing-kernels) |
+| `--seed N` | random | The seed of the moments at which `--handover` changes the kernel. The run prints it |
 | `--repeat N` | none | Repeat the selected tests N rounds on fresh boots. See [Soak testing](#soak-testing) |
 | `--for DURATION` | none | Repeat the selected tests on fresh boots until DURATION elapses (`30s`, `30m`, `8h`, `1h30m`). See [Soak testing](#soak-testing) |
 | `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
@@ -695,13 +697,34 @@ FAIL   epitaph x86_64  smp1  ktest::sched::sleep                    212 ms  a 50
 xfail  epitaph x86_64  smp4  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
-Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
+Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`, and with `--handover` also `refused` and `short`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
 
 The full console log of every boot is in `build/test-logs/<kernel>-<arch>-smp<N>-<boot>.log`, such as `epitaph-x86_64-smp1-boot-user.log`. `--json` writes an array of objects with `kernel`, `arch`, `cpus`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
 
 ### Expected failures
 
 `tests/expected-failures` lists tests that fail today on a kernel, one per line: kernel, arch (`*` for both), test name. A line holds for every CPU count. A listed test that fails reports `xfail`. A listed test that passes reports `XPASS` and fails the run, so the change that makes it pass also deletes its line. The list only shrinks.
+
+### Tests under changing kernels
+
+With `--handover`, the runner calls `reboot` while a test runs, so that the test goes on under another kernel, as `docs/boot.md` has it. Before each start of a test it removes what the tests before left behind: processes, mounts, message queues, and semaphores and shared memory of System V. No kernel takes those over yet, or not all of them, whoever has them. `/kernel` and `/other-kernel` in the initramfs are two builds that take turns. The second has the feature `handover` and its functions at other addresses. The first try comes at a random moment within 30 ms of the start of the test, and two more follow, each within 30 ms of the last. The name of the test and the seed give the moments, so `--seed` with the number that a run printed repeats them, also for one test alone. A test that passes before the first try starts again, up to five times, each time with half as long until the try. The time that the machine stands still is added to the time that a test may take, and a boot may take twice as long as usual.
+
+A test that passes counts by what the tries did:
+
+| Outcome | Meaning |
+| --- | --- |
+| `pass` | It went on under another kernel at least once |
+| `refused` | No kernel could take over, for a reason that `userspace/tests/handover.toml` has |
+| `short` | It was over before the first try, each time. Or it does not pass a second time, though no other kernel took over or not without one either, as it finds what its first run left |
+| `FAIL` | No kernel could take over, for a reason that is not in the list |
+
+A test that fails counts as `FAIL`, or as `xfail` if another kernel took over or was refused and `may_fail` in `userspace/tests/handover.toml` has it. Those tests ask for more than a program can rely on across a change, as `user::epoll_exclusive`, in which each of the waiters looks again after one, or for something that does not go on yet, as the messages of the kernel. They may pass as well. A test that fails after a change runs once more, without another kernel, and its reason says how that went.
+
+A reason is what the kernel logs as it refuses, in the words of `/sys/kernel/epitaph_handover`, about something that was not there before the test started. Without such a line it is the first of the others: after `left by <test>:` if an earlier test left it, otherwise after `not its own:`, which is what the runner has itself. The run ends with a table of the reasons, without numbers and names, and of how many tests each one kept.
+
+`refused` in `userspace/tests/handover.toml` lists the reasons, not the tests, as most tests have more than one: what they have open depends on the moment of the try. A change that lets programs go on with something deletes its line, and from then on a test that is refused for it fails.
+
+Only the boots `user`, `rust` and `nix` take part, without four tests: `user::kexec_refusals` and `user::permissions` load kernels themselves, after `user::sysctl_kexec_load_disabled` nobody can load one, and `user::kmsg` reads the messages of the kernel, to which each try adds some.
 
 ## Result protocol
 
@@ -717,7 +740,7 @@ Every guest test reports through line records on the console. A record starts wi
 \x1eEPT suite ktest abort reason=panic in mm::heap_churn
 ```
 
-Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
+Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. With `--handover`, a test that passed or failed has the fields `kernels`, how many kernels took over while it ran, and `refused`, how often one could not. The `reason` of one that passed says why none did. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
 
 A suite starts once, at the latest with its first test, and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A suite that ended may still abort before the machine is off, which fails the boot and leaves the results of its tests as they are. A test that started and has no result when its suite aborts failed with the abort's reason.
 

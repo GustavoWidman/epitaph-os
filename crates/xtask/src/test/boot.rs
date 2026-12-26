@@ -930,6 +930,10 @@ impl Session {
             .variant
             .rests
             .then(|| "epitaph.handover=rest".to_string());
+        let handover = boot
+            .variant
+            .handover
+            .map(|seed| format!("epitaph.handover=suite:{seed}"));
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
         // The services fixture is no NixOS system, which would have journal
@@ -948,6 +952,7 @@ impl Session {
             .chain(first)
             .chain(mounts)
             .chain(rests)
+            .chain(handover)
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");

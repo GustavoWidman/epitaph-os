@@ -12,6 +12,7 @@ mod disks;
 mod expect;
 mod far_end;
 mod firmware;
+mod handover;
 mod hang;
 mod host_console;
 mod installed;
@@ -35,13 +36,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{ArgGroup, Args, ValueEnum};
 
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
 
 use self::catalog::{Boot, BootKind, Kernel};
+use self::handover::Refusals;
 use self::report::{Entry, ExpectedFailures, Outcome, Raw, Status};
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
@@ -104,6 +106,15 @@ pub(crate) struct Options {
     /// milliseconds, as before another kernel takes over. No test may see it.
     #[arg(long, conflicts_with = "profile")]
     rests: bool,
+    /// Have another kernel of Epitaph take over from the one that runs, up to
+    /// three times during each test. The reasons for which none may do so yet
+    /// are in `userspace/tests/handover.toml`.
+    #[arg(long, conflicts_with_all = ["profile", "rests", "soak"])]
+    handover: bool,
+    /// The seed of the moments at which `--handover` changes the kernel, by
+    /// default another one each time.
+    #[arg(long, requires = "handover")]
+    seed: Option<u64>,
     /// Leave the disks of the boots in `build/test-runs`, for a look at what
     /// the machines wrote.
     #[arg(long)]
@@ -175,6 +186,18 @@ impl KernelChoice {
         }
     }
 }
+
+/// The test that loads and unloads kernels to see them refused.
+const LOADS_KERNELS: &str = "user::kexec_refusals";
+/// Tests that cannot have another kernel take over: two that load kernels, one
+/// after which nobody can load one, and one that reads the messages of the
+/// kernel while each try adds some.
+const UNDER_ONE_KERNEL: [&str; 4] = [
+    LOADS_KERNELS,
+    "user::permissions",
+    "user::sysctl_kexec_load_disabled",
+    "user::kmsg",
+];
 
 pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let started = Instant::now();
@@ -306,7 +329,6 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         return Ok(());
     }
     if options.rests {
-        const STARTS_NOTHING: &str = "user::kexec_refusals";
         // The kernel's own tests are no programs.
         boots.retain(|boot| {
             boot.kernel == Kernel::Epitaph
@@ -315,8 +337,29 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         for boot in &mut boots {
             boot.variant.rests = true;
             // The kernel has programs rest for whoever asks for the next one.
-            boot.without.push(STARTS_NOTHING.to_string());
-            boot.expected.retain(|name| name != STARTS_NOTHING);
+            boot.leave_out(LOADS_KERNELS);
+        }
+    }
+    let refusals = options.handover.then(Refusals::load).transpose()?;
+    if options.handover {
+        // Only the root of these is there for the next kernel.
+        boots.retain(|boot| {
+            boot.kernel == Kernel::Epitaph
+                && matches!(boot.kind, BootKind::Image(image) if image.runs_from_memory())
+        });
+        if boots.is_empty() {
+            return Err("no other kernel takes over in the boots of these tests".to_string());
+        }
+        let seed = options.seed.unwrap_or_else(|| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            now.map_or(0, |now| u64::from(now.subsec_nanos()))
+        });
+        println!("kernels change by --seed {seed}");
+        for boot in &mut boots {
+            boot.variant.handover = Some(seed);
+            for test in UNDER_ONE_KERNEL {
+                boot.leave_out(test);
+            }
         }
     }
     if options.is_soak() {
@@ -364,6 +407,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let runner = Runner {
         options: &options,
         expected_failures,
+        refusals,
         logs,
         runs,
         profiles,
@@ -414,6 +458,8 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
 struct Runner<'a> {
     options: &'a Options,
     expected_failures: ExpectedFailures,
+    /// With kernels that change.
+    refusals: Option<Refusals>,
     logs: PathBuf,
     runs: PathBuf,
     profiles: PathBuf,
@@ -476,7 +522,13 @@ impl Runner<'_> {
     /// The results of `boot` that the filters ask for, held against the list
     /// of expected failures.
     fn judge(&self, boot: &Boot, report: boot::Report, log: &Path) -> Vec<Entry> {
-        judge(self.options, &self.expected_failures, boot, report, log)
+        let mut entries = judge(self.options, &self.expected_failures, boot, report, log);
+        if let Some(refusals) = &self.refusals {
+            for entry in &mut entries {
+                entry.outcome = refusals.judge(entry.outcome, &mut entry.raw);
+            }
+        }
+        entries
     }
 }
 

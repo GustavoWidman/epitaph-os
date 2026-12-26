@@ -202,6 +202,7 @@ pub(super) fn reset(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         duration: raw.duration,
         reason: raw.reason.clone(),
         said: Vec::new(),
+        changes: None,
     });
     let test: Vec<Raw> = test.collect();
     done.results.extend(test);

@@ -1,0 +1,134 @@
+# What may still keep another kernel from taking over while a test runs with
+# `cargo xtask test --handover`, in the words of the table at the end of such a
+# run. A reason that ends in `*` stands for all that begin so. Any other reason
+# fails the run. A change that lets programs go on with something deletes its
+# line, so that no test is refused for it again.
+refused = [
+    # Open files.
+    "leads to a file, on a filesystem that the next kernel cannot make again",
+    "leads to a file, half read from another root",
+    "leads to a file, of another network namespace",
+    # A FIFO.
+    "leads to a file in /tmp",
+    # A message queue.
+    "leads to a file in /",
+    "leads to /dev/fuse",
+    "leads to anon_inode:[fanotify]",
+    "leads to anon_inode:[io_uring]",
+    "leads to anon_inode:[landlock-ruleset]",
+    "leads to anon_inode:bpf-map",
+    "leads to anon_inode:seccomp notify",
+    "leads to cgroup:[N]",
+    "leads to mnt:[N]",
+    "leads to net:[N]",
+    "leads to user:[N]",
+    "leads to uts:[N]",
+    "was opened by somebody that the next kernel does not know",
+    "is on a terminal that is no serial line",
+
+    # Sockets.
+    "leads to socket:[N], a netlink socket",
+    "leads to socket:[N], a packet socket",
+    "leads to socket:[N], a raw or ping socket",
+    "leads to a socket of another network namespace",
+    "leads to a socket with a path",
+    "leads to a TCP socket that has a filter",
+    "leads to a TCP socket that is of another network namespace",
+    "leads to a UDP socket that is of another network namespace",
+    "there is a connection one from N to N of no program, has attributes that a program set",
+
+    # Memory.
+    "N maps what is no file",
+
+    # What a process or a thread has for itself.
+    "it is traced",
+    "it stands still for a tracer",
+    "it makes calls of Epitaph's own",
+    "it uses io_uring",
+    "it has keyrings",
+    "it chose how its CPU speculates",
+    "seccomp filters its calls",
+    "Landlock confines it",
+    "its terminal is not a serial line",
+    "its ipc namespace is a new one",
+    "its mnt namespace is a new one",
+    "its net namespace is a new one",
+    "its pid_for_children namespace is a new one",
+    "its time_for_children namespace is a new one",
+    "its user namespace is a new one",
+    "its uts namespace is a new one",
+
+    # What the machine has.
+    "a mount of type devpts, is devpts with terminals",
+    "a mount of type nsfs, is a filesystem that the next kernel cannot make again",
+    "a mount of type overlay, is a filesystem that the next kernel cannot make again",
+    "a mount of type sysfs, is a sysfs of another network namespace",
+    "there is shared memory of shmget",
+    "there are BPF programs",
+    "there are message queues of mq_open",
+    "there are message queues of msgget",
+    "there are semaphores of semget",
+]
+
+# The tests that may fail once another kernel took over or was refused, as they
+# ask for more than a program can rely on across a change, or for something that
+# does not go on yet. They may pass as well, by the moment of the change.
+may_fail = [
+    # The messages of the last kernel do not go on.
+    "user::crash_lines",
+    # Whoever waits looks again after a change, and so may be more than the one
+    # that a wake is for.
+    "user::epoll_exclusive",
+    # A thread waits again only some time after a change, and a wake in between
+    # does not count it.
+    "user::futex_wake_op",
+    # The same, and they count how often a thread wakes for nothing.
+    "user::lock_waiters",
+    "user::pipe_waiters",
+    # A file that is ready is told once more after a change, also with
+    # `EPOLLET`.
+    "user::epoll_model",
+    "user::timerfd_edge",
+    "user::unix_edges",
+    # Who of two that wait for each other's lock gets `EDEADLK` is up to who
+    # waits last, and after a change both start to wait again.
+    "user::file_locks",
+    # The flag that a process dumped core does not go on with one that nobody
+    # waited for.
+    "user::core_pipe",
+    # The next kernel counts the load, the times of the CPUs, interrupts and
+    # faults from 0.
+    "user::loadavg",
+    "user::cpu_clocks",
+    "user::cgroup_cpu",
+    "user::interrupts",
+    "user::nmi",
+    "user::schedstat",
+    "user::vmstat",
+    # These say how long something may take at most, or how much of a time a
+    # thread runs, and a change takes longer than that.
+    "user::cgroup_cpu_max",
+    "user::timed_restarts",
+    "user::timerfd",
+    "user::unix_timeouts",
+    # A kernel that goes sends all output, also what a line holds whose output
+    # is stopped.
+    "user::serial_output",
+    # Whoever looks at open files holds them for a moment, as the kernel does
+    # before it refuses. The name of a socket that a program closes meanwhile
+    # is free only after that.
+    "user::landlock_binding",
+    "user::unix_name_races",
+    "user::unix_stream",
+    # Whoever waits on a word looks at it again after a change, and the file
+    # that has it may be cut short by then.
+    "user::futex_places",
+    # A change lasts longer than `TCP_CORK` holds anything back.
+    "user::local_streams",
+    # The next kernel makes a page table once a program uses it. One that has
+    # nothing but the page of zeros has none until then, and a file that is
+    # mapped counts for a process only then.
+    "user::kernel_memory",
+    "user::memory_policy",
+    "user::table_memory",
+]
