@@ -18,6 +18,7 @@ use std::time::Duration;
 use cases::ev::{epoll_add, epoll_create1, epoll_events, EPOLLET, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use cases::fail;
 use cases::identity::{expect, must};
+use cases::landlock::{Rules, MAKE_SYM};
 use cases::net::{
     get_int, listen, send, set_int, set_opt, shutdown, MSG_DONTWAIT, SOCK_DGRAM, SOCK_STREAM,
     SOL_SOCKET,
@@ -290,6 +291,18 @@ fn at_listeners() -> Vec<Waiter> {
     };
     all.push(Waiter::new("accept", Ok(3), wait, |_| {
         let client = connect("accept");
+        expect(write(&client, b"yes"), Ok(3), "a write to a socket");
+        client
+    }));
+
+    let own = must(UnixListener::bind("/accept"), "a listener");
+    let wait = || {
+        keep_only(&[number(&own)]);
+        read(&accept(&own), &mut [0; 8])
+    };
+    let name = "accept at a path";
+    all.push(Waiter::new(name, Ok(3), wait, |_| {
+        let client = must(UnixStream::connect("/accept"), "connect");
         expect(write(&client, b"yes"), Ok(3), "a write to a socket");
         client
     }));
@@ -805,22 +818,17 @@ fn read_all_of(mut from: impl Read) -> String {
 /// With such a socket they cannot go on, and all stays as it is.
 fn refuse() {
     type Open = fn() -> Box<dyn Any>;
-    let cases: [(&str, Open); 3] = [
-        ("a socket with a path", || {
-            let listener = must(UnixListener::bind("/socket"), "a listener");
-            must(fs::remove_file("/socket"), "removing a socket");
-            Box::new(listener)
-        }),
-        ("one that is connected to a socket with a path", || {
-            let own = must(UnixDatagram::unbound(), "a socket");
-            {
-                let bound = must(UnixDatagram::bind("/socket"), "a socket");
-                must(own.connect("/socket"), "connect");
-                must(fs::remove_file("/socket"), "removing a socket");
-                let [a, b] = pair(SOCK_STREAM);
-                send_files(&a, b".", &[&bound.into()]);
-                Box::new((own, a, b))
-            }
+    let cases: [(&str, Open); 2] = [
+        ("a socket that Landlock confines", || {
+            let mut confined = None;
+            thread::scope(|scope| {
+                let make = scope.spawn(|| {
+                    Rules::files(MAKE_SYM).enforce();
+                    pair(SOCK_STREAM)
+                });
+                confined = make.join().ok();
+            });
+            Box::new(confined.unwrap_or_else(|| fail("no socket")))
         }),
         ("a file of no kind that goes on, on its way", || {
             let [a, b] = pair(SOCK_STREAM);
