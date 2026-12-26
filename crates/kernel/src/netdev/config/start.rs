@@ -17,7 +17,7 @@ pub fn changes() -> Vec<String> {
     let mut lines = config.changes();
     for link in config.links.iter() {
         let interface = &link.interface;
-        if !matches!(interface.what(), What::Card) {
+        if !matches!(interface.what(), What::Card | What::Tun(_)) {
             continue;
         }
         let name = interface.name;
@@ -84,16 +84,15 @@ impl Config {
         for link in links.iter() {
             let name = link.interface.name;
             match link.interface.what() {
-                What::Card if link.master != 0 => {
+                What::Card | What::Tun(_) if link.master != 0 => {
                     lines.push(format!("the network interface {name} is in a bridge"));
                 }
-                What::Card => {}
+                What::Card | What::Tun(_) => {}
                 What::Veth
                 | What::Dummy
                 | What::Bridge(_)
                 | What::Vlan(_)
                 | What::Macvlan(_)
-                | What::Tun(_)
                 | What::Tunnel(_)
                 | What::Wireguard(_) => {
                     lines.push(format!("the network interface {name} is no card"));

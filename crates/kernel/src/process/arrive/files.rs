@@ -8,7 +8,7 @@ use cred::Cred;
 use handover::{
     parts::{
         self, Fifo, GroupOpening, Line, LogReader, Messages, Node, PollRequest, Requests, To,
-        UnixSocket, Written,
+        TunOpening, TunQueue, UnixSocket, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -38,6 +38,7 @@ use crate::{
     netdev::{
         netlink::NetlinkSocket,
         packet::{self, PacketSocket},
+        tun::{self, TunFile},
     },
     pidfd::record::Targets,
     pipe::Pipe,
@@ -350,7 +351,7 @@ impl Needs<'_> {
                 without_place(pipe.end_again(end, flags)?, flags)
             }
             To::Fifo(fifo) => self.on_fifo(fifo, flags, among),
-            To::Tun(_) => Err(wrong("a TUN device")),
+            To::Tun(opening) => self.on_tun(opening, flags, among),
             To::EventFd(number) => without_place(self.behind.eventfds.get(*number)?, flags),
             To::TimerFd(number) => without_place(self.behind.timerfds.get(*number)?, flags),
             To::Signals(mask) => without_place(SignalFd::new(*mask), flags),
@@ -395,6 +396,19 @@ impl Needs<'_> {
         let pipe = self.behind.pipes.get(end.pipe)?;
         pipe.is_of(&path);
         let ops = pipe.end_again(end, flags)?;
+        let opener = opener(node, self.credentials)?;
+        opened(OpenFile::go_on(path, Some(ops), flags, opener, node))
+    }
+
+    fn on_tun(
+        &self,
+        left: &TunOpening,
+        flags: OpenFlags,
+        among: &mut places::Arrived,
+    ) -> Made<Arc<OpenFile>> {
+        let TunOpening { node, queue } = left;
+        let path = among.path(&node.place)?;
+        let ops = self.behind.tuns.get(*queue)?;
         let opener = opener(node, self.credentials)?;
         opened(OpenFile::go_on(path, Some(ops), flags, opener, node))
     }
@@ -536,6 +550,7 @@ pub struct Behind {
     raw_sockets: Numbered<Arc<RawSocket>>,
     packet_sockets: Numbered<Arc<PacketSocket>>,
     netlink_sockets: Numbered<Arc<NetlinkSocket>>,
+    tuns: Numbered<Arc<TunFile>>,
     epolls: Numbered<Arc<Epoll>>,
     unix: Numbered<Arc<unix::Socket>>,
     bpf: bpf::record::Arrived,
@@ -605,6 +620,15 @@ impl Behind {
                 NetlinkSocket::arrived(left, opener, record, targets)
             },
         );
+        let tuns = Numbered::of(
+            &record.tun_queues,
+            |left| left.number,
+            |left| TunFile::arrived(left, record),
+        );
+        let tuns = tuns.and_then(|made| {
+            tun::record::enter(record, &made.0)?;
+            Ok(made)
+        });
         let epolls = Numbered::of(
             &record.epolls,
             |left| left.number,
@@ -616,6 +640,7 @@ impl Behind {
             raw_sockets: raw_sockets.map_err(of("raw socket"))?,
             packet_sockets: packet_sockets.map_err(of("packet socket"))?,
             netlink_sockets: netlink_sockets.map_err(of("netlink socket"))?,
+            tuns: tuns.map_err(of(TunQueue::NAME))?,
             pipes: pipes.map_err(of("pipe"))?,
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,

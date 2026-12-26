@@ -427,7 +427,7 @@ pub fn a_card_is_known_again() -> TestResult {
     check(goes(&first), "a card does not go")?;
     drop(first);
 
-    known::expect(&all, &left).map_err(|_| "cannot wait for a card")?;
+    known::expect(&all, &left, &[]).map_err(|_| "cannot wait for a card")?;
     let other = netdev::add_ethernet(Arc::new(At), MAC, ETHERNET_MTU, ETHERNET_MTU);
     let again = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
     let found = of_card();

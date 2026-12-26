@@ -2,7 +2,8 @@
 //! a name, which a card gets again when its driver finds it, with all that
 //! somebody set of it: a card is known by where it is and by the address that
 //! it was made with. One that is at the place of another is a new card, and
-//! gets neither the number nor the name of one that the last kernel had.
+//! gets neither the number nor the name of one that the last kernel had. A TUN
+//! device has no driver to wait for, so it is there at once.
 //!
 //! Until the programs are there, each stays down. So no other machine hears
 //! of this one while it cannot answer for its connections.
@@ -11,10 +12,10 @@ use alloc::{format, string::String, vec::Vec};
 use core::time::Duration;
 
 use abi::Errno;
-use handover::parts::{Card, Interface as Left, InterfaceMarks, Interfaces};
+use handover::parts::{Card, Interface as Left, InterfaceMarks, Interfaces, TunDevice};
 use net::wire::ethernet::Mac;
 
-use super::{Name, LOOPBACK};
+use super::{links, Name, LOOPBACK};
 use crate::{log, namespace::Net, sched::WaitQueue, sync::Mutex, time};
 
 /// How long a card may take to show up, such as one on USB.
@@ -32,12 +33,17 @@ struct Known {
 }
 
 /// Has the network be as the last kernel had it, as far as it is there before
-/// the drivers look for cards, and has these wait for theirs.
-pub fn expect(all: &Interfaces, left: &[Left]) -> Result<(), Errno> {
+/// the drivers look for cards, and has these wait for theirs. Those of `left`
+/// that are in `tuns` have a program for a card.
+pub fn expect(all: &Interfaces, left: &[Left], tuns: &[TunDevice]) -> Result<(), Errno> {
     let mut known = KNOWN.lock();
     for left in left {
         if left.card.is_some() {
             known.missing.push(left.clone());
+            continue;
+        }
+        if let Ok(at) = tuns.binary_search_by_key(&left.number, |tun| tun.interface) {
+            links::add_tun_again(left, &tuns[at])?;
             continue;
         }
         let config = Net::INITIAL.config();

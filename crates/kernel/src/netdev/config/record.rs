@@ -1,6 +1,6 @@
 //! The interfaces in the record of the programs that the next kernel goes on
-//! with: `lo` and the cards, with all that somebody set of them, and the
-//! [paths](routes) by them.
+//! with: `lo`, the cards and TUN devices, with all that somebody set of them,
+//! and the [paths](routes) by them.
 //!
 //! The patterns here name every field and have no `..`: whoever adds one has
 //! to see to it here.
@@ -89,7 +89,7 @@ impl Config {
             new: settings(&self.conf4.default, &self.conf6.default),
             secret: self.default_secret.map(|secret| secret.0.octets()),
         };
-        let goes_on = |link: &&Link| matches!(link.interface.what(), What::Card);
+        let goes_on = |link: &&Link| matches!(link.interface.what(), What::Card | What::Tun(_));
         let links = self.links.iter().filter(goes_on);
         Ok((all, list_from(links, Link::recorded)?))
     }
@@ -124,10 +124,8 @@ impl Link {
             }
         }
         let (of_port, carrier_changes, counts) = interface.port.recorded();
-        let card = match interface.kind {
-            Kind::Loopback => None,
-            _ => Some(card_of(&interface.port)?),
-        };
+        let is_card = interface.kind != Kind::Loopback && matches!(interface.what(), What::Card);
+        let card = is_card.then(|| card_of(&interface.port)).transpose()?;
         Ok(Left {
             number: interface.index,
             name: bytes_of(interface.name.as_bytes())?,
@@ -260,7 +258,7 @@ impl Port {
         let Self {
             // A queue of tc stands in the way of the next kernel.
             traffic: _,
-            // The card says these.
+            // The device says these.
             kind: _,
             max_mtu: _,
             device: _,

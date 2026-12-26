@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks, INSTRUCTION_BYTES},
+    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks, TunDevice, INSTRUCTION_BYTES},
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
 };
@@ -256,11 +256,13 @@ impl Holding {
     pub fn with_interfaces(
         mut self,
         (all, each): (Interfaces, Vec<Interface>),
+        devices: Vec<TunDevice>,
         paths: Paths,
     ) -> Self {
         paths.add_to(&mut self.record);
         self.record.all_interfaces = Some(all);
         self.record.interfaces = each;
+        self.record.tun_devices = devices;
         self
     }
 

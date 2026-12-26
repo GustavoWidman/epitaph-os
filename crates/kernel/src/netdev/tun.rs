@@ -8,6 +8,8 @@
 //! lasts as long as it has queues, unless it is to persist. A file belongs
 //! to the network namespace it was opened in, and its device starts there.
 
+pub mod record;
+
 use alloc::{collections::VecDeque, sync::Arc, sync::Weak, vec::Vec};
 use core::{
     fmt,

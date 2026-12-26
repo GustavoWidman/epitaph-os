@@ -10,6 +10,7 @@ refused = [
     "leads to a file, on a tree of mounts that is in no place",
     "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, of another network namespace",
+    "leads to a TUN device of another network namespace",
     # A message queue.
     "leads to a file in /",
     "leads to /dev/fuse",
