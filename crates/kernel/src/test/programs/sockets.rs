@@ -16,7 +16,7 @@ use handover::{
     },
     Bytes, Record,
 };
-use vfs::OpenFile;
+use vfs::{FdTable, FileOps, OpenFile};
 
 use super::{machine, process::Order};
 use crate::{
@@ -222,6 +222,21 @@ pub fn add(record: &mut Record, [peer, sender]: [u64; 2]) {
     };
     let own = [waiting(1, b"some and"), waiting(6, b"one")];
     record.waiting.extend(own);
+}
+
+/// Closes the sockets in `files`. One of them has a message with itself in it,
+/// so it would stay open for good, and with it the other file of that message
+/// and the filesystem of that file.
+pub fn close(files: &FdTable) {
+    let mut next = 0;
+    while let Some(fd) = files.next_open(next) {
+        next = fd as usize + 1;
+        let file = files.get(fd).ok();
+        let socket = file.as_ref().and_then(|file| file.ops_as::<Socket>());
+        if let (Some(file), Some(socket)) = (file, socket) {
+            socket.release(&file);
+        }
+    }
 }
 
 /// Numbers the sockets of `record` in the order in which its files, which are in
