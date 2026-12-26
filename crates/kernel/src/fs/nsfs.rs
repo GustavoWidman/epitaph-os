@@ -95,9 +95,20 @@ impl Inode for NsInode {
     }
 }
 
+static ROOT: Once<Path> = Once::new();
+
+/// The id of the mount that the files are in, once there was one of them.
+pub fn mount_id() -> Option<u64> {
+    ROOT.get().map(Path::mount_id)
+}
+
+/// Gives that mount the `id` that it had under the last kernel.
+pub fn go_on_as(id: u64) {
+    ROOT.call_once(|| Vfs::detached_as(id, Arc::new(NsFs)));
+}
+
 /// The file of `namespace`.
 pub fn file(namespace: Namespace) -> Path {
-    static ROOT: Once<Path> = Once::new();
     let root = ROOT.call_once(|| Vfs::detached(Arc::new(NsFs)));
     root.standing_alone(&name(&namespace), Arc::new(NsInode(namespace)))
 }

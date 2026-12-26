@@ -724,11 +724,13 @@ fn keeps() -> impl FnMut() {
     }
 }
 
-/// What the kernel says of the namespace that `file` keeps.
-fn about(file: &OwnedFd) -> (u64, String) {
+/// What the kernel says of the namespace that `file` keeps, and of the file.
+fn about(file: &OwnedFd) -> (u64, String, String) {
     let kind = call(Sys::ioctl, [file.as_raw_fd() as u64, NS_GET_NSTYPE]);
     let owners = owners(must(file.try_clone(), "a copy"));
-    (must(kind, "its kind"), owners)
+    let path = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
+    let info = must(fs::read_to_string(&path), &path);
+    (must(kind, "its kind"), owners, info)
 }
 
 /// Its second thread sees a mount that the first one does not.

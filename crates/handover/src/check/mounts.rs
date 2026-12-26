@@ -223,11 +223,19 @@ pub fn check_place<'a>(
     }
 }
 
+/// The ids of the mounts that nobody sees.
+fn internal_ids(record: &Record) -> impl Iterator<Item = u64> + Clone + '_ {
+    let mounted = record.mounted_filesystems.iter();
+    let next = record.next_numbers.iter();
+    mounted
+        .filter_map(|mounted| mounted.internal)
+        .chain(next.filter_map(|next| next.namespace_files))
+}
+
 /// Whether no two mounts have one id or one place.
 fn check_once(record: &Record) -> Result<(), Error> {
     let wrong = |why: Why| why.of(Mount::NAME);
-    let internal = record.mounted_filesystems.iter();
-    let internal = internal.filter_map(|mounted| mounted.internal);
+    let internal = internal_ids(record);
     let count = record.mounts.len() + internal.clone().count();
     let mut ids: Vec<u64> = list_of(count).map_err(wrong)?;
     ids.extend(record.mounts.iter().map(|mount| mount.id).chain(internal));
@@ -252,8 +260,7 @@ fn check_next(record: &Record, next: &NextNumbers) -> Checked {
     let is_free = |mount: &Mount| {
         mount.id < next.mount && mount.peers < next.group && mount.master < next.group
     };
-    let mut internal = record.mounted_filesystems.iter();
-    let are_free = internal.all(|mounted| mounted.internal.is_none_or(|id| id < next.mount));
+    let are_free = internal_ids(record).all(|id| id < next.mount);
     match record.mounts.iter().all(is_free) && are_free {
         true => Ok(()),
         false => Err("a number that is taken"),
