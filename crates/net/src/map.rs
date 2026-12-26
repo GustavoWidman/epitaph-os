@@ -355,7 +355,18 @@ impl<T> Map<T> {
         most: usize,
         pick: impl Fn(&T) -> Option<U>,
     ) -> Vec<(u64, U)> {
-        let mut some = Vec::new();
+        self.some_in(Vec::new(), from, most, pick)
+    }
+
+    /// [`Map::some`] in the room of a vector without any so far, for who may not
+    /// allocate where the map is.
+    pub fn some_in<U>(
+        &self,
+        mut some: Vec<(u64, U)>,
+        from: Bound<u64>,
+        most: usize,
+        pick: impl Fn(&T) -> Option<U>,
+    ) -> Vec<(u64, U)> {
         let from = match from {
             Bound::Unbounded => Some(0),
             Bound::Included(hash) => Some(hash),
