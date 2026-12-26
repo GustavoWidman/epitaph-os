@@ -54,6 +54,11 @@ impl<T: Default> Default for PerCpu<T> {
 }
 
 impl<T> PerCpu<T> {
+    /// How many bytes all of them take.
+    pub fn size() -> usize {
+        HOST.get().map_or(1, |host| host.cpus.max(1)) * size_of::<Line<T>>()
+    }
+
     /// The one of this CPU, or nearly: a thread may move on meanwhile, so
     /// that the values have to be fit for sharing.
     #[inline]

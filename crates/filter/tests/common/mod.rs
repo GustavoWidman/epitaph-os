@@ -329,16 +329,21 @@ impl World {
     /// The pieces of a record of the filter, which another kernel can go on
     /// with.
     pub fn record(&self) -> Result<Vec<Vec<u8>>, Unfit> {
+        Ok(self.record_and_need()?.0)
+    }
+
+    /// The same, with how much memory that one takes for it.
+    pub fn record_and_need(&self) -> Result<(Vec<Vec<u8>>, usize), Unfit> {
         let mut pieces = Vec::new();
         let (sets, lists) = (&self.machine.ipsets, &self.machine.recent);
         // Another one, as the time and the numbers of this one stay as they are.
         let host = Machine::new();
-        record::write(&self.ruleset, sets, lists, &host, &mut |piece| {
+        let need = record::write(&self.ruleset, sets, lists, &host, &mut |piece| {
             pieces.push(piece);
             Ok(())
         })?;
         record::check(&pieces, &host, self.limits)?;
-        Ok(pieces)
+        Ok((pieces, need))
     }
 
     /// Goes on with what `pieces` say, as the next kernel does.
