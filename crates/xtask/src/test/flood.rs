@@ -2,7 +2,9 @@
 //! that never stops sending what the machine must not take. Frames wait at the
 //! card whenever a kernel starts it, so one that takes them before its rules
 //! are there gives itself away: by an answer, by passing something on, or by
-//! what its sockets have. The machine sends as well what it must not.
+//! what its sockets have. The machine sends as well what it must not. Between
+//! all that go connections of either machine, whose segments its rules let in for
+//! nothing but that: others that look like those it has to drop.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -10,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use net::ip::{self, Route};
 use net::wire::ethernet::{self, ethertype, Mac};
-use net::wire::{icmp, protocol, tcp, udp};
+use net::wire::{icmp, protocol, tcp, tcp::Flags, udp};
 use net::{Bytes, Packet, Payload};
 
-use super::far_end::{answer_arp, answer_ndp, frame_of, write_frame, Saw, HOSTS};
+use super::far_end::{answer_arp, answer_ndp, frame_of, write_frame, Machine, Saw};
+use super::far_end::{CALLED, CALLS, ECHO, HOSTS};
 
 /// What `userspace/tests/disk/src/filter_stays.rs` has of all this: where the
 /// machine is, and what is behind it, of which nothing may go to the first.
@@ -39,6 +42,8 @@ const OPEN: u16 = 7000;
 const CLOSED: [u16; 4] = [7001, 7002, 7003, 7005];
 /// The machine may send to this port alone.
 const HEARD: u16 = 7006;
+/// Where a connection to [`ECHO`] might come from.
+const ANY: u16 = 40_000;
 
 /// How long after one round of frames the next one goes out.
 const PAUSE: Duration = Duration::from_millis(4);
@@ -50,10 +55,13 @@ struct Flood {
     heard: u64,
     passed_on: u64,
     wrong: Vec<String>,
+    connections: Machine,
 }
 
 pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
+    let same = cable.try_clone();
     let mut flood = Flood {
+        connections: Machine::new(same.expect("a second handle of the cable")),
         cable,
         mac: None,
         sent: 0,
@@ -63,6 +71,7 @@ pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
     };
     let mut next = Instant::now();
     loop {
+        flood.connections.timers();
         match frames.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(frame) => {
                 // One that nobody can read means nothing.
@@ -78,6 +87,7 @@ pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
         }
         next = Instant::now() + PAUSE;
     }
+    flood.wrong.append(&mut flood.connections.wrong);
     if flood.heard == 0 || flood.passed_on == 0 {
         flood.wrong.push(format!(
             "the machine sent {} datagrams that it may send, and passed on {}",
@@ -86,8 +96,11 @@ pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
     }
     Saw {
         seen: format!(
-            "the far end sent {} packets, heard {} and had {} passed on",
-            flood.sent, flood.heard, flood.passed_on
+            "the far end sent {} packets, heard {} and had {} passed on, and {}",
+            flood.sent,
+            flood.heard,
+            flood.passed_on,
+            flood.connections.seen()
         ),
         wrong: flood.wrong,
     }
@@ -109,7 +122,18 @@ impl Flood {
             self.send(&datagram(family, to, OPEN))?;
             for port in CLOSED {
                 self.send(&datagram(family, to, port))?;
-                self.send(&opening(family, to, port, self.sent as u32))?;
+                self.send(&segment(
+                    family,
+                    (OPEN, to, port),
+                    Flags::SYN,
+                    self.sent as u32,
+                ))?;
+            }
+            // Of no connection, whatever they say.
+            for (from, port) in [(OPEN, CALLED), (ECHO, ANY)] {
+                for flags in [Flags::ACK, Flags::SYN | Flags::ACK, Flags::FIN | Flags::ACK] {
+                    self.send(&segment(family, (from, to, port), flags, self.sent as u32))?;
+                }
             }
             for whose in BEHIND {
                 self.send(&datagram(family, whose[family], OPEN))?;
@@ -121,6 +145,7 @@ impl Flood {
     fn receive(&mut self, frame: &[u8]) -> net::wire::Result<()> {
         let header = ethernet::Header::parse(frame)?;
         self.mac = Some(header.src);
+        self.connections.hear();
         let body = &frame[header.len()..];
         if header.ethertype == ethertype::ARP {
             if let Some(answer) = answer_arp(body)? {
@@ -139,6 +164,11 @@ impl Flood {
             protocol::TCP => {
                 let (header, _) = datagram.tcp()?;
                 let port = header.src_port;
+                if port == CALLED && header.dst_port != OPEN
+                    || [ECHO, CALLS].contains(&header.dst_port) && port != ANY
+                {
+                    return self.connections.receive(frame);
+                }
                 self.wrong(format!("the machine answers from port {port} of TCP"));
             }
             protocol::UDP => match datagram.udp()?.0.dst_port {
@@ -220,13 +250,14 @@ fn datagram(family: usize, to: IpAddr, port: u16) -> Packet {
     ip::build(&route(family, to), protocol::UDP, &upper, 6, payload)
 }
 
-/// A segment that opens a connection.
-fn opening(family: usize, to: IpAddr, port: u16, seq: u32) -> Packet {
+/// A segment without data from a port to another machine.
+fn segment(family: usize, (from, to, port): (u16, IpAddr, u16), flags: Flags, seq: u32) -> Packet {
     let header = tcp::Header {
-        src_port: OPEN,
+        src_port: from,
         dst_port: port,
         seq,
-        flags: tcp::Flags::SYN,
+        ack: seq,
+        flags,
         window: 65_000,
         ..tcp::Header::default()
     };

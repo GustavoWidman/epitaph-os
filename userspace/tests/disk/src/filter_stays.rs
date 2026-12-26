@@ -2,11 +2,14 @@
 //! at the far end of the cable of the first card, sends all the while what the
 //! rules drop, and looks that nothing comes of it. This one looks that its
 //! sockets have none of it, and that `nft`, `iptables-save` and `ipset save`
-//! say of all rules and sets what they said before. The last start is one with
-//! many rules and a large set.
+//! say of all rules and sets what they said before. The rules let in what
+//! belongs to a connection and little else, and connections with the other
+//! machine, which either has opened, go on through all starts, with the numbers
+//! that they have. The last start is one with many rules, a large set and many
+//! connections.
 
 use std::io::{ErrorKind, Write};
-use std::net::{Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +27,8 @@ use cases::nftables::{
 use disk::next::{self, say, Next, INIT};
 use disk::paths::settle;
 use disk::stay::{make, mount, BIND};
-use disk::together::{Words, Worker};
+use disk::together::{around, Words, Worker};
+use disk::tracked::{self, Brief};
 
 /// How many kernels it goes on under before the one with the large rules.
 const KERNELS: u32 = 6;
@@ -41,6 +45,11 @@ const CLOSED: [u16; 4] = [7001, 7002, 7003, 7005];
 const HEARD: u16 = 7006;
 const UNHEARD: u16 = 7004;
 const FAR: [&str; 2] = ["10.7.0.2", "[fd07::2]"];
+/// What `far_end.rs` beside that has: the first sends back what comes, and so
+/// does the second, which also has the other machine connect to the last.
+const ECHO: u16 = 7;
+const CALLS: u16 = 10;
+const CALLED: u16 = 8000;
 
 const RULES: &str = include_str!("filter/rules.nft");
 const RULES_OF_IPTABLES: &str = include_str!("filter/rules.iptables");
@@ -51,6 +60,12 @@ const PROTOCOLS: &str = "icmp 1\ntcp 6\nudp 17\nipv6-icmp 58\n";
 const COUNTING: [&str; 2] = ["table inet wire {", "table netdev card {"];
 /// The tables that a program changes meanwhile, and that lose an element.
 const CHANGING: [&str; 2] = ["table inet churn {", "table inet brief {"];
+
+/// The connections that nobody uses, before the last start and at that one.
+const CONNECTIONS: u32 = 30;
+const MANY_CONNECTIONS: u32 = 10_000;
+/// The number of one that is soon over.
+const BRIEF_CONNECTION: u32 = 50_000;
 
 const NETDEV: u8 = 5;
 const EPERM: i32 = 1;
@@ -425,6 +440,39 @@ fn end_owned(socket: OwnedFd, changes: &Changes) {
     eventually("the end of a table without its owner", || !is_there());
 }
 
+/// Connections with the other machine, over which programs send all the while:
+/// by each family one that this machine opened and one that the other did. From
+/// then on no rule lets in what opens one.
+fn connect(words: &mut Words) -> Vec<Worker> {
+    let listener = must(TcpListener::bind((Ipv6Addr::UNSPECIFIED, CALLED)), "listen");
+    let connect = |far: &str, port: u16| {
+        let stream = TcpStream::connect(format!("{far}:{port}"));
+        must(stream, "connect")
+    };
+    let mut streams = Vec::new();
+    for far in FAR {
+        streams.push(("sent over a connection", connect(far, ECHO)));
+        let _asks = connect(far, CALLS);
+        let (stream, _) = must(listener.accept(), "accept");
+        streams.push(("sent over a connection of the other machine", stream));
+    }
+    run("nft", &["flush", "chain", "inet", "wire", "calls"], "");
+    let worker = |(name, stream): (&'static str, TcpStream)| {
+        let mut round = 0;
+        Worker::new(name, words, move || {
+            round += 1;
+            let bytes: Vec<u8> = (0..5000).map(|at| (at + round) as u8).collect();
+            around(&stream, &bytes, name);
+        })
+    };
+    streams.into_iter().map(worker).collect()
+}
+
+/// What the kernel says of those connections and of the ones that nobody uses.
+fn connections() -> tracked::Listing {
+    tracked::Listing::take(&[ECHO, CALLED])
+}
+
 /// Has an element that is soon over.
 fn add_brief(time: Duration) {
     let time = (time.as_millis() as u64).to_be_bytes();
@@ -457,6 +505,10 @@ fn set_up() {
 }
 
 fn load_rules() {
+    // A connection whose start the kernel has not seen is none, or the first
+    // acknowledgment of the other machine would get in as one.
+    machine().set("netfilter/nf_conntrack_tcp_loose", 0);
+    machine().set("netfilter/nf_conntrack_acct", 1);
     must(
         std::fs::write("/etc/protocols", PROTOCOLS),
         "/etc/protocols",
@@ -531,6 +583,14 @@ fn go_on() -> ! {
     set_up();
     send_some();
     let mut words = Words::shared();
+    let mut talks = connect(&mut words);
+    tracked::add(0..CONNECTIONS);
+    let count = CONNECTIONS as usize + talks.len();
+    expect(
+        connections().count(),
+        count,
+        "how many connections there are",
+    );
     let mut changes = Changes::new(&mut words);
     let out = ["0.0.0.0:0", "[::]:0"].map(|any| must(UdpSocket::bind(any), "bind"));
     let mut sender = Worker::new("sent what it may not", &mut words, move || send_out(&out));
@@ -542,9 +602,14 @@ fn go_on() -> ! {
         let had = dropped();
         const BRIEF: Duration = Duration::from_millis(200);
         add_brief(BRIEF);
+        let tracked = connections();
+        let brief = Brief::new(BRIEF_CONNECTION);
         let start = Instant::now();
         expect(next::reboot(), Ok(0), "starting the next kernel");
         let took = start.elapsed();
+        brief.end();
+        tracked.compare(&connections());
+        talks.iter_mut().for_each(Worker::look);
         if took > BRIEF {
             expect(
                 has_brief(&changes),
@@ -577,11 +642,16 @@ fn go_on() -> ! {
         ));
     }
     load_many();
+    tracked::add(CONNECTIONS..MANY_CONNECTIONS);
+    let tracked = connections();
     let before = list_many();
     let last = KERNELS + 1;
     next.load(last);
     expect(next::reboot(), Ok(0), "starting the last kernel");
     expect(list_many() == before, true, "whether many rules go on");
+    tracked.compare(&connections());
+    talks.iter_mut().for_each(Worker::look);
+    talks.into_iter().for_each(Worker::end);
     sockets.look();
     next::look_at_count(last);
     changes.worker.end();

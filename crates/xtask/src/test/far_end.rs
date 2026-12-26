@@ -32,15 +32,15 @@ pub(super) const HOSTS: [IpAddr; 3] = [
     IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
 ];
 /// Everything that comes to this port goes back.
-const ECHO: u16 = 7;
+pub(super) const ECHO: u16 = 7;
 /// Whoever closes a connection to this port first waits for long: its last
 /// answer is lost for some time.
 const DEAF: u16 = 9;
 const DEAF_FOR: Duration = Duration::from_secs(4);
 /// Whoever connects to this port is connected to at [`CALLED`], which gets its
 /// bytes back as well.
-const CALLS: u16 = 10;
-const CALLED: u16 = 8000;
+pub(super) const CALLS: u16 = 10;
+pub(super) const CALLED: u16 = 8000;
 /// The machine sends a datagram of UDP here if a connection does not go on.
 const TOLD: u16 = 12;
 
@@ -209,7 +209,8 @@ struct Known {
     deaf_until: Option<Instant>,
 }
 
-struct Machine {
+/// Its end of all connections.
+pub(super) struct Machine {
     cable: TcpStream,
     is_cut: bool,
     start: std::time::Instant,
@@ -224,11 +225,11 @@ struct Machine {
     lost_in_silence: u64,
     echoed: usize,
     opened: usize,
-    wrong: Vec<String>,
+    pub(super) wrong: Vec<String>,
 }
 
 impl Machine {
-    fn new(cable: TcpStream) -> Self {
+    pub(super) fn new(cable: TcpStream) -> Self {
         Self {
             cable,
             is_cut: false,
@@ -246,7 +247,7 @@ impl Machine {
         }
     }
 
-    fn seen(&self) -> String {
+    pub(super) fn seen(&self) -> String {
         format!(
             "the far end had {} connections and echoed {} KiB, lost {} segments and {} more in \
              silences of up to {} ms",
@@ -290,7 +291,7 @@ impl Machine {
         }
     }
 
-    fn hear(&mut self) {
+    pub(super) fn hear(&mut self) {
         let now = self.now();
         if self.mac.is_some() {
             self.longest = self.longest.max(now.since(self.heard_at));
@@ -298,7 +299,7 @@ impl Machine {
         self.heard_at = now;
     }
 
-    fn receive(&mut self, frame: &[u8]) -> net::wire::Result<()> {
+    pub(super) fn receive(&mut self, frame: &[u8]) -> net::wire::Result<()> {
         let header = ethernet::Header::parse(frame)?;
         self.mac = Some(header.src);
         let body = &frame[header.len()..];
@@ -483,7 +484,7 @@ impl Machine {
         self.send_all(&out);
     }
 
-    fn timers(&mut self) {
+    pub(super) fn timers(&mut self) {
         let now = self.now();
         let due = |(key, known): (&Key, &Known)| {
             let is_due = known.connection.deadline().is_some_and(|at| at <= now);
