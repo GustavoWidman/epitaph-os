@@ -37,6 +37,9 @@ pub(super) const TESTS: &[Test] = &[
 const MARK: &str = "serial test: ";
 /// Longer than anything here takes to be sent.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a CPU hangs with the port, at most. Far longer than a report waits
+/// for it.
+const HANG: Duration = Duration::from_secs(2);
 
 /// Writes a line of its own to the serial terminal, for which it waits as a
 /// program does.
@@ -268,78 +271,122 @@ fn interrupted_holder() -> TestResult {
     })
 }
 
-/// An interrupt and a report do without the port if another CPU holds it for
-/// good.
-fn hung_holder() -> TestResult {
-    static HOLDS: AtomicBool = AtomicBool::new(false);
-    static DONE: AtomicBool = AtomicBool::new(false);
+/// Runs `body` on this CPU alone and gives it the number of another one, if
+/// there is any. A thread that something kept from its CPU could come to wait
+/// on the one that hangs.
+fn beside_another(body: impl FnOnce(usize) -> TestResult) -> TestResult {
     let me = percpu::this().id;
     let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
         return Ok(());
     };
+    let thread = sched::current();
+    sched::set_affinity(&thread, CpuSet(1 << me));
+    // It leaves a CPU that it came to since at its next switch.
+    sched::yield_now();
+    let result = body(other);
+    sched::set_affinity(&thread, CpuSet::ALL);
+    result
+}
+
+/// What `body` returns, which runs while `other` hangs with the port, or
+/// nothing if that let go of it before `body` was done.
+fn while_port_hangs<T>(other: usize, body: impl FnOnce() -> T) -> Result<Option<T>, &'static str> {
+    static HOLDS: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    HOLDS.store(false, Ordering::Relaxed);
+    DONE.store(false, Ordering::Relaxed);
     let join: Arc<Join> = Join::new();
-    without_interrupts(|| {
-        let start = tap::count();
-        write("program");
-        say("kernel");
-        join.spawn_on(CpuSet(1 << other), || {
-            let _port = tap::lock();
-            HOLDS.store(true, Ordering::Release);
-            while !DONE.load(Ordering::Acquire) {
-                sync::relax();
-            }
-            Ok(())
-        })?;
-        while !HOLDS.load(Ordering::Acquire) {
-            sched::yield_now();
+    join.spawn_on(CpuSet(1 << other), || {
+        let _port = tap::lock();
+        let end = time::now() + HANG;
+        HOLDS.store(true, Ordering::Release);
+        while !DONE.load(Ordering::Acquire) && time::now() < end {
+            sync::relax();
         }
-        tap::interrupt();
-        console::with_output(|out| writeln!(out, "{MARK}report"));
-        let lines = lines_since(start);
         DONE.store(true, Ordering::Release);
-        join.wait(1)?;
+        Ok(())
+    })?;
+    while !HOLDS.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    let result = body();
+    let in_time = !DONE.swap(true, Ordering::AcqRel);
+    join.wait(1)?;
+    Ok(in_time.then_some(result))
+}
+
+/// Does `round` until it returns something. The machine of the test may stand
+/// still for longer than a CPU hangs, but not each time.
+fn in_time<T>(
+    mut round: impl FnMut() -> Result<Option<T>, &'static str>,
+) -> Result<T, &'static str> {
+    for _ in 0..5 {
+        if let Some(result) = round()? {
+            return Ok(result);
+        }
+    }
+    Err("a CPU waited for the one that hangs with the port")
+}
+
+/// An interrupt and a report do without the port if another CPU holds it for
+/// good.
+fn hung_holder() -> TestResult {
+    beside_another(|other| {
+        let lines = in_time(|| {
+            let mut lines = None;
+            without_interrupts(|| {
+                let start = tap::count();
+                write("program");
+                say("kernel");
+                lines = while_port_hangs(other, || {
+                    tap::interrupt();
+                    console::with_output(|out| writeln!(out, "{MARK}report"));
+                    lines_since(start)
+                })?;
+                Ok(())
+            })?;
+            Ok(lines)
+        })?;
         check(
             lines == ["program", "kernel", "report"],
             "a hung CPU kept a report or what came before it",
-        )
-    })?;
-    // And the port works on.
-    let start = tap::count();
-    say("after");
-    check(sent_since(start)? == ["after"], "the port was left stuck")
+        )?;
+        // And the port works on.
+        let start = tap::count();
+        say("after");
+        check(sent_since(start)? == ["after"], "the port was left stuck")
+    })
 }
 
 /// A machine that stops waits for a CPU that was paused while it sent
 /// something.
 fn paused_holder() -> TestResult {
     static HOLDS: AtomicBool = AtomicBool::new(false);
-    let me = percpu::this().id;
-    let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
-        return Ok(());
-    };
-    let start = tap::count();
-    let join: Arc<Join> = Join::new();
-    join.spawn_on(CpuSet(1 << other), || {
-        let _port = tap::lock();
-        tap::send(format!("{MARK}one ").as_bytes());
-        HOLDS.store(true, Ordering::Release);
-        let end = time::now() + Duration::from_millis(300);
-        while time::now() < end {
-            sync::relax();
+    beside_another(|other| {
+        let start = tap::count();
+        let join: Arc<Join> = Join::new();
+        join.spawn_on(CpuSet(1 << other), || {
+            let _port = tap::lock();
+            tap::send(format!("{MARK}one ").as_bytes());
+            HOLDS.store(true, Ordering::Release);
+            let end = time::now() + Duration::from_millis(300);
+            while time::now() < end {
+                sync::relax();
+            }
+            tap::send(b"line\r\n");
+            Ok(())
+        })?;
+        while !HOLDS.load(Ordering::Acquire) {
+            sched::yield_now();
         }
-        tap::send(b"line\r\n");
-        Ok(())
-    })?;
-    while !HOLDS.load(Ordering::Acquire) {
-        sched::yield_now();
-    }
-    tap::finish();
-    let lines = lines_since(start);
-    join.wait(1)?;
-    check(
-        lines == ["one line"],
-        "the machine did not wait for a paused CPU",
-    )
+        tap::finish();
+        let lines = lines_since(start);
+        join.wait(1)?;
+        check(
+            lines == ["one line"],
+            "the machine did not wait for a paused CPU",
+        )
+    })
 }
 
 /// A port that takes nothing any more keeps neither messages nor a report nor
