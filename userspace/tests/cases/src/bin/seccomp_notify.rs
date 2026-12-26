@@ -19,7 +19,6 @@ use cases::{fail, sys};
 const E2BIG: i32 = 7;
 const EINPROGRESS: i32 = 115;
 
-const NEW_LISTENER: u64 = 1 << 3;
 const WAIT_KILLABLE_RECV: u64 = 1 << 5;
 const GET_NOTIF_SIZES: u64 = 3;
 

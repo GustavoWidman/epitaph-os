@@ -1,20 +1,25 @@
 //! Has programs go on under one kernel after another with what says who may do
-//! what: the keys that they keep for a session, a user, a process and a thread.
-//! Each looks itself whether it still gets what it may have and nothing else.
-//! The first process looks whether the kernel says the same of all of them, and
-//! starts the next one.
+//! what: the keys that they keep for a session, a user, a process and a thread,
+//! and the calls that `seccomp` lets them make. Each looks itself whether it
+//! still gets what it may have and nothing else. The first process looks whether
+//! the kernel says the same of all of them, and starts the next one.
 
 use std::fs;
-use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cases::filter::*;
 use cases::identity::{become_user, become_user_with, expect, isolated, must, CAP_KILL};
 use cases::keys::*;
 use cases::raw::*;
+use cases::supervise::close;
+use cases::sys;
+use cases::trace::{self, filter_of, ptrace, Metadata, ATTACH, DETACH, SECCOMP_GET_METADATA};
 use disk::next::{self, say, Next};
 use disk::stay::{self, compare, mount, Child, NODEV, NOEXEC, NOSUID};
 
@@ -32,37 +37,91 @@ fn main() -> ! {
     let bare = NOSUID | NODEV | NOEXEC;
     mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
     mount("proc", "/proc", "proc", bare, "");
+    is_refused_with_a_supervisor(&next);
     let children = children();
     for number in 1..=KERNELS {
         next.load(number);
-        let before = describe();
+        let before = describe(&children);
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
-        compare(&before, &describe());
+        compare(&before, &describe(&children));
         children.iter().for_each(Child::look);
-        say(&format!("keys are kept under kernel {number}"));
+        say(&format!("keys and limits are kept under kernel {number}"));
     }
     children.into_iter().for_each(Child::end);
-    say(&format!("programs kept their keys under {KERNELS} kernels"));
+    say(&format!(
+        "programs kept their keys and limits under {KERNELS} kernels"
+    ));
     loop {
         thread::park();
     }
 }
 
-/// What the kernel says of all keys, and of who has them, once those of
-/// processes that have ended are gone.
-fn describe() -> Vec<(String, String)> {
+/// What the kernel says of the limits of all children, of all keys, and of who
+/// has them, once those of processes that have ended are gone.
+fn describe(children: &[Child]) -> Vec<(String, String)> {
     let read = |path: &str| (path.to_string(), must(fs::read_to_string(path), path));
+    let filters = children.iter().map(|child| {
+        (
+            format!("the filters of the one {}", child.name),
+            filters(child),
+        )
+    });
+    let filters: Vec<_> = filters.collect();
     let all = || ["/proc/keys", "/proc/key-users"].map(read).to_vec();
     let mut last = all();
     loop {
         thread::sleep(Duration::from_millis(50));
         let now = all();
         if now == last {
-            return now;
+            return [filters, now].concat();
         }
         last = now;
     }
+}
+
+/// All filters of the first thread of `child`, with their flags.
+fn filters(child: &Child) -> String {
+    let pid = child.pid;
+    must(ptrace(ATTACH, pid, 0, 0), "PTRACE_ATTACH");
+    must(trace::wait_status(pid, 0), "its stop");
+    let mut all = String::new();
+    for index in 0.. {
+        let len = match filter_of(pid, index, None) {
+            Ok(len) => len as usize,
+            // It has no more, or never had one.
+            Err(ENOENT | EINVAL) => break,
+            Err(why) => cases::fail(format!("PTRACE_SECCOMP_GET_FILTER: {why}")),
+        };
+        let mut ops = vec![Op::default(); len];
+        must(filter_of(pid, index, Some(&mut ops)), "a filter");
+        let mut metadata = Metadata { index, flags: 0 };
+        let size = size_of::<Metadata>() as u64;
+        let at = &raw mut metadata as u64;
+        must(ptrace(SECCOMP_GET_METADATA, pid, size, at), "its flags");
+        all += &format!("{} {ops:?}\n", std::hint::black_box(&metadata).flags);
+    }
+    must(ptrace(DETACH, pid, 0, 0), "PTRACE_DETACH");
+    all
+}
+
+/// The listener stays behind with whoever waits for its answers.
+fn is_refused_with_a_supervisor(next: &Next) {
+    let child = Child::new("with a supervisor", || {
+        let ops = only(Sys::getpgid, USER_NOTIF);
+        let listener = must(add_filter(NEW_LISTENER, &ops), "a listener");
+        move || {
+            let name = must(
+                fs::read_link(format!("/proc/self/fd/{listener}")),
+                "its name",
+            );
+            expect(name.to_str(), Some("anon_inode:seccomp notify"), "its name");
+        }
+    });
+    next.load(1);
+    expect(next::reboot(), Err(EBUSY), "a supervisor");
+    child.look();
+    child.end();
 }
 
 fn children() -> Vec<Child> {
@@ -77,6 +136,11 @@ fn children() -> Vec<Child> {
         Child::new("with keys that nobody can use", useless),
         Child::new("with a key for some seconds", for_a_while),
         Child::new("with keyrings in keyrings", nested),
+        Child::new("with more and more filters", filtered),
+        Child::new("whose threads have the same filters", together),
+        Child::new("that never stops asking", insists),
+        Child::new("whose child may only read and write", strict),
+        Child::new("that nobody answers", unanswered),
     ]
 }
 
@@ -294,5 +358,126 @@ fn nested() -> impl FnMut() {
             "the key that is left",
         );
         must(two(LINK, key, rings[2]), "link");
+    }
+}
+
+/// The call that filters refuse, each with another error.
+fn refused() -> Result<u64, i32> {
+    call(Sys::getpgid, [0])
+}
+
+fn refuse(flags: u64, error: i32) -> Result<u64, i32> {
+    add_filter(flags, &only(Sys::getpgid, ERRNO | error as u32))
+}
+
+/// The answer of the newest filter counts, so they have to stay in order.
+fn filtered() -> impl FnMut() {
+    become_for_good(SOMEBODY);
+    no_new_privs();
+    let mut error = 90;
+    must(refuse(FLAG_LOG, error), "a filter");
+    move || {
+        expect(refused(), Err(error), "the newest filter");
+        isolated(|| expect(refused(), Err(error), "a child's"));
+        error += 1;
+        must(refuse(0, error), "one more filter");
+        expect(refused(), Err(error), "one more filter");
+    }
+}
+
+/// One thread gives another its new filter, which it may for as long as they
+/// have the same ones.
+fn together() -> impl FnMut() {
+    no_new_privs();
+    let mut error = 90;
+    must(refuse(0, error), "a filter");
+    let (asks, asked) = channel::<Sender<Result<u64, i32>>>();
+    thread::spawn(move || {
+        for answer in asked {
+            must(answer.send(refused()), "an answer");
+        }
+    });
+    move || {
+        error += 1;
+        expect(refuse(TSYNC, error), Ok(0), "a filter for all threads");
+        expect(refused(), Err(error), "the filter of the first thread");
+        let (answer, answered) = channel();
+        must(asks.send(answer), "asking the other thread");
+        let found = must(answered.recv(), "its answer");
+        expect(found, Err(error), "the filter of the other thread");
+    }
+}
+
+/// A thread makes a call that it may not make all the time, also while kernels
+/// change.
+fn insists() -> impl FnMut() {
+    static TRIES: AtomicU64 = AtomicU64::new(0);
+    static GOT_IT: AtomicBool = AtomicBool::new(false);
+    no_new_privs();
+    must(refuse(0, 99), "a filter");
+    thread::spawn(|| loop {
+        if refused() != Err(99) {
+            GOT_IT.store(true, Ordering::Relaxed);
+        }
+        TRIES.fetch_add(1, Ordering::Relaxed);
+    });
+    || {
+        let before = TRIES.load(Ordering::Relaxed);
+        while TRIES.load(Ordering::Relaxed) < before + 100 {
+            thread::yield_now();
+        }
+        let got_it = GOT_IT.load(Ordering::Relaxed);
+        expect(got_it, false, "whether it got through");
+    }
+}
+
+/// Has a child in strict mode, which gives back each byte, and at last does
+/// what it may not do.
+fn strict() -> impl FnMut() {
+    const PR_SET_SECCOMP: u64 = 22;
+    const SECCOMP_MODE_STRICT: u64 = 1;
+    const BREAK_IT: u8 = 255;
+    let (mut own, others) = must(UnixStream::pair(), "a pair");
+    let child = sys::spawn(|| {
+        let mode = [PR_SET_SECCOMP, SECCOMP_MODE_STRICT];
+        must(call(Sys::prctl, mode), "strict mode");
+        let mut byte = 0u8;
+        let args = [others.as_raw_fd() as u64, &raw mut byte as u64, 1];
+        loop {
+            let _ = call(Sys::read, args);
+            if std::hint::black_box(byte) == BREAK_IT {
+                let _ = refused();
+            }
+            let _ = call(Sys::write, args);
+        }
+    });
+    let mut round = 0;
+    move || {
+        let mut byte = [0];
+        must(own.write_all(&[round]), "asking it");
+        must(own.read_exact(&mut byte), "its answer");
+        expect(byte, [round], "its answer");
+        if u32::from(round) == KERNELS {
+            must(own.write_all(&[BREAK_IT]), "asking for more");
+            let end = sys::term_signal(sys::wait(child));
+            expect(end, Some(sys::SIGKILL), "its end");
+        }
+        round += 1;
+    }
+}
+
+/// Nobody has the listener of its filters open any more, so that the call
+/// fails, and another filter may have one.
+fn unanswered() -> impl FnMut() {
+    no_new_privs();
+    let ops = only(Sys::getpgid, USER_NOTIF);
+    let leave_alone = move || {
+        let listener = must(add_filter(NEW_LISTENER, &ops), "a listener");
+        close(listener as i32);
+    };
+    leave_alone();
+    move || {
+        expect(refused(), Err(ENOSYS), "a call that nobody answers");
+        leave_alone();
     }
 }

@@ -10,6 +10,8 @@ pub const SET_MODE_STRICT: u64 = 0;
 pub const SET_MODE_FILTER: u64 = 1;
 pub const GET_ACTION_AVAIL: u64 = 2;
 pub const TSYNC: u64 = 1;
+pub const FLAG_LOG: u64 = 1 << 1;
+pub const NEW_LISTENER: u64 = 1 << 3;
 pub const TSYNC_ESRCH: u64 = 16;
 
 pub const KILL_PROCESS: u32 = 0x8000_0000;
