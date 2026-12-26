@@ -7,7 +7,8 @@ use net::netlink::AttributeWriter;
 use crate::wire::{blame, Attrs, Put, Refused, Result};
 
 /// The most bytes of one value, `NFT_DATA_VALUE_MAXLEN`, which all the
-/// registers hold together.
+/// registers hold together. It never gets lower, for the sake of
+/// [records](crate::record).
 pub const MOST_DATA: usize = 64;
 /// The registers, in words of 32 bits.
 pub const WORDS: usize = MOST_DATA / 4;

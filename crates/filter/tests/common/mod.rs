@@ -12,6 +12,7 @@ use filter::{
     conntrack::Space,
     context::{Context, Device, Hook, Host, Id, Lookup, Meta, Origin, Query, Route, Socket},
     hooks::Outcome,
+    record::{self, Unfit},
     ruleset::{self, Ack, Limits, Ruleset},
     set::Leaving,
     wire::{Answer, Asker, Generic, Put},
@@ -274,6 +275,16 @@ impl Host for Machine {
     }
 }
 
+/// Whether there is no record because of connections.
+pub fn is_about_connections(why: &str) -> bool {
+    let reasons = [
+        "tracked connections",
+        "translates addresses",
+        "no record can say: connlimit",
+    ];
+    reasons.iter().any(|reason| why.contains(reason))
+}
+
 /// A network namespace of the machine.
 pub struct World {
     /// The user, group and supplementary groups of the socket that packets
@@ -306,7 +317,44 @@ impl World {
     pub fn run(&mut self, batch: &[u8]) -> Vec<Ack> {
         let (_, leaving, acks) = self.begin(batch);
         leaving.leave();
+        match self.go_on() {
+            Ok(()) => {}
+            // They need connections, which are not in a record.
+            Err(Unfit::Because(why)) if is_about_connections(&why) => {}
+            Err(why) => panic!("no kernel can go on with it: {why:?}"),
+        }
         acks
+    }
+
+    /// The pieces of a record of the filter, which another kernel can go on
+    /// with.
+    pub fn record(&self) -> Result<Vec<Vec<u8>>, Unfit> {
+        let mut pieces = Vec::new();
+        let (sets, lists) = (&self.machine.ipsets, &self.machine.recent);
+        // Another one, as the time and the numbers of this one stay as they are.
+        let host = Machine::new();
+        record::write(&self.ruleset, sets, lists, &host, &mut |piece| {
+            pieces.push(piece);
+            Ok(())
+        })?;
+        record::check(&pieces, &host, self.limits)?;
+        Ok(pieces)
+    }
+
+    /// Goes on with what `pieces` say, as the next kernel does.
+    pub fn resume(&mut self, pieces: &[Vec<u8>]) -> Result<(), Unfit> {
+        let (sets, lists) = Default::default();
+        let pieces = pieces.iter().map(Vec::as_slice);
+        self.ruleset = record::read(pieces, &sets, &lists, &Machine::new(), self.limits)?;
+        self.machine.ipsets = sets;
+        self.machine.recent = lists;
+        Ok(())
+    }
+
+    /// Has the next kernel go on with the filter.
+    pub fn go_on(&mut self) -> Result<(), Unfit> {
+        let pieces = self.record()?;
+        self.resume(&pieces)
     }
 
     /// Runs a batch up to where packets may still go through the ruleset

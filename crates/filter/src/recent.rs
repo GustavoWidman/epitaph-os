@@ -29,8 +29,16 @@ use crate::{
     lock::Lock,
 };
 
-/// The most addresses of a list, `ip_list_tot`.
+mod record;
+
+pub(crate) use record::{name, Reader as Recorded, SUBSYSTEM};
+
+/// The most addresses of a list, `ip_list_tot`. Neither this nor the next one
+/// ever gets lower, for the sake of [records](crate::record).
 pub const MOST: usize = 100;
+/// The most packets of an address that a rule counts, with one that is not
+/// one of them.
+pub(crate) const MOST_TIMES: u32 = 65536;
 /// The packets of an address that a list has room for unless a rule counts
 /// further.
 const PACKETS: u32 = 32;
@@ -335,6 +343,11 @@ pub struct List {
 }
 
 impl List {
+    /// What a list counts for without an address.
+    fn cost(name: &[u8]) -> usize {
+        size_of::<List>() + size_of::<Named>() + name.len() + 64
+    }
+
     /// Makes room for as many packets of an address as a rule counts, for
     /// which the list starts over.
     fn widen(&self, hits: u32) {
@@ -535,10 +548,9 @@ impl Lists {
             list.widen(hits);
             return Ok(list);
         }
-        let cost = size_of::<List>() + size_of::<Named>() + name.len() + 64;
-        let charge = allowance.charge(cost).ok_or(Errno::ENOMEM)?;
+        let charge = allowance.charge(List::cost(name)).ok_or(Errno::ENOMEM)?;
         let number = self.made.fetch_add(1, Relaxed) * CHAINS as u64 + chain as u64;
-        let list = Arc::new(List {
+        let list = List {
             entries: Lock::new(Entries::new(room(hits))),
             secret,
             mask,
@@ -546,7 +558,13 @@ impl Lists {
             _charge: charge,
             names: self.names.clone(),
             number,
-        });
+        };
+        Ok(self.add(name, list))
+    }
+
+    fn add(&self, name: &[u8], list: List) -> Arc<List> {
+        let number = list.number;
+        let list = Arc::new(list);
         let mut named = Box::new(Named {
             name: name.into(),
             number,
@@ -554,10 +572,11 @@ impl Lists {
             next: None,
         });
         let mut chains = self.names.0.lock();
-        named.next = chains[chain].take();
-        chains[chain] = Some(named);
+        let chain = &mut chains[number as usize % CHAINS];
+        named.next = chain.take();
+        *chain = Some(named);
         drop(chains);
-        Ok(list)
+        list
     }
 
     /// A list whose last rule is going is there no longer.
