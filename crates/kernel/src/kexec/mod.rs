@@ -34,7 +34,6 @@ use crate::{
     console, device, fatal, fs,
     fs::rest::{self, Rest},
     inet, kprintln, log,
-    namespace::UtsNs,
     netdev::{config, quiet::Quiet},
     percpu::{self, CpuSet},
     power,
@@ -286,7 +285,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         still.clock = Some(wall::hold());
         let quiet = still.network.insert(quiet_network()?);
         let network = inet::record::recorded(quiet.since());
-        let nothing = process::leave::nothing(&UtsNs::current(), rest.take_parts())?;
+        let nothing =
+            process::leave::nothing(&crate::namespace::UtsNs::current(), rest.take_parts())?;
         return Ok(nothing.with_network(network));
     }
     // While everything runs, so that what cannot go on costs no pause.
@@ -313,7 +313,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let network = inet::record::recorded(quiet.since());
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let mounts = fs::vfs().mounts();
-    let names = UtsNs::current();
+    let names = everybody.names();
     let programs = process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())?;
     with_the_rest(programs, network)
 }

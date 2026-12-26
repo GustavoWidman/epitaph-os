@@ -2666,11 +2666,11 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 16] = [
+    let cases: [(&str, Damage); 22] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
-        ("user namespace: an inode that is there twice", |record| {
+        ("namespace: an inode that is there twice", |record| {
             record.user_namespaces[1].inode = record.user_namespaces[0].inode
         }),
         ("user namespace: an inode that is yet to come", |record| {
@@ -2714,6 +2714,22 @@ fn user_namespaces_fit_together() {
             let first = record.processes[0].first.as_mut();
             first.unwrap().guard = Some(3)
         }),
+        ("namespace: an inode that is there twice", |record| {
+            record.namespaces[0].inode = record.user_namespaces[1].inode
+        }),
+        ("namespace: an inode that is yet to come", |record| {
+            record.namespaces[0].inode = record.machine.next_namespace
+        }),
+        ("namespace: no such user namespace", |record| {
+            record.namespaces[0].owner = 3
+        }),
+        ("view: no such namespace", |record| {
+            record.views[1].names = 2
+        }),
+        ("view: numbers out of order", |record| {
+            record.views[1].number = 1
+        }),
+        ("thread: no such view", |record| record.threads[0].view = 3),
         ("user namespace: one that is too deep", |record| {
             nest(record, 34)
         }),

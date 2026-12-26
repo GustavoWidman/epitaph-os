@@ -57,6 +57,7 @@ pub fn made(
         process: _,
         goes_on: _,
         credentials: _,
+        view: _,
         places: _,
         descriptors: _,
         io_priority: _,

@@ -14,9 +14,10 @@ use abi::{
 use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
-        self, Call, Descriptor, Descriptors, Dump, End, Ended, File, First, Gone, Handler,
-        Handlers, Holder, Life, Like, Nameless, News, Phase, Place, Places, Sleeping, TcpLife,
-        Timer, TimerClock, TimerTells, To, Usage, Worker, INITIAL,
+        self, Call, Descriptor, Descriptors, Dump, End, Ended, Extent, File, First, Gone, Handler,
+        Handlers, Holder, Kind, Life, Like, Nameless, Names, Namespace, News, Phase, Place, Places,
+        Sleeping, TcpLife, Timer, TimerClock, TimerTells, To, Usage, UserNamespace, View, Worker,
+        INITIAL,
     },
     Bytes, Record,
 };
@@ -737,19 +738,23 @@ fn in_order(record: &Record) -> Record {
     let mut record = record.clone();
     let (mut credentials, mut handlers) = <(Order, Order)>::default();
     let (mut places, mut tables, mut files) = <(Order, Order, Order)>::default();
-    let (mut priorities, mut undos) = <(Order, Order)>::default();
+    let (mut priorities, mut undos, mut views) = <(Order, Order, Order)>::default();
     for process in &mut record.processes {
         credentials.put(&mut process.credentials);
         handlers.put(&mut process.handlers);
     }
     for thread in &mut record.threads {
         credentials.put(&mut thread.credentials);
+        views.put(&mut thread.view);
         places.put(&mut thread.places);
         tables.put(&mut thread.descriptors);
         priorities.put(&mut thread.io_context);
         undos.put(&mut thread.semaphores);
     }
     let of_all = |order: &mut Order, number: &mut u32| order.put(number);
+    let own = record.views.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut views, number));
+    record.views.sort_unstable_by_key(|one| one.number);
     // The files come in the order of the descriptors, whose tables are in that
     // of the threads.
     let own = record.descriptors.iter_mut().map(|one| &mut one.number);
@@ -975,6 +980,15 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.timers == record.timers, "other timers"),
         (again.gone == record.gone, "others are gone"),
         (again.credentials == record.credentials, "other credentials"),
+        (
+            again.user_namespaces == record.user_namespaces,
+            "other user namespaces",
+        ),
+        (again.namespaces == record.namespaces, "other namespaces"),
+        (
+            again.views == record.views,
+            "threads that see something else",
+        ),
         (again.handlers == record.handlers, "other handlers"),
         (again.places == record.places, "other places"),
         (again.mounts == record.mounts, "other mounts"),
@@ -1149,7 +1163,7 @@ fn add_family(record: &mut Record) -> TestResult {
             first: Some(First {
                 name: *b"gone\0\0\0\0\0\0\0\0\0\0\0\0",
                 login: [1000, 3],
-                guard: Some(INITIAL),
+                guard: Some(1),
             }),
             ..relative(ended, child, 0, Life::Ended(0x8b))
         },
@@ -1209,12 +1223,14 @@ fn add_family(record: &mut Record) -> TestResult {
             ..other(20003, child, parts::GoesOn::InCall(call))
         },
         parts::Thread {
+            view: 2,
             places: 2,
             descriptors: 2,
             resumes: Some(parts::Resume::Sleep(sleeping)),
             ..other(stopped, stopped, parts::GoesOn::InUserMode)
         },
     ];
+    add_namespaces(record);
     (record.x86_registers, record.aarch64_registers) = Default::default();
     for thread in &record.threads.clone() {
         let mut own = registers();
@@ -1225,6 +1241,60 @@ fn add_family(record: &mut Record) -> TestResult {
         added.map_err(|_| "no memory for registers")?;
     }
     Ok(())
+}
+
+/// Has all be in a user namespace within another one, and the last view have names
+/// that belong to the outer one.
+fn add_namespaces(record: &mut Record) {
+    let first = record.machine.next_namespace;
+    record.machine.next_namespace += 3;
+    let extent = Extent {
+        inside: 0,
+        outside: 100_000,
+        count: 500,
+    };
+    let outer = UserNamespace {
+        number: 1,
+        inode: first,
+        parent: INITIAL,
+        owner: 5,
+        group: 6,
+        maker_set_fcaps: true,
+        allows_setgroups: false,
+        users: Some(vec![extent.clone()]),
+        groups: Some(vec![
+            extent.clone(),
+            Extent {
+                inside: 600,
+                outside: 7,
+                count: 1,
+            },
+        ]),
+        limits: [9, 8, 7, 6, 5, 4, 3, 2],
+    };
+    let inner = UserNamespace {
+        number: 2,
+        inode: first + 2,
+        parent: 1,
+        owner: 100_003,
+        maker_set_fcaps: false,
+        groups: None,
+        ..outer.clone()
+    };
+    record.user_namespaces = vec![outer, inner];
+    record.credentials[0].user_namespace = 2;
+    record.namespaces = vec![Namespace {
+        number: 1,
+        inode: first + 1,
+        owner: 1,
+        maker: 100_004,
+        kind: Kind::Names(Names {
+            host: Bytes(b"crypt".to_vec()),
+            domain: Bytes(Vec::new()),
+        }),
+    }];
+    let number = record.views[0].number + 1;
+    record.views.push(View { number, names: 1 });
 }
 
 /// Processes made from a record leave the same record: parents and children in

@@ -86,6 +86,10 @@ pub struct Costs {
     /// A user namespace, and an extent of its maps.
     pub user_namespace: u64,
     pub extent: u64,
+    /// A namespace of another kind.
+    pub namespace: u64,
+    /// What a thread sees the system through.
+    pub view: u64,
     /// A signal that waits.
     pub signal: u64,
     /// Pages in a row of a file, or that several address spaces have.
@@ -385,6 +389,8 @@ impl Record {
             + of_filters.sum::<u64>()
             + of_limits.sum::<u64>()
             + namespaces.sum::<u64>()
+            + self.namespaces.len() as u64 * costs.namespace
+            + self.views.len() as u64 * costs.view
             + unread.sum::<u64>() * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
@@ -524,6 +530,8 @@ impl Costs {
             limit: 0,
             user_namespace: 0,
             extent: 0,
+            namespace: 0,
+            view: 0,
             signal: 0,
             run: 0,
             shared_page: 0,
@@ -643,6 +651,8 @@ mod tests {
         assert_eq!(count(|costs| costs.limit = 1), 3);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
+        assert_eq!(count(|costs| costs.namespace = 1), 1);
+        assert_eq!(count(|costs| costs.view = 1), 2);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,

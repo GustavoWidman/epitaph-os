@@ -5,8 +5,11 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Errno;
-use cred::{Cred, NsKind};
-use handover::parts::Machine;
+use cred::{Cred, NsKind, UserNs};
+use handover::{
+    parts::{self, Machine, Names},
+    Bytes,
+};
 
 use super::Origin;
 use crate::{process::current, procfs, sync::IrqSpinLock};
@@ -44,6 +47,31 @@ impl UtsNs {
     pub fn go_on_as(&self, left: &Machine) -> Result<(), Errno> {
         self.host.set(&left.host_name.0)?;
         self.domain.set(&left.domain_name.0)
+    }
+
+    /// Its names, for the next kernel.
+    pub fn names(&self) -> Names {
+        Names {
+            host: Bytes(self.host.get()),
+            domain: Bytes(self.domain.get()),
+        }
+    }
+
+    /// The one that the last kernel `left`, which belongs to `owner`.
+    pub fn arrived(
+        left: &parts::Namespace,
+        names: &Names,
+        owner: UserNs,
+    ) -> Result<Arc<UtsNs>, Errno> {
+        let Names { host, domain } = names;
+        if host.0.len().max(domain.0.len()) > NAME_MAX {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Arc::new(UtsNs {
+            origin: Origin::arrived(NsKind::Uts, left, owner),
+            host: Name::new(&host.0, &HOST_CHANGES),
+            domain: Name::new(&domain.0, &DOMAIN_CHANGES),
+        }))
     }
 
     /// A new one for a thread with `cred`, with the names that this has.

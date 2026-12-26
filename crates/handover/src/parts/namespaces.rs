@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::wire::fields;
+use crate::wire::{choices, fields, Bytes};
 
 /// The number of the initial namespace, which has no section.
 pub const INITIAL: u32 = 0;
@@ -38,10 +38,41 @@ fields! {
         pub limits: [u32; KINDS],
     }
 
+    /// A namespace of another kind that somebody is in.
+    pub struct Namespace {
+        pub number: u32,
+        /// No other namespace has it either.
+        pub inode: u64,
+        /// The user namespace that it belongs to.
+        pub owner: u32,
+        /// The user of that one who made it, for whom it counts.
+        pub maker: u32,
+        pub kind: Kind,
+    }
+
+    /// The namespaces that a thread sees the system through, by their numbers.
+    pub struct View {
+        pub number: u32,
+        pub names: u32,
+    }
+
+    /// `sethostname` and `setdomainname`.
+    pub struct Names {
+        pub host: Bytes,
+        pub domain: Bytes,
+    }
+
     /// `count` ids from `inside` on, which stand for as many from `outside` on.
     pub struct Extent {
         pub inside: u32,
         pub outside: u32,
         pub count: u32,
+    }
+}
+
+choices! {
+    pub enum Kind {
+        /// One of `CLONE_NEWUTS`.
+        1 => Names(Names),
     }
 }

@@ -85,6 +85,11 @@ impl NsCount {
         self
     }
 
+    /// The user that it counts for.
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
     /// The first namespace created after `after`, with its kind and owner.
     /// The initial user namespace has no parent.
     pub fn next_after(after: u64) -> Option<(u64, NsKind, u64)> {

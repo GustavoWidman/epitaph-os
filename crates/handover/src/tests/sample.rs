@@ -898,6 +898,7 @@ fn thread() -> Thread {
             until: 60_000_000_000,
         })),
         credentials: 1,
+        view: 1,
         places: 1,
         descriptors: 1,
         started: 31_000_000,
@@ -2055,6 +2056,26 @@ fn machine_and_program() -> Record {
             inode: group_inode(0o600),
         }],
         user_namespaces: user_namespaces(),
+        namespaces: vec![Namespace {
+            number: 1,
+            inode: 0xf000_00c9,
+            owner: 1,
+            maker: 1000,
+            kind: Kind::Names(Names {
+                host: bytes(b"crypt"),
+                domain: bytes(b"example.org"),
+            }),
+        }],
+        views: vec![
+            View {
+                number: 1,
+                names: 1,
+            },
+            View {
+                number: 2,
+                names: INITIAL,
+            },
+        ],
         network: Some(Network {
             key: [0x1234, 0x5678],
             key_of_tables: [0x9abc, 0xdef0],
