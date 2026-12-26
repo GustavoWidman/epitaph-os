@@ -222,6 +222,13 @@ impl user::User for X86_64 {
         }
     }
 
+    fn copy_user_context(context: &UserContext) -> Result<UserContext, Errno> {
+        Ok(UserContext {
+            registers: context.registers.try_clone()?,
+            ..*context
+        })
+    }
+
     unsafe fn save_user_context(context: *mut UserContext) {
         // SAFETY: nothing else touches it.
         let context = unsafe { &mut *context };

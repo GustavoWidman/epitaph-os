@@ -1,7 +1,7 @@
 //! The x87, SSE, AVX and AVX-512 registers of programs. The kernel itself
 //! does not use them, so they stay in the CPU until another thread runs.
 
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     arch::{
         asm,
@@ -10,11 +10,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 
+use abi::Errno;
 use ptrace::xsave::{Layout, AVX, AVX512, FCW_DEFAULT, LEAST_SIZE, SSE, X87};
 use spin::Once;
 
 use super::{control, cpu};
-use crate::process::signal;
+use crate::{kexec::memory::list_of, process::signal};
 
 /// The leaf about `XSAVE`, and in EAX of its second part `XSAVEOPT`.
 const CPUID_STATE: u32 = 0xd;
@@ -85,10 +86,30 @@ pub fn layout() -> Option<&'static Layout> {
 impl Area {
     /// The registers of a new program.
     pub fn new() -> Area {
-        let size = layout().map_or(LEAST_SIZE, Layout::size);
-        let mut lines = vec![Line([0; 64]); size.div_ceil(64)].into_boxed_slice();
+        Self::fresh(Vec::with_capacity(Self::lines()))
+    }
+
+    /// The same, or `ENOMEM`.
+    pub fn try_new() -> Result<Area, Errno> {
+        list_of(Self::lines()).map(Self::fresh)
+    }
+
+    fn lines() -> usize {
+        layout().map_or(LEAST_SIZE, Layout::size).div_ceil(64)
+    }
+
+    /// Takes no memory if `lines` has room for as many as there are.
+    fn fresh(mut lines: Vec<Line>) -> Area {
+        lines.resize(Self::lines(), Line([0; 64]));
         lines[0] = FRESH.0[0];
-        Area(lines)
+        Area(lines.into_boxed_slice())
+    }
+
+    /// A copy, or `ENOMEM`.
+    pub fn try_clone(&self) -> Result<Area, Errno> {
+        let mut lines = list_of(self.0.len())?;
+        lines.extend_from_slice(&self.0);
+        Ok(Area(lines.into_boxed_slice()))
     }
 
     /// The registers that the CPU has.

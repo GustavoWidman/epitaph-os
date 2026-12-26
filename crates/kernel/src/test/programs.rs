@@ -109,6 +109,7 @@ pub(super) const TESTS: &[Test] = &[
         "drivers_find_devices_meanwhile",
         files::drivers_find_devices_meanwhile,
     ),
+    ("no_memory_for_registers", process::no_memory_for_registers),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),

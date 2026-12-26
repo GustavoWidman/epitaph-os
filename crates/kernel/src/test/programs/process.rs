@@ -37,6 +37,7 @@ use crate::{
     },
     kexec::{
         kept::has_frames,
+        memory::scarce,
         programs::{Holding, Programs},
     },
     log,
@@ -431,6 +432,32 @@ fn registers() -> Registers {
         frame: TrapFrame::new_user(ENTRY, STACK),
         context: CurrentArch::new_user_context(),
     }
+}
+
+/// Each request for memory for the registers of a thread may fail, as there may
+/// be thousands of them. On `x86_64` that is one for those that the record
+/// keeps, one to look at them as the next kernel does, and one for its list.
+pub fn no_memory_for_registers() -> TestResult {
+    const REQUESTS: usize = if cfg!(target_arch = "x86_64") { 3 } else { 1 };
+    let registers = registers();
+    for granted in 0..=REQUESTS {
+        let mut record = machine();
+        scarce::after(granted);
+        let result = CurrentArch::record(&registers, 1, &mut record);
+        let left = scarce::after(usize::MAX);
+        let count = record.x86_registers.len() + record.aarch64_registers.len();
+        match granted == REQUESTS {
+            true => check(
+                result == Ok(()) && count == 1 && left == 0,
+                "it asks for another number of pieces of memory",
+            )?,
+            false => check(
+                result == Err(Errno::ENOMEM) && count == 0,
+                "it goes on without memory",
+            )?,
+        }
+    }
+    Ok(())
 }
 
 /// The record of `lone`, which goes on at [`ENTRY`] and has its files in `vfs`.

@@ -20,15 +20,18 @@ use ptrace::{
 
 use super::{
     fpu::{self, Area},
-    user::{TrapFrame, RFLAGS_RF},
+    user::{TrapFrame, UserContext, RFLAGS_RF},
     X86_64,
 };
 use crate::{
     arch::contract::{
         debug::{Debug, Registers, Request, Shape},
-        user::{TrapFrame as _, User},
+        user::TrapFrame as _,
     },
-    kexec::{memory::push, programs::refused},
+    kexec::{
+        memory::{list_of, push},
+        programs::refused,
+    },
     mm::USER_END,
     process::{
         signal::{self, TRAP_BRKPT, TRAP_HWBKPT, TRAP_TRACE},
@@ -113,10 +116,12 @@ impl Debug for X86_64 {
         record: &mut Record,
     ) -> Result<(), Errno> {
         let layout = fpu::layout();
-        let note = match layout {
-            Some(_) => NoteType::NT_X86_XSTATE,
-            None => NoteType::NT_PRFPREG,
-        };
+        let saved = registers.context.registers.bytes();
+        let mut extended = list_of(layout.map_or(FXSAVE_SIZE, |layout| layout.size()))?;
+        match layout {
+            Some(layout) => layout.read_to(saved, &mut extended),
+            None => extended.extend_from_slice(&saved[..FXSAVE_SIZE]),
+        }
         let general = general(registers);
         let mut words = general.as_bytes().as_chunks().0.iter();
         let registers = X86Registers {
@@ -126,16 +131,20 @@ impl Debug for X86_64 {
             }),
             fault: [registers.frame.vector, registers.frame.error_code],
             features: layout.map_or(0, |layout| layout.features()),
-            extended: Bytes(Self::read_set(note, registers, &DebugRegisters::default())),
+            extended: Bytes(extended),
         };
-        gone_on(&registers).map_err(|why| refused(&format_args!("thread {thread} has {why}")))?;
+        gone_on(&registers, Area::try_new()?)
+            .map_err(|why| refused(&format_args!("thread {thread} has {why}")))?;
         push(&mut record.x86_registers, registers)
     }
 
     fn recorded(record: &Record, thread: i32) -> Result<Registers<X86_64>, &'static str> {
         let mut all = record.x86_registers.iter();
         let left = all.find(|registers| registers.thread == thread);
-        gone_on(left.ok_or("the registers of another architecture")?)
+        gone_on(
+            left.ok_or("the registers of another architecture")?,
+            Area::new(),
+        )
     }
 
     fn write_set(
@@ -215,9 +224,10 @@ impl Debug for X86_64 {
     }
 }
 
-/// What a thread goes on with that left `left`. Says what is wrong with it if no
-/// program can have that.
-fn gone_on(left: &X86Registers) -> Result<Registers<X86_64>, &'static str> {
+/// What a thread goes on with that left `left`, with `fresh` for its vector
+/// registers. Says what is wrong with it if no program can have that. It takes
+/// no memory for what this kernel has left itself.
+fn gone_on(left: &X86Registers, fresh: Area) -> Result<Registers<X86_64>, &'static str> {
     // Without `..`, as whoever adds a register has to see to it here.
     let X86Registers {
         thread: _,
@@ -228,17 +238,22 @@ fn gone_on(left: &X86Registers) -> Result<Registers<X86_64>, &'static str> {
     } = left;
     let mut registers = Registers {
         frame: TrapFrame::new_user(0, 0),
-        context: X86_64::new_user_context(),
-    };
-    let mut set = |note, bytes: &[u8]| {
-        X86_64::write_set(note, &mut registers, &mut DebugRegisters::default(), bytes)
+        context: UserContext {
+            registers: fresh,
+            tls: 0,
+            gs_base: 0,
+        },
     };
     // A debugger may set the bases to addresses of programs only.
     let mut general = *general;
     let bases = [FS_BASE, GS_BASE].map(|base| mem::take(&mut general[base]));
-    let general = general.map(u64::to_le_bytes);
-    set(NoteType::NT_PRSTATUS, general.as_flattened())
-        .map_err(|_| "registers that no program has")?;
+    let new = general.map(u64::to_le_bytes);
+    let new = UserRegs::read_from(new.as_flattened()).expect("as many bytes");
+    let new = checked(&self::general(&registers), &new, USER_END);
+    set_general(
+        &mut registers,
+        &new.map_err(|_| "registers that no program has")?,
+    );
     if !bases.into_iter().all(is_canonical) {
         return Err("a segment with a base that no program has");
     }
@@ -249,11 +264,27 @@ fn gone_on(left: &X86Registers) -> Result<Registers<X86_64>, &'static str> {
     }
     let extended = match layout.filter(|_| *features != 0) {
         Some(layout) => {
-            let mut image = extended.0.clone();
-            image.resize(layout.size().max(image.len()), 0);
-            set(NoteType::NT_X86_XSTATE, &image)
+            let mut whole = Vec::new();
+            let mut image = &extended.0;
+            if image.len() < layout.size() {
+                whole.extend_from_slice(image);
+                whole.resize(layout.size(), 0);
+                image = &whole;
+            }
+            match image.len() == layout.size() {
+                true => {
+                    let to = registers.context.registers.bytes_mut();
+                    layout.write(image, to, fpu::mxcsr_mask())
+                }
+                false => Err(Errno::EFAULT),
+            }
         }
-        None => set(NoteType::NT_PRFPREG, &extended.0),
+        None => X86_64::write_set(
+            NoteType::NT_PRFPREG,
+            &mut registers,
+            &mut DebugRegisters::default(),
+            &extended.0,
+        ),
     };
     extended.map_err(|_| "vector registers that no program has")?;
     [registers.context.tls, registers.context.gs_base] = bases;

@@ -18,7 +18,7 @@ use super::{
 use crate::{
     arch::contract::{
         debug::{Debug, Registers, Request, Shape},
-        user::{TrapFrame as _, User},
+        user::TrapFrame as _,
     },
     kexec::{memory::push, programs::refused},
     mm::USER_END,
@@ -353,27 +353,17 @@ fn gone_on(left: &Aarch64Registers) -> Result<Registers<Aarch64>, &'static str> 
         fpcr,
     } = left;
     let vector = |at: usize| u128::from(vectors[2 * at]) | u128::from(vectors[2 * at + 1]) << 64;
-    let vectors = UserFpsimdState {
-        vregs: array::from_fn(vector),
-        fpsr: *fpsr,
-        fpcr: *fpcr,
-        __reserved: [0; 2],
+    let context = UserContext {
+        v: array::from_fn(vector),
+        fpsr: u64::from(*fpsr),
+        fpcr: u64::from(*fpcr),
+        tls: *thread_pointer,
     };
-    let mut registers = Registers {
-        frame: TrapFrame::new_user(0, 0),
-        context: Aarch64::new_user_context(),
-    };
-    let mut breakpoints = Breakpoints::default();
-    for (note, bytes) in [
-        (NoteType::NT_PRSTATUS, general.as_bytes()),
-        (NoteType::NT_PRFPREG, vectors.as_bytes()),
-        (NoteType::NT_ARM_TLS, thread_pointer.as_bytes()),
-    ] {
-        Aarch64::write_set(note, &mut registers, &mut breakpoints, bytes)
-            .map_err(|_| "registers that no program has")?;
-    }
-    let frame = &mut registers.frame;
+    let mut frame = TrapFrame::new_user(0, 0);
+    let [x @ .., sp, pc, pstate] = general;
+    let pstate = checked_pstate(*pstate).map_err(|_| "registers that no program has")?;
+    (frame.x, frame.sp, frame.pc, frame.pstate) = (*x, *sp, *pc, pstate);
     (frame.number, frame.orig_x0) = (*number, *orig_x0);
     (frame.syndrome, frame.fault_address) = (*syndrome, *fault_address);
-    Ok(registers)
+    Ok(Registers { frame, context })
 }

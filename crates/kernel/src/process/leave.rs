@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     aio,
-    arch::{CurrentArch, Debug, Registers, UserFrame},
+    arch::{CurrentArch, Debug, Registers, User, UserFrame},
     cgroup, eventfd,
     fs::{
         autofs, nameless,
@@ -391,7 +391,7 @@ fn read_registers(task: &Arc<Task>, all: &mut Vec<Registers>) -> Result<(), Errn
             let registers = unsafe {
                 Registers {
                     frame: task.trap_frame().read_volatile(),
-                    context: (*thread.context()).clone(),
+                    context: CurrentArch::copy_user_context(&*thread.context())?,
                 }
             };
             if asleep() == Some(before) {
