@@ -353,6 +353,42 @@ pub(crate) fn test_initramfs_path(target: Target, suite: &str) -> PathBuf {
     build_dir(target).join(format!("initramfs-{suite}.cpio"))
 }
 
+/// Writes an initramfs to `path` that has what `initramfs` has, and `files` by
+/// their paths from the root.
+pub(crate) fn add_files(
+    initramfs: &Path,
+    files: &[(&str, Vec<u8>)],
+    path: &Path,
+) -> Result<(), String> {
+    let archive = read(initramfs)?;
+    let fails = |err: &dyn std::fmt::Display| format!("failed to add to initramfs: {err}");
+    let mut writer = cpio::Writer::new(Vec::new());
+    let mut last = 0;
+    for entry in cpio::Reader::new(&archive) {
+        let entry = entry.map_err(|err| fails(&err))?;
+        last = last.max(entry.ino);
+        writer.append(&entry).map_err(|err| fails(&err))?;
+    }
+    for (ino, (name, data)) in (last + 1..).zip(files) {
+        let entry = cpio::Entry {
+            name: name.as_bytes(),
+            file_type: cpio::FileType::Regular,
+            permissions: 0o644,
+            ino,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            mtime: 0,
+            dev: Default::default(),
+            rdev: Default::default(),
+            data,
+        };
+        writer.append(&entry).map_err(|err| fails(&err))?;
+    }
+    let archive = writer.finish().map_err(|err| fails(&err))?;
+    fs::write(path, archive).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
 fn write(target: Target, path: PathBuf, archive: Vec<u8>) -> Result<PathBuf, String> {
     fs::create_dir_all(build_dir(target))
         .map_err(|err| format!("failed to create {}: {err}", build_dir(target).display()))?;

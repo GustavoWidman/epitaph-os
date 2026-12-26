@@ -75,6 +75,17 @@ impl Accel {
         }
     }
 
+    /// What runs a machine with several CPUs whose kernels start each other,
+    /// where this runs the others. QEMU 11.1 resets a CPU that turned itself
+    /// off and is turned on again, but does not pass its registers on to
+    /// Apple's hypervisor, so every kernel but the first would have one CPU.
+    pub(crate) fn of_many_kernels(self) -> Accel {
+        match self {
+            Self::Hvf => Self::Tcg,
+            Self::Tcg | Self::Kvm => self,
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Tcg => "emulated",
