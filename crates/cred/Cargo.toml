@@ -9,6 +9,7 @@ ktest = []
 
 [dependencies]
 abi = { workspace = true }
+handover = { path = "../handover" }
 landlock.workspace = true
 lock.workspace = true
 spin = { version = "0.9", default-features = false, features = ["once"] }

@@ -94,6 +94,11 @@ impl Quotas {
         true
     }
 
+    /// Counts one more for `uid`, who has it whatever the limit is.
+    pub(crate) fn add(&self, kind: NsKind, uid: u32) {
+        *self.0.lock().used.entry((kind, uid)).or_default() += 1;
+    }
+
     pub(crate) fn give_back(&self, kind: NsKind, uid: u32) {
         let mut state = self.0.lock();
         if let Some(used) = state.used.get_mut(&(kind, uid)) {
