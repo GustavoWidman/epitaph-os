@@ -489,7 +489,7 @@ Each start records the memory, CPUs, disks, cards and firmware it finds, leaves 
 | `kexec::starts` | Each start ran the kernel it should have, and the fourth and the fifth say that they read a record. |
 | `kexec::memory` | The second and the sixth start, of the same kernel, have the same `MemTotal`, and so have the fourth and the fifth. The others differ from the second by no more than 4 MiB. A quarter of the free memory keeps a pattern for a second, so no device writes to it for an earlier kernel. |
 | `kexec::devices` | No start logs that a PCI function may still write to memory before its drivers run, or that a driver finds its device at work. [boot.md](boot.md) says what that check covers. |
-| `kexec::cpus` | Every start has all CPUs, and a thread runs on each. |
+| `kexec::cpus` | Every start has all CPUs, and a thread runs on each. On `x86_64` an NMI that the host sends comes in on the last start. |
 | `kexec::disks` | Every start has every disk, and each holds the pattern that the first wrote to it. |
 | `kexec::cards` | Every start has every card, and the gateway answers on each. |
 | `kexec::firmware` | Every start reads the same SMBIOS table and, through the firmware's runtime services, the same variables. |

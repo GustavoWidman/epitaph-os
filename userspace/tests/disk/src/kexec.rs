@@ -1002,6 +1002,38 @@ fn check_cpus() {
         must(set_affinity(&mask_of(&[cpu])), "moving to a CPU");
         thread::sleep(Duration::from_millis(2));
     }
+    if cfg!(target_arch = "x86_64") {
+        check_nmi();
+    }
+}
+
+/// The NMIs of the board come in, though the kernel before turned the local
+/// APIC off.
+fn check_nmi() {
+    let count = || {
+        let table = must(fs::read_to_string("/proc/interrupts"), "/proc/interrupts");
+        let row = table
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("NMI:"));
+        let row = row.unwrap_or_else(|| fail("/proc/interrupts has no row for NMIs"));
+        row.split_whitespace()
+            .map_while(|word| word.parse::<u64>().ok())
+            .sum::<u64>()
+    };
+    let before = count();
+    // A message of the kernel may come in the middle of the line that asks the
+    // host for one.
+    for _ in 0..3 {
+        say("\nnmi-test");
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(2) {
+            if count() > before {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fail("no NMI of the board comes in");
 }
 
 fn check_disks() {
