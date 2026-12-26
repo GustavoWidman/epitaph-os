@@ -1,6 +1,8 @@
 //! `syslog`: the kernel's log by lines, what is left of it, and who may have
 //! it.
 
+use std::fs;
+
 use cases::fail;
 use cases::identity::{become_user, expect, isolated, must};
 use cases::raw::{call, Sys, EINVAL, EPERM};
@@ -42,6 +44,8 @@ fn is_record(line: &str) -> bool {
 }
 
 fn main() {
+    // Whoever ran before may have cleared the log.
+    must(fs::write("/dev/kmsg", "a line for the log\n"), "/dev/kmsg");
     let size = must(syslog(SIZE_BUFFER, 0, 0), "the size of the log") as usize;
     let all = read(READ_ALL, size);
     let wrong = all.lines().find(|line| !is_record(line));
