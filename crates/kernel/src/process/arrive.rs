@@ -46,7 +46,7 @@ use crate::{
     cgroup::record::Making,
     eventfd,
     fs::{nameless, places},
-    inet::{tcp, udp},
+    inet::{icmp, tcp, udp},
     ipc::sem::Undo,
     kexec::memory::list_of,
     mm::{
@@ -224,6 +224,7 @@ impl Entered {
             tcp::record::go_on(&self.waiting.tcp_sockets.0, quiet);
         }
         udp::record::go_on(record, &self.waiting.udp_sockets.0);
+        icmp::record::go_on(record, &self.waiting.raw_sockets.0);
     }
 }
 

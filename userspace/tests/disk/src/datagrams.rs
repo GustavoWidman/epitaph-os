@@ -60,11 +60,11 @@ fn bound(host: IpAddr) -> UdpSocket {
     must(UdpSocket::bind((host, 0)), "bind of a socket of UDP")
 }
 
-fn address(socket: &UdpSocket) -> SocketAddr {
+pub fn address(socket: &UdpSocket) -> SocketAddr {
     must(socket.local_addr(), "getsockname")
 }
 
-fn send_to(socket: &UdpSocket, data: &[u8], to: SocketAddr) {
+pub fn send_to(socket: &UdpSocket, data: &[u8], to: SocketAddr) {
     let sent = must(socket.send_to(data, to), "send of a datagram");
     expect(sent, data.len(), "how much of a datagram was sent");
 }
@@ -75,7 +75,7 @@ fn set(socket: &UdpSocket, level: i32, name: i32, value: i32) {
 }
 
 /// The next message that `socket` has, and what is told of it.
-fn take(socket: &UdpSocket, flags: i32) -> (Vec<u8>, Got) {
+pub fn take(socket: &UdpSocket, flags: i32) -> (Vec<u8>, Got) {
     let mut data = vec![0; 1 << 16];
     let got = must(read_message(socket, &mut data, flags), "recvmsg");
     data.truncate(got.length);
@@ -90,7 +90,7 @@ fn receive(socket: &UdpSocket, data: &[u8], from: SocketAddr, what: &str) {
     expect(came == data, true, what);
 }
 
-fn has_nothing(socket: &UdpSocket, what: &str) {
+pub fn has_nothing(socket: &UdpSocket, what: &str) {
     let got = read_message(socket, &mut [0; 9], MSG_DONTWAIT);
     let error = got.err().and_then(|error| error.raw_os_error());
     expect(error, Some(EAGAIN), what);

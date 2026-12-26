@@ -25,7 +25,7 @@ use cases::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
         CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
     },
-    net::SOCK_STREAM,
+    net::{socket_of, AF_INET, SOCK_RAW, SOCK_STREAM},
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
@@ -46,6 +46,8 @@ const DEVICES: u32 = 6;
 const LINK_CREATE: u64 = 28;
 const ATTACH: u64 = 8;
 const LOCK_EX: u64 = 2;
+/// `IPPROTO_ICMP`
+const ICMP: i32 = 1;
 const MSG_MORE: u64 = 0x8000;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
@@ -479,9 +481,15 @@ fn look_at_sockets_of_gone() {
         group.set("cgroup.procs", own);
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raw = must(socket_of(AF_INET, SOCK_RAW, ICMP), "a raw socket");
         Group::root().set("cgroup.procs", own);
         group.remove();
-        for (fd, kind) in [(udp.as_raw_fd(), "UDP"), (tcp.as_raw_fd(), "TCP")] {
+        let all = [
+            (udp.as_raw_fd(), "UDP"),
+            (tcp.as_raw_fd(), "TCP"),
+            (raw.as_raw_fd(), "raw"),
+        ];
+        for (fd, kind) in all {
             let line = format!(
                 "descriptor {fd} leads to a {kind} socket that keeps to the BPF programs of a \
                  control group that is gone"

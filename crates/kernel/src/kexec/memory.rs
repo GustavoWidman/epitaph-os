@@ -2,7 +2,7 @@
 //! next kernel sees them.
 
 use alloc::{collections::TryReserveError, vec::Vec};
-use core::{ops::Range, slice};
+use core::{mem, ops::Range, slice};
 
 use abi::Errno;
 use buffer::Buffer;
@@ -16,6 +16,7 @@ use crate::{
         PhysAddr, PAGE_SIZE,
     },
     sched::reschedule_if_needed,
+    sync::IrqSpinLock,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -88,6 +89,22 @@ pub fn gather<T: Clone>(
         }
         all.clear();
         make_room(all, count)?;
+    }
+}
+
+/// Has the list behind `lock` take `more` without another request for memory.
+/// Asks for that while the lock is free, as others wait for it.
+pub fn make_room_behind<T>(lock: &IrqSpinLock<Vec<T>>, more: usize) -> Result<(), Errno> {
+    let mut whole = Vec::new();
+    loop {
+        let count = lock.lock().len() + more;
+        make_room(&mut whole, count)?;
+        let mut list = lock.lock();
+        if list.len() + more <= whole.capacity() {
+            whole.append(&mut list);
+            mem::swap(&mut *list, &mut whole);
+            return Ok(());
+        }
     }
 }
 

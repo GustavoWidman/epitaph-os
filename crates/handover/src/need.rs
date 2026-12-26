@@ -34,8 +34,8 @@ pub struct Costs {
     /// in a pipe and what an epoll watches.
     pub object: u64,
     pub socket: u64,
-    /// A socket of UDP, without its datagrams.
-    pub udp_socket: u64,
+    /// A socket of UDP or a raw one, without its datagrams.
+    pub datagram_socket: u64,
     /// A datagram that waits in one or that it is told of, without its bytes, or
     /// a group that it is in or a source of one.
     pub datagram: u64,
@@ -215,7 +215,8 @@ impl Record {
         let of_users = self.credentials.iter().map(|own| own.others.len());
         let of_tcp = self.tcp_sockets.iter().map(|own| own.groups.len());
         let of_udp = self.udp_sockets.iter().map(|own| own.groups.len());
-        let of_sockets = of_tcp.chain(of_udp);
+        let of_raw = self.raw_sockets.iter().map(|own| own.groups.len());
+        let of_sockets = of_tcp.chain(of_udp).chain(of_raw);
         let of_peers = self.unix_sockets.iter().flat_map(|socket| &socket.peer);
         let of_peers = of_peers.map(|peer| peer.groups.len());
         let groups: usize = of_users.chain(of_sockets).chain(of_peers).sum();
@@ -244,14 +245,16 @@ impl Record {
         });
         let datagrams = self.datagrams.iter().map(|some| some.datagrams.len());
         let datagrams = datagrams.sum::<usize>() + self.sent_datagrams.len();
-        let joined = self.udp_sockets.iter().flat_map(|socket| &socket.joined);
+        let of_udp = self.udp_sockets.iter().map(|socket| &socket.joined);
+        let of_raw = self.raw_sockets.iter().map(|socket| &socket.joined);
+        let joined = of_udp.chain(of_raw).flatten();
         let joined: usize = joined.map(|group| 1 + group.sources.len()).sum();
         let of_sent = self.sent_datagrams.iter().map(|sent| {
             let told = sent.told.iter().map(|told| told.data.0.len());
             (sent.data.0.len() + told.sum::<usize>()) as u64
         });
-        let of_udp = self.udp_sockets.iter().map(|socket| socket.waiting);
-        let of_udp = of_udp.chain(of_sent).sum::<u64>();
+        let of_datagrams = self.takers_of_datagrams().map(|(_, waiting)| waiting);
+        let of_datagrams = of_datagrams.chain(of_sent).sum::<u64>();
         let filters = self.socket_filters.iter();
         let instructions: usize = filters.map(|filter| filter.program.len()).sum();
         let on_their_way = self.messages.iter().flat_map(|some| &some.messages);
@@ -312,9 +315,9 @@ impl Record {
             + locks as u64 * costs.lock
             + objects as u64 * costs.object
             + self.tcp_sockets.len() as u64 * costs.socket
-            + self.udp_sockets.len() as u64 * costs.udp_socket
+            + (self.udp_sockets.len() + self.raw_sockets.len()) as u64 * costs.datagram_socket
             + (datagrams + joined) as u64 * costs.datagram
-            + of_udp * costs.byte
+            + of_datagrams * costs.byte
             + instructions as u64 * costs.instruction
             + self.unix_sockets.len() as u64 * costs.unix_socket
             + (of_messages.sum::<usize>() + attributes) as u64 * costs.message
@@ -440,7 +443,7 @@ impl Costs {
             lock: 0,
             object: 0,
             socket: 0,
-            udp_socket: 0,
+            datagram_socket: 0,
             datagram: 0,
             instruction: 0,
             unix_socket: 0,
@@ -582,8 +585,8 @@ mod tests {
         let of_attribute = "user.what".len() + "for".len();
         assert_eq!(
             count(|costs| costs.byte = 1),
-            // Those of UDP are the last 16.
-            waiting.sum::<u64>() + of_attribute as u64 + 16
+            // The last are those of UDP and of a raw socket.
+            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
         let groups = record.control_groups.len() as u64;
@@ -597,6 +600,7 @@ mod tests {
             lens(&mut record.credentials.iter().map(|own| own.others.len()))
                 + lens(&mut record.tcp_sockets.iter().map(|own| own.groups.len()))
                 + lens(&mut record.udp_sockets.iter().map(|own| own.groups.len()))
+                + lens(&mut record.raw_sockets.iter().map(|own| own.groups.len()))
                 + 1
         );
         assert_eq!(

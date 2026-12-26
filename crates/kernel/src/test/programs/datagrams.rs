@@ -1,5 +1,5 @@
 //! Sockets of UDP that go on: several at one port, two that talk, with
-//! datagrams and errors in their queues, and new ones.
+//! datagrams and errors in their queues, and new ones. And raw sockets.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -8,7 +8,7 @@ use abi::OpenFlags;
 use bpf::{Instruction, Program};
 use buffer::Bytes;
 use handover::{
-    parts::{Holder, To},
+    parts::{self, Holder, Host, To},
     Record,
 };
 use vfs::{FdTable, FileOps};
@@ -16,6 +16,7 @@ use vfs::{FdTable, FileOps};
 use super::process::{add as add_file, Order};
 use crate::{
     inet::{
+        icmp::RawSocket,
         multicast::{Change, Filter},
         udp::{RecvFlags, UdpSocket},
         Asked, BufferSize, Family, Owner,
@@ -117,7 +118,66 @@ pub fn add(files: &FdTable) -> TestResult {
     close(&gone)?;
     send(&unheard, 7)?;
     let shut = unheard.shutdown(abi::socket::SHUT_WR);
-    shut.map_err(|_| "it cannot be shut")
+    shut.map_err(|_| "it cannot be shut")?;
+    add_raw(files)
+}
+
+/// What two sockets for echo requests share.
+const IDENT: u16 = 4711;
+const ICMP: u8 = 1;
+/// The protocol of a raw socket.
+const OSPF: u8 = 89;
+
+/// Two sockets for echo requests with one number, the first of which came last,
+/// and one of a protocol that nobody else has, which hears itself.
+fn add_raw(files: &FdTable) -> TestResult {
+    let new = |protocol, is_ping| {
+        let (owner, groups) = (Owner::default(), Some([7, 8].into()));
+        let (net, group) = (NetNs::INITIAL, Arc::default());
+        RawSocket::opened(Family::V4, protocol, is_ping, owner, net, group, groups)
+    };
+    let ping = || {
+        let socket = new(ICMP, true).map_err(|_| "no socket for echo requests")?;
+        let bound = socket.bind((Ipv4Addr::UNSPECIFIED, IDENT).into());
+        bound.map_err(|_| "no number for echo requests")?;
+        Ok::<_, &str>(socket)
+    };
+    let (earlier, later) = (ping()?, ping()?);
+    let raw = new(OSPF, false).map_err(|_| "no raw socket")?;
+    raw.set_icmp_filter([1 << 5; 8]);
+    let here = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    raw.bind(here).map_err(|_| "no address")?;
+    raw.connect(Some(here)).map_err(|_| "no peer")?;
+    let sent = raw.send(b"hello", None, &Asked::default(), true);
+    check(sent == Ok(5), "a raw datagram is not sent")?;
+    for socket in [later, raw, earlier] {
+        add_file(files, socket, OpenFlags::O_RDWR)?;
+    }
+    Ok(())
+}
+
+fn raw_ones_are_in(record: &Record) -> TestResult {
+    let [later, raw, earlier] = &by_number(record, |to| match to {
+        To::RawSocket(number) => record.raw_sockets.get(*number as usize - 1),
+        _ => None,
+    })[..] else {
+        return Err("other raw sockets");
+    };
+    let is_ping = |one: &parts::RawSocket| one.is_ping && one.ident == IDENT;
+    check(is_ping(earlier) && is_ping(later), "other echo requests")?;
+    check(earlier.place < later.place, "sockets in another order")?;
+    let host = Some(Host::V4([127, 0, 0, 1]));
+    let is_connected = raw.has_chosen_address && raw.local == host && raw.remote == host;
+    check(is_connected && raw.protocol == OSPF, "another raw socket")?;
+    check(raw.groups == [7, 8], "other groups of who opened it")?;
+    check(raw.blocked_types == [1 << 5; 8], "other types")?;
+    // With the header of IPv4.
+    let waiting = record.datagrams_in(&Holder::raw(raw.number));
+    let lens = waiting.iter().flat_map(|some| &some.datagrams);
+    check(
+        lens.map(|one| one.len).eq([25]) && raw.waiting == 25,
+        "another raw datagram waits",
+    )
 }
 
 /// Takes any port first. `connect` does that as well, but asks the program that
@@ -171,7 +231,11 @@ fn join_groups(socket: &Arc<UdpSocket>) -> TestResult {
 
 /// Whether `record` has what [`add`] made.
 pub fn are_in(record: &Record) -> TestResult {
-    let [members @ .., addressed, new, left, receiver, sender, unheard] = &by_file(record)?[..]
+    let [members @ .., addressed, new, left, receiver, sender, unheard] =
+        &by_number(record, |to| match to {
+            To::UdpSocket(number) => record.udp_sockets.get(*number as usize - 1),
+            _ => None,
+        })[..]
     else {
         return Err("too few sockets of UDP");
     };
@@ -222,42 +286,49 @@ pub fn are_in(record: &Record) -> TestResult {
         unheard.error == refused && told.len() == 1 && told[0].error == refused,
         "an error got lost",
     )?;
-    check(told[0].data.0.len() == 7, "an error without its datagram")
+    check(told[0].data.0.len() == 7, "an error without its datagram")?;
+    raw_ones_are_in(record)
 }
 
-/// The sockets in the order of their descriptors.
-fn by_file(record: &Record) -> Result<Vec<&handover::parts::UdpSocket>, &'static str> {
+/// The sockets that `get` finds for what files lead to, in the order of their
+/// descriptors.
+fn by_number<'a, T>(record: &'a Record, get: impl Fn(&'a To) -> Option<&'a T>) -> Vec<&'a T> {
     let descriptors = record.descriptors[0].descriptors.iter();
     let files = descriptors.map(|one| &record.files[one.file as usize - 1]);
-    let numbers = files.filter_map(|file| match file.to {
-        To::UdpSocket(number) => Some(number),
-        _ => None,
-    });
-    let sockets = numbers.map(|number| record.udp_sockets.get(number as usize - 1));
-    sockets.collect::<Option<_>>().ok_or("no such socket")
+    files.filter_map(|file| get(&file.to)).collect()
 }
 
 /// Numbers the sockets of `record` in the order of its files, which are in
 /// theirs.
 pub fn put_in_order(record: &mut Record) {
-    let mut sockets = Order::default();
+    let (mut udp, mut raw) = <(Order, Order)>::default();
     for file in &mut record.files {
-        if let To::UdpSocket(number) = &mut file.to {
-            sockets.put(number);
+        match &mut file.to {
+            To::UdpSocket(number) => udp.put(number),
+            To::RawSocket(number) => raw.put(number),
+            _ => {}
         }
     }
     let own = record.udp_sockets.iter_mut().map(|one| &mut one.number);
-    own.for_each(|number| sockets.put(number));
+    own.for_each(|number| udp.put(number));
     record.udp_sockets.sort_by_key(|one| one.number);
+    let own = record.raw_sockets.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| raw.put(number));
+    record.raw_sockets.sort_by_key(|one| one.number);
     let datagrams = record.datagrams.iter_mut().map(|some| &mut some.socket);
     let sent = record.sent_datagrams.iter_mut().map(|one| &mut one.socket);
     let bytes = record.waiting.iter_mut().map(|part| &mut part.holder);
-    let kind = Holder::udp(0).kind;
     let filters = record.socket_filters.iter_mut().map(|one| &mut one.socket);
-    let own = datagrams.chain(sent).chain(bytes).chain(filters);
-    own.filter(|holder| holder.kind == kind)
-        .for_each(|holder| sockets.put(&mut holder.number));
-    record.datagrams.sort_by_key(|some| some.socket.number);
-    record.sent_datagrams.sort_by_key(|one| one.socket.number);
-    record.socket_filters.sort_by_key(|one| one.socket.number);
+    let kinds = [Holder::udp(0), Holder::raw(0)].map(|holder| holder.kind);
+    for holder in datagrams.chain(sent).chain(bytes).chain(filters) {
+        if holder.kind == kinds[0] {
+            udp.put(&mut holder.number);
+        } else if holder.kind == kinds[1] {
+            raw.put(&mut holder.number);
+        }
+    }
+    let key = |holder: &Holder| (holder.kind, holder.number);
+    record.datagrams.sort_by_key(|some| key(&some.socket));
+    record.sent_datagrams.sort_by_key(|one| key(&one.socket));
+    record.socket_filters.sort_by_key(|one| key(&one.socket));
 }

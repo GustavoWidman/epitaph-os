@@ -21,7 +21,9 @@ use disk::objects::{epoll, watch};
 use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
-use super::{connect, datagrams, exchange, raw, Socket, LOCALHOST, LOCALHOST6, SIGKILL};
+use super::{
+    connect, datagrams, exchange, raw, raw_sockets, Socket, LOCALHOST, LOCALHOST6, SIGKILL,
+};
 
 const POLLOUT: u64 = 4;
 const POLLERR: u64 = 8;
@@ -94,7 +96,7 @@ fn state_of(local: SocketAddr, remote: SocketAddr) -> Option<String> {
 /// What the first process looks at under the next kernel.
 pub type Look = Box<dyn FnOnce()>;
 
-/// Connections and sockets of UDP in one state each, for one start.
+/// Connections and other sockets in one state each, for one start.
 pub struct Moments(Vec<Look>);
 
 impl Moments {
@@ -119,6 +121,7 @@ impl Moments {
             filtered,
         ];
         let cases = cases.into_iter().chain(datagrams::CASES);
+        let cases = cases.chain(raw_sockets::CASES);
         Self(cases.map(|case| case(rng)).collect())
     }
 
