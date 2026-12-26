@@ -172,7 +172,8 @@ pub fn write(
 }
 
 /// Makes the filter that `pieces` tell of, whose sets and lists go to `sets` and
-/// `lists`, where there are none.
+/// `lists`, where there are none. Asks nobody for memory, as the kernel that
+/// wrote them has counted that.
 pub fn read<'p>(
     pieces: impl IntoIterator<Item = &'p [u8]>,
     sets: &Sets,
@@ -180,15 +181,39 @@ pub fn read<'p>(
     host: &dyn Host,
     limits: Limits,
 ) -> Result<Ruleset> {
-    let making = &Making { host, sets, lists };
+    let making = Making {
+        host,
+        sets,
+        lists,
+        asks: false,
+    };
+    make(pieces, &making, limits)
+}
+
+fn make<'p>(
+    pieces: impl IntoIterator<Item = &'p [u8]>,
+    making: &Making,
+    limits: Limits,
+) -> Result<Ruleset> {
+    // How much more memory an element takes than its bytes, and after how much
+    // to ask for as much again.
+    const FOR_BYTE: usize = 32;
+    const ASKED: usize = 32 << 10;
+    let Making { sets, lists, .. } = *making;
+    let mut taken = 0;
     let mut of_sets = ipset::Recorded::new(sets, limits);
     let mut of_lists = recent::Recorded::new(lists, sets.allowance(limits.memory));
     let mut of_rules = ruleset::Recorded::new(making, limits);
     for piece in pieces {
         let mut length = 0;
         for message in messages(piece) {
-            host.breathe()?;
+            making.breathe()?;
             length += message.whole.len().next_multiple_of(4);
+            taken += message.whole.len() * FOR_BYTE;
+            if taken >= ASKED {
+                making.room(taken + ASKED)?;
+                taken = 0;
+            }
             let taken = match (message.header.kind >> 8) as u8 {
                 ipset::SUBSYSTEM => of_sets.take(&message),
                 recent::SUBSYSTEM => of_lists.take(&message),
@@ -213,13 +238,13 @@ pub fn read<'p>(
 /// Fails unless `pieces` say all of the filter that they were written of.
 pub fn check(pieces: &[Vec<u8>], host: &dyn Host, limits: Limits) -> Result<()> {
     let (sets, lists) = (Sets::default(), Lists::default());
-    let again = read(
-        pieces.iter().map(Vec::as_slice),
-        &sets,
-        &lists,
+    let making = Making {
         host,
-        limits,
-    )?;
+        sets: &sets,
+        lists: &lists,
+        asks: true,
+    };
+    let again = make(pieces.iter().map(Vec::as_slice), &making, limits)?;
     let mut left = pieces.iter();
     write(&again, &sets, &lists, host, &mut |piece| {
         let wanted = left.next().map_or(&[][..], Vec::as_slice);
@@ -254,6 +279,8 @@ struct Making<'a> {
     host: &'a dyn Host,
     sets: &'a Sets,
     lists: &'a Lists,
+    /// Whether there may be too little memory.
+    asks: bool,
 }
 
 impl Host for Making<'_> {
@@ -270,7 +297,10 @@ impl Host for Making<'_> {
     }
 
     fn room(&self, bytes: usize) -> core::result::Result<(), Errno> {
-        self.host.room(bytes)
+        match self.asks {
+            true => self.host.room(bytes),
+            false => Ok(()),
+        }
     }
 
     fn now(&self) -> Instant {
