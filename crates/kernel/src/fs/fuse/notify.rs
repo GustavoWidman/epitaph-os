@@ -18,12 +18,12 @@ use vfs::{Gather, Page, NAME_MAX, PAGE_SIZE};
 
 use super::{
     connection::{Body, Connection},
-    data::{wait_for, PAGE},
     node::Node,
 };
 use crate::{
     block::pages::Lookup,
     cgroup::memory,
+    fs::served::{wait_for, Served, PAGE},
     mm::{asked, contents},
 };
 

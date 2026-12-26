@@ -27,13 +27,18 @@ use vfs::{
 
 use super::{
     connection::{Body, Connection},
-    data::{Data, Span, PAGE},
     names::{Children, Names},
     open::View,
     read::Sink,
     write::Fill,
 };
-use crate::{block::pages::Lookup, process, sched, sync::SpinLock, time};
+use crate::{
+    block::pages::Lookup,
+    fs::served::{Data, Served, Span, PAGE},
+    process, sched,
+    sync::SpinLock,
+    time,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -635,7 +640,7 @@ impl Node {
 
     /// Has the server make `change`, which holds up others as `span` says, and
     /// takes what it says of the file then.
-    fn send_change(&self, change: &SetattrIn, span: Option<Span>) -> Result<()> {
+    fn send_change(&self, change: &SetattrIn, span: Option<Span<Node>>) -> Result<()> {
         if change.valid == 0 {
             return Ok(());
         }

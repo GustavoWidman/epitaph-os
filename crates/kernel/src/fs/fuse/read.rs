@@ -12,12 +12,12 @@ use vfs::{ahead::Nearby, DirectIo, Page, Watcher, PAGE_SIZE};
 
 use super::{
     connection::Reply,
-    data::{wait_for, Arriving, Data, PAGE},
     node::{own_table, Node, STATX_SIZE},
     open::View,
 };
 use crate::{
     block::pages::Lookup,
+    fs::served::{wait_for, Arriving, Data, Served, PAGE},
     mm::{asked, contents},
 };
 

@@ -38,20 +38,16 @@ use cred::{Capability, Cred, UserNs};
 use spin::Once;
 use vfs::{Page, PollEvents, Watcher, WriteErrors, PAGE_SIZE};
 
-use super::{
-    data::{Span, Unsaved},
-    node::Node,
-    poll::Watches,
-    worker,
-    write::Fill,
-    READABLE, WRITABLE,
-};
+use super::{node::Node, poll::Watches, worker, write::Fill, READABLE, WRITABLE};
 use crate::{
     block::BlockFile,
     cgroup::memory,
     fs::{
         clock::{Clock, Files},
-        served::turns::{wait_killably, wait_owing},
+        served::{
+            turns::{wait_killably, wait_owing},
+            Served, Span, Unsaved,
+        },
     },
     mm::{self, contents, PhysAddr},
     namespace::PidNs,
@@ -151,7 +147,7 @@ pub struct Call {
     pub body: Body,
     /// What of a file it changes, which others keep off until the server is
     /// done with it, whoever still waits for the answer.
-    span: Option<Span>,
+    span: Option<Span<Node>>,
     /// Who waits for the answer.
     waiter: Option<Arc<sched::Task>>,
     then: SpinLock<Option<Then>>,
@@ -196,7 +192,7 @@ pub struct Connection {
     /// it goes all the way up, and lets go of directories that nobody else has.
     pub tree: Mutex<()>,
     /// The pages of files that the server does not have yet.
-    pub unsaved: Unsaved,
+    pub unsaved: Unsaved<Node>,
     /// The writes of pages that failed, for `syncfs` to tell.
     pub lost: WriteErrors,
     pub(in crate::fs) clock: Clock,
@@ -240,7 +236,7 @@ impl Connection {
             key: [word(0), word(4), word(8), word(12)],
             nodes: SpinLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
-            unsaved: Unsaved::new(),
+            unsaved: Unsaved::new(worker::wake),
             lost: WriteErrors::default(),
             clock: Clock::new(),
             disk: Mutex::new(disk),
@@ -496,7 +492,7 @@ impl Connection {
         self: &Arc<Self>,
         request: Request,
         body: Body,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
     ) -> Result<Bytes> {
         let opcode = request.opcode;
         let answer = match self.lacks(opcode) {
@@ -533,7 +529,7 @@ impl Connection {
     pub fn ask_for_change<T>(
         self: &Arc<Self>,
         request: Request,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
         read: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         let asked = request.clone();
@@ -560,7 +556,7 @@ impl Connection {
         self: &Arc<Self>,
         request: Request,
         body: Body,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
         prepare: impl FnOnce() -> Result<()>,
     ) -> Result<Bytes> {
         if !sched::may_wait() {
@@ -592,7 +588,7 @@ impl Connection {
         self: &Arc<Self>,
         request: Request,
         body: Body,
-        span: Option<Span>,
+        span: Option<Span<Node>>,
         ids: Ids,
         closing: Option<Closing>,
     ) -> Result<Bytes> {
@@ -759,7 +755,7 @@ impl Connection {
             if let Ok(answer) = answer {
                 // Before the span ends, which later writes wait for.
                 if let Some(span) = &call.span {
-                    span.node().was_changed_late(&call.request, &answer);
+                    span.file().was_changed_late(&call.request, &answer);
                 }
                 self.give_back(&call.request, &answer);
             }
