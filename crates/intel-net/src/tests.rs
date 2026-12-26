@@ -458,6 +458,19 @@ fn interrupt_spacing_follows_the_receive_batch() {
 }
 
 #[test]
+fn overruns_cannot_keep_a_cpu_in_interrupts() {
+    for entries in [3, 5] {
+        let io = Fake::default();
+        let irq = Interrupts::new(&MODELS[0], 2, entries);
+        irq.enable(&io);
+        assert_eq!(io.read(EITR_74 + 4 * irq.other()), LONGEST_INTERVAL);
+        for queue in 0..irq.other() {
+            assert_eq!(io.read(EITR_74 + 4 * queue), INTERVAL);
+        }
+    }
+}
+
+#[test]
 fn watchdog_requires_two_consecutive_phy_failures() {
     let m = &MODELS[0];
     let io = Fake {

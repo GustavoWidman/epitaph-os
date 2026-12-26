@@ -129,6 +129,12 @@ impl Interrupts {
         for i in 0..=other {
             io.write(throttle + 4 * i, INTERVAL);
         }
+        if !self.advanced {
+            // The 82574 reports a receive queue without room here too, over and
+            // over while a program keeps the CPU from the poll that makes room.
+            // The first change of the link after a quiet time still comes at once.
+            io.write(EITR_74 + 4 * other, LONGEST_INTERVAL);
+        }
         if self.advanced {
             io.write(GPIE, MSIX_MODE);
             for q in 0..self.pairs {
