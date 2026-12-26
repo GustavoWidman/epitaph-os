@@ -95,6 +95,11 @@ impl KernelStack {
     pub fn holds(&self, address: usize) -> bool {
         (self.bottom.as_u64() as usize..self.top()).contains(&address)
     }
+
+    /// The bytes between `address`, which it holds, and its end.
+    pub fn below(&self, address: usize) -> usize {
+        address - self.bottom.as_u64() as usize
+    }
 }
 
 impl Drop for KernelStack {

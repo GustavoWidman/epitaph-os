@@ -292,6 +292,14 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&Task) -> R) -> R {
     f(unsafe { &*task })
 }
 
+/// Whether the caller, which serves no interrupt, finds `bytes` of its stack
+/// free. An interrupt takes no more of them than the registers that it saves.
+pub fn has_room(bytes: usize) -> bool {
+    let here = 0u8;
+    let here = core::ptr::from_ref(&here).addr();
+    with_current(|task| task.stack_below(here)) >= bytes
+}
+
 /// Starts a kernel thread running `body`, then `exit`.
 pub fn spawn(
     name: &'static str,

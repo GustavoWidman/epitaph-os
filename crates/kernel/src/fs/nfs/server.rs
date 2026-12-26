@@ -43,7 +43,7 @@ use crate::{
     },
     namespace::NetNs,
     poll::Head,
-    sched::{self, WaitQueue},
+    sched::{self, Task, WaitQueue},
     sync::{Mutex, SpinLock},
     time,
 };
@@ -64,6 +64,15 @@ const LEAVING: Duration = Duration::from_secs(5);
 /// looks after everything else.
 const ARRIVED: usize = 1 << 18;
 const TAKES: usize = 16;
+/// What of its stack a caller has to find free to send a request itself. With
+/// debug assertions one takes up to 13,120 bytes on `x86_64` and 13,024 on
+/// `aarch64`, by a card or a tunnel with a queueing discipline. Up to 540 of
+/// that are of what measured it. An interrupt on the way leaves [`SPARE`] at
+/// least, as it saves the registers there, 304 bytes, and goes on on a stack of
+/// its own.
+const SENDING: usize = 14 << 10;
+/// What a request leaves of the stack at least.
+const SPARE: usize = 1 << 10;
 /// How many messages wait for the connection at most when the server calls
 /// back. Requests alone are never as many, so it calls and does not listen.
 const MOST_LEFT: usize = 4 * SLOTS as usize;
@@ -322,7 +331,9 @@ impl Server {
         Ok(())
     }
 
-    /// Has `order` go out in its turn.
+    /// Has `order` go out in its turn. The caller sends it if it has the room
+    /// for that on its stack: it may be anywhere in a call, even in another
+    /// socket that copies from a mapped file of the server.
     fn submit(&self, order: Order) {
         // With its place in the list, which takes memory.
         let mut order = LinkedList::from([order]);
@@ -345,8 +356,23 @@ impl Server {
                     self.tell(Some(order.call), End::Unsent(error));
                 }
             }
-            None => self.start_orders(),
+            None if sched::has_room(SENDING) => self.start_here(),
+            // The thread is not deep in its stack.
+            None => self.bell.ring(),
         }
+    }
+
+    /// [`Server::start_orders`] on the stack of a call, which has [`SENDING`]
+    /// left. With debug assertions the kernel stops if that was too little.
+    fn start_here(&self) {
+        let left = || sched::with_current(Task::stack_left);
+        let before = cfg!(debug_assertions).then(left).flatten();
+        self.start_orders();
+        let after = before.and_then(|_| left());
+        debug_assert!(
+            after == before || after >= Some(SPARE),
+            "a request left {after:?} bytes of a stack"
+        );
     }
 
     /// Sends as many of the orders as there is a place for, in their turn.
