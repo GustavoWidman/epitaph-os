@@ -125,6 +125,19 @@ fn an_address_has_so_many_connections_at_a_time() {
 }
 
 #[test]
+fn a_connection_that_a_later_rule_drops_counts_for_none() {
+    let mut world = world(family::IPV4, over(1));
+    // Packets come to the newer of two chains with one priority first.
+    world.load(&later(over(100)));
+    assert!(asks(&world, client(0), 1000, SERVER));
+    for port in 1001..1010 {
+        assert!(!asks(&world, client(0), port, SERVER), "one too many");
+    }
+    world.machine.wait(Duration::from_millis(10));
+    assert!(asks(&world, client(0), 1000, SERVER), "one that it has");
+}
+
+#[test]
 fn a_long_list_is_looked_at_once_in_a_while() {
     const TICK: Duration = Duration::from_millis(4);
     // Below this many each packet has the whole list looked at.
