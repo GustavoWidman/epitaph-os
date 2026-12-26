@@ -12,6 +12,7 @@ use handover::{
 use super::{check, Test, TestResult};
 use crate::{
     fs::text::{self, Reading, Text},
+    kexec::memory::scarce,
     mm::PAGE_SIZE,
     process::TEXT_BYTES,
 };
@@ -20,6 +21,7 @@ pub(super) const TESTS: &[Test] = &[
     ("counts_whole_blocks", counts_whole_blocks),
     ("goes_on_with_the_rest", goes_on_with_the_rest),
     ("goes_on_in_pieces", goes_on_in_pieces),
+    ("stays_without_memory", stays_without_memory),
 ];
 
 /// A text counts for the block that the heap gave for it, of a power of two
@@ -165,4 +167,42 @@ fn goes_on_in_pieces() -> TestResult {
     )?;
     text = arrived(&user, left(text.leave_pieces(of(b'b')))?);
     check(read(&text, 15, 9, b'c').is_empty(), "more than all pieces")
+}
+
+/// Whoever is in the middle of a file goes on with it if there is no memory to
+/// write the rest for another kernel, wherever that runs out.
+fn stays_without_memory() -> TestResult {
+    const PIECES: u64 = 4;
+    let piece = |from: text::Place| {
+        let piece = vec![b'0' + from.at as u8; PAGE_SIZE];
+        let next = text::Place::from(from.at + 1);
+        Ok((from.at < PIECES).then_some((piece, next)))
+    };
+    let text = Text::new(&Cred::root());
+    let mut first = [0; 10];
+    check(
+        text.read_pieces(0, &mut first, piece) == Ok(first.len()),
+        "the start",
+    )?;
+    let mut refused = 0;
+    let left = loop {
+        scarce::after(refused);
+        let left = text.leave_pieces(piece);
+        scarce::after(usize::MAX);
+        match left {
+            Ok(left) => break left,
+            Err(Errno::ENOMEM) => refused += 1,
+            Err(_) => return Err("another error than ENOMEM"),
+        }
+        check(refused < 100, "it never has enough memory")?;
+    };
+    check(refused > 1, "memory was asked for too rarely")?;
+    let mut rest = vec![0; PIECES as usize * PAGE_SIZE];
+    let count = text.read_pieces(first.len() as u64, &mut rest, piece);
+    rest.truncate(count.unwrap_or(0));
+    check(rest == left.unread, "another rest than was left")?;
+    check(
+        rest.len() + first.len() == PIECES as usize * PAGE_SIZE,
+        "a part is gone",
+    )
 }
