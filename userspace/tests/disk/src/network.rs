@@ -1,17 +1,18 @@
-//! Programs with sockets of TCP and UDP go on together under one kernel after another.
-//! Some wait at a listener for as long as the test runs, and who connects
-//! comes only under the last kernel. Two never stop: one takes connections,
-//! and the other makes them and sends bytes around. The first process has
-//! more sockets and connections, each in another state, and looks under each
-//! kernel whether they are as it left them. One of the kernels gives up its
-//! first starts, once it has written down all, and nobody may see anything of
-//! that.
+//! Programs with sockets of TCP and UDP go on together under one kernel after
+//! another. Some wait at a listener for as long as the test runs, and who
+//! connects comes only under the last kernel. Two never stop: one takes
+//! connections, and the other makes them and sends bytes around. The first
+//! process has more sockets, connections and tunnels, each in another state,
+//! and looks under each kernel whether they are as it left them. One of the
+//! kernels gives up its first starts, once it has written down all, and nobody
+//! may see anything of that.
 
 mod datagrams;
 mod netlink_sockets;
 mod packet_sockets;
 mod raw_sockets;
 mod streams;
+mod tunnels;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -653,6 +654,9 @@ fn refuse() {
     let listing = netlink_sockets::with_a_part();
     expect(next::reboot(), Err(EBUSY), "a part of a list");
     drop(listing);
+    let tunnel = with_proc(tunnels::of_another_namespace);
+    expect(next::reboot(), Err(EBUSY), "a tunnel of another namespace");
+    drop(tunnel);
     let _begun = datagrams::with_a_part();
     expect(next::reboot(), Err(EBUSY), "a part of a datagram");
 }
@@ -669,10 +673,12 @@ fn go_on() -> ! {
     });
     let mut endless = Endless::new(&mut words);
     let mut asking = datagrams::Endless::new(&mut words);
+    let mut tunnel = tunnels::Endless::new(&mut words);
     waiters.extend(streams::waiters());
     waiters.extend(datagrams::waiters());
     waiters.push(packet_sockets::waiter());
     waiters.push(netlink_sockets::waiter());
+    waiters.push(with_proc(tunnels::waiter));
     with_proc(raw_sockets::allow_pings);
     let mut kept = Kept::new();
     let used = words.used();
@@ -696,6 +702,7 @@ fn go_on() -> ! {
             client.look();
             endless.look();
             asking.look();
+            tunnel.look();
             kept.note();
         }
         // Its process has none of the connections that come next.
@@ -723,6 +730,7 @@ fn go_on() -> ! {
         client.look();
         endless.look();
         asking.look();
+        tunnel.look();
         timed.into_iter().for_each(|one| one.end(after));
         words.free(used);
         say(&format!(
@@ -733,6 +741,7 @@ fn go_on() -> ! {
     client.end();
     endless.end();
     asking.end();
+    tunnel.end();
     must(call(Sys::kill, [server as u64, SIGKILL]), "kill");
     expect(sys::wait(server), SIGKILL as i32, "how the server ended");
     kept.end();
