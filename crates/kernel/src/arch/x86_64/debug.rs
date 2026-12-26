@@ -1,7 +1,11 @@
 //! The debug registers, and what a debugger reads and writes of a thread.
 
 use alloc::vec::Vec;
-use core::{arch::asm, array};
+use core::{
+    arch::asm,
+    array,
+    mem::{self, offset_of},
+};
 
 use abi::{
     ptrace::NoteType,
@@ -10,7 +14,7 @@ use abi::{
 };
 use handover::{parts::X86Registers, Bytes, Record};
 use ptrace::{
-    x86_64::{checked, with_word, word, DebugCause, DebugRegisters, UserWord},
+    x86_64::{checked, is_canonical, with_word, word, DebugCause, DebugRegisters, UserWord},
     xsave::{self, FXSAVE_SIZE, SSE, X87},
 };
 
@@ -24,13 +28,17 @@ use crate::{
         debug::{Debug, Registers, Request, Shape},
         user::{TrapFrame as _, User},
     },
-    kexec::memory::push,
+    kexec::{memory::push, programs::refused},
     mm::USER_END,
     process::{
         signal::{self, TRAP_BRKPT, TRAP_HWBKPT, TRAP_TRACE},
         trace,
     },
 };
+
+/// Where [`UserRegs`] has the bases of the segments, in words.
+const FS_BASE: usize = offset_of!(UserRegs, fs_base) / size_of::<u64>();
+const GS_BASE: usize = offset_of!(UserRegs, gs_base) / size_of::<u64>();
 
 /// DR6 when nothing has happened.
 const DR6_CLEAR: u64 = 0xffff_0ff0;
@@ -120,47 +128,14 @@ impl Debug for X86_64 {
             features: layout.map_or(0, |layout| layout.features()),
             extended: Bytes(Self::read_set(note, registers, &DebugRegisters::default())),
         };
+        gone_on(&registers).map_err(|why| refused(&format_args!("thread {thread} has {why}")))?;
         push(&mut record.x86_registers, registers)
     }
 
     fn recorded(record: &Record, thread: i32) -> Result<Registers<X86_64>, &'static str> {
         let mut all = record.x86_registers.iter();
         let left = all.find(|registers| registers.thread == thread);
-        // Without `..`, as whoever adds a register has to see to it here.
-        let X86Registers {
-            thread: _,
-            general,
-            fault: [vector, error_code],
-            features,
-            extended,
-        } = left.ok_or("the registers of another architecture")?;
-        let mut registers = Registers {
-            frame: TrapFrame::new_user(0, 0),
-            context: X86_64::new_user_context(),
-        };
-        let mut set = |note, bytes: &[u8]| {
-            Self::write_set(note, &mut registers, &mut DebugRegisters::default(), bytes)
-        };
-        let general = general.map(u64::to_le_bytes);
-        set(NoteType::NT_PRSTATUS, general.as_flattened())
-            .map_err(|_| "registers that no program has")?;
-        let layout = fpu::layout();
-        // Both kernels ask the same CPU where it puts them.
-        if features & !layout.map_or(0, |layout| layout.features()) != 0 {
-            return Err("registers that this kernel does not save");
-        }
-        let extended = match layout.filter(|_| *features != 0) {
-            Some(layout) => {
-                let mut image = extended.0.clone();
-                image.resize(layout.size().max(image.len()), 0);
-                set(NoteType::NT_X86_XSTATE, &image)
-            }
-            None => set(NoteType::NT_PRFPREG, &extended.0),
-        };
-        extended.map_err(|_| "vector registers that no program has")?;
-        let frame = &mut registers.frame;
-        (frame.vector, frame.error_code) = (*vector, *error_code);
-        Ok(registers)
+        gone_on(left.ok_or("the registers of another architecture")?)
     }
 
     fn write_set(
@@ -238,6 +213,53 @@ impl Debug for X86_64 {
             _ => return None,
         })
     }
+}
+
+/// What a thread goes on with that left `left`. Says what is wrong with it if no
+/// program can have that.
+fn gone_on(left: &X86Registers) -> Result<Registers<X86_64>, &'static str> {
+    // Without `..`, as whoever adds a register has to see to it here.
+    let X86Registers {
+        thread: _,
+        general,
+        fault: [vector, error_code],
+        features,
+        extended,
+    } = left;
+    let mut registers = Registers {
+        frame: TrapFrame::new_user(0, 0),
+        context: X86_64::new_user_context(),
+    };
+    let mut set = |note, bytes: &[u8]| {
+        X86_64::write_set(note, &mut registers, &mut DebugRegisters::default(), bytes)
+    };
+    // A debugger may set the bases to addresses of programs only.
+    let mut general = *general;
+    let bases = [FS_BASE, GS_BASE].map(|base| mem::take(&mut general[base]));
+    let general = general.map(u64::to_le_bytes);
+    set(NoteType::NT_PRSTATUS, general.as_flattened())
+        .map_err(|_| "registers that no program has")?;
+    if !bases.into_iter().all(is_canonical) {
+        return Err("a segment with a base that no program has");
+    }
+    let layout = fpu::layout();
+    // Both kernels ask the same CPU where it puts them.
+    if features & !layout.map_or(0, |layout| layout.features()) != 0 {
+        return Err("registers that this kernel does not save");
+    }
+    let extended = match layout.filter(|_| *features != 0) {
+        Some(layout) => {
+            let mut image = extended.0.clone();
+            image.resize(layout.size().max(image.len()), 0);
+            set(NoteType::NT_X86_XSTATE, &image)
+        }
+        None => set(NoteType::NT_PRFPREG, &extended.0),
+    };
+    extended.map_err(|_| "vector registers that no program has")?;
+    [registers.context.tls, registers.context.gs_base] = bases;
+    let frame = &mut registers.frame;
+    (frame.vector, frame.error_code) = (*vector, *error_code);
+    Ok(registers)
 }
 
 /// The registers as `struct user_regs_struct` has them. Programs run with

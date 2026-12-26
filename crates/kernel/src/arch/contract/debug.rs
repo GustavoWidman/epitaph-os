@@ -73,12 +73,13 @@ pub trait Debug: User {
     ) -> alloc::vec::Vec<u8>;
 
     /// Adds `registers` to `record`, as those of the thread `thread`, for the
-    /// next kernel to go on with.
+    /// next kernel to go on with. Refuses those that [`Debug::recorded`] would.
     fn record(registers: &Registers<Self>, thread: i32, record: &mut Record) -> Result<(), Errno>;
 
     /// The registers of the thread `thread` in `record`, which go the way of
     /// [`Debug::write_set`], so that a program gets none that a debugger could
-    /// not give it. Says what is wrong with others.
+    /// not give it, but for what it can set further by itself. Says what is
+    /// wrong with others.
     fn recorded(record: &Record, thread: i32) -> Result<Registers<Self>, &'static str>;
 
     /// Sets the start of register set `note`, which exists, to `bytes`: a

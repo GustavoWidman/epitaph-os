@@ -17,6 +17,8 @@ use cases::identity::{expect, must};
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE, MAP_SHARED};
 use cases::pty::{self, TIOCGSID, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, ENOMEM};
+#[cfg(target_arch = "x86_64")]
+use cases::segment;
 use cases::signals::{self, Taken};
 use cases::sys;
 use disk::kexec::CMD_KEXEC;
@@ -289,7 +291,9 @@ impl State {
         self.clocks = Clocks::read();
         let alarms = ALARMS.load(Ordering::Relaxed);
 
+        let base = OwnBase::set();
         let result = next_kernel(&mut registers);
+        base.check();
 
         let clocks = Clocks::read();
         // Before anything else, as any call may need another page.
@@ -492,6 +496,39 @@ impl Registers {
             control: ROUNDING,
         }
     }
+}
+
+/// A base of the segment GS that no memory of a program is at. Nothing keeps a
+/// program from having one, where the CPU lets it write the base.
+struct OwnBase;
+
+#[cfg(target_arch = "x86_64")]
+impl OwnBase {
+    const BASE: u64 = 0xffff_8000_0000_1000;
+
+    fn set() -> OwnBase {
+        if segment::is_free() {
+            segment::set_gs(Self::BASE);
+        }
+        OwnBase
+    }
+
+    fn check(self) {
+        if segment::is_free() {
+            let base = segment::gs();
+            segment::set_gs(0);
+            expect(base, Self::BASE, "the base of GS");
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl OwnBase {
+    fn set() -> OwnBase {
+        OwnBase
+    }
+
+    fn check(self) {}
 }
 
 /// Towards zero, with the exceptions masked as at the start.

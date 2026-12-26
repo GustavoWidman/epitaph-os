@@ -20,7 +20,7 @@ use crate::{
         debug::{Debug, Registers, Request, Shape},
         user::{TrapFrame as _, User},
     },
-    kexec::memory::push,
+    kexec::{memory::push, programs::refused},
     mm::USER_END,
     process::signal,
 };
@@ -168,48 +168,14 @@ impl Debug for Aarch64 {
             fpsr: *fpsr as u32,
             fpcr: *fpcr as u32,
         };
+        gone_on(&registers).map_err(|why| refused(&format_args!("thread {thread} has {why}")))?;
         push(&mut record.aarch64_registers, registers)
     }
 
     fn recorded(record: &Record, thread: i32) -> Result<Registers<Aarch64>, &'static str> {
         let mut all = record.aarch64_registers.iter();
         let left = all.find(|registers| registers.thread == thread);
-        // Without `..`, as whoever adds a register has to see to it here.
-        let Aarch64Registers {
-            thread: _,
-            general,
-            call: [number, orig_x0],
-            fault: [syndrome, fault_address],
-            thread_pointer,
-            vectors,
-            fpsr,
-            fpcr,
-        } = left.ok_or("the registers of another architecture")?;
-        let vector =
-            |at: usize| u128::from(vectors[2 * at]) | u128::from(vectors[2 * at + 1]) << 64;
-        let vectors = UserFpsimdState {
-            vregs: array::from_fn(vector),
-            fpsr: *fpsr,
-            fpcr: *fpcr,
-            __reserved: [0; 2],
-        };
-        let mut registers = Registers {
-            frame: TrapFrame::new_user(0, 0),
-            context: Aarch64::new_user_context(),
-        };
-        let mut breakpoints = Breakpoints::default();
-        for (note, bytes) in [
-            (NoteType::NT_PRSTATUS, general.as_bytes()),
-            (NoteType::NT_PRFPREG, vectors.as_bytes()),
-            (NoteType::NT_ARM_TLS, thread_pointer.as_bytes()),
-        ] {
-            Self::write_set(note, &mut registers, &mut breakpoints, bytes)
-                .map_err(|_| "registers that no program has")?;
-        }
-        let frame = &mut registers.frame;
-        (frame.number, frame.orig_x0) = (*number, *orig_x0);
-        (frame.syndrome, frame.fault_address) = (*syndrome, *fault_address);
-        Ok(registers)
+        gone_on(left.ok_or("the registers of another architecture")?)
     }
 
     fn write_set(
@@ -371,3 +337,43 @@ macro_rules! write_registers {
 
 write_registers!(write_break, "dbgbvr", "dbgbcr");
 write_registers!(write_watch, "dbgwvr", "dbgwcr");
+
+/// What a thread goes on with that left `left`. Says what is wrong with it if no
+/// program can have that.
+fn gone_on(left: &Aarch64Registers) -> Result<Registers<Aarch64>, &'static str> {
+    // Without `..`, as whoever adds a register has to see to it here.
+    let Aarch64Registers {
+        thread: _,
+        general,
+        call: [number, orig_x0],
+        fault: [syndrome, fault_address],
+        thread_pointer,
+        vectors,
+        fpsr,
+        fpcr,
+    } = left;
+    let vector = |at: usize| u128::from(vectors[2 * at]) | u128::from(vectors[2 * at + 1]) << 64;
+    let vectors = UserFpsimdState {
+        vregs: array::from_fn(vector),
+        fpsr: *fpsr,
+        fpcr: *fpcr,
+        __reserved: [0; 2],
+    };
+    let mut registers = Registers {
+        frame: TrapFrame::new_user(0, 0),
+        context: Aarch64::new_user_context(),
+    };
+    let mut breakpoints = Breakpoints::default();
+    for (note, bytes) in [
+        (NoteType::NT_PRSTATUS, general.as_bytes()),
+        (NoteType::NT_PRFPREG, vectors.as_bytes()),
+        (NoteType::NT_ARM_TLS, thread_pointer.as_bytes()),
+    ] {
+        Aarch64::write_set(note, &mut registers, &mut breakpoints, bytes)
+            .map_err(|_| "registers that no program has")?;
+    }
+    let frame = &mut registers.frame;
+    (frame.number, frame.orig_x0) = (*number, *orig_x0);
+    (frame.syndrome, frame.fault_address) = (*syndrome, *fault_address);
+    Ok(registers)
+}
