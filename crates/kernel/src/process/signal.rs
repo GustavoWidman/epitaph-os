@@ -1836,14 +1836,18 @@ fn stand_by(
 
 /// Has something interrupt the call that a rest of all programs did before, as
 /// it would have without that. So a call that never restarts is not made again
-/// after a stop that came during the rest.
+/// after a stop that came during the rest. Whether it was only the rest is
+/// first up to the wait that ends, and from then on to what the thread comes
+/// upon on its way to user mode: a stop, a freeze of its group, or a signal
+/// that it takes.
 fn end_rest(restart: &mut Option<Restart>) {
     let Some(Restart::Rested(call)) = *restart else {
         return;
     };
     *restart = call.before();
     if let Some(Restart::Resume(Resume::Sleep { until, remaining })) = *restart {
-        // The sleep went on until here.
+        // The sleep went on until here. The place took the time that was left
+        // when the rest began.
         let _ = crate::syscall::time::tell_remaining(until, remaining);
     }
 }
@@ -1898,6 +1902,9 @@ fn next_handler(
         else {
             return Ok(None);
         };
+        // Whatever becomes of it. A stop may be over before the thread looks
+        // for that.
+        end_rest(restart);
         // A tracer may have come with the signal.
         let traced = thread.trace().is_attached();
         if traced && !has_passed && !trace::signal_stop(current.task(), frame, restart, &mut info) {
@@ -1958,16 +1965,10 @@ fn starts_over(restart: Restart, handler: Option<u64>) -> bool {
 /// Restarts the interrupted system call or has it fail with `EINTR`, given
 /// the flags of the handler about to run, if any.
 fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Option<u64>) {
-    let has_rested = matches!(restart, Some(Restart::Rested(_)));
     let Some(restart) = restart.and_then(Restart::before_rest) else {
         return;
     };
     if !starts_over(restart, handler) {
-        if let (true, Restart::Resume(Resume::Sleep { until, remaining })) = (has_rested, restart) {
-            // The sleep went on during the rest, and ends here. The place took
-            // the time that was left when it began.
-            let _ = crate::syscall::time::tell_remaining(until, remaining);
-        }
         frame.set_return(abi::syscall_return(Err(Errno::EINTR)));
         return;
     }

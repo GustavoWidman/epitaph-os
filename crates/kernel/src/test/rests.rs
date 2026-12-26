@@ -45,6 +45,8 @@ pub(super) const TESTS: &[Test] = &[
 const MOMENT: Duration = Duration::from_millis(1);
 /// How long anything here may take.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How often a program is stopped, to be let go on at another step each time.
+const STOPS: usize = 200;
 
 /// What a test and its programs share.
 #[derive(Default)]
@@ -196,8 +198,13 @@ fn one_that_ends_is_missed() -> TestResult {
 }
 
 /// A stop that comes while a program rests interrupts its call as at any other
-/// time. One that never restarts fails, and the kernel does not make it again.
+/// time, however soon it is over. One that never restarts fails, and the kernel
+/// does not make it again.
 fn one_that_is_stopped() -> TestResult {
+    (0..STOPS).try_for_each(|_| is_stopped())
+}
+
+fn is_stopped() -> TestResult {
     let interrupted = syscall_return(Err(Errno::EINTR));
     with(0, |programs| {
         let failed = Arc::new(AtomicU32::new(0));
@@ -206,9 +213,7 @@ fn one_that_is_stopped() -> TestResult {
             while !rest::is_due(current().thread()) {
                 sched::sleep_until(time::now() + MOMENT);
             }
-            let mut frame = TrapFrame::new_user(0x1000, 0x2000);
-            let number = HOST_PERSONALITY.syscall_number(Sysno::epoll_pwait);
-            frame.set_syscall_number(number.map_or(0, u64::from));
+            let mut frame = frame_of_wait();
             assert!(syscall::may_make_again(&frame), "another call");
             let call = Restart::Rested(Rested::new(Like::Never));
             let again = signal::deliver(&mut frame, Some(call));
@@ -223,9 +228,12 @@ fn one_that_is_stopped() -> TestResult {
         let freeze = programs.freeze().map_err(|_| "it does not rest")?;
         send(Signal::SIGSTOP)?;
         drop(freeze);
-        soon("it does not stop", || {
-            matches!(process.life(), Life::Stopped(_))
-        })?;
+        // It goes on the moment that it stops.
+        let end = time::now() + PATIENCE;
+        while !matches!(process.life(), Life::Stopped(_)) {
+            check(time::now() < end, "it does not stop")?;
+            sched::yield_now();
+        }
         send(Signal::SIGCONT)?;
         soon("it does not go on", || failed.load(Ordering::Acquire) != 0)?;
         check(
@@ -233,6 +241,14 @@ fn one_that_is_stopped() -> TestResult {
             "the kernel makes the call again",
         )
     })
+}
+
+/// That of a program in `epoll_pwait`, which never restarts.
+fn frame_of_wait() -> TrapFrame {
+    let mut frame = TrapFrame::new_user(0x1000, 0x2000);
+    let number = HOST_PERSONALITY.syscall_number(Sysno::epoll_pwait);
+    frame.set_syscall_number(number.map_or(0, u64::from));
+    frame
 }
 
 /// A rest may begin at any step of a thread on its way to user mode, also of
@@ -244,9 +260,7 @@ fn one_that_goes_through() -> TestResult {
         let failed = Arc::new(AtomicU32::new(0));
         let (told, shared) = (failed.clone(), programs.shared.clone());
         programs.add(move || {
-            let mut frame = TrapFrame::new_user(0x1000, 0x2000);
-            let number = HOST_PERSONALITY.syscall_number(Sysno::epoll_pwait);
-            frame.set_syscall_number(number.map_or(0, u64::from));
+            let mut frame = frame_of_wait();
             while !shared.is_over.load(Ordering::Acquire) {
                 let call = Rested::new(Like::Never);
                 let again = signal::deliver(&mut frame, Some(Restart::Rested(call)));
