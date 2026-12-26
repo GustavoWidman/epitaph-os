@@ -286,7 +286,7 @@ impl Process {
     fn place_all(&self, threads: &Row<Arc<Task>>, tree: &Tree, id: Id) {
         let place = cgroup::place(tree, id);
         let helpers = self.helpers.lock();
-        for task in threads.iter().chain(&*helpers) {
+        for task in threads.iter().chain(helpers.iter()) {
             sched::set_place(task, place.clone());
         }
     }
@@ -305,7 +305,7 @@ impl Process {
     fn grant_all(&self, threads: &Row<Arc<Task>>, tree: &Tree, id: Id) {
         let cpus = cgroup::cpus(tree, id);
         let helpers = self.helpers.lock();
-        for task in threads.iter().chain(&*helpers) {
+        for task in threads.iter().chain(helpers.iter()) {
             sched::grant(task, cpus);
         }
     }
@@ -316,7 +316,7 @@ impl Process {
     pub(super) fn add_helper(&self, task: &Arc<Task>) {
         cgroup::with_tree(|tree| {
             let mut helpers = self.helpers.lock();
-            helpers.push(task.clone());
+            helpers.push_back(task.clone());
             let group = self.membership.group();
             sched::set_place(task, cgroup::place(tree, group));
             sched::grant(task, cgroup::cpus(tree, group));
