@@ -18,6 +18,7 @@ use cases::{
     autofs::mount_autofs,
     cputime::clock_of,
     fail,
+    filter::{add_filter, ret, ALLOW, NEW_LISTENER},
     groups::Group,
     ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
     memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
@@ -51,8 +52,6 @@ const LOCK_EX: u64 = 2;
 /// `IPPROTO_ICMP`
 const ICMP: i32 = 1;
 const MSG_MORE: u64 = 0x8000;
-const PR_SET_SECCOMP: u64 = 22;
-const SECCOMP_MODE_STRICT: u64 = 1;
 /// What the record has a place for, whatever filesystem that is on. Sockets are
 /// for [`look_at_sockets`], as it takes more than the link to tell.
 const KEPT: [&str; 14] = [
@@ -74,7 +73,7 @@ const KEPT: [&str; 14] = [
 ];
 /// What [`not_kept`] leads to.
 const NOT_KEPT: &str = "anon_inode:[fanotify]";
-const FILTERED: &str = "seccomp filters its calls";
+const SUPERVISED: &str = "a supervisor answers for its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;
 const LOOP_CLR_FD: c_ulong = 0x4c01;
 const LOOP_CTL_GET_FREE: c_ulong = 0x4c82;
@@ -435,7 +434,6 @@ fn compare() -> Result<(), String> {
         let line = status.lines().find_map(|line| line.strip_prefix(name));
         line.unwrap().trim().to_string()
     };
-    check(FILTERED, field("Seccomp:") != "0")?;
     check("it is traced", field("TracerPid:") != "0")
 }
 
@@ -804,11 +802,11 @@ fn look_at_sockets() {
     look_for(&behind, &[&line]);
 }
 
-/// Has a second thread that may only read, write and end, until it is killed.
+/// Has a second thread with a listener for its calls, until it is killed.
 fn wait() {
     std::thread::spawn(|| {
         let tid = call(Sys::gettid, []).unwrap();
-        call(Sys::prctl, [PR_SET_SECCOMP, SECCOMP_MODE_STRICT]).unwrap();
+        add_filter(NEW_LISTENER, &[ret(ALLOW)]).unwrap();
         let number = (tid as u32).to_ne_bytes();
         let _ = call(Sys::write, [1, number.as_ptr() as u64, 4]);
         let mut byte = 0_u8;
@@ -836,11 +834,11 @@ fn look_at_threads() {
     let has = |lines: &[String], line: &str| lines.iter().any(|one| one.starts_with(line));
     let on_input = &format!("descriptor 0 leads to {NOT_KEPT}");
     let on_pipe = "descriptor 1 ";
-    if !has(&of_child, on_input) || has(&of_child, on_pipe) || has(&of_child, FILTERED) {
+    if !has(&of_child, on_input) || has(&of_child, on_pipe) || has(&of_child, SUPERVISED) {
         fail(format!("of a child the survey says {of_child:?}"));
     }
     // The descriptors are those of the process.
-    if !has(&of_thread, FILTERED) || has(&of_thread, on_input) {
+    if !has(&of_thread, SUPERVISED) || has(&of_thread, on_input) {
         fail(format!("of its thread the survey says {of_thread:?}"));
     }
     child.kill().unwrap();

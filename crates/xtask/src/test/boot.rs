@@ -504,9 +504,9 @@ fn run_bpf(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
-/// Has programs go on with their keys.
+/// Has programs go on with their keys and filters.
 fn run_confined(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
-    const DONE: &str = "kexec: programs kept their keys under 6 kernels";
+    const DONE: &str = "kexec: programs kept their keys and limits under 6 kernels";
     let options = "init=/libexec/confined panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }

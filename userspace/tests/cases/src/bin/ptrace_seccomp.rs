@@ -131,23 +131,10 @@ fn among_calls() {
     expect_next(pid, Event::Exited(0), "the end");
 }
 
-/// `struct seccomp_metadata`.
-#[repr(C)]
-struct Metadata {
-    index: u64,
-    flags: u64,
-}
-
-fn filter_of(pid: Pid, index: u64, ops: Option<&mut [Op]>) -> Result<u64, i32> {
-    let data = ops.map_or(0, |ops| ops.as_mut_ptr() as u64);
-    ptrace(SECCOMP_GET_FILTER, pid, index, data)
-}
-
 /// A tracer reads the filters of a tracee, the oldest first.
 fn filters_shown() {
     let first = only(Sys::getppid, ERRNO | 5);
     let second = [ret(ALLOW)];
-    const FLAG_LOG: u64 = 2;
     let pid = traced(0, || {
         no_new_privs();
         raise(SIGUSR2);

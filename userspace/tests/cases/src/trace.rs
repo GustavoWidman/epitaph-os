@@ -3,6 +3,7 @@
 
 use std::ffi::c_int;
 
+use super::filter::Op;
 use super::identity::must;
 use super::raw::{call, Sys};
 use super::{fail, sys};
@@ -542,4 +543,18 @@ pub fn status_field(pid: Pid, name: &str) -> Option<String> {
 pub fn tracer_of(pid: Pid) -> Pid {
     let tracer = status_field(pid, "TracerPid").and_then(|tracer| tracer.parse().ok());
     tracer.unwrap_or(-1)
+}
+
+/// `struct seccomp_metadata`.
+#[repr(C)]
+pub struct Metadata {
+    pub index: u64,
+    pub flags: u64,
+}
+
+/// Copies the filter of `pid` that is at `index`, the oldest being 0, to `ops`,
+/// and returns its length.
+pub fn filter_of(pid: Pid, index: u64, ops: Option<&mut [Op]>) -> Result<u64, i32> {
+    let data = ops.map_or(0, |ops| ops.as_mut_ptr() as u64);
+    ptrace(SECCOMP_GET_FILTER, pid, index, data)
 }
