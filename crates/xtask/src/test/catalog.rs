@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 
+use super::disks::Disks;
 use super::expect::{self, Script};
 use super::host_console::LAST_WORDS_TEST;
 use super::installed::Life;
@@ -1442,8 +1443,8 @@ pub(crate) struct Variant {
     pub(crate) options: Option<String>,
     /// The board, if not the usual one.
     pub(crate) board: Option<Board>,
-    /// See [`Script::has_slow_flush`].
-    pub(crate) has_slow_flush: bool,
+    /// See [`Script::disks`].
+    pub(crate) disks: Option<Disks>,
     /// The memory of the machine, if not its image's.
     pub(crate) memory: Option<&'static str>,
     /// See [`Machine::memory_is_ready`].
@@ -1493,7 +1494,9 @@ impl Boot<'_> {
     /// from the short ones.
     pub(super) fn time_limit(&self) -> Duration {
         match self.kind {
-            BootKind::Image(image) => image.boot_timeout(),
+            BootKind::Image(image) => {
+                image.boot_timeout() + self.variant.disks.map_or(Duration::ZERO, Disks::patience)
+            }
             BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed(_) => {
                 Image::Default.boot_timeout()
             }
@@ -1869,7 +1872,7 @@ pub(crate) fn boots<'a>(
                         let variant = Variant {
                             options: script.options.clone(),
                             board: script.board,
-                            has_slow_flush: script.has_slow_flush,
+                            disks: script.disks,
                             ..Variant::default()
                         };
                         boot(cpus, vec![script], Vec::new(), variant)

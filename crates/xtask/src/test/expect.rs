@@ -7,6 +7,7 @@ use clap::ValueEnum;
 use regex::Regex;
 
 use super::catalog::{Image, Kernel};
+use super::disks::Disks;
 use crate::platform::{Board, Target};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -24,9 +25,8 @@ pub(crate) struct Script {
     /// The board of aarch64 that it runs on, if not the usual one, in a boot
     /// of its own.
     pub(crate) board: Option<Board>,
-    /// Whether the machine has a disk that keeps what it gets and one that
-    /// takes long to answer a flush, in a boot of its own.
-    pub(crate) has_slow_flush: bool,
+    /// The disks that the machine has, in a boot of its own.
+    pub(crate) disks: Option<Disks>,
     pub(crate) steps: Vec<Step>,
 }
 
@@ -78,7 +78,7 @@ impl Pattern {
 impl Script {
     /// Whether it has a boot of its own.
     pub(crate) fn is_alone(&self) -> bool {
-        self.options.is_some() || self.board.is_some() || self.has_slow_flush
+        self.options.is_some() || self.board.is_some() || self.disks.is_some()
     }
 
     /// Whether the machine ends in it, which a panic may bring about.
@@ -93,7 +93,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
     let mut arch = None;
     let mut options = None;
     let mut board = None;
-    let mut has_slow_flush = false;
+    let mut disks = None;
     let mut timeout = DEFAULT_TIMEOUT;
     let mut steps = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -134,7 +134,13 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                 })?)
             }
             "options" => options = Some(argument.to_string()),
-            "slow-flush" => has_slow_flush = true,
+            "disks" => {
+                disks = Some(Disks::parse(argument).ok_or_else(|| {
+                    error(format!(
+                        "unknown disks `{argument}`; use slow-flush, silent or slow"
+                    ))
+                })?)
+            }
             "timeout" if argument == "boot" => {
                 timeout = image
                     .map(Image::boot_timeout)
@@ -185,7 +191,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
         arch,
         options,
         board,
-        has_slow_flush,
+        disks,
         steps,
     })
 }
@@ -286,7 +292,9 @@ mod tests {
             parse("x", "boot default\nkernel epitaph\nmachine sbsa-ref\n")
                 .is_ok_and(|script| script.is_alone())
         );
-        assert!(parse("x", "boot default\nslow-flush\n").is_ok_and(|script| script.is_alone()));
+        assert!(
+            parse("x", "boot default\ndisks slow-flush\n").is_ok_and(|script| script.is_alone())
+        );
         assert!(parse("x", "boot default\nreset\nexpect a\n").is_err());
         assert!(parse("x", "boot default\nreset\n").is_ok_and(|script| script.resets()));
     }

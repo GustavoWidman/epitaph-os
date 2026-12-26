@@ -2,7 +2,7 @@
 # for 30 seconds, and no longer.
 boot default
 kernel epitaph
-slow-flush
+disks slow-flush
 expect # $
 timeout 40
 send echo kept > /dev/vda; echo lost > /dev/vdb; echo written

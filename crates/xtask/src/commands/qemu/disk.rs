@@ -55,8 +55,17 @@ pub(crate) struct Drive<'a> {
     /// in the host's cache without one, which outlives QEMU, however QEMU
     /// ends.
     pub(crate) flushes: bool,
-    /// How many MiB it moves in a second at most, if it is a slow one.
-    pub(crate) mib_a_second: Option<u32>,
+    /// What it can do, if that is less than the host can.
+    pub(crate) limit: Option<Limit>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Limit {
+    /// How many MiB it moves in a second at most.
+    MibASecond(u32),
+    /// How many MiB it takes until it answers no write any more, but for one
+    /// that is on its way.
+    SilentAfterMib(u32),
 }
 
 /// `drives`, each on a `device` of its own, in the order a kernel finds
@@ -87,9 +96,17 @@ pub(crate) fn drive_args(
             true => "",
             false => ",cache.no-flush=on",
         };
-        let speed = drive.mib_a_second.map_or(String::new(), |mib| {
-            format!(",throttling.bps-total={}", u64::from(mib) << 20)
-        });
+        let speed = match drive.limit {
+            None => String::new(),
+            Some(Limit::MibASecond(mib)) => {
+                format!(",throttling.bps-total={}", u64::from(mib) << 20)
+            }
+            // A byte a second, once the burst is over.
+            Some(Limit::SilentAfterMib(mib)) => format!(
+                ",throttling.bps-write=1,throttling.bps-write-max={}",
+                u64::from(mib) << 20
+            ),
+        };
         add(
             "-drive",
             format!("if=none,id={id},format=raw,discard=unmap{flush}{speed},file={file}"),
@@ -200,7 +217,7 @@ mod tests {
             faults: None,
             boots,
             flushes: true,
-            mib_a_second: None,
+            limit: None,
         }
     }
 
@@ -247,7 +264,7 @@ mod tests {
     #[test]
     fn a_slow_disk_has_a_limit() {
         let slow = Drive {
-            mib_a_second: Some(100),
+            limit: Some(Limit::MibASecond(100)),
             ..drive("slow", false)
         };
         let drives = [slow, drive("data", false)];
