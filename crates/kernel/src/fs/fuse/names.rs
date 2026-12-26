@@ -25,11 +25,14 @@ use cred::Capability;
 use vfs::{notify, Created, Inode, NewNode, NodeKind, RenameMode, S_ISVTX};
 
 use super::{
-    connection::{Turn, Turns},
     node::{holds, until, Node},
     open::{open_flags, View},
 };
-use crate::{process, sched, sync::SpinLock};
+use crate::{
+    fs::served::turns::{Turn, Turns},
+    process, sched,
+    sync::SpinLock,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
