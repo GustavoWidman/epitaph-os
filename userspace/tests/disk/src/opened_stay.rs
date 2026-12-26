@@ -1,8 +1,8 @@
 //! Has programs go on with their open files under one kernel after another:
 //! files on a disk and in memory, with and without a name, directories that are
 //! half read, devices, locks and leases, also those that somebody waits for,
-//! what `inotify` watches, what the kernel writes as somebody reads it, and
-//! files that are mapped.
+//! what `inotify` watches, what the kernel writes as somebody reads it, its log,
+//! and files that are mapped.
 //! Each looks itself whether all is as it was. The first process looks whether
 //! the kernel says the same of all of them, and starts the next one.
 
@@ -26,6 +26,7 @@ use disk::stay::{
     REMOUNT,
 };
 
+mod logging;
 mod mapped;
 mod reading;
 mod watching;
@@ -164,6 +165,10 @@ fn children() -> Vec<Child> {
         Child::new("that sets something", reading::settings),
         Child::new("that looks into memory", reading::memory),
         Child::new("with files that are gone", reading::gone),
+        Child::new("that reads the log", logging::reads_on),
+        Child::new("with a reader of the log that waits", logging::waits),
+        Child::new("that reads lines of the log", logging::reads_lines),
+        Child::new("that clears the log", logging::clears),
         Child::new("that maps files of a disk", || mapped::stores(disk)),
         Child::new("that maps files in memory", || mapped::stores(memory)),
         Child::new("that keeps files open on a disk", || {
