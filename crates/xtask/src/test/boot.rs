@@ -718,7 +718,7 @@ impl Session {
                 blank_file(&slow, SWAP_SLOW_MIB << 20)?;
                 drives.push(Drive {
                     id: "slow",
-                    limit: Some(Limit::MibASecond(SWAP_SLOW_MIB_A_SECOND)),
+                    limit: Some(Limit::KibASecond(SWAP_SLOW_MIB_A_SECOND << 10)),
                     ..data_drive(&slow)
                 });
             }

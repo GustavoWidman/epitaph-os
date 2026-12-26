@@ -661,7 +661,13 @@ fn filesystem(image: &Path) -> Result<String, String> {
 
 /// Makes an empty ext4 filesystem of `bytes` bytes in the new file `image`.
 pub(crate) fn make_small(image: &Path, bytes: u64) -> Result<(), String> {
-    let journal = format!("size={EMPTY_JOURNAL_MIB}");
+    make_with_journal(image, bytes, EMPTY_JOURNAL_MIB)
+}
+
+/// Makes an empty ext4 filesystem of `bytes` bytes in the new file `image`,
+/// with a journal of `mib` MiB.
+pub(crate) fn make_with_journal(image: &Path, bytes: u64, mib: u32) -> Result<(), String> {
+    let journal = format!("size={mib}");
     make_filesystem(image, 0, bytes, &Tree::default(), &["-J", &journal]).map(drop)
 }
 

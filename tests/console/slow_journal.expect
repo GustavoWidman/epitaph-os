@@ -1,0 +1,19 @@
+# A disk that takes longer than one that gets nowhere is given to write its
+# journal, and as long again to bring the blocks in there to their places, gets
+# all of them. No page of a file waits for the disk meanwhile. `-f` leaves the
+# unmounts to the last steps of PID 1.
+boot default
+kernel epitaph
+disks slow-journal
+options systemd.show_status=1
+expect / #
+send mkdir /kept /other; mount -t ext4 /dev/vda /kept; echo kept > /kept/line
+expect / #
+send mount -t ext4 /dev/vdb /other && echo mounted
+expect ^mounted$
+send cd /other && echo kept > line && seq 2560 | xargs mkdir && cd / && echo made
+expect ^made$
+send systemctl reboot -f
+timeout 200
+expect restarting the system$
+reset
