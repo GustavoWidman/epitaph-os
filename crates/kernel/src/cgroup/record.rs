@@ -2,7 +2,8 @@
 //! counted so far and what programs changed of their files. Who is in one says
 //! the process, and the next kernel counts those as they come.
 
-use alloc::string::String;
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use core::{mem, ops::Range};
 
 use abi::Errno;
 use cgroup::{
@@ -15,7 +16,7 @@ use cgroup::{
 use handover::{
     parts::{
         Group, GroupControllers, GroupCpus, GroupFile, GroupMemory, GroupPages, GroupPartition,
-        GroupProcesses, GroupTime, Groups,
+        GroupProcesses, GroupTime, Groups, Payer, Payers,
     },
     section::Section,
     Bytes, Error, Record, Why,
@@ -24,11 +25,12 @@ use handover::{
 use super::{account, files::Dir, memory, with_tree, Id, ROOT};
 use crate::{
     kexec::{
-        memory::{list_of, push},
+        memory::{list_of, make_room, push},
         programs::refused,
     },
     log,
-    sched::{self, Sample, Split},
+    mm::PhysAddr,
+    sched::{self, reschedule_if_needed, Sample, Split},
 };
 
 const CONTROLLERS: [(Controllers, GroupControllers); Controllers::COUNT] = [
@@ -68,6 +70,187 @@ fn name_of(id: Id) -> Result<Bytes, Errno> {
     // A group has its name for good.
     with_tree(|tree| name.extend_from_slice(tree.name(id)));
     Ok(Bytes(name))
+}
+
+/// Adds to `record` who pays for each of the `frames`, which rise and are those
+/// of its programs and files.
+pub fn leave_payers(
+    record: &mut Record,
+    frames: impl Iterator<Item = Range<u64>>,
+) -> Result<(), Errno> {
+    // Nobody pays for those before the first one.
+    let (mut number, mut group) = (0, 0);
+    let mut pages = 0;
+    let groups = &mut record.control_groups;
+    for frames in frames {
+        for frame in frames {
+            let own = memory::number_of(PhysAddr::from_pfn(frame as usize));
+            if own != number {
+                number = own;
+                let next = match number {
+                    0 => 0,
+                    number => memory::group_of(number),
+                };
+                if next != group {
+                    count(groups, group, mem::take(&mut pages))?;
+                    group = next;
+                    add_payer(&mut record.payers, Payer { frame, group })?;
+                }
+            }
+            pages += 1;
+        }
+        reschedule_if_needed();
+    }
+    count(groups, group, pages)
+}
+
+/// Adds `pages` to those that `number` pays for, unless that is nobody. The
+/// `groups` are in the order of their numbers.
+fn count(groups: &mut [Group], number: Id, pages: u64) -> Result<(), Errno> {
+    if number == 0 {
+        return Ok(());
+    }
+    let at = groups.binary_search_by_key(&number, |group| group.number);
+    let of_memory = at.ok().and_then(|at| groups[at].memory.counted.as_mut());
+    let of_memory = of_memory.ok_or_else(|| refused(&"a page of a group that is not counted"))?;
+    of_memory.pages += pages;
+    Ok(())
+}
+
+fn add_payer(all: &mut Vec<Payers>, payer: Payer) -> Result<(), Errno> {
+    let has_room = |last: &Payers| last.payers.len() < Payers::MOST;
+    if !all.last().is_some_and(has_room) {
+        push(all, Payers { payers: Vec::new() })?;
+    }
+    let last = all.last_mut().expect("one was there or came");
+    make_room(&mut last.payers, 1)?;
+    last.payers.push(payer);
+    Ok(())
+}
+
+/// Who pays for the pages that come along.
+#[derive(Default)]
+pub struct Paying {
+    left: Vec<Payers>,
+    accounts: BTreeMap<Id, Paid>,
+    /// The frames that were looked for last, and who pays for them.
+    frames: Range<u64>,
+    group: Id,
+}
+
+struct Paid {
+    account: Arc<memory::Account>,
+    /// So many are charged and did not come yet.
+    ahead: u64,
+}
+
+impl Paying {
+    /// Those of `record`, whose groups are there. The groups pay for all of the
+    /// pages at once, so that what the kernel takes for their programs
+    /// meanwhile finds as much room below a limit as there will be.
+    pub fn of(record: &mut Record) -> Self {
+        let mut accounts = BTreeMap::new();
+        for left in &record.control_groups {
+            let pages = left.memory.counted.as_ref().map_or(0, |own| own.pages);
+            let account = with_tree(|tree| tree.find(left.number)).and_then(|dir| dir.memory());
+            if let (Some(account), 1..) = (account, pages) {
+                memory::expect(&account, pages);
+                let ahead = pages;
+                accounts.insert(left.number, Paid { account, ahead });
+            }
+        }
+        Self {
+            left: mem::take(&mut record.payers),
+            accounts,
+            frames: 0..0,
+            group: 0,
+        }
+    }
+
+    /// Notes that the page at `frame` has come and holds something of `kind`.
+    pub fn charge(&mut self, frame: PhysAddr, kind: memory::Kind) {
+        let number = frame.pfn() as u64;
+        if !self.frames.contains(&number) {
+            (self.frames, self.group) = self.look_for(number);
+        }
+        let paid = self.accounts.get_mut(&self.group);
+        let account = paid.map(|paid| {
+            match paid.ahead.checked_sub(1) {
+                Some(ahead) => paid.ahead = ahead,
+                None => memory::expect(&paid.account, 1),
+            }
+            &*paid.account
+        });
+        memory::charge_ahead(account, frame, kind);
+    }
+
+    /// Who pays for `frame`, and the frames around it that the same one pays
+    /// for.
+    fn look_for(&self, frame: u64) -> (Range<u64>, Id) {
+        let after = |payers: &[Payer]| payers.partition_point(|payer| payer.frame <= frame);
+        let first = |part: &Payers| part.payers.first().map_or(u64::MAX, |payer| payer.frame);
+        let part = self.left.partition_point(|part| first(part) <= frame);
+        let next = self.left.get(part).map_or(u64::MAX, first);
+        let Some(part) = part.checked_sub(1).map(|at| &self.left[at].payers) else {
+            return (0..next, 0);
+        };
+        let at = after(part);
+        let end = part.get(at).map_or(next, |payer| payer.frame);
+        let Payer { frame, group } = part[at - 1];
+        (frame..end, group)
+    }
+}
+
+impl Drop for Paying {
+    fn drop(&mut self) {
+        for Paid { account, ahead } in self.accounts.values() {
+            memory::expect_no_more(account, *ahead);
+        }
+    }
+}
+
+/// Has the groups pay for what the kernel takes to make their programs. The
+/// calling thread is the one that makes them.
+#[derive(Default)]
+pub struct Making {
+    /// 0 for nobody.
+    group: Id,
+    /// The bytes that would have left too little room below the limits of each.
+    unpaid: BTreeMap<Id, u64>,
+}
+
+impl Making {
+    /// From now on `group` pays, or nobody for 0.
+    pub fn is_for(&mut self, group: Id) {
+        let last = mem::replace(&mut self.group, group);
+        if last == group {
+            return;
+        }
+        let account = match group {
+            0 => None,
+            group => with_tree(|tree| account(tree, group)),
+        };
+        let unpaid = memory::pay_for(account);
+        if unpaid != 0 && last != 0 {
+            *self.unpaid.entry(last).or_insert(0) += unpaid;
+        }
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        self.is_for(0);
+        for (&group, bytes) in &self.unpaid {
+            let path = with_tree(|tree| tree.path(group, ROOT)).unwrap_or_default();
+            log!(
+                Info,
+                "Epitaph has nobody pay for {} KiB that it took for programs in {}, which is \
+                 close to its limit",
+                bytes.div_ceil(1024),
+                String::from_utf8_lossy(&path).escape_debug()
+            );
+        }
+    }
 }
 
 fn recorded(kept: Kept, name: Bytes, dir: &Dir) -> Result<Group, Errno> {
@@ -270,7 +453,7 @@ fn pages(counted: Counted) -> GroupPages {
         major_faults,
     } = counted;
     GroupPages {
-        // Nobody has looked at the frames yet.
+        // Of [`leave_payers`].
         pages: 0,
         peak,
         recent_peak,
@@ -287,6 +470,7 @@ fn pages(counted: Counted) -> GroupPages {
 fn pages_again(left: &GroupPages) -> Counted {
     // Without `..`, as whoever adds a field has to see to it here.
     let GroupPages {
+        // [`Paying`] has these.
         pages: _,
         peak,
         recent_peak,

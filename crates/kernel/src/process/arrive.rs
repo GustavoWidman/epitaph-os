@@ -42,6 +42,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers},
+    cgroup::record::Making,
     eventfd,
     fs::{nameless, places},
     inet::tcp::{self, TcpSocket},
@@ -276,7 +277,8 @@ pub fn all(
     )
     .map_err(of("credentials"))?;
     let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
-    let memory = memory(record, &mapped, among, own);
+    let mut making = Making::default();
+    let memory = memory(record, &mapped, among, own, &mut making);
     let (spaces, objects) = memory.map_err(of("address space"))?;
     let handlers = Numbered::of(
         &record.handlers,
@@ -294,8 +296,8 @@ pub fn all(
     let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
     limits::count_most_threads();
     table::init();
-    let processes =
-        processes(record, &credentials, &handlers, &terminals).map_err(of("process"))?;
+    let processes = processes(record, &credentials, &handlers, &terminals, &mut making)
+        .map_err(of("process"))?;
     let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
     let behind = files::Behind::of(record, &targets)?;
     let tables = Numbered::of(
@@ -316,7 +318,8 @@ pub fn all(
         behind: BTreeMap::new(),
         namespaces,
     };
-    let threads = threads(record, &processes, &mut parts).map_err(of("thread"))?;
+    let threads = threads(record, &processes, &mut parts, &mut making).map_err(of("thread"))?;
+    drop(making);
     let timed = timers(record, &processes, &threads);
     if timed.is_err() {
         // One on the CPU time of its own process would keep that.
@@ -353,6 +356,7 @@ fn memory(
     mapped: &files::Mapped,
     among: &mut places::Arrived,
     own: Own<'_>,
+    making: &mut Making,
 ) -> Made<(Numbered<Arc<Mm>>, arrive::Objects)> {
     let why = |errno| match errno {
         Errno::ENOMEM => Why::NoMemory,
@@ -371,7 +375,12 @@ fn memory(
     if !objects.vdsos().all(|pages| vdso::knows(pages)) {
         return Err(wrong("a vDSO that this kernel does not know"));
     }
+    let mut groups = BTreeMap::new();
+    for process in &record.processes {
+        groups.entry(process.space).or_insert(process.control_group);
+    }
     let make = |space: &parts::Space| {
+        making.is_for(groups.get(&space.number).copied().unwrap_or(0));
         let made = arrive::space(record, space, &objects, &mut find, own).map_err(why)?;
         let mm = Mm::new(made, UserNs::INITIAL);
         let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
@@ -381,6 +390,7 @@ fn memory(
         Ok(mm)
     };
     let spaces = Numbered::of(&record.spaces, |space| space.number, make)?;
+    making.is_for(0);
     Ok((spaces, objects))
 }
 
@@ -390,6 +400,7 @@ fn processes(
     credentials: &Numbered<Arc<Cred>>,
     handlers: &Numbered<Arc<SignalHandlers>>,
     terminals: &files::Terminals,
+    making: &mut Making,
 ) -> Made<Vec<Arc<Process>>> {
     let left = &record.processes;
     let place_of = |pid: Pid| {
@@ -403,6 +414,7 @@ fn processes(
     }
     let mut made = list_of(left.len()).map_err(|_| Why::NoMemory)?;
     for (left, used) in left.iter().zip(&used) {
+        making.is_for(left.control_group);
         let cred = credentials.get(left.credentials)?;
         let handlers = handlers.get(left.handlers)?;
         let process = process::made(left, used, &cred, handlers)?;
@@ -416,6 +428,7 @@ fn processes(
         job::go_on(&process, terminal, hung_up);
         made.push(process);
     }
+    making.is_for(0);
     let mut children = list_of(left.len()).map_err(|_| Why::NoMemory)?;
     for (at, left) in left.iter().enumerate() {
         if left.parent != 0 {
@@ -433,7 +446,12 @@ fn processes(
 }
 
 /// The threads of the `processes`, in the order in which they come to those.
-fn threads(record: &Record, processes: &[Arc<Process>], parts: &mut Parts) -> Made<Vec<Arc<Task>>> {
+fn threads(
+    record: &Record,
+    processes: &[Arc<Process>],
+    parts: &mut Parts,
+    making: &mut Making,
+) -> Made<Vec<Arc<Task>>> {
     for thread in &record.threads {
         if let GoesOn::BehindChild(child) = thread.goes_on {
             parts.behind.insert(child, Completion::new());
@@ -444,9 +462,11 @@ fn threads(record: &Record, processes: &[Arc<Process>], parts: &mut Parts) -> Ma
     for left in &record.threads {
         let at = processes.binary_search_by_key(&left.process, |process| process.pid());
         let process = &processes[at.map_err(|_| wrong("no such process"))?];
+        making.is_for(process.membership().group());
         made.push(one(record, left, process, parts)?);
         sched::reschedule_if_needed();
     }
+    making.is_for(0);
     for (process, left) in processes.iter().zip(&record.processes) {
         if left.mother != 0 {
             let at = record
