@@ -564,8 +564,9 @@ fn look_at_requests() {
     must(context.destroy(), "io_destroy");
 }
 
-/// A packet filter goes on, but for what needs connections that the kernel
-/// tracks. It is told with the first process, as no process has it for itself.
+/// A packet filter goes on, also with rules that need the connections that the
+/// kernel tracks, or that translate addresses. What stands in the way of one is
+/// told with the first process, as no process has it for itself.
 fn look_at_filter() {
     const NEW: u32 = 1 << 3;
     const HOOK: (&str, u32, i32) = ("filter", nftables::INPUT, 0);
@@ -577,7 +578,7 @@ fn look_at_filter() {
     let table = || Batch::new().table().chain("goes").set("set");
     let rule = |batch: Batch, chain, expressions: Vec<Vec<u8>>| batch.rule(chain, &[expressions]);
     let plain = |batch| rule(batch, "goes", nftables::verdict(nftables::DROP, ""));
-    let expect = |batch: Batch, wanted: Option<&str>| {
+    let goes_on = |batch: Batch| {
         let socket = netlink::open_of(NETLINK_NETFILTER, 0);
         let batch = batch.numbers("set", 0..9);
         let added = batch.send(&socket);
@@ -588,24 +589,13 @@ fn look_at_filter() {
                 "a table came with {added:?} and went with {removed:?}"
             ));
         }
-        let is_it = match (&first[..], wanted) {
-            ([], None) => true,
-            ([line], Some(end)) => {
-                line.starts_with("in the packet filter, ") && line.ends_with(end)
-            }
-            _ => false,
-        };
-        if !is_it || !told().is_empty() {
-            fail(format!("a packet filter: {first:?} and not {wanted:?}"));
+        if !first.is_empty() {
+            fail(format!("a packet filter: {first:?}"));
         }
     };
-    expect(plain(table()), None);
-    expect(rule(plain(table()), "goes", nftables::in_state(NEW)), None);
-    let translates = table().base("to", ("nat", HOOK.1, HOOK.2), nftables::ACCEPT);
-    expect(
-        translates,
-        Some("chain to of table inet tests translates addresses"),
-    );
+    goes_on(plain(table()));
+    goes_on(rule(plain(table()), "goes", nftables::in_state(NEW)));
+    goes_on(table().base("to", ("nat", HOOK.1, HOOK.2), nftables::ACCEPT));
 }
 
 /// The network of the machine is told with the first process, too. Addresses,
