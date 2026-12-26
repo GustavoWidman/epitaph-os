@@ -7,6 +7,7 @@ refused = [
     # Open files.
     "leads to a file, on a filesystem that the next kernel cannot make again",
     "leads to a file, half read from another root",
+    "leads to a file, on a tree of mounts that is in no place",
     "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, of another network namespace",
     # A message queue.
@@ -126,13 +127,14 @@ may_fail = [
     # The flag that a process dumped core does not go on with one that nobody
     # waited for.
     "user::core_pipe",
-    # The next kernel counts the load, the times of the CPUs, interrupts and
-    # faults from 0.
+    # The next kernel counts the load, the times of the CPUs, interrupts,
+    # faults and started threads from 0.
     "user::loadavg",
     "user::cpu_clocks",
     "user::cgroup_cpu",
     "user::interrupts",
     "user::nmi",
+    "user::proc_forks",
     "user::schedstat",
     "user::stolen_time",
     "user::vmstat",
@@ -180,6 +182,7 @@ may_fail = [
     # mapped counts for a process only then.
     "user::kernel_memory",
     "user::memory_policy",
+    "user::resource_usage",
     "user::table_memory",
     # The kernel that waits for its turn is in memory, and so is less free.
     "user::map_texts",
