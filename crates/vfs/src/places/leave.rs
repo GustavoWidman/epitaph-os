@@ -10,9 +10,11 @@ use handover::{
     parts::{self, MountedFilesystem, NamedFile, NextNumbers, Place, INITIAL},
     Bytes, Record, Why,
 };
+use landlock::Pin;
 
 use super::{gone, no_memory};
 use crate::{
+    confine,
     dentry::Dentry,
     inode::same_object,
     mount::{self, tree, Mount, MountFlags, Mounted},
@@ -67,6 +69,39 @@ fn why_not(mount: &Mount) -> Option<&'static str> {
     let is_in_one = place.iter().chain([&mount.root]).any(is_of_process);
     is_in_one.then_some("a mount in the directory of a process")
 }
+
+/// What a rule of Landlock with this `pin` is on, as it is named in its
+/// filesystem, and why no record has a place for that, if none has. `why_not`
+/// says it of a filesystem.
+pub fn rule_in_the_way(
+    pin: &Pin,
+    why_not: impl Fn(&Arc<dyn FileSystem>) -> Option<&'static str>,
+) -> Option<(Vec<u8>, &'static str)> {
+    let Some((mounted, dentry)) = confine::file_of(pin) else {
+        return pin.stands().then(|| (b"a file".to_vec(), NOT_MOUNTED));
+    };
+    let of_process = is_of_process(&dentry).then_some(OF_A_PROCESS);
+    let why = of_process.or_else(|| why_not(&mounted.fs))?;
+    let mut names = Vec::new();
+    let mut at = Some(dentry);
+    while let Some(dentry) = at {
+        at = dentry.parent();
+        if at.is_some() || names.is_empty() {
+            names.push(dentry.name());
+        }
+    }
+    let mut whole = Vec::new();
+    for name in names.iter().rev() {
+        whole.push(b'/');
+        whole.extend_from_slice(name);
+    }
+    Some((whole, why))
+}
+
+const OF_A_PROCESS: &str = "the directory of a process";
+/// The kernel has the files of some filesystems whether these are mounted or
+/// not, and a rule on one counts wherever that is mounted again.
+const NOT_MOUNTED: &str = "a filesystem that is not mounted there any more";
 
 /// Whether the file at `dentry` is about a process that is there.
 fn is_of_process(dentry: &Arc<Dentry>) -> bool {
@@ -156,6 +191,22 @@ impl<'a> Leaving<'a> {
             mount: self.ids.get(&mount.id).copied().unwrap_or(0),
             file: self.file(&mount.fs, &path.dentry, internal_id(mount))?,
         })
+    }
+
+    /// The number of the file that a rule of Landlock with this `pin` is on, or
+    /// nothing if nobody can reach that any more.
+    pub fn ruled(&mut self, pin: &Pin) -> Result<Option<u32>, Why> {
+        let Some((mounted, dentry)) = confine::file_of(pin) else {
+            return match pin.stands() {
+                true => Err(Why::Value(NOT_MOUNTED)),
+                false => Ok(None),
+            };
+        };
+        // The next kernel has the domains before the processes.
+        match is_of_process(&dentry) {
+            true => Err(Why::Value(OF_A_PROCESS)),
+            false => self.file(&mounted, &dentry, None).map(Some),
+        }
     }
 
     /// How the record has `filesystem`, whether or not it is mounted.
@@ -335,7 +386,7 @@ impl<'a> Leaving<'a> {
             strays,
             // Follows from the mounts.
             shows_part: _,
-            // Of programs that go on with their rules or not at all.
+            // Those that have the rules ask for the numbers of their files.
             ruled: _,
         } = &**mounted;
         let known = match internal {
