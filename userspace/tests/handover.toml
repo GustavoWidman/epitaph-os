@@ -56,6 +56,7 @@ refused = [
     # One that writes a core dump into a pipe waits for its reader.
     "a thread does not come to rest; they rested for N ms",
     "it is traced",
+    "it has yet to collect a thread that it traced",
     "it stands still for a tracer",
     "it makes calls of Epitaph's own",
     "it uses io_uring",

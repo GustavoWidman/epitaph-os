@@ -202,6 +202,11 @@ impl Trace {
         self.attached.load(Ordering::Acquire)
     }
 
+    /// Whether the thread has ended and is there for its tracer only.
+    pub fn is_gone(&self) -> bool {
+        matches!(self.state.lock().end, End::Gone(_))
+    }
+
     /// Whether the thread stands still for its tracer.
     pub fn is_standing(&self) -> bool {
         self.standing.load(Ordering::Acquire)

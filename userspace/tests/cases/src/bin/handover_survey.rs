@@ -29,9 +29,11 @@ use cases::{
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{self, Batch, NETLINK_NETFILTER},
+    pty,
     raw::{at, call, text, Sys, CWD},
     supervise::put_down,
     sys, timers,
+    trace::{own_tid, ptrace, wait_status, SEIZE, WALL},
     turns::is_epitaph,
     unix::{pair, send_files},
     watches::{Inotify, IN_ATTRIB},
@@ -855,6 +857,39 @@ fn look_at_threads() {
     child.wait().unwrap();
 }
 
+/// A thread that has ended is there until its tracer hears of that, which one
+/// under the next kernel could not.
+fn look_at_traced_thread() {
+    let (here, there) = turns();
+    let (tids, tid_of) = sys::pipe_pair();
+    let child = sys::spawn(|| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                must(pty::write(tid_of, &own_tid().to_ne_bytes()), "write");
+                there.pass();
+            });
+        });
+        there.pass();
+        0
+    });
+    let tid = pty::read_exactly(tids, 4).try_into().unwrap();
+    let tid = i32::from_ne_bytes(tid);
+    must(ptrace(SEIZE, tid, 0, 0), "PTRACE_SEIZE");
+    let line = "it has yet to collect a thread that it traced";
+    let is_told = || lines(std::process::id()).iter().any(|one| one == line);
+    pty::expect_soon(is_told, false, "of a thread that runs");
+    here.take();
+    here.give();
+    pty::expect_soon(is_told, true, "of a thread that has ended");
+    must(wait_status(tid, WALL), "waiting for a thread");
+    pty::expect_soon(is_told, false, "of a thread that is collected");
+    here.take();
+    here.give();
+    expect_success(child, "whose thread was traced");
+    pty::close(tids);
+    pty::close(tid_of);
+}
+
 /// What watches a file that the next kernel does not find by its number stands
 /// in the way.
 fn look_at_watches() {
@@ -1043,6 +1078,7 @@ fn main() {
         }
 
         look_at_threads();
+        look_at_traced_thread();
         look_at_sockets();
         look_at_openers();
         look_at_timers();
