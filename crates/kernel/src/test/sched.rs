@@ -1,4 +1,4 @@
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
     hint::black_box,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -12,7 +12,7 @@ use spin::Once;
 use super::{check, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
-    device,
+    device, irq,
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
     sched::{
@@ -101,6 +101,9 @@ pub(crate) fn flood(has_more: bool) -> bool {
         || sched::current().id().as_u64() != flooded
         || time::now().as_nanos() >= FLOOD_END.load(Ordering::Relaxed)
     {
+        if !has_more {
+            go_on_interrupting();
+        }
         return has_more;
     }
     PIECES.fetch_add(1, Ordering::Relaxed);
@@ -136,6 +139,108 @@ pub(crate) fn shares_cpu_in_flood(thread: &Task, cpu: usize, begin: impl FnOnce(
     check(
         computed >= worked / 4,
         "the thread keeps a busy program from its CPU",
+    )
+}
+
+/// The interrupts of a card whose next frames are there whenever its driver is
+/// through with the last.
+struct Interrupts {
+    /// The number of the thread that receives as well.
+    thread: u64,
+    end: Instant,
+    /// Has the driver serve an interrupt and returns whether the card may raise
+    /// another.
+    receive: Receive,
+}
+
+type Receive = Box<dyn Fn() -> bool + Send + Sync>;
+
+static CARD: IrqSpinLock<Option<Arc<Interrupts>>> = IrqSpinLock::new(None);
+
+/// How long a CPU is busy with the frames of one interrupt.
+const FRAMES: Duration = Duration::from_micros(30);
+
+/// The calling thread turned the interrupts of [`CARD`] on, if it receives for it.
+fn go_on_interrupting() {
+    let card = CARD.lock().clone();
+    if let Some(card) = card.filter(|card| card.thread == sched::current().id().as_u64()) {
+        timer::arm(time::now(), card);
+    }
+}
+
+/// Keeps the CPU busy for `time` and lets no other task run.
+fn spin_for(time: Duration) {
+    let end = time::now() + time;
+    while time::now() < end {
+        core::hint::spin_loop();
+    }
+}
+
+impl Expiry for Interrupts {
+    fn expire(self: Arc<Self>, _key: TimerKey) {
+        let now = time::now();
+        spin_for(FRAMES);
+        if (self.receive)() && now < self.end {
+            timer::arm(time::now(), self);
+        }
+    }
+}
+
+/// Has the card that `thread` serves on `cpu` interrupt again once `receive` has
+/// served the last interrupt, and checks that a program gets a part of the CPU.
+pub(crate) fn shares_cpu_with_interrupts(
+    thread: &Task,
+    cpu: usize,
+    receive: impl Fn() -> bool + Send + Sync + 'static,
+) -> TestResult {
+    const LASTS: Duration = Duration::from_millis(300);
+    let end = time::now() + LASTS;
+    let card = Arc::new(Interrupts {
+        thread: thread.id().as_u64(),
+        end,
+        receive: Box::new(receive),
+    });
+    *CARD.lock() = Some(card.clone());
+    let (join, ran) = (Join::new(), Arc::new(AtomicU64::new(0)));
+    let sum = ran.clone();
+    let computes = join.spawn_on(CpuSet(1 << cpu), move || {
+        timer::arm(time::now(), card);
+        let mut last = time::now();
+        while last < end {
+            sched::reschedule_if_needed();
+            let now = time::now();
+            let step = now.saturating_duration_since(last);
+            // Longer ones have an interrupt in them.
+            if step < FRAMES {
+                sum.fetch_add(step.as_nanos() as u64, Ordering::Relaxed);
+            }
+            last = now;
+        }
+        Ok(())
+    });
+    let result = computes.and_then(|_| join.wait(1));
+    *CARD.lock() = None;
+    result?;
+    let ran = Duration::from_nanos(ran.load(Ordering::Relaxed));
+    check(ran >= LASTS / 10, "a program gets no part of the CPU")
+}
+
+/// A task that runs for long without an interrupt starves no other, on its own
+/// stack or on that of interrupts.
+fn only_interrupts_starve_a_task() -> TestResult {
+    let after_long = || {
+        spin_for(Duration::from_millis(2));
+        irq::time::starve_a_task()
+    };
+    let mut with_room = true;
+    let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+    let alone = after_long();
+    irq::with_room(|| with_room = after_long());
+    CurrentArch::cpu().restore_interrupts(interrupts_enabled);
+    check(!alone, "a task starves another")?;
+    check(
+        !with_room,
+        "a task on the stack of interrupts starves another",
     )
 }
 
@@ -219,6 +324,10 @@ pub(super) const TESTS: &[Test] = &[
     ("share_of_short_sleeps", share_of_short_sleeps),
     ("wakes_beside_a_busy_thread", wakes_beside_a_busy_thread),
     ("waits_with_nothing_to_give", waits_with_nothing_to_give),
+    (
+        "only_interrupts_starve_a_task",
+        only_interrupts_starve_a_task,
+    ),
     ("waits_for_one_that_slept", waits_for_one_that_slept),
     ("stolen_time", stolen_time),
     ("stolen_idle_time", stolen_idle_time),
