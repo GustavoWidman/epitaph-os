@@ -25,7 +25,13 @@ use crate::{
     inotify,
     kexec::programs::pages_to_make,
     log,
-    mm::{self, paging::MapError, PAGE_SIZE},
+    mm::{
+        self,
+        frame::Purpose,
+        paging::MapError,
+        stack::{KernelStack, LARGE_STACK_PAGES},
+        PAGE_SIZE,
+    },
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
     procfs::settings,
@@ -69,11 +75,22 @@ pub fn start_init(mut left: Option<Record>) {
 /// Starts the first process, whose root is that of `vfs`. It is never inlined,
 /// so that the process is not in the frame of `start_init`.
 #[inline(never)]
-fn start_first(left: Option<Record>, arrived: Arrived, vfs: &Vfs, rdinit: Option<&'static str>) {
+fn start_first(
+    left: Option<Record>,
+    arrived: Arrived,
+    vfs: &'static Vfs,
+    rdinit: Option<&'static str>,
+) {
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     if let Some(record) = left {
         if !record.processes.is_empty() {
-            return go_on(record, arrived, vfs);
+            // Whoever pays for memory is a process.
+            let number = pid::unused_in(&record);
+            let fs = Arc::new(FsContext::new(vfs.root()));
+            let made = run_apart(number, fs, namespaces, move || go_on(record, arrived, vfs));
+            return made.unwrap_or_else(|why| {
+                crate::fail(format_args!("cannot make programs: {why:?}"));
+            });
         }
         if let Err(error) = namespaces.uts.go_on_as(&record.machine) {
             crate::fail(format_args!("cannot take the machine's names: {error:?}"));
@@ -146,7 +163,9 @@ fn go_on(record: Record, mut files: Arrived, vfs: &Vfs) {
     if let Some(first) = first.filter(|_| !record.settings.is_empty()) {
         let settings = record.settings.clone();
         let fs = Arc::new(FsContext::new(vfs.root()));
-        let is_set = run_apart(fs, first.namespaces(), move || settings::go_on(&settings));
+        let set = move || settings::go_on(&settings);
+        let number = pid::allocate();
+        let is_set = number.and_then(|number| run_apart(number, fs, first.namespaces(), set));
         if let Err(why) = is_set {
             log!(
                 Error,
@@ -175,22 +194,24 @@ fn go_on(record: Record, mut files: Arrived, vfs: &Vfs) {
 }
 
 /// Runs `body` in a process of root's that nobody finds, and that is gone when
-/// this returns.
+/// this returns. It has a large stack, as whoever makes programs goes deeper
+/// than one of them.
 fn run_apart(
+    number: pid::NewPid,
     fs: Arc<FsContext>,
     namespaces: Arc<Namespaces>,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<(), Errno> {
-    let number = pid::allocate()?;
     let done = Completion::new();
     let tell = done.clone();
     let files = Arc::new(FdTable::new(0));
-    let made = orphan(&number, None, files, fs, namespaces, move || {
+    let stack = KernelStack::new(LARGE_STACK_PAGES, Purpose::Contents);
+    let stack = stack.map_err(|_| Errno::ENOMEM)?;
+    let (process, task) = orphan_on(stack, &number, None, files, fs, namespaces, move || {
         body();
         tell.complete();
         sched::exit
     });
-    let (process, task) = made.map_err(|_| Errno::ENOMEM)?;
     sched::wake(&task);
     (done.finished).wait_until(|| done.is_done().then_some(()));
     end_apart(process, task);
@@ -239,6 +260,20 @@ pub(crate) fn orphan(
     namespaces: Arc<Namespaces>,
     body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
+    let stack = sched::user_stack()?;
+    Ok(orphan_on(stack, number, mm, files, fs, namespaces, body))
+}
+
+/// [`orphan`] whose first thread has `stack`.
+fn orphan_on(
+    stack: KernelStack,
+    number: &pid::NewPid,
+    mm: Option<Arc<Mm>>,
+    files: Arc<FdTable>,
+    fs: Arc<FsContext>,
+    namespaces: Arc<Namespaces>,
+    body: impl FnOnce() -> sched::Next + Send + 'static,
+) -> (Arc<Process>, Arc<Task>) {
     let pid = number.get();
     limits::count_most_threads();
     table::init();
@@ -260,8 +295,8 @@ pub(crate) fn orphan(
     };
     let process = Process::new(Identity::of_host(pid), birth);
     let resources = Resources::new(mm, files, fs, namespaces);
-    let task = thread_of(&process, pid, resources, body)?;
-    Ok((process, task))
+    let task = thread_of(&process, pid, resources, stack, body);
+    (process, task)
 }
 
 /// The task for a thread of `process`, which is root's, that runs `body` once
@@ -270,8 +305,9 @@ fn thread_of(
     process: &Arc<Process>,
     tid: Pid,
     resources: Resources,
+    stack: KernelStack,
     body: impl FnOnce() -> sched::Next + Send + 'static,
-) -> Result<Arc<Task>, MapError> {
+) -> Arc<Task> {
     let thread = Thread::new(
         tid,
         process.clone(),
@@ -281,14 +317,7 @@ fn thread_of(
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     );
-    let stack = sched::user_stack()?;
-    Ok(sched::new_user_task(
-        "init",
-        stack,
-        thread,
-        CpuSet::ALL,
-        body,
-    ))
+    sched::new_user_task("init", stack, thread, CpuSet::ALL, body)
 }
 
 /// The task for another thread of the process of `thread`, which is in it
@@ -300,7 +329,8 @@ pub(crate) fn sibling_of(
     body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
     let resources = Resources::new(None, thread.files(), thread.fs(), thread.namespaces());
-    thread_of(thread.process(), number.get(), resources, body)
+    let (process, stack) = (thread.process(), sched::user_stack()?);
+    Ok(thread_of(process, number.get(), resources, stack, body))
 }
 
 fn run_init(rdinit: Option<&'static str>) -> sched::Next {
