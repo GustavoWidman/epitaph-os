@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod autofs;
+mod bpf;
 mod files;
 mod groups;
 mod log;
@@ -35,6 +36,7 @@ mod mounts;
 mod tmpfs;
 
 pub use autofs::*;
+pub use bpf::*;
 pub use files::*;
 pub use groups::*;
 pub use log::*;
@@ -74,6 +76,10 @@ sections! {
     96 Groups "control groups" version 1,
     97 Group "control group" version 1,
     98 GroupFile "file of a control group" version 1,
+    105 BpfNumbers "numbers of BPF" version 1,
+    100 BpfMap "BPF map" version 1,
+    101 BpfProgram "BPF program" version 1,
+    102 GroupPrograms "BPF programs of a control group" version 1,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
@@ -106,7 +112,7 @@ sections! {
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
-    7 File "file" version 10,
+    7 File "file" version 11,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
@@ -1225,6 +1231,8 @@ choices! {
         32 => Node(Node),
         33 => Watcher(Watcher),
         34 => Written(Written),
+        35 => BpfProgram(u32),
+        36 => BpfMap(u32),
     }
 
     pub enum Host {

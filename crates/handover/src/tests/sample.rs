@@ -617,6 +617,8 @@ fn files() -> Vec<File> {
         (0o100_002, Some(of_process), node),
         (0o4000, None, To::Watcher(watcher)),
         (0o100_000, None, To::Written(written)),
+        (0o2, None, To::BpfMap(5)),
+        (0o2, None, To::BpfProgram(12)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -1353,6 +1355,78 @@ fn control_groups() -> Vec<Group> {
     vec![control_group(), set, inside(9, true), inside(10, false)]
 }
 
+/// One of each kind, with two entries each.
+fn bpf_maps() -> Vec<BpfMap> {
+    let map = |number, kind, key, value, entries: &[u8]| BpfMap {
+        number,
+        kind,
+        name: *b"addresses\0\0\0\0\0\0\0",
+        key,
+        value,
+        most_entries: 2,
+        flags: 1,
+        is_frozen: number == 6,
+        entries: bytes(entries),
+    };
+    let array: Vec<u8> = (1..=32).collect();
+    let hash = b"onefirst   twosecond  ";
+    let prefixes = [
+        [8, 0, 0, 0, 127, 0, 0, 1],
+        [0x61; 8],
+        [32, 0, 0, 0, 127, 0, 0, 2],
+        [0x62; 8],
+    ];
+    vec![
+        map(2, BpfMapKind::Array, 4, 12, &array),
+        map(5, BpfMapKind::Hash, 3, 7, hash),
+        map(6, BpfMapKind::Prefixes, 8, 8, prefixes.as_flattened()),
+    ]
+}
+
+/// The first one loads two maps, and a number that is that of no other.
+fn bpf_programs() -> Vec<BpfProgram> {
+    let program = |number, purpose, instructions: &[[u8; 8]]| BpfProgram {
+        number,
+        purpose,
+        name: *b"sd_fw_egress\0\0\0\0",
+        user: 1000,
+        loaded: 6_100_000_000,
+        instructions: bytes(instructions.as_flattened()),
+    };
+    let loads = [
+        [0x18, 0x11, 0, 0, 5, 0, 0, 0],
+        [0; 8],
+        [0x18, 0x22, 0, 0, 2, 0, 0, 0],
+        [0, 0, 0, 0, 4, 0, 0, 0],
+        [0x18, 0x03, 0, 0, 77, 0, 0, 0],
+        [0; 8],
+        [0x95, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    let ends = [[0xb7, 0, 0, 0, 1, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+    let binds = BpfPurpose::Sockets(SocketEvent::Bind4);
+    vec![
+        program(9, BpfPurpose::Packets, &loads),
+        program(12, binds, &ends),
+        program(13, BpfPurpose::Devices, &ends),
+    ]
+}
+
+fn group_programs() -> Vec<GroupPrograms> {
+    let own = |group, hook, sharing, programs: &[u32]| GroupPrograms {
+        group,
+        hook,
+        sharing,
+        programs: programs.to_vec(),
+        revision: 3,
+    };
+    vec![
+        own(1, GroupHook::Devices, BpfSharing::Overridable, &[13]),
+        own(7, GroupHook::Sent, BpfSharing::Several, &[9, 13]),
+        own(7, GroupHook::Received, BpfSharing::Alone, &[]),
+        own(9, GroupHook::Sent, BpfSharing::Several, &[9]),
+    ]
+}
+
 /// In two parts, with frames of nobody between those of two groups.
 fn payers() -> Vec<Payers> {
     let of = |payers: &[(u64, u64)]| Payers {
@@ -1850,6 +1924,14 @@ fn machine_and_program() -> Record {
         ],
         spaces: vec![space(), other_space()],
         runs: runs(),
+        bpf_numbers: Some(BpfNumbers {
+            map: 8,
+            program: 14,
+            link: 4,
+        }),
+        bpf_maps: bpf_maps(),
+        bpf_programs: bpf_programs(),
+        group_programs: group_programs(),
         payers: payers(),
         terminals: vec![terminal()],
         pipes: vec![pipe(1, 5), pipe(3, 0)],

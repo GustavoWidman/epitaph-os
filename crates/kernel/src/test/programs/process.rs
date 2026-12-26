@@ -750,6 +750,8 @@ fn in_order(record: &Record) -> Record {
             | To::PidFd(_)
             | To::Node(_)
             | To::Watcher(_)
+            | To::BpfProgram(_)
+            | To::BpfMap(_)
             | To::Written(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
@@ -916,7 +918,9 @@ fn by_name(record: &Record) -> Record {
             | To::TcpSocket(_)
             | To::UdpSocket(_)
             | To::Unix(_)
-            | To::Watcher(_) => None,
+            | To::Watcher(_)
+            | To::BpfProgram(_)
+            | To::BpfMap(_) => None,
         });
     let all = programs.chain(own).chain(open);
     all.for_each(|place| new(&mut place.file));

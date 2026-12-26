@@ -124,6 +124,16 @@ const COSTS: Costs = Costs {
     member: 384,
     rule: 1280,
     neighbor: 256,
+    // With its place among all of them.
+    bpf_map: 512,
+    // A node of the tree, and what leads to the key and the value.
+    bpf_entry: 256,
+    bpf_program: 512,
+    // The instruction, what it is read as and what the checks note about it.
+    bpf_instruction: 128,
+    // The most states that the checks keep.
+    bpf_check: 8 << 20,
+    bpf_programs: 1024,
 };
 
 /// What each CPU has of a control group: the time that it used, its pressure

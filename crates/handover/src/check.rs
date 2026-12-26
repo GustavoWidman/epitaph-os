@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod autofs;
+mod bpf;
 mod files;
 mod groups;
 mod interfaces;
@@ -64,6 +65,7 @@ impl Record {
         self.check_waiting()?;
         each(&self.timerfds, |timer| check_countdown(&timer.countdown))?;
         groups::check(self)?;
+        bpf::check(self)?;
         each(&self.tcp_sockets, |socket| {
             groups::is_there_or_forgotten(self, socket.control_group)?;
             check_socket(socket)
@@ -114,6 +116,10 @@ impl Record {
             && self.group_files.is_empty()
             && self.payers.is_empty()
             && self.group_openings.is_empty()
+            && self.bpf_numbers.is_none()
+            && self.bpf_maps.is_empty()
+            && self.bpf_programs.is_empty()
+            && self.group_programs.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
@@ -206,7 +212,9 @@ impl Record {
             | To::Epoll(_)
             | To::PidFd(_)
             | To::Unix(_)
-            | To::Watcher(_) => Ok(()),
+            | To::Watcher(_)
+            | To::BpfProgram(_)
+            | To::BpfMap(_) => Ok(()),
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;

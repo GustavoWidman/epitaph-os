@@ -5,7 +5,10 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::{
-    parts::{AutofsNode, Contents, MemoryNode, NexthopWay, Object, Owner, RouteWay, Run, RunMarks},
+    parts::{
+        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, Contents, MemoryNode, NexthopWay, Object,
+        Owner, RouteWay, Run, RunMarks,
+    },
     waiting::PART,
     Record, PAGE_SIZE,
 };
@@ -102,6 +105,17 @@ pub struct Costs {
     /// `ip rule`.
     pub rule: u64,
     pub neighbor: u64,
+    /// A BPF map, and one that is no array has more for each entry, without the
+    /// bytes of either.
+    pub bpf_map: u64,
+    pub bpf_entry: u64,
+    /// A BPF program, but for its instructions.
+    pub bpf_program: u64,
+    pub bpf_instruction: u64,
+    /// What it takes for a while to follow a program that may have loops.
+    pub bpf_check: u64,
+    /// The programs that a control group has in one place.
+    pub bpf_programs: u64,
 }
 
 /// By how many bits of the number of a page the tables of each level differ,
@@ -309,6 +323,7 @@ impl Record {
             + events.sum::<u64>()
             + unread.sum::<u64>() * costs.byte
             + self.bytes_for_groups(costs)
+            + self.bytes_for_bpf(costs)
             + payers as u64 * costs.payer
             + self.group_openings.len() as u64 * costs.object
             + descriptors.sum::<u64>() * costs.descriptor
@@ -334,6 +349,31 @@ impl Record {
             + files.len() as u64 * costs.inode
             + attributes.count() as u64 * costs.attribute
             + (names.sum::<usize>() + bytes.sum::<usize>()) as u64 * costs.byte
+    }
+
+    /// The bytes that a kernel takes to make the BPF programs and their maps.
+    fn bytes_for_bpf(&self, costs: &Costs) -> u64 {
+        let maps = self.bpf_maps.iter();
+        let bytes = maps.clone().map(|map| map.entries.0.len() as u64);
+        let apart = maps.filter(|map| map.kind != BpfMapKind::Array);
+        let entries = apart.map(|map| map.entries.0.len() / map.entry_room().max(1));
+        let instructions = self.bpf_programs.iter();
+        let instructions =
+            instructions.map(|program| program.instructions.0.len() / BpfProgram::INSTRUCTION);
+        let has_loops = |program: &BpfProgram| {
+            matches!(program.purpose, BpfPurpose::Filter | BpfPurpose::Sockets(_))
+        };
+        let check = match self.bpf_programs.iter().any(has_loops) {
+            true => costs.bpf_check,
+            false => 0,
+        };
+        check
+            + self.bpf_maps.len() as u64 * costs.bpf_map
+            + entries.sum::<usize>() as u64 * costs.bpf_entry
+            + bytes.sum::<u64>() * costs.byte
+            + self.bpf_programs.len() as u64 * costs.bpf_program
+            + instructions.sum::<usize>() as u64 * costs.bpf_instruction
+            + self.group_programs.len() as u64 * costs.bpf_programs
     }
 
     /// Whether `owner` is memory without a file. The objects are in the order
@@ -428,6 +468,12 @@ impl Costs {
             member: 0,
             rule: 0,
             neighbor: 0,
+            bpf_map: 0,
+            bpf_entry: 0,
+            bpf_program: 0,
+            bpf_instruction: 0,
+            bpf_check: 0,
+            bpf_programs: 0,
         };
         change(&mut costs);
         costs
@@ -471,6 +517,7 @@ mod tests {
             group.directory.attributes.clear();
         }
         record.group_files.clear();
+        record.bpf_maps.clear();
         record
     }
 
@@ -573,6 +620,22 @@ mod tests {
             count(|costs| costs.byte = 1),
             (of_attributes + 2 * names) as u64
         );
+    }
+
+    #[test]
+    fn bpf_counts() {
+        let record = crate::tests::sample::x86();
+        let count = |change: fn(&mut Costs)| record.bytes_for_bpf(&Costs::of(change));
+        assert_eq!(count(|costs| costs.bpf_map = 1), 3);
+        // Two of those that are no array.
+        assert_eq!(count(|costs| costs.bpf_entry = 1), 4);
+        assert_eq!(count(|costs| costs.byte = 1), 32 + 2 * 11 + 2 * 16);
+        assert_eq!(count(|costs| costs.bpf_program = 1), 3);
+        assert_eq!(count(|costs| costs.bpf_instruction = 1), 7 + 2 + 2);
+        assert_eq!(count(|costs| costs.bpf_check = 1), 1);
+        assert_eq!(count(|costs| costs.bpf_programs = 1), 4);
+        let all = |record: &Record| record.bytes_to_go_on(&Costs::of(|costs| costs.bpf_map = 1));
+        assert_eq!(all(&record), 3);
     }
 
     #[test]
