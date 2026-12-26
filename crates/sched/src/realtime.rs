@@ -1,13 +1,15 @@
 //! The real-time tasks of one CPU, and what they leave to the others.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
+
+use paged::Row;
 
 use super::Rank;
 
 /// The tasks that wait, by rank; those of one rank take turns.
 pub struct Queue<T> {
     /// Only ranks with a task.
-    lists: BTreeMap<Rank, VecDeque<T>>,
+    lists: BTreeMap<Rank, Row<T>>,
 }
 
 impl<T> Queue<T> {
@@ -23,7 +25,7 @@ impl<T> Queue<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.lists.values().map(VecDeque::len).sum()
+        self.lists.values().map(Row::len).sum()
     }
 
     /// The rank of the task that is next.
@@ -48,7 +50,8 @@ impl<T> Queue<T> {
 
     /// A waiting task that `is`, which stays in the queue.
     pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
-        self.lists.values().flatten().find(|task| is(task))
+        let mut tasks = self.lists.values().flat_map(Row::iter);
+        tasks.find(|task| is(task))
     }
 
     /// Takes the task that would run next of those that `fit`.
