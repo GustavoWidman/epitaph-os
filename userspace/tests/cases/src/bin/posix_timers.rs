@@ -244,14 +244,30 @@ fn to_a_thread() {
     );
 }
 
-/// Timers on CPU time run out while the program runs, not while it sleeps.
-fn cpu_time() {
-    for clock in [PROCESS_CPU, THREAD_CPU] {
+/// A timer that has yet to run out after 15 ms of `clock`, and its start. The
+/// program has slept for longer than that. What its host takes from a virtual
+/// machine while the program runs counts as its time, and can be as long.
+fn asleep(clock: i32) -> (i32, i64) {
+    for _ in 0..20 {
         let id = create(clock, RT, clock as u64);
         let begin = now(clock);
         start(id, 15 * MS, 0);
         thread::sleep(Duration::from_millis(30));
-        expect(take_within(RT, Duration::ZERO), None, "a timer that slept");
+        let told = take_within(RT, Duration::ZERO);
+        if now(clock) - begin < 15 * MS {
+            expect(told, None, "a timer that slept");
+            return (id, begin);
+        }
+        delete(id);
+        take_within(RT, Duration::ZERO);
+    }
+    fail(format!("no sleep without 15 ms on clock {clock}"))
+}
+
+/// Timers on CPU time run out while the program runs, not while it sleeps.
+fn cpu_time() {
+    for clock in [PROCESS_CPU, THREAD_CPU] {
+        let (id, begin) = asleep(clock);
         let limit = Instant::now() + Duration::from_secs(20);
         while !pending(RT) {
             if Instant::now() > limit {
