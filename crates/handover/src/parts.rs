@@ -3,6 +3,7 @@
 //!
 //! A change to any of these structures changes the bytes of a section, so it
 //! needs a new [`Section::VERSION`] and an example of that in `tests/records`.
+//! So does a value that a kernel before would refuse or take for something else.
 //! The example of the version before stays if [`Section::older`] reads that.
 //!
 //! Times are in nanoseconds of the monotonic clock, unless they say
@@ -16,7 +17,8 @@ pub use tcp::*;
 
 use crate::{
     section::{self, Section},
-    wire::{bits, choices, fields, Bytes, Field},
+    wire::{bits, choices, fields, Bytes, Field, Input},
+    Why,
 };
 
 mod autofs;
@@ -34,11 +36,21 @@ pub use mounts::*;
 pub use tmpfs::*;
 
 macro_rules! sections {
-    ($($kind:literal $section:ident $name:literal version $version:literal,)*) => {
+    ($(
+        $kind:literal $section:ident $name:literal version $version:literal
+            $(with the bytes of $oldest:literal)?,
+    )*) => {
         $(impl Section for $section {
             const KIND: u32 = $kind;
             const NAME: &'static str = $name;
             const VERSION: u16 = $version;
+            $(
+                const OLDEST: u16 = $oldest;
+
+                fn older(_version: u16, input: &mut Input<'_>) -> Result<Self, Why> {
+                    Self::get(input)
+                }
+            )?
         })*
 
         /// What this kernel reads, in the order that a record has: a section
@@ -82,7 +94,7 @@ sections! {
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
-    42 Locks "locks" version 1,
+    42 Locks "locks" version 2 with the bytes of 1,
     43 Lease "lease" version 1,
     44 Watches "watches" version 1,
     45 Heard "events of watches" version 1,

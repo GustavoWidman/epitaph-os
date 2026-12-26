@@ -1381,7 +1381,7 @@ fn open_files_name_what_is_there() {
 
 #[test]
 fn locks_are_in_order() {
-    let cases: [(&str, Damage); 12] = [
+    let cases: [(&str, Damage); 13] = [
         ("locks: no such file", |record| record.locks[2].file = 99),
         ("locks: no such table", |record| {
             record.locks[1].descriptors = 2
@@ -1390,7 +1390,10 @@ fn locks_are_in_order() {
             record.locks[1].locks[1].process = -1
         }),
         ("locks: a lock of another owner", |record| {
-            record.locks[0].locks[0].process = 1
+            record.locks[0].locks[0].process = 0
+        }),
+        ("locks: a lock of another owner", |record| {
+            record.locks[0].is_whole = false
         }),
         ("locks: a lock on a part of a whole", |record| {
             record.locks[0].locks[0].first = 1
@@ -1420,6 +1423,13 @@ fn locks_are_in_order() {
     for (wanted, change) in cases {
         assert_eq!(after(change), wanted);
     }
+}
+
+/// As in a record of version 1, which did not say who took it.
+#[test]
+fn a_whole_lock_may_be_of_somebody_unknown() {
+    let change = |record: &mut Record| record.locks[0].locks[0].process = -1;
+    assert_eq!(after(change), "fits");
 }
 
 /// So that whoever leaves them knows where to go on in another.

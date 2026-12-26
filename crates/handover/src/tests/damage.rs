@@ -1,7 +1,8 @@
 //! Damaged records whose checksum fits, as a kernel with an error would write
 //! them. Reading one ends, takes no more memory than its length allows, and
 //! gives an error or a record that has exactly these bytes, but for sections of an
-//! unknown kind that say that they may be left out.
+//! unknown kind that say that they may be left out, and for the number of a
+//! version whose bytes are those of the newest one.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -9,7 +10,10 @@ use std::{
 };
 
 use super::{parse, sample, with_runs, written};
-use crate::{parts::Runs, Record};
+use crate::{
+    parts::{Runs, READS},
+    Record,
+};
 
 /// Counts what each thread allocates, and keeps how much it was at most in one
 /// piece.
@@ -75,18 +79,23 @@ struct Seen {
     passed: usize,
 }
 
-/// `record` without the sections that a kernel may leave out.
-fn required(mut record: &[u8]) -> Vec<u8> {
-    let mut required = Vec::new();
+/// `record` as a kernel writes it that has read it: without the sections that
+/// may be left out, and each of the others in its newest version.
+fn rewritten(mut record: &[u8]) -> Vec<u8> {
+    let mut rewritten = Vec::new();
     while !record.is_empty() {
         let len = u64::from_le_bytes(record[8..16].try_into().unwrap()) as usize;
         let (section, rest) = record.split_at(16 + len);
         if section[6] != 0 {
-            required.extend_from_slice(section);
+            let kind = u32::from_le_bytes(section[..4].try_into().unwrap());
+            let reads = READS.iter().find(|reads| reads.kind == kind).unwrap();
+            rewritten.extend_from_slice(&section[..4]);
+            rewritten.extend_from_slice(&reads.newest.to_le_bytes());
+            rewritten.extend_from_slice(&section[6..]);
         }
         record = rest;
     }
-    required
+    rewritten
 }
 
 fn try_to_read(bytes: &[u8], seen: &mut Seen) {
@@ -100,7 +109,7 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
     assert!(record == parse(bytes), "the pieces make a difference");
     if let Ok(record) = record {
         assert!(
-            written(&record).0 == required(bytes),
+            written(&record).0 == rewritten(bytes),
             "read as something else"
         );
         seen.read += 1;
