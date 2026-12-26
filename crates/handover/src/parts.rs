@@ -93,7 +93,7 @@ macro_rules! sections {
 }
 
 sections! {
-    1 Machine "machine" version 5,
+    1 Machine "machine" version 6,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     50 Log "log" version 1,
@@ -172,7 +172,7 @@ sections! {
     31 Devpts "devpts" version 1,
     24 Overlay "overlay" version 1,
     25 OverlayFiles "files of an overlay" version 1,
-    9 Process "process" version 6,
+    9 Process "process" version 7,
     107 CallFilter "seccomp filter" version 1,
     111 CallLimits "limits of calls" version 1,
     10 Thread "thread" version 6,
@@ -219,6 +219,8 @@ fields! {
         pub next_namespace: u64,
         /// The number of the audit session that a login began last.
         pub last_session: u32,
+        /// The file under which programs of another architecture run, or 0.
+        pub translator: u32,
     }
 
     /// The clock, by the counter of the CPUs, which runs on through the
@@ -869,6 +871,8 @@ fields! {
         pub handlers: u32,
         /// The `e_machine` of its program.
         pub machine: u16,
+        /// Its program may make calls of Epitaph's own.
+        pub is_native: bool,
         pub started: u64,
         /// The terminal that controls it, or 0.
         pub terminal: u32,

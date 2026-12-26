@@ -7,6 +7,9 @@ use crate::{
 const X86_64: u16 = 62;
 const AARCH64: u16 = 183;
 
+/// The revision of the calls of Epitaph's own.
+const CALLS: u16 = 3;
+
 /// The value of a note whose sections, by kind, have the versions that
 /// `versions` gives; none are left out.
 fn note(versions: impl Fn(u32) -> Option<(u16, u16)>) -> Vec<u8> {
@@ -17,7 +20,14 @@ fn note(versions: impl Fn(u32) -> Option<(u16, u16)>) -> Vec<u8> {
             note.extend([oldest, newest].map(u16::to_le_bytes).concat());
         }
     }
+    note.extend(with_calls(CALLS, CALLS));
     note
+}
+
+fn with_calls(oldest: u16, newest: u16) -> Vec<u8> {
+    let kind = (VDSO_DATA.kind + 1).to_le_bytes();
+    let versions = [oldest, newest].map(u16::to_le_bytes).concat();
+    [&kind[..], &versions].concat()
 }
 
 fn entries() -> impl Iterator<Item = &'static Reads> {
@@ -30,14 +40,14 @@ fn present(kind: u32) -> Option<(u16, u16)> {
 }
 
 fn on_both(note: &[u8]) -> [Result<(), Unfit>; 2] {
-    [X86_64, AARCH64].map(|machine| check(Some(note), machine, 16, &[VDSO_DATA.newest]))
+    [X86_64, AARCH64].map(|machine| check(Some(note), machine, 16, &[VDSO_DATA.newest], CALLS))
 }
 
 #[test]
 fn a_kernel_takes_its_own_records() {
     const SIZE: usize = size_of::<Accepts>();
     // SAFETY: the note is words without gaps.
-    let bytes: [u8; SIZE] = unsafe { core::mem::transmute(Accepts::new(16)) };
+    let bytes: [u8; SIZE] = unsafe { core::mem::transmute(Accepts::new(16, CALLS)) };
     assert!(bytes[..] == note(present)[..]);
     assert_eq!(on_both(&bytes), [Ok(()); 2]);
 }
@@ -53,7 +63,7 @@ fn a_later_kernel_takes_them_too() {
 
 #[test]
 fn what_does_not_fit_has_a_name() {
-    assert_eq!(check(None, X86_64, 16, &[]), Err(Unfit::NoNote));
+    assert_eq!(check(None, X86_64, 16, &[], CALLS), Err(Unfit::NoNote));
     let whole = note(present);
     for cut in [0, 7, 9, whole.len() - 1] {
         assert_eq!(on_both(&whole[..cut]), [Err(Unfit::Damaged); 2], "{cut}");
@@ -117,12 +127,28 @@ fn each_vdso_counts() {
         true => Some((2, 4)),
         false => present(kind),
     });
-    let on = |versions: &[u16]| check(Some(&note), X86_64, 16, versions);
+    let on = |versions: &[u16]| check(Some(&note), X86_64, 16, versions, CALLS);
     assert_eq!(on(&[4, 2]), Ok(()));
     let why = on(&[3, 1]).unwrap_err().to_string();
     assert_eq!(
         why,
         "it reads the vDSO's data page 2 to 4, and this kernel writes 1"
+    );
+}
+
+/// Programs go on to make the calls that they were made for.
+#[test]
+fn the_calls_of_programs_are_there() {
+    let mut note = note(present);
+    note.truncate(note.len() - 8);
+    let lacks = Err(Unfit::Calls(CALLS));
+    assert_eq!(on_both(&note), [lacks; 2]);
+    let with = |oldest, newest| on_both(&[&note[..], &with_calls(oldest, newest)].concat());
+    assert_eq!(with(CALLS - 1, CALLS), [Ok(()); 2]);
+    assert_eq!(with(CALLS + 1, CALLS + 1), [lacks; 2]);
+    assert_eq!(
+        Unfit::Calls(CALLS).to_string(),
+        "it lacks revision 3 of the calls of Epitaph's own"
     );
 }
 

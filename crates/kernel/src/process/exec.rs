@@ -280,6 +280,12 @@ pub fn set_translator(file: Option<Arc<OpenFile>>) -> Result<(), Errno> {
     Ok(())
 }
 
+/// The file that [`set_translator`] had last.
+pub fn translator() -> Option<Arc<OpenFile>> {
+    let translator = TRANSLATOR.lock();
+    translator.as_ref().map(|own| own.file.clone())
+}
+
 /// Loads the program `named` into a new address space, following `#!`
 /// interpreters, whose files then say what privileges the program has.
 fn load<'a>(

@@ -25,8 +25,12 @@ pub const VDSO_DATA: Reads = Reads {
     newest: 1,
 };
 
-/// The sections and the vDSO.
-const ENTRIES: usize = READS.len() + 1;
+/// The kind of the entry for the calls of Epitaph's own. Its versions are the
+/// revisions of them that the kernel has.
+const NATIVE_CALLS: u32 = VDSO_DATA.kind + 1;
+
+/// The sections, the vDSO and the calls.
+const ENTRIES: usize = READS.len() + 2;
 
 const X86_64: u16 = 62;
 const HEAD: usize = 8;
@@ -54,15 +58,16 @@ struct Versions {
 }
 
 impl Accepts {
-    /// What this kernel reads.
-    pub const fn new(frame_note_size: u32) -> Self {
+    /// What this kernel reads, which has this revision of the calls of
+    /// Epitaph's own.
+    pub const fn new(frame_note_size: u32, calls: u16) -> Self {
         let mut sections = [Versions {
             kind: 0,
             oldest: 0,
             newest: 0,
         }; ENTRIES];
         let mut at = 0;
-        while at < ENTRIES {
+        while at <= READS.len() {
             let reads = if at < READS.len() {
                 READS[at]
             } else {
@@ -75,6 +80,11 @@ impl Accepts {
             };
             at += 1;
         }
+        sections[ENTRIES - 1] = Versions {
+            kind: NATIVE_CALLS,
+            oldest: calls,
+            newest: calls,
+        };
         Self {
             page: page::VERSION,
             frame_note_size,
@@ -109,16 +119,20 @@ pub enum Unfit {
         reads: Reads,
         writes: u16,
     },
+    /// It lacks this revision of the calls of Epitaph's own.
+    Calls(u16),
 }
 
 /// Compares the value of a kernel's note with what this kernel writes for a
 /// CPU of the architecture `machine`, by its number in ELF files, and with the
-/// versions of the [`VDSO_DATA`] that programs may have.
+/// versions of the [`VDSO_DATA`] and the revision of the calls of Epitaph's own
+/// that programs may have.
 pub fn check(
     note: Option<&[u8]>,
     machine: u16,
     frame_note_size: u32,
     vdso: &[u16],
+    calls: u16,
 ) -> Result<(), Unfit> {
     let note = note.ok_or(Unfit::NoNote)?;
     let (head, sections) = note.split_at_checked(HEAD).ok_or(Unfit::Damaged)?;
@@ -151,7 +165,10 @@ pub fn check(
             return Err(Unfit::Versions { reads, writes });
         }
     }
-    Ok(())
+    let mut entries = sections.iter().map(|entry| versions(entry, ""));
+    let has_calls = entries
+        .any(|reads| reads.kind == NATIVE_CALLS && (reads.oldest..=reads.newest).contains(&calls));
+    has_calls.then_some(()).ok_or(Unfit::Calls(calls))
 }
 
 fn versions(entry: &[u8; ENTRY], name: &'static str) -> Reads {
@@ -179,6 +196,12 @@ impl fmt::Display for Unfit {
             Self::Unknown(section) => write!(f, "it does not know the section {section}"),
             Self::Versions { reads, writes } => {
                 write!(f, "it reads {reads}, and this kernel writes {writes}")
+            }
+            Self::Calls(revision) => {
+                write!(
+                    f,
+                    "it lacks revision {revision} of the calls of Epitaph's own"
+                )
             }
         }
     }

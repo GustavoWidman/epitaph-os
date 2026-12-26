@@ -50,7 +50,7 @@ use crate::{
         record::{end_of, Ends},
         Pipe,
     },
-    process::{survey, Mm, Process},
+    process::{survey, translator, Mm, Process},
     sched::reschedule_if_needed,
     sigio,
     signalfd::SignalFd,
@@ -80,8 +80,8 @@ pub struct Behind {
 }
 
 /// The files that are open in `tables`, on their way through a socket or kept
-/// open by the mappings of `spaces`, by their requests of `io_submit` or by an
-/// autofs, and the UNIX sockets that they lead to.
+/// open by the mappings of `spaces`, by their requests of `io_submit`, by an
+/// autofs or as the translator, and the UNIX sockets that they lead to.
 pub fn of(
     tables: &Shared<FdTable>,
     spaces: &[Arc<Mm>],
@@ -102,6 +102,7 @@ pub fn of(
     let mapped = user::leave::kept_open(spaces)?;
     let pipes = autofs::record::pipes()?;
     let all = reached.files.into_iter().chain(mapped).chain(pipes);
+    let all = all.chain(translator());
     let files = Shared::of(all)?;
     Ok((files, Shared::of(reached.sockets.into_iter())?))
 }

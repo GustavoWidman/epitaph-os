@@ -28,7 +28,7 @@ use super::{
     rest::{Freeze, GoesOn},
     seccomp,
     timers::record::Sent,
-    trace, Mm, Pid, Process, SignalHandlers, Thread, NEXT_SERIAL,
+    trace, translator, Mm, Pid, Process, SignalHandlers, Thread, NEXT_SERIAL,
 };
 use crate::{
     aio,
@@ -202,6 +202,9 @@ impl Numbers {
         let undos = Shared::of(threads().filter_map(Thread::live_undo))?;
         let segments = ipc_record::add(views.ipcs(), &undos, threads(), places, record)?;
         let queues = mqueue::record::add(views.ipcs(), &files, places, record)?;
+        if let Some(file) = translator() {
+            record.machine.translator = files.number_of(&file)?;
+        }
         let numbers = files::Numbers {
             files: &files,
             tables: &tables,
@@ -628,5 +631,6 @@ fn machine(uts: &UtsNs) -> Machine {
         next_eventfd: eventfd::next(),
         next_serial: NEXT_SERIAL.load(Ordering::Relaxed),
         last_session: LAST_SESSION.load(Ordering::Relaxed),
+        translator: 0,
     }
 }

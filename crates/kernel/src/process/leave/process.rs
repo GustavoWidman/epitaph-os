@@ -50,8 +50,8 @@ pub fn recorded(
         serial,
         // The caller has them.
         threads: _,
+        is_native,
         // The survey found none.
-        is_native: _,
         membership,
         helpers: _,
         workers: _,
@@ -131,6 +131,7 @@ pub fn recorded(
         credentials: numbers.credentials.number_of(&process.cred())?,
         handlers: numbers.handlers.number_of(&process.signal_handlers())?,
         machine: process.personality().elf_machine(),
+        is_native: is_native.load(Ordering::Relaxed),
         started: started.as_nanos(),
         terminal: terminal.map_or(Ok(0), |at| numbers.terminals.number_of(&at))?,
         hung_up: left.map(|Group { pgid, sid }| [pgid, sid]),

@@ -14,6 +14,7 @@ pub fn empty_record() -> Record {
         random_generation: 0,
         next_inode: 1,
         next_namespace: 1,
+        translator: 0,
         next_eventfd: 0,
         next_serial: 1,
         last_session: 0,

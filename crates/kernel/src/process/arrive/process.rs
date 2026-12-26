@@ -49,6 +49,7 @@ pub fn made(
         stops,
         last_stop,
         machine,
+        is_native,
         started,
         limits,
         next_timer,
@@ -94,7 +95,7 @@ pub fn made(
         },
         cred: cred.clone(),
         personality: HOST_PERSONALITY,
-        is_native: false,
+        is_native: *is_native,
         rlimits: limits.map(|[rlim_cur, rlim_max]| Rlimit { rlim_cur, rlim_max }),
         signal_handlers,
     };

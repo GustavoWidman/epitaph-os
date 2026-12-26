@@ -4,7 +4,13 @@ pub mod pool;
 pub mod queue;
 pub mod served;
 
-use abi::{native::*, Errno};
+use abi::{
+    native::{translation, ATTACH, DESCRIPTOR, QUEUE, TURN},
+    Errno,
+};
+
+/// The revision of these calls that this kernel has.
+pub const REVISION: u16 = abi::native::REVISION as u16;
 
 pub fn call(number: u64, args: [u64; 6]) -> Result<u64, Errno> {
     let [a0, a1, a2, a3, a4, a5] = args;
