@@ -575,7 +575,11 @@ impl Counting {
             expressions.push(expression.clone());
             Ok(())
         })?;
-        let conns = space.all().map(|conn| (conn.id, conn)).collect();
+        let mut conns = BTreeMap::new();
+        // One by one: `collect` would sort them with 4 KiB on the stack.
+        for conn in space.all() {
+            conns.insert(conn.id, conn);
+        }
         Ok(Counting { expressions, conns })
     }
 
