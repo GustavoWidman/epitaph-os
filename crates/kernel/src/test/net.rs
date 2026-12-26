@@ -2,7 +2,12 @@
 //! counts what it is asked to send, fed hostile frames and floods through
 //! the receive path, and the configuration snapshot every CPU reads.
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use core::{
     hint::black_box,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -14,6 +19,7 @@ use abi::Errno;
 use buffer::Buffer;
 use net::{
     bytes::{Checksum, PIECES},
+    charge::{SendMemory, Sender},
     conf::{Whose, V4, V6},
     gso, ip,
     netlink::ifla_br,
@@ -98,6 +104,7 @@ pub(super) const TESTS: &[Test] = &[
     ("hops_leave_the_task", hops_leave_the_task),
     ("cards_leave_their_thread", cards_leave_their_thread),
     ("cards_gather_wakeups", cards_gather_wakeups),
+    ("bytes_before_tunnels", bytes_before_tunnels),
     ("closed_connections_limits", closed_connections_limits),
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
@@ -1521,6 +1528,43 @@ fn hops_leave_the_task() -> TestResult {
     let [interrupt, task] = device.counts();
     check(task == before[1], "a frame went on on the stack of a task")?;
     check(interrupt == before[0] + 1, "a frame did not go on")
+}
+
+/// Frames that are charged to nobody wait for tunnels up to a number of bytes,
+/// and those of a socket here up to its send buffer.
+fn bytes_before_tunnels() -> TestResult {
+    const COUNT: usize = 100;
+    const LENGTH: usize = 64 << 10;
+    const MOST: usize = (4 << 20) / LENGTH;
+    let (_, card) = Standing::new()?;
+    let data = Bytes::from_vec(vec![0; LENGTH]);
+    let memory = SendMemory::new(Weak::<Unasked>::new());
+    let dropped = || card.port.stats().tx_dropped;
+    for (is_charged, most) in [(false, MOST), (true, COUNT)] {
+        let before = dropped();
+        irq::with_room(|| {
+            far_down(|| {
+                for _ in 0..COUNT {
+                    let header = ethernet::Header::new(PEER_MAC, MAC, ethertype::ARP);
+                    let mut packet = Packet::from_pieces(Payload::from_bytes(data.clone()));
+                    packet.charge = is_charged.then(|| memory.charge(LENGTH));
+                    backlog::wrap(&card.port, Frame::new(header, packet));
+                }
+            })
+        });
+        let lost = (dropped() - before) as usize;
+        check(lost == COUNT - most, "another number of frames may wait")?;
+        // The CPU's thread takes them out.
+        sched::sleep(Duration::from_millis(50));
+    }
+    check(memory.taken() == 0, "frames still wait")
+}
+
+/// A sender that never waits for room.
+struct Unasked;
+
+impl Sender for Unasked {
+    fn has_room(self: Arc<Self>) {}
 }
 
 /// What the thread of a card found goes up and is answered on the interrupt
