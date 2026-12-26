@@ -293,9 +293,29 @@ pub fn with_files(
 }
 
 /// Adds `all` to `record`, but for the memory that they have.
+///
+/// The open files take the most room on the stack, and nothing of what the
+/// others need lies there meanwhile.
 fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Result<Added, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
     let numbers = Numbers::of(&all, places, record)?;
+    add_numbered(&all, &numbers, places, record)?;
+    let Everybody { processes, threads } = all;
+    add_registers(threads, record)?;
+    drop(processes);
+    // What names a process may have given it its serial number just before.
+    record.machine.next_serial = NEXT_SERIAL.load(Ordering::Relaxed);
+    Ok((numbers.spaces.into_all(), numbers.files))
+}
+
+/// Adds the processes and threads of `all`, and what they share.
+#[inline(never)]
+fn add_numbered(
+    all: &Everybody,
+    numbers: &Numbers,
+    places: &mut Places<'_>,
+    record: &mut Record,
+) -> Result<(), Errno> {
     for (number, cred) in numbers.credentials.all() {
         push(&mut record.credentials, thread::credentials(number, cred)?)?;
     }
@@ -318,17 +338,21 @@ fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Resu
         // It reads the timers before it looks for signals. One that runs out
         // meanwhile sends its signal once more under the next kernel, and none
         // gets lost.
-        let recorded = process::recorded(process, &numbers, &families)?;
+        let recorded = process::recorded(process, numbers, &families)?;
         push(&mut record.processes, recorded)?;
         sched::reschedule_if_needed();
     }
     for leaving in &all.threads {
-        let recorded = thread::recorded(leaving, &numbers, |child| families.is_behind(child))?;
+        let recorded = thread::recorded(leaving, numbers, |child| families.is_behind(child))?;
         push(&mut record.threads, recorded)?;
         sched::reschedule_if_needed();
     }
     numbers.sent.send_the_rest_again(&mut record.timers);
-    let Everybody { processes, threads } = all;
+    Ok(())
+}
+
+#[inline(never)]
+fn add_registers(threads: Vec<Leaving>, record: &mut Record) -> Result<(), Errno> {
     // There may be thousands, which take turns in it.
     let mut room = list_of(1)?;
     for mut leaving in threads {
@@ -336,10 +360,7 @@ fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Resu
         CurrentArch::record(leaving.registers(&mut room)?, tid, record)?;
         sched::reschedule_if_needed();
     }
-    drop(processes);
-    // What names a process may have given it its serial number just before.
-    record.machine.next_serial = NEXT_SERIAL.load(Ordering::Relaxed);
-    Ok((numbers.spaces.into_all(), numbers.files))
+    Ok(())
 }
 
 /// What the calling thread goes on with when its call returns 0.
