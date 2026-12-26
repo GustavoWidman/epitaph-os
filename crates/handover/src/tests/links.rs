@@ -91,6 +91,7 @@ pub fn add(record: &mut Record) {
     });
     let mut writer = Writer::new(&mut record.waiting, Holder::packet(1));
     writer.add(b"a frame and it").unwrap();
+    record.sort_waiting();
 }
 
 /// Gives `record` a socket of netlink with two messages, one of which another
@@ -147,6 +148,7 @@ pub fn add_netlink(record: &mut Record) {
     });
     let mut writer = Writer::new(&mut record.waiting, Holder::netlink(1));
     writer.add(b"links---").unwrap();
+    record.sort_waiting();
 }
 
 fn after(change: impl FnOnce(&mut Record)) -> String {

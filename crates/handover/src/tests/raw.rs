@@ -89,6 +89,7 @@ pub fn add(record: &mut Record) {
     }
     let mut writer = Writer::new(&mut record.waiting, Holder::raw(1));
     writer.add(b"raw").unwrap();
+    record.sort_waiting();
 }
 
 fn after(change: impl FnOnce(&mut Record)) -> String {

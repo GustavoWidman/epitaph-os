@@ -402,7 +402,14 @@ fn other_space() -> Space {
             Protection::READ.with(Protection::WRITE),
         )
     };
+    let attached = Mapping {
+        object: 7,
+        is_shared: true,
+        name: Name::Segment(1),
+        ..mapping(0x6300_0000, 0x6300_2000, Protection::READ)
+    };
     other.mappings.insert(5, shared);
+    other.mappings.insert(6, attached);
     other
 }
 
@@ -732,6 +739,7 @@ fn files() -> Vec<File> {
         (0o2, None, on(2, false)),
         (0o2, None, on(2, true)),
         (0o2, None, on(3, true)),
+        (0o100_000, None, To::Node(opened(1))),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -2161,6 +2169,109 @@ fn interests() -> Vec<Interests> {
     ]
 }
 
+fn ipc(namespace: u32) -> Ipc {
+    let table = |place| Table {
+        place,
+        requested: (namespace == INITIAL).then_some(0x1_8003),
+        last: Some(place + 1),
+        sequence: place + 2,
+    };
+    Ipc {
+        namespace,
+        segments: table(3),
+        sets: table(5),
+        queues: table(8),
+        segment_limits: [1 << 40, 1 << 30, 4096],
+        set_limits: [32000, 1_024_000_000, 500, 32001],
+        queue_limits: [8192, 16384, 32002],
+        posix_limits: [10, 8193, 11, 8194, 256],
+    }
+}
+
+fn granted(namespace: u32, id: i32, key: i32, mode: u32) -> Granted {
+    Granted {
+        namespace,
+        id,
+        key,
+        user: 1000,
+        group: 1001,
+        creator_user: 1002,
+        creator_group: 1003,
+        mode,
+    }
+}
+
+/// One that goes with its last mapping, and one that nobody has mapped.
+fn segments() -> Vec<Segment> {
+    let segment = |number, granted, size| Segment {
+        number,
+        granted,
+        file: Place { mount: 0, file: 9 },
+        size,
+        creator: 1,
+        last: 2,
+        times: [1_790_000_004, 0, 1_790_000_003],
+    };
+    vec![
+        segment(1, granted(6, 0x1_8002, 0, 0o3600), 0x1801),
+        segment(2, granted(INITIAL, 2, -7, 0o640), 0x9000),
+    ]
+}
+
+fn semaphore_sets() -> Vec<SemaphoreSet> {
+    let semaphore = |value, changer| Semaphore { value, changer };
+    let set = |number, granted, semaphores| SemaphoreSet {
+        number,
+        granted,
+        times: [0, 1_790_000_005],
+        semaphores,
+    };
+    vec![
+        set(
+            1,
+            granted(6, 1, 5, 0o600),
+            vec![semaphore(32767, 4), semaphore(0, 1), semaphore(3, 0)],
+        ),
+        // The key of another namespace.
+        set(2, granted(INITIAL, 1, 5, 0o666), vec![semaphore(1, 0)]),
+        set(3, granted(6, 4, 0, 0o600), vec![semaphore(1, 0)]),
+    ]
+}
+
+fn semaphore_undos() -> Vec<SemaphoreUndo> {
+    let change = |semaphore, by| Change { semaphore, by };
+    let undo = |set, changes| SemaphoreUndo {
+        set,
+        owner: 7,
+        changes,
+    };
+    vec![
+        undo(1, vec![change(0, -32768), change(2, 32767)]),
+        undo(3, Vec::new()),
+    ]
+}
+
+fn message_queues() -> Vec<MessageQueue> {
+    let letter = |kind, len| Letter { kind, len };
+    let queue = |number, granted, letters| MessageQueue {
+        number,
+        granted,
+        room: 16384,
+        sender: 2,
+        receiver: 4,
+        times: [1_790_000_006, 0, 1_790_000_001],
+        letters,
+    };
+    vec![
+        queue(
+            1,
+            granted(6, 0x8000, 9, 0o622),
+            vec![letter(1, 3), letter(i64::MAX, 0), letter(2, 5)],
+        ),
+        queue(2, granted(INITIAL, 0, 0, 0o600), Vec::new()),
+    ]
+}
+
 fn waiting() -> Vec<Waiting> {
     let first = |holder, data| Waiting {
         holder,
@@ -2171,6 +2282,7 @@ fn waiting() -> Vec<Waiting> {
         first(Holder::pipe(1), b"in it"),
         first(Holder::unix(1), b"in this"),
         first(Holder::unix(6), b"or"),
+        first(Holder::messages(1), b"onethree"),
     ]
 }
 
@@ -2322,6 +2434,13 @@ fn machine_and_program() -> Record {
                 maker: 1000,
                 kind: Kind::Groups(7),
             },
+            Namespace {
+                number: 6,
+                inode: 0xf000_00b0,
+                owner: 1,
+                maker: 1001,
+                kind: Kind::Ipc,
+            },
         ],
         views: vec![
             View {
@@ -2330,6 +2449,7 @@ fn machine_and_program() -> Record {
                 mounts: INITIAL,
                 processes: 3,
                 groups: INITIAL,
+                ipc: 6,
             },
             View {
                 number: 2,
@@ -2337,6 +2457,7 @@ fn machine_and_program() -> Record {
                 mounts: 2,
                 processes: 4,
                 groups: 5,
+                ipc: INITIAL,
             },
         ],
         network: Some(Network {
@@ -2392,6 +2513,11 @@ fn machine_and_program() -> Record {
                 number: 6,
                 contents: Contents::Ring,
                 len: 0x2000,
+            },
+            Object {
+                number: 7,
+                contents: Contents::File(Place { mount: 0, file: 9 }),
+                len: 0,
             },
         ],
         spaces: vec![space(), other_space()],
@@ -2491,17 +2617,29 @@ fn machine_and_program() -> Record {
             file: 22,
             text: bytes(b"the rest it"),
         }],
-        mapped_files: vec![MappedFile {
-            object: 5,
-            file: 20,
-            takes_stores: true,
-        }],
+        mapped_files: vec![
+            MappedFile {
+                object: 5,
+                file: 20,
+                takes_stores: true,
+            },
+            MappedFile {
+                object: 7,
+                file: 34,
+                takes_stores: false,
+            },
+        ],
         processes: processes(),
         call_filters: call_filters(),
         limits: limits(),
         threads: threads(),
         keys: keys(),
         keyrings: keyrings(),
+        ipc: vec![ipc(INITIAL), ipc(6)],
+        segments: segments(),
+        semaphore_sets: semaphore_sets(),
+        message_queues: message_queues(),
+        semaphore_undos: semaphore_undos(),
         timers: timers(),
         gone: gone(),
         x86_registers: Vec::new(),

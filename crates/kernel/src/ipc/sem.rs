@@ -28,11 +28,11 @@ use crate::{
 
 /// How many operations of those who wait are tried in one go, with interrupts
 /// masked: about as many as one call may have.
-const PIECE: usize = 512;
+pub(super) const PIECE: usize = 512;
 
 /// The sets of a namespace. The table's lock comes before that of a set.
 pub struct Sets {
-    table: IrqSpinLock<Table>,
+    pub(super) table: IrqSpinLock<Table>,
     /// The most semaphores in a set.
     pub per_set: Limit,
     /// The most semaphores in all sets.
@@ -43,28 +43,28 @@ pub struct Sets {
     pub count: Limit,
 }
 
-struct Table {
-    ids: Ids<Arc<Shared>>,
+pub(super) struct Table {
+    pub(super) ids: Ids<Arc<Shared>>,
     /// The semaphores of all sets.
-    semaphores: usize,
+    pub(super) semaphores: usize,
 }
 
 /// A set with those who wait for it.
-struct Shared {
-    count: usize,
-    state: IrqSpinLock<State>,
+pub(super) struct Shared {
+    pub(super) count: usize,
+    pub(super) state: IrqSpinLock<State>,
 }
 
-struct State {
+pub(super) struct State {
     /// None once the set was removed.
-    set: Option<Set<Arc<Waiter>>>,
+    pub(super) set: Option<Set<Arc<Waiter>>>,
     /// When something was done to it last.
-    operated: i64,
-    changed: i64,
+    pub(super) operated: i64,
+    pub(super) changed: i64,
 }
 
 /// A thread that waits for its operations to be done.
-type Waiter = super::Waiter<()>;
+pub(super) type Waiter = super::Waiter<()>;
 
 fn wake(finished: Finished<Arc<Waiter>>) {
     for (waiter, outcome) in finished {
@@ -416,7 +416,7 @@ impl Wait {
 /// Whose operations with `SEM_UNDO` are taken back together, when the last
 /// thread that shares this ends.
 pub struct Undo {
-    owner: Owner,
+    pub(super) owner: Owner,
     namespace: Arc<Namespace>,
 }
 

@@ -24,7 +24,7 @@ use crate::{
 /// The queues of a namespace. The table's lock comes before that of a
 /// queue.
 pub struct Queues {
-    table: IrqSpinLock<Ids<Arc<Shared>>>,
+    pub(super) table: IrqSpinLock<Ids<Arc<Shared>>>,
     /// The most bytes in a message.
     pub message: Limit,
     /// The bytes a new queue has room for.
@@ -38,18 +38,18 @@ pub struct Queues {
 const ASK_AGAIN: Errno = Errno::EAGAIN;
 
 /// A queue with those who wait for it.
-struct Shared {
-    state: IrqSpinLock<State>,
+pub(super) struct Shared {
+    pub(super) state: IrqSpinLock<State>,
 }
 
-struct State {
-    queue: Queue<Arc<Receiver>>,
+pub(super) struct State {
+    pub(super) queue: Queue<Arc<Receiver>>,
     /// Those who wait for room, in the order they came.
     senders: Vec<Arc<Sender>>,
     removed: bool,
     /// How often `IPC_SET` changed the queue, and with it who may use it.
     changes: u64,
-    times: Times,
+    pub(super) times: Times,
 }
 
 /// A queue that the calling thread may use, unless it changed since.
@@ -60,7 +60,7 @@ struct Allowed {
 }
 
 /// A thread that waits for a message.
-struct Receiver {
+pub(super) struct Receiver {
     pid: Pid,
     message: Waiter<Message>,
 }
@@ -116,6 +116,18 @@ pub struct Status {
 }
 
 impl Shared {
+    pub(super) fn new(queue: Queue<Arc<Receiver>>, times: Times) -> Arc<Shared> {
+        Arc::new(Shared {
+            state: IrqSpinLock::new(State {
+                queue,
+                senders: Vec::new(),
+                removed: false,
+                changes: 0,
+                times,
+            }),
+        })
+    }
+
     /// `EIDRM` once the queue was removed.
     fn with<R>(&self, f: impl FnOnce(&mut State) -> Result<R, Errno>) -> Result<R, Errno> {
         let mut state = self.state.lock();
@@ -175,17 +187,9 @@ impl Queues {
             changed: now(),
             ..Times::default()
         };
-        let queue = Shared {
-            state: IrqSpinLock::new(State {
-                queue: Queue::default(),
-                senders: Vec::new(),
-                removed: false,
-                changes: 0,
-                times,
-            }),
-        };
+        let queue = Shared::new(Queue::default(), times);
         let perm = Perm::new(key, &cred, flags);
-        table.insert(self.count.count(), perm, Arc::new(queue))
+        table.insert(self.count.count(), perm, queue)
     }
 
     fn access(&self, id: i32, want: u32) -> Result<Allowed, Errno> {

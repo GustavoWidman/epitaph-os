@@ -1,4 +1,5 @@
-//! Bytes that wait between programs: in a pipe, or in the queues of a socket.
+//! Bytes that wait between programs: in a pipe, or in the queues of a socket or of
+//! messages.
 //! They can be many, so they have sections of their own, of one length each. No
 //! kernel needs a large piece of memory for them, and the sum of a record is over
 //! all of them.
@@ -8,9 +9,9 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Datagrams, Frames, Holder, NetlinkSocket, Notices, PacketSocket, Pipe, RawSocket,
-        SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket, UnixSocket,
-        Waiting,
+        Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket, Pipe,
+        RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket,
+        UnixSocket, Waiting,
     },
     section::Section,
     Bytes, Error, Record, Why,
@@ -181,6 +182,14 @@ impl Holder {
         }
     }
 
+    /// All messages of a queue of `msgget`.
+    pub fn messages(number: u32) -> Self {
+        Self {
+            kind: MessageQueue::KIND,
+            number,
+        }
+    }
+
     pub(crate) fn key(&self) -> (u32, u32) {
         (self.kind, self.number)
     }
@@ -271,12 +280,15 @@ impl Record {
         let pipes = self.pipes.iter().map(of_pipe);
         let sockets = self.unix_sockets.iter().map(of_socket);
         let connections = self.tcp_connections.iter().map(of_connection);
+        let of_queue = |queue: &MessageQueue| (Holder::messages(queue.number), queue.waiting());
+        let queues = self.message_queues.iter().map(of_queue);
         pipes
             .chain(sockets)
             .chain(connections)
             .chain(self.takers_of_datagrams())
             .chain(self.takers_of_frames())
             .chain(self.takers_of_notices())
+            .chain(queues)
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing

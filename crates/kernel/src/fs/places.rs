@@ -43,7 +43,7 @@ use super::{
 };
 use crate::{
     cgroup,
-    ipc::mqueue,
+    ipc::{self, mqueue},
     kexec::{
         kept::Kept,
         memory::{bytes_of, list_of, push},
@@ -432,6 +432,8 @@ pub struct Arrived {
     pids: Vec<(u32, PidNs)>,
     /// The same of control groups.
     groups: Vec<(u32, Arc<CgroupNs>)>,
+    /// The same of System V, without their objects.
+    ipcs: Vec<(u32, Arc<ipc::Namespace>)>,
     /// Those whose files mounts show, by their inodes, until the mounts are
     /// there.
     shown: BTreeMap<u64, Shown>,
@@ -492,6 +494,13 @@ impl Arrived {
         Ok(self.groups[at].1.clone())
     }
 
+    /// The namespace of System V with this number in the record.
+    pub fn ipc(&self, number: u32) -> Result<Arc<ipc::Namespace>, Why> {
+        let at = self.ipcs.binary_search_by_key(&number, |(own, _)| *own);
+        let at = at.map_err(|_| Why::Value("no such IPC namespace"))?;
+        Ok(self.ipcs[at].1.clone())
+    }
+
     /// Makes the namespaces in `record` that are not of mounts.
     fn make_namespaces(&mut self, record: &Record) -> Result<(), Why> {
         for left in &record.namespaces {
@@ -515,6 +524,10 @@ impl Arrived {
                     let own = CgroupNs::arrived(left, *group, owner()?);
                     let own = own.ok_or(Why::Value("no such control group"))?;
                     push(&mut self.groups, (left.number, own))
+                }
+                Kind::Ipc => {
+                    let own = ipc::Namespace::arrived(left, owner()?);
+                    push(&mut self.ipcs, (left.number, own))
                 }
             };
             made.map_err(|_| Why::NoMemory)?;
@@ -540,6 +553,7 @@ impl Arrived {
                 Kind::Names(_) => Shown::Other(Namespace::Uts(self.names(left.number)?)),
                 Kind::Numbers(_) => Shown::Other(Namespace::Pid(self.pids(left.number)?)),
                 Kind::Groups(_) => Shown::Other(Namespace::Cgroup(self.groups(left.number)?)),
+                Kind::Ipc => Shown::Other(Namespace::Ipc(self.ipc(left.number)?)),
             };
             shown.insert(left.inode, own);
         }

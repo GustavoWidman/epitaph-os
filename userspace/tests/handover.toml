@@ -22,7 +22,6 @@ refused = [
     "leads to anon_inode:[io_uring]",
     "leads to anon_inode:[landlock-ruleset]",
     "leads to anon_inode:seccomp notify",
-    "leads to ipc:[N]",
     "leads to net:[N]",
     "leads to time:[N]",
     "was opened by somebody that the next kernel does not know",
@@ -48,7 +47,6 @@ refused = [
 
     # Memory.
     "it has more mappings than the next kernel takes",
-    "N maps shared memory of shmget",
     "N maps what is no file",
 
     # What a process or a thread has for itself.
@@ -66,7 +64,6 @@ refused = [
     "a supervisor answers for its calls",
     "Landlock confines it",
     "its terminal is a virtual one",
-    "its ipc namespace is a new one",
     "its net namespace is a new one",
     "its time namespace is a new one",
     "its time_for_children namespace is a new one",
@@ -80,10 +77,7 @@ refused = [
     "a mount of type nsfs, is the file of a namespace that the next kernel cannot have",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
     "a mount of type sysfs, is a sysfs of another network namespace",
-    "there is shared memory of shmget",
     "there are message queues of mq_open",
-    "there are message queues of msgget",
-    "there are semaphores of semget",
 
     # More of it than a record takes.
     "a context of io_setup has too many requests that wait",

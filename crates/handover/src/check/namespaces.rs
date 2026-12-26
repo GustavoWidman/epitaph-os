@@ -30,7 +30,8 @@ pub fn check(record: &Record) -> Result<(), Error> {
         exists(record, own.owner)?;
         is_given(record, own.inode)?;
         match &own.kind {
-            Kind::Names(_) | Kind::Mounts => Ok(()),
+            // The checks of IPC look for the tables.
+            Kind::Names(_) | Kind::Mounts | Kind::Ipc => Ok(()),
             Kind::Numbers(numbers) => check_numbers(record, own, numbers),
             Kind::Groups(group) => groups::is_there(record, *group),
         }
@@ -61,6 +62,7 @@ pub enum Of {
     Mounts,
     Numbers,
     Groups,
+    Ipc,
     /// Of these the next kernel has only its own.
     Others(u64),
 }
@@ -74,6 +76,7 @@ impl Of {
             Of::Mounts => CLONE_NEWNS,
             Of::Numbers => CLONE_NEWPID,
             Of::Groups => CLONE_NEWCGROUP,
+            Of::Ipc => CLONE_NEWIPC,
             Of::Others(flag) => flag,
         }
     }
@@ -88,7 +91,7 @@ const FIRST: [(u64, Of); 8] = [
     (0xefff_fffc, Of::Numbers),
     (0xefff_fffd, Of::Users),
     (0xefff_fffe, Of::Names),
-    (0xefff_ffff, Of::Others(CLONE_NEWIPC)),
+    (0xefff_ffff, Of::Ipc),
 ];
 
 /// The inode of the one of this `kind` that `number` stands for.
@@ -127,6 +130,7 @@ pub fn by_inode(record: &Record) -> Result<ByInode, Why> {
             Kind::Mounts => Of::Mounts,
             Kind::Numbers(_) => Of::Numbers,
             Kind::Groups(_) => Of::Groups,
+            Kind::Ipc => Of::Ipc,
         };
         (own.inode, of, own.number)
     }));
@@ -146,7 +150,8 @@ fn check_view(record: &Record, own: &View) -> Checked {
     is_there(record, CLONE_NEWUTS, own.names)?;
     is_there(record, CLONE_NEWNS, own.mounts)?;
     is_there(record, CLONE_NEWPID, own.processes)?;
-    is_there(record, CLONE_NEWCGROUP, own.groups)
+    is_there(record, CLONE_NEWCGROUP, own.groups)?;
+    is_there(record, CLONE_NEWIPC, own.ipc)
 }
 
 /// Whether `number` stands for a namespace of the kind that this `CLONE_NEW*`
@@ -158,7 +163,8 @@ pub fn is_there(record: &Record, kind: u64, number: u32) -> Checked {
         CLONE_NEWNS => is_of_kind(record, number, |own| *own == Kind::Mounts),
         CLONE_NEWPID => is_of_kind(record, number, |own| matches!(own, Kind::Numbers(_))),
         CLONE_NEWCGROUP => is_of_kind(record, number, |own| matches!(own, Kind::Groups(_))),
-        CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWTIME => is_of_kind(record, number, |_| false),
+        CLONE_NEWIPC => is_of_kind(record, number, |own| *own == Kind::Ipc),
+        CLONE_NEWNET | CLONE_NEWTIME => is_of_kind(record, number, |_| false),
         _ => Err("no such kind of namespaces"),
     }
 }

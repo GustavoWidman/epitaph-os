@@ -7,16 +7,16 @@ use crate::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, CallFilter,
         CallLimits, Clock, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, Epoll,
         EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups,
-        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Key,
-        Keyrings, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile,
-        Namespace, Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object,
-        Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, Process,
-        ProcessTimer, PseudoTerminal, RawSocket, Requests, Route, RouteRule, Routing, Run, Runs,
-        SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
-        Thread, TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket,
-        UnixSocket, Unread, UserNamespace, VariableFile, View, Waiting, Watches, X86Registers,
-        READS,
+        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem,
+        Key, Keyrings, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
+        MountedFilesystem, NamedFile, Namespace, Neighbor, NetlinkSocket, Network, NextNumbers,
+        Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers,
+        Pipe, Places, Process, ProcessTimer, PseudoTerminal, RawSocket, Requests, Route, RouteRule,
+        Routing, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SentDatagram, Setting,
+        SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
+        TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
+        UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -139,6 +139,13 @@ pub struct Record {
     pub mounts: Vec<Mount>,
     /// There if there are mounts.
     pub next_numbers: Option<NextNumbers>,
+    /// By their namespaces.
+    pub ipc: Vec<Ipc>,
+    pub segments: Vec<Segment>,
+    pub semaphore_sets: Vec<SemaphoreSet>,
+    pub message_queues: Vec<MessageQueue>,
+    /// In the order of their sets and owners.
+    pub semaphore_undos: Vec<SemaphoreUndo>,
     /// By their holders, and then in order.
     pub waiting: Vec<Waiting>,
 }
@@ -259,6 +266,11 @@ impl Record {
             named_files: Vec::new(),
             mounts: Vec::new(),
             next_numbers: None,
+            ipc: Vec::new(),
+            segments: Vec::new(),
+            semaphore_sets: Vec::new(),
+            message_queues: Vec::new(),
+            semaphore_undos: Vec::new(),
             waiting: Vec::new(),
         }
     }
@@ -302,6 +314,10 @@ impl Record {
         all(taker, &self.named_files)?;
         all(taker, &self.mounts)?;
         all(taker, self.next_numbers.as_slice())?;
+        all(taker, &self.ipc)?;
+        all(taker, &self.segments)?;
+        all(taker, &self.semaphore_sets)?;
+        all(taker, &self.message_queues)?;
         all(taker, self.network.as_slice())?;
         all(taker, self.all_interfaces.as_slice())?;
         all(taker, &self.interfaces)?;
@@ -360,6 +376,7 @@ impl Record {
         all(taker, &self.threads)?;
         all(taker, &self.keys)?;
         all(taker, &self.keyrings)?;
+        all(taker, &self.semaphore_undos)?;
         all(taker, &self.timers)?;
         all(taker, &self.gone)?;
         all(taker, &self.interests)?;
@@ -585,6 +602,11 @@ pub(crate) struct Parts {
     named_files: Vec<NamedFile>,
     mounts: Vec<Mount>,
     next_numbers: Vec<NextNumbers>,
+    ipc: Vec<Ipc>,
+    segments: Vec<Segment>,
+    semaphore_sets: Vec<SemaphoreSet>,
+    message_queues: Vec<MessageQueue>,
+    semaphore_undos: Vec<SemaphoreUndo>,
     waiting: Vec<Waiting>,
 }
 
@@ -684,6 +706,11 @@ impl Parts {
             NamedFile::KIND => push(&mut self.named_files, found),
             Mount::KIND => push(&mut self.mounts, found),
             NextNumbers::KIND => push(&mut self.next_numbers, found),
+            Ipc::KIND => push(&mut self.ipc, found),
+            Segment::KIND => push(&mut self.segments, found),
+            SemaphoreSet::KIND => push(&mut self.semaphore_sets, found),
+            MessageQueue::KIND => push(&mut self.message_queues, found),
+            SemaphoreUndo::KIND => push(&mut self.semaphore_undos, found),
             Waiting::KIND => push(&mut self.waiting, found),
             _ => found.skip(),
         }
@@ -802,6 +829,11 @@ impl Parts {
             named_files: self.named_files,
             next_numbers,
             mounts: self.mounts,
+            ipc: self.ipc,
+            segments: self.segments,
+            semaphore_sets: self.semaphore_sets,
+            message_queues: self.message_queues,
+            semaphore_undos: self.semaphore_undos,
             waiting: self.waiting,
         })
     }

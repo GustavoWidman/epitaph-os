@@ -432,6 +432,7 @@ fn look_at_kept_namespaces() {
         (CLONE_NEWUSER, "user"),
         (CLONE_NEWUTS, "uts"),
         (CLONE_NEWCGROUP, "cgroup"),
+        (CLONE_NEWIPC, "ipc"),
     ] {
         assert_eq!(told(&made(flags, kind)), nothing, "a new one of {kind}");
     }
@@ -484,6 +485,68 @@ fn sent_by(make: impl FnOnce() -> OwnedFd) -> OwnedFd {
     });
     expect_success(pid, "that passes a file on");
     receive_files(&other, &mut [0], 24, 0).2.remove(0)
+}
+
+/// Objects of System V go on, unless there are too many in one, and queues of
+/// POSIX do not. Nobody but a file keeps the namespaces.
+fn look_at_ipc() {
+    let own = std::process::id();
+    let before = lines(own);
+    let told = |fill: &dyn Fn()| {
+        let [one, other] = pair(SOCK_STREAM);
+        let pid = sys::spawn(|| {
+            must(unshare(CLONE_NEWIPC), "a new namespace");
+            fill();
+            let path = "/proc/self/ns/ipc";
+            let file = must(File::open(path), path).into();
+            send_files(&one, b".", &[&file]);
+            0
+        });
+        expect_success(pid, "with a new namespace");
+        let _file = receive_files(&other, &mut [0], 24, 0).2.remove(0);
+        let mut all = lines(own);
+        all.retain(|line| !before.contains(line));
+        all
+    };
+    let nothing: [&str; 0] = [];
+    let set_of = |count: u64| must(call(Sys::semget, [0, count, 0o600]), "semget");
+    let few = || {
+        must(call(Sys::shmget, [0, PAGE as u64, 0o600]), "shmget");
+        must(call(Sys::msgget, [0, 0o600]), "msgget");
+        set_of(3);
+    };
+    assert_eq!(told(&few), nothing, "a few objects");
+    let limits = "/proc/sys/kernel/sem";
+    let many = |count: u64| {
+        let fill = || {
+            must(fs::write(limits, "100000 1000000 500 100"), limits);
+            set_of(count);
+        };
+        told(&fill)
+    };
+    assert_eq!(many(1 << 16), nothing, "many semaphores");
+    let says = "there is a semaphore set with more than 65536 semaphores";
+    assert_eq!(many((1 << 16) + 1), [says], "one too many");
+    let messages = || {
+        let limit = "/proc/sys/kernel/msgmnb";
+        must(fs::write(limit, "100000"), limit);
+        let id = must(call(Sys::msgget, [0, 0o600]), "msgget");
+        let kind = [1u64];
+        for _ in 0..(1 << 16) + 1 {
+            let args = [id, kind.as_ptr() as u64, 0, 0];
+            must(call(Sys::msgsnd, args), "msgsnd");
+        }
+    };
+    let says = "there is a message queue with more than 65536 messages";
+    assert_eq!(told(&messages), [says]);
+    let queue = || {
+        const O_CREAT: u64 = 0o100;
+        let name = text("handover");
+        let args = [at(&name), O_CREAT, 0o600, 0];
+        must(call(Sys::mq_open, args), "mq_open");
+    };
+    let says = "there are message queues of mq_open";
+    assert_eq!(told(&queue), [says]);
 }
 
 /// A mount in the directory of a process.
@@ -1230,8 +1293,8 @@ fn expect_success(pid: sys::Pid, who: &str) {
     }
 }
 
-/// A mapping of a file may be shared and keep a lock. One of shared memory that
-/// has an owner of its own stands in the way.
+/// A mapping of a file may be shared and keep a lock, and one may be of a segment
+/// that has an owner of its own.
 fn look_at_mappings() {
     const LOCK_EX: u64 = 2;
     const IPC_CREAT: u64 = 0o1000;
@@ -1261,7 +1324,7 @@ fn look_at_mappings() {
     let found = line(at);
     call(Sys::shmdt, [at]).unwrap();
     call(Sys::shmctl, [id, IPC_RMID, 0]).unwrap();
-    if found.as_deref() != Some("maps shared memory of shmget") {
+    if found.is_some() {
         fail(format!("of a segment the survey says {found:?}"));
     }
 
@@ -1313,6 +1376,7 @@ fn main() {
         look_at_other_mounts();
         look_at_mount_of_process();
         look_at_kept_namespaces();
+        look_at_ipc();
         look_at_watches();
         look_at_written();
         look_at_mappings();

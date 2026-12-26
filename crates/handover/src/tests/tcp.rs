@@ -269,6 +269,7 @@ pub fn add(record: &mut Record) {
     });
     let mut writer = Writer::new(&mut record.waiting, Holder::connection(3));
     writer.add(b"sentreadpast").unwrap();
+    record.sort_waiting();
 }
 
 /// What the checks say of a record after `change`.

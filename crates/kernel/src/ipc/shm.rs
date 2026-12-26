@@ -39,7 +39,7 @@ const DEFAULT_MAX: u64 = u64::MAX - (1 << 24);
 
 /// The segments of a namespace.
 pub struct Segments {
-    table: IrqSpinLock<Table>,
+    pub(super) table: IrqSpinLock<Table>,
     /// The most bytes in a segment.
     pub max: Limit,
     /// The most pages in all segments.
@@ -48,16 +48,16 @@ pub struct Segments {
     pub count: Limit,
 }
 
-struct Table {
-    ids: Ids<Segment>,
+pub(super) struct Table {
+    pub(super) ids: Ids<Segment>,
     /// The pages of all segments, in memory or not.
-    pages: u64,
+    pub(super) pages: u64,
 }
 
 /// A segment, as `shmctl` reports it.
 #[derive(Clone)]
 pub struct Segment {
-    file: Path,
+    pub(super) file: Path,
     pub size: u64,
     pub attached: u64,
     pub creator: Pid,
@@ -69,7 +69,7 @@ pub struct Segment {
 }
 
 impl Segment {
-    fn pages(&self) -> u64 {
+    pub(super) fn pages(&self) -> u64 {
         self.size.div_ceil(PAGE_SIZE as u64)
     }
 
@@ -88,11 +88,25 @@ pub struct Usage {
 
 /// One mapping of a segment.
 pub struct Attachment {
-    namespace: Arc<Namespace>,
-    id: i32,
+    pub(super) namespace: Arc<Namespace>,
+    pub(super) id: i32,
 }
 
 impl Attachment {
+    pub fn namespace(&self) -> &Arc<Namespace> {
+        &self.namespace
+    }
+
+    /// One that was there under the last kernel, so nobody attaches anything
+    /// just now. `EINVAL` if there is no such segment.
+    pub(super) fn arrived(namespace: &Arc<Namespace>, id: i32) -> Result<Attachment, Errno> {
+        namespace.shm.table.lock().ids.get_mut(id)?.1.attached += 1;
+        Ok(Attachment {
+            namespace: namespace.clone(),
+            id,
+        })
+    }
+
     /// Changes the segment for whoever is running.
     fn change(&self, change: impl FnOnce(&mut Segment)) {
         let mut table = self.namespace.shm.table.lock();

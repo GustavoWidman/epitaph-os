@@ -369,7 +369,8 @@ impl Namespace {
             | Namespace::Uts(_)
             | Namespace::Mount(_)
             | Namespace::Pid(_)
-            | Namespace::Cgroup(_) => true,
+            | Namespace::Cgroup(_)
+            | Namespace::Ipc(_) => true,
             other => other.is_initial(),
         }
     }

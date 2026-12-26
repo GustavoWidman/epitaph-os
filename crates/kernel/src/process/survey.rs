@@ -33,7 +33,8 @@ use crate::{
         udp::UdpSocket,
     },
     inotify::Inotify,
-    kexec::memory::list_of,
+    ipc,
+    kexec::memory::{gather, list_of},
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespace, Namespaces, LINKS},
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
@@ -76,12 +77,13 @@ pub fn report() -> Result<String, Errno> {
             };
             look_at_thread(thread, &mut lines);
             look_at_files(thread, &mut seen, &mut lines);
-            look_at_memory(thread, &mut seen, &mut lines);
+            look_at_memory(thread, &mut seen, &mut lines)?;
             if let Some(namespaces) = thread.live_namespaces() {
                 look_at_places(&process, thread, &namespaces, &mut lines);
                 look_at_mounts(&namespaces.mounts, &mut seen, &mut lines);
+                look_at_ipc(&namespaces.ipc, &mut seen, &mut lines);
                 if !mem::replace(&mut has_machine, true) {
-                    look_at_machine(&namespaces, &mut lines);
+                    look_at_machine(&mut lines);
                 }
             }
             reschedule_if_needed();
@@ -113,6 +115,8 @@ struct Seen {
     /// Mount namespaces whose files a mount shows, to look at after this one.
     shown: Vec<Arc<MountNs>>,
     is_looking: bool,
+    /// The numbers of IPC namespaces.
+    ipcs: BTreeSet<u64>,
 }
 
 /// Whether `last` is another one than `this`, which takes its place.
@@ -326,8 +330,7 @@ fn look_at_places(
     }
 }
 
-fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
-    look_at_ipc(namespaces, lines);
+fn look_at_machine(lines: &mut Lines<'_>) {
     look_at_network(lines);
     match bpf::record::maps_too_large() {
         Ok(maps) => maps
@@ -346,15 +349,23 @@ fn look_at_mounts(mounts: &Arc<MountNs>, seen: &mut Seen, lines: &mut Lines<'_>)
     let top = &mounts.root();
     let mut others = Vec::new();
     let mut kept = Vec::new();
+    let mut ipcs = Vec::new();
     mounts.visit_roots(|path| {
         if let Some(why) = fs::places::in_the_way(path) {
             others.push((path.name_from(top), path.filesystem_name(), why));
-        } else if let Some(Namespace::Mount(own)) = nsfs::at(path) {
-            kept.push(own.clone());
+            return;
+        }
+        match nsfs::at(path) {
+            Some(Namespace::Mount(own)) => kept.push(own.clone()),
+            Some(Namespace::Ipc(own)) => ipcs.push(own.clone()),
+            _ => {}
         }
     });
     for (name, kind, why) in others {
         lines.add(format_args!("{}, of type {kind}, is {why}", shown(&name)));
+    }
+    for own in &ipcs {
+        look_at_ipc(own, seen, lines);
     }
     // Those are younger than this one, so this ends. There may be a long line
     // of them.
@@ -384,20 +395,15 @@ fn look_at_network(lines: &mut Lines<'_>) {
     }
 }
 
-fn look_at_ipc(namespaces: &Namespaces, lines: &mut Lines<'_>) {
-    let ipc = &namespaces.ipc;
-    lines.add_if(
-        !ipc.shm.list(0, 1).is_empty(),
-        "there is shared memory of shmget",
-    );
-    lines.add_if(
-        !ipc.sem.list(0, 1).is_empty(),
-        "there are semaphores of semget",
-    );
-    lines.add_if(
-        !ipc.msg.list(0, 1).is_empty(),
-        "there are message queues of msgget",
-    );
+/// The objects of a namespace that the record has no place for, with the first
+/// thread that is in it, sees its file or maps one of its segments.
+fn look_at_ipc(ipc: &ipc::Namespace, seen: &mut Seen, lines: &mut Lines<'_>) {
+    if !seen.ipcs.insert(ipc.origin.inode) {
+        return;
+    }
+    if let Some(what) = ipc.in_the_way() {
+        lines.add(format_args!("there is {what}"));
+    }
     lines.add_if(
         !ipc.mqueue.is_empty(),
         "there are message queues of mq_open",
@@ -420,7 +426,7 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         if let Some(why) = why_no_file(&file, &top, root.as_ref()) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
-        look_at_kept_mounts(&file, seen, lines);
+        look_at_kept(&file, seen, lines);
         if file.is_ops::<unix::Socket>() {
             let whose = format_args!("descriptor {number}");
             look_through(file, &whose, &top, root.as_ref(), seen, lines);
@@ -451,7 +457,7 @@ fn look_through(
         if let Some(why) = why_no_file(file, top, root) {
             lines.add(format_args!("a file on its way through {whose} {why}"));
         }
-        look_at_kept_mounts(file, seen, lines);
+        look_at_kept(file, seen, lines);
     }
     for socket in &reached.sockets {
         if let Some(why) = socket.why_not() {
@@ -468,11 +474,14 @@ fn look_through(
     }
 }
 
-/// The same as [`look_at_mounts`] for the namespace that `file` keeps.
-fn look_at_kept_mounts(file: &OpenFile, seen: &mut Seen, lines: &mut Lines<'_>) {
+/// The same as [`look_at_mounts`] and [`look_at_ipc`] for the namespace that
+/// `file` keeps.
+fn look_at_kept(file: &OpenFile, seen: &mut Seen, lines: &mut Lines<'_>) {
     if let Some(own) = file.ops_as::<NsFile>() {
-        if let Namespace::Mount(mounts) = own.namespace() {
-            look_at_mounts(mounts, seen, lines);
+        match own.namespace() {
+            Namespace::Mount(mounts) => look_at_mounts(mounts, seen, lines),
+            Namespace::Ipc(ipc) => look_at_ipc(ipc, seen, lines),
+            _ => {}
         }
     }
 }
@@ -588,12 +597,12 @@ fn is_kept(file: &OpenFile) -> bool {
     (has_place || bpf::record::behind(file).is_some()) && file.path().is_none()
 }
 
-fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
+fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Result<(), Errno> {
     let Some(mm) = thread.live_mm() else {
-        return;
+        return Ok(());
     };
     if !is_new(&mut seen.memory, &mm) {
-        return;
+        return Ok(());
     }
     let Mm {
         // The record has these.
@@ -620,6 +629,13 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         });
         (odd.collect::<Vec<_>>(), space.swapped())
     });
+    let mut shown = Vec::new();
+    gather(&mut shown, |take| {
+        mm.with(|space| ipc::record::shown_in(space).for_each(take));
+    })?;
+    for ipc in &shown {
+        look_at_ipc(ipc, seen, lines);
+    }
     for (start, end, why) in mappings {
         lines.add(format_args!("{start:x}-{end:x} {why}"));
     }
@@ -627,6 +643,7 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
     if !aio.is_empty() && look_at_requests(thread, aio, seen, lines).is_err() {
         lines.add("it has more requests of io_submit than there is memory for");
     }
+    Ok(())
 }
 
 /// The requests of io_submit that wait for a file, which no descriptor may lead
@@ -690,9 +707,6 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
     let (Some(place), Some(_)) = (object.file(), object.open_file()) else {
         return Some("maps what is no file");
     };
-    if matches!(name, VmaName::Segment(_)) {
-        return Some("maps shared memory of shmget");
-    }
     if let Some(open) = vma.keeps_open() {
         if files::credentials(open).any(|cred| !goes_on(&cred)) {
             return Some(
