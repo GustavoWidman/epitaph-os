@@ -391,14 +391,15 @@ impl AddressSpace {
     }
 
     /// Unmaps `pages` of the file `inode`, which are in order, wherever
-    /// they are mapped and nobody may store to them. The next access maps
-    /// them again.
+    /// they are mapped, nobody may store to them and `mlock` does not keep
+    /// them. The next access maps them again.
     pub fn unmap_file(&mut self, inode: &Arc<dyn Inode>, pages: &[(u64, Arc<Page>)]) {
         let table = self.root().table();
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(self.root()));
-        self.each_mapped(inode, pages, |at, _, virt, is_read_only| {
-            if is_read_only && paging::unmap(table, virt).is_ok() {
+        self.each_mapped(inode, pages, |at, vma, virt, is_read_only| {
+            let may_go = is_read_only && !vma.traits.contains(Traits::LOCKED);
+            if may_go && paging::unmap(table, virt).is_ok() {
                 let frame = page_frame(&pages[at].1);
                 batch.page(virt);
                 gone.count(frame);
