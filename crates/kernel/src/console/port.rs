@@ -157,6 +157,16 @@ pub(crate) mod tap {
         super::TIMER.load(Ordering::Relaxed) != super::TIMER_OFF
     }
 
+    /// Whether something is awaited that nobody was told of yet.
+    pub(crate) fn is_awaited() -> bool {
+        super::AWAITED.load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether a CPU is to interrupt itself and did not yet.
+    pub(crate) fn is_asked() -> bool {
+        super::ASKED.load(Ordering::Relaxed)
+    }
+
     /// Keeps the port from everyone.
     pub(crate) fn lock() -> super::Guard {
         super::lock()
@@ -319,8 +329,7 @@ fn go_on() {
             return;
         }
     }
-    if TIMER.load(Ordering::Relaxed) == TIMER_OFF {
-        TIMER.store(TIMER_WANTED, Ordering::Relaxed);
+    if moves_timer(TIMER_OFF, TIMER_WANTED) {
         ask();
     }
 }
@@ -430,8 +439,11 @@ fn take_awaited(unsent: usize) -> bool {
 
 /// Has [`terminal::console::sent`] called once all output is sent.
 pub(crate) fn await_end() {
-    let _port = PORT.lock();
+    let port = PORT.lock_patiently();
     AWAITED.fetch_or(END, Ordering::Relaxed);
+    if port.is_none() {
+        leave_to_timer();
+    }
 }
 
 /// How much of the terminal's output is left to send.
@@ -526,23 +538,43 @@ pub(crate) fn deliver() {
     if !ASKED.load(Ordering::Relaxed) || !ASKED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let (wants_timer, is_awaited) = {
-        let _port = PORT.lock();
-        let wants_timer = TIMER.load(Ordering::Relaxed) == TIMER_WANTED;
-        if wants_timer {
-            TIMER.store(TIMER_ARMED, Ordering::Relaxed);
-            SEEN.store(SERVED.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        (wants_timer, take_awaited(QUEUE.unsent()))
+    let is_awaited = {
+        let Some(_port) = PORT.lock_patiently() else {
+            return leave_to_timer();
+        };
+        take_awaited(QUEUE.unsent())
     };
-    if wants_timer {
-        static WATCH: Once<Arc<Watch>> = Once::new();
-        let watch = WATCH.call_once(|| Arc::new(Watch)).clone();
-        timer::arm(time::now() + LOOK, watch);
+    if moves_timer(TIMER_WANTED, TIMER_ARMED) {
+        arm_timer();
     }
     if is_awaited {
         terminal::console::sent();
     }
+}
+
+/// Whether [`TIMER`] was `from`, and is `to` from here on.
+fn moves_timer(from: u8, to: u8) -> bool {
+    TIMER
+        .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Has the timer look for what is awaited, for a caller that got no port: a CPU
+/// that hangs with it is not to take this one along. The timer comes back
+/// until it has the port.
+fn leave_to_timer() {
+    // One that is armed looks for it before it ends, even if that is right now.
+    if TIMER.swap(TIMER_ARMED, Ordering::AcqRel) != TIMER_ARMED {
+        arm_timer();
+    }
+}
+
+/// Arms the timer, for who set [`TIMER`] to [`TIMER_ARMED`].
+fn arm_timer() {
+    static WATCH: Once<Arc<Watch>> = Once::new();
+    let watch = WATCH.call_once(|| Arc::new(Watch)).clone();
+    SEEN.store(SERVED.load(Ordering::Relaxed), Ordering::Relaxed);
+    timer::arm(time::now() + LOOK, watch);
 }
 
 /// The timer that looks whether interrupts come while there is something to
@@ -576,7 +608,9 @@ impl Expiry for Watch {
                 (_, false) => Some(PACE),
             };
             if next.is_none() {
-                TIMER.store(TIMER_OFF, Ordering::Relaxed);
+                // Whoever left something to this timer without the port did so
+                // before, and it is seen below, or arms it again.
+                TIMER.swap(TIMER_OFF, Ordering::AcqRel);
             }
             (sender, next, take_awaited(QUEUE.unsent()))
         };
