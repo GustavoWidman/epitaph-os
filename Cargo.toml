@@ -102,6 +102,7 @@ ipc = { path = "crates/ipc" }
 keys = { path = "crates/keys" }
 klog = { path = "crates/klog" }
 landlock = { path = "crates/landlock" }
+line = { path = "crates/line" }
 lock = { path = "crates/lock" }
 order = { path = "crates/order" }
 paged = { path = "crates/paged" }

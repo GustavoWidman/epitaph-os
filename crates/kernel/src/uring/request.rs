@@ -14,13 +14,14 @@ use alloc::{
 };
 use core::{
     cell::Cell,
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 
 use abi::{uring::*, Errno};
 use cred::Cred;
 use uring::cancel::Known;
-use vfs::{Arrival, PollEvents, PollHead, Watcher};
+use vfs::{Arrival, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::{
     completion::Completion,
@@ -162,6 +163,8 @@ pub struct Request {
     /// Its thread ends, so what it waits for calls the kernel's.
     is_orphan: AtomicBool,
     body: IrqSpinLock<Option<Body>>,
+    /// Among the watchers of its file.
+    watch_place: WatchPlace,
     timer: IrqSpinLock<Option<TimerKey>>,
     /// The bytes that it has of the ring's stock.
     room: u64,
@@ -265,6 +268,7 @@ impl Request {
             is_echo: AtomicBool::new(false),
             is_orphan: AtomicBool::new(false),
             body: IrqSpinLock::new(None),
+            watch_place: WatchPlace::new(),
             timer: IrqSpinLock::new(None),
             room,
         });
@@ -482,15 +486,19 @@ impl Request {
         }
         let head = body.file.as_ref()?.poll_head()?;
         self.unwatch(body);
-        head.watch(self.clone(), events);
+        head.watch(self.watch_place(), self.clone(), events);
         body.watched = Some((head, events));
         Some(true)
     }
 
+    fn watch_place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: a request is made in its `Arc` and never leaves it.
+        unsafe { Pin::new_unchecked(&self.watch_place) }
+    }
+
     fn unwatch(self: &Arc<Self>, body: &mut Body) {
         if let Some((head, _)) = body.watched.take() {
-            let watcher: Arc<dyn Watcher> = self.clone();
-            head.unwatch(&watcher);
+            head.unwatch(self.watch_place());
         }
     }
 

@@ -42,6 +42,7 @@ pub fn recorded(
         owner,
         // Follows from `O_ASYNC`.
         watched: _,
+        place: _,
     } = &*notice;
     let (owner, by) = owner.lock().clone();
     // One that has ended hears nothing any more.

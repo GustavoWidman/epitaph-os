@@ -11,6 +11,7 @@
 use alloc::{collections::VecDeque, sync::Arc, sync::Weak, vec::Vec};
 use core::{
     fmt,
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
 };
 
@@ -841,11 +842,16 @@ impl FileOps for TunFile {
 }
 
 impl PollHead for Queue {
-    fn watch(&self, watcher: Arc<dyn vfs::Watcher>, events: PollEvents) {
-        self.head.watch(watcher, events);
+    fn watch(
+        &self,
+        place: Pin<&vfs::WatchPlace>,
+        watcher: Arc<dyn vfs::Watcher>,
+        events: PollEvents,
+    ) {
+        self.head.watch(place, watcher, events);
     }
 
-    fn unwatch(&self, watcher: &Arc<dyn vfs::Watcher>) {
-        self.head.unwatch(watcher);
+    fn unwatch(&self, place: Pin<&vfs::WatchPlace>) {
+        self.head.unwatch(place);
     }
 }

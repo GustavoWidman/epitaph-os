@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::ops::{Bound, RangeBounds};
 
-use crate::{file::Watcher, line::address_of};
+use crate::file::Watcher;
 
 /// The hooks of one description, each known by its address. Most descriptions
 /// have none and most others one, which takes no memory of its own.
@@ -82,6 +82,10 @@ impl Hooks {
             Hooks::Many(many) => many.into_values().for_each(|hook| hook.released()),
         }
     }
+}
+
+fn address_of(hook: &Arc<dyn Watcher>) -> usize {
+    Arc::as_ptr(hook).cast::<()>() as usize
 }
 
 #[cfg(test)]

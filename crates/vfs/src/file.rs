@@ -9,6 +9,7 @@ use core::any::Any;
 use core::fmt;
 use core::mem;
 use core::ops::{BitAnd, BitOr, Bound, Range};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
@@ -26,7 +27,7 @@ use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
     Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Listing, Metadata, Refresh, Result,
-    RunSink, SetAttr, SleepyMutex, TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
+    RunSink, SetAttr, SleepyMutex, TimeSet, Told, WatchPlace, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -371,12 +372,14 @@ impl OwnedInode {
 /// The list of [`Watcher`]s of one file's readiness, which the kernel keeps
 /// and the VFS only hands out.
 pub trait PollHead: Send + Sync {
-    /// Calls `watcher` whenever one of `events`, or `ERR` or `HUP`, may have
-    /// become ready, until `unwatch`.
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents);
+    /// Calls `watcher`, which is in `place` until then, whenever one of
+    /// `events`, or `ERR` or `HUP`, may have become ready, until `unwatch`.
+    /// One that is in it already goes on with these events. It takes no
+    /// memory and cannot fail.
+    fn watch(&self, place: Pin<&WatchPlace>, watcher: Arc<dyn Watcher>, events: PollEvents);
 
-    /// Stops every call to `watcher`, known by its address.
-    fn unwatch(&self, watcher: &Arc<dyn Watcher>);
+    /// Stops the calls to the watcher in `place`, unless that is free.
+    fn unwatch(&self, place: Pin<&WatchPlace>);
 }
 
 /// Something that waits for readiness: a task in `poll` or a blocking

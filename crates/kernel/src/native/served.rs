@@ -4,10 +4,13 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::{
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
 
 use abi::Errno;
-use vfs::{OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::pool::Pool;
 use crate::{
@@ -94,6 +97,8 @@ pub struct Bell {
     /// It is in the gate. Who takes it out clears this before looking at what
     /// it is of, and so sees what it did not ring for while this was set.
     is_called: AtomicBool,
+    /// Among the watchers of what it is of.
+    place: WatchPlace,
 }
 
 impl Bell {
@@ -102,7 +107,13 @@ impl Bell {
             index,
             gate: gate.clone(),
             is_called: AtomicBool::new(false),
+            place: WatchPlace::new(),
         })
+    }
+
+    fn place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: `new` makes each in an `Arc`, which none leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 
     pub fn ring(self: Arc<Self>) {
@@ -222,29 +233,29 @@ impl Served {
     }
 
     fn watch(&self) {
-        let bell: Arc<dyn Watcher> = self.bell.clone();
+        let (place, bell) = (self.bell.place(), self.bell.clone());
         match &self.what {
             What::Connection(Connection { socket, .. }) | What::Listener { socket, .. } => {
-                socket.head().watch(bell, TcpSocket::NEWS)
+                socket.head().watch(place, bell, TcpSocket::NEWS)
             }
-            What::Watched { head, .. } => head.watch(bell, PollEvents(u32::MAX)),
+            What::Watched { head, .. } => head.watch(place, bell, PollEvents(u32::MAX)),
         }
     }
 
     /// Lets go of it. What it has to send still goes out.
     pub fn end(self) {
-        let bell: Arc<dyn Watcher> = self.bell;
+        let place = self.bell.place();
         match self.what {
             What::Connection(connection) => {
-                connection.socket.head().unwatch(&bell);
+                connection.socket.head().unwatch(place);
                 connection.socket.receive_in(None);
                 connection.socket.is_served_from_now(false);
                 if connection.file.is_none() {
                     connection.socket.release();
                 }
             }
-            What::Listener { socket, .. } => socket.head().unwatch(&bell),
-            What::Watched { head, .. } => head.unwatch(&bell),
+            What::Listener { socket, .. } => socket.head().unwatch(place),
+            What::Watched { head, .. } => head.unwatch(place),
         }
     }
 }

@@ -17,7 +17,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::{
+    pin::pin,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
 
 use ::autofs::{
     names::Names,
@@ -31,7 +34,7 @@ use abi::Errno;
 use cred::UserNs;
 use vfs::{
     Automount, Dev, FileSystem, FsStats, Inode, MountNs, NameLock, Path, PollEvents, PollHead,
-    Result, Watcher, Way,
+    Result, WatchPlace, Watcher, Way,
 };
 
 pub use self::control::Control;
@@ -426,10 +429,12 @@ impl Shared {
         let signal = signal.expect("a request stays while somebody waits for it");
         let task = sched::current();
         let watcher: Arc<dyn Watcher> = task.clone();
-        signal.watch(watcher.clone(), poll::ALWAYS);
+        let (at_signal, at_pipe) = (pin!(WatchPlace::new()), pin!(WatchPlace::new()));
+        let (at_signal, at_pipe) = (at_signal.as_ref(), at_pipe.as_ref());
+        signal.watch(at_signal, watcher.clone(), poll::ALWAYS);
         let pipe = daemon.as_ref().map(|daemon| daemon.pipe.head());
         if let Some(pipe) = pipe {
-            pipe.watch(watcher.clone(), poll::ALWAYS);
+            pipe.watch(at_pipe, watcher.clone(), poll::ALWAYS);
         }
         let mut hears_of_room = false;
         let result = loop {
@@ -449,11 +454,8 @@ impl Shared {
             // daemon makes room.
             if let Some(pipe) = pipe.filter(|_| needs_room != hears_of_room) {
                 hears_of_room = needs_room;
-                pipe.unwatch(&watcher);
-                pipe.watch(
-                    watcher.clone(),
-                    if needs_room { ROOM } else { poll::ALWAYS },
-                );
+                let events = if needs_room { ROOM } else { poll::ALWAYS };
+                pipe.watch(at_pipe, watcher.clone(), events);
                 // There may have been some before.
                 continue;
             }
@@ -472,9 +474,9 @@ impl Shared {
             sched::sleep_until_woken(None, || task.is_woken() || ends());
         };
         if let Some(pipe) = pipe {
-            pipe.unwatch(&watcher);
+            pipe.unwatch(at_pipe);
         }
-        signal.unwatch(&watcher);
+        signal.unwatch(at_signal);
         let next = self.now.lock().state.requests.leave(token);
         wake(next);
         result

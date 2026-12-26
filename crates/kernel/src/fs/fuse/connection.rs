@@ -20,6 +20,7 @@ use alloc::{
 };
 use core::{
     ops::Bound,
+    pin::pin,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -36,7 +37,7 @@ use abi::{Errno, OpenFlags};
 use buffer::Bytes;
 use cred::{Capability, Cred, UserNs};
 use spin::Once;
-use vfs::{Page, PollEvents, PollHead, Watcher, WriteErrors, PAGE_SIZE};
+use vfs::{Page, PollEvents, PollHead, WatchPlace, Watcher, WriteErrors, PAGE_SIZE};
 
 use super::{
     data::{Span, Unsaved},
@@ -1027,8 +1028,9 @@ pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Resul
         task.user()
             .is_some_and(|thread: &Thread| signal::gives_up(thread))
     };
-    let watcher: Arc<dyn Watcher> = task.clone();
-    head.watch(watcher.clone(), WRITABLE);
+    let place = pin!(WatchPlace::new());
+    let place = place.as_ref();
+    head.watch(place, task.clone(), WRITABLE);
     let result = loop {
         task.take_woken();
         if let Some(value) = ready() {
@@ -1039,7 +1041,7 @@ pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Resul
         }
         sched::sleep_until_woken(None, || task.is_woken() || gives_up());
     };
-    head.unwatch(&watcher);
+    head.unwatch(place);
     result
 }
 

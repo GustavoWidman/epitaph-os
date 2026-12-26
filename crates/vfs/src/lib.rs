@@ -53,6 +53,7 @@ mod times;
 pub mod tmpfs;
 mod vfs;
 mod walk;
+mod watchers;
 mod write_errors;
 mod xattr;
 
@@ -75,7 +76,7 @@ pub use self::inode::{
     RenameMode, RunSink, SetAttr, Shown, TimeSet, TrimRange, Way, WriteAt, LISTING_END, S_ISGID,
     S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
-pub use self::line::{Line, Watchers};
+pub use self::line::Line;
 pub use self::lock::{
     Held as HeldLocks, Lock, LockKind, LockRequest, LockWaiters, Locks, Span, LAST_BYTE,
 };
@@ -95,6 +96,7 @@ pub use self::synchrony::Synchrony;
 pub use self::tag::{Serial, Tag};
 pub use self::times::Times;
 pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
+pub use self::watchers::{WatchPlace, Watchers, Watching};
 pub use self::write_errors::{Told, WriteErrors};
 pub use self::xattr::Xattrs;
 

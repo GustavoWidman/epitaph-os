@@ -2,9 +2,10 @@
 //! is one, but hands out what it found.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::pin::Pin;
 
 use abi::{uring::*, Errno};
-use vfs::{PollEvents, PollHead, Watcher};
+use vfs::{PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::{plain, Action, Context, Flow, How, Operation, Outcome};
 use crate::{
@@ -34,7 +35,8 @@ pub(super) fn read(op: Op, sqe: &Sqe) -> Result<Action> {
         Op::WAITID => Ok(Action::Other(Box::new(Wait {
             child: Waitid::new(sqe.len, sqe.fd, sqe.file_index)?,
             info: sqe.off,
-            watch: None,
+            of: None,
+            place: Box::pin(WatchPlace::new()),
         }))),
         Op::FUTEX_WAKE => {
             let word = Word::read(sqe)?;
@@ -80,8 +82,10 @@ impl Operation for EpollWait {
 struct Wait {
     child: Waitid,
     info: u64,
-    /// Who hears of the children of which process.
-    watch: Option<(Arc<Process>, Arc<dyn Watcher>)>,
+    /// The process whose children the request hears of.
+    of: Option<Arc<Process>>,
+    /// Among those that hear of them.
+    place: Pin<Box<WatchPlace>>,
 }
 
 impl Operation for Wait {
@@ -93,12 +97,14 @@ impl Operation for Wait {
     }
 
     fn enlist(&mut self, watcher: Arc<dyn Watcher>) -> Option<Outcome> {
-        if self.watch.is_some() {
+        if self.of.is_some() {
             return None;
         }
         let process = current().process().clone();
-        process.child_head().watch(watcher.clone(), PollEvents::IN);
-        self.watch = Some((process, watcher));
+        process
+            .child_head()
+            .watch(self.place.as_ref(), watcher, PollEvents::IN);
+        self.of = Some(process);
         // What came before the watch called nobody.
         match self.child.look(self.info) {
             Ok(false) => None,
@@ -107,8 +113,8 @@ impl Operation for Wait {
     }
 
     fn call_off(&mut self) -> Option<Outcome> {
-        if let Some((process, watcher)) = self.watch.take() {
-            process.child_head().unwatch(&watcher);
+        if let Some(process) = self.of.take() {
+            process.child_head().unwatch(self.place.as_ref());
         }
         None
     }

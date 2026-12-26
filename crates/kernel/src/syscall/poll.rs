@@ -5,10 +5,10 @@
 //! one of its own files.
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::{mem::offset_of, time::Duration};
+use core::{mem::offset_of, pin::Pin, time::Duration};
 
 use abi::{Errno, Pod, Pollfd, Timespec, Timeval};
-use vfs::{FdTable, OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{FdTable, OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::{
     between_steps, signal::check_set_size, time::deadline_after, time::read_duration, Result,
@@ -47,17 +47,33 @@ impl Target {
     }
 }
 
+/// The head of a file that a call watches.
+struct Watched {
+    head: Arc<dyn PollHead>,
+    /// Among its watchers. It does not move until it is free again.
+    place: WatchPlace,
+}
+
+impl Watched {
+    fn place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: `watch_all` puts it where it stays, in a list that has room
+        // for all that come. `wait` frees each before that list goes.
+        unsafe { Pin::new_unchecked(&self.place) }
+    }
+}
+
 /// Up to how many descriptors a call takes memory for without a look at how
 /// much there is.
 const FEW: usize = 64;
 
-/// How many descriptors a call watches before it settles what that took.
+/// How many descriptors a call watches before it settles what that took. It has
+/// memory for as many at a time.
 const STEP: usize = 1024;
 
 /// Waits for the memory that a call takes for `count` descriptors, if they
 /// are many.
 fn wait_for_room(count: usize, restart: Restart) -> Result<()> {
-    const EACH: usize = size_of::<Pollfd>() + size_of::<Target>() + size_of::<Arc<dyn PollHead>>();
+    const EACH: usize = size_of::<Pollfd>() + size_of::<Target>() + size_of::<Watched>();
     memory::wait_for_room(count * EACH).map_err(|err| stopped(err, restart))
 }
 
@@ -88,28 +104,51 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> 
     if deadline.is_some_and(|deadline| time::now() >= deadline) {
         return Ok(0);
     }
-    let watcher: Arc<dyn Watcher> = sched::current();
-    let mut heads: Vec<Arc<dyn PollHead>> = asked::room(targets.len())?;
-    let mut watched = Ok(());
-    for (index, target) in targets.iter().enumerate() {
-        if index > 0 && index.is_multiple_of(STEP) {
-            watched = between_steps().map_err(|err| stopped(err, restart));
-            if watched.is_err() {
-                break;
-            }
-        }
-        if let Some(head) = target.file.as_ref().and_then(|file| file.poll_head()) {
-            head.watch(watcher.clone(), target.events);
-            heads.push(head);
-        }
-    }
+    let mut first = asked::room(targets.len().min(STEP))?;
+    let mut others = asked::room(targets.len().saturating_sub(1) / STEP)?;
+    let watched = watch_all(targets, &mut first, &mut others);
     let end = Deadline::from(deadline).within(slack::of_poll(deadline));
     let result = watched
+        .map_err(|err| stopped(err, restart))
         .and_then(|()| work::through(|| poll::block_until(end, Some(restart), || scan(targets))));
-    for head in &heads {
-        head.unwatch(&watcher);
+    for watched in first.iter().chain(others.iter().flatten()) {
+        watched.head.unwatch(watched.place());
     }
     Ok(result?.unwrap_or(0))
+}
+
+/// Has the calling task hear of each of `targets`: of as many as `first` has
+/// room for, and of the rest [`STEP`] by [`STEP`] in `others`. What it watches
+/// is in there, also if it fails.
+fn watch_all(
+    targets: &[Target],
+    first: &mut Vec<Watched>,
+    others: &mut Vec<Vec<Watched>>,
+) -> Result<()> {
+    let watcher: Arc<dyn Watcher> = sched::current();
+    let mut steps = targets.chunks(STEP);
+    watch(steps.next().unwrap_or_default(), first, &watcher);
+    for step in steps {
+        between_steps()?;
+        others.push(memory::with_room(|| asked::room(step.len()).ok())?);
+        let watched = others.last_mut().expect("it was just put there");
+        watch(step, watched, &watcher);
+    }
+    Ok(())
+}
+
+/// Has `watcher` hear of each of `targets`, for which `watched` has room.
+fn watch(targets: &[Target], watched: &mut Vec<Watched>, watcher: &Arc<dyn Watcher>) {
+    assert!(targets.len() <= watched.capacity() - watched.len());
+    for target in targets {
+        let Some(head) = target.file.as_ref().and_then(|file| file.poll_head()) else {
+            continue;
+        };
+        let place = WatchPlace::new();
+        watched.push(Watched { head, place });
+        let new = watched.last().expect("it was just put there");
+        new.head.watch(new.place(), watcher.clone(), target.events);
+    }
 }
 
 pub fn poll(fds: u64, count: u64, timeout_ms: i32) -> Result {

@@ -2477,6 +2477,7 @@ dependencies = [
  "cred",
  "handover",
  "landlock",
+ "line",
  "lock",
  "spin",
 ]

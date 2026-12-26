@@ -4,14 +4,17 @@
 //! only the watchers of that file that asked about one of them.
 //!
 //! A watcher is a task that blocks in `poll`, `select` or a call on the
-//! file itself, or an `epoll` interest. A task watches with itself, so a
-//! wait allocates nothing once its head has room for it.
+//! file itself, or an `epoll` interest. Each brings its place among the
+//! watchers along, a task on its stack, so a head never allocates anything.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use core::{
+    pin::{pin, Pin},
+    sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
+};
 
 use abi::Errno;
-use vfs::{PollEvents, PollHead, Watcher, Watchers};
+use vfs::{PollEvents, PollHead, WatchPlace, Watcher, Watchers};
 
 use crate::{
     cgroup::memory,
@@ -174,9 +177,11 @@ impl Head {
             memory::settle_before_sleep();
         }
         let watcher: Arc<dyn Watcher> = sched::current();
-        self.watch(watcher.clone(), events);
+        let place = pin!(WatchPlace::new());
+        let place = place.as_ref();
+        self.watch(place, watcher, events);
         let result = sleep_until_ready(end, restart, ready);
-        self.unwatch(&watcher);
+        self.unwatch(place);
         result
     }
 }
@@ -243,19 +248,23 @@ impl Default for Head {
 }
 
 impl PollHead for Head {
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
+    fn watch(&self, place: Pin<&WatchPlace>, watcher: Arc<dyn Watcher>, events: PollEvents) {
         {
             let mut watchers = self.watchers.lock();
-            watchers.add(watcher, events | ALWAYS);
+            watchers.add(place, watcher, events | ALWAYS);
             self.count.store(watchers.len() as u32, Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
     }
 
-    fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
-        let mut watchers = self.watchers.lock();
-        watchers.remove(watcher);
-        self.count.store(watchers.len() as u32, Ordering::Relaxed);
+    fn unwatch(&self, place: Pin<&WatchPlace>) {
+        // It goes after the lock, as it may be the last reference.
+        let _left = {
+            let mut watchers = self.watchers.lock();
+            let left = watchers.remove(place);
+            self.count.store(watchers.len() as u32, Ordering::Relaxed);
+            left
+        };
     }
 }
 

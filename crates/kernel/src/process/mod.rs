@@ -54,13 +54,16 @@ use core::{
     cell::UnsafeCell,
     fmt,
     ops::{Bound, Range},
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 
 use ::cred::{Cred, UserNs};
 use abi::{Errno, KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
-use vfs::{FdTable, ForCall, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
+use vfs::{
+    FdTable, ForCall, FsContext, OpenFile, PollEvents, PollHead, Serial, WatchPlace, Watcher,
+};
 use ::{paged::Row, sched::Parked};
 
 use self::alarm::Alarm;
@@ -1137,12 +1140,12 @@ impl Process {
 
 /// What becomes ready is the end of the process.
 impl PollHead for Process {
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        self.ended.watch(watcher, events);
+    fn watch(&self, place: Pin<&WatchPlace>, watcher: Arc<dyn Watcher>, events: PollEvents) {
+        self.ended.watch(place, watcher, events);
     }
 
-    fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
-        self.ended.unwatch(watcher);
+    fn unwatch(&self, place: Pin<&WatchPlace>) {
+        self.ended.unwatch(place);
     }
 }
 
