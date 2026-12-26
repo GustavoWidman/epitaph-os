@@ -54,7 +54,6 @@ pub fn recorded(
         // `Debug::record` has them.
         context: _,
         // The survey found nothing in them.
-        seccomp: _,
         trace: _,
         rings: _,
         translation: _,
@@ -63,6 +62,7 @@ pub fn recorded(
         // The caller has what is in them.
         resources: _,
         keyrings: _,
+        seccomp: _,
         // What follows from the rest.
         call_work: _,
         counted: _,
@@ -152,7 +152,7 @@ pub fn recorded(
             .map_or(Ok(0), |priority| numbers.priorities.number_of(priority))?,
         semaphores: undo.map_or(Ok(0), |undo| numbers.undos.number_of(&undo))?,
         has_no_new_privs: thread.no_new_privs(),
-        limits: 0,
+        limits: numbers.limits.number_of(thread)?,
         is_over_limit: over_nproc.load(Ordering::Relaxed),
         persona: persona.load(Ordering::Relaxed),
         login: [uid, session],
