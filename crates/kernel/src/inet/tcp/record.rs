@@ -31,7 +31,7 @@ use super::{
     TcpSocket,
 };
 use crate::{
-    cgroup::{PacketFilters, ROOT},
+    cgroup::PacketFilters,
     fs::nameless::kept_socket_inode,
     inet::{
         pair::Pair,
@@ -171,6 +171,7 @@ impl TcpSocket {
             group: meta.gid,
             mode: inode.perm(),
         };
+        let group = self.state.lock().group.clone();
         let place = places.of(self);
         // What came without segments is in the queue then.
         let state = self.look();
@@ -182,8 +183,6 @@ impl TcpSocket {
             chosen,
             options,
             hashed,
-            // What a group has for a socket is its programs, and with those no
-            // kernel is left.
             group: _,
             // The file has neither a notice nor a filter.
             notice: _,
@@ -271,7 +270,7 @@ impl TcpSocket {
             hold,
             has_chosen_port: *chosen,
             life,
-            control_group: ROOT,
+            control_group: group.number(),
         };
         push(sockets, socket)?;
         Ok(connection)
@@ -292,8 +291,7 @@ impl TcpSocket {
             hold: _,
             has_chosen_port,
             life,
-            // No kernel leaves a socket of another group than the root.
-            control_group: _,
+            control_group,
         } = left;
         let family = match is_v6 {
             true => Family::V6,
@@ -311,7 +309,7 @@ impl TcpSocket {
         };
         let set = inode.setattr(&owner);
         set.map_err(|_| Why::Value("an owner that no socket has"))?;
-        let group = PacketFilters::of_root();
+        let group = PacketFilters::of_group(*control_group);
         let socket = Self::with_inode(family, &net, options, group, groups, inode);
         {
             let mut state = socket.state.lock();
