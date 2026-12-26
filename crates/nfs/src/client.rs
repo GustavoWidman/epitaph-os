@@ -1086,20 +1086,24 @@ impl Client {
             self.wants_calls_back = true;
             self.rebind_after = self.heard + self.lease;
         }
+        let some = lost::ALL | lost::SOME | lost::BY_ADMINISTRATOR;
+        let is_told = flags & (lost::RESTARTED | some) != 0;
+        let is_well = self.is_complete && !self.opens.are_ill();
         if sent <= self.trusts_after {
+            // It may be about what was found since, or about something new.
+            self.asks_again |= is_told && is_well && self.repeats_until < self.heard;
             return;
         }
         // It says so until the client has set things right, or forever if that is
         // about something that the client does not know. After a reply without
         // it, it is about something else.
-        let some = lost::ALL | lost::SOME | lost::BY_ADMINISTRATOR;
-        if flags & (lost::RESTARTED | some) == 0 {
+        if !is_told {
             (self.trusts_after, self.repeats_until) = (sent, 0);
             self.told = self.told.filter(|&told| told > sent);
             return;
         }
         self.told = self.told.max(Some(sent));
-        if sent <= self.repeats_until || !self.is_complete || self.opens.are_ill() {
+        if sent <= self.repeats_until || !is_well {
             return;
         }
         if flags & lost::RESTARTED != 0 {
@@ -1125,14 +1129,12 @@ impl Client {
         }
         let was_searching = core::mem::take(&mut self.is_searching);
         let has_found = self.opens.take_found();
-        if self.told.is_none() {
-            return;
-        }
         if has_found {
-            (self.repeats_until, self.asks_again) = (0, true);
             // Replies to older requests may be about what was found.
             self.trusts_after = self.heard;
-        } else if was_searching {
+            self.repeats_until = 0;
+            self.asks_again |= self.told.is_some();
+        } else if was_searching && self.told.is_some() {
             self.repeats_until = self.heard + self.lease;
         }
     }
