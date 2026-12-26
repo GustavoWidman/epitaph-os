@@ -1,11 +1,14 @@
 //! Scheduling policy and CPU placement.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec};
 use core::{sync::atomic::Ordering, time::Duration};
 
-use ::sched::{ioprio::Priority, may_set_nice, Policy, Request, Rights, Scheduling};
 use abi::{sched::*, Errno, Pod, Timespec};
 use cred::Capability;
+use ::{
+    paged::Row,
+    sched::{ioprio::Priority, may_set_nice, Policy, Request, Rights, Scheduling},
+};
 
 use super::{signal::find_thread, Result};
 use crate::{
@@ -283,15 +286,15 @@ pub fn ioprio_get(which: u32, who: i32) -> Result {
             })
     };
     let best = match which {
-        IOPRIO_WHO_PROCESS => priority(&found[0]),
+        IOPRIO_WHO_PROCESS => found.first().map(|task| priority(task)),
         _ => {
             let all = found
                 .iter()
                 .map(|task| priority(task).of(task.scheduling()));
-            all.reduce(Priority::best).ok_or(Errno::ESRCH)?
+            all.reduce(Priority::best)
         }
     };
-    Ok(best.to_bits().into())
+    Ok(best.ok_or(Errno::ESRCH)?.to_bits().into())
 }
 
 pub fn ioprio_set(which: u32, who: i32, priority: u32) -> Result {
@@ -300,7 +303,7 @@ pub fn ioprio_set(which: u32, who: i32, priority: u32) -> Result {
     if privileged && !cred.capable(Capability::SysAdmin) && !cred.capable(Capability::SysNice) {
         return Err(Errno::EPERM);
     }
-    for task in io_threads(which, who)? {
+    for task in &io_threads(which, who)? {
         let thread = task.user().ok_or(Errno::ESRCH)?;
         let theirs = thread.own_cred();
         let owns = [cred.uid, cred.euid].contains(&theirs.uid);
@@ -316,7 +319,7 @@ pub fn ioprio_set(which: u32, who: i32, priority: u32) -> Result {
 }
 
 /// The threads `ioprio_get` and `ioprio_set` are about.
-fn io_threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
+fn io_threads(which: u32, who: i32) -> Result<Row<Arc<Task>>> {
     let which = match which {
         IOPRIO_WHO_PROCESS => PRIO_PROCESS,
         IOPRIO_WHO_PGRP => PRIO_PGRP,
@@ -333,14 +336,14 @@ const PRIO_USER: u32 = 2;
 /// The threads `getpriority` and `setpriority` are about: one, or those of
 /// a process group or a user, of whom only the processes that the caller has
 /// numbers for count. The caller's for a `who` of 0.
-fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
-    let mut found = Vec::new();
+fn threads(which: u32, who: i32) -> Result<Row<Arc<Task>>> {
+    let mut found = Row::new();
     let mut add = |process: &Arc<Process>| {
         process.with_threads(|threads| found.extend(threads.iter().cloned()));
     };
     match which {
         PRIO_PROCESS if who < 0 => return Err(Errno::ESRCH),
-        PRIO_PROCESS => found.push(thread(who)?),
+        PRIO_PROCESS => found.push_back(thread(who)?),
         PRIO_PGRP => {
             let pgid = match who {
                 0 => current().process().group().pgid,
@@ -383,9 +386,9 @@ pub fn getpriority(which: u32, who: i32) -> Result {
 pub fn setpriority(which: u32, who: i32, nice: i32) -> Result {
     let nice = nice.clamp(-20, 19);
     let mut result = Ok(0);
-    for task in threads(which, who)? {
-        let rights = rights(&task)?;
-        let set = sched::set_scheduling(&task, |now| {
+    for task in &threads(which, who)? {
+        let rights = rights(task)?;
+        let set = sched::set_scheduling(task, |now| {
             if !rights.owner {
                 return Err(Errno::EPERM);
             }
