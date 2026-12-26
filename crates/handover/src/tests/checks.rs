@@ -34,7 +34,7 @@ type Damage = fn(&mut Record);
 fn what_is_named_is_there() {
     let cases: [(&str, Damage); 36] = [
         ("address space: no such object", |record| {
-            record.spaces[0].mappings[0].object = 7
+            record.spaces[0].mappings[0].object = 99
         }),
         ("pages: no such address space", |record| {
             record.runs.insert(
@@ -206,7 +206,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 40] = [
+    let of_a_program: [fn(&mut Record); 45] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -247,6 +247,11 @@ fn files_go_on_without_a_program() {
         |record| record.socket_filters = sample::x86().socket_filters,
         |record| record.terminals = sample::x86().terminals,
         |record| record.pseudo_terminals = sample::x86().pseudo_terminals,
+        |record| record.ipc = sample::x86().ipc,
+        |record| record.segments = sample::x86().segments,
+        |record| record.semaphore_sets = sample::x86().semaphore_sets,
+        |record| record.message_queues = sample::x86().message_queues,
+        |record| record.semaphore_undos = sample::x86().semaphore_undos,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -556,14 +561,14 @@ fn pid_namespaces_are_not_too_deep() {
             }
             let all = (0..count).map(|at| {
                 let mut own = Namespace {
-                    number: 6 + at,
+                    number: 7 + at,
                     inode: u64::from(1 + at),
                     ..model.clone()
                 };
                 if let Kind::Numbers(numbers) = &mut own.kind {
                     numbers.parent = match at {
                         0 => INITIAL,
-                        at => 5 + at,
+                        at => 6 + at,
                     };
                 }
                 own
@@ -859,8 +864,8 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.watches.clear();
             record.heard.clear();
             record.tcp_connections.clear();
-            let of_pipes = Holder::pipe(0).kind;
-            record.waiting.retain(|at| at.holder.kind == of_pipes);
+            let stay = [Holder::pipe(0).kind, Holder::messages(0).kind];
+            record.waiting.retain(|at| stay.contains(&at.holder.kind));
             record.unread.clear();
             record.terminals.truncate(1);
             record.pseudo_terminals.clear();
@@ -871,6 +876,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.log_readers.clear();
             record.group_openings.clear();
             record.mapped_files.clear();
+            record.segments.clear();
             record.spaces[1]
                 .mappings
                 .retain(|mapping| !mapping.is_shared);
@@ -2035,7 +2041,7 @@ fn requests_wait_for_what_is_there() {
             own(record).space = 3
         }),
         ("requests of io_setup: no such object", |record| {
-            own(record).ring = 7
+            own(record).ring = 99
         }),
         (
             "requests of io_setup: an object that is no ring",
@@ -2071,9 +2077,9 @@ fn requests_wait_for_what_is_there() {
         }),
         ("requests of io_setup: two at one address", |record| {
             let mut ring = record.objects[5].clone();
-            ring.number = 7;
+            ring.number = 8;
             record.objects.push(ring);
-            let owner = Owner::Object(7);
+            let owner = Owner::Object(8);
             let runs = record.runs[6].runs.iter().cloned();
             let runs = runs.map(|run| Run {
                 frame: run.frame + 1,
@@ -2082,7 +2088,7 @@ fn requests_wait_for_what_is_there() {
             let runs = runs.collect();
             record.runs.push(Runs { owner, runs });
             let mut other = own(record).clone();
-            other.ring = 7;
+            other.ring = 8;
             record.requests.push(other);
         }),
         ("object: a ring that is not whole", |record| {
@@ -2272,7 +2278,8 @@ fn who_is_in_a_control_group_names_one() {
     }
     // Everybody is in the root if there are no others.
     let alone = after(|record| {
-        record.namespaces.pop();
+        let is_other = |own: &Namespace| !matches!(own.kind, Kind::Groups(_));
+        record.namespaces.retain(is_other);
         record.views[1].groups = INITIAL;
         record.group_openings[0].namespace = INITIAL;
         for own in &mut record.kernel_filesystems {
@@ -2485,7 +2492,7 @@ fn a_section_has_room_for_so_many_payers() {
 fn a_mapped_file_is_open_at_its_place() {
     let cases: [(&str, Damage); 10] = [
         ("mapped file: no such object", |record| {
-            record.mapped_files[0].object = 7
+            record.mapped_files[0].object = 99
         }),
         ("mapped file: an object of no file", |record| {
             record.mapped_files[0].object = 4
@@ -2971,7 +2978,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 34] = [
+    let cases: [(&str, Damage); 35] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -3034,6 +3041,7 @@ fn user_namespaces_fit_together() {
         ("view: no such namespace", |record| {
             record.views[0].mounts = 1
         }),
+        ("view: no such namespace", |record| record.views[1].ipc = 2),
         ("view: numbers out of order", |record| {
             record.views[1].number = 1
         }),
@@ -3698,4 +3706,103 @@ fn line(record: &mut Record, terminal: u32) -> &mut Line {
         _ => None,
     });
     found.unwrap()
+}
+
+#[test]
+fn an_object_of_ipc_is_in_one_table() {
+    let cases: [(&str, Damage); 27] = [
+        ("IPC tables: numbers out of order", |record| {
+            record.ipc.swap(0, 1)
+        }),
+        ("IPC tables: no such namespace", |record| {
+            record.ipc[1].namespace = 2
+        }),
+        ("namespace: an IPC namespace without its tables", |record| {
+            record.ipc.truncate(1)
+        }),
+        ("IPC tables: a table that gives no such ids", |record| {
+            record.ipc[0].segments.place = 0x8001
+        }),
+        ("IPC tables: a table that gives no such ids", |record| {
+            record.ipc[0].sets.last = Some(0x8000)
+        }),
+        ("IPC tables: a table that gives no such ids", |record| {
+            record.ipc[1].queues.sequence = 0x1_0000
+        }),
+        ("IPC tables: a table that gives no such ids", |record| {
+            record.ipc[1].queues.requested = Some(1 << 31)
+        }),
+        ("shared memory segment: no such IPC namespace", |record| {
+            record.segments[1].granted.namespace = 2
+        }),
+        ("shared memory segment: no such id", |record| {
+            record.segments[1].granted.id = -1
+        }),
+        ("shared memory segment: no such permissions", |record| {
+            record.segments[1].granted.mode = 0o4600
+        }),
+        ("shared memory segment: a file with a name", |record| {
+            record.segments[1].file = Place { mount: 4, file: 7 }
+        }),
+        ("shared memory segment: no such size", |record| {
+            record.segments[1].size = 0
+        }),
+        (
+            "shared memory segment: one that is gone with who had it",
+            |record| record.segments[1].granted.mode |= 0o1000,
+        ),
+        ("address space: no such segment", |record| {
+            record.segments.remove(0);
+        }),
+        ("address space: a segment that it does not show", |record| {
+            let log = &mut record.spaces[1].mappings[5];
+            log.name = Name::Segment(1);
+        }),
+        ("semaphore set: no such permissions", |record| {
+            record.semaphore_sets[0].granted.mode = 0o1600
+        }),
+        ("semaphore set: a place that is taken twice", |record| {
+            record.semaphore_sets[2].granted.id = 0x8001
+        }),
+        ("semaphore set: a key that is there twice", |record| {
+            record.semaphore_sets[2].granted.key = 5
+        }),
+        ("semaphore set: no such number of semaphores", |record| {
+            record.semaphore_sets[1].semaphores.clear()
+        }),
+        ("semaphore set: a value that no semaphore has", |record| {
+            record.semaphore_sets[1].semaphores[0].value = 32768
+        }),
+        ("message queue: no such kind of message", |record| {
+            record.message_queues[0].letters[1].kind = 0
+        }),
+        ("waiting bytes: a part out of place", |record| {
+            record.message_queues[0].letters[1].len = 1
+        }),
+        ("semaphore undo: numbers out of order", |record| {
+            record.semaphore_undos[1].set = 1
+        }),
+        ("semaphore undo: no such set", |record| {
+            record.semaphore_undos[1].set = 4
+        }),
+        ("semaphore undo: what no thread takes back", |record| {
+            record.semaphore_undos[1].owner = 8
+        }),
+        ("semaphore undo: threads of another namespace", |record| {
+            record.semaphore_undos[0].set = 2
+        }),
+        ("semaphore undo: changes out of order", |record| {
+            record.semaphore_undos[0].changes.swap(0, 1)
+        }),
+    ];
+    for (why, change) in cases {
+        assert_eq!(after(change), why);
+    }
+    for change in [(3, 1), (1, 0), (1, 32768), (1, -32769)] {
+        let changed = after(|record| {
+            let (semaphore, by) = change;
+            record.semaphore_undos[0].changes = vec![Change { semaphore, by }];
+        });
+        assert_eq!(changed, "semaphore undo: a change that no semaphore has");
+    }
 }

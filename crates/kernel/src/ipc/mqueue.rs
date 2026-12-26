@@ -120,6 +120,18 @@ impl Queues {
         })
     }
 
+    /// `msg_max`, `msgsize_max`, `msg_default`, `msgsize_default` and
+    /// `queues_max`.
+    pub(super) fn limits(&self) -> [&Limit; 5] {
+        [
+            &self.most_messages,
+            &self.most_size,
+            &self.messages,
+            &self.size,
+            &self.count,
+        ]
+    }
+
     /// One that lost its name counts for as long as it is open.
     pub fn is_empty(&self) -> bool {
         self.existing.load(Ordering::Relaxed) == 0

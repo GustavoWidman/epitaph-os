@@ -26,6 +26,7 @@ mod files;
 mod filters;
 mod groups;
 mod interfaces;
+mod ipc;
 mod keys;
 mod links;
 mod log;
@@ -115,6 +116,7 @@ impl Record {
         seccomp::check(self)?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         keys::check(self)?;
+        ipc::check(self)?;
         self.check_timers()?;
         self.check_serials()?;
         self.check_interests()?;
@@ -133,6 +135,11 @@ impl Record {
             && self.limits.is_empty()
             && self.namespaces.is_empty()
             && self.views.is_empty()
+            && self.ipc.is_empty()
+            && self.segments.is_empty()
+            && self.semaphore_sets.is_empty()
+            && self.message_queues.is_empty()
+            && self.semaphore_undos.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()

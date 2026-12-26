@@ -92,6 +92,7 @@ pub fn add(record: &mut Record) {
     });
     let mut writer = Writer::new(&mut record.waiting, Holder::tun(1));
     writer.add(b"a frame of tap0, and the next one").unwrap();
+    record.sort_waiting();
     let node = record.files.iter().find_map(|file| match &file.to {
         To::Node(node) => Some(node.clone()),
         _ => None,

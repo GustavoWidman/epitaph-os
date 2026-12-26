@@ -93,6 +93,13 @@ pub struct Costs {
     pub number: u64,
     /// What a thread sees the system through.
     pub view: u64,
+    /// The tables of an IPC namespace, and an object of System V in one of them.
+    pub ipc: u64,
+    pub ipc_object: u64,
+    /// One of the semaphores of a set, and room for what one owner has it take
+    /// back.
+    pub semaphore: u64,
+    pub semaphore_undo: u64,
     /// A pseudo-terminal, without what is typed there and what it says.
     pub terminal: u64,
     /// A line that was typed there, without its bytes.
@@ -395,7 +402,7 @@ impl Record {
         });
         let numbers = self.namespaces.iter().map(|own| match &own.kind {
             Kind::Numbers(numbers) => numbers.all.len(),
-            Kind::Names(_) | Kind::Mounts | Kind::Groups(_) => 0,
+            Kind::Names(_) | Kind::Mounts | Kind::Groups(_) | Kind::Ipc => 0,
         });
         let typed = self.terminals.iter().map(|own| match &own.input {
             Typed::Lines(own) => {
@@ -410,6 +417,7 @@ impl Record {
         });
         let said = self.pseudo_terminals.iter().map(|own| own.output.0.len());
         let in_terminals = typed.chain(said).sum::<usize>() as u64;
+        let in_ipc = self.bytes_for_ipc(costs);
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
@@ -446,6 +454,7 @@ impl Record {
             + self.namespaces.len() as u64 * costs.namespace
             + numbers.sum::<usize>() as u64 * costs.number
             + self.views.len() as u64 * costs.view
+            + in_ipc
             + self.pseudo_terminals.len() as u64 * costs.terminal
             + lines.sum::<usize>() as u64 * costs.line
             + (unread.sum::<u64>() + in_terminals) * costs.byte
@@ -502,6 +511,31 @@ impl Record {
             + self.bpf_programs.len() as u64 * costs.bpf_program
             + instructions.sum::<usize>() as u64 * costs.bpf_instruction
             + self.group_programs.len() as u64 * costs.bpf_programs
+    }
+
+    /// Of the objects of System V, but for the files that have shared memory.
+    fn bytes_for_ipc(&self, costs: &Costs) -> u64 {
+        let objects = self.segments.len() + self.semaphore_sets.len() + self.message_queues.len();
+        let sets = || self.semaphore_sets.iter();
+        let semaphores = sets().map(|set| set.semaphores.len());
+        // Each owner has room for all semaphores of a set.
+        let undos = self.semaphore_undos.iter().map(|undo| {
+            let set = self
+                .semaphore_sets
+                .binary_search_by_key(&undo.set, |set| set.number);
+            costs.ipc_object
+                + set.map_or(0, |at| self.semaphore_sets[at].semaphores.len()) as u64
+                    * costs.semaphore_undo
+        });
+        let queues = self
+            .message_queues
+            .iter()
+            .map(|queue| queue.letters.len() as u64 * costs.message + queue.waiting() * costs.byte);
+        self.ipc.len() as u64 * costs.ipc
+            + objects as u64 * costs.ipc_object
+            + semaphores.sum::<usize>() as u64 * costs.semaphore
+            + undos.sum::<u64>()
+            + queues.sum::<u64>()
     }
 
     /// Whether `owner` is memory without a file. The objects are in the order
@@ -589,6 +623,10 @@ impl Costs {
             extent: 0,
             namespace: 0,
             number: 0,
+            ipc: 0,
+            ipc_object: 0,
+            semaphore: 0,
+            semaphore_undo: 0,
             view: 0,
             terminal: 0,
             line: 0,
@@ -676,6 +714,7 @@ mod tests {
         for own in &mut record.pseudo_terminals {
             own.output.0.clear();
         }
+        record.message_queues.clear();
         record
     }
 
@@ -694,8 +733,8 @@ mod tests {
             count(|costs| costs.mapping = 1),
             lens(&mut record.spaces.iter().map(|space| space.mappings.len()))
         );
-        // Two are mapped.
-        let files = record.files.len() as u64 + 2;
+        // Three are mapped.
+        let files = record.files.len() as u64 + 3;
         assert_eq!(count(|costs| costs.file = 1), files);
         let locks = lens(&mut record.locks.iter().map(|own| own.locks.len()));
         assert_eq!(count(|costs| costs.lock = 1), locks);
@@ -729,8 +768,19 @@ mod tests {
         assert_eq!(lines, 2 * 2);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
-        assert_eq!(count(|costs| costs.namespace = 1), 5);
+        assert_eq!(count(|costs| costs.namespace = 1), 6);
         assert_eq!(count(|costs| costs.number = 1), 3);
+        assert_eq!(count(|costs| costs.ipc = 1), 2);
+        // Two segments, three sets, and what somebody takes back in two.
+        assert_eq!(count(|costs| costs.ipc_object = 1), 7);
+        assert_eq!(count(|costs| costs.semaphore = 1), 5);
+        assert_eq!(count(|costs| costs.semaphore_undo = 1), 4);
+        let mut queued = record.clone();
+        queued.message_queues = crate::tests::sample::x86().message_queues;
+        assert_eq!(more(&queued), 8);
+        let messages = |costs: &mut Costs| (costs.ipc_object, costs.message) = (1, 10);
+        let of_queues = queued.bytes_to_go_on(&Costs::of(messages)) - count(messages);
+        assert_eq!(of_queues, 2 + 3 * 10);
         assert_eq!(count(|costs| costs.view = 1), 2);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);

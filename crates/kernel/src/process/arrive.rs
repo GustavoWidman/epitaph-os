@@ -50,10 +50,10 @@ use crate::{
     eventfd,
     fs::{nameless, places},
     inet::{icmp, netfilter, tcp, udp},
-    ipc::sem::Undo,
+    ipc::{self, sem::Undo},
     kexec::memory::list_of,
     mm::{
-        user::arrive::{self, Copied, Own},
+        user::arrive::{self, Copied, Own, Shows},
         VirtAddr, PAGE_SIZE,
     },
     namespace::{self, Net},
@@ -317,9 +317,11 @@ pub fn all(
         |left| thread::credentials(left, &users).map(Arc::new),
     )
     .map_err(of("credentials"))?;
+    let ipc = ipc::record::Arrived::of(record, |number| views.ipc(number), |at| among.path(at));
+    let ipc = ipc.map_err(of("objects of System V"))?;
     let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
     let mut making = Making::default();
-    let memory = memory(record, &mapped, &users, among, own, &mut making);
+    let memory = memory(record, &mapped, &ipc, &users, among, own, &mut making);
     let (spaces, objects, contexts) = memory.map_err(of("address space"))?;
     let handlers = Numbered::of(
         &record.handlers,
@@ -374,6 +376,13 @@ pub fn all(
     };
     let threads = threads(record, &processes, &mut parts, &mut making).map_err(of("thread"))?;
     drop(making);
+    for left in &record.semaphore_undos {
+        let undo = parts.undos.get(&left.owner);
+        let undo = undo.ok_or(wrong("what no thread takes back"));
+        let done = undo.and_then(|undo| ipc.take_back(left, undo));
+        done.map_err(of(parts::SemaphoreUndo::NAME))?;
+        sched::reschedule_if_needed();
+    }
     let timed = timers(record, &processes, &threads);
     if timed.is_err() {
         // One on the CPU time of its own process would keep that.
@@ -417,6 +426,7 @@ fn wrong(what: &'static str) -> Why {
 fn memory(
     record: &Record,
     mapped: &files::Mapped,
+    ipc: &ipc::record::Arrived,
     users: &UserNamespaces,
     among: &mut places::Arrived,
     own: Own<'_>,
@@ -444,9 +454,13 @@ fn memory(
         groups.entry(process.space).or_insert(process.control_group);
     }
     let mut contexts = BTreeMap::new();
+    let shown = Shows {
+        objects: &objects,
+        segments: &|number| ipc.attach(number),
+    };
     let make = |space: &parts::Space| {
         making.is_for(groups.get(&space.number).copied().unwrap_or(0));
-        let made = arrive::space(record, space, &objects, &mut find, own).map_err(why)?;
+        let made = arrive::space(record, space, shown, &mut find, own).map_err(why)?;
         let mm = Mm::new(made, users.get(space.user_namespace)?);
         let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
         let core = core.ok_or(wrong("no such choice of who may see it"))?;

@@ -26,6 +26,7 @@ use super::{
     Sharing, Traits, Vma, VmaName,
 };
 use crate::{
+    ipc::shm::Attachment,
     kexec::{
         kept::has_frames,
         memory::{list_of, make_room},
@@ -183,6 +184,23 @@ impl Objects {
     }
 }
 
+/// What the mappings of a record show.
+#[derive(Clone, Copy)]
+pub struct Shows<'a> {
+    pub objects: &'a Objects,
+    /// Attaches the segment of `shmget` with a number.
+    pub segments: &'a dyn Fn(u32) -> Result<Attachment, Errno>,
+}
+
+impl<'a> Shows<'a> {
+    /// These, and no segment.
+    #[cfg(feature = "ktest")]
+    pub fn only(objects: &'a Objects) -> Self {
+        let segments = &|_| Err(Errno::EINVAL);
+        Self { objects, segments }
+    }
+}
+
 /// `opened` has the files that mappings [keep open](parts::MappedFile).
 pub fn objects(
     record: &Record,
@@ -276,7 +294,7 @@ impl Drop for Copied {
 pub fn space(
     record: &Record,
     space: &Space,
-    objects: &Objects,
+    shown: Shows<'_>,
     find: Find<'_>,
     own: Own<'_>,
 ) -> Result<AddressSpace, Errno> {
@@ -285,7 +303,7 @@ pub fn space(
         made.image.exe = Some(find(place)?.run()?);
     }
     for mapping in &space.mappings {
-        made.insert(mapping_of(mapping, objects)?);
+        made.insert(mapping_of(mapping, shown)?);
     }
     for run in record.runs_of(Owner::Space(space.number)).flatten() {
         made.map_run(run, own)?;
@@ -293,7 +311,7 @@ pub fn space(
     Ok(made)
 }
 
-fn mapping_of(mapping: &Mapping, objects: &Objects) -> Result<Vma, Errno> {
+fn mapping_of(mapping: &Mapping, shown: Shows<'_>) -> Result<Vma, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Mapping {
         start,
@@ -308,7 +326,7 @@ fn mapping_of(mapping: &Mapping, objects: &Objects) -> Result<Vma, Errno> {
     let protection = Protection::from_prot(ProtFlags(protection.0));
     let object = match *object {
         0 => None,
-        number => Some(objects.get(number)?),
+        number => Some(shown.objects.get(number)?),
     };
     if let Some(object) = object
         .as_ref()
@@ -339,6 +357,7 @@ fn mapping_of(mapping: &Mapping, objects: &Objects) -> Result<Vma, Errno> {
             Name::Vdso => VmaName::Vdso,
             Name::Vvar => VmaName::Vvar,
             Name::Path(path) => VmaName::Path(path.0[..].into()),
+            Name::Segment(number) => VmaName::Segment((shown.segments)(*number)?),
         },
     })
 }

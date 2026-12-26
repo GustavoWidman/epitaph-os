@@ -13,6 +13,7 @@ use vfs::MountNs;
 use super::{of, Made, Numbered, UserNamespaces};
 use crate::{
     fs::places,
+    ipc,
     namespace::{CgroupNs, Namespace, Namespaces},
 };
 
@@ -48,9 +49,10 @@ impl Views {
                 mounts,
                 processes,
                 groups,
+                ipc,
             } = left;
             let mut view = (*first).clone();
-            for number in [names, mounts, processes, groups] {
+            for number in [names, mounts, processes, groups, ipc] {
                 if *number == INITIAL {
                     continue;
                 }
@@ -59,6 +61,7 @@ impl Views {
                     Namespace::Mount(mounts) => view.mounts = mounts,
                     Namespace::Pid(pids) => view.pids = pids,
                     Namespace::Cgroup(groups) => view.cgroup = groups,
+                    Namespace::Ipc(ipc) => view.ipc = ipc,
                     _ => return Err(Why::Value("a namespace that no thread has")),
                 }
             }
@@ -98,6 +101,17 @@ impl Views {
         }
     }
 
+    /// The one whose objects of System V have this number for it.
+    pub fn ipc(&self, number: u32) -> Made<Arc<ipc::Namespace>> {
+        if number == INITIAL {
+            return Ok(self.first.ipc.clone());
+        }
+        match self.each.get(number)? {
+            Namespace::Ipc(own) => Ok(own),
+            _ => Err(Why::Value("objects of no IPC namespace")),
+        }
+    }
+
     pub fn get(&self, number: u32) -> Made<Arc<Namespaces>> {
         self.all.get(number)
     }
@@ -112,5 +126,6 @@ fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
         Kind::Mounts => Namespace::Mount(among.with_number(left.number)?),
         Kind::Numbers(_) => Namespace::Pid(among.pids(left.number)?),
         Kind::Groups(_) => Namespace::Cgroup(among.groups(left.number)?),
+        Kind::Ipc => Namespace::Ipc(among.ipc(left.number)?),
     })
 }

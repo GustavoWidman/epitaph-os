@@ -159,6 +159,7 @@ pub fn add(record: &mut Record) {
     }
     let mut writer = Writer::new(&mut record.waiting, Holder::udp(1));
     writer.add(b"firstit").unwrap();
+    record.sort_waiting();
 }
 
 /// Takes the datagrams, frames and messages of netlink out of all sockets.

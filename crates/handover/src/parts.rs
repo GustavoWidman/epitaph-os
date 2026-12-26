@@ -41,6 +41,7 @@ mod autofs;
 mod bpf;
 mod files;
 mod groups;
+mod ipc;
 mod keys;
 mod log;
 mod mounts;
@@ -55,6 +56,7 @@ pub use autofs::*;
 pub use bpf::*;
 pub use files::*;
 pub use groups::*;
+pub use ipc::*;
 pub use keys::*;
 pub use log::*;
 pub use mounts::*;
@@ -103,8 +105,8 @@ sections! {
     101 BpfProgram "BPF program" version 1,
     102 GroupPrograms "BPF programs of a control group" version 1,
     104 UserNamespace "user namespace" version 1,
-    116 Namespace "namespace" version 3,
-    117 View "view" version 3,
+    116 Namespace "namespace" version 4,
+    117 View "view" version 4,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 2,
@@ -112,6 +114,10 @@ sections! {
     39 NamedFile "named file" version 3,
     40 Mount "mount" version 4,
     41 NextNumbers "next numbers" version 2,
+    112 Ipc "IPC tables" version 1,
+    113 Segment "shared memory segment" version 1,
+    114 SemaphoreSet "semaphore set" version 1,
+    115 MessageQueue "message queue" version 1,
     64 Network "network" version 2,
     71 Interfaces "interfaces" version 1,
     65 Interface "interface" version 1,
@@ -124,7 +130,7 @@ sections! {
     68 RouteRule "rule for routes" version 1,
     69 Neighbor "neighbor" version 1,
     3 Object "object" version 4,
-    4 Space "address space" version 4,
+    4 Space "address space" version 5,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
     6 Terminal "terminal" version 2,
@@ -170,6 +176,7 @@ sections! {
     10 Thread "thread" version 6,
     108 Key "key" version 2,
     109 Keyrings "keyrings" version 2,
+    119 SemaphoreUndo "semaphore undo" version 1,
     23 ProcessTimer "timer" version 1,
     28 Gone "something that is gone" version 4,
     29 Interests "interests" version 1,
@@ -1421,6 +1428,8 @@ choices! {
         3 => Vdso,
         4 => Vvar,
         5 => Path(Bytes),
+        /// The [`Segment`] with this number.
+        6 => Segment(u32),
     }
 
     pub enum Owner {

@@ -8,6 +8,7 @@
 pub mod mqueue;
 pub mod msg;
 pub mod proc;
+pub mod record;
 pub mod sem;
 pub mod shm;
 
@@ -15,7 +16,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Errno;
-use cred::{Cred, NsKind};
+use cred::{Cred, NsKind, UserNs};
+use handover::parts;
 use spin::Once;
 use vfs::{Path, Vfs};
 
@@ -54,6 +56,12 @@ impl Namespace {
     /// That of the calling thread.
     pub fn current() -> Arc<Namespace> {
         current().thread().namespaces().ipc.clone()
+    }
+
+    /// The one that the last kernel `left`, which belongs to `owner` and has no
+    /// objects yet.
+    pub fn arrived(left: &parts::Namespace, owner: UserNs) -> Arc<Namespace> {
+        Namespace::with_origin(Origin::arrived(NsKind::Ipc, left, owner))
     }
 
     fn with_origin(origin: Origin) -> Arc<Namespace> {

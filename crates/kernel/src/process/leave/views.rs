@@ -18,14 +18,16 @@ use crate::{
         nsfs::{self, NsFile},
         places::Places,
     },
+    ipc,
     kexec::{
         memory::{list_of, make_room, push},
         programs::refused,
     },
     namespace::{CgroupNs, Namespace, Namespaces, PidNs, UtsNs},
     pidfd::Target,
-    process::{Group, Pid, Thread},
+    process::{Group, Mm, Pid, Thread},
     procfs::ProcFs,
+    sched::reschedule_if_needed,
 };
 
 pub struct Views {
@@ -41,17 +43,22 @@ pub struct Views {
     pids: Vec<PidNs>,
     /// The same as of the names. Their numbers come after those of the PIDs.
     groups: Shared<CgroupNs>,
+    /// Those of System V, unless nobody can find them any more.
+    first_ipc: Option<Arc<ipc::Namespace>>,
+    /// But for the first one. Their numbers come after those of the groups.
+    ipcs: Shared<ipc::Namespace>,
     /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
 
 impl Views {
-    /// Those of `everybody` and of what they `named`, and the ones whose files
-    /// are among `files` or mounted, in the namespace `first` or in one of
-    /// these.
+    /// Those of `everybody` and of what they `named`, the ones whose files are
+    /// among `files` or mounted, in the namespace `first` or in one of these,
+    /// and those that have segments which `spaces` map.
     pub fn of(
         everybody: &Everybody,
         files: &Shared<OpenFile>,
+        spaces: &[Arc<Mm>],
         named: &[Target],
         first: &MountNs,
     ) -> Result<Self, Errno> {
@@ -120,6 +127,17 @@ impl Views {
         let groups = Shared::of(groups.filter(|own| !own.is_initial()))?;
         let first_names = names().find(|uts| uts.origin.is_initial());
         let names = Shared::of(names().filter(|uts| !uts.origin.is_initial()))?;
+        let of_kept = kept.iter().filter_map(|own| match own {
+            Namespace::Ipc(own) => Some(own.clone()),
+            _ => None,
+        });
+        let of_threads = all.list().iter().map(|own| own.ipc.clone());
+        let mut found = shown_by(spaces)?;
+        for ipc in of_threads.chain(of_kept) {
+            push(&mut found, ipc)?;
+        }
+        let first_ipc = found.iter().find(|ipc| ipc.origin.is_initial()).cloned();
+        let ipcs = Shared::of(found.into_iter().filter(|ipc| !ipc.origin.is_initial()))?;
         Ok(Self {
             all,
             first_names,
@@ -127,6 +145,8 @@ impl Views {
             mounts,
             pids,
             groups,
+            first_ipc,
+            ipcs,
             kept,
         })
     }
@@ -139,6 +159,25 @@ impl Views {
 
     fn trees(&self) -> impl Iterator<Item = (u32, &Arc<MountNs>)> {
         (self.names.len() as u32 + 1..).zip(&self.mounts)
+    }
+
+    /// Those with objects of System V, in the order of their numbers.
+    pub fn ipcs(&self) -> impl Iterator<Item = (u32, &Arc<ipc::Namespace>)> {
+        let first = self.first_ipc.iter().map(|ipc| (INITIAL, ipc));
+        first.chain(self.new_ipcs())
+    }
+
+    fn new_ipcs(&self) -> impl Iterator<Item = (u32, &Arc<ipc::Namespace>)> {
+        let before = self.before_ipcs();
+        let all = self.ipcs.all();
+        all.map(move |(number, ipc)| (before + number, ipc))
+    }
+
+    fn number_of_ipc(&self, own: &Arc<ipc::Namespace>) -> Result<u32, Errno> {
+        if own.origin.is_initial() {
+            return Ok(INITIAL);
+        }
+        Ok(self.before_ipcs() + self.ipcs.number_of(own)?)
     }
 
     fn number_of_names(&self, own: &Arc<UtsNs>) -> Result<u32, Errno> {
@@ -180,6 +219,11 @@ impl Views {
     /// The last number that is not of control groups.
     fn before_groups(&self) -> u32 {
         (self.names.len() + self.mounts.len() + self.pids.len()) as u32
+    }
+
+    /// The last number that is not of System V.
+    fn before_ipcs(&self) -> u32 {
+        self.before_groups() + self.groups.len() as u32
     }
 
     /// Whether nobody but the namespaces here names others from one of `all`
@@ -252,6 +296,7 @@ impl Views {
             Namespace::Mount(own) => self.number_of_tree(own),
             Namespace::Pid(own) => self.number_of_pids(own),
             Namespace::Cgroup(own) => self.number_of_groups(own),
+            Namespace::Ipc(own) => self.number_of_ipc(own),
             other if other.is_initial() => Ok(INITIAL),
             other => Err(refused(&format_args!(
                 "a file of a new {} namespace",
@@ -270,7 +315,7 @@ impl Views {
         for own in &self.kept {
             self.number_in_file(own, users)?;
         }
-        let mut namespaces = list_of(self.before_groups() as usize + self.groups.len())?;
+        let mut namespaces = list_of(self.before_ipcs() as usize + self.ipcs.len())?;
         for (number, uts) in self.names.all() {
             let origin = &uts.origin;
             let namespace = parts::Namespace {
@@ -317,6 +362,17 @@ impl Views {
             };
             push(&mut namespaces, namespace)?;
         }
+        for (number, ipc) in self.new_ipcs() {
+            let origin = &ipc.origin;
+            let namespace = parts::Namespace {
+                number,
+                inode: origin.inode,
+                owner: users.number_of(&origin.owner)?,
+                maker: origin.maker(),
+                kind: Kind::Ipc,
+            };
+            push(&mut namespaces, namespace)?;
+        }
         let mut views = list_of(self.all.len())?;
         for (number, own) in self.all.all() {
             // Without `..`, as whoever adds a field has to see to it here.
@@ -325,8 +381,8 @@ impl Views {
                 mounts,
                 pids,
                 cgroup,
+                ipc,
                 // The survey found that they are the first ones.
-                ipc: _,
                 net: _,
                 time: _,
                 time_for_children: _,
@@ -337,6 +393,7 @@ impl Views {
                 mounts: self.number_of_tree(mounts)?,
                 processes: self.number_of_pids(pids)?,
                 groups: self.number_of_groups(cgroup)?,
+                ipc: self.number_of_ipc(ipc)?,
             };
             push(&mut views, view)?;
         }
@@ -403,4 +460,17 @@ fn of_mounts(own: &Namespace) -> Option<Arc<MountNs>> {
 /// Whether the machine did not start with it.
 fn is_later(mounts: &Arc<MountNs>) -> bool {
     !mounts.is_initial()
+}
+
+/// Those whose segments `spaces` map, some of them more than once.
+fn shown_by(spaces: &[Arc<Mm>]) -> Result<Vec<Arc<ipc::Namespace>>, Errno> {
+    let mut all: Vec<Arc<ipc::Namespace>> = Vec::new();
+    for mm in spaces {
+        mm.with(|space| {
+            let mut shown = ipc::record::shown_in(space);
+            shown.try_for_each(|ipc| push(&mut all, ipc.clone()))
+        })?;
+        reschedule_if_needed();
+    }
+    Ok(all)
 }

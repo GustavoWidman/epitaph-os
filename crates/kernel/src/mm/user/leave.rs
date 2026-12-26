@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     fs::places::Places,
+    ipc::record::Segments,
     kexec::{
         kept::{Kept, Page},
         memory::{bytes_of, list_of, make_room, push},
@@ -46,6 +47,7 @@ const IN_TABLE: usize = (TABLE_SPAN / PAGE) as usize;
 pub struct Objects<'a> {
     known: Vec<Known>,
     files: &'a Shared<OpenFile>,
+    segments: Segments,
 }
 
 struct Known {
@@ -75,9 +77,12 @@ struct Way {
 }
 
 impl<'a> Objects<'a> {
-    fn new(files: &'a Shared<OpenFile>) -> Self {
-        let known = Vec::new();
-        Self { known, files }
+    fn new((files, segments): (&'a Shared<OpenFile>, Segments)) -> Self {
+        Self {
+            known: Vec::new(),
+            files,
+            segments,
+        }
     }
 
     fn way(&self, object: &dyn MemoryObject, sharing: Sharing) -> Way {
@@ -135,15 +140,16 @@ pub fn kept_open(spaces: &[Arc<Mm>]) -> Result<Vec<Arc<OpenFile>>, Errno> {
 }
 
 /// Adds to `record` what the mappings of all `spaces` show, and keeps the pages
-/// of those that are no files. It has the open `files` by then.
+/// of those that are no files. It has the open files and the segments of
+/// `shmget` by then, which are `known` by these numbers.
 pub fn objects<'a>(
     spaces: &[Arc<Mm>],
-    files: &'a Shared<OpenFile>,
+    known: (&'a Shared<OpenFile>, Segments),
     places: &mut Places<'_>,
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<Objects<'a>, Errno> {
-    let mut objects = Objects::new(files);
+    let mut objects = Objects::new(known);
     for (object, sharing) in mapped(spaces)? {
         let object = &*object;
         if objects.number_of(object, sharing).is_some() {
@@ -522,7 +528,7 @@ fn mapping(vma: &Vma, objects: &Objects<'_>) -> Result<Mapping, Errno> {
         VmaName::Vdso => Name::Vdso,
         VmaName::Vvar => Name::Vvar,
         VmaName::Path(path) => Name::Path(bytes_of(path)?),
-        VmaName::Segment(_) => return Err(refused(&"a mapping of shmget")),
+        VmaName::Segment(attached) => Name::Segment(objects.segments.number_of(attached)?),
     };
     Ok(Mapping {
         start: start.as_u64(),

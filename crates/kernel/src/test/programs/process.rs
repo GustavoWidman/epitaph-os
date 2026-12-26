@@ -26,8 +26,8 @@ use handover::{
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
-    by_use, copy_of, datagrams, each_request_fails, leaves_alone, machine, name_at, of_programs,
-    packets, page, pages_in, room, sockets, Before, Next, Program,
+    by_use, copy_of, datagrams, each_request_fails, ipc, leaves_alone, machine, name_at,
+    of_programs, packets, page, pages_in, room, sockets, Before, Next, Program,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
@@ -1043,6 +1043,19 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             again.views == record.views,
             "threads that see something else",
         ),
+        (again.ipc == record.ipc, "other tables of System V"),
+        (
+            again.semaphore_sets == record.semaphore_sets,
+            "other semaphores",
+        ),
+        (
+            again.semaphore_undos == record.semaphore_undos,
+            "others that take something back",
+        ),
+        (
+            again.message_queues == record.message_queues,
+            "other queues of messages",
+        ),
         (again.handlers == record.handlers, "other handlers"),
         (again.places == record.places, "other places"),
         (again.mounts == record.mounts, "other mounts"),
@@ -1301,11 +1314,12 @@ fn add_family(record: &mut Record) -> TestResult {
 }
 
 /// Has all be in a user namespace within another one, and the last view have names
-/// that belong to the outer one and a tree of mounts of the inner one. Files lead
+/// that belong to the outer one, and a tree of mounts and objects of System V of
+/// the inner one. Files lead
 /// to some of them, and one to a tree that nobody sees otherwise.
 fn add_namespaces(record: &mut Record) {
     let first = record.machine.next_namespace;
-    record.machine.next_namespace += 5;
+    record.machine.next_namespace += 6;
     let extent = Extent {
         inside: 0,
         outside: 100_000,
@@ -1349,6 +1363,7 @@ fn add_namespaces(record: &mut Record) {
         (1, 1, Kind::Names(names)),
         (2, 3, Kind::Mounts),
         (2, 4, Kind::Mounts),
+        (2, 5, Kind::Ipc),
     ];
     let namespaces = (1..)
         .zip(kinds)
@@ -1366,7 +1381,9 @@ fn add_namespaces(record: &mut Record) {
         mounts: 2,
         processes: INITIAL,
         groups: INITIAL,
+        ipc: 4,
     });
+    ipc::add(record, 4);
     add_tree(record, 2);
     add_tree(record, 3);
     let files = [
@@ -1374,6 +1391,8 @@ fn add_namespaces(record: &mut Record) {
         (CloneFlags::CLONE_NEWUTS, INITIAL),
         (CloneFlags::CLONE_NEWUSER, 1),
         (CloneFlags::CLONE_NEWNS, 3),
+        (CloneFlags::CLONE_NEWIPC, 4),
+        (CloneFlags::CLONE_NEWIPC, INITIAL),
         (CloneFlags::CLONE_NEWNET, INITIAL),
     ];
     for (kind, namespace) in files {

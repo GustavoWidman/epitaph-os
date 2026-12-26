@@ -39,7 +39,10 @@ use crate::{
         places::{Filesystems, Places},
     },
     inet::tcp,
-    ipc::sem::Undo,
+    ipc::{
+        record::{self as ipc_record, Segments},
+        sem::Undo,
+    },
     kexec::{
         kept::Kept,
         memory::{gather, list_of, make_room, push},
@@ -160,6 +163,8 @@ struct Numbers {
     priorities: Shared<AtomicU16>,
     undos: Shared<Undo>,
     limits: seccomp::record::Leaving,
+    /// Those of `shmget`.
+    segments: Segments,
     /// The signals of timers.
     sent: Sent,
 }
@@ -186,13 +191,15 @@ impl Numbers {
         };
         let behind = files::Behind::of(&files, sockets, &all.processes)?;
         let named = behind.named(&files)?;
-        let views = Views::of(all, &files, &named, places.first())?;
+        let views = Views::of(all, &files, spaces.list(), &named, places.first())?;
         views.check_numbers(all)?;
         views.check_groups(&record.control_groups)?;
         if let Some(names) = &views.first_names {
             name(&mut record.machine, names);
         }
         views.add_trees(places)?;
+        let undos = Shared::of(threads().filter_map(Thread::live_undo))?;
+        let segments = ipc_record::add(views.ipcs(), &undos, places, record)?;
         let numbers = files::Numbers {
             files: &files,
             tables: &tables,
@@ -217,7 +224,8 @@ impl Numbers {
             priorities: Shared::of(
                 threads().filter_map(|thread| thread.io_context.get().cloned()),
             )?,
-            undos: Shared::of(threads().filter_map(Thread::live_undo))?,
+            undos,
+            segments,
             limits: seccomp::record::Leaving::of(threads())?,
             sent,
         })
@@ -298,8 +306,9 @@ pub fn programs(
     })
 }
 
-/// The memory of programs, and their open files, which a record has.
-pub type Added = (Vec<Arc<Mm>>, Shared<OpenFile>);
+/// The memory of programs, their open files and the segments of `shmget`, which
+/// a record has.
+pub type Added = (Vec<Arc<Mm>>, Shared<OpenFile>, Segments);
 
 /// Adds `mounts` to `record`, which has the filesystems on disks, then what
 /// `add` finds, then the memory that it returns, and the files of all that.
@@ -312,9 +321,10 @@ pub fn with_files(
     let mut know = |filesystem: &_, is_internal| filesystems.know(filesystem, is_internal);
     let mut places = Places::of(mounts, &mut know)?;
     let mut namespaces = UserNamespaces::default();
-    let (spaces, files) = add(&mut places, &mut namespaces, &mut record)?;
+    let (spaces, files, segments) = add(&mut places, &mut namespaces, &mut record)?;
     let mut kept = Kept::default();
-    let shown = show(&spaces, &files, &mut places, &mut record, &mut kept)?;
+    let known = (&files, segments);
+    let shown = show(&spaces, known, &mut places, &mut record, &mut kept)?;
     let held = places.finish(mounts, &mut record, &mut namespaces)?;
     let mut mounters = Vec::new();
     filesystems.leave(held, &mut record, &mut kept, &mut |cred, record| {
@@ -350,12 +360,13 @@ fn with_credentials(
 #[inline(never)]
 fn show<'a>(
     spaces: &[Arc<Mm>],
-    files: &'a Shared<OpenFile>,
+    known: (&'a Shared<OpenFile>, Segments),
     places: &mut Places<'_>,
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<Shown<'a>, Errno> {
-    let shown = Shown::by(spaces, files, places, record, kept)?;
+    let files = known.0;
+    let shown = Shown::by(spaces, known, places, record, kept)?;
     let ring = |ring: &_| shown.objects.ring(ring);
     aio::record::leave(spaces, files, ring, record)?;
     Ok(shown)
@@ -380,7 +391,13 @@ fn add(
     drop(processes);
     // What names a process may have given it its serial number just before.
     record.machine.next_serial = NEXT_SERIAL.load(Ordering::Relaxed);
-    Ok((numbers.spaces.into_all(), numbers.files))
+    let Numbers {
+        spaces,
+        files,
+        segments,
+        ..
+    } = numbers;
+    Ok((spaces.into_all(), files, segments))
 }
 
 /// Adds the processes and threads of `all`, and what they share.
@@ -499,11 +516,11 @@ struct Shown<'a> {
 }
 
 impl<'a> Shown<'a> {
-    /// Adds what `spaces` show to `record`, which has their open `files`, and
-    /// its pages to `kept`.
+    /// Adds what `spaces` show to `record`, which has their open files and the
+    /// segments that they are `known` by, and its pages to `kept`.
     fn by(
         spaces: &[Arc<Mm>],
-        files: &'a Shared<OpenFile>,
+        known: (&'a Shared<OpenFile>, Segments),
         places: &mut Places<'_>,
         record: &mut Record,
         kept: &mut Kept,
@@ -516,7 +533,7 @@ impl<'a> Shown<'a> {
                 file.map(|file| places.place(&file)).transpose()?,
             )?;
         }
-        let objects = user::leave::objects(spaces, files, places, record, kept)?;
+        let objects = user::leave::objects(spaces, known, places, record, kept)?;
         Ok(Self { objects, programs })
     }
 }

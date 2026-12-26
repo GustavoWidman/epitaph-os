@@ -66,6 +66,7 @@ fields! {
         /// below that.
         pub processes: u32,
         pub groups: u32,
+        pub ipc: u32,
     }
 
     /// A file of `/proc/<pid>/ns`, which keeps its namespace.
@@ -128,5 +129,7 @@ choices! {
         /// One of `CLONE_NEWCGROUP`, by the control group that is the root in
         /// there.
         4 => Groups(u64),
+        /// One of `CLONE_NEWIPC`, which has an [`super::Ipc`].
+        5 => Ipc,
     }
 }

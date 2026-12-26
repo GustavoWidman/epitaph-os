@@ -5,6 +5,7 @@ mod bpf;
 mod datagrams;
 mod files;
 mod filter;
+mod ipc;
 mod network;
 mod opened;
 mod packets;
@@ -44,6 +45,7 @@ use super::{
 use crate::{
     dev,
     fs::{memory, places},
+    ipc::record::Segments,
     kexec::{
         kept::Kept,
         memory::{buffer_of, scarce, Memory, Supply},
@@ -55,7 +57,7 @@ use crate::{
         left::Left,
         paging,
         user::{
-            arrive::{self, Copied},
+            arrive::{self, Copied, Shows},
             AddressSpace, Advice, Backing, FileObject, Placement, Protection, SharedAnonymous,
             Sharing, VmaName,
         },
@@ -159,6 +161,10 @@ pub(super) const TESTS: &[Test] = &[
         "readers_of_the_log_come_back",
         reading::readers_of_the_log_come_back,
     ),
+    (
+        "objects_of_system_v_come_back",
+        ipc::objects_of_system_v_come_back,
+    ),
     ("watches_come_back", watches::watches_come_back),
     ("a_card_is_known_again", network::a_card_is_known_again),
     (
@@ -193,7 +199,9 @@ fn holding() -> Result<Holding, Errno> {
 /// it does not share.
 fn left(spaces: Vec<Arc<Mm>>, vfs: &Vfs) -> Result<Holding, Errno> {
     let files = Shared::of(iter::empty())?;
-    left_by::with_files(machine(), vfs.mounts(), |_, _, _| Ok((spaces, files)))
+    left_by::with_files(machine(), vfs.mounts(), |_, _, _| {
+        Ok((spaces, files, Segments::default()))
+    })
 }
 
 /// None of its files is open.
@@ -651,7 +659,9 @@ fn no_secret_stays_behind() -> TestResult {
         });
         let files = Shared::of(iter::empty())?;
         let spaces = vec![program.mm.clone()];
-        left_by::with_files(record, program.vfs.mounts(), |_, _, _| Ok((spaces, files)))
+        left_by::with_files(record, program.vfs.mounts(), |_, _, _| {
+            Ok((spaces, files, Segments::default()))
+        })
     };
     check(
         !is_somewhere(),
@@ -785,7 +795,7 @@ fn memory_comes_back() -> TestResult {
     let objects = arrive::objects(&left_over, &nothing_open, &mut find, &mut own)
         .map_err(|_| "no objects")?;
     let space = &record.spaces[0];
-    let space = arrive::space(record, space, &objects, &mut find, &mut own);
+    let space = arrive::space(record, space, Shows::only(&objects), &mut find, &mut own);
     let mm = Mm::new(space.map_err(|_| "no address space")?, UserNs::INITIAL);
     drop((find, objects));
     let resident = |mm: &Mm| mm.with(|space| space.resident());
@@ -878,7 +888,7 @@ fn shared_memory_comes_back() -> TestResult {
         .map_err(|_| "no objects")?;
     let mut made = Vec::new();
     for space in &record.spaces {
-        let space = arrive::space(record, space, &objects, &mut find, &mut own);
+        let space = arrive::space(record, space, Shows::only(&objects), &mut find, &mut own);
         let space = space.map_err(|_| "no address space")?;
         made.push(Mm::new(space, UserNs::INITIAL));
     }
