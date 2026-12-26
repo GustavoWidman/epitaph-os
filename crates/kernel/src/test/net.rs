@@ -698,8 +698,12 @@ fn stays_full_meanwhile(
 }
 
 /// While the network is quiet nothing comes to a socket, and nobody sees
-/// another interface. What was sent meanwhile comes later.
+/// another interface. What was sent meanwhile comes right after it, and not with
+/// the next timeout.
 fn quiet_lets_nothing_pass() -> TestResult {
+    /// A segment goes out again after 0.2, 0.4, 0.8, 1.6 and 3.2 s.
+    const QUIET: Duration = Duration::from_millis(1700);
+    const SOON: Duration = Duration::from_secs(1);
     let new = || {
         TcpSocket::opened(
             Family::V4,
@@ -728,14 +732,17 @@ fn quiet_lets_nothing_pass() -> TestResult {
     let quiet = Quiet::begin()?;
     check(shown() == before, "`lo` looks like another")?;
     check(send() == Ok(100), "the connection took no data")?;
-    sched::sleep(Duration::from_millis(5));
+    sched::sleep(QUIET);
     check(is_under_way(), "a segment came through")?;
     drop(quiet);
+    let from = time::now();
     check(shown() == before, "`lo` is another after it")?;
     let came = comes_soon(|| client.queued(inet::Held::Sent) == Ok(0));
+    let took = time::now().saturating_duration_since(from);
     client.release();
     listener.release();
-    check(came, "the segment never came")
+    check(came, "the segment never came")?;
+    check(took < SOON, "the segment came with a timeout")
 }
 
 /// The network is quiet once nobody works with an earlier configuration, of
