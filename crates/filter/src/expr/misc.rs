@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use abi::Errno;
 use net::{hash::Secret, netlink::AttributeWriter};
 
-use super::{need_length, Build, Expression};
+use super::{need_length, Build, Expression, Keeps};
 use crate::{
     context::Context,
     data::{Reg, Registers, Verdict},
@@ -121,6 +121,14 @@ impl Expression for Hash {
         "hash"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Number(self.chosen.into())
+    }
+
+    fn resume(&mut self, number: u64) {
+        self.chosen = number as u32;
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         if let Some((reg, _)) = self.from {
             out.be32(Self::SOURCE, reg.raw());
@@ -196,6 +204,14 @@ impl Numgen {
 impl Expression for Numgen {
     fn name(&self) -> &'static str {
         "numgen"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Number(self.last.load(Relaxed).into())
+    }
+
+    fn resume(&mut self, number: u64) {
+        self.last = AtomicU32::new(number as u32);
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
@@ -274,6 +290,10 @@ impl Log {
 impl Expression for Log {
     fn name(&self) -> &'static str {
         "log"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

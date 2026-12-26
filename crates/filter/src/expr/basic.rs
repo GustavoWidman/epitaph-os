@@ -3,7 +3,7 @@
 use abi::Errno;
 use net::netlink::AttributeWriter;
 
-use super::{need_length, need_value, Build, Expression, Op, Use};
+use super::{need_length, need_value, Build, Expression, Keeps, Op, Use};
 use crate::{
     context::Context,
     data::{write_value, Data, Reg, Registers, Value, Verdict},
@@ -41,6 +41,10 @@ impl Immediate {
 impl Expression for Immediate {
     fn name(&self) -> &'static str {
         "immediate"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, table: &Table, _: bool) {
@@ -177,6 +181,10 @@ impl Expression for Cmp {
         "cmp"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be32(Self::REGISTER, self.reg.raw());
         out.be32(Self::RELATION, self.relation as u32);
@@ -244,6 +252,10 @@ impl Range {
 impl Expression for Range {
     fn name(&self) -> &'static str {
         "range"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
@@ -362,6 +374,10 @@ impl Expression for Bitwise {
         "bitwise"
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
+    }
+
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         out.be32(Self::SOURCE, self.from.raw());
         out.be32(Self::DESTINATION, self.to.raw());
@@ -474,6 +490,10 @@ impl ByteOrder {
 impl Expression for ByteOrder {
     fn name(&self) -> &'static str {
         "byteorder"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

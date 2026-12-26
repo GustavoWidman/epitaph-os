@@ -390,3 +390,56 @@ pub fn request(asker: &Asker, message: &Message) -> Result<Answer> {
     });
     Ok(Answer::Reply(writer.into_bytes()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{state::Bucket, Keeps};
+
+    /// One with a struct of zeros.
+    fn some(known: &'static Known, &(revision, size): &(u32, usize)) -> Info {
+        Info {
+            known,
+            revision,
+            bytes: alloc::vec![0; size].into(),
+            shown: size,
+        }
+    }
+
+    /// Whoever adds one decides what it keeps, as no record has it otherwise.
+    #[test]
+    fn a_record_knows_every_extension() {
+        let bucket = Bucket::default;
+        let of_ip = matches::KNOWN.iter().map(|known| (known, false));
+        let of_ip = of_ip.chain(targets::KNOWN.iter().map(|known| (known, true)));
+        let mut unknown = alloc::vec::Vec::new();
+        for (known, target) in of_ip {
+            for revision in known.revisions {
+                let info = some(known, revision);
+                let keeps = match (known.name, target) {
+                    // They have types of their own.
+                    ("recent" | "set", false) | ("SET", true) => continue,
+                    (_, true) => targets::Target { info, v6: false }.keeps(),
+                    (_, false) => matches::Match::of(info).keeps(),
+                };
+                if keeps == Keeps::Unknown {
+                    unknown.push(known.name);
+                }
+            }
+        }
+        let of_bridges = [bridge::MATCHES, bridge::TARGETS, bridge::ARP];
+        for known in of_bridges.into_iter().flatten() {
+            let info = some(known, &known.revisions[0]);
+            let rule = bridge::Rule {
+                info,
+                target: false,
+                bucket: bucket(),
+            };
+            if rule.keeps() == Keeps::Unknown {
+                unknown.push(known.name);
+            }
+        }
+        // It counts connections.
+        assert_eq!(unknown, ["connlimit"]);
+    }
+}

@@ -3,7 +3,7 @@
 use abi::Errno;
 use net::{netlink::AttributeWriter, wire::protocol};
 
-use super::{Build, Expression};
+use super::{Build, Expression, Keeps};
 use crate::{
     context::{find_extension, fix, Context},
     data::{Reg, Registers, Value, Verdict, MOST_DATA},
@@ -197,6 +197,10 @@ fn option(options: &[u8], wanted: u8) -> Option<(usize, usize)> {
 impl Expression for Exthdr {
     fn name(&self) -> &'static str {
         "exthdr"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

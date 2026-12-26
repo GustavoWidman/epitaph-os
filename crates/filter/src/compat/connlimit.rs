@@ -11,7 +11,7 @@ use crate::{
     conntrack::{Conn, List},
     context::Context,
     data::{Registers, Verdict},
-    expr::{need, Build, Expression, Place},
+    expr::{need, Build, Expression, Keeps, Place},
     ipset::Charge,
     lock::Lock,
     recent::Key,
@@ -152,6 +152,14 @@ impl Rule {
 impl Expression for Rule {
     fn name(&self) -> &'static str {
         "match"
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.known.name
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Unknown
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

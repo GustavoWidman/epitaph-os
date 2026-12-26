@@ -6,7 +6,7 @@ use super::{Fields, Info};
 use crate::{
     context::Context,
     data::{Registers, Verdict},
-    expr::{Build, Expression, Place},
+    expr::{Build, Expression, Keeps, Place},
     ipset::{flag, Options, Selector, INVERTED},
     ruleset::Table,
     wire::Result,
@@ -120,6 +120,14 @@ impl Expression for Rule {
         } else {
             "target"
         }
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.known.name
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {
         self.info.write(out);

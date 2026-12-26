@@ -19,7 +19,7 @@ use crate::{
     conntrack::{status, tuple},
     context::{family, Context, Id, Origin, Query, State},
     data::{Registers, Verdict},
-    expr::{need, packet_type, route, state::Bucket, Build, Expression, Place},
+    expr::{need, packet_type, route, state::Bucket, Build, Expression, Keeps, Place},
     ruleset::Table,
     wire::Result,
 };
@@ -153,12 +153,15 @@ impl Match {
         if !fits {
             return Err(Errno::EINVAL.into());
         }
-        let count = AtomicU32::new(fields.u32(12));
-        Ok(Match {
-            info,
+        Ok(Match::of(info))
+    }
+
+    pub(super) fn of(info: Info) -> Match {
+        Match {
             bucket: Bucket::default(),
-            count,
-        })
+            count: AtomicU32::new(info.fields().u32(12)),
+            info,
+        }
     }
 
     /// Whether the packet is one of those it is for, or nothing when that
@@ -672,6 +675,28 @@ fn udp(fields: &Fields, context: &Context) -> Option<bool> {
 impl Expression for Match {
     fn name(&self) -> &'static str {
         "match"
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.known.name
+    }
+
+    fn keeps(&self) -> Keeps {
+        match self.info.known.name {
+            "limit" => self.bucket.keeps(),
+            "statistic" => Keeps::Number(self.count.load(Relaxed).into()),
+            "addrtype" | "comment" | "connmark" | "conntrack" | "dscp" | "icmp" | "icmp6"
+            | "iprange" | "length" | "mac" | "mark" | "multiport" | "owner" | "physdev"
+            | "pkttype" | "rpfilter" | "state" | "tcp" | "tos" | "udp" => Keeps::Nothing,
+            _ => Keeps::Unknown,
+        }
+    }
+
+    fn resume(&mut self, number: u64) {
+        match self.info.known.name {
+            "limit" => self.bucket.resume(number),
+            _ => self.count = AtomicU32::new(number as u32),
+        }
     }
 
     fn write(&self, out: &mut AttributeWriter, _: &Table, _: bool) {

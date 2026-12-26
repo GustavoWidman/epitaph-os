@@ -6,7 +6,7 @@ use core::sync::atomic::AtomicU64;
 use abi::Errno;
 use net::netlink::AttributeWriter;
 
-use super::{Build, Expression, Op, Place, Use};
+use super::{Build, Expression, Keeps, Op, Place, Use};
 use crate::{
     context::Context,
     data::{Data, Reg, Registers, Verdict},
@@ -113,6 +113,10 @@ impl Lookup {
 impl Expression for Lookup {
     fn name(&self) -> &'static str {
         "lookup"
+    }
+
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
 
     fn write(&self, out: &mut AttributeWriter, table: &Table, _: bool) {
@@ -248,6 +252,38 @@ impl Dynset {
         })
     }
 
+    fn describe(
+        &self,
+        out: &mut AttributeWriter,
+        table: &Table,
+        timeout: Option<u64>,
+        reset: bool,
+    ) {
+        out.be32(Self::KEY, self.key.raw());
+        if let Some((reg, _)) = self.data {
+            out.be32(Self::DATA, reg.raw());
+        }
+        out.be32(Self::OPERATION, self.operation);
+        if let Some(set) = table.set(self.set) {
+            out.string(Self::SET, &set.name);
+        }
+        if let Some(timeout) = timeout {
+            out.be64(Self::TIMEOUT, timeout);
+        }
+        if self.own {
+            if let [one] = &self.expressions[..] {
+                super::write(&**one, out, Self::EXPRESSION, table, reset);
+            } else {
+                out.nested(Self::EXPRESSIONS, |out| {
+                    for one in &self.expressions {
+                        super::write(&**one, out, 1, table, reset);
+                    }
+                });
+            }
+        }
+        out.be32(Self::FLAGS, u32::from(self.inverted));
+    }
+
     fn make(&self, registers: &Registers, now: net::Instant, timeout: u64) -> Arc<Element> {
         let element = Element {
             data: self
@@ -278,28 +314,23 @@ impl Expression for Dynset {
         "dynset"
     }
 
+    /// What it gives to elements starts anew in each.
+    fn keeps(&self) -> Keeps {
+        let is_known = |one: &Arc<dyn Expression>| !matches!(one.keeps(), Keeps::Unknown);
+        match self.expressions.iter().all(is_known) {
+            true => Keeps::Nothing,
+            false => Keeps::Unknown,
+        }
+    }
+
     fn write(&self, out: &mut AttributeWriter, table: &Table, reset: bool) {
-        out.be32(Self::KEY, self.key.raw());
-        if let Some((reg, _)) = self.data {
-            out.be32(Self::DATA, reg.raw());
-        }
-        out.be32(Self::OPERATION, self.operation);
-        if let Some(set) = table.set(self.set) {
-            out.string(Self::SET, &set.name);
-        }
-        out.be64(Self::TIMEOUT, self.timeout.unwrap_or(0));
-        if self.own {
-            if let [one] = &self.expressions[..] {
-                super::write(&**one, out, Self::EXPRESSION, table, reset);
-            } else {
-                out.nested(Self::EXPRESSIONS, |out| {
-                    for one in &self.expressions {
-                        super::write(&**one, out, 1, table, reset);
-                    }
-                });
-            }
-        }
-        out.be32(Self::FLAGS, u32::from(self.inverted));
+        let timeout = self.timeout.unwrap_or(0);
+        self.describe(out, table, Some(timeout), reset);
+    }
+
+    /// A set without timeouts takes none, not even zero.
+    fn record(&self, out: &mut AttributeWriter, table: &Table) {
+        self.describe(out, table, self.timeout, false);
     }
 
     fn run(&self, registers: &mut Registers, context: &mut Context, table: &Table) -> Verdict {
