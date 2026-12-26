@@ -1393,6 +1393,52 @@ fn a_late_reply_about_an_old_loss_hides_no_new_one() {
     machine.check_opens();
 }
 
+/// A file is had back for nobody, as who had it open is done with it, and
+/// somebody opens it meanwhile. The server takes it away and says so before the
+/// client hears of either.
+#[test]
+fn what_is_had_back_for_nobody_is_not_trusted_after_a_loss() {
+    let mut machine = Machine::ready(8);
+    let lost = machine.open(1, b'a', share::READ);
+    machine.server.revoke();
+    let wish = |owner, file| Wish::Open {
+        owner,
+        file,
+        access: share::READ,
+    };
+    let later = |machine: &mut Machine| machine.now += SECOND / 1000;
+    later(&mut machine);
+    machine.open_unheard(2, b'b');
+    assert!(machine.hear());
+    while !machine.server.revoked.is_empty() {
+        later(&mut machine);
+        machine.poll();
+        assert!(machine.serve() && machine.hear());
+    }
+    later(&mut machine);
+    // Opens it again.
+    machine.poll();
+    assert_eq!(machine.requests.len(), 1);
+    machine.client.close(lost, share::READ);
+    machine.ask(wish(2, b'c')).unwrap();
+    assert!(machine.serve_at(1) && machine.hear());
+    later(&mut machine);
+    machine.ask(wish(1, b'a')).unwrap();
+    assert!(machine.serve() && machine.serve());
+    machine.server.revoke();
+    assert_eq!(machine.server.revoked.len(), 1);
+    later(&mut machine);
+    machine.open_unheard(3, b'd');
+    // The loss, then the last to open it, then the first.
+    for reply in [2, 1, 0] {
+        assert!(machine.hear_at(reply));
+        later(&mut machine);
+    }
+    machine.drain();
+    machine.make_it_say();
+    machine.check_opens();
+}
+
 /// The server goes on to say that something is lost of which the client does
 /// not know. It is looked for once in a while.
 #[test]
