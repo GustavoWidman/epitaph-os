@@ -20,3 +20,12 @@ COMMIT
 -A OUTPUT -o lo -m owner --uid-owner 0 -j ACCEPT
 -A other -m length --length 0:300 -j RETURN
 COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -p tcp -m tcp --dport 8001 -j REDIRECT --to-ports 8000
+-A OUTPUT -d 10.8.0.11/32 -p tcp -m multiport --dports 7007,7008 -j DNAT --to-destination 10.7.0.2:7
+-A POSTROUTING -d 10.8.0.12/32 -j MASQUERADE
+COMMIT

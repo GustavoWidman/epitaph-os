@@ -4,7 +4,8 @@
 //! are there gives itself away: by an answer, by passing something on, or by
 //! what its sockets have. The machine sends as well what it must not. Between
 //! all that go connections of either machine, whose segments its rules let in for
-//! nothing but that: others that look like those it has to drop.
+//! nothing but that: others that look like those it has to drop. Some have an end
+//! that the rules translate, and none of their packets may leave without that.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -16,7 +17,7 @@ use net::wire::{icmp, protocol, tcp, tcp::Flags, udp};
 use net::{Bytes, Packet, Payload};
 
 use super::far_end::{answer_arp, answer_ndp, frame_of, write_frame, Machine, Saw};
-use super::far_end::{CALLED, CALLS, ECHO, HOSTS};
+use super::far_end::{BEYOND, CALLED, CALLS, ECHO, HOSTS, LEADS, LED, PASSED};
 
 /// What `userspace/tests/disk/src/filter_stays.rs` has of all this: where the
 /// machine is, and what is behind it, of which nothing may go to the first.
@@ -33,6 +34,12 @@ const BEHIND: [[IpAddr; 2]; 2] = [
         IpAddr::V4(Ipv4Addr::new(10, 8, 0, 10)),
         IpAddr::V6(Ipv6Addr::new(0xfd08, 0, 0, 0, 0, 0, 0, 10)),
     ],
+];
+/// Where nobody is: the machine leads its own connections to there to the first
+/// of the [`HOSTS`] of their family.
+const NOWHERE: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(10, 8, 0, 11)),
+    IpAddr::V6(Ipv6Addr::new(0xfd08, 0, 0, 0, 0, 0, 0, 0x11)),
 ];
 /// The machine takes what comes to this port, by UDP.
 const OPEN: u16 = 7000;
@@ -94,12 +101,19 @@ pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
             flood.heard, flood.passed_on
         ));
     }
+    let through = flood.connections.passed;
+    if through == 0 {
+        let what = "nothing came back over the connections that the machine passes on";
+        flood.wrong.push(what.into());
+    }
     Saw {
         seen: format!(
-            "the far end sent {} packets, heard {} and had {} passed on, and {}",
+            "the far end sent {} packets, heard {} and had {} passed on, got {} KiB back \
+             through the machine, and {}",
             flood.sent,
             flood.heard,
             flood.passed_on,
+            through >> 10,
             flood.connections.seen()
         ),
         wrong: flood.wrong,
@@ -161,12 +175,20 @@ impl Flood {
         match datagram.protocol {
             _ if is_to(BEHIND[0]) => self.wrong(format!("the machine passes on a packet to {to}")),
             _ if is_to(BEHIND[1]) => self.passed_on += 1,
+            _ if is_to(NOWHERE) => {
+                self.wrong(format!("a packet to {to} leaves with that address"));
+            }
+            _ if is_to(BEYOND) && HOSTS.contains(&datagram.src) => {
+                let from = datagram.src;
+                self.wrong(format!("the machine passes on the address {from}"));
+            }
             protocol::TCP => {
                 let (header, _) = datagram.tcp()?;
                 let port = header.src_port;
-                if port == CALLED && header.dst_port != OPEN
-                    || [ECHO, CALLS].contains(&header.dst_port) && port != ANY
-                {
+                let is_called = [CALLED, LEADS].contains(&port) && header.dst_port != OPEN;
+                let is_asked = [ECHO, CALLS, LED, PASSED].contains(&header.dst_port);
+                let comes_back = BEYOND.contains(&datagram.src) && port == ECHO;
+                if is_called || is_asked && port != ANY || comes_back {
                     return self.connections.receive(frame);
                 }
                 self.wrong(format!("the machine answers from port {port} of TCP"));
