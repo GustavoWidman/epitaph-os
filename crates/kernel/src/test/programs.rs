@@ -14,21 +14,29 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{iter, ops::Range};
 
 use abi::{Errno, OpenFlags, AT_FDCWD};
+use buffer::Buffer;
 use cred::UserNs;
 use epitaph_boot::UEFI_MEMORY_TYPE_CONVENTIONAL;
 use handover::{
-    parts::{Contents, MemoryNode, Object, Owner, Place, Run, RunMarks},
+    parts::{Contents, Holder, MemoryNode, Object, Owner, Place, Run, RunMarks},
+    waiting::Writer,
     Record,
 };
 use vfs::{OpenFile, Path, Vfs};
 
-use super::{check, file_map, memory::Memory as Before, process::as_root, Test, TestResult};
+use super::{
+    check, file_map,
+    memory::Memory as Before,
+    net::{comes_soon, Shortage},
+    process::as_root,
+    Test, TestResult,
+};
 use crate::{
     dev,
     fs::{memory, places},
     kexec::{
         kept::Kept,
-        memory::{scarce, Memory, Supply},
+        memory::{buffer_of, scarce, Memory, Supply},
         programs::{pages_to_make, Holding, Programs, Room},
     },
     mm::{
@@ -70,6 +78,10 @@ pub(super) const TESTS: &[Test] = &[
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),
     ("shared_memory_comes_back", shared_memory_comes_back),
+    (
+        "what_waits_takes_the_last_memory",
+        what_waits_takes_the_last_memory,
+    ),
     (
         "files_in_memory_come_back",
         files::files_in_memory_come_back,
@@ -779,4 +791,28 @@ fn shared_memory_comes_back() -> TestResult {
     drop((made, next));
     drop(holding);
     check(owners(&both) == before, "a page has too many owners")
+}
+
+/// The kernel before counts the memory for what waits in the sockets, but not
+/// that which this kernel keeps from packets.
+fn what_waits_takes_the_last_memory() -> TestResult {
+    // The heap has none of these at hand.
+    const LEN: usize = 5 * PAGE_SIZE;
+    let holder = Holder::pipe(1);
+    let mut record = machine();
+    let left = Writer::new(&mut record.waiting, holder.clone()).add(&vec![7; LEN]);
+    left.map_err(|_| "no memory for a record")?;
+    let mut shortage = Shortage::new();
+    let is_short = comes_soon(|| {
+        shortage.take();
+        Buffer::try_new(LEN).is_none()
+    });
+    let bytes = buffer_of(&mut record.waiting_in(&holder), LEN);
+    drop(shortage);
+    check(is_short, "packets have memory still")?;
+    let bytes = bytes.map_err(|_| "no memory for what waits")?;
+    check(
+        bytes.len() == LEN && bytes.iter().all(|byte| *byte == 7),
+        "other bytes come back",
+    )
 }

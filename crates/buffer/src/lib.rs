@@ -386,6 +386,12 @@ impl Buffer {
         }
     }
 
+    /// [`Buffer::new`], or `None` if there is no memory at all. For what cannot
+    /// come a second time, unlike a packet.
+    pub fn new_or_none(capacity: usize) -> Option<Buffer> {
+        Self::of(capacity, alloc)
+    }
+
     /// [`Buffer::new`], or `None` if there is no memory for it but what the
     /// kernel keeps for who cannot go on without.
     pub fn try_new(capacity: usize) -> Option<Buffer> {
