@@ -139,7 +139,7 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
             true
         });
         #[cfg(feature = "ktest")]
-        if !WORK.load(Ordering::Acquire) && buses.iter().all(Bus::is_at_rest) {
+        if buses.is_empty() || !WORK.load(Ordering::Acquire) && buses.iter().all(Bus::is_at_rest) {
             beginning::end();
         }
         if buses.is_empty() {
