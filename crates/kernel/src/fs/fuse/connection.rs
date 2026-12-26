@@ -38,7 +38,7 @@ use cred::{Capability, Cred, UserNs};
 use spin::Once;
 use vfs::{Page, PollEvents, Watcher, WriteErrors, PAGE_SIZE};
 
-use super::{node::Node, poll::Watches, worker, write::Fill, READABLE, WRITABLE};
+use super::{node::Node, poll::Watches, worker, READABLE, WRITABLE};
 use crate::{
     block::BlockFile,
     cgroup::memory,
@@ -46,7 +46,7 @@ use crate::{
         clock::{Clock, Files},
         served::{
             turns::{wait_killably, wait_owing},
-            Served, Span, Unsaved,
+            Fill, Served, Span, Unsaved,
         },
     },
     mm::{self, contents, PhysAddr},
