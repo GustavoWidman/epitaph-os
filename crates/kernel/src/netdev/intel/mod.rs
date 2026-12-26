@@ -103,6 +103,22 @@ struct Net {
 }
 static CARDS: Mutex<Vec<Arc<Net>>> = Mutex::new(Vec::new());
 
+/// Returns once each card has told of its link, or after two seconds, so that a
+/// test which counts free memory has the allocator to itself. QEMU's cards
+/// have theirs half a second after their setup.
+#[cfg(feature = "ktest")]
+pub fn settle() {
+    let deadline = time::now() + Duration::from_secs(2);
+    for net in CARDS.lock().iter() {
+        let has_link = || net.port.get().is_some_and(|port| port.carrier());
+        while !has_link() && time::now() < deadline {
+            sched::sleep(Duration::from_millis(10));
+        }
+        // Its thread has this lock until it has told everybody.
+        drop(net.shutdown.lock());
+    }
+}
+
 /// Stop DMA before firmware or another kernel can take over. Interrupts keep
 /// the queues allocated even if a device fails to acknowledge the drain.
 /// Only another kernel, which uses the same memory, must not start then.
