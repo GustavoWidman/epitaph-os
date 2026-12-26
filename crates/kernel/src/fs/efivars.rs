@@ -11,7 +11,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    any::Any,
     str,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
@@ -23,6 +22,7 @@ use efi::{
     variable::{self, Variable, ATTRIBUTES, BOOT_ACCESS, NON_VOLATILE, RUNTIME_ACCESS},
     Guid, Status,
 };
+use handover::parts::VariableFile;
 use klog::RateLimit;
 use vfs::{
     flags::IMMUTABLE,
@@ -33,7 +33,9 @@ use vfs::{
 
 use super::{attributes::Attributes, next_dev};
 use crate::{
-    firmware, log, process, sched,
+    firmware,
+    kexec::memory::{bytes_of, gather, push},
+    log, process, sched,
     sync::{IrqSpinLock, Mutex},
     time,
 };
@@ -103,28 +105,81 @@ pub fn mount(options: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem>> {
     Ok(variables)
 }
 
-/// The one that the last kernel had mounted with the number `dev`. Without the
-/// firmware's help it has no files.
-pub fn arrived(options: &[u8], dev: Dev) -> Result<Arc<dyn FileSystem>> {
+/// The one that the last kernel had mounted with the number `dev`, with those
+/// `changed` that are still there. Without the firmware's help it has no files.
+pub fn arrived<'a>(
+    options: &[u8],
+    dev: Dev,
+    changed: impl Iterator<Item = &'a VariableFile>,
+) -> Result<Arc<dyn FileSystem>> {
     let variables = Variables::new(dev, Options::parse(options, &Cred::root())?);
     if let Err(why) = variables.find() {
         log!(Error, "efivars: the firmware names no variables: {why:?}");
+    }
+    for left in changed {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let VariableFile {
+            filesystem: _,
+            name,
+            mode,
+            user,
+            group,
+            is_immutable,
+        } = left;
+        if name.0.is_empty() {
+            variables.root.attributes.reset(*mode, *user, *group);
+        } else if let Ok(file) = variables.root.file(&name.0) {
+            file.attributes.reset(*mode, *user, *group);
+            file.is_immutable.store(*is_immutable, Ordering::Relaxed);
+        }
     }
     *MOUNTED.lock() = Arc::downgrade(&variables);
     Ok(variables)
 }
 
-/// Why the next kernel cannot make `filesystem` again, if it cannot.
-pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
-    let variables: &Variables = (filesystem as &dyn Any).downcast_ref()?;
+/// Adds what somebody changed of the one that is mounted to `files`, which has
+/// the number `filesystem` there.
+pub fn leave(filesystem: u32, files: &mut Vec<VariableFile>) -> Result<()> {
+    let variables = MOUNTED.lock().upgrade().ok_or(Errno::EIO)?;
     let Options { uid, gid } = variables.options;
-    let is_new = |file: &File| {
-        file.attributes.are_new(0o644, uid, gid)
-            && file.is_immutable.load(Ordering::Relaxed) != file.variable.is_removable()
-    };
-    let are_new = variables.root.attributes.are_new(0o755, uid, gid)
-        && variables.files.lock().values().all(|file| is_new(file));
-    (!are_new).then_some("efivarfs with other owners, permissions or marks")
+    let directory = &variables.root.attributes;
+    if !directory.are_new(0o755, uid, gid) {
+        push(files, recorded(filesystem, &[], directory, false)?)?;
+    }
+    let mut changed: Vec<Arc<File>> = Vec::new();
+    gather(&mut changed, |take| {
+        let all = variables.files.lock();
+        let changed = all.values().filter(|file| {
+            !file.attributes.are_new(0o644, uid, gid)
+                || file.is_immutable.load(Ordering::Relaxed) == file.variable.is_removable()
+        });
+        changed.for_each(take);
+    })?;
+    changed.sort_unstable_by(|one, next| one.name.cmp(&next.name));
+    for file in &changed {
+        let is_immutable = file.is_immutable.load(Ordering::Relaxed);
+        let file = recorded(filesystem, &file.name, &file.attributes, is_immutable);
+        push(files, file?)?;
+    }
+    Ok(())
+}
+
+fn recorded(
+    filesystem: u32,
+    name: &[u8],
+    attributes: &Attributes,
+    is_immutable: bool,
+) -> Result<VariableFile> {
+    let Metadata { perm, uid, gid, .. } =
+        attributes.metadata(ROOT_INO, FileType::Regular, Dev::default());
+    Ok(VariableFile {
+        filesystem,
+        name: bytes_of(name)?,
+        mode: perm,
+        user: uid,
+        group: gid,
+        is_immutable,
+    })
 }
 
 impl Variables {

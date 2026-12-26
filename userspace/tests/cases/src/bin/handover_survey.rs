@@ -178,11 +178,6 @@ fn look_at_mounts() {
             "configfs with other owners or permissions",
         ),
         (
-            "efivarfs",
-            0o755,
-            "efivarfs with other owners, permissions or marks",
-        ),
-        (
             "mqueue",
             0o1777,
             "a directory of message queues with another owner or mode",
@@ -196,6 +191,12 @@ fn look_at_mounts() {
             sees(place, kind, None);
         });
     }
+
+    with_mount("efivarfs", 0, |place| {
+        in_first(|| mode(place, 0o700));
+        sees(place, "efivarfs", None);
+        in_first(|| mode(place, 0o755));
+    });
 
     let other = "control groups with other owners or attributes";
     with_mount("cgroup2", 0, |place| {
