@@ -603,6 +603,11 @@ fn places() -> impl FnMut() {
     let directory = format!("{disk}/below");
     make(&directory);
     must(fs::write(format!("{directory}/file"), "found"), "a file");
+    let name = text(&directory);
+    // The mount itself, not a copy of it that is in no place.
+    let tree = must(call(Sys::open_tree, [CWD, at(&name), 0]), "open_tree");
+    // SAFETY: the descriptor is nobody else's.
+    let tree = unsafe { File::from_raw_fd(tree as i32) };
     let directory = path(&directory);
     let gone = format!("{memory}/gone");
     must(fs::create_dir(&gone), &gone);
@@ -615,12 +620,14 @@ fn places() -> impl FnMut() {
             let name = text(name);
             call(Sys::openat, [at_.as_raw_fd() as u64, at(&name), 0, 0])
         };
-        let fd = must(open(&directory, "file"), "a file below a place");
-        // SAFETY: the descriptor is nobody else's.
-        let mut file = unsafe { File::from_raw_fd(fd as i32) };
-        let mut found = String::new();
-        must(file.read_to_string(&mut found), "reading");
-        expect(found.as_str(), "found", "a file below a place");
+        for place in [&directory, &tree] {
+            let fd = must(open(place, "file"), "a file below a place");
+            // SAFETY: the descriptor is nobody else's.
+            let mut file = unsafe { File::from_raw_fd(fd as i32) };
+            let mut found = String::new();
+            must(file.read_to_string(&mut found), "reading");
+            expect(found.as_str(), "found", "a file below a place");
+        }
         expect(
             open(&removed, "file"),
             Err(ENOENT),
