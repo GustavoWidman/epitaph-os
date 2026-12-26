@@ -174,6 +174,7 @@ jobs:
             scale: 4
             filters: >-
               --skip boot::store --skip boot::swap
+              --skip boot::cairn --skip boot::pressure
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
               --skip boot::nixos-beside
@@ -193,15 +194,15 @@ jobs:
             root: disk
             kernel: epitaph
             scale: 4
-            suffix: " (nixos-mixed)"
-            filters: nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
+            suffix: " (nixos-mixed, pressure)"
+            filters: nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside boot::pressure
             key: "-nixos-mixed"
           - arch: aarch64
             root: disk
             kernel: epitaph
             scale: 4
-            suffix: " (crash)"
-            filters: crash
+            suffix: " (crash, cairn)"
+            filters: crash boot::cairn
             key: "-crash"
           - arch: aarch64
             root: disk
