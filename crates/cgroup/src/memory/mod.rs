@@ -143,9 +143,12 @@ pub enum Event {
     KillWhole,
 }
 
+/// How many kinds of [`Event`] there are.
+pub const EVENTS: usize = 6;
+
 /// How often each [`Event`] happened.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Events([u64; 6]);
+pub(crate) struct Events(pub(crate) [u64; EVENTS]);
 
 impl Events {
     pub(crate) fn kills(self) -> u64 {
@@ -177,8 +180,8 @@ impl Memory {
     pub(crate) const fn new() -> Memory {
         Memory {
             settings: Settings::DEFAULT,
-            events: Events([0; 6]),
-            local_events: Events([0; 6]),
+            events: Events([0; EVENTS]),
+            local_events: Events([0; EVENTS]),
         }
     }
 }
