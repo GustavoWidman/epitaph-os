@@ -935,6 +935,43 @@ impl Machine {
         self.settle();
     }
 
+    /// Goes on until nothing more happens, for less than a tenth of the time
+    /// until the lease has to be renewed.
+    fn drain(&mut self) {
+        let end = self.now + LEASE * SECOND / 20;
+        while self.now < end {
+            self.now += SECOND / 1000;
+            self.poll();
+            let _ = self.serve() || self.hear();
+        }
+        assert!(self.requests.is_empty() && self.replies.is_empty());
+    }
+
+    /// With the reply to anything the server says whether something is lost.
+    fn make_it_say(&mut self) {
+        let last = Wish::Open {
+            owner: 9,
+            file: 9,
+            access: share::READ,
+        };
+        self.ask(last).unwrap();
+        self.drain();
+    }
+
+    /// The server has taken nothing away that the client does not know of, and
+    /// has open what the client has.
+    fn check_opens(&self) {
+        assert!(self.client.is_ready());
+        assert!(self.server.revoked.is_disjoint(&self.told));
+        for (_, end) in &self.ends {
+            if let End::Opened(open) = end {
+                let state = self.client.state(*open).unwrap();
+                let mut held = self.server.opens.values();
+                assert!(held.any(|held| held.state.latest() == state));
+            }
+        }
+    }
+
     fn ask(&mut self, wish: Wish) -> Result<u32, Begun> {
         let mut compound = Compound::new(Credential::None, 2);
         let mut opening = None;
@@ -1234,6 +1271,61 @@ fn what_is_taken_away_again_is_noticed_at_once() {
         assert!(machine.server.revoked.is_empty());
         assert_eq!(machine.server.renewals, renewals);
     }
+}
+
+/// The server takes away what the client opens just then. The client hears of
+/// the loss before it knows of the open, which is lost as well.
+#[test]
+fn what_is_taken_away_while_it_is_opened_is_noticed_at_once() {
+    let mut machine = Machine::ready(4);
+    machine.open(1, b'a', share::READ);
+    let wish = |owner, file| Wish::Open {
+        owner,
+        file,
+        access: share::READ,
+    };
+    machine.ask(wish(2, b'b')).unwrap();
+    machine.serve();
+    machine.server.revoke();
+    machine.server.revoke();
+    assert!(machine.server.opens.is_empty());
+    machine.now += SECOND / 1000;
+    machine.ask(wish(3, b'c')).unwrap();
+    machine.serve();
+    assert!(machine.hear_at(1) && machine.hear());
+    machine.drain();
+    machine.check_opens();
+}
+
+/// The server takes something away again before the client has heard that it
+/// has all of it back.
+#[test]
+fn what_is_taken_away_while_it_is_had_back_is_noticed_at_once() {
+    let mut machine = Machine::ready(4);
+    machine.open(1, b'a', share::READ);
+    machine.open(2, b'b', share::READ);
+    machine.server.revoke();
+    machine.now += SECOND / 1000;
+    let other = Wish::Open {
+        owner: 3,
+        file: b'c',
+        access: share::READ,
+    };
+    machine.ask(other).unwrap();
+    // Everything is asked about, freed and opened again.
+    for _ in 0..200 {
+        machine.poll();
+        machine.now += SECOND / 1000;
+        if machine.server.revoked.is_empty() && machine.server.opens.len() == 3 {
+            break;
+        }
+        assert!(machine.serve() || machine.hear());
+    }
+    assert!(!machine.client.is_ready());
+    machine.server.revoke();
+    machine.drain();
+    machine.make_it_say();
+    machine.check_opens();
 }
 
 /// The server goes on to say that something is lost of which the client does
@@ -2128,10 +2220,61 @@ fn live_through(seed: u64) {
     assert!(server.client.is_none() || !server.sessions.is_empty());
 }
 
+/// The server takes away what is open at any time, and with the next request
+/// the client notices. It does not have to wait until it renews its lease.
+fn lose_and_notice(seed: u64) {
+    let _seed = Seed(seed);
+    let mut noise = Noise::new(seed + 1);
+    let mut machine = Machine::ready(2 + noise.below(5) as u32);
+    let mut open: Vec<(OpenId, u32)> = Vec::new();
+    for _ in 0..60 {
+        machine.now += SECOND / 100_000;
+        match noise.below(16) {
+            0..=3 => {
+                let wish = Wish::Open {
+                    owner: noise.below(2) as u64,
+                    file: noise.below(3) as u8,
+                    access: 1 + noise.below(3) as u32,
+                };
+                let _ = machine.ask(wish);
+            }
+            4 | 5 if !open.is_empty() => {
+                let (id, access) = open.swap_remove(noise.below(open.len()));
+                machine.client.close(id, access);
+            }
+            6 => machine.server.revoke(),
+            7..=10 => {
+                machine.serve_at(noise.below(machine.requests.len()));
+            }
+            _ => {
+                machine.hear_at(noise.below(machine.replies.len()));
+            }
+        }
+        machine.poll();
+        for (wish, end) in std::mem::take(&mut machine.ends) {
+            if let (Wish::Open { access, .. }, End::Opened(id)) = (wish, end) {
+                open.push((id, access));
+            }
+        }
+    }
+    machine.drain();
+    machine.make_it_say();
+    machine.check_opens();
+}
+
+#[test]
+fn a_loss_is_noticed_at_once() {
+    try_all(lose_and_notice);
+}
+
 /// Other cases with each run. `EPITAPH_NFS_SEED` and `EPITAPH_NFS_CASES` say
 /// which.
 #[test]
 fn whatever_happens_both_sides_agree_in_the_end() {
+    try_all(live_through);
+}
+
+fn try_all(try_one: fn(u64)) {
     let number = |name| Some(std::env::var(name).ok()?.parse::<u64>().expect(name));
     let time = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
     let first = number("EPITAPH_NFS_SEED").unwrap_or(time.as_millis() as u64);
@@ -2140,7 +2283,7 @@ fn whatever_happens_both_sides_agree_in_the_end() {
     std::thread::scope(|scope| {
         for thread in 0..threads.min(cases) {
             let seeds = (first + thread..first + cases).step_by(threads as usize);
-            scope.spawn(move || seeds.for_each(live_through));
+            scope.spawn(move || seeds.for_each(try_one));
         }
     });
 }
