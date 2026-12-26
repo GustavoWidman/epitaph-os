@@ -142,6 +142,10 @@ fn names(beside: &mut Beside) {
     assert_eq!((file.mode() & 0o7777, file.len()), (0o640, 6));
     assert_eq!((file.uid(), file.gid(), file.nlink()), (1000, 100, 2));
     assert_eq!((file.mtime(), file.mtime_nsec()), (1_000_000_000, 0));
+    // Not every client tells it. The time that was set is another one.
+    if let Ok(birth) = file.created() {
+        assert!(birth > must(file.modified(), "mtime"));
+    }
     let number = beside.order("ls -i d/a");
     assert_eq!(
         number.split_whitespace().next(),
