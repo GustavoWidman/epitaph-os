@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Paging, Platform},
+    block::mapper::workers::{self, Shared},
     console, futex, irq, kprintln,
     mm::{
         self, frame,
@@ -48,7 +49,8 @@ use crate::{
     },
     smp,
     sync::{relax, IrqSpinLock, Mutex, Own, SpinLock, SplitLock},
-    time, uaccess,
+    time::{self, wall},
+    uaccess,
 };
 
 /// Threads per CPU that share the counter, and increments by each.
@@ -92,6 +94,8 @@ pub(super) const TESTS: &[Test] = &[
     ("echoes_without_memory", echoes_without_memory),
     ("echoes_of_one_head", echoes_of_one_head),
     ("bells_without_memory", bells_without_memory),
+    ("helpers_without_memory", helpers_without_memory),
+    ("clock_set_without_memory", clock_set_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -851,6 +855,74 @@ fn bells_without_memory() -> TestResult {
         check(called.is_empty(), "one called twice")?;
     }
     Ok(())
+}
+
+/// Requests that are to be encrypted ask for helpers when there is no memory,
+/// and each gets as many as it asked for.
+fn helpers_without_memory() -> TestResult {
+    struct Request {
+        helped: AtomicUsize,
+        place: workers::Place,
+    }
+
+    impl Shared for Request {
+        fn help(self: Arc<Self>) {
+            self.helped.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn place(&self) -> Pin<&workers::Place> {
+            // SAFETY: each is made in an `Arc`, which it never leaves.
+            unsafe { Pin::new_unchecked(&self.place) }
+        }
+    }
+
+    workers::start().map_err(|_| "no thread helps")?;
+    let request = |_| {
+        Arc::new(Request {
+            helped: AtomicUsize::new(0),
+            place: workers::Place::new(),
+        })
+    };
+    let requests: Vec<_> = (0..MANY_WAITERS).map(request).collect();
+    let wanted = |index: usize| index % 4;
+    without_memory(|_| {
+        for (index, request) in requests.iter().enumerate() {
+            workers::ask(request, wanted(index));
+        }
+    })?;
+    let all_helped = |is: fn(&usize, &usize) -> bool| {
+        let mut all = requests.iter().enumerate();
+        all.all(|(index, request)| is(&request.helped.load(Ordering::Acquire), &wanted(index)))
+    };
+    let enough = comes_within(PATIENCE, || {
+        sched::yield_now();
+        all_helped(usize::ge)
+    });
+    check(enough, "a request was not helped")?;
+    check(all_helped(usize::eq), "a request was helped too often")
+}
+
+/// All who have a timer for a time on the wall clock hear once that it was
+/// set, when there is no memory.
+fn clock_set_without_memory() -> TestResult {
+    #[derive(Default)]
+    struct Hears(AtomicUsize);
+
+    impl wall::Watcher for Hears {
+        fn clock_set(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let all: Vec<Arc<Hears>> = (0..MANY_WAITERS).map(|_| Arc::default()).collect();
+    all.iter().for_each(wall::watch);
+    let mut result = Ok(());
+    let taken = without_memory(|_| result = wall::step(1).and_then(|()| wall::step(-1)));
+    all.iter().for_each(|one| wall::unwatch(&**one));
+    taken?;
+    result.map_err(|_| "the clock was not set")?;
+    let heard = |one: &Arc<Hears>| one.0.load(Ordering::Acquire) == 2;
+    check(all.iter().all(heard), "one did not hear of it")
 }
 
 fn move_waiters(word: u64) -> TestResult {
