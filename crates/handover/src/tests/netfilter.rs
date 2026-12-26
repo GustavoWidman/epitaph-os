@@ -36,6 +36,11 @@ pub fn add(record: &mut Record) {
         messages: Bytes(messages.into()),
     };
     record.packet_filter = vec![part(vec![OWNER], b"rules"), part(vec![], b"more")];
+    let part = |connections: &[u8]| TrackedConnections {
+        memory: 1024,
+        connections: Bytes(connections.into()),
+    };
+    record.tracked_connections = vec![part(b"one"), part(b"another")];
 }
 
 fn after(change: impl FnOnce(&mut Record)) -> String {
@@ -50,7 +55,11 @@ fn after(change: impl FnOnce(&mut Record)) -> String {
 #[test]
 fn a_filter_fits_its_owners() {
     let gone = "packet filter: a table of a socket that is not there";
-    let cases: [(&str, Damage); 9] = [
+    let cases: [(&str, Damage); 11] = [
+        ("fits", |record| record.tracked_connections.clear()),
+        ("tracked connections: a part that says nothing", |record| {
+            record.tracked_connections[1].connections.0.clear()
+        }),
         ("fits", |record| record.packet_filter.clear()),
         ("fits", |record| record.packet_filter[0].owners.clear()),
         ("packet filter: one that says nothing", |record| {
@@ -82,5 +91,5 @@ fn a_filter_fits_its_owners() {
 
 #[test]
 fn the_next_kernel_needs_what_the_parts_say() {
-    assert_eq!(sample::x86().bytes_for_packets(), 8192);
+    assert_eq!(sample::x86().bytes_for_packets(), 2 * 4096 + 2 * 1024);
 }

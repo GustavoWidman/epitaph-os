@@ -196,10 +196,12 @@ impl Record {
             + self.neighbors.len() as u64 * costs.neighbor
     }
 
-    /// The bytes that a kernel takes to make the packet filter, over what it
-    /// takes for all that it reads.
+    /// The bytes that a kernel takes to make the packet filter and its
+    /// connections, over what it takes for all that it reads.
     pub fn bytes_for_packets(&self) -> u64 {
-        self.packet_filter.iter().map(|part| part.memory).sum()
+        let rules = self.packet_filter.iter().map(|part| part.memory);
+        let connections = self.tracked_connections.iter().map(|part| part.memory);
+        rules.chain(connections).sum()
     }
 
     /// Of files in memory.
