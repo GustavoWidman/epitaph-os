@@ -17,7 +17,7 @@ use alloc::{
 };
 use core::{
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
@@ -272,7 +272,6 @@ impl Deref for Mounted {
 struct Node {
     shared: Arc<Shared>,
     meta: SpinLock<Metadata>,
-    parent: AtomicU64,
     dir: Option<u32>,
     file: Option<Arc<Mutex<File>>>,
     usage: FileUsage,
@@ -320,7 +319,6 @@ pub fn mount(
     let root = Arc::new(Node {
         shared,
         meta: SpinLock::new(meta),
-        parent: AtomicU64::new(1),
         dir: Some(root),
         file: None,
         usage: FileUsage::default(),
@@ -489,7 +487,6 @@ impl Node {
         let meta = Metadata::kept_by_kernel(slot.ino, kind(entry.is_dir()), 0);
         let node = Arc::new(Node {
             shared: self.shared.clone(),
-            parent: AtomicU64::new(self.metadata().ino),
             dir: file.directory().ok(),
             file: Some(Arc::new(Mutex::new(file))),
             usage: FileUsage::default(),
@@ -746,7 +743,6 @@ impl Inode for Node {
         if let Some(slot) = state.slots.remove(&from.position) {
             if let Some(node) = slot.node.upgrade() {
                 node.file()?.lock().moved(&to);
-                node.parent.store(dest.metadata().ino, Ordering::Relaxed);
             }
             state.slots.insert(to.position, slot);
         }
@@ -758,21 +754,6 @@ impl Inode for Node {
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
         let mut state = self.shared.state.lock();
         let entries = state.fs.list(self.directory()?).map_err(errno)?;
-        for (name, ino, next) in [
-            (b".".as_slice(), self.metadata().ino, 1),
-            (b"..".as_slice(), self.parent.load(Ordering::Relaxed), 2),
-        ] {
-            if cookie < next
-                && !emit(DirEntry {
-                    name,
-                    ino,
-                    next,
-                    file_type: Some(FileType::Directory),
-                })
-            {
-                return Ok(());
-            }
-        }
         for e in entries {
             if e.next > cookie
                 && !emit(DirEntry {
