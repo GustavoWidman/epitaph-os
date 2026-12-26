@@ -68,7 +68,7 @@ use crate::{
         tlb,
     },
     percpu::{self, CpuSet, PerCpu, MAX_CPUS},
-    process::Thread,
+    process::{rest, Thread},
     profile, smp,
     sync::{self, IrqSpinLockGuard},
     time::{self, Instant},
@@ -480,9 +480,10 @@ pub fn is_wanted_back() -> bool {
 }
 
 /// Gives others their turn, and stops while the task has no time to run. The
-/// caller, on its way back to user mode, then looks again whether it may go.
+/// caller, on its way back to user mode, then looks again whether it may go. A
+/// thread that is to rest with all others needs no time for that.
 pub fn before_user_mode() {
-    stop_if_starved(|| false);
+    stop_if_starved(|| current().user().is_some_and(rest::is_due));
     reschedule_if_needed();
 }
 
