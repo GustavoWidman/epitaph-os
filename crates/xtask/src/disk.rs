@@ -232,6 +232,8 @@ pub(crate) fn build_disk(
     // Only tests that choose util-linux should get its mount and umount.
     let tools = crate::nix_store::fetch(target.disk_env())?;
     crate::initramfs::add_store(&mut tree, &tools, "nix/profile/disk")?;
+    let filters = crate::nix_store::fetch(target.filters_env())?;
+    crate::initramfs::add_store(&mut tree, &filters, "nix/profile/filter")?;
     add_fixtures(&mut tree);
     tree.insert(
         format!("fixtures/{CLOSURE_ARCHIVE}"),

@@ -1,0 +1,15 @@
+create hosts hash:ip family inet hashsize 1024 maxelem 65536 timeout 0 counters comment
+add hosts 127.0.0.1 timeout 0 packets 3 bytes 300 comment "this machine"
+add hosts 192.0.2.1 timeout 3000 packets 0 bytes 0
+add hosts 192.0.2.2 timeout 9000 packets 0 bytes 0
+create nets hash:net,port family inet6 hashsize 1024 maxelem 100
+add nets 2001:db8::/32,tcp:80
+add nets 2001:db8:1::/48,udp:53 nomatch
+create ports bitmap:port range 0-1023
+add ports 22
+add ports 80
+create marks hash:net family inet hashsize 1024 maxelem 65536 skbinfo
+add marks 192.0.2.0/24 skbmark 0x7 skbprio 1:10 skbqueue 3
+create some list:set size 8
+add some hosts
+add some marks

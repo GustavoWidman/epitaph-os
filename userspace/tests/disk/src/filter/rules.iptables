@@ -1,0 +1,22 @@
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A INPUT -i lo -p udp -m udp --dport 6003 -j MARK --set-xmark 0x10/0xff
+-A OUTPUT -o lo -p udp -m udp --dport 6004 -j TOS --set-tos 0x10/0x3f
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:other - [0:0]
+[7:700] -A INPUT -i lo -p udp -m udp --dport 6001 -m comment --comment "what comes by lo" -m recent --set --name seen --rsource
+-A INPUT -i lo -p udp -m udp --dport 6002 -m recent --rcheck --seconds 3000 --hitcount 2 --name seen --rsource -j other
+-A INPUT -i lo -p udp -m multiport --dports 6003,6010:6020 -m limit --limit 3/min --limit-burst 4 -j ACCEPT
+-A INPUT -i lo -m statistic --mode nth --every 3 --packet 0 -j other
+-A INPUT -i lo -m set --match-set hosts src -j ACCEPT
+-A OUTPUT -o lo -m owner --uid-owner 0 -j ACCEPT
+-A other -m length --length 0:300 -j RETURN
+COMMIT

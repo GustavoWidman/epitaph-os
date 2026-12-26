@@ -2,7 +2,8 @@
 //! the `net` crate. It echoes what comes over most connections, loses some
 //! segments, and all once it hears nothing any more, as the kernels of the
 //! machine change. It looks at each frame: a reset or word that something is out
-//! of reach tells that a kernel did not know a connection.
+//! of reach tells that a kernel did not know a connection. [`super::flood`] has
+//! another one, which sends what the machine must not take.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
@@ -23,9 +24,9 @@ use net::{gso, ip, Bytes, Instant, Packet};
 
 use crate::disk::splitmix64;
 
-const MAC: Mac = Mac([0x52, 0x55, 0, 0, 0, 2]);
+pub(super) const MAC: Mac = Mac([0x52, 0x55, 0, 0, 0, 2]);
 /// What it is reached at. `userspace/tests/disk/src/far_end.rs` has the same.
-const HOSTS: [IpAddr; 3] = [
+pub(super) const HOSTS: [IpAddr; 3] = [
     IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
     IpAddr::V6(Ipv6Addr::new(0xfd07, 0, 0, 0, 0, 0, 0, 2)),
     IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
@@ -92,8 +93,9 @@ impl FarEnd {
         match saw.wrong.first() {
             None => Ok(saw.seen),
             Some(first) => Err(format!(
-                "{first}, the first of {} at the far end of the cable",
-                saw.wrong.len()
+                "{first}, the first of {} at the far end of the cable; {}",
+                saw.wrong.len(),
+                saw.seen
             )),
         }
     }
@@ -138,13 +140,13 @@ pub(super) fn echo(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
 }
 
 /// Writes `frame` as QEMU reads it.
-fn write_frame(mut cable: &TcpStream, frame: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_frame(mut cable: &TcpStream, frame: &[u8]) -> std::io::Result<()> {
     let length = (frame.len() as u32).to_be_bytes();
     cable.write_all(&[&length, frame].concat())
 }
 
 /// The frame that has `packet` for the machine at `mac`.
-fn frame_of(packet: &Packet, mac: Mac) -> Vec<u8> {
+pub(super) fn frame_of(packet: &Packet, mac: Mac) -> Vec<u8> {
     let bytes = packet.to_wire();
     let kind = match bytes[0] >> 4 {
         4 => ethertype::IPV4,
@@ -154,7 +156,7 @@ fn frame_of(packet: &Packet, mac: Mac) -> Vec<u8> {
 }
 
 /// The answer to who asks by ARP for one of [`HOSTS`].
-fn answer_arp(body: &[u8]) -> net::wire::Result<Option<Vec<u8>>> {
+pub(super) fn answer_arp(body: &[u8]) -> net::wire::Result<Option<Vec<u8>>> {
     let message = arp::Message::parse(body)?;
     let is_own = HOSTS.contains(&message.target_ip.into());
     let is_asked = is_own && message.operation == arp::Operation::Request;
@@ -162,7 +164,7 @@ fn answer_arp(body: &[u8]) -> net::wire::Result<Option<Vec<u8>>> {
 }
 
 /// The answer to who asks for one of [`HOSTS`] by IPv6.
-fn answer_ndp(
+pub(super) fn answer_ndp(
     bytes: &[u8],
     from: Ipv6Addr,
     to: Ipv6Addr,

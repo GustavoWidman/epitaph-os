@@ -845,6 +845,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "groups_stay",
     "interfaces",
     "far_end",
+    "filter_stays",
     "bpf_stays",
 ];
 

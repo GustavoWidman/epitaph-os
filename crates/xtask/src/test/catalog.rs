@@ -1088,7 +1088,8 @@ fn swap_run(variable: &str) -> Option<String> {
 /// The tests of the kexec boot that have a machine of their own: one whose
 /// last kernel must stop, those whose programs go on under each, one whose
 /// disks change, two whose files in memory and mounts go on, one whose
-/// interfaces do, and one whose connections with another machine do.
+/// interfaces do, one whose connections with another machine do, and one whose
+/// packet filter does.
 pub(super) const DAMAGE_TEST: &str = "kexec::damage";
 pub(super) const PROGRAM_TEST: &str = "kexec::program";
 pub(super) const FAMILY_TEST: &str = "kexec::family";
@@ -1106,6 +1107,7 @@ pub(super) const VOLUME_TEST: &str = "kexec::volume";
 pub(super) const GROUPS_TEST: &str = "kexec::groups";
 pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
 pub(super) const FAR_END_TEST: &str = "kexec::far_end";
+pub(super) const FILTER_TEST: &str = "kexec::filter";
 pub(super) const BPF_TEST: &str = "kexec::bpf";
 /// All of them.
 pub(super) const KEXEC_APART: &[&str] = &[
@@ -1126,6 +1128,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     GROUPS_TEST,
     INTERFACES_TEST,
     FAR_END_TEST,
+    FILTER_TEST,
     BPF_TEST,
 ];
 
