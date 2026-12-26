@@ -31,11 +31,12 @@ pub struct Costs {
     pub socket: u64,
     /// A UNIX socket, without its extended attributes and its messages.
     pub unix_socket: u64,
-    /// A message or an attribute, a byte of one, and a file that goes with a
-    /// message.
+    /// A message or an attribute, and a file that goes with a message.
     pub message: u64,
-    pub message_byte: u64,
     pub message_file: u64,
+    /// A byte of a message, a name, an attribute, a link, an access list or a
+    /// text. Those are in blocks of their own, which may have more room.
+    pub byte: u64,
     /// The rest of a socket that has a connection, and one without a socket,
     /// each with its place in the table.
     pub connection: u64,
@@ -89,20 +90,34 @@ impl Record {
     /// The bytes that a kernel takes to make the mounts, and the filesystems in
     /// memory besides the pages that their files have.
     pub fn bytes_for_files(&self, costs: &Costs) -> u64 {
-        let inodes: usize = self.memory_inodes.iter().map(|all| all.inodes.len()).sum();
+        let inodes = self.memory_inodes.iter().flat_map(|all| &all.inodes);
+        let inodes = inodes.map(|inode| {
+            let target = match &inode.node {
+                MemoryNode::Link(target) => target.0.len(),
+                _ => 0,
+            };
+            let bytes = target + inode.access.0.len() + inode.default_access.0.len();
+            costs.inode + bytes as u64 * costs.byte
+        });
         let names = self.memory_names.iter().flat_map(|all| &all.names);
-        let names = names.map(|name| costs.name + name.name.0.len() as u64);
+        // A directory finds each by its name and by its place, and has the name
+        // for both.
+        let names = names.map(|name| costs.name + 2 * name.name.0.len() as u64 * costs.byte);
         let attributes = self.memory_attributes.iter();
         let attributes = attributes.flat_map(|all| &all.attributes).map(|one| {
             let bytes = one.name.0.len() + one.value.0.len();
-            costs.attribute + bytes as u64
+            costs.attribute + bytes as u64 * costs.byte
         });
         let mounts = self.mounts.len() + self.mounted_filesystems.len();
+        let sources = self.mounted_filesystems.iter();
+        let sources = sources.filter_map(|own| own.source.as_ref());
+        let sources = sources.map(|source| source.0.len() as u64 * costs.byte);
         let named = self.named_files.iter();
-        let named = named.map(|file| costs.named_file + file.name.0.len() as u64);
+        let named = named.map(|file| costs.named_file + file.name.0.len() as u64 * costs.byte);
         mounts as u64 * costs.mount
             + named.sum::<u64>()
-            + inodes as u64 * costs.inode
+            + sources.sum::<u64>()
+            + inodes.sum::<u64>()
             + names.sum::<u64>()
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
@@ -194,7 +209,7 @@ impl Record {
         let locked = self.locks.len() + self.leases.len();
         let watches: usize = self.watches.iter().map(|own| own.watches.len()).sum();
         let events = self.heard.iter().flat_map(|own| &own.events);
-        let events = events.map(|event| costs.event + event.name.0.len() as u64);
+        let events = events.map(|event| costs.event + event.name.0.len() as u64 * costs.byte);
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         costs.once
             + self.threads.len() as u64 * costs.thread
@@ -207,7 +222,7 @@ impl Record {
             + self.tcp_sockets.len() as u64 * costs.socket
             + self.unix_sockets.len() as u64 * costs.unix_socket
             + (of_messages.sum::<usize>() + attributes) as u64 * costs.message
-            + of_sockets.sum::<u64>() * costs.message_byte
+            + of_sockets.sum::<u64>() * costs.byte
             + on_their_way as u64 * costs.message_file
             + self.tcp_connections.len() as u64 * costs.connection
             + self.tcp_closed.len() as u64 * costs.closed_connection
@@ -217,7 +232,7 @@ impl Record {
             + interests as u64 * costs.interest
             + watches as u64 * costs.watch
             + events.sum::<u64>()
-            + unread.sum::<u64>()
+            + unread.sum::<u64>() * costs.byte
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
             + signals as u64 * costs.signal
@@ -284,8 +299,8 @@ impl Costs {
             socket: 0,
             unix_socket: 0,
             message: 0,
-            message_byte: 0,
             message_file: 0,
+            byte: 0,
             connection: 0,
             closed_connection: 0,
             sent: 0,
@@ -339,7 +354,7 @@ mod tests {
         assert_eq!(count(&[(0, 1), (1 << 18, 1), (1 << 27, 1)]), 1 + 3 + 3 + 2);
     }
 
-    /// One whose events have no names, so that nothing counts by itself.
+    /// One without the bytes that a test adds.
     fn sample() -> Record {
         let mut record = crate::tests::sample::x86();
         let events = record.heard.iter_mut().flat_map(|own| &mut own.events);
@@ -374,9 +389,13 @@ mod tests {
         assert_eq!(count(|costs| costs.event = 1), events);
         let mut named = record.clone();
         named.heard[0].events[1].name.0 = alloc::vec![b'x'; 30];
-        assert_eq!(named.bytes_to_go_on(&Costs::of(|_| ())), 30);
+        let more = |named: &Record| {
+            let count = |record: &Record| record.bytes_to_go_on(&Costs::of(|costs| costs.byte = 1));
+            count(named) - count(&record)
+        };
+        assert_eq!(more(&named), 30);
         named.unread = crate::tests::sample::x86().unread;
-        assert_eq!(named.bytes_to_go_on(&Costs::of(|_| ())), 30 + 11);
+        assert_eq!(more(&named), 30 + 11);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
@@ -393,7 +412,7 @@ mod tests {
         let waiting = record.unix_sockets.iter().map(|socket| socket.waiting);
         let of_attribute = "user.what".len() + "for".len();
         assert_eq!(
-            count(|costs| costs.message_byte = 1),
+            count(|costs| costs.byte = 1),
             waiting.sum::<u64>() + of_attribute as u64
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
@@ -428,19 +447,33 @@ mod tests {
             .map(|one| one.name.0.len() + one.value.0.len());
         let named = &record.named_files;
         let bytes_of_named: usize = named.iter().map(|file| file.name.0.len()).sum();
-        let bytes = (bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named) as u64;
-        assert_eq!(count(|_| ()), bytes);
-        let inodes = record.memory_inodes[0].inodes.len() as u64;
-        assert_eq!(count(|costs| costs.inode = 1), bytes + inodes);
-        assert_eq!(count(|costs| costs.name = 1), bytes + names.len() as u64);
-        let of_attributes = bytes + attributes.len() as u64;
+        let inodes = &record.memory_inodes[0].inodes;
+        let of_inodes = inodes.iter().map(|inode| {
+            let target = match &inode.node {
+                MemoryNode::Link(target) => target.0.len(),
+                _ => 0,
+            };
+            target + inode.access.0.len() + inode.default_access.0.len()
+        });
+        let of_inodes: usize = of_inodes.sum();
+        assert_ne!(of_inodes, 0);
+        let sources = record.mounted_filesystems.iter();
+        let sources = sources.filter_map(|own| own.source.as_ref());
+        let sources: usize = sources.map(|source| source.0.len()).sum();
+        let bytes = 2 * bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named;
+        let bytes = (bytes + of_inodes + sources) as u64;
+        assert_eq!(count(|costs| costs.byte = 1), bytes);
+        let inodes = inodes.len() as u64;
+        assert_eq!(count(|costs| costs.inode = 1), inodes);
+        assert_eq!(count(|costs| costs.name = 1), names.len() as u64);
+        let of_attributes = attributes.len() as u64;
         assert_eq!(count(|costs| costs.attribute = 1), of_attributes);
-        let of_named = bytes + named.len() as u64;
+        let of_named = named.len() as u64;
         assert_eq!(count(|costs| costs.named_file = 1), of_named);
         let mounts = record.mounts.len() + record.mounted_filesystems.len();
-        assert_eq!(count(|costs| costs.mount = 1), bytes + mounts as u64);
+        assert_eq!(count(|costs| costs.mount = 1), mounts as u64);
         // Two of a file, and one of the memory that programs share.
-        assert_eq!(count(|costs| costs.page_of_file = 1), bytes + 2);
+        assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));
         assert_eq!(programs, 1);
     }
