@@ -22,7 +22,7 @@ use super::catalog::{
     XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
-use super::far_end::FarEnd;
+use super::far_end::{self, FarEnd, Serve};
 use super::hang;
 use super::host_console::{self, HostConsole, LAST_WORDS_TEST};
 use super::net::Host;
@@ -452,11 +452,24 @@ fn run_interfaces(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String
 /// Has connections with another machine go on.
 fn run_far_end(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: connections by a card went on under 6 kernels";
-    let far_end = FarEnd::start()?;
+    let options = "init=/libexec/far_end panic=1";
+    run_with(far_end::echo, boot, options, DONE, work_dir, log)
+}
+
+/// As [`run_until`], with another machine at the end of the cable of the first
+/// card, which `serve` is.
+fn run_with(
+    serve: Serve,
+    boot: &Boot,
+    options: &str,
+    last: &str,
+    work_dir: &Path,
+    log: &Path,
+) -> Result<(), String> {
+    let far_end = FarEnd::start(serve)?;
     let mut boot = boot.clone();
     boot.variant.far_end = Some(far_end.port());
-    let options = "init=/libexec/far_end panic=1";
-    let result = run_until(&boot, options, DONE, work_dir, log);
+    let result = run_until(&boot, options, last, work_dir, log);
     match (result, far_end.end()) {
         (Ok(text), Ok(seen)) => fs::write(log, format!("{text}\n{seen}\n"))
             .map_err(|err| format!("failed to write {}: {err}", log.display())),
