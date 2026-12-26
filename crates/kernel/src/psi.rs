@@ -17,8 +17,9 @@ use core::{
 use abi::Errno;
 use cgroup::{Id, ROOT};
 use cred::{Capability, Cred};
+use handover::parts::GroupPressure;
 use pressure::{
-    Averages, Line, Resource, State, States, Threshold, Totals, Trigger, Watch, PERIOD,
+    Averages, Kept, Line, Resource, State, States, Threshold, Totals, Trigger, Watch, PERIOD,
 };
 use spin::Once;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, SleepyMutex};
@@ -246,6 +247,63 @@ impl Monitor {
             notify(signals, PollEvents::ERR | PollEvents::PRI);
         }
         Ok(())
+    }
+
+    /// What the group lost so far, for the next kernel.
+    pub fn recorded(&self) -> GroupPressure {
+        let mut data = self.data.lock();
+        let at = now();
+        self.update(&mut data, at);
+        let is_measured = self.enabled();
+        if let Some(fast) = data.fast.as_mut().filter(|_| is_measured) {
+            fast.collect(|cpu| source::read(self.group.as_deref(), cpu, at));
+        }
+        let Kept {
+            totals,
+            sampled,
+            averages,
+            last,
+            next,
+        } = data.avg.kept();
+        GroupPressure {
+            is_measured,
+            times: totals,
+            sampled,
+            averages,
+            last,
+            next,
+            fast_times: data.fast.as_ref().map(Totals::times),
+        }
+    }
+
+    /// Goes on from what the group lost under the last kernel. No task is in it
+    /// and nobody has set a trigger yet.
+    pub fn go_on_as(&self, left: &GroupPressure) {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let GroupPressure {
+            is_measured,
+            times,
+            sampled,
+            averages,
+            last,
+            next,
+            // The first trigger that needs them sees to it.
+            fast_times: _,
+        } = *left;
+        let kept = Kept {
+            totals: times,
+            sampled,
+            averages,
+            last,
+            next,
+        };
+        let at = now();
+        let read = |cpu| source::read(self.group.as_deref(), cpu, at);
+        self.data.lock().avg.go_on(kept, read);
+        if let Some(group) = self.group.as_ref().filter(|_| !is_measured) {
+            source::keep(group, false);
+        }
+        self.enabled.store(is_measured, Ordering::Release);
     }
 
     pub fn remove(&self, id: Id) {
