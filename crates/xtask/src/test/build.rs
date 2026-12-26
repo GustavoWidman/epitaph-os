@@ -149,6 +149,52 @@ pub(crate) fn paths_of(boot: &Boot) -> (PathBuf, PathBuf) {
     }
 }
 
+/// The builds of the kernel that run in `boot`. The second one, if there is
+/// one, takes turns with the first.
+pub(crate) struct Kernels {
+    first: PathBuf,
+    second: Option<PathBuf>,
+}
+
+/// How the first line of each build of the kernel begins, after the line of
+/// whoever started it.
+const ENTERED: &str = "\nEpitaph kernel entered ";
+
+impl Kernels {
+    pub(crate) fn of(boot: &Boot) -> Self {
+        Self {
+            first: paths_of(boot).0,
+            second: boot
+                .variant
+                .handover
+                .map(|_| other_kernel_path(boot.target)),
+        }
+    }
+
+    fn turn(&self, number: usize) -> &Path {
+        match &self.second {
+            Some(second) if number % 2 == 1 => second,
+            _ => &self.first,
+        }
+    }
+
+    /// The one that ran at the end of `console`.
+    pub(crate) fn last(&self, console: &str) -> &Path {
+        self.turn(console.matches(ENTERED).count().saturating_sub(1))
+    }
+
+    /// What was on `console` under each kernel in turn.
+    pub(crate) fn turns<'a>(
+        &'a self,
+        console: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a Path)> {
+        // Only the loader and the firmware speak before the first.
+        let from = console.find(ENTERED).map_or(0, |at| at + ENTERED.len());
+        let turns = console[from..].split(ENTERED).enumerate();
+        turns.map(|(number, text)| (text, self.turn(number)))
+    }
+}
+
 /// The image like `image` whose programs come to rest over and over.
 fn resting(image: &Path) -> PathBuf {
     beside(image, "rests")
@@ -970,6 +1016,38 @@ fn units(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernels_take_turns() {
+        let kernels = |second: Option<&str>| Kernels {
+            first: "a".into(),
+            second: second.map(PathBuf::from),
+        };
+        let entered = |text| format!("start{ENTERED}{text}");
+        let console = [
+            entered("1"),
+            entered("2\n    | Epitaph kernel entered"),
+            entered("3"),
+        ];
+        let both = kernels(Some("b"));
+        for (count, last) in [(0, "a"), (1, "a"), (2, "b"), (3, "a")] {
+            assert_eq!(both.last(&console[..count].concat()), Path::new(last));
+        }
+        let turns = |kernels: &Kernels| {
+            let console = console.concat();
+            let turns = kernels.turns(&console).map(|(text, kernel)| {
+                let first = text.chars().next().unwrap();
+                (first, kernel.to_str().unwrap().to_string())
+            });
+            turns.collect::<Vec<_>>()
+        };
+        let named =
+            |names: [&str; 3]| -> Vec<_> { "123".chars().zip(names.map(str::to_string)).collect() };
+        assert_eq!(turns(&both), named(["a", "b", "a"]));
+        assert_eq!(turns(&kernels(None)), named(["a", "a", "a"]));
+        let linux: Vec<_> = both.turns("no such line").collect();
+        assert_eq!(linux, [("no such line", Path::new("a"))]);
+    }
 
     #[test]
     fn compiled_disks_share_an_efi_image_without_an_archive() {

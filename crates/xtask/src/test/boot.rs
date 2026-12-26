@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::build::{
-    image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, PROXY_BENCH,
+    image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, Kernels, PROXY_BENCH,
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
@@ -1129,7 +1129,7 @@ impl Session {
             unreachable!("exception and crash boots have their own drivers")
         };
         let limit = scaled(boot.time_limit());
-        let (kernel, _) = paths_of(boot);
+        let kernels = Kernels::of(boot);
         let idle = scaled(image.idle_timeout());
         // A boot that a script has for itself never comes to the end of the
         // suite if the script ends in a reset.
@@ -1239,7 +1239,7 @@ impl Session {
             parsed = complete;
             if driver.poll(&text, &mut self.stdin, now) {
                 if let Some(Description { report, .. }) =
-                    self.describe(&kernel, &mut console, &mut stderr)
+                    self.describe(kernels.last(&text), &mut console, &mut stderr)
                 {
                     console.extend_from_slice(format!("\n{report}").as_bytes());
                 }
@@ -1324,6 +1324,9 @@ impl Session {
         let mut hung = None;
         if let Err(Stop::Hung(_)) = &stopped {
             let tail = tail(&String::from_utf8_lossy(&console));
+            let kernel = kernels
+                .last(&String::from_utf8_lossy(&console))
+                .to_path_buf();
             hung = self
                 .describe(&kernel, &mut console, &mut stderr)
                 .map(|description| (tail, description));
@@ -1349,7 +1352,7 @@ impl Session {
                 let aborted = matches!(suite.as_ref().and_then(Suite::end), Some(End::Aborted(_)));
                 let failed = (stopped.is_err() || fatal.is_some() || aborted)
                     && boot.kernel == Kernel::Epitaph;
-                let stop = failed.then(|| describe_stop(&output, &kernel));
+                let stop = failed.then(|| describe_stop(&output, kernels.last(&output)));
                 (tail(&output), "The kernel stopped in:", stop.flatten())
             }
         };
@@ -1357,8 +1360,12 @@ impl Session {
             output.push_str(&format!("\n{heading}\n{report}"));
             tail.push_str(&format!("\n{}", summary.trim_end()));
         }
-        if let Some(report) = hang::describe_tests(&output, &kernel) {
-            let report = format!("Tests of {} that took too long:\n{report}", boot.name());
+        let reports: String = kernels
+            .turns(&output)
+            .filter_map(|(console, kernel)| hang::describe_tests(console, kernel))
+            .collect();
+        if !reports.is_empty() {
+            let report = format!("Tests of {} that took too long:\n{reports}", boot.name());
             println!("{report}");
             output.push_str(&format!("\n{report}"));
         }

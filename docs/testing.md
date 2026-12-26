@@ -720,6 +720,8 @@ A test that passes counts by what the tries did:
 
 A test that fails counts as `FAIL`, or as `xfail` if another kernel took over or was refused and `may_fail` in `userspace/tests/handover.toml` has it. Those tests ask for more than a program can rely on across a change, as `user::epoll_exclusive`, in which each of the waiters looks again after one, or for something that does not go on yet, as the messages of the kernel. They may pass as well. A test that fails after a change runs once more, without another kernel, and its reason says how that went.
 
+A report on a machine that hangs, on a kernel that stops or on a test that takes too long names the functions from the build that ran at that moment.
+
 A reason is what the kernel logs as it refuses, in the words of `/sys/kernel/epitaph_handover`, about something that was not there before the test started. Without such a line it is the first of the others: after `left by <test>:` if an earlier test left it, otherwise after `not its own:`, which is what the runner has itself. The run ends with a table of the reasons, without numbers and names, and of how many tests each one kept.
 
 `refused` in `userspace/tests/handover.toml` lists the reasons, not the tests, as most tests have more than one: what they have open depends on the moment of the try. A change that lets programs go on with something deletes its line, and from then on a test that is refused for it fails.
