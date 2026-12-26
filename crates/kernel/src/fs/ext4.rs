@@ -92,7 +92,9 @@ use crate::{
 };
 
 use super::{
-    caches::{dirty_for_disks, dirty_thresholds, make_room, DIRTY, DIRTY_PERIODS, WRITING},
+    caches::{
+        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, DIRTY, DIRTY_PERIODS, WRITING,
+    },
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
@@ -4458,6 +4460,61 @@ impl Node {
         at >= range.end
     }
 
+    /// The first block of `range` that has no data on the disk, or its end:
+    /// a hole, or a block that was not written yet.
+    fn written_until(&self, range: Range<u64>) -> Result<u64, Errno> {
+        let raw = self.raw();
+        let mut at = range.start;
+        // Whoever changes names is only waited for if the map is not in the
+        // inode.
+        if let Some(extents) = raw.extents(&self.shared.data_blocks) {
+            for run in extents.filter(|run| !run.unwritten) {
+                if (run.logical..run.logical + run.len).contains(&at) {
+                    at = run.logical + run.len;
+                }
+            }
+            return Ok(at.min(range.end));
+        }
+        let fs = self.shared.fs.read();
+        while at < range.end {
+            let mapping = fs.map(&raw, at).map_err(report)?;
+            if mapping.physical.is_none() {
+                break;
+            }
+            at += mapping.len.max(1);
+        }
+        Ok(at.min(range.end))
+    }
+
+    /// [`Inode::ready_ahead`]. A page whose blocks have data already takes no
+    /// room for new ones, neither when it is written back nor in the
+    /// journal.
+    fn ready_stores(&self, pages: Range<u64>) -> Result<(), Errno> {
+        let _changing = self.shared.start_change()?;
+        self.changeable()?;
+        if !may_be_dirty((pages.end - pages.start) as usize) {
+            return Ok(());
+        }
+        let _io = self.io.write();
+        self.usage.check_swap()?;
+        if self.raw.lock().is_inline() {
+            return Ok(());
+        }
+        let whole = self.size().min(self.max_file()) / PAGE;
+        let held = self.pages.ready_run(pages.start..pages.end.min(whole));
+        let mut end = pages.start + held.len() as u64;
+        if let Some(run) = self.unsaved.lock().writing.runs(pages.start..end).next() {
+            end = run.start;
+        }
+        let per_page = PAGE / self.shared.block_size;
+        let first = pages.start * per_page;
+        end = self.written_until(first..end * per_page)? / per_page;
+        if pages.start < end {
+            self.mark_dirty(first..end * per_page);
+        }
+        Ok(())
+    }
+
     /// The runs of `range` that no block is mapped to.
     fn holes(&self, fs: &Filesystem<Source>, range: Range<u64>) -> Result<Vec<Range<u64>>, Errno> {
         let raw = self.raw();
@@ -5558,6 +5615,10 @@ impl Inode for Node {
         self.mark_dirty(blocks);
         drop(page);
         Ok(())
+    }
+
+    fn ready_ahead(&self, pages: Range<u64>) {
+        let _ = self.ready_stores(pages);
     }
 
     fn lost(&self) -> Option<&WriteErrors> {

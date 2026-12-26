@@ -312,6 +312,22 @@ impl Pages {
         }
     }
 
+    /// The pages from the start of `range` on up to the first that is not
+    /// ready. They stay in the cache for as long as somebody holds them.
+    pub fn ready_run(&self, range: Range<u64>) -> Vec<Arc<Page>> {
+        let mut run = Vec::new();
+        for index in range {
+            let Lookup::Ready(page) = self.get(index) else {
+                break;
+            };
+            if run.try_reserve(1).is_err() {
+                break;
+            }
+            run.push(page);
+        }
+        run
+    }
+
     /// Hands `visit` every ready page in `range`, in order, under the lock.
     pub fn each_ready(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) {
         self.slots.lock().retain(range, |index, slot| {
