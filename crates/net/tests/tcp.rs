@@ -1352,6 +1352,65 @@ fn a_restart_does_not_narrow_the_congestion_window() {
     }
 }
 
+/// One that only waits for an echo has nothing to ask for after a restart, and
+/// the other host repeats the echo ever later. Still it comes soon, though the
+/// link loses some of it.
+#[test]
+fn echoes_go_on_soon_after_a_restart() {
+    const SOON: Duration = Duration::from_secs(5);
+    let faults = Faults {
+        loss: 0.02,
+        ..Faults::default()
+    };
+    for seed in 0..100 {
+        let mut rng = Rng::new(seed);
+        let mut net = Net::new(v4(1), v4(2), config(), faults, seed);
+        net.delay = Duration::from_micros(100);
+        let (client, server) = handshake(&mut net);
+        let (mut sent, mut written, mut got) = (Vec::new(), 0, Vec::new());
+        let (mut echo, mut echoed) = (Vec::new(), 0);
+        let mut rounds = 0;
+        let mut step = |net: &mut Net, listens: bool| {
+            net.act(false, |host, now, out| {
+                host.read(now, server, &mut echo, out);
+                host.write(now, server, &echo, &mut echoed, out);
+            });
+            if !listens {
+                return rounds;
+            }
+            net.act(true, |host, now, out| {
+                host.read(now, client, &mut got, out);
+                if got.len() == sent.len() {
+                    assert!(got == sent, "seed {seed}");
+                    rounds += 1;
+                    sent.extend(pattern(1 + rng.below(20_000) as usize, rounds));
+                }
+                host.write(now, client, &sent, &mut written, out);
+            });
+            rounds
+        };
+        for restart in 0..6 {
+            let time = Duration::from_micros(1000 + net.rng.below(50_000));
+            net.run(time, |net| {
+                step(net, true);
+                false
+            });
+            let pause = Duration::from_millis(700 + net.rng.below(200));
+            net.restart(true, pause, |net| {
+                step(net, false);
+            });
+            let (start, before) = (net.now, step(&mut net, true));
+            let done = net.run(SOON, |net| step(net, true) >= before + 2);
+            let took = net.now.since(start);
+            let ends = [
+                net.a.conn(client).info(net.now),
+                net.b.conn(server).info(net.now),
+            ];
+            assert!(done, "seed {seed}, restart {restart}: {took:?}, {ends:#?}");
+        }
+    }
+}
+
 /// What measures how long the peer is silent does not count the time in which
 /// it was this end that did not listen.
 #[test]
