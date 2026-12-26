@@ -122,7 +122,23 @@ a network card.
 
 ## try it
 
-this takes nix with flakes, on linux or macos. the machine runs in qemu and needs no root:
+this takes nix with flakes, on linux or macos. the machine runs in qemu, needs no root and is gone when
+you leave it:
+
+```bash
+nix run github:GustavoWidman/epitaph-os
+```
+
+that downloads the latest release, about 50 MiB. the first time nix also gets qemu and nixpkgs, about
+190 MiB on a mac and 330 on linux. then there is a shell on your terminal, and `nix run nixpkgs#hello`
+in it fetches hello by itself. the rest of nixpkgs works the same way. `exit` powers the machine off, and
+the disk stays in `~/.cache/epitaph`, so the next start needs no network. that disk and qemu take about
+1.5 GiB.
+
+`nix run github:GustavoWidman/epitaph-os -- x86_64` or `-- aarch64` picks the other architecture, on an
+emulated cpu, which is a good deal slower.
+
+to build it yourself:
 
 ```bash
 git clone https://github.com/GustavoWidman/epitaph-os && cd epitaph-os
@@ -130,11 +146,9 @@ nix develop
 cargo xtask run aarch64 --net --release --with nix,python3   # or x86_64
 ```
 
-take the architecture of your own computer. the other one works too, but on an emulated cpu, which is a
-good deal slower. the first time downloads about 1 GB, most of it the toolchain, and compiles for some
-minutes. then there is a shell on your terminal, and `nix run nixpkgs#hello` in it fetches the rest by
-itself. `exit` powers the machine off. `--with` takes any package of nixpkgs, and `--ssh` lets you log
-in from another terminal. [docs/boot.md](docs/boot.md#run-it-in-qemu) has the other options and
+the first time downloads about 1 GB, most of it the toolchain, and compiles for some minutes. `--with`
+takes any package of nixpkgs, and `--ssh` lets you log in from another terminal.
+[docs/boot.md](docs/boot.md#run-it-in-qemu) has the other options and
 [docs/nixos.md](docs/nixos.md#boot-your-own-machine) boots a nixos configuration of yours.
 
 `uname` says linux there. programs ask, and lying is the polite thing to do. the end of the release is
