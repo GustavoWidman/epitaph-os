@@ -338,6 +338,7 @@ fn space() -> Space {
         dumpable: 1,
         dump_filter: 0x33,
         barriers: 0x54,
+        user_namespace: 1,
         mappings: vec![
             Mapping {
                 object: 1,
@@ -826,7 +827,7 @@ fn process() -> Process {
         first: Some(First {
             name: *b"gone\0\0\0\0\0\0\0\0\0\0\0\0",
             login: [1000, 3],
-            is_guarded: true,
+            guard: Some(1),
         }),
         serial: 86,
         dump: None,
@@ -2162,6 +2163,7 @@ fn machine_and_program() -> Record {
             bounding: 4,
             ambient: 5,
             securebits: 6,
+            user_namespace: 2,
         }],
         handlers: vec![handlers()],
         places: vec![Places {

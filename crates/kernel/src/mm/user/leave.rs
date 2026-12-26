@@ -476,6 +476,7 @@ impl AddressSpace {
             dumpable: 0,
             dump_filter: 0,
             barriers: 0,
+            user_namespace: 0,
             mappings,
         })
     }

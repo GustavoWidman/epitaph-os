@@ -115,7 +115,7 @@ sections! {
     68 RouteRule "rule for routes" version 1,
     69 Neighbor "neighbor" version 1,
     3 Object "object" version 4,
-    4 Space "address space" version 3,
+    4 Space "address space" version 4,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
     6 Terminal "terminal" version 2,
@@ -130,7 +130,7 @@ sections! {
     86 PacketSocket "packet socket" version 1,
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
-    8 Credentials "credentials" version 1,
+    8 Credentials "credentials" version 2,
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
     82 TrackedConnections "tracked connections" version 1,
@@ -150,7 +150,7 @@ sections! {
     51 LogReader "reader of the log" version 1,
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 1,
-    9 Process "process" version 4,
+    9 Process "process" version 5,
     107 CallFilter "seccomp filter" version 1,
     111 CallLimits "limits of calls" version 1,
     10 Thread "thread" version 5,
@@ -304,6 +304,9 @@ fields! {
         pub dump_filter: u32,
         /// What `MEMBARRIER_CMD_GET_REGISTRATIONS` gives.
         pub barriers: u32,
+        /// The number of the one that somebody has to be privileged in to look
+        /// into it.
+        pub user_namespace: u32,
         /// In the order of their addresses.
         pub mappings: Vec<Mapping>,
     }
@@ -775,6 +778,8 @@ fields! {
         pub bounding: u64,
         pub ambient: u64,
         pub securebits: u32,
+        /// The number of the one that they are in.
+        pub user_namespace: u32,
     }
 
     /// What processes do about signals, which some share.
@@ -901,8 +906,9 @@ fields! {
         pub name: [u8; 16],
         /// The user and the session of the login.
         pub login: [u32; 2],
-        /// Others of its user may not look into its memory.
-        pub is_guarded: bool,
+        /// The user namespace that somebody has to be privileged in to look into
+        /// it, unless others of its user may.
+        pub guard: Option<u32>,
     }
 
     /// `struct sigaction` as the kernel has it.

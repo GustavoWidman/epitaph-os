@@ -22,9 +22,11 @@ use core::{
 };
 
 use abi::Errno;
-use cred::{Cred, UserNs};
+use cred::{record::Arrived as UserNamespaces, Cred};
 use handover::{
-    parts::{self, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
+    parts::{
+        self, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells, UserNamespace,
+    },
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -308,15 +310,16 @@ pub fn all(
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     let named = namespaces.uts.go_on_as(&record.machine);
     named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
+    let users = UserNamespaces::of(&record.user_namespaces).map_err(of(UserNamespace::NAME))?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,
-        |left| thread::credentials(left).map(Arc::new),
+        |left| thread::credentials(left, &users).map(Arc::new),
     )
     .map_err(of("credentials"))?;
     let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
     let mut making = Making::default();
-    let memory = memory(record, &mapped, among, own, &mut making);
+    let memory = memory(record, &mapped, &users, among, own, &mut making);
     let (spaces, objects, contexts) = memory.map_err(of("address space"))?;
     let handlers = Numbered::of(
         &record.handlers,
@@ -334,8 +337,15 @@ pub fn all(
     let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
     limits::count_most_threads();
     table::init();
-    let processes = processes(record, &credentials, &handlers, &terminals, &mut making)
-        .map_err(of("process"))?;
+    let processes = processes(
+        record,
+        &credentials,
+        &handlers,
+        &terminals,
+        &mut making,
+        &users,
+    )
+    .map_err(of("process"))?;
     let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
     let behind = files::Behind::of(record, &targets, &credentials)?;
     let tables = Numbered::of(
@@ -397,6 +407,7 @@ fn wrong(what: &'static str) -> Why {
 fn memory(
     record: &Record,
     mapped: &files::Mapped,
+    users: &UserNamespaces,
     among: &mut places::Arrived,
     own: Own<'_>,
     making: &mut Making,
@@ -426,7 +437,7 @@ fn memory(
     let make = |space: &parts::Space| {
         making.is_for(groups.get(&space.number).copied().unwrap_or(0));
         let made = arrive::space(record, space, &objects, &mut find, own).map_err(why)?;
-        let mm = Mm::new(made, UserNs::INITIAL);
+        let mm = Mm::new(made, users.get(space.user_namespace)?);
         let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
         let core = core.ok_or(wrong("no such choice of who may see it"))?;
         mm.core.inherit(&core);
@@ -446,6 +457,7 @@ fn processes(
     handlers: &Numbered<Arc<SignalHandlers>>,
     terminals: &files::Terminals,
     making: &mut Making,
+    users: &UserNamespaces,
 ) -> Made<Vec<Arc<Process>>> {
     let left = &record.processes;
     let place_of = |pid: Pid| {
@@ -462,7 +474,7 @@ fn processes(
         making.is_for(left.control_group);
         let cred = credentials.get(left.credentials)?;
         let handlers = handlers.get(left.handlers)?;
-        let process = process::made(left, used, &cred, handlers)?;
+        let process = process::made(left, used, &cred, handlers, users)?;
         let has_ended = matches!(left.life, Life::Ended(_));
         process.go_on_in(left.control_group, has_ended);
         let terminal = match left.terminal {

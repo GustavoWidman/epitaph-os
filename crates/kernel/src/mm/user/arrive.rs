@@ -374,6 +374,7 @@ impl AddressSpace {
             dumpable: _,
             dump_filter: _,
             barriers: _,
+            user_namespace: _,
             mappings: _,
         } = space;
         let layout = Layout {

@@ -185,7 +185,7 @@ fn holding() -> Result<Holding, Errno> {
 /// it does not share.
 fn left(spaces: Vec<Arc<Mm>>, vfs: &Vfs) -> Result<Holding, Errno> {
     let files = Shared::of(iter::empty())?;
-    left_by::with_files(machine(), vfs.mounts(), |_, _| Ok((spaces, files)))
+    left_by::with_files(machine(), vfs.mounts(), |_, _, _| Ok((spaces, files)))
 }
 
 /// None of its files is open.
@@ -636,7 +636,7 @@ fn no_secret_stays_behind() -> TestResult {
         });
         let files = Shared::of(iter::empty())?;
         let spaces = vec![program.mm.clone()];
-        left_by::with_files(record, program.vfs.mounts(), |_, _| Ok((spaces, files)))
+        left_by::with_files(record, program.vfs.mounts(), |_, _, _| Ok((spaces, files)))
     };
     check(
         !is_somewhere(),

@@ -2660,7 +2660,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 13] = [
+    let cases: [(&str, Damage); 16] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -2697,6 +2697,16 @@ fn user_namespaces_fit_together() {
         }),
         ("user namespace: an id that is mapped twice", |record| {
             map(record)[0].outside = 165_535
+        }),
+        ("credentials: no such user namespace", |record| {
+            record.credentials[0].user_namespace = 3
+        }),
+        ("address space: no such user namespace", |record| {
+            record.spaces[0].user_namespace = 3
+        }),
+        ("process: no such user namespace", |record| {
+            let first = record.processes[0].first.as_mut();
+            first.unwrap().guard = Some(3)
         }),
         ("user namespace: one that is too deep", |record| {
             nest(record, 34)

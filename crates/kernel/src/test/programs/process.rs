@@ -16,7 +16,7 @@ use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, File, First, Gone, Handler,
         Handlers, Holder, Life, Like, Nameless, News, Phase, Place, Places, Sleeping, TcpLife,
-        Timer, TimerClock, TimerTells, To, Usage, Worker,
+        Timer, TimerClock, TimerTells, To, Usage, Worker, INITIAL,
     },
     Bytes, Record,
 };
@@ -1149,7 +1149,7 @@ fn add_family(record: &mut Record) -> TestResult {
             first: Some(First {
                 name: *b"gone\0\0\0\0\0\0\0\0\0\0\0\0",
                 login: [1000, 3],
-                is_guarded: true,
+                guard: Some(INITIAL),
             }),
             ..relative(ended, child, 0, Life::Ended(0x8b))
         },

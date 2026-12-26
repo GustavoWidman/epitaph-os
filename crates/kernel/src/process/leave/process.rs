@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use abi::{Errno, KernelSigaction, Rlimit, Signal};
 use handover::parts;
 
-use super::{thread::used, Families, Numbers};
+use super::{thread::used, Families, Numbers, UserNamespaces};
 use crate::{
     kexec::memory::list_of,
     mm::PAGE_SIZE,
@@ -25,6 +25,7 @@ pub fn recorded(
     process: &Process,
     numbers: &Numbers,
     families: &Families,
+    namespaces: &mut UserNamespaces,
 ) -> Result<parts::Process, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Process {
@@ -148,7 +149,7 @@ pub fn recorded(
         ended: recorded_usage(&ended),
         children: recorded_usage(&children),
         most_resident: [usage, children].map(|usage| usage.most_resident * PAGE_SIZE as u64),
-        first: first_of(process),
+        first: first_of(process, namespaces)?,
         serial: serial.load(Ordering::Relaxed),
         dump: dumped.recorded(),
         control_group: membership.group(),
@@ -183,15 +184,20 @@ fn born(family: &Family) -> Born {
 }
 
 /// What is left of the first thread, once it has ended.
-fn first_of(process: &Process) -> Option<parts::First> {
-    process.thread(process.pid()).is_none().then(|| {
-        let Login { uid, session } = *process.last_login.lock();
-        parts::First {
-            name: *process.last_comm.lock(),
-            login: [uid, session],
-            is_guarded: process.last_guard.lock().is_some(),
-        }
-    })
+fn first_of(
+    process: &Process,
+    namespaces: &mut UserNamespaces,
+) -> Result<Option<parts::First>, Errno> {
+    if process.thread(process.pid()).is_some() {
+        return Ok(None);
+    }
+    let guard = process.last_guard.lock().clone();
+    let Login { uid, session } = *process.last_login.lock();
+    Ok(Some(parts::First {
+        name: *process.last_comm.lock(),
+        login: [uid, session],
+        guard: guard.map(|ns| namespaces.number_of(&ns)).transpose()?,
+    }))
 }
 
 struct Now {
