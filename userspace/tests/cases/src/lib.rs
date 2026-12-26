@@ -31,6 +31,7 @@ pub mod namespaces;
 pub mod netlink;
 pub mod networks;
 pub mod nfs_beside;
+pub mod nfs_between;
 pub mod nfs_mount;
 pub mod nfsd;
 pub mod nftables;
