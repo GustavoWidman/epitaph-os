@@ -23,10 +23,11 @@ use abi::Errno;
 use buffer::Bytes;
 use nfs::{
     callback,
-    client::{Ask, Begun, Client, Do, Introduction, Opening, Received},
+    client::{Ask, Begun, Client, Do, Introduction, Opening, Received, LAST_TRY},
     handle::StateId,
     opens::{OpenId, Room},
     ops::{Channel, ClientOwner, Request},
+    options::Silence,
     record::{Record, Records},
     rpc::{Credential, Identity, Message},
     slots::Sending,
@@ -76,6 +77,8 @@ pub struct Place {
     pub minor: u32,
     /// Connects from a port that only a privileged program can have.
     pub is_reserved: bool,
+    /// After what the connection counts as dead.
+    pub silence: Silence,
 }
 
 /// How long callers wait for an answer.
@@ -130,8 +133,9 @@ struct Order {
     call: Call,
     ask: Ask,
     /// When somebody looks whether the server is away, if the request may fail
-    /// for that.
+    /// for that, and whether that was done before.
     look: Option<u64>,
+    is_overdue: bool,
     /// See [`Patience::is_first`].
     is_first: bool,
 }
@@ -418,7 +422,7 @@ impl Server {
                     if is_away {
                         return true;
                     }
-                    *look = now.saturating_add(limit);
+                    (*look, order.is_overdue) = (now.saturating_add(limit), true);
                 }
                 next_look = next_look.min(*look);
                 false
@@ -661,13 +665,15 @@ impl Server {
         };
         let socket = self.bound(family)?;
         let link = Link::watch(socket, &self.bell)?;
+        let Silence { probe, times } = self.place.silence;
+        let probe = Duration::from_millis(probe.into());
         link.socket.set_options(|options| {
             options.nodelay = true;
             options.common.keepalive = true;
-            options.keep_idle = Some(Duration::from_secs(60));
-            options.keep_interval = Some(Duration::from_secs(60));
-            options.keep_count = Some(2);
-            options.user_timeout = 180_000;
+            options.keep_idle = Some(probe);
+            options.keep_interval = Some(probe);
+            options.keep_count = Some(times.min(u8::MAX.into()) as u8);
+            options.user_timeout = self.place.silence.whole();
         });
         match link.socket.connect(remote, true) {
             Ok(()) | Err(Errno::EINPROGRESS) => Ok(link),
@@ -705,7 +711,15 @@ impl Server {
         if link.take().is_none() {
             return;
         }
-        self.state.lock().client.disconnected(now());
+        let now = now();
+        let mut state = self.state.lock();
+        state.client.disconnected(now);
+        // Who waited for longer than it would without a server waits for one
+        // more attempt.
+        let last = now.saturating_add(LAST_TRY);
+        let overdue = state.orders.iter_mut().filter(|order| order.is_overdue);
+        overdue.for_each(|order| order.look = order.look.map(|look| look.min(last)));
+        state.next_look = state.next_look.min(last);
     }
 
     /// Takes what has arrived. Returns whether there may be more.
@@ -855,6 +869,7 @@ impl Order {
                 opens: opening.map(|opening| opening.access),
             },
             look: patience.limit.map(|limit| now().saturating_add(limit)),
+            is_overdue: false,
             is_first: patience.is_first,
         })
     }

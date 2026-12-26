@@ -65,6 +65,8 @@ pub struct Limit {
     pub every: u64,
     /// When it looks next.
     pub next: u64,
+    /// It has looked before, and the server was there.
+    pub is_overdue: bool,
 }
 
 /// What has to be sent for a slot.
@@ -287,10 +289,19 @@ impl<T: Copy> Slots<T> {
         self.postpone(slot, now);
     }
 
-    /// The connection is gone, and what it carried has to be sent again.
-    pub fn disconnect(&mut self) {
+    /// The connection is gone, and what it carried has to be sent again. Callers
+    /// that waited for longer than they do for a server that is away look once
+    /// more at `last_look`.
+    pub fn disconnect(&mut self, last_look: u64) {
         for slot in each(self.used & !self.unsent) {
             self.put_back(slot, 0);
+        }
+        for slot in each(self.used & !self.own) {
+            let limit = self.entry_mut(slot).and_then(|entry| entry.limit.as_mut());
+            if let Some(limit) = limit.filter(|limit| limit.is_overdue) {
+                limit.next = limit.next.min(last_look);
+                self.next_look = self.next_look.min(last_look);
+            }
         }
     }
 
@@ -325,6 +336,7 @@ impl<T: Copy> Slots<T> {
                 let every = limit.every.max(1);
                 let missed = (now - limit.next) / every;
                 limit.next = limit.next.saturating_add(every.saturating_mul(missed + 1));
+                limit.is_overdue = true;
             }
             next_look = next_look.min(limit.next);
         }
