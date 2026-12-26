@@ -197,9 +197,59 @@ jobs:
           path: build/test-logs/
           if-no-files-found: ignore
 
+  # The disk that `nix run` starts, made from the archive and started as a
+  # person does it, beside the longer boots.
+  image:
+    name: Image for ${{ matrix.arch }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    defaults:
+      run:
+        shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: release
+      - name: Fetch the archive of the package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "release-$ARCH" --dir archive
+          (cd archive && sha256sum --check "epitaph-$ARCH.tar.gz.sha256")
+          mkdir package
+          tar --extract --gzip --file "archive/epitaph-$ARCH.tar.gz" --directory package
+      - name: Make the image
+        run: cargo xtask image "$ARCH" --with nix --package package
+      - name: Compress it
+        shell: bash
+        run: |
+          mkdir dist
+          zstd -19 --long=27 -T0 "build/$ARCH/root.img" -o "dist/epitaph-run-$ARCH.img.zst"
+          cd dist
+          sha256sum "epitaph-run-$ARCH.img.zst" > "epitaph-run-$ARCH.img.zst.sha256"
+      - name: Start it with nix run
+        run: apps/run/boot.py dist "$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-${{ matrix.arch }}
+          path: dist/
+          compression-level: 0
+
   publish:
     name: Tag and release
-    needs: [version, boot]
+    needs: [version, boot, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -207,7 +257,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Publish the archives
+      - name: Publish the archives and the images
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
@@ -224,6 +274,23 @@ jobs:
           done
           # A draft until it has every file. The tag comes with the release.
           gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes dist/*/*
+
+  # Only `nix run` takes them, and only those of the latest release. Nothing
+  # waits for this.
+  old-images:
+    name: Delete the images of older releases
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Delete them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: .github/scripts/old_images.py "$GITHUB_REPOSITORY" "$TAG" --delete
 
   stable:
     name: Move stable

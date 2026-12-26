@@ -1494,7 +1494,9 @@ GitHub runs 40 jobs of the repository at a time. To measure something on its run
 | `Checks that passed for this tree` | Looks for a run of `check` that passed for the same files, which the pull request mostly has. Otherwise it waits for the run on `main`. It takes the files of a run from GitHub's API, and only runs for branches of this repository count. |
 | `Package for x86_64`, `Package for aarch64` | Build the flake's package `epitaph`, each on a runner of its own architecture, upload it to the binary cache and pack the same files into an archive. |
 | `Boots on x86_64`, `Boots on aarch64` | Fetch the package that [the module](installed.md) gives a machine, with building forbidden, and have the machines of [`boot::nixos-installed-*`](#the-installed-machine) and of one [crash test](#crash-tests) run it. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand. |
-| `Tag and release` | Publishes the archives with a tag at the merged commit. |
+| `Image for x86_64`, `Image for aarch64` | Beside the boots, make [the image of a release](boot.md#the-image-of-a-release) from the archive. `apps/run/boot.py` serves it from the runner to the flake's `nix run`, which downloads and starts it, and uses the machine at a terminal. |
+| `Tag and release` | Publishes the archives and the images with a tag at the merged commit. |
+| `Delete the images of older releases` | Deletes the two images and their checksums from the releases before this one, as `nix run` takes those of the latest release alone. It deletes no file of another name, and none before this release is out with all four. No other job waits for it. |
 | `Move stable` | Pins the package in the cache, where the three releases before it stay as well, and moves the branch `stable` forward to the commit. It leaves `stable` alone unless the repository's variable `MOVE_STABLE` is `true`. |
 
 After a failure, run the failed jobs again, or merge a repair: the version has no release yet, so the next merge makes it. A run that comes late does not move `stable` back.

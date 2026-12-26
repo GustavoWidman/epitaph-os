@@ -40,6 +40,20 @@ The manager's properties say of this watchdog what systemd's say of one of a dev
 
 The clock of a virtual machine that was paused, migrated or resumed from a snapshot may jump past the deadline before PID 1 gets to run. The first look at the time that finds the deadline over therefore grants 30 seconds more, and only one after those resets the machine.
 
+## The image of a release
+
+`nix run github:GustavoWidman/epitaph-os` boots the latest release in QEMU on macOS and Linux, with nothing to build. [`apps/run/run.sh`](../apps/run/run.sh) downloads the release's `epitaph-run-<arch>.img.zst`, compares it with the checksum beside it, and keeps the disk in `~/.cache/epitaph`, or in `$XDG_CACHE_HOME/epitaph`. It asks for the latest release at each start, deletes the image of the one before, and starts the image that it has when there is no network. The machine writes to a temporary file that is gone when QEMU ends, so every start is from the same disk.
+
+`nix run github:GustavoWidman/epitaph-os -- x86_64` or `-- aarch64` picks an architecture. Without KVM or Apple's hypervisor, or with the architecture that the host has not, QEMU emulates the CPUs. The firmware is the edk2 that QEMU brings along. The type and the size of the terminal reach the kernel's command line through [systemd-boot](https://www.freedesktop.org/software/systemd/man/latest/smbios-type-11.html), which adds what a string of SMBIOS says.
+
+This makes the same disk from the current tree, as `build/<arch>/root.img`:
+
+```sh
+cargo xtask image aarch64 --with nix
+```
+
+It holds the root of `cargo xtask run --with nix` and an EFI system partition. In the machine, `nix run nixpkgs#python3` and the like fetch the rest of nixpkgs. `--package DIR` takes the kernel, the loader and the service manager from `cargo xtask package <arch> DIR`, or from an unpacked archive of a release, and builds none of them. The same inputs give the same bytes, but for a counter in ext4's superblocks and their checksums, which macOS and Linux leave at different values.
+
 ## Root filesystem and PID 1
 
 The kernel looks for an executable `rdinit=` path in the initramfs, then for `/init`. If it finds one, that program runs as PID 1 and decides what to mount. The disk initramfs uses this path for machines that need modules or have to wait for a device.
