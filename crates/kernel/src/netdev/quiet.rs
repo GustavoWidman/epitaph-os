@@ -8,8 +8,9 @@
 //! link closes as well. Each gets a mark, and what still sends finds no way
 //! out: the timers of connections, whose segments get lost like any others and
 //! go out once more later. The interfaces stay up and keep their addresses and
-//! routes, and if this kernel goes on after all, nobody has to make anything
-//! of it.
+//! routes, also those whose time is over: the kernel that goes on ends them,
+//! and tells whoever listens. If that is this one after all, nobody has to make
+//! anything of it.
 
 use core::{
     sync::atomic::{fence, Ordering},
@@ -46,6 +47,8 @@ impl Quiet {
     pub fn begin() -> Result<Self, &'static str> {
         // Whatever fails from here on opens all links again.
         let mut quiet = Self { since: time::now() };
+        // The first links that close change the configuration after this.
+        Net::INITIAL.hold_expiry();
         close(Link::is_of_card)?;
         all_arrive()?;
         // By `lo` packets came until now.
@@ -67,6 +70,7 @@ impl Quiet {
 impl Drop for Quiet {
     fn drop(&mut self) {
         Net::INITIAL.open();
+        Net::INITIAL.release_expiry();
     }
 }
 
