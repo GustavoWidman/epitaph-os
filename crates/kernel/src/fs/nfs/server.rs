@@ -5,9 +5,13 @@
 //! and waits, and nobody else waits with it: neither the thread nor any other
 //! filesystem.
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{LinkedList, VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
-    cell::Cell,
     mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
@@ -22,7 +26,7 @@ use nfs::{
     client::{Ask, Begun, Client, Do, Introduction, Opening, Received},
     handle::StateId,
     opens::{OpenId, Room},
-    ops::{Channel, ClientOwner, Request, Turn},
+    ops::{Channel, ClientOwner, Request},
     record::{Record, Records},
     rpc::{Credential, Identity, Message},
     slots::Sending,
@@ -31,11 +35,7 @@ use nfs::{
 use vfs::{FileOps, PollEvents, PollHead, WatchPlace, Watcher};
 
 use crate::{
-    cgroup::memory,
-    fs::served::{
-        turns::{wait_killably, wait_looking},
-        WRITABLE,
-    },
+    fs::served::{turns::wait_killably, WRITABLE},
     inet::{
         tcp::{Data, SendFlags, TcpSocket},
         Family, Owner,
@@ -92,6 +92,8 @@ pub enum End {
     /// anew.
     Again,
     Refused(Status),
+    /// It was not sent, for this.
+    Unsent(Errno),
     Late,
 }
 
@@ -118,9 +120,21 @@ enum Whom {
     Then(Then),
 }
 
-/// A request that has a slot.
+/// A request that goes out once there is a place for it.
+struct Order {
+    call: Call,
+    ask: Ask,
+    /// When somebody looks whether the server is away, if the request may fail
+    /// for that.
+    look: Option<u64>,
+    /// See [`Patience::is_first`].
+    is_first: bool,
+}
+
 struct Call {
     request: Request,
+    /// Room for a copy of it: no memory is taken under a lock.
+    copy: Vec<u8>,
     /// `None` once the caller is gone.
     whom: Option<Whom>,
     /// The access that it asks for, if it is to open a file.
@@ -134,6 +148,14 @@ struct State {
     count: usize,
     /// Why the last attempt to connect failed, if it did.
     no_way: Option<Errno>,
+    /// What waits for a place, the first in front. Everybody who sees that
+    /// there is one sends for all.
+    orders: LinkedList<Order>,
+    /// Nobody has to [look](Order::look) before.
+    next_look: u64,
+    /// The client leaves once there are no orders, and nobody asks for anything
+    /// more.
+    is_leaving: bool,
 }
 
 /// What goes out. Records follow each other whole, whoever sends them.
@@ -153,14 +175,9 @@ pub struct Server {
     /// Taken before `state`.
     out: Mutex<Out>,
     state: SpinLock<State>,
-    /// Announces that a request may go that could not before.
-    room: Head,
     bell: Arc<Bell>,
-    /// The thread ends then, whatever the server says. Nobody asks for anything
-    /// once this is set.
+    /// The thread ends then, whatever the server says.
     ends_at: AtomicU64,
-    /// Counts the calls of [`Server::end_waits`].
-    ended_waits: AtomicU64,
 }
 
 /// Wakes the thread of a server.
@@ -207,14 +224,15 @@ impl Server {
                 calls,
                 count: 0,
                 no_way: None,
+                orders: LinkedList::new(),
+                next_look: u64::MAX,
+                is_leaving: false,
             }),
-            room: Head::new(),
             bell: Arc::new(Bell {
                 waits: WaitQueue::new(),
                 has_rung: AtomicBool::new(false),
             }),
             ends_at: AtomicU64::new(u64::MAX),
-            ended_waits: AtomicU64::new(0),
         });
         let own = server.clone();
         sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
@@ -226,16 +244,14 @@ impl Server {
     pub fn leave(&self) {
         let end = time::now() + LEAVING;
         self.ends_at.fetch_min(end.as_nanos(), Ordering::Release);
-        self.state.lock().client.leave();
-        self.room.notify_all(WRITABLE);
+        self.state.lock().is_leaving = true;
         self.bell.ring();
     }
 
     /// Ends the waits of all callers with `EIO`. What they asked for may be
     /// carried out all the same.
     pub fn end_waits(&self) {
-        self.ended_waits.fetch_add(1, Ordering::AcqRel);
-        self.room.notify_all(WRITABLE);
+        self.end_orders(End::io, |_| true);
         for slot in 0..SLOTS {
             let whom = {
                 let mut state = self.state.lock();
@@ -248,7 +264,7 @@ impl Server {
                 whom
             };
             if let Some(whom) = whom {
-                whom.tell(End::Refused(Status::IO));
+                whom.tell(End::io());
             }
         }
     }
@@ -270,15 +286,16 @@ impl Server {
                 news: SpinLock::new(News::NoneYet),
             });
             let whom = Whom::Caller(waiting.clone());
-            let slot = self.send(patience, opening, request, whom)?;
+            self.submit(Order::new(request, opening, patience, whom)?);
             let end = wait_killably(&waiting.head, || waiting.take());
             match end {
                 Ok(End::Answer(record, open)) => return Ok((record, open)),
                 Ok(End::Again | End::Refused(Status::DELAY)) => {}
                 Ok(End::Refused(status)) => return Err(status.errno()),
+                Ok(End::Unsent(error)) => return Err(error),
                 Ok(End::Late) => return Err(patience.error),
                 Err(error) => {
-                    self.give_up(slot, &waiting);
+                    self.give_up(&waiting);
                     if let (Some(end), Some(opening)) = (waiting.leave(), opening) {
                         self.undo(end, opening.access);
                     }
@@ -288,18 +305,130 @@ impl Server {
         }
     }
 
-    /// Has the server carry out `request`, and `then` called at its end. Waits
-    /// for nothing but a place for it. If it cannot be sent, `then` is dropped.
+    /// Has the server carry out `request`, and `then` called at its end, maybe
+    /// before this returns. Waits for nothing.
     pub fn order(&self, patience: &Patience, request: Request, then: Then) -> Result<()> {
-        self.send(patience, None, request, Whom::Then(then))
-            .map(drop)
+        let order = Order::new(request, None, patience, Whom::Then(then))?;
+        self.submit(order);
+        Ok(())
+    }
+
+    /// Has `order` go out in its turn.
+    fn submit(&self, order: Order) {
+        // With its place in the list, which takes memory.
+        let mut order = LinkedList::from([order]);
+        let refusal = {
+            let mut state = self.state.lock();
+            let first = order.front().expect("the order");
+            if state.is_leaving {
+                Some(Errno::EIO)
+            } else if let Some(error) = state.no_way.filter(|_| first.is_first) {
+                Some(error)
+            } else {
+                state.next_look = state.next_look.min(first.look.unwrap_or(u64::MAX));
+                state.orders.append(&mut order);
+                None
+            }
+        };
+        match refusal {
+            Some(error) => {
+                for order in order {
+                    self.tell(Some(order.call), End::Unsent(error));
+                }
+            }
+            None => self.start_orders(),
+        }
+    }
+
+    /// Sends as many of the orders as there is a place for, in their turn.
+    fn start_orders(&self) {
+        loop {
+            let wanted = {
+                let mut out = self.out.lock();
+                let mut state = self.state.lock();
+                let Some(ask) = state.orders.front().map(|order| order.ask) else {
+                    return;
+                };
+                match state.client.begin(now(), &ask) {
+                    Begun::Go(sending) => {
+                        let order = state.orders.pop_front().expect("the first order");
+                        let message = state.keep(order.call, &sending);
+                        drop(state);
+                        self.push(&mut out, message);
+                        continue;
+                    }
+                    Begun::Wait => return,
+                    Begun::Failed(status) => {
+                        drop((state, out));
+                        return self.end_orders(|| End::Refused(status), |_| true);
+                    }
+                    Begun::NeedsRoom => state.client.room_wanted(),
+                }
+            };
+            // Neither made nor freed under the lock.
+            let Ok(room) = Room::new(wanted) else {
+                let opens = |order: &mut Order| order.ask.opening.is_some();
+                return self.end_orders(|| End::Unsent(Errno::ENOMEM), opens);
+            };
+            let old = self.state.lock().client.grow(room);
+            drop(old);
+        }
+    }
+
+    /// Ends those orders that are `meant` with `end`.
+    fn end_orders(&self, end: impl Fn() -> End, mut meant: impl FnMut(&mut Order) -> bool) {
+        loop {
+            let ended = {
+                let mut state = self.state.lock();
+                let at = state.orders.iter_mut().position(&mut meant);
+                at.map(|at| take_at(&mut state.orders, at))
+            };
+            let Some(ended) = ended else { return };
+            for order in ended {
+                self.tell(Some(order.call), end());
+            }
+        }
+    }
+
+    /// Ends the orders that may fail without a server and waited for long
+    /// enough.
+    fn expire_orders(&self) {
+        let now = now();
+        let is_away = {
+            let mut state = self.state.lock();
+            if now < state.next_look {
+                return;
+            }
+            state.next_look = u64::MAX;
+            state.client.is_away()
+        };
+        let mut next_look = u64::MAX;
+        self.end_orders(
+            || End::Late,
+            |order| {
+                let Some((look, limit)) = order.look.as_mut().zip(order.ask.limit) else {
+                    return false;
+                };
+                if *look <= now {
+                    if is_away {
+                        return true;
+                    }
+                    *look = now.saturating_add(limit);
+                }
+                next_look = next_look.min(*look);
+                false
+            },
+        );
+        let mut state = self.state.lock();
+        state.next_look = state.next_look.min(next_look);
     }
 
     /// Whether so much is under way that nobody should ask for what is not
     /// needed yet.
     pub fn is_busy(&self) -> bool {
         let state = self.state.lock();
-        state.count >= SLOTS as usize / 2 || !state.client.is_ready()
+        let is_full = state.count >= SLOTS as usize / 2 || !state.orders.is_empty();
+        is_full || !state.client.is_ready()
     }
 
     /// What names `open` in a request. An error if the server took the file
@@ -330,106 +459,39 @@ impl Server {
         }
     }
 
-    /// Sends `request` as soon as there is a place for it, and returns its slot.
-    fn send(
-        &self,
-        patience: &Patience,
-        opening: Option<Opening>,
-        request: Request,
-        whom: Whom,
-    ) -> Result<u32> {
-        let ask = Ask {
-            changes_state: request.changes_state(),
-            limit: patience.limit,
-            opening,
+    /// The caller `waiting` does not wait any more.
+    fn give_up(&self, waiting: &Arc<Waiting>) {
+        let is_own = |call: &Call| {
+            let whom = call.whom.as_ref();
+            whom.is_some_and(
+                |whom| matches!(whom, Whom::Caller(other) if Arc::ptr_eq(other, waiting)),
+            )
         };
-        let mut call = Some(Call {
-            request,
-            whom: Some(whom),
-            opens: opening.map(|opening| opening.access),
-        });
-        if let Some(done) = self.try_send(&ask, &mut call).transpose() {
-            return done;
-        }
-        if sched::may_wait() {
-            memory::settle_holding()?;
-        }
-        let ended_waits = self.ended_waits.load(Ordering::Acquire);
-        let look = Cell::new(patience.limit.map(|limit| now().saturating_add(limit)));
-        let next_look = || look.get().map(time::Instant::from_nanos);
-        wait_looking(&self.room, next_look, || {
-            if self.ended_waits.load(Ordering::Acquire) != ended_waits {
-                return Some(Err(Errno::EIO));
-            }
-            let done = self.try_send(&ask, &mut call).transpose();
-            done.or_else(|| self.hopeless(patience, &look).map(Err))
-        })?
-    }
-
-    /// Why somebody with this patience, who looks again at `look`, does not wait
-    /// for a place any longer.
-    fn hopeless(&self, patience: &Patience, look: &Cell<Option<u64>>) -> Option<Errno> {
-        let state = self.state.lock();
-        if let Some(error) = state.no_way.filter(|_| patience.is_first) {
-            return Some(error);
-        }
-        let (at, limit) = look.get().zip(patience.limit)?;
-        let now = now();
-        if now < at {
-            return None;
-        }
-        look.set(Some(now.saturating_add(limit)));
-        state.client.is_away().then_some(patience.error)
-    }
-
-    /// `None` if there is no place for it now.
-    fn try_send(&self, ask: &Ask, call: &mut Option<Call>) -> Result<Option<u32>> {
-        if self.ends_at.load(Ordering::Acquire) != u64::MAX {
-            return Err(Errno::EIO);
-        }
-        loop {
-            let wanted = {
-                let mut out = self.out.lock();
-                let mut state = self.state.lock();
-                match state.client.begin(now(), ask) {
-                    Begun::Go(sending) => {
-                        let call = call.take().expect("it is sent once");
-                        let message = state.keep(call, &sending);
-                        drop(state);
-                        self.push(&mut out, message);
-                        return Ok(Some(sending.slot));
-                    }
-                    Begun::Wait => return Ok(None),
-                    Begun::Failed(status) => return Err(status.errno()),
-                    Begun::NeedsRoom => state.client.room_wanted(),
-                }
-            };
-            // Neither made nor freed under the lock.
-            let room = Room::new(wanted).map_err(|_| Errno::ENOMEM)?;
-            let old = self.state.lock().client.grow(room);
-            drop(old);
-        }
-    }
-
-    /// The caller of the request in `slot` does not wait any more.
-    fn give_up(&self, slot: u32, waiting: &Arc<Waiting>) {
         let mut state = self.state.lock();
-        let State { client, calls, .. } = &mut *state;
-        let Some(call) = &mut calls[slot as usize] else {
-            return;
-        };
-        // The slot may be somebody else's by now.
-        let is_own = matches!(&call.whom, Some(Whom::Caller(other)) if Arc::ptr_eq(other, waiting));
-        if is_own {
+        let State {
+            client,
+            calls,
+            orders,
+            ..
+        } = &mut *state;
+        let mut slots = calls.iter_mut().enumerate();
+        let own =
+            slots.find_map(|(slot, call)| Some((slot, call.as_mut().filter(|call| is_own(call))?)));
+        if let Some((slot, call)) = own {
             call.whom = None;
-            client.give_up(slot);
+            client.give_up(slot as u32);
+            return;
         }
+        let at = orders.iter().position(|order| is_own(&order.call));
+        let gone = at.map(|at| take_at(orders, at));
+        drop(state);
+        drop(gone);
     }
 
     /// Puts a record behind those that go out, and as many as there is room for
     /// into the socket. The thread sees to the rest.
-    fn push(&self, out: &mut Out, message: Bytes) {
-        out.left.push_back(message);
+    fn push(&self, out: &mut Out, message: Vec<u8>) {
+        out.left.push_back(Bytes::from_vec(message));
         if !out.flush() {
             self.bell.ring();
         }
@@ -446,8 +508,11 @@ impl Server {
             if self.poll(&mut link) {
                 break;
             }
-            let next = self.state.lock().client.next_time();
-            let deadline = next.into_iter().chain([ends_at]).min();
+            let next = {
+                let state = self.state.lock();
+                [state.client.next_time(), Some(state.next_look)]
+            };
+            let deadline = next.into_iter().flatten().chain([ends_at]).min();
             let deadline = deadline.filter(|&at| at != u64::MAX);
             let deadline = deadline.map(time::Instant::from_nanos);
             let bell = &self.bell;
@@ -460,14 +525,18 @@ impl Server {
 
     /// Does what the client wants done. Returns whether that was the last.
     fn poll(&self, link: &mut Option<Link>) -> bool {
+        self.expire_orders();
         loop {
+            self.start_orders();
             let mut out = self.out.lock();
             let mut state = self.state.lock();
+            if state.is_leaving && state.orders.is_empty() {
+                state.client.leave();
+            }
             let Some(what) = state.client.poll(now()) else {
                 drop(state);
                 let is_there = out.flush();
                 drop(out);
-                self.room.notify_all(WRITABLE);
                 if !is_there {
                     self.disconnect(link);
                     continue;
@@ -488,8 +557,8 @@ impl Server {
                     }
                 }
                 Do::Resend(sending) => {
-                    let message = state.again(&sending);
                     drop(state);
+                    let message = self.again(&sending);
                     self.push(&mut out, message);
                 }
                 Do::Return { slot } => {
@@ -511,7 +580,24 @@ impl Server {
         }
     }
 
-    fn message(&self, sending: &Sending, errand: &nfs::client::Errand) -> Option<Bytes> {
+    /// The request of the caller in a slot once more.
+    fn again(&self, sending: &Sending) -> Vec<u8> {
+        let slot = sending.slot as usize;
+        let len = {
+            let state = self.state.lock();
+            state.calls[slot]
+                .as_ref()
+                .map(|call| call.request.message().len())
+        };
+        // Nobody but this thread ends a request that has a slot.
+        let copy = Vec::with_capacity(len.expect("the client names slots with a request"));
+        let mut state = self.state.lock();
+        let call = state.calls[slot].as_mut().expect("the request in the slot");
+        call.copy = copy;
+        call.message(sending)
+    }
+
+    fn message(&self, sending: &Sending, errand: &nfs::client::Errand) -> Option<Vec<u8>> {
         let who = Introduction {
             owner: ClientOwner {
                 verifier: self.verifier,
@@ -534,7 +620,8 @@ impl Server {
             groups: &[],
         });
         let mut request = errand.request(machine, &who).ok()?;
-        Some(addressed(&mut request, sending.xid, sending.turn))
+        request.address(sending.xid, sending.turn);
+        Some(request.into_message().bytes)
     }
 
     /// Begins a connection. How it ends the socket tells.
@@ -554,7 +641,7 @@ impl Server {
 
     fn found_no_way(&self, error: Errno) {
         self.state.lock().no_way = Some(error);
-        self.room.notify_all(WRITABLE);
+        self.end_orders(|| End::Unsent(error), |order| order.is_first);
     }
 
     fn open(&self) -> Result<Link> {
@@ -606,9 +693,10 @@ impl Server {
     fn disconnect(&self, link: &mut Option<Link>) {
         let mut out = self.out.lock();
         *out = Out::default();
-        if link.take().is_some() {
-            self.state.lock().client.disconnected(now());
+        if link.take().is_none() {
+            return;
         }
+        self.state.lock().client.disconnected(now());
     }
 
     /// Takes what has arrived.
@@ -686,7 +774,7 @@ impl Server {
             Err(refused) => refused.write(call.xid),
         };
         let reply = reply.map_err(|_| Errno::ENOMEM)?;
-        self.push(&mut self.out.lock(), Bytes::from_vec(reply.bytes));
+        self.push(&mut self.out.lock(), reply.bytes);
         Ok(())
     }
 
@@ -694,8 +782,9 @@ impl Server {
     fn end_all(&self) {
         for slot in 0..SLOTS {
             let call = self.state.lock().end(slot);
-            self.tell(call, End::Refused(Status::IO));
+            self.tell(call, End::io());
         }
+        self.end_orders(End::io, |_| true);
     }
 
     /// The caller holds none of the locks here.
@@ -712,8 +801,8 @@ impl Server {
 
 impl State {
     /// Keeps `call` in its slot, and returns what goes to the server.
-    fn keep(&mut self, mut call: Call, sending: &Sending) -> Bytes {
-        let message = addressed(&mut call.request, sending.xid, sending.turn);
+    fn keep(&mut self, mut call: Call, sending: &Sending) -> Vec<u8> {
+        let message = call.message(sending);
         self.calls[sending.slot as usize] = Some(call);
         self.count += 1;
         message
@@ -725,17 +814,58 @@ impl State {
         self.count -= usize::from(call.is_some());
         call
     }
+}
 
-    fn again(&mut self, sending: &Sending) -> Bytes {
-        let call = self.calls[sending.slot as usize].as_mut();
-        let call = call.expect("the client names slots with a request");
-        addressed(&mut call.request, sending.xid, sending.turn)
+impl Order {
+    fn new(
+        request: Request,
+        opening: Option<Opening>,
+        patience: &Patience,
+        whom: Whom,
+    ) -> Result<Order> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(request.message().len())
+            .map_err(|_| Errno::ENOMEM)?;
+        Ok(Order {
+            ask: Ask {
+                changes_state: request.changes_state(),
+                limit: patience.limit,
+                opening,
+            },
+            call: Call {
+                request,
+                copy,
+                whom: Some(whom),
+                opens: opening.map(|opening| opening.access),
+            },
+            look: patience.limit.map(|limit| now().saturating_add(limit)),
+            is_first: patience.is_first,
+        })
     }
 }
 
-fn addressed(request: &mut Request, xid: u32, turn: Option<Turn>) -> Bytes {
-    request.address(xid, turn);
-    Bytes::from_vec(request.message().bytes.clone())
+/// Takes the order at `at` out, without memory for that.
+fn take_at(orders: &mut LinkedList<Order>, at: usize) -> LinkedList<Order> {
+    let mut taken = orders.split_off(at);
+    let mut rest = taken.split_off(1);
+    orders.append(&mut rest);
+    taken
+}
+
+impl Call {
+    /// What goes to the server, in the room for a copy.
+    fn message(&mut self, sending: &Sending) -> Vec<u8> {
+        self.request.address(sending.xid, sending.turn);
+        let mut message = mem::take(&mut self.copy);
+        message.extend_from_slice(&self.request.message().bytes);
+        message
+    }
+}
+
+impl End {
+    fn io() -> End {
+        End::Refused(Status::IO)
+    }
 }
 
 impl Whom {

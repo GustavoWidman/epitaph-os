@@ -253,7 +253,7 @@ impl Export {
     }
 
     /// Has the server carry out what `add` puts into a request, and `then`
-    /// called with the end of it. Waits only for a place for the request.
+    /// called with the end of it, maybe before this returns. Waits for nothing.
     pub fn start(&self, cred: &Cred, add: impl Fn(&mut Compound), then: Then) -> Result<()> {
         let mut compound = Compound::new(credential(cred), self.server.place.minor);
         add(&mut compound);
