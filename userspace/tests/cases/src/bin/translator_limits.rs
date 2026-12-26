@@ -12,14 +12,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use abi::native::translation::AT_PROGRAM_ENTRY;
+use cases::foreign;
 use cases::identity::must;
 use cases::trace::{self, Event, Pid};
 use cases::{fail, skip, sys, turns};
 use epitaph::translation::install;
 
-#[allow(dead_code)]
-#[path = "translated_program/foreign.rs"]
-mod foreign;
 #[allow(dead_code)]
 #[path = "translated_program/program.rs"]
 mod program;

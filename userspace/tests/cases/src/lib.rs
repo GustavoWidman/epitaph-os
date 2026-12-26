@@ -12,6 +12,7 @@ pub mod cputime;
 pub mod fanotify;
 pub mod faults;
 pub mod filter;
+pub mod foreign;
 pub mod fresh_code;
 pub mod gap;
 pub mod groups;
