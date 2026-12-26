@@ -39,6 +39,7 @@ use spin::Once;
 use super::{
     check,
     sched::{wake_beside_a_busy_thread, Join, MANY_ROUNDS},
+    smp::{comes_within, only, PATIENCE},
     Test, TestResult,
 };
 use crate::{
@@ -1853,19 +1854,59 @@ fn merged_segments_too_big() -> TestResult {
     check(answers[0] == answers[1], "the sender hears something else")
 }
 
-/// A card may go away while its poll hands on what it found.
+/// A card may go away while its poll hands on what it found. A thread on another
+/// CPU takes it away, as that may have to wait, which a poll cannot.
 fn card_leaves_with_segments() -> TestResult {
     const COUNT: usize = 40;
+    // Neither thread sleeps while it waits for the other.
+    let comes = |flag: &AtomicBool| comes_within(PATIENCE, || flag.load(Ordering::Acquire));
     let router = Router::new(Offloads::default(), ETHERNET_MTU)?;
     let port = router.near.port.clone();
-    let found = Router::segments(COUNT).into_iter().enumerate();
-    let found = found.map(|(index, frame)| {
-        if index == COUNT / 2 {
-            links::unplug(&port);
-        }
-        frame
-    });
-    link::receive_all(&port, found);
+    let join = Join::new();
+    let mut online = percpu::online().iter().map(only);
+    let (one, two) = (online.next().ok_or("no CPU is up")?, online.next());
+    let flag = || Arc::new(AtomicBool::new(false));
+    let (is_ready, is_due, is_gone) = (flag(), flag(), flag());
+    if let Some(two) = two {
+        let port = port.clone();
+        let (ready, due, gone) = (is_ready.clone(), is_due.clone(), is_gone.clone());
+        join.spawn_on(two, move || {
+            let mut has_come = false;
+            // From here on it waits for nobody else, who might need the CPU of
+            // the poll.
+            links::unplug_after(&port, || {
+                ready.store(true, Ordering::Release);
+                // An IPI to wake it would go out only after the poll.
+                has_come = comes(&due);
+            });
+            gone.store(true, Ordering::Release);
+            check(has_come, "the poll did not come to the middle")
+        })?;
+    }
+    let polled = port.clone();
+    join.spawn_on(one, move || {
+        let port = polled;
+        check(
+            two.is_none() || comes(&is_ready),
+            "the other thread is not ready",
+        )?;
+        let mut has_left = true;
+        let found = Router::segments(COUNT).into_iter().enumerate();
+        let found = found.map(|(index, frame)| {
+            if index == COUNT / 2 {
+                is_due.store(true, Ordering::Release);
+                match two {
+                    Some(_) => has_left = comes(&is_gone),
+                    // A poll holds no IPIs back on the only CPU.
+                    None => links::unplug(&port),
+                }
+            }
+            frame
+        });
+        link::receive_all(&port, found);
+        check(has_left, "the card did not go away beside its poll")
+    })?;
+    join.wait(1 + usize::from(two.is_some()))?;
     check(router.sent(1)?.1 == 0, "a card that is gone received")?;
     check(
         port.stats().rx_packets > COUNT as u64,

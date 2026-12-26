@@ -440,6 +440,15 @@ pub(crate) fn unplug(port: &Port) {
     let _ = take_apart(port, None);
 }
 
+/// [`unplug`] for a test: `wait` runs before the device goes, when nobody else
+/// can change an interface any more.
+#[cfg(feature = "ktest")]
+pub(crate) fn unplug_after(port: &Port, wait: impl FnOnce()) {
+    let _moving = moving();
+    wait();
+    let _ = dismantle(port, None);
+}
+
 /// Deletes an interface that is no card, with those that stand on it and the
 /// other end of a `veth`: `EOPNOTSUPP` for a card and for `lo`.
 pub fn delete(interface: &Interface, origin: Option<Origin>) -> Result<(), Errno> {

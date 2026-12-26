@@ -52,7 +52,7 @@ use crate::{
 const COUNTERS_PER_CPU: usize = 2;
 const INCREMENTS: u64 = 20_000;
 /// How long the test thread waits for other CPUs before it fails.
-const PATIENCE: Duration = Duration::from_secs(1);
+pub(super) const PATIENCE: Duration = Duration::from_secs(1);
 const OLD: u64 = 0x01d_f4a3e;
 const NEW: u64 = 0x9e3_f4a3e;
 
@@ -131,7 +131,7 @@ pub(super) fn hang() -> ! {
     unreachable!("the lock was free")
 }
 
-fn only(cpu: usize) -> CpuSet {
+pub(super) fn only(cpu: usize) -> CpuSet {
     CpuSet(1 << cpu)
 }
 
@@ -964,7 +964,7 @@ fn masked<R>(body: impl FnOnce() -> R) -> R {
 }
 
 /// Whether `done` comes to hold within `limit`.
-fn comes_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn comes_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let end = time::now() + limit;
     while !done() {
         if time::now() >= end {
