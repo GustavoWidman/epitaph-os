@@ -165,7 +165,7 @@ pub fn trust(process: &Process, tracer: &Arc<Process>) {
 /// Makes `child` the last of the children of `parent`.
 pub fn join(child: &Arc<Process>, parent: &Arc<Process>) {
     child.set_parent(&mut child.family.lock(), parent);
-    parent.family.lock().children.push(child.clone());
+    parent.family.lock().children.push_back(child.clone());
 }
 
 /// All others are as a program finds them that changed none.

@@ -269,8 +269,7 @@ fn scan_children(
 ) -> Scanned {
     let thread = caller.user().expect("a user task waits");
     let mut scanned = Scanned::Nothing;
-    for index in 0..family.children.len() {
-        let child = &family.children[index];
+    for (index, child) in family.children.iter().enumerate() {
         if !selector.matches(child)
             || !options.all && child.has_usual_signal() == options.clones
             || options.own
@@ -287,7 +286,10 @@ fn scan_children(
         };
         let child = match event {
             Event::Exited(_) if child.is_untold() => return Scanned::Untold(child.clone()),
-            Event::Exited(_) if !options.nowait => family.children.remove(index),
+            Event::Exited(_) if !options.nowait => {
+                let child = family.children.remove(index);
+                child.expect("the child just looked at")
+            }
             _ => child.clone(),
         };
         return Scanned::Event(Found::Child(child), event);
