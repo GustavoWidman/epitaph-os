@@ -1,14 +1,14 @@
 //! Another machine, at the far end of the cable of a card. Its TCP is that of
 //! the `net` crate. It echoes what comes over most connections, loses some
 //! segments, and all once it hears nothing any more, as the kernels of the
-//! machine change. It looks at each frame: a reset or word that something is out
-//! of reach tells that a kernel did not know a connection. [`super::flood`] has
-//! another one, which sends what the machine must not take.
+//! machine change. A program of the machine speaks all the while, as those that
+//! only wait for an echo are silent too. It looks at each frame: a reset or word
+//! that something is out of reach tells that a kernel did not know a connection.
+//! [`super::flood`] has another one, which sends what the machine must not take.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -45,9 +45,9 @@ const CALLED: u16 = 8000;
 /// One of so many segments is lost, either way.
 const ONE_LOST_OF: u64 = 50;
 /// So long after the last frame of the machine all segments to it are lost, as
-/// they would be on a cable while no kernel listens. After that they are sent,
-/// as somebody has to speak first.
-const SILENCE: Range<Duration> = Duration::from_millis(150)..Duration::from_secs(1);
+/// they would be on a cable while no kernel listens. It speaks three times as
+/// often while one runs.
+const SILENCE: Duration = Duration::from_millis(150);
 
 pub(super) struct FarEnd {
     port: u16,
@@ -491,7 +491,7 @@ impl Machine {
 
     fn send_all(&mut self, packets: &[Packet]) {
         for packet in packets.iter().flat_map(gso::on_wire) {
-            if SILENCE.contains(&self.now().since(self.heard_at)) {
+            if self.now().since(self.heard_at) >= SILENCE {
                 self.lost_in_silence += 1;
             } else if self.loses() {
                 self.lost += 1;
