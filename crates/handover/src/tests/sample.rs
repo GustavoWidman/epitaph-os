@@ -928,6 +928,75 @@ fn thread() -> Thread {
     }
 }
 
+/// A user's keyrings, of which one is in the other, and what a thread put in
+/// its session.
+fn keys() -> Vec<Key> {
+    let key = |serial, kind, description: &[u8]| Key {
+        serial,
+        kind,
+        description: bytes(description),
+        is_of_first: true,
+        is_of_user: false,
+        made: 9 - serial as u64,
+        counts_for: 1000,
+        user: 1000,
+        group: 100,
+        permissions: 0x3f01_0000,
+        expires: None,
+        revoked: None,
+        is_invalid: false,
+        is_negative: false,
+        payload: Payload::default(),
+        is_restricted: false,
+        links: Vec::new(),
+    };
+    vec![
+        Key {
+            is_of_user: true,
+            group: u32::MAX,
+            links: vec![7],
+            ..key(3, KeyKind::Keyring, b"_uid.1000")
+        },
+        Key {
+            is_of_user: true,
+            links: vec![3],
+            ..key(4, KeyKind::Keyring, b"_uid_ses.1000")
+        },
+        Key {
+            links: vec![7],
+            is_restricted: true,
+            ..key(5, KeyKind::Keyring, b"_ses")
+        },
+        Key {
+            user: 0,
+            expires: Some(1_800_000_000),
+            revoked: Some(-1),
+            is_of_first: false,
+            is_invalid: true,
+            is_negative: true,
+            payload: Payload(b"open".to_vec()),
+            ..key(7, KeyKind::Logon, b"disk:a")
+        },
+    ]
+}
+
+fn keyrings() -> Vec<Keyrings> {
+    vec![
+        Keyrings::OfUser(UserKeyrings {
+            user: 1000,
+            own: 3,
+            session: 4,
+        }),
+        Keyrings::OfThread(ThreadKeyrings {
+            thread: 2,
+            own: 0,
+            process: 0,
+            session: 5,
+            default: 3,
+        }),
+    ]
+}
+
 fn threads() -> Vec<Thread> {
     let other = |tid, process, goes_on| Thread {
         tid,
@@ -2059,6 +2128,8 @@ fn machine_and_program() -> Record {
         }],
         processes: processes(),
         threads: threads(),
+        keys: keys(),
+        keyrings: keyrings(),
         timers: timers(),
         gone: gone(),
         x86_registers: Vec::new(),

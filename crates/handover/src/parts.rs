@@ -39,6 +39,7 @@ mod autofs;
 mod bpf;
 mod files;
 mod groups;
+mod keys;
 mod log;
 mod mounts;
 mod requests;
@@ -48,6 +49,7 @@ pub use autofs::*;
 pub use bpf::*;
 pub use files::*;
 pub use groups::*;
+pub use keys::*;
 pub use log::*;
 pub use mounts::*;
 pub use requests::*;
@@ -145,6 +147,8 @@ sections! {
     103 GroupOpening "opening of a control group" version 1,
     9 Process "process" version 4,
     10 Thread "thread" version 4 with the bytes of 3,
+    108 Key "key" version 1,
+    109 Keyrings "keyrings" version 1,
     23 ProcessTimer "timer" version 1,
     28 Gone "something that is gone" version 3,
     29 Interests "interests" version 1,

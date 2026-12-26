@@ -7,14 +7,14 @@ use crate::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, Clock, Credentials,
         Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd, File, Frames, Gone, Group,
         GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests, Interface,
-        InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
-        MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
-        MountedFilesystem, NamedFile, Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop,
-        Notices, Object, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, Process,
-        ProcessTimer, RawSocket, Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram,
-        Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
-        TimedRoute, TimerFd, TrackedConnections, UdpSocket, UnixSocket, Unread, VariableFile,
-        Waiting, Watches, X86Registers, READS,
+        InterfaceAddress, Interfaces, KernelFilesystem, Key, Keyrings, Lease, Locks, Log,
+        LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
+        MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor, NetlinkSocket,
+        Network, NextNumbers, Nexthop, Notices, Object, Owner, PacketFilter, PacketSocket, Payers,
+        Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route, RouteRule, Routing, Run,
+        Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket,
+        Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, UdpSocket, UnixSocket, Unread,
+        VariableFile, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -104,6 +104,9 @@ pub struct Record {
     pub group_openings: Vec<GroupOpening>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
+    /// In the order of their serial numbers.
+    pub keys: Vec<Key>,
+    pub keyrings: Vec<Keyrings>,
     /// In the order of their processes and ids.
     pub timers: Vec<ProcessTimer>,
     pub gone: Vec<Gone>,
@@ -214,6 +217,8 @@ impl Record {
             group_openings: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
+            keys: Vec::new(),
+            keyrings: Vec::new(),
             timers: Vec::new(),
             gone: Vec::new(),
             x86_registers: Vec::new(),
@@ -316,6 +321,8 @@ impl Record {
         all(taker, &self.group_openings)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
+        all(taker, &self.keys)?;
+        all(taker, &self.keyrings)?;
         all(taker, &self.timers)?;
         all(taker, &self.gone)?;
         all(taker, &self.interests)?;
@@ -514,6 +521,8 @@ pub(crate) struct Parts {
     group_openings: Vec<GroupOpening>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
+    keys: Vec<Key>,
+    keyrings: Vec<Keyrings>,
     timers: Vec<ProcessTimer>,
     gone: Vec<Gone>,
     x86_registers: Vec<X86Registers>,
@@ -600,6 +609,8 @@ impl Parts {
             GroupOpening::KIND => push(&mut self.group_openings, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
+            Key::KIND => push(&mut self.keys, found),
+            Keyrings::KIND => push(&mut self.keyrings, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
             Gone::KIND => push(&mut self.gone, found),
             X86Registers::KIND => push(&mut self.x86_registers, found),
@@ -705,6 +716,8 @@ impl Parts {
             group_openings: self.group_openings,
             processes: self.processes,
             threads: self.threads,
+            keys: self.keys,
+            keyrings: self.keyrings,
             timers: self.timers,
             gone: self.gone,
             x86_registers: self.x86_registers,

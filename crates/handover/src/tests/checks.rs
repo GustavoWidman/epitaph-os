@@ -2519,3 +2519,98 @@ fn rules_are_of_one_family() {
     let no_name = after(|record| record.rules[0].leaves_by = Some(Bytes(vec![b'a'; 16])));
     assert_eq!(no_name, "rule for routes: a name that is too long or empty");
 }
+
+#[test]
+fn keys_are_as_programs_make_them() {
+    let cases: [(&str, Damage); 21] = [
+        ("key: numbers out of order", |record| record.keys.swap(0, 1)),
+        ("key: no such description", |record| {
+            record.keys[0].description.0.clear()
+        }),
+        ("key: no such description", |record| {
+            record.keys[0].description.0[2] = 0
+        }),
+        ("key: no such description", |record| {
+            record.keys[0].description.0 = vec![b'x'; 4096]
+        }),
+        // It says of no service that it is for that.
+        ("key: no such description", |record| {
+            record.keys[3].description.0 = b":a".to_vec()
+        }),
+        ("key: no such permissions", |record| {
+            record.keys[0].permissions = 1 << 6
+        }),
+        ("key: a payload that is too long", |record| {
+            record.keys[0].payload.0.push(1)
+        }),
+        ("key: a payload that is too long", |record| {
+            record.keys[3].payload.0 = vec![1; 32768]
+        }),
+        ("key: keys in what is no keyring", |record| {
+            record.keys[3].links.push(3)
+        }),
+        ("key: no such key", |record| record.keys[0].links[0] = 6),
+        ("key: keys out of order", |record| {
+            record.keys[0].links.push(7)
+        }),
+        ("key: keys out of order", |record| {
+            record.keys[2].links = vec![7, 3]
+        }),
+        ("key: keys that were made at once", |record| {
+            record.keys[1].made = 6
+        }),
+        ("key: keys that were made at once", |record| {
+            record.keys[1].made = u64::MAX
+        }),
+        ("key: keyrings in a circle", |record| {
+            record.keys[0].links.insert(0, 4)
+        }),
+        ("keyrings: somebody twice, or out of order", |record| {
+            record.keyrings.swap(0, 1)
+        }),
+        ("keyrings: somebody twice, or out of order", |record| {
+            record.keyrings.insert(0, record.keyrings[0].clone())
+        }),
+        ("keyrings: no such keyring", |record| {
+            of_user(record).session = 7
+        }),
+        ("keyrings: a keyring that is no user's", |record| {
+            of_user(record).own = 5
+        }),
+        ("keyrings: no such thread", |record| {
+            of_thread(record).thread = 4_000
+        }),
+        ("keyrings: no such default", |record| {
+            of_thread(record).default = 6
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // More than one way to a key is no circle.
+    let mut record = sample::x86();
+    record.keys[1].links.push(7);
+    record.keys[2].links = vec![4, 7];
+    assert_eq!(sample::check(&record), Ok(()));
+}
+
+fn of_user(record: &mut Record) -> &mut UserKeyrings {
+    match &mut record.keyrings[0] {
+        Keyrings::OfUser(own) => own,
+        Keyrings::OfThread(_) => panic!("the first is a user's"),
+    }
+}
+
+fn of_thread(record: &mut Record) -> &mut ThreadKeyrings {
+    match &mut record.keyrings[1] {
+        Keyrings::OfThread(own) => own,
+        Keyrings::OfUser(_) => panic!("the second is a thread's"),
+    }
+}
+
+/// Whoever prints a record does not print secrets.
+#[test]
+fn a_payload_is_not_shown() {
+    let shown = format!("{:?}", sample::x86().keys[3]);
+    assert!(shown.contains("payload: 4 bytes"), "{shown}");
+}
