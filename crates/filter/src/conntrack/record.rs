@@ -39,6 +39,7 @@ use crate::{
     expr::Expression,
     recent::Key,
     record::{because, Result},
+    room::{filled, list_of},
     ruleset::Ruleset,
 };
 
@@ -450,28 +451,27 @@ pub fn write(
         while !is_last {
             // More may come with one hash than were asked for.
             let mut out = Put(pieces.room(2 * SOME)?);
+            // Whoever starts another kernel has little stack left for it.
+            let mut some: Vec<&Conn> = list_of(2 * SOME)?;
             let mut left = SOME;
             let part = part.lock();
-            let mut some = ahead::<{ 2 * SOME }>();
-            let mut count = 0;
             is_last = part.page(&mut from, &mut left, |_, entry| {
                 if entry.reply {
                     return;
                 }
-                match some.get_mut(count) {
-                    Some(place) => *place = Some(&*entry.conn),
-                    None => out.conn(&entry.conn),
+                match some.len() < some.capacity() {
+                    true => some.push(&entry.conn),
+                    false => out.conn(&entry.conn),
                 }
-                count += 1;
             });
-            let some = || some.iter().flatten();
-            some().for_each(|conn| conn.touch());
-            some().for_each(|conn| out.conn(conn));
+            some.iter().for_each(|conn| conn.touch());
+            some.iter().for_each(|conn| out.conn(conn));
         }
     }
     let (mut place, mut counted) = (0, 0);
+    let mut some = filled(Counted::NONE, SOME)?;
     ruleset.counting(&mut |expression| {
-        counted += write_counted(expression.counts(), place, &mut pieces)?;
+        counted += write_counted(expression.counts(), place, &mut some, &mut pieces)?;
         place += 1;
         Ok(())
     })?;
@@ -481,10 +481,6 @@ pub fn write(
         _ => place as usize * size_of::<Arc<dyn Expression>>() * 2 + space.count() * NUMBERED,
     };
     Ok(TABLE + space.count() * CONNECTION + of_lists + counted * COUNTED)
-}
-
-const fn ahead<'a, const N: usize>() -> [Option<&'a Conn>; N] {
-    [None; N]
 }
 
 impl Conn {
@@ -501,12 +497,18 @@ impl Conn {
     }
 }
 
-/// Writes who counts at `place` among all that do, and says how many.
-fn write_counted(counts: Option<&dyn Counts>, place: u32, pieces: &mut Pieces) -> Result<usize> {
-    let (mut some, mut last) = ([Counted::NONE; 32], None);
+/// Writes whom the one at `place` among all that count has, as many at a time
+/// as fit into `some`, and says how many.
+fn write_counted(
+    counts: Option<&dyn Counts>,
+    place: u32,
+    some: &mut [Counted],
+    pieces: &mut Pieces,
+) -> Result<usize> {
+    let mut last = None;
     let mut all = 0;
     while let Some(counts) = counts {
-        let count = counts.some(last, &mut some);
+        let count = counts.some(last, some);
         for one in some[..count].iter().filter(|one| one.is_there) {
             let (address, zone) = one.whose;
             let (bytes, kind) = match address.map(Key::parts) {
