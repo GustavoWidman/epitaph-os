@@ -1449,6 +1449,19 @@ fn event(record: &mut Record, at: usize) -> &mut Event {
 }
 
 #[test]
+fn files_of_control_groups_may_be_watched() {
+    let with = |kind: &[u8]| {
+        after(|record| {
+            let own = &mut record.kernel_filesystems[0];
+            own.kind = Bytes(kind.to_vec());
+            watch(record).filesystem = record.kernel_filesystems[0].number;
+        })
+    };
+    assert_eq!(with(b"cgroup2"), "fits");
+    assert_eq!(with(b"proc"), "watches: no such filesystem");
+}
+
+#[test]
 fn watches_are_of_an_instance() {
     let cases: [(&str, Damage); 21] = [
         ("file: a descriptor below 0", |record| {

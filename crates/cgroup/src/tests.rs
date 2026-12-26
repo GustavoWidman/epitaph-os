@@ -1014,3 +1014,62 @@ fn a_partition_is_an_invalid_one() {
     write(&mut tree, a, file, "member").unwrap();
     assert_eq!(read(&tree, a, file), "member\n");
 }
+
+/// Programs know a file by its inode number, which follows from its place in
+/// the list and stays the same under the next kernel.
+#[test]
+fn new_files_come_after_all_others() {
+    let known = [
+        "cgroup.controllers",
+        "cgroup.events",
+        "cgroup.freeze",
+        "cgroup.kill",
+        "cgroup.max.depth",
+        "cgroup.max.descendants",
+        "cgroup.pressure",
+        "cgroup.procs",
+        "cgroup.stat",
+        "cgroup.subtree_control",
+        "cgroup.threads",
+        "cgroup.type",
+        "cpu.max",
+        "cpu.pressure",
+        "cpu.stat",
+        "cpu.weight",
+        "cpu.weight.nice",
+        "cpuset.cpus",
+        "cpuset.cpus.effective",
+        "cpuset.cpus.exclusive",
+        "cpuset.cpus.exclusive.effective",
+        "cpuset.cpus.partition",
+        "cpuset.mems",
+        "cpuset.mems.effective",
+        "io.pressure",
+        "memory.current",
+        "memory.events",
+        "memory.events.local",
+        "memory.high",
+        "memory.low",
+        "memory.max",
+        "memory.min",
+        "memory.oom.group",
+        "memory.peak",
+        "memory.pressure",
+        "memory.reclaim",
+        "memory.stat",
+        "memory.swap.current",
+        "memory.swap.events",
+        "memory.swap.max",
+        "memory.swap.peak",
+        "pids.current",
+        "pids.events",
+        "pids.events.local",
+        "pids.max",
+        "pids.peak",
+    ];
+    let names = File::all().map(File::name);
+    assert!(names.take(known.len()).eq(known));
+    for (at, file) in File::all().enumerate() {
+        assert_eq!(file as usize, at);
+    }
+}

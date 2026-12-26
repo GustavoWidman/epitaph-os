@@ -26,6 +26,8 @@ pub struct Known {
     /// The kernel makes its files itself, and the next one makes others under
     /// the same names.
     pub is_made: bool,
+    /// Its files have the same numbers under the next kernel.
+    pub keeps_numbers: bool,
 }
 
 /// Says how the record has a filesystem, or why it cannot. The second argument
@@ -128,9 +130,9 @@ impl<'a> Leaving<'a> {
     /// The number of `filesystem`, if the next kernel finds its files by theirs.
     pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
         let known = (self.know)(filesystem, false)?;
-        match known.is_made {
-            true => Err(Why::Value(MADE)),
-            false => Ok(known.number),
+        match known.keeps_numbers {
+            true => Ok(known.number),
+            false => Err(Why::Value(MADE)),
         }
     }
 
