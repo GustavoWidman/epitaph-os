@@ -4,16 +4,22 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
     cell::Cell,
+    iter,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
 use abi::Errno;
-use handover::parts::{
-    Address as Place, Host, Neighbor, NeighborIs, Routing, TcpAgreed, TcpAnswers, TcpChoices,
-    TcpClock, TcpClosed, TcpConnection, TcpCounts, TcpEnds, TcpError, TcpFlight, TcpMarks,
-    TcpNewest, TcpPace, TcpPiece, TcpProbe, TcpReceiving, TcpRepeat, TcpSample, TcpSending,
-    TcpSent, TcpSettings, TcpStage, TcpState, TcpStretch, TcpTimers, TcpUndo,
+use handover::{
+    parts::{
+        Address as Place, Host, Neighbor, NeighborIs, RouteHop, RoutePrefix, RouteWay, Routing,
+        TcpAgreed, TcpAnswers, TcpChoices, TcpClock, TcpClosed, TcpConnection, TcpCounts, TcpEnds,
+        TcpError, TcpFlight, TcpMarks, TcpNewest, TcpPace, TcpPiece, TcpProbe, TcpReceiving,
+        TcpRepeat, TcpSample, TcpSending, TcpSent, TcpSettings, TcpStage, TcpState, TcpStretch,
+        TcpTimers, TcpUndo,
+    },
+    section::Sink,
+    Record, Why,
 };
 use net::{
     conf::{Whose, V4, V6},
@@ -37,8 +43,9 @@ use crate::{
             Connections,
         },
     },
-    kexec::memory::scarce,
+    kexec::{memory::scarce, programs::pages_to_read},
     log,
+    mm::{self, PAGE_SIZE},
     namespace::Net,
     netdev::{
         self,
@@ -142,6 +149,81 @@ fn have_paths_go_and_come_back(draft: &mut Draft) -> TestResult {
         }
     }
     check(routes(draft) == before, "the routes lead elsewhere")
+}
+
+/// What a kernel takes to read many routes and to have them in its tables is no
+/// more than the last one counts for that.
+pub fn many_routes_are_counted() -> TestResult {
+    /// Just more than a list has room for that grew to twice its length.
+    const ROUTES: u32 = 4200;
+    struct Written(Vec<u8>);
+    impl Sink for Written {
+        fn add(&mut self, bytes: &[u8]) -> Result<(), Why> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    let mut left = super::machine();
+    left.routes = (0..ROUTES).map(route_somewhere).collect();
+    let (written, sum) = left
+        .write(Written(Vec::new()))
+        .map_err(|_| "the record cannot be written")?;
+    let counted = pages_to_read(&left, sum.len) * PAGE_SIZE as u64;
+    drop(left);
+
+    let before = mm::settled_stats().free_bytes;
+    let read = Record::read(iter::once(&written.0[..]), sum);
+    let read = read.map_err(|_| "the record cannot be read")?;
+    let mut result = Err("the network does not change");
+    let _ = Net::INITIAL.change(|draft| {
+        result = match draft.take_paths_again(&read) {
+            Ok(()) => Ok(before.saturating_sub(mm::stats().free_bytes)),
+            Err(_) => Err("a record of many routes is refused"),
+        };
+        Err::<(), _>(Errno::ECANCELED)
+    });
+    let taken = result?;
+    if taken > counted {
+        log!(
+            Error,
+            "ktest: {ROUTES} routes take {taken} bytes of {counted}"
+        );
+    }
+    check(taken <= counted, "more memory than is counted")?;
+    check(taken > counted / 8, "nothing is measured")
+}
+
+/// Route `number` of many. Their prefixes have little in common, and one of ten
+/// has four ways.
+fn route_somewhere(number: u32) -> handover::parts::Route {
+    let hops = if number.is_multiple_of(10) {
+        1..5
+    } else {
+        1..2
+    };
+    let hops = hops.map(|last| RouteHop {
+        gateway: Some(Host::V4([198, 51, 100, last])),
+        interface: LOOPBACK,
+        is_on_link: true,
+        weight: 1,
+    });
+    let to = number.wrapping_mul(0x9e37_79b1) & !0xff;
+    handover::parts::Route {
+        table: table::MAIN,
+        to: RoutePrefix {
+            host: Host::V4(to.to_be_bytes()),
+            len: 24,
+        },
+        kind: RouteKind::Unicast.rtm(),
+        type_of_service: 0,
+        way: RouteWay::Hops(hops.collect()),
+        source: None,
+        metric: 0,
+        protocol: protocol::STATIC,
+        scope: scope::UNIVERSE,
+        metrics: None,
+    }
 }
 
 /// Sets up one of each sort by the card `index`, which comes up for that.

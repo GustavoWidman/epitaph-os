@@ -148,6 +148,7 @@ pub(super) const TESTS: &[Test] = &[
         "paths_are_the_same_again",
         network::paths_are_the_same_again,
     ),
+    ("many_routes_are_counted", network::many_routes_are_counted),
     (
         "a_place_has_no_number_of_its_turn",
         network::a_place_has_no_number_of_its_turn,

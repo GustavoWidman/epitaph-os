@@ -110,6 +110,16 @@ const COSTS: Costs = Costs {
     control_group: 4096 + GROUP_ON_CPU,
     // Its place in the list, which may be twice as long.
     payer: 2 * size_of::<Payer>() as u64,
+    // Each of these is short in the record. What is read of it is several times
+    // as long, in a list that may be four times as long as what is in it, and in
+    // a tree each may have two nodes of its own.
+    address: 1024,
+    route: 1024,
+    hop: 48,
+    nexthop: 512,
+    member: 384,
+    rule: 1280,
+    neighbor: 256,
 };
 
 /// What each CPU has of a control group: the time that it used, its pressure
@@ -123,6 +133,12 @@ fn costs() -> Costs {
         control_group: COSTS.control_group + others * GROUP_ON_CPU,
         ..COSTS
     }
+}
+
+/// How many pages a kernel takes to read `record`, which is `len` bytes long, and
+/// to have in its tables where packets go.
+pub fn pages_to_read(record: &Record, len: u64) -> u64 {
+    (READING * len + record.bytes_for_paths(&COSTS)).div_ceil(PAGE)
 }
 
 /// How many pages a kernel takes to make the programs in `record`, which has
@@ -292,7 +308,7 @@ impl Programs {
         // It could not refuse any more.
         let kept = holding.frames().chain(own.iter().cloned());
         let kept: u64 = kept.map(|frames| frames.end - frames.start).sum();
-        let needs = (READING * record_sum.len).div_ceil(PAGE)
+        let needs = pages_to_read(holding.record(), record_sum.len)
             + pages_to_mount(holding.record())
             + pages_to_make(holding.record());
         let left = room.pages().saturating_sub(room.own + kept);

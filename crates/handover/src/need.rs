@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::{
-    parts::{AutofsNode, Contents, MemoryNode, Object, Owner, Run, RunMarks},
+    parts::{AutofsNode, Contents, MemoryNode, NexthopWay, Object, Owner, RouteWay, Run, RunMarks},
     waiting::PART,
     Record, PAGE_SIZE,
 };
@@ -86,6 +86,17 @@ pub struct Costs {
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
     pub payer: u64,
+    /// An address of an interface.
+    pub address: u64,
+    /// A route, and each way that it has.
+    pub route: u64,
+    pub hop: u64,
+    /// `ip nexthop`, and each member of one that is a group.
+    pub nexthop: u64,
+    pub member: u64,
+    /// `ip rule`.
+    pub rule: u64,
+    pub neighbor: u64,
 }
 
 /// By how many bits of the number of a page the tables of each level differ,
@@ -137,6 +148,28 @@ impl Record {
             + of_autofs.sum::<u64>()
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
+    }
+
+    /// The bytes that a kernel takes to read where packets go, over what it takes
+    /// for all that it reads, and to have it in its tables.
+    pub fn bytes_for_paths(&self, costs: &Costs) -> u64 {
+        let of_timed = self.timed_routes.iter().map(|timed| &timed.route);
+        let routes = || self.routes.iter().chain(of_timed.clone());
+        let hops = routes().map(|route| match &route.way {
+            RouteWay::Hops(hops) => hops.len(),
+            RouteWay::Nexthop(_) => 0,
+        });
+        let members = self.nexthops.iter().map(|nexthop| match &nexthop.way {
+            NexthopWay::Group(members) => members.len(),
+            NexthopWay::Hop(_) | NexthopWay::Nowhere => 0,
+        });
+        self.addresses.len() as u64 * costs.address
+            + routes().count() as u64 * costs.route
+            + hops.sum::<usize>() as u64 * costs.hop
+            + self.nexthops.len() as u64 * costs.nexthop
+            + members.sum::<usize>() as u64 * costs.member
+            + self.rules.len() as u64 * costs.rule
+            + self.neighbors.len() as u64 * costs.neighbor
     }
 
     /// Of files in memory.
@@ -366,6 +399,13 @@ impl Costs {
             named_file: 0,
             control_group: 0,
             payer: 0,
+            address: 0,
+            route: 0,
+            hop: 0,
+            nexthop: 0,
+            member: 0,
+            rule: 0,
+            neighbor: 0,
         };
         change(&mut costs);
         costs
@@ -555,6 +595,39 @@ mod tests {
         assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));
         assert_eq!(programs, 1);
+    }
+
+    #[test]
+    fn where_packets_go_counts() {
+        let record = sample();
+        let count = |change: fn(&mut Costs)| record.bytes_for_paths(&Costs::of(change));
+        let of_routes = record.routes.iter().map(|route| match &route.way {
+            RouteWay::Hops(hops) => hops.len(),
+            RouteWay::Nexthop(_) => 0,
+        });
+        // The one that ends by itself has one hop.
+        assert_eq!(
+            count(|costs| costs.route = 1),
+            record.routes.len() as u64 + 1
+        );
+        assert_eq!(
+            count(|costs| costs.hop = 1),
+            of_routes.sum::<usize>() as u64 + 1
+        );
+        assert_eq!(
+            count(|costs| costs.address = 1),
+            record.addresses.len() as u64
+        );
+        assert_eq!(
+            count(|costs| costs.nexthop = 1),
+            record.nexthops.len() as u64
+        );
+        assert_eq!(count(|costs| costs.member = 1), 2);
+        assert_eq!(count(|costs| costs.rule = 1), record.rules.len() as u64);
+        assert_eq!(
+            count(|costs| costs.neighbor = 1),
+            record.neighbors.len() as u64
+        );
     }
 
     #[test]
