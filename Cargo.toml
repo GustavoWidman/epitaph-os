@@ -44,6 +44,7 @@ members = [
   "crates/nvme",
   "crates/order",
   "crates/overlay",
+  "crates/paged",
   "crates/pi",
   "crates/pids",
   "crates/places",
