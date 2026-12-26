@@ -568,14 +568,16 @@ pub(super) fn judge(
         .collect()
 }
 
-/// Whether a run with `filters` tells of `raw`. A script that failed may be why
-/// a test beside it did, which waited for what the script was to type.
+/// Whether a run with `filters` tells of `raw`. A filter that names the boot has
+/// it run all of its tests, see [`narrow`]. A script that failed may be why a
+/// test beside it did, which waited for what the script was to type.
 fn is_told(raw: &Raw, boot: &Boot, filters: &[String]) -> bool {
     let failed_script =
         raw.status == Status::Fail && boot.scripts.iter().any(|script| script.name == raw.name);
     failed_script
         || raw.name == boot.name()
         || filters.is_empty()
+        || matches_any(&boot.name(), filters)
         || matches_any(&raw.name, filters)
 }
 
@@ -838,6 +840,20 @@ mod tests {
         assert!(!is_told(&failed("disk::writes"), &boot, &filters));
         let passed = Raw::pass("console::types".to_string(), Duration::ZERO);
         assert!(!is_told(&passed, &boot, &filters));
+    }
+
+    #[test]
+    fn a_filter_that_names_a_boot_tells_of_all_its_tests() {
+        let boot = disk_boot(catalog::Image::NixosMixed, &["nixos::home_mixed"]);
+        let failed = Raw::fail("nixos::home_mixed".to_string(), None, "it did".to_string());
+        for (filter, told) in [
+            ("nixos-mixed", true),
+            ("boot::nixos-mixed", true),
+            ("home_mixed", true),
+            ("boot::kexec", false),
+        ] {
+            assert_eq!(is_told(&failed, &boot, &[filter.into()]), told, "{filter}");
+        }
     }
 
     #[test]
