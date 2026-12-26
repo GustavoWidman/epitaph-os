@@ -395,7 +395,7 @@ fn leave(mut parts: Vec<(Parts, Around)>, record: &mut Record) -> Result<(), Err
         }),
     };
     let connections = &mut record.tcp_connections;
-    while let Some(queues) = add(&mut parts, connections).map_err(errno)? {
+    while let Some(queues) = connection::recorded(&mut parts, connections).map_err(errno)? {
         let left = connections.last().ok_or(Errno::EINVAL)?;
         let holder = handover::parts::Holder::connection(left.socket);
         let mut writer = Writer::new(&mut record.waiting, holder);
@@ -406,20 +406,6 @@ fn leave(mut parts: Vec<(Parts, Around)>, record: &mut Record) -> Result<(), Err
         can_be_made(left, queues).map_err(errno)?;
     }
     Ok(())
-}
-
-/// Adds the last connection of `parts` to `all`, and returns its bytes.
-#[inline(never)]
-fn add(
-    parts: &mut Vec<(Parts, Around)>,
-    all: &mut Vec<TcpConnection>,
-) -> Result<Option<Queues>, Why> {
-    let Some((parts, around)) = parts.pop() else {
-        return Ok(None);
-    };
-    let (left, queues) = connection::recorded(parts, around)?;
-    push(all, left).map_err(|_| Why::NoMemory)?;
-    Ok(Some(queues))
 }
 
 #[inline(never)]
