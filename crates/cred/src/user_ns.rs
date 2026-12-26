@@ -16,31 +16,31 @@ use crate::{quota::Quotas, Capability, Cred, Extent, IdMap, NsKind, Result};
 /// How an id without a mapping shows, `/proc/sys/kernel/overflowuid`.
 pub const OVERFLOW_ID: u32 = 65534;
 /// How deep user namespaces nest below the initial one.
-const MAX_LEVEL: u32 = 33;
+pub(crate) const MAX_LEVEL: u32 = 33;
 /// `PROC_USER_INIT_INO`, which names the initial namespace.
 const INITIAL_INODE: u64 = 0xefff_fffd;
 
 /// A user namespace. The initial one, which all the others descend from, is
 /// no allocation and costs nothing to compare with.
 #[derive(Clone, Default)]
-pub struct UserNs(Option<Arc<Nested>>);
+pub struct UserNs(pub(crate) Option<Arc<Nested>>);
 
-struct Nested {
-    inode: u64,
-    parent: UserNs,
-    level: u32,
+pub(crate) struct Nested {
+    pub(crate) inode: u64,
+    pub(crate) parent: UserNs,
+    pub(crate) level: u32,
     /// The effective ids of who made it.
-    owner: u32,
-    group: u32,
+    pub(crate) owner: u32,
+    pub(crate) group: u32,
     /// Who made it could give files capabilities, so that it may map the
     /// parent's root, whose file capabilities its own would pass for.
-    maker_set_fcaps: bool,
-    uids: Once<IdMap>,
-    gids: Once<IdMap>,
+    pub(crate) maker_set_fcaps: bool,
+    pub(crate) uids: Once<IdMap>,
+    pub(crate) gids: Once<IdMap>,
     /// Whether its members may call `setgroups`. Locked while `gids` is set.
-    setgroups: Mutex<bool>,
-    quotas: Quotas,
-    _counted: NsCount,
+    pub(crate) setgroups: Mutex<bool>,
+    pub(crate) quotas: Quotas,
+    pub(crate) _counted: NsCount,
 }
 
 static INITIAL_QUOTAS: Quotas = Quotas::new();
@@ -176,7 +176,7 @@ impl UserNs {
         self.0.as_ref().map(|nested| &nested.parent)
     }
 
-    fn level(&self) -> u32 {
+    pub(crate) fn level(&self) -> u32 {
         self.0.as_ref().map_or(0, |nested| nested.level)
     }
 
@@ -248,6 +248,24 @@ impl UserNs {
             ns,
             id: None,
         })
+    }
+
+    /// Counts a namespace as [`UserNs::count`] does, for a user who has it
+    /// already and keeps it whatever the limits are.
+    pub fn count_on(&self, kind: NsKind, uid: u32) -> NsCount {
+        let (mut at, mut of) = (self, uid);
+        loop {
+            at.quotas().add(kind, of);
+            let Some(nested) = &at.0 else { break };
+            of = nested.owner;
+            at = &nested.parent;
+        }
+        NsCount {
+            kind,
+            uid,
+            ns: self.clone(),
+            id: None,
+        }
     }
 
     fn map(nested: &Nested, kind: IdKind) -> &Once<IdMap> {

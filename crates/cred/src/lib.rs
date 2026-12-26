@@ -23,6 +23,7 @@ mod exec;
 mod idmap;
 mod ids;
 mod quota;
+pub mod record;
 mod sets;
 mod user_ns;
 

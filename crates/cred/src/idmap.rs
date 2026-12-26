@@ -7,7 +7,7 @@ use abi::Errno;
 use crate::Result;
 
 /// `UID_GID_MAP_MAX_EXTENTS`.
-const MAX_EXTENTS: usize = 340;
+pub(crate) const MAX_EXTENTS: usize = 340;
 
 /// `count` ids from `inside` on that stand for as many from `outside` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +72,7 @@ fn moved(id: u32, count: u32, from: u32, to: u32, length: u32) -> Option<u32> {
 
 /// Which ids of the parent the ids of a namespace are.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IdMap(Vec<Extent>);
+pub struct IdMap(pub(crate) Vec<Extent>);
 
 impl IdMap {
     /// Reads what a program writes to `uid_map` or `gid_map`: a line for
