@@ -88,6 +88,9 @@ impl TcpSocket {
         if is_served || self.destination.is_set() {
             return Some("is served by a program that makes calls of Epitaph's own");
         }
+        if self.group().is_lost() {
+            return Some("keeps to the BPF programs of a control group that is gone");
+        }
         let state = self.state.lock();
         if state.parent.as_ref().is_some_and(|own| !own.listens()) {
             return Some("begins at one that does not listen any more");

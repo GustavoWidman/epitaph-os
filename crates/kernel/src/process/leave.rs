@@ -44,6 +44,7 @@ use crate::{
     namespace::UtsNs,
     random,
     sched::{self, Task},
+    syscall::bpf,
     terminal::Terminal,
     time::{self, wall},
 };
@@ -267,6 +268,7 @@ pub fn programs(
     record.settings = settings;
     record.disk_filesystems = on_disks;
     cgroup::record::leave(&mut record)?;
+    bpf::record::leave(&mut record)?;
     with_files(record, mounts, |places, record| add(all, places, record))
 }
 

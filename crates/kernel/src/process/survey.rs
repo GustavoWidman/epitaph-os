@@ -306,7 +306,12 @@ fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
     look_at_mounts(namespaces, lines);
     look_at_ipc(namespaces, lines);
     look_at_network(lines);
-    lines.add_if(bpf::has_programs(), "there are BPF programs");
+    match bpf::record::maps_too_large() {
+        Ok(maps) => maps
+            .iter()
+            .for_each(|map| lines.add(format_args!("BPF map {} is too large", map.number()))),
+        Err(_) => lines.add("there are more BPF maps than there is memory for"),
+    }
 }
 
 /// Those that the next kernel cannot make again.
@@ -501,7 +506,7 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<TcpSocket>()
         || file.is_ops::<UdpSocket>()
         || file.is_ops::<Epoll>();
-    has_place && file.path().is_none()
+    (has_place || bpf::record::behind(file).is_some()) && file.path().is_none()
 }
 
 fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {

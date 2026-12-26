@@ -44,7 +44,7 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-pub use self::devices::{change_filters, permit_device};
+pub use self::devices::{change_filters, go_on_with_filters, permit_device};
 pub use self::files::inode_number;
 pub use self::packets::{refresh, DatagramCache, Direct, PacketFilters};
 pub use self::sockets::{watches_sockets, Bound};

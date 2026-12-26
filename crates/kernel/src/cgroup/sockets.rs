@@ -80,6 +80,10 @@ impl Events {
         self.active.load(Ordering::Acquire) & 1 << kind as u32 != 0
     }
 
+    pub(super) fn has_any(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
     /// Runs every program, whatever the others say. Gives all the results
     /// together.
     fn run(&self, kind: Kind, context: &mut Context) -> Result<u32, Errno> {

@@ -196,6 +196,12 @@ impl PacketFilters {
         }
     }
 
+    /// Whether a program looks at what the sockets do, and the next kernel would
+    /// not know which.
+    pub fn is_lost(&self) -> bool {
+        (self.active() || self.events.has_any()) && self.number() == 0
+    }
+
     /// `group` is asked while the groups stay as they are.
     fn of(group: impl FnOnce() -> Id) -> Arc<Self> {
         with_tree(|tree| {
