@@ -1,6 +1,6 @@
 use crate::{
     note::{check, has_setting, Accepts, Unfit, VDSO_DATA},
-    parts::{Aarch64Registers, Clock, X86Registers, READS},
+    parts::{Aarch64Registers, Clock, TrackedConnections, X86Registers, READS},
     section::{Reads, Section},
 };
 
@@ -85,6 +85,16 @@ fn what_does_not_fit_has_a_name() {
     assert_eq!(first, second);
     let reads = format!("it reads clock {} to {}", writes + 1, writes + 3);
     assert_eq!(first, format!("{reads}, and this kernel writes {writes}"));
+}
+
+/// Rules may translate addresses before there is a connection, and a kernel that
+/// knows the rules alone would take the answers of later ones for new. It is
+/// refused as it is loaded, whatever rules there are.
+#[test]
+fn a_kernel_without_tracked_connections_is_refused() {
+    let without = note(|kind| present(kind).filter(|_| kind != TrackedConnections::KIND));
+    let why = Unfit::Unknown("tracked connections");
+    assert_eq!(on_both(&without), [Err(why); 2]);
 }
 
 /// The registers of another CPU are never written.
