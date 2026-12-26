@@ -834,9 +834,13 @@ fn quiet_comes_in_a_flood() -> TestResult {
                 up(end.index)?;
             }
             sched::sleep(Duration::from_millis(20));
-            let is_refused = Quiet::begin().err() == Some(quiet::LOOP);
+            let refused = Quiet::begin().map(drop);
             links::delete(&one, None).map_err(|_| "the veth does not go")?;
-            check(is_refused, "it rests with packets in a loop")?;
+            match refused {
+                Err(quiet::LOOP) => {}
+                Err(other) => return Err(other),
+                Ok(()) => return Err("it rests with packets in a loop"),
+            }
             let end = time::now() + Duration::from_millis(20);
             while time::now() < end {
                 check(quiet::under_way() > 0, "the flood is too weak")?;
