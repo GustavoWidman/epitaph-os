@@ -1382,7 +1382,13 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 4] = [NO_SCREEN, LAST_WORDS_TEST, MAIL_RESETS[0], MAIL_RESETS[1]];
+pub(super) const OWN_BOOT: [&str; 5] = [
+    NO_SCREEN,
+    LAST_WORDS_TEST,
+    NFS_TEST,
+    MAIL_RESETS[0],
+    MAIL_RESETS[1],
+];
 
 /// This test uses the files of a server, which is Linux on a machine beside.
 pub(super) const NFS_TEST: &str = "user::nfs_files";
