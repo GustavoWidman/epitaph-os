@@ -121,6 +121,7 @@ pub fn recorded(
         goes_on: call::goes_on(leaving.goes_on, is_behind)?,
         resumes: resumes.map(call::resume).transpose()?,
         credentials: numbers.credentials.number_of(&thread.own_cred())?,
+        view: numbers.views.number_of(thread)?,
         places: numbers.places.number_of(&thread.live_fs().ok_or(gone)?)?,
         descriptors: numbers
             .tables

@@ -10,6 +10,7 @@ mod call;
 mod files;
 mod process;
 mod thread;
+mod views;
 
 use alloc::{
     collections::BTreeMap,
@@ -32,6 +33,7 @@ use handover::{
 };
 use vfs::{FdTable, FsContext, Vfs};
 
+use self::views::Views;
 use super::{
     clone::{self, Behind},
     coredump,
@@ -290,7 +292,7 @@ struct Parts {
     undos: BTreeMap<u32, Arc<Undo>>,
     /// What parents wait for, by the thread that they made.
     behind: BTreeMap<Pid, Arc<Completion>>,
-    namespaces: Arc<Namespaces>,
+    views: Views,
     keyrings: keys::record::Arrived,
     limits: seccomp::record::Arrived,
 }
@@ -307,10 +309,8 @@ pub fn all(
     namespace::go_on_from(record.machine.next_namespace);
     eventfd::go_on_from(record.machine.next_eventfd);
     NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
-    let namespaces = Namespaces::initial(vfs.mounts().clone());
-    let named = namespaces.uts.go_on_as(&record.machine);
-    named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
     let users = UserNamespaces::of(&record.user_namespaces).map_err(of(UserNamespace::NAME))?;
+    let views = Views::of(record, &users, vfs.mounts().clone())?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,
@@ -364,7 +364,7 @@ pub fn all(
         priorities: BTreeMap::new(),
         undos: BTreeMap::new(),
         behind: BTreeMap::new(),
-        namespaces,
+        views,
         keyrings: syscall::keys::ALL
             .arrive(&record.keys, &record.keyrings, |number| users.get(number))
             .map_err(of("keyrings"))?,
@@ -387,7 +387,7 @@ pub fn all(
         tables: parts.tables,
         terminals,
         targets: parts.targets,
-        namespaces: parts.namespaces,
+        namespaces: parts.views.first,
         mapped,
         objects,
         contexts,
@@ -612,16 +612,13 @@ fn one(
     if Arc::strong_count(&places) > 2 {
         places.share();
     }
-    let mut resources = Resources::new(
-        Some(parts.spaces.get(leader.space)?),
-        tables,
-        places,
-        parts.namespaces.clone(),
-    );
+    let namespaces = parts.views.get(left.view)?;
+    let ipc = namespaces.ipc.clone();
+    let space = parts.spaces.get(leader.space)?;
+    let mut resources = Resources::new(Some(space), tables, places, namespaces);
     if left.semaphores != 0 {
-        let ipc = &parts.namespaces.ipc;
         let undo = parts.undos.entry(left.semaphores);
-        resources.undo = Some(undo.or_insert_with(|| Undo::new(ipc.clone())).clone());
+        resources.undo = Some(undo.or_insert_with(|| Undo::new(ipc)).clone());
     }
     let cred = parts.credentials.get(left.credentials)?;
     let thread = thread::made(left, process, cred, resources, context)?;

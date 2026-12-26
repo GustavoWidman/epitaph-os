@@ -115,6 +115,8 @@ const COSTS: Costs = Costs {
     user_namespace: 1024,
     // They are in one block, which may be twice as long.
     extent: 24,
+    namespace: 512,
+    view: 256,
     signal: 256,
     run: 2 * size_of::<Run>() as u64,
     // A node of the tree has 7 of them, and takes 224 bytes. Those above it

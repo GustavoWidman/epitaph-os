@@ -5,6 +5,7 @@ pub mod files;
 mod process;
 pub mod shared;
 mod thread;
+mod views;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -20,7 +21,7 @@ use handover::{
 };
 use vfs::{FdTable, FsContext, MountNs, OpenFile};
 
-use self::shared::Shared;
+use self::{shared::Shared, views::Views};
 use super::{
     following, pid,
     rest::{Freeze, GoesOn},
@@ -111,6 +112,15 @@ pub struct Everybody {
 }
 
 impl Everybody {
+    /// The names of the machine for whoever has none of their own.
+    pub fn names(&self) -> Arc<UtsNs> {
+        let threads = self.threads.iter().filter_map(|own| own.task.user());
+        let mut names = threads.filter_map(|thread| Some(thread.live_namespaces()?.uts.clone()));
+        let first = names.find(|names| names.origin.is_initial());
+        // Nobody finds out what they were.
+        first.unwrap_or_else(UtsNs::initial)
+    }
+
     /// Everybody but `caller` rests, as `freeze` says, and that one goes on
     /// where its call returns 0. Fails if one does not rest any more.
     pub fn at_rest(freeze: &Freeze, caller: &Arc<Task>) -> Result<Self, Errno> {
@@ -148,6 +158,7 @@ impl Everybody {
 struct Numbers {
     spaces: Shared<Mm>,
     files: Shared<OpenFile>,
+    views: Views,
     credentials: Shared<Cred>,
     handlers: Shared<SignalHandlers>,
     places: Shared<FsContext>,
@@ -190,6 +201,7 @@ impl Numbers {
         Ok(Self {
             spaces,
             files,
+            views: Views::of(threads())?,
             credentials,
             handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
             places: Shared::of(threads().filter_map(Thread::live_fs))?,
@@ -353,6 +365,7 @@ fn add_numbered(
     namespaces: &mut UserNamespaces,
     record: &mut Record,
 ) -> Result<(), Errno> {
+    (record.namespaces, record.views) = numbers.views.recorded(namespaces)?;
     for (number, cred) in numbers.credentials.all() {
         push(
             &mut record.credentials,

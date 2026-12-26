@@ -77,7 +77,6 @@ refused = [
     "its pid_for_children namespace is a new one",
     "its time namespace is a new one",
     "its time_for_children namespace is a new one",
-    "its uts namespace is a new one",
 
     # What the machine has.
     "a mount of type devpts, is devpts with terminals",

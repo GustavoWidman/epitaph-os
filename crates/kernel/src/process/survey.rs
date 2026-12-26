@@ -293,7 +293,7 @@ fn look_at_places(
     let cred = thread.cred();
     for (index, name) in LINKS.iter().enumerate() {
         let goes_on = match namespaces.link(index, process, &cred) {
-            Namespace::User(_) => true,
+            Namespace::User(_) | Namespace::Uts(_) => true,
             other => other.is_initial(),
         };
         lines.add_if(!goes_on, &format!("its {name} namespace is a new one"));

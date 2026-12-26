@@ -125,6 +125,8 @@ impl Record {
             && self.call_filters.is_empty()
             && self.limits.is_empty()
             && self.user_namespaces.is_empty()
+            && self.namespaces.is_empty()
+            && self.views.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()
@@ -669,6 +671,7 @@ impl Record {
         }
         let number = thread.credentials;
         exists(&self.credentials, |at| at.number, number, NO_CREDENTIALS)?;
+        exists(&self.views, |at| at.number, thread.view, "no such view")?;
         let number = thread.places;
         exists(&self.places, |at| at.number, number, "no such places")?;
         let number = thread.descriptors;

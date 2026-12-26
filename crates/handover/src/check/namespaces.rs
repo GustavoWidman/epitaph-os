@@ -3,7 +3,7 @@
 
 use super::{each, find, list_of, rising, Checked};
 use crate::{
-    parts::{Extent, UserNamespace, DEEPEST, INITIAL, MOST_EXTENTS},
+    parts::{Extent, Kind, Namespace, UserNamespace, View, DEEPEST, INITIAL, MOST_EXTENTS},
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -11,13 +11,45 @@ use crate::{
 pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.user_namespaces, |own| own.number)?;
     each(&record.user_namespaces, |own| check_one(record, own))?;
-    let wrong = |why: Why| why.of(UserNamespace::NAME);
-    let mut inodes = list_of(record.user_namespaces.len()).map_err(wrong)?;
-    inodes.extend(record.user_namespaces.iter().map(|own| own.inode));
+    rising(&record.namespaces, |own| own.number)?;
+    each(&record.namespaces, |own| {
+        exists(record, own.owner)?;
+        is_given(record, own.inode)
+    })?;
+    rising(&record.views, |own| own.number)?;
+    each(&record.views, |own| check_view(record, own))?;
+    check_once(record).map_err(|why| why.of(Namespace::NAME))
+}
+
+/// Whether no two namespaces have one inode.
+fn check_once(record: &Record) -> Result<(), Why> {
+    let users = record.user_namespaces.iter().map(|own| own.inode);
+    let others = record.namespaces.iter().map(|own| own.inode);
+    let mut inodes = list_of(record.user_namespaces.len() + record.namespaces.len())?;
+    inodes.extend(users.chain(others));
     sort_by_key(&mut inodes, |inode| *inode);
     match inodes.is_sorted_by(|one, next| one < next) {
         true => Ok(()),
-        false => Err(wrong(Why::Value("an inode that is there twice"))),
+        false => Err(Why::Value("an inode that is there twice")),
+    }
+}
+
+/// Whether the machine has given a namespace this `inode`.
+fn is_given(record: &Record, inode: u64) -> Checked {
+    match inode < record.machine.next_namespace {
+        true => Ok(()),
+        false => Err("an inode that is yet to come"),
+    }
+}
+
+fn check_view(record: &Record, own: &View) -> Checked {
+    if own.names == INITIAL {
+        return Ok(());
+    }
+    let names = find(&record.namespaces, |at| at.number, own.names);
+    match names.map(|names| &names.kind) {
+        Some(Kind::Names(_)) => Ok(()),
+        None => Err("no such namespace"),
     }
 }
 
@@ -34,9 +66,7 @@ fn get(record: &Record, number: u32) -> Option<&UserNamespace> {
 }
 
 fn check_one(record: &Record, own: &UserNamespace) -> Checked {
-    if own.inode >= record.machine.next_namespace {
-        return Err("an inode that is yet to come");
-    }
+    is_given(record, own.inode)?;
     if own.parent >= own.number {
         return Err("one before its parent");
     }
