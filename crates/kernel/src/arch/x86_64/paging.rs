@@ -23,6 +23,9 @@ const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 /// The CPU sets it on the first access through the entry.
 const ACCESSED: u64 = 1 << 5;
+/// A store went through the entry. The kernel never reads this bit, and
+/// `leaf_entry` sets it ahead of any store, so it says nothing about a page.
+const DIRTY: u64 = 1 << 6;
 const HUGE: u64 = 1 << 7;
 /// `IA32_PAT`: the kinds of caching that the two bits before choose among, a
 /// byte for each. With the first bit alone it is write-combining, which no
@@ -65,9 +68,14 @@ impl Paging for X86_64 {
         if flags.contains(PageFlags::NO_ACCESS) {
             return frame.as_u64() | NO_ACCESS | NO_EXECUTE;
         }
+        // The CPU sets the bits of use and of a store with a locked write of
+        // its own at the first of each, unless they are there from the start.
         let mut entry = frame.as_u64() | PRESENT;
+        if !flags.contains(PageFlags::UNUSED) {
+            entry |= ACCESSED;
+        }
         if flags.contains(PageFlags::WRITE) {
-            entry |= WRITABLE;
+            entry |= WRITABLE | DIRTY;
         }
         if flags.contains(PageFlags::USER) {
             entry |= USER;

@@ -193,7 +193,8 @@ fn page_outlives_its_file() -> TestResult {
 
 /// How many pages a fault maps of a file that is in memory: 16 at first and
 /// for a program that goes anywhere, and 64 once a program went through the
-/// 64 before, also from one last-level table to the next.
+/// 64 before, also from one last-level table to the next. Those that come with
+/// the page of the fault count as used after as many before them.
 fn faults_in_order() -> TestResult {
     const PAGES: u64 = 1000;
     const HOLE: u64 = 140;
@@ -253,11 +254,20 @@ fn faults_in_order() -> TestResult {
         (48, &[(0, 64)]),
         (64, &[(0, 80)]),
     ];
-    for (traits, steps) in [
+    // The pages that the program may never use, by the first and their end.
+    let unused: [&[(u64, u64)]; 3] = [
+        &[(1, 16), (449, 469), (470, 480), (913, 928), (961, 976)],
+        &[(897, 912)],
+        &[(1, 16), (17, 32), (33, 48), (49, 64), (65, 80)],
+    ];
+    for ((traits, steps), unused) in [
         (Traits::NONE, in_order),
         (Traits::NONE, at_the_end),
         (Traits::RANDOM, at_random),
-    ] {
+    ]
+    .into_iter()
+    .zip(unused)
+    {
         let backing = Backing::Object {
             object: object.clone(),
             first_page: 0,
@@ -283,6 +293,22 @@ fn faults_in_order() -> TestResult {
                     "after a fault on page {page}, not {wanted:?} are mapped"
                 );
                 return Err("a fault mapped other pages than it should");
+            }
+        }
+        let table = space.root().table();
+        for page in 0..PAGES {
+            let virt = VirtAddr::new(base + page * PAGE);
+            if paging::query(table, virt).is_none() {
+                continue;
+            }
+            // An aarch64 CPU may fault at a page that is not marked.
+            let is_unused = cfg!(target_arch = "x86_64")
+                && unused
+                    .iter()
+                    .any(|&(first, end)| (first..end).contains(&page));
+            if paging::take_young(table, virt) == is_unused {
+                crate::log!(Error, "page {page} is to be unused: {is_unused}");
+                return Err("a page counts as used that is not, or the other way round");
             }
         }
     }
