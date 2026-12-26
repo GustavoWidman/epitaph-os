@@ -263,6 +263,7 @@ fn refused_at(path: &Path, why: Why) -> Errno {
 
 /// The filesystems of the last kernel, and what it had mounted. Whatever nobody
 /// took from here is gone with this.
+#[derive(Default)]
 pub struct Arrived {
     on_disks: Vec<(u32, Resumed)>,
     pub(super) in_memory: memory::Arrived,
