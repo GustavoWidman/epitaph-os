@@ -135,7 +135,7 @@ sections! {
     86 PacketSocket "packet socket" version 1,
     91 TunQueue "tun queue" version 1,
     20 Epoll "epoll" version 1,
-    21 UnixSocket "UNIX socket" version 1,
+    21 UnixSocket "UNIX socket" version 2,
     8 Credentials "credentials" version 2,
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
@@ -660,6 +660,9 @@ fields! {
         /// Others find it by its address. An end that `accept` returns has that
         /// of its listener, which others find instead.
         pub is_found: bool,
+        /// The file by which others find one with a path, whether or not the path
+        /// still leads there.
+        pub bound: Option<Place>,
         pub role: Role,
         /// It is an end of a connection that nobody has accepted.
         pub is_unaccepted: bool,

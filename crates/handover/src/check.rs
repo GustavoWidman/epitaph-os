@@ -239,6 +239,9 @@ impl Record {
         each(&self.spaces, |space| {
             space.executable.iter().try_for_each(is_there)
         })?;
+        each(&self.unix_sockets, |socket| {
+            socket.bound.iter().try_for_each(is_there)
+        })?;
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.node.place),
             To::Node(node) => is_there(&node.place),

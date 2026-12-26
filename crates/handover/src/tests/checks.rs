@@ -730,6 +730,12 @@ fn a_connection_has_two_ends() {
     assert_eq!(role(5, gone), datagrams);
     let name = "UNIX socket: one that is found by no name";
     assert_eq!(socket(1, |at| at.is_found = true), name);
+    assert_eq!(socket(5, |at| at.bound = None), name);
+    assert_eq!(socket(5, |at| at.address = UnixAddress::Unnamed), name);
+    let lost = "UNIX socket: the file of one that nobody finds";
+    assert_eq!(socket(5, |at| at.is_found = false), lost);
+    let place = |at: &mut UnixSocket| at.bound.as_mut().expect("it has one").file = 99;
+    assert_eq!(socket(5, place), "UNIX socket: no such file");
 }
 
 #[test]

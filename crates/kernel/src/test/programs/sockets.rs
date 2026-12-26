@@ -75,6 +75,7 @@ fn sockets(first_inode: u64, sender: Sender) -> Vec<UnixSocket> {
         kind,
         address: UnixAddress::Unnamed,
         is_found: false,
+        bound: None,
         role,
         is_unaccepted: false,
         is_closed: false,
