@@ -56,7 +56,7 @@ pub use wait::WaitQueue;
 
 use ::{
     cgroup::cpu::RunQueue,
-    sched::{sleepers::Sleepers, Policy, Rank, Stolen},
+    sched::{tree::Tree, Policy, Rank, Stolen},
 };
 
 use crate::{
@@ -99,7 +99,7 @@ pub(crate) struct CpuSched {
     queue: RunQueue<Group, Task>,
     realtime: policy::Realtime,
     /// By when each has to be up, with the time from which it may be.
-    sleepers: Sleepers<Task>,
+    sleepers: Tree<Task, Due>,
     timers: timer::Timers,
     /// When this CPU switched to the current task from another.
     began: Instant,
@@ -145,7 +145,7 @@ impl CpuSched {
             queue: RunQueue::new(id as u32),
             realtime: policy::Realtime::new(),
             // SAFETY: a CPU has one scheduler, and no other has its number.
-            sleepers: unsafe { Sleepers::new(id) },
+            sleepers: unsafe { Tree::new(id) },
             timers: timer::Timers::new(),
             began: Instant::from_nanos(0),
             slice_end: None,
@@ -720,16 +720,21 @@ fn fall_asleep(task: &Arc<Task>, deadline: Instant, slack: Duration) {
         from: deadline,
     };
     let mut sched = percpu::this().sched.lock();
-    sched.sleepers.push(task.clone(), due);
+    // SAFETY: only the task itself does this.
+    unsafe {
+        sched
+            .sleepers
+            .add(task.clone(), |task| &task.sleeps, due, false);
+    }
     let_go(sched);
 }
 
 /// Takes `task`, the caller, out of the sleepers of the CPU where it fell
 /// asleep, unless that has woken it.
 fn get_up(task: &Task) {
-    if let Some(cpu) = task.sleeps.heap() {
+    if let Some(cpu) = task.sleeps.tree() {
         let cpu = percpu::get(cpu).expect("a sleeper's CPU is up");
-        let left = cpu.sched.lock().sleepers.remove(task);
+        let left = cpu.sched.lock().sleepers.remove(&task.sleeps);
         drop(left);
     }
 }
@@ -860,7 +865,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
             sched.sleepers.pop_if(|due| due.from <= now)
         };
         match due {
-            Some(task) => wake(&task),
+            Some((_, task)) => wake(&task),
             None => break,
         }
     }
