@@ -12,7 +12,7 @@ use abi::Errno;
 use cred::Cred;
 use nfs::{
     answer::{Answer, Answers},
-    attr::{Attributes, Filesystem},
+    attr::{Attributes, Filesystem, Fsid},
     client::Opening,
     handle::Handle,
     opens::OpenId,
@@ -33,6 +33,7 @@ use crate::{
     cgroup::memory::Choice,
     fs::{
         clock::{Clock, Clocked, Files},
+        next_dev,
         served::{Served, Unsaved},
     },
     process::signal,
@@ -48,6 +49,9 @@ type Result<T> = core::result::Result<T, Errno>;
 const MOST_GROUPS: usize = 16;
 /// How many names of the path of an export are looked up at once.
 const NAMES_AT_ONCE: usize = 6;
+/// How many filesystems of a server are told apart. One that makes up more has
+/// some of them come under two numbers.
+const MOST_DEVS: usize = 1024;
 /// The first and the longest pause before the server is asked again that said
 /// "not now".
 const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(15));
@@ -57,7 +61,10 @@ pub struct Export {
     pub options: Options,
     pub agreed: Agreed,
     pub limits: Filesystem,
+    /// Of the filesystem with the directory that is mounted.
     pub dev: Dev,
+    /// Of the others of the server that were come to below it.
+    devs: SpinLock<BTreeMap<Fsid, Dev>>,
     pub names: NameLock,
     /// Who mounted it. What nobody asks for in particular is asked for so.
     pub owner: Arc<Cred>,
@@ -111,6 +118,7 @@ impl Export {
             agreed,
             limits: Filesystem::default(),
             dev,
+            devs: SpinLock::new(BTreeMap::new()),
             names: NameLock::new(),
             owner,
             // Nothing changes here yet that somebody would have to save.
@@ -121,6 +129,7 @@ impl Export {
             clock: Clock::new(),
         };
         let found = export.walk(path)?;
+        export.devs.lock().insert(found.1.fsid, dev);
         export.agree(&found.0)?;
         let export = Arc::new(export);
         let root = export.node(&found)?;
@@ -248,6 +257,17 @@ impl Export {
         add(&mut compound);
         let request = compound.finish().map_err(|_| Errno::ENOMEM)?;
         self.server.order(&self.patience, request, then)
+    }
+
+    /// The device number of the server's filesystem `fsid`. Files of two of them
+    /// may have the same number.
+    pub fn dev_of(&self, fsid: Fsid) -> Dev {
+        let mut devs = self.devs.lock();
+        if devs.len() >= MOST_DEVS && !devs.contains_key(&fsid) {
+            let dev = self.dev;
+            devs.retain(|_, known| *known == dev);
+        }
+        *devs.entry(fsid).or_insert_with(next_dev)
     }
 
     /// The node of a file that the server found.
