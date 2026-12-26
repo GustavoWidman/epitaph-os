@@ -67,7 +67,23 @@ pub fn start() {
         changed();
     })
     .expect("start pressure watcher");
-    sched::spawn("psi", sample).expect("start pressure sampler");
+    let sampler = sched::spawn("psi", sample).expect("start pressure sampler");
+    #[cfg(feature = "ktest")]
+    SAMPLES.call_once(|| sampler);
+    #[cfg(not(feature = "ktest"))]
+    drop(sampler);
+}
+
+#[cfg(feature = "ktest")]
+static SAMPLES: Once<Arc<sched::Task>> = Once::new();
+
+/// Has the sampler run, and wait for its next tick, on one of `cpus`.
+#[cfg(feature = "ktest")]
+pub fn sample_on(cpus: percpu::CpuSet) {
+    if let Some(sampler) = SAMPLES.get() {
+        sched::set_affinity(sampler, cpus);
+        changed();
+    }
 }
 
 fn sample() {

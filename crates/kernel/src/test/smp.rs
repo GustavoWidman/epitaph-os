@@ -1286,11 +1286,17 @@ fn sampler_waits() -> TestResult {
     }
     let first = percpu::this().id;
     let join = Join::new();
-    join.spawn_on(only(first), || {
-        clock_waits()?;
-        trigger_waits()
-    })?;
-    join.wait(1)
+    // The timer of a sampler that sleeps on the CPU of the test does not come
+    // while the watch is looked at.
+    psi::sample_on(CpuSet(percpu::online().0 & !only(first).0));
+    let tested = join
+        .spawn_on(only(first), || {
+            clock_waits()?;
+            trigger_waits()
+        })
+        .and_then(|_| join.wait(1));
+    psi::sample_on(CpuSet::ALL);
+    tested
 }
 
 fn clock_waits() -> TestResult {
@@ -1302,9 +1308,6 @@ fn clock_waits() -> TestResult {
     for _ in 0..ROUNDS {
         let now = time::now().as_nanos();
         let next = time::Instant::from_nanos(now + pressure::PERIOD - now % pressure::PERIOD);
-        // The timer of a sampler that sleeps on this CPU does not come while
-        // the watch is looked at. As this one stays busy, the sampler goes to
-        // another when it wakes up, and is there in the round after.
         while time::now() + EARLY < next {
             spin_loop();
         }
