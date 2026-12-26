@@ -379,7 +379,32 @@ impl Parser {
     }
 }
 
+/// How long a server may say nothing that it should have said before the
+/// connection to it counts as dead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Silence {
+    /// It is asked whether it is there each time after so many milliseconds.
+    pub probe: u32,
+    /// So often.
+    pub times: u32,
+}
+
+impl Silence {
+    /// All of it, in milliseconds.
+    pub fn whole(&self) -> u32 {
+        let whole = self.probe.saturating_mul(self.times);
+        whole.min(MOST_PATIENCE * 100)
+    }
+}
+
 impl Options {
+    pub fn silence(&self) -> Silence {
+        Silence {
+            probe: self.patience.saturating_mul(100),
+            times: self.retries.saturating_add(1),
+        }
+    }
+
     /// After how many nanoseconds a request fails if the server is away then. If
     /// it is not, the request waits for as long again. `None` for one that waits
     /// for ever.

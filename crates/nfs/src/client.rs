@@ -44,6 +44,9 @@ const SECOND: u64 = 1_000_000_000;
 /// doubles from the first to the second.
 const FIRST_RETRY: u64 = SECOND / 4;
 const LAST_RETRY: u64 = 4 * SECOND;
+/// How long a caller that has waited for longer than its limit already waits for
+/// another connection once the one that it had is gone.
+pub const LAST_TRY: u64 = 2 * SECOND;
 /// Until the server has said how long its lease is. The least that servers
 /// have.
 const FIRST_LEASE: u64 = 10 * SECOND;
@@ -224,7 +227,8 @@ pub struct Ask {
     pub changes_state: bool,
     /// The caller has an error instead of a reply if the server is
     /// [away](Client::is_away) after this time, or after twice as long and so
-    /// on. `None` for one that waits for as long as it takes.
+    /// on, or if it goes away later for longer than [`LAST_TRY`]. `None` for one
+    /// that waits for as long as it takes.
     pub limit: Option<u64>,
     /// If it is an OPEN. Its operations are PUTFH, OPEN and GETFH, and
     /// whatever follows.
@@ -414,7 +418,7 @@ impl Client {
         };
         self.retry = (self.retry * 2).min(LAST_RETRY);
         self.is_bound = false;
-        self.slots.disconnect();
+        self.slots.disconnect(now.saturating_add(LAST_TRY));
         if let Some(alone) = &mut self.alone {
             alone.sent = None;
         }
@@ -480,6 +484,7 @@ impl Client {
         entry.limit = ask.limit.map(|every| Limit {
             every,
             next: now.saturating_add(every),
+            is_overdue: false,
         });
         let Some(slot) = self.slots.take(entry) else {
             return Begun::Wait;

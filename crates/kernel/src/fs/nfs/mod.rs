@@ -98,6 +98,7 @@ pub fn mount(
         address: SocketAddr::new(address, options.port),
         minor: options.minor.unwrap_or(NEWEST),
         is_reserved: options.reserved_port,
+        silence: options.silence(),
     };
     let server = Server::start(place, Net::current(), new_name())?;
     let owner = process::cred();

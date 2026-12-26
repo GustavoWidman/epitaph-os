@@ -21,7 +21,7 @@ use nfs::{
 
 const SECOND: u64 = 1_000_000_000;
 /// After how long TCP gives up a connection on which nothing is acknowledged,
-/// data or a probe.
+/// data or a probe, if a test says nothing else.
 const PATIENCE: u64 = 92 * SECOND;
 const LEASE: u64 = 90;
 /// How many cases the random test has.
@@ -697,6 +697,7 @@ struct Machine {
     is_deaf: bool,
     /// When TCP gives the connection up.
     dies_at: Option<u64>,
+    patience: u64,
     /// How long callers wait, if not for as long as it takes.
     limit: Option<u64>,
     /// How many requests went out, and how often the client was asked what to
@@ -730,6 +731,7 @@ impl Machine {
             is_refused: false,
             is_deaf: false,
             dies_at: None,
+            patience: PATIENCE,
             limit: None,
             sent: 0,
             polls: 0,
@@ -824,7 +826,7 @@ impl Machine {
 
     fn fall_silent(&mut self) {
         self.is_silent = true;
-        self.dies_at.get_or_insert(self.now + PATIENCE);
+        self.dies_at.get_or_insert(self.now + self.patience);
         self.requests.clear();
         self.replies.clear();
     }
@@ -1711,17 +1713,18 @@ enum Gone {
     Silent,
 }
 
-/// The seconds are those after which programs on Linux had their errors, up to
-/// its timers, which ring up to half a second late.
+/// The seconds of a server that refuses are those after which programs on Linux
+/// had their errors, up to its timers, which ring up to half a second late. One
+/// that is silent costs the connection after as long, and a last try.
 #[test]
-fn a_soft_mount_fails_when_that_of_linux_does() {
+fn a_soft_mount_fails_after_the_time_that_it_was_given() {
     for (options, refused, silent) in [
-        ("soft,timeo=60,retrans=3", 24, 96),
-        ("softerr,timeo=60,retrans=3", 24, 96),
-        ("soft,timeo=50,retrans=1", 10, 100),
-        ("soft,timeo=100,retrans=0", 10, 100),
-        ("soft,timeo=20,retrans=5", 12, 96),
-        ("soft", 180, 180),
+        ("soft,timeo=60,retrans=3", 24, 26),
+        ("softerr,timeo=60,retrans=3", 24, 26),
+        ("soft,timeo=50,retrans=1", 10, 12),
+        ("soft,timeo=100,retrans=0", 10, 12),
+        ("soft,timeo=20,retrans=5", 12, 14),
+        ("soft", 180, 182),
     ] {
         for (gone, seconds) in [(Gone::Refused, refused), (Gone::Silent, silent)] {
             let mut machine = Machine::ready(2);
@@ -1729,6 +1732,7 @@ fn a_soft_mount_fails_when_that_of_linux_does() {
             machine.pass(machine.now + 7 * SECOND);
             let options = Options::parse(options.as_bytes()).unwrap();
             machine.limit = options.limit();
+            machine.patience = u64::from(options.silence().whole()) * SECOND / 1000;
             let (write, asked) = (Wish::Write { open, offset: 7 }, machine.now);
             let slot = machine.ask(write).unwrap();
             machine.fall_silent();
@@ -1751,6 +1755,26 @@ fn a_soft_mount_fails_when_that_of_linux_does() {
             assert_eq!(machine.server.writes, [7]);
         }
     }
+}
+
+/// Its caller has looked a few times and found a connection, so it does not wait
+/// for the next time once that is gone.
+#[test]
+fn a_connection_that_ends_late_leaves_a_soft_mount_one_more_try() {
+    let mut machine = Machine::ready(4);
+    let open = machine.open(1, b'a', share::WRITE);
+    machine.limit = Some(24 * SECOND);
+    let (write, asked) = (Wish::Write { open, offset: 7 }, machine.now);
+    machine.ask(write).unwrap();
+    machine.requests.clear();
+    machine.is_deaf = true;
+    machine.pass(asked + 73 * SECOND);
+    machine.is_refused = true;
+    machine.cut();
+    machine.pass(asked + 75 * SECOND - 1);
+    assert_eq!(machine.ends, []);
+    machine.pass(asked + 75 * SECOND);
+    assert_eq!(machine.ends, [(write, End::Expired)]);
 }
 
 /// It is back before the caller looks, and says that it needs more time.
