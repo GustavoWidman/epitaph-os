@@ -36,6 +36,7 @@ mod search;
 mod trim;
 mod xattr;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
@@ -503,7 +504,7 @@ impl<S: BlockDevice> Filesystem<S> {
 
     /// Sets up the running transaction. Nothing is written.
     fn start(&mut self, journal: Option<Journal>, orphans: Orphans, now: Time) {
-        self.state = Some(State {
+        self.state = Some(Box::new(State {
             txn: Txn::default(),
             committed: BTreeMap::new(),
             freed: Runs::default(),
@@ -521,6 +522,6 @@ impl<S: BlockDevice> Filesystem<S> {
             clean: false,
             #[cfg(feature = "craft")]
             allocations_left: None,
-        });
+        }));
     }
 }
