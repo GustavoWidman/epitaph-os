@@ -327,6 +327,7 @@ impl Site {
 pub(super) mod tests {
     use super::*;
     use crate::test::{check, TestResult};
+    use core::sync::atomic::AtomicUsize;
 
     /// A device waits for those found before it until the last is done.
     pub(in super::super) fn order(host: &Arc<Host>) -> TestResult {
@@ -334,17 +335,20 @@ pub(super) mod tests {
         let earlier = [another()?, another()?];
         let own = another()?;
         let _later = another()?;
+        let done = Arc::new(AtomicUsize::new(0));
+        let count = done.clone();
+        let start = time::now();
         sched::spawn("earlier", move || {
             for one in earlier {
                 delay(40);
+                count.fetch_add(1, Ordering::Relaxed);
                 drop(one);
             }
         })
         .map_err(|_| "no thread")?;
-        let start = time::now();
         own.wait_for_earlier(|| false);
         let took = time::now().saturating_duration_since(start);
-        check(took >= Duration::from_millis(80), "it went before another")?;
+        check(done.load(Ordering::Relaxed) == 2, "it went before another")?;
         check(took < ORDER_LIMIT, "it waited for one that was done")
     }
 }
