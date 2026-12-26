@@ -13,7 +13,7 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, Kernels, PROXY_BENCH,
 };
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, BPF_TEST, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST,
+    Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST,
     EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST,
     INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST,
     NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
@@ -258,6 +258,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (FAR_END_TEST, run_far_end),
         (FILTER_TEST, run_filter),
         (BPF_TEST, run_bpf),
+        (CONFINED_TEST, run_confined),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -501,6 +502,13 @@ fn run_bpf(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     let options = "init=/libexec/bpf_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has programs go on with their keys.
+fn run_confined(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: programs kept their keys under 6 kernels";
+    let options = "init=/libexec/confined panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what

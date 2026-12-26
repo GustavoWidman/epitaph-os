@@ -5,108 +5,10 @@
 use std::fs;
 
 use cases::identity::{become_user, expect, isolated, must};
+use cases::keys::*;
 use cases::namespaces::{map_to_root, turns, unshare, CLONE_NEWUSER};
 use cases::raw::*;
 use cases::{fail, sys};
-
-const THREAD: i32 = -1;
-const PROCESS: i32 = -2;
-const SESSION: i32 = -3;
-const USER: i32 = -4;
-const USER_SESSION: i32 = -5;
-
-const GET_KEYRING_ID: u64 = 0;
-const JOIN_SESSION: u64 = 1;
-const UPDATE: u64 = 2;
-const REVOKE: u64 = 3;
-const CHOWN: u64 = 4;
-const SETPERM: u64 = 5;
-const DESCRIBE: u64 = 6;
-const CLEAR: u64 = 7;
-const LINK: u64 = 8;
-const UNLINK: u64 = 9;
-const SEARCH: u64 = 10;
-const READ: u64 = 11;
-const INSTANTIATE: u64 = 12;
-const SET_REQKEY_KEYRING: u64 = 14;
-const SET_TIMEOUT: u64 = 15;
-const ASSUME_AUTHORITY: u64 = 16;
-const GET_SECURITY: u64 = 17;
-const SESSION_TO_PARENT: u64 = 18;
-const INVALIDATE: u64 = 21;
-const RESTRICT: u64 = 29;
-const MOVE: u64 = 30;
-const CAPABILITIES: u64 = 31;
-
-type Key = Result<i32, i32>;
-
-fn ctl(operation: u64, args: [i64; 4]) -> Key {
-    let [a, b, c, d] = args.map(|arg| arg as u64);
-    call(Sys::keyctl, [operation, a, b, c, d]).map(|value| value as i32)
-}
-
-fn one(operation: u64, key: i32) -> Key {
-    ctl(operation, [key.into(), 0, 0, 0])
-}
-
-fn two(operation: u64, key: i32, other: i32) -> Key {
-    ctl(operation, [key.into(), other.into(), 0, 0])
-}
-
-fn join(name: &str) -> Key {
-    let name = text(name);
-    ctl(JOIN_SESSION, [at(&name) as i64, 0, 0, 0])
-}
-
-fn add(kind: &str, name: &str, payload: &str, ring: i32) -> Key {
-    let (kind, name) = (text(kind), text(name));
-    let data = payload.as_ptr() as u64;
-    let len = payload.len() as u64;
-    let args = [at(&kind), at(&name), data, len, ring as u64];
-    call(Sys::add_key, args).map(|key| key as i32)
-}
-
-fn request(kind: &str, name: &str, ring: i32) -> Key {
-    let (kind, name) = (text(kind), text(name));
-    let args = [at(&kind), at(&name), 0, ring as u64];
-    call(Sys::request_key, args).map(|key| key as i32)
-}
-
-/// [`request`] for one to be made, which takes `/sbin/request-key`.
-fn request_anew(kind: &str, name: &str, ring: i32) -> Key {
-    let (kind, name, callout) = (text(kind), text(name), text("how"));
-    let args = [at(&kind), at(&name), at(&callout), ring as u64];
-    call(Sys::request_key, args).map(|key| key as i32)
-}
-
-/// The keys in a keyring.
-fn listed(ring: i32) -> Vec<i32> {
-    let serials = must(bytes(READ, ring), "read a keyring");
-    let (serials, _) = serials.as_chunks::<4>();
-    serials.iter().copied().map(i32::from_ne_bytes).collect()
-}
-
-fn bytes(operation: u64, key: i32) -> Result<Vec<u8>, i32> {
-    let len = ctl(operation, [key.into(), 0, 0, 0])?;
-    let mut data = vec![0u8; len as usize];
-    let to = data.as_mut_ptr() as i64;
-    expect(
-        ctl(operation, [key.into(), to, len.into(), 0]),
-        Ok(len),
-        "the length again",
-    );
-    Ok(data)
-}
-
-fn described(key: i32) -> String {
-    let mut data = must(bytes(DESCRIBE, key), "describe");
-    expect(data.pop(), Some(0), "the end of a description");
-    String::from_utf8(data).unwrap_or_default()
-}
-
-fn data(key: i32) -> Result<String, i32> {
-    bytes(READ, key).map(|data| String::from_utf8(data).unwrap_or_default())
-}
 
 /// What `runc` does: a session keyring with the container's name, which
 /// gets the permission to be searched.
