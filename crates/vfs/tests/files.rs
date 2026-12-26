@@ -6,8 +6,8 @@ use std::sync::{atomic::Ordering, Arc};
 use abi::{FallocFlags, OpenFlags, Timespec, AT_FDCWD};
 use common::*;
 use vfs::{
-    copy_pieces, tmpfs::Tmpfs, AclKind, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence,
-    WriteAt, PAGE_SIZE,
+    copy_pieces, tmpfs::Tmpfs, AclKind, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Vfs,
+    Whence, WriteAt, PAGE_SIZE,
 };
 
 #[test]
@@ -784,7 +784,7 @@ fn an_unnamed_file_takes_seals_and_keeps_them() {
     use abi::Seals;
     let world = World::new();
     let fs = world.tmpfs(9);
-    let root = world.vfs.detached(fs.clone());
+    let root = Vfs::detached(fs.clone());
     let inode = fs.unnamed_file(0o777, 0, 0, true, Seals::empty()).unwrap();
     let path = root.unnamed(b"memfd:test", inode.clone());
     assert_eq!(path.name_from(&world.vfs.root()), b"/memfd:test");

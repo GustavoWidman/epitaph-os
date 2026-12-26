@@ -17,10 +17,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use abi::Errno;
 use cred::{Cred, NsKind};
 use spin::Once;
-use vfs::Path;
+use vfs::{Path, Vfs};
 
 use crate::{
-    fs::vfs,
     namespace::Origin,
     process::{current, signal, slack, Restart},
     sched::WaitQueue,
@@ -76,7 +75,7 @@ impl Namespace {
 
     pub fn queues_root(&self) -> &Path {
         self.queues_root
-            .call_once(|| vfs().detached(self.mqueue.clone()))
+            .call_once(|| Vfs::detached(self.mqueue.clone()))
     }
 }
 

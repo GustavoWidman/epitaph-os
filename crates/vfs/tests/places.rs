@@ -153,7 +153,7 @@ impl Kernel {
         Kernel {
             made: Making::new(&[]),
             filesystems: vec![root, internal.clone()],
-            internal: vfs.detached(internal),
+            internal: Vfs::detached(internal),
             others: Vec::new(),
             world: World {
                 clock,
@@ -321,11 +321,10 @@ impl Kernel {
         let internal = internal.next().unwrap().clone();
         let mut mounted = record.mounted_filesystems.iter();
         let id = mounted.find_map(|mounted| mounted.internal);
-        let vfs = &self.world.vfs;
         let next = Next {
             internal: match id {
-                Some(id) => vfs.detached_as(id, internal),
-                None => vfs.detached(internal),
+                Some(id) => Vfs::detached_as(id, internal),
+                None => Vfs::detached(internal),
             },
             made: Making::new(without),
             filesystems,

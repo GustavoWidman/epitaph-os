@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use vfs::{
     Dev, Errno, FileOps, FileSystem, FileType, Inode, Metadata, NameLock, OpenFile, OwnedInode,
-    Path, SetAttr, Tag,
+    Path, SetAttr, Tag, Vfs,
 };
 
 /// The device of every pipe's inode, an anonymous one as on Linux.
@@ -61,7 +61,7 @@ pub fn location(file: &OpenFile) -> Option<Path> {
     }
     let ops = file.ops()?;
     ops.owned()?;
-    Some(super::vfs().detached(Arc::new(Nameless::new(ops))))
+    Some(Vfs::detached(Arc::new(Nameless::new(ops))))
 }
 
 /// The inode of a file without a name, and a filesystem of that one file.
