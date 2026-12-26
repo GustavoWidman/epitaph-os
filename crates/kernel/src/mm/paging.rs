@@ -60,6 +60,10 @@ impl PageFlags {
     /// A page that only the kernel reaches, in the user half of a root. No
     /// other root may find it in the TLB.
     pub const PRIVATE: Self = Self(1 << 6);
+    /// Mapped ahead of a program that may never use it. A page without this
+    /// counts as used, so that the CPU does not have to mark it at the first
+    /// use, where that costs time.
+    pub const UNUSED: Self = Self(1 << 7);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

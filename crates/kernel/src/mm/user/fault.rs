@@ -486,8 +486,10 @@ fn map_next_group(
 /// a program that goes through as many in order, or else [`FAULT_AROUND`],
 /// as the ones that it does not use count as its memory all the same. One
 /// table, `table`, covers the whole group. A private mapping gets them
-/// read-only, to copy on write. Counts them in `mapped`. Returns the indexes
-/// of the group.
+/// read-only, to copy on write. Those that a program gets that does not go
+/// through as many in order are [`PageFlags::UNUSED`]: if they counted as used,
+/// the pages that it does use would go sooner when memory runs short. Counts
+/// all in `mapped`. Returns the indexes of the group.
 fn map_around(
     root: &Root,
     table: &mut LeafTable,
@@ -511,7 +513,10 @@ fn map_around(
     let writable = vma.sharing == Sharing::Shared
         && vma.protection.contains(Protection::WRITE)
         && !object.tracks_writes();
-    let flags = page_flags(vma.protection, writable);
+    let flags = match goes_in_order(root, vma, page, pages) {
+        true => page_flags(vma.protection, writable),
+        false => page_flags(vma.protection, writable) | PageFlags::UNUSED,
+    };
     let group = index_of(start)..index_of(end);
     object.frames_in(group.clone(), &mut |index, frame| {
         let virt = VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
