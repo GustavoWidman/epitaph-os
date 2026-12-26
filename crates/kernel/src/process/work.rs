@@ -11,14 +11,16 @@
 //! none of that context: it begins a timeout that repeats again, and only says
 //! of any other request that it is over.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::{
-    mem,
+    iter, mem,
     ops::Deref,
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
+use line::Line;
 use spin::Once;
 use vfs::PollEvents;
 
@@ -45,8 +47,64 @@ pub enum By {
     Kernel,
 }
 
+/// Something to do, which is left for one thread at a time.
 pub trait Work: Send + Sync {
     fn run(self: Arc<Self>, by: By);
+
+    /// Where it is while it is left, so that leaving it takes no memory. Nobody
+    /// else puts anything there.
+    fn place(&self) -> Pin<&Place>;
+
+    /// Whether it ends a transfer, which its thread waits for before it ends.
+    /// That stays as it is while the work is left.
+    fn is_transfer(&self) -> bool {
+        false
+    }
+}
+
+/// Where work is that is left.
+pub type Place = line::Place<Arc<dyn Work>>;
+
+/// Work that is left, in the order it came.
+#[derive(Default)]
+pub struct Works(Line<Arc<dyn Work>>);
+
+impl Works {
+    pub const fn new() -> Works {
+        Works(Line::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds `work`, which is not left yet.
+    pub fn push(&mut self, work: Arc<dyn Work>) {
+        self.0.push(work.place(), work.clone());
+    }
+
+    /// Takes out the transfers.
+    pub fn take_transfers(&mut self) -> Works {
+        let mut transfers = Works::new();
+        self.0.extract(
+            u32::MAX,
+            |work| work.is_transfer(),
+            |work| transfers.push(work),
+        );
+        transfers
+    }
+}
+
+impl Iterator for Works {
+    type Item = Arc<dyn Work>;
+
+    fn next(&mut self) -> Option<Arc<dyn Work>> {
+        self.0.take_first()
+    }
 }
 
 /// A field whose destructor may take a lock held by an interrupted task.
@@ -71,14 +129,28 @@ impl<T: Send + Sync + 'static> Deref for DropInTask<T> {
 impl<T: Send + Sync + 'static> Drop for DropInTask<T> {
     fn drop(&mut self) {
         if irq::on_stack() {
-            orphan(Arc::new(Self(self.0.take())));
+            orphan(Arc::new(Dropped {
+                _value: Self(self.0.take()),
+                place: Place::new(),
+            }));
         }
     }
 }
 
-impl<T: Send + Sync + 'static> Work for DropInTask<T> {
+/// What an interrupt would have dropped.
+struct Dropped<T: Send + Sync + 'static> {
+    _value: DropInTask<T>,
+    place: Place,
+}
+
+impl<T: Send + Sync + 'static> Work for Dropped<T> {
     fn run(self: Arc<Self>, _: By) {
         drop(self);
+    }
+
+    fn place(&self) -> Pin<&Place> {
+        // SAFETY: each is made in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 }
 
@@ -96,7 +168,7 @@ pub(super) struct Queue {
 }
 
 struct Left {
-    work: VecDeque<Arc<dyn Work>>,
+    work: Works,
     /// The thread was told of it, wherever it is, and takes all there is by
     /// then.
     is_called: bool,
@@ -108,7 +180,7 @@ impl Queue {
     pub(super) const fn new() -> Queue {
         Queue {
             left: IrqSpinLock::new(Left {
-                work: VecDeque::new(),
+                work: Works::new(),
                 is_called: false,
                 closed: false,
             }),
@@ -123,7 +195,7 @@ impl Queue {
         self.any.load(Ordering::Acquire)
     }
 
-    fn take(&self) -> VecDeque<Arc<dyn Work>> {
+    fn take(&self) -> Works {
         let mut left = self.left.lock();
         self.any.store(false, Ordering::Relaxed);
         left.is_called = false;
@@ -164,7 +236,7 @@ fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) {
         if !left.closed {
             let knows = left.is_called || is_quiet && !left.work.is_empty();
             left.is_called |= !is_quiet;
-            left.work.push_back(work);
+            left.work.push(work);
             thread.work.any.store(true, Ordering::Release);
             drop(left);
             if knows {
@@ -185,7 +257,7 @@ fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) {
 /// to user mode.
 pub fn leave_ahead(task: &Arc<Task>, work: Arc<dyn Work>) {
     let thread = task.user().expect("a user task");
-    thread.work.left.lock().work.push_back(work);
+    thread.work.left.lock().work.push(work);
     thread.work.any.store(true, Ordering::Release);
     thread.notify();
 }
@@ -246,8 +318,8 @@ fn run_by(by: By) -> bool {
 
 /// Does all of `work`, and lets others run after each piece. A thread that is
 /// killed amid it begins nothing more. The caller holds no lock.
-pub fn run_each(work: impl IntoIterator<Item = Arc<dyn Work>>, mut by: By) {
-    let mut work = work.into_iter().peekable();
+pub fn run_each(work: impl Iterator<Item = Arc<dyn Work>>, mut by: By) {
+    let mut work = work.peekable();
     while let Some(one) = work.next() {
         one.run(by);
         match by {
@@ -375,7 +447,7 @@ struct Orphans {
 }
 
 struct LeftToKernel {
-    work: VecDeque<Arc<dyn Work>>,
+    work: Works,
     /// The thread is at a piece.
     is_busy: bool,
     /// It is not to begin another one.
@@ -384,7 +456,7 @@ struct LeftToKernel {
 
 static ORPHANS: Orphans = Orphans {
     left: IrqSpinLock::new(LeftToKernel {
-        work: VecDeque::new(),
+        work: Works::new(),
         is_busy: false,
         is_held: false,
     }),
@@ -394,7 +466,7 @@ static ORPHANS: Orphans = Orphans {
 
 impl LeftToKernel {
     fn next(&mut self) -> Option<Arc<dyn Work>> {
-        let work = (!self.is_held).then(|| self.work.pop_front()).flatten();
+        let work = (!self.is_held).then(|| self.work.next()).flatten();
         self.is_busy = work.is_some();
         work
     }
@@ -422,7 +494,7 @@ impl Drop for Held {
 
 /// Leaves `work` for a kernel thread. May be called from an interrupt.
 pub fn orphan(work: Arc<dyn Work>) {
-    ORPHANS.left.lock().work.push_back(work);
+    ORPHANS.left.lock().work.push(work);
     ORPHANS.come.wake_one();
 }
 
@@ -433,7 +505,7 @@ pub fn start_orphans() {
     STARTED.call_once(|| {
         let started = sched::spawn_large("orphaned_work", || loop {
             let work = ORPHANS.come.wait_until(|| ORPHANS.left.lock().next());
-            run_each([work], By::Kernel);
+            run_each(iter::once(work), By::Kernel);
             ORPHANS.left.lock().is_busy = false;
             ORPHANS.done.wake_all();
         });

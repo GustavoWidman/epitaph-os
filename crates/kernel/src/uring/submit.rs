@@ -6,7 +6,7 @@
 //! as the submission returns.
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
-use core::{cell::Cell, sync::atomic::Ordering, time::Duration};
+use core::{cell::Cell, pin::Pin, sync::atomic::Ordering, time::Duration};
 
 use abi::{uring::*, Errno, Pod, Timespec};
 use cred::Cred;
@@ -855,6 +855,7 @@ impl Ring {
             ring: self.clone(),
             links: IrqSpinLock::new(Some((entry, rest))),
             count,
+            place: work::Place::new(),
         });
         self.leave(owner, next, Nature::default());
     }
@@ -870,6 +871,7 @@ struct Next {
     ring: Arc<Ring>,
     links: IrqSpinLock<Option<(Entry, VecDeque<Entry>)>>,
     count: u32,
+    place: work::Place,
 }
 
 impl Work for Next {
@@ -883,5 +885,10 @@ impl Work for Next {
         }
         self.ring.announce(true);
         self.ring.let_go(self.count);
+    }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: each is made in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 }

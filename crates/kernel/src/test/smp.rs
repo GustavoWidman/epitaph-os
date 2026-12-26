@@ -6,6 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
     hint::spin_loop,
+    pin::Pin,
     ptr,
     sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
@@ -35,6 +36,7 @@ use crate::{
     },
     percpu::{self, CpuSet, PerCpu},
     poll::Head,
+    process::work::{self, By, Work},
     profile::Interrupted,
     psi,
     sched::{
@@ -85,6 +87,7 @@ pub(super) const TESTS: &[Test] = &[
     ("wait_queue_without_memory", wait_queue_without_memory),
     ("head_without_memory", head_without_memory),
     ("futexes_without_memory", futexes_without_memory),
+    ("work_without_memory", work_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -661,6 +664,77 @@ fn futexes_without_memory() -> TestResult {
     let result = join.wait(1);
     lone.end();
     result
+}
+
+/// Work is left for a thread and for the kernel's when there is no memory, and
+/// done in order.
+fn work_without_memory() -> TestResult {
+    work::start_orphans();
+    let (mm, _) = space_with_a_word()?;
+    let (gone, join) = (Arc::new(Gone::default()), Join::new());
+    let ends = join.clone();
+    let lone = Lone::in_space(&gone, mm, move || ends.end(leave_work()))?;
+    sched::set_affinity(&lone.task, only(percpu::this().id));
+    sched::wake(&lone.task);
+    let result = join.wait(1);
+    lone.end();
+    result
+}
+
+fn leave_work() -> TestResult {
+    struct Piece {
+        number: usize,
+        done: Arc<AtomicUsize>,
+        place: work::Place,
+    }
+
+    impl Work for Piece {
+        /// Counts up to the first that comes out of turn.
+        fn run(self: Arc<Self>, _: By) {
+            let next = self.number + 1;
+            let _ =
+                self.done
+                    .compare_exchange(self.number, next, Ordering::AcqRel, Ordering::Relaxed);
+        }
+
+        fn place(&self) -> Pin<&work::Place> {
+            // SAFETY: each is made in an `Arc`, which it never leaves.
+            unsafe { Pin::new_unchecked(&self.place) }
+        }
+    }
+
+    let pieces = |done: &Arc<AtomicUsize>| -> Vec<Arc<Piece>> {
+        let piece = |number| Piece {
+            number,
+            done: done.clone(),
+            place: work::Place::new(),
+        };
+        (0..MANY_WAITERS)
+            .map(|number| Arc::new(piece(number)))
+            .collect()
+    };
+    let counts = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+    let [own, orphaned] = counts.each_ref().map(pieces);
+    let me = sched::current();
+    without_memory(|_| {
+        own.iter().for_each(|piece| work::leave(&me, piece.clone()));
+        orphaned
+            .iter()
+            .for_each(|piece| work::orphan(piece.clone()));
+    })?;
+    work::run();
+    let [own, orphaned] = counts;
+    check(
+        own.load(Ordering::Acquire) == MANY_WAITERS,
+        "a thread did not do all its work in order",
+    )?;
+    check(
+        comes_within(PATIENCE, || {
+            sched::yield_now();
+            orphaned.load(Ordering::Acquire) == MANY_WAITERS
+        }),
+        "the kernel did not do all work in order",
+    )
 }
 
 fn move_waiters(word: u64) -> TestResult {

@@ -165,6 +165,8 @@ pub struct Request {
     body: IrqSpinLock<Option<Body>>,
     /// Among the watchers of its file.
     watch_place: WatchPlace,
+    /// Where it is while it is left for a thread.
+    work_place: work::Place,
     timer: IrqSpinLock<Option<TimerKey>>,
     /// The bytes that it has of the ring's stock.
     room: u64,
@@ -269,6 +271,7 @@ impl Request {
             is_orphan: AtomicBool::new(false),
             body: IrqSpinLock::new(None),
             watch_place: WatchPlace::new(),
+            work_place: work::Place::new(),
             timer: IrqSpinLock::new(None),
             room,
         });
@@ -357,10 +360,8 @@ impl Request {
             return work::orphan(self);
         }
         let linked = IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_CQE_SKIP_SUCCESS;
-        let is_transfer = self.waits_for(Waits::Disk);
         let nature = Nature {
-            is_plain: is_transfer && self.flags & linked == 0,
-            is_transfer,
+            is_plain: self.is_transfer() && self.flags & linked == 0,
             file: self.file,
         };
         let (ring, owner) = (self.ring.clone(), self.owner.clone());
@@ -751,6 +752,17 @@ impl Work for Request {
             // Without its thread nothing more can be done for it.
             (None, _) => self.end(body, Outcome::error(Errno::ECANCELED), by == By::Leaver),
         }
+    }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: as for `watch_place`.
+        unsafe { Pin::new_unchecked(&self.work_place) }
+    }
+
+    /// Only who has the request changes what it waits for, and nobody has it
+    /// while it is left.
+    fn is_transfer(&self) -> bool {
+        self.waits_for(Waits::Disk)
     }
 }
 

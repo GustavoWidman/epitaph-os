@@ -11,6 +11,7 @@ use alloc::{
 use core::{
     hint::black_box,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -1262,16 +1263,25 @@ fn failed_change_of_tunnel() -> TestResult {
 
 /// A marker behind the work the test left on the FIFO.
 fn wait_for_work() -> TestResult {
-    struct Marker(AtomicBool, WaitQueue);
+    struct Marker(AtomicBool, WaitQueue, work::Place);
 
     impl work::Work for Marker {
         fn run(self: Arc<Self>, _: work::By) {
             self.0.store(true, Ordering::Release);
             self.1.wake_one();
         }
+
+        fn place(&self) -> Pin<&work::Place> {
+            // SAFETY: the marker is made in an `Arc`, which it never leaves.
+            unsafe { Pin::new_unchecked(&self.2) }
+        }
     }
 
-    let marker = Arc::new(Marker(AtomicBool::new(false), WaitQueue::new()));
+    let marker = Arc::new(Marker(
+        AtomicBool::new(false),
+        WaitQueue::new(),
+        work::Place::new(),
+    ));
     work::orphan(marker.clone());
     let deadline = time::now() + Duration::from_secs(2);
     marker

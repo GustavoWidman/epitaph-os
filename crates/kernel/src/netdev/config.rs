@@ -27,6 +27,7 @@ use alloc::{
 use core::{
     mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -2900,7 +2901,10 @@ impl Net {
         if current.is_sweeping.load(Ordering::Acquire)
             && !current.is_left.swap(true, Ordering::AcqRel)
         {
-            work::orphan(Arc::new(Sweeping(self.clone())));
+            work::orphan(Arc::new(Sweeping {
+                net: self.clone(),
+                place: work::Place::new(),
+            }));
         }
     }
 
@@ -3004,12 +3008,20 @@ impl Expiry for Expiration {
 
 /// The sweeps of a namespace that a kernel thread goes on with, one step at a
 /// time, so that other work it has does not wait for all of them.
-struct Sweeping(Net);
+struct Sweeping {
+    net: Net,
+    place: work::Place,
+}
 
 impl Work for Sweeping {
     fn run(self: Arc<Self>, _: By) {
-        self.0.sweep_on();
-        self.0.config.is_left.store(false, Ordering::Release);
-        self.0.leave_sweeps();
+        self.net.sweep_on();
+        self.net.config.is_left.store(false, Ordering::Release);
+        self.net.leave_sweeps();
+    }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: each is made in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 }

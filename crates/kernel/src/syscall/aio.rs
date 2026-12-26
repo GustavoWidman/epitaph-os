@@ -390,6 +390,7 @@ struct Started {
     owner: Arc<sched::Task>,
     /// `None` once it is over.
     rest: IrqSpinLock<Option<(Direct, Reply, Expected)>>,
+    place: work::Place,
 }
 
 impl Started {
@@ -398,6 +399,7 @@ impl Started {
             transfer,
             owner: expected.task().clone(),
             rest: IrqSpinLock::new(Some((direct, reply, expected))),
+            place: work::Place::new(),
         });
         let watched = {
             let rest = started.rest.lock();
@@ -427,6 +429,11 @@ impl Work for Started {
     /// The owner is there to do it, as it has not ended while it is expected.
     fn run(self: Arc<Self>, _by: By) {
         self.finish();
+    }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: `watch` makes each in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 }
 
@@ -504,6 +511,8 @@ pub struct Poll {
     reply: IrqSpinLock<Option<Reply>>,
     /// Among the watchers of the file.
     place: WatchPlace,
+    /// Among the work left for a thread.
+    work_place: work::Place,
     _room: Room,
 }
 
@@ -554,6 +563,7 @@ impl Poll {
             announced: AtomicU32::new(0),
             reply: IrqSpinLock::new(Some(reply)),
             place: WatchPlace::new(),
+            work_place: work::Place::new(),
             _room: room,
         })
     }
@@ -592,7 +602,13 @@ impl Poll {
     pub fn go_on(self: &Arc<Self>) {
         self.listen();
         match &self.owner {
-            Some(owner) => work::leave_ahead(owner, Arc::new(FirstLook(self.clone()))),
+            Some(owner) => {
+                let look = FirstLook {
+                    poll: self.clone(),
+                    place: work::Place::new(),
+                };
+                work::leave_ahead(owner, Arc::new(look));
+            }
             None => self.look_first(),
         }
     }
@@ -674,14 +690,27 @@ impl Work for Poll {
             }
         }
     }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: `new` makes each in an `Arc`, which none leaves.
+        unsafe { Pin::new_unchecked(&self.work_place) }
+    }
 }
 
 /// Has the thread that submitted a request look at its file.
-struct FirstLook(Arc<Poll>);
+struct FirstLook {
+    poll: Arc<Poll>,
+    place: work::Place,
+}
 
 impl Work for FirstLook {
     fn run(self: Arc<Self>, _by: By) {
-        self.0.look_first();
+        self.poll.look_first();
+    }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: each is made in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 }
 
