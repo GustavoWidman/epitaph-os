@@ -27,10 +27,30 @@ table inet wire {
 		meta l4proto ipv6-icmp accept
 		ip daddr 10.8.0.10 counter accept
 		ip6 daddr fd08::a counter accept
+		ct state established accept
+		jump passes
+	}
+	chain passes {
+		ip daddr 10.8.0.12 tcp dport 7 ct state new counter accept
+		ip6 daddr fd08::12 tcp dport 7 ct state new counter accept
 	}
 	chain output {
 		type filter hook output priority filter; policy accept;
 		udp dport 7004 counter drop
+	}
+}
+table ip6 leads {
+	chain comes {
+		type nat hook prerouting priority dstnat; policy accept;
+		tcp dport 8001 counter redirect to :8000
+	}
+	chain own {
+		type nat hook output priority dstnat; policy accept;
+		ip6 daddr fd08::11 tcp dport 7007-7008 counter dnat to [fd07::2]:7
+	}
+	chain leaves {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip6 daddr fd08::12 counter masquerade
 	}
 }
 table netdev card {

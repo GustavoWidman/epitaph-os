@@ -5,11 +5,12 @@
 //! say of all rules and sets what they said before. The rules let in what
 //! belongs to a connection and little else, and connections with the other
 //! machine, which either has opened, go on through all starts, with the numbers
-//! that they have. The last start is one with many rules, a large set and many
-//! connections.
+//! that they have. Some of them have an end that a rule translates, or go
+//! through this machine from the other one and back to it. The last start is
+//! one with many rules, a large set and many connections.
 
 use std::io::{ErrorKind, Write};
-use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
+use cases::net::get_opt;
 use cases::netlink::{self, dump, Request, NLM_F_CREATE, NLM_F_DUMP};
 use cases::networks::{eventually, nest, with, Machine};
 use cases::nftables::{
@@ -50,6 +52,16 @@ const FAR: [&str; 2] = ["10.7.0.2", "[fd07::2]"];
 const ECHO: u16 = 7;
 const CALLS: u16 = 10;
 const CALLED: u16 = 8000;
+/// It has the other machine connect to the second, which a rule leads to
+/// [`CALLED`].
+const LED: u16 = 11;
+const LEADS: u16 = 8001;
+/// It has the other machine open a connection that this one passes on.
+const PASSED: u16 = 13;
+/// Nobody is there. Rules lead what goes to these ports to the other machine.
+const NOWHERE: [&str; 2] = ["10.8.0.11", "[fd08::11]"];
+const TALKS: u16 = 7007;
+const BRIEFLY: u16 = 7008;
 
 const RULES: &str = include_str!("filter/rules.nft");
 const RULES_OF_IPTABLES: &str = include_str!("filter/rules.iptables");
@@ -440,37 +452,93 @@ fn end_owned(socket: OwnedFd, changes: &Changes) {
     eventually("the end of a table without its owner", || !is_there());
 }
 
-/// Connections with the other machine, over which programs send all the while:
-/// by each family one that this machine opened and one that the other did. From
-/// then on no rule lets in what opens one.
+/// Where the other machine sent a connection, before a rule led it here.
+fn original(stream: &TcpStream) -> SocketAddr {
+    /// `SO_ORIGINAL_DST`, and `IP6T_SO_ORIGINAL_DST`.
+    const ORIGINAL: i32 = 80;
+    const LEVELS: [i32; 2] = [0, 41];
+    let peer = must(stream.peer_addr(), "the peer").ip().to_canonical();
+    let level = LEVELS[usize::from(peer.is_ipv6())];
+    // `struct sockaddr_in` or `struct sockaddr_in6`.
+    let bytes: [u8; 28] = must(get_opt(stream, level, ORIGINAL), "SO_ORIGINAL_DST");
+    let address = match peer {
+        IpAddr::V4(_) => {
+            let four: [u8; 4] = bytes[4..8].try_into().expect("4 bytes");
+            IpAddr::from(four)
+        }
+        IpAddr::V6(_) => {
+            let all: [u8; 16] = bytes[8..24].try_into().expect("16 bytes");
+            IpAddr::from(all)
+        }
+    };
+    SocketAddr::new(address, u16::from_be_bytes([bytes[2], bytes[3]]))
+}
+
+fn open(far: &str, port: u16) -> TcpStream {
+    must(TcpStream::connect(format!("{far}:{port}")), "connect")
+}
+
+/// Connections with the other machine, over which programs send all the while.
+/// By each family there are one that this machine opened, one that the other did,
+/// and one of each kind that a rule leads elsewhere. The other machine has one
+/// more to itself, which this one passes on with its own address. From then on
+/// no rule lets in what opens one.
 fn connect(words: &mut Words) -> Vec<Worker> {
     let listener = must(TcpListener::bind((Ipv6Addr::UNSPECIFIED, CALLED)), "listen");
-    let connect = |far: &str, port: u16| {
-        let stream = TcpStream::connect(format!("{far}:{port}"));
-        must(stream, "connect")
-    };
     let mut streams = Vec::new();
-    for far in FAR {
-        streams.push(("sent over a connection", connect(far, ECHO)));
-        let _asks = connect(far, CALLS);
+    for (far, nowhere) in FAR.into_iter().zip(NOWHERE) {
+        streams.push(("sent over a connection", open(far, ECHO), None));
+        let name = "sent over a connection to where nobody is";
+        streams.push((name, open(nowhere, TALKS), None));
+        let _asks = open(far, CALLS);
         let (stream, _) = must(listener.accept(), "accept");
-        streams.push(("sent over a connection of the other machine", stream));
+        streams.push(("sent over a connection of the other machine", stream, None));
+        let asks = open(far, LED);
+        let (stream, _) = must(listener.accept(), "accept");
+        let own = must(asks.local_addr(), "the own address").ip();
+        let name = "sent over a connection to another port";
+        streams.push((name, stream, Some(SocketAddr::new(own, LEADS))));
+        let _asks = open(far, PASSED);
     }
-    run("nft", &["flush", "chain", "inet", "wire", "calls"], "");
-    let worker = |(name, stream): (&'static str, TcpStream)| {
+    let count = streams.len() + PASSED_ON;
+    eventually("a connection to pass on", || {
+        connections().assured() == count
+    });
+    for chain in ["calls", "passes"] {
+        run("nft", &["flush", "chain", "inet", "wire", chain], "");
+    }
+    let worker = |(name, stream, led): (&'static str, TcpStream, Option<SocketAddr>)| {
         let mut round = 0;
         Worker::new(name, words, move || {
             round += 1;
             let bytes: Vec<u8> = (0..5000).map(|at| (at + round) as u8).collect();
             around(&stream, &bytes, name);
+            if let Some(led) = led {
+                expect(original(&stream), led, "where a connection went at first");
+            }
         })
     };
     streams.into_iter().map(worker).collect()
 }
 
+/// The connections that this machine passes on, one by each family.
+const PASSED_ON: usize = 2;
+
 /// What the kernel says of those connections and of the ones that nobody uses.
 fn connections() -> tracked::Listing {
-    tracked::Listing::take(&[ECHO, CALLED])
+    tracked::Listing::take(&[ECHO, CALLED, LEADS, TALKS])
+}
+
+/// The rules lead a new connection to where the others go.
+fn open_briefly() {
+    for nowhere in NOWHERE {
+        let stream = open(nowhere, BRIEFLY);
+        around(
+            &stream,
+            b"for a moment",
+            "a new connection to where nobody is",
+        );
+    }
 }
 
 /// Has an element that is soon over.
@@ -585,7 +653,7 @@ fn go_on() -> ! {
     let mut words = Words::shared();
     let mut talks = connect(&mut words);
     tracked::add(0..CONNECTIONS);
-    let count = CONNECTIONS as usize + talks.len();
+    let count = CONNECTIONS as usize + talks.len() + PASSED_ON;
     expect(
         connections().count(),
         count,
@@ -608,7 +676,11 @@ fn go_on() -> ! {
         expect(next::reboot(), Ok(0), "starting the next kernel");
         let took = start.elapsed();
         brief.end();
-        tracked.compare(&connections());
+        let now = connections();
+        tracked.compare(&now);
+        eventually("packets over all connections", || {
+            connections().went_on_since(&now)
+        });
         talks.iter_mut().for_each(Worker::look);
         if took > BRIEF {
             expect(
@@ -627,6 +699,7 @@ fn go_on() -> ! {
         }
         changes.worker.look();
         sender.look();
+        open_briefly();
         end_owned(owner, &changes);
         let counted = || packets_in((INET, "kinds"), &machine(), "whole");
         let before = counted();

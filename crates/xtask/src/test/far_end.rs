@@ -41,8 +41,20 @@ const DEAF_FOR: Duration = Duration::from_secs(4);
 /// bytes back as well.
 pub(super) const CALLS: u16 = 10;
 pub(super) const CALLED: u16 = 8000;
+/// The same, but it is connected to at [`LEADS`], which a rule of the machine
+/// leads to the other port.
+pub(super) const LED: u16 = 11;
+pub(super) const LEADS: u16 = 8001;
 /// The machine sends a datagram of UDP here if a connection does not go on.
 const TOLD: u16 = 12;
+/// Whoever connects to this port gets a connection to pass on: one that sends
+/// all the while, from here to [`BEYOND`], which is here as well. The machine has
+/// to give it an address of its own.
+pub(super) const PASSED: u16 = 13;
+pub(super) const BEYOND: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(10, 8, 0, 12)),
+    IpAddr::V6(Ipv6Addr::new(0xfd08, 0, 0, 0, 0, 0, 0, 0x12)),
+];
 
 /// One of so many segments is lost, either way.
 const ONE_LOST_OF: u64 = 50;
@@ -203,8 +215,50 @@ fn read_frame(from: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 
 type Key = (SocketAddr, SocketAddr);
 
+/// What goes over a connection that the machine passes on: a piece, once the
+/// last one has come back.
+#[derive(Default)]
+struct Talk {
+    sent: usize,
+    came: usize,
+    next: Instant,
+}
+
+impl Talk {
+    const PIECE: usize = 1000;
+    const PAUSE: Duration = Duration::from_millis(10);
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.came == self.sent && self.next <= now
+    }
+
+    /// The bytes from place `at` on.
+    fn bytes(at: usize, length: usize) -> Vec<u8> {
+        (at..at + length).map(|at| (at % 251) as u8).collect()
+    }
+
+    /// Takes what came back, and says whether it is what was sent.
+    fn take(&mut self, connection: &mut Connection) -> bool {
+        let mut is_right = true;
+        while let Some(bytes) = connection.read(usize::MAX) {
+            is_right &= bytes[..] == Self::bytes(self.came, bytes.len());
+            self.came += bytes.len();
+        }
+        is_right
+    }
+
+    fn go_on(&mut self, connection: &mut Connection, now: Instant) {
+        if self.is_due(now) && connection.can_send() {
+            let piece = Self::bytes(self.sent, Self::PIECE);
+            self.sent += connection.write(&piece, false);
+            self.next = now + Self::PAUSE;
+        }
+    }
+}
+
 struct Known {
     connection: Connection,
+    talk: Option<Talk>,
     /// Until when the machine's segments are lost, once both ends are closed.
     deaf_until: Option<Instant>,
 }
@@ -225,6 +279,8 @@ pub(super) struct Machine {
     lost_in_silence: u64,
     echoed: usize,
     opened: usize,
+    /// How many bytes went through the machine and came back.
+    pub(super) passed: usize,
     pub(super) wrong: Vec<String>,
 }
 
@@ -243,6 +299,7 @@ impl Machine {
             lost_in_silence: 0,
             echoed: 0,
             opened: 0,
+            passed: 0,
             wrong: Vec::new(),
         }
     }
@@ -314,7 +371,7 @@ impl Machine {
                 let datagram = ip::parse(packet)?;
                 let upper = &body[datagram.upper..datagram.end];
                 match (datagram.protocol, datagram.dst) {
-                    (protocol::TCP, dst) if HOSTS.contains(&dst) => {
+                    (protocol::TCP, dst) if HOSTS.contains(&dst) || BEYOND.contains(&dst) => {
                         let segment = Segment::parse(&datagram)?;
                         let local = SocketAddr::new(dst, segment.header.dst_port);
                         let remote = SocketAddr::new(datagram.src, segment.header.src_port);
@@ -401,16 +458,23 @@ impl Machine {
             }
         }
         if opens && !self.connections.contains_key(&key) {
-            if ![ECHO, DEAF, CALLS].contains(&local.port()) {
+            if ![ECHO, DEAF, CALLS, LED, PASSED].contains(&local.port()) {
                 self.wrong(format!("the machine connects to {local}"));
             }
             let config = Config::default();
             let first = Seq(self.random() as u32);
             let mut connection = Connection::accept(config, local, remote, segment, first, 7, now);
             connection.output(now, &mut out);
-            self.know(key, connection);
-            if local.port() == CALLS {
-                self.call(local.ip(), remote.ip());
+            self.know(key, connection, None);
+            let beyond = BEYOND[usize::from(local.is_ipv6())];
+            match local.port() {
+                CALLS => self.call(local.ip(), SocketAddr::new(remote.ip(), CALLED), None),
+                LED => self.call(local.ip(), SocketAddr::new(remote.ip(), LEADS), None),
+                PASSED => {
+                    let talk = Some(Talk::default());
+                    self.call(local.ip(), SocketAddr::new(beyond, ECHO), talk);
+                }
+                _ => {}
             }
         } else if !self.connections.contains_key(&key) && !segment.has(Flags::RST) {
             self.wrong(format!("{remote} sends to {local}, which is no connection"));
@@ -419,29 +483,30 @@ impl Machine {
         self.serve(key);
     }
 
-    fn know(&mut self, key: Key, connection: Connection) {
+    fn know(&mut self, key: Key, connection: Connection, talk: Option<Talk>) {
         self.opened += 1;
         let deaf_until = None;
         self.connections.insert(
             key,
             Known {
                 connection,
+                talk,
                 deaf_until,
             },
         );
     }
 
-    /// Connects to who asked for it.
-    fn call(&mut self, own: IpAddr, to: IpAddr) {
+    /// Connects to `to`, for who asked for it.
+    fn call(&mut self, own: IpAddr, to: SocketAddr, talk: Option<Talk>) {
         let now = self.now();
         let port = 20_000 + self.opened as u16;
-        let key = (SocketAddr::new(own, port), SocketAddr::new(to, CALLED));
+        let key = (SocketAddr::new(own, port), to);
         let first = Seq(self.random() as u32);
         let config = Config::default();
         let mut connection = Connection::connect(config, key.0, key.1, first, 9, now);
         let mut out = Vec::new();
         connection.output(now, &mut out);
-        self.know(key, connection);
+        self.know(key, connection, talk);
         self.send_all(&out);
     }
 
@@ -452,6 +517,18 @@ impl Machine {
             return;
         };
         let (connection, mut out) = (&mut known.connection, Vec::new());
+        if let Some(talk) = &mut known.talk {
+            let had = talk.came;
+            let is_right = talk.take(connection);
+            self.passed += talk.came - had;
+            talk.go_on(connection, now);
+            connection.answer_read();
+            connection.output(now, &mut out);
+            if !is_right {
+                self.wrong(format!("{} gets something else back", key.0));
+            }
+            return self.send_all(&out);
+        }
         let is_echoed = key.0.port() != DEAF;
         loop {
             let room = match is_echoed {
@@ -499,6 +576,14 @@ impl Machine {
                 self.wrong(format!("{error:?} of {} to {}", key.0, key.1));
             }
             self.send_all(&out);
+            self.serve(key);
+        }
+        let talks = |(key, known): (&Key, &Known)| {
+            let is_due = known.talk.as_ref().is_some_and(|talk| talk.is_due(now));
+            is_due.then_some(*key)
+        };
+        let talks: Vec<Key> = self.connections.iter().filter_map(talks).collect();
+        for key in talks {
             self.serve(key);
         }
     }

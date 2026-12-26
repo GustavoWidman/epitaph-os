@@ -26,6 +26,7 @@ const TOLD_OF_ENDS: u32 = 1 << 2;
 /// `CTA_*`
 const ORIGINAL: u16 = 1;
 const REPLY: u16 = 2;
+const STATUS: u16 = 3;
 const STATE: u16 = 4;
 const TIMEOUT: u16 = 7;
 const MARK: u16 = 8;
@@ -168,6 +169,29 @@ impl Listing {
 
     pub fn count(&self) -> usize {
         self.all.len()
+    }
+
+    /// Those that [`add`] did not make.
+    fn used(&self) -> impl Iterator<Item = (&u32, &Attributes)> {
+        self.all.iter().filter(|(id, _)| !self.order.contains(id))
+    }
+
+    /// Over how many both ends have said something, `IPS_ASSURED`.
+    pub fn assured(&self) -> usize {
+        const ASSURED: u32 = 1 << 2;
+        let is_assured = |(_, attributes): &(&u32, &Attributes)| {
+            attribute(attributes, STATUS).is_some_and(|status| number(status) & ASSURED != 0)
+        };
+        self.used().filter(is_assured).count()
+    }
+
+    /// Whether packets came over each connection that is used since `before`.
+    pub fn went_on_since(&self, before: &Self) -> bool {
+        let packets = |all: &Attributes| attribute(all, PACKETS_THERE).map(<[u8]>::to_vec);
+        self.used().all(|(id, now)| {
+            let had = before.all.get(id);
+            had.is_some_and(|before| packets(before) < packets(now))
+        })
     }
 
     /// Fails unless `after` has the same connections, where only counters went
