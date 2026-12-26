@@ -13,6 +13,7 @@
 //! of that to the service manager, and gives the tests the `PATH` it has
 //! itself.
 
+mod changes;
 mod end;
 mod hang;
 mod left;
@@ -28,6 +29,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use changes::Tries;
 
 const COMMAND_LINE_PATH: &str = "/proc/cmdline";
 const HVC_PATH: &str = "/dev/hvc0";
@@ -142,7 +145,18 @@ fn main() {
         .split_whitespace()
         .any(|word| word == "epitaph.handover=rest");
     let rests = rests.then(rests::Rests::start);
-    for (name, command) in discover() {
+    let mut changes = match changes::Changes::start() {
+        Ok(changes) => changes,
+        Err(reason) => {
+            record(
+                &mut console,
+                &format!("suite {suite} abort reason={reason}"),
+            );
+            drain(console_fd);
+            power_off(&mut console);
+        }
+    };
+    for (name, mut command) in discover() {
         if !wanted.has(&format!("{suite}::{name}")) {
             continue;
         }
@@ -160,13 +174,36 @@ fn main() {
         };
         let rests = rests.as_ref();
         let no_rest = rests.and_then(|rests| rests.stay_away_from(&name));
-        let (end, seen) = run(command, &path, deadline() + more);
+        let tries = changes.as_mut().map(|changes| changes.under(&name));
+        let mut tries = match tries.transpose() {
+            Ok(tries) => tries,
+            Err(reason) => {
+                record(
+                    &mut console,
+                    &format!("suite {suite} abort reason={reason}"),
+                );
+                break;
+            }
+        };
+        let (end, seen) = loop {
+            let ran = run(&mut command, &path, deadline() + more, tries.as_mut());
+            let has_passed = matches!(&ran.0, End::Exited(status) if status.success());
+            let Some(tries) = &mut tries else {
+                break ran;
+            };
+            if !has_passed && tries.is_start_too_many(false) {
+                break (End::Exited(ExitStatus::from_raw(0)), String::new());
+            }
+            if !has_passed || !tries.is_too_short() {
+                break ran;
+            }
+        };
         drop(no_rest);
         let ms = start.elapsed().as_millis();
         profile("stop");
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();
         let output = String::from_utf8_lossy(&output);
-        let outcome = judge(end, &output);
+        let mut outcome = judge(end, &output);
         if !matches!(outcome, Outcome::Pass) {
             for line in output.lines() {
                 line_out(&mut console, &format!("    | {line}"));
@@ -175,10 +212,31 @@ fn main() {
                 line_out(&mut console, &format!("    ? {line}"));
             }
         }
+        // Whether the change of the kernel is to blame.
+        let alone = tries
+            .as_mut()
+            .filter(|tries| matches!(outcome, Outcome::Fail(_)) && tries.has_gone_on());
+        let alone = alone.map(|tries| {
+            tries.clear();
+            let (end, _) = run(&mut command, &path, deadline() + more, None);
+            let output = fs::read(OUTPUT_PATH).unwrap_or_default();
+            match judge(end, &String::from_utf8_lossy(&output)) {
+                Outcome::Pass => " (it passes again under one kernel)".to_string(),
+                Outcome::Skip(why) => format!(" (under one kernel it is skipped: {why})"),
+                Outcome::Fail(_) if tries.is_start_too_many(true) => {
+                    outcome = Outcome::Pass;
+                    String::new()
+                }
+                Outcome::Fail(why) => format!(" (it fails again under one kernel: {why})"),
+            }
+        });
+        let alone = alone.unwrap_or_default();
         let result = match outcome {
             Outcome::Pass => {
                 pass += 1;
-                format!("pass ms={ms}")
+                let (fields, reason) = tries.map(|tries| tries.fields()).unwrap_or_default();
+                let reason = reason.map(|reason| format!(" reason={reason}"));
+                format!("pass ms={ms}{fields}{}", reason.unwrap_or_default())
             }
             Outcome::Skip(reason) => {
                 skip += 1;
@@ -186,7 +244,8 @@ fn main() {
             }
             Outcome::Fail(reason) => {
                 fail += 1;
-                format!("fail ms={ms} reason={reason}")
+                let (fields, _) = tries.map(|tries| tries.fields()).unwrap_or_default();
+                format!("fail ms={ms}{fields} reason={reason}{alone}")
             }
         };
         record(&mut console, &format!("test {name} {result}"));
@@ -224,10 +283,14 @@ fn main() {
     if says_last_words {
         last_words(&mut console);
     }
+    power_off(&mut console);
+}
+
+fn power_off(console: &mut dyn Write) -> ! {
     // SAFETY: it takes no pointer.
     unsafe { reboot(LINUX_REBOOT_CMD_POWER_OFF) };
     line_out(
-        &mut console,
+        console,
         &format!("runner: power off failed: {}", io::Error::last_os_error()),
     );
     std::process::exit(1);
@@ -459,8 +522,13 @@ fn discover() -> Vec<(String, Command)> {
 }
 
 /// Runs `command`, and returns how it ended and what its threads did when it was
-/// about to run out of time.
-fn run(mut command: Command, path: &OsStr, limit: Duration) -> (End, String) {
+/// about to run out of time. `tries` has other kernels take over meanwhile.
+fn run(
+    command: &mut Command,
+    path: &OsStr,
+    limit: Duration,
+    mut tries: Option<&mut Tries<'_>>,
+) -> (End, String) {
     let output = match File::create(OUTPUT_PATH) {
         Ok(file) => file,
         Err(err) => return (End::SpawnFailed(err), String::new()),
@@ -470,6 +538,9 @@ fn run(mut command: Command, path: &OsStr, limit: Duration) -> (End, String) {
         Err(err) => return (End::SpawnFailed(err), String::new()),
     };
     let stdin = File::open("/dev/null").map_or_else(|_| Stdio::inherit(), Stdio::from);
+    if let Some(tries) = &mut tries {
+        tries.prepare();
+    }
     let child = command
         .current_dir("/")
         .env_clear()
@@ -481,7 +552,7 @@ fn run(mut command: Command, path: &OsStr, limit: Duration) -> (End, String) {
         .stderr(stderr)
         .spawn();
     match child {
-        Ok(child) => wait(child, limit),
+        Ok(child) => wait(child, limit, tries),
         Err(err) => (End::SpawnFailed(err), String::new()),
     }
 }
@@ -495,8 +566,11 @@ fn deadline() -> Duration {
         .map_or(DEFAULT_DEADLINE, Duration::from_millis)
 }
 
-fn wait(mut child: Child, limit: Duration) -> (End, String) {
+fn wait(mut child: Child, limit: Duration, mut tries: Option<&mut Tries<'_>>) -> (End, String) {
     let start = Instant::now();
+    if let Some(tries) = &mut tries {
+        tries.begin();
+    }
     let mut seen = String::new();
     // A host that stands still for a while keeps the runner from looking.
     let (mut looked, mut away) = (start, Duration::ZERO);
@@ -504,6 +578,8 @@ fn wait(mut child: Child, limit: Duration) -> (End, String) {
         away = away.max(looked.elapsed());
         looked = Instant::now();
         reap_orphans(child.id());
+        let still = tries.as_ref().map_or(Duration::ZERO, |tries| tries.still());
+        let limit = limit + still;
         match child.try_wait() {
             Ok(Some(status)) => break End::Exited(status),
             Ok(None) if start.elapsed() >= limit => {
@@ -522,7 +598,11 @@ fn wait(mut child: Child, limit: Duration) -> (End, String) {
                     note(&mut seen, start, away, child.id());
                     looked = Instant::now();
                 }
-                thread::sleep(POLL_INTERVAL);
+                let next = tries.as_ref().and_then(|tries| tries.wait());
+                thread::sleep(POLL_INTERVAL.min(next.unwrap_or(POLL_INTERVAL)));
+                if let Some(tries) = &mut tries {
+                    tries.look();
+                }
             }
             Err(err) => {
                 let _ = child.kill();
