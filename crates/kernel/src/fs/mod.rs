@@ -527,7 +527,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 17] = [
+pub const TYPES: [&str; 19] = [
     "autofs",
     "configfs",
     "debugfs",
@@ -545,6 +545,8 @@ pub const TYPES: [&str; 17] = [
     "overlay",
     "fuse",
     "fusectl",
+    "nfs",
+    "nfs4",
 ];
 
 /// What `name`, the type of a filesystem, names after a dot, for the types
