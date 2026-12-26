@@ -29,11 +29,10 @@ use super::{
     connection::{Body, Connection},
     names::{Children, Names},
     open::View,
-    write::Fill,
 };
 use crate::{
     block::pages::Lookup,
-    fs::served::{Data, Served, Sink, Span, Unsaved, PAGE},
+    fs::served::{Data, Fill, Served, Sink, Span, Unsaved, PAGE},
     process, sched,
     sync::SpinLock,
     time,
@@ -312,15 +311,6 @@ impl Node {
         }
     }
 
-    /// Bytes up to `end` were written that the server does not have.
-    pub fn grows_to(&self, end: u64) {
-        let mut state = self.state.lock();
-        if end > state.attr.size {
-            state.attr.size = end;
-            state.version = self.connection.changed();
-        }
-    }
-
     /// A read that was asked for after change number `asked_at` found the end
     /// of the file at `end`.
     pub fn ends_at(&self, end: u64, asked_at: u64) {
@@ -338,17 +328,6 @@ impl Node {
     /// The contents changed, but not the size.
     pub fn modified(&self) {
         self.invalidate(CONTENTS);
-    }
-
-    /// The caller changed the contents, for a file whose times the kernel
-    /// keeps.
-    pub fn touched(&self) {
-        if self.keeps_own() {
-            let now = self.now();
-            let mut state = self.state.lock();
-            (state.attr.mtime, state.attr.ctime) = (now, now);
-            state.owes_times = true;
-        }
     }
 
     /// The time, in the steps that the server's go in.
@@ -809,6 +788,23 @@ impl Served for Node {
 
     fn size(&self) -> u64 {
         self.state.lock().attr.size
+    }
+
+    fn grows_to(&self, end: u64) {
+        let mut state = self.state.lock();
+        if end > state.attr.size {
+            state.attr.size = end;
+            state.version = self.connection.changed();
+        }
+    }
+
+    fn touched(&self) {
+        if self.keeps_own() {
+            let now = self.now();
+            let mut state = self.state.lock();
+            (state.attr.mtime, state.attr.ctime) = (now, now);
+            state.owes_times = true;
+        }
     }
 
     fn unsaved(&self) -> &Unsaved<Node> {

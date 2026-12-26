@@ -33,10 +33,9 @@ use super::{
     node::{Node, STATX_BLOCKS},
     poll::Watch,
     read::{Done, Row},
-    write::Fill,
 };
 use crate::{
-    fs::served::{Arriving, OpenFile, Served, Sink, Span},
+    fs::served::{Arriving, Fill, OpenFile, Served, Sink, Span},
     process,
 };
 
