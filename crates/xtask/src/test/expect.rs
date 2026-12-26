@@ -47,8 +47,13 @@ pub(crate) enum Step {
     },
 }
 
+/// Lines of the kernel, which may come right behind a prompt.
+const KERNEL_LINES: &str = r"(?:Epitaph [^\n]*\n)*";
+
 /// What an `expect` waits for.
 pub(crate) struct Pattern {
+    /// As the script has it.
+    text: String,
     regex: Regex,
     /// Whether it ends with the end of a line. The regex takes the end of what
     /// has come so far for one, which may be in the middle of a line.
@@ -58,9 +63,16 @@ pub(crate) struct Pattern {
 impl Pattern {
     fn parse(text: &str) -> Result<Self, regex::Error> {
         // A prompt ends with a space, and no newline follows it.
-        let ends_line = text.ends_with('$') && !text.ends_with(" $") && !text.ends_with("\\$");
-        let regex = Regex::new(&format!("(?m){text}"))?;
-        Ok(Self { regex, ends_line })
+        let prompt = text.strip_suffix('$').filter(|text| text.ends_with(' '));
+        let regex = match prompt {
+            Some(prompt) => Regex::new(&format!("(?m){prompt}{KERNEL_LINES}$"))?,
+            None => Regex::new(&format!("(?m){text}"))?,
+        };
+        Ok(Self {
+            text: text.into(),
+            regex,
+            ends_line: prompt.is_none() && text.ends_with('$') && !text.ends_with("\\$"),
+        })
     }
 
     /// Where the first match in the output `text` ends.
@@ -71,7 +83,7 @@ impl Pattern {
 
     /// As the script has it.
     pub(crate) fn as_str(&self) -> &str {
-        self.regex.as_str().trim_start_matches("(?m)")
+        &self.text
     }
 }
 
@@ -272,6 +284,16 @@ mod tests {
         assert_eq!(end("# $", "ready\n/ # "), Some(10));
         assert_eq!(end("costs 5\\$", "costs 5$"), Some(8));
         assert_eq!(end("ready", "# echo ready"), Some(12));
+    }
+
+    #[test]
+    fn lines_of_the_kernel_may_follow_a_prompt() {
+        let end = |text: &str| Pattern::parse("# $").unwrap().find_end(text);
+        let line = "/ # Epitaph large stack bytes left=17392\n";
+        assert_eq!(end(line), Some(line.len()));
+        assert_eq!(end(&line.repeat(2)), Some(2 * line.len()));
+        assert_eq!(end(&line[..line.len() - 1]), None);
+        assert_eq!(end("/ # echo ready\n"), None);
     }
 
     #[test]
