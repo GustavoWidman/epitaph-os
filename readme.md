@@ -130,10 +130,11 @@ nix develop
 cargo xtask run aarch64 --net --release --with nix,python3   # or x86_64
 ```
 
-the first run compiles the kernel and fetches the packages. then there is a shell on your terminal, and
-`nix run nixpkgs#hello` in it fetches the rest by itself. `exit` powers the machine off. `--with` takes
-any package of nixpkgs, and `--ssh` lets you log in from another terminal.
-[docs/boot.md](docs/boot.md#run-it-in-qemu) has the other options and
+take the architecture of your own computer. the other one works too, but on an emulated cpu, which is a
+good deal slower. the first time downloads about 1 GB, most of it the toolchain, and compiles for some
+minutes. then there is a shell on your terminal, and `nix run nixpkgs#hello` in it fetches the rest by
+itself. `exit` powers the machine off. `--with` takes any package of nixpkgs, and `--ssh` lets you log
+in from another terminal. [docs/boot.md](docs/boot.md#run-it-in-qemu) has the other options and
 [docs/nixos.md](docs/nixos.md#boot-your-own-machine) boots a nixos configuration of yours.
 
 `uname` says linux there. programs ask, and lying is the polite thing to do. the end of the release is
