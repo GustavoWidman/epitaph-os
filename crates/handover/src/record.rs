@@ -14,7 +14,8 @@ use crate::{
         PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route,
         RouteRule, Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed,
         TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
-        UdpSocket, UnixSocket, Unread, VariableFile, Waiting, Watches, X86Registers, READS,
+        UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, Waiting, Watches, X86Registers,
+        READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -37,6 +38,8 @@ pub struct Record {
     pub bpf_maps: Vec<BpfMap>,
     pub bpf_programs: Vec<BpfProgram>,
     pub group_programs: Vec<GroupPrograms>,
+    /// Each after the one around it.
+    pub user_namespaces: Vec<UserNamespace>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
     /// There if there are any.
@@ -164,6 +167,7 @@ impl Record {
             bpf_maps: Vec::new(),
             bpf_programs: Vec::new(),
             group_programs: Vec::new(),
+            user_namespaces: Vec::new(),
             network: None,
             all_interfaces: None,
             interfaces: Vec::new(),
@@ -270,6 +274,7 @@ impl Record {
         all(taker, &self.bpf_maps)?;
         all(taker, &self.bpf_programs)?;
         all(taker, &self.group_programs)?;
+        all(taker, &self.user_namespaces)?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
@@ -472,6 +477,7 @@ pub(crate) struct Parts {
     bpf_maps: Vec<BpfMap>,
     bpf_programs: Vec<BpfProgram>,
     group_programs: Vec<GroupPrograms>,
+    user_namespaces: Vec<UserNamespace>,
     networks: Vec<Network>,
     all_interfaces: Vec<Interfaces>,
     interfaces: Vec<Interface>,
@@ -562,6 +568,7 @@ impl Parts {
             BpfMap::KIND => push(&mut self.bpf_maps, found),
             BpfProgram::KIND => push(&mut self.bpf_programs, found),
             GroupPrograms::KIND => push(&mut self.group_programs, found),
+            UserNamespace::KIND => push(&mut self.user_namespaces, found),
             Network::KIND => push(&mut self.networks, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
             Interface::KIND => push(&mut self.interfaces, found),
@@ -671,6 +678,7 @@ impl Parts {
             bpf_maps: self.bpf_maps,
             bpf_programs: self.bpf_programs,
             group_programs: self.group_programs,
+            user_namespaces: self.user_namespaces,
             network,
             all_interfaces,
             routing,

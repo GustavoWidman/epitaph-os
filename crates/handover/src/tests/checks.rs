@@ -2654,3 +2654,70 @@ fn a_payload_is_not_shown() {
     let shown = format!("{:?}", sample::x86().keys[3]);
     assert!(shown.contains("payload: 4 bytes"), "{shown}");
 }
+
+#[test]
+fn user_namespaces_fit_together() {
+    fn map(record: &mut Record) -> &mut Vec<Extent> {
+        record.user_namespaces[0].users.as_mut().unwrap()
+    }
+    let cases: [(&str, Damage); 13] = [
+        ("user namespace: numbers out of order", |record| {
+            record.user_namespaces[0].number = INITIAL
+        }),
+        ("user namespace: an inode that is there twice", |record| {
+            record.user_namespaces[1].inode = record.user_namespaces[0].inode
+        }),
+        ("user namespace: an inode that is yet to come", |record| {
+            record.machine.next_namespace = record.user_namespaces[1].inode
+        }),
+        ("user namespace: one before its parent", |record| {
+            record.user_namespaces[1].parent = 2
+        }),
+        ("user namespace: no such user namespace", |record| {
+            record.user_namespaces[1].number = 3;
+            record.user_namespaces[1].parent = 2
+        }),
+        ("user namespace: no such number of extents", |record| {
+            map(record).clear()
+        }),
+        ("user namespace: no such number of extents", |record| {
+            *map(record) = vec![map(record)[0].clone(); 341]
+        }),
+        ("user namespace: ids that there are not", |record| {
+            map(record)[0].count = 0
+        }),
+        ("user namespace: ids that there are not", |record| {
+            map(record)[1].outside = u32::MAX - 65535
+        }),
+        ("user namespace: ids that there are not", |record| {
+            map(record)[1].inside = u32::MAX
+        }),
+        ("user namespace: an id that is mapped twice", |record| {
+            map(record)[1].inside = 0
+        }),
+        ("user namespace: an id that is mapped twice", |record| {
+            map(record)[0].outside = 165_535
+        }),
+        ("user namespace: one that is too deep", |record| {
+            nest(record, 34)
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    let mut record = sample::x86();
+    nest(&mut record, 33);
+    assert_eq!(sample::check(&record), Ok(()));
+}
+
+/// Makes `count` user namespaces of the two, each in the last one.
+fn nest(record: &mut Record, count: u32) {
+    let model = record.user_namespaces[0].clone();
+    let nested = (1..=count).map(|number| UserNamespace {
+        number,
+        inode: u64::from(number),
+        parent: number - 1,
+        ..model.clone()
+    });
+    record.user_namespaces = nested.collect();
+}

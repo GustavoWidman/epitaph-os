@@ -1960,6 +1960,38 @@ fn waiting() -> Vec<Waiting> {
     ]
 }
 
+/// One whose maker maps itself, and one in there that has no map of groups yet.
+fn user_namespaces() -> Vec<UserNamespace> {
+    let extent = |inside, outside, count| Extent {
+        inside,
+        outside,
+        count,
+    };
+    let first = UserNamespace {
+        number: 1,
+        inode: 0xf000_00c8,
+        parent: INITIAL,
+        owner: 1000,
+        group: 100,
+        maker_set_fcaps: true,
+        allows_setgroups: false,
+        users: Some(vec![extent(0, 1000, 1), extent(1, 100_000, 65536)]),
+        groups: Some(vec![extent(0, 100, 1)]),
+        limits: [8, 7, 6, 5, 4, 3, 2, 1],
+    };
+    let second = UserNamespace {
+        number: 2,
+        inode: 0xf000_00cb,
+        parent: 1,
+        maker_set_fcaps: false,
+        allows_setgroups: true,
+        users: Some(vec![extent(5, 100_009, u32::MAX - 100_009)]),
+        groups: None,
+        ..first.clone()
+    };
+    vec![first, second]
+}
+
 /// All but the registers.
 fn machine_and_program() -> Record {
     let (filesystem, memory_inodes, memory_names, memory_attributes) = memory_filesystem();
@@ -1973,6 +2005,7 @@ fn machine_and_program() -> Record {
             next_inode: 78,
             next_eventfd: 12,
             next_serial: 90,
+            next_namespace: 0xf000_0100,
         },
         clock: Clock {
             base_ticks: 7_000_000_000,
@@ -2018,6 +2051,7 @@ fn machine_and_program() -> Record {
             name: bytes(b"cgroup.procs"),
             inode: group_inode(0o600),
         }],
+        user_namespaces: user_namespaces(),
         network: Some(Network {
             key: [0x1234, 0x5678],
             key_of_tables: [0x9abc, 0xdef0],

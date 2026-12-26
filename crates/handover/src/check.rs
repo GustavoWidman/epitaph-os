@@ -30,6 +30,7 @@ mod keys;
 mod links;
 mod log;
 mod mounts;
+mod namespaces;
 mod netfilter;
 mod raw;
 mod requests;
@@ -62,6 +63,7 @@ impl Record {
         self.check_settings()?;
         interfaces::check(self)?;
         routes::check(self)?;
+        namespaces::check(self)?;
         self.check_filesystems()?;
         self.check_places()?;
         each(&self.spaces, |space| {
@@ -119,6 +121,7 @@ impl Record {
             && self.keyrings.is_empty()
             && self.call_filters.is_empty()
             && self.limits.is_empty()
+            && self.user_namespaces.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()

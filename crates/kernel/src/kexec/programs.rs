@@ -111,6 +111,10 @@ const COSTS: Costs = Costs {
     // With its place among all of them.
     limits: 192,
     limit: 2 * size_of::<usize>() as u64,
+    // With its place in the counts of who has how many, and that of its inode.
+    user_namespace: 1024,
+    // They are in one block, which may be twice as long.
+    extent: 24,
     signal: 256,
     run: 2 * size_of::<Run>() as u64,
     // A node of the tree has 7 of them, and takes 224 bytes. Those above it
