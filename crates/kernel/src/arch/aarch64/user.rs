@@ -236,6 +236,10 @@ impl user::User for Aarch64 {
         }
     }
 
+    fn copy_user_context(context: &UserContext) -> Result<UserContext, Errno> {
+        Ok(context.clone())
+    }
+
     unsafe fn save_user_context(context: *mut UserContext) {
         unsafe {
             aarch64_fpsimd_save(context);

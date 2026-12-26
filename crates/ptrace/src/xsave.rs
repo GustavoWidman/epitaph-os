@@ -77,24 +77,32 @@ impl Layout {
 
     /// What a debugger sees of the registers in `saved`.
     pub fn read(&self, saved: &[u8]) -> Vec<u8> {
-        let mut image = self.registers(saved);
-        image[NOTE..][..8].copy_from_slice(&self.features.to_le_bytes());
+        let mut image = Vec::with_capacity(self.size);
+        self.read_to(saved, &mut image);
         image
+    }
+
+    /// Has `image`, which is empty, be [`Self::read`]. With room for
+    /// [`Self::size`] it takes no memory.
+    pub fn read_to(&self, saved: &[u8], image: &mut Vec<u8>) {
+        self.registers(saved, image);
+        image[NOTE..][..8].copy_from_slice(&self.features.to_le_bytes());
     }
 
     /// The part of [`Self::read`] that `FXSAVE` knows.
     pub fn read_fxsave(&self, saved: &[u8]) -> Vec<u8> {
-        let mut image = self.registers(saved);
+        let mut image = Vec::with_capacity(self.size);
+        self.registers(saved, &mut image);
         image.truncate(FXSAVE_SIZE);
         image
     }
 
-    /// The registers of `saved`. Of those that its header leaves out, which
+    /// Fills `image` with the registers of `saved`. Of those that its header leaves out, which
     /// are as in a new program, the CPU has not written the bytes: what is
     /// there is from before. MXCSR it writes and loads whatever the header
     /// says.
-    fn registers(&self, saved: &[u8]) -> Vec<u8> {
-        let mut image = saved[..self.size].to_vec();
+    fn registers(&self, saved: &[u8], image: &mut Vec<u8>) {
+        image.extend_from_slice(&saved[..self.size]);
         image[NOTE..FXSAVE_SIZE].fill(0);
         let missing = self.features & !features_of(saved);
         if missing & X87 != 0 {
@@ -107,7 +115,6 @@ impl Layout {
         for bit in PARTS.filter(|bit| missing & 1 << bit != 0) {
             image[self.parts[bit].clone()].fill(0);
         }
-        image
     }
 
     /// Whether the CPU has the same registers after it loads `one` as after

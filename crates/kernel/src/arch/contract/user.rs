@@ -64,6 +64,9 @@ pub trait User {
     /// The state a new program starts with: an empty FPU and no TLS.
     fn new_user_context() -> Self::UserContext;
 
+    /// A copy of `context` for the next kernel, or `ENOMEM`.
+    fn copy_user_context(context: &Self::UserContext) -> Result<Self::UserContext, Errno>;
+
     /// Saves the CPU's user state into `context`.
     ///
     /// # Safety
