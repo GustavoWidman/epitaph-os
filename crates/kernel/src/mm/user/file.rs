@@ -184,6 +184,10 @@ impl MemoryObject for FileObject {
         }
     }
 
+    fn ready_ahead(&self, pages: Range<u64>) {
+        self.as_filesystem(|| self.inode.ready_ahead(pages.clone()));
+    }
+
     fn punch(&self, range: Range<u64>) -> Result<(), Errno> {
         // Of a file that got the flag after it was mapped.
         if self.path().has_flag(vfs::flags::PROTECTED) {

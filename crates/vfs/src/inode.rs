@@ -1280,6 +1280,15 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// A program stores to the pages of a shared mapping in order and is
+    /// about to get to `pages`. Readies them as [`Inode::page_mkwrite`] does,
+    /// from the first on for as long as they need nothing for it: they are in
+    /// memory, their data has its place on the disk, and neither a writeback
+    /// nor the limit of changed pages is in the way. The others wait for
+    /// their own store, and so does any error. The times of the file stay.
+    /// May sleep.
+    fn ready_ahead(&self, _pages: Range<u64>) {}
+
     /// Whether the file is synchronous, by itself or with its whole
     /// filesystem: those of [`flags::SYNCHRONOUS`](crate::flags::SYNCHRONOUS)
     /// that hold. Every write asks.
