@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 
 use abi::Errno;
+use handover::Record;
 use pids::Window;
 
 use super::{Pid, PROCESSES};
@@ -106,6 +107,20 @@ pub(crate) fn allocate() -> Result<NewPid, Errno> {
     numbers.next += 1;
     numbers.unborn.push(pid);
     Ok(NewPid(pid))
+}
+
+/// An id that nobody has in `record`, whose processes are not made yet.
+pub(super) fn unused_in(record: &Record) -> NewPid {
+    let is_used = |pid: Pid| {
+        let processes = &record.processes;
+        let threads = &record.threads;
+        processes.binary_search_by_key(&pid, |one| one.pid).is_ok()
+            || threads.binary_search_by_key(&pid, |one| one.tid).is_ok()
+    };
+    let unused = (1..PID_MAX).rev().find(|&pid| !is_used(pid));
+    let pid = unused.expect("a record without a free id");
+    NUMBERS.lock().unborn.push(pid);
+    NewPid(pid)
 }
 
 /// The id `pid`, which `clone3` asked for: `EINVAL` for one that is out of
