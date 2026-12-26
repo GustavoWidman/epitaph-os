@@ -1042,7 +1042,7 @@ fn file(object: u32) -> MemoryNode {
 
 #[test]
 fn names_lead_to_files() {
-    let cases: [(&str, Damage); 26] = [
+    let cases: [(&str, Damage); 27] = [
         (
             "kernel filesystem: the number of another filesystem",
             |record| record.kernel_filesystems[0].number = 2,
@@ -1080,7 +1080,11 @@ fn names_lead_to_files() {
         ),
         ("named file: no such mode", |record| {
             let made = record.named_files[3].made.as_mut();
-            made.expect("the kernel makes it").mode = 0o020_000;
+            made.expect("the kernel makes it").mode = 0o060_000;
+        }),
+        ("named file: no such mode", |record| {
+            let made = record.named_files[3].made.as_mut();
+            made.expect("the kernel makes it").device = 0x8803;
         }),
         ("named file: a file that is removed and there", |record| {
             let made = record.named_files[3].made.as_mut();
@@ -1147,7 +1151,7 @@ fn mounts_make_a_tree() {
         ("mount: a mount of an internal filesystem", |record| {
             record.mounts[0].mounted = 4
         }),
-        ("mount: no such file", |record| record.mounts[1].root = 12),
+        ("mount: no such file", |record| record.mounts[1].root = 99),
         ("mount: a file of another filesystem", |record| {
             record.mounts[1].root = 1
         }),
@@ -1164,13 +1168,13 @@ fn mounts_make_a_tree() {
         }),
         ("mount: a file of a process", |record| {
             let file = NamedFile {
-                number: 12,
+                number: 13,
                 name: Bytes(b"98".to_vec()),
                 is_gone: false,
                 ..record.named_files[9].clone()
             };
             record.named_files.push(file);
-            record.mounts[2].place = Some(Place { mount: 2, file: 12 });
+            record.mounts[2].place = Some(Place { mount: 2, file: 13 });
         }),
         ("mount: no such flags", |record| record.mounts[1].flags = 16),
         ("mount: no such flags", |record| {
@@ -1249,7 +1253,7 @@ fn mounts_make_a_tree() {
         ("mount: no such mount", |record| {
             *place(record) = Place { mount: 0, file: 8 }
         }),
-        ("mount: no such file", |record| place(record).file = 12),
+        ("mount: no such file", |record| place(record).file = 99),
         ("mount: a file of another filesystem", |record| {
             place(record).file = 4
         }),
@@ -1317,7 +1321,7 @@ fn programs_have_places() {
     }
     let sections = ["object", "address space", "file", "places", "places"];
     for (at, section) in sections.into_iter().enumerate() {
-        let file = after(|record| wrong(record, at).file = 12);
+        let file = after(|record| wrong(record, at).file = 99);
         assert_eq!(file, alloc::format!("{section}: no such file"));
         let mount = after(|record| wrong(record, at).mount = 7);
         assert_eq!(mount, alloc::format!("{section}: no such mount"));

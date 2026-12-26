@@ -17,6 +17,7 @@ use crate::{
 /// All `MNT_*` of a mount that `statfs` shows.
 const FLAGS: u32 = 0x3c0f;
 /// What the kernel makes itself is one of these.
+const CHARACTER: u32 = 0o2;
 const DIRECTORY: u32 = 0o4;
 const REGULAR: u32 = 0o10;
 const LINK: u32 = 0o12;
@@ -100,7 +101,10 @@ fn check_file(record: &Record, file: &NamedFile) -> Checked {
     if file.inode.is_none() != is_made || file.made.is_some() != is_made {
         return Err("an inode where there is none, or none");
     }
-    let is_kind = |made: &Made| matches!(made.mode >> 12, DIRECTORY | REGULAR | LINK);
+    let is_kind = |made: &Made| match made.mode >> 12 {
+        CHARACTER => true,
+        kind => matches!(kind, DIRECTORY | REGULAR | LINK) && made.device == 0,
+    };
     if !file.made.as_ref().is_none_or(is_kind) {
         return Err("no such mode");
     }

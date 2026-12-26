@@ -90,13 +90,15 @@ impl Inode for Made {
     fn metadata(&self) -> Metadata {
         let all = DIRECTORIES.iter().chain(&FILES);
         let place = all.zip(1..).find(|(path, _)| **path == self.path);
-        let kind = match self.is_directory() {
-            true => FileType::Directory,
-            false => FileType::Regular,
+        let (kind, rdev) = match &*self.path {
+            _ if self.is_directory() => (FileType::Directory, Dev::default()),
+            "on/file" => (FileType::CharDevice, Dev::new(136, 3)),
+            _ => (FileType::Regular, Dev::default()),
         };
         Metadata {
             uid: 1000,
             gid: 100,
+            rdev,
             ..Metadata::kept_by_kernel(place.unwrap().1, kind, 0o555)
         }
     }
