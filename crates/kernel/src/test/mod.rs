@@ -122,6 +122,7 @@ pub(crate) fn run() -> ! {
         smp::hang();
     }
     block::watchdog::settle();
+    usb::beginning::wait();
     let start = time::now().as_nanos();
     record(format_args!("suite ktest start"));
     RUNNING.store(true, Ordering::Release);

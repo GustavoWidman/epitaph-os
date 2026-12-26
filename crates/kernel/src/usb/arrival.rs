@@ -142,7 +142,9 @@ impl Arrival {
         if super::host::simulated::NO_THREADS.load(Ordering::Relaxed) {
             return None;
         }
-        sched::spawn_large("usb-setup", move || site.run(is_bouncing)).ok()?;
+        let _thread = sched::spawn_large("usb-setup", move || site.run(is_bouncing)).ok()?;
+        #[cfg(feature = "ktest")]
+        beginning::watch(_thread);
         Some(arrival)
     }
 
@@ -350,5 +352,42 @@ pub(super) mod tests {
         let took = time::now().saturating_duration_since(start);
         check(done.load(Ordering::Relaxed) == 2, "it went before another")?;
         check(took < ORDER_LIMIT, "it waited for one that was done")
+    }
+}
+
+/// The setups of the devices that the machine starts with, for tests that count
+/// what is free.
+#[cfg(feature = "ktest")]
+pub(crate) mod beginning {
+    use super::{mem, sched, Arc, AtomicBool, Mutex, Ordering, Vec};
+
+    static IS_OVER: AtomicBool = AtomicBool::new(false);
+    static OVER: sched::WaitQueue = sched::WaitQueue::new();
+    static THREADS: Mutex<Vec<Arc<sched::Task>>> = Mutex::new(Vec::new());
+
+    /// Has [`wait`] wait for `thread` too, unless the beginning is over.
+    pub(super) fn watch(thread: Arc<sched::Task>) {
+        let mut threads = THREADS.lock();
+        if !IS_OVER.load(Ordering::Acquire) {
+            threads.push(thread);
+        }
+    }
+
+    /// Each device has been set up, or has failed.
+    pub(in super::super) fn end() {
+        if !IS_OVER.swap(true, Ordering::AcqRel) {
+            OVER.wake_all();
+        }
+    }
+
+    /// Waits until the devices are set up and the threads that did it have given
+    /// their stacks back.
+    pub(crate) fn wait() {
+        OVER.wait_until(|| IS_OVER.load(Ordering::Acquire).then_some(()));
+        for thread in mem::take(&mut *THREADS.lock()) {
+            while Arc::strong_count(&thread) > 1 {
+                sched::yield_now();
+            }
+        }
     }
 }

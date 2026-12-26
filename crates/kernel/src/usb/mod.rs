@@ -25,12 +25,12 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-#[cfg(feature = "ktest")]
-pub(crate) use host::simulated::TESTS;
 use host::{Host, Ring, Transfer};
 use order::store_first;
 use topology::{Bus, Location};
 use transfer::{Peripheral, Pipe, Report};
+#[cfg(feature = "ktest")]
+pub(crate) use {arrival::beginning, host::simulated::TESTS};
 
 type Result<T> = core::result::Result<T, Error>;
 
@@ -91,10 +91,14 @@ pub fn stop(function: &Function, _how: Shutdown) -> core::result::Result<(), &'s
 pub fn start() {
     let controllers = core::mem::take(&mut *CONTROLLERS.lock());
     if controllers.is_empty() {
+        #[cfg(feature = "ktest")]
+        beginning::end();
         return;
     }
     if sched::spawn_large("usb", move || enumerate(controllers)).is_err() {
         log!(Error, "Epitaph cannot start USB enumeration");
+        #[cfg(feature = "ktest")]
+        beginning::end();
     }
 }
 
@@ -134,6 +138,10 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
             deadline = deadline.min(bus.service());
             true
         });
+        #[cfg(feature = "ktest")]
+        if !WORK.load(Ordering::Acquire) && buses.iter().all(Bus::is_at_rest) {
+            beginning::end();
+        }
         if buses.is_empty() {
             return;
         }

@@ -134,6 +134,14 @@ impl Bus {
         }
     }
 
+    /// Whether no device is being set up, and no port has to be looked at.
+    #[cfg(feature = "ktest")]
+    pub(super) fn is_at_rest(&self) -> bool {
+        self.arrivals.is_empty()
+            && self.retry.is_none()
+            && !self.host.changed.load(Ordering::Acquire)
+    }
+
     /// Has every port looked at.
     fn look_again(&mut self) {
         self.retry = None;
