@@ -1,6 +1,7 @@
 //! The devices a machine's disks are on.
 
 use std::path::Path;
+use std::time::Duration;
 
 use clap::ValueEnum;
 
@@ -118,6 +119,24 @@ pub(crate) fn drive_args(
 
 /// A virtio entropy device, on the host's random numbers.
 pub(crate) const RNG_ARGS: [&str; 2] = ["-device", "virtio-rng-pci"];
+
+/// A virtio disk on `image` that answers reads at once and takes `delay` for a
+/// write. For a flush after one it takes three times that. QEMU logs both to
+/// another device first, which is the slow one.
+pub(crate) fn slow_flush_args(image: &Path, delay: Duration) -> Result<[String; 4], String> {
+    let drive = format!(
+        "if=none,id=slow-flush,driver=blklogwrites,file.driver=file,file.filename={},\
+         log.driver=null-co,log.size=64M,log.latency-ns={}",
+        image_path_as_str(image)?,
+        delay.as_nanos()
+    );
+    Ok([
+        "-drive".into(),
+        drive,
+        "-device".into(),
+        "virtio-blk-pci,drive=slow-flush".into(),
+    ])
+}
 
 /// SCSI, NVMe and SATA disks and an optical drive that read as zeros and keep
 /// nothing they are sent, for tests of their drivers alone.
