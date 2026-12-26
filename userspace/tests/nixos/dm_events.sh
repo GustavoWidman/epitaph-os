@@ -1,7 +1,7 @@
 # Probe: what udev makes of each event of a mapped disk that becomes swap.
 set -u
 PATH=$PATH:/run/current-system/sw/bin
-crypt=$(systemctl cat mkswap-dev-vda2.service | grep -o '/nix/store/[^ ]*cryptsetup' | head -n 1)
+crypt=$(systemctl cat mkswap-dev-vda2.service | sed -n 's/^ExecStop=\([^ ]*\) .*/\1/p' | head -n 1)
 [ -x "$crypt" ] || { echo "no cryptsetup: $crypt"; systemctl cat mkswap-dev-vda2.service; exit 1; }
 systemctl stop 'dev-mapper-dev\x2dvda2.swap' mkswap-dev-vda2.service
 udevadm settle
