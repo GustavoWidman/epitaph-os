@@ -37,7 +37,7 @@ mod submit;
 mod timeout;
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     format,
     string::String,
     sync::{Arc, Weak},
@@ -265,7 +265,7 @@ impl Drop for Room {
 /// waits for results.
 #[derive(Default)]
 struct Left {
-    work: VecDeque<Deferral>,
+    work: work::Works,
     /// Some of it may end in more than one result or in none, so its thread
     /// must not wait for more of it to come first.
     is_urgent: bool,
@@ -277,20 +277,11 @@ struct Left {
     is_deserted: bool,
 }
 
-/// A piece of the work left.
-struct Deferral {
-    work: Arc<dyn Work>,
-    /// It ends a transfer, which its thread waits for before it ends.
-    is_transfer: bool,
-}
-
 /// What a ring has to know about work that is left for a thread.
 #[derive(Clone, Copy, Default)]
 struct Nature {
     /// It ends in exactly one result.
     is_plain: bool,
-    /// It ends a transfer.
-    is_transfer: bool,
     /// The file it works on.
     file: Option<usize>,
 }
@@ -371,15 +362,11 @@ impl Ring {
 
     /// Leaves `work` for `owner`, as the ring is made to.
     fn leave(&self, owner: &Arc<Task>, work: Arc<dyn Work>, nature: Nature) {
-        let Nature {
-            is_plain,
-            is_transfer,
-            file,
-        } = nature;
+        let Nature { is_plain, file } = nature;
         if self.has(IORING_SETUP_DEFER_TASKRUN) {
             let mut left = self.left.lock();
-            if !left.is_closed && !(left.is_deserted && is_transfer) {
-                left.work.push_back(Deferral { work, is_transfer });
+            if !left.is_closed && !(left.is_deserted && work.is_transfer()) {
+                left.work.push(work);
                 left.is_urgent |= !is_plain;
                 let (count, urgent) = (left.work.len() as u32, left.is_urgent);
                 drop(left);
@@ -414,7 +401,7 @@ impl Ring {
             left.is_urgent = false;
             core::mem::take(&mut left.work)
         };
-        work::run_each(work.into_iter().map(|one| one.work), work::By::Owner);
+        work::run_each(work, work::By::Owner);
     }
 
     /// Whether the calling thread is the one that submits.
@@ -432,7 +419,7 @@ impl Ring {
             core::mem::take(&mut left.work)
         };
         let issuer = self.issuer.lock().upgrade();
-        for Deferral { work, .. } in work {
+        for work in work {
             match &issuer {
                 Some(issuer) => work::leave(issuer, work),
                 None => work::orphan(work),
@@ -443,16 +430,13 @@ impl Ring {
     /// The calling thread, which is the one that submits, ends: gives it the
     /// transfers that are over and those to come, as it waits for them.
     fn desert(&self) {
-        let transfers: VecDeque<Deferral> = {
+        let transfers = {
             let mut left = self.left.lock();
             left.is_deserted = true;
-            let work = core::mem::take(&mut left.work).into_iter();
-            let (transfers, stay) = work.partition(|one| one.is_transfer);
-            left.work = stay;
-            transfers
+            left.work.take_transfers()
         };
         for transfer in transfers {
-            work::leave(current().task(), transfer.work);
+            work::leave(current().task(), transfer);
         }
     }
 

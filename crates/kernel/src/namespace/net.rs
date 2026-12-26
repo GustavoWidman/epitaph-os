@@ -14,6 +14,7 @@ use alloc::{
 };
 use core::{
     ops::Deref,
+    pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -50,6 +51,8 @@ pub struct Stack {
     pub inet: inet::Tables,
     pub netfilter: Netfilter,
     pub unix: unix::Sockets,
+    /// Where it is while a thread is to take it down.
+    work_place: work::Place,
 }
 
 impl Stack {
@@ -65,6 +68,7 @@ impl Stack {
             inet: inet::Tables::default(),
             netfilter: Netfilter::default(),
             unix: unix::Sockets::default(),
+            work_place: work::Place::new(),
         }
     }
 
@@ -295,5 +299,10 @@ impl work::Work for Stack {
         }
         inet::end(&net);
         netdev::end(&net);
+    }
+
+    fn place(&self) -> Pin<&work::Place> {
+        // SAFETY: only one in an `Arc` is left, and it never leaves that.
+        unsafe { Pin::new_unchecked(&self.work_place) }
     }
 }
