@@ -848,6 +848,7 @@ fn in_order(record: &Record) -> Record {
         match &mut file.to {
             To::Node(node) => credentials.put(&mut node.opener),
             To::Written(written) => credentials.put(&mut written.node.opener),
+            To::Line(line) => credentials.put(&mut line.node.opener),
             To::Fifo(fifo) => credentials.put(&mut fifo.node.opener),
             _ => {}
         }
@@ -944,7 +945,7 @@ fn by_name(record: &Record) -> Record {
         .files
         .iter_mut()
         .filter_map(|file| match &mut file.to {
-            To::Line(line) => Some(&mut line.place),
+            To::Line(line) => Some(&mut line.node.place),
             To::Node(node) => Some(&mut node.place),
             To::Written(written) => Some(&mut written.node.place),
             To::Fifo(fifo) => Some(&mut fifo.node.place),
@@ -1574,7 +1575,7 @@ fn has_files(record: &Record) -> TestResult {
     let encoded = |flags: OpenFlags| Some(flags.encode(crate::exec::HOST_PERSONALITY));
     check(flags(second) == encoded(write_only), "other flags")?;
     let mut lines = record.files.iter().filter_map(|file| match &file.to {
-        To::Line(line) => Some(name_at(record, &line.place)),
+        To::Line(line) => Some(name_at(record, &line.node.place)),
         _ => None,
     });
     let has_name = lines.by_ref().take(2).eq([b"/console", b"/console"]);

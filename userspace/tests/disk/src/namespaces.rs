@@ -14,6 +14,7 @@ use std::thread;
 use cases::identity::{expect, isolated, must, PR_GET_DUMPABLE, PR_SET_DUMPABLE};
 use cases::keys::{add, ctl, data, join, one, two, GET_KEYRING_ID, LINK, SESSION, SETPERM, USER};
 use cases::namespaces::{get, listns, namespace, put, turns, unshare, CLONE_NEWUSER, CLONE_NEWUTS};
+use cases::pty;
 use cases::raw::*;
 use cases::sys::{self, Pid};
 use disk::next::{self, say, Next};
@@ -28,6 +29,7 @@ const NS_GET_PARENT: u64 = 0xb702;
 const NS_GET_OWNER_UID: u64 = 0xb704;
 const NAME: &str = "/proc/sys/kernel/hostname";
 const DOMAIN: &str = "/proc/sys/kernel/domainname";
+const AT_EMPTY_PATH: u64 = 0x1000;
 /// How an id without a name shows.
 const NOBODY: u32 = 65534;
 /// For `setresuid`: the id that there is.
@@ -77,6 +79,7 @@ fn children() -> Vec<Child> {
         Child::new("that may not change its groups", denied),
         Child::new("with a limit", limited),
         Child::new("with keys", with_keys),
+        Child::new("with a terminal", with_a_terminal),
         Child::new("that nobody may look into", || {
             enter("0 200000 1000\n");
             // The next program blocks the same signals.
@@ -311,6 +314,30 @@ fn with_keys() -> impl FnMut() {
             let other = must(join("box"), "a session of that name");
             expect(other == session, false, "the one outside");
         });
+    }
+}
+
+/// Has a terminal open that it opened itself, and so may give it more names.
+fn with_a_terminal() -> impl FnMut() {
+    const OWN: &str = "/dev/own";
+    const LINE: &str = "/dev/own/line";
+    const CHARACTER: u64 = 0o020_600;
+    const CONSOLE: u64 = 5 << 8 | 1;
+    must(fs::create_dir(OWN), OWN);
+    let line = text(LINE);
+    let make = [CWD, at(&line), CHARACTER, CONSOLE];
+    must(call(Sys::mknodat, make), "mknodat");
+    for path in [OWN, LINE] {
+        must(chown(path, Some(500_000), Some(500_000)), path);
+    }
+    enter("0 500000 1000\n");
+    let line = must(pty::open(LINE, pty::O_RDWR | pty::O_NOCTTY), LINE) as u64;
+    let mut number = 0;
+    move || {
+        number += 1;
+        let (none, name) = (text(""), text(&format!("{OWN}/{number}")));
+        let link = [line, at(&none), CWD, at(&name), AT_EMPTY_PATH];
+        must(call(Sys::linkat, link), "another name");
     }
 }
 

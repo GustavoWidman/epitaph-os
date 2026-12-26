@@ -237,7 +237,7 @@ impl Record {
             space.executable.iter().try_for_each(is_there)
         })?;
         each(&self.files, |file| match &file.to {
-            To::Line(line) => is_there(&line.place),
+            To::Line(line) => is_there(&line.node.place),
             To::Node(node) => is_there(&node.place),
             To::Written(written) => is_there(&written.node.place),
             To::Fifo(fifo) => is_there(&fifo.node.place),
