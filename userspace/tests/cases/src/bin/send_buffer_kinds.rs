@@ -22,7 +22,10 @@ const IPPROTO_RAW: i32 = 255;
 /// A protocol number for experiments.
 const PROTOCOL: i32 = 253;
 const LENGTH: usize = 1000;
+/// How many packets each kind sends at least, and at most until its buffer
+/// is full, which takes more of them where the sender gets little time.
 const COUNT: usize = 400;
+const MOST: usize = 20 * COUNT;
 /// More than any system counts for a packet of [`LENGTH`].
 const ONE_MORE: i32 = 4096;
 
@@ -100,19 +103,21 @@ impl Way {
             "raw" => (2 * most, ENOBUFS),
             _ => (most, EAGAIN),
         };
-        let mut waits = 0;
-        for number in 0..COUNT {
-            let packet = self.packet(number);
+        let (mut sent, mut waits) = (0, 0);
+        while sent < COUNT || waits == 0 {
+            assert!(sent < MOST, "{}: there was always room", self.kind);
+            let packet = self.packet(sent);
             while let Err(error) = send(&self.sender, &packet, MSG_DONTWAIT) {
                 expect(error.raw_os_error(), Some(full), self.kind);
                 waits += 1;
                 self.wait_for_room();
             }
+            sent += 1;
+            self.receive();
             let taken = self.taken();
             assert!(taken < most + ONE_MORE, "{}: {taken} bytes wait", self.kind);
         }
-        assert!(waits > 0, "{}: there was always room", self.kind);
-        while self.arrived < COUNT {
+        while self.arrived < sent {
             let ready = must(poll_one(&self.receiver, POLLIN, 20_000), "poll");
             assert!(ready != 0, "{}: {} arrived", self.kind, self.arrived);
             self.receive();
