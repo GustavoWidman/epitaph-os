@@ -17,6 +17,7 @@ use cases::namespaces::{must, umount, MS_RDONLY};
 use cases::nfs_beside::{error, mount, serve, serves, try_mount, Beside, AT, BELOW, SERVER};
 use cases::raw::{call, Sys};
 use cases::sys;
+use cases::turns::is_epitaph;
 
 const ENOENT: i32 = 2;
 const EACCES: i32 = 13;
@@ -62,6 +63,9 @@ fn main() {
         }
         must(umount(AT, 0), "umount");
     }
+    mount("/", "vers=4.2");
+    replaced(&mut beside);
+    must(umount(AT, 0), "umount");
     mount("/d/deep", &version(2));
     assert_eq!(entries(Path::new(AT)), ["er"]);
     must(umount(AT, 0), "umount of a directory below");
@@ -262,6 +266,44 @@ fn news(beside: &mut Beside) {
     soon("a file that is gone", || {
         error(fs::metadata(at("empty/new"))) == ENOENT
     });
+}
+
+/// What names led to may be remembered for a minute. A file that took the place
+/// of another one is found by its name at once all the same, as the server says
+/// at each opening what it opens.
+fn replaced(beside: &mut Beside) {
+    let at = |name: &str| format!("{AT}/swap/{name}");
+    let read = |name: &str| String::from_utf8(must(fs::read(at(name)), name)).unwrap();
+    beside.order(
+        "mkdir -p swap/dir; cd swap; for name in gone kept seen; do echo old > $name; done
+         ln kept linked; echo old > dir/file",
+    );
+    for name in ["gone", "kept", "linked", "seen", "dir/file"] {
+        assert_eq!(read(name), "old\n", "{name}");
+    }
+    let old = must(fs::metadata(at("seen")), "seen").ino();
+    beside.order(
+        "cd swap; for name in gone kept seen; do echo new one > new; mv new $name; done
+         rm -r dir; mkdir dir; echo new one > dir/file",
+    );
+    assert_eq!(
+        read("gone"),
+        "new one\n",
+        "in the place of a file that is gone"
+    );
+    // Linux opens the file that it remembers, which is still there.
+    if is_epitaph() {
+        let kept = read("kept");
+        assert_eq!(kept, "new one\n", "in the place of a file with two names");
+    }
+    assert_eq!(read("linked"), "old\n");
+    assert_eq!(read("dir/file"), "new one\n", "in the place of a directory");
+    // The attributes of the old one hold for three seconds. Then the server says
+    // that it is gone, and nobody hears of that.
+    soon("another file for stat", || {
+        must(fs::metadata(at("seen")), "seen").ino() != old
+    });
+    beside.order("rm -r swap");
 }
 
 fn numbers(count: usize) -> Vec<u8> {
