@@ -54,7 +54,6 @@ pub fn recorded(
         // `Debug::record` has them.
         context: _,
         // The survey found nothing in them.
-        keyrings: _,
         seccomp: _,
         trace: _,
         rings: _,
@@ -63,6 +62,7 @@ pub fn recorded(
         branches: _,
         // The caller has what is in them.
         resources: _,
+        keyrings: _,
         // What follows from the rest.
         call_work: _,
         counted: _,

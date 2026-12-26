@@ -317,8 +317,9 @@ impl Room {
 pub struct Programs {
     holding: Holding,
     bitmap: Bitmap,
-    /// Those of the record, and the lists of its pages and of the bitmap's.
-    others: [Memory; 3],
+    written: Written,
+    /// The lists of the record's pages and of the bitmap's.
+    lists: [Memory; 2],
 }
 
 impl Programs {
@@ -327,10 +328,10 @@ impl Programs {
     /// the pages that they have are a part of.
     #[inline(never)]
     pub fn leave(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
-        let (record, record_sum) = write_record(holding.record())?;
+        let (written, record_sum) = write_record(holding.record())?;
         let mut bitmap = Bitmap::new(frames_end())?;
-        let lists = [list(&record)?, list(&bitmap.memory)?];
-        let own = [&record, &lists[0], &lists[1]];
+        let lists = [list(&written.memory)?, list(&bitmap.memory)?];
+        let own = [&written.memory, &lists[0], &lists[1]];
         let own = own.into_iter().flat_map(frames_in);
         let own: Vec<Range<u64>> = {
             let mut frames = list_of(own.clone().count() + bitmap.memory.pieces().len())?;
@@ -374,11 +375,11 @@ impl Programs {
             bitmap: place(&lists[1], sum_of(&bitmap.memory)),
         };
         handover.write(page.page(0));
-        let [of_record, of_bitmap] = lists;
         let programs = Self {
             holding,
             bitmap,
-            others: [record, of_record, of_bitmap],
+            written,
+            lists,
         };
         programs.check(page)?;
         Ok(programs)
@@ -431,7 +432,8 @@ impl Programs {
 
     /// The frames that have to have a bit in the bitmap, and no others.
     pub fn marked(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        let own = self.others.iter().chain([&self.bitmap.memory]);
+        let own = [&self.written.memory, &self.bitmap.memory];
+        let own = own.into_iter().chain(&self.lists);
         let own = own.flat_map(frames_in);
         self.holding.frames().chain(own)
     }
@@ -477,14 +479,35 @@ impl Sink for Filling<'_> {
     }
 }
 
-fn write_record(record: &Record) -> Result<(Memory, Sum), Errno> {
-    let mut memory = anywhere(record.length().map_err(errno_of)?)?;
+/// The pages of a record. The payloads of keys are secrets, so those that have
+/// any are wiped before they are free.
+struct Written {
+    memory: Memory,
+    has_secrets: bool,
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        if self.has_secrets {
+            let _ = self.memory.fill(0..self.memory.len(), |bytes| {
+                ::random::wipe(bytes);
+                Ok(())
+            });
+        }
+    }
+}
+
+fn write_record(record: &Record) -> Result<(Written, Sum), Errno> {
+    let mut written = Written {
+        memory: anywhere(record.length().map_err(errno_of)?)?,
+        has_secrets: !record.keys.is_empty(),
+    };
     let filling = Filling {
-        memory: &mut memory,
+        memory: &mut written.memory,
         at: 0,
     };
     let (_, sum) = record.write(filling).map_err(errno_of)?;
-    Ok((memory, sum))
+    Ok((written, sum))
 }
 
 fn anywhere(len: u64) -> Result<Memory, Errno> {

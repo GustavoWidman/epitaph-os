@@ -21,9 +21,12 @@ use core::{iter, ops::Range};
 use abi::{Errno, OpenFlags, AT_FDCWD};
 use buffer::Buffer;
 use cred::UserNs;
-use epitaph_boot::UEFI_MEMORY_TYPE_CONVENTIONAL;
+use epitaph_boot::{map, UEFI_MEMORY_TYPE_CONVENTIONAL};
 use handover::{
-    parts::{Contents, Holder, MemoryNode, Object, Owner, Place, Run, RunMarks},
+    parts::{
+        Contents, Holder, Key, KeyKind, MemoryNode, Object, Owner, Payload, Place, Run, RunMarks,
+        LONGEST_PAYLOAD,
+    },
     waiting::Writer,
     Record,
 };
@@ -79,6 +82,7 @@ pub(super) const TESTS: &[Test] = &[
         "no_memory_leaves_a_program_alone",
         no_memory_leaves_a_program_alone,
     ),
+    ("no_secret_stays_behind", no_secret_stays_behind),
     ("bpf_maps_come_back", bpf::bpf_maps_come_back),
     ("contexts_come_back", requests::contexts_come_back),
     (
@@ -584,6 +588,85 @@ fn each_request_fails(
         }
     }
     Err("it never has enough memory")
+}
+
+/// The payload of a key is in no page any more once its record is gone, wherever
+/// the way of that ended.
+fn no_secret_stays_behind() -> TestResult {
+    // No other test fills a page with it.
+    const SECRET: [u8; 8] = *b"a secret";
+    // Whoever has a free page may have written to its start.
+    const BEHIND: usize = 64;
+    let is_somewhere = || {
+        let ram = map::usable(map::in_reach(mm::firmware_map(mm::boot_info())));
+        ram.flatten().any(|frame| {
+            let words = PhysAddr::from_pfn(frame).to_virt().as_ptr::<u64>();
+            // SAFETY: it is RAM, and whatever somebody writes there meanwhile
+            // is a number as well.
+            let word = |at| unsafe { words.add(at).read_volatile() };
+            // It may begin at any byte of a word.
+            let first: u64 = word(BEHIND);
+            (0..u64::BITS)
+                .step_by(8)
+                .any(|bits| first == u64::from_ne_bytes(SECRET).rotate_left(bits))
+                && (BEHIND..PAGE_SIZE / size_of::<u64>()).all(|at| word(at) == first)
+        })
+    };
+    let program = Program::new()?;
+    let holding = || {
+        let mut record = machine();
+        record.keys.push(Key {
+            serial: 3,
+            kind: KeyKind::User,
+            description: handover::Bytes(b"a".to_vec()),
+            is_of_first: true,
+            is_of_user: false,
+            made: 1,
+            counts_for: 0,
+            user: 0,
+            group: 0,
+            permissions: 0,
+            expires: None,
+            revoked: None,
+            is_invalid: false,
+            is_negative: false,
+            payload: Payload(SECRET.repeat(LONGEST_PAYLOAD / SECRET.len())),
+            is_restricted: false,
+            links: Vec::new(),
+        });
+        let files = Shared::of(iter::empty())?;
+        let spaces = vec![program.mm.clone()];
+        left_by::with_files(record, program.vfs.mounts(), |_, _| Ok((spaces, files)))
+    };
+    check(
+        !is_somewhere(),
+        "a page has the payload before there is a record",
+    )?;
+    let mut page = page()?;
+    let programs =
+        holding().and_then(|holding| Programs::leave(holding, &mut page, &room(u64::MAX)));
+    let programs = programs.map_err(|_| "leaving a key failed")?;
+    check(is_somewhere(), "no page of the record is found")?;
+    drop(programs);
+    check(
+        !is_somewhere(),
+        "a page has the payload once the record is gone",
+    )?;
+    let result = holding().and_then(|holding| Programs::leave(holding, &mut page, &room(0)));
+    check(
+        matches!(result, Err(Errno::ENOMEM)),
+        "the next kernel has no memory to read it",
+    )?;
+    check(
+        !is_somewhere(),
+        "a page has the payload of a record that is refused",
+    )?;
+    each_request_fails(&mut page, holding, || {
+        check(
+            !is_somewhere(),
+            "a page has the payload though there was no memory",
+        )
+    })
 }
 
 /// Whoever has only the record finds each page that the program has in place,

@@ -45,6 +45,7 @@ use crate::{
     namespace::UtsNs,
     random,
     sched::{self, Task},
+    syscall,
     syscall::bpf,
     terminal::Terminal,
     time::{self, wall},
@@ -352,6 +353,17 @@ fn add_numbered(
             umask,
         };
         push(&mut record.places, own)?;
+    }
+    let mut keyrings = keys::record::Leaving::of(all.threads.len())?;
+    for thread in all.threads.iter().filter_map(|leaving| leaving.task.user()) {
+        keyrings.add(thread.tid(), &thread.keyrings().lock());
+    }
+    let (keys, keyrings) = syscall::keys::ALL.leave(keyrings)?;
+    record.keyrings = keyrings;
+    record.keys = list_of(keys.len())?;
+    for key in keys {
+        record.keys.push(key.recorded()?);
+        sched::reschedule_if_needed();
     }
     let families = Families::of(&all.processes, &all.threads)?;
     for process in &all.processes {
