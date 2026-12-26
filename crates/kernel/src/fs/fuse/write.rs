@@ -25,67 +25,18 @@ use super::{
     connection::{Body, Reply},
     node::{own_table, Node, STATX_MODE, STATX_SIZE},
     open::View,
-    read::{pages_of, Row},
+    read::Row,
 };
 use crate::{
     block::pages::Lookup,
     cgroup::memory,
-    fs::served::{wait_for, Arriving, Data, OpenFile, Served, Span, PAGE},
-    mm::contents,
+    fs::served::{
+        pages_of, parts, wait_for, Arriving, Data, Fill, OpenFile, Part, Served, Span, PAGE,
+    },
     process,
 };
 
 type Result<T> = core::result::Result<T, Errno>;
-pub type Fill<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<usize>;
-
-/// The part of a request that one page has.
-#[derive(Clone)]
-struct Part {
-    index: u64,
-    /// The bytes of the page.
-    within: Range<usize>,
-}
-
-impl Part {
-    fn len(&self) -> usize {
-        self.within.len()
-    }
-
-    fn is_whole(&self) -> bool {
-        self.len() == PAGE_SIZE
-    }
-
-    /// Copies the bytes from `done` on into `page`: from the page that `had`
-    /// them before, as `fill` brings each byte only once, or else with `fill`.
-    fn fill(&self, page: &Arc<Page>, done: usize, had: &Had, fill: Fill<'_>) -> Result<usize> {
-        let Some((from, copied)) = had else {
-            let filled = contents::fill(page, self.within.clone(), |bytes| fill(done, bytes))?;
-            return Ok(filled.min(self.len()));
-        };
-        let within = self.within.start..self.within.start + copied;
-        contents::fill(page, within.clone(), |to| {
-            to.copy_from_slice(contents::bytes(from, within));
-        });
-        Ok(*copied)
-    }
-}
-
-/// A page that the bytes of a part were copied to and that did not get into
-/// memory, or not for long, and how many there are.
-type Had = Option<(Arc<Page>, usize)>;
-
-/// The parts of `range`, in bytes, page by page.
-fn parts(range: Range<u64>) -> impl Iterator<Item = Part> {
-    pages_of(range.clone()).map(move |index| {
-        let start = index * PAGE;
-        let from = range.start.max(start) - start;
-        let to = (range.end - start).min(PAGE);
-        Part {
-            index,
-            within: from as usize..to as usize,
-        }
-    })
-}
 
 /// Bytes in pages, for one request.
 #[derive(Default)]
@@ -135,7 +86,7 @@ impl View {
             return Ok((0, range.start));
         }
         let written = match is_kept {
-            true => self.write_kept(data, range.clone(), fill),
+            true => self.write_kept(range.clone(), fill),
             false => self.write_through(data, range.clone(), fill),
         }?;
         Ok((written, range.start + written as u64))
@@ -300,83 +251,6 @@ impl View {
         written
     }
 
-    /// Writes to the pages in memory alone.
-    fn write_kept(
-        self: &Arc<Self>,
-        data: &Data,
-        range: Range<u64>,
-        fill: Fill<'_>,
-    ) -> Result<usize> {
-        let node = &self.node;
-        let old = node.size();
-        if range.start > old {
-            node.zero_rest(old);
-        }
-        let mut done = 0;
-        let mut result = Err(Errno::EFAULT);
-        for part in parts(range) {
-            match self.keep_part(data, &part, done, fill) {
-                Ok(copied) => {
-                    done += copied;
-                    if copied < part.len() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    result = Err(err);
-                    break;
-                }
-            }
-        }
-        if done == 0 {
-            return result;
-        }
-        node.touched();
-        Ok(done)
-    }
-
-    /// Copies one part, from byte `done` of the write on, and counts its page
-    /// as changed.
-    fn keep_part(
-        self: &Arc<Self>,
-        data: &Data,
-        part: &Part,
-        done: usize,
-        fill: Fill<'_>,
-    ) -> Result<usize> {
-        let node = &self.node;
-        let start = part.index * PAGE;
-        let mut had = None;
-        loop {
-            let (page, is_new) = match data.pages.get(part.index) {
-                Lookup::Ready(page) => (page, false),
-                Lookup::Loading(_, end) => {
-                    wait_for(&end)?;
-                    continue;
-                }
-                // Nothing of it is the server's to say.
-                Lookup::Absent if part.is_whole() || start >= node.size() => {
-                    (Arc::new(memory::patiently(Page::new)?), true)
-                }
-                Lookup::Absent => (self.page(part.index, part.index..part.index + 1)?, false),
-            };
-            let copied = part.fill(&page, done, &had, fill)?;
-            // The rest of a whole page is not known.
-            if copied == 0 || is_new && part.is_whole() && copied < PAGE_SIZE {
-                return Ok(0);
-            }
-            // The size first, as nothing past it is written back.
-            node.grows_to(start + (part.within.start + copied) as u64);
-            let is_in = !is_new || data.pages.insert(part.index, page.clone());
-            if is_in && node.mark(data, self, part.index, Some(&page)) {
-                return Ok(copied);
-            }
-            // Somebody brought it in first, or it was dropped meanwhile, as
-            // the server had it.
-            had = Some((page, copied));
-        }
-    }
-
     /// Writes to the server, past the pages in memory.
     pub fn write_past(
         self: &Arc<Self>,
@@ -523,20 +397,9 @@ impl View {
 
     /// A shared mapping is about to store to page `index`.
     pub fn ready_store(self: &Arc<Self>, index: u64) -> Result<()> {
-        let node = &self.node;
-        let data = node.data()?;
-        node.connection.wait_for_room()?;
-        loop {
-            if index >= node.size().div_ceil(PAGE) {
-                return Err(Errno::ENXIO);
-            }
-            if node.mark(data, self, index, None) {
-                break;
-            }
-            self.page(index, index..index + 1)?;
-        }
-        node.touched();
-        Ok(())
+        self.node.check()?;
+        self.node.connection.wait_for_room()?;
+        self.will_store(index)
     }
 
     pub fn allocate(self: &Arc<Self>, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {

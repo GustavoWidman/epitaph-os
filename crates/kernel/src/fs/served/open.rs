@@ -1,5 +1,5 @@
-//! Open files whose contents a server has: reading them through the pages in
-//! memory.
+//! Open files whose contents a server has: reading and writing them
+//! through the pages in memory.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{ops::Range, sync::atomic::Ordering};
@@ -10,8 +10,9 @@ use vfs::{ahead::Nearby, Page, PAGE_SIZE};
 use super::{
     data::{wait_for, Arriving, Data, PAGE},
     file::{Served, Span},
+    part::{parts, Fill, Part},
 };
-use crate::{block::pages::Lookup, mm::contents};
+use crate::{block::pages::Lookup, cgroup::memory, mm::contents};
 
 type Result<T> = core::result::Result<T, Errno>;
 pub type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<usize>;
@@ -170,6 +171,56 @@ pub trait OpenFile: Send + Sync + Sized + 'static {
         }
         self.page(index, index..index + 1).map(drop)
     }
+
+    /// Copies the bytes of `range` into the pages in memory alone, for a caller
+    /// who has the turn to change the file. Returns how many `fill` brought.
+    fn write_kept(self: &Arc<Self>, range: Range<u64>, fill: Fill<'_>) -> Result<usize> {
+        let file = self.file();
+        let data = file.data()?;
+        let old = file.size();
+        if range.start > old {
+            file.zero_rest(old);
+        }
+        let mut done = 0;
+        let mut result = Err(Errno::EFAULT);
+        for part in parts(range) {
+            match keep_part(self, data, &part, done, fill) {
+                Ok(copied) => {
+                    done += copied;
+                    if copied < part.len() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        if done == 0 {
+            return result;
+        }
+        file.touched();
+        Ok(done)
+    }
+
+    /// A shared mapping is about to store to page `index`. The caller waited
+    /// for room for it.
+    fn will_store(self: &Arc<Self>, index: u64) -> Result<()> {
+        let file = self.file();
+        let data = file.data()?;
+        loop {
+            if index >= file.size().div_ceil(PAGE) {
+                return Err(Errno::ENXIO);
+            }
+            if file.mark(data, self, index, None) {
+                break;
+            }
+            self.page(index, index..index + 1)?;
+        }
+        file.touched();
+        Ok(())
+    }
 }
 
 /// Reads one page, and waits for it. `None` if somebody else does.
@@ -180,4 +231,46 @@ fn read_page<O: OpenFile>(open: &Arc<O>, data: &Data, index: u64) -> Result<Opti
     let page = pages.pages.first().cloned();
     open.read(pages, true)?;
     Ok(page)
+}
+
+/// Copies one part, from byte `done` of the write on, and counts its page
+/// as changed.
+fn keep_part<O: OpenFile>(
+    open: &Arc<O>,
+    data: &Data,
+    part: &Part,
+    done: usize,
+    fill: Fill<'_>,
+) -> Result<usize> {
+    let file = open.file();
+    let start = part.index * PAGE;
+    let mut had = None;
+    loop {
+        let (page, is_new) = match data.pages.get(part.index) {
+            Lookup::Ready(page) => (page, false),
+            Lookup::Loading(_, end) => {
+                wait_for(&end)?;
+                continue;
+            }
+            // Nothing of it is the server's to say.
+            Lookup::Absent if part.is_whole() || start >= file.size() => {
+                (Arc::new(memory::patiently(Page::new)?), true)
+            }
+            Lookup::Absent => (open.page(part.index, part.index..part.index + 1)?, false),
+        };
+        let copied = part.fill(&page, done, &had, fill)?;
+        // The rest of a whole page is not known.
+        if copied == 0 || is_new && part.is_whole() && copied < PAGE_SIZE {
+            return Ok(0);
+        }
+        // The size first, as nothing past it is written back.
+        file.grows_to(start + (part.within.start + copied) as u64);
+        let is_in = !is_new || data.pages.insert(part.index, page.clone());
+        if is_in && file.mark(data, open, part.index, Some(&page)) {
+            return Ok(copied);
+        }
+        // Somebody brought it in first, or it was dropped meanwhile, as
+        // the server had it.
+        had = Some((page, copied));
+    }
 }

@@ -13,6 +13,7 @@ use vfs::{spans, Inode, Page, PageSet, WriteErrors, PAGE_SIZE};
 use super::{
     data::{Data, State, DIRTY, PAGE, WRITING},
     open::OpenFile,
+    part::pages_of,
     turns::wait_for_changes,
     unsaved::{Entry, Unsaved},
     WRITABLE,
@@ -45,6 +46,12 @@ pub trait Served: Inode + Sized + 'static {
     /// How many bytes the file has, those that its server does not know of
     /// yet among them.
     fn size(&self) -> u64;
+
+    /// Bytes up to `end` were written that the server does not have.
+    fn grows_to(&self, end: u64);
+
+    /// The caller changed the contents.
+    fn touched(&self);
 
     /// The files of its mount that have changes to be saved.
     fn unsaved(&self) -> &Unsaved<Self>;
@@ -123,7 +130,7 @@ pub trait Served: Inode + Sized + 'static {
         let Some(data) = self.contents() else {
             return Ok(());
         };
-        let pages = range.start / PAGE..range.end.div_ceil(PAGE);
+        let pages = pages_of(range.clone());
         // Started first, for a caller that ends and does not wait.
         self.start_write_back();
         let unstored = || data.unstored.load(Ordering::Acquire);

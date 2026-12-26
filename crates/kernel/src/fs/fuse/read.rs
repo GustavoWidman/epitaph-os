@@ -1,7 +1,6 @@
 //! Reading files: through the pages in memory, or straight from the server.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::ops::Range;
 
 use ::fuse::{
     proto::{flags, ReadIn, READ_LOCKOWNER},
@@ -186,11 +185,6 @@ impl View {
             false => self.read_kept(offset, len, sink),
         }
     }
-}
-
-/// The pages that `range`, in bytes, has a part of.
-pub fn pages_of(range: Range<u64>) -> Range<u64> {
-    range.start / PAGE..range.end.div_ceil(PAGE)
 }
 
 /// Pages in the order of the file, for a request.

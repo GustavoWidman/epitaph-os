@@ -10,6 +10,7 @@ use vfs::PollEvents;
 mod data;
 mod file;
 mod open;
+mod part;
 pub mod turns;
 mod unsaved;
 
@@ -20,6 +21,7 @@ pub use self::{
     },
     file::{Served, Span},
     open::{OpenFile, Sink},
+    part::{pages_of, parts, Fill, Part},
     unsaved::Unsaved,
 };
 
