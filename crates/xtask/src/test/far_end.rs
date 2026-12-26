@@ -51,11 +51,21 @@ const SILENCE: Range<Duration> = Duration::from_millis(150)..Duration::from_secs
 pub(super) struct FarEnd {
     port: u16,
     is_over: Arc<AtomicBool>,
-    thread: JoinHandle<Result<Machine, String>>,
+    thread: JoinHandle<Result<Saw, String>>,
 }
 
+/// What the machine at the far end has to say in the end.
+pub(super) struct Saw {
+    pub(super) seen: String,
+    /// All that was wrong with the machine at the other end.
+    pub(super) wrong: Vec<String>,
+}
+
+/// Is the far end of a cable, whose frames come one by one, until it is cut.
+pub(super) type Serve = fn(TcpStream, &Receiver<Vec<u8>>) -> Saw;
+
 impl FarEnd {
-    pub(super) fn start() -> Result<Self, String> {
+    pub(super) fn start(serve: Serve) -> Result<Self, String> {
         let failed = |err| format!("no port for the far end of a cable: {err}");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
         listener.set_nonblocking(true).map_err(failed)?;
@@ -65,7 +75,7 @@ impl FarEnd {
         Ok(Self {
             port,
             is_over,
-            thread: thread::spawn(move || run(&listener, &ends)),
+            thread: thread::spawn(move || run(&listener, &ends, serve)),
         })
     }
 
@@ -78,18 +88,18 @@ impl FarEnd {
     pub(super) fn end(self) -> Result<String, String> {
         self.is_over.store(true, Ordering::Relaxed);
         let ended = self.thread.join();
-        let machine = ended.map_err(|_| "the far end of the cable failed")??;
-        match machine.wrong.first() {
-            None => Ok(machine.seen()),
+        let saw = ended.map_err(|_| "the far end of the cable failed")??;
+        match saw.wrong.first() {
+            None => Ok(saw.seen),
             Some(first) => Err(format!(
                 "{first}, the first of {} at the far end of the cable",
-                machine.wrong.len()
+                saw.wrong.len()
             )),
         }
     }
 }
 
-fn run(listener: &TcpListener, is_over: &AtomicBool) -> Result<Machine, String> {
+fn run(listener: &TcpListener, is_over: &AtomicBool, serve: Serve) -> Result<Saw, String> {
     let failed = |err| format!("the far end of the cable: {err}");
     let cable = loop {
         match listener.accept() {
@@ -114,9 +124,68 @@ fn run(listener: &TcpListener, is_over: &AtomicBool) -> Result<Machine, String> 
             }
         }
     });
+    Ok(serve(cable, &frames))
+}
+
+/// Echoes what comes over connections.
+pub(super) fn echo(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
     let mut machine = Machine::new(cable);
-    machine.run(&frames);
-    Ok(machine)
+    machine.run(frames);
+    Saw {
+        seen: machine.seen(),
+        wrong: machine.wrong,
+    }
+}
+
+/// Writes `frame` as QEMU reads it.
+fn write_frame(mut cable: &TcpStream, frame: &[u8]) -> std::io::Result<()> {
+    let length = (frame.len() as u32).to_be_bytes();
+    cable.write_all(&[&length, frame].concat())
+}
+
+/// The frame that has `packet` for the machine at `mac`.
+fn frame_of(packet: &Packet, mac: Mac) -> Vec<u8> {
+    let bytes = packet.to_wire();
+    let kind = match bytes[0] >> 4 {
+        4 => ethertype::IPV4,
+        _ => ethertype::IPV6,
+    };
+    ethernet::frame(&ethernet::Header::new(mac, MAC, kind), &bytes)
+}
+
+/// The answer to who asks by ARP for one of [`HOSTS`].
+fn answer_arp(body: &[u8]) -> net::wire::Result<Option<Vec<u8>>> {
+    let message = arp::Message::parse(body)?;
+    let is_own = HOSTS.contains(&message.target_ip.into());
+    let is_asked = is_own && message.operation == arp::Operation::Request;
+    Ok(is_asked.then(|| arp::Message::reply_to(&message, MAC).frame(message.sender_mac)))
+}
+
+/// The answer to who asks for one of [`HOSTS`] by IPv6.
+fn answer_ndp(
+    bytes: &[u8],
+    from: Ipv6Addr,
+    to: Ipv6Addr,
+    hop_limit: u8,
+) -> net::wire::Result<Option<Packet>> {
+    let message = ndp::Message::parse(bytes, from, to, hop_limit)?;
+    let ndp::Message::NeighborSolicitation { target, .. } = message else {
+        return Ok(None);
+    };
+    // Nobody has an address before it knows that no other does.
+    if !HOSTS.contains(&target.into()) || from.is_unspecified() {
+        return Ok(None);
+    }
+    let answer = ndp::Message::NeighborAdvertisement {
+        flags: AdvertFlags {
+            router: false,
+            solicited: true,
+            override_: true,
+        },
+        target,
+        target_mac: Some(MAC),
+    };
+    Ok(Some(answer.packet(target, from)))
 }
 
 /// QEMU writes the length of a frame before it.
@@ -231,11 +300,8 @@ impl Machine {
         let body = &frame[header.len()..];
         match header.ethertype {
             ethertype::ARP => {
-                let message = arp::Message::parse(body)?;
-                let is_own = HOSTS.contains(&message.target_ip.into());
-                if is_own && message.operation == arp::Operation::Request {
-                    let answer = arp::Message::reply_to(&message, MAC);
-                    self.send_frame(&answer.frame(message.sender_mac));
+                if let Some(answer) = answer_arp(body)? {
+                    self.send_frame(&answer);
                 }
             }
             ethertype::IPV4 | ethertype::IPV6 => {
@@ -277,22 +343,8 @@ impl Machine {
         if bytes.first() == Some(&UNREACHABLE) {
             self.wrong("the machine says that something of IPv6 is out of reach");
         }
-        let message = ndp::Message::parse(bytes, from, to, hop_limit)?;
-        let ndp::Message::NeighborSolicitation { target, .. } = message else {
-            return Ok(());
-        };
-        // Nobody has an address before it knows that no other does.
-        if HOSTS.contains(&target.into()) && !from.is_unspecified() {
-            let answer = ndp::Message::NeighborAdvertisement {
-                flags: AdvertFlags {
-                    router: false,
-                    solicited: true,
-                    override_: true,
-                },
-                target,
-                target_mac: Some(MAC),
-            };
-            self.send_packet(&answer.packet(target, from));
+        if let Some(answer) = answer_ndp(bytes, from, to, hop_limit)? {
+            self.send_packet(&answer);
         }
         Ok(())
     }
@@ -451,20 +503,11 @@ impl Machine {
         let Some(mac) = self.mac else {
             return;
         };
-        let bytes = packet.to_wire();
-        let kind = match bytes[0] >> 4 {
-            4 => ethertype::IPV4,
-            _ => ethertype::IPV6,
-        };
-        self.send_frame(&ethernet::frame(
-            &ethernet::Header::new(mac, MAC, kind),
-            &bytes,
-        ));
+        self.send_frame(&frame_of(packet, mac));
     }
 
     fn send_frame(&mut self, frame: &[u8]) {
-        let length = (frame.len() as u32).to_be_bytes();
         // The machine may be off by now.
-        self.is_cut |= self.cable.write_all(&[&length, frame].concat()).is_err();
+        self.is_cut |= write_frame(&self.cable, frame).is_err();
     }
 }
