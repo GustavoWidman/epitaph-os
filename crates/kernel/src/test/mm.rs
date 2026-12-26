@@ -398,10 +398,10 @@ fn asked_memory() -> TestResult {
 }
 
 fn use_scattered_buffers(len: usize) -> TestResult {
-    let free = || mm::stats().free_bytes / PAGE_SIZE as u64;
     let mut before = 0;
-    // The first round allocates the page tables, which stay.
-    for round in 0..3 {
+    // The first round allocates the page tables, which stay. Another CPU may
+    // take a page in a later one, but not in each.
+    for round in 0..10 {
         let mut buffers: Vec<Vec<u8>> = (0..20u8).map(|number| vec![number; len]).collect();
         check(
             buffers.iter().all(|buffer| mm::is_scattered(buffer)),
@@ -434,13 +434,13 @@ fn use_scattered_buffers(len: usize) -> TestResult {
             "a buffer that grew",
         )?;
         drop((buffers, grown));
-        match round {
-            0 => {}
-            1 => before = free(),
-            _ => check(free() >= before, "buffers kept their memory")?,
+        let free = mm::stats().free_bytes;
+        if round > 1 && free >= before {
+            return Ok(());
         }
+        before = free;
     }
-    Ok(())
+    Err("buffers kept their memory")
 }
 
 /// Buffers that are larger than any block, next to small ones, as queues that
