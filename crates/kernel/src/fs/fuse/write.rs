@@ -23,12 +23,17 @@ use vfs::{Inode, Page, WriteAt, PAGE_SIZE};
 
 use super::{
     connection::{Body, Reply},
-    data::{wait_for, Arriving, Data, Span, PAGE},
     node::{own_table, Node, STATX_MODE, STATX_SIZE},
     open::View,
     read::{pages_of, Row},
 };
-use crate::{block::pages::Lookup, cgroup::memory, mm::contents, process};
+use crate::{
+    block::pages::Lookup,
+    cgroup::memory,
+    fs::served::{wait_for, Arriving, Data, OpenFile, Served, Span, PAGE},
+    mm::contents,
+    process,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 pub type Fill<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<usize>;
@@ -467,55 +472,6 @@ impl View {
         }
     }
 
-    /// Sends `pages`, which start with page `first` of the file and changed,
-    /// to the server. Waits for nothing.
-    pub fn write_pages(self: &Arc<Self>, first: u64, mut pages: Row, span: Span) {
-        let (node, connection) = (&self.node, &self.node.connection);
-        let offset = first * PAGE;
-        let left = node.size().saturating_sub(offset);
-        let len = left.min((pages.len() * PAGE_SIZE) as u64) as usize;
-        if len == 0 {
-            // The file ends before.
-            return span.end(Ok(()));
-        }
-        pages.truncate(len.div_ceil(PAGE_SIZE));
-        let Some(session) = connection.session_now() else {
-            return;
-        };
-        let write = WriteIn {
-            fh: self.handle(),
-            offset,
-            size: len as u32,
-            write_flags: WRITE_CACHE,
-            ..WriteIn::default()
-        };
-        let request = Request::write(session, node.id, write);
-        let body = Body {
-            pages,
-            start: 0,
-            len,
-        };
-        let view = self.clone();
-        let then = move |_: &Arc<_>, answer: Reply| {
-            let node = &view.node;
-            if !node.keeps_own() {
-                node.modified();
-            }
-            if answer == Err(Failure::Unstored) {
-                return span.goes_again();
-            }
-            // One that is not whole is lost as well as one that failed.
-            let written = answer.map_err(Failure::errno);
-            let written = written.and_then(|answer| answer::written(&answer, len));
-            span.end(written.and_then(|written| match written == len {
-                true => Ok(()),
-                false => Err(Errno::EIO),
-            }));
-        };
-        // Without a server they are lost, which the span tells.
-        let _ = connection.send(request, body, true, Some(alloc::boxed::Box::new(then)));
-    }
-
     /// A shared mapping is about to store to page `index`.
     pub fn ready_store(self: &Arc<Self>, index: u64) -> Result<()> {
         let node = &self.node;
@@ -656,6 +612,57 @@ impl View {
         node.touched();
         self.node.was_read();
         copied
+    }
+}
+
+impl OpenFile for View {
+    type File = Node;
+
+    fn write_pages(self: &Arc<Self>, first: u64, mut pages: Row, span: Span<Node>) {
+        let (node, connection) = (&self.node, &self.node.connection);
+        let offset = first * PAGE;
+        let left = node.size().saturating_sub(offset);
+        let len = left.min((pages.len() * PAGE_SIZE) as u64) as usize;
+        if len == 0 {
+            // The file ends before.
+            return span.end(Ok(()));
+        }
+        pages.truncate(len.div_ceil(PAGE_SIZE));
+        let Some(session) = connection.session_now() else {
+            return;
+        };
+        let write = WriteIn {
+            fh: self.handle(),
+            offset,
+            size: len as u32,
+            write_flags: WRITE_CACHE,
+            ..WriteIn::default()
+        };
+        let request = Request::write(session, node.id, write);
+        let body = Body {
+            pages,
+            start: 0,
+            len,
+        };
+        let view = self.clone();
+        let then = move |_: &Arc<_>, answer: Reply| {
+            let node = &view.node;
+            if !node.keeps_own() {
+                node.modified();
+            }
+            if answer == Err(Failure::Unstored) {
+                return span.goes_again();
+            }
+            // One that is not whole is lost as well as one that failed.
+            let written = answer.map_err(Failure::errno);
+            let written = written.and_then(|answer| answer::written(&answer, len));
+            span.end(written.and_then(|written| match written == len {
+                true => Ok(()),
+                false => Err(Errno::EIO),
+            }));
+        };
+        // Without a server they are lost, which the span tells.
+        let _ = connection.send(request, body, true, Some(alloc::boxed::Box::new(then)));
     }
 }
 

@@ -55,10 +55,7 @@ use self::{
 };
 pub use self::{
     control::filesystem as control,
-    data::{
-        dirty_pages, is_writing_of, reclaim, reclaim_of, sweep, unmap_of, write_back_of,
-        writeback_pages,
-    },
+    data::{unmap_of, write_back_of},
     device::{Device, DEV},
 };
 use super::{clock::Clocked, served::WRITABLE};

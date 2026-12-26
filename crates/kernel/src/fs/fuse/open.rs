@@ -35,7 +35,7 @@ use super::{
     read::{Done, Sink},
     write::Fill,
 };
-use crate::process;
+use crate::{fs::served::Served, process};
 
 type Result<T> = core::result::Result<T, Errno>;
 

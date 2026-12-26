@@ -50,7 +50,7 @@ use refault::{Dropped, Look, Memory, Need};
 
 use super::with_tree;
 use crate::{
-    fs::{caches, fuse},
+    fs::{caches, served},
     irq, log,
     mm::{
         self, frame, swap,
@@ -1704,7 +1704,7 @@ fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>
 fn may_come_back(short: Short, until: &mut Option<Instant>) -> bool {
     /// How long a group waits. Linux waits as long for what is being written.
     const WITHIN: Duration = Duration::from_millis(100);
-    if !fuse::is_writing_of(short.account()) {
+    if !served::is_writing_of(short.account()) {
         return false;
     }
     let now = time::now();
