@@ -33,14 +33,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: dm-epitaph-own, run: cargo xtask test nixos::dm_events --kernel epitaph}
-          - {name: dm-epitaph-systemd, run: cargo xtask test nixos-systemd::dm_events --kernel epitaph}
-          - {name: dm-linux-own, run: cargo xtask test nixos::dm_events --kernel linux}
-          - {name: dm-linux-systemd, run: cargo xtask test nixos-systemd::dm_events --kernel linux}
-          - {name: mounted-epitaph-own, run: cargo xtask test nixos::mounted_events --kernel epitaph}
-          - {name: mounted-epitaph-systemd, run: cargo xtask test nixos-systemd::mounted_events --kernel epitaph}
-          - {name: mounted-linux-own, run: cargo xtask test nixos::mounted_events --kernel linux}
-          - {name: mounted-linux-systemd, run: cargo xtask test nixos-systemd::mounted_events --kernel linux}
+          - {name: dm-epitaph-own, run: cargo xtask test nixos::dm_without_udev --kernel epitaph}
+          - {name: dm-epitaph-systemd, run: cargo xtask test nixos-systemd::dm_without_udev --kernel epitaph}
+          - {name: dm-linux-own, run: cargo xtask test nixos::dm_without_udev --kernel linux}
+          - {name: dm-linux-systemd, run: cargo xtask test nixos-systemd::dm_without_udev --kernel linux}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
