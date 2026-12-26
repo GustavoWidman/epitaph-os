@@ -390,16 +390,29 @@ pub(super) fn init(
 
 /// Takes the frames in `range`, by number, that the last kernel had in use. If
 /// one of them has an owner under this kernel or is no RAM, it is `false` and
-/// takes none.
-pub(super) fn take_back(range: Range<usize>) -> bool {
-    let mut frames = FRAMES.lock();
+/// takes none. With `has_secrets` it wipes them first.
+pub(super) fn take_back(range: Range<usize>, has_secrets: bool) -> bool {
     let is_nobodys = |pfn| {
         let state = entry_of(pfn).map(PageInfo::state);
         state == Some(FrameState::Reserved)
     };
-    if !range.clone().all(is_nobodys) {
+    let are_nobodys = {
+        let _frames = FRAMES.lock();
+        range.clone().all(is_nobodys)
+    };
+    if !are_nobodys {
         return false;
     }
+    if has_secrets {
+        let start = PhysAddr::new((range.start * PAGE_SIZE) as u64).to_virt();
+        // SAFETY: the frames are RAM without an owner. Nobody gets them before
+        // they are added below, and nobody reads what the last kernel left there
+        // any more.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(start.as_ptr(), range.len() * PAGE_SIZE) };
+        ::random::wipe(bytes);
+    }
+    let mut frames = FRAMES.lock();
     frames.add_range(range.start, range.end);
     frames.set_low();
     true

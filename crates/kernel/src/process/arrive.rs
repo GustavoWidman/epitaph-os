@@ -58,6 +58,7 @@ use crate::{
     percpu::{self, CpuSet},
     pidfd::record::Targets,
     sched::{self, Task},
+    syscall,
     syscall::aio::Poll,
     terminal::job,
     vdso,
@@ -288,6 +289,7 @@ struct Parts {
     /// What parents wait for, by the thread that they made.
     behind: BTreeMap<Pid, Arc<Completion>>,
     namespaces: Arc<Namespaces>,
+    keyrings: keys::record::Arrived,
 }
 
 /// All processes in `record`, whose files are among those that have come
@@ -351,6 +353,9 @@ pub fn all(
         undos: BTreeMap::new(),
         behind: BTreeMap::new(),
         namespaces,
+        keyrings: syscall::keys::ALL
+            .arrive(&record.keys, &record.keyrings)
+            .map_err(of("keyrings"))?,
     };
     let threads = threads(record, &processes, &mut parts, &mut making).map_err(of("thread"))?;
     drop(making);
@@ -615,6 +620,7 @@ fn one(
         let shared = shared.or_insert_with(|| Arc::new(priority.into()));
         thread.io_context.call_once(|| shared.clone());
     }
+    *thread.keyrings().lock() = parts.keyrings.take(left.tid);
     *thread.vfork.lock() = parts.behind.get(&left.tid).cloned();
     *thread.end.lock() = parts.targets.end_of(left.tid);
     let behind = match &left.goes_on {

@@ -65,7 +65,6 @@ refused = [
     "it makes calls of Epitaph's own",
     "it uses io_uring",
     "it is of another architecture",
-    "it has keyrings",
     "it chose how its CPU speculates",
     "seccomp filters its calls",
     "Landlock confines it",

@@ -220,6 +220,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
     let Thread {
         // The record has these.
         started: _,
+        keyrings: _,
         tid: _,
         process: _,
         cred: _,
@@ -242,7 +243,6 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         resume: _,
         vfork: _,
         // These get a line, or what is in them does.
-        keyrings,
         seccomp: _,
         trace,
         resources: _,
@@ -278,8 +278,6 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         "seccomp filters its calls",
     );
     lines.add_if(thread.cred().domain.is_some(), "Landlock confines it");
-    let has_keys = !keyrings.lock().is_empty();
-    lines.add_if(has_keys, "it has keyrings");
     lines.add_if(!rings.is_empty(), "it uses io_uring");
     lines.add_if(thread.is_translated(), "it is of another architecture");
     lines.add_if(

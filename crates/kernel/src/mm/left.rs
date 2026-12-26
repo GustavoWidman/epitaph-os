@@ -87,12 +87,13 @@ impl<'a> Left<'a> {
                 take,
             })?,
         }
+        let has_secrets = !record.keys.is_empty();
         // The lists are read to the end before the first page of them is free.
         let mut own = Vec::new();
         self.add_pages_of(&self.handover.record, &mut own)?;
         self.add_pages_of(&self.handover.bitmap, &mut own)?;
         for pages in own {
-            if !frame::take_back(pages) {
+            if !frame::take_back(pages, has_secrets) {
                 return Err(fail("a page that something else is in"));
             }
         }
