@@ -5,7 +5,7 @@ crypt=$(systemctl cat mkswap-dev-vda2.service | sed -n 's/^ExecStop=\([^ ]*\) .*
 record() { udevadm info "$1" | grep -E 'DM_UDEV|DM_NAME|DEVLINKS|SYSTEMD_READY|ID_FS_USAGE' | cut -c1-150 | sed 's/^/      /'; }
 echo "BOOT: the record of dm-0, and the order of the services"
 record /dev/dm-0
-for u in systemd-udevd.service systemd-udev-trigger.service mkswap-dev-vda2.service 'dev-mapper-dev\x2dvda2.swap' 'dev-mapper-dev\x2dvda2.device'; do
+for u in systemd-udevd-kernel.socket systemd-udevd-control.socket systemd-udevd.service systemd-udev-trigger.service mkswap-dev-vda2.service 'dev-mapper-dev\x2dvda2.swap' 'dev-mapper-dev\x2dvda2.device'; do
     echo "      $u: from $(systemctl show -P InactiveExitTimestampMonotonic "$u") to $(systemctl show -P ActiveEnterTimestampMonotonic "$u")"
 done
 systemctl stop 'dev-mapper-dev\x2dvda2.swap' mkswap-dev-vda2.service
@@ -28,7 +28,12 @@ now() {
 try() {
     kind=$1 off=$2
     echo "$kind, set up $([ -z "$off" ] && echo with || echo WITHOUT) udev"
-    if [ -n "$off" ]; then export DM_DISABLE_UDEV=1; else unset DM_DISABLE_UDEV; fi
+    udevs='systemd-udevd.service systemd-udevd-kernel.socket systemd-udevd-control.socket systemd-udevd-varlink.socket'
+    if [ -n "$off" ]; then
+        systemctl stop $udevs
+        rm -f /run/udev/control
+        export DM_DISABLE_UDEV=1
+    fi
     "$crypt" plainOpen -c aes-xts-plain64 -d /dev/urandom /dev/vda2 probe || return
     unset DM_DISABLE_UDEV
     if [ "$kind" = swap ]; then
@@ -36,12 +41,13 @@ try() {
     else
         mkfs.ext4 -q /dev/mapper/probe; unit=srv-probe.mount
     fi
+    if [ -n "$off" ]; then systemctl start systemd-udevd-kernel.socket systemd-udevd-control.socket systemd-udevd-varlink.socket systemd-udevd.service; fi
     udevadm trigger --settle /dev/dm-0
     timeout 5 systemctl start $unit || echo "   $unit did not start"
     now "started"
     record /dev/dm-0
     since=$(date '+%Y-%m-%d %H:%M:%S.%6N')
-    udevadm trigger --settle --type=all --action=add
+    udevadm trigger --settle --action=add /dev/dm-0
     sleep 1
     now "after the coldplug"
     record /dev/dm-0
