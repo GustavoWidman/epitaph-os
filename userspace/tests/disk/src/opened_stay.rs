@@ -3,9 +3,10 @@
 //! directories that are half read, devices, locks and leases, also those that
 //! somebody waits for, FIFOs, sockets with a path, requests of `io_submit`, what
 //! `inotify` watches, what the kernel writes as somebody reads it, its log,
-//! files that are mapped, and pseudo-terminals. Each looks itself whether all is
-//! as it was. The first process looks whether the kernel says the same of all of
-//! them, and starts the next one.
+//! files that are mapped, pseudo-terminals, and what `shmget`, `semget` and
+//! `msgget` made. Each looks itself whether all is as it was. The first process
+//! looks whether the kernel says the same of all of them, and starts the next
+//! one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -34,7 +35,10 @@ mod mapped;
 mod ptys;
 mod reading;
 mod requests;
+mod sysv;
 mod watching;
+
+use sysv::waits;
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -209,6 +213,14 @@ fn children() -> Vec<Child> {
         Child::new("with jobs on a terminal", ptys::jobs),
         Child::new("with terminals that have names", ptys::named),
         Child::new("with a terminal that has no name", ptys::unmounted),
+        Child::new("with shared memory", sysv::segments),
+        Child::new("with semaphores", sysv::semaphores),
+        Child::new("with queues of messages", sysv::messages),
+        Child::new("whose semaphores never rest", waits::never_rest),
+        Child::new("with a line at a semaphore", waits::in_line),
+        Child::new("whose waits fail", waits::give_up),
+        Child::new("whose threads share semaphores", waits::share),
+        Child::new("with IPC namespaces", sysv::apart),
         Child::new("with many files", many),
         Child::new("with requests that wait", requests::waits),
         Child::new("that unmapped a ring", requests::unmapped),
@@ -783,6 +795,11 @@ fn describe(children: &[Child]) -> Vec<(String, String)> {
     let requests = "/proc/sys/fs/aio-nr";
     let count = must(fs::read_to_string(requests), requests);
     all.push((requests.to_string(), count));
+    for kind in ["shm", "sem", "msg"] {
+        let path = format!("/proc/sysvipc/{kind}");
+        let text = must(fs::read_to_string(&path), &path);
+        all.push((path, text));
+    }
     for child in children {
         let directory = format!("/proc/{}/fd", child.pid);
         for name in names(&directory) {
