@@ -3,7 +3,7 @@ mod common;
 use buffer::Bytes;
 use common::{hex, pieces, Noise};
 use nfs::{
-    answer::{Answer, Answers, Locked},
+    answer::{Answer, Answers, Locked, MOST_COOKIE},
     attr::Bitmap,
     handle::StateId,
     ops::{Delegated, Operation, Stable},
@@ -184,6 +184,14 @@ fn the_entries_of_a_directory() {
     for name in ["", ".", "..", "a/b", "/", "a\0", &long] {
         let entries = entry(3, name) + "00000000 00000001";
         assert_eq!(listed(&entries), Err(GARBLED), "{name:?}");
+    }
+    for (cookie, is_taken) in [
+        (MOST_COOKIE, true),
+        (MOST_COOKIE + 1, false),
+        (u64::MAX, false),
+    ] {
+        let listed = listed(&(entry(cookie, "a") + "00000000 00000001"));
+        assert_eq!(listed.is_ok(), is_taken, "{cookie:#x}");
     }
 }
 
