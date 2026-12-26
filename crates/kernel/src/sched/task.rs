@@ -173,6 +173,10 @@ pub struct Task {
     gave: AtomicBool,
     /// When it last took a CPU that another was not done with.
     pub(super) cut_in: AtomicU64,
+    /// How often it woke up far behind the one that runs, but had cut in too
+    /// soon before to do it again.
+    #[cfg(feature = "ktest")]
+    pub(super) held_back: AtomicU64,
     /// Its place among those that wait for a lock; see `sched::locks`.
     link: Link<Task>,
     /// Its place among those that sleep until a time.
@@ -275,6 +279,8 @@ impl Task {
             gives: AtomicBool::new(false),
             gave: AtomicBool::new(false),
             cut_in: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            held_back: AtomicU64::new(0),
             link: Link::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
@@ -322,6 +328,8 @@ impl Task {
             gives: AtomicBool::new(false),
             gave: AtomicBool::new(false),
             cut_in: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            held_back: AtomicU64::new(0),
             link: Link::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
@@ -364,6 +372,13 @@ impl Task {
     #[cfg(feature = "ktest")]
     pub(crate) fn last_cut_in(&self) -> u64 {
         self.cut_in.load(Ordering::Relaxed)
+    }
+
+    /// How often the task woke up far behind the one that ran, but was held
+    /// back as it had cut in only a moment before.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn times_held_back(&self) -> u64 {
+        self.held_back.load(Ordering::Relaxed)
     }
 
     /// Whether a tick found the task running since it last blocked.

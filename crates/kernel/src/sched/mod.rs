@@ -690,16 +690,19 @@ impl CpuSched {
             return false;
         }
         let due = self.began + GUARD;
-        let cuts_in = due > moment.now
-            && Duration::from_nanos(lag as u64) >= GUARD
-            && current.busy.load(Ordering::Relaxed)
-            && task.may_cut_in(moment.now, GUARD);
+        let is_far_behind =
+            Duration::from_nanos(lag as u64) >= GUARD && current.busy.load(Ordering::Relaxed);
+        let cuts_in = due > moment.now && is_far_behind && task.may_cut_in(moment.now, GUARD);
         if cuts_in {
             task.cut_in.store(moment.now.as_nanos(), Ordering::Relaxed);
         }
         if cuts_in || due <= moment.now {
             cpu.ask_to_switch();
             return true;
+        }
+        #[cfg(feature = "ktest")]
+        if is_far_behind {
+            task.held_back.fetch_add(1, Ordering::Relaxed);
         }
         if self.slice_end.is_none_or(|end| due < end) {
             self.slice_end = Some(due);
