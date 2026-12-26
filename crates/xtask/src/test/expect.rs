@@ -24,6 +24,9 @@ pub(crate) struct Script {
     /// The board of aarch64 that it runs on, if not the usual one, in a boot
     /// of its own.
     pub(crate) board: Option<Board>,
+    /// Whether the machine has a disk that keeps what it gets and one that
+    /// takes long to answer a flush, in a boot of its own.
+    pub(crate) has_slow_flush: bool,
     pub(crate) steps: Vec<Step>,
 }
 
@@ -75,7 +78,7 @@ impl Pattern {
 impl Script {
     /// Whether it has a boot of its own.
     pub(crate) fn is_alone(&self) -> bool {
-        self.options.is_some() || self.board.is_some()
+        self.options.is_some() || self.board.is_some() || self.has_slow_flush
     }
 
     /// Whether the machine ends in it, which a panic may bring about.
@@ -90,6 +93,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
     let mut arch = None;
     let mut options = None;
     let mut board = None;
+    let mut has_slow_flush = false;
     let mut timeout = DEFAULT_TIMEOUT;
     let mut steps = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -130,6 +134,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                 })?)
             }
             "options" => options = Some(argument.to_string()),
+            "slow-flush" => has_slow_flush = true,
             "timeout" if argument == "boot" => {
                 timeout = image
                     .map(Image::boot_timeout)
@@ -180,6 +185,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
         arch,
         options,
         board,
+        has_slow_flush,
         steps,
     })
 }
@@ -280,6 +286,7 @@ mod tests {
             parse("x", "boot default\nkernel epitaph\nmachine sbsa-ref\n")
                 .is_ok_and(|script| script.is_alone())
         );
+        assert!(parse("x", "boot default\nslow-flush\n").is_ok_and(|script| script.is_alone()));
         assert!(parse("x", "boot default\nreset\nexpect a\n").is_err());
         assert!(parse("x", "boot default\nreset\n").is_ok_and(|script| script.resets()));
     }

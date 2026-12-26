@@ -1439,6 +1439,8 @@ pub(crate) struct Variant {
     pub(crate) options: Option<String>,
     /// The board, if not the usual one.
     pub(crate) board: Option<Board>,
+    /// See [`Script::has_slow_flush`].
+    pub(crate) has_slow_flush: bool,
     /// The memory of the machine, if not its image's.
     pub(crate) memory: Option<&'static str>,
     /// See [`Machine::memory_is_ready`].
@@ -1864,6 +1866,7 @@ pub(crate) fn boots<'a>(
                         let variant = Variant {
                             options: script.options.clone(),
                             board: script.board,
+                            has_slow_flush: script.has_slow_flush,
                             ..Variant::default()
                         };
                         boot(cpus, vec![script], Vec::new(), variant)

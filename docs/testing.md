@@ -1061,6 +1061,8 @@ The kernel tests under `ktest::firmware` make the calls themselves. One points a
 
 `console::firmware_reset` has the firmware reset the machine, with `reboot=efi`. `console::el2`, `console::no_clock`, `console::no_serial`, `console::sbsa` and `console::serial_and_screen` boot aarch64's kernel on machines that are not QEMU's usual `virt`: with the firmware at EL2, with a clock that nothing names, without a serial port, on `sbsa-ref`, and with a screen but no `console=`. No board of QEMU's has a 16550 in its SPCR table, or needs the ACPI reset register, so `ktest::aarch64` plays the registers of both in memory.
 
+`console::dead_disk` restarts a machine with two disks, one of which takes longer for a flush than the kernel waits. The log must name that disk, the machine must reset, and xtask reads from the image of the other disk what the guest wrote. `slow-flush` in a script gives its machine these disks. `ktest::disks::dead_disks_hold_nothing_up` has three silent disks share one limit, beside one that never stops and one that works.
+
 `console::noruntime` boots with `efi=noruntime`, where there are no variables and no `/dev/rtc0`, and the time is still right.
 
 The dev shell names the store paths in `EPITAPH_FIRMWARE_X86_64` and `EPITAPH_FIRMWARE_AARCH64`, and the disk is `build/<arch>/firmware.img`.
