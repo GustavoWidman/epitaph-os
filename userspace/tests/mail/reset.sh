@@ -11,6 +11,9 @@ import threading
 from look import LOOKED, STORE, TAKEN, body
 from mail import *
 
+# For the mail before the reset, in seconds. An emulated machine stores six
+# messages a second.
+LIMIT = 120
 ready()
 
 
@@ -48,19 +51,19 @@ if not os.path.exists(LOOKED):
     after = random.randrange(20, 180)
     if moment == "burst":
         start(20, 100000)
-        until("some mail", lambda: count >= after)
+        until("some mail", lambda: count >= after, LIMIT)
     elif moment == "delivery":
         start(4, 100000)
-        until("some mail", lambda: stored() >= after)
+        until("some mail", lambda: stored() >= after, LIMIT)
     else:
         # All of it waits, and is then delivered at once.
         subprocess.run(["systemctl", "stop", "dovecot"], check=True)
         start(20, 10)
-        until("all of the mail", lambda: count == 200)
-        until("a queue", lambda: sum('"deferred"' in line for line in queue()) == 200)
+        until("all of the mail", lambda: count == 200, LIMIT)
+        until("a queue", lambda: sum('"deferred"' in line for line in queue()) == 200, LIMIT)
         subprocess.run(["systemctl", "start", "dovecot"], check=True)
         subprocess.run(["postqueue", "-f"], check=True)
-        until("some mail", lambda: stored() >= after)
+        until("some mail", lambda: stored() >= after, LIMIT)
     with open("/dev/console", "w") as console:
         console.write(f"\nreset: {moment} after {after}\nreset: ready\n")
     time.sleep(40)
