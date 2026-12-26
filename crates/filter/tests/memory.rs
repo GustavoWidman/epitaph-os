@@ -5,6 +5,7 @@ mod common;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    net::Ipv4Addr,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
@@ -12,7 +13,14 @@ use common::{
     expression, extension, hook, ipset, ipset_addr, packet, to_port, verdict, Batch, World, ACCEPT,
     DROP, INSIDE, OUTSIDE,
 };
-use filter::{context::family::IPV4, ipset::Reply, ruleset::Limits, set::flag, wire::Put};
+use filter::{
+    conntrack::{record as connections, settings::Setting, Space},
+    context::family::IPV4,
+    ipset::Reply,
+    ruleset::Limits,
+    set::flag,
+    wire::Put,
+};
 
 /// Counts what there is as the heap of the kernel takes it: in sizes that are
 /// at most a quarter apart, or in whole pages.
@@ -198,6 +206,51 @@ fn with_small_things(count: usize) -> World {
     world
 }
 
+/// Connections, which some rules count.
+fn with_connections(count: u32, counted: usize) -> World {
+    let mut world = World::new();
+    world.space.settings.set(Setting::Max, u32::MAX);
+    let mut batch = Batch::new(IPV4);
+    batch.table();
+    batch.base("f", "filter", (hook::FORWARD, 0), ACCEPT);
+    let state = expression("ct", |out| {
+        out.be32(1, 1);
+        out.be32(2, 0);
+    });
+    batch.rule("f", &[state]);
+    for _ in 0..counted {
+        // Of an address each.
+        let mut info = [0xff; 32];
+        info[20..].fill(0);
+        batch.rule("f", &[extension("match", "connlimit", 1, &info)]);
+    }
+    world.load(&batch.end());
+    for number in 0..count {
+        let from = Ipv4Addr::from_bits(0x0a00_0000 + number).into();
+        let bytes = packet(from, [192, 0, 2, 5].into(), 17, &[0; 8], 6);
+        world.forward(&mut common::datagram(bytes), &INSIDE, &OUTSIDE);
+    }
+    assert_eq!(world.space.count(), count as usize);
+    world
+}
+
+/// The same as [`measure`] for the connections of `world`.
+fn measure_connections(what: &str, mut world: World) {
+    let (pieces, said) = world.connections_and_need();
+    // With empty lists.
+    let rules = world.record().expect("a record");
+    world.resume(&rules).expect("a filter");
+    let before = TAKEN.load(Relaxed);
+    MOST.store(before, Relaxed);
+    let space = Space::default();
+    let pieces = pieces.iter().map(Vec::as_slice);
+    connections::read(pieces, &space, &world.ruleset).expect("connections");
+    let most = MOST.load(Relaxed) - before;
+    println!("{what}: {said} said, {most} taken");
+    assert!(most <= said, "{what}: {most} are more than {said}");
+    assert!(said <= 3 * most + (256 << 10), "{what}: {said} for {most}");
+}
+
 /// A full list of `recent`, with room for many times of each address.
 fn with_list() -> World {
     let mut world = World::new();
@@ -246,4 +299,10 @@ fn a_kernel_says_how_much_the_next_one_needs() {
     measure("sets of ipset with counters", &with_ipset(8 | 16, 60_000));
     measure("many small things", &with_small_things(1000));
     measure("a list of addresses", &with_list());
+    measure_connections("no connections", with_connections(0, 0));
+    for count in [1, 1000, 33_000, 65_536] {
+        measure_connections("connections", with_connections(count, 0));
+    }
+    measure_connections("counted connections", with_connections(20_000, 1));
+    measure_connections("connections that many count", with_connections(5000, 10));
 }

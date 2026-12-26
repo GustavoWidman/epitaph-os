@@ -9,7 +9,7 @@ use std::{
 
 use abi::Errno;
 use filter::{
-    conntrack::Space,
+    conntrack::{record as connections, settings::Setting, Space},
     context::{Context, Device, Hook, Host, Id, Lookup, Meta, Origin, Query, Route, Socket},
     hooks::Outcome,
     record::{self, Unfit},
@@ -275,16 +275,6 @@ impl Host for Machine {
     }
 }
 
-/// Whether there is no record because of connections.
-pub fn is_about_connections(why: &str) -> bool {
-    let reasons = [
-        "tracked connections",
-        "translates addresses",
-        "no record can say: connlimit",
-    ];
-    reasons.iter().any(|reason| why.contains(reason))
-}
-
 /// A network namespace of the machine.
 pub struct World {
     /// The user, group and supplementary groups of the socket that packets
@@ -319,8 +309,8 @@ impl World {
         leaving.leave();
         match self.go_on() {
             Ok(()) => {}
-            // They need connections, which are not in a record.
-            Err(Unfit::Because(why)) if is_about_connections(&why) => {}
+            // That is not in a record.
+            Err(Unfit::Because(why)) if why.contains("translates addresses") => {}
             Err(why) => panic!("no kernel can go on with it: {why:?}"),
         }
         acks
@@ -356,10 +346,42 @@ impl World {
         Ok(())
     }
 
-    /// Has the next kernel go on with the filter.
+    /// The pieces of a record of the connections.
+    pub fn record_connections(&self) -> Vec<Vec<u8>> {
+        self.connections_and_need().0
+    }
+
+    /// The same, with how much memory the next kernel takes for them.
+    pub fn connections_and_need(&self) -> (Vec<Vec<u8>>, usize) {
+        let mut pieces = Vec::new();
+        let mut room = |bytes| Ok(Vec::with_capacity(bytes));
+        let result = connections::write(&self.space, &self.ruleset, &mut room, &mut |piece| {
+            pieces.push(piece);
+            Ok(())
+        });
+        let need = result.expect("a record of connections");
+        (pieces, need)
+    }
+
+    /// Goes on with those as well, after the filter of the same record.
+    pub fn resume_connections(&mut self, pieces: &[Vec<u8>]) -> Result<(), Unfit> {
+        let before = std::mem::take(&mut self.space);
+        for (_, setting, _) in Setting::ALL {
+            // Another record has them.
+            let value = before.settings.get(setting);
+            self.space.settings.set(setting, value);
+        }
+        let pieces = pieces.iter().map(Vec::as_slice);
+        connections::read(pieces, &self.space, &self.ruleset)
+    }
+
+    /// Has the next kernel go on with the filter and the connections.
     pub fn go_on(&mut self) -> Result<(), Unfit> {
-        let pieces = self.record()?;
-        self.resume(&pieces)
+        let (pieces, connections) = (self.record()?, self.record_connections());
+        self.resume(&pieces)?;
+        self.resume_connections(&connections)?;
+        assert!(self.record_connections() == connections, "others go on");
+        Ok(())
     }
 
     /// Runs a batch up to where packets may still go through the ruleset
