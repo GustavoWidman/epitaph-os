@@ -44,7 +44,10 @@ def look():
             for name in names:
                 shown = subprocess.run(["postcat", "-bh", f"{path}/{name}"], capture_output=True)
                 subject, good = whole(shown.stdout)
-                if good:
+                # Postfix makes a file executable when it has all of the
+                # message, then syncs it and answers. It never delivers one
+                # that is not.
+                if good and os.stat(f"{path}/{name}").st_mode & 0o100:
                     queued.append(subject)
                 else:
                     # Nobody was told of it, unless it is missing below.
