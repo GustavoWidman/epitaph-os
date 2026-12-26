@@ -691,6 +691,12 @@ pub(crate) fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
     with_fs(|fs| with_files(|files| with_cred(|cred| f(&Caller { fs, files, cred }))))
 }
 
+/// [`with_caller`] for `f` that does all with a file which it finds by its name,
+/// see [`vfs::past_stale`].
+pub(crate) fn by_name<R>(f: impl Fn(&Caller) -> Result<R>) -> Result<R> {
+    vfs::past_stale(|| with_caller(&f))
+}
+
 /// A path that a call names. A short one, as most are, takes no allocation.
 pub(crate) struct UserPath {
     short: [u8; 192],

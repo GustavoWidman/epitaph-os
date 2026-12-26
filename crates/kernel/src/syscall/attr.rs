@@ -13,7 +13,7 @@ use vfs::{
     TimeSet, S_ISVTX,
 };
 
-use super::{read_path, with_caller, Result};
+use super::{by_name, read_path, with_caller, Result};
 use crate::{
     fs::{nameless, vfs},
     mm::PAGE_SIZE,
@@ -555,9 +555,11 @@ pub(crate) fn magic_of(location: &Path) -> i64 {
 
 pub fn statfs(path: u64, buf: u64) -> Result {
     let path = read_path(path)?;
-    let visit = |caller: &Caller| vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty());
-    let location = with_caller(visit)?;
-    uaccess::write(buf, &statfs_of(&location)?)?;
+    let stats = by_name(|caller| {
+        let location = vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty())?;
+        statfs_of(&location)
+    })?;
+    uaccess::write(buf, &stats)?;
     Ok(0)
 }
 

@@ -94,7 +94,9 @@ pub use self::sleepy::{set_sleep, Sleep, SleepyGuard, SleepyMutex};
 pub use self::synchrony::Synchrony;
 pub use self::tag::{Serial, Tag};
 pub use self::times::Times;
-pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
+pub use self::vfs::{
+    past_stale, Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT,
+};
 pub use self::watchers::{WatchPlace, Watchers, Watching};
 pub use self::write_errors::{Told, WriteErrors};
 pub use self::xattr::Xattrs;
