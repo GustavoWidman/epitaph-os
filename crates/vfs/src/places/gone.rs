@@ -8,7 +8,7 @@ use core::any::Any;
 use handover::{parts::Made, Why};
 
 use crate::{
-    access::Access, dentry::Dentry, inode::SetAttr, DirEntry, Errno, FileOps, FileType, Inode,
+    access::Access, dentry::Dentry, inode::SetAttr, Dev, DirEntry, Errno, FileOps, FileType, Inode,
     Metadata, Result,
 };
 
@@ -24,6 +24,7 @@ impl Gone {
         let Made {
             inode,
             mode,
+            device,
             user,
             group,
             is_of_process,
@@ -35,6 +36,7 @@ impl Gone {
             metadata: Metadata {
                 uid: user,
                 gid: group,
+                rdev: Dev::decode(device),
                 ..Metadata::kept_by_kernel(inode, kind, mode & 0o7777)
             },
             is_of_process,
@@ -63,6 +65,7 @@ pub(super) fn made(dentry: &Dentry) -> Made {
     Made {
         inode: metadata.ino,
         mode: metadata.mode(),
+        device: metadata.rdev.encode(),
         user: metadata.uid,
         group: metadata.gid,
         is_of_process: inode.is_of_process(),

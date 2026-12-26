@@ -75,6 +75,8 @@ fields! {
     pub struct Made {
         pub inode: u64,
         pub mode: u32,
+        /// Which one a device node leads to, as `stat` shows it.
+        pub device: u64,
         pub user: u32,
         pub group: u32,
         /// It is there as long as a process is. Those go on, so it can only be

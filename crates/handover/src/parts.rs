@@ -105,7 +105,7 @@ sections! {
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
     38 MountedFilesystem "mounted filesystem" version 3,
-    39 NamedFile "named file" version 2,
+    39 NamedFile "named file" version 3,
     40 Mount "mount" version 3,
     41 NextNumbers "next numbers" version 2,
     64 Network "network" version 2,
