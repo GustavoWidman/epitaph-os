@@ -14,7 +14,7 @@ use core::{
 
 use abi::{Errno, OpenFlags};
 use order::store_first;
-use vfs::{OpenFile, PollEvents, SleepyMutex};
+use vfs::{OpenFile, PollEvents, PollHead, SleepyMutex, WatchPlace};
 
 use super::{
     check,
@@ -34,6 +34,7 @@ use crate::{
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
+    native::served::{Bell, Gate},
     percpu::{self, CpuSet, PerCpu},
     poll::Head,
     process::work::{self, By, Work},
@@ -88,6 +89,9 @@ pub(super) const TESTS: &[Test] = &[
     ("head_without_memory", head_without_memory),
     ("futexes_without_memory", futexes_without_memory),
     ("work_without_memory", work_without_memory),
+    ("echoes_without_memory", echoes_without_memory),
+    ("echoes_of_one_head", echoes_of_one_head),
+    ("bells_without_memory", bells_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -735,6 +739,118 @@ fn leave_work() -> TestResult {
         }),
         "the kernel did not do all work in order",
     )
+}
+
+/// Hears of a head, and answers by announcing others.
+struct Listener {
+    heard: AtomicU32,
+    answers: Vec<(Arc<Head>, PollEvents)>,
+    place: WatchPlace,
+}
+
+impl Listener {
+    fn at(head: &Head, answers: Vec<(Arc<Head>, PollEvents)>) -> Arc<Listener> {
+        let listener = Arc::new(Listener {
+            heard: AtomicU32::new(0),
+            answers,
+            place: WatchPlace::new(),
+        });
+        head.watch(listener.place(), listener.clone(), PollEvents(0xffff));
+        listener
+    }
+
+    fn place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: `at` makes each in an `Arc`, which it never leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
+    }
+}
+
+impl vfs::Watcher for Listener {
+    fn wake(self: Arc<Self>, events: PollEvents) {
+        self.heard.fetch_or(events.0, Ordering::AcqRel);
+        for (head, events) in &self.answers {
+            head.echo(*events);
+        }
+    }
+}
+
+/// What watches one file may announce many others, each of them twice, when
+/// there is no memory. Those who watch them hear of both.
+fn echoes_without_memory() -> TestResult {
+    let heads: Vec<Arc<Head>> = (0..MANY_WAITERS).map(|_| Arc::new(Head::new())).collect();
+    let listeners: Vec<_> = heads
+        .iter()
+        .map(|head| Listener::at(head, Vec::new()))
+        .collect();
+    let answers = [PollEvents::IN, PollEvents::OUT]
+        .into_iter()
+        .flat_map(|events| heads.iter().map(move |head| (head.clone(), events)))
+        .collect();
+    let first = Head::new();
+    let answering = Listener::at(&first, answers);
+    let result = without_memory(|_| first.notify(PollEvents::IN));
+    first.unwatch(answering.place());
+    for (head, listener) in heads.iter().zip(&listeners) {
+        head.unwatch(listener.place());
+    }
+    result?;
+    let both = PollEvents::IN.0 | PollEvents::OUT.0;
+    let heard = |listener: &Arc<Listener>| listener.heard.load(Ordering::Acquire) == both;
+    check(listeners.iter().all(heard), "an announcement was lost")
+}
+
+/// Every CPU puts off announcements of the same file at the same time. Those
+/// who watch it hear of each.
+fn echoes_of_one_head() -> TestResult {
+    const ROUNDS: usize = 20_000;
+    let shared = Arc::new(Head::new());
+    let listener = Listener::at(&shared, Vec::new());
+    let join = Join::new();
+    let mut count = 0;
+    for cpu in percpu::online().iter() {
+        let own = 1 << count;
+        count += 1;
+        let (shared, listener) = (shared.clone(), listener.clone());
+        join.spawn_on(only(cpu), move || {
+            let first = Head::new();
+            let answering = Listener::at(&first, alloc::vec![(shared, PollEvents(own))]);
+            let is_heard = || listener.heard.fetch_and(!own, Ordering::AcqRel) & own != 0;
+            let all = (0..ROUNDS).all(|_| {
+                first.notify(PollEvents::IN);
+                spin_until(is_heard)
+            });
+            first.unwatch(answering.place());
+            check(all, "an announcement was lost")
+        })?;
+    }
+    let result = join.wait(count);
+    shared.unwatch(listener.place());
+    result
+}
+
+/// All that a queue serves may call when there is no memory. The queue finds
+/// each once, and each may call again after that.
+fn bells_without_memory() -> TestResult {
+    let gate = Gate::new();
+    let bells: Vec<_> = (0..MANY_WAITERS as u32)
+        .map(|index| Bell::new(index, &gate))
+        .collect();
+    for _ in 0..2 {
+        without_memory(|_| {
+            for bell in bells.iter().chain(&bells) {
+                bell.clone().ring();
+            }
+        })?;
+        check(gate.has_some(0), "the queue has nothing to look at")?;
+        let mut called = gate.take();
+        for index in 0..MANY_WAITERS as u32 {
+            let bell = called.take_first().ok_or("a call was lost")?;
+            check(bell.index == index, "out of turn")?;
+            bell.was_heard();
+        }
+        check(called.is_empty(), "one called twice")?;
+    }
+    Ok(())
 }
 
 fn move_waiters(word: u64) -> TestResult {
