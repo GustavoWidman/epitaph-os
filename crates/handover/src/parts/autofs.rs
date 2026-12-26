@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use super::FileTime;
+use super::Owned;
 use crate::{
     section,
     wire::{choices, fields, Bytes, Field},
@@ -74,13 +74,7 @@ fields! {
 
     /// What changes of a file.
     pub struct AutofsPlace {
-        /// The permissions, without the type.
-        pub mode: u32,
-        pub user: u32,
-        pub group: u32,
-        pub accessed: FileTime,
-        pub modified: FileTime,
-        pub changed: FileTime,
+        pub file: Owned,
         /// Those for whom something was mounted here last.
         pub mounted_for: [u32; 2],
         pub used_at: u64,

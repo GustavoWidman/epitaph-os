@@ -2,27 +2,11 @@
 //! makes its files itself.
 
 use abi::{Errno, Timespec};
-use handover::parts::FileTime;
+use handover::parts::{FileTime, Owned};
 use vfs::{Dev, FileType, Host, Metadata, Result, SetAttr, Tag, TimeSet};
 
 use super::Kernel;
 use crate::sync::IrqSpinLock;
-
-/// `time` for a record.
-pub fn recorded_time(time: Timespec) -> FileTime {
-    FileTime {
-        seconds: time.tv_sec,
-        nanos: time.tv_nsec as u32,
-    }
-}
-
-/// The time that a record has.
-pub fn time_again(time: &FileTime) -> Timespec {
-    Timespec {
-        tv_sec: time.seconds,
-        tv_nsec: time.nanos.into(),
-    }
-}
 
 /// What `chmod`, `chown` and `utimensat` change.
 pub struct Attributes {
@@ -52,6 +36,30 @@ impl Changeable {
             ctime: now,
         }
     }
+
+    fn arrived(left: &Owned) -> Changeable {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Owned {
+            mode,
+            user,
+            group,
+            accessed,
+            modified,
+            changed,
+        } = left;
+        let time = |time: &FileTime| Timespec {
+            tv_sec: time.seconds,
+            tv_nsec: time.nanos.into(),
+        };
+        Changeable {
+            perm: *mode,
+            uid: *user,
+            gid: *group,
+            atime: time(accessed),
+            mtime: time(modified),
+            ctime: time(changed),
+        }
+    }
 }
 
 impl Attributes {
@@ -62,25 +70,42 @@ impl Attributes {
         }
     }
 
-    /// Those that a file had under the last kernel, with the times of its last
-    /// use, of its contents and of its other changes.
-    pub fn arrived(perm: u32, uid: u32, gid: u32, times: [Timespec; 3]) -> Attributes {
-        let own = Attributes::new(perm, uid, gid);
-        own.go_on_as(perm, uid, gid, times);
-        own
+    /// Those that a file had under the last kernel.
+    pub fn arrived(left: &Owned) -> Attributes {
+        Attributes {
+            own: IrqSpinLock::new(Changeable::arrived(left)),
+            tag: Tag::default(),
+        }
     }
 
     /// Makes them what [`Attributes::arrived`] would.
-    pub fn go_on_as(&self, perm: u32, uid: u32, gid: u32, times: [Timespec; 3]) {
-        let [atime, mtime, ctime] = times;
-        *self.own.lock() = Changeable {
+    pub fn go_on_as(&self, left: &Owned) {
+        *self.own.lock() = Changeable::arrived(left);
+    }
+
+    /// They in the form that the next kernel reads.
+    pub fn recorded(&self) -> Owned {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Changeable {
             perm,
             uid,
             gid,
             atime,
             mtime,
             ctime,
+        } = *self.own.lock();
+        let time = |time: Timespec| FileTime {
+            seconds: time.tv_sec,
+            nanos: time.tv_nsec as u32,
         };
+        Owned {
+            mode: perm,
+            user: uid,
+            group: gid,
+            accessed: time(atime),
+            modified: time(mtime),
+            changed: time(ctime),
+        }
     }
 
     /// The tag of the inode that has them.

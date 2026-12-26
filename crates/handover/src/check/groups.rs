@@ -127,7 +127,7 @@ fn check_names(record: &Record) -> Result<(), Error> {
 }
 
 fn check_inode(inode: &GroupInode) -> Checked {
-    match inode.mode & !0o7777 {
+    match inode.own.mode & !0o7777 {
         0 => Ok(()),
         _ => Err("no such permissions"),
     }

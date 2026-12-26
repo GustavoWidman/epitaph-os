@@ -4,7 +4,8 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use ::autofs::{names, state::Place};
-use abi::{Errno, Timespec};
+use abi::Errno;
+use handover::parts::Owned;
 use vfs::{
     Access, Dev, DirEntry, FileType, Inode, Metadata, NewNode, NodeKind, Path, RenameMode, Result,
     SetAttr,
@@ -31,9 +32,9 @@ impl Own {
     }
 
     /// That of a file of the last kernel.
-    pub fn arrived(perm: u32, uid: u32, gid: u32, times: [Timespec; 3], place: Place) -> Own {
+    pub fn arrived(file: &Owned, place: Place) -> Own {
         Own {
-            attributes: Attributes::arrived(perm, uid, gid, times),
+            attributes: Attributes::arrived(file),
             place: IrqSpinLock::new(place),
         }
     }

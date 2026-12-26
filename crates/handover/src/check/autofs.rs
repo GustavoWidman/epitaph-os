@@ -5,14 +5,14 @@ use alloc::vec::Vec;
 
 use super::{
     each, find, list_of, rising,
-    tmpfs::{is_time, LONGEST_NAME},
+    tmpfs::{check_owned, LONGEST_NAME},
     Checked,
 };
 use crate::{
     order::sort_by_key,
     parts::{
-        Autofs, AutofsFile, AutofsFiles, AutofsNode, AutofsPlace, AutofsRequest, KernelFilesystem,
-        To, AUTOFS, AUTOFS_ROOT,
+        Autofs, AutofsFile, AutofsFiles, AutofsNode, AutofsRequest, KernelFilesystem, To, AUTOFS,
+        AUTOFS_ROOT,
     },
     section::Section,
     Error, Record, Why,
@@ -47,7 +47,7 @@ fn find_autofs(record: &Record, number: u32) -> Option<&Autofs> {
 }
 
 fn check_autofs(record: &Record, own: &Autofs) -> Checked {
-    check_place(&own.root)?;
+    check_owned(&own.root.file)?;
     if own.next_inode <= AUTOFS_ROOT {
         return Err("a number that is taken");
     }
@@ -69,17 +69,6 @@ fn check_autofs(record: &Record, own: &Autofs) -> Checked {
     match own.requests.iter().all(is_name) {
         true => Ok(()),
         false => Err("no name for a request"),
-    }
-}
-
-fn check_place(place: &AutofsPlace) -> Checked {
-    if place.mode & !0o7777 != 0 {
-        return Err("no such permissions");
-    }
-    let times = [&place.accessed, &place.modified, &place.changed];
-    match times.into_iter().all(is_time) {
-        true => Ok(()),
-        false => Err("a time past its second"),
     }
 }
 
@@ -113,7 +102,7 @@ fn check_names(record: &Record) -> Checked {
         if matches!(&file.node, AutofsNode::Link(to) if to.0.len() > LONGEST_LINK) {
             return Err("no such link");
         }
-        check_place(&file.own)?;
+        check_owned(&file.own.file)?;
     }
     Ok(())
 }

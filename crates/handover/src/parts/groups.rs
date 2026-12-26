@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Attribute, FileTime};
+use super::{Attribute, Owned};
 use crate::{
     section,
     wire::{bits, choices, fields, Bytes, Field},
@@ -46,13 +46,7 @@ fields! {
 
     /// What programs may change of a file of `cgroup2`.
     pub struct GroupInode {
-        /// The permissions, without the type.
-        pub mode: u32,
-        pub user: u32,
-        pub group: u32,
-        pub accessed: FileTime,
-        pub modified: FileTime,
-        pub changed: FileTime,
+        pub own: Owned,
         pub attributes: Vec<Attribute>,
     }
 

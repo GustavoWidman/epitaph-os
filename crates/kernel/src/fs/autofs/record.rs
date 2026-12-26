@@ -28,14 +28,13 @@ use handover::{
     },
     Bytes, Record, Why,
 };
-use vfs::{Dev, FileType, MountNs, OpenFile};
+use vfs::{Dev, MountNs, OpenFile};
 
 use super::{
     node::{Entry, Node, Own},
     Autofs, Daemon, Now, Shared, State, NEXT_TOKEN, ROOT,
 };
 use crate::{
-    fs::attributes::{recorded_time, time_again},
     kexec::memory::{bytes_of, gather, list_of, make_room, push},
     namespace::PidNs,
     pipe::Outlet,
@@ -256,19 +255,13 @@ impl Shared {
 
 fn recorded(own: &Own) -> AutofsPlace {
     let Own { attributes, place } = own;
-    let shown = attributes.metadata(ROOT, FileType::Directory, Dev::new(0, 0));
     let Place {
         owner: (user, group),
         last_used,
         timeout,
     } = *place.lock();
     AutofsPlace {
-        mode: shown.perm,
-        user: shown.uid,
-        group: shown.gid,
-        accessed: recorded_time(shown.atime),
-        modified: recorded_time(shown.mtime),
-        changed: recorded_time(shown.ctime),
+        file: attributes.recorded(),
         mounted_for: [user, group],
         used_at: last_used,
         timeout,
@@ -278,28 +271,17 @@ fn recorded(own: &Own) -> AutofsPlace {
 fn arrived(left: &AutofsPlace) -> Own {
     // Without `..`, as whoever adds a field has to see to it here.
     let AutofsPlace {
-        mode,
-        user,
-        group,
-        accessed,
-        modified,
-        changed,
+        file,
         mounted_for: [owner, owning_group],
         used_at,
         timeout,
     } = left;
-    let times = [accessed, modified, changed].map(time_again);
-    Own::arrived(
-        *mode,
-        *user,
-        *group,
-        times,
-        Place {
-            owner: (*owner, *owning_group),
-            last_used: *used_at,
-            timeout: *timeout,
-        },
-    )
+    let place = Place {
+        owner: (*owner, *owning_group),
+        last_used: *used_at,
+        timeout: *timeout,
+    };
+    Own::arrived(file, place)
 }
 
 impl Autofs {
