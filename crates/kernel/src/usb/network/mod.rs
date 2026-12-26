@@ -246,6 +246,7 @@ impl Card {
                 taken += 1;
                 let Ok(n) = result else {
                     port.count(Count::ReceiveError);
+                    post(&mut rx, b)?;
                     continue;
                 };
                 if n == 0 {
@@ -262,27 +263,38 @@ impl Card {
                     ranges.filter(|rs| rs.iter().all(|r| (14..=1518).contains(&r.len())))
                 else {
                     port.count(Count::ReceiveError);
+                    post(&mut rx, b)?;
                     continue;
                 };
                 // A small reply can reuse even a large aggregate's allocation.
                 if ranges.iter().all(|range| range.len() < 256) {
                     for range in ranges {
                         let valid = self.realtek && rtl::verified(&b, range.start);
-                        frames.push_back((Bytes::copy_from(&b[range]), valid));
+                        match Bytes::try_copy_from(&b[range]) {
+                            Some(frame) => frames.push_back((frame, valid)),
+                            None => port.count(Count::ReceiveError),
+                        }
                     }
                     post(&mut rx, b)?;
                     continue;
                 }
+                // The device keeps the buffer unless there is another for it,
+                // so that it can receive again whenever there is memory.
+                let Some(fresh) = mm::zeroes_if_spare(size) else {
+                    ranges.iter().for_each(|_| port.count(Count::ReceiveError));
+                    post(&mut rx, b)?;
+                    continue;
+                };
+                post(&mut rx, fresh)?;
                 b.truncate(n);
                 let data = Bytes::from_vec(b);
                 for range in ranges {
                     let valid = self.realtek && rtl::verified(&data, range.start);
                     frames.push_back((
-                        if range.len() < 256 {
-                            Bytes::copy_from(&data[range])
-                        } else {
-                            data.slice(range)
-                        },
+                        (range.len() < 256)
+                            .then(|| Bytes::try_copy_from(&data[range.clone()]))
+                            .flatten()
+                            .unwrap_or_else(|| data.slice(range)),
                         valid,
                     ));
                 }
