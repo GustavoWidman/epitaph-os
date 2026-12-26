@@ -140,6 +140,8 @@ const COSTS: Costs = Costs {
     // as long, in a list that may be four times as long as what is in it, and in
     // a tree each may have two nodes of its own.
     address: 1024,
+    // Most of it is what each of up to 64 CPUs counts, and where flows go.
+    tun_device: 16 << 10,
     route: 1024,
     hop: 48,
     nexthop: 512,

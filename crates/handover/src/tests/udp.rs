@@ -171,6 +171,8 @@ pub fn empty(record: &mut Record) {
     record.frames.clear();
     let sockets = record.packet_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
+    let queues = record.tun_queues.iter_mut();
+    queues.for_each(|queue| queue.waiting = 0);
     record.notices.clear();
     let sockets = record.netlink_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
@@ -352,11 +354,11 @@ fn sockets_and_datagrams_count() {
     // Three that wait and one that was sent, and two groups with one source. The
     // raw ones have one that waits and one group, and the socket of the link
     // layer two frames and one that it asked an interface for. That of netlink
-    // has two messages.
-    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2 + 3 + 2);
+    // has two messages, and a TUN device two packets.
+    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2 + 3 + 2 + 2);
     let mut without = record.clone();
     without.sent_datagrams.clear();
     empty(&mut without);
     let bytes = |record: &Record| record.bytes_to_go_on(&Costs::of(|costs| costs.byte = 1));
-    assert_eq!(bytes(&record) - bytes(&without), 7 + 9 + 3 + 14 + 8);
+    assert_eq!(bytes(&record) - bytes(&without), 7 + 9 + 3 + 14 + 8 + 33);
 }

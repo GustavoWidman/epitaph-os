@@ -14,7 +14,7 @@ const LONGEST_NAME: usize = 15;
 pub fn check(record: &Record) -> Result<(), Error> {
     let all = &record.interfaces;
     rising(all, |at| at.number)?;
-    each(all, |interface| check_one(all, interface))?;
+    each(all, |interface| check_one(record, interface))?;
     each(record.all_interfaces.as_slice(), |shared| {
         check_shared(all, shared)
     })
@@ -28,9 +28,12 @@ fn check_shared(all: &[Interface], shared: &Interfaces) -> Checked {
     check_settings(&shared.new)
 }
 
-fn check_one(all: &[Interface], interface: &Interface) -> Checked {
-    if interface.card.is_none() != (interface.number == LOOPBACK) {
-        return Err("neither lo nor a card");
+fn check_one(record: &Record, interface: &Interface) -> Checked {
+    let (all, number) = (&record.interfaces, interface.number);
+    let of_program = find(&record.tun_devices, |at| at.interface, number);
+    let is_no_card = number == LOOPBACK || of_program.is_some();
+    if interface.card.is_none() != is_no_card {
+        return Err("neither lo nor a card nor one of a program");
     }
     if !(1..=LONGEST_NAME).contains(&interface.name.0.len()) {
         return Err("a name that is too long or empty");

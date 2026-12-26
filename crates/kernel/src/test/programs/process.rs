@@ -789,6 +789,8 @@ fn in_order(record: &Record) -> Record {
             | To::Written(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
+            // `tuns` makes those without a file.
+            To::Tun(_) => {}
             // And so have `datagrams` and `packets`.
             To::UdpSocket(_) | To::RawSocket(_) | To::PacketSocket(_) | To::NetlinkSocket(_) => {}
         }
@@ -949,6 +951,7 @@ fn by_name(record: &Record) -> Record {
             To::Node(node) => Some(&mut node.place),
             To::Written(written) => Some(&mut written.node.place),
             To::Fifo(fifo) => Some(&mut fifo.node.place),
+            To::Tun(opening) => Some(&mut opening.node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

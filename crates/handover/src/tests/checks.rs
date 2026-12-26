@@ -202,7 +202,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 37] = [
+    let of_a_program: [fn(&mut Record); 38] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -230,6 +230,7 @@ fn files_go_on_without_a_program() {
         |record| record.udp_sockets = sample::x86().udp_sockets,
         |record| record.raw_sockets = sample::x86().raw_sockets,
         |record| record.packet_sockets = sample::x86().packet_sockets,
+        |record| record.tun_queues = sample::x86().tun_queues,
         |record| record.frames = sample::x86().frames,
         |record| record.netlink_sockets = sample::x86().netlink_sockets,
         |record| record.notices = sample::x86().notices,
@@ -636,6 +637,9 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.udp_sockets.clear();
             record.raw_sockets.clear();
             record.packet_sockets.clear();
+            record.tun_queues.clear();
+            record.tun_devices.clear();
+            record.interfaces.truncate(2);
             record.frames.clear();
             record.netlink_sockets.clear();
             record.notices.clear();
@@ -2390,7 +2394,7 @@ fn each_interface_is_another_one() {
     );
     assert_eq!(
         with(|card| card.card = None),
-        "interface: neither lo nor a card"
+        "interface: neither lo nor a card nor one of a program"
     );
     assert_eq!(
         with(|card| card.name = Bytes(b"lo".to_vec())),
@@ -2402,7 +2406,7 @@ fn each_interface_is_another_one() {
     assert_eq!(with(|card| card.name = Bytes(vec![b'a'; 15])), "fits");
     let again = |all: &mut Vec<Interface>| {
         let mut other = all[1].clone();
-        (other.number, other.name) = (4, Bytes(b"lan1".to_vec()));
+        (other.number, other.name) = (6, Bytes(b"lan1".to_vec()));
         all.push(other);
     };
     assert_eq!(of_both(again), "interface: two at one place");

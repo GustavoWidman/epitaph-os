@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     order::sort_by_key,
-    parts::{Frames, NetlinkSocket, Notices, PacketSocket, To, Waiting},
+    parts::{Frames, NetlinkSocket, Notices, PacketSocket, To, TunQueue, Waiting},
     section::Section,
     Error, Record, Why,
 };
@@ -72,6 +72,12 @@ fn check_frames(record: &Record) -> Result<(), Error> {
             |at| at.number,
             some.socket.number,
             "no such socket",
+        ),
+        TunQueue::KIND => exists(
+            &record.tun_queues,
+            |at| at.number,
+            some.socket.number,
+            "no such queue",
         ),
         _ => Err("one that takes no frames"),
     })?;

@@ -18,11 +18,11 @@ fields! {
         pub secret: Option<[u8; 16]>,
     }
 
-    /// `lo` or a card.
+    /// `lo`, a card, or a [`TunDevice`](super::TunDevice).
     pub struct Interface {
         pub number: u32,
         pub name: Bytes,
-        /// None for `lo`.
+        /// None for `lo`, and for one that is in no slot.
         pub card: Option<Card>,
         pub marks: InterfaceMarks,
         pub mtu: u32,

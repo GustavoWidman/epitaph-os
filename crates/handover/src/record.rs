@@ -14,8 +14,8 @@ use crate::{
         PacketFilter, PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, RawSocket,
         Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space,
         TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
-        Waiting, Watches, X86Registers, READS,
+        TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
+        VariableFile, View, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -48,6 +48,7 @@ pub struct Record {
     pub all_interfaces: Option<Interfaces>,
     /// In the order of their numbers, `lo` first.
     pub interfaces: Vec<Interface>,
+    pub tun_devices: Vec<TunDevice>,
     pub addresses: Vec<InterfaceAddress>,
     /// There if there are interfaces.
     pub routing: Option<Routing>,
@@ -71,6 +72,7 @@ pub struct Record {
     pub udp_sockets: Vec<UdpSocket>,
     pub raw_sockets: Vec<RawSocket>,
     pub packet_sockets: Vec<PacketSocket>,
+    pub tun_queues: Vec<TunQueue>,
     /// By their sockets, and those of one in their order.
     pub frames: Vec<Frames>,
     pub netlink_sockets: Vec<NetlinkSocket>,
@@ -175,6 +177,7 @@ impl Record {
             network: None,
             all_interfaces: None,
             interfaces: Vec::new(),
+            tun_devices: Vec::new(),
             addresses: Vec::new(),
             routing: None,
             nexthops: Vec::new(),
@@ -196,6 +199,7 @@ impl Record {
             udp_sockets: Vec::new(),
             raw_sockets: Vec::new(),
             packet_sockets: Vec::new(),
+            tun_queues: Vec::new(),
             frames: Vec::new(),
             netlink_sockets: Vec::new(),
             packet_filter: Vec::new(),
@@ -291,6 +295,7 @@ impl Record {
         all(taker, self.network.as_slice())?;
         all(taker, self.all_interfaces.as_slice())?;
         all(taker, &self.interfaces)?;
+        all(taker, &self.tun_devices)?;
         all(taker, &self.addresses)?;
         all(taker, self.routing.as_slice())?;
         all(taker, &self.nexthops)?;
@@ -312,6 +317,7 @@ impl Record {
         all(taker, &self.udp_sockets)?;
         all(taker, &self.raw_sockets)?;
         all(taker, &self.packet_sockets)?;
+        all(taker, &self.tun_queues)?;
         all(taker, &self.epolls)?;
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
@@ -489,6 +495,7 @@ pub(crate) struct Parts {
     networks: Vec<Network>,
     all_interfaces: Vec<Interfaces>,
     interfaces: Vec<Interface>,
+    tun_devices: Vec<TunDevice>,
     addresses: Vec<InterfaceAddress>,
     routing: Vec<Routing>,
     nexthops: Vec<Nexthop>,
@@ -510,6 +517,7 @@ pub(crate) struct Parts {
     udp_sockets: Vec<UdpSocket>,
     raw_sockets: Vec<RawSocket>,
     packet_sockets: Vec<PacketSocket>,
+    tun_queues: Vec<TunQueue>,
     frames: Vec<Frames>,
     netlink_sockets: Vec<NetlinkSocket>,
     packet_filter: Vec<PacketFilter>,
@@ -582,6 +590,7 @@ impl Parts {
             Network::KIND => push(&mut self.networks, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
             Interface::KIND => push(&mut self.interfaces, found),
+            TunDevice::KIND => push(&mut self.tun_devices, found),
             InterfaceAddress::KIND => push(&mut self.addresses, found),
             Routing::KIND => push(&mut self.routing, found),
             Nexthop::KIND => push(&mut self.nexthops, found),
@@ -603,6 +612,7 @@ impl Parts {
             UdpSocket::KIND => push(&mut self.udp_sockets, found),
             RawSocket::KIND => push(&mut self.raw_sockets, found),
             PacketSocket::KIND => push(&mut self.packet_sockets, found),
+            TunQueue::KIND => push(&mut self.tun_queues, found),
             Frames::KIND => push(&mut self.frames, found),
             NetlinkSocket::KIND => push(&mut self.netlink_sockets, found),
             PacketFilter::KIND => push(&mut self.packet_filter, found),
@@ -695,6 +705,7 @@ impl Parts {
             all_interfaces,
             routing,
             interfaces: self.interfaces,
+            tun_devices: self.tun_devices,
             addresses: self.addresses,
             nexthops: self.nexthops,
             routes: self.routes,
@@ -715,6 +726,7 @@ impl Parts {
             udp_sockets: self.udp_sockets,
             raw_sockets: self.raw_sockets,
             packet_sockets: self.packet_sockets,
+            tun_queues: self.tun_queues,
             frames: self.frames,
             netlink_sockets: self.netlink_sockets,
             packet_filter: self.packet_filter,
