@@ -59,10 +59,10 @@ const DRAIN: usize = 8;
 /// With fewer frames than this on their way, the next one enters a tunnel.
 const FEW: usize = 64;
 
-/// The most bytes of frames that wait to enter tunnels: a super-segment for
-/// each of [`FEW`]. They stay in memory meanwhile, and nobody is charged for
-/// those that only pass this machine. A frame that has been in a tunnel gets
-/// twice the room, as work was done for it already.
+/// The most bytes of frames that wait to enter tunnels and are charged to
+/// nobody, as they only pass this machine: a super-segment for each of
+/// [`FEW`]. What a socket here sent is bounded by its send buffer. A frame that
+/// has been in a tunnel gets twice the room, as work was done for it already.
 const MOST_BYTES: usize = FEW << 16;
 
 enum Work {
@@ -94,10 +94,18 @@ struct Hops {
     /// Frames for tunnels, by how many they were in: the packets that one
     /// tunnel made of a super-segment enter the next before it gets another.
     wraps: [VecDeque<Hop>; tunnel::MOST_NESTED as usize],
-    /// The bytes of those.
+    /// The bytes of those that are charged to nobody.
     bytes: usize,
     /// How many of `ready` went before the first of `wraps`.
     passed: usize,
+}
+
+/// What `work` takes of [`MOST_BYTES`].
+fn weight(work: &Work) -> usize {
+    match work {
+        Work::Wrap(frame) if frame.packet.charge.is_none() => frame.len(),
+        _ => 0,
+    }
 }
 
 impl Hops {
@@ -116,6 +124,7 @@ impl Hops {
     /// queue takes.
     fn is_full(&mut self, work: &Work, limit: usize) -> bool {
         let is_heavy = match work {
+            Work::Wrap(frame) if frame.packet.charge.is_some() => false,
             Work::Wrap(frame) if frame.packet.nested == 0 => self.bytes >= MOST_BYTES,
             Work::Wrap(_) => self.bytes >= 2 * MOST_BYTES,
             _ => false,
@@ -124,9 +133,7 @@ impl Hops {
     }
 
     fn push(&mut self, port: Arc<Port>, work: Work) {
-        if let Work::Wrap(frame) = &work {
-            self.bytes += frame.len();
-        }
+        self.bytes += weight(&work);
         self.queue(&work).push_back(Hop::At(port, work));
     }
 
@@ -137,8 +144,8 @@ impl Hops {
             let mut wraps = self.wraps.iter_mut().rev();
             if let Some(wrap) = wraps.find_map(VecDeque::pop_front) {
                 self.passed = 0;
-                if let Hop::At(_, Work::Wrap(frame)) = &wrap {
-                    self.bytes -= frame.len();
+                if let Hop::At(_, work) = &wrap {
+                    self.bytes -= weight(work);
                 }
                 return Some(wrap);
             }
@@ -390,7 +397,7 @@ pub(super) fn across(port: &Arc<Port>, frame: Frame) {
 }
 
 /// Has the tunnel of `port` send `frame`.
-pub(super) fn wrap(port: &Arc<Port>, frame: Frame) {
+pub fn wrap(port: &Arc<Port>, frame: Frame) {
     take(port, Work::Wrap(frame));
 }
 
