@@ -6,14 +6,16 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::time::Duration;
+use core::{ops::Bound, time::Duration};
 
 use abi::Errno;
 use cred::Cred;
 use nfs::{
     answer::{Answer, Answers},
     attr::{Attributes, Filesystem},
+    client::Opening,
     handle::Handle,
+    opens::OpenId,
     ops::Compound,
     options::{self, Agreed, Options},
     record::Record,
@@ -21,13 +23,23 @@ use nfs::{
     status::{Failure, Status},
     xdr::View,
 };
-use vfs::{Dev, NameLock};
+use vfs::{Dev, NameLock, WriteErrors};
 
 use super::{
     node::Node,
-    server::{Patience, Server, MOST_DATA},
+    server::{End, Patience, Server, Then, MOST_DATA},
 };
-use crate::{process::signal, sched, sync::SpinLock, time};
+use crate::{
+    cgroup::memory::Choice,
+    fs::{
+        clock::{Clock, Clocked, Files},
+        served::{Served, Unsaved},
+    },
+    process::signal,
+    sched,
+    sync::SpinLock,
+    time,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -49,8 +61,21 @@ pub struct Export {
     pub names: NameLock,
     /// Who mounted it. What nobody asks for in particular is asked for so.
     pub owner: Arc<Cred>,
+    pub unsaved: Unsaved<Node>,
+    /// Failed writes.
+    pub lost: WriteErrors,
     patience: Patience,
-    nodes: SpinLock<BTreeMap<Vec<u8>, Weak<Node>>>,
+    known: SpinLock<Known>,
+    clock: Clock,
+}
+
+/// The files that are in memory.
+#[derive(Default)]
+struct Known {
+    by_handle: BTreeMap<Vec<u8>, Weak<Node>>,
+    by_number: BTreeMap<u64, Weak<Node>>,
+    /// The number of the last one.
+    last: u64,
 }
 
 /// The handle and the attributes of a file.
@@ -88,8 +113,12 @@ impl Export {
             dev,
             names: NameLock::new(),
             owner,
+            // Nothing changes here yet that somebody would have to save.
+            unsaved: Unsaved::new(|| {}),
+            lost: WriteErrors::default(),
             patience,
-            nodes: SpinLock::new(BTreeMap::new()),
+            known: SpinLock::new(Known::default()),
+            clock: Clock::new(),
         };
         let found = export.walk(path)?;
         export.agree(&found.0)?;
@@ -172,58 +201,146 @@ impl Export {
         &self,
         cred: &Cred,
         add: impl Fn(&mut Compound),
-        read: impl Fn(&mut Answers<'_>) -> Answer<T>,
+        read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
     ) -> Result<T> {
+        let answer = self.try_ask(cred, None, add, read)?;
+        answer.map(|(value, _)| value).map_err(Status::errno)
+    }
+
+    /// [`Export::ask`] for a request that may open a file, whose result is what
+    /// the server says if it does not carry the request out. Nothing is open
+    /// then.
+    pub fn try_ask<T>(
+        &self,
+        cred: &Cred,
+        opening: Option<Opening>,
+        add: impl Fn(&mut Compound),
+        mut read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
+    ) -> Result<core::result::Result<(T, Option<OpenId>), Status>> {
         let mut pause = PAUSES.0;
         loop {
-            let record = self.server.ask(&self.patience, None, &|| {
+            let (record, open) = self.server.ask(&self.patience, opening, &|| {
                 let mut compound = Compound::new(credential(cred), self.server.place.minor);
                 add(&mut compound);
                 compound.finish()
             })?;
-            match answers(&record).and_then(|mut answers| read(&mut answers)) {
-                Ok(value) => return Ok(value),
-                Err(Failure::Status(Status::DELAY | Status::GRACE)) => {}
-                Err(Failure::Status(status)) => return Err(status.errno()),
-                Err(Failure::Error(_)) => return Err(Errno::EIO),
+            let failure = match read_answers(&record, &mut read) {
+                Ok(value) => return Ok(Ok((value, open))),
+                Err(failure) => failure,
+            };
+            if let Some((open, opening)) = open.zip(opening) {
+                self.server.close(open, opening.access);
+            }
+            match failure {
+                Failure::Status(Status::DELAY | Status::GRACE) => {}
+                Failure::Status(status) => return Ok(Err(status)),
+                Failure::Error(_) => return Err(Errno::EIO),
             }
             sleep(pause)?;
             pause = (pause * 2).min(PAUSES.1);
         }
     }
 
+    /// Has the server carry out what `add` puts into a request, and `then`
+    /// called with the end of it. Waits only for a place for the request.
+    pub fn start(&self, cred: &Cred, add: impl Fn(&mut Compound), then: Then) -> Result<()> {
+        let mut compound = Compound::new(credential(cred), self.server.place.minor);
+        add(&mut compound);
+        let request = compound.finish().map_err(|_| Errno::ENOMEM)?;
+        self.server.order(&self.patience, request, then)
+    }
+
     /// The node of a file that the server found.
     pub fn node(self: &Arc<Self>, found: &Found) -> Result<Arc<Node>> {
         let (handle, attributes) = found;
-        let known = {
-            let nodes = self.nodes.lock();
-            nodes.get(handle.as_slice()).and_then(Weak::upgrade)
+        let find = |known: &Known| {
+            let node = known.by_handle.get(handle.as_slice());
+            node.and_then(Weak::upgrade)
         };
+        let known = find(&self.known.lock());
         if let Some(node) = known {
             node.take(attributes);
             return Ok(node);
         }
-        let node = Node::new(self, handle, attributes)?;
+        let number = {
+            let mut known = self.known.lock();
+            known.last += 1;
+            known.last
+        };
+        let node = Node::new(self, number, handle, attributes)?;
         let key = handle.as_slice().to_vec();
-        let mut nodes = self.nodes.lock();
+        let mut known = self.known.lock();
         // Somebody else may have found it meanwhile.
-        if let Some(other) = nodes.get(handle.as_slice()).and_then(Weak::upgrade) {
-            drop(nodes);
+        if let Some(other) = find(&known) {
+            drop(known);
             return Ok(other);
         }
-        nodes.insert(key, Arc::downgrade(&node));
+        known.by_handle.insert(key, Arc::downgrade(&node));
+        known.by_number.insert(number, Arc::downgrade(&node));
         Ok(node)
     }
 
-    /// The node of `handle` went away.
-    pub fn forget(&self, handle: &Handle) {
-        let mut nodes = self.nodes.lock();
-        let is_gone = nodes
-            .get(handle.as_slice())
-            .is_some_and(|node| node.strong_count() == 0);
-        if is_gone {
-            nodes.remove(handle.as_slice());
+    /// A node went away.
+    pub fn forget(&self, number: u64, handle: &Handle) {
+        let mut known = self.known.lock();
+        known.by_number.remove(&number);
+        let node = known.by_handle.get(handle.as_slice());
+        // There may be another one by now.
+        if node.is_some_and(|node| node.strong_count() == 0) {
+            known.by_handle.remove(handle.as_slice());
         }
+    }
+
+    /// The first file in memory after number `last`.
+    fn next_node(&self, last: u64) -> Option<(u64, Arc<Node>)> {
+        let known = self.known.lock();
+        let mut later = known
+            .by_number
+            .range((Bound::Excluded(last), Bound::Unbounded));
+        later.find_map(|(&number, node)| Some((number, node.upgrade()?)))
+    }
+
+    /// Calls `visit` with every file in memory, with no lock held, until it
+    /// returns `false`.
+    pub fn each_node(&self, mut visit: impl FnMut(&Arc<Node>) -> bool) {
+        let mut last = 0;
+        while let Some((number, node)) = self.next_node(last) {
+            if !visit(&node) {
+                return;
+            }
+            last = number;
+        }
+    }
+}
+
+impl Files for Export {
+    type File = Node;
+
+    fn next(&self, from: &mut u64, most: usize) -> (usize, Option<Arc<Node>>) {
+        let mut last = from.saturating_sub(1);
+        for seen in 0..most {
+            // Each goes away once the lock is free, if nobody else has it.
+            let Some((number, node)) = self.next_node(last) else {
+                return (seen, None);
+            };
+            (*from, last) = (number, number);
+            if node.has_pages_of(None) {
+                return (seen + 1, Some(node));
+            }
+        }
+        (most, None)
+    }
+}
+
+impl Clocked for Export {
+    fn drop_mapped(
+        &self,
+        choice: &Choice,
+        want: usize,
+        visits: &mut usize,
+        any: bool,
+    ) -> (usize, bool) {
+        self.clock.drop_mapped(self, choice, want, visits, any)
     }
 }
 
@@ -247,6 +364,20 @@ fn answers(record: &Record) -> Answer<Answers<'_>> {
     let mut answers = Answers::read(outcome)?;
     answers.sequence()?;
     Ok(answers)
+}
+
+/// What `read` finds in `record` behind the answer to SEQUENCE.
+fn read_answers<T>(record: &Record, read: impl FnOnce(&mut Answers<'_>) -> Answer<T>) -> Answer<T> {
+    read(&mut answers(record)?)
+}
+
+/// [`read_answers`] for a request that nobody waited for. `None` if the server
+/// did not carry it out.
+pub fn read_end<T>(end: End, read: impl FnOnce(&mut Answers<'_>) -> Answer<T>) -> Option<T> {
+    match end {
+        End::Answer(record, _) => read_answers(&record, read).ok(),
+        _ => None,
+    }
 }
 
 /// `EINTR` if the caller is to end.

@@ -7,6 +7,7 @@
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,6 +19,8 @@ use buffer::Bytes;
 use nfs::{
     callback,
     client::{Ask, Begun, Client, Do, Introduction, Opening, Received},
+    handle::StateId,
+    opens::{OpenId, Room},
     ops::{Channel, ClientOwner, Request, Turn},
     record::{Record, Records},
     rpc::{Credential, Identity, Message},
@@ -76,8 +79,8 @@ pub struct Patience {
 
 /// What became of a request.
 pub enum End {
-    /// The server's answer to all of it.
-    Answer(Record),
+    /// The server's answer to all of it, and what that opened.
+    Answer(Record, Option<OpenId>),
     /// It was not carried out, or nobody can know. It is to be put together
     /// anew.
     Again,
@@ -88,19 +91,40 @@ pub enum End {
 /// Somebody who waits for the end of a request.
 struct Waiting {
     head: Head,
-    end: SpinLock<Option<End>>,
+    news: SpinLock<News>,
+}
+
+enum News {
+    NoneYet,
+    End(End),
+    /// Nobody waits any more.
+    Unwanted,
+}
+
+/// What is done at the end of a request that nobody waits for. It runs on the
+/// thread of the server, so it waits for nothing.
+pub type Then = Box<dyn FnOnce(End) + Send>;
+
+/// Who hears of the end of a request.
+enum Whom {
+    Caller(Arc<Waiting>),
+    Then(Then),
 }
 
 /// A request that has a slot.
 struct Call {
     request: Request,
     /// `None` once the caller is gone.
-    waiting: Option<Arc<Waiting>>,
+    whom: Option<Whom>,
+    /// The access that it asks for, if it is to open a file.
+    opens: Option<u32>,
 }
 
 struct State {
     client: Client,
     calls: Vec<Option<Call>>,
+    /// How many of them there are.
+    count: usize,
 }
 
 /// What goes out. Records follow each other whole, whoever sends them.
@@ -169,6 +193,7 @@ impl Server {
             state: SpinLock::new(State {
                 client: Client::new(now()).map_err(|_| Errno::ENOMEM)?,
                 calls,
+                count: 0,
             }),
             room: Head::new(),
             bell: Arc::new(Bell {
@@ -199,64 +224,111 @@ impl Server {
 
     /// Has the server carry out what `make` puts together, and waits for the
     /// answer. A signal that ends the caller ends the wait with `EINTR`; the
-    /// request may be carried out all the same.
+    /// request may be carried out all the same. What it opened then is closed
+    /// again.
     pub fn ask(
         &self,
         patience: &Patience,
         opening: Option<Opening>,
         make: &dyn Fn() -> nfs::Result<Request>,
-    ) -> Result<Record> {
+    ) -> Result<(Record, Option<OpenId>)> {
         loop {
             let request = make().map_err(|_| Errno::ENOMEM)?;
-            let ask = Ask {
-                changes_state: request.changes_state(),
-                limit: patience.limit,
-                opening,
-            };
             let waiting = Arc::new(Waiting {
                 head: Head::new(),
-                end: SpinLock::new(None),
+                news: SpinLock::new(News::NoneYet),
             });
-            let slot = self.send(&ask, request, &waiting)?;
-            let end = wait_killably(&waiting.head, || waiting.end.lock().take());
+            let whom = Whom::Caller(waiting.clone());
+            let slot = self.send(patience, opening, request, whom)?;
+            let end = wait_killably(&waiting.head, || waiting.take());
             match end {
-                Ok(End::Answer(record)) => return Ok(record),
+                Ok(End::Answer(record, open)) => return Ok((record, open)),
                 Ok(End::Again | End::Refused(Status::DELAY)) => {}
                 Ok(End::Refused(status)) => return Err(status.errno()),
                 Ok(End::Late) => return Err(patience.error),
                 Err(error) => {
                     self.give_up(slot, &waiting);
+                    if let (Some(end), Some(opening)) = (waiting.leave(), opening) {
+                        self.undo(end, opening.access);
+                    }
                     return Err(error);
                 }
             }
         }
     }
 
+    /// Has the server carry out `request`, and `then` called at its end. Waits
+    /// for nothing but a place for it. If it cannot be sent, `then` is dropped.
+    pub fn order(&self, patience: &Patience, request: Request, then: Then) -> Result<()> {
+        self.send(patience, None, request, Whom::Then(then))
+            .map(drop)
+    }
+
+    /// Whether so much is under way that nobody should ask for what is not
+    /// needed yet.
+    pub fn is_busy(&self) -> bool {
+        let state = self.state.lock();
+        state.count >= SLOTS as usize / 2 || !state.client.is_ready()
+    }
+
+    /// What names `open` in a request. An error if the server took the file
+    /// away for good.
+    pub fn state(&self, open: OpenId) -> Result<StateId> {
+        let state = self.state.lock().client.state(open);
+        state.map_err(|_| Errno::EIO)
+    }
+
+    /// The server does not know `state`, which named `open`. Returns whether
+    /// another attempt may do better.
+    pub fn doubt(&self, open: OpenId, state: StateId) -> bool {
+        let is_worth_it = self.state.lock().client.doubt(open, state);
+        self.bell.ring();
+        is_worth_it
+    }
+
+    /// One who had `open` for `access` is done with it. Waits for nothing.
+    pub fn close(&self, open: OpenId, access: u32) {
+        self.state.lock().client.close(open, access);
+        self.bell.ring();
+    }
+
+    /// Nobody wants what the request came to.
+    fn undo(&self, end: End, access: u32) {
+        if let End::Answer(_, Some(open)) = end {
+            self.close(open, access);
+        }
+    }
+
     /// Sends `request` as soon as there is a place for it, and returns its slot.
-    fn send(&self, ask: &Ask, request: Request, waiting: &Arc<Waiting>) -> Result<u32> {
-        let mut request = Some(request);
-        wait_killably(&self.room, || {
-            self.try_send(ask, &mut request, waiting).transpose()
-        })?
+    fn send(
+        &self,
+        patience: &Patience,
+        opening: Option<Opening>,
+        request: Request,
+        whom: Whom,
+    ) -> Result<u32> {
+        let ask = Ask {
+            changes_state: request.changes_state(),
+            limit: patience.limit,
+            opening,
+        };
+        let mut call = Some(Call {
+            request,
+            whom: Some(whom),
+            opens: opening.map(|opening| opening.access),
+        });
+        wait_killably(&self.room, || self.try_send(&ask, &mut call).transpose())?
     }
 
     /// `None` if there is no place for it now.
-    fn try_send(
-        &self,
-        ask: &Ask,
-        request: &mut Option<Request>,
-        waiting: &Arc<Waiting>,
-    ) -> Result<Option<u32>> {
+    fn try_send(&self, ask: &Ask, call: &mut Option<Call>) -> Result<Option<u32>> {
         loop {
             let wanted = {
                 let mut out = self.out.lock();
                 let mut state = self.state.lock();
                 match state.client.begin(now(), ask) {
                     Begun::Go(sending) => {
-                        let call = Call {
-                            request: request.take().expect("it is sent once"),
-                            waiting: Some(waiting.clone()),
-                        };
+                        let call = call.take().expect("it is sent once");
                         let message = state.keep(call, &sending);
                         drop(state);
                         self.push(&mut out, message);
@@ -268,7 +340,7 @@ impl Server {
                 }
             };
             // Neither made nor freed under the lock.
-            let room = nfs::opens::Room::new(wanted).map_err(|_| Errno::ENOMEM)?;
+            let room = Room::new(wanted).map_err(|_| Errno::ENOMEM)?;
             let old = self.state.lock().client.grow(room);
             drop(old);
         }
@@ -277,17 +349,14 @@ impl Server {
     /// The caller of the request in `slot` does not wait any more.
     fn give_up(&self, slot: u32, waiting: &Arc<Waiting>) {
         let mut state = self.state.lock();
-        let State { client, calls } = &mut *state;
+        let State { client, calls, .. } = &mut *state;
         let Some(call) = &mut calls[slot as usize] else {
             return;
         };
         // The slot may be somebody else's by now.
-        if call
-            .waiting
-            .as_ref()
-            .is_some_and(|other| Arc::ptr_eq(other, waiting))
-        {
-            call.waiting = None;
+        let is_own = matches!(&call.whom, Some(Whom::Caller(other)) if Arc::ptr_eq(other, waiting));
+        if is_own {
+            call.whom = None;
             client.give_up(slot);
         }
     }
@@ -359,17 +428,17 @@ impl Server {
                     self.push(&mut out, message);
                 }
                 Do::Return { slot } => {
-                    let call = state.calls[slot as usize].take();
+                    let call = state.end(slot);
                     drop((state, out));
-                    tell(call, End::Again);
+                    self.tell(call, End::Again);
                 }
                 Do::Expire { slot } => {
-                    let waiting = state.calls[slot as usize]
+                    let whom = state.calls[slot as usize]
                         .as_mut()
-                        .and_then(|call| call.waiting.take());
+                        .and_then(|call| call.whom.take());
                     drop((state, out));
-                    if let Some(waiting) = waiting {
-                        waiting.tell(End::Late);
+                    if let Some(whom) = whom {
+                        whom.tell(End::Late);
                     }
                 }
                 Do::Finished => return true,
@@ -511,19 +580,19 @@ impl Server {
     fn take(&self, record: Record) -> Result<()> {
         let mut state = self.state.lock();
         let received = state.client.received(now(), record.reader());
-        let mut call = |slot: u32| state.calls[slot as usize].take();
-        let (call, end) = match received.map_err(|_| Errno::EIO)? {
+        let (slot, end) = match received.map_err(|_| Errno::EIO)? {
             Received::Nothing => return Ok(()),
             Received::Call => {
                 drop(state);
                 return self.called(&record);
             }
-            Received::Answer { slot, .. } => (call(slot), End::Answer(record)),
-            Received::Refused { slot, status } => (call(slot), End::Refused(status)),
-            Received::Again { slot } => (call(slot), End::Again),
+            Received::Answer { slot, open } => (slot, End::Answer(record, open)),
+            Received::Refused { slot, status } => (slot, End::Refused(status)),
+            Received::Again { slot } => (slot, End::Again),
         };
+        let call = state.end(slot);
         drop(state);
-        tell(call, end);
+        self.tell(call, end);
         Ok(())
     }
 
@@ -543,9 +612,20 @@ impl Server {
 
     /// Nobody answers any more.
     fn end_all(&self) {
-        for slot in 0..SLOTS as usize {
-            let call = self.state.lock().calls[slot].take();
-            tell(call, End::Refused(Status::IO));
+        for slot in 0..SLOTS {
+            let call = self.state.lock().end(slot);
+            self.tell(call, End::Refused(Status::IO));
+        }
+    }
+
+    /// The caller holds none of the locks here.
+    fn tell(&self, call: Option<Call>, end: End) {
+        // Of a caller that gave up before, the client counts no open.
+        let Some((whom, opens)) = call.and_then(|call| Some((call.whom?, call.opens))) else {
+            return;
+        };
+        if let (Some(end), Some(access)) = (whom.tell(end), opens) {
+            self.undo(end, access);
         }
     }
 }
@@ -555,7 +635,15 @@ impl State {
     fn keep(&mut self, mut call: Call, sending: &Sending) -> Bytes {
         let message = addressed(&mut call.request, sending.xid, sending.turn);
         self.calls[sending.slot as usize] = Some(call);
+        self.count += 1;
         message
+    }
+
+    /// The request in `slot` is over.
+    fn end(&mut self, slot: u32) -> Option<Call> {
+        let call = self.calls[slot as usize].take();
+        self.count -= usize::from(call.is_some());
+        call
     }
 
     fn again(&mut self, sending: &Sending) -> Bytes {
@@ -570,16 +658,46 @@ fn addressed(request: &mut Request, xid: u32, turn: Option<Turn>) -> Bytes {
     Bytes::from_vec(request.message().bytes.clone())
 }
 
-fn tell(call: Option<Call>, end: End) {
-    if let Some(waiting) = call.and_then(|call| call.waiting) {
-        waiting.tell(end);
+impl Whom {
+    /// Returns the end if nobody wants to hear of it.
+    fn tell(self, end: End) -> Option<End> {
+        match self {
+            Whom::Then(then) => {
+                then(end);
+                None
+            }
+            Whom::Caller(waiting) => {
+                let mut news = waiting.news.lock();
+                if matches!(*news, News::Unwanted) {
+                    return Some(end);
+                }
+                *news = News::End(end);
+                drop(news);
+                waiting.head.notify_all(WRITABLE);
+                None
+            }
+        }
     }
 }
 
 impl Waiting {
-    fn tell(&self, end: End) {
-        *self.end.lock() = Some(end);
-        self.head.notify_all(WRITABLE);
+    fn take(&self) -> Option<End> {
+        let mut news = self.news.lock();
+        match mem::replace(&mut *news, News::NoneYet) {
+            News::End(end) => Some(end),
+            other => {
+                *news = other;
+                None
+            }
+        }
+    }
+
+    /// Nobody waits from here on. Returns the end if it came already.
+    fn leave(&self) -> Option<End> {
+        match mem::replace(&mut *self.news.lock(), News::Unwanted) {
+            News::End(end) => Some(end),
+            _ => None,
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use vfs::{
     PAGE_SIZE,
 };
 
-use super::{cairn, clock::Clocked, ext4, fuse, served, vfat};
+use super::{cairn, clock::Clocked, ext4, fuse, nfs, served, vfat};
 use crate::{
     cgroup::memory::{Account, Choice, Reclaimer},
     mm, time,
@@ -145,6 +145,7 @@ fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
     ext4::clocked()
         .chain(cairn::clocked())
         .chain(fuse::clocked())
+        .chain(nfs::clocked())
 }
 
 /// Drops up to about `want` clean file pages of `choice` that programs map and
@@ -257,6 +258,7 @@ pub fn unmap_of(choice: &Choice, want: usize) -> usize {
             &|want| ext4::unmap_of(choice, want),
             &|want| cairn::unmap_of(choice, want),
             &|want| fuse::unmap_of(choice, want),
+            &|want| nfs::unmap_of(choice, want),
         ],
     )
 }
