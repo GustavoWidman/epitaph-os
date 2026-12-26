@@ -8,7 +8,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{Errno, Signal};
+use abi::{syscall_return, Errno, Signal, Sysno};
 use cgroup::cpu::{Limit, Settings};
 
 use super::{
@@ -17,13 +17,16 @@ use super::{
     Test, TestResult,
 };
 use crate::{
+    arch::{TrapFrame, UserFrame as _},
+    exec::HOST_PERSONALITY,
     kexec::memory::scarce,
     process::{
         current,
         rest::{self, Freeze, GoesOn},
-        signal,
+        signal, Life, Like, Restart, Rested,
     },
     sched::{self, Group, Place, WaitQueue},
+    syscall,
     time::{self, Instant},
 };
 
@@ -31,6 +34,7 @@ pub(super) const TESTS: &[Test] = &[
     ("all_come_and_go_on", all_come_and_go_on),
     ("one_that_does_not_come", one_that_does_not_come),
     ("one_that_ends_is_missed", one_that_ends_is_missed),
+    ("one_that_is_stopped", one_that_is_stopped),
     ("one_between_its_end", one_between_its_end),
     ("one_that_starts_others", one_that_starts_others),
     ("one_without_time", one_without_time),
@@ -187,6 +191,46 @@ fn one_that_ends_is_missed() -> TestResult {
         soon("nobody misses one that ended", || !freeze.is_whole())?;
         let goes_on = freeze.goes_on(killed.thread().tid());
         check(goes_on.is_none(), "one that ended rests")
+    })
+}
+
+/// A stop that comes while a program rests interrupts its call as at any other
+/// time. One that never restarts fails, and the kernel does not make it again.
+fn one_that_is_stopped() -> TestResult {
+    let interrupted = syscall_return(Err(Errno::EINTR));
+    with(0, |programs| {
+        let failed = Arc::new(AtomicU32::new(0));
+        let told = failed.clone();
+        programs.add(move || {
+            while !rest::is_due(current().thread()) {
+                sched::sleep_until(time::now() + MOMENT);
+            }
+            let mut frame = TrapFrame::new_user(0x1000, 0x2000);
+            let number = HOST_PERSONALITY.syscall_number(Sysno::ppoll);
+            frame.set_syscall_number(number.map_or(0, u64::from));
+            assert!(syscall::may_make_again(&frame), "another call");
+            let call = Restart::Rested(Rested::new(Like::Never));
+            let again = signal::deliver(&mut frame, Some(call));
+            let has_failed = again.is_none() && frame.return_value() == interrupted;
+            told.store(1 + u32::from(has_failed), Ordering::Release);
+        })?;
+        let process = programs.all[0].process.clone();
+        let send = |signal| {
+            let info = signal::info_from(signal, signal::SI_USER, 1, 0);
+            signal::send_process(&process, info).map_err(|_| "no signal")
+        };
+        let freeze = programs.freeze().map_err(|_| "it does not rest")?;
+        send(Signal::SIGSTOP)?;
+        drop(freeze);
+        soon("it does not stop", || {
+            matches!(process.life(), Life::Stopped(_))
+        })?;
+        send(Signal::SIGCONT)?;
+        soon("it does not go on", || failed.load(Ordering::Acquire) != 0)?;
+        check(
+            failed.load(Ordering::Acquire) == 2,
+            "the kernel makes the call again",
+        )
     })
 }
 

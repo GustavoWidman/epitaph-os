@@ -1811,6 +1811,7 @@ fn stand_by(
             continue;
         }
         if matches!(life, Life::Stopped(_)) && process.detains(thread) {
+            end_rest(restart);
             wait_while_stopped(thread, GoesOn::ToUser(*restart));
             continue;
         }
@@ -1823,10 +1824,25 @@ fn stand_by(
                     core: false,
                 }));
             }
+            end_rest(restart);
             wait_while_frozen(thread, GoesOn::ToUser(*restart));
             continue;
         }
         return Ok(());
+    }
+}
+
+/// Has something interrupt the call that a rest of all programs did before, as
+/// it would have without that. So a call that never restarts is not made again
+/// after a stop that came during the rest.
+fn end_rest(restart: &mut Option<Restart>) {
+    let Some(Restart::Rested(call)) = *restart else {
+        return;
+    };
+    *restart = call.before();
+    if let Some(Restart::Resume(Resume::Sleep { until, remaining })) = *restart {
+        // The sleep went on until here.
+        let _ = crate::syscall::time::tell_remaining(until, remaining);
     }
 }
 
