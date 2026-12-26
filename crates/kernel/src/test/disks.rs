@@ -2,13 +2,18 @@
 //! gives the machine: 16 MiB that read as zeros.
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 
 use abi::Errno;
 
 use super::{check, storage::ram_device_with, Test, TestResult};
 use crate::{
-    block::{self, nvme, virtio_scsi, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
+    block::{
+        self, nvme, virtio_scsi, watchdog, Batch, BlockDevice, Op, Request, Segment, SECTOR_SIZE,
+    },
     device::{self, poll},
     kprintln,
     mm::{self, frame, PAGE_SIZE},
@@ -33,6 +38,7 @@ pub(super) const TESTS: &[Test] = &[
         "an_unplugged_controller_is_given_up",
         an_unplugged_controller_is_given_up,
     ),
+    ("dead_disks_hold_nothing_up", dead_disks_hold_nothing_up),
     // The last one, as the first NVMe disk is gone after it.
     (
         "a_read_is_lost_while_a_disk_is_found",
@@ -179,10 +185,99 @@ fn an_unplugged_controller_is_given_up() -> TestResult {
     check(time::now() < start + AT_ONCE, "its shutdown waits for it")
 }
 
+/// A disk that keeps the requests it gets for as long as the test likes, or
+/// that never comes to rest.
+#[derive(Default)]
+struct Stubborn {
+    keeps_requests: bool,
+    never_stops: bool,
+    kept: IrqSpinLock<Vec<Request>>,
+    flushes: AtomicU32,
+    shutdowns: AtomicU32,
+    let_go: AtomicBool,
+}
+
+impl block::Driver for Stubborn {
+    fn submit(&self, requests: Vec<Request>) {
+        for request in requests {
+            self.flushes
+                .fetch_add(u32::from(request.op == Op::Flush), Ordering::Relaxed);
+            match self.keeps_requests {
+                true => self.kept.lock().push(request),
+                false => request.done.complete(true),
+            }
+        }
+    }
+
+    fn shut_down(&self, _how: block::Shutdown) {
+        self.shutdowns.fetch_add(1, Ordering::Relaxed);
+        while self.never_stops && !self.let_go.load(Ordering::Relaxed) {
+            sched::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The machine goes off with disks that no longer answer. All of them share
+/// one limit, those that do answer are flushed and shut down, whatever comes
+/// before them, and the silent ones are left alone.
+fn dead_disks_hold_nothing_up() -> TestResult {
+    const LIMIT: Duration = Duration::from_millis(200);
+    let disk = |keeps_requests, never_stops| {
+        let driver = Arc::new(Stubborn {
+            keeps_requests,
+            never_stops,
+            ..Stubborn::default()
+        });
+        let (device, _) = ram_device_with(Vec::new(), PAGE_SIZE as u64, |disk| {
+            disk.driver = block::Backend::Hardware(driver.clone());
+        });
+        (device, driver)
+    };
+    let disks = [
+        disk(true, false),
+        disk(true, false),
+        disk(true, false),
+        disk(false, true),
+        disk(false, false),
+    ];
+    let start = time::now();
+    let devices = disks.iter().map(|(device, _)| device.clone()).collect();
+    let flushed = block::flush_within(LIMIT, devices);
+    let took = time::now().saturating_duration_since(start);
+    check(took >= LIMIT, "nobody waited for the silent disks")?;
+    check(took < 2 * LIMIT, "each silent disk has a limit of its own")?;
+    check(
+        (flushed.answered.len(), flushed.silent.len()) == (2, 3),
+        "which disks answered",
+    )?;
+    let start = time::now();
+    let steps = device::disk_steps(&flushed.answered, block::Shutdown::Restart);
+    let stopped = device::at_once(steps, start + LIMIT);
+    let took = time::now().saturating_duration_since(start);
+    // Frees what waits, before anything can fail.
+    for (_, driver) in &disks {
+        driver.let_go.store(true, Ordering::Relaxed);
+        for request in core::mem::take(&mut *driver.kept.lock()) {
+            request.done.complete(true);
+        }
+    }
+    check(took < 2 * LIMIT, "a disk that does not stop has no limit")?;
+    check(stopped.is_err(), "a disk that does not stop goes unnoticed")?;
+    let counts = |driver: &Stubborn| {
+        let of = |count: &AtomicU32| count.load(Ordering::Relaxed);
+        (of(&driver.flushes), of(&driver.shutdowns))
+    };
+    let counts = disks.each_ref().map(|(_, driver)| counts(driver));
+    kprintln!("flushes and shutdowns {counts:?}");
+    check(
+        counts == [(1, 0), (1, 0), (1, 0), (1, 1), (1, 1)],
+        "who was flushed and shut down",
+    )
+}
+
 /// The controller loses the first read of a new disk, for its partitions. Its
 /// reset must not wait for the probe, which waits for the read.
 fn a_read_is_lost_while_a_disk_is_found() -> TestResult {
-    use core::sync::atomic::Ordering;
     let found = Arc::new(IrqSpinLock::new(None));
     let result = found.clone();
     watchdog::LOSE.store(1, Ordering::SeqCst);
@@ -232,7 +327,6 @@ fn optical_reads() -> TestResult {
 }
 
 fn read_page(drive: &BlockDevice, lost: u32) -> TestResult {
-    use core::sync::atomic::Ordering;
     let page = crate::dma::Shared::new(PAGE_SIZE)?;
     page.store(0, 0xa5u8);
     let mut batch = Batch::new(drive);

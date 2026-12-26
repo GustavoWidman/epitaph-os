@@ -13,15 +13,21 @@ use crate::{
     virtio_pci,
 };
 
-struct Driver {
-    name: &'static str,
+pub(super) struct Driver {
+    pub(super) name: &'static str,
     takes: Takes,
     /// Brings up the function, which is what the device is or is on.
     probe: fn(&Arc<Device>, Function) -> Result<(), &'static str>,
     /// Brings the function to rest: it finishes what it does, and reaches no
     /// memory if another kernel is about to start. It is called whatever
     /// became of the probe.
-    stop: fn(&Function, Shutdown) -> Result<(), &'static str>,
+    pub(super) stop: fn(&Function, Shutdown) -> Result<(), &'static str>,
+}
+
+impl Driver {
+    pub(super) fn takes(&self, device: &Device) -> bool {
+        self.takes.has(device)
+    }
 }
 
 /// The devices that a driver is for.
@@ -50,7 +56,7 @@ impl Takes {
 /// Each with the devices it takes, in the order the drivers start: the one
 /// that brings random numbers is first, then the console, and the disks come
 /// before the cards.
-const DRIVERS: [Driver; 11] = [
+pub(super) static DRIVERS: [Driver; 11] = [
     Driver {
         name: "virtio_rng",
         takes: Takes::Virtio(virtio_pci::ENTROPY),
@@ -206,54 +212,11 @@ pub fn found(function: &Function, is_at_work: bool) {
     }
 }
 
-/// Empties the disks' caches and brings every device to rest for good, the
-/// last one found first. Fails if one may still reach memory.
-///
-/// Every PCI function is kept from memory before another kernel starts, also
-/// one that has no driver or was left on by the firmware. A bridge comes after
-/// those behind it, and may stay as it is: it only passes on what they send.
-pub fn shut_down(how: Shutdown) -> Result<(), &'static str> {
-    block::shut_down(how);
-    let devices = super::all();
-    let mut result = Ok(());
-    for driver in DRIVERS.iter().rev() {
-        for device in devices.iter().rev().filter(|it| driver.takes.has(it)) {
-            let Some(function) = function_of(device).filter(|it| it.is_enabled()) else {
-                continue;
-            };
-            if let Err(why) = (driver.stop)(function, how) {
-                log!(Error, "Epitaph {} {}: {why}", driver.name, function.address);
-                result = Err("a device does not stop");
-            }
-            if how == Shutdown::NextKernel {
-                // A thread of the driver's may start the device again while
-                // others stop.
-                function.disable_bus_master();
-            }
-        }
-    }
-    if how == Shutdown::NextKernel {
-        // Those without a driver, and the bridges, each of which was found
-        // before those behind it.
-        for device in devices.iter().rev() {
-            let What::Pci(function) = &device.what else {
-                continue;
-            };
-            function.disable_bus_master();
-            if function.is_bus_master() && !function.is_passing_on() {
-                log!(Error, "Epitaph {}: it stays bus master", function.address);
-                result = Err("a device does not stop");
-            }
-        }
-    }
-    result
-}
-
 /// The function that a device is or is on.
-fn function_of(device: &Device) -> Option<&Function> {
+pub(super) fn function_of(device: &Device) -> Option<&Function> {
     match (&device.what, &device.parent) {
         (What::Pci(function), _) => Some(function),
-        (What::Virtio(_), Some(parent)) => function_of(parent),
+        (_, Some(parent)) => function_of(parent),
         _ => None,
     }
 }

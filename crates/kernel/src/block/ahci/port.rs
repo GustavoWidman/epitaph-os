@@ -15,6 +15,8 @@ use super::{register::*, Op, Queue, Request, SECTOR_SIZE};
 use crate::{device::poll, dma::Shared, mmio::Registers, sched, sync::IrqSpinLock};
 
 const STOP: Duration = Duration::from_millis(500);
+/// How long a command of [`Port::admin`] may take.
+pub(super) const ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const RECEIVE: usize = 1024;
 const SCRATCH: usize = 1536;
@@ -246,7 +248,7 @@ impl Port {
         self.prepare(0, cmd, packet, usize::from(bytes != 0), false);
         self.write(IS, u32::MAX);
         self.write(CI, 1);
-        if !poll(Duration::from_secs(5), || {
+        if !poll(ADMIN_TIMEOUT, || {
             self.read(CI) & 1 == 0 || self.read(IS) & ERRORS != 0
         }) {
             self.stop();

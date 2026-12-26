@@ -27,7 +27,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
-use port::Port;
+use port::{Port, ADMIN_TIMEOUT};
 use register::*;
 
 pub const CLASS: u32 = 0x010601;
@@ -462,6 +462,19 @@ impl Driver for Drive {
                 "Epitaph ahci port {}: standby failed",
                 self.port().number
             );
+        }
+    }
+
+    /// The controller's disks go to standby one after the other.
+    fn shutdown_limit(&self, how: super::Shutdown) -> Duration {
+        let disks = self
+            .hba
+            .ports
+            .iter()
+            .filter(|port| port.disk.get().is_some());
+        match how {
+            super::Shutdown::PowerOff => ADMIN_TIMEOUT * disks.count() as u32,
+            _ => Duration::ZERO,
         }
     }
 

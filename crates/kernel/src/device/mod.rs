@@ -5,6 +5,7 @@
 //! Network interfaces keep a reference to their device separately.
 
 mod probe;
+mod shutdown;
 
 use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
 use core::{fmt::Write, time::Duration};
@@ -22,7 +23,10 @@ use crate::{
 
 #[cfg(feature = "ktest")]
 pub use probe::unstopped;
-pub use probe::{found, probe, shut_down};
+pub use probe::{found, probe};
+pub use shutdown::shut_down;
+#[cfg(feature = "ktest")]
+pub(crate) use shutdown::{at_once, disk_steps};
 
 /// Every device, each after the one it is on. Who reads them keeps them as
 /// they were, and a change makes others.
