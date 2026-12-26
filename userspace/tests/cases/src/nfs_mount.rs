@@ -496,7 +496,7 @@ impl Mount {
         }
         let opened = all.into_iter().map(|((file, owner), access)| Opened {
             file: FILE_NAMES[file].to_string(),
-            owner,
+            owner: Some(owner),
             access,
             is_revoked: false,
         });

@@ -37,7 +37,9 @@ const DIRS: [(&str, &str); 3] = [
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Opened {
     pub file: String,
-    pub owner: u64,
+    /// The number that `nfs::client::owner_name` made a name of. Another client
+    /// may have named it otherwise.
+    pub owner: Option<u64>,
     /// 1 to read, 2 to write, 3 for both.
     pub access: u32,
     /// The server took it away, and keeps its name until the client frees it.
@@ -226,9 +228,7 @@ fn read_state(line: &str) -> Opened {
             .and_then(|path| path.rsplit('/').next())
             .unwrap_or_default()
             .to_string(),
-        owner: owner
-            .and_then(|digits| u64::from_str_radix(digits, 16).ok())
-            .unwrap_or_else(|| fail(format!("an owner of others: {line}"))),
+        owner: owner.and_then(|digits| u64::from_str_radix(digits, 16).ok()),
         access: u32::from(modes.starts_with('r')) | u32::from(modes[1..].starts_with('w')) << 1,
         is_revoked: line.contains("admin-revoked"),
     }
