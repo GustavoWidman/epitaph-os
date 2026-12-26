@@ -9,8 +9,8 @@
 //! out: the timers of connections, whose segments get lost like any others and
 //! go out once more later. The interfaces stay up and keep their addresses and
 //! routes, also those whose time is over: the kernel that goes on ends them,
-//! and tells whoever listens. If that is this one after all, nobody has to make
-//! anything of it.
+//! and tells whoever listens. If that is this one after all, its
+//! connections ask at once for what may be lost.
 
 use core::{
     sync::atomic::{fence, Ordering},
@@ -19,7 +19,7 @@ use core::{
 
 use super::Link;
 use crate::{
-    inet::netfilter,
+    inet::{netfilter, tcp},
     namespace::Net,
     percpu, sched,
     time::{self, Instant},
@@ -74,6 +74,9 @@ impl Drop for Quiet {
         Net::INITIAL.open();
         Net::INITIAL.release_expiry();
         netfilter::go_on(&Net::INITIAL);
+        // What they sent meanwhile is lost. Their timers alone would wait twice
+        // as long after each start that is given up.
+        tcp::record::go_on_here(net::Instant(self.since.as_nanos()));
     }
 }
 
