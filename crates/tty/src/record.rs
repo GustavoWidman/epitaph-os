@@ -22,6 +22,7 @@ impl Tty {
         let Tty {
             initial,
             termios,
+            locks,
             window,
             foreground,
             input,
@@ -45,6 +46,7 @@ impl Tty {
             device: 0,
             settings: bytes_of(*termios, [*c_ispeed, *c_ospeed]),
             initial: bytes_of(*initial, speeds(initial, [0; 2])),
+            locks: locks.as_bytes().try_into().expect("the size of termios"),
             window: [ws_row, ws_col, ws_xpixel, ws_ypixel],
             session: 0,
             foreground: foreground.unwrap_or(0),
@@ -63,6 +65,7 @@ impl Tty {
         let Terminal {
             settings,
             initial,
+            locks,
             window: [ws_row, ws_col, ws_xpixel, ws_ypixel],
             foreground,
             is_stopped,
@@ -80,6 +83,7 @@ impl Tty {
         self.termios = settings.termios;
         self.speeds = [settings.c_ispeed, settings.c_ospeed];
         self.initial = initial.termios;
+        self.locks = Termios::read_from(locks).expect("the size of termios");
         self.window = Winsize {
             ws_row: *ws_row,
             ws_col: *ws_col,
