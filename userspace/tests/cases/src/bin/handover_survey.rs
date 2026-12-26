@@ -21,10 +21,11 @@ use cases::{
     filter::{add_filter, ret, ALLOW, NEW_LISTENER},
     groups::Group,
     ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
+    landlock::{Rules, MAKE_SYM},
     memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
-        CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
+        CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, MS_BIND,
     },
     net::{socket_of, AF_INET, SOCK_RAW, SOCK_STREAM},
     netlink::{self, RTM_NEWNEIGH},
@@ -645,7 +646,7 @@ fn look_at_network() {
     look("nothing", &[]);
 }
 
-/// A file remembers who opened it, and the record has no other user namespace.
+/// A file remembers who opened it, and the record has no domain of Landlock.
 fn look_at_openers() {
     let own = std::process::id();
     let taken = opened_by_another("/dev/null");
@@ -661,6 +662,12 @@ fn look_at_openers() {
     if is_told() {
         fail(format!("{line}, after it was closed"));
     }
+    let before = lines(own);
+    let taken = opened_after("/dev/null", || {
+        must(unshare(CLONE_NEWUSER | CLONE_NEWUTS), "other namespaces");
+    });
+    assert_eq!(lines(own), before, "with a file of another user namespace");
+    drop(taken);
     look_at_mapping_of_another();
 }
 
@@ -686,11 +693,16 @@ fn look_at_mapping_of_another() {
     must(fs::remove_file(FILE_OF_ANOTHER), FILE_OF_ANOTHER);
 }
 
-/// A file that a child opened within a user namespace of its own.
+/// A file that a child opened whose files Landlock keeps an eye on.
 fn opened_by_another(path: &str) -> OwnedFd {
+    opened_after(path, || Rules::files(MAKE_SYM).enforce())
+}
+
+/// A file that a child opened after it did `begin`.
+fn opened_after(path: &str, begin: impl FnOnce()) -> OwnedFd {
     let (here, there) = turns();
     let child = sys::spawn(|| {
-        must(unshare(CLONE_NEWUSER), "a user namespace");
+        begin();
         let _file = must(File::open(path), path);
         there.pass();
         0

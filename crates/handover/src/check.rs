@@ -64,6 +64,9 @@ impl Record {
         interfaces::check(self)?;
         routes::check(self)?;
         namespaces::check(self)?;
+        each(&self.credentials, |own| {
+            namespaces::exists(self, own.user_namespace)
+        })?;
         self.check_filesystems()?;
         self.check_places()?;
         each(&self.spaces, |space| {
@@ -300,6 +303,7 @@ impl Record {
     }
 
     fn check_space(&self, space: &Space, user_end: u64) -> Checked {
+        namespaces::exists(self, space.user_namespace)?;
         let heap = [space.heap_start, space.heap_end];
         for [start, end] in [heap, space.arguments, space.environment] {
             if start > end || end > user_end {
@@ -599,6 +603,9 @@ impl Record {
             exists(&self.threads, |at| at.tid, process.mother, NO_THREAD)?;
         }
         groups::check_process(self, process)?;
+        if let Some(guard) = process.first.as_ref().and_then(|first| first.guard) {
+            namespaces::exists(self, guard)?;
+        }
         if process.next_timer < 0 {
             return Err("no such id of a timer");
         }

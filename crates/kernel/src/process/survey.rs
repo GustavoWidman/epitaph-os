@@ -31,7 +31,7 @@ use crate::{
     inotify::Inotify,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
-    namespace::{Namespaces, LINKS},
+    namespace::{Namespace, Namespaces, LINKS},
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket},
     pidfd::PidFd,
     pipe,
@@ -292,8 +292,11 @@ fn look_at_places(
 ) {
     let cred = thread.cred();
     for (index, name) in LINKS.iter().enumerate() {
-        let is_first = namespaces.link(index, process, &cred).is_initial();
-        lines.add_if(!is_first, &format!("its {name} namespace is a new one"));
+        let goes_on = match namespaces.link(index, process, &cred) {
+            Namespace::User(_) => true,
+            other => other.is_initial(),
+        };
+        lines.add_if(!goes_on, &format!("its {name} namespace is a new one"));
     }
     let top = namespaces.mounts.root();
     if let Some(fs) = thread.live_fs() {
@@ -503,7 +506,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
 
 /// Whether the record has all of `cred`.
 fn goes_on(cred: &Cred) -> bool {
-    cred.domain.is_none() && cred.user_ns.is_initial()
+    cred.domain.is_none()
 }
 
 /// Whether the record has a place for what `file` leads to, which is not a

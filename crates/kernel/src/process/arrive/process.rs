@@ -3,13 +3,13 @@
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
-use ::cred::{Cred, UserNs};
+use ::cred::Cred;
 use abi::{KernelSigaction, Rlimit, Signal};
 use handover::parts;
 
 use super::{
     thread::{pending, usage},
-    wrong, Made,
+    wrong, Made, UserNamespaces,
 };
 use crate::{
     cgroup::memory::Preference,
@@ -32,6 +32,7 @@ pub fn made(
     used: &Usage,
     cred: &Arc<Cred>,
     signal_handlers: Arc<SignalHandlers>,
+    namespaces: &UserNamespaces,
 ) -> Made<Arc<Process>> {
     // Without `..`, as whoever adds a field has to see to it here.
     let parts::Process {
@@ -123,11 +124,12 @@ pub fn made(
         let parts::First {
             name,
             login: [uid, session],
-            is_guarded,
+            guard,
         } = *first;
+        let guard = guard.map(|number| namespaces.get(number)).transpose()?;
         made.last_comm = IrqSpinLock::new(name);
         made.last_login = SpinLock::new(Login { uid, session });
-        made.last_guard = IrqSpinLock::new(is_guarded.then_some(UserNs::INITIAL)).into();
+        made.last_guard = IrqSpinLock::new(guard).into();
     }
     if has_ended {
         made.counted = IrqSpinLock::new(Some(Counted::thread(cred.uid)));

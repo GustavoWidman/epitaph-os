@@ -13,7 +13,7 @@ use core::{
 };
 
 use abi::Errno;
-use cred::Cred;
+use cred::{record::Leaving as UserNamespaces, Cred};
 use handover::{
     parts::{self, DiskFilesystem, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
@@ -275,7 +275,9 @@ pub fn programs(
     record.disk_filesystems = on_disks;
     cgroup::record::leave(&mut record)?;
     bpf::record::leave(&mut record)?;
-    with_files(record, mounts, |places, record| add(all, places, record))
+    with_files(record, mounts, |places, namespaces, record| {
+        add(all, places, namespaces, record)
+    })
 }
 
 /// The memory of programs, and their open files, which a record has.
@@ -286,19 +288,22 @@ pub type Added = (Vec<Arc<Mm>>, Shared<OpenFile>);
 pub fn with_files(
     mut record: Box<Record>,
     mounts: &MountNs,
-    add: impl FnOnce(&mut Places<'_>, &mut Record) -> Result<Added, Errno>,
+    add: impl FnOnce(&mut Places<'_>, &mut UserNamespaces, &mut Record) -> Result<Added, Errno>,
 ) -> Result<Holding, Errno> {
     let mut filesystems = Filesystems::of(&record)?;
     let mut know = |filesystem: &_, is_internal| filesystems.know(filesystem, is_internal);
     let mut places = Places::of(mounts, &mut know)?;
-    let (spaces, files) = add(&mut places, &mut record)?;
+    let mut namespaces = UserNamespaces::default();
+    let (spaces, files) = add(&mut places, &mut namespaces, &mut record)?;
     let mut kept = Kept::default();
     let shown = show(&spaces, &files, &mut places, &mut record, &mut kept)?;
     let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
     tcp::record::check(&record)?;
-    memory(spaces, shown, record, kept)
+    memory(&spaces, shown, &mut namespaces, &mut record, &mut kept)?;
+    record.user_namespaces = namespaces.record()?;
+    Holding::new(record, kept, spaces)
 }
 
 /// Adds what the memory of `spaces` shows, with the requests of `io_submit` in
@@ -322,10 +327,15 @@ fn show<'a>(
 /// The open files take the most room on the stack, and nothing of what the
 /// others need lies there meanwhile.
 #[inline(never)]
-fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Result<Added, Errno> {
+fn add(
+    mut all: Everybody,
+    places: &mut Places<'_>,
+    namespaces: &mut UserNamespaces,
+    record: &mut Record,
+) -> Result<Added, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
     let numbers = Numbers::of(&all, places, record)?;
-    add_numbered(&all, &numbers, places, record)?;
+    add_numbered(&all, &numbers, places, namespaces, record)?;
     let Everybody { processes, threads } = all;
     add_registers(threads, record)?;
     drop(processes);
@@ -340,10 +350,14 @@ fn add_numbered(
     all: &Everybody,
     numbers: &Numbers,
     places: &mut Places<'_>,
+    namespaces: &mut UserNamespaces,
     record: &mut Record,
 ) -> Result<(), Errno> {
     for (number, cred) in numbers.credentials.all() {
-        push(&mut record.credentials, thread::credentials(number, cred)?)?;
+        push(
+            &mut record.credentials,
+            thread::credentials(number, cred, namespaces)?,
+        )?;
     }
     for (number, actions) in numbers.handlers.all() {
         let handlers = process::handlers(actions)?;
@@ -376,7 +390,7 @@ fn add_numbered(
         // It reads the timers before it looks for signals. One that runs out
         // meanwhile sends its signal once more under the next kernel, and none
         // gets lost.
-        let recorded = process::recorded(process, numbers, &families)?;
+        let recorded = process::recorded(process, numbers, &families, namespaces)?;
         push(&mut record.processes, recorded)?;
         sched::reschedule_if_needed();
     }
@@ -469,17 +483,18 @@ impl<'a> Shown<'a> {
 /// Adds the memory of `spaces`, which have `shown` the rest, to `record`, and
 /// all pages in `kept`. The number of each is its place, counted from 1.
 fn memory(
-    spaces: Vec<Arc<Mm>>,
+    spaces: &[Arc<Mm>],
     shown: Shown<'_>,
-    mut record: Box<Record>,
-    mut kept: Kept,
-) -> Result<Holding, Errno> {
+    namespaces: &mut UserNamespaces,
+    record: &mut Record,
+    kept: &mut Kept,
+) -> Result<(), Errno> {
     let Shown { objects, programs } = shown;
-    for ((number, mm), program) in (1..).zip(&spaces).zip(programs) {
-        let space = space(mm, number, program, &objects, &mut kept)?;
+    for ((number, mm), program) in (1..).zip(spaces).zip(programs) {
+        let space = space(mm, number, program, &objects, namespaces, kept)?;
         push(&mut record.spaces, space)?;
     }
-    Holding::new(record, kept, spaces)
+    Ok(())
 }
 
 fn space(
@@ -487,6 +502,7 @@ fn space(
     number: u32,
     program: Option<Place>,
     objects: &user::leave::Objects<'_>,
+    namespaces: &mut UserNamespaces,
     kept: &mut Kept,
 ) -> Result<Space, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
@@ -495,10 +511,10 @@ fn space(
         barriers,
         // The pages and what maps them.
         space: _,
+        owner,
         // The record has the contexts apart.
         aio: _,
         // The survey found that it is the first one.
-        owner: _,
         // What follows from the above.
         root: _,
         serial: _,
@@ -509,6 +525,7 @@ fn space(
         dumpable: core.dumpable() as u32,
         dump_filter: core.filter().0,
         barriers: barriers.load(Ordering::Relaxed),
+        user_namespace: namespaces.number_of(owner)?,
         ..user::leave::space(mm, number, program, objects, kept)?
     })
 }

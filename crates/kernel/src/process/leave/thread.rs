@@ -7,7 +7,7 @@ use abi::{ptrace::RseqConfiguration, Errno, SigaltStack};
 use cred::Cred;
 use handover::parts;
 
-use super::{call, process::recorded_usage, Leaving, Numbers};
+use super::{call, process::recorded_usage, Leaving, Numbers, UserNamespaces};
 use crate::{
     kexec::{memory::list_of, programs::refused},
     process::{
@@ -201,7 +201,11 @@ fn blocked(signals: &ThreadSignals) -> Blocked {
     }
 }
 
-pub fn credentials(number: u32, cred: &Cred) -> Result<parts::Credentials, Errno> {
+pub fn credentials(
+    number: u32,
+    cred: &Cred,
+    namespaces: &mut UserNamespaces,
+) -> Result<parts::Credentials, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Cred {
         uid,
@@ -219,8 +223,8 @@ pub fn credentials(number: u32, cred: &Cred) -> Result<parts::Credentials, Errno
         bounding,
         ambient,
         securebits,
-        // The survey found that it is the first one, and no domain.
-        user_ns: _,
+        user_ns,
+        // The survey found none.
         domain: _,
     } = cred;
     let mut others = list_of(groups.len())?;
@@ -236,5 +240,6 @@ pub fn credentials(number: u32, cred: &Cred) -> Result<parts::Credentials, Errno
         bounding: bounding.bits(),
         ambient: ambient.bits(),
         securebits: securebits.bits(),
+        user_namespace: namespaces.number_of(user_ns)?,
     })
 }
