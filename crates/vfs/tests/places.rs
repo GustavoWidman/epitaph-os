@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use abi::{OpenFlags, Seals};
 use common::*;
+use cred::record::{Arrived as Users, Leaving as LeavingUsers};
 use cred::{IdKind, NsKind, UserNs};
 use handover::parts::{KernelFilesystem, NamedFile, Node, Place};
 use handover::section::Sink;
@@ -242,7 +243,10 @@ impl Kernel {
         let places = paths.iter().map(|path| leaving.place(path));
         let places = places.collect::<Result<Vec<_>, _>>()?;
         let mut record = empty();
-        let nameless = leaving.finish(&mut record, 77)?;
+        let mut users = LeavingUsers::default();
+        let nameless = leaving.finish(&mut record, &mut users, 77)?;
+        record.user_namespaces = users.record().unwrap();
+        record.machine.next_namespace = u64::MAX;
         assert!(nameless.iter().all(|(of, _)| *of != MADE));
         let mut tree = Tree::default();
         let mut filesystems = self.filesystems.clone();
@@ -309,7 +313,8 @@ impl Kernel {
             made: Making::new(without),
             filesystems,
         };
-        let mut arrived = Arrived::build(&mut record, &next)?;
+        let users = Users::of(&record.user_namespaces)?;
+        let mut arrived = Arrived::build(&mut record, &next, &users)?;
         assert_eq!(arrived.internal_mount(), id);
         let let_go = arrived.let_go().iter();
         let let_go = let_go.map(|name| String::from_utf8(name.clone()).unwrap());
@@ -745,14 +750,54 @@ fn a_mount_that_was_let_go_stays_with_its_files() {
     assert!(Arc::ptr_eq(next.at("/file").inode(), places[0].inode()));
 }
 
-/// A user namespace that has some users.
-fn mapped_owners() -> UserNs {
+/// The files of a mount belong to the users of the same namespace, which nothing
+/// but the mounts may have any more.
+#[test]
+fn a_mount_shows_the_same_owners() {
+    let kernel = a_few_mounts();
     let root = vfs::Cred::root();
     let owners = root.enter_new_user_ns(7).unwrap().user_ns;
     for kind in [IdKind::User, IdKind::Group] {
         owners.set_map(kind, b"0 5000 10", &root, &root).unwrap();
     }
-    owners
+    let show = |from: &str, to: &str| {
+        let mounts = &kernel.world.mounts;
+        let (root, apart) = mounts.copy_apart(&kernel.at(from), false).unwrap();
+        let owners = Some((&owners, &*kernel.world.cred));
+        apart
+            .set_flags(&root, false, owners, |flags| flags)
+            .unwrap();
+        mounts.move_mount(&root, &kernel.at(to)).unwrap();
+    };
+    show("/a", "/c");
+    show("/a/x", "/b");
+    drop(owners);
+    let shown = |kernel: &Kernel| {
+        ["/a", "/b", "/b/one", "/c", "/c/x"].map(|path| {
+            let seen = kernel.at(path).metadata();
+            (seen.uid, seen.gid)
+        })
+    };
+    let (own, other) = ((0, 0), (5000, 5000));
+    assert_eq!(shown(&kernel), [own, other, other, other, other]);
+
+    let file = kernel.at("/b/one");
+    let (record, places) = kernel.leave(&[&file]).unwrap();
+    let named: Vec<u32> = record.mounts.iter().map(|mount| mount.owners).collect();
+    assert_eq!(named.iter().filter(|owners| **owners == 1).count(), 2);
+    assert_eq!(record.user_namespaces.len(), 1);
+    let (next, paths) = kernel.next_from(record.clone(), &places);
+    assert_eq!(shown(&next), shown(&kernel));
+    assert_eq!(paths[0].metadata().uid, 5000);
+    // Whoever is no user there gets no file, as before.
+    let refused = paths[0].chown(&next.world.cred, Some(5010), None);
+    assert_eq!(refused, Err(Errno::EOVERFLOW));
+    paths[0].chown(&next.world.cred, Some(5003), None).unwrap();
+    assert_eq!(next.at("/a/x/one").metadata().uid, 3);
+
+    let (again, _) = next.leave(&[&paths[0]]).unwrap();
+    assert_eq!(again.mounts, record.mounts);
+    assert_eq!(again.user_namespaces, record.user_namespaces);
 }
 
 #[test]
@@ -781,17 +826,6 @@ fn some_mounts_are_refused() {
     drop(copy);
     let wanted = Why::Value("a mount that covers one out of the tree");
     assert_eq!(why(&kernel, &[&covered]), wanted);
-
-    let owners = mapped_owners();
-    let world = &kernel.world;
-    let (root, apart) = world.mounts.copy_apart(&kernel.at("/a"), false).unwrap();
-    let owners = Some((&owners, &*world.cred));
-    apart
-        .set_flags(&root, false, owners, |flags| flags)
-        .unwrap();
-    world.mounts.move_mount(&root, &kernel.at("/c")).unwrap();
-    let wanted = Why::Value("a mount with other owners");
-    assert_eq!(why(&kernel, &[]), wanted);
 
     let mut kernel = a_few_mounts();
     let owner = vfs::Cred::root().enter_new_user_ns(9).unwrap().user_ns;
@@ -967,7 +1001,7 @@ fn a_filesystem_is_the_one_that_is_mounted() {
     let number = path.filesystem().dev().minor;
     let (mut record, places) = kernel.leave(&[&path]).unwrap();
     let handles = Handles(&kernel);
-    let mut arrived = Arrived::build(&mut record, &handles).unwrap();
+    let mut arrived = Arrived::build(&mut record, &handles, &Users::default()).unwrap();
     let path = arrived.path(&places[0], &handles).unwrap();
     let there = arrived.filesystem(number).unwrap();
     assert!(Arc::ptr_eq(there, path.filesystem()));
@@ -985,8 +1019,9 @@ fn a_place_has_the_file_that_it_had() {
         filesystems: vec![],
         internal: kernel.internal.clone(),
     };
+    let nobody = Users::default();
     let mut without = record.clone();
-    let why = Arrived::build(&mut without, &next).err().unwrap();
+    let why = Arrived::build(&mut without, &next, &nobody).err().unwrap();
     assert_eq!(why, Why::Value("no such filesystem"));
 
     /// The filesystems of the first kernel, which go on changing.
@@ -1009,7 +1044,7 @@ fn a_place_has_the_file_that_it_had() {
     }
     let same = Same(&kernel);
     let place = |record: &Record| {
-        let mut arrived = Arrived::build(&mut record.clone(), &same).unwrap();
+        let mut arrived = Arrived::build(&mut record.clone(), &same, &nobody).unwrap();
         arrived.path(&places[0], &same).map(|path| path.name())
     };
     assert_eq!(place(&record), Ok(b"named".to_vec()));
@@ -1024,7 +1059,7 @@ fn a_place_has_the_file_that_it_had() {
     };
     doubled.named_files.push(again);
     doubled.mounts[3].place = Some(Place { file: number, ..on });
-    let why = Arrived::build(&mut doubled, &same).err();
+    let why = Arrived::build(&mut doubled, &same, &nobody).err();
     assert_eq!(why, Some(Why::Value("two mounts in one place")));
 
     kernel.world.unlink("/c/d/named").unwrap();

@@ -25,9 +25,7 @@ use core::{
 use abi::Errno;
 use cred::{record::Arrived as UserNamespaces, Cred};
 use handover::{
-    parts::{
-        self, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells, UserNamespace,
-    },
+    parts::{self, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -309,7 +307,7 @@ pub fn all(
     namespace::go_on_from(record.machine.next_namespace);
     eventfd::go_on_from(record.machine.next_eventfd);
     NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
-    let users = UserNamespaces::of(&record.user_namespaces).map_err(of(UserNamespace::NAME))?;
+    let users = among.users();
     let views = Views::of(record, &users, vfs.mounts().clone())?;
     let credentials = Numbered::of(
         &record.credentials,

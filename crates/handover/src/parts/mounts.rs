@@ -109,6 +109,9 @@ fields! {
         pub peers: u32,
         pub master: u32,
         pub is_unbindable: bool,
+        /// The user namespace whose ids own its files here, or 0 for one that
+        /// shows them with the owners that they have.
+        pub owners: u32,
     }
 
     /// Where a file was found.

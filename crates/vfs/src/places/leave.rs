@@ -5,8 +5,9 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
+use cred::{record::Leaving as UserNamespaces, UserNs};
 use handover::{
-    parts::{self, MountedFilesystem, NamedFile, NextNumbers, Place},
+    parts::{self, MountedFilesystem, NamedFile, NextNumbers, Place, INITIAL},
     Bytes, Record, Why,
 };
 
@@ -46,9 +47,6 @@ pub fn in_the_way(path: &Path) -> Option<&'static str> {
 }
 
 fn why_not(mount: &Mount) -> Option<&'static str> {
-    if mount.owners.get().is_some() {
-        return Some("a mount with other owners");
-    }
     if !mount.covers.lock().is_empty() {
         return Some("a mount that covers one out of the tree");
     }
@@ -85,6 +83,8 @@ pub struct Leaving<'a> {
     /// taken as long as this has the dentry.
     numbers: BTreeMap<*const Dentry, u32>,
     mounts: Vec<parts::Mount>,
+    /// Whose ids own the files of which of them, by their places in `mounts`.
+    owners: Vec<(usize, UserNs)>,
     /// The number of each mount, by its id.
     ids: BTreeMap<u64, u32>,
     stock: Stock,
@@ -98,6 +98,7 @@ impl<'a> Leaving<'a> {
             files: Vec::new(),
             numbers: BTreeMap::new(),
             mounts: Vec::new(),
+            owners: Vec::new(),
             ids: BTreeMap::new(),
             stock: Stock::default(),
         }
@@ -136,10 +137,19 @@ impl<'a> Leaving<'a> {
         }
     }
 
-    /// Puts everything into `record`. The next filesystem without a disk gets
-    /// the minor number `device`. Returns the files that no name leads to, each
-    /// with the number of its filesystem.
-    pub fn finish(self, record: &mut Record, device: u32) -> Result<Nameless, Why> {
+    /// Puts everything into `record`, with the user namespaces of mounts among
+    /// `users`. The next filesystem without a disk gets the minor number
+    /// `device`. Returns the files that no name leads to, each with the number
+    /// of its filesystem.
+    pub fn finish(
+        mut self,
+        record: &mut Record,
+        users: &mut UserNamespaces,
+        device: u32,
+    ) -> Result<Nameless, Why> {
+        for (at, owners) in &self.owners {
+            self.mounts[*at].owners = users.number_of(owners).map_err(no_memory)?;
+        }
         let mut nameless = Nameless::new();
         for (dentry, part) in &self.files {
             let (_, known, _) = &self.mounted[part.mounted as usize - 1];
@@ -179,8 +189,8 @@ impl<'a> Leaving<'a> {
             // Follows from those on it.
             has_locked: _,
             expiring,
-            // `why_not` looks at these.
-            owners: _,
+            owners,
+            // `why_not` looks at it.
             covers: _,
             place,
             // These say themselves where they are.
@@ -216,7 +226,12 @@ impl<'a> Leaving<'a> {
             peers,
             master,
             is_unbindable,
+            // `finish` knows it.
+            owners: INITIAL,
         };
+        if let Some(owners) = owners.get() {
+            push(&mut self.owners, (self.mounts.len(), owners.clone()))?;
+        }
         self.stock.take().map_err(no_memory)?;
         self.ids.insert(*id, number);
         push(&mut self.mounts, part)

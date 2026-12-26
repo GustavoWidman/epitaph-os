@@ -1719,6 +1719,7 @@ fn mounts() -> Vec<Mount> {
         peers: 0,
         master: 0,
         is_unbindable: false,
+        owners: INITIAL,
     };
     vec![
         Mount {
@@ -1727,6 +1728,7 @@ fn mounts() -> Vec<Mount> {
         },
         Mount {
             is_unbindable: true,
+            owners: 1,
             ..mount(2, 3, 4, on(1, 2))
         },
         Mount {

@@ -124,7 +124,6 @@ impl Record {
             && self.keyrings.is_empty()
             && self.call_filters.is_empty()
             && self.limits.is_empty()
-            && self.user_namespaces.is_empty()
             && self.namespaces.is_empty()
             && self.views.is_empty()
             && self.spaces.is_empty()
@@ -180,6 +179,8 @@ impl Record {
         self.check_clock()?;
         interfaces::check(self)?;
         routes::check(self)?;
+        // A mount may show its files with the owners of one.
+        namespaces::check(self)?;
         self.check_order_of_runs()?;
         each(&self.runs, |runs| self.check_runs(runs))?;
         self.check_filesystems()?;

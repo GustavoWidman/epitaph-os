@@ -8,6 +8,7 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
+use cred::record;
 use handover::{
     parts::{self, KernelFilesystem, Place, CONTROL_GROUPS, VARIABLES},
     Error, Record, Why,
@@ -227,9 +228,16 @@ impl<'a> Places<'a> {
         self.0.number_of(filesystem)
     }
 
-    /// Puts all into `record`. Returns the files that no name leads to.
-    pub fn finish(self, namespace: &MountNs, record: &mut Record) -> Result<Nameless, Errno> {
-        let nameless = self.0.finish(record, NEXT_MINOR.load(Ordering::Relaxed));
+    /// Puts all into `record`, with the user namespaces of mounts among
+    /// `users`. Returns the files that no name leads to.
+    pub fn finish(
+        self,
+        namespace: &MountNs,
+        record: &mut Record,
+        users: &mut record::Leaving,
+    ) -> Result<Nameless, Errno> {
+        let device = NEXT_MINOR.load(Ordering::Relaxed);
+        let nameless = self.0.finish(record, users, device);
         nameless.map_err(|why| refused_at(&namespace.root(), why))
     }
 }
@@ -269,16 +277,28 @@ pub struct Arrived {
     pub(super) in_memory: memory::Arrived,
     made: Vec<(u32, Arc<dyn FileSystem>)>,
     tree: Option<places::Arrived>,
+    users: Arc<record::Arrived>,
 }
 
 impl Arrived {
-    pub fn new(on_disks: Vec<(u32, Resumed)>, in_memory: memory::Arrived) -> Self {
+    /// Those of `users` are the owners of files in some mounts.
+    pub fn new(
+        on_disks: Vec<(u32, Resumed)>,
+        in_memory: memory::Arrived,
+        users: record::Arrived,
+    ) -> Self {
         Self {
             on_disks,
             in_memory,
             made: Vec::new(),
             tree: None,
+            users: Arc::new(users),
         }
+    }
+
+    /// The user namespaces of the last kernel, for its programs too.
+    pub fn users(&self) -> Arc<record::Arrived> {
+        self.users.clone()
     }
 
     /// Makes the mounts of `record`, if it has any, and what the kernel makes
@@ -297,7 +317,7 @@ impl Arrived {
         if let Some(next) = &record.next_numbers {
             NEXT_MINOR.fetch_max(next.device, Ordering::Relaxed);
         }
-        let tree = places::Arrived::build(record, &*self);
+        let tree = places::Arrived::build(record, &*self, &self.users);
         let tree = tree.map_err(|why| Error { part: "mount", why })?;
         for name in tree.let_go() {
             let name = String::from_utf8_lossy(name);
