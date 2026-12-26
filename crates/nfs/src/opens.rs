@@ -126,6 +126,8 @@ struct Open {
     counted: (bool, bool),
     /// A request about it is on its way.
     is_busy: bool,
+    /// It came into doubt after that request was sent.
+    is_doubted_since: bool,
     not_before: u64,
     /// The last one after the server said "not now".
     pause: u64,
@@ -189,6 +191,8 @@ pub struct Opens {
     ill: usize,
     /// How many of those the client waits to have back.
     reclaims: usize,
+    /// See [`take_found`](Self::take_found).
+    has_found: bool,
     grace: Option<Grace>,
 }
 
@@ -226,6 +230,7 @@ impl Open {
         is_queued: false,
         counted: (false, false),
         is_busy: false,
+        is_doubted_since: false,
         not_before: 0,
         pause: 0,
     };
@@ -549,9 +554,12 @@ impl Opens {
     /// The server did not know `state`, with which somebody used an open.
     pub fn doubt(&mut self, id: OpenId, state: StateId) {
         if let Some(open) = self.get(id) {
-            if open.state.other == state.other && open.health == Health::Good {
-                open.health = Health::Doubt;
-                self.touch(id.index);
+            if open.state.other == state.other {
+                open.is_doubted_since = true;
+                if open.health == Health::Good {
+                    open.health = Health::Doubt;
+                    self.touch(id.index);
+                }
             }
         }
     }
@@ -582,6 +590,7 @@ impl Opens {
                 continue;
             }
             open.not_before = 0;
+            open.is_doubted_since = true;
             open.health = match (how, open.health) {
                 (Loss::Some, Health::Good) => Health::Doubt,
                 (Loss::Some, health) | (_, health @ Health::Lost(_)) => health,
@@ -623,6 +632,11 @@ impl Opens {
     /// Whether some of them have to be put right before the client goes on.
     pub fn are_ill(&self) -> bool {
         self.ill > 0
+    }
+
+    /// Whether something was lost or freed since this was last asked.
+    pub fn take_found(&mut self) -> bool {
+        core::mem::take(&mut self.has_found)
     }
 
     /// Whether the client waits to have some back.
@@ -714,6 +728,7 @@ impl Opens {
                 open.unsure = access;
             }
             open.is_busy = true;
+            open.is_doubted_since = false;
             open.waits_for = None;
             return Some(Task {
                 id: OpenId {
@@ -765,6 +780,8 @@ impl Opens {
             open.postpone(now);
         } else {
             open.pause = 0;
+            // The server says so of a state until it is freed.
+            let mut has_found = matches!(task.work, Work::Free);
             match task.work {
                 Work::Return(state) => {
                     if open
@@ -782,13 +799,15 @@ impl Opens {
                 _ if !is_same => {}
                 Work::Test => {
                     open.health = match status {
+                        Status::OK if open.is_doubted_since => Health::Doubt,
                         Status::OK => Health::Good,
                         // The server has forgotten all about it.
                         Status::BAD_STATEID | Status::STALE_STATEID => Health::Shut,
                         _ => Health::Revoked,
                     };
-                    if open.health != Health::Good {
+                    if status != Status::OK {
                         (open.held, open.is_torn) = (0, true);
+                        has_found = true;
                     }
                 }
                 Work::Free => {
@@ -805,6 +824,7 @@ impl Opens {
                 }
                 Work::Close => {
                     // The server keeps one that it took away until it is freed.
+                    has_found |= status.has_revoked_state();
                     open.health = match status.has_revoked_state() {
                         true => Health::Revoked,
                         false => Health::Shut,
@@ -828,6 +848,7 @@ impl Opens {
                 Work::Downgrade(access) if status != Status::OK => open.settle_for(access),
                 Work::Downgrade(_) | Work::Reclaim | Work::Reopen => {}
             }
+            self.has_found |= has_found;
         }
         self.touch(task.id.index);
     }

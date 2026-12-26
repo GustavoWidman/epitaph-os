@@ -284,6 +284,9 @@ struct Kept {
     number: u64,
     /// It was sent in an earlier session, and may have been carried out there.
     is_unsure: bool,
+    /// The server took something away while the opening was under way, maybe
+    /// also what this opened.
+    is_doubtful: bool,
 }
 
 #[derive(Debug)]
@@ -333,9 +336,16 @@ pub struct Client {
     is_complete: bool,
     /// What the server says of lost state counts for requests sent after this.
     trusts_after: u64,
-    /// Until then it may go on to say so, as the client has looked for what was
-    /// lost.
+    /// When the last request was sent whose reply said that something is lost.
+    /// `None` if one that was sent later did not.
+    told: Option<u64>,
+    /// Until then it may go on to say so, as the client has looked and found
+    /// nothing.
     repeats_until: u64,
+    /// The client looks for what was lost.
+    is_searching: bool,
+    /// The client has everything back, and has to hear whether that is all.
+    asks_again: bool,
     /// Nothing of the client's own is sent before.
     not_before: u64,
     /// The last one after something of its own failed.
@@ -377,7 +387,10 @@ impl Client {
             rebind_after: 0,
             is_complete: false,
             trusts_after: 0,
+            told: None,
             repeats_until: 0,
+            is_searching: false,
+            asks_again: false,
             not_before: 0,
             pause: 0,
             failure: None,
@@ -475,6 +488,7 @@ impl Client {
             opening: ask.opening,
             number: self.next_opening,
             is_unsure: false,
+            is_doubtful: false,
         };
         if ask.opening.is_some() {
             self.openings |= 1 << slot;
@@ -663,8 +677,14 @@ impl Client {
         if let Some(task) = self.opens.next_task(now, self.is_complete, openings) {
             return Some(Own::Open(task));
         }
-        let is_due = now >= self.renewal() && !self.is_doing(Own::Renew);
-        is_due.then_some(Own::Renew)
+        if now >= self.renewal() {
+            if self.is_doing(Own::Renew) {
+                return None;
+            }
+            self.asks_again = false;
+            return Some(Own::Renew);
+        }
+        None
     }
 
     fn under_way(&self) -> Openings {
@@ -691,8 +711,12 @@ impl Client {
             .any(|entry| entry.holder == Holder::Own(own))
     }
 
-    /// When the lease has to begin anew.
+    /// When the lease has to begin anew, or the server has something to say.
     fn renewal(&self) -> u64 {
+        if self.asks_again {
+            // What it says to a request that was sent earlier does not count.
+            return self.trusts_after.saturating_add(1);
+        }
         self.renewed.saturating_add(self.lease / 3 * 2)
     }
 
@@ -736,6 +760,12 @@ impl Client {
     /// Takes a record from the connection. An error means that it makes no
     /// sense, and the connection has to end.
     pub fn received(&mut self, now: u64, record: Reader<'_>) -> Result<Received> {
+        let received = self.hear(now, record);
+        self.end_search();
+        received
+    }
+
+    fn hear(&mut self, now: u64, record: Reader<'_>) -> Result<Received> {
         let message = Message::read(record)?;
         self.heard = now;
         let reply = match message {
@@ -876,6 +906,8 @@ impl Client {
         self.knows_lease = false;
         self.renewed = sent;
         self.trusts_after = self.heard;
+        (self.told, self.repeats_until) = (None, 0);
+        (self.is_searching, self.asks_again) = (false, false);
         if let Some(last) = last {
             let may_reclaim = last.scope == id.scope;
             self.opens.lose(match may_reclaim {
@@ -1025,7 +1057,13 @@ impl Client {
                 let is_wanted = holder == Holder::Caller;
                 let open = opened.and_then(|(opening, (handle, opened))| {
                     let Opening { owner, access } = opening;
-                    self.opens.opened(owner, handle, access, &opened, is_wanted)
+                    let id = self
+                        .opens
+                        .opened(owner, handle, access, &opened, is_wanted)?;
+                    if kept.is_doubtful {
+                        self.opens.doubt(id, opened.state);
+                    }
+                    Some(id)
                 });
                 Ok(Received::Answer { slot, open })
             }
@@ -1057,8 +1095,10 @@ impl Client {
         let some = lost::ALL | lost::SOME | lost::BY_ADMINISTRATOR;
         if flags & (lost::RESTARTED | some) == 0 {
             (self.trusts_after, self.repeats_until) = (sent, 0);
+            self.told = self.told.filter(|&told| told > sent);
             return;
         }
+        self.told = self.told.max(Some(sent));
         if sent <= self.repeats_until || !self.is_complete || self.opens.are_ill() {
             return;
         }
@@ -1068,7 +1108,31 @@ impl Client {
             self.trusts_after = self.heard;
         } else {
             self.opens.lose(Loss::Some);
+            for slot in slots::each(self.openings) {
+                self.kept[slot as usize].is_doubtful = true;
+            }
             self.trusts_after = self.heard;
+            self.is_searching = true;
+        }
+    }
+
+    /// If the client has just looked for what was lost: something else may have
+    /// gone meanwhile, of which the server says nothing but what it said before.
+    /// So the client asks and looks again until it finds nothing.
+    fn end_search(&mut self) {
+        if self.opens.are_ill() || !self.is_complete {
+            return;
+        }
+        let was_searching = core::mem::take(&mut self.is_searching);
+        let has_found = self.opens.take_found();
+        if self.told.is_none() {
+            return;
+        }
+        if has_found {
+            (self.repeats_until, self.asks_again) = (0, true);
+            // Replies to older requests may be about what was found.
+            self.trusts_after = self.heard;
+        } else if was_searching {
             self.repeats_until = self.heard + self.lease;
         }
     }
