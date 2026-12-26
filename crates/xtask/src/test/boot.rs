@@ -14,13 +14,13 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, Kernels, PROXY_BENCH,
 };
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST,
-    EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST,
-    INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST,
-    NETWORK_TEST, NFS_TEST, NFS_WAITS, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST,
-    PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST, DAMAGE_TEST,
+    DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST,
+    GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST,
+    MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
+    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
+    VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
@@ -185,9 +185,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         {
             return super::crash::reset(boot, work_dir, log);
         }
-        BootKind::Image(_)
-            if boot.variant.alone == Some(NFS_TEST) && boot.variant.cable.is_none() =>
-        {
+        BootKind::Image(_) if boot.has_other_beside() && boot.variant.cable.is_none() => {
             return beside::run(boot, work_dir, log);
         }
         BootKind::Image(image) => {
@@ -1191,8 +1189,8 @@ impl Session {
         let limit = scaled(boot.time_limit());
         let kernels = Kernels::of(boot);
         let mut idle = scaled(image.idle_timeout());
-        if boot.variant.alone == Some(NFS_TEST) {
-            idle += NFS_WAITS;
+        if let Some(name) = boot.variant.alone.filter(|_| boot.has_other_beside()) {
+            idle += nfs_waits(name);
         }
         // A boot that a script has for itself never comes to the end of the
         // suite if the script ends in a reset.

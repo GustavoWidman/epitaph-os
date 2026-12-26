@@ -1382,18 +1382,25 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 5] = [
+pub(super) const OWN_BOOT: [&str; 6] = [
     NO_SCREEN,
     LAST_WORDS_TEST,
-    NFS_TEST,
+    NFS_TESTS[0],
+    NFS_TESTS[1],
     MAIL_RESETS[0],
     MAIL_RESETS[1],
 ];
 
-/// This test uses the files of a server, which is Linux on a machine beside.
-pub(super) const NFS_TEST: &str = "user::nfs_files";
-/// How much longer than others it may take, as the runner has it too.
-pub(super) const NFS_WAITS: Duration = Duration::from_secs(20);
+/// These tests use the files of a server, which is Linux on a machine beside.
+pub(super) const NFS_TESTS: [&str; 2] = ["user::nfs_away", "user::nfs_files"];
+
+/// How much longer than others such a test may take, as the runner has it too.
+pub(super) fn nfs_waits(name: &str) -> Duration {
+    Duration::from_secs(match name {
+        "user::nfs_away" => 150,
+        _ => 20,
+    })
+}
 
 /// The host resets the machine in the middle of these, and they go on after
 /// the next boot.
@@ -1649,9 +1656,16 @@ impl Boot<'_> {
             BootKind::Crash(crash) | BootKind::Replay(crash) => {
                 vec![crash.writer, crash.checker]
             }
-            _ if self.variant.alone == Some(NFS_TEST) => vec![self.kernel, Kernel::Linux],
+            _ if self.has_other_beside() => vec![self.kernel, Kernel::Linux],
             _ => vec![self.kernel],
         }
+    }
+
+    /// Whether there is another machine at the end of its cable.
+    pub(super) fn has_other_beside(&self) -> bool {
+        self.variant
+            .alone
+            .is_some_and(|name| NFS_TESTS.contains(&name))
     }
 
     /// Whether it reports tests that only the guest knows of. A script with

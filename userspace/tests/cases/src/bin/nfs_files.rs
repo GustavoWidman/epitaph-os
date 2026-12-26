@@ -14,13 +14,11 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{serve, serves, Beside, BELOW, CLIENT, SERVER};
+use cases::nfs_beside::{error, mount, serve, serves, try_mount, Beside, AT, BELOW, SERVER};
 use cases::raw::{call, Sys};
 use cases::sys;
 
-const AT: &str = "/tmp/nfs_files";
 const ENOENT: i32 = 2;
-const EIO: i32 = 5;
 const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
 const EROFS: i32 = 30;
@@ -70,31 +68,9 @@ fn main() {
     mount(&format!("/{BELOW}"), &version(2));
     assert_eq!(entries(Path::new(AT)), ["file"]);
     must(umount(AT, 0), "umount of another filesystem");
-    without_server(&mut beside);
     let known = must(fs::read_to_string("/proc/filesystems"), "filesystems");
     for kind in ["nodev\tnfs", "nodev\tnfs4"] {
         assert!(known.lines().any(|line| line == kind), "no {kind}");
-    }
-}
-
-fn try_mount(path: &str, options: &str, flags: u64) -> Result<u64, i32> {
-    let text = |text: &str| format!("{text}\0");
-    let (source, at, kind) = (text(&format!("{SERVER}:{path}")), text(AT), text("nfs4"));
-    let options = text(&format!("{options},addr={SERVER},clientaddr={CLIENT}"));
-    let place = |text: &String| text.as_ptr() as u64;
-    let args = [
-        place(&source),
-        place(&at),
-        place(&kind),
-        flags,
-        place(&options),
-    ];
-    call(Sys::mount, args)
-}
-
-fn mount(path: &str, options: &str) {
-    if let Err(err) = try_mount(path, options, MS_RDONLY) {
-        fail(format!("mount of {path} with {options}: {err}"));
     }
 }
 
@@ -125,13 +101,6 @@ fn shown(minor: u32) {
     must(call(Sys::statfs, args), "statfs");
     assert_eq!(room[0], MAGIC);
     assert!(room[2] >= room[3] && room[3] > 0, "{room:?}");
-}
-
-fn error<T>(result: io::Result<T>) -> i32 {
-    match result {
-        Ok(_) => 0,
-        Err(err) => err.raw_os_error().unwrap_or(-1),
-    }
 }
 
 fn names(beside: &mut Beside) {
@@ -449,43 +418,6 @@ fn restarted(beside: &mut Beside) {
     beside.order("start");
     let all = reader.join().unwrap_or_else(|_| fail("the reader failed"));
     same("after a restart", &all, &big);
-}
-
-/// Who waits for a server that is gone hears of it when the options or an
-/// administrator say so, and the mount goes away without the server.
-fn without_server(beside: &mut Beside) {
-    const MNT_FORCE: u64 = 1;
-    let look = |name: &str| error(fs::metadata(format!("{AT}/{name}")));
-    // Two seconds.
-    mount("/", "vers=4.2,soft,timeo=10,retrans=1");
-    assert_eq!(look("d/none"), ENOENT);
-    beside.order("stop");
-    let start = Instant::now();
-    thread::scope(|scope| {
-        for part in 0..3 {
-            scope.spawn(move || assert_eq!(look(&format!("d/none_{part}")), EIO));
-        }
-    });
-    let took = start.elapsed();
-    let least = Duration::from_millis(1500);
-    assert!(took > least && took < 20 * least, "failed after {took:?}");
-    must(umount(AT, 0), "umount without a server");
-    beside.order("start");
-
-    mount("/", "vers=4.2");
-    assert_eq!(look("d/none"), ENOENT);
-    beside.order("stop");
-    let waits = thread::spawn(move || look("d/another"));
-    thread::sleep(Duration::from_millis(500));
-    assert!(!waits.is_finished(), "an answer without a server");
-    // Who waits is in the mount at first.
-    let forced = umount(AT, MNT_FORCE);
-    let end = waits.join().unwrap_or_else(|_| fail("who waited failed"));
-    assert_ne!(end, 0, "an answer without a server");
-    if forced.is_err() {
-        must(umount(AT, MNT_FORCE), "umount -f");
-    }
-    beside.order("start");
 }
 
 fn read_only() {
