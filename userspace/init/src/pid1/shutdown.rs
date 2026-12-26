@@ -44,6 +44,7 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    log.free_console();
     let synced = sync(log, manager);
     // A forced shutdown may have skipped umount.target. Release any
     // remaining areas while their backing files are still reachable.
