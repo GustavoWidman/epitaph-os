@@ -213,7 +213,8 @@ remove it again.
   [docs/architecture.md](docs/architecture.md#leaks-of-the-cpu) lists the other leaks and what is guarded.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
   on disks whose logical sectors fit them. it refuses encryption and casefold, and mounts
-  filesystems with quota, `meta_bg` or verity read-only. xfs, btrfs, zfs and nfs aren't there.
+  filesystems with quota, `meta_bg` or verity read-only. xfs, btrfs and zfs aren't there.
+- **nfs is read-only.** it speaks 4.1 and 4.2 with `sec=sys`, and mounts nothing without `ro`.
 - **the firewall has no flowtables.** `nfnetlink_queue`, connection helpers (so active ftp) and all of
   `iptables-legacy` are missing too. [docs/architecture.md](docs/architecture.md#the-packet-filter) has
   the whole list.
