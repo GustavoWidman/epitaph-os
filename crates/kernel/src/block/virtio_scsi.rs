@@ -8,9 +8,10 @@
 //! command that never ends by resetting the device, which stops every
 //! command at once, and sending them again.
 
-use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use ::paged::Row;
 use scsi::{Addressing, Cdb, Outcome, Unmap};
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment as Buffer};
@@ -164,7 +165,7 @@ struct HwQueue {
     /// Commands by the head of their chain, and how many there are.
     in_flight: Vec<Option<Box<InFlight>>>,
     in_flight_count: usize,
-    waiting: VecDeque<Command>,
+    waiting: Row<Command>,
     /// Whether a unit had no room for a command: nothing is sent until
     /// another one ends or the watchdog looks.
     held: bool,
@@ -259,7 +260,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
                 queue,
                 in_flight: (0..size).map(|_| None).collect(),
                 in_flight_count: 0,
-                waiting: VecDeque::new(),
+                waiting: Row::new(),
                 held: false,
                 state: State::Live,
             }))
@@ -528,7 +529,9 @@ impl Host {
         {
             let mut queue = queues[percpu::this().id % queues.len()].lock();
             if queue.state != State::Dead {
-                queue.waiting.extend(commands);
+                for command in commands {
+                    queue.waiting.push_back(command);
+                }
                 return self.start(&mut queue);
             }
         }
@@ -575,7 +578,7 @@ impl Host {
         let Some(queue) = self.queues().get(index) else {
             return;
         };
-        let mut finished = Vec::new();
+        let mut finished = Row::new();
         {
             let mut queue = queue.lock();
             let queue = &mut *queue;
@@ -607,7 +610,7 @@ impl Host {
                         command.tries += 1;
                         queue.waiting.push_front(command);
                     } else {
-                        finished.push((command, answer));
+                        finished.push_back((command, answer));
                     }
                 }
                 if !queue.queue.ring.enable_interrupts() {
@@ -616,7 +619,7 @@ impl Host {
             }
             self.start(queue);
         }
-        for (command, answer) in finished {
+        while let Some((command, answer)) = finished.pop_front() {
             command.finish(answer);
         }
     }
@@ -629,7 +632,7 @@ impl Host {
         }
         // Once the device is reset it has given all memory back.
         let mut restarted = self.transport.negotiate(FEATURES).map(|_| ());
-        let mut failed = Vec::new();
+        let mut failed = Row::new();
         for (index, queue) in self.queues().iter().enumerate() {
             let fresh = match restarted {
                 Ok(()) => self.set_up_queue(index),
@@ -645,7 +648,7 @@ impl Host {
                 let late = expired(command.sent);
                 command.tries += u8::from(late);
                 match late && command.tries > RETRIES {
-                    true => failed.push(command),
+                    true => failed.push_back(command),
                     false => queue.waiting.push_front(command),
                 }
             }
@@ -657,7 +660,7 @@ impl Host {
                 Err(why) => restarted = Err(why),
             }
         }
-        for command in failed {
+        while let Some(command) = failed.pop_front() {
             command.finish(Answer {
                 outcome: Outcome::Failed,
                 residual: 0,
@@ -675,12 +678,14 @@ impl Host {
             Err(why) => {
                 log!(Critical, "Epitaph virtio-scsi is gone: {why}");
                 for queue in self.queues() {
-                    let failed = {
+                    let mut failed = {
                         let mut queue = queue.lock();
                         queue.state = State::Dead;
                         core::mem::take(&mut queue.waiting)
                     };
-                    failed.into_iter().for_each(|command| command.owner.fail());
+                    while let Some(command) = failed.pop_front() {
+                        command.owner.fail();
+                    }
                 }
             }
         }
