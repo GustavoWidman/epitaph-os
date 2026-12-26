@@ -405,10 +405,13 @@ impl Image {
     /// the small machine's runs out of memory in many ways, before each of
     /// which Linux reads the same pages from the disk over and over, for ten
     /// seconds and at times for minutes when it is emulated. One of NixOS
-    /// activates a home a dozen times, each with a call of nix after it.
+    /// activates a home a dozen times, each with a call of nix after it, and
+    /// one of the mixed system sets up many firewalls, each in several ways.
     pub(crate) fn test_deadline(self) -> Duration {
         match self {
-            Self::Store | Self::Nixos | Self::NixosSystemd => Duration::from_secs(20),
+            Self::Store | Self::Nixos | Self::NixosSystemd | Self::NixosMixed => {
+                Duration::from_secs(20)
+            }
             Self::Pressure | Self::Swap | Self::Firmware => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
             Self::Xfstests => XFSTESTS_DEADLINE,
