@@ -796,6 +796,55 @@ fn a_link_holds_a_program_beside_others() {
 }
 
 #[test]
+fn programs_go_on_under_another_kernel() {
+    let hook = Hook::Device;
+    let make_both = || {
+        let mut tree = tree();
+        let a = make(&mut tree, ROOT, "a");
+        let b = make(&mut tree, a, "b");
+        (tree, a, b)
+    };
+    let (mut tree, a, b) = make_both();
+    let [one, two, three] = [1, 2, 3].map(filter);
+    let attach = |tree: &mut Tree<Id>, id, filter: &Arc<Filter>| {
+        tree.attach_filter(id, hook, filter.clone(), None, Sharing::Several, 0)
+    };
+    for (id, filter) in [(a, &one), (a, &two), (b, &three)] {
+        attach(&mut tree, id, filter).unwrap();
+    }
+    tree.detach_filter(a, hook, Some(&one), 0).unwrap();
+    attach(&mut tree, a, &one).unwrap();
+    let (mut next, ..) = make_both();
+    for id in [a, b] {
+        let kept = tree.kept_filters(id, hook).unwrap();
+        let attached = tree.filters(id, hook).unwrap();
+        let numbers: Vec<u32> = attached.filters.iter().map(|filter| filter.id).collect();
+        assert!(kept.numbers().eq(numbers));
+        let (sharing, revision) = (attached.sharing, attached.revision);
+        assert_eq!((kept.sharing, kept.revision), (sharing, revision));
+        next.go_on_with_filters(id, hook, attached).unwrap();
+    }
+    let ids = |tree: &Tree<Id>| -> Vec<u32> {
+        let filters = tree.effective_filters(b, hook).into_iter();
+        filters.map(|filter| filter.id).collect()
+    };
+    assert_eq!(ids(&next), [3, 2, 1]);
+    for tree in [&mut tree, &mut next] {
+        let own = tree.filters(a, hook).unwrap();
+        assert_eq!((own.sharing, own.revision), (Sharing::Several, 5));
+        assert_eq!(attach(tree, a, &one), Err(Errno::EINVAL));
+        tree.detach_filter(a, hook, Some(&two), 5).unwrap();
+        assert_eq!(ids(tree), [3, 1]);
+    }
+
+    let unfit = tree.filters(a, hook).unwrap();
+    let unfit = next.go_on_with_filters(b, Hook::Ingress, unfit);
+    assert_eq!(unfit, Err(Errno::EINVAL));
+    tree.attach_link(a, hook, two, 7, 0).unwrap();
+    assert_eq!(tree.kept_filters(a, hook).unwrap_err(), Errno::EBUSY);
+}
+
+#[test]
 fn a_program_fits_the_hook_it_was_made_for() {
     use bpf::socket::Kind;
     let kinds = [
@@ -812,6 +861,8 @@ fn a_program_fits_the_hook_it_was_made_for() {
     let hooks: Vec<Hook> = hooks
         .chain([Hook::Ingress, Hook::Egress, Hook::Device])
         .collect();
+    assert_eq!(Hook::all().count(), hooks.len());
+    assert!(Hook::all().all(|hook| hooks.contains(&hook)));
     let allow = [[0xb7, 0, 0, 0, 1, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
     let allow = allow.map(bpf::device::Instruction::decode).to_vec();
     let mut tree = tree();
