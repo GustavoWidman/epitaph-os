@@ -7,8 +7,8 @@ use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Line, LogReader, Messages, Node, PollRequest, Requests, To,
-        TunOpening, TunQueue, UnixSocket, Written,
+        self, Fifo, GroupOpening, Line, LogReader, Master, Messages, Node, PollRequest, Requests,
+        To, TunOpening, TunQueue, UnixSocket, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -47,7 +47,7 @@ use crate::{
     sigio,
     signalfd::SignalFd,
     syscall::{aio::Poll, bpf},
-    terminal::{console, Terminal, TerminalFile},
+    terminal::{console, pty::MasterFile, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix,
 };
@@ -57,10 +57,13 @@ pub struct Terminals(Numbered<Arc<Terminal>>);
 
 impl Terminals {
     /// This kernel finds the lines out of the machine anew. The record has the
-    /// device number of each.
-    pub fn of(record: &Record) -> Made<Terminals> {
+    /// device number of each. Those with a master are `among` what came along.
+    pub fn of(record: &Record, among: &mut places::Arrived) -> Made<Terminals> {
         let line = |left: &parts::Terminal| {
-            let terminal = console::line(Dev::decode(left.device));
+            let terminal = match left.is_pseudo() {
+                true => among.take_terminal(left.number),
+                false => console::line(Dev::decode(left.device)),
+            };
             terminal.ok_or(wrong("a line that is not there"))
         };
         Numbered::of(&record.terminals, |left| left.number, line).map(Terminals)
@@ -74,6 +77,10 @@ impl Terminals {
     pub fn go_on(&self, record: &Record) -> Made<()> {
         for ((_, terminal), left) in self.0 .0.iter().zip(&record.terminals) {
             terminal.go_on_as(left).map_err(wrong)?;
+        }
+        for left in &record.pseudo_terminals {
+            let terminal = self.get(left.terminal)?;
+            terminal.go_on_with_master(left).map_err(wrong)?;
         }
         Ok(())
     }
@@ -324,6 +331,7 @@ impl Needs<'_> {
                 | To::BpfMap(_)
                 | To::Namespace(_) => None,
                 To::Line(line) => Some((file, &line.node)),
+                To::Master(master) => Some((file, &master.node)),
                 To::Fifo(fifo) => Some((file, &fifo.node)),
                 To::Tun(opening) => Some((file, &opening.node)),
             })
@@ -347,6 +355,10 @@ impl Needs<'_> {
         let flags = flags_of(left);
         let file = match to {
             To::Line(line) => self.on_line(line, flags, among),
+            To::Master(Master { node, terminal }) => {
+                let master = MasterFile::arrived(self.terminals.get(*terminal)?);
+                self.on_device(node, Arc::new(master), flags, among)
+            }
             To::Node(node) => match self.mapped.get(*number) {
                 Some(file) => Ok(file),
                 None => at_place(node, flags, self.credentials, among),
@@ -434,10 +446,23 @@ impl Needs<'_> {
             node,
             terminal,
             outlives_hangup,
+            is_hung_up,
         } = left;
-        let on_terminal = TerminalFile::arrived(self.terminals.get(*terminal)?, *outlives_hangup);
+        let terminal = self.terminals.get(*terminal)?;
+        let on_terminal = TerminalFile::arrived(terminal, *outlives_hangup, *is_hung_up);
+        self.on_device(node, Arc::new(on_terminal), flags, among)
+    }
+
+    /// An opening of the device at `node`, which goes through `ops`.
+    fn on_device(
+        &self,
+        node: &Node,
+        ops: Arc<dyn FileOps>,
+        flags: OpenFlags,
+        among: &mut places::Arrived,
+    ) -> Made<Arc<OpenFile>> {
         let opener = opener(node, self.credentials)?;
-        let (path, ops) = (among.path(&node.place)?, Arc::new(on_terminal));
+        let path = among.path(&node.place)?;
         opened(OpenFile::go_on(path, Some(ops), flags, opener, node))
     }
 

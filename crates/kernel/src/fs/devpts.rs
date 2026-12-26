@@ -15,6 +15,7 @@ use core::{
 };
 
 use abi::{Errno, WatchMask};
+use handover::parts::{self, Owned, PseudoTerminal};
 use vfs::{
     notify::{self, Happened},
     Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NameLock, NewNode, NodeKind, Path,
@@ -25,7 +26,10 @@ use super::{attributes::Attributes, vfs};
 use crate::{
     process,
     sync::IrqSpinLock,
-    terminal::{pty::PTMX, Terminal},
+    terminal::{
+        pty::{self, PTMX},
+        Terminal,
+    },
 };
 
 /// The most pseudo-terminals there are at once, in all instances:
@@ -41,6 +45,14 @@ const ROOT_INO: u64 = 1;
 const PTMX_INO: u64 = 2;
 /// The inode number of terminal 0.
 const FIRST_INO: u64 = 3;
+
+/// How many there may be in all when an instance makes another.
+fn most(has_reserve: bool) -> u32 {
+    match has_reserve {
+        true => MAX,
+        false => MAX - RESERVE,
+    }
+}
 
 /// How many pseudo-terminals there are.
 pub fn count() -> u32 {
@@ -110,54 +122,102 @@ impl DevPts {
     /// A new instance, for `mount` with `options`.
     pub fn new(dev: Dev, options: &[u8]) -> Result<Arc<DevPts>> {
         let mounts = process::current().thread().namespaces().mounts.clone();
-        let most = match Arc::ptr_eq(&mounts, vfs().mounts()) {
-            true => MAX,
-            false => MAX - RESERVE,
-        };
-        Self::with(dev, options, &process::cred(), most)
+        let most = most(Arc::ptr_eq(&mounts, vfs().mounts()));
+        let cred = process::cred();
+        let new = |mode| Attributes::new(mode, cred.fsuid, cred.fsgid);
+        let options = Options::parse(options, &cred)?;
+        Ok(Self::with(
+            dev,
+            options,
+            most,
+            new(0o755),
+            new(options.ptmx_mode),
+        ))
     }
 
-    /// The one that [`DevPts::why_not_left`] had nothing against, under the
-    /// next kernel.
-    pub fn arrived(dev: Dev, options: &[u8]) -> Result<Arc<DevPts>> {
-        Self::with(dev, options, &Cred::root(), MAX)
-    }
-
-    /// Why the next kernel cannot make it again from its options, if it cannot.
-    pub fn why_not_left(&self) -> Option<&'static str> {
-        if !self.numbers.lock().is_empty() {
-            return Some("devpts with terminals");
+    /// The one that the last kernel `left`, with those of `all` that it made.
+    /// Those join the `terminals`, by their numbers in the record.
+    pub fn arrived(
+        dev: Dev,
+        options: &[u8],
+        left: &parts::Devpts,
+        all: &[PseudoTerminal],
+        terminals: &mut BTreeMap<u32, Arc<Terminal>>,
+    ) -> Result<Arc<DevPts>> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let parts::Devpts {
+            filesystem,
+            root,
+            ptmx,
+            has_reserve,
+        } = left;
+        let instance = Self::with(
+            dev,
+            Options::parse(options, &Cred::root())?,
+            most(*has_reserve),
+            Attributes::arrived(root),
+            Attributes::arrived(ptmx),
+        );
+        for own in all.iter().filter(|own| own.filesystem == *filesystem) {
+            instance.numbers.lock().insert(own.index);
+            let terminal = pty::arrived(instance.taken(own.index));
+            if let Some(node) = &own.node {
+                instance.name(terminal.dev(), &terminal, Attributes::arrived(node));
+            }
+            terminals.insert(own.terminal, terminal);
         }
-        if self.most != MAX {
-            return Some("devpts of another mount namespace");
-        }
-        let ptmx_mode = self.options.lock().ptmx_mode;
-        let is_new = self.root.attributes.are_new(0o755, 0, 0)
-            && self.ptmx.attributes.are_new(ptmx_mode, 0, 0);
-        (!is_new).then_some("devpts with other owners or permissions")
+        Ok(instance)
     }
 
-    fn with(dev: Dev, options: &[u8], cred: &Cred, most: u32) -> Result<Arc<DevPts>> {
-        let options = Options::parse(options, cred)?;
-        Ok(Arc::new_cyclic(|this| DevPts {
+    /// What it has besides its options, for the next kernel. That has it as the
+    /// filesystem with this number.
+    pub fn recorded(&self, filesystem: u32) -> parts::Devpts {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let DevPts {
+            // The next kernel knows them by the filesystem.
+            dev: _,
+            options: _,
+            most: own_most,
+            root,
+            ptmx,
+            // Each has a place of its own in the record.
+            terminals: _,
+            numbers: _,
+        } = self;
+        parts::Devpts {
+            filesystem,
+            root: root.attributes.recorded(),
+            ptmx: ptmx.attributes.recorded(),
+            has_reserve: *own_most == most(true),
+        }
+    }
+
+    fn with(
+        dev: Dev,
+        options: Options,
+        most: u32,
+        root: Attributes,
+        ptmx: Attributes,
+    ) -> Arc<DevPts> {
+        Arc::new_cyclic(|this| DevPts {
             dev,
             options: IrqSpinLock::new(options),
             most,
             root: Arc::new(Root {
                 instance: this.clone(),
-                attributes: Attributes::new(0o755, cred.fsuid, cred.fsgid),
+                attributes: root,
             }),
             ptmx: Arc::new(Node {
                 ino: PTMX_INO,
                 rdev: PTMX,
-                attributes: Attributes::new(options.ptmx_mode, cred.fsuid, cred.fsgid),
+                attributes: ptmx,
                 terminal: Weak::new(),
                 instance: this.clone(),
                 forgotten: AtomicBool::new(false),
             }),
             terminals: IrqSpinLock::new(BTreeMap::new()),
             numbers: IrqSpinLock::new(BTreeSet::new()),
-        }))
+        })
     }
 
     /// The instance `path` is in.
@@ -185,11 +245,16 @@ impl DevPts {
             .filter(|_| COUNT.load(Ordering::Relaxed) < self.most)
             .ok_or(Errno::ENOSPC)?;
         numbers.insert(free);
+        Ok(self.taken(free))
+    }
+
+    /// `number`, which is among those that are taken.
+    fn taken(self: &Arc<Self>, number: u32) -> Number {
         COUNT.fetch_add(1, Ordering::Relaxed);
-        Ok(Number {
-            number: free,
+        Number {
+            number,
             instance: self.clone(),
-        })
+        }
     }
 
     /// Names `terminal`, whose device number holds its [`Number`], after
@@ -199,16 +264,20 @@ impl DevPts {
         let cred = process::cred();
         let uid = options.uid.unwrap_or(cred.fsuid);
         let gid = options.gid.unwrap_or(cred.fsgid);
+        self.name(dev, terminal, Attributes::new(options.mode, uid, gid));
+        self.tell(WatchMask::IN_CREATE, dev.minor);
+    }
+
+    fn name(self: &Arc<Self>, dev: Dev, terminal: &Arc<Terminal>, attributes: Attributes) {
         let node = Arc::new(Node {
             ino: FIRST_INO + u64::from(dev.minor),
             rdev: dev,
-            attributes: Attributes::new(options.mode, uid, gid),
+            attributes,
             terminal: Arc::downgrade(terminal),
             instance: Arc::downgrade(self),
             forgotten: AtomicBool::new(false),
         });
         self.terminals.lock().insert(dev.minor, node);
-        self.tell(WatchMask::IN_CREATE, dev.minor);
     }
 
     /// Tells the watches on the directory that terminal `number` came or
@@ -229,6 +298,17 @@ pub struct Number {
 impl Number {
     pub fn get(&self) -> u32 {
         self.number
+    }
+
+    pub fn instance(&self) -> &Arc<DevPts> {
+        &self.instance
+    }
+
+    /// The owner, permissions and times of the terminal's file, if it still has
+    /// its name.
+    pub fn recorded(&self) -> Option<Owned> {
+        let node = self.instance.terminals.lock().get(&self.number).cloned();
+        node.map(|node| node.attributes.recorded())
     }
 
     /// Takes the terminal's name away. The number stays taken.

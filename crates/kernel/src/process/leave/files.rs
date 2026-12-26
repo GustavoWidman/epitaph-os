@@ -7,8 +7,8 @@ use abi::Errno;
 use cred::Cred;
 use handover::{
     parts::{
-        self, Descriptor, Fifo, GroupOpening, Interests, Line, NamespaceFile, Node, To, TunOpening,
-        Unread,
+        self, Descriptor, Fifo, GroupOpening, Interests, Line, Master, NamespaceFile, Node, To,
+        TunOpening, Unread,
     },
     Record, Why,
 };
@@ -54,7 +54,7 @@ use crate::{
     sigio,
     signalfd::SignalFd,
     syscall::bpf,
-    terminal::{job, Terminal, TerminalFile},
+    terminal::{job, pty::MasterFile, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix::{
         self,
@@ -126,9 +126,13 @@ impl Behind {
             let on_terminal = file.ops_as::<TerminalFile>()?;
             Some(on_terminal.terminal().clone())
         });
+        let of_masters = all().filter_map(|file| {
+            let master = file.ops_as::<MasterFile>()?;
+            Some(master.terminal().clone())
+        });
         let of_processes = processes.iter().filter_map(|process| job::of(process));
         Ok(Self {
-            terminals: Shared::of(on_terminals.chain(of_processes))?,
+            terminals: Shared::of(on_terminals.chain(of_masters).chain(of_processes))?,
             pipes: Shared::of(all().filter_map(|file| pipe::record::behind(file)))?,
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
@@ -154,9 +158,15 @@ impl Behind {
     ) -> Result<(), Errno> {
         for (number, terminal) in self.terminals.all() {
             let recorded = terminal.recorded(number);
-            let recorded =
-                recorded.ok_or_else(|| refused(&"a terminal that is no serial line"))??;
+            let recorded = recorded.ok_or_else(|| refused(&"a virtual terminal"))??;
             push(&mut record.terminals, recorded)?;
+            let Some(own) = terminal.number() else {
+                continue;
+            };
+            let filesystem = places.number_of_terminals(own.instance())?;
+            if let Some(recorded) = terminal.recorded_with_master(number, filesystem) {
+                push(&mut record.pseudo_terminals, recorded?)?;
+            }
         }
         let mut ends = list_of(self.pipes.len())?;
         ends.resize(self.pipes.len(), Ends::default());
@@ -351,6 +361,12 @@ impl Numbers<'_> {
                 node: self.node(file, place(places)?)?,
                 terminal: self.behind.terminals.number_of(on_terminal.terminal())?,
                 outlives_hangup: on_terminal.outlives_hangup(),
+                is_hung_up: on_terminal.hung_up(),
+            })
+        } else if let Some(master) = file.ops_as::<MasterFile>() {
+            To::Master(Master {
+                node: self.node(file, place(places)?)?,
+                terminal: self.behind.terminals.number_of(master.terminal())?,
             })
         } else if let Some(tun) = file.ops_as::<TunFile>() {
             To::Tun(TunOpening {

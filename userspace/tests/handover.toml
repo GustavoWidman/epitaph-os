@@ -15,7 +15,6 @@ refused = [
     # A message queue.
     "leads to a file in /",
     "leads to /dev/fuse",
-    "leads to /dev/ptmx",
     "leads to anon_inode:[fanotify]",
     "leads to anon_inode:bpf_link",
     "leads to anon_inode:[fscontext]",
@@ -28,8 +27,7 @@ refused = [
     "leads to pid:[N]",
     "leads to time:[N]",
     "was opened by somebody that the next kernel does not know",
-    "is of a terminal that hung up",
-    "is on a terminal that is no serial line",
+    "is on a virtual terminal",
 
     # Sockets.
     "leads to a socket of another network namespace",
@@ -66,7 +64,7 @@ refused = [
     "it chose how its CPU speculates",
     "a supervisor answers for its calls",
     "Landlock confines it",
-    "its terminal is not a serial line",
+    "its terminal is a virtual one",
     "its cgroup namespace is a new one",
     "its ipc namespace is a new one",
     "its net namespace is a new one",
@@ -77,7 +75,6 @@ refused = [
 
     # What the machine has.
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
-    "a mount of type devpts, is devpts with terminals",
     "a mount of type fuse, is a filesystem that the next kernel cannot make again",
     "a mount of type mqueue, is message queues",
     "a mount of type nfs4, is a filesystem that the next kernel cannot make again",

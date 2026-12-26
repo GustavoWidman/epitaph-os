@@ -5,17 +5,17 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, CallFilter,
-        CallLimits, Clock, Credentials, Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd,
-        File, Frames, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard,
-        Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Key, Keyrings, Lease,
-        Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem,
-        MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Namespace,
-        Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object, Owner,
-        PacketFilter, PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, RawSocket,
-        Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space,
-        TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, Waiting, Watches, X86Registers, READS,
+        CallLimits, Clock, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, Epoll,
+        EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups,
+        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Key,
+        Keyrings, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile,
+        Namespace, Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object, Owner,
+        PacketFilter, PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, PseudoTerminal,
+        RawSocket, Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting,
+        SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
+        TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
+        UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -62,6 +62,7 @@ pub struct Record {
     pub runs: Vec<Runs>,
     pub payers: Vec<Payers>,
     pub terminals: Vec<Terminal>,
+    pub pseudo_terminals: Vec<PseudoTerminal>,
     pub pipes: Vec<Pipe>,
     pub eventfds: Vec<EventFd>,
     pub timerfds: Vec<TimerFd>,
@@ -109,6 +110,7 @@ pub struct Record {
     pub log_readers: Vec<LogReader>,
     pub variable_files: Vec<VariableFile>,
     pub group_openings: Vec<GroupOpening>,
+    pub devpts: Vec<Devpts>,
     pub processes: Vec<Process>,
     pub call_filters: Vec<CallFilter>,
     pub limits: Vec<CallLimits>,
@@ -190,6 +192,7 @@ impl Record {
             runs: Vec::new(),
             payers: Vec::new(),
             terminals: Vec::new(),
+            pseudo_terminals: Vec::new(),
             pipes: Vec::new(),
             eventfds: Vec::new(),
             timerfds: Vec::new(),
@@ -229,6 +232,7 @@ impl Record {
             log_readers: Vec::new(),
             variable_files: Vec::new(),
             group_openings: Vec::new(),
+            devpts: Vec::new(),
             processes: Vec::new(),
             call_filters: Vec::new(),
             limits: Vec::new(),
@@ -308,6 +312,7 @@ impl Record {
         all(taker, &self.runs)?;
         all(taker, &self.payers)?;
         all(taker, &self.terminals)?;
+        all(taker, &self.pseudo_terminals)?;
         all(taker, &self.pipes)?;
         all(taker, &self.eventfds)?;
         all(taker, &self.timerfds)?;
@@ -340,6 +345,7 @@ impl Record {
         all(taker, &self.log_readers)?;
         all(taker, &self.variable_files)?;
         all(taker, &self.group_openings)?;
+        all(taker, &self.devpts)?;
         all(taker, &self.processes)?;
         all(taker, &self.call_filters)?;
         all(taker, &self.limits)?;
@@ -508,6 +514,7 @@ pub(crate) struct Parts {
     runs: Vec<Runs>,
     payers: Vec<Payers>,
     terminals: Vec<Terminal>,
+    pseudo_terminals: Vec<PseudoTerminal>,
     pipes: Vec<Pipe>,
     eventfds: Vec<EventFd>,
     timerfds: Vec<TimerFd>,
@@ -547,6 +554,7 @@ pub(crate) struct Parts {
     log_readers: Vec<LogReader>,
     variable_files: Vec<VariableFile>,
     group_openings: Vec<GroupOpening>,
+    devpts: Vec<Devpts>,
     processes: Vec<Process>,
     call_filters: Vec<CallFilter>,
     limits: Vec<CallLimits>,
@@ -603,6 +611,7 @@ impl Parts {
             Runs::KIND => push(&mut self.runs, found),
             Payers::KIND => push(&mut self.payers, found),
             Terminal::KIND => push(&mut self.terminals, found),
+            PseudoTerminal::KIND => push(&mut self.pseudo_terminals, found),
             Pipe::KIND => push(&mut self.pipes, found),
             EventFd::KIND => push(&mut self.eventfds, found),
             TimerFd::KIND => push(&mut self.timerfds, found),
@@ -642,6 +651,7 @@ impl Parts {
             LogReader::KIND => push(&mut self.log_readers, found),
             VariableFile::KIND => push(&mut self.variable_files, found),
             GroupOpening::KIND => push(&mut self.group_openings, found),
+            Devpts::KIND => push(&mut self.devpts, found),
             Process::KIND => push(&mut self.processes, found),
             CallFilter::KIND => push(&mut self.call_filters, found),
             CallLimits::KIND => push(&mut self.limits, found),
@@ -717,6 +727,7 @@ impl Parts {
             runs: self.runs,
             payers: self.payers,
             terminals: self.terminals,
+            pseudo_terminals: self.pseudo_terminals,
             pipes: self.pipes,
             eventfds: self.eventfds,
             timerfds: self.timerfds,
@@ -756,6 +767,7 @@ impl Parts {
             log_readers: self.log_readers,
             variable_files: self.variable_files,
             group_openings: self.group_openings,
+            devpts: self.devpts,
             processes: self.processes,
             call_filters: self.call_filters,
             limits: self.limits,

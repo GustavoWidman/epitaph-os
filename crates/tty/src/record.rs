@@ -4,14 +4,14 @@ use alloc::vec::Vec;
 
 use abi::{Errno, LocalFlags, Pod, Termios, Termios2, Winsize};
 use handover::{
-    parts::{Lines, Terminal, Typed},
+    parts::{Lines, PseudoTerminal, Terminal, Typed},
     Bytes,
 };
 
 use crate::{
     input::{self, Input, CAPACITY},
     termios::{speeds, Modes},
-    Tty,
+    Tty, OUTPUT_LIMIT,
 };
 
 impl Tty {
@@ -29,10 +29,10 @@ impl Tty {
             speeds: [c_ispeed, c_ospeed],
             stopped,
             stopped_by_call,
-            // What the line has not sent when this kernel stops is lost.
+            // What the line has not sent when this kernel stops is lost, and
+            // `recorded_for_master` has what a master is yet to read.
             output: _,
             line: _,
-            // Only a pseudo-terminal has it.
             packet: _,
         } = self;
         let Winsize {
@@ -93,6 +93,35 @@ impl Tty {
         self.foreground = (*foreground != 0).then_some(*foreground);
         self.stopped = *is_stopped;
         self.stopped_by_call = *is_stopped_by_call;
+        Ok(())
+    }
+
+    /// What the master of a pseudo-terminal has yet to read. The rest of the
+    /// record is the kernel's. `ENOMEM` without memory for it.
+    pub fn recorded_for_master(&self) -> Result<PseudoTerminal, Errno> {
+        Ok(PseudoTerminal {
+            terminal: 0,
+            filesystem: 0,
+            index: 0,
+            node: None,
+            is_locked: false,
+            has_packets: false,
+            news: self.packet,
+            is_left: false,
+            output: copied(self.output.queue.as_slices().into())?,
+            column: self.output.column as u32,
+        })
+    }
+
+    /// Has the master read what is in `left`. Says what is wrong with one that
+    /// no kernel records, and changes nothing then.
+    pub fn go_on_for_master(&mut self, left: &PseudoTerminal) -> Result<(), &'static str> {
+        if left.output.0.len() > OUTPUT_LIMIT {
+            return Err("more output than there is room for");
+        }
+        self.packet = left.news;
+        self.output.queue = left.output.0.iter().copied().collect();
+        self.output.column = left.column as usize;
         Ok(())
     }
 }

@@ -49,7 +49,7 @@ fn what_is_named_is_there() {
             let To::Line(line) = &mut record.files[0].to else {
                 unreachable!()
             };
-            line.terminal = 2;
+            line.terminal = 4;
         }),
         ("file: no such pipe", |record| {
             record.files[1].to = To::Pipe(End {
@@ -120,7 +120,7 @@ fn what_is_named_is_there() {
             record.processes[0].space = 3
         }),
         ("process: no such terminal", |record| {
-            record.processes[0].terminal = 2
+            record.processes[0].terminal = 4
         }),
         ("process: no such process", |record| {
             record.processes[0].parent = 7
@@ -202,7 +202,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 38] = [
+    let of_a_program: [fn(&mut Record); 40] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -241,6 +241,8 @@ fn files_go_on_without_a_program() {
         |record| record.bpf_programs = sample::x86().bpf_programs,
         |record| record.group_programs = sample::x86().group_programs,
         |record| record.socket_filters = sample::x86().socket_filters,
+        |record| record.terminals = sample::x86().terminals,
+        |record| record.pseudo_terminals = sample::x86().pseudo_terminals,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -655,6 +657,8 @@ fn epolls_may_be_in_one_another_so_deep() {
             let of_pipes = Holder::pipe(0).kind;
             record.waiting.retain(|at| at.holder.kind == of_pipes);
             record.unread.clear();
+            record.terminals.truncate(1);
+            record.pseudo_terminals.clear();
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
             record.packet_filter.clear();
@@ -2852,4 +2856,133 @@ fn nest(record: &mut Record, count: u32) {
         ..model.clone()
     });
     record.user_namespaces = nested.collect();
+}
+
+#[test]
+fn a_pseudo_terminal_has_both_its_ends() {
+    let cases: [(&str, Damage); 24] = [
+        ("kernel filesystem: a devpts without its state", |record| {
+            record.devpts.clear()
+        }),
+        ("devpts: numbers out of order", |record| {
+            record.devpts.push(record.devpts[0].clone())
+        }),
+        ("devpts: no such filesystem", |record| {
+            let another = Devpts {
+                filesystem: 9,
+                ..record.devpts[0].clone()
+            };
+            record.devpts.push(another);
+        }),
+        ("devpts: no such filesystem", |record| {
+            let another = Devpts {
+                filesystem: 3,
+                ..record.devpts[0].clone()
+            };
+            record.devpts.insert(0, another);
+        }),
+        ("devpts: no such permissions", |record| {
+            record.devpts[0].root.mode = 0o40_755
+        }),
+        ("devpts: a time past its second", |record| {
+            record.devpts[0].ptmx.changed.nanos = 1_000_000_000
+        }),
+        ("terminal: a pseudo-terminal without its state", |record| {
+            record.pseudo_terminals.truncate(1)
+        }),
+        ("pseudo-terminal: numbers out of order", |record| {
+            record.pseudo_terminals.swap(0, 1)
+        }),
+        ("pseudo-terminal: no such terminal", |record| {
+            let another = PseudoTerminal {
+                terminal: 4,
+                ..record.pseudo_terminals[1].clone()
+            };
+            record.pseudo_terminals.push(another);
+        }),
+        ("pseudo-terminal: the number of another device", |record| {
+            record.pseudo_terminals[0].index = 3
+        }),
+        ("pseudo-terminal: the number of another device", |record| {
+            record.terminals[2].device = 0x501
+        }),
+        ("pseudo-terminal: a number that no devpts gives", |record| {
+            let own = &mut record.pseudo_terminals[0];
+            own.index = 1 << 20;
+            record.terminals[1].device = PseudoTerminal::device(own.index);
+        }),
+        ("pseudo-terminal: no such filesystem", |record| {
+            record.pseudo_terminals[0].filesystem = 3
+        }),
+        ("pseudo-terminal: no such news", |record| {
+            record.pseudo_terminals[0].news = 0x80
+        }),
+        ("pseudo-terminal: no such permissions", |record| {
+            let node = record.pseudo_terminals[0].node.as_mut();
+            node.unwrap().mode = 0o20_620;
+        }),
+        ("pseudo-terminal: a number that is there twice", |record| {
+            record.pseudo_terminals[0].index = 0;
+            record.terminals[1].device = record.terminals[2].device;
+        }),
+        ("file: no such pseudo-terminal", |record| {
+            master(record).terminal = 1
+        }),
+        ("file: no such file", |record| {
+            master(record).node.place.file = 99
+        }),
+        ("pseudo-terminal: one without a master", |record| {
+            master(record).terminal = 3
+        }),
+        ("pseudo-terminal: more masters than it has", |record| {
+            let number = record.files.last().unwrap().number + 1;
+            let to = To::Master(master(record).clone());
+            record.files.push(File {
+                number,
+                flags: 0,
+                notice: None,
+                to,
+            });
+        }),
+        ("pseudo-terminal: one without a master", |record| {
+            let node = record.pseudo_terminals[0].node.clone();
+            record.pseudo_terminals[1].node = node;
+        }),
+        ("file: a file of a terminal that everybody left", |record| {
+            record.pseudo_terminals[0].is_left = true
+        }),
+        ("file: a file that goes on without a master", |record| {
+            line(record, 3).is_hung_up = false
+        }),
+        ("file: a hangup of a file that outlives them", |record| {
+            line(record, 3).outlives_hangup = true
+        }),
+    ];
+    for (why, change) in cases {
+        assert_eq!(after(change), why);
+    }
+    // One of a serial line may have heard of a hangup too.
+    let mut record = sample::x86();
+    line(&mut record, 1).is_hung_up = true;
+    line(&mut record, 1).outlives_hangup = false;
+    assert_eq!(sample::check(&record), Ok(()));
+}
+
+fn master(record: &mut Record) -> &mut Master {
+    let mut files = record.files.iter_mut();
+    let found = files.find_map(|file| match &mut file.to {
+        To::Master(master) => Some(master),
+        _ => None,
+    });
+    found.unwrap()
+}
+
+/// The first file of the terminal with this number.
+fn line(record: &mut Record, terminal: u32) -> &mut Line {
+    let mut files = record.files.iter_mut();
+    let found = files.find_map(|file| match &mut file.to {
+        To::Line(line) if line.terminal == terminal => Some(line),
+        _ => None,
+    });
+    found.unwrap()
 }

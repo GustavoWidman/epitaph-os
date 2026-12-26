@@ -1,11 +1,11 @@
 //! What a terminal leaves to the next kernel, and how that goes on with it.
 
-use abi::{Flow, LocalFlags, Winsize};
+use abi::{ControlChar, Flow, FlushQueue, LocalFlags, PacketStatus, Winsize};
 use handover::{
     parts::{Lines, Typed},
     Bytes,
 };
-use tty::{Read, Tty};
+use tty::{Read, Tty, OUTPUT_LIMIT};
 
 const CTRL_D: u8 = 0x04;
 const CTRL_V: u8 = 0x16;
@@ -138,4 +138,43 @@ fn takes_no_input_that_no_kernel_records() {
         assert!(tty.go_on_as(&left).is_err());
         assert_eq!(tty.recorded(), Tty::serial().recorded());
     }
+}
+
+#[test]
+fn a_master_reads_on() {
+    let mut tty = Tty::pseudo();
+    assert_eq!(tty.write(b"some\tthing"), 10);
+    assert_eq!(tty.transmit(&mut [0; 3]), 3);
+    tty.flush(FlushQueue::TCIFLUSH).unwrap();
+    type_keys(&mut tty, b"\tx");
+    let (left, for_master) = (tty.recorded().unwrap(), tty.recorded_for_master().unwrap());
+    assert_eq!(for_master.output, Bytes(b"e\tthing\tx".to_vec()));
+    let mut new = Tty::pseudo();
+    new.go_on_as(&left).unwrap();
+    new.go_on_for_master(&for_master).unwrap();
+    assert_eq!(new.recorded_for_master().unwrap(), for_master);
+    // The tab goes back to where it began.
+    for tty in [&mut tty, &mut new] {
+        let mut out = [0; 64];
+        assert_eq!(tty.transmit(&mut out), 9);
+        assert_eq!(tty.take_packet_status(), PacketStatus::TIOCPKT_FLUSHREAD.0);
+        assert!(!tty.has_packet_status());
+        let erase = tty.termios().c_cc[ControlChar::VERASE.0];
+        type_keys(tty, &[erase, erase]);
+        let len = tty.transmit(&mut out);
+        assert_eq!(out[..len], *b"\x08 \x08\x08\x08\x08");
+    }
+}
+
+#[test]
+fn takes_no_output_that_no_kernel_records() {
+    let mut left = Tty::pseudo().recorded_for_master().unwrap();
+    let mut tty = Tty::pseudo();
+    left.output = Bytes(vec![b'a'; OUTPUT_LIMIT]);
+    assert_eq!(tty.go_on_for_master(&left), Ok(()));
+    left.output.0.push(b'a');
+    left.news = 1;
+    assert!(tty.go_on_for_master(&left).is_err());
+    assert_eq!(tty.pending_output(), OUTPUT_LIMIT);
+    assert!(!tty.has_packet_status());
 }

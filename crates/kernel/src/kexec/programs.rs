@@ -61,6 +61,9 @@ const COSTS: Costs = Costs {
     locked: 2048,
     lock: 96,
     object: 512,
+    terminal: 2048,
+    // Its place in a list, which may be twice as long, and the shortest block.
+    line: 96,
     // Itself, who waits for it, and its place at a port, whose list may be
     // twice as long.
     socket: 2560,

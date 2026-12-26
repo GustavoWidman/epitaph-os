@@ -4,13 +4,18 @@
 //! in the record. A filesystem whose files the kernel makes itself is made
 //! anew, and has its device number and its options from the last one.
 
-use alloc::{collections::BTreeSet, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
 use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
 use cred::record;
 use handover::{
-    parts::{self, KernelFilesystem, Place, CONTROL_GROUPS, INITIAL, VARIABLES},
+    parts::{self, Devpts, KernelFilesystem, Place, CONTROL_GROUPS, INITIAL, VARIABLES},
     Error, Record, Why,
 };
 use vfs::{
@@ -44,6 +49,7 @@ use crate::{
     namespace::{CgroupNs, Net},
     procfs::ProcFs,
     sysfs::SysFs,
+    terminal::Terminal,
 };
 
 /// How the next kernel has a filesystem again.
@@ -78,15 +84,13 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         (!proc.is_of_host()).then_some("a procfs of another pid namespace")
     } else if let Some(sys) = any.downcast_ref::<SysFs>() {
         (!sys.is_of_host()).then_some("a sysfs of another network namespace")
-    } else if let Some(terminals) = any.downcast_ref::<DevPts>() {
-        terminals.why_not_left()
     } else if let Some(autofs) = any.downcast_ref::<Autofs>() {
         autofs.why_not_left()
     } else {
         match filesystem.name() {
             // There are no files in the last unless something in the way is
             // mounted.
-            NOTHING | "efivarfs" | "fusectl" => None,
+            NOTHING | "devpts" | "efivarfs" | "fusectl" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
             "mqueue" => mqueue::why_not_left(&**filesystem),
@@ -103,6 +107,8 @@ pub struct Filesystems {
     memory_at: ByDevice,
     made: Vec<KernelFilesystem>,
     made_at: ByDevice,
+    /// Those of `made` that have the names of terminals.
+    terminals: Vec<Devpts>,
     /// The numbers rise, those of disks come first.
     last: u32,
 }
@@ -147,6 +153,7 @@ impl Filesystems {
             memory_at: ByDevice::default(),
             made: Vec::new(),
             made_at: ByDevice::default(),
+            terminals: Vec::new(),
             last: parts.last().map_or(0, |last| last.number),
         };
         if let Some(devices) = DEVFS.get() {
@@ -222,6 +229,9 @@ impl Filesystems {
         self.last += 1;
         part.number = self.last;
         push(&mut self.made, part)?;
+        if let Some(terminals) = any.downcast_ref::<DevPts>() {
+            push(&mut self.terminals, terminals.recorded(self.last))?;
+        }
         Ok(self.last)
     }
 
@@ -234,6 +244,7 @@ impl Filesystems {
         kept: &mut Kept,
     ) -> Result<(), Errno> {
         record.kernel_filesystems = self.made;
+        record.devpts = self.terminals;
         let variables = record.kernel_filesystems.iter();
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
@@ -270,6 +281,15 @@ impl<'a> Places<'a> {
     /// next kernel.
     pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
         self.0.number_of(filesystem)
+    }
+
+    /// The number of the devpts `terminals`, which may be mounted nowhere any
+    /// more.
+    pub fn number_of_terminals(&mut self, terminals: &Arc<DevPts>) -> Result<u32, Errno> {
+        let filesystem: Arc<dyn FileSystem> = terminals.clone();
+        let known = self.0.known(&filesystem);
+        let known = known.map_err(|why| refused(&format_args!("a devpts: {why}")))?;
+        Ok(known.number)
     }
 
     /// Puts all into `record`, with the user namespaces of mounts among
@@ -324,6 +344,8 @@ pub struct Arrived {
     pub(super) in_memory: memory::Arrived,
     /// The numbers rise.
     made: Vec<(u32, Arc<dyn FileSystem>)>,
+    /// Those with a master, by their numbers, until who has them open does.
+    terminals: BTreeMap<u32, Arc<Terminal>>,
     tree: Option<places::Arrived>,
     users: Arc<record::Arrived>,
 }
@@ -339,6 +361,7 @@ impl Arrived {
             on_disks,
             in_memory,
             made: Vec::new(),
+            terminals: BTreeMap::new(),
             tree: None,
             users: Arc::new(users),
         }
@@ -353,7 +376,7 @@ impl Arrived {
     /// itself for them. Those are not in the record any more then.
     pub fn mount(&mut self, record: &mut Record) -> Result<(), Error> {
         for part in mem::take(&mut record.kernel_filesystems) {
-            let made = make(&part, record).map_err(|why| Error {
+            let made = make(&part, record, &mut self.terminals).map_err(|why| Error {
                 part: "kernel filesystem",
                 why,
             })?;
@@ -411,6 +434,11 @@ impl Arrived {
             .zip(self.namespace())
             .ok_or(Why::Value("no such filesystem"))?;
         autofs.go_on(daemon, file(daemon.file)?, mounts)
+    }
+
+    /// The pseudo-terminal with this number in the record, once.
+    pub fn take_terminal(&mut self, number: u32) -> Option<Arc<Terminal>> {
+        self.terminals.remove(&number)
     }
 
     /// The id of the mount of files without a name, if somebody has one.
@@ -471,8 +499,14 @@ impl Files for Arrived {
     }
 }
 
-/// The filesystem `part` of `record` as the last kernel had it.
-fn make(part: &KernelFilesystem, record: &Record) -> Result<Arc<dyn FileSystem>, Why> {
+/// The filesystem `part` of `record` as the last kernel had it. Those of its
+/// files that are `terminals` are there with it, as something may be mounted on
+/// one.
+fn make(
+    part: &KernelFilesystem,
+    record: &Record,
+    terminals: &mut BTreeMap<u32, Arc<Terminal>>,
+) -> Result<Arc<dyn FileSystem>, Why> {
     let KernelFilesystem {
         number,
         kind,
@@ -485,7 +519,13 @@ fn make(part: &KernelFilesystem, record: &Record) -> Result<Arc<dyn FileSystem>,
         NOTHING => Ok(nothing()),
         "proc" => ProcFs::arrived(options, dev).map(|made| made as _),
         "sysfs" => Ok(SysFs::new(&Net::INITIAL)),
-        "devpts" => DevPts::arrived(dev, options).map(|made| made as _),
+        "devpts" => {
+            let mut all = record.devpts.iter();
+            let left = all.find(|own| own.filesystem == *number);
+            let left = left.ok_or(Why::Value("a devpts without its state"))?;
+            let all = &record.pseudo_terminals;
+            DevPts::arrived(dev, options, left, all, terminals).map(|made| made as _)
+        }
         cgroup::files::NAME => cgroup::files::filesystem(|| dev, options, &CgroupNs::initial()),
         "autofs" => Autofs::arrived(dev, options, *number, record).map(|made| made as _),
         "configfs" | "debugfs" | "tracefs" => pseudo::arrived(kind, options, dev),

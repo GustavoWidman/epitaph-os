@@ -332,7 +332,7 @@ pub fn all(
         |_| Ok(Arc::new(FsContext::new(vfs.root()))),
     )
     .map_err(of("places"))?;
-    let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
+    let terminals = files::Terminals::of(record, among).map_err(of("terminal"))?;
     limits::count_most_threads();
     table::init();
     let processes = processes(

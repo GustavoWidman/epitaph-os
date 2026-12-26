@@ -168,7 +168,7 @@ impl Terminal {
     }
 
     /// It in the form that the next kernel reads, with the number `number`.
-    /// `None` for one that is no line out of the machine.
+    /// `None` for a virtual one.
     pub fn recorded(&self, number: u32) -> Option<Result<handover::parts::Terminal, Errno>> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Terminal {
@@ -177,20 +177,21 @@ impl Terminal {
             state,
             // Who waits there, which is nobody.
             side: _,
-            // The survey found no file from before the last one.
+            // Each file says whether it is from before the last one.
             hangups: _,
         } = self;
         match line {
-            Line::Serial | Line::Host(_) => {}
-            Line::Virtual | Line::Pty(_) => return None,
+            Line::Serial | Line::Host(_) | Line::Pty(_) => {}
+            Line::Virtual => return None,
         }
         let state = state.lock();
         let State {
             tty,
             session,
             exclusive,
-            // Such a line has neither.
+            // Only a virtual one has it.
             screen: _,
+            // `recorded_with_master` has them.
             ends: _,
         } = &*state;
         Some(tty.recorded().map(|tty| handover::parts::Terminal {
@@ -218,12 +219,9 @@ impl Terminal {
         self.dev
     }
 
-    /// Whether it is a line out of the machine, and no screen or pty.
-    pub fn is_on_line(&self) -> bool {
-        match self.line {
-            Line::Serial | Line::Host(_) => true,
-            Line::Virtual | Line::Pty(_) => false,
-        }
+    /// Whether it has a screen and a keyboard, and no line or master.
+    pub fn is_virtual(&self) -> bool {
+        matches!(self.line, Line::Virtual)
     }
 
     fn master(&self) -> Option<&Master> {
@@ -502,10 +500,16 @@ impl TerminalFile {
         })
     }
 
-    /// One that a program had open under the last kernel.
-    pub fn arrived(terminal: Arc<Terminal>, outlives_hangup: bool) -> TerminalFile {
+    /// One that a program had open under the last kernel, on which the terminal
+    /// `is_hung_up` or not.
+    pub fn arrived(
+        terminal: Arc<Terminal>,
+        outlives_hangup: bool,
+        is_hung_up: bool,
+    ) -> TerminalFile {
         terminal.state.lock().ends.opened();
         let hangups = terminal.hangups.load(Ordering::Acquire);
+        let hangups = hangups.wrapping_sub(is_hung_up.into());
         TerminalFile {
             hangups: (!outlives_hangup).then_some(hangups),
             terminal,
