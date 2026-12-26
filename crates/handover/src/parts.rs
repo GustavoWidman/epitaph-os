@@ -85,6 +85,7 @@ sections! {
     48 Autofs "autofs" version 1,
     49 AutofsFiles "files of an autofs" version 1,
     51 LogReader "reader of the log" version 1,
+    52 VariableFile "file of a firmware variable" version 1,
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,

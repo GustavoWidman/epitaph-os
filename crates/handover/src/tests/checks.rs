@@ -1587,6 +1587,44 @@ fn text_is_of_a_file_that_somebody_reads() {
 }
 
 #[test]
+fn a_firmware_variable_is_in_its_filesystem() {
+    let cases: [(&str, Damage); 6] = [
+        (
+            "file of a firmware variable: no such filesystem",
+            |record| record.variable_files[0].filesystem = 8,
+        ),
+        (
+            "file of a firmware variable: no such filesystem",
+            |record| record.variable_files[0].filesystem = 3,
+        ),
+        (
+            "file of a firmware variable: no such permissions",
+            |record| record.variable_files[0].mode = 0o10_000,
+        ),
+        (
+            "file of a firmware variable: a directory that nobody may change",
+            |record| record.variable_files[0].name.0.clear(),
+        ),
+        (
+            "file of a firmware variable: files out of order",
+            |record| {
+                let one = record.variable_files[0].clone();
+                record.variable_files.push(one);
+            },
+        ),
+        ("fits", |record| {
+            let mut directory = record.variable_files[0].clone();
+            directory.name.0.clear();
+            directory.is_immutable = false;
+            record.variable_files.insert(0, directory);
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+#[test]
 fn readers_of_the_log_are_where_it_was() {
     fn log(record: &mut Record) -> &mut Log {
         record.log.as_mut().expect("the log of the sample")
