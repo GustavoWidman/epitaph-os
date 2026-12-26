@@ -499,6 +499,12 @@ pub fn kept() -> usize {
     FRAMES.lock().low
 }
 
+/// How many free pages the machine keeps from programs, and more than from any
+/// other [`Purpose`].
+pub fn kept_from_programs() -> usize {
+    FRAMES.lock().kept_from(Purpose::Program)
+}
+
 /// How many more pages would have to be free for the machine not to be
 /// short of memory.
 pub fn shortage() -> usize {
@@ -860,16 +866,20 @@ pub fn stats() -> MemoryStats {
 }
 
 impl FreeLists {
-    /// Whether `pages` may go to `purpose`.
-    fn serves(&self, purpose: Purpose, pages: usize) -> bool {
-        let kept = match purpose {
+    /// How many free pages are not for `purpose`.
+    fn kept_from(&self, purpose: Purpose) -> usize {
+        match purpose {
             Purpose::Urgent => 0,
             Purpose::Kernel => self.low / 8,
             Purpose::Spare => self.low / 16 * 3,
             Purpose::Contents => self.low / 4,
             Purpose::Program => self.low / 2,
-        };
-        self.free_pages >= kept + pages
+        }
+    }
+
+    /// Whether `pages` may go to `purpose`.
+    fn serves(&self, purpose: Purpose, pages: usize) -> bool {
+        self.free_pages >= self.kept_from(purpose) + pages
     }
 
     /// Moves a free frame to a CPU's cache that has room; `false` if there is

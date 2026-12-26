@@ -32,7 +32,7 @@ use super::{
 use crate::cmdline;
 use crate::{
     cgroup, log,
-    mm::{self, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
+    mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     netdev::config::record::routes::Paths,
     percpu,
     process::Mm,
@@ -324,7 +324,10 @@ impl Programs {
         let kept: u64 = kept.map(|frames| frames.end - frames.start).sum();
         let needs = pages_to_read(holding.record(), record_sum.len)
             + pages_to_mount(holding.record())
-            + pages_to_make(holding.record());
+            + pages_to_make(holding.record())
+            // Those have to be free beside the last page that it takes. Its RAM
+            // is the same, and so is their number.
+            + frame::kept_from_programs() as u64;
         let left = room.pages().saturating_sub(room.own + kept);
         if left < needs {
             log!(

@@ -502,7 +502,7 @@ fn the_next_kernel_can_read_it() -> TestResult {
     let result = leave(kept);
     check(result == Err(Errno::ENOMEM), "it has no memory to read it")?;
     // Without a program the record is a few hundred bytes.
-    let needs = 1 + pages_to_make(&machine());
+    let needs = 1 + pages_to_make(&machine()) + frame::kept_from_programs() as u64;
     let result = leave(kept + needs - 1);
     check(result == Err(Errno::ENOMEM), "it has less than it needs")?;
     check(leave(kept + needs).is_ok(), "it has the memory to read it")
