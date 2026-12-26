@@ -30,7 +30,7 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "craft")]
@@ -290,10 +290,12 @@ pub struct Filesystem<S: BlockSource> {
     /// How many of them allocations have to leave.
     kept_blocks: u64,
     free_inodes: u32,
-    /// What a mounted filesystem keeps to write; `None` for [`open`].
+    /// What a mounted filesystem keeps to write; `None` for [`open`]. It has a
+    /// place of its own, as mounting passes the filesystem through several
+    /// frames of a small stack.
     ///
     /// [`open`]: Filesystem::open
-    state: Option<write::State>,
+    state: Option<Box<write::State>>,
     verified: Verified,
     inode_tables: Vec<InodeTable>,
 }
@@ -321,7 +323,7 @@ const VERIFIED_SLOTS: usize = 1 << 15;
 /// A slot holds which of the blocks that share it passed, the first being 1,
 /// or 0 for none. The few blocks of a huge filesystem whose count does not
 /// fit are checked each time.
-pub(crate) struct Verified(alloc::boxed::Box<[AtomicU32]>);
+pub(crate) struct Verified(Box<[AtomicU32]>);
 
 impl Verified {
     fn new() -> Self {
