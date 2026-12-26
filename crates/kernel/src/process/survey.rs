@@ -21,6 +21,7 @@ use crate::{
     eventfd::EventFd,
     fs::{self, written},
     inet::{
+        icmp::RawSocket,
         tcp::{self, TcpSocket},
         udp::UdpSocket,
     },
@@ -28,7 +29,7 @@ use crate::{
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
-    netdev::config,
+    netdev::{config, netlink::NetlinkSocket, packet::PacketSocket},
     pidfd::PidFd,
     pipe,
     sched::reschedule_if_needed,
@@ -477,10 +478,25 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     };
     let path = match file.path() {
         Some(path) if file.ops().is_none() || written.is_some() || has_ops() => path,
-        _ => return Some(format!("leads to {}", name())),
+        _ => {
+            let kind = kind_of_socket(file).map(|kind| format!(", {kind} socket"));
+            return Some(format!("leads to {}{}", name(), kind.unwrap_or_default()));
+        }
     };
     let why = fs::places::in_the_way(path).or_else(|| file.why_not_left())?;
     Some(format!("leads to {}, on {why}", name()))
+}
+
+/// What kind of socket `file` is, if it is one of a kind that the record has no
+/// place for.
+fn kind_of_socket(file: &OpenFile) -> Option<&'static str> {
+    if file.is_ops::<PacketSocket>() {
+        Some("a packet")
+    } else if file.is_ops::<NetlinkSocket>() {
+        Some("a netlink")
+    } else {
+        file.is_ops::<RawSocket>().then_some("a raw or ping")
+    }
 }
 
 /// Whether the record has all of `cred`.

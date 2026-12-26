@@ -626,7 +626,8 @@ fn look_at_sockets() {
     let inode = inode.unwrap().into_os_string().into_string().unwrap();
     send_files(&other, b".", &[&netlink]);
     drop(netlink);
-    let line = format!("a file on its way through descriptor {number} leads to {inode}");
+    let line =
+        format!("a file on its way through descriptor {number} leads to {inode}, a netlink socket");
     look_for(&on_way, &[&line]);
 
     let path = "/tmp/handover-survey-lock";
