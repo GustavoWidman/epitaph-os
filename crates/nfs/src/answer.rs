@@ -481,9 +481,13 @@ pub struct Entries<'a> {
     end: Option<bool>,
 }
 
+/// A reader of a directory counts `.` and `..` before the names of the server,
+/// so the cookies have to leave room for two more.
+pub const MOST_COOKIE: u64 = u64::MAX - 2;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Entry<'a> {
-    /// Where the next listing goes on.
+    /// Where the next listing goes on. No more than [`MOST_COOKIE`].
     pub cookie: u64,
     /// One that a file can have.
     pub name: View<'a>,
@@ -508,7 +512,7 @@ impl<'a> Entries<'a> {
         self.has_any = true;
         let cookie = self.reader.u64()?;
         let name = self.reader.opaque(MOST_NAME)?;
-        if !is_name(name) {
+        if !is_name(name) || cookie > MOST_COOKIE {
             return Err(Error::Garbled);
         }
         Ok(Some(Entry {
