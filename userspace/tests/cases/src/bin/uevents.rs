@@ -62,8 +62,16 @@ fn keys(keys: &[&str]) -> Vec<String> {
     keys.iter().map(|key| key.to_string()).collect()
 }
 
+/// Nothing is told there. Linux tells everybody of its NFS client in each new
+/// network, `/fs/nfs/net`, which does not count.
 fn quiet(socket: &OwnedFd, what: &str) {
-    expect(must(poll_one(socket, POLLIN, 50), what), 0, what);
+    while must(poll_one(socket, POLLIN, 50), what) != 0 {
+        let data = must(hear(socket, 0), what).data;
+        let text = String::from_utf8_lossy(&data);
+        if !text.contains("@/fs/nfs/") {
+            fail(format!("{what}: {text:?}"));
+        }
+    }
 }
 
 /// A program asks for an event of a device, with keys of its own.
@@ -188,7 +196,9 @@ fn interfaces() {
     while must(poll_one(&outside, POLLIN, 0), "poll") != 0 {
         let data = must(hear(&outside, 0), "an event").data;
         let path = String::from_utf8_lossy(&data);
-        expect(path.contains("/net/"), false, "an interface elsewhere");
+        if path.contains("/virtual/net/") {
+            fail(format!("an interface elsewhere: {path:?}"));
+        }
         heard += usize::from(path.contains(NULL_PATH));
     }
     expect(heard, 1, "what the first network hears");
