@@ -880,6 +880,10 @@ impl Opens {
                 open.unsure = 0;
                 open.pause = 0;
                 former = open.learn(&opened, task.access);
+                if open.is_doubted_since {
+                    // It may have been taken away before this reply was heard.
+                    open.health = Health::Doubt;
+                }
                 if open.reducing == Reducing::Needs(task.access) {
                     open.reducing = Reducing::Has(task.access);
                 }
