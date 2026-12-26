@@ -3,6 +3,9 @@
 //! may be fast, so the tests stop the output first.
 
 use std::ffi::c_int;
+use std::fs::File;
+use std::io;
+use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant};
 
 use cases::ev::{self, EPOLLOUT};
@@ -35,14 +38,25 @@ const HELD: Duration = Duration::from_millis(100);
 fn main() {
     let line = must(pty::open(SERIAL, O_RDWR | O_NOCTTY), SERIAL);
     let before = pty::termios(line);
-    // The console must work again whatever comes of the tests.
+    // The console must work again whatever comes of the tests. It may be the
+    // line that they stop, so what they say waits until it does.
+    let (said, says) = sys::pipe_pair();
     let child = sys::spawn(|| {
+        for output in [1, 2] {
+            must(call(Sys::dup3, [says as u64, output, 0]), "dup3");
+        }
         test(line);
         0
     });
+    pty::close(says);
     let status = sys::wait(child);
+    // This starts what `^S` has stopped as well, which `TCOON` alone does not.
+    flow(line, TCOOFF);
     flow(line, TCOON);
     must(pty::set_termios(line, before), "TCSETS");
+    // SAFETY: the descriptor is nobody else's.
+    let mut said = unsafe { File::from_raw_fd(said) };
+    must(io::copy(&mut said, &mut io::stderr()), "what the tests say");
     if sys::exit_code(status) != Some(0) {
         fail(format!("the tests ended with status {status:#x}"));
     }
