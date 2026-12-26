@@ -19,12 +19,12 @@ use ::autofs::{
     requests::{Requests, Sent},
     state::Place,
 };
-use abi::{Errno, Timespec};
+use abi::Errno;
 use cred::UserNs;
 use handover::{
     parts::{
         self, AutofsDaemon, AutofsFile, AutofsFiles, AutofsNode, AutofsPlace, AutofsRequest,
-        FileTime, AUTOFS, AUTOFS_ROOT,
+        AUTOFS, AUTOFS_ROOT,
     },
     Bytes, Record, Why,
 };
@@ -35,6 +35,7 @@ use super::{
     Autofs, Daemon, Now, Shared, State, NEXT_TOKEN, ROOT,
 };
 use crate::{
+    fs::attributes::{recorded_time, time_again},
     kexec::memory::{bytes_of, gather, list_of, make_room, push},
     namespace::PidNs,
     pipe::Outlet,
@@ -256,10 +257,6 @@ impl Shared {
 fn recorded(own: &Own) -> AutofsPlace {
     let Own { attributes, place } = own;
     let shown = attributes.metadata(ROOT, FileType::Directory, Dev::new(0, 0));
-    let time = |time: Timespec| FileTime {
-        seconds: time.tv_sec,
-        nanos: time.tv_nsec as u32,
-    };
     let Place {
         owner: (user, group),
         last_used,
@@ -269,9 +266,9 @@ fn recorded(own: &Own) -> AutofsPlace {
         mode: shown.perm,
         user: shown.uid,
         group: shown.gid,
-        accessed: time(shown.atime),
-        modified: time(shown.mtime),
-        changed: time(shown.ctime),
+        accessed: recorded_time(shown.atime),
+        modified: recorded_time(shown.mtime),
+        changed: recorded_time(shown.ctime),
         mounted_for: [user, group],
         used_at: last_used,
         timeout,
@@ -291,11 +288,7 @@ fn arrived(left: &AutofsPlace) -> Own {
         used_at,
         timeout,
     } = left;
-    let time = |time: &FileTime| Timespec {
-        tv_sec: time.seconds,
-        tv_nsec: time.nanos.into(),
-    };
-    let times = [accessed, modified, changed].map(time);
+    let times = [accessed, modified, changed].map(time_again);
     Own::arrived(
         *mode,
         *user,
