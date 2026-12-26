@@ -32,7 +32,7 @@ fn what_mount_passes() {
     assert_eq!(
         options.show(&agreed),
         ",vers=4.2,rsize=262144,wsize=131072,namlen=255,hard,proto=tcp,timeo=600,retrans=2,\
-         sec=sys,clientaddr=192.0.2.2,local_lock=none,addr=192.0.2.1"
+         sec=sys,clientaddr=192.0.2.2,local_lock=all,addr=192.0.2.1"
     );
 }
 

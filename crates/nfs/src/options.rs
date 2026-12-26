@@ -312,7 +312,7 @@ impl Parser {
                     _ => return Err(Why::BadValue),
                 }
             }
-            // Only version 3 has such locks. In version 4 all are the server's.
+            // Only version 3 has a choice.
             "local_lock" => match value {
                 "none" | "flock" | "posix" | "all" => {}
                 _ => return Err(Why::BadValue),
@@ -572,7 +572,8 @@ impl Options {
             NameCache::Positive => ",lookupcache=pos",
             NameCache::None => ",lookupcache=none",
         };
-        text += ",local_lock=none";
+        // Others who use the files hear nothing of the locks here.
+        text += ",local_lock=all";
         if let Some(address) = self.address {
             text += &format!(",addr={address}");
             if let Some(scope) = &self.scope {
