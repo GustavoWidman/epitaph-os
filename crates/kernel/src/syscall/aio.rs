@@ -7,6 +7,7 @@
 
 use alloc::sync::Arc;
 use core::{
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
@@ -14,7 +15,7 @@ use core::{
 use abi::{aio::*, Errno, Pod};
 use cred::Capability;
 use order::store_first;
-use vfs::{OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::{
     between_steps,
@@ -501,6 +502,8 @@ pub struct Poll {
     /// What the file announced when that set `claimed`.
     announced: AtomicU32,
     reply: IrqSpinLock<Option<Reply>>,
+    /// Among the watchers of the file.
+    place: WatchPlace,
     _room: Room,
 }
 
@@ -526,7 +529,7 @@ fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
     if !context.allow_cancel(poll.clone()) {
         return Err(Errno::EINVAL);
     }
-    poll.head.watch(poll.clone(), poll.events);
+    poll.head.watch(poll.place(), poll.clone(), poll.events);
     poll.look_first();
     Ok(())
 }
@@ -550,6 +553,7 @@ impl Poll {
             claimed: AtomicBool::new(false),
             announced: AtomicU32::new(0),
             reply: IrqSpinLock::new(Some(reply)),
+            place: WatchPlace::new(),
             _room: room,
         })
     }
@@ -586,7 +590,7 @@ impl Poll {
     /// Waits from now on. The thread that submitted it has not run yet, and
     /// looks at the file itself, as that may depend on who does.
     pub fn go_on(self: &Arc<Self>) {
-        self.head.watch(self.clone(), self.events);
+        self.head.watch(self.place(), self.clone(), self.events);
         match &self.owner {
             Some(owner) => work::leave_ahead(owner, Arc::new(FirstLook(self.clone()))),
             None => self.look_first(),
@@ -598,6 +602,11 @@ impl Poll {
         if self.claim() {
             self.look();
         }
+    }
+
+    fn place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: `new` makes each in an `Arc`, which none leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 
     fn claim(&self) -> bool {
@@ -622,8 +631,7 @@ impl Poll {
     }
 
     fn end(self: &Arc<Self>, ready: PollEvents) {
-        let watcher: Arc<dyn Watcher> = self.clone();
-        self.head.unwatch(&watcher);
+        self.head.unwatch(self.place());
         let reply = self.reply.lock().take();
         if let Some(reply) = reply {
             let request: Arc<dyn Cancel> = self.clone();

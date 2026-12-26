@@ -8,11 +8,14 @@
 pub mod record;
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::{
+    pin::Pin,
+    sync::atomic::{AtomicI32, AtomicU32, Ordering},
+};
 
 use ::cred::Cred;
 use abi::{Errno, OpenFlags, Siginfo, Signal};
-use vfs::{AccessMode, FileType, OpenFile, PollEvents, PollHead, Watcher};
+use vfs::{AccessMode, FileType, OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use crate::{
     process::{
@@ -91,6 +94,8 @@ pub(crate) struct Notice {
     owner: IrqSpinLock<(Owner, Option<Arc<By>>)>,
     /// The head the notice watches while the file is asynchronous.
     watched: IrqSpinLock<Option<Arc<dyn PollHead>>>,
+    /// Among the watchers of that.
+    place: WatchPlace,
 }
 
 impl Notice {
@@ -148,11 +153,17 @@ impl Notice {
                 fd: AtomicI32::new(-1),
                 owner: IrqSpinLock::new((Owner::Nobody, None)),
                 watched: IrqSpinLock::new(None),
+                place: WatchPlace::new(),
             })
         });
         notice
             .downcast()
             .unwrap_or_else(|_| unreachable!("a file has nothing else attached"))
+    }
+
+    fn place(&self) -> Pin<&WatchPlace> {
+        // SAFETY: `of` makes each in an `Arc`, which none leaves.
+        unsafe { Pin::new_unchecked(&self.place) }
     }
 
     /// A new urgent pointer goes to the same owner even without O_ASYNC.
@@ -260,7 +271,7 @@ impl Watcher for Notice {
     fn released(self: Arc<Self>) {
         let watched = self.watched.lock().take();
         if let Some(head) = watched {
-            head.unwatch(&(self as Arc<dyn Watcher>));
+            head.unwatch(self.place());
         }
     }
 }
@@ -326,10 +337,10 @@ pub fn set_async(file: &OpenFile, fd: i32, on: bool) -> Result<(), Errno> {
                 (Some(FileType::Fifo), Some(AccessMode::Write)) => PollEvents::OUT,
                 _ => READY,
             };
-            head.watch(watcher, events);
+            head.watch(notice.place(), watcher, events);
         }
         (false, Some(head)) => {
-            head.unwatch(&watcher);
+            head.unwatch(notice.place());
             file.forget_release(&watcher);
         }
         // Another thread did it meanwhile.
