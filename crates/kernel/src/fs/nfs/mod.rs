@@ -39,7 +39,7 @@ use self::{
     server::{Place, Server},
 };
 use super::{clock::Clocked, served::Served};
-use crate::{cgroup::memory::Choice, log, namespace::Net, process, sync::SpinLock};
+use crate::{cgroup::memory::Choice, log, namespace::Net, process, random, sync::SpinLock};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -48,7 +48,7 @@ const MAGIC: i64 = 0x6969;
 /// The newest minor version, which a mount has that names none.
 const NEWEST: u32 = 2;
 
-/// Counts the servers, as each knows the client by a name of its own.
+/// Counts the connections, as a server knows each by a name of its own.
 static SERVERS: AtomicU64 = AtomicU64::new(0);
 
 /// Every export that is mounted, in the order in which they were.
@@ -99,9 +99,7 @@ pub fn mount(
         minor: options.minor.unwrap_or(NEWEST),
         is_reserved: options.reserved_port,
     };
-    let number = SERVERS.fetch_add(1, Ordering::Relaxed);
-    let name = format!("Epitaph {number}").into_bytes();
-    let server = Server::start(place, Net::current(), name)?;
+    let server = Server::start(place, Net::current(), new_name())?;
     let owner = process::cred();
     let found = Export::find(server.clone(), options, path, super::next_dev(), owner);
     let (export, root) = found.inspect_err(|_| server.leave())?;
@@ -115,6 +113,14 @@ pub fn mount(
         },
         source: source.to_vec(),
     }))
+}
+
+/// A name for the client that no other machine gives, and none after a boot. Two
+/// clients of one name take each other's opens away.
+fn new_name() -> Vec<u8> {
+    let boot = u128::from_be_bytes(random::boot_id());
+    let number = SERVERS.fetch_add(1, Ordering::Relaxed);
+    format!("Epitaph {boot:032x} {number}").into_bytes()
 }
 
 /// Has [`exports`] find `export`.
