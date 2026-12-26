@@ -54,14 +54,23 @@ struct Known {
 
 pub struct Nfsd {
     known: Arc<Mutex<Known>>,
+    /// The address of the one machine that it serves.
+    client: &'static str,
 }
 
 impl Nfsd {
     /// Ends the test as skipped on a kernel that is no NFS server.
     pub fn new() -> Nfsd {
-        must(unshare(CLONE_NEWNET | CLONE_NEWNS), "unshare");
-        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+        must(unshare(CLONE_NEWNET), "unshare");
         Machine::of(unsafe { sys::getpid() }).raise("lo");
+        Nfsd::serving("127.0.0.1")
+    }
+
+    /// Serves the machine with the address `client`, from the network that the
+    /// caller is in.
+    pub fn serving(client: &'static str) -> Nfsd {
+        must(unshare(CLONE_NEWNS), "unshare");
+        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
         for (dir, kind) in DIRS {
             let dir = format!("{HERE}/{dir}");
             must(fs::create_dir_all(&dir), &dir);
@@ -83,7 +92,7 @@ impl Nfsd {
         while uptime() < 1.0 {
             thread::sleep(Duration::from_millis(10));
         }
-        let server = Nfsd { known };
+        let server = Nfsd { known, client };
         server.start();
         server
     }
@@ -91,7 +100,7 @@ impl Nfsd {
     pub fn start(&self) {
         // It forgets these with each stop.
         for (what, line) in [
-            ("auth.unix.ip", format!("nfsd 127.0.0.1 {NEVER} test")),
+            ("auth.unix.ip", format!("nfsd {} {NEVER} test", self.client)),
             (
                 "nfsd.export",
                 format!("test {FILES} {NEVER} {FLAGS} 65534 65534 0"),
