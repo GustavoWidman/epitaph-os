@@ -140,6 +140,23 @@ impl Reclaims {
         to(&self.aged, looks.aged, Ordering::Relaxed);
     }
 
+    /// Has these be `sum`, for a part that is new.
+    pub(super) fn go_on(&self, sum: Reclaimed) {
+        let Reclaimed {
+            scanned,
+            taken,
+            aged,
+        } = sum;
+        let to = |counts: &[AtomicU64], sums: [u64; Reclaimer::COUNT]| {
+            for (count, sum) in counts.iter().zip(sums) {
+                count.store(sum, Ordering::Relaxed);
+            }
+        };
+        to(&self.scanned, scanned);
+        to(&self.taken, taken);
+        self.aged.store(aged, Ordering::Relaxed);
+    }
+
     /// What was counted in all of `parts`.
     pub fn sum<'a>(parts: impl Iterator<Item = &'a Reclaims> + Clone) -> Reclaimed {
         let mut sum = Reclaimed::default();

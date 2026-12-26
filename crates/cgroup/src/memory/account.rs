@@ -113,6 +113,20 @@ pub struct Account<T> {
     cpus: Box<[Counts]>,
 }
 
+/// What an account counted that its pages do not say, on its way to another
+/// kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counted {
+    pub peak: u64,
+    pub recent_peak: u64,
+    pub swap_peak: u64,
+    /// How often each [`SwapEvent`] happened.
+    pub swap_events: [u64; 2],
+    pub reclaimed: Reclaimed,
+    pub faults: u64,
+    pub major_faults: u64,
+}
+
 /// Why a page of a group did not go to swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapEvent {
@@ -276,6 +290,44 @@ impl<T> Account<T> {
         let pages = self.pages();
         self.recent_peak.store(pages, Ordering::Relaxed);
         pages
+    }
+
+    pub fn counted(&self) -> Counted {
+        let tally = self.tally();
+        Counted {
+            peak: self.peak(),
+            recent_peak: self.recent_peak(),
+            swap_peak: self.swap_peak(),
+            swap_events: [SwapEvent::Max, SwapEvent::Fail].map(|event| self.swap_events(event)),
+            reclaimed: tally.reclaimed,
+            faults: tally.faults,
+            major_faults: tally.major_faults,
+        }
+    }
+
+    /// Goes on from what the account `counted` under another kernel, which is
+    /// for one that is new.
+    pub fn go_on(&self, counted: Counted) {
+        let Counted {
+            peak,
+            recent_peak,
+            swap_peak,
+            swap_events,
+            reclaimed,
+            faults,
+            major_faults,
+        } = counted;
+        self.peak.store(peak, Ordering::Relaxed);
+        self.recent_peak.store(recent_peak, Ordering::Relaxed);
+        self.swap_peak.store(swap_peak, Ordering::Relaxed);
+        for (count, events) in self.swap_events.iter().zip(swap_events) {
+            count.store(events, Ordering::Relaxed);
+        }
+        // Only the sum over all CPUs means something.
+        let first = &self.cpus[0];
+        first.reclaimed.go_on(reclaimed);
+        first.faults.store(faults, Ordering::Relaxed);
+        first.major_faults.store(major_faults, Ordering::Relaxed);
     }
 
     /// Charges `pages` here and above, or nothing: then returns the first
