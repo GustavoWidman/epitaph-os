@@ -1382,18 +1382,24 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 7] = [
+pub(super) const OWN_BOOT: [&str; 8] = [
     NO_SCREEN,
     LAST_WORDS_TEST,
     NFS_TESTS[0],
     NFS_TESTS[1],
     NFS_TESTS[2],
+    NFS_TESTS[3],
     MAIL_RESETS[0],
     MAIL_RESETS[1],
 ];
 
 /// These tests use the files of a server, which is Linux on a machine beside.
-pub(super) const NFS_TESTS: [&str; 3] = ["user::nfs_away", "user::nfs_files", "user::nfs_servers"];
+pub(super) const NFS_TESTS: [&str; 4] = [
+    "user::nfs_away",
+    "user::nfs_files",
+    "user::nfs_servers",
+    "user::nfs_deep",
+];
 
 /// How much longer than others such a test may take, as the runner has it too.
 pub(super) fn nfs_waits(name: &str) -> Duration {
