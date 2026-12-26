@@ -97,6 +97,7 @@ impl View {
             owner: u64::from(cred.fsuid),
             access: share::READ,
         };
+        let asked = node.export.next_ask();
         let opened = node.export.try_ask(
             &cred,
             Some(opening),
@@ -127,7 +128,7 @@ impl View {
             cred,
             open,
         });
-        view.node.take(&attributes);
+        view.node.take(&attributes, asked);
         Ok(view)
     }
 

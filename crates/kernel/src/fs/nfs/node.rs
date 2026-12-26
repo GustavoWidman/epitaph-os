@@ -71,6 +71,8 @@ type Children = BTreeMap<Box<[u8]>, Child>;
 
 struct State {
     attributes: Attributes,
+    /// When they were asked for, as [`Export::next_ask`] counts.
+    asked: u64,
     /// How long they hold, on the clock of [`time::now`].
     until: u64,
     /// How long they are to hold when the server says the same once more.
@@ -139,6 +141,7 @@ impl Node {
         number: u64,
         handle: &Handle,
         attributes: &Attributes,
+        asked: u64,
     ) -> Result<Arc<Node>> {
         if !attributes.has.has(Attribute::TYPE) {
             return Err(Errno::EIO);
@@ -153,6 +156,7 @@ impl Node {
             dev: export.dev_of(attributes.fsid),
             state: SpinLock::new(State {
                 attributes: *attributes,
+                asked: 0,
                 until: 0,
                 age: 0,
                 rights: None,
@@ -164,7 +168,7 @@ impl Node {
             tag: Tag::default(),
             next_gone: SpinLock::new(None),
         });
-        node.take(attributes);
+        node.take(attributes, asked);
         Ok(node)
     }
 
@@ -176,9 +180,9 @@ impl Node {
         self.this.upgrade().ok_or(Errno::EIO)
     }
 
-    /// Takes what the server just said of the file. It holds the longer the
-    /// longer the file has not changed.
-    pub fn take(&self, new: &Attributes) {
+    /// Takes what the server said of the file when it was asked at `asked`. It
+    /// holds the longer the longer the file has not changed.
+    pub fn take(&self, new: &Attributes, asked: u64) {
         let options = &self.export.options;
         let ages = match self.is_dir() {
             true => options.directory_ages,
@@ -190,6 +194,15 @@ impl Node {
         };
         let old = {
             let mut state = self.state.lock();
+            if asked < state.asked {
+                // Another answer overtook this one. If they do not agree nobody
+                // knows which of them is the newer one.
+                if state.attributes.change != new.change {
+                    state.until = 0;
+                }
+                return;
+            }
+            state.asked = asked;
             let is_same = state.age != 0 && state.attributes.change == new.change;
             let age = match is_same {
                 true => state.age.saturating_mul(2),
@@ -239,6 +252,7 @@ impl Node {
 
     /// Asks for the attributes.
     pub fn update(&self) -> Result<()> {
+        let asked = self.export.next_ask();
         let new = self.export.ask(
             &process::cred(),
             |compound| {
@@ -250,7 +264,7 @@ impl Node {
                 answers.attributes()
             },
         )?;
-        self.take(&new);
+        self.take(&new, asked);
         Ok(())
     }
 
@@ -279,6 +293,7 @@ impl Node {
         }
         // The change comes first: what is found is at least as new.
         let change = Bitmap::of(&[Attribute::CHANGE]);
+        let asked = self.export.next_ask();
         let answer = self.export.ask(
             &process::cred(),
             |compound| {
@@ -299,7 +314,8 @@ impl Node {
             },
         )?;
         let (change, found) = answer;
-        let node = found.map(|found| self.export.node(&found)).transpose()?;
+        let node = found.map(|found| self.export.node(&found, asked));
+        let node = node.transpose()?;
         let child = Child {
             node: node.clone(),
             change,
@@ -330,6 +346,7 @@ impl Node {
             | access::EXTEND
             | access::DELETE
             | access::EXECUTE;
+        let asked = self.export.next_ask();
         let (granted, attributes) = self.export.ask(
             cred,
             |compound| {
@@ -342,7 +359,7 @@ impl Node {
                 Ok((answers.access()?.granted, answers.attributes()?))
             },
         )?;
-        self.take(&attributes);
+        self.take(&attributes, asked);
         let mut state = self.state.lock();
         let rights = Rights {
             uid: cred.fsuid,
