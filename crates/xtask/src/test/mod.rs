@@ -12,6 +12,7 @@ mod disks;
 mod expect;
 mod far_end;
 mod firmware;
+mod flood;
 mod hang;
 mod host_console;
 mod installed;

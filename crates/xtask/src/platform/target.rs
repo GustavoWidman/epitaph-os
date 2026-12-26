@@ -91,6 +91,14 @@ impl Target {
         }
     }
 
+    /// The programs that show and change a packet filter, for the disk.
+    pub(crate) fn filters_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_FILTERS_X86_64",
+            Self::Aarch64 => "EPITAPH_FILTERS_AARCH64",
+        }
+    }
+
     /// The variable that lists what the store image's disk holds.
     pub(crate) fn store_programs_env(self) -> &'static str {
         match self {

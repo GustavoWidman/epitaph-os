@@ -77,6 +77,10 @@ name = "far_end"
 path = "src/far_end.rs"
 
 [[bin]]
+name = "filter_stays"
+path = "src/filter_stays.rs"
+
+[[bin]]
 name = "pipeline"
 path = "src/pipeline.rs"
 

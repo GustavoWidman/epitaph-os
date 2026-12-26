@@ -14,15 +14,16 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, BPF_TEST, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST,
-    EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST,
-    KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN,
-    OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
-    SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
-    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST,
-    XFSTESTS_DISKS,
+    EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST,
+    INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST,
+    NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
+    SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
+    VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
+use super::flood;
 use super::hang;
 use super::host_console::{self, HostConsole, LAST_WORDS_TEST};
 use super::net::Host;
@@ -255,6 +256,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (GROUPS_TEST, run_groups),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
+        (FILTER_TEST, run_filter),
         (BPF_TEST, run_bpf),
     ];
     for (name, run) in runs {
@@ -454,6 +456,15 @@ fn run_far_end(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: connections by a card went on under 6 kernels";
     let options = "init=/libexec/far_end panic=1";
     run_with(far_end::echo, boot, options, DONE, work_dir, log)
+}
+
+/// Has a machine keep out what its rules drop, which another one sends all the
+/// while.
+fn run_filter(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: the packet filter went on under 7 kernels";
+    let options = "init=/libexec/filter_stays panic=1";
+    run_with(flood::flood, boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// As [`run_until`], with another machine at the end of the cable of the first
