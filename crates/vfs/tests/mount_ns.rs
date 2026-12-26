@@ -15,7 +15,7 @@ use common::*;
 use cred::{NsKind, UserNs};
 use vfs::{
     tmpfs::Tmpfs, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
-    MountNs, NameLock, Path, Propagation, Result, SetAttr,
+    MountNs, NameLock, Path, Propagation, Result, SetAttr, Vfs,
 };
 
 /// A process in a mount namespace.
@@ -68,7 +68,7 @@ impl<'a> Seat<'a> {
     fn mount(&self, path: &str, minor: u32) -> Result<()> {
         let tmpfs = self.world.tmpfs(minor);
         for name in ["a", "b", "sub"] {
-            let root = self.world.vfs.detached(tmpfs.clone());
+            let root = Vfs::detached(tmpfs.clone());
             let node = vfs::NewNode {
                 kind: vfs::NodeKind::Directory,
                 perm: 0o755,

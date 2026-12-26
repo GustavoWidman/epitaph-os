@@ -19,7 +19,7 @@ use crate::mount_ns::MountNs;
 use crate::propagation::{self, Stock};
 use crate::{
     notify, Access, AccessTimes, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata,
-    MountFlags, NameLock, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
+    MountFlags, NameLock, Result, SetAttr, TimeSet, Vfs, PATH_MAX, S_ISGID,
 };
 
 /// A change on its way in a filesystem, which does not freeze before the end
@@ -953,9 +953,9 @@ impl FsContext {
 
     /// Sets the root or working directory to the singleton directory that
     /// refuses every walk, including a walk of the directory itself.
-    pub fn use_failfs(&self, vfs: &crate::Vfs, root: bool) {
+    pub fn use_failfs(&self, root: bool) {
         static PLACE: Once<Path> = Once::new();
-        let path = PLACE.call_once(|| vfs.detached(Arc::new(FailFs))).clone();
+        let path = PLACE.call_once(|| Vfs::detached(Arc::new(FailFs))).clone();
         self.change(|places| {
             if root {
                 places.root = path;

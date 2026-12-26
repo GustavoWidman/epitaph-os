@@ -376,7 +376,7 @@ pub fn fchroot(fd: i32, flags: u32) -> Result {
                 return Err(Errno::EPERM);
             }
         }
-        fs.use_failfs(vfs(), true);
+        fs.use_failfs(true);
         return Ok(0);
     }
     let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
@@ -386,7 +386,7 @@ pub fn fchroot(fd: i32, flags: u32) -> Result {
 
 pub fn fchdir(fd: i32) -> Result {
     if fd == FD_FAILFS_ROOT {
-        current().thread().fs().use_failfs(vfs(), false);
+        current().thread().fs().use_failfs(false);
         return Ok(0);
     }
     let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;

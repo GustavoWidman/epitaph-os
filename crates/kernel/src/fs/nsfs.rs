@@ -7,10 +7,9 @@ use abi::{Errno, OpenFlags};
 use spin::Once;
 use vfs::{
     Cred, Dev, FileOps, FileSystem, FileType, Inode, Metadata, MountNs, NameLock, OpenFile, Path,
-    PollEvents, Result, SetAttr,
+    PollEvents, Result, SetAttr, Vfs,
 };
 
-use super::vfs;
 use crate::{
     namespace::{Namespace, PidNs},
     process::{self, current},
@@ -99,7 +98,7 @@ impl Inode for NsInode {
 /// The file of `namespace`.
 pub fn file(namespace: Namespace) -> Path {
     static ROOT: Once<Path> = Once::new();
-    let root = ROOT.call_once(|| vfs().detached(Arc::new(NsFs)));
+    let root = ROOT.call_once(|| Vfs::detached(Arc::new(NsFs)));
     root.standing_alone(&name(&namespace), Arc::new(NsInode(namespace)))
 }
 

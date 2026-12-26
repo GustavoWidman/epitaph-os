@@ -166,12 +166,12 @@ impl Vfs {
 
     /// The root of `fs` mounted nowhere in the tree, for files the kernel
     /// makes without a name, such as those of `memfd_create`.
-    pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
-        self.detached_as(mount::next_id(), fs)
+    pub fn detached(fs: Arc<dyn FileSystem>) -> Path {
+        Self::detached_as(mount::next_id(), fs)
     }
 
     /// The same with the id that the mount had under the last kernel.
-    pub fn detached_as(&self, id: u64, fs: Arc<dyn FileSystem>) -> Path {
+    pub fn detached_as(id: u64, fs: Arc<dyn FileSystem>) -> Path {
         let flags = MountFlags::NOSUID | MountFlags::NODEV;
         let (fs, root) = Mounted::new(fs, NewMount::default());
         Mount::numbered(id, fs, root, flags, true).root_path()
