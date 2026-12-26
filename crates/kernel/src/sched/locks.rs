@@ -72,6 +72,6 @@ fn wait_for(word: &AtomicU32, value: u32, killable: bool) -> bool {
 fn wake_one(address: usize) {
     let left = line_of(address).lock().take_first(address);
     if let Some(left) = left {
-        wake(&left.waiter);
+        wake(&left);
     }
 }

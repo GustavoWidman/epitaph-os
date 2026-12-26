@@ -189,7 +189,8 @@ pub struct Task {
 // after it has seen `on_cpu` clear.
 unsafe impl Sync for Task {}
 
-impl Waiter for Task {
+// SAFETY: the link is the task's own. Only the task puts itself in a line.
+unsafe impl Waiter for Task {
     fn link(&self) -> &Link<Task> {
         &self.link
     }

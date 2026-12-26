@@ -5,7 +5,7 @@ use core::{
     time::Duration,
 };
 
-use ::sched::waiters::{Left, Waiter, Waiters};
+use ::sched::waiters::{Waiter, Waiters};
 
 use super::{cancel_block, current, fall_asleep, get_up, prepare_to_block, schedule, wake, Task};
 use crate::{
@@ -107,9 +107,7 @@ impl WaitQueue {
         if !self.any_queued() {
             return false;
         }
-        self.take_first()
-            .inspect(|left| wake(&left.waiter))
-            .is_some()
+        self.take_first().inspect(wake).is_some()
     }
 
     /// Wakes every waiter and returns how many there were. Those that wait
@@ -121,14 +119,14 @@ impl WaitQueue {
         let count = self.queued.load(Ordering::Relaxed);
         for _ in 0..count {
             match self.take_first() {
-                Some(left) => wake(&left.waiter),
+                Some(waiter) => wake(&waiter),
                 None => return count,
             }
         }
         count
     }
 
-    fn take_first(&self) -> Option<Left<Task>> {
+    fn take_first(&self) -> Option<Arc<Task>> {
         let mut waiters = self.waiters.lock();
         let left = waiters.pop()?;
         self.count(|queued| queued - 1);

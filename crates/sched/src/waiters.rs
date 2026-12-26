@@ -3,32 +3,40 @@
 
 use alloc::sync::Arc;
 use core::{
-    mem,
+    cell::UnsafeCell,
+    ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
-
-use lock::{Mutex, MutexGuard};
 
 /// What a task has for the line it is in. Only who has that line to itself
 /// changes it.
 pub struct Link<T> {
     /// What the task waits for, or [`NOTHING`] in no line.
     key: AtomicUsize,
-    beside: Mutex<Beside<T>>,
+    node: UnsafeCell<Node<T>>,
 }
+
+// SAFETY: a node is that of whoever has the line to itself, or, in no line, of
+// who puts the task in one, which only one at a time does.
+unsafe impl<T: Send + Sync> Send for Link<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send + Sync> Sync for Link<T> {}
 
 const NOTHING: usize = 0;
 
-struct Beside<T> {
-    before: Option<Arc<T>>,
-    behind: Option<Arc<T>>,
+struct Node<T> {
+    /// The task itself, for as long as it is in a line.
+    owner: Option<Arc<T>>,
+    before: Option<NonNull<T>>,
+    behind: Option<NonNull<T>>,
 }
 
 impl<T> Link<T> {
     pub const fn new() -> Link<T> {
         Link {
             key: AtomicUsize::new(NOTHING),
-            beside: Mutex::new(Beside {
+            node: UnsafeCell::new(Node {
+                owner: None,
                 before: None,
                 behind: None,
             }),
@@ -46,12 +54,6 @@ impl<T> Link<T> {
         let key = self.key.load(Ordering::Acquire);
         (key != NOTHING).then_some(key)
     }
-
-    /// Nobody else can have it, as the line is the caller's.
-    fn beside(&self) -> MutexGuard<'_, Beside<T>> {
-        let beside = self.beside.try_lock();
-        beside.expect("two change a line of waiters at once")
-    }
 }
 
 impl<T> Default for Link<T> {
@@ -61,24 +63,27 @@ impl<T> Default for Link<T> {
 }
 
 /// A task that can wait in line.
-pub trait Waiter: Sized {
+///
+/// # Safety
+///
+/// A task has one link, always the same, and no other task has it. Two never put
+/// the same task in a line at the same time.
+pub unsafe trait Waiter: Sized {
     fn link(&self) -> &Link<Self>;
 }
 
 /// A line of tasks in the order they came. They may wait for different
 /// things, each known by a number that is not 0.
+///
+/// It has one reference to each. Who takes a task out gets that, and lets go of
+/// the line's lock before dropping it, as it may be the last.
 pub struct Waiters<T> {
-    first: Option<Arc<T>>,
-    last: Option<Arc<T>>,
+    first: Option<NonNull<T>>,
+    last: Option<NonNull<T>>,
 }
 
-/// A task that left its line. The line's lock is to be let go before this is
-/// dropped, as it may have the last reference to a task.
-#[must_use]
-pub struct Left<T> {
-    pub waiter: Arc<T>,
-    _others: [Option<Arc<T>>; 3],
-}
+// SAFETY: the line has a reference to all that are in it.
+unsafe impl<T: Send + Sync> Send for Waiters<T> {}
 
 impl<T: Waiter> Waiters<T> {
     pub const fn new() -> Waiters<T> {
@@ -88,71 +93,74 @@ impl<T: Waiter> Waiters<T> {
         }
     }
 
+    /// The node of `waiter`, which is in this line or about to be.
+    fn node(&mut self, waiter: NonNull<T>) -> &mut Node<T> {
+        // SAFETY: the node of a task in line keeps the task, and one that is about
+        // to be is the caller's. The node is the line's, which the caller has to
+        // itself, and only one at a time.
+        unsafe { &mut *waiter.as_ref().link().node.get() }
+    }
+
     /// Puts `waiter`, which is in no line, at the end.
     pub fn push(&mut self, waiter: Arc<T>, key: usize) {
         let link = waiter.link();
         assert!(key != NOTHING && !link.is_in_line());
         link.key.store(key, Ordering::Relaxed);
-        let before = self.last.replace(waiter.clone());
-        match &before {
-            Some(before) => before.link().beside().behind = Some(waiter.clone()),
-            None => self.first = Some(waiter.clone()),
+        let at = NonNull::from(&*waiter);
+        let before = self.last.replace(at);
+        *self.node(at) = Node {
+            owner: Some(waiter),
+            before,
+            behind: None,
+        };
+        match before {
+            Some(before) => self.node(before).behind = Some(at),
+            None => self.first = Some(at),
         }
-        link.beside().before = before;
     }
 
     /// Takes out the first, whatever it waits for.
-    pub fn pop(&mut self) -> Option<Left<T>> {
-        let first = self.first.take()?;
-        let behind = first.link().beside().behind.take();
-        let from_behind = match &behind {
-            Some(behind) => behind.link().beside().before.take(),
-            None => self.last.take(),
-        };
-        self.first = behind;
-        first.link().key.store(NOTHING, Ordering::Release);
-        Some(Left {
-            waiter: first,
-            _others: [from_behind, None, None],
-        })
+    pub fn pop(&mut self) -> Option<Arc<T>> {
+        let first = self.first?;
+        Some(self.take_out(first))
     }
 
     /// Takes out the first that waits for `key`.
-    pub fn take_first(&mut self, key: usize) -> Option<Left<T>> {
-        let mut next = self.first.clone();
-        while let Some(waiter) = next {
-            if waiter.link().key.load(Ordering::Relaxed) == key {
-                return self.remove(&waiter);
+    pub fn take_first(&mut self, key: usize) -> Option<Arc<T>> {
+        let mut next = self.first;
+        while let Some(at) = next {
+            // SAFETY: it is in this line.
+            let link = unsafe { at.as_ref() }.link();
+            if link.key.load(Ordering::Relaxed) == key {
+                return Some(self.take_out(at));
             }
-            next = waiter.link().beside().behind.clone();
+            next = self.node(at).behind;
         }
         None
     }
 
     /// Takes out `waiter`, unless somebody else did. It is in no other line.
-    pub fn remove(&mut self, waiter: &T) -> Option<Left<T>> {
-        let link = waiter.link();
-        if !link.is_in_line() {
-            return None;
+    pub fn remove(&mut self, waiter: &T) -> Option<Arc<T>> {
+        let is_here = waiter.link().is_in_line();
+        is_here.then(|| self.take_out(NonNull::from(waiter)))
+    }
+
+    /// Takes out `at`, which is in this line.
+    fn take_out(&mut self, at: NonNull<T>) -> Arc<T> {
+        let node = self.node(at);
+        let (owner, before, behind) = (node.owner.take(), node.before, node.behind);
+        match before {
+            Some(before) => self.node(before).behind = behind,
+            None => self.first = behind,
         }
-        let (before, behind) = {
-            let mut beside = link.beside();
-            (beside.before.take(), beside.behind.take())
-        };
-        let from_before = match &before {
-            Some(before) => mem::replace(&mut before.link().beside().behind, behind.clone()),
-            None => mem::replace(&mut self.first, behind.clone()),
-        };
-        let from_behind = match &behind {
-            Some(behind) => mem::replace(&mut behind.link().beside().before, before.clone()),
-            None => mem::replace(&mut self.last, before.clone()),
-        };
+        match behind {
+            Some(behind) => self.node(behind).before = before,
+            None => self.last = before,
+        }
+        let owner = owner.expect("a waiter that is in no line");
         // The last step, as it may wait in another line from here on.
-        link.key.store(NOTHING, Ordering::Release);
-        Some(Left {
-            waiter: from_before.expect("a waiter that its line does not lead to"),
-            _others: [from_behind, before, behind],
-        })
+        owner.link().key.store(NOTHING, Ordering::Release);
+        owner
     }
 }
 
@@ -173,7 +181,8 @@ mod tests {
         link: Link<Task>,
     }
 
-    impl Waiter for Task {
+    // SAFETY: the link is the task's own, and each task is its test's.
+    unsafe impl Waiter for Task {
         fn link(&self) -> &Link<Task> {
             &self.link
         }
@@ -187,8 +196,8 @@ mod tests {
         (0..count).map(task).collect()
     }
 
-    fn number_of(left: Option<Left<Task>>) -> Option<usize> {
-        left.map(|left| left.waiter.number)
+    fn number_of(left: Option<Arc<Task>>) -> Option<usize> {
+        left.map(|left| left.number)
     }
 
     #[test]
@@ -251,8 +260,8 @@ mod tests {
             line.push(task, 1);
         }
         let left = line.take_first(1).unwrap();
-        assert_eq!(left.waiter.number, 0);
-        let waiter = Arc::downgrade(&left.waiter);
+        assert_eq!(left.number, 0);
+        let waiter = Arc::downgrade(&left);
         drop(left);
         assert!(waiter.upgrade().is_none());
         let rest = [(); 2].map(|()| number_of(line.take_first(1)));

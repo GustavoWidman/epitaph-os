@@ -6,4 +6,3 @@ license.workspace = true
 
 [dependencies]
 abi.workspace = true
-lock.workspace = true
