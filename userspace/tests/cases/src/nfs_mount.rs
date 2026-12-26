@@ -23,8 +23,10 @@ use nfs::status::Status;
 use crate::fail;
 use crate::nfsd::{Nfsd, Opened, FILES};
 
-/// How long anything may take.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// How long anything may take. That is less than a client takes that renews its
+/// lease twice before it notices something, and leaves time to print what
+/// happened before the whole test is over.
+const PATIENCE: Duration = Duration::from_secs(12);
 pub const FILE_NAMES: [&str; 4] = ["a", "b", "c", "d"];
 
 const ROOT: Credential = Credential::Sys(Identity {
