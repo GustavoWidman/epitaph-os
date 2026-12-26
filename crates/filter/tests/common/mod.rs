@@ -307,12 +307,7 @@ impl World {
     pub fn run(&mut self, batch: &[u8]) -> Vec<Ack> {
         let (_, leaving, acks) = self.begin(batch);
         leaving.leave();
-        match self.go_on() {
-            Ok(()) => {}
-            // That is not in a record.
-            Err(Unfit::Because(why)) if why.contains("translates addresses") => {}
-            Err(why) => panic!("no kernel can go on with it: {why:?}"),
-        }
+        self.go_on().expect("no kernel can go on with it");
         acks
     }
 
