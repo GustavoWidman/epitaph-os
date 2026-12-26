@@ -365,7 +365,15 @@ impl AddressSpace {
         if let (Backing::Object { object, first_page }, false) = (&vma.backing, write) {
             if protection != Protection::NONE {
                 let come = &mut outcome.come;
-                let mapped = map_around(&mut leaves, vma, object, *first_page, page, come);
+                let mapped = map_around(
+                    &self.root,
+                    &mut leaves,
+                    vma,
+                    object,
+                    *first_page,
+                    page,
+                    come,
+                );
                 if object.reads_on(&mapped) {
                     outcome.missing = Some(Missing {
                         from: From::Object(object.clone(), mapped.start),
@@ -409,6 +417,22 @@ impl Outcome {
 const GROUP_ORDER: usize = 4;
 const FAULT_AROUND: u64 = 1 << GROUP_ORDER;
 
+/// How many pages of an object a fault maps in a program that goes through
+/// them in order.
+const IN_ORDER: u64 = 64;
+
+/// Whether a program that faults on `page` seems to go through `vma` in
+/// order: the page is the first of `pages`, aligned to their size, and as
+/// many before them are all mapped.
+fn goes_in_order(root: &Root, vma: &Vma, page: VirtAddr, pages: u64) -> bool {
+    let (start, span) = (page.as_u64(), pages * PAGE_SIZE as u64);
+    start.is_multiple_of(span)
+        && start - vma.start.as_u64() >= span
+        && !vma.traits.contains(Traits::RANDOM)
+        && LeafTable::find(root.table(), VirtAddr::new(start - span))
+            .is_some_and(|before| before.holds(start - span..start))
+}
+
 /// Maps new zeroed pages for the whole group that `page` is the first of, if
 /// the program seems to go through `vma` from one page to the next: all of
 /// the group before is mapped, and nothing of this one. Counts them in
@@ -425,12 +449,9 @@ fn map_next_group(
 ) -> Option<PhysAddr> {
     const SPAN: u64 = FAULT_AROUND * PAGE_SIZE as u64;
     let start = page.as_u64();
-    if !start.is_multiple_of(SPAN)
-        || vma.end.as_u64() - start < SPAN
-        || start - vma.start.as_u64() < SPAN
+    if vma.end.as_u64() - start < SPAN
         || vma.traits.contains(Traits::NO_HUGE)
-        || vma.traits.contains(Traits::RANDOM)
-        || !LeafTable::find(root.table(), VirtAddr::new(start - SPAN))?.holds(start - SPAN..start)
+        || !goes_in_order(root, vma, page, FAULT_AROUND)
     {
         return None;
     }
@@ -461,10 +482,14 @@ fn map_next_group(
 }
 
 /// Maps the pages `object` already holds in the aligned group around
-/// `page`, within `vma`, where nothing is mapped yet. One table, `table`,
-/// covers the whole group. A private mapping gets them read-only, to copy on
-/// write. Counts them in `mapped`. Returns the indexes of the group.
+/// `page`, within `vma`, where nothing is mapped yet: [`IN_ORDER`] pages for
+/// a program that goes through as many in order, or else [`FAULT_AROUND`],
+/// as the ones that it does not use count as its memory all the same. One
+/// table, `table`, covers the whole group. A private mapping gets them
+/// read-only, to copy on write. Counts them in `mapped`. Returns the indexes
+/// of the group.
 fn map_around(
+    root: &Root,
     table: &mut LeafTable,
     vma: &Vma,
     object: &Arc<dyn MemoryObject>,
@@ -472,7 +497,11 @@ fn map_around(
     page: VirtAddr,
     mapped: &mut Resident,
 ) -> Range<u64> {
-    let group = FAULT_AROUND * PAGE_SIZE as u64;
+    let pages = match goes_in_order(root, vma, page, IN_ORDER) {
+        true => IN_ORDER,
+        false => FAULT_AROUND,
+    };
+    let group = pages * PAGE_SIZE as u64;
     let start = (page.as_u64() & !(group - 1)).max(vma.start.as_u64());
     let end = (page.as_u64() & !(group - 1))
         .saturating_add(group)
