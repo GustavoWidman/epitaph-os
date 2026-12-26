@@ -243,7 +243,8 @@ impl Rules {
             list: Pieces::new(),
             ..at_boot
         };
-        list.for_each(|rule| rules.add(rule));
+        list.for_each(|rule| rules.put(rule));
+        rules.changed();
         rules.custom = !rules.iter().eq(Rules::new(v6).iter());
         rules
     }
@@ -278,9 +279,15 @@ impl Rules {
 
     /// Adds `rule` after those of its priority.
     pub fn add(&mut self, rule: Rule) {
-        let at = self.list.partition_point(|r| r.priority <= rule.priority);
-        self.list.insert(at, rule);
+        self.put(rule);
         self.changed();
+    }
+
+    fn put(&mut self, rule: Rule) {
+        let priority = rule.priority;
+        // The way there does not get longer with the list.
+        let is_before = |held: &Rule| held.priority <= priority;
+        self.list.insert_new(is_before, |_| false, rule);
     }
 
     /// Removes the first rule `matches` picks.
