@@ -7,8 +7,8 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, OfMemory},
-    Why,
+    parts::{self, GroupOpening, OfMemory, PressureTrigger},
+    Record, Why,
 };
 use vfs::{places::Gone, FileOps, Inode, OpenFile, PollEvents};
 
@@ -37,6 +37,15 @@ pub struct Left {
     /// It says something else than it did, and `poll` has not told yet.
     pub has_news: bool,
     pub memory: Option<OfMemory>,
+    pub of_group: Option<OfGroup>,
+}
+
+/// What an opening of a file of a control group has that others do not, or of
+/// one about the pressure of the machine.
+#[derive(Default)]
+pub struct OfGroup {
+    pub peak: Option<u64>,
+    pub trigger: Option<PressureTrigger>,
 }
 
 /// What `file` is an opening of, if the kernel writes that.
@@ -72,6 +81,27 @@ pub fn go_on(inode: &Arc<dyn Inode>, arriving: Arriving<'_>) -> Result<Arc<dyn F
     match cgroup::files::node(inode) {
         Some(node) => node.go_on(arriving),
         None => Err(Why::Value("a file that the kernel does not write")),
+    }
+}
+
+/// Has `file` see again what the last kernel left of it as an opening of one
+/// about a control group. One that is gone sees nothing.
+pub fn go_on_with(file: &OpenFile, left: &GroupOpening, record: &Record) -> Result<(), Why> {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let GroupOpening {
+        file: _,
+        peak,
+        trigger,
+    } = left;
+    if file.is_ops::<GoneFile>() {
+        return Ok(());
+    }
+    if let Some(peak) = peak {
+        cgroup::files::go_on_with_peak(file, *peak)?;
+    }
+    match trigger {
+        Some(trigger) => psi::go_on_with(file, trigger, record),
+        None => Ok(()),
     }
 }
 
@@ -111,6 +141,7 @@ impl Written for GoneFile {
             reading: self.text.leave()?,
             has_news: false,
             memory: self.of_memory.clone(),
+            of_group: None,
         })
     }
 }
@@ -152,6 +183,11 @@ impl FileOps for GoneFile {
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
-        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+        let ready = PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
+        match self.error {
+            // A file of a group or of a device says that it is gone.
+            Errno::ENODEV => ready | PollEvents::PRI | PollEvents::ERR,
+            _ => ready,
+        }
     }
 }

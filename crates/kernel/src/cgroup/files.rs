@@ -36,7 +36,7 @@ use crate::{
     fs::{
         attributes::{recorded_time, time_again, Attributes},
         text::Text,
-        written::{Arriving, Left, Written},
+        written::{Arriving, Left, OfGroup, Written},
     },
     kexec::memory::{bytes_of, gather, list_of, push},
     mm::shared_size,
@@ -863,21 +863,32 @@ impl Node {
     }
 }
 
+/// Has `file` go on with its own peak, of so many `pages`.
+pub fn go_on_with_peak(file: &OpenFile, pages: u64) -> core::result::Result<(), Why> {
+    let opened = file.ops_as::<Opened>();
+    let opened = opened.filter(|opened| opened.node.file == File::MemoryPeak);
+    let opened = opened.ok_or(Why::Value("a file without a peak"))?;
+    opened.peak.store(pages, Ordering::Relaxed);
+    Ok(())
+}
+
 impl Written for Opened {
     fn why_not_left(&self) -> Option<&'static str> {
-        if self.ns.as_ref().is_some_and(|ns| !ns.is_initial()) {
-            return Some("of another cgroup namespace");
-        }
-        let has_peak = self.peak.load(Ordering::Relaxed) != NOT_WRITTEN;
-        has_peak.then_some("with a peak of its own")
+        let is_of_another = self.ns.as_ref().is_some_and(|ns| !ns.is_initial());
+        is_of_another.then_some("of another cgroup namespace")
     }
 
     fn leave(&self) -> Result<Left> {
         let changes = self.node.changes.load(Ordering::Acquire);
+        let peak = self.peak.load(Ordering::Relaxed);
         Ok(Left {
             reading: self.text.leave()?,
             has_news: self.seen.load(Ordering::Relaxed) != changes,
             memory: None,
+            of_group: (peak != NOT_WRITTEN).then_some(OfGroup {
+                peak: Some(peak),
+                trigger: None,
+            }),
         })
     }
 }

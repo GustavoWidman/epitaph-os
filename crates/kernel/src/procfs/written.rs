@@ -64,7 +64,7 @@ impl Written for Opened {
         Ok(Left {
             reading: reading?,
             has_news: self.seen.load(Ordering::Relaxed) != node.changes(),
-            memory: None,
+            ..Left::default()
         })
     }
 }
