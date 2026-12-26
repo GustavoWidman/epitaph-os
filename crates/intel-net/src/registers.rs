@@ -358,4 +358,6 @@ pub const M88_CRS: u16 = 1 << 11;
 
 pub const STREAM_INTERVAL: u32 = 196;
 pub const BULK_INTERVAL: u32 = 976;
+/// The longest gap, about 17 ms.
+pub const LONGEST_INTERVAL: u32 = 0xffff;
 pub const PRESERVE_COUNTER: u32 = 1 << 31;
