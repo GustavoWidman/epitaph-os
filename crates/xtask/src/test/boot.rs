@@ -13,12 +13,13 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, PROXY_BENCH,
 };
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
-    FAMILY_TEST, FAR_END_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART,
-    KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST,
-    PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST,
-    SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
-    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    Boot, BootKind, Image, Kernel, BPF_TEST, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST,
+    EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST,
+    KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN,
+    OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
+    SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
+    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST,
+    XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::FarEnd;
@@ -254,6 +255,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (GROUPS_TEST, run_groups),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
+        (BPF_TEST, run_bpf),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -461,6 +463,14 @@ fn run_far_end(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
         (Ok(_), Err(wrong)) => Err(wrong),
         (Err(why), Ok(seen) | Err(seen)) => Err(format!("{why}; {seen}")),
     }
+}
+
+/// Has the BPF programs of control groups go on, with their maps.
+fn run_bpf(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: BPF programs went on under 6 kernels";
+    let options = "init=/libexec/bpf_stays panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what

@@ -105,5 +105,9 @@ name = "groups_stay"
 path = "src/groups_stay.rs"
 
 [[bin]]
+name = "bpf_stays"
+path = "src/bpf_stays.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"
