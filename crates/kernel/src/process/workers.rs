@@ -14,10 +14,10 @@ use core::{
     time::Duration,
 };
 
-use ::uring::jobs::Waiting;
 use cred::Cred;
 use spin::Once;
 use vfs::{FdTable, FsContext};
+use ::{paged::Row, uring::jobs::Waiting};
 
 use super::{current, work, Mm, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK};
 use crate::{
@@ -136,7 +136,7 @@ struct Running {
 #[derive(Default)]
 struct State {
     waiting: [Waiting<Item>; CLASSES],
-    running: Vec<Running>,
+    running: Row<Running>,
     workers: [u32; CLASSES],
     idle: [u32; CLASSES],
     /// The process ends: no job is taken.
@@ -148,7 +148,7 @@ impl State {
     fn begin(&mut self, at: usize, worker: &Arc<Task>) -> Option<Item> {
         let item = self.waiting[at].pop()?;
         self.idle[at] -= 1;
-        self.running.push(Running {
+        self.running.push_back(Running {
             job: item.job.clone(),
             owner: item.identity.owner.clone(),
             worker: worker.clone(),
@@ -309,7 +309,7 @@ impl Workers {
     /// Has the workers, and those to come, run on `cpus`.
     pub fn set_cpus(&self, cpus: CpuSet) {
         self.cpus.store(cpus.0, Ordering::Relaxed);
-        let running: Vec<Arc<Task>> = {
+        let running: Row<Arc<Task>> = {
             let state = self.state.lock();
             state.running.iter().map(|one| one.worker.clone()).collect()
         };
