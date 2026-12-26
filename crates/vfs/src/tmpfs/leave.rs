@@ -3,7 +3,8 @@
 //! pages.
 //!
 //! Nothing changes the filesystem meanwhile. A lock that somebody holds shows
-//! a change that is under way, and refuses all of it.
+//! a change that is under way, and refuses all of it. Memory is asked for
+//! without the lock of an inode's state, as others wait for that.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
@@ -19,7 +20,7 @@ use handover::{
 };
 
 use super::{Body, Node, Options, Room, Shared, State, Tmpfs, INODE_SIZE};
-use crate::{Acl, Errno, FileType, Inode, Page, Result};
+use crate::{Acl, Errno, FileType, Inode, Page, Result, NAME_MAX};
 
 /// The sections of any number of filesystems.
 #[derive(Default)]
@@ -40,7 +41,7 @@ pub trait Keeper {
     fn keep(&mut self, object: u32, index: u64, page: &Arc<Page>) -> Result<()>;
 }
 
-/// How many pages or names are taken from a file while it is locked.
+/// How many pages are taken from a file while it is locked.
 const BATCH: usize = 64;
 
 impl Tmpfs {
@@ -167,44 +168,78 @@ impl Tmpfs {
 impl Node {
     /// Adds what is in the directory to `nodes`.
     fn children(&self, nodes: &mut Vec<Arc<Node>>) -> Result<()> {
-        let state = self.state.lock();
-        let Body::Directory(directory) = &state.body else {
-            return Ok(());
-        };
-        let more = directory.entries.len();
-        nodes.try_reserve(more).map_err(|_| Errno::ENOMEM)?;
-        nodes.extend(directory.entries.values().map(|entry| entry.node.clone()));
-        Ok(())
+        let mut more = 0;
+        loop {
+            nodes.try_reserve(more).map_err(|_| Errno::ENOMEM)?;
+            let state = self.state.lock();
+            let Body::Directory(directory) = &state.body else {
+                return Ok(());
+            };
+            more = directory.entries.len();
+            if more <= nodes.capacity() - nodes.len() {
+                nodes.extend(directory.entries.values().map(|entry| entry.node.clone()));
+                return Ok(());
+            }
+        }
     }
 
     fn leave_names(&self, names: &mut Batches<MemoryName>) -> Result<()> {
         let _entries = self.entries.try_lock().ok_or(Errno::EBUSY)?;
-        let state = self.state.lock();
-        let Body::Directory(directory) = &state.body else {
+        if self.file_type != FileType::Directory {
             return Ok(());
-        };
-        for (&cookie, entry) in &directory.entries {
+        }
+        let mut copy = crate::room(NAME_MAX)?;
+        let mut next = 0;
+        loop {
+            copy.clear();
+            let (cookie, inode) = {
+                let state = self.state.lock();
+                let Body::Directory(directory) = &state.body else {
+                    return Ok(());
+                };
+                let Some((&cookie, entry)) = directory.entries.range(next..).next() else {
+                    return Ok(());
+                };
+                copy.extend_from_slice(&entry.name);
+                (cookie, entry.node.ino)
+            };
             let name = MemoryName {
                 directory: self.ino,
                 cookie,
-                name: bytes_of(&entry.name)?,
-                inode: entry.node.ino,
+                name: bytes_of(&copy)?,
+                inode,
             };
-            names.add(entry.name.len(), name)?;
+            names.add(copy.len(), name)?;
+            next = cookie + 1;
         }
-        Ok(())
     }
 
     fn leave_attributes(&self, attributes: &mut Batches<MemoryAttribute>) -> Result<()> {
-        for (name, value) in self.state.lock().xattrs.iter() {
+        let mut at = 0;
+        let mut sizes = (0, 0);
+        loop {
+            let mut name = crate::room(sizes.0)?;
+            let mut value = crate::room(sizes.1)?;
+            {
+                let state = self.state.lock();
+                let Some((its, has)) = state.xattrs.iter().nth(at) else {
+                    return Ok(());
+                };
+                if (its.len(), has.len()) != sizes {
+                    sizes = (its.len(), has.len());
+                    continue;
+                }
+                name.extend_from_slice(its);
+                value.extend_from_slice(has);
+            }
             let attribute = MemoryAttribute {
                 inode: self.ino,
-                name: bytes_of(name)?,
-                value: bytes_of(value)?,
+                name: Bytes(name),
+                value: Bytes(value),
             };
-            attributes.add(name.len() + value.len(), attribute)?;
+            attributes.add(sizes.0 + sizes.1, attribute)?;
+            at += 1;
         }
-        Ok(())
     }
 
     /// Has `keeper` keep all pages of a regular file, also those after its
@@ -296,13 +331,8 @@ impl Node {
                 _ => MemoryNode::Socket,
             },
         };
-        let list = |acl: &Option<Arc<Acl>>| {
-            Bytes(
-                acl.as_ref()
-                    .map_or(Vec::new(), |acl| acl.to_xattr(|_, id| Some(id))),
-            )
-        };
-        Ok(MemoryInode {
+        let acls = [acls.access.clone(), acls.default.clone()];
+        let inode = MemoryInode {
             inode: *ino,
             node,
             mode: *perm,
@@ -317,8 +347,18 @@ impl Node {
             changed: time_of(*ctime),
             flags: *flags,
             is_handed_out: handed_out.load(Ordering::Relaxed),
-            access: list(&acls.access),
-            default_access: list(&acls.default),
+            access: Bytes::default(),
+            default_access: Bytes::default(),
+        };
+        drop(state);
+        let list = |acl: Option<Arc<Acl>>| {
+            Bytes(acl.map_or(Vec::new(), |acl| acl.to_xattr(|_, id| Some(id))))
+        };
+        let [access, default_access] = acls.map(list);
+        Ok(MemoryInode {
+            access,
+            default_access,
+            ..inode
         })
     }
 }
