@@ -89,9 +89,14 @@ pub fn readers_of_the_log_come_back() -> TestResult {
 /// The messages of `record` are those that the readers are at.
 fn has_all(record: &Record) -> TestResult {
     let log = record.log.as_ref().ok_or("there is no log")?;
-    let [reader, at_end, writer] = &record.log_readers[..] else {
-        return Err("not one for each opening");
+    check(record.log_readers.len() == 3, "not one for each opening")?;
+    let table = &record.descriptors[0].descriptors;
+    let behind = |descriptor: i32| {
+        let file = table[descriptor as usize].file;
+        let own = record.log_readers.iter().find(|own| own.file == file);
+        own.ok_or("an opening without its place in the log")
     };
+    let (reader, at_end, writer) = (behind(READER)?, behind(AT_END)?, behind(WRITER)?);
     let first = log.next - log.messages.len() as u64;
     let at = |number: u64| log.messages.get(number.checked_sub(first)? as usize);
     let text = at(reader.next).map(|message| &message.text.0[..]);
