@@ -2,6 +2,9 @@
 
 use crate::wire::{fields, Bytes};
 
+/// The type of the [`KernelFilesystem`] that has the variables of the firmware.
+pub const VARIABLES: &[u8] = b"efivarfs";
+
 fields! {
     /// A filesystem whose files the kernel makes itself, as `proc` does. The
     /// next one makes them anew.
@@ -13,6 +16,19 @@ fields! {
         pub device: u64,
         /// In the form that `mount` takes.
         pub options: Bytes,
+    }
+
+    /// A file of an efivarfs that somebody changed since the kernel made it.
+    pub struct VariableFile {
+        pub filesystem: u32,
+        /// Nothing for the directory that they are in.
+        pub name: Bytes,
+        /// The permissions, without the type.
+        pub mode: u32,
+        pub user: u32,
+        pub group: u32,
+        /// Nobody may write to it or remove it.
+        pub is_immutable: bool,
     }
 
     /// What a mount of a filesystem has in common with those that were made

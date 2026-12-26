@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use super::{each, find, list_of, rising, Checked};
 use crate::{
     order::sort_by_key,
-    parts::{Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place},
+    parts::{
+        Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile, VARIABLES,
+    },
     section::Section,
     Error, Record, Why,
 };
@@ -27,6 +29,13 @@ pub fn check(record: &Record) -> Result<(), Error> {
             false => Ok(()),
         }
     })?;
+    each(&record.variable_files, |file| check_variable(record, file))?;
+    let rise = |one: &VariableFile, next: &VariableFile| {
+        (one.filesystem, &one.name.0) < (next.filesystem, &next.name.0)
+    };
+    if !record.variable_files.is_sorted_by(rise) {
+        return Err(Why::Value("files out of order").of(VariableFile::NAME));
+    }
     rising(&record.mounted_filesystems, |at| at.number)?;
     each(&record.mounted_filesystems, |at| {
         let has = is_disk_or_memory(record, at.filesystem) || is_made(record, at.filesystem);
@@ -40,6 +49,19 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(record.next_numbers.as_slice(), |next| {
         check_next(record, next)
     })
+}
+
+fn check_variable(record: &Record, file: &VariableFile) -> Checked {
+    let at = find(&record.kernel_filesystems, |at| at.number, file.filesystem);
+    at.filter(|at| at.kind.0 == VARIABLES)
+        .ok_or(NO_FILESYSTEM)?;
+    if file.mode & !0o7777 != 0 {
+        return Err("no such permissions");
+    }
+    match file.is_immutable && file.name.0.is_empty() {
+        true => Err("a directory that nobody may change"),
+        false => Ok(()),
+    }
 }
 
 /// Whether a filesystem of a disk or in memory has this number.

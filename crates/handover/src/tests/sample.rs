@@ -1465,7 +1465,21 @@ fn machine_and_program() -> Record {
                 device: 0x1b,
                 options: bytes(b"minproto=5,maxproto=5,indirect"),
             },
+            KernelFilesystem {
+                number: 7,
+                kind: bytes(b"efivarfs"),
+                device: 0x1a,
+                options: bytes(b"gid=5"),
+            },
         ],
+        variable_files: vec![VariableFile {
+            filesystem: 7,
+            name: bytes(b"Boot0001-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+            mode: 0o640,
+            user: 1000,
+            group: 5,
+            is_immutable: true,
+        }],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
         log_readers: vec![LogReader {

@@ -10,8 +10,8 @@ use crate::{
         Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
         MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object,
         Owner, Pipe, Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed,
-        TcpConnection, TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Unread, Waiting, Watches,
-        X86Registers, READS,
+        TcpConnection, TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Unread, VariableFile,
+        Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -57,6 +57,7 @@ pub struct Record {
     pub autofs: Vec<Autofs>,
     pub autofs_files: Vec<AutofsFiles>,
     pub log_readers: Vec<LogReader>,
+    pub variable_files: Vec<VariableFile>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
@@ -136,6 +137,7 @@ impl Record {
             autofs: Vec::new(),
             autofs_files: Vec::new(),
             log_readers: Vec::new(),
+            variable_files: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
@@ -212,6 +214,7 @@ impl Record {
         all(taker, &self.autofs)?;
         all(taker, &self.autofs_files)?;
         all(taker, &self.log_readers)?;
+        all(taker, &self.variable_files)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
@@ -355,6 +358,7 @@ pub(crate) struct Parts {
     autofs: Vec<Autofs>,
     autofs_files: Vec<AutofsFiles>,
     log_readers: Vec<LogReader>,
+    variable_files: Vec<VariableFile>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
@@ -410,6 +414,7 @@ impl Parts {
             Autofs::KIND => push(&mut self.autofs, found),
             AutofsFiles::KIND => push(&mut self.autofs_files, found),
             LogReader::KIND => push(&mut self.log_readers, found),
+            VariableFile::KIND => push(&mut self.variable_files, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
@@ -478,6 +483,7 @@ impl Parts {
             autofs: self.autofs,
             autofs_files: self.autofs_files,
             log_readers: self.log_readers,
+            variable_files: self.variable_files,
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,
