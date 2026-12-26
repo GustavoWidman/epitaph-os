@@ -8,41 +8,67 @@ use std::time::Duration;
 /// systemd gives its last sync.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// What is left to do, and since when it has been no less.
+/// What a step has got to by the last time that it got anywhere, and when that
+/// was.
 pub struct Progress {
-    least: u64,
+    seen: State,
     since: Duration,
 }
 
+/// What tells whether the last steps get on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    /// How many KiB they still have to move.
+    left: u64,
+    /// How many requests disks are done with. A filesystem writes its log and
+    /// brings what is in there to its place without a change of `left`.
+    requests: u64,
+}
+
 impl Progress {
-    /// Begins at `now`, on any clock, with `left` to do.
-    pub fn new(left: u64, now: Duration) -> Progress {
+    /// Begins at `now`, on any clock.
+    pub fn new(state: State, now: Duration) -> Progress {
         Progress {
-            least: left,
+            seen: state,
             since: now,
         }
     }
 
-    /// Whether to go on waiting at `now`, with `left` to do.
-    pub fn goes_on(&mut self, left: u64, now: Duration) -> bool {
-        if left < self.least {
-            *self = Progress::new(left, now);
+    /// Whether to go on waiting at `now`, when it has got to `state`.
+    pub fn goes_on(&mut self, state: State, now: Duration) -> bool {
+        if state.left < self.seen.left || state.requests != self.seen.requests {
+            self.seen.requests = state.requests;
+            self.seen.left = self.seen.left.min(state.left);
+            self.since = now;
         }
         now.saturating_sub(self.since) < PATIENCE
     }
 }
 
-/// How many KiB the last steps still have to move, by `/proc/meminfo`: what is
-/// to be written to disks, and what `swapoff` has to read back.
-pub fn left(meminfo: &str) -> u64 {
-    let field = |name: &str| {
-        let line = meminfo.lines().find_map(|line| line.strip_prefix(name));
-        let value = line.and_then(|line| line.split_whitespace().next());
-        value.and_then(|value| value.parse::<u64>().ok())
-    };
-    let kib = |name| field(name).unwrap_or(0);
-    let swapped = kib("SwapTotal:").saturating_sub(kib("SwapFree:"));
-    kib("Dirty:") + kib("Writeback:") + swapped
+impl State {
+    /// Reads `/proc/meminfo` for what is to be written to disks and what
+    /// `swapoff` has to read back, and `/proc/diskstats`.
+    pub fn read(meminfo: &str, diskstats: &str) -> State {
+        let field = |name: &str| {
+            let line = meminfo.lines().find_map(|line| line.strip_prefix(name));
+            let value = line.and_then(|line| line.split_whitespace().next());
+            value.and_then(|value| value.parse::<u64>().ok())
+        };
+        let kib = |name| field(name).unwrap_or(0);
+        let swapped = kib("SwapTotal:").saturating_sub(kib("SwapFree:"));
+        State {
+            left: kib("Dirty:") + kib("Writeback:") + swapped,
+            requests: diskstats.lines().map(requests).sum(),
+        }
+    }
+}
+
+/// How many requests the disk of a line of `/proc/diskstats` is done with:
+/// reads, writes, discards and flushes.
+fn requests(line: &str) -> u64 {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let done = [3, 7, 14, 18].map(|at| fields.get(at)?.parse::<u64>().ok());
+    done.into_iter().flatten().sum()
 }
 
 #[cfg(test)]
@@ -53,35 +79,58 @@ mod tests {
         Duration::from_secs(seconds)
     }
 
+    fn left(left: u64) -> State {
+        State { left, requests: 7 }
+    }
+
     #[test]
     fn a_step_that_gets_nowhere_ends() {
-        let mut progress = Progress::new(100, seconds(5));
-        assert!(progress.goes_on(100, seconds(34)));
-        assert!(!progress.goes_on(100, seconds(35)));
+        let mut progress = Progress::new(left(100), seconds(5));
+        assert!(progress.goes_on(left(100), seconds(34)));
+        assert!(!progress.goes_on(left(100), seconds(35)));
     }
 
     #[test]
     fn a_slow_disk_gets_all_the_time_it_needs() {
-        let mut progress = Progress::new(1000, seconds(0));
+        let mut progress = Progress::new(left(1000), seconds(0));
         for turn in 1..=1000 {
-            assert!(progress.goes_on(1000 - turn, seconds(turn * 29)));
+            assert!(progress.goes_on(left(1000 - turn), seconds(turn * 29)));
         }
-        assert!(!progress.goes_on(0, seconds(1000 * 29 + 30)));
+        assert!(!progress.goes_on(left(0), seconds(1000 * 29 + 30)));
+    }
+
+    #[test]
+    fn a_disk_that_answers_gets_somewhere() {
+        let mut progress = Progress::new(State::default(), seconds(0));
+        for turn in 1..=1000 {
+            let state = State {
+                left: 0,
+                requests: turn,
+            };
+            assert!(progress.goes_on(state, seconds(turn * 29)));
+        }
     }
 
     #[test]
     fn what_comes_and_goes_is_no_progress() {
-        let mut progress = Progress::new(100, seconds(0));
-        assert!(progress.goes_on(150, seconds(10)));
-        assert!(progress.goes_on(100, seconds(20)));
-        assert!(!progress.goes_on(120, seconds(30)));
+        let mut progress = Progress::new(left(100), seconds(0));
+        assert!(progress.goes_on(left(150), seconds(10)));
+        assert!(progress.goes_on(left(100), seconds(20)));
+        assert!(!progress.goes_on(left(120), seconds(30)));
     }
 
     #[test]
     fn counts_what_is_to_be_written_and_read_back() {
         let meminfo = "MemTotal: 900 kB\nDirty:   30 kB\nWriteback:  4 kB\n\
                        WritebackTmp: 7 kB\nSwapTotal: 200 kB\nSwapFree: 150 kB\n";
-        assert_eq!(left(meminfo), 84);
-        assert_eq!(left(""), 0);
+        assert_eq!(State::read(meminfo, "").left, 84);
+        assert_eq!(State::read("", ""), State::default());
+    }
+
+    #[test]
+    fn counts_what_disks_are_done_with() {
+        let diskstats = " 253       0 vda 1 90 90 90 20 90 90 90 90 90 90 300 90 90 90 4000 90\n \
+                         253      16 vdb 50000 0 0 0 0 0 0 0 9 9 9 0 0 0 0 0 0\n";
+        assert_eq!(State::read("", diskstats).requests, 54321);
     }
 }
