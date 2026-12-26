@@ -26,6 +26,7 @@ pub mod keys;
 pub mod landlock;
 pub mod memory;
 pub mod mount_fds;
+pub mod mqueue;
 pub mod name_storm;
 pub mod namespaces;
 pub mod netlink;

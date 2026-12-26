@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cases::ev::{epoll_add, epoll_create1, epoll_events, EPOLLIN, EPOLLOUT};
 use cases::identity::{become_user, expect, isolated, must, GROUP, USER};
 use cases::ipc::*;
+use cases::mqueue::*;
 use cases::raw::{
     at, call, text, Sys, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EFAULT, EINTR, EINVAL, EMFILE,
     EMSGSIZE, ENOENT, ENOSPC, ENOSYS, ETIMEDOUT,
@@ -22,42 +23,10 @@ use cases::signals::{self, SI_MESGQ};
 use cases::sys::{self, SA_RESTART, SIGTERM, SIGUSR1};
 use cases::{fail, skip};
 
-const RDONLY: u64 = 0;
-const WRONLY: u64 = 1;
-const RDWR: u64 = 2;
-const CREAT: u64 = 0o100;
-const EXCL: u64 = 0o200;
-const NONBLOCK: u64 = 0o4000;
-
 const NAME: &str = "epitaph-test";
 
 /// The argument that has this program wait for a signal.
 const WAIT: &str = "wait";
-
-/// `struct mq_attr`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Attr {
-    flags: i64,
-    messages: i64,
-    size: i64,
-    held: i64,
-    reserved: [i64; 4],
-}
-
-fn attr(messages: i64, size: i64) -> Attr {
-    Attr {
-        messages,
-        size,
-        ..Attr::default()
-    }
-}
-
-fn open_with(name: &str, flags: u64, mode: u64, attr: Option<Attr>) -> Result<i32, i32> {
-    let name = text(name);
-    let attr = attr.as_ref().map_or(0, |attr| &raw const *attr as u64);
-    call(Sys::mq_open, [at(&name), flags, mode, attr]).map(|fd| fd as i32)
-}
 
 fn open(flags: u64) -> Result<i32, i32> {
     open_with(NAME, flags, 0, None)
@@ -68,11 +37,6 @@ fn create(messages: i64) -> i32 {
     let flags = RDWR | CREAT | EXCL | NONBLOCK;
     let queue = open_with(NAME, flags, 0o600, Some(attr(messages, 16)));
     must(queue, "mq_open of a new queue")
-}
-
-fn unlink(name: &str) -> Result<u64, i32> {
-    let name = text(name);
-    call(Sys::mq_unlink, [at(&name)])
 }
 
 fn close(queue: i32) {
@@ -86,34 +50,11 @@ fn remove(queue: i32) {
     must(unlink(NAME), "mq_unlink");
 }
 
-fn send_by(queue: i32, data: &[u8], priority: u64, time: Option<[i64; 2]>) -> Result<u64, i32> {
-    let time = time.as_ref().map_or(0, |time| time.as_ptr() as u64);
-    let data = [data.as_ptr() as u64, data.len() as u64];
-    let args = [queue as u64, data[0], data[1], priority, time];
-    call(Sys::mq_timedsend, args)
-}
-
 fn send(queue: i32, data: &str, priority: u64) {
     must(
         send_by(queue, data.as_bytes(), priority, None),
         "mq_timedsend",
     );
-}
-
-fn receive_by(queue: i32, time: Option<[i64; 2]>) -> Result<(String, u32), i32> {
-    let mut data = [0u8; 8192];
-    let mut priority = u32::MAX;
-    let time = time.as_ref().map_or(0, |time| time.as_ptr() as u64);
-    let args = [
-        queue as u64,
-        data.as_mut_ptr() as u64,
-        data.len() as u64,
-        &raw mut priority as u64,
-        time,
-    ];
-    let len = call(Sys::mq_timedreceive, args)?;
-    let data = String::from_utf8_lossy(&data[..len as usize]);
-    Ok((data.into_owned(), priority))
 }
 
 fn receive(queue: i32) -> Result<(String, u32), i32> {
@@ -122,13 +63,6 @@ fn receive(queue: i32) -> Result<(String, u32), i32> {
 
 fn got(data: &str, priority: u32) -> Result<(String, u32), i32> {
     Ok((data.to_string(), priority))
-}
-
-fn change(queue: i32, new: Option<Attr>) -> Result<Attr, i32> {
-    let mut old = Attr::default();
-    let new = new.as_ref().map_or(0, |new| &raw const *new as u64);
-    let args = [queue as u64, new, &raw mut old as u64];
-    call(Sys::mq_getsetattr, args).map(|_| old)
 }
 
 fn set_blocking(queue: i32) {
@@ -306,38 +240,6 @@ fn readiness() {
     expect_success(watcher, "the watcher");
     close(epoll);
     remove(queue);
-}
-
-/// `struct sigevent`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Event {
-    value: u64,
-    signal: i32,
-    kind: i32,
-    function: Option<extern "C" fn(u64)>,
-    attributes: u64,
-    pad: [u64; 4],
-}
-
-const SIGNAL: i32 = 0;
-const NONE: i32 = 1;
-const THREAD: i32 = 2;
-
-fn event(kind: i32, signal: i32) -> Event {
-    Event {
-        value: 0x1234_5678_9abc,
-        signal,
-        kind,
-        function: None,
-        attributes: 0,
-        pad: [0; 4],
-    }
-}
-
-fn notify(queue: i32, event: Option<Event>) -> Result<u64, i32> {
-    let event = event.as_ref().map_or(0, |event| &raw const *event as u64);
-    call(Sys::mq_notify, [queue as u64, event])
 }
 
 fn notification() {
