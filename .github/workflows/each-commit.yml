@@ -1,0 +1,35 @@
+name: mutants
+
+on:
+  push:
+    branches: [proof/groups-mutants]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { range: 801 808, only: "" }
+          - { range: 809 815, only: "" }
+          - { range: 816 822, only: "" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: x86_64-disk
+      - run: ONLY=${{ matrix.only }} python3 -u scratch/mutall.py ${{ matrix.range }}
