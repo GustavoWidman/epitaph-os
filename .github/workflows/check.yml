@@ -173,7 +173,7 @@ jobs:
             kernel: epitaph
             scale: 4
             filters: >-
-              --skip boot::store --skip boot::swap
+              --skip boot::store --skip boot::swap --skip boot::kexec
               --skip boot::cairn --skip boot::pressure
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
@@ -204,6 +204,13 @@ jobs:
             suffix: " (crash, cairn)"
             filters: crash boot::cairn
             key: "-crash"
+          - arch: aarch64
+            root: disk
+            kernel: epitaph
+            scale: 4
+            suffix: " (kexec)"
+            filters: boot::kexec
+            key: "-kexec"
           - arch: aarch64
             root: disk
             kernel: epitaph
