@@ -318,6 +318,7 @@ impl Needs<'_> {
                 | To::BpfMap(_) => None,
                 To::Line(line) => Some((file, &line.node)),
                 To::Fifo(fifo) => Some((file, &fifo.node)),
+                To::Tun(opening) => Some((file, &opening.node)),
             })
         };
         for (file, node) in nodes() {
@@ -349,6 +350,7 @@ impl Needs<'_> {
                 without_place(pipe.end_again(end, flags)?, flags)
             }
             To::Fifo(fifo) => self.on_fifo(fifo, flags, among),
+            To::Tun(_) => Err(wrong("a TUN device")),
             To::EventFd(number) => without_place(self.behind.eventfds.get(*number)?, flags),
             To::TimerFd(number) => without_place(self.behind.timerfds.get(*number)?, flags),
             To::Signals(mask) => without_place(SignalFd::new(*mask), flags),

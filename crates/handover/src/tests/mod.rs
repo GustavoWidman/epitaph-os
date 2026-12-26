@@ -11,6 +11,7 @@ mod pages;
 mod raw;
 pub mod sample;
 mod tcp;
+mod tun;
 mod udp;
 mod waiting;
 

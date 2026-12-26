@@ -130,6 +130,8 @@ fn check_file(record: &Record, file: &File) -> Checked {
             check_end(record, &fifo.end)?;
             check_node(record, &fifo.node)
         }
+        // Its queue has one file, which is looked for with the devices.
+        To::Tun(opening) => check_node(record, &opening.node),
         To::EventFd(number) => exists(&record.eventfds, |at| at.number, *number, "no such eventfd"),
         To::TimerFd(number) => exists(&record.timerfds, |at| at.number, *number, "no such timerfd"),
         To::Signals(_) => Ok(()),
@@ -244,7 +246,7 @@ fn check_notice(record: &Record, notice: &Notice) -> Checked {
 pub(super) fn is_node(record: &Record, number: u32) -> Checked {
     let file = find(&record.files, |at| at.number, number).ok_or(NO_FILE)?;
     match file.to {
-        To::Node(_) | To::Written(_) | To::Fifo(_) => Ok(()),
+        To::Node(_) | To::Written(_) | To::Fifo(_) | To::Tun(_) => Ok(()),
         To::Line(_)
         | To::Pipe(_)
         | To::EventFd(_)
@@ -285,7 +287,8 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::Written(_)
         | To::BpfProgram(_)
         | To::BpfMap(_)
-        | To::Fifo(_) => Err("a file that watches nothing"),
+        | To::Fifo(_)
+        | To::Tun(_) => Err("a file that watches nothing"),
     }
 }
 
@@ -384,6 +387,7 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         | To::Watcher(_)
         | To::BpfProgram(_)
         | To::BpfMap(_)
-        | To::Fifo(_) => Err("a text of another file"),
+        | To::Fifo(_)
+        | To::Tun(_) => Err("a text of another file"),
     }
 }

@@ -36,7 +36,8 @@ pub struct Costs {
     pub socket: u64,
     /// A socket of UDP or a raw one, without its datagrams.
     pub datagram_socket: u64,
-    /// A socket of the link layer or of netlink, without what waits in it.
+    /// A socket of the link layer or of netlink, or a queue of a TUN device,
+    /// without what waits in it.
     pub link_socket: u64,
     /// A datagram that waits in one or that it is told of, without its bytes, or
     /// a group that it is in or a source of one.
@@ -116,6 +117,8 @@ pub struct Costs {
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
     pub payer: u64,
+    /// An interface that is a TUN device, without its queues.
+    pub tun_device: u64,
     /// An address of an interface.
     pub address: u64,
     /// A route, and each way that it has.
@@ -192,7 +195,8 @@ impl Record {
     }
 
     /// The bytes that a kernel takes to read where packets go, over what it takes
-    /// for all that it reads, and to have it in its tables.
+    /// for all that it reads, and to have it in its tables with the interfaces
+    /// that are no cards.
     pub fn bytes_for_paths(&self, costs: &Costs) -> u64 {
         let of_timed = self.timed_routes.iter().map(|timed| &timed.route);
         let routes = || self.routes.iter().chain(of_timed.clone());
@@ -204,7 +208,8 @@ impl Record {
             NexthopWay::Group(members) => members.len(),
             NexthopWay::Hop(_) | NexthopWay::Nowhere => 0,
         });
-        self.addresses.len() as u64 * costs.address
+        self.tun_devices.len() as u64 * costs.tun_device
+            + self.addresses.len() as u64 * costs.address
             + routes().count() as u64 * costs.route
             + hops.sum::<usize>() as u64 * costs.hop
             + self.nexthops.len() as u64 * costs.nexthop
@@ -285,6 +290,8 @@ impl Record {
         let of_notices = self.takers_of_notices().map(|(_, waiting)| waiting);
         let of_datagrams = of_datagrams.chain(of_frames).chain(of_notices);
         let of_datagrams = of_datagrams.chain(of_sent).sum::<u64>();
+        let link_sockets =
+            self.packet_sockets.len() + self.netlink_sockets.len() + self.tun_queues.len();
         let members = self.packet_sockets.iter();
         let members: usize = members.map(|socket| socket.members.len()).sum();
         let frames: usize = self.frames.iter().map(|some| some.frames.len()).sum();
@@ -369,7 +376,7 @@ impl Record {
             + objects as u64 * costs.object
             + self.tcp_sockets.len() as u64 * costs.socket
             + (self.udp_sockets.len() + self.raw_sockets.len()) as u64 * costs.datagram_socket
-            + (self.packet_sockets.len() + self.netlink_sockets.len()) as u64 * costs.link_socket
+            + link_sockets as u64 * costs.link_socket
             + (datagrams + frames + notices + joined + members) as u64 * costs.datagram
             + of_datagrams * costs.byte
             + instructions as u64 * costs.instruction
@@ -544,6 +551,7 @@ impl Costs {
             named_file: 0,
             control_group: 0,
             payer: 0,
+            tun_device: 0,
             address: 0,
             route: 0,
             hop: 0,
@@ -672,8 +680,9 @@ mod tests {
         let of_attribute = "user.what".len() + "for".len();
         assert_eq!(
             count(|costs| costs.byte = 1),
-            // The last are those of UDP, of a raw socket, of frames and of netlink.
-            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14 + 8
+            // The last are those of UDP, of a raw socket, of frames, of netlink and
+            // of a TUN device.
+            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14 + 8 + 33
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
         let groups = record.control_groups.len() as u64;
@@ -802,6 +811,10 @@ mod tests {
         assert_eq!(
             count(|costs| costs.hop = 1),
             of_routes.sum::<usize>() as u64 + 1
+        );
+        assert_eq!(
+            count(|costs| costs.tun_device = 1),
+            record.tun_devices.len() as u64
         );
         assert_eq!(
             count(|costs| costs.address = 1),

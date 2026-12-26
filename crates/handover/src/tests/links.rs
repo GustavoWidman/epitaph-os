@@ -207,7 +207,7 @@ fn frames_are_those_of_a_socket() {
         ("fits", |record| {
             let frames = record.frames[0].frames.split_off(1);
             let socket = Holder::packet(1);
-            record.frames.push(Frames { socket, frames });
+            record.frames.insert(1, Frames { socket, frames });
         }),
         ("file: not one file for each socket", |record| {
             let of_it = |file: &&mut File| file.to == To::PacketSocket(1);
@@ -339,5 +339,6 @@ fn sockets_count() {
     let record = sample::x86();
     let count = record.bytes_to_go_on(&Costs::of(|costs| costs.link_socket = 1));
     let sockets = record.packet_sockets.len() + record.netlink_sockets.len();
-    assert_eq!(count, sockets as u64);
+    let queues = record.tun_queues.len();
+    assert_eq!(count, (sockets + queues) as u64);
 }

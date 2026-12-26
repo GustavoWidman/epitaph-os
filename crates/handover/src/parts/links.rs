@@ -66,10 +66,10 @@ fields! {
         pub times: u32,
     }
 
-    /// Frames that wait in a socket. There may be several of these for one,
-    /// one after the other, as each has [so many](Frames::MOST) at the most.
-    /// The bytes of all frames of a socket follow each other in
-    /// [`Waiting`](super::Waiting).
+    /// Frames that wait in a socket, or in a queue of a TUN device. There may be
+    /// several of these for one, one after the other, as each has
+    /// [so many](Frames::MOST) at the most. The bytes of all frames of one follow
+    /// each other in [`Waiting`](super::Waiting).
     pub struct Frames {
         pub socket: Holder,
         pub frames: Vec<WaitingFrame>,

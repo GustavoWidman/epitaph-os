@@ -9,7 +9,8 @@ use crate::{
     order::sort_by_key,
     parts::{
         Datagrams, Frames, Holder, NetlinkSocket, Notices, PacketSocket, Pipe, RawSocket,
-        SentDatagram, SocketFilter, TcpConnection, TcpSocket, UdpSocket, UnixSocket, Waiting,
+        SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket, UnixSocket,
+        Waiting,
     },
     section::Section,
     Bytes, Error, Record, Why,
@@ -159,6 +160,13 @@ impl Holder {
         }
     }
 
+    pub fn tun(number: u32) -> Self {
+        Self {
+            kind: TunQueue::KIND,
+            number,
+        }
+    }
+
     pub fn netlink(number: u32) -> Self {
         Self {
             kind: NetlinkSocket::KIND,
@@ -201,7 +209,7 @@ impl Record {
         run_of(&self.datagrams, |some| some.socket.key(), holder.key())
     }
 
-    /// The frames that wait in the socket `holder`, in sections of which there
+    /// The frames that wait in the socket or queue `holder`, in sections of which there
     /// may be none.
     pub fn frames_in(&self, holder: &Holder) -> &[Frames] {
         run_of(&self.frames, |some| some.socket.key(), holder.key())
@@ -238,10 +246,12 @@ impl Record {
         self.udp_sockets.iter().map(of_udp).chain(raw)
     }
 
-    /// The same of the sockets that take frames.
+    /// The same of the sockets and of the queues of TUN devices that take frames.
     pub(crate) fn takers_of_frames(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
         let of_one = |socket: &PacketSocket| (Holder::packet(socket.number), socket.waiting);
-        self.packet_sockets.iter().map(of_one)
+        let of_tun = |queue: &TunQueue| (Holder::tun(queue.number), queue.waiting);
+        let of_tun = self.tun_queues.iter().map(of_tun);
+        self.packet_sockets.iter().map(of_one).chain(of_tun)
     }
 
     /// The sockets of netlink, with how many bytes wait in each.

@@ -37,6 +37,7 @@ mod requests;
 mod routes;
 mod seccomp;
 mod tmpfs;
+mod tun;
 mod udp;
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -101,6 +102,7 @@ impl Record {
         raw::check(self)?;
         datagrams::check(self)?;
         links::check(self)?;
+        tun::check(self)?;
         netfilter::check(self)?;
         filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
@@ -158,6 +160,7 @@ impl Record {
             && self.udp_sockets.is_empty()
             && self.raw_sockets.is_empty()
             && self.packet_sockets.is_empty()
+            && self.tun_queues.is_empty()
             && self.frames.is_empty()
             && self.netlink_sockets.is_empty()
             && self.notices.is_empty()
@@ -241,6 +244,7 @@ impl Record {
             To::Node(node) => is_there(&node.place),
             To::Written(written) => is_there(&written.node.place),
             To::Fifo(fifo) => is_there(&fifo.node.place),
+            To::Tun(opening) => is_there(&opening.node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

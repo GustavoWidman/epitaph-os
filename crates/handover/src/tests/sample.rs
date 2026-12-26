@@ -2099,6 +2099,7 @@ fn machine_and_program() -> Record {
             secret: Some([0x5a; 16]),
         }),
         interfaces: interfaces(),
+        tun_devices: Vec::new(),
         addresses: addresses(),
         routing: Some(Routing { last_nexthop: 12 }),
         nexthops: nexthops(),
@@ -2167,6 +2168,7 @@ fn machine_and_program() -> Record {
         udp_sockets: Vec::new(),
         raw_sockets: Vec::new(),
         packet_sockets: Vec::new(),
+        tun_queues: Vec::new(),
         frames: Vec::new(),
         netlink_sockets: Vec::new(),
         packet_filter: Vec::new(),
@@ -2316,6 +2318,7 @@ fn with_sockets() -> Record {
     super::raw::add(&mut record);
     super::links::add(&mut record);
     super::links::add_netlink(&mut record);
+    super::tun::add(&mut record);
     super::filters::add(&mut record);
     super::netfilter::add(&mut record);
     record

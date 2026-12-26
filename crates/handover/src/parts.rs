@@ -16,6 +16,7 @@ mod netfilter;
 mod raw;
 mod routes;
 mod tcp;
+mod tun;
 mod udp;
 
 use alloc::vec::Vec;
@@ -27,6 +28,7 @@ pub use netfilter::*;
 pub use raw::*;
 pub use routes::*;
 pub use tcp::*;
+pub use tun::*;
 pub use udp::*;
 
 use crate::{
@@ -109,6 +111,7 @@ sections! {
     64 Network "network" version 2,
     71 Interfaces "interfaces" version 1,
     65 Interface "interface" version 1,
+    90 TunDevice "tun device" version 1,
     66 InterfaceAddress "interface address" version 1,
     75 Routing "routing" version 1,
     70 Nexthop "nexthop" version 1,
@@ -130,6 +133,7 @@ sections! {
     77 UdpSocket "udp socket" version 1,
     85 RawSocket "raw socket" version 1,
     86 PacketSocket "packet socket" version 1,
+    91 TunQueue "tun queue" version 1,
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 2,
@@ -1285,6 +1289,7 @@ choices! {
         18 => RawSocket(u32),
         19 => PacketSocket(u32),
         20 => NetlinkSocket(u32),
+        21 => Tun(TunOpening),
         32 => Node(Node),
         33 => Watcher(Watcher),
         34 => Written(Written),
