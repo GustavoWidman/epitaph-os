@@ -13,10 +13,10 @@ use super::{check, memory::Memory, Test, TestResult};
 use crate::{
     dev,
     mm::{
-        self, frame,
+        self, frame, paging,
         user::{
-            Access, AddressSpace, Backing, Fault, FileObject, Placement, Protection, Sharing,
-            VmaName,
+            Access, AddressSpace, Backing, Fault, FileObject, MemoryObject, Placement, Protection,
+            Sharing, Traits, VmaName,
         },
         VirtAddr, PAGE_SIZE,
     },
@@ -28,6 +28,7 @@ const RW: Protection = Protection::READ.union(Protection::WRITE);
 pub(super) const TESTS: &[Test] = &[
     ("shared_and_private", shared_and_private),
     ("page_outlives_its_file", page_outlives_its_file),
+    ("faults_in_order", faults_in_order),
     ("returns_memory", returns_memory),
 ];
 
@@ -188,6 +189,104 @@ fn page_outlives_its_file() -> TestResult {
         space.handle_fault(shared, Access::Read) == Err(Fault::Bus),
         "a page past the end of a truncated file did not raise a bus error",
     )
+}
+
+/// How many pages a fault maps of a file that is in memory: 16 at first and
+/// for a program that goes anywhere, and 64 once a program went through the
+/// 64 before, also from one last-level table to the next.
+fn faults_in_order() -> TestResult {
+    const PAGES: u64 = 1000;
+    const HOLE: u64 = 140;
+    const TABLE: u64 = 512 * PAGE;
+    let file = create(b"file")?;
+    for page in (2..PAGES).filter(|page| *page != HOLE) {
+        file.pwrite(b"page", (page * PAGE) as i64)
+            .map_err(|_| "writing the file failed")?;
+    }
+    let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+    let object: Arc<dyn MemoryObject> = Arc::new(
+        FileObject::new(file.clone(), true).map_err(|_| "a tmpfs file has no pages to map")?,
+    );
+    let base = 8 * TABLE;
+    let end = base + PAGES * PAGE;
+    // Each fault, and the runs of pages that are mapped after it, by their
+    // first page and their end.
+    type Steps<'a> = &'a [(u64, &'a [(u64, u64)])];
+    let in_order: Steps = &[
+        (0, &[(0, 16)]),
+        (16, &[(0, 32)]),
+        (32, &[(0, 48)]),
+        (48, &[(0, 64)]),
+        (64, &[(0, 128)]),
+        (128, &[(0, HOLE), (HOLE + 1, 192)]),
+        // What is not all mapped is not gone through.
+        (192, &[(0, HOLE), (HOLE + 1, 208)]),
+        // Not the first page of a group, and one with nothing before it.
+        (469, &[(0, HOLE), (HOLE + 1, 208), (464, 480)]),
+        (448, &[(0, HOLE), (HOLE + 1, 208), (448, 480)]),
+        (480, &[(0, HOLE), (HOLE + 1, 208), (448, 496)]),
+        (496, &[(0, HOLE), (HOLE + 1, 208), (448, 512)]),
+        (512, &[(0, HOLE), (HOLE + 1, 208), (448, 576)]),
+        (960, &[(0, HOLE), (HOLE + 1, 208), (448, 576), (960, 976)]),
+        (
+            912,
+            &[
+                (0, HOLE),
+                (HOLE + 1, 208),
+                (448, 576),
+                (912, 928),
+                (960, 976),
+            ],
+        ),
+    ];
+    let at_the_end: Steps = &[
+        (896, &[(896, 912)]),
+        (912, &[(896, 928)]),
+        (928, &[(896, 944)]),
+        (944, &[(896, 960)]),
+        (960, &[(896, 1000)]),
+    ];
+    let at_random: Steps = &[
+        (0, &[(0, 16)]),
+        (16, &[(0, 32)]),
+        (32, &[(0, 48)]),
+        (48, &[(0, 64)]),
+        (64, &[(0, 80)]),
+    ];
+    for (traits, steps) in [
+        (Traits::NONE, in_order),
+        (Traits::NONE, at_the_end),
+        (Traits::RANDOM, at_random),
+    ] {
+        let backing = Backing::Object {
+            object: object.clone(),
+            first_page: 0,
+        };
+        let place = Placement::Fixed(VirtAddr::new(base));
+        let len = PAGES as usize * PAGE_SIZE;
+        space
+            .map(place, len, RW, Sharing::Shared, backing, VmaName::Anonymous)
+            .map_err(|_| "mapping the file failed")?;
+        space.change_traits(base..end, traits, Traits::NONE);
+        for (page, wanted) in steps {
+            space
+                .handle_fault(VirtAddr::new(base + page * PAGE), Access::Read)
+                .map_err(|_| "a read of the mapping failed")?;
+            let is_mapped = |page: &u64| {
+                let virt = VirtAddr::new(base + page * PAGE);
+                paging::query(space.root().table(), virt).is_some()
+            };
+            let mapped = (0..PAGES).filter(is_mapped);
+            if !mapped.eq(wanted.iter().flat_map(|&(first, end)| first..end)) {
+                crate::log!(
+                    Error,
+                    "after a fault on page {page}, not {wanted:?} are mapped"
+                );
+                return Err("a fault mapped other pages than it should");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn returns_memory() -> TestResult {
