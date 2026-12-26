@@ -2182,7 +2182,7 @@ fn segments_leave_in_order() -> TestResult {
 /// that computes on its CPU, though it wakes nobody.
 fn sender_goes_first() -> TestResult {
     let talk = Talk::new(Box::new(Peer::acknowledge))?;
-    wake_beside_a_busy_thread(MANY_ROUNDS, move || talk.send(100))?.go_first()
+    wake_beside_a_busy_thread(MANY_ROUNDS, move || talk.send(100).map(|()| true))?.go_first()
 }
 
 /// One CPU writes while another brings acknowledgments.

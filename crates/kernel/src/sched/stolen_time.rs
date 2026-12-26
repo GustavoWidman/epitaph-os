@@ -150,13 +150,6 @@ pub(crate) mod plant {
     // SAFETY: zeros are fit for all that it has.
     static PLANTED: [Area; MAX_CPUS] = [const { unsafe { core::mem::zeroed() } }; MAX_CPUS];
 
-    /// Whether the host itself tells of the time it steals. Areas of a test
-    /// stay when it is over, and know only what tests say.
-    pub fn host_tells() -> bool {
-        let first = AREAS[0].load(Ordering::Relaxed);
-        !first.is_null() && !core::ptr::eq(first, &raw const PLANTED[0])
-    }
-
     /// Has every CPU have an area, and reports whether the host keeps none.
     pub fn areas() -> bool {
         // That of the boot CPU comes last, as it says that there are any.
