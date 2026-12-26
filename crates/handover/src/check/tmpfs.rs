@@ -169,7 +169,7 @@ impl<'a> Tree<'a> {
             let object = super::find(&self.record.objects, |at| at.number, number);
             match object.ok_or(Why::Value(NO_OBJECT))?.contents {
                 Contents::Memory(_) => {}
-                Contents::File(_) | Contents::Vdso(_) => {
+                Contents::File(_) | Contents::Vdso(_) | Contents::Ring => {
                     return Err(Why::Value("an object that is no file in memory"))
                 }
             }

@@ -26,6 +26,7 @@ mod groups;
 mod interfaces;
 mod log;
 mod mounts;
+mod requests;
 mod routes;
 mod tmpfs;
 mod udp;
@@ -79,6 +80,7 @@ impl Record {
             return Err(Why::Value("no first process").of("record"));
         }
         files::check(self)?;
+        requests::check(self)?;
         log::check(self)?;
         autofs::check(self)?;
         self.check_files_of_sockets()?;
@@ -110,6 +112,7 @@ impl Record {
             && self.autofs.is_empty()
             && self.autofs_files.is_empty()
             && self.log.is_none()
+            && self.requests.is_empty()
             && self.log_readers.is_empty()
             && self.groups.is_none()
             && self.control_groups.is_empty()
@@ -194,7 +197,7 @@ impl Record {
         each(&self.objects, |object| match &object.contents {
             Contents::File(_) if object.len != 0 => Err("a length that is the file's"),
             Contents::File(place) => is_there(place),
-            Contents::Vdso(_) | Contents::Memory(_) => Ok(()),
+            Contents::Vdso(_) | Contents::Memory(_) | Contents::Ring => Ok(()),
         })?;
         each(&self.spaces, |space| {
             space.executable.iter().try_for_each(is_there)

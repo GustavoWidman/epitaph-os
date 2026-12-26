@@ -196,6 +196,8 @@ pub fn objects(
                 let memory = SharedAnonymous::arrived(pages, *writable, frames);
                 One::Memory(Arc::new(memory))
             }
+            // No kernel leaves one yet.
+            Contents::Ring => return Err(Errno::EINVAL),
             Contents::File(place) => {
                 let mapped = &record.mapped_files;
                 let through = mapped.binary_search_by_key(&object.number, |own| own.object);

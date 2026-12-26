@@ -621,7 +621,7 @@ fn names_every_page_once() -> TestResult {
                 check(name == b"/file", "the file has another name")?;
                 0
             }
-            Contents::Vdso(_) => object.len / PAGE,
+            Contents::Vdso(_) | Contents::Ring => object.len / PAGE,
             // The file has all but its hole.
             Contents::Memory(_) => FILE_PAGES - 1,
         };

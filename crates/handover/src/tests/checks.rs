@@ -34,7 +34,7 @@ type Damage = fn(&mut Record);
 fn what_is_named_is_there() {
     let cases: [(&str, Damage); 36] = [
         ("address space: no such object", |record| {
-            record.spaces[0].mappings[0].object = 6
+            record.spaces[0].mappings[0].object = 7
         }),
         ("pages: no such address space", |record| {
             record.runs.insert(
@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 30] = [
+    let of_a_program: [fn(&mut Record); 31] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -219,6 +219,7 @@ fn files_go_on_without_a_program() {
         |record| record.autofs = sample::x86().autofs,
         |record| record.autofs_files = sample::x86().autofs_files,
         |record| record.log = sample::x86().log,
+        |record| record.requests = sample::x86().requests,
         |record| record.log_readers = sample::x86().log_readers,
         |record| record.groups = sample::x86().groups,
         |record| record.control_groups = sample::x86().control_groups,
@@ -1714,6 +1715,97 @@ fn readers_of_the_log_are_where_it_was() {
 }
 
 #[test]
+fn requests_wait_for_what_is_there() {
+    fn own(record: &mut Record) -> &mut Requests {
+        &mut record.requests[0]
+    }
+    let cases: [(&str, Damage); 15] = [
+        ("requests of io_setup: no such address space", |record| {
+            own(record).space = 3
+        }),
+        ("requests of io_setup: no such object", |record| {
+            own(record).ring = 7
+        }),
+        (
+            "requests of io_setup: an object that is no ring",
+            |record| own(record).ring = 3,
+        ),
+        (
+            "requests of io_setup: an event past the end of the ring",
+            |record| own(record).tail = 255,
+        ),
+        (
+            "requests of io_setup: more requests than the ring has room for",
+            |record| {
+                let one = own(record).polls[1].clone();
+                own(record).polls = vec![one; 255];
+            },
+        ),
+        ("requests of io_setup: no such file", |record| {
+            own(record).polls[1].file = 99
+        }),
+        ("requests of io_setup: no such events", |record| {
+            own(record).polls[1].events = 1 << 16
+        }),
+        ("requests of io_setup: no such eventfd", |record| {
+            own(record).polls[0].eventfd = 2
+        }),
+        ("requests of io_setup: no such thread", |record| {
+            own(record).polls[0].thread = 3
+        }),
+        ("requests of io_setup: a ring of two", |record| {
+            let mut other = own(record).clone();
+            other.address = None;
+            record.requests.push(other);
+        }),
+        ("requests of io_setup: two at one address", |record| {
+            let mut ring = record.objects[5].clone();
+            ring.number = 7;
+            record.objects.push(ring);
+            let owner = Owner::Object(7);
+            let runs = record.runs[6].runs.iter().cloned();
+            let runs = runs.map(|run| Run {
+                frame: run.frame + 1,
+                ..run
+            });
+            let runs = runs.collect();
+            record.runs.push(Runs { owner, runs });
+            let mut other = own(record).clone();
+            other.ring = 7;
+            record.requests.push(other);
+        }),
+        ("object: a ring that is not whole", |record| {
+            record.runs[6].runs.pop();
+        }),
+        ("object: a ring that is not whole", |record| {
+            record.objects[5].len -= 1
+        }),
+        ("object: a ring that is not whole", |record| {
+            record.objects[5].len = 0;
+            record.runs.pop();
+        }),
+        (
+            "memory inodes: an object that is no file in memory",
+            |record| {
+                inodes(record)[1].node = MemoryNode::File(MemoryFile {
+                    len: 0,
+                    seals: 0,
+                    object: 6,
+                })
+            },
+        ),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // One slot stays empty.
+    let mut record = sample::x86();
+    let one = own(&mut record).polls[1].clone();
+    (own(&mut record).tail, own(&mut record).polls) = (254, vec![one; 254]);
+    assert_eq!(sample::check(&record), Ok(()));
+}
+
+#[test]
 fn control_groups_make_a_tree() {
     fn group(record: &mut Record) -> &mut Group {
         &mut record.control_groups[1]
@@ -2046,6 +2138,16 @@ fn a_section_has_room_for_as_much_of_a_map() {
 }
 
 #[test]
+fn a_section_has_room_for_so_many_requests() {
+    let mut record = sample::x86();
+    let one = record.requests[0].polls[0].clone();
+    record.requests[0].polls = vec![one.clone(); Requests::MOST];
+    assert!(record.write(Whole::default()).is_ok());
+    record.requests[0].polls.push(one);
+    assert!(record.write(Whole::default()).is_err());
+}
+
+#[test]
 fn a_section_has_room_for_so_many_payers() {
     let mut record = sample::x86();
     let payer = |frame| Payer { frame, group: 7 };
@@ -2061,7 +2163,7 @@ fn a_section_has_room_for_so_many_payers() {
 fn a_mapped_file_is_open_at_its_place() {
     let cases: [(&str, Damage); 10] = [
         ("mapped file: no such object", |record| {
-            record.mapped_files[0].object = 6
+            record.mapped_files[0].object = 7
         }),
         ("mapped file: an object of no file", |record| {
             record.mapped_files[0].object = 4
