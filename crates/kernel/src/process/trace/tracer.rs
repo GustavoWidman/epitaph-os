@@ -449,7 +449,12 @@ pub(in crate::process) fn end(thread: &Thread, status: ExitStatus) -> bool {
     state.end = End::Ending(status);
     let stays = state.link.is_some() && thread.tid() != thread.process().pid();
     if stays {
-        thread.process().state.lock().lingering.push(thread.tid());
+        thread
+            .process()
+            .state
+            .lock()
+            .lingering
+            .push_back(thread.tid());
     }
     stays
 }

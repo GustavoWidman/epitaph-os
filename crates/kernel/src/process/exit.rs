@@ -283,7 +283,7 @@ pub(super) fn forget_thread(process: &Arc<Process>, tid: Pid) {
     let complete = {
         let mut state = process.state.lock();
         if let Some(place) = state.lingering.iter().position(|&other| other == tid) {
-            state.lingering.swap_remove(place);
+            state.lingering.remove(place);
             process.pid_ns().let_go(tid);
         }
         match state.life {
