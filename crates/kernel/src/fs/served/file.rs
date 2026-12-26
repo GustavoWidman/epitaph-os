@@ -12,6 +12,7 @@ use vfs::{spans, Inode, Page, PageSet, WriteErrors, PAGE_SIZE};
 
 use super::{
     data::{Data, State, DIRTY, PAGE, WRITING},
+    open::OpenFile,
     turns::wait_for_changes,
     unsaved::{Entry, Unsaved},
     WRITABLE,
@@ -30,22 +31,20 @@ type Result<T> = core::result::Result<T, Errno>;
 /// less than a page.
 const SPANS_AT_ONCE: usize = 64;
 
-/// An open file that pages go to a server through.
-pub trait OpenFile: Send + Sync + Sized + 'static {
-    type File: Served<Open = Self>;
-
-    /// Sends `pages`, which start with page `first` of the file and changed,
-    /// to the server. Waits for nothing. Those past the end of the file are
-    /// left out.
-    fn write_pages(self: &Arc<Self>, first: u64, pages: Vec<Arc<Page>>, span: Span<Self::File>);
-}
-
 /// A file whose contents a server has.
 pub trait Served: Inode + Sized + 'static {
     type Open: OpenFile<File = Self>;
 
     /// What of it is in memory, for a regular file.
     fn contents(&self) -> Option<&Arc<Data>>;
+
+    /// [`Served::contents`], for who reads or changes them: an error if there
+    /// is nobody to ask, or if it is no regular file.
+    fn data(&self) -> Result<&Arc<Data>>;
+
+    /// How many bytes the file has, those that its server does not know of
+    /// yet among them.
+    fn size(&self) -> u64;
 
     /// The files of its mount that have changes to be saved.
     fn unsaved(&self) -> &Unsaved<Self>;

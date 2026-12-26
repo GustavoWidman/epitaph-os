@@ -9,6 +9,7 @@ use vfs::PollEvents;
 
 mod data;
 mod file;
+mod open;
 pub mod turns;
 mod unsaved;
 
@@ -17,7 +18,8 @@ pub use self::{
         dirty_pages, is_writing_of, reclaim, reclaim_of, sweep, wait_for, writeback_pages,
         Arriving, Data, PAGE,
     },
-    file::{OpenFile, Served, Span},
+    file::{Served, Span},
+    open::{OpenFile, Sink},
     unsaved::Unsaved,
 };
 
