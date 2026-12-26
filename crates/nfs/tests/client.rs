@@ -947,6 +947,18 @@ impl Machine {
         assert!(self.requests.is_empty() && self.replies.is_empty());
     }
 
+    /// Opens a file to read it, and leaves the reply where it is.
+    fn open_unheard(&mut self, owner: u64, file: u8) {
+        let access = share::READ;
+        let wish = Wish::Open {
+            owner,
+            file,
+            access,
+        };
+        self.ask(wish).unwrap();
+        assert!(self.serve());
+    }
+
     /// With the reply to anything the server says whether something is lost.
     fn make_it_say(&mut self) {
         let last = Wish::Open {
@@ -1324,6 +1336,59 @@ fn what_is_taken_away_while_it_is_had_back_is_noticed_at_once() {
     assert!(!machine.client.is_ready());
     machine.server.revoke();
     machine.drain();
+    machine.make_it_say();
+    machine.check_opens();
+}
+
+/// The server closes a file before it frees what it took away, which it was
+/// asked for first. The reply to that comes last and still says that something
+/// is lost, which must not keep the client from noticing the next loss.
+#[test]
+fn a_late_reply_about_an_old_loss_hides_no_new_one() {
+    let mut machine = Machine::ready(8);
+    let lost = machine.open(1, b'a', share::READ);
+    let other = machine.open(2, b'b', share::READ);
+    machine.open(3, b'c', share::READ);
+    machine.server.revoke();
+    let later = |machine: &mut Machine| machine.now += SECOND / 1000;
+    later(&mut machine);
+    machine.open_unheard(4, b'd');
+    machine.open_unheard(5, b'e');
+    assert!(machine.hear());
+    machine.client.close(lost, share::READ);
+    later(&mut machine);
+    // Closes the first and asks about the others. The answer about the third is
+    // left for later.
+    machine.poll();
+    assert_eq!(machine.requests.len(), 4);
+    for request in [0, 0, 1] {
+        assert!(machine.serve_at(request) && machine.hear_at(1));
+    }
+    later(&mut machine);
+    // Frees the first.
+    machine.poll();
+    later(&mut machine);
+    // Asks about the last, which it did not know of before.
+    assert!(machine.hear());
+    machine.poll();
+    later(&mut machine);
+    machine.client.close(other, share::READ);
+    machine.poll();
+    // In the order in which they were sent: about the third, to free, about the
+    // last, and to close.
+    assert_eq!(machine.requests.len(), 4);
+    for request in [0, 2, 0, 0] {
+        assert!(machine.serve_at(request));
+    }
+    assert!(machine.server.revoked.is_empty());
+    for reply in [0, 1, 1, 0] {
+        later(&mut machine);
+        assert!(machine.hear_at(reply));
+    }
+    // What it asks for now it sends in the moment in which it heard the last.
+    machine.poll();
+    machine.drain();
+    machine.server.revoke();
     machine.make_it_say();
     machine.check_opens();
 }
