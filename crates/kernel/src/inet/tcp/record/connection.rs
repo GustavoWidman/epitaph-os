@@ -29,7 +29,7 @@ use net::{
 
 use crate::{
     inet::record::{address, address_again},
-    kexec::memory::{buffer_of, list_of},
+    kexec::memory::{buffer_of, list_of, make_room},
     time::nanos,
 };
 
@@ -422,9 +422,17 @@ fn again<L, T>(left: &[L], each: impl FnMut(&L) -> T) -> Result<Vec<T>, Why> {
     Ok(all)
 }
 
-/// The section of a connection that consists of `parts`, and its bytes, which
-/// go elsewhere.
-pub fn recorded(parts: Parts, around: Around) -> Result<(TcpConnection, Queues), Why> {
+/// Adds the section of the last connection in `from` to `all`, and returns its
+/// bytes, which go elsewhere. It takes and leaves each where it lies, as a
+/// connection is large for the stack of the thread that leaves this kernel.
+#[inline(never)]
+pub fn recorded(
+    from: &mut Vec<(Parts, Around)>,
+    all: &mut Vec<TcpConnection>,
+) -> Result<Option<Queues>, Why> {
+    let Some((parts, around)) = from.pop() else {
+        return Ok(None);
+    };
     let Around {
         socket,
         stage,
@@ -571,7 +579,8 @@ pub fn recorded(parts: Parts, around: Around) -> Result<(TcpConnection, Queues),
         (owed, TcpMarks::OWES_ANSWER),
         (takes_turns, TcpMarks::TAKES_TURNS),
     ]);
-    let left = TcpConnection {
+    make_room(all, 1).map_err(|_| Why::NoMemory)?;
+    all.push(TcpConnection {
         socket,
         stage,
         marks,
@@ -678,16 +687,16 @@ pub fn recorded(parts: Parts, around: Around) -> Result<(TcpConnection, Queues),
             repeated_bytes: bytes_retrans,
             last: [last_data_sent, last_data_received, last_ack_received].map(time),
         },
-    };
-    let queues = Queues {
+    });
+    Ok(Some(Queues {
         to_send: send,
         to_read: ready,
         ahead: past_gap,
-    };
-    Ok((left, queues))
+    }))
 }
 
 /// What the connection `left` consists of, with the bytes of `queues`.
+#[inline(never)]
 pub fn parts_again(left: &TcpConnection, queues: Queues) -> Result<Parts, Why> {
     let TcpConnection {
         // The kernel knows of these.

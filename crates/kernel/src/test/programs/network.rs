@@ -202,8 +202,9 @@ pub fn connections_are_the_same_again() -> TestResult {
             marks: TcpMarks::default(),
             found_at: left.found_at.clone(),
         };
-        let (again, _) = recorded(parts, around).map_err(|_| "no memory for a record")?;
-        if again != left {
+        let mut again = Vec::new();
+        recorded(&mut vec![(parts, around)], &mut again).map_err(|_| "no memory for a record")?;
+        if again[..] != [left.clone()] {
             log!(Error, "ktest: {again:?} and not {left:?}");
             return Err("another connection");
         }
