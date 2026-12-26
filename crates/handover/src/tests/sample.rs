@@ -705,6 +705,11 @@ fn files() -> Vec<File> {
         })
     };
     let mounted = Place { mount: 7, file: 13 };
+    let queue = |file, queue| {
+        let mut node = opened(1);
+        node.place.file = file;
+        To::Queue(QueueFile { node, queue })
+    };
     let to = [
         (0o2, None, line(true)),
         (0, None, end(1, Some(0))),
@@ -740,6 +745,8 @@ fn files() -> Vec<File> {
         (0o2, None, on(2, true)),
         (0o2, None, on(3, true)),
         (0o100_000, None, To::Node(opened(1))),
+        (0o4002, None, queue(17, 1)),
+        (0, None, queue(18, 2)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -1758,7 +1765,11 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
         source: source.map(bytes),
         is_read_only: number == 1,
         has_strays: number == 3,
-        internal: (number == 4).then_some(5),
+        internal: match number {
+            4 => Some(5),
+            10 => Some(6),
+            _ => None,
+        },
     };
     vec![
         of(1, 1, Some(b"/dev/vda1")),
@@ -1767,13 +1778,14 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
         of(4, 2, None),
         of(5, 9, None),
         of(9, 12, Some(b"all")),
+        of(10, 13, None),
     ]
 }
 
 /// `/run/b` and a FIFO in memory, a directory on the disk whose name is gone, a
 /// file of the kernel that never had one, the directory of a process that has
-/// ended, a device that is gone, a namespace of mounts, and a directory of an
-/// overlay.
+/// ended, a device that is gone, a namespace of mounts, a directory of an
+/// overlay, and a message queue with a name and one without.
 fn named_files() -> Vec<NamedFile> {
     let file = |number, mounted, directory, name, inode| NamedFile {
         number,
@@ -1781,16 +1793,20 @@ fn named_files() -> Vec<NamedFile> {
         directory,
         name: bytes(name),
         inode,
-        made: (mounted == 3).then(|| Made {
+        made: matches!(mounted, 3 | 10).then(|| Made {
             inode: number.into(),
-            mode: [0o040_555, 0o020_620][usize::from(number == 12)],
+            mode: match number {
+                12 => 0o020_620,
+                17.. => 0o100_600,
+                _ => 0o040_555,
+            },
             device: [0, 0x8803][usize::from(number == 12)],
             user: 1000,
             group: 100,
             is_of_process: number == 10,
-            is_removed: false,
+            is_removed: number == 18,
         }),
-        is_gone: matches!(number, 7 | 9 | 10 | 12),
+        is_gone: matches!(number, 7 | 9 | 10 | 12 | 18),
     };
     vec![
         file(1, 2, 0, b"", Some(1)),
@@ -1808,6 +1824,9 @@ fn named_files() -> Vec<NamedFile> {
         file(13, 5, 0, b"mnt:[4026532042]", Some(0xf000_00ca)),
         file(14, 9, 0, b"", Some(OVERLAY_ROOT)),
         file(15, 9, 14, b"etc", Some(4)),
+        file(16, 10, 0, b"", None),
+        file(17, 10, 16, b"jobs", None),
+        file(18, 10, 16, b"old", None),
     ]
 }
 
@@ -2301,6 +2320,39 @@ fn message_queues() -> Vec<MessageQueue> {
     ]
 }
 
+/// One with a process that waits for a signal, and one that nobody can find by
+/// a name.
+fn posix_queues() -> Vec<PosixQueue> {
+    let letter = |priority, len| PosixLetter { priority, len };
+    let told = |signal| {
+        Some(Told {
+            process: 1,
+            is_another_program: signal == 0,
+            signal: (signal != 0).then_some(Signalled {
+                signal,
+                value: 0xdead_beef,
+            }),
+        })
+    };
+    let queue = |number, name: Option<&[u8]>, told, letters| PosixQueue {
+        number,
+        namespace: INITIAL,
+        inode: u64::from(number) + 13,
+        name: name.map(bytes),
+        file: owned(0o600),
+        counts_for: 1000,
+        most_messages: 10,
+        most_bytes: 8192,
+        told,
+        letters,
+    };
+    let letters = vec![letter(32767, 5), letter(3, 0), letter(3, 4)];
+    vec![
+        queue(1, Some(b"jobs"), told(64), letters),
+        queue(2, None, told(0), Vec::new()),
+    ]
+}
+
 fn waiting() -> Vec<Waiting> {
     let first = |holder, data| Waiting {
         holder,
@@ -2312,6 +2364,7 @@ fn waiting() -> Vec<Waiting> {
         first(Holder::unix(1), b"in this"),
         first(Holder::unix(6), b"or"),
         first(Holder::messages(1), b"onethree"),
+        first(Holder::posix_messages(1), b"firstlast"),
     ]
 }
 
@@ -2668,6 +2721,13 @@ fn machine_and_program() -> Record {
         segments: segments(),
         semaphore_sets: semaphore_sets(),
         message_queues: message_queues(),
+        queue_directories: vec![QueueDirectory {
+            namespace: INITIAL,
+            filesystem: 13,
+            root: owned(0o1777),
+            next_inode: 16,
+        }],
+        posix_queues: posix_queues(),
         semaphore_undos: semaphore_undos(),
         semaphore_waits: semaphore_waits(),
         timers: timers(),
@@ -2727,6 +2787,13 @@ fn machine_and_program() -> Record {
                 kind: bytes(OVERLAY),
                 device: 0x20,
                 options: bytes(b"lowerdir=/run::/srv,upperdir=/up,workdir=/work"),
+                shows: Shows::All,
+            },
+            KernelFilesystem {
+                number: 13,
+                kind: bytes(b"mqueue"),
+                device: 0x1e,
+                options: bytes(b""),
                 shows: Shows::All,
             },
         ],

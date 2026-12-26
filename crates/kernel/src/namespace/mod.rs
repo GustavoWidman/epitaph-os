@@ -163,6 +163,11 @@ impl First {
         })
     }
 
+    /// The one with the objects of System V and the message queues.
+    pub fn ipc(&self) -> &Arc<ipc::Namespace> {
+        &self.ipc
+    }
+
     /// One of each kind but that of mounts.
     pub fn each(&self) -> [Namespace; 7] {
         [

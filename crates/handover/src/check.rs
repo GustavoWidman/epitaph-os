@@ -139,6 +139,8 @@ impl Record {
             && self.segments.is_empty()
             && self.semaphore_sets.is_empty()
             && self.message_queues.is_empty()
+            && self.queue_directories.is_empty()
+            && self.posix_queues.is_empty()
             && self.semaphore_undos.is_empty()
             && self.semaphore_waits.is_empty()
             && self.spaces.is_empty()
@@ -261,6 +263,7 @@ impl Record {
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.node.place),
             To::Master(master) => is_there(&master.node.place),
+            To::Queue(own) => is_there(&own.node.place),
             To::Node(node) => is_there(&node.place),
             To::Written(written) => is_there(&written.node.place),
             To::Fifo(fifo) => is_there(&fifo.node.place),

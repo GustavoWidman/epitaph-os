@@ -11,7 +11,7 @@ use vfs::OpenFile;
 use super::{set_async, By, Errno, Notice, Owner};
 use crate::{
     inet::tcp::TcpSocket,
-    process::{self, signal, Pid, Process},
+    process::{self, signal},
 };
 
 /// What `file` keeps for its signals, if anything ever needed that.
@@ -58,7 +58,7 @@ pub fn recorded(
         Some(by) => Some(Chooser {
             credentials: number_of(&by.cred)?,
             process: match by.process.upgrade() {
-                Some(process) if is_process(process.pid(), &process) => process.pid(),
+                Some(process) if process.is_there() => process.pid(),
                 _ => 0,
             },
         }),
@@ -72,10 +72,6 @@ pub fn recorded(
     };
     let is_usual = left.signal == 0 && left.descriptor == -1 && left.chooser.is_none();
     Ok((!is_usual).then_some(left))
-}
-
-fn is_process(pid: Pid, process: &Arc<Process>) -> bool {
-    process::find(pid).is_some_and(|own| Arc::ptr_eq(&own, process))
 }
 
 /// Has `file` signal whom it did under the last kernel, which everybody finds by

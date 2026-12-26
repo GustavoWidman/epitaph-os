@@ -36,7 +36,7 @@ use crate::{
         udp::UdpSocket,
     },
     inotify::Inotify,
-    ipc,
+    ipc::{self, mqueue::Queue},
     kexec::memory::{gather, list_of},
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespace, Namespaces, LINKS},
@@ -501,13 +501,9 @@ fn look_at_ipc(ipc: &ipc::Namespace, seen: &mut Seen, lines: &mut Lines<'_>) {
     if !seen.ipcs.insert(ipc.origin.inode) {
         return;
     }
-    if let Some(what) = ipc.in_the_way() {
+    if let Some(what) = ipc.in_the_way().or_else(|| ipc.mqueue.in_the_way()) {
         lines.add(format_args!("there is {what}"));
     }
-    lines.add_if(
-        !ipc.mqueue.is_empty(),
-        "there are message queues of mq_open",
-    );
 }
 
 fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
@@ -616,6 +612,9 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     if let Some(why) = file.ops_as::<TunFile>().and_then(|tun| tun.why_not_kept()) {
         return Some(format!("leads to a TUN device {why}"));
     }
+    if let Some(why) = file.ops_as::<Queue>().and_then(|own| own.why_not_left()) {
+        return Some(format!("leads to {why}"));
+    }
     if is_kept(file) {
         let (kind, why) = if let Some(socket) = file.ops_as::<TcpSocket>() {
             ("TCP", socket.why_not_kept())
@@ -659,6 +658,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         file.is_ops::<TerminalFile>()
             || file.is_ops::<MasterFile>()
             || file.is_ops::<TunFile>()
+            || file.is_ops::<Queue>()
             || rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {

@@ -7,8 +7,8 @@ use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Line, LogReader, Master, Messages, Node, PollRequest, Requests,
-        To, TunOpening, TunQueue, UnixSocket, Written,
+        self, Fifo, GroupOpening, Line, LogReader, Master, Messages, Node, PollRequest, PosixQueue,
+        QueueFile, Requests, To, TunOpening, TunQueue, UnixSocket, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -22,7 +22,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        nsfs, places,
+        self, nsfs, places,
         written::{self, Arriving},
     },
     inet::{
@@ -202,6 +202,9 @@ impl Needs<'_> {
             };
             table.and_then(lock).map_err(of("locks"))?;
         }
+        for left in &record.posix_queues {
+            self.tell(left, among).map_err(of(PosixQueue::NAME))?;
+        }
         for left in &record.watches {
             watcher(&files, left.file)
                 .and_then(|watcher| watcher.take_watches(left, &*among))
@@ -278,6 +281,26 @@ impl Needs<'_> {
         Ok(polls)
     }
 
+    /// Has the queue that the last kernel `left` tell its process of messages, until
+    /// that closes a file of it.
+    fn tell(&self, left: &PosixQueue, among: &places::Arrived) -> Made<()> {
+        let Some(told) = &left.told else {
+            return Ok(());
+        };
+        let of_process = |process: &Arc<Process>| process.pid();
+        let at = self
+            .processes
+            .binary_search_by_key(&told.process, of_process);
+        let process = &self.processes[at.map_err(|_| wrong("no such process"))?];
+        among.queue(left.number)?.go_on_telling(told, process);
+        let threads = self.record.threads.iter();
+        for thread in threads.filter(|thread| thread.process == told.process) {
+            let table = self.tables.get(thread.descriptors)?;
+            fs::watch_closes(&table);
+        }
+        Ok(())
+    }
+
     /// Has the epolls watch those of `files` that they did, another epoll among
     /// them, and the signals of processes.
     fn watch(&self, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
@@ -332,6 +355,7 @@ impl Needs<'_> {
                 | To::Namespace(_) => None,
                 To::Line(line) => Some((file, &line.node)),
                 To::Master(master) => Some((file, &master.node)),
+                To::Queue(own) => Some((file, &own.node)),
                 To::Fifo(fifo) => Some((file, &fifo.node)),
                 To::Tun(opening) => Some((file, &opening.node)),
             })
@@ -358,6 +382,16 @@ impl Needs<'_> {
             To::Master(Master { node, terminal }) => {
                 let master = MasterFile::arrived(self.terminals.get(*terminal)?);
                 self.on_device(node, Arc::new(master), flags, among)
+            }
+            To::Queue(QueueFile { node, queue }) => {
+                let queue = among.queue(*queue)?;
+                let path = among.path(&node.place)?;
+                let path = match queue.is_unlinked() {
+                    true => path.unlinked_as(queue.clone()),
+                    false => path,
+                };
+                let opener = opener(node, self.credentials)?;
+                opened(OpenFile::go_on(path, Some(queue), flags, opener, node))
             }
             To::Node(node) => match self.mapped.get(*number) {
                 Some(file) => Ok(file),

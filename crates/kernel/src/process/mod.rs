@@ -1057,6 +1057,17 @@ impl Process {
         self.execs.load(Ordering::Acquire)
     }
 
+    /// Counts one more.
+    pub fn runs_another(&self) {
+        self.execs.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether it still has its number, which it loses once somebody has waited
+    /// for it, also if it is held after that.
+    pub fn is_there(&self) -> bool {
+        find(self.pid).is_some_and(|own| core::ptr::eq(&*own, self))
+    }
+
     /// The memory, as long as a thread has it.
     pub fn memory(&self) -> Option<Arc<Mm>> {
         self.with_threads(|threads| {

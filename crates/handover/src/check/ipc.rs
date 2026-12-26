@@ -1,16 +1,20 @@
-//! Whether each object of System V is in the table of one namespace that is
-//! there, and what processes have of it is something that it has.
+//! Whether each object of System V and each queue of POSIX is in one namespace
+//! that is there, and what processes have of it is something that it has.
 
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use super::{each, find, list_of, mounts::check_place, namespaces, rising, Checked};
+use super::{
+    each, exists, find, list_of, mounts::check_place, namespaces, rising, tmpfs::check_owned,
+    Checked, NO_PROCESS,
+};
 use crate::{
     order::sort_by_key,
     parts::{
-        Call, Change, Contents, GoesOn, Granted, Ipc, Kind, Like, Mapping, MessageQueue, Name,
-        Object, Operation, Place, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, Space,
-        Table, Thread, WaitNow, Waited,
+        Call, Change, Contents, File, GoesOn, Granted, Ipc, KernelFilesystem, Kind, Like, Mapping,
+        MessageQueue, Name, NamedFile, Object, Operation, Place, PosixQueue, QueueDirectory,
+        QueueFile, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, Space, Table, Thread, To,
+        WaitNow, Waited, MQUEUE,
     },
     section::Section,
     Error, Record, Why,
@@ -28,6 +32,13 @@ const LOCKED: u32 = 0o2000;
 const MOST: i32 = 32767;
 /// What can be taken back from a semaphore.
 const UNDO: RangeInclusive<i32> = -MOST - 1..=MOST;
+
+/// `MQ_PRIO_MAX`, and what a queue never has room for.
+const PRIORITIES: u32 = 32768;
+const MOST_LETTERS: u64 = 65536;
+const LONGEST_LETTER: u64 = 16 << 20;
+/// The highest number of a signal.
+const SIGNALS: u32 = 64;
 
 const NO_SEGMENT: &str = "no such segment";
 
@@ -51,7 +62,8 @@ pub fn check(record: &Record) -> Result<(), Error> {
     check_once(&record.message_queues, |own| &own.granted)?;
     check_undo(record)?;
     check_waits(record)?;
-    check_mappings(record)
+    check_mappings(record)?;
+    check_posix(record)
 }
 
 /// [`rising`] for numbers of which the first may be [`INITIAL`].
@@ -344,4 +356,134 @@ fn check_mapping(record: &Record, mapping: &Mapping, segment: &Segment) -> Check
         true => Ok(()),
         false => Err("a segment that it does not show"),
     }
+}
+
+/// Whether each directory is that of one namespace, and each queue in one.
+fn check_posix(record: &Record) -> Result<(), Error> {
+    let directories = &record.queue_directories;
+    if !directories.is_sorted_by(|one, next| one.namespace < next.namespace) {
+        return Err(Why::Value("numbers out of order").of(QueueDirectory::NAME));
+    }
+    let is_mqueue = |at: &KernelFilesystem| at.kind.0 == MQUEUE;
+    each(directories, |own| {
+        find_ipc(record, own.namespace).ok_or("no such IPC namespace")?;
+        let at = find(&record.kernel_filesystems, |at| at.number, own.filesystem);
+        at.filter(|at| is_mqueue(at)).ok_or("no such filesystem")?;
+        check_owned(&own.root)
+    })?;
+    let mut shown = list_of(directories.len()).map_err(|why| why.of(QueueDirectory::NAME))?;
+    shown.extend(directories.iter().map(|own| own.filesystem));
+    sort_by_key(&mut shown, |filesystem| *filesystem);
+    let mqueues = record.kernel_filesystems.iter().filter(|at| is_mqueue(at));
+    if !mqueues.map(|at| at.number).eq(shown) {
+        let why = Why::Value("not one for each filesystem of message queues");
+        return Err(why.of(QueueDirectory::NAME));
+    }
+    rising(&record.posix_queues, |own| own.number)?;
+    each(&record.posix_queues, |own| check_posix_queue(record, own))?;
+    check_names(&record.posix_queues).map_err(|why| why.of(PosixQueue::NAME))?;
+    check_queue_files(record)
+}
+
+fn directory(record: &Record, namespace: u32) -> Option<&QueueDirectory> {
+    find(&record.queue_directories, |own| own.namespace, namespace)
+}
+
+/// The bytes are checked with those of all who have some.
+fn check_posix_queue(record: &Record, own: &PosixQueue) -> Checked {
+    let directory = directory(record, own.namespace).ok_or("a queue in no directory")?;
+    // The directory has the first one.
+    if !(2..directory.next_inode).contains(&own.inode) {
+        return Err("an inode that it cannot have");
+    }
+    check_owned(&own.file)?;
+    let is_name = |name: &[u8]| {
+        let is_of_none = |byte: &u8| matches!(byte, 0 | b'/');
+        !matches!(name, b"" | b"." | b"..") && name.len() <= 255 && !name.iter().any(is_of_none)
+    };
+    if own.name.as_ref().is_some_and(|name| !is_name(&name.0)) {
+        return Err("no such name");
+    }
+    let has_room = (1..=MOST_LETTERS).contains(&own.most_messages)
+        && (1..=LONGEST_LETTER).contains(&own.most_bytes);
+    if !has_room {
+        return Err("no such room");
+    }
+    let letters = &own.letters;
+    let fits = letters.len() as u64 <= own.most_messages
+        && letters
+            .iter()
+            .all(|letter| u64::from(letter.len) <= own.most_bytes);
+    if !fits {
+        return Err("more messages than it has room for");
+    }
+    let is_in_order = letters.is_sorted_by(|one, next| one.priority >= next.priority);
+    let most = letters.first().map_or(0, |letter| letter.priority);
+    if !is_in_order || most >= PRIORITIES {
+        return Err("messages out of order");
+    }
+    let Some(told) = &own.told else {
+        return Ok(());
+    };
+    exists(&record.processes, |at| at.pid, told.process, NO_PROCESS)?;
+    match told.signal.as_ref().is_some_and(|own| own.signal > SIGNALS) {
+        true => Err("no such signal"),
+        false => Ok(()),
+    }
+}
+
+/// Whether no two queues of a directory have one name or one inode number.
+fn check_names(all: &[PosixQueue]) -> Result<(), Why> {
+    let mut inodes = list_of(all.len())?;
+    inodes.extend(all.iter().map(|own| (own.namespace, own.inode)));
+    sort_by_key(&mut inodes, |inode| *inode);
+    if !inodes.is_sorted_by(|one, next| one < next) {
+        return Err(Why::Value("an inode that is there twice"));
+    }
+    let mut names: Vec<(u32, &[u8])> = list_of(all.len())?;
+    let named = all.iter().filter_map(|own| Some((own, own.name.as_ref()?)));
+    names.extend(named.map(|(own, name)| (own.namespace, &name.0[..])));
+    sort_by_key(&mut names, |name| *name);
+    match names.is_sorted_by(|one, next| one < next) {
+        true => Ok(()),
+        false => Err(Why::Value("a name that is there twice")),
+    }
+}
+
+/// Whether each open file is in the directory of its queue, and each queue
+/// without a name has one.
+fn check_queue_files(record: &Record) -> Result<(), Error> {
+    let all = &record.posix_queues;
+    let mut is_open: Vec<bool> = list_of(all.len()).map_err(|why| why.of(PosixQueue::NAME))?;
+    is_open.resize(all.len(), false);
+    each(&record.files, |file: &File| {
+        let To::Queue(QueueFile { node, queue }) = &file.to else {
+            return Ok(());
+        };
+        let at = all.binary_search_by_key(queue, |own| own.number);
+        let at = at.map_err(|_| "no such message queue")?;
+        is_open[at] = true;
+        let directory = directory(record, all[at].namespace);
+        let file = find(
+            &record.named_files,
+            |file: &NamedFile| file.number,
+            node.place.file,
+        );
+        let mounted = file.and_then(|file| {
+            let mounted = &record.mounted_filesystems;
+            find(mounted, |mounted| mounted.number, file.mounted)
+        });
+        match mounted.map(|own| own.filesystem) == directory.map(|own| own.filesystem) {
+            true => Ok(()),
+            false => Err("a message queue in another directory"),
+        }
+    })?;
+    let mut is_open = is_open.into_iter();
+    each(all, |own| {
+        let is_open = is_open.next() == Some(true);
+        match own.name.is_none() && !is_open {
+            true => Err("one that nobody can find"),
+            false => Ok(()),
+        }
+    })
 }

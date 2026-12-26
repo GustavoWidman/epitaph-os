@@ -45,7 +45,7 @@ pub struct Namespace {
 
 impl Namespace {
     pub fn initial() -> Arc<Namespace> {
-        Namespace::with_queues(Origin::initial(INITIAL), mqueue::first())
+        Namespace::with_origin(Origin::initial(INITIAL))
     }
 
     /// One without objects, for a thread with `cred`.
@@ -64,18 +64,20 @@ impl Namespace {
         Namespace::with_origin(Origin::arrived(NsKind::Ipc, left, owner))
     }
 
-    fn with_origin(origin: Origin) -> Arc<Namespace> {
-        let mqueue = mqueue::Queues::new(&origin.owner);
-        Namespace::with_queues(origin, mqueue)
+    /// Has the directory of its queues in the mount `id`, where the last kernel
+    /// had it.
+    pub fn has_queues_at(&self, id: u64) {
+        self.queues_root
+            .call_once(|| Vfs::detached_as(id, self.mqueue.clone()));
     }
 
-    fn with_queues(origin: Origin, mqueue: Arc<mqueue::Queues>) -> Arc<Namespace> {
+    fn with_origin(origin: Origin) -> Arc<Namespace> {
         let owner = &origin.owner;
         Arc::new(Namespace {
             shm: shm::Segments::new(owner.clone()),
             sem: sem::Sets::new(owner.clone()),
             msg: msg::Queues::new(owner.clone()),
-            mqueue,
+            mqueue: mqueue::Queues::new(owner),
             origin,
             queues_root: Once::new(),
         })
@@ -84,6 +86,12 @@ impl Namespace {
     pub fn queues_root(&self) -> &Path {
         self.queues_root
             .call_once(|| Vfs::detached(self.mqueue.clone()))
+    }
+}
+
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        self.mqueue.leave();
     }
 }
 

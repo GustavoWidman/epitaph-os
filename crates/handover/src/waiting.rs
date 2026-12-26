@@ -10,8 +10,8 @@ use crate::{
     order::sort_by_key,
     parts::{
         Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket, Pipe,
-        RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket,
-        UnixSocket, Waiting,
+        PosixQueue, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue,
+        UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
     Bytes, Error, Record, Why,
@@ -190,6 +190,14 @@ impl Holder {
         }
     }
 
+    /// All messages of a queue of `mq_open`.
+    pub fn posix_messages(number: u32) -> Self {
+        Self {
+            kind: PosixQueue::KIND,
+            number,
+        }
+    }
+
     pub(crate) fn key(&self) -> (u32, u32) {
         (self.kind, self.number)
     }
@@ -282,6 +290,11 @@ impl Record {
         let connections = self.tcp_connections.iter().map(of_connection);
         let of_queue = |queue: &MessageQueue| (Holder::messages(queue.number), queue.waiting());
         let queues = self.message_queues.iter().map(of_queue);
+        let of_queue = |queue: &PosixQueue| {
+            let holder = Holder::posix_messages(queue.number);
+            (holder, queue.waiting())
+        };
+        let posix = self.posix_queues.iter().map(of_queue);
         pipes
             .chain(sockets)
             .chain(connections)
@@ -289,6 +302,7 @@ impl Record {
             .chain(self.takers_of_frames())
             .chain(self.takers_of_notices())
             .chain(queues)
+            .chain(posix)
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing

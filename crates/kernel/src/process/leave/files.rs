@@ -7,8 +7,8 @@ use abi::Errno;
 use cred::Cred;
 use handover::{
     parts::{
-        self, Descriptor, Fifo, GroupOpening, Interests, Line, Master, NamespaceFile, Node, To,
-        TunOpening, Unread,
+        self, Descriptor, Fifo, GroupOpening, Interests, Line, Master, NamespaceFile, Node,
+        QueueFile, To, TunOpening, Unread,
     },
     Record, Why,
 };
@@ -34,6 +34,7 @@ use crate::{
         udp::UdpSocket,
     },
     inotify::Inotify,
+    ipc::mqueue::{self, Queue},
     kexec::{
         memory::{bytes_of, list_of, make_room, push},
         programs::refused,
@@ -181,7 +182,7 @@ impl Behind {
             let Some(own) = terminal.number() else {
                 continue;
             };
-            let filesystem = places.number_of_terminals(own.instance())?;
+            let filesystem = places.number_of_made(&(own.instance().clone() as _))?;
             if let Some(recorded) = terminal.recorded_with_master(number, filesystem) {
                 push(&mut record.pseudo_terminals, recorded?)?;
             }
@@ -318,6 +319,8 @@ pub struct Numbers<'a> {
     pub views: &'a Views,
     /// Whom files name by a serial number.
     pub named: &'a [Target],
+    /// Those of `mq_open`.
+    pub queues: &'a mqueue::record::Numbers,
 }
 
 impl Numbers<'_> {
@@ -384,6 +387,11 @@ impl Numbers<'_> {
             To::Tun(TunOpening {
                 node: self.node(file, place(places)?)?,
                 queue: self.behind.tuns.number_of(&tun)?,
+            })
+        } else if let Some(queue) = file.ops_as::<Queue>() {
+            To::Queue(QueueFile {
+                node: self.node(file, place(places)?)?,
+                queue: self.queues.number_of(&queue)?,
             })
         } else if let Some(own) = file.ops_as::<NsFile>() {
             To::Namespace(NamespaceFile {

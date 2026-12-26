@@ -193,11 +193,11 @@ impl Arrived {
         mounted.map(|mounted| &mounted.fs)
     }
 
-    /// The id of the mount that the last kernel had for itself, if somebody has
-    /// a file of it.
-    pub fn internal_mount(&self) -> Option<u64> {
-        let mut mounted = self.names.mounted.iter();
-        mounted.find_map(|(part, _)| part.internal)
+    /// The id of the mount of the `filesystem` with this number that the last
+    /// kernel had for itself, if somebody has a file of it.
+    pub fn internal_mount(&self, filesystem: u32) -> Option<u64> {
+        let mut mounted = self.names.mounted.iter().map(|(part, _)| part);
+        mounted.find_map(|part| part.internal.filter(|_| part.filesystem == filesystem))
     }
 
     /// Where there were mounts on files that are gone. They are in no tree any

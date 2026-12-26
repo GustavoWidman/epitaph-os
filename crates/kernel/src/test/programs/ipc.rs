@@ -1,30 +1,34 @@
-//! The objects of System V as the next kernel gets them.
+//! The objects of System V and the message queues of POSIX as the next kernel
+//! gets them.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, sync::Arc, vec, vec::Vec};
 
 use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
     parts::{
-        Change, Granted, Holder, Ipc, Kind, Letter, MessageQueue, Namespace as Left, Operation,
-        Place, Segment, Semaphore, SemaphoreSet, SemaphoreUndo, SemaphoreWait, Table, WaitNow,
-        Waited, INITIAL,
+        Change, FileTime, Granted, Holder, Ipc, Kind, Letter, MessageQueue, Namespace as Left,
+        Operation, Owned, Place, PosixLetter, PosixQueue, QueueDirectory, Segment, Semaphore,
+        SemaphoreSet, SemaphoreUndo, SemaphoreWait, Table, Told, WaitNow, Waited, INITIAL,
     },
     waiting::Writer,
-    Record,
+    Bytes, Record,
 };
+use vfs::Dev;
 
 use super::{machine, Before, PAGE};
 use crate::{
     fs,
     ipc::{
+        mqueue::Queue,
         record::Arrived,
         sem::{Undo, Wait},
         Namespace,
     },
     kexec::programs::pages_to_make,
     mm,
-    test::{check, TestResult},
+    process::QUEUE_BYTES,
+    test::{check, process::Lone, TestResult},
 };
 
 const OBJECTS: u32 = 200;
@@ -254,4 +258,146 @@ fn is_there(namespace: &Arc<Namespace>, arrived: &Arrived) -> TestResult {
         segment().is_some_and(|own| own.1 == 0),
         "nobody can detach it",
     )
+}
+
+fn owned() -> Owned {
+    let time = |seconds| FileTime { seconds, nanos: 7 };
+    Owned {
+        mode: 0o620,
+        user: 3,
+        group: 4,
+        accessed: time(1),
+        modified: time(2),
+        changed: time(3),
+    }
+}
+
+/// One of `mq_open`. The first has no name.
+fn posix_queue(number: u32, letters: Vec<PosixLetter>) -> PosixQueue {
+    PosixQueue {
+        number,
+        namespace: 1,
+        inode: u64::from(number) + 1,
+        name: (number > 1).then(|| Bytes(format!("queue-{number}").into_bytes())),
+        file: owned(),
+        counts_for: 4242,
+        most_messages: MESSAGES as u64,
+        most_bytes: 8192,
+        told: None,
+        letters,
+    }
+}
+
+/// Has `namespace` have the queues of `record`, which join `all`.
+fn arrive_in(
+    namespace: &Namespace,
+    record: &Record,
+    all: &mut BTreeMap<u32, Arc<Queue>>,
+) -> TestResult {
+    let directory = QueueDirectory {
+        namespace: 1,
+        filesystem: 1,
+        root: owned(),
+        next_inode: 1000,
+    };
+    let dev = Dev::new(0, 4242);
+    let arrived = namespace.mqueue.go_on_as(&directory, dev, record, all);
+    arrived.map_err(|_| "they are refused")
+}
+
+/// The next kernel has each queue with its messages, in the order that they had,
+/// and leaves them as it found them. They take no more than the last one thought,
+/// also if each message has a priority of its own.
+pub fn queues_of_posix_come_back() -> TestResult {
+    // The list of who has how many keeps a node once anybody had some.
+    drop(QUEUE_BYTES.add(4242, 1, u64::MAX));
+    let before = Before::at_rest()?;
+    {
+        let mut record = machine();
+        for number in 1..=OBJECTS {
+            let mut writer = Writer::new(&mut record.waiting, Holder::posix_messages(number));
+            let mut letters = Vec::new();
+            for at in 0..MESSAGES as u32 {
+                let message = vec![at as u8; at as usize];
+                writer.add(&message).map_err(|_| "no memory")?;
+                letters.push(PosixLetter {
+                    priority: (32767 - at) / (number % 2 * 7 + 1),
+                    len: at,
+                });
+            }
+            record.posix_queues.push(posix_queue(number, letters));
+        }
+        let counted = || QUEUE_BYTES.of(4242);
+        let free = || mm::settled_stats().free_bytes / PAGE;
+        let namespace = Namespace::initial();
+        let had = free();
+        let mut all = BTreeMap::new();
+        arrive_in(&namespace, &record, &mut all)?;
+        let took = had.saturating_sub(free());
+        check(
+            took <= pages_to_make(&record) - pages_to_make(&machine()),
+            "they take more than the last kernel thought",
+        )?;
+        check(counted() != 0, "they count for nobody")?;
+        let mut again = machine();
+        for left in &record.posix_queues {
+            let own = all.get(&left.number).ok_or("one is not there")?;
+            let name = left.name.as_ref().map(|name| &name.0[..]);
+            let recorded = own.recorded(left.number, 1, name, &mut again);
+            check(recorded.as_ref() == Ok(left), "another queue")?;
+        }
+        check(again.waiting == record.waiting, "other messages")?;
+        check(
+            all.values().filter(|own| own.is_unlinked()).count() == 1,
+            "a name where there was none, or none",
+        )?;
+        drop((namespace, all));
+        check(counted() == 0, "one stays when nobody has it")?;
+    }
+    before.is_back()
+}
+
+/// A queue tells the program that asked by `mq_notify`, and none that its
+/// process runs later, under whichever kernel. A process that somebody has
+/// waited for is not in the record, also if it is held.
+pub fn a_queue_tells_the_program_that_asked() -> TestResult {
+    let mut record = machine();
+    record.posix_queues.push(posix_queue(1, Vec::new()));
+    let (namespace, mut all) = (Namespace::initial(), BTreeMap::new());
+    arrive_in(&namespace, &record, &mut all)?;
+    let queue = &all[&1];
+    let told = || {
+        let left = queue.recorded(1, 1, None, &mut machine());
+        left.map(|left| left.told).map_err(|_| "it cannot be left")
+    };
+
+    let lone = Lone::new(&Arc::default(), || {})?;
+    let process = lone.process.clone();
+    process.publish();
+    let look = || {
+        for number in 1..=4 {
+            process.runs_another();
+            for was_another in [false, true] {
+                let left = Told {
+                    process: process.pid(),
+                    is_another_program: was_another,
+                    signal: None,
+                };
+                queue.go_on_telling(&left, &process);
+                check(told()? == Some(left.clone()), "it tells somebody else")?;
+                process.runs_another();
+                let next = Told {
+                    is_another_program: true,
+                    ..left
+                };
+                check(told()? == Some(next), "it tells a later program")?;
+            }
+            check(process.execs() == number * 3, "another count of programs")?;
+        }
+        Ok(())
+    };
+    let result = look();
+    lone.end();
+    result?;
+    check(told()?.is_none(), "it tells a process that is gone")
 }

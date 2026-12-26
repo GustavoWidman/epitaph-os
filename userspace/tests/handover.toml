@@ -13,8 +13,8 @@ refused = [
     "leads to a file, of another network namespace",
     "leads to a TUN device of another network namespace",
     "leads to a file, on an autofs of another mount namespace",
-    # A message queue.
-    "leads to a file in /",
+    "leads to a file, on the message queues of an IPC namespace that nobody is in",
+    "leads to a message queue that tells a thread of messages",
     "leads to /dev/fuse",
     "leads to anon_inode:[fanotify]",
     "leads to anon_inode:bpf_link",
@@ -44,6 +44,9 @@ refused = [
     "leads to a raw socket that is of another network namespace",
     "there is a connection one from N to N of no program, has attributes that a program set",
     "there is a connection one from N to N of no program, is served by a program that makes calls of Epitaph's own",
+
+    # Objects of an IPC namespace.
+    "there is a message queue that tells a thread of messages",
 
     # Memory.
     "it has more mappings than the next kernel takes",
@@ -75,16 +78,17 @@ refused = [
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
     "a mount of type devtmpfs, is a mount in the directory of a process",
     "a mount of type fuse, is a filesystem that the next kernel cannot make again",
-    "a mount of type mqueue, is message queues",
+    "a mount of type mqueue, is the message queues of an IPC namespace that nobody is in",
     "a mount of type nfs4, is a filesystem that the next kernel cannot make again",
     "a mount of type nsfs, is the file of a namespace that the next kernel cannot have",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
     "a mount of type sysfs, is a sysfs of another network namespace",
-    "there are message queues of mq_open",
 
     # More of it than a record takes.
     "a context of io_setup has too many requests that wait",
     "BPF map N is too large",
+    "there is a message queue with more than N messages",
+    "there is a semaphore set with more than N semaphores",
 ]
 
 # The tests that may fail once another kernel took over or was refused, as they

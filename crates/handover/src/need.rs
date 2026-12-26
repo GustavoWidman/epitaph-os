@@ -517,7 +517,10 @@ impl Record {
 
     /// Of the objects of System V, but for the files that have shared memory.
     fn bytes_for_ipc(&self, costs: &Costs) -> u64 {
-        let objects = self.segments.len() + self.semaphore_sets.len() + self.message_queues.len();
+        let objects = self.segments.len()
+            + self.semaphore_sets.len()
+            + self.message_queues.len()
+            + self.posix_queues.len();
         let sets = || self.semaphore_sets.iter();
         let semaphores = sets().map(|set| set.semaphores.len());
         // Each owner has room for all semaphores of a set.
@@ -537,12 +540,17 @@ impl Record {
             .message_queues
             .iter()
             .map(|queue| queue.letters.len() as u64 * costs.message + queue.waiting() * costs.byte);
+        let posix = self
+            .posix_queues
+            .iter()
+            .map(|queue| queue.letters.len() as u64 * costs.message + queue.waiting() * costs.byte);
         self.ipc.len() as u64 * costs.ipc
             + (objects + self.semaphore_waits.len()) as u64 * costs.ipc_object
             + waits.sum::<usize>() as u64 * costs.semaphore_operation
             + semaphores.sum::<usize>() as u64 * costs.semaphore
             + undos.sum::<u64>()
             + queues.sum::<u64>()
+            + posix.sum::<u64>()
     }
 
     /// Whether `owner` is memory without a file. The objects are in the order
@@ -723,6 +731,7 @@ mod tests {
             own.output.0.clear();
         }
         record.message_queues.clear();
+        record.posix_queues.clear();
         record
     }
 
@@ -789,6 +798,11 @@ mod tests {
         queued.message_queues = crate::tests::sample::x86().message_queues;
         assert_eq!(more(&queued), 8);
         let messages = |costs: &mut Costs| (costs.ipc_object, costs.message) = (1, 10);
+        let of_queues = queued.bytes_to_go_on(&Costs::of(messages)) - count(messages);
+        assert_eq!(of_queues, 2 + 3 * 10);
+        queued.message_queues.clear();
+        queued.posix_queues = crate::tests::sample::x86().posix_queues;
+        assert_eq!(more(&queued), 9);
         let of_queues = queued.bytes_to_go_on(&Costs::of(messages)) - count(messages);
         assert_eq!(of_queues, 2 + 3 * 10);
         assert_eq!(count(|costs| costs.view = 1), 2);
