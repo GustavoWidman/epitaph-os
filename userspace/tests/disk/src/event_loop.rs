@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, IntoRawFd};
 use std::thread;
 use std::time::Duration;
 
+use cases::aio::{Context, Iocb, POLL};
 use cases::ev::{
     epoll_ctl, epoll_events, EpollEvent, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
     EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
@@ -175,6 +176,26 @@ fn waiters() -> Vec<Waiter> {
         send(pid, signal);
     }));
 
+    let (reader, writer) = new_pipe();
+    let waits = || {
+        keep_only(&[number(&reader)]);
+        at_ring(&reader)
+    };
+    let name = "io_getevents at a pipe";
+    push(Waiter::new(name, Ok(IN), waits, move |_| {
+        expect(write(&writer, b"yes"), Ok(3), "a write to a pipe");
+        writer
+    }));
+
+    let waits = || {
+        keep_only(&[]);
+        at_ring(&signalfd(sys::SIGUSR1, 0))
+    };
+    let name = "io_getevents at a signalfd";
+    push(Waiter::new(name, Ok(IN), waits, move |pid| {
+        send(pid, signal);
+    }));
+
     let waits = || {
         keep_only(&[]);
         at_many()
@@ -184,6 +205,17 @@ fn waiters() -> Vec<Waiter> {
         send(pid, signal);
     }));
     all
+}
+
+/// Waits for `file` by a request of `io_submit`, and returns its events.
+fn at_ring(file: &impl AsRawFd) -> Answer {
+    let context = Context::new(1);
+    let request = Iocb::new(POLL, file.as_raw_fd(), DATA);
+    let request = Iocb { buf: IN, ..request };
+    expect(context.submit(&mut [request]), Ok(1), "io_submit");
+    let events = context.events(1, 1, None)?;
+    expect((events.len(), events[0].data), (1, DATA), "the event");
+    Ok(events[0].res as u64)
 }
 
 /// More files than one section of a record has room for. All but the signalfd
@@ -227,6 +259,11 @@ fn timed(words: &mut Words) -> Vec<Timed> {
                 Sys::epoll_pwait2,
                 [number(&epoll()), events, 1, at(&time), 0, 0],
             )
+        }),
+        Timed::new("io_getevents with a timeout", Ok(0), words, || {
+            keep_only(&[]);
+            let events = Context::new(1).events(1, 1, Some(TIMEOUT))?;
+            Ok(events.len() as u64)
         }),
         Timed::new("epoll_wait at a timer", Ok(IN), words, || {
             keep_only(&[]);

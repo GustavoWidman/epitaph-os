@@ -1,10 +1,10 @@
 //! Has programs go on with their open files under one kernel after another:
 //! files on a disk and in memory, with and without a name, directories that are
 //! half read, devices, locks and leases, also those that somebody waits for,
-//! FIFOs, what `inotify` watches, what the kernel writes as somebody reads it, its log,
-//! and files that are mapped.
-//! Each looks itself whether all is as it was. The first process looks whether
-//! the kernel says the same of all of them, and starts the next one.
+//! FIFOs, requests of `io_submit`, what `inotify` watches, what the kernel
+//! writes as somebody reads it, its log, and files that are mapped. Each looks
+//! itself whether all is as it was. The first process looks whether the kernel
+//! says the same of all of them, and starts the next one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -30,6 +30,7 @@ mod fifos;
 mod logging;
 mod mapped;
 mod reading;
+mod requests;
 mod watching;
 
 /// How many kernels they go on under.
@@ -185,6 +186,10 @@ fn children() -> Vec<Child> {
         Child::new("that maps a sealed file", mapped::sealed),
         Child::new("with a file in locked memory", || mapped::locked(disk)),
         Child::new("with many files", many),
+        Child::new("with requests that wait", requests::waits),
+        Child::new("that unmapped a ring", requests::unmapped),
+        Child::new("with threads in io_getevents", requests::hears),
+        Child::new("that submits transfers", || requests::transfers(disk)),
     ]
 }
 
@@ -726,6 +731,9 @@ fn without_number(line: &str) -> String {
 /// What the kernel says of the files of `children`, and of the locks.
 fn describe(children: &[Child]) -> Vec<(String, String)> {
     let mut all = vec![("/proc/locks".to_string(), locks().join("\n"))];
+    let requests = "/proc/sys/fs/aio-nr";
+    let count = must(fs::read_to_string(requests), requests);
+    all.push((requests.to_string(), count));
     for child in children {
         let directory = format!("/proc/{}/fd", child.pid);
         for name in names(&directory) {
