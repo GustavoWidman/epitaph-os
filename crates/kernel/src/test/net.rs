@@ -81,6 +81,7 @@ pub(super) const TESTS: &[Test] = &[
     ("card_in_a_namespace", card_in_a_namespace),
     ("card_address", card_address),
     ("cards_without_memory", cards_without_memory),
+    ("backlog_beside_a_program", backlog::flood_beside_a_program),
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
     ("pile_of_many_namespaces", pile_of_many_namespaces),

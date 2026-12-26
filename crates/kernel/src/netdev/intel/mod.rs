@@ -2,6 +2,8 @@
 //! Completions and packet lengths come from DMA write-backs.
 #![forbid(unsafe_code)]
 mod rx;
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
 mod tx;
 use rx::Rx;
 pub(super) use tx::Slot;

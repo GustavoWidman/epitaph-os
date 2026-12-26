@@ -41,8 +41,14 @@ use core::{
 };
 
 use crate::{
-    block, cmdline, console::print_unlocked, fs::fuse, irq, kprintln, netdev::virtio_net, power,
-    profile, terminal::hvc, time, usb,
+    block, cmdline,
+    console::print_unlocked,
+    fs::fuse,
+    irq, kprintln,
+    netdev::{intel, virtio_net},
+    power, profile,
+    terminal::hvc,
+    time, usb,
 };
 
 pub(crate) type TestResult = Result<(), &'static str>;
@@ -75,6 +81,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("firmware", firmware::TESTS),
     ("net", net::TESTS),
     ("virtio_net", virtio_net::test::TESTS),
+    ("intel", intel::test::TESTS),
     ("unix", unix::TESTS),
     ("irq", irq::test::TESTS),
     ("usb", usb::TESTS),

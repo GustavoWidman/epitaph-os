@@ -86,6 +86,59 @@ impl Join {
 /// many slices, as the machine of the test may stand still for a while.
 const HOGGED: Duration = Duration::from_secs(1);
 
+/// The number of the thread for which work never ends, and until when, in
+/// nanoseconds.
+static FLOODED: AtomicU64 = AtomicU64::new(0);
+static FLOOD_END: AtomicU64 = AtomicU64::new(0);
+/// How often it did a piece of that.
+static PIECES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the calling thread has more to do: if `has_more` says so, and
+/// always during its flood.
+pub(crate) fn flood(has_more: bool) -> bool {
+    let flooded = FLOODED.load(Ordering::Acquire);
+    if flooded == 0
+        || sched::current().id().as_u64() != flooded
+        || time::now().as_nanos() >= FLOOD_END.load(Ordering::Relaxed)
+    {
+        return has_more;
+    }
+    PIECES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Has work never end for `thread`, which is bound to `cpu` and asks
+/// [`flood`], beside a thread that never rests, and checks that both get a
+/// fair part of the CPU. `begin` has it go to work.
+pub(crate) fn shares_cpu_in_flood(thread: &Task, cpu: usize, begin: impl FnOnce()) -> TestResult {
+    const BUSY: Duration = Duration::from_millis(200);
+    let before = (thread.time().ran, PIECES.load(Ordering::Relaxed));
+    let (join, end) = (Join::new(), time::now() + BUSY);
+    FLOOD_END.store(end.as_nanos(), Ordering::Relaxed);
+    FLOODED.store(thread.id().as_u64(), Ordering::Release);
+    begin();
+    let computes = join.spawn_on(CpuSet(1 << cpu), move || {
+        while time::now() < end {
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    });
+    let result = computes.and_then(|task| join.wait(1).map(|()| task.time().ran));
+    let worked = thread.time().ran - before.0;
+    let pieces = PIECES.load(Ordering::Relaxed) - before.1;
+    FLOODED.store(0, Ordering::Relaxed);
+    let computed = result?;
+    check(pieces > 0, "the thread had nothing to do")?;
+    check(
+        worked >= computed / 4,
+        "a busy program keeps the thread from its CPU",
+    )?;
+    check(
+        computed >= worked / 4,
+        "the thread keeps a busy program from its CPU",
+    )
+}
+
 /// Work without an end for a thread of the kernel, until another thread of
 /// the same CPU ran.
 pub(crate) struct Hog {

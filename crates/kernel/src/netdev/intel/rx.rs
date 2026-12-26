@@ -187,6 +187,10 @@ impl Net {
         false
     }
 
+    /// The receive thread of pair `index`: polls a budget at a time while
+    /// frames keep coming. Between budgets others run once its slice is over.
+    /// To give way after each would leave it one budget for every slice of a
+    /// program that never rests.
     pub(super) fn worker(&self, index: usize) {
         let pair = &self.pairs[index];
         sched::current().count_as_deferred();
@@ -195,8 +199,14 @@ impl Net {
             || sched::sleep_until_woken(None, frames).then_some(()),
             |()| {
                 pair.scheduled.store(false, Ordering::Release);
-                while self.poll(pair, index) {
-                    sched::yield_now();
+                loop {
+                    let has_more = self.poll(pair, index);
+                    #[cfg(feature = "ktest")]
+                    let has_more = crate::test::sched::flood(has_more);
+                    if !has_more {
+                        break;
+                    }
+                    sched::reschedule_if_needed();
                 }
             },
         );
