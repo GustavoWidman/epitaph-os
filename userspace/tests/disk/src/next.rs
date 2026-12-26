@@ -6,11 +6,11 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use cases::identity::must;
+use cases::kernel_log::KernelLog;
 use cases::raw::{at, call, text, Sys};
 use cases::{fail, sys};
 
@@ -176,22 +176,13 @@ pub fn look_at_count(number: u32) {
     if number.is_multiple_of(2) {
         return;
     }
-    const O_NONBLOCK: i32 = 0o4000;
-    let mut options = OpenOptions::new();
-    let log = options
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open("/dev/kmsg");
-    let mut log = must(log, "/dev/kmsg");
-    let mut text = [0; 4096];
     let mut found = None;
-    // It ends with `EAGAIN`, and begins with what earlier kernels said.
-    while let Ok(len) = log.read(&mut text) {
-        let line = String::from_utf8_lossy(&text[..len]);
-        if line.contains(";Epitaph kernel entered ") {
+    for line in KernelLog::whole() {
+        // What came before is of an earlier kernel.
+        if line.starts_with("Epitaph kernel entered ") {
             found = None;
         }
-        let Some((_, memory)) = line.split_once(";Epitaph took ") else {
+        let Some(memory) = line.strip_prefix("Epitaph took ") else {
             continue;
         };
         let words: Vec<&str> = memory.split(' ').collect();

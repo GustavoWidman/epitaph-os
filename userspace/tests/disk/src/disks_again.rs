@@ -9,14 +9,14 @@
 //! on the command line of the `n`th.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use cases::fail;
+use cases::kernel_log::KernelLog;
 use cases::raw::{at, call, text, Sys, EBUSY, EIO, EROFS};
 use disk::kexec::{self, CMD_KEXEC, KEEP_PROGRAMS};
 use disk::written::{must, Rng};
@@ -46,7 +46,6 @@ const BLKPG: u64 = 0x1269;
 const BLKPG_ADD: i32 = 1;
 const BLKPG_DELETE: i32 = 2;
 const MS_REMOUNT: u64 = 32;
-const O_NONBLOCK: i32 = 0o4000;
 
 /// `struct blkpg_ioctl_arg` and `struct blkpg_partition`.
 #[repr(C)]
@@ -139,18 +138,8 @@ fn failed_to_start(errno: i32) -> ! {
 /// log has.
 fn is_refused(why: &str) {
     let errno = start(3, "ro", KEEP_PROGRAMS);
-    let mut options = OpenOptions::new();
-    let options = options.read(true).custom_flags(O_NONBLOCK);
-    let mut log = must(options.open("/dev/kmsg"), "/dev/kmsg");
-    let mut record = [0; 4096];
-    let mut last = String::new();
-    // It ends with `EAGAIN`.
-    while let Ok(len) = log.read(&mut record) {
-        let line = String::from_utf8_lossy(&record[..len]);
-        if line.contains("cannot leave its files") {
-            last = line.trim().to_string();
-        }
-    }
+    let said = KernelLog::whole().filter(|line| line.contains("cannot leave its files"));
+    let last = said.last().unwrap_or_default();
     if ![EBUSY, EIO].contains(&errno) || !last.contains(why) {
         fail(format!("not refused as {why:?}: errno {errno}, {last}"));
     }

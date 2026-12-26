@@ -24,23 +24,13 @@ pub fn spares_its_stack(body: impl FnOnce()) {
     }
 }
 
-/// The kernel's log from when it was opened on.
+/// The first line of each message in the kernel's log, up to the last one there
+/// is. It may go on after that, as others come.
 pub struct KernelLog(File);
 
-impl KernelLog {
-    pub fn from_now() -> KernelLog {
-        const O_NONBLOCK: i32 = 0o4000;
-        let mut log = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open("/dev/kmsg")
-            .unwrap_or_else(|err| fail(format!("/dev/kmsg: {err}")));
-        log.seek(SeekFrom::End(0))
-            .unwrap_or_else(|err| fail(format!("the end of /dev/kmsg: {err}")));
-        KernelLog(log)
-    }
+impl Iterator for KernelLog {
+    type Item = String;
 
-    /// The next message, if there is one.
     fn next(&mut self) -> Option<String> {
         let mut record = [0; 8192];
         loop {
@@ -56,12 +46,33 @@ impl KernelLog {
             return Some(text.lines().next().unwrap_or_default().into());
         }
     }
+}
+
+impl KernelLog {
+    /// From the oldest message on, which an earlier kernel may have left.
+    pub fn whole() -> KernelLog {
+        const O_NONBLOCK: i32 = 0o4000;
+        let log = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open("/dev/kmsg");
+        KernelLog(log.unwrap_or_else(|err| fail(format!("/dev/kmsg: {err}"))))
+    }
+
+    /// From the next message on.
+    pub fn from_now() -> KernelLog {
+        let mut log = KernelLog::whole();
+        log.0
+            .seek(SeekFrom::End(0))
+            .unwrap_or_else(|err| fail(format!("the end of /dev/kmsg: {err}")));
+        log
+    }
 
     /// The bytes that a task left of its stack in the kernel, for each that
     /// left less than a page. Only Epitaph with debug assertions says so.
     pub fn short_stacks(&mut self) -> Vec<usize> {
         let mut left = Vec::new();
-        while let Some(message) = self.next() {
+        for message in self.by_ref() {
             let bytes = message.strip_prefix("Epitaph task stack bytes left=");
             left.extend(bytes.and_then(|bytes| bytes.parse::<usize>().ok()));
         }
@@ -75,7 +86,7 @@ impl KernelLog {
         let start = format!("{why}: Killed process {pid} ({name}) ");
         let mut found = None;
         until(&format!("a message {start:?}"), || {
-            while let Some(message) = self.next() {
+            for message in self.by_ref() {
                 if let Some(rest) = message.strip_prefix(&start) {
                     found = Some(rest.to_string());
                     return true;

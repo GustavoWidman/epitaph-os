@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use cases::cpu::{affinity, cpus_in, mask_of, set_affinity};
 use cases::fail;
+use cases::kernel_log::KernelLog;
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE};
 use disk::device::{Aligned, O_DIRECT};
 use disk::fnv64;
@@ -53,7 +54,6 @@ const SCATTERED: u32 = 2;
 const LARGE_INITRAMFS: u64 = 30 << 20;
 const KERNEL: &str = "/etc/kexec-kernel";
 const OTHER_KERNEL: &str = "/etc/kexec-other-kernel";
-const O_NONBLOCK: c_int = 0o4000;
 /// The start whose first process becomes the service manager.
 const MANAGED: u32 = 3;
 const MANAGER: &str = "/etc/kexec-manager";
@@ -335,7 +335,7 @@ fn record(number: u32) {
     disks.sort();
     let mut cards: Vec<String> = cards().into_iter().map(|card| card.mac).collect();
     cards.sort();
-    let log = kernel_log();
+    let log: Vec<String> = KernelLog::whole().collect();
     let unnamed = log.iter().find_map(|record| {
         let (_, files) = record.split_once(RESUMES)?;
         files.split_whitespace().next()
@@ -363,27 +363,6 @@ fn record(number: u32) {
         durable(&format!("{DIR}/record-{number}"), text.as_bytes()),
         "leaving a record",
     );
-}
-
-/// What the running kernel has logged, a string for each record.
-fn kernel_log() -> Vec<String> {
-    let mut options = OpenOptions::new();
-    let log = options
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open("/dev/kmsg");
-    let mut log = must(log, "opening the kernel's log");
-    let mut record = [0; 8192];
-    let mut records = Vec::new();
-    loop {
-        match log.read(&mut record) {
-            Err(why) if why.kind() == io::ErrorKind::WouldBlock => return records,
-            result => {
-                let len = must(result, "reading the kernel's log");
-                records.push(String::from_utf8_lossy(&record[..len]).into_owned());
-            }
-        }
-    }
 }
 
 /// The firmware's table of what the machine is.
@@ -823,7 +802,7 @@ fn refuse_programs(mut kernel: Vec<u8>) {
     if result.as_ref().map_err(io::Error::raw_os_error) != Err(Some(EOPNOTSUPP)) || !is_loaded() {
         fail(format!("a load that keeps programs gave {result:?}"));
     }
-    let log = kernel_log();
+    let log: Vec<String> = KernelLog::whole().collect();
     let why = log.iter().rfind(|record| record.contains(NOT_KEPT));
     if !why.is_some_and(|record| record.contains("it does not take programs")) {
         fail(format!("the log on a load that keeps programs has {why:?}"));
