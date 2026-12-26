@@ -9,6 +9,7 @@ use std::time::Duration;
 use clap::Args;
 
 use super::disk::{drive_args, DiskDevice, Drive, RNG_ARGS};
+use crate::commands::build::build_service_manager;
 use crate::commands::image::{image, image_with};
 use crate::commands::Flavor;
 use crate::disk::{build_packages_disk, ROOT_LABEL};
@@ -240,7 +241,14 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         } else {
             let store = fetch_packages(target, &packages)?;
             let host_key = options.ssh.then(ssh::host_key).transpose()?;
-            build_packages_disk(target, &store, host_key.as_deref(), options.disk_size)?
+            let manager = build_service_manager(target)?;
+            build_packages_disk(
+                target,
+                &manager,
+                &store,
+                host_key.as_deref(),
+                options.disk_size,
+            )?
         };
         image_with(target, flavor, &initramfs)?;
         kernel_options.push(format!("root=LABEL={ROOT_LABEL}"));

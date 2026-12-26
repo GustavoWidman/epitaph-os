@@ -38,7 +38,14 @@ impl Cli {
         match self.command {
             CommandLine::Build { target } => commands::build(target),
             CommandLine::Initramfs { target } => commands::initramfs(target),
-            CommandLine::Image { target } => commands::image(target, Flavor::Debug),
+            CommandLine::Image {
+                target,
+                with,
+                package,
+            } => match with.as_slice() {
+                [] => commands::image(target, Flavor::Debug),
+                packages => commands::disk(target, packages, package.as_deref()),
+            },
             CommandLine::Flash {
                 target,
                 destination,
@@ -66,7 +73,16 @@ enum CommandLine {
     #[command(about = "Build the initramfs archive for an architecture")]
     Initramfs { target: Target },
     #[command(about = "Build a bootable systemd-boot disk image")]
-    Image { target: Target },
+    Image {
+        target: Target,
+        /// Build one disk that boots into a shell with these packages of
+        /// nixpkgs, as in `--with nix,curl`.
+        #[arg(long, value_delimiter = ',', value_name = "PACKAGES")]
+        with: Vec<String>,
+        /// Take what `cargo xtask package` put in this directory, and build no kernel.
+        #[arg(long, value_name = "DIR", requires = "with")]
+        package: Option<PathBuf>,
+    },
     #[command(about = "Copy a built disk image to a file or block device")]
     Flash {
         target: Target,
