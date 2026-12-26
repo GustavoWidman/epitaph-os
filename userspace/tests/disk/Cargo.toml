@@ -9,6 +9,7 @@ publish.workspace = true
 cairn-check = { path = "../../../crates/cairn-check" }
 cairn-device = { path = "../../../crates/cairn-device" }
 cases = { path = "../cases" }
+epitaph = { path = "../../epitaph" }
 
 # Programs xtask runs in boots of their own, not in the disk suite: they
 # live outside src/bin, where every program is a test of the suite.

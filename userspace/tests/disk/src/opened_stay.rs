@@ -33,6 +33,7 @@ mod bound;
 mod fifos;
 mod logging;
 mod mapped;
+mod native;
 mod ptys;
 mod queues;
 mod reading;
@@ -41,6 +42,9 @@ mod sysv;
 mod watching;
 
 use sysv::waits;
+
+// The children are programs of Epitaph's too, whose own calls some make.
+epitaph::native!();
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -90,6 +94,7 @@ const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") {
 const TOLD: c_int = 41;
 
 fn main() -> ! {
+    native::translate();
     if std::env::args().nth(1).as_deref() == Some(WAIT) {
         loop {
             std::thread::park();
@@ -230,6 +235,8 @@ fn children() -> Vec<Child> {
         Child::new("with queues that somebody waits for", queues::waited_for),
         Child::new("with queues that tell of messages", queues::told),
         Child::new("with queues of its own namespace", queues::apart),
+        Child::new("that makes calls of Epitaph's own", native::calls),
+        Child::new("with a translator", native::translator),
         Child::new("with many files", many),
         Child::new("with requests that wait", requests::waits),
         Child::new("that unmapped a ring", requests::unmapped),

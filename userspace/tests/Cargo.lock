@@ -74,6 +74,7 @@ dependencies = [
  "cairn-check",
  "cairn-device",
  "cases",
+ "epitaph",
 ]
 
 [[package]]
