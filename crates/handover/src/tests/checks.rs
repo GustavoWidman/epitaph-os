@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 18] = [
+    let of_a_program: [fn(&mut Record); 23] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -220,6 +220,11 @@ fn files_go_on_without_a_program() {
         |record| record.autofs_files = sample::x86().autofs_files,
         |record| record.log = sample::x86().log,
         |record| record.log_readers = sample::x86().log_readers,
+        |record| record.groups = sample::x86().groups,
+        |record| record.control_groups = sample::x86().control_groups,
+        |record| record.group_files = sample::x86().group_files,
+        |record| record.payers = sample::x86().payers,
+        |record| record.group_openings = sample::x86().group_openings,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -420,6 +425,7 @@ fn who_ended_has_nothing_left() {
         after(move |record| {
             record.processes[place].space = u32::from(life == Life::Runs);
             record.processes[place].life = life;
+            record.processes[place].control_group = Group::ROOT;
         })
     };
     let ended = "process: one that ended with a thread";
@@ -622,6 +628,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
             record.log_readers.clear();
+            record.group_openings.clear();
             record.mapped_files.clear();
             record.spaces[1]
                 .mappings
@@ -1672,6 +1679,182 @@ fn readers_of_the_log_are_where_it_was() {
     log.messages[0].text.0 = vec![b'x'; LogMessage::TEXT];
     record.log_readers[0].next = 2;
     assert_eq!(sample::check(&record), Ok(()));
+}
+
+#[test]
+fn control_groups_make_a_tree() {
+    fn group(record: &mut Record) -> &mut Group {
+        &mut record.control_groups[1]
+    }
+    const NAME: &str = "control group: no such name";
+    let cases: [(&str, Damage); 22] = [
+        ("control group: numbers out of order", |record| {
+            record.control_groups.swap(1, 2)
+        }),
+        ("control group: a number that is not given out", |record| {
+            record.groups = Some(Groups { last: 9 })
+        }),
+        ("control group: a number that is not given out", |record| {
+            record.groups = None
+        }),
+        ("control group: no such permissions", |record| {
+            group(record).directory.mode = 0o40_755
+        }),
+        ("control group: a period without a length", |record| {
+            group(record).time.period = 0
+        }),
+        ("control group: no such root", |record| {
+            record.control_groups[0].above = 7
+        }),
+        ("control group: no such root", |record| {
+            record.control_groups[0].name.0 = b"x".to_vec()
+        }),
+        ("control group: no such root", |record| {
+            record.control_groups[0].is_removed = true
+        }),
+        ("control group: no such root", |record| {
+            record.control_groups[0].is_to_freeze = true
+        }),
+        ("control group: no such control group", |record| {
+            group(record).above = 0
+        }),
+        ("control group: no such control group", |record| {
+            group(record).above = 8
+        }),
+        ("control group: a group before the one above it", |record| {
+            group(record).above = 9
+        }),
+        ("control group: a group before the one above it", |record| {
+            group(record).above = 7;
+            record.control_groups[2].above = 10;
+        }),
+        (
+            "control group: a group below one that is removed",
+            |record| group(record).is_removed = true,
+        ),
+        (NAME, |record| group(record).name.0.clear()),
+        (NAME, |record| group(record).name.0 = b"..".to_vec()),
+        (NAME, |record| group(record).name.0 = b"a/b".to_vec()),
+        (NAME, |record| group(record).name.0 = b"a\nb".to_vec()),
+        (NAME, |record| group(record).name.0 = vec![b'x'; 256]),
+        (
+            "control group: a controller that the one above does not give",
+            |record| group(record).controllers = GroupControllers::CPU,
+        ),
+        ("control group: two with one name", |record| {
+            record.control_groups[2].is_removed = false
+        }),
+        ("fits", |record| {
+            group(record).name.0 = vec![b'x'; 255];
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+#[test]
+fn who_is_in_a_control_group_names_one() {
+    let cases: [(&str, Damage); 18] = [
+        ("process: no such control group", |record| {
+            record.processes[0].control_group = 8
+        }),
+        ("process: no such control group", |record| {
+            record.processes[0].control_group = 0
+        }),
+        (
+            "process: one that runs in a control group that is removed",
+            |record| record.processes[0].control_group = 9,
+        ),
+        ("tcp socket: no such control group", |record| {
+            record.tcp_sockets[0].control_group = 8
+        }),
+        ("file of a control group: no such control group", |record| {
+            record.group_files[0].group = 8
+        }),
+        (
+            "file of a control group: a file of a group that is removed",
+            |record| record.group_files[0].group = 9,
+        ),
+        ("file of a control group: no such name", |record| {
+            record.group_files[0].name.0.clear()
+        }),
+        ("file of a control group: no such permissions", |record| {
+            record.group_files[0].inode.mode = 0o10_000
+        }),
+        ("file of a control group: files out of order", |record| {
+            let one = record.group_files[0].clone();
+            record.group_files.push(one);
+        }),
+        ("who pays for pages: no such control group", |record| {
+            record.payers[1].payers[0].group = 8
+        }),
+        ("who pays for pages: frames out of order", |record| {
+            record.payers[1].payers[0].frame = 0x120
+        }),
+        ("opening of a control group: no such file", |record| {
+            record.group_openings[0].file = 99
+        }),
+        (
+            "opening of a control group: a file without a place",
+            |record| record.group_openings[0].file = 21,
+        ),
+        (
+            "opening of a control group: numbers out of order",
+            |record| {
+                let one = record.group_openings[0].clone();
+                record.group_openings.push(one);
+            },
+        ),
+        ("opening of a control group: no such trigger", |record| {
+            trigger(record).state = 6
+        }),
+        ("opening of a control group: no such trigger", |record| {
+            trigger(record).threshold = 0
+        }),
+        ("opening of a control group: no such trigger", |record| {
+            let trigger = trigger(record);
+            trigger.window = trigger.threshold - 1;
+        }),
+        ("fits", |record| {
+            let trigger = trigger(record);
+            trigger.window = trigger.threshold;
+            trigger.state = 5;
+        }),
+    ];
+    fn trigger(record: &mut Record) -> &mut PressureTrigger {
+        let trigger = record.group_openings[0].trigger.as_mut();
+        trigger.expect("the trigger of the sample")
+    }
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+    // Everybody is in the root if there are no others.
+    let alone = after(|record| {
+        record.groups = None;
+        record.control_groups.clear();
+        record.group_files.clear();
+        record.payers.clear();
+        for process in &mut record.processes {
+            process.control_group = Group::ROOT;
+        }
+        for socket in &mut record.tcp_sockets {
+            socket.control_group = Group::ROOT;
+        }
+    });
+    assert_eq!(alone, "fits");
+}
+
+#[test]
+fn a_section_has_room_for_so_many_payers() {
+    let mut record = sample::x86();
+    let payer = |frame| Payer { frame, group: 7 };
+    record.payers = vec![Payers {
+        payers: (0..Payers::MOST as u64).map(payer).collect(),
+    }];
+    assert!(record.write(Whole::default()).is_ok());
+    record.payers[0].payers.push(payer(u64::MAX));
+    assert!(record.write(Whole::default()).is_err());
 }
 
 #[test]

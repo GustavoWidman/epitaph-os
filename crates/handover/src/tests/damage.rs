@@ -119,6 +119,7 @@ fn cut_off_anywhere(mut record: Record) {
     record.autofs_files.clear();
     record.log = None;
     record.log_readers.clear();
+    record.group_openings.clear();
     record.variable_files.clear();
     record.mounted_filesystems.clear();
     record.named_files.clear();

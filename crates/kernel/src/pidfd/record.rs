@@ -12,7 +12,7 @@ use handover::{
 
 use super::{End, Gone, Known, PidFd, Target};
 use crate::{
-    cgroup::ROOT,
+    cgroup::{Id, ROOT},
     kexec::memory::push,
     poll::Head,
     process::{coredump::Told, ExitStatus, Life, Process, ThreadEnd},
@@ -25,6 +25,14 @@ impl Target {
         match self {
             Target::Process(process) => process.reaped() && process.membership().group() != ROOT,
             Target::Thread(..) | Target::Gone(_) => false,
+        }
+    }
+
+    /// The number of its control group, or of the last one that it was in.
+    pub(super) fn group(&self) -> Id {
+        match self {
+            Target::Process(process) | Target::Thread(process, _) => process.membership().group(),
+            Target::Gone(_) => ROOT,
         }
     }
 
@@ -64,8 +72,12 @@ pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, E
                     dump: dump.recorded(),
                 }),
         };
-        let serial = target.serial();
-        push(&mut all, parts::Gone { serial, process })?;
+        let gone = parts::Gone {
+            serial: target.serial(),
+            control_group: target.group(),
+            process,
+        };
+        push(&mut all, gone)?;
     }
     sort_by_key(&mut all, |gone| gone.serial);
     all.dedup_by_key(|gone| gone.serial);
@@ -114,7 +126,12 @@ impl Targets {
         }
         for left in &record.gone {
             // Without `..`, as whoever adds a field has to see to it here.
-            let parts::Gone { serial, process } = left;
+            let parts::Gone {
+                serial,
+                // No kernel leaves one of another group than the root.
+                control_group: _,
+                process,
+            } = left;
             let ended = |Ended { pid, status, dump }: &Ended| {
                 Some(End {
                     pid: *pid,

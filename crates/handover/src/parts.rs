@@ -21,12 +21,14 @@ use crate::{
 
 mod autofs;
 mod files;
+mod groups;
 mod log;
 mod mounts;
 mod tmpfs;
 
 pub use autofs::*;
 pub use files::*;
+pub use groups::*;
 pub use log::*;
 pub use mounts::*;
 pub use tmpfs::*;
@@ -51,6 +53,9 @@ sections! {
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     50 Log "log" version 1,
+    96 Groups "control groups" version 1,
+    97 Group "control group" version 1,
+    98 GroupFile "file of a control group" version 1,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
@@ -62,11 +67,12 @@ sections! {
     3 Object "object" version 3,
     4 Space "address space" version 3,
     5 Runs "pages" version 2,
+    99 Payers "who pays for pages" version 1,
     6 Terminal "terminal" version 1,
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
-    72 TcpSocket "tcp socket" version 2,
+    72 TcpSocket "tcp socket" version 3,
     73 TcpConnection "tcp connection" version 1,
     74 TcpClosed "closed tcp connection" version 1,
     20 Epoll "epoll" version 1,
@@ -86,10 +92,11 @@ sections! {
     49 AutofsFiles "files of an autofs" version 1,
     51 LogReader "reader of the log" version 1,
     52 VariableFile "file of a firmware variable" version 1,
-    9 Process "process" version 3,
+    103 GroupOpening "opening of a control group" version 1,
+    9 Process "process" version 4,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,
-    28 Gone "something that is gone" version 2,
+    28 Gone "something that is gone" version 3,
     29 Interests "interests" version 1,
     30 Messages "messages" version 1,
     11 X86Registers "x86_64 registers" version 2,
@@ -405,6 +412,8 @@ fields! {
         pub own_options: TcpOptions,
         /// The other groups of who opened it.
         pub groups: Vec<u32>,
+        /// The control group that it was made in, or 0 if that is forgotten.
+        pub control_group: u64,
         /// What it is bound to.
         pub local: Option<Address>,
         /// None if it is bound to an address alone, or to nothing, and for most
@@ -734,6 +743,8 @@ fields! {
         pub leaves_no_zombie: bool,
         pub group: i32,
         pub session: i32,
+        /// The number of its control group.
+        pub control_group: u64,
         pub life: Life,
         /// What the parent has not asked for yet.
         pub news: News,
@@ -797,6 +808,8 @@ fields! {
     /// still name it, and sockets if it is a process.
     pub struct Gone {
         pub serial: u64,
+        /// The number of its last control group, which may be gone as well.
+        pub control_group: u64,
         /// None for a thread, of which there is nothing more to tell.
         pub process: Option<Ended>,
     }
