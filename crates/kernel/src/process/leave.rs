@@ -37,7 +37,7 @@ use crate::{
     ipc::sem::Undo,
     kexec::{
         kept::Kept,
-        memory::{gather, make_room, push},
+        memory::{gather, list_of, make_room, push},
         programs::{refused, Holding},
     },
     mm::user,
@@ -55,8 +55,8 @@ const PATIENCE: Duration = Duration::from_millis(500);
 pub struct Leaving {
     task: Arc<Task>,
     goes_on: GoesOn,
-    /// If it does not sleep.
-    registers: Option<Box<Registers>>,
+    /// Those of one that does not sleep, and none of any other.
+    registers: Vec<Registers>,
 }
 
 impl Leaving {
@@ -67,7 +67,7 @@ impl Leaving {
         Self {
             task,
             goes_on,
-            registers: Some(Box::new(registers)),
+            registers: Vec::from([registers]),
         }
     }
 
@@ -75,13 +75,19 @@ impl Leaving {
         self.task.user().map_or(0, Thread::tid)
     }
 
-    /// What it goes on with. If that is what it had in `clone`, that returns
-    /// the number of the child.
-    fn registers(self) -> Result<Box<Registers>, Errno> {
-        let mut registers = match self.registers {
-            Some(registers) => registers,
-            None => registers_of(&self.task)?,
+    /// What it goes on with, in `room` for the registers of one thread unless
+    /// they are here. If that is what it had in `clone`, that returns the number
+    /// of the child.
+    fn registers<'a>(&'a mut self, room: &'a mut Vec<Registers>) -> Result<&'a Registers, Errno> {
+        let own = match self.registers.is_empty() {
+            true => {
+                room.clear();
+                read_registers(&self.task, room)?;
+                room
+            }
+            false => &mut self.registers,
         };
+        let registers = own.last_mut().ok_or(Errno::ESRCH)?;
         if let GoesOn::WithChild(child) = self.goes_on {
             registers.frame.set_return(child as u64);
         }
@@ -111,13 +117,17 @@ impl Everybody {
                 threads.iter().try_for_each(|task| {
                     let tid = task.user().map_or(0, Thread::tid);
                     let is_caller = Arc::ptr_eq(task, caller);
+                    let mut registers = Vec::new();
+                    if is_caller {
+                        push(&mut registers, own_registers(caller))?;
+                    }
                     let leaving = Leaving {
                         task: task.clone(),
                         goes_on: match is_caller {
                             true => GoesOn::ToUser(None),
                             false => freeze.goes_on(tid).ok_or(Errno::EBUSY)?,
                         },
-                        registers: is_caller.then(|| own_registers(caller)),
+                        registers,
                     };
                     push(&mut all.threads, leaving)
                 })
@@ -319,9 +329,11 @@ fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Resu
     }
     numbers.sent.send_the_rest_again(&mut record.timers);
     let Everybody { processes, threads } = all;
-    for leaving in threads {
+    // There may be thousands, which take turns in it.
+    let mut room = list_of(1)?;
+    for mut leaving in threads {
         let tid = leaving.tid();
-        CurrentArch::record(&*leaving.registers()?, tid, record)?;
+        CurrentArch::record(leaving.registers(&mut room)?, tid, record)?;
         sched::reschedule_if_needed();
     }
     drop(processes);
@@ -331,15 +343,17 @@ fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Resu
 }
 
 /// What the calling thread goes on with when its call returns 0.
-fn own_registers(task: &Task) -> Box<Registers> {
+fn own_registers(task: &Task) -> Registers {
     // SAFETY: the thread's own frame stays for as long as its call.
     let mut registers = trace::own_registers(unsafe { &*task.trap_frame() });
     registers.frame.set_return(0);
     registers
 }
 
-/// What the thread of `task`, which rests, has in its registers.
-fn registers_of(task: &Arc<Task>) -> Result<Box<Registers>, Errno> {
+/// Adds what the thread of `task`, which rests, has in its registers to `all`.
+/// Never inlined, as the stack has little room and they are large.
+#[inline(never)]
+fn read_registers(task: &Arc<Task>, all: &mut Vec<Registers>) -> Result<(), Errno> {
     let thread = task.user().ok_or(Errno::ESRCH)?;
     let asleep = || task.sleeps().then(|| task.switches().voluntary);
     let end = time::now() + PATIENCE;
@@ -355,7 +369,7 @@ fn registers_of(task: &Arc<Task>) -> Result<Box<Registers>, Errno> {
                 }
             };
             if asleep() == Some(before) {
-                return Ok(Box::new(registers));
+                return push(all, registers);
             }
         }
         sched::yield_now();

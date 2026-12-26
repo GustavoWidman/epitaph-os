@@ -261,7 +261,7 @@ impl Standing {
     fn own(task: &Arc<Task>, frame: &TrapFrame) -> Standing {
         Standing {
             task: task.clone(),
-            registers: trace::own_registers(frame),
+            registers: Box::new(trace::own_registers(frame)),
         }
     }
 
