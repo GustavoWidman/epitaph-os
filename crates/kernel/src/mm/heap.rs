@@ -126,8 +126,13 @@ impl KernelAllocator {
         match size_class(layout) {
             Some(class) => cache::with_objects(class, |magazine, ahead| {
                 let object = magazine.pop().or_else(|| {
+                    // The last pages are for no more than has to be.
+                    let wanted = match purpose {
+                        Purpose::Urgent => 1,
+                        _ => magazine.refill_count(),
+                    };
                     let mut heap = HEAP.lock();
-                    for _ in 0..magazine.refill_count() {
+                    for _ in 0..wanted {
                         let object = heap.allocate(class, purpose);
                         if object.is_null() {
                             break;
@@ -166,16 +171,16 @@ impl KernelAllocator {
 /// As for `GlobalAlloc::alloc`.
 #[unsafe(no_mangle)]
 pub(crate) unsafe fn alloc_if_spare(layout: Layout) -> *mut u8 {
-    let once = || {
+    let once = |purpose| {
         // SAFETY: the caller's promise.
-        let get = || unsafe { KernelAllocator.alloc_once(layout, Purpose::Spare) };
+        let get = || unsafe { KernelAllocator.alloc_once(layout, purpose) };
         frame::has_spare().then(get).and_then(NonNull::new)
     };
     let found = match size_class(layout) {
         Some(_) => frame::reclaiming(0, Purpose::Spare, once),
         // That reclaims on its own once there are pages for it at all.
-        None => frame::reclaiming(0, Purpose::Spare, || frame::has_spare().then_some(()))
-            .and_then(|()| once()),
+        None => frame::reclaiming(0, Purpose::Spare, |_| frame::has_spare().then_some(()))
+            .and_then(|()| once(Purpose::Spare)),
     };
     found.map_or(null_mut(), NonNull::as_ptr)
 }
@@ -215,22 +220,34 @@ pub(crate) fn alloc_at_hand(layout: Layout) -> *mut u8 {
     object
 }
 
+/// An object for `layout` whose slab found no frame while the heap was locked:
+/// of a frame of this CPU's, or after a reclaim, now that nothing here holds
+/// the heap.
+///
+/// # Safety
+///
+/// As for `GlobalAlloc::alloc`.
+#[cold]
+unsafe fn alloc_short(layout: Layout) -> *mut u8 {
+    let object = alloc_at_hand(layout);
+    if !object.is_null() {
+        return object;
+    }
+    frame::after_reclaiming(0, Purpose::Kernel, |purpose| {
+        // SAFETY: the caller's promise.
+        NonNull::new(unsafe { KernelAllocator.alloc_once(layout, purpose) })
+    })
+    .map_or(null_mut(), NonNull::as_ptr)
+}
+
 unsafe impl GlobalAlloc for KernelAllocator {
+    // Keeps out of each caller what follows when no object is at hand.
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let mut object = unsafe { self.alloc_once(layout, Purpose::Kernel) };
-        // A slab that found no frame held the heap's lock; take one of this
-        // CPU's, or reclaim and try again, now that nothing here holds it. A
-        // large allocation has done so already, in `alloc_large`.
-        if size_class(layout).is_some() {
-            if object.is_null() {
-                object = alloc_at_hand(layout);
-            }
-            for _ in 0..frame::RECLAIM_TRIES {
-                if !object.is_null() || !frame::reclaim_for(0) {
-                    break;
-                }
-                object = unsafe { self.alloc_once(layout, Purpose::Kernel) };
-            }
+        let object = unsafe { self.alloc_once(layout, Purpose::Kernel) };
+        // A large allocation has reclaimed already, in `alloc_large`.
+        if object.is_null() && size_class(layout).is_some() {
+            return unsafe { alloc_short(layout) };
         }
         object
     }

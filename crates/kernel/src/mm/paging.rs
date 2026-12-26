@@ -23,7 +23,8 @@ use core::{
 use ::swap::Entry as SwapEntry;
 
 use super::{
-    code, frame,
+    code,
+    frame::{self, Purpose},
     tally::{self, Use},
     tlb::{self, Root, Scope},
     PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
@@ -164,16 +165,15 @@ pub fn map(
     }
     // What a reclaim frees may be mapped in the kernel half, whose lock it
     // then takes, so it runs without the lock.
-    for _ in 0..frame::RECLAIM_TRIES {
-        let mapped = {
-            let _kernel = KERNEL_TABLES.lock();
-            LeafTable::make_from(root, virt, allocate_table_once, || {}).and_then(place)
-        };
-        if mapped != Err(MapError::OutOfMemory) || !frame::reclaim_for(0) {
-            return mapped;
+    frame::reclaiming(0, Purpose::Kernel, |purpose| {
+        let _kernel = KERNEL_TABLES.lock();
+        let table = || allocate_table_once(purpose);
+        match LeafTable::make_from(root, virt, table, || {}).and_then(place) {
+            Err(MapError::OutOfMemory) => None,
+            mapped => Some(mapped),
         }
-    }
-    Err(MapError::OutOfMemory)
+    })
+    .unwrap_or(Err(MapError::OutOfMemory))
 }
 
 /// A last-level table, to map several pages close to each other with one
@@ -915,13 +915,14 @@ pub fn map_device(phys: PhysAddr, len: usize, kind: PageFlags) -> Result<VirtAdd
     Ok(VirtAddr::new(virt.as_u64() + offset))
 }
 
-/// A zeroed frame for a page table, which nobody holds.
+/// A zeroed frame for a page table, which nobody holds. A program waits for one
+/// when there are few, as it does for its pages.
 pub fn allocate_table() -> Option<PhysAddr> {
     #[cfg(feature = "ktest")]
     if !shortage::has_one() {
         return None;
     }
-    let table = frame::alloc_zeroed_frames(0)?;
+    let table = frame::alloc_zeroed_frame(Purpose::Spare)?;
     Some(new_table(table))
 }
 
@@ -950,9 +951,9 @@ pub(crate) mod shortage {
     }
 }
 
-/// [`allocate_table`] without reclaiming.
-fn allocate_table_once() -> Option<PhysAddr> {
-    let table = frame::alloc_zeroed_frame_once()?;
+/// [`allocate_table`] for the kernel, without reclaiming.
+fn allocate_table_once(purpose: Purpose) -> Option<PhysAddr> {
+    let table = frame::alloc_zeroed_frame_once(purpose)?;
     Some(new_table(table))
 }
 

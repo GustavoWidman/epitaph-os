@@ -108,6 +108,9 @@ pub struct PerCpu {
     /// What interrupts are served on.
     pub(crate) interrupt_stack: KernelStack,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
+    /// Until when, in ns since boot, no more reclaims are worth their time. It
+    /// is last as it is rarely needed, and the fields before it often.
+    pub(crate) next_reclaim: AtomicU64,
 }
 
 pub const PERCPU_USER_STACK_SCRATCH: usize = offset_of!(PerCpu, user_stack_scratch);
@@ -197,6 +200,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         interrupt_stack: KernelStack::new(INTERRUPT_STACK_PAGES, Purpose::Kernel)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),
+        next_reclaim: AtomicU64::new(0),
     }));
     cpu.this = cpu;
     let cpu: &'static PerCpu = cpu;
