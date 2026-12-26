@@ -203,6 +203,7 @@ impl Record {
             To::Line(line) => is_there(&line.place),
             To::Node(node) => is_there(&node.place),
             To::Written(written) => is_there(&written.node.place),
+            To::Fifo(fifo) => is_there(&fifo.node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

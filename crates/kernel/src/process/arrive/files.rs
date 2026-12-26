@@ -250,6 +250,7 @@ impl Needs<'_> {
                 | To::Watcher(_)
                 | To::BpfProgram(_)
                 | To::BpfMap(_) => None,
+                To::Fifo(fifo) => Some((file, &fifo.node)),
             })
         };
         for (file, node) in nodes() {
@@ -280,6 +281,7 @@ impl Needs<'_> {
                 let pipe = self.behind.pipes.get(end.pipe)?;
                 without_place(pipe.end_again(end, flags)?, flags)
             }
+            To::Fifo(_) => Err(wrong(NOT_OPEN)),
             To::EventFd(number) => without_place(self.behind.eventfds.get(*number)?, flags),
             To::TimerFd(number) => without_place(self.behind.timerfds.get(*number)?, flags),
             To::Signals(mask) => without_place(SignalFd::new(*mask), flags),

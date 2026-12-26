@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use super::Place;
+use super::{End, Place};
 use crate::{
     section,
     wire::{choices, fields, Bytes, Field},
@@ -32,6 +32,12 @@ fields! {
         /// not this one, which its next `fsync` returns; or 0. Then the same
         /// for the whole filesystem and `syncfs`.
         pub errors: [u32; 2],
+    }
+
+    /// An end of a pipe that has a name in a filesystem.
+    pub struct Fifo {
+        pub node: Node,
+        pub end: End,
     }
 
     /// A file that the kernel writes as somebody reads it, such as those in

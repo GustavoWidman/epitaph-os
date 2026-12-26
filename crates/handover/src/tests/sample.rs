@@ -594,6 +594,22 @@ fn files() -> Vec<File> {
             auxv: bytes(b"vector"),
         }),
     };
+    let fifo = Fifo {
+        node: Node {
+            place: Place { mount: 1, file: 11 },
+            position: 0,
+            listed: bytes(b""),
+            opener: 1,
+            rights: 0x3fff,
+            is_writer: false,
+            is_unheard: false,
+            errors: [0, 0],
+        },
+        end: End {
+            pipe: 4,
+            alone_since: Some(6),
+        },
+    };
     let to = [
         (0o2, None, line(true)),
         (0, None, end(1, Some(0))),
@@ -619,6 +635,7 @@ fn files() -> Vec<File> {
         (0o100_000, None, To::Written(written)),
         (0o2, None, To::BpfMap(5)),
         (0o2, None, To::BpfProgram(12)),
+        (0o4000, None, To::Fifo(fifo)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -1520,8 +1537,9 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
     ]
 }
 
-/// `/run/b` in memory, a directory on the disk whose name is gone, a file of the
-/// kernel that never had one, and the directory of a process that has ended.
+/// `/run/b` and a FIFO in memory, a directory on the disk whose name is gone, a
+/// file of the kernel that never had one, and the directory of a process that
+/// has ended.
 fn named_files() -> Vec<NamedFile> {
     let file = |number, mounted, directory, name, inode| NamedFile {
         number,
@@ -1550,6 +1568,7 @@ fn named_files() -> Vec<NamedFile> {
         file(8, 4, 0, b"", Some(1)),
         file(9, 4, 8, b"memfd:x/y", Some(5)),
         file(10, 3, 4, b"99", None),
+        file(11, 2, 2, b"initctl", Some(9)),
     ]
 }
 
@@ -1934,7 +1953,7 @@ fn machine_and_program() -> Record {
         group_programs: group_programs(),
         payers: payers(),
         terminals: vec![terminal()],
-        pipes: vec![pipe(1, 5), pipe(3, 0)],
+        pipes: vec![pipe(1, 5), pipe(3, 0), pipe(4, 0)],
         eventfds: vec![EventFd {
             number: 1,
             id: 11,

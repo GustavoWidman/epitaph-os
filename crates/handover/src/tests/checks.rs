@@ -1115,7 +1115,7 @@ fn mounts_make_a_tree() {
         ("mount: a mount of an internal filesystem", |record| {
             record.mounts[0].mounted = 4
         }),
-        ("mount: no such file", |record| record.mounts[1].root = 11),
+        ("mount: no such file", |record| record.mounts[1].root = 12),
         ("mount: a file of another filesystem", |record| {
             record.mounts[1].root = 1
         }),
@@ -1125,13 +1125,13 @@ fn mounts_make_a_tree() {
         }),
         ("mount: a file of a process", |record| {
             let file = NamedFile {
-                number: 11,
+                number: 12,
                 name: Bytes(b"98".to_vec()),
                 is_gone: false,
                 ..record.named_files[9].clone()
             };
             record.named_files.push(file);
-            record.mounts[2].place = Some(Place { mount: 2, file: 11 });
+            record.mounts[2].place = Some(Place { mount: 2, file: 12 });
         }),
         ("mount: no such flags", |record| record.mounts[1].flags = 16),
         ("mount: no such flags", |record| {
@@ -1174,7 +1174,7 @@ fn mounts_make_a_tree() {
         ("mount: no such mount", |record| {
             *place(record) = Place { mount: 0, file: 8 }
         }),
-        ("mount: no such file", |record| place(record).file = 11),
+        ("mount: no such file", |record| place(record).file = 12),
         ("mount: a file of another filesystem", |record| {
             place(record).file = 4
         }),
@@ -1239,7 +1239,7 @@ fn programs_have_places() {
     }
     let sections = ["object", "address space", "file", "places", "places"];
     for (at, section) in sections.into_iter().enumerate() {
-        let file = after(|record| wrong(record, at).file = 11);
+        let file = after(|record| wrong(record, at).file = 12);
         assert_eq!(file, alloc::format!("{section}: no such file"));
         let mount = after(|record| wrong(record, at).mount = 5);
         assert_eq!(mount, alloc::format!("{section}: no such mount"));
@@ -1962,6 +1962,65 @@ fn bpf_maps_and_programs_are_whole() {
     let to = |to: fn() -> To| after(move |record| record.files[0].to = to());
     assert_eq!(to(|| To::BpfMap(4)), "file: no such map");
     assert_eq!(to(|| To::BpfProgram(10)), "file: no such program");
+}
+
+fn fifo(record: &mut Record) -> &mut Fifo {
+    match &mut record.files[24].to {
+        To::Fifo(fifo) => fifo,
+        _ => unreachable!(),
+    }
+}
+
+/// Adds another end, and one that has `change`.
+fn another_fifo(record: &mut Record, change: fn(&mut Fifo)) {
+    let mut other = record.files[24].clone();
+    other.number = record.files.len() as u32 + 1;
+    record.files.push(other);
+    change(fifo(record));
+}
+
+#[test]
+fn whoever_opens_a_fifo_meets_the_others() {
+    let cases: [(&str, Damage); 8] = [
+        ("file: no such pipe", |record| fifo(record).end.pipe = 9),
+        ("file: no such credentials", |record| {
+            fifo(record).node.opener = 9
+        }),
+        ("file: no such mount", |record| {
+            fifo(record).node.place.mount = 9
+        }),
+        ("file: a file that the kernel makes itself", |record| {
+            fifo(record).node.place = Place { mount: 2, file: 4 }
+        }),
+        ("file: a pipe with a name and without", |record| {
+            fifo(record).end.pipe = 3
+        }),
+        ("file: one pipe for two files", |record| {
+            another_fifo(record, |fifo| fifo.node.place.file = 3)
+        }),
+        ("file: two pipes for one file", |record| {
+            record.files[2].to = To::EventFd(1);
+            another_fifo(record, |fifo| fifo.end.pipe = 3)
+        }),
+        ("unread text: a text of another file", |record| {
+            record.unread[0].file = 25
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+#[test]
+fn a_fifo_may_be_open_twice_and_have_two_names() {
+    let mut record = sample::x86();
+    let mut name = record.named_files[10].clone();
+    name.number = 12;
+    name.name = Bytes(b"other".to_vec());
+    record.named_files.push(name);
+    another_fifo(&mut record, |fifo| fifo.node.place.file = 12);
+    let (bytes, sum) = bytes_of(&record);
+    assert_eq!(read(&bytes, sum), Ok(record));
 }
 
 #[test]
