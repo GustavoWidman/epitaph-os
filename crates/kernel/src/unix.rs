@@ -1267,7 +1267,14 @@ impl Socket {
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let (peer, settings) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
+            // Made again after a rest, it waits for room and hears of a reset.
+            // One that is new finds the connection closed.
+            if signal::left().is_some() {
+                if let Some(error) = state.error.take() {
+                    return Err(error);
+                }
+            }
             (state.connected_peer()?, state.settings)
         };
         if data.is_empty() {
@@ -1319,7 +1326,13 @@ impl Socket {
                     sent += chunk;
                     tell(&peer.head, READABLE);
                 }
-                Err(err) if sent == 0 => return Err(err),
+                Err(err) if sent == 0 => {
+                    // It marks a call that is made again after a rest, which is
+                    // what `signal::left` tells at the top.
+                    let began = signal::began();
+                    signal::keep(|left| left.began = Some(began));
+                    return Err(err);
+                }
                 Err(_) => break,
             }
         }
@@ -1719,7 +1732,7 @@ impl Socket {
     /// The socket's file is closed: it leaves its name, its peer sees the
     /// connection end, and pending connections are reset. `reset` resets
     /// the peer's connection too, as for a connection never accepted.
-    fn close(&self, reset: bool) {
+    pub(crate) fn close(&self, reset: bool) {
         let (role, mut queue, bound) = {
             let mut state = self.state.lock();
             state.closed = true;

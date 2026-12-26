@@ -26,8 +26,10 @@ use crate::{
         signal, Life, Like, Restart, Rested,
     },
     sched::{self, Group, Place, WaitQueue},
+    sync::Mutex,
     syscall,
     time::{self, Instant},
+    unix::{Ancillary, Flags, Kind, Socket},
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -36,6 +38,7 @@ pub(super) const TESTS: &[Test] = &[
     ("one_that_ends_is_missed", one_that_ends_is_missed),
     ("one_that_is_stopped", one_that_is_stopped),
     ("one_that_goes_through", one_that_goes_through),
+    ("one_whose_peer_closes", one_whose_peer_closes),
     ("one_between_its_end", one_between_its_end),
     ("one_that_starts_others", one_that_starts_others),
     ("one_without_time", one_without_time),
@@ -273,6 +276,50 @@ fn one_that_goes_through() -> TestResult {
         }
         let failed = failed.load(Ordering::Relaxed);
         check(failed == 0, "a rest interrupted the call")
+    })
+}
+
+/// The other end of a stream closes with bytes unread while the program that
+/// waits for room rests. It hears of that as it would have in its wait, and the
+/// next write finds the stream closed.
+fn one_whose_peer_closes() -> TestResult {
+    with(0, |programs| {
+        let heard = Arc::new(AtomicU32::new(0));
+        let other = Arc::new(Mutex::new(None));
+        let (told, given) = (heard.clone(), other.clone());
+        programs.add(move || {
+            let current = current();
+            // They belong to the network of whoever makes them.
+            let (stream, end) = Socket::pair(Kind::Stream);
+            *given.lock() = Some(end);
+            let write = |nonblocking| {
+                let flags = Flags {
+                    no_signal: true,
+                    ..Flags::default()
+                };
+                stream.send(&[0; 4096], Ancillary::default(), None, flags, nonblocking)
+            };
+            while write(true).is_ok() {}
+            let interrupted = write(false);
+            assert_eq!(interrupted, Err(Errno::EINTR), "it did not wait");
+            let Some(Restart::Rested(call)) = current.thread().take_restart() else {
+                panic!("something else interrupted it");
+            };
+            rest::stand(current.thread(), GoesOn::ToUser(None));
+            current.thread().set_left(Some(call.left));
+            let again = write(false);
+            current.thread().set_left(None);
+            let is_right = again == Err(Errno::ECONNRESET) && write(false) == Err(Errno::EPIPE);
+            told.store(1 + u32::from(is_right), Ordering::Release);
+        })?;
+        let task = programs.all[0].task.clone();
+        soon("it does not wait", || task.sleeps())?;
+        let freeze = programs.freeze().map_err(|_| "it does not rest")?;
+        let other = other.lock().take().ok_or("there is no other end")?;
+        other.close(false);
+        drop(freeze);
+        soon("it does not go on", || heard.load(Ordering::Acquire) != 0)?;
+        check(heard.load(Ordering::Acquire) == 2, "it hears of no reset")
     })
 }
 
