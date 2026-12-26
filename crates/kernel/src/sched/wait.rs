@@ -1,8 +1,10 @@
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     sync::atomic::{fence, AtomicUsize, Ordering},
     time::Duration,
 };
+
+use ::paged::Row;
 
 use super::{cancel_block, current, fall_asleep, get_up, prepare_to_block, schedule, wake, Task};
 use crate::{
@@ -13,7 +15,7 @@ use crate::{
 /// Tasks waiting for a condition that another task or an interrupt
 /// handler makes true.
 pub struct WaitQueue {
-    waiters: IrqSpinLock<VecDeque<Arc<Task>>>,
+    waiters: IrqSpinLock<Row<Arc<Task>>>,
     /// How many tasks `waiters` holds, so a waker that finds none skips
     /// the lock, which masks interrupts.
     queued: AtomicUsize,
@@ -22,7 +24,7 @@ pub struct WaitQueue {
 impl WaitQueue {
     pub const fn new() -> Self {
         Self {
-            waiters: IrqSpinLock::new(VecDeque::new()),
+            waiters: IrqSpinLock::new(Row::new()),
             queued: AtomicUsize::new(0),
         }
     }
