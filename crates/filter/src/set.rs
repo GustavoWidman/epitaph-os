@@ -1113,7 +1113,9 @@ impl View {
     fn some(&self, place: &mut Place) -> Vec<Arc<Element>> {
         while let Some(part) = self.live.parts.get(place.part) {
             let pick = |one: &Arc<Element>| one.is_in(self.state).then(|| one.clone());
-            let some = part.lock().some(place.from, SOME, pick);
+            // A few more may come than were asked for.
+            let room = Vec::with_capacity(2 * SOME);
+            let some = part.lock().some_in(room, place.from, SOME, pick);
             if let Some(&(last, _)) = some.last() {
                 place.from = Excluded(last);
                 return some.into_iter().map(|(_, one)| one).collect();
