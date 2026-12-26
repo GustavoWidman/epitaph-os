@@ -12,6 +12,7 @@ mod bus_random;
 mod clean;
 mod command_line;
 mod devices;
+mod disks;
 mod emergency;
 mod entries;
 mod freeze;

@@ -306,6 +306,10 @@ impl Init {
                 let present = Path::new(&path).exists();
                 return Some(Event::Device { unit, present });
             }
+            Action::FindDisk { unit, disk } => {
+                let present = super::udev::has_disk(disk);
+                return Some(Event::Disk { unit, present });
+            }
             Action::ReadStamp { unit, name } => {
                 let modified = fs::metadata(stamp(&name)).and_then(|found| found.modified());
                 let since = modified

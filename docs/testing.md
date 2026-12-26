@@ -1144,6 +1144,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::device_units` checks that the root disk is plugged under its node, sysfs path and every link, and each network card under its sysfs name. A udev rule then tags a veth interface with an alias and a templated want and holds it back with `SYSTEMD_READY=0`. Once ready, the device and the alias are plugged and the wanted service runs, and when the interface goes, the names unplug and the service stops. `nixos::modules` checks the `uevent` files of built-in modules and the `version` of `configfs`, and that `modprobe@configfs.service` skips its start.
 
+`nixos::disk_without_name` sets a mapped disk up while `systemd-udevd` is stopped, mounts a filesystem on it with a check before and a service after it, and has udev go through the device again, which takes its link away. The device, the check, the mount and the service have to stay up, and so when the link comes back. After `umount` without the link the device has to go down. Under systemd it does nothing, as systemd unmounts the filesystem. The host tests in `crates/unit/tests/all/disks.rs` also pull the disk out and give its number to another one.
+
 `nixos::virtualization` and `nixos-systemd::virtualization` check that `systemd-detect-virt` and `ConditionVirtualization=` in a unit know the virtual machine.
 
 `nixos::fstab_checks` checks that `/boot` was checked before its mount at boot. It then sets the dirty flag of the FAT volume, starts the check again and finds the flag cleared.

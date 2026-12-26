@@ -1,7 +1,8 @@
 //! Mounts and swap areas share a control process, a timeout and a table
 //! maintained by the kernel that also records changes made by others.
 
-use std::collections::{hash_map::Entry, BTreeSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap};
+use std::hash::Hash;
 use std::rc::Rc;
 
 use super::service::Outcome;
@@ -45,6 +46,16 @@ pub(super) struct MountState {
     /// Whether a process ran since the unit's group was given back.
     ran: bool,
     pub deadline: Option<Usec>,
+}
+
+/// Counts one less of `key`.
+fn take_one<K: Eq + Hash>(counts: &mut HashMap<K, u32>, key: K) {
+    if let Entry::Occupied(mut count) = counts.entry(key) {
+        *count.get_mut() -= 1;
+        if *count.get() == 0 {
+            count.remove();
+        }
+    }
 }
 
 impl MountState {
@@ -336,6 +347,7 @@ impl<F: Files> Manager<F> {
         let mut changed: BTreeSet<UnitId> = self.unsure_mounts.drain(..).collect();
         if changes.whole {
             self.mounts.clear();
+            self.sources.clear();
             changed.extend(self.units.ids());
         }
         for mounted in &changes.came {
@@ -350,12 +362,14 @@ impl<F: Files> Manager<F> {
                 continue;
             };
             changed.extend(self.find(&name));
-            if let Entry::Occupied(mut lines) = self.mounts.entry(name) {
-                *lines.get_mut() -= 1;
-                if *lines.get() == 0 {
-                    lines.remove();
-                }
-            }
+            take_one(&mut self.mounts, name);
+        }
+        for mounted in changes.came {
+            let source = (mounted.number, mounted.what);
+            *self.sources.entry(source).or_default() += 1;
+        }
+        for mounted in changes.gone {
+            take_one(&mut self.sources, (mounted.number, mounted.what));
         }
         for unit in changed {
             let is_mount = |entry: &super::Entry| entry.unit.name.kind() == Kind::Mount;
@@ -365,6 +379,7 @@ impl<F: Files> Manager<F> {
                 self.table_says(unit, here);
             }
         }
+        self.drop_unused_devices();
     }
 
     /// The unit of a mount in the table.
@@ -450,6 +465,18 @@ impl<F: Files> Manager<F> {
                 self.table_says(unit, present.contains(&unit));
             }
         }
+        self.drop_unused_devices();
+    }
+
+    /// The kernel's paths of the swap areas in use.
+    pub(super) fn swap_areas(&self) -> impl Iterator<Item = &str> {
+        self.units
+            .ids()
+            .into_iter()
+            .filter_map(|unit| match &self.units[unit].state {
+                State::Mount(state) => state.area.as_deref(),
+                _ => None,
+            })
     }
 
     /// The kernel's table was looked at, and has the mount or swap area if it

@@ -385,6 +385,11 @@ pub enum Action {
         unit: UnitId,
         path: String,
     },
+    /// Looks whether the kernel still has a disk. Answered by [`Event::Disk`].
+    FindDisk {
+        unit: UnitId,
+        disk: Disk,
+    },
     /// When a persistent timer last elapsed. Answered by [`Event::Stamp`].
     ReadStamp {
         unit: UnitId,
@@ -735,6 +740,10 @@ pub enum Event {
         unit: UnitId,
         present: bool,
     },
+    Disk {
+        unit: UnitId,
+        present: bool,
+    },
     Stamp {
         unit: UnitId,
         realtime: Option<Usec>,
@@ -796,6 +805,7 @@ impl Event {
             | Event::AutomountAsked { unit, .. }
             | Event::AutomountLost { unit }
             | Event::Device { unit, .. }
+            | Event::Disk { unit, .. }
             | Event::Stamp { unit, .. }
             | Event::BusName { unit, .. }
             | Event::BusNamePid { unit, .. }
@@ -823,6 +833,7 @@ impl Event {
                 | Event::Unwatched { .. }
                 | Event::Automounted { .. }
                 | Event::Device { .. }
+                | Event::Disk { .. }
                 | Event::Stamp { .. }
                 | Event::BusNamePid { .. }
                 | Event::PidFile { .. }
@@ -839,6 +850,8 @@ enum State {
     Device {
         present: bool,
         watching: bool,
+        /// What udev last said it is.
+        disk: Option<Disk>,
     },
     Service(Box<ServiceState>),
     Scope(Box<ScopeState>),
@@ -956,6 +969,11 @@ pub struct Manager<F> {
     /// How many lines of the kernel's table of mounts have the place of each
     /// name.
     mounts: HashMap<Name, u32>,
+    /// How many mounts come from each filesystem: the number of its device,
+    /// and what was mounted.
+    sources: HashMap<((u32, u32), String), u32>,
+    /// Devices that are up for their mounts and swap areas alone.
+    kept: Vec<UnitId>,
     /// Mounts that a command of theirs changed since the table was looked at.
     unsure_mounts: Vec<UnitId>,
     /// Units that may have nothing left to be kept for.
@@ -1013,6 +1031,8 @@ impl<F: Files> Manager<F> {
             references: HashMap::new(),
             transient: BTreeSet::new(),
             mounts: HashMap::new(),
+            sources: HashMap::new(),
+            kept: Vec::new(),
             unsure_mounts: Vec::new(),
             suspects: BTreeSet::new(),
             retired: Vec::new(),
@@ -1418,6 +1438,7 @@ impl<F: Files> Manager<F> {
             Event::AutomountLost { unit } => self.automount_lost(unit),
             Event::Udev(devices) => self.update_devices(devices),
             Event::Device { unit, present } => self.device_node(unit, present),
+            Event::Disk { unit, present } => self.disk_found(unit, present),
             Event::Stamp { unit, realtime } => self.timer_stamp(unit, realtime),
             Event::BusName {
                 unit,
@@ -2324,9 +2345,11 @@ impl<F: Files> Manager<F> {
             State::Device { .. } => {
                 // The manager cannot unplug a device, only forget it.
                 let before = self.active(unit);
+                self.kept.retain(|&kept| kept != unit);
                 self.units[unit].state = State::Device {
                     present: false,
                     watching: false,
+                    disk: None,
                 };
                 self.changed(unit, before, true);
             }
@@ -2547,6 +2570,7 @@ impl State {
             Body::Plain if unit.name.kind() == Kind::Device => State::Device {
                 present: false,
                 watching: false,
+                disk: None,
             },
             Body::Provided => State::Plain { up: true },
             Body::Plain => State::Plain { up: false },
