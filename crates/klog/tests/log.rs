@@ -47,7 +47,7 @@ fn every_line_has_a_priority_and_a_time() {
         <6>[    1.234567] \n<3>[12345.000000] a b\n<3>[12345.000000] \n";
     assert_eq!(lines(&ring, Cursor::START), text);
     assert_eq!(ring.lines_len(Cursor::START), text.len());
-    assert_eq!(ring.end().number, 4);
+    assert_eq!(ring.number(ring.end()), 4);
 }
 
 #[test]
@@ -105,14 +105,14 @@ fn the_oldest_go_to_make_room() {
         let left = all(&ring, Cursor::START);
         assert_eq!(left.last().expect("the new one").0.number, number as u64);
         for (index, (record, text)) in left.iter().enumerate() {
-            assert_eq!(record.number, ring.first().number + index as u64);
+            assert_eq!(record.number, ring.number(ring.first()) + index as u64);
             assert_eq!(record.nanos, record.number);
             let count = record.number as usize;
             let expected = format!("{count} {}", "x".repeat(count % 300));
             assert_eq!(String::from_utf8_lossy(text), expected);
         }
     }
-    assert!(ring.first().number > 900);
+    assert!(ring.number(ring.first()) > 900);
     // One who reads slowly goes on with the oldest.
     assert_eq!(ring.valid(Cursor::START), ring.first());
     assert_eq!(ring.valid(ring.end()), ring.end());
@@ -142,7 +142,7 @@ fn text_is_cut_to_what_the_reader_has_room_for() {
 fn readers_get_the_last_messages_that_fit() {
     let ring = ring(["1", "2\n2", "3"]);
     let line = lines(&ring, Cursor::START).len() / 4;
-    let last = |room| ring.last(Cursor::START, room).number;
+    let last = |room| ring.number(ring.last(Cursor::START, room));
     assert_eq!(last(4 * line), 0);
     assert_eq!(last(4 * line - 1), 1);
     assert_eq!(last(3 * line - 1), 2);
@@ -150,6 +150,121 @@ fn readers_get_the_last_messages_that_fit() {
     assert_eq!(last(line - 1), 3);
     let end = ring.end();
     assert_eq!(ring.last(end, 0), end);
+}
+
+/// Puts all that `last` has before what is in `ring`, and says how many found
+/// room.
+fn join(last: &Ring<SIZE>, ring: &mut Ring<SIZE>) -> usize {
+    ring.go_on_from(last.number(last.end()));
+    let messages = all(last, Cursor::START).into_iter().rev();
+    let mut put = messages.take_while(|(record, text)| {
+        let priority = Priority::from_number(record.priority.number());
+        ring.put_before(priority, record.nanos, text)
+    });
+    put.by_ref().count()
+}
+
+#[test]
+fn a_log_goes_on_from_another() {
+    let mut last = ring(["one", "two\n2", ""]);
+    let priority = Priority::of_program(b"<30>text", Level::Info).0;
+    last.add(priority, 7, format_args!("four"));
+    let mut next = ring(["five", "six"]);
+    // Two that read the second log since before it knew of the first.
+    let (first, end) = (next.first(), next.end());
+    assert_eq!(join(&last, &mut next), 4);
+    let texts = |ring: &Ring<SIZE>, from| -> Vec<_> {
+        let messages = all(ring, from).into_iter();
+        let shown = messages.map(|(record, text)| (record.number, record.lines, text));
+        shown.collect()
+    };
+    let expected = [
+        (0, 1, &b"one"[..]),
+        (1, 2, b"two\n2"),
+        (2, 1, b""),
+        (3, 1, b"four"),
+        (4, 1, b"five"),
+        (5, 1, b"six"),
+    ];
+    let expected = expected.map(|(number, lines, text)| (number, lines, text.to_vec()));
+    assert_eq!(texts(&next, Cursor::START), expected);
+    assert_eq!(texts(&next, first), expected[4..]);
+    assert_eq!(next.number(end), 6);
+    let (record, _) = next.read(next.before(3).unwrap(), &mut []).unwrap();
+    assert_eq!((record.priority, record.nanos), (priority, 7));
+    // Nothing comes before the first message of all.
+    assert!(!next.put_before(priority, 0, b"none"));
+    assert_eq!(texts(&next, Cursor::START), expected);
+    next.add(priority, 8, format_args!("seven"));
+    assert_eq!(all(&next, end)[0].0.number, 6);
+}
+
+#[test]
+fn a_place_is_known_by_its_number() {
+    let mut last = ring([]);
+    for number in 0..100 {
+        last.add(
+            Priority::kernel(Level::Info),
+            number,
+            format_args!("{:200}", ""),
+        );
+    }
+    let oldest = last.number(last.first());
+    assert!(oldest > 80, "{oldest}");
+    let long = "x".repeat(150);
+    let mut next = ring([&long, &long]);
+    let put = join(&last, &mut next) as u64;
+    // The two that are new take the place of one.
+    assert_eq!(put, 100 - oldest - 1);
+    let first = next.number(next.first());
+    assert_eq!(first, oldest + 1);
+    for number in first..=102 {
+        let place = next.before(number).expect("a place");
+        assert_eq!(next.valid(place), place);
+        assert_eq!(next.number(place), number);
+        let record = next.read(place, &mut []);
+        let found = record.map(|(record, _)| record.number);
+        assert_eq!(found, (number < 102).then_some(number));
+    }
+    assert_eq!(next.before(102), Some(next.end()));
+    assert_eq!(next.before(103), None);
+    assert_eq!(next.before(u64::MAX), None);
+    // Who stood at one that is gone hears of that.
+    for number in [0, oldest] {
+        let gone = next.before(number).expect("a place");
+        assert_eq!(next.number(gone), number);
+        assert_eq!(next.valid(gone), next.first());
+        assert_ne!(gone, next.first());
+    }
+}
+
+#[test]
+fn a_full_log_takes_nothing_from_another() {
+    let mut last = ring([]);
+    let mut next = ring([]);
+    for number in 0..100 {
+        for ring in [&mut last, &mut next] {
+            ring.add(
+                Priority::kernel(Level::Info),
+                number,
+                format_args!("{:200}", ""),
+            );
+        }
+    }
+    let first = next.first();
+    assert_eq!(join(&last, &mut next), 0);
+    assert_eq!(next.first(), first);
+    assert_eq!(next.number(next.end()), 200);
+}
+
+#[test]
+fn a_long_text_of_another_log_is_none() {
+    let mut ring = ring([]);
+    ring.go_on_from(9);
+    let priority = Priority::kernel(Level::Info);
+    assert!(!ring.put_before(priority, 0, &[b'x'; TEXT_MAX + 1]));
+    assert!(ring.put_before(priority, 0, &[b'x'; TEXT_MAX]));
+    assert_eq!(all(&ring, Cursor::START)[0].0.number, 8);
 }
 
 #[test]

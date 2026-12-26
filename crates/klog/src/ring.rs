@@ -6,29 +6,43 @@ use crate::record::{Priority, Record, TEXT_MAX};
 /// its text, its priority and its lines.
 const HEADER: usize = 16;
 
+/// Where the count of messages and bytes begins in a [`Cursor`]. There is room
+/// before it for what an earlier kernel kept.
+const BEGIN: u64 = 1 << 63;
+
 /// The last messages in `SIZE` bytes. The oldest go to make room.
 pub struct Ring<const SIZE: usize> {
     bytes: [u8; SIZE],
     first: Cursor,
     end: Cursor,
+    /// What the count of a cursor is for the message with the number 0.
+    zero: u64,
 }
 
 /// Between two messages, or before the first that there was.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
-    /// How many messages came before it since boot.
-    pub number: u64,
-    /// How many bytes those took.
+    /// Grows by one with each message.
+    count: u64,
+    /// Grows by what each takes in the ring, whose size it is in modulo.
     at: u64,
 }
 
 impl Cursor {
-    pub const START: Cursor = Cursor { number: 0, at: 0 };
+    /// Before all that any kernel said.
+    pub const START: Cursor = Cursor { count: 0, at: 0 };
 
-    fn after(self, record: &Record) -> Cursor {
+    fn after(self, len: usize) -> Cursor {
         Cursor {
-            number: self.number + 1,
-            at: self.at + (HEADER + record.len) as u64,
+            count: self.count + 1,
+            at: self.at + (HEADER + len) as u64,
+        }
+    }
+
+    fn preceding(self, len: usize) -> Cursor {
+        Cursor {
+            count: self.count - 1,
+            at: self.at - (HEADER + len) as u64,
         }
     }
 }
@@ -40,9 +54,58 @@ impl<const SIZE: usize> Ring<SIZE> {
         let () = Self::HOLDS_ANY;
         Ring {
             bytes: [0; SIZE],
-            first: Cursor::START,
-            end: Cursor::START,
+            first: Cursor {
+                count: BEGIN,
+                at: BEGIN,
+            },
+            end: Cursor {
+                count: BEGIN,
+                at: BEGIN,
+            },
+            zero: BEGIN,
         }
+    }
+
+    /// The number of the message after `cursor`, whether there is one yet or
+    /// not. The first one that a machine ever said has 0.
+    pub fn number(&self, cursor: Cursor) -> u64 {
+        cursor.count.saturating_sub(self.zero)
+    }
+
+    /// Before message `number`, which may be gone, or the next one to come.
+    /// `None` before one that comes later.
+    pub fn before(&self, number: u64) -> Option<Cursor> {
+        let count = self.zero.checked_add(number)?;
+        if count < self.first.count {
+            return Some(Cursor { count, at: 0 });
+        }
+        let mut all = self.records(self.first).map(|(at, _)| at);
+        all.find(|at| at.count == count)
+            .or_else(|| (count == self.end.count).then_some(self.end))
+    }
+
+    /// Goes on with the numbers of an earlier log, which ends before message
+    /// `number`. What that has kept comes in with [`Self::put_before`].
+    ///
+    /// Nobody may have asked for a number yet.
+    pub fn go_on_from(&mut self, number: u64) {
+        self.zero = BEGIN.saturating_sub(number);
+    }
+
+    /// Puts a message of an earlier log before the oldest one that is here.
+    /// Every cursor stays where it is. Returns false without a change if there
+    /// is no room, or no message can have that number.
+    pub fn put_before(&mut self, priority: Priority, nanos: u64, text: &[u8]) -> bool {
+        let takes = (HEADER + text.len()) as u64;
+        let has = self.end.at - self.first.at;
+        if text.len() > TEXT_MAX || has + takes > SIZE as u64 || self.first.count == self.zero {
+            return false;
+        }
+        self.first = self.first.preceding(text.len());
+        let lines = text.iter().filter(|&&byte| byte == b'\n').count() + 1;
+        self.copy_in(self.first.at, &header(priority, nanos, text.len(), lines));
+        self.copy_in(self.first.at + HEADER as u64, text);
+        true
     }
 
     /// Before the oldest message that is left.
@@ -57,7 +120,7 @@ impl<const SIZE: usize> Ring<SIZE> {
 
     /// `cursor`, or the oldest message if the next one from there is gone.
     pub fn valid(&self, cursor: Cursor) -> Cursor {
-        match cursor.number < self.first.number {
+        match cursor.count < self.first.count {
             true => self.first,
             false => cursor,
         }
@@ -91,7 +154,7 @@ impl<const SIZE: usize> Ring<SIZE> {
         let record = self.record(cursor)?;
         let len = record.len.min(text.len());
         self.copy_out(cursor.at + HEADER as u64, &mut text[..len]);
-        Some((record, cursor.after(&record)))
+        Some((record, cursor.after(record.len)))
     }
 
     /// How long the lines of all messages after `cursor` are.
@@ -118,7 +181,7 @@ impl<const SIZE: usize> Ring<SIZE> {
         let mut next = cursor;
         core::iter::from_fn(move || {
             let (at, record) = (next, self.record(next)?);
-            next = at.after(&record);
+            next = at.after(record.len);
             Some((at, record))
         })
     }
@@ -133,7 +196,7 @@ impl<const SIZE: usize> Ring<SIZE> {
         let (nanos, rest) = header.split_at(8);
         let field = |index: usize| u16::from_le_bytes([rest[2 * index], rest[2 * index + 1]]);
         Some(Record {
-            number: cursor.number,
+            number: self.number(cursor),
             nanos: u64::from_le_bytes(nanos.try_into().expect("eight bytes")),
             len: field(0).into(),
             priority: Priority(field(1)),
@@ -145,7 +208,7 @@ impl<const SIZE: usize> Ring<SIZE> {
     fn make_room(&mut self, len: usize) {
         while self.end.at + len as u64 - self.first.at > SIZE as u64 {
             let oldest = self.record(self.first).expect("a message in the way");
-            self.first = self.first.after(&oldest);
+            self.first = self.first.after(oldest.len);
         }
     }
 
@@ -168,6 +231,16 @@ impl<const SIZE: usize> Default for Ring<SIZE> {
     fn default() -> Ring<SIZE> {
         Ring::new()
     }
+}
+
+/// What the ring has before a message of `len` bytes.
+fn header(priority: Priority, nanos: u64, len: usize, lines: usize) -> [u8; HEADER] {
+    let mut header = [0; HEADER];
+    header[..8].copy_from_slice(&nanos.to_le_bytes());
+    header[8..10].copy_from_slice(&(len as u16).to_le_bytes());
+    header[10..12].copy_from_slice(&priority.0.to_le_bytes());
+    header[12..14].copy_from_slice(&(lines as u16).to_le_bytes());
+    header
 }
 
 /// A message on its way into the ring, after the last one that is in it.
@@ -198,20 +271,10 @@ impl<const SIZE: usize> Message<'_, SIZE> {
             self.len -= 1;
         }
         let newlines = (0..self.len).filter(|&index| byte(self.ring, index) == b'\n');
-        let record = Record {
-            number: self.ring.end.number,
-            nanos,
-            priority,
-            len: self.len,
-            lines: newlines.count() + 1,
-        };
-        let mut header = [0; HEADER];
-        header[..8].copy_from_slice(&nanos.to_le_bytes());
-        header[8..10].copy_from_slice(&(record.len as u16).to_le_bytes());
-        header[10..12].copy_from_slice(&priority.0.to_le_bytes());
-        header[12..14].copy_from_slice(&(record.lines as u16).to_le_bytes());
+        let lines = newlines.count() + 1;
+        let header = header(priority, nanos, self.len, lines);
         self.ring.copy_in(self.ring.end.at, &header);
-        self.ring.end = self.ring.end.after(&record);
+        self.ring.end = self.ring.end.after(self.len);
     }
 }
 

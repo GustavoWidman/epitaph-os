@@ -65,6 +65,15 @@ impl Priority {
         (Priority(number), text)
     }
 
+    /// As a number, which [`Self::from_number`] takes.
+    pub fn number(self) -> u16 {
+        self.0
+    }
+
+    pub fn from_number(number: u16) -> Priority {
+        Priority(number)
+    }
+
     pub fn level(self) -> Level {
         Level::ALL[usize::from(self.0 % 8)]
     }
@@ -79,7 +88,8 @@ impl fmt::Display for Priority {
 /// What is known of a message besides its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
-    /// How many came before it since boot.
+    /// How many came before it, also under the kernels before this one that left
+    /// their log.
     pub number: u64,
     /// When it came, in nanoseconds since boot.
     pub nanos: u64,
