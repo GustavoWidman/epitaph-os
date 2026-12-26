@@ -9,6 +9,7 @@ use std::fs::{self, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_agenix-decrypt");
 
@@ -44,6 +45,16 @@ fn seal(recipient: &dyn age::Recipient, plaintext: &[u8], armor: bool) -> Vec<u8
     sealed
 }
 
+/// Makes a program of `text` at `path`. Another process writes it: a file that is
+/// open here for writing is open in whatever another test starts just then, and
+/// nobody can run it for as long.
+fn script(path: &Path, text: &str) {
+    const WRITE: &str = r#"printf %s "$2" > "$1" && chmod 755 "$1""#;
+    let mut writer = Command::new("sh");
+    writer.args(["-c", WRITE, "sh"]).arg(path).arg(text);
+    assert!(writer.status().unwrap().success());
+}
+
 struct Machine {
     root: PathBuf,
     uid: u32,
@@ -56,9 +67,7 @@ impl Machine {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("keys")).unwrap();
         fs::create_dir_all(root.join("secrets")).unwrap();
-        let age = root.join("age");
-        fs::write(&age, AGE).unwrap();
-        fs::set_permissions(&age, Permissions::from_mode(0o755)).unwrap();
+        script(&root.join("age"), AGE);
         let meta = root.metadata().unwrap();
         let (uid, gid) = (meta.uid(), meta.gid());
         Machine { root, uid, gid }
@@ -311,12 +320,12 @@ fn no_identity_opens() {
 
     // A helper that fails leaves everything to age.
     let broken = machine.root.join("broken");
-    fs::write(&broken, "#!/bin/sh\necho broken >&2\nexit 3\n").unwrap();
-    fs::set_permissions(&broken, Permissions::from_mode(0o755)).unwrap();
+    script(&broken, "#!/bin/sh\necho broken >&2\nexit 3\n");
     let (problems, calls) = machine.install(&["classic"], &["classic"], &broken);
     assert_eq!(calls, ["classic"]);
     assert_eq!(problems.len(), 2, "{problems:?}");
-    assert!(problems[0].ends_with("broken exit status: 3: broken"));
+    let ending = "broken exit status: 3: broken";
+    assert!(problems[0].ends_with(ending), "{problems:?}");
 }
 
 fn mode(path: &Path) -> u32 {
@@ -464,10 +473,7 @@ fn decrypts_with_a_new_identity() {
     let machine = Machine::new("new");
     let key = machine.root.join("keys/host_key");
     let public = machine.root.join("keys/host_key.pub");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&public)
-        .status()
-        .unwrap();
+    let made = Command::new("mkfifo").arg(&public).status().unwrap();
     assert!(made.success());
     machine.secret("fresh", b"placeholder");
     let sealed = machine.root.join("secrets/fresh.age");

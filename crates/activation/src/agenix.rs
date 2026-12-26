@@ -575,8 +575,13 @@ chmod u+w "$out" && cat "$1" > "$out"
         let meta = root.metadata().unwrap();
         let (uid, gid) = (meta.uid(), meta.gid());
         let age = root.join("age");
-        fs::write(&age, AGE).unwrap();
-        fs::set_permissions(&age, Permissions::from_mode(0o755)).unwrap();
+        // Another process writes it: a file that is open here for writing is
+        // open in whatever another test starts just then, and nobody can run it
+        // for as long.
+        let write = r#"printf %s "$2" > "$1" && chmod 755 "$1""#;
+        let mut writer = Command::new("sh");
+        writer.args(["-c", write, "sh"]).arg(&age).arg(AGE);
+        assert!(writer.status().unwrap().success());
         fs::write(root.join("keys/one"), "key").unwrap();
         fs::write(root.join("keys/empty"), "").unwrap();
         for (name, data) in [("default", "first"), ("copied", "second"), ("bad", "bad")] {
