@@ -1493,7 +1493,7 @@ GitHub runs 40 jobs of the repository at a time. To measure something on its run
 | Job | What it does |
 |---|---|
 | `A version without a release` | Ends the run if the version is released. |
-| `Checks that passed for this tree` | Looks for a run of `check` that passed for the same files, which the pull request mostly has. Otherwise it waits for the run on `main`. It takes the files of a run from GitHub's API, and only runs for branches of this repository count. |
+| `Checks that passed for this tree` | Looks for a run of `check` that passed for the same files, which the pull request mostly has. Otherwise it waits for the run on `main`. GitHub cancels that one if the next merge comes before it began; the release of this commit then ends here without a failure, and that of the next merge goes on with the version it finds. It takes the files of a run from GitHub's API, and only runs for branches of this repository count. |
 | `Package for x86_64`, `Package for aarch64` | Build the flake's package `epitaph`, each on a runner of its own architecture, upload it to the binary cache and pack the same files into an archive. |
 | `Boots on x86_64`, `Boots on aarch64` | Fetch the package that [the module](installed.md) gives a machine, with building forbidden, and have the machines of [`boot::nixos-installed-*`](#the-installed-machine) and of one [crash test](#crash-tests) run it. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand. |
 | `Image for x86_64`, `Image for aarch64` | Beside the boots, make [the image of a release](boot.md#the-image-of-a-release) from the archive. `apps/run/boot.py` serves it from the runner to the flake's `nix run`, which downloads and starts it, and uses the machine at a terminal. |

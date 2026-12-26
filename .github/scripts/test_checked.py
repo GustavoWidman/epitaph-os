@@ -1,7 +1,7 @@
 """Check which run of the checks a release believes, with answers as the API
 of GitHub gives them."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import subprocess
@@ -32,15 +32,20 @@ def run(number, **changes):
 
 class Github:
     """`gh api` with one pair of lists for each look: the runs that passed,
-    and those of the commit on `main`. The last pair stays."""
+    and those of the commit on `main`. The last pair stays. `tip` is where
+    `main` is."""
 
-    def __init__(self, *looks):
+    def __init__(self, *looks, tip=COMMIT):
         self.looks = list(looks)
+        self.tip = tip
         self.slept = 0
 
     def __call__(self, command, **_):
         path = command[2]
         assert command[:2] == ["gh", "api"]
+        if path == f"repos/{HERE}/branches/main":
+            answer = json.dumps({"commit": {"sha": self.tip}})
+            return subprocess.CompletedProcess(command, 0, answer, "")
         assert path.startswith(f"repos/{HERE}/actions/workflows/check.yml/runs?")
         found, own = self.looks[0]
         if "head_sha=" in path:
@@ -60,6 +65,7 @@ def look(github):
         mock.patch.object(checked.subprocess, "run", github),
         mock.patch.object(checked.time, "sleep", github.sleep),
         redirect_stdout(out),
+        redirect_stderr(io.StringIO()),
     ):
         checked.main(HERE, COMMIT, TREE)
     return out.getvalue()
@@ -68,7 +74,7 @@ def look(github):
 class Checked(unittest.TestCase):
     def test_the_pull_request_of_the_same_tree_counts(self):
         github = Github(([run(1, head_commit={"tree_id": OTHER}), run(2)], []))
-        self.assertIn("/runs/2 ", look(github))
+        self.assertIn("/runs/2\n", look(github))
         self.assertEqual(github.slept, 0)
 
     def test_what_does_not_count(self):
@@ -89,8 +95,25 @@ class Checked(unittest.TestCase):
     def test_the_check_of_the_commit_is_waited_for(self):
         going = run(3, event="push", status="in_progress", conclusion=None)
         github = Github(([], []), ([], [going]), ([], [going]), ([], [run(3, event="push")]))
-        self.assertIn("/runs/3 ", look(github))
+        self.assertIn("/runs/3\n", look(github))
         self.assertEqual(github.slept, 3)
+
+    def test_a_later_merge_takes_over(self):
+        cancelled = run(3, event="push", conclusion="cancelled")
+        for name, own, tip in [
+            ("cancelled for a later one", [cancelled], OTHER),
+            ("cancelled twice", [cancelled, cancelled], OTHER),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(look(Github(([], own), tip=tip)), "")
+        failed = run(4, event="push", conclusion="failure")
+        for name, own, tip in [
+            ("cancelled by hand", [cancelled], COMMIT),
+            ("a failure before a later merge", [failed], OTHER),
+            ("a failure, then cancelled", [failed, cancelled], OTHER),
+        ]:
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, "has not passed"):
+                look(Github(([], own), tip=tip))
 
     def test_a_check_that_never_ends(self):
         github = Github(([], [run(3, status="queued", conclusion=None)]))
@@ -105,7 +128,7 @@ class Checked(unittest.TestCase):
         ]
         github = Github()
         with mock.patch.object(github.__class__, "__call__", lambda *_, **__: answers.pop(0)):
-            self.assertIn("/runs/1 ", look(github))
+            self.assertIn("/runs/1\n", look(github))
         self.assertEqual(github.slept, 1)
 
 
