@@ -17,6 +17,7 @@ pub mod cpu;
 pub mod cpuset;
 pub mod devices;
 mod file;
+pub mod kept;
 pub mod memory;
 pub mod number;
 #[cfg(test)]

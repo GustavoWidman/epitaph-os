@@ -16,17 +16,25 @@ const NODE: u64 = 1;
 
 /// What `cpuset.cpus.partition` was last asked to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Partition {
+pub enum Partition {
     Member,
     Root,
     Isolated,
 }
 
-/// Sets have a bit for each CPU or node.
+/// What the files `cpuset.cpus`, `cpuset.mems`, `cpuset.cpus.exclusive` and
+/// `cpuset.cpus.partition` were told. Sets have a bit for each CPU or node and
+/// are empty at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub cpus: u64,
+    pub mems: u64,
+    pub exclusive: u64,
+    pub partition: Partition,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cpuset {
-    /// What the files `cpuset.cpus`, `cpuset.mems` and
-    /// `cpuset.cpus.exclusive` were told, empty by default.
     cpus: u64,
     mems: u64,
     exclusive: u64,
@@ -45,6 +53,27 @@ impl Cpuset {
             effective,
             effective_exclusive: 0,
             partition: Partition::Member,
+        }
+    }
+
+    /// One that asks for the same as another did. What there is of that comes
+    /// with [`Tree::share_cpus`].
+    pub(crate) const fn asking(asked: Asked) -> Cpuset {
+        Cpuset {
+            cpus: asked.cpus,
+            mems: asked.mems,
+            exclusive: asked.exclusive,
+            partition: asked.partition,
+            ..Cpuset::with(0)
+        }
+    }
+
+    pub(crate) const fn asked(&self) -> Asked {
+        Asked {
+            cpus: self.cpus,
+            mems: self.mems,
+            exclusive: self.exclusive,
+            partition: self.partition,
         }
     }
 
