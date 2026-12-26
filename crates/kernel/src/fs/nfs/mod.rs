@@ -271,6 +271,6 @@ impl FileSystem for NfsFs {
     }
 
     fn give_up(&self) {
-        self.export.server.abandon();
+        self.export.server.end_waits();
     }
 }

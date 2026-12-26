@@ -1788,7 +1788,7 @@ pub trait FileSystem: Any + Send + Sync {
     }
 
     /// `MNT_FORCE`: gives up what the filesystem waits for, so that nobody
-    /// is stuck in it. What is open fails from here on.
+    /// is stuck in it. What is open may fail from here on.
     fn give_up(&self) {}
 
     /// How many filesystems made of the files of others this one is on top

@@ -7,6 +7,7 @@
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    cell::Cell,
     mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
@@ -30,7 +31,11 @@ use nfs::{
 use vfs::{FileOps, PollEvents, PollHead, WatchPlace, Watcher};
 
 use crate::{
-    fs::served::{turns::wait_killably, WRITABLE},
+    cgroup::memory,
+    fs::served::{
+        turns::{wait_killably, wait_looking},
+        WRITABLE,
+    },
     inet::{
         tcp::{Data, SendFlags, TcpSocket},
         Family, Owner,
@@ -75,6 +80,8 @@ pub struct Patience {
     pub limit: Option<u64>,
     /// What they are told then.
     pub error: Errno,
+    /// They want no second attempt if there is no way to the server.
+    pub is_first: bool,
 }
 
 /// What became of a request.
@@ -125,6 +132,8 @@ struct State {
     calls: Vec<Option<Call>>,
     /// How many of them there are.
     count: usize,
+    /// Why the last attempt to connect failed, if it did.
+    no_way: Option<Errno>,
 }
 
 /// What goes out. Records follow each other whole, whoever sends them.
@@ -147,8 +156,11 @@ pub struct Server {
     /// Announces that a request may go that could not before.
     room: Head,
     bell: Arc<Bell>,
-    /// The thread ends then, whatever the server says.
+    /// The thread ends then, whatever the server says. Nobody asks for anything
+    /// once this is set.
     ends_at: AtomicU64,
+    /// Counts the calls of [`Server::end_waits`].
+    ended_waits: AtomicU64,
 }
 
 /// Wakes the thread of a server.
@@ -194,6 +206,7 @@ impl Server {
                 client: Client::new(now()).map_err(|_| Errno::ENOMEM)?,
                 calls,
                 count: 0,
+                no_way: None,
             }),
             room: Head::new(),
             bell: Arc::new(Bell {
@@ -201,6 +214,7 @@ impl Server {
                 has_rung: AtomicBool::new(false),
             }),
             ends_at: AtomicU64::new(u64::MAX),
+            ended_waits: AtomicU64::new(0),
         });
         let own = server.clone();
         sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
@@ -213,13 +227,30 @@ impl Server {
         let end = time::now() + LEAVING;
         self.ends_at.fetch_min(end.as_nanos(), Ordering::Release);
         self.state.lock().client.leave();
+        self.room.notify_all(WRITABLE);
         self.bell.ring();
     }
 
-    /// Ends the thread whatever the server says.
-    pub fn abandon(&self) {
-        self.ends_at.store(0, Ordering::Release);
-        self.bell.ring();
+    /// Ends the waits of all callers with `EIO`. What they asked for may be
+    /// carried out all the same.
+    pub fn end_waits(&self) {
+        self.ended_waits.fetch_add(1, Ordering::AcqRel);
+        self.room.notify_all(WRITABLE);
+        for slot in 0..SLOTS {
+            let whom = {
+                let mut state = self.state.lock();
+                let State { client, calls, .. } = &mut *state;
+                let call = calls[slot as usize].as_mut();
+                let whom = call.and_then(|call| call.whom.take());
+                if whom.is_some() {
+                    client.give_up(slot);
+                }
+                whom
+            };
+            if let Some(whom) = whom {
+                whom.tell(End::Refused(Status::IO));
+            }
+        }
     }
 
     /// Has the server carry out what `make` puts together, and waits for the
@@ -317,11 +348,45 @@ impl Server {
             whom: Some(whom),
             opens: opening.map(|opening| opening.access),
         });
-        wait_killably(&self.room, || self.try_send(&ask, &mut call).transpose())?
+        if let Some(done) = self.try_send(&ask, &mut call).transpose() {
+            return done;
+        }
+        if sched::may_wait() {
+            memory::settle_holding()?;
+        }
+        let ended_waits = self.ended_waits.load(Ordering::Acquire);
+        let look = Cell::new(patience.limit.map(|limit| now().saturating_add(limit)));
+        let next_look = || look.get().map(time::Instant::from_nanos);
+        wait_looking(&self.room, next_look, || {
+            if self.ended_waits.load(Ordering::Acquire) != ended_waits {
+                return Some(Err(Errno::EIO));
+            }
+            let done = self.try_send(&ask, &mut call).transpose();
+            done.or_else(|| self.hopeless(patience, &look).map(Err))
+        })?
+    }
+
+    /// Why somebody with this patience, who looks again at `look`, does not wait
+    /// for a place any longer.
+    fn hopeless(&self, patience: &Patience, look: &Cell<Option<u64>>) -> Option<Errno> {
+        let state = self.state.lock();
+        if let Some(error) = state.no_way.filter(|_| patience.is_first) {
+            return Some(error);
+        }
+        let (at, limit) = look.get().zip(patience.limit)?;
+        let now = now();
+        if now < at {
+            return None;
+        }
+        look.set(Some(now.saturating_add(limit)));
+        state.client.is_away().then_some(patience.error)
     }
 
     /// `None` if there is no place for it now.
     fn try_send(&self, ask: &Ask, call: &mut Option<Call>) -> Result<Option<u32>> {
+        if self.ends_at.load(Ordering::Acquire) != u64::MAX {
+            return Err(Errno::EIO);
+        }
         loop {
             let wanted = {
                 let mut out = self.out.lock();
@@ -474,12 +539,22 @@ impl Server {
 
     /// Begins a connection. How it ends the socket tells.
     fn connect(&self) -> Option<Link> {
-        let link = self.open().ok();
-        match &link {
-            Some(link) => self.out.lock().socket = Some(link.socket.clone()),
-            None => self.state.lock().client.disconnected(now()),
+        match self.open() {
+            Ok(link) => {
+                self.out.lock().socket = Some(link.socket.clone());
+                Some(link)
+            }
+            Err(error) => {
+                self.state.lock().client.disconnected(now());
+                self.found_no_way(error);
+                None
+            }
         }
-        link
+    }
+
+    fn found_no_way(&self, error: Errno) {
+        self.state.lock().no_way = Some(error);
+        self.room.notify_all(WRITABLE);
     }
 
     fn open(&self) -> Result<Link> {
@@ -542,10 +617,15 @@ impl Server {
         if !open.is_up {
             match open.socket.go_on_connecting(true) {
                 Some(Err(Errno::EALREADY)) => return,
-                Some(Err(_)) => return self.disconnect(link),
+                Some(Err(error)) => {
+                    self.disconnect(link);
+                    return self.found_no_way(error);
+                }
                 Some(Ok(())) | None => {
                     open.is_up = true;
-                    self.state.lock().client.connected(now());
+                    let mut state = self.state.lock();
+                    state.no_way = None;
+                    state.client.connected(now());
                 }
             }
         }

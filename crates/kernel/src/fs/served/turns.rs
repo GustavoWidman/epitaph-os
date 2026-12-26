@@ -13,6 +13,7 @@ use crate::{
     process::{signal, Thread},
     sched,
     sync::SpinLock,
+    time::Instant,
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -45,7 +46,17 @@ pub fn wait_for_changes<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) ->
 
 /// [`wait_killably`], whatever the caller owes: for what would be lost if it
 /// did not wait.
-pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
+pub fn wait_owing<T>(head: &Head, ready: impl FnMut() -> Option<T>) -> Result<T> {
+    wait_looking(head, || None, ready)
+}
+
+/// [`wait_owing`] that looks for a value at the time `next_look` too, if that
+/// gives one.
+pub fn wait_looking<T>(
+    head: &Head,
+    next_look: impl Fn() -> Option<Instant>,
+    mut ready: impl FnMut() -> Option<T>,
+) -> Result<T> {
     if let Some(value) = ready() {
         return Ok(value);
     }
@@ -68,7 +79,7 @@ pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Resul
         if gives_up() {
             break Err(Errno::EINTR);
         }
-        sched::sleep_until_woken(None, || task.is_woken() || gives_up());
+        sched::sleep_until_woken(next_look(), || task.is_woken() || gives_up());
     };
     head.unwatch(place);
     result
