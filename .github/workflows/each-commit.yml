@@ -1,0 +1,105 @@
+name: lint each commit
+
+on:
+  push:
+    branches: [proof/waiters-bring-their-places]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GC_INITIAL_HEAP_SIZE: 4G
+    strategy:
+      fail-fast: false
+      matrix:
+        commit:
+          - 075dba8a6639033f51ef5f6e5a88a6c291869f20
+          - 3a88f78b9c847ed50ced64aa277e4409c02bd874
+          - ed428dcb16e5631ec4d91e76d2ce8d10740775e4
+          - 2db635489067ccbf68c3c760d7b564e5cd0e74c4
+          - 4c0c2ca0babd9a96a7bccae82cefcc6847f2df10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ matrix.commit }}
+      - uses: ./.github/actions/setup
+        with:
+          cache: lint
+      - name: Format and lints
+        run: cargo xtask lint
+
+  crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: unit-crates
+          shell: ci-unit
+      - name: Host tests
+        run: TMPDIR=/dev/shm cargo xtask host --part crates
+
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["", "-Zmiri-tree-borrows"]
+        what:
+          - {seeds: 0..1, only: members_leave_from_anywhere}
+          - {seeds: 0..64, only: --skip members_leave_from_anywhere}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: bash
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          rm -f rust-toolchain.toml
+          export MIRIFLAGS="-Zmiri-many-seeds=${{ matrix.what.seeds }} ${{ matrix.model }}"
+          time cargo +nightly miri test -p line --lib --test line -- ${{ matrix.what.only }}
+
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EPITAPH_SHARED_HOST: "1"
+      EPITAPH_TIMEOUT_SCALE: ${{ matrix.arch == 'aarch64' && 4 || 2 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, test: ktest, rounds: 2}
+          - {arch: aarch64, test: ktest, rounds: 1}
+          - {arch: x86_64, test: user, rounds: 1}
+          - {arch: aarch64, test: "user::leave_while_woken user::aio_called_off user::futex_calls user::futex_counts user::futex_pi user::futex_places user::futex_stress user::futex_wake_op user::uring_wait user::uring_ends", rounds: 2}
+          - {arch: x86_64, test: kexec, rounds: 1}
+          - {arch: aarch64, test: pressure, rounds: 1}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: ${{ matrix.arch }}-disk
+      - run: |
+          if [ -n "${{ matrix.without }}" ]; then
+            git fetch -q --depth 4 origin ${{ github.sha }}
+            git checkout -q HEAD~2 -- crates/kernel/src/syscall/aio.rs
+            git diff --cached --stat
+          fi
+          for round in $(seq ${{ matrix.rounds }}); do
+            echo "== round $round"
+            cargo xtask test ${{ matrix.test }} --arch ${{ matrix.arch }} --kernel ${{ matrix.kernel || 'epitaph' }}
+          done
