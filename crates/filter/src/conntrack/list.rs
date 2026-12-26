@@ -25,6 +25,8 @@ impl List {
     const PIECE: usize = 64;
     /// Linux looks at a list once in a tick of its timer.
     const PAUSE: Duration = Duration::from_millis(4);
+    /// How long a connection counts whose first packet is not through.
+    const ON_ITS_WAY: Duration = Duration::from_millis(8);
 
     pub fn len(&self) -> usize {
         self.conns.len()
@@ -86,8 +88,9 @@ impl List {
 fn is_open(conn: &Arc<Conn>, now: Instant) -> bool {
     let ended = match conn.has(status::CONFIRMED) {
         true => conn.has(status::DYING) || conn.is_expired(now),
-        // Its first packet went nowhere.
-        false => Arc::strong_count(conn) == 1,
+        // Its first packet went nowhere, or takes long. Other lists may have it
+        // as well.
+        false => Arc::strong_count(conn) == 1 || now.since(conn.start) > List::ON_ITS_WAY,
     };
     let closed = || {
         let state = conn.tcp.lock().state;
