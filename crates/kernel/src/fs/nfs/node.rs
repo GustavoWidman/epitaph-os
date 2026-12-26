@@ -9,7 +9,7 @@ use alloc::{
 };
 use core::{any::Any, mem, ops::Range, sync::atomic::Ordering};
 
-use abi::{Errno, OpenFlags, Timespec};
+use abi::{Errno, OpenFlags, Statx, Timespec};
 use cred::Cred;
 use nfs::{
     attr::{Attribute, Attributes, Bitmap, Kind, Owner, Time},
@@ -17,8 +17,8 @@ use nfs::{
     ops::{access, Listing, Operation, Verifier},
 };
 use vfs::{
-    ahead::Nearby, Access, Arrival, Cached, Dev, DirEntry, FileType, FileUsage, Inode, Metadata,
-    Page, Refresh, SetAttr, Shown, Tag, Watcher, WriteErrors,
+    ahead::Nearby, flags::STATX_BTIME, Access, Arrival, Cached, Dev, DirEntry, FileType, FileUsage,
+    Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, WriteErrors,
 };
 
 use super::{
@@ -555,6 +555,15 @@ impl Inode for Node {
             Refresh::AsNeeded => self.freshen()?,
         }
         Ok(Shown::All)
+    }
+
+    fn statx_fields(&self, mask: u32, stat: &mut Statx) {
+        let attributes = self.state.lock().attributes;
+        if mask & STATX_BTIME != 0 && attributes.has.has(Attribute::TIME_CREATE) {
+            stat.stx_mask |= STATX_BTIME;
+            stat.stx_btime.tv_sec = attributes.created.seconds;
+            stat.stx_btime.tv_nsec = attributes.created.nanoseconds;
+        }
     }
 
     fn dev(&self) -> Option<Dev> {

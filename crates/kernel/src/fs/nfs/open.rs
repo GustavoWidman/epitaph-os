@@ -11,7 +11,7 @@ use core::{
     ops::{ControlFlow, Range},
 };
 
-use abi::Errno;
+use abi::{Errno, Statx};
 use cred::Cred;
 use nfs::{
     attr::Attributes,
@@ -321,6 +321,10 @@ impl Inode for View {
 
     fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {
         self.node.refresh(mask, how)
+    }
+
+    fn statx_fields(&self, mask: u32, stat: &mut Statx) {
+        self.node.statx_fields(mask, stat);
     }
 
     fn dev(&self) -> Option<Dev> {
