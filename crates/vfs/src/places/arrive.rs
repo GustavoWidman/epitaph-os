@@ -9,9 +9,11 @@ use handover::{
     parts::{self, Kind, Made, MountedFilesystem, NamedFile, Place, INITIAL},
     Bytes, Record, Why,
 };
+use landlock::{Object, Pin};
 
 use super::{gone::Gone, no_memory};
 use crate::{
+    confine,
     dentry::Dentry,
     hold::Hold,
     mount::{self, Mount, MountFlags, Mounted},
@@ -204,6 +206,17 @@ impl Arrived {
     /// more, with those that were on them.
     pub fn let_go(&self) -> &[Vec<u8>] {
         &self.let_go
+    }
+
+    /// How a rule of Landlock names the `file` with this number in the record,
+    /// what keeps that, and whether it is a directory.
+    pub fn ruled(&mut self, file: u32, files: &mut dyn Files) -> Result<(Object, Pin, bool), Why> {
+        let mounts = Mounts(&self.mounts);
+        let dentry = self.names.dentry(file, &mounts, files)?;
+        let of = self.names.files[self.names.place_of(file)?].0.mounted;
+        let (mounted, _) = self.names.mounted(of, &mounts, files)?;
+        let (object, pin) = confine::rule_on(&mounted, &dentry);
+        Ok((object, pin, dentry.file_type() == FileType::Directory))
     }
 
     /// The location that the last kernel had at `place`.

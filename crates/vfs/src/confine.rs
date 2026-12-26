@@ -8,11 +8,14 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
+use core::any::Any;
 
 use cred::Cred;
 use landlock::{Anchor, Domain, Fs, Moved, Object, Pin, Refer};
 use lock::Mutex;
 
+use crate::dentry::Dentry;
+use crate::mount::Mounted;
 use crate::notify::Identity;
 use crate::path::Path;
 use crate::{AccessMode, Errno, FileType, Inode, RenameMode, Result};
@@ -44,37 +47,56 @@ fn object(inode: &dyn Inode) -> Object {
     Object(object, part)
 }
 
-/// The inodes that rules on a filesystem are about, by numbers of their own.
+/// The files that rules on a filesystem are about, by numbers of their own.
 /// They stay, and with them what the rules know them by, until the rules go
 /// or the filesystem is unmounted.
 #[derive(Default)]
-pub(crate) struct Ruled(Mutex<BTreeMap<u64, Arc<dyn Inode>>>);
+pub(crate) struct Ruled(Mutex<BTreeMap<u64, Arc<Dentry>>>);
 
 impl Ruled {
-    fn keep(self: &Arc<Self>, inode: &Arc<dyn Inode>) -> Rooted {
-        let mut inodes = self.0.lock();
-        let number = inodes.last_key_value().map_or(0, |(last, _)| last + 1);
-        inodes.insert(number, inode.clone());
-        Rooted {
-            filesystem: self.clone(),
-            number,
-            inode: Arc::downgrade(inode),
-        }
-    }
-
     pub(crate) fn unmounted(&self) {
-        let inodes = core::mem::take(&mut *self.0.lock());
-        drop(inodes);
+        let files = core::mem::take(&mut *self.0.lock());
+        drop(files);
     }
 }
 
 /// What a rule has of its file.
 struct Rooted {
     filesystem: Arc<Ruled>,
+    /// Where that is mounted.
+    mounted: Weak<Mounted>,
     number: u64,
     /// Keeps the address of the inode from becoming that of another after the
     /// inode is gone.
     inode: Weak<dyn Inode>,
+}
+
+/// The file at `dentry`, as a rule names it, and what keeps it for as long as
+/// its filesystem is mounted.
+pub(crate) fn rule_on(mounted: &Arc<Mounted>, dentry: &Arc<Dentry>) -> (Object, Pin) {
+    let filesystem = mounted.ruled.clone();
+    let inode = dentry.inode();
+    let number = {
+        let mut files = filesystem.0.lock();
+        let number = files.last_key_value().map_or(0, |(last, _)| last + 1);
+        files.insert(number, dentry.clone());
+        number
+    };
+    let pin = Rooted {
+        filesystem,
+        mounted: Arc::downgrade(mounted),
+        number,
+        inode: Arc::downgrade(inode),
+    };
+    (object(&**inode), Arc::new(pin))
+}
+
+/// The file of a rule, if that is on one which is still mounted.
+pub(crate) fn file_of(pin: &Pin) -> Option<(Arc<Mounted>, Arc<Dentry>)> {
+    let pin: &dyn Any = &**pin;
+    let rooted: &Rooted = pin.downcast_ref()?;
+    let dentry = rooted.filesystem.0.lock().get(&rooted.number).cloned();
+    Some((rooted.mounted.upgrade()?, dentry?))
 }
 
 impl Anchor for Rooted {
@@ -85,8 +107,8 @@ impl Anchor for Rooted {
 
 impl Drop for Rooted {
     fn drop(&mut self) {
-        let inode = self.filesystem.0.lock().remove(&self.number);
-        drop(inode);
+        let file = self.filesystem.0.lock().remove(&self.number);
+        drop(file);
     }
 }
 
@@ -264,8 +286,7 @@ impl Path {
     /// What a rule on the file names it by, and what keeps it for as long as
     /// its filesystem is mounted.
     pub fn object(&self) -> (Object, Pin) {
-        let inode = self.inode();
-        (object(&**inode), Arc::new(self.mount.fs.ruled.keep(inode)))
+        rule_on(&self.mount.fs, &self.dentry)
     }
 
     /// Whether a rule may be on the file: not on one that the kernel keeps

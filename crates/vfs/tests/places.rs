@@ -15,7 +15,9 @@ use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
 use vfs::notify::Identity;
-use vfs::places::{Arrived, Files, Gone, Known, Leaving, Mounts, Trees, NO_FILESYSTEM};
+use vfs::places::{
+    rule_in_the_way, Arrived, Files, Gone, Known, Leaving, Mounts, Trees, NO_FILESYSTEM,
+};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
     Access, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
@@ -291,6 +293,12 @@ impl Kernel {
         }
         let places = paths.iter().map(|path| leaving.place(path));
         let places = places.collect::<Result<Vec<_>, _>>()?;
+        for (path, place) in paths.iter().zip(&places) {
+            // A rule is on the same file.
+            if path.is_in_tree() && !path.inode().is_of_process() {
+                assert_eq!(leaving.ruled(&path.object().1), Ok(Some(place.file)));
+            }
+        }
         let mut record = empty();
         let mut users = LeavingUsers::default();
         let held = leaving.finish(&mut record, &mut users, 77)?;
@@ -389,8 +397,15 @@ impl Kernel {
             arrived.namespace().clone(),
             Arc::new(SpecialHandle(special.clone())),
         );
-        let places = places.iter().map(|place| arrived.path(place, &mut next));
-        let places = places.collect::<Result<_, _>>()?;
+        let paths = places.iter().map(|place| arrived.path(place, &mut next));
+        let paths = paths.collect::<Result<Vec<_>, _>>()?;
+        for (path, place) in paths.iter().zip(places) {
+            if path.is_in_tree() {
+                let (object, pin, is_directory) = arrived.ruled(place.file, &mut next).unwrap();
+                assert!(object == path.object().0 && pin.stands());
+                assert_eq!(is_directory, path.is_dir());
+            }
+        }
         let filesystems = next.filesystems.iter().map(|at| at.filesystem().clone());
         let kernel = Kernel {
             filesystems: filesystems.collect(),
@@ -407,7 +422,7 @@ impl Kernel {
                 cred: Arc::new(vfs::Cred::root()),
             },
         };
-        Ok((kernel, places, let_go))
+        Ok((kernel, paths, let_go))
     }
 
     fn mounts(&self) -> Vec<Seen> {
@@ -1338,6 +1353,67 @@ fn a_file_of_a_process_may_come_back() {
     assert!(!is_gone(&found[0]) && is_gone(&found[1]));
     let (_, found, _) = next(&["on/42/status"]);
     assert!(is_gone(&found[0]) && is_gone(&found[1]));
+}
+
+/// A rule on a file that nobody reaches any more says nothing. One on the
+/// directory of a process has no place in a record, and neither has one that
+/// still counts but was made at a mount that is gone.
+#[test]
+fn rules_have_their_files() {
+    let mut kernel = Kernel::new();
+    kernel.directories(&["/disk", "/made"]);
+    kernel.mount("/disk", 7, MountFlags::default());
+    kernel.mount_made("/made");
+    let pin = |path: Path| path.object().1;
+    let of_process = pin(kernel.at("/made/on/42/status"));
+    let of_kernel = pin(kernel.at("/made/on/file"));
+    let world = &kernel.world;
+    let [kept, lost] = ["/kept", "/disk/lost"].map(|path| {
+        world.write_file(path, b"");
+        pin(kernel.at(path))
+    });
+
+    let ruled = |pin| {
+        let mut know = |filesystem: &Arc<dyn FileSystem>, _| {
+            let number = filesystem.dev().minor;
+            let is_made = number == MADE;
+            Ok(Known {
+                number,
+                is_made,
+                keeps_numbers: !is_made,
+            })
+        };
+        Leaving::new(&mut know).ruled(pin)
+    };
+    let why = "the directory of a process";
+    assert_eq!(ruled(&of_process), Err(Why::Value(why)));
+    let in_the_way = |pin| rule_in_the_way(pin, |_| None);
+    let name = b"/on/42/status".to_vec();
+    assert_eq!(in_the_way(&of_process), Some((name, why)));
+    kernel.made.remove("on/42");
+    assert_eq!(in_the_way(&of_process), None);
+    for pin in [&of_kernel, &kept, &lost] {
+        assert!(matches!(ruled(pin), Ok(Some(_))));
+        assert_eq!(in_the_way(pin), None);
+    }
+    let on_disk = |filesystem: &Arc<dyn FileSystem>| {
+        let is_disk = filesystem.dev().minor == 7;
+        is_disk.then_some("a disk")
+    };
+    let found = rule_in_the_way(&lost, on_disk);
+    assert_eq!(found, Some((b"/lost".to_vec(), "a disk")));
+    assert_eq!(rule_in_the_way(&kept, on_disk), None);
+
+    world.mounts.unmount(kernel.at("/disk"), false).unwrap();
+    kernel.filesystems.retain(|own| own.dev().minor != 7);
+    assert_eq!(ruled(&lost), Ok(None));
+    assert_eq!(rule_in_the_way(&lost, on_disk), None);
+
+    let _kept = kernel.at("/made/on/file").inode().clone();
+    world.mounts.unmount(kernel.at("/made"), false).unwrap();
+    let why = "a filesystem that is not mounted there any more";
+    assert_eq!(ruled(&of_kernel), Err(Why::Value(why)));
+    assert_eq!(in_the_way(&of_kernel), Some((b"a file".to_vec(), why)));
 }
 
 /// A mount on a file that the next kernel does not make goes, with all that is
