@@ -16,7 +16,7 @@ pub mod msg;
 mod perm;
 pub mod sem;
 
-pub use self::ids::{Ids, INDEX_BITS};
+pub use self::ids::{Ids, Next, INDEX_BITS};
 pub use self::perm::{Perm, IPC_PRIVATE, READ, WRITE};
 
 pub type Result<T> = core::result::Result<T, abi::Errno>;

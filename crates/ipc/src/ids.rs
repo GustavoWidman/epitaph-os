@@ -40,6 +40,19 @@ struct Entry<T> {
     object: T,
 }
 
+/// What the ids of the next objects of a table follow from, besides those that
+/// it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Next {
+    /// The place to try first.
+    pub place: u32,
+    /// What [`Ids::request_id`] chose.
+    pub requested: Option<u32>,
+    /// The place that was given last, and the number above it.
+    pub last: Option<u32>,
+    pub sequence: u32,
+}
+
 fn id_of(index: u32, sequence: u32) -> i32 {
     (sequence << INDEX_BITS | index) as i32
 }
@@ -70,6 +83,47 @@ impl<T> Ids<T> {
     /// free one of the same sequence.
     pub fn request_id(&mut self, id: u32) {
         self.requested = Some(id);
+    }
+
+    /// What a table takes to give the same ids from here on.
+    pub fn next(&self) -> Next {
+        Next {
+            place: self.next,
+            requested: self.requested,
+            last: self.last,
+            sequence: self.sequence,
+        }
+    }
+
+    /// Gives the ids that another table would have, which said this is `next`.
+    pub fn go_on_with(&mut self, next: Next) {
+        let Next {
+            place,
+            requested,
+            last,
+            sequence,
+        } = next;
+        self.next = place;
+        self.requested = requested;
+        self.last = last;
+        self.sequence = sequence % SEQUENCES;
+    }
+
+    /// Adds an object that has the `id` already. `EINVAL` if that is none, and
+    /// `EEXIST` if another has its place.
+    pub fn put(&mut self, id: i32, perm: Perm, object: T) -> Result<()> {
+        let index = index_of(id)?;
+        let sequence = id as u32 >> INDEX_BITS;
+        if self.entries.contains_key(&index) {
+            return Err(Errno::EEXIST);
+        }
+        let entry = Entry {
+            sequence,
+            perm,
+            object,
+        };
+        self.entries.insert(index, entry);
+        Ok(())
     }
 
     pub fn owner(&self) -> &UserNs {
@@ -235,12 +289,14 @@ impl<T> Ids<T> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::{READ, WRITE};
 
     fn add(ids: &mut Ids<u32>, key: i32, object: u32) -> i32 {
         let perm = Perm::new(key, &Cred::user(1, 1), 0o600);
-        ids.insert(100, perm, object).unwrap()
+        ids.insert(1000, perm, object).unwrap()
     }
 
     #[test]
@@ -259,6 +315,39 @@ mod tests {
             ids.remove(id).unwrap();
         }
         assert_eq!(ids.get(-1).err(), Some(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_table_goes_on_as_another() {
+        let mut ids = Ids::new(UserNs::INITIAL);
+        let first = add(&mut ids, 0, 0);
+        for object in 1..CYCLE + 7 {
+            let id = add(&mut ids, 9, object);
+            if object % 3 != 0 {
+                ids.remove(id).unwrap();
+            }
+        }
+        for requested in [None, Some(5 << INDEX_BITS | 3)] {
+            if let Some(id) = requested {
+                ids.request_id(id);
+            }
+            let mut other = Ids::new(UserNs::INITIAL);
+            other.go_on_with(ids.next());
+            for (id, perm, object) in ids.iter() {
+                other.put(id, *perm, *object).unwrap();
+            }
+            let all = |ids: &Ids<u32>| -> Vec<_> {
+                ids.iter().map(|(id, perm, at)| (id, *perm, *at)).collect()
+            };
+            assert_eq!(all(&other), all(&ids));
+            assert_eq!(other.next(), ids.next());
+            for object in 0..2 * CYCLE {
+                assert_eq!(add(&mut other, 0, object), add(&mut ids, 0, object));
+            }
+        }
+        let perm = Perm::new(0, &Cred::root(), 0);
+        assert_eq!(ids.put(first, perm, 1), Err(Errno::EEXIST));
+        assert_eq!(ids.put(-1, perm, 1), Err(Errno::EINVAL));
     }
 
     #[test]

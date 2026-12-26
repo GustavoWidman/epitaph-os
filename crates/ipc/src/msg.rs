@@ -113,6 +113,11 @@ impl<W> Queue<W> {
         self.bytes
     }
 
+    /// The message in the place `at`, the oldest in the first.
+    pub fn get(&self, at: usize) -> Option<&Message> {
+        self.messages.get(at)
+    }
+
     /// Whether a message of `len` bytes fits in a queue for `limit` bytes,
     /// which also takes no more messages than that, so that empty ones do
     /// not go on forever.

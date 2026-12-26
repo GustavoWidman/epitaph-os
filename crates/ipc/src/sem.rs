@@ -13,6 +13,7 @@
 //! go of its lock.
 
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::ops::RangeInclusive;
 
 use abi::Errno;
 
@@ -22,6 +23,8 @@ use super::Result;
 pub const VALUE_MAX: i32 = 32767;
 /// `SEMAEM`: the most that is taken back at the end.
 const UNDO_MAX: i32 = VALUE_MAX;
+/// What may be added to a semaphore at the end.
+const UNDO: RangeInclusive<i32> = -UNDO_MAX - 1..=UNDO_MAX;
 
 /// Whose operations are taken back together.
 pub type Owner = u64;
@@ -49,6 +52,15 @@ pub struct Semaphore {
     value: i32,
     /// Who changed it last.
     pid: i32,
+}
+
+impl Semaphore {
+    /// One that `pid` changed last. None if no semaphore has that `value`.
+    pub fn new(value: i32, pid: i32) -> Option<Semaphore> {
+        (0..=VALUE_MAX)
+            .contains(&value)
+            .then_some(Semaphore { value, pid })
+    }
 }
 
 struct Pending<W> {
@@ -195,6 +207,28 @@ impl<W: PartialEq> Set<W> {
         self.values.undo.entry(owner).or_insert(room);
     }
 
+    /// Has `change` added to semaphore `number` when `owner` ends, who has room
+    /// for that. `ERANGE` for more than can be taken back.
+    pub fn set_undo(&mut self, owner: Owner, number: usize, change: i32) -> Result<()> {
+        let undo = self.values.undo.get_mut(&owner).ok_or(Errno::ENOMEM)?;
+        let undo = undo.get_mut(number).ok_or(Errno::EINVAL)?;
+        if !UNDO.contains(&change) {
+            return Err(Errno::ERANGE);
+        }
+        *undo = change;
+        Ok(())
+    }
+
+    /// Those that [have room](Set::has_undo).
+    pub fn owners(&self) -> impl Iterator<Item = Owner> + '_ {
+        self.values.undo.keys().copied()
+    }
+
+    /// What the end of `owner` adds to each semaphore.
+    pub fn undo_of(&self, owner: Owner) -> Option<&[i32]> {
+        self.values.undo.get(&owner).map(|undo| &undo[..])
+    }
+
     /// Does all of `ops`, if nothing is in the way, and then adds who else
     /// can go on to `finished`, as far as a piece goes. Otherwise the caller
     /// may [wait](Set::wait). `ENOMEM` if some are to be undone and the owner
@@ -234,6 +268,13 @@ impl<W: PartialEq> Set<W> {
         };
         line.insert(self.next, pending);
         self.next += 1;
+    }
+
+    /// Those who wait, with their operations: whoever is to change something, and
+    /// then whoever is not, each in the order in which they came.
+    pub fn line(&self) -> impl Iterator<Item = (&W, &[Op])> {
+        let all = self.changing.values().chain(self.watching.values());
+        all.map(|own| (&own.waiter, &own.ops[..]))
     }
 
     /// Takes `waiter` back; false if it is finished already.
@@ -427,7 +468,7 @@ impl Values {
         let undo = self.undo.get_mut(&owner).expect("the owner has room");
         let undo = &mut undo[op.semaphore];
         let sum = *undo - op.change;
-        let fits = (-UNDO_MAX - 1..=UNDO_MAX).contains(&sum);
+        let fits = UNDO.contains(&sum);
         if fits {
             *undo = sum;
         }
@@ -597,6 +638,74 @@ mod tests {
         assert!(set.end(ME, &mut finished));
         assert_eq!(values(&set), [1, 0], "it does not go below zero");
         assert!(!set.end(ME, &mut finished));
+    }
+
+    #[test]
+    fn a_set_goes_on_as_another() {
+        let mut set = set_of(3, usize::MAX);
+        run(&mut set, &[op(0, 5), undone(1, 3)], ME, 0).unwrap();
+        run(&mut set, &[undone(0, -2)], OTHER, 0).unwrap();
+        let semaphores = (0..set.len()).map(|number| {
+            let (value, pid) = (set.value(number).unwrap(), set.pid(number).unwrap());
+            Semaphore::new(value, pid).unwrap()
+        });
+        let mut other: Set<u32> = Set::in_pieces(semaphores.collect(), usize::MAX);
+        for owner in set.owners() {
+            let undo = set.undo_of(owner).unwrap();
+            other.give_undo(owner, vec![0; undo.len()]);
+            for (number, change) in undo.iter().enumerate() {
+                other.set_undo(owner, number, *change).unwrap();
+            }
+        }
+        for set in [&mut set, &mut other] {
+            assert_eq!((values(set), set.pid(0)), (vec![3, 3, 0], Ok(OTHER.pid)));
+            let mut finished = Vec::new();
+            assert!(set.end(OTHER, &mut finished) && set.end(ME, &mut finished));
+            assert_eq!(values(set), [5, 0, 0]);
+            assert_eq!(set.owners().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_line_goes_on_as_another() {
+        let mut set = set_of(3, usize::MAX);
+        run(&mut set, &[op(0, 1)], ME, 0).unwrap();
+        let lists: [&[Op]; 5] = [
+            &[op(1, -1), op(2, 1)],
+            &[op(0, 0)],
+            &[op(1, -1), op(2, 2)],
+            &[op(0, 0), op(2, 0)],
+            &[op(0, 0), op(1, 1)],
+        ];
+        for (waiter, ops) in (1..).zip(lists) {
+            assert_eq!(run(&mut set, ops, ME, waiter), Ok((false, vec![])));
+        }
+        let mut other = set_of(3, usize::MAX);
+        run(&mut other, &[op(0, 1)], ME, 0).unwrap();
+        for (waiter, ops) in set.line() {
+            assert_eq!(run(&mut other, ops, ME, *waiter), Ok((false, vec![])));
+        }
+        for set in [&mut set, &mut other] {
+            let line: Vec<_> = set.line().map(|(waiter, _)| *waiter).collect();
+            assert_eq!(line, [1, 3, 5, 2, 4]);
+            let mut finished = Vec::new();
+            set.set_value(0, 0, OTHER.pid, &mut finished).unwrap();
+            let order: Vec<_> = finished.iter().map(|(waiter, _)| *waiter).collect();
+            assert_eq!(order, [2, 4, 5, 1]);
+            assert_eq!(values(set), [0, 0, 1]);
+        }
+    }
+
+    #[test]
+    fn what_goes_on_has_its_bounds_too() {
+        assert!(Semaphore::new(VALUE_MAX, 0).is_some());
+        assert!(Semaphore::new(VALUE_MAX + 1, 0).is_none() && Semaphore::new(-1, 0).is_none());
+        let mut set = set_of(1, usize::MAX);
+        assert_eq!(set.set_undo(1, 0, 1), Err(Errno::ENOMEM));
+        set.give_undo(1, vec![0]);
+        assert_eq!(set.set_undo(1, 1, 1), Err(Errno::EINVAL));
+        assert_eq!(set.set_undo(1, 0, UNDO.end() + 1), Err(Errno::ERANGE));
+        assert_eq!(set.set_undo(1, 0, *UNDO.start()), Ok(()));
     }
 
     #[test]
