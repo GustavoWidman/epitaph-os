@@ -36,6 +36,8 @@ pub struct Costs {
     pub socket: u64,
     /// A socket of UDP or a raw one, without its datagrams.
     pub datagram_socket: u64,
+    /// A socket of the link layer, without what waits in it.
+    pub link_socket: u64,
     /// A datagram that waits in one or that it is told of, without its bytes, or
     /// a group that it is in or a source of one.
     pub datagram: u64,
@@ -254,7 +256,11 @@ impl Record {
             (sent.data.0.len() + told.sum::<usize>()) as u64
         });
         let of_datagrams = self.takers_of_datagrams().map(|(_, waiting)| waiting);
-        let of_datagrams = of_datagrams.chain(of_sent).sum::<u64>();
+        let of_frames = self.takers_of_frames().map(|(_, waiting)| waiting);
+        let of_datagrams = of_datagrams.chain(of_frames).chain(of_sent).sum::<u64>();
+        let members = self.packet_sockets.iter();
+        let members: usize = members.map(|socket| socket.members.len()).sum();
+        let frames: usize = self.frames.iter().map(|some| some.frames.len()).sum();
         let filters = self.socket_filters.iter();
         let instructions: usize = filters.map(|filter| filter.program.len()).sum();
         let on_their_way = self.messages.iter().flat_map(|some| &some.messages);
@@ -316,7 +322,8 @@ impl Record {
             + objects as u64 * costs.object
             + self.tcp_sockets.len() as u64 * costs.socket
             + (self.udp_sockets.len() + self.raw_sockets.len()) as u64 * costs.datagram_socket
-            + (datagrams + joined) as u64 * costs.datagram
+            + self.packet_sockets.len() as u64 * costs.link_socket
+            + (datagrams + frames + joined + members) as u64 * costs.datagram
             + of_datagrams * costs.byte
             + instructions as u64 * costs.instruction
             + self.unix_sockets.len() as u64 * costs.unix_socket
@@ -444,6 +451,7 @@ impl Costs {
             object: 0,
             socket: 0,
             datagram_socket: 0,
+            link_socket: 0,
             datagram: 0,
             instruction: 0,
             unix_socket: 0,
@@ -585,8 +593,8 @@ mod tests {
         let of_attribute = "user.what".len() + "for".len();
         assert_eq!(
             count(|costs| costs.byte = 1),
-            // The last are those of UDP and of a raw socket.
-            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3
+            // The last are those of UDP, of a raw socket and of frames.
+            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
         let groups = record.control_groups.len() as u64;

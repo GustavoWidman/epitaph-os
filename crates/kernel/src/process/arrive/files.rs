@@ -35,6 +35,7 @@ use crate::{
     locks,
     log::kmsg::Kmsg,
     namespace::Namespaces,
+    netdev::packet::{self, PacketSocket},
     pidfd::record::Targets,
     pipe::Pipe,
     poll::Head,
@@ -307,6 +308,7 @@ impl Needs<'_> {
                 | To::TcpSocket(_)
                 | To::UdpSocket(_)
                 | To::RawSocket(_)
+                | To::PacketSocket(_)
                 | To::Unix(_)
                 | To::Watcher(_)
                 | To::BpfProgram(_)
@@ -349,6 +351,9 @@ impl Needs<'_> {
             To::TcpSocket(number) => without_place(self.behind.tcp_sockets.get(*number)?, flags),
             To::UdpSocket(number) => without_place(self.behind.udp_sockets.get(*number)?, flags),
             To::RawSocket(number) => without_place(self.behind.raw_sockets.get(*number)?, flags),
+            To::PacketSocket(number) => {
+                without_place(self.behind.packet_sockets.get(*number)?, flags)
+            }
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
@@ -519,6 +524,7 @@ pub struct Behind {
     tcp_sockets: Numbered<Arc<TcpSocket>>,
     udp_sockets: Numbered<Arc<UdpSocket>>,
     raw_sockets: Numbered<Arc<RawSocket>>,
+    packet_sockets: Numbered<Arc<PacketSocket>>,
     epolls: Numbered<Arc<Epoll>>,
     unix: Numbered<Arc<unix::Socket>>,
     bpf: bpf::record::Arrived,
@@ -567,6 +573,15 @@ impl Behind {
             icmp::record::enter(record, &made.0)?;
             Ok(made)
         });
+        let packet_sockets = Numbered::of(
+            &record.packet_sockets,
+            |left| left.number,
+            |left| PacketSocket::arrived(left, record),
+        );
+        let packet_sockets = packet_sockets.and_then(|made| {
+            packet::record::enter(record, &made.0)?;
+            Ok(made)
+        });
         let epolls = Numbered::of(
             &record.epolls,
             |left| left.number,
@@ -576,6 +591,7 @@ impl Behind {
             tcp_sockets: tcp_sockets.map_err(of("tcp socket"))?,
             udp_sockets: udp_sockets.map_err(of("udp socket"))?,
             raw_sockets: raw_sockets.map_err(of("raw socket"))?,
+            packet_sockets: packet_sockets.map_err(of("packet socket"))?,
             pipes: pipes.map_err(of("pipe"))?,
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
@@ -591,6 +607,7 @@ impl Behind {
             tcp_sockets: self.tcp_sockets,
             udp_sockets: self.udp_sockets,
             raw_sockets: self.raw_sockets,
+            packet_sockets: self.packet_sockets,
         }
     }
 }
@@ -602,6 +619,7 @@ pub struct Waiting {
     pub tcp_sockets: Numbered<Arc<TcpSocket>>,
     pub udp_sockets: Numbered<Arc<UdpSocket>>,
     pub raw_sockets: Numbered<Arc<RawSocket>>,
+    pub packet_sockets: Numbered<Arc<PacketSocket>>,
 }
 
 /// The UNIX sockets, which lead to each other.

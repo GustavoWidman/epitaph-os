@@ -44,7 +44,7 @@ impl Errors {
             to: address(to),
             mtu,
         });
-        Ok((number(*pending), path))
+        Ok((number_of(*pending), path))
     }
 
     /// The queue with the entries of `all`, and `error` and `path` as
@@ -89,7 +89,7 @@ impl Sent {
             told,
             to: destination.map(address),
             arrival: arrival.map(|arrival| arrival.recorded()),
-            error: number(*error),
+            error: number_of(*error),
         })
     }
 
@@ -122,11 +122,11 @@ impl Sent {
     }
 }
 
-fn number(error: Option<Errno>) -> u32 {
+pub fn number_of(error: Option<Errno>) -> u32 {
     error.map_or(0, |error| error as u32)
 }
 
-fn error_again(number: u32) -> Result<Option<Errno>, Why> {
+pub fn error_again(number: u32) -> Result<Option<Errno>, Why> {
     if number == 0 {
         return Ok(None);
     }

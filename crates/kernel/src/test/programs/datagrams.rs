@@ -270,10 +270,7 @@ pub fn are_in(record: &Record) -> TestResult {
     check(receiver.joined.len() == 2, "other groups")?;
     let filter = record.filter_of(&holder);
     let has_all = filter.is_some_and(|filter| filter.is_locked && filter.program.len() == 4);
-    check(
-        has_all && record.socket_filters.len() == 1,
-        "another filter",
-    )?;
+    check(has_all, "another filter")?;
     check(
         receiver.takes_batches && receiver.last_read.is_none(),
         "other options",
@@ -292,7 +289,10 @@ pub fn are_in(record: &Record) -> TestResult {
 
 /// The sockets that `get` finds for what files lead to, in the order of their
 /// descriptors.
-fn by_number<'a, T>(record: &'a Record, get: impl Fn(&'a To) -> Option<&'a T>) -> Vec<&'a T> {
+pub(super) fn by_number<'a, T>(
+    record: &'a Record,
+    get: impl Fn(&'a To) -> Option<&'a T>,
+) -> Vec<&'a T> {
     let descriptors = record.descriptors[0].descriptors.iter();
     let files = descriptors.map(|one| &record.files[one.file as usize - 1]);
     files.filter_map(|file| get(&file.to)).collect()

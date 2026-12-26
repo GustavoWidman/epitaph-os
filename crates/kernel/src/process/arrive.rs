@@ -54,7 +54,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     namespace::Namespaces,
-    netdev::config::record::routes,
+    netdev::{config::record::routes, packet},
     percpu::{self, CpuSet},
     pidfd::record::Targets,
     sched::{self, Task},
@@ -212,6 +212,7 @@ impl Entered {
         }
         let timers = self.waiting.timers.0.iter();
         timers.for_each(|(_, timer)| timer.go_on());
+        packet::record::go_on(&self.waiting.packet_sockets.0);
         // The sockets have to be there, as whoever sends to one that is not
         // gets told that there is none.
         if record.routing.is_some() {

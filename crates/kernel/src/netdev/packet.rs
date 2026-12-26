@@ -13,6 +13,8 @@
 //!
 //! Lock order: the configuration's writer, the hooks' writer, a socket.
 
+pub mod record;
+
 use alloc::{
     collections::{LinkedList, VecDeque},
     format,
@@ -497,10 +499,15 @@ impl PacketSocket {
             SOCK_DGRAM => false,
             _ => return Err(Errno::ESOCKTNOSUPPORT),
         };
+        Self::opened(raw, protocol, cred().euid, net)
+    }
+
+    /// One of the user `uid`, with the headers of frames if it is `raw`.
+    pub fn opened(raw: bool, protocol: u16, uid: u32, net: NetNs) -> Result<Arc<Self>, Errno> {
         let head = Arc::new(Head::new());
         let socket = Arc::new(PacketSocket {
             net,
-            uid: cred().euid,
+            uid,
             raw,
             state: IrqSpinLock::new(State::default()),
             members: Mutex::new(Vec::new()),

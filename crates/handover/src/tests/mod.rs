@@ -3,6 +3,7 @@ mod checks;
 mod damage;
 mod examples;
 mod filters;
+mod links;
 mod note;
 mod order;
 mod pages;

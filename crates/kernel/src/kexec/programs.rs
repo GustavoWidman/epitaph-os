@@ -77,6 +77,8 @@ const COSTS: Costs = Costs {
     interest: 512,
     // The same as for one of TCP.
     datagram_socket: 2560,
+    // With its hook, of which there may be two lists.
+    link_socket: 1536,
     // With its place in a queue that may be twice as long.
     datagram: 768,
     // With twice the room while the list of them grows.

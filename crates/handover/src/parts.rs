@@ -11,6 +11,7 @@
 
 mod filters;
 mod interfaces;
+mod links;
 mod raw;
 mod routes;
 mod tcp;
@@ -20,6 +21,7 @@ use alloc::vec::Vec;
 
 pub use filters::*;
 pub use interfaces::*;
+pub use links::*;
 pub use raw::*;
 pub use routes::*;
 pub use tcp::*;
@@ -116,6 +118,7 @@ sections! {
     74 TcpClosed "closed tcp connection" version 1,
     77 UdpSocket "udp socket" version 1,
     85 RawSocket "raw socket" version 1,
+    86 PacketSocket "packet socket" version 1,
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
@@ -143,6 +146,7 @@ sections! {
     30 Messages "messages" version 1,
     78 Datagrams "datagrams" version 1,
     80 SentDatagram "sent datagram" version 1,
+    88 Frames "frames" version 1,
     84 SocketFilter "socket filter" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
@@ -1241,6 +1245,7 @@ choices! {
         16 => TcpSocket(u32),
         17 => UdpSocket(u32),
         18 => RawSocket(u32),
+        19 => PacketSocket(u32),
         32 => Node(Node),
         33 => Watcher(Watcher),
         34 => Written(Written),
