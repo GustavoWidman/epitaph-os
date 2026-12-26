@@ -1179,7 +1179,7 @@ impl Inode for Node {
         is_kept
             && match self.read_until.load(Ordering::Relaxed) {
                 i64::MAX => false,
-                until => times == AccessTimes::Strict || self.now().tv_sec >= until,
+                until => times == AccessTimes::Strict || self.fs.host.seconds() >= until,
             }
     }
 

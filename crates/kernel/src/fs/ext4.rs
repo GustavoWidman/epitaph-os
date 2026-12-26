@@ -5057,7 +5057,7 @@ impl Inode for Node {
     fn awaits_access(&self, times: AccessTimes) -> bool {
         match self.read_until.load(Ordering::Relaxed) {
             i64::MAX => false,
-            until => times == AccessTimes::Strict || now().sec >= until,
+            until => times == AccessTimes::Strict || time::seconds() >= until,
         }
     }
 

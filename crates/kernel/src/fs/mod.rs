@@ -93,6 +93,10 @@ impl Host for Kernel {
         timespec(time::later_timestamp())
     }
 
+    fn seconds(&self) -> i64 {
+        time::seconds()
+    }
+
     fn uuid(&self) -> [u8; 16] {
         let mut uuid = [0; 16];
         crate::random::fill(&mut uuid);
