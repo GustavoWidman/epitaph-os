@@ -20,8 +20,8 @@ use nfs::{
     ops::{share, Claim, Open, Operation},
 };
 use vfs::{
-    ahead::Nearby, notify::Identity, Access, Arrival, Cached, DirectIo, FileUsage, Inode, Metadata,
-    Page, Refresh, SetAttr, Shown, Tag, Watcher, PAGE_SIZE,
+    ahead::Nearby, notify::Identity, Access, Arrival, Cached, Dev, DirectIo, FileUsage, Inode,
+    Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, PAGE_SIZE,
 };
 
 use super::{
@@ -321,6 +321,10 @@ impl Inode for View {
 
     fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {
         self.node.refresh(mask, how)
+    }
+
+    fn dev(&self) -> Option<Dev> {
+        self.node.dev()
     }
 
     fn block_size(&self) -> u32 {

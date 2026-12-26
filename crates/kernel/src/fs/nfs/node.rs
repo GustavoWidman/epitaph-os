@@ -90,6 +90,8 @@ pub struct Node {
     pub export: Arc<Export>,
     pub handle: Handle,
     file_type: FileType,
+    /// Of the filesystem of the server that it is in.
+    dev: Dev,
     state: SpinLock<State>,
     children: SpinLock<Children>,
     /// Of a regular file.
@@ -148,6 +150,7 @@ impl Node {
             export: export.clone(),
             handle: *handle,
             file_type,
+            dev: export.dev_of(attributes.fsid),
             state: SpinLock::new(State {
                 attributes: *attributes,
                 until: 0,
@@ -552,6 +555,10 @@ impl Inode for Node {
             Refresh::AsNeeded => self.freshen()?,
         }
         Ok(Shown::All)
+    }
+
+    fn dev(&self) -> Option<Dev> {
+        Some(self.dev)
     }
 
     fn block_size(&self) -> u32 {
