@@ -753,17 +753,15 @@ impl AddressSpace {
 
     /// Whether mappings cover `start..end` without a hole.
     pub fn covers(&self, start: u64, end: u64) -> bool {
-        let mut covered = start;
-        for vma in self.vmas.range(..end).map(|(_, vma)| vma) {
-            if vma.end.as_u64() <= covered {
-                continue;
-            }
-            if vma.start.as_u64() > covered {
+        // From the last one, so that those below `start` cost nothing.
+        let mut left = end;
+        for vma in self.overlapping(start, end) {
+            if vma.end.as_u64() < left {
                 return false;
             }
-            covered = vma.end.as_u64();
+            left = vma.start.as_u64();
         }
-        covered >= end
+        left <= start
     }
 
     /// `mremap`: resizes the mapping at `old` from `old_len` to `new_len`
