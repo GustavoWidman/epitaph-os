@@ -173,6 +173,9 @@ fn main() {
             "console_bench" => Duration::from_secs(60),
             // It serves until the machine beside it is done.
             "nfs_files" if serves => Duration::from_secs(600),
+            // The server lets nobody open files for ten seconds after it
+            // restarts, however fast the machine is.
+            "nfs_files" => Duration::from_secs(20),
             _ => Duration::ZERO,
         };
         let rests = rests.as_ref();

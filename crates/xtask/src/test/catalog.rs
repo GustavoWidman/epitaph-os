@@ -1392,6 +1392,8 @@ pub(super) const OWN_BOOT: [&str; 5] = [
 
 /// This test uses the files of a server, which is Linux on a machine beside.
 pub(super) const NFS_TEST: &str = "user::nfs_files";
+/// How much longer than others it may take, as the runner has it too.
+pub(super) const NFS_WAITS: Duration = Duration::from_secs(20);
 
 /// The host resets the machine in the middle of these, and they go on after
 /// the next boot.
