@@ -912,6 +912,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "far_end",
     "filter_stays",
     "bpf_stays",
+    "confined",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

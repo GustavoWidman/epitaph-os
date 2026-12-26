@@ -1111,6 +1111,7 @@ pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
 pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 pub(super) const FILTER_TEST: &str = "kexec::filter";
 pub(super) const BPF_TEST: &str = "kexec::bpf";
+pub(super) const CONFINED_TEST: &str = "kexec::confined";
 /// All of them.
 pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
@@ -1132,6 +1133,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     FAR_END_TEST,
     FILTER_TEST,
     BPF_TEST,
+    CONFINED_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.

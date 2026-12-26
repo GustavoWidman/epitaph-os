@@ -113,5 +113,9 @@ name = "bpf_stays"
 path = "src/bpf_stays.rs"
 
 [[bin]]
+name = "confined"
+path = "src/confined.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"
