@@ -23,7 +23,7 @@ extern crate alloc;
 
 mod average;
 mod trigger;
-pub use average::{Averages, Line, Totals, PERIOD};
+pub use average::{Averages, Kept, Line, Totals, PERIOD, STALLS};
 pub use trigger::{Resource, Threshold, Trigger};
 
 #[cfg(test)]
