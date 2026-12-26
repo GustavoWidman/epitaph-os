@@ -20,6 +20,7 @@ extern crate alloc;
 mod desk;
 mod held;
 mod key;
+pub mod record;
 mod search;
 
 use alloc::collections::BTreeMap;
