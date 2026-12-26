@@ -50,6 +50,7 @@ pub(super) const TESTS: &[Test] = &[
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
+    ("mapped_stores_in_order", mapped_stores_in_order),
     ("stores_before_the_disk", stores_before_the_disk),
     ("holes", holes),
     ("unwritten_ends", unwritten_ends),
@@ -1034,6 +1035,11 @@ fn mapped_pages() -> TestResult {
     )
 }
 
+fn mapped_stores_in_order() -> TestResult {
+    let (fs, _) = mount(empty()?)?;
+    super::file_map::stores_in_order(fs)
+}
+
 /// Fills the page `index` of `file` with `byte`, as stores through a mapping
 /// do.
 fn store_mapped(file: &Arc<dyn Inode>, index: u64, byte: u8) -> TestResult {
@@ -1082,12 +1088,18 @@ fn stores_before_the_disk() -> TestResult {
     let other = mapped.clone();
     join.spawn(move || other.fsync(false).map_err(|_| "fsync failed"))?;
     let is_waiting = waits_for(|| !disk.held.lock().is_empty());
+    mapped.ready_ahead(1..16);
+    let is_ahead = (1..16).any(|index| mapped.page_writable(index));
     let stored = (0..PAGES as u64).try_for_each(|index| store_mapped(&mapped, index, 2));
     disk.holds_writes.store(false, Ordering::Relaxed);
     disk.release();
     join.wait(1)?;
     stored?;
     check(is_waiting, "no write of the pages waited")?;
+    check(
+        !is_ahead,
+        "pages on their way to the disk took stores ahead",
+    )?;
     on_disk(1, 2, PAGES)?;
 
     fs.sync().map_err(|_| "sync failed")?;
