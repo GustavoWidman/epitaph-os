@@ -36,7 +36,7 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -404,8 +404,8 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         .or(options.profile.then_some(1))
         .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1)
-        .clamp(1, boots.len().max(1));
-    println!("\nrunning {} boots, {jobs} at a time", boots.len());
+        .clamp(1, boots.iter().map(Boot::machines).sum::<usize>().max(1));
+    println!("\nrunning {} boots, {jobs} machines at a time", boots.len());
     for (target, accel) in &targets {
         println!("{} CPUs: {}", target.as_str(), accel.as_str());
     }
@@ -468,8 +468,39 @@ struct Runner<'a> {
     logs: PathBuf,
     runs: PathBuf,
     profiles: PathBuf,
-    /// Boots at once.
+    /// Machines at once.
     jobs: usize,
+}
+
+/// Room for a number of machines.
+struct Room {
+    free: Mutex<usize>,
+    more: Condvar,
+}
+
+/// Room that a boot has until this goes.
+struct Taken<'a> {
+    room: &'a Room,
+    machines: usize,
+}
+
+impl Room {
+    fn take(&self, machines: usize) -> Taken<'_> {
+        let free = self.free.lock().unwrap();
+        let mut free = self.more.wait_while(free, |free| *free < machines).unwrap();
+        *free -= machines;
+        Taken {
+            room: self,
+            machines,
+        }
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        *self.room.free.lock().unwrap() += self.machines;
+        self.room.more.notify_one();
+    }
 }
 
 impl Runner<'_> {
@@ -481,15 +512,25 @@ impl Runner<'_> {
         // One that takes long and starts last would run on alone at the end.
         queue.sort_by_key(|(_, boot)| Reverse(boot.time_limit()));
         let queue = Mutex::new(VecDeque::from(queue));
+        let room = Room {
+            free: Mutex::new(self.jobs),
+            more: Condvar::new(),
+        };
         let (tx, rx) = mpsc::channel();
         let mut found: Vec<Vec<Entry>> = boots.iter().map(|_| Vec::new()).collect();
         thread::scope(|scope| {
             for _ in 0..self.jobs {
                 let tx = tx.clone();
-                let queue = &queue;
+                let (queue, room) = (&queue, &room);
                 scope.spawn(move || loop {
-                    let next = queue.lock().unwrap().pop_front();
-                    let Some((place, boot)) = next else { break };
+                    let mut left = queue.lock().unwrap();
+                    let Some((place, boot)) = left.pop_front() else {
+                        break;
+                    };
+                    // Those behind it wait for the queue, so that they do not
+                    // take the room of a boot that needs more.
+                    let _room = room.take(boot.machines().min(self.jobs));
+                    drop(left);
                     let log = self.logs.join(format!("{}{suffix}.log", boot.id()));
                     let run = self.runs.join(boot.id());
                     let report = boot::run(boot, &run, &log);

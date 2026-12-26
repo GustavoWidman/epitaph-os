@@ -1669,6 +1669,11 @@ impl Boot<'_> {
             .is_some_and(|name| NFS_TESTS.contains(&name))
     }
 
+    /// How many machines it runs at once.
+    pub(super) fn machines(&self) -> usize {
+        1 + usize::from(self.has_other_beside())
+    }
+
     /// Whether it reports tests that only the guest knows of. A script with
     /// options of its own checks what its boot reports.
     pub(crate) fn reports_unknown(&self) -> bool {
