@@ -26,6 +26,7 @@ mod files;
 mod filters;
 mod groups;
 mod interfaces;
+mod links;
 mod log;
 mod mounts;
 mod raw;
@@ -91,6 +92,7 @@ impl Record {
         udp::check(self)?;
         raw::check(self)?;
         datagrams::check(self)?;
+        links::check(self)?;
         filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
@@ -138,6 +140,8 @@ impl Record {
             && self.tcp_closed.is_empty()
             && self.udp_sockets.is_empty()
             && self.raw_sockets.is_empty()
+            && self.packet_sockets.is_empty()
+            && self.frames.is_empty()
             && self.waiting.is_empty()
             && self.epolls.is_empty()
             && self.interests.is_empty()
@@ -221,6 +225,7 @@ impl Record {
             | To::TcpSocket(_)
             | To::UdpSocket(_)
             | To::RawSocket(_)
+            | To::PacketSocket(_)
             | To::Signals(_)
             | To::Epoll(_)
             | To::PidFd(_)

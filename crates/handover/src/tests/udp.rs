@@ -161,12 +161,15 @@ pub fn add(record: &mut Record) {
     writer.add(b"firstit").unwrap();
 }
 
-/// Takes the datagrams out of all sockets.
+/// Takes the datagrams and frames out of all sockets.
 pub fn empty(record: &mut Record) {
     record.datagrams.clear();
     let sockets = record.udp_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
     let sockets = record.raw_sockets.iter_mut();
+    sockets.for_each(|socket| socket.waiting = 0);
+    record.frames.clear();
+    let sockets = record.packet_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
 }
 
@@ -344,11 +347,12 @@ fn sockets_and_datagrams_count() {
     let count = |change: fn(&mut Costs)| record.bytes_to_go_on(&Costs::of(change));
     assert_eq!(count(|costs| costs.datagram_socket = 1), 2 + 2);
     // Three that wait and one that was sent, and two groups with one source. The
-    // raw ones have one that waits and one group.
-    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2);
+    // raw ones have one that waits and one group, and the socket of the link
+    // layer two frames and one that it asked an interface for.
+    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2 + 3);
     let mut without = record.clone();
     without.sent_datagrams.clear();
     empty(&mut without);
     let bytes = |record: &Record| record.bytes_to_go_on(&Costs::of(|costs| costs.byte = 1));
-    assert_eq!(bytes(&record) - bytes(&without), 7 + 9 + 3);
+    assert_eq!(bytes(&record) - bytes(&without), 7 + 9 + 3 + 14);
 }

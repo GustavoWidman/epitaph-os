@@ -38,6 +38,7 @@ use crate::{
     log::kmsg::Kmsg,
     mm::user,
     namespace::Net,
+    netdev::packet::PacketSocket,
     pidfd::{self, PidFd, Target},
     pipe::{
         self,
@@ -66,6 +67,7 @@ pub struct Behind {
     tcp_sockets: Shared<TcpSocket>,
     udp_sockets: Shared<UdpSocket>,
     raw_sockets: Shared<RawSocket>,
+    packet_sockets: Shared<PacketSocket>,
     epolls: Shared<Epoll>,
     unix: Shared<unix::Socket>,
 }
@@ -125,6 +127,7 @@ impl Behind {
             tcp_sockets: sockets(all().filter_map(|file| file.ops_as()))?,
             udp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             raw_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            packet_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
@@ -181,6 +184,10 @@ impl Behind {
                 socket.record(number, &places, record)?;
                 reschedule_if_needed();
             }
+        }
+        for (number, socket) in self.packet_sockets.all() {
+            socket.record(number, record)?;
+            reschedule_if_needed();
         }
         for (number, epoll) in self.epolls.all() {
             push(&mut record.epolls, epoll.recorded(number))?;
@@ -342,6 +349,8 @@ impl Numbers<'_> {
             To::UdpSocket(self.behind.udp_sockets.number_of(&socket)?)
         } else if let Some(socket) = file.ops_as::<RawSocket>() {
             To::RawSocket(self.behind.raw_sockets.number_of(&socket)?)
+        } else if let Some(socket) = file.ops_as::<PacketSocket>() {
+            To::PacketSocket(self.behind.packet_sockets.number_of(&socket)?)
         } else if let Some(epoll) = file.ops_as::<Epoll>() {
             To::Epoll(self.behind.epolls.number_of(&epoll)?)
         } else if let Some(pidfd) = file.ops_as::<PidFd>() {

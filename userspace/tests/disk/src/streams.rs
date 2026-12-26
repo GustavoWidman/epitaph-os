@@ -22,7 +22,8 @@ use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
 use super::{
-    connect, datagrams, exchange, raw, raw_sockets, Socket, LOCALHOST, LOCALHOST6, SIGKILL,
+    connect, datagrams, exchange, packet_sockets, raw, raw_sockets, Socket, LOCALHOST, LOCALHOST6,
+    SIGKILL,
 };
 
 const POLLOUT: u64 = 4;
@@ -122,6 +123,7 @@ impl Moments {
         ];
         let cases = cases.into_iter().chain(datagrams::CASES);
         let cases = cases.chain(raw_sockets::CASES);
+        let cases = cases.chain(packet_sockets::CASES);
         Self(cases.map(|case| case(rng)).collect())
     }
 
@@ -435,8 +437,12 @@ fn in_a_unix_socket(rng: &mut Rng) -> Look {
 
 /// Writes for as long as `epoll` tells of room, and returns what it wrote.
 fn fill_all(epoll: &File, stream: &TcpStream, rng: &mut Rng) -> Vec<u8> {
+    /// Longer than the other end may keep an acknowledgement back, which makes
+    /// room for what it is of. While a packet socket listens at `lo`, bytes go
+    /// there in segments.
+    const ACKNOWLEDGED: i32 = 300;
     let mut sent = Vec::new();
-    while told(epoll, 20).is_some() {
+    while told(epoll, ACKNOWLEDGED).is_some() {
         sent.extend(fill(stream, rng));
     }
     sent

@@ -7,7 +7,10 @@ use core::time::Duration;
 
 use abi::{Errno, SocketOption};
 use buffer::Bytes;
-use handover::parts::KeptOptions;
+use handover::{
+    parts::{KeptOptions, LinkOptions},
+    Why,
+};
 use vfs::{FileOps, PollEvents};
 
 use crate::{
@@ -19,6 +22,7 @@ use crate::{
     poll::Head,
     process::signal::Restart,
     stamp::Stamps,
+    time::nanos,
 };
 
 /// What a queued message costs besides its bytes, about what Linux charges
@@ -147,6 +151,56 @@ impl Default for Settings {
             kept: Kept::default(),
             stamps: Stamps::default(),
         }
+    }
+}
+
+impl Settings {
+    pub fn recorded(&self) -> LinkOptions {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Self {
+            send_buffer,
+            receive_buffer,
+            receive_timeout,
+            send_timeout,
+            pass_cred,
+            low_water,
+            kept,
+            stamps,
+        } = *self;
+        LinkOptions {
+            send_buffer: send_buffer as u64,
+            receive_buffer: receive_buffer as u64,
+            receive_timeout: receive_timeout.map(nanos),
+            send_timeout: send_timeout.map(nanos),
+            passes_credentials: pass_cred,
+            low_water,
+            kept: kept.into(),
+            stamps: stamps.into(),
+        }
+    }
+
+    pub fn arrived(left: &LinkOptions) -> Result<Self, Why> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let LinkOptions {
+            send_buffer,
+            receive_buffer,
+            receive_timeout,
+            send_timeout,
+            passes_credentials,
+            low_water,
+            kept,
+            stamps,
+        } = left;
+        Ok(Self {
+            send_buffer: *send_buffer as usize,
+            receive_buffer: *receive_buffer as usize,
+            receive_timeout: receive_timeout.map(Duration::from_nanos),
+            send_timeout: send_timeout.map(Duration::from_nanos),
+            pass_cred: *passes_credentials,
+            low_water: *low_water,
+            kept: kept.into(),
+            stamps: stamps.try_into()?,
+        })
     }
 }
 

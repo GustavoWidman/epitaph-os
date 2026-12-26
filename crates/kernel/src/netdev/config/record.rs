@@ -101,7 +101,7 @@ impl Link {
             interface,
             flags: own_flags,
             mtu,
-            // By the flags, and by packet sockets, which do not go on.
+            // By the flags, and by packet sockets, which ask again.
             promiscuity: _,
             all_multicast: _,
             multicast: _,

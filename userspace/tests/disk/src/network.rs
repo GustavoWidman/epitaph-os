@@ -8,6 +8,7 @@
 //! that.
 
 mod datagrams;
+mod packet_sockets;
 mod raw_sockets;
 mod streams;
 
@@ -663,6 +664,7 @@ fn go_on() -> ! {
     let mut asking = datagrams::Endless::new(&mut words);
     waiters.extend(streams::waiters());
     waiters.extend(datagrams::waiters());
+    waiters.push(packet_sockets::waiter());
     with_proc(raw_sockets::allow_pings);
     let mut kept = Kept::new();
     let used = words.used();

@@ -23,8 +23,8 @@ use handover::{
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
-    by_use, datagrams, each_request_fails, leaves_alone, machine, name_at, of_programs, page,
-    pages_in, room, sockets, Before, Next, Program,
+    by_use, datagrams, each_request_fails, leaves_alone, machine, name_at, of_programs, packets,
+    page, pages_in, room, sockets, Before, Next, Program,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
@@ -79,11 +79,12 @@ const STACK: u64 = 0x7f_f000;
 const WAIT: Duration = Duration::from_secs(1000);
 const INTERVAL: Duration = Duration::from_secs(3);
 
-/// [`files_but_sockets`], and then sockets of TCP and UDP.
+/// [`files_but_sockets`], and then sockets.
 fn files(program: &Program) -> Result<FdTable, &'static str> {
     let files = files_but_sockets(program)?;
     add_sockets(&files)?;
     datagrams::add(&files)?;
+    packets::add(&files)?;
     Ok(files)
 }
 
@@ -756,11 +757,12 @@ fn in_order(record: &Record) -> Record {
             | To::Written(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
-            // And `datagrams`.
-            To::UdpSocket(_) | To::RawSocket(_) => {}
+            // And so have `datagrams` and `packets`.
+            To::UdpSocket(_) | To::RawSocket(_) | To::PacketSocket(_) => {}
         }
     }
     sockets::put_in_order(&mut record, &mut files);
+    packets::put_in_order(&mut record);
     datagrams::put_in_order(&mut record);
     let own = record.epolls.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut epolls, number));
@@ -921,6 +923,7 @@ fn by_name(record: &Record) -> Record {
             | To::TcpSocket(_)
             | To::UdpSocket(_)
             | To::RawSocket(_)
+            | To::PacketSocket(_)
             | To::Unix(_)
             | To::Watcher(_)
             | To::BpfProgram(_)
@@ -971,6 +974,11 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         ),
         (again.udp_sockets == record.udp_sockets, "other UDP sockets"),
         (again.raw_sockets == record.raw_sockets, "other raw sockets"),
+        (
+            again.packet_sockets == record.packet_sockets,
+            "other packet sockets",
+        ),
+        (again.frames == record.frames, "other frames"),
         (again.datagrams == record.datagrams, "other datagrams"),
         (
             again.sent_datagrams == record.sent_datagrams,
@@ -1409,6 +1417,7 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
     check(of_timers.eq([false, false, true]), "a signal of no timer")?;
     has_timers(record, before)?;
     datagrams::are_in(record)?;
+    packets::are_in(record)?;
 
     let [alarm, virtual_timer, prof_timer] = process.timers;
     let (wait, interval) = (WAIT.as_nanos() as u64, INTERVAL.as_nanos() as u64);

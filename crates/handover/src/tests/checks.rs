@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 33] = [
+    let of_a_program: [fn(&mut Record); 35] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -228,6 +228,8 @@ fn files_go_on_without_a_program() {
         |record| record.group_openings = sample::x86().group_openings,
         |record| record.udp_sockets = sample::x86().udp_sockets,
         |record| record.raw_sockets = sample::x86().raw_sockets,
+        |record| record.packet_sockets = sample::x86().packet_sockets,
+        |record| record.frames = sample::x86().frames,
         |record| record.datagrams = sample::x86().datagrams,
         |record| record.sent_datagrams = sample::x86().sent_datagrams,
         |record| record.bpf_numbers = sample::x86().bpf_numbers,
@@ -627,6 +629,8 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.tcp_sockets.clear();
             record.udp_sockets.clear();
             record.raw_sockets.clear();
+            record.packet_sockets.clear();
+            record.frames.clear();
             record.datagrams.clear();
             record.sent_datagrams.clear();
             record.socket_filters.clear();

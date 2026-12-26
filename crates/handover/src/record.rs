@@ -5,15 +5,15 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, Clock, Credentials,
-        Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd, File, Gone, Group, GroupFile,
-        GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests, Interface,
+        Datagrams, Descriptors, DiskFilesystem, Epoll, EventFd, File, Frames, Gone, Group,
+        GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests, Interface,
         InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
         MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Neighbor, Network, NextNumbers, Nexthop, Object, Owner,
-        Payers, Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route, RouteRule,
-        Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection,
-        TcpSocket, Terminal, Thread, TimedRoute, TimerFd, UdpSocket, UnixSocket, Unread,
-        VariableFile, Waiting, Watches, X86Registers, READS,
+        PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, RawSocket, Requests, Route,
+        RouteRule, Routing, Run, Runs, SentDatagram, Setting, SocketFilter, Space, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, UdpSocket, UnixSocket,
+        Unread, VariableFile, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -64,6 +64,9 @@ pub struct Record {
     pub tcp_closed: Vec<TcpClosed>,
     pub udp_sockets: Vec<UdpSocket>,
     pub raw_sockets: Vec<RawSocket>,
+    pub packet_sockets: Vec<PacketSocket>,
+    /// By their sockets, and those of one in their order.
+    pub frames: Vec<Frames>,
     pub epolls: Vec<Epoll>,
     pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
@@ -171,6 +174,8 @@ impl Record {
             tcp_closed: Vec::new(),
             udp_sockets: Vec::new(),
             raw_sockets: Vec::new(),
+            packet_sockets: Vec::new(),
+            frames: Vec::new(),
             epolls: Vec::new(),
             unix_sockets: Vec::new(),
             files: Vec::new(),
@@ -274,6 +279,7 @@ impl Record {
         all(taker, &self.tcp_closed)?;
         all(taker, &self.udp_sockets)?;
         all(taker, &self.raw_sockets)?;
+        all(taker, &self.packet_sockets)?;
         all(taker, &self.epolls)?;
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
@@ -301,6 +307,7 @@ impl Record {
         all(taker, &self.messages)?;
         all(taker, &self.datagrams)?;
         all(taker, &self.sent_datagrams)?;
+        all(taker, &self.frames)?;
         all(taker, &self.socket_filters)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
@@ -459,6 +466,8 @@ pub(crate) struct Parts {
     tcp_closed: Vec<TcpClosed>,
     udp_sockets: Vec<UdpSocket>,
     raw_sockets: Vec<RawSocket>,
+    packet_sockets: Vec<PacketSocket>,
+    frames: Vec<Frames>,
     epolls: Vec<Epoll>,
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
@@ -539,6 +548,8 @@ impl Parts {
             TcpClosed::KIND => push(&mut self.tcp_closed, found),
             UdpSocket::KIND => push(&mut self.udp_sockets, found),
             RawSocket::KIND => push(&mut self.raw_sockets, found),
+            PacketSocket::KIND => push(&mut self.packet_sockets, found),
+            Frames::KIND => push(&mut self.frames, found),
             Epoll::KIND => push(&mut self.epolls, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
@@ -638,6 +649,8 @@ impl Parts {
             tcp_closed: self.tcp_closed,
             udp_sockets: self.udp_sockets,
             raw_sockets: self.raw_sockets,
+            packet_sockets: self.packet_sockets,
+            frames: self.frames,
             epolls: self.epolls,
             unix_sockets: self.unix_sockets,
             files: self.files,

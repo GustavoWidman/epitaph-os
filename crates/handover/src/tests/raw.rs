@@ -145,7 +145,10 @@ fn a_socket_fits_itself() {
 
 #[test]
 fn a_socket_has_one_file_and_its_datagrams() {
-    let file = after(|record| record.files.last_mut().unwrap().to = To::RawSocket(1));
+    let file = after(|record| {
+        let of_last = |file: &&mut File| file.to == To::RawSocket(2);
+        record.files.iter_mut().find(of_last).unwrap().to = To::RawSocket(1);
+    });
     assert_eq!(file, "file: not one file for each socket");
     let of_other = after(|record| record.datagrams[1].socket = Holder::raw(2));
     assert_eq!(of_other, "waiting bytes: not the bytes of the datagrams");

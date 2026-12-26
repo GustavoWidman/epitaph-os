@@ -3,7 +3,7 @@
 
 use super::{each, exists, Checked};
 use crate::{
-    parts::{RawSocket, SocketFilter, TcpSocket, UdpSocket},
+    parts::{PacketSocket, RawSocket, SocketFilter, TcpSocket, UdpSocket},
     section::Section,
     Error, Record, Why,
 };
@@ -33,6 +33,7 @@ fn check_filter(record: &Record, filter: &SocketFilter) -> Checked {
         TcpSocket::KIND => exists(&record.tcp_sockets, |at| at.number, number, why),
         UdpSocket::KIND => exists(&record.udp_sockets, |at| at.number, number, why),
         RawSocket::KIND => exists(&record.raw_sockets, |at| at.number, number, why),
+        PacketSocket::KIND => exists(&record.packet_sockets, |at| at.number, number, why),
         _ => Err("one of something that takes no filter"),
     }
 }
