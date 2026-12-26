@@ -642,7 +642,9 @@ impl<'a> Batch<'a> {
                         let handles = handles.map(|rule| rule.handle);
                         let (next, last) = (handles.clone().skip(1), handles.clone().skip(2));
                         let threes = handles.zip(next).zip(last);
-                        threes.map(|((before, rule), _)| (rule, before)).collect()
+                        let mut between = BTreeMap::new();
+                        between.extend(threes.map(|((before, rule), _)| (rule, before)));
+                        between
                     });
                     between.get(&made.handle).copied()
                 }
@@ -1835,7 +1837,9 @@ impl<'a> Batch<'a> {
     pub(super) fn commit(mut self) -> (Ruleset, LinkedList<(Vec<u8>, bool)>, Leaving) {
         let mut leaving = Leaving::default();
         let staged = core::mem::take(&mut self.staged);
-        let sets: BTreeSet<(u32, u32)> = staged.keys().map(|key| (key.0, key.1)).collect();
+        // One by one, as `collect` sorts in 4 KiB on the stack.
+        let mut sets = BTreeSet::new();
+        sets.extend(staged.keys().map(|key| (key.0, key.1)));
         for (table, place) in sets {
             let Some(table_of) = self.ruleset.tables.get_mut(table) else {
                 continue;
@@ -2193,9 +2197,9 @@ impl Walk<'_> {
             return Ok(());
         }
         self.sets.insert(place, depth);
-        let chains: BTreeSet<u32> = left_in(self.staged, self.of, place, set)
-            .filter_map(|element| element.chain())
-            .collect();
+        let elements = left_in(self.staged, self.of, place, set);
+        let mut chains = BTreeSet::new();
+        chains.extend(elements.filter_map(|element| element.chain()));
         chains
             .into_iter()
             .try_for_each(|chain| self.chain(chain, depth))
