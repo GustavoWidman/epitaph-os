@@ -79,6 +79,8 @@ const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the controller may take to shut down when it does not say, and
 /// commands in flight to end before it is asked to.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most that a controller may say it needs, as on Linux.
+const LONGEST_SHUTDOWN: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 static CONTROLLERS: AtomicU32 = AtomicU32::new(0);
@@ -203,7 +205,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     let shutdown = Duration::from_millis(u64::from(limits.shutdown_ms));
     controller
         .shutdown
-        .call_once(|| shutdown.max(SHUTDOWN_TIMEOUT));
+        .call_once(|| shutdown.clamp(SHUTDOWN_TIMEOUT, LONGEST_SHUTDOWN));
     let granted = controller.command(&mut admin, |_| Command::set_queue_count(wanted as u16))?;
     let count = wanted.min(nvme::granted_queues(granted) as usize);
     let queues = (0..count)
@@ -386,6 +388,11 @@ impl Controller {
 
     fn ready_timeout(&self) -> Duration {
         ready_timeout(self.capabilities)
+    }
+
+    fn shutdown_timeout(&self) -> Duration {
+        let said = self.shutdown.get().copied();
+        said.unwrap_or(SHUTDOWN_TIMEOUT)
     }
 
     fn wait_for(&self, limit: Duration, done: impl Fn(u32) -> bool) -> Option<u32> {
@@ -777,6 +784,10 @@ impl Driver for Namespace {
         }
     }
 
+    fn shutdown_limit(&self, _how: super::Shutdown) -> Duration {
+        DRAIN_TIMEOUT + self.controller.shutdown_timeout()
+    }
+
     fn shut_down(&self, _how: super::Shutdown) {
         let controller = &self.controller;
         let _admin = controller.admin.lock();
@@ -792,8 +803,7 @@ impl Driver for Namespace {
         };
         poll(DRAIN_TIMEOUT, idle);
         controller.write(CC, controller.read(CC) | CC_SHUTDOWN);
-        let limit = controller.shutdown.get().copied();
-        let done = controller.wait_for(limit.unwrap_or(SHUTDOWN_TIMEOUT), |status| {
+        let done = controller.wait_for(controller.shutdown_timeout(), |status| {
             status & CSTS_SHUTDOWN == CSTS_SHUTDOWN_DONE
         });
         match done {

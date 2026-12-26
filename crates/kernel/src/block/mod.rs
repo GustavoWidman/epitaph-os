@@ -32,7 +32,10 @@ pub mod virtio_scsi;
 pub mod watchdog;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use abi::Errno;
 use vfs::{Dev, Page, PollEvents, Watcher, WriteErrors};
@@ -43,6 +46,7 @@ use crate::{
     mm::PAGE_SIZE,
     sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex},
+    time::{self, Instant},
 };
 
 pub use cache::Cache;
@@ -128,6 +132,12 @@ pub trait Driver: Send + Sync {
     /// sent from here on may never complete. Called once for each disk of
     /// the hardware.
     fn shut_down(&self, _how: Shutdown) {}
+
+    /// How long [`Driver::shut_down`] may take, if the disk says that it needs
+    /// more than others.
+    fn shutdown_limit(&self, _how: Shutdown) -> Duration {
+        Duration::ZERO
+    }
 
     /// Geometry and generation of a removable medium.
     fn media(&self) -> Option<&Media> {
@@ -521,6 +531,14 @@ impl BlockDevice {
         }
     }
 
+    /// The driver of the hardware that it is on; none if a program made it.
+    pub fn hardware(&self) -> Option<&Arc<dyn Driver>> {
+        match &self.disk.driver {
+            Backend::Hardware(driver) => Some(driver),
+            Backend::File(_) | Backend::Mapped(_) => None,
+        }
+    }
+
     /// Whether `BLKROSET` made this very device read-only.
     pub fn is_protected(&self) -> bool {
         self.protection.own.load(Ordering::Acquire)
@@ -534,12 +552,20 @@ impl BlockDevice {
     /// Writes completed writes out to stable storage, when the disk has a
     /// cache that needs it.
     pub fn flush(&self) -> Result<(), Errno> {
+        match self.start_flush()? {
+            Some(done) => done.wait(),
+            None => Ok(()),
+        }
+    }
+
+    /// Starts what [`BlockDevice::flush`] does, if there is anything to do.
+    fn start_flush(&self) -> Result<Option<Arc<Completion>>, Errno> {
         if !self.disk.features().flush {
-            return Ok(());
+            return Ok(None);
         }
         let mut batch = Batch::new(self);
         batch.push(Op::Flush, 0, 0, None)?;
-        batch.submit().wait()
+        Ok(Some(batch.submit()))
     }
 
     /// Discards, or zeroes, the sectors of `runs`, each a start and a
@@ -739,6 +765,19 @@ impl Completion {
     /// Blocks until every request finished: `EIO` if any failed.
     pub fn wait(&self) -> Result<(), Errno> {
         sched::io_wait(|| self.waiters.wait_until(|| self.is_done().then_some(())));
+        self.result()
+    }
+
+    /// [`Completion::wait`] until `deadline`: `None` if a request is still
+    /// under way then.
+    fn wait_until(&self, deadline: Instant) -> Option<Result<(), Errno>> {
+        let is_done = || self.is_done().then_some(());
+        sched::io_wait(|| self.waiters.wait_until_deadline(Some(deadline), is_done))?;
+        Some(self.result())
+    }
+
+    /// How the finished requests went.
+    fn result(&self) -> Result<(), Errno> {
         match self.failed.load(Ordering::Relaxed) {
             true => Err(Errno::EIO),
             false => Ok(()),
@@ -1286,28 +1325,58 @@ pub fn made_disks() -> Vec<String> {
     disks.iter().map(|device| device.name.clone()).collect()
 }
 
-/// Empties the disks' own caches and shuts their hardware down, before the
-/// machine is powered off or reset. What filesystems still hold in memory
-/// is lost, as on Linux.
-pub fn shut_down(how: Shutdown) {
+/// Has every disk empty its own cache, all of them at once, before the machine
+/// is powered off or reset. What filesystems still hold in memory is lost, as
+/// on Linux. Says which of them answered within `limit`.
+pub fn flush_all(limit: Duration) -> Flushed {
     let mut disks = devices();
     // A disk made of others has no cache of its own, and one that is
     // suspended would never answer.
     disks.retain(|device| device.is_whole() && device.disk.mapped().is_none());
-    for disk in &disks {
-        if let Err(err) = disk.flush() {
-            log!(
+    flush_within(limit, disks)
+}
+
+/// The disks that answered a flush, whether or not it went well, and those
+/// that did not.
+#[derive(Default)]
+pub struct Flushed {
+    pub answered: Vec<Arc<BlockDevice>>,
+    pub silent: Vec<Arc<BlockDevice>>,
+}
+
+pub(crate) fn flush_within(limit: Duration, disks: Vec<Arc<BlockDevice>>) -> Flushed {
+    let deadline = time::now() + limit;
+    let flushes: Vec<_> = disks
+        .into_iter()
+        .map(|disk| (disk.start_flush(), disk))
+        .collect();
+    let mut flushed = Flushed::default();
+    for (flush, disk) in flushes {
+        let result = match flush {
+            Ok(Some(done)) => done.wait_until(deadline),
+            Ok(None) => Some(Ok(())),
+            Err(err) => Some(Err(err)),
+        };
+        match result {
+            Some(Err(err)) => log!(
                 Error,
                 "Epitaph disk {}: the last flush failed: {err:?}",
                 disk.name
-            );
+            ),
+            None => log!(
+                Error,
+                "Epitaph disk {}: gave no answer to the last flush in {} s",
+                disk.name,
+                limit.as_secs()
+            ),
+            Some(Ok(())) => {}
+        }
+        match result {
+            Some(_) => flushed.answered.push(disk),
+            None => flushed.silent.push(disk),
         }
     }
-    for disk in &disks {
-        if let Backend::Hardware(driver) = &disk.disk.driver {
-            driver.shut_down(how);
-        }
-    }
+    flushed
 }
 
 /// The block device numbered `dev`.
