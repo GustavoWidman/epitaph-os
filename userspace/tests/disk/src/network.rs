@@ -8,6 +8,7 @@
 //! that.
 
 mod datagrams;
+mod netlink_sockets;
 mod packet_sockets;
 mod raw_sockets;
 mod streams;
@@ -646,6 +647,9 @@ fn refuse() {
     must(call(Sys::fsetxattr, args), "fsetxattr");
     expect(next::reboot(), Err(EBUSY), "a socket with an attribute");
     drop(labeled);
+    let listing = netlink_sockets::with_a_part();
+    expect(next::reboot(), Err(EBUSY), "a part of a list");
+    drop(listing);
     let _begun = datagrams::with_a_part();
     expect(next::reboot(), Err(EBUSY), "a part of a datagram");
 }
@@ -665,6 +669,7 @@ fn go_on() -> ! {
     waiters.extend(streams::waiters());
     waiters.extend(datagrams::waiters());
     waiters.push(packet_sockets::waiter());
+    waiters.push(netlink_sockets::waiter());
     with_proc(raw_sockets::allow_pings);
     let mut kept = Kept::new();
     let used = words.used();
