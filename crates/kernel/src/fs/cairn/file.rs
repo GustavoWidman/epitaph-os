@@ -9,7 +9,7 @@ use cairn::{Absent, Error, Kind, Place, Promise, Volume, SECTOR};
 use vfs::{Inode, Page, PageSet, RunSink, Told, WriteAt, PAGE_SIZE};
 
 use super::{
-    super::caches::{make_room, DIRTY, WRITING},
+    super::caches::{make_room, may_be_dirty, DIRTY, WRITING},
     disk::Disk,
     node::{Node, Stamps},
     report,
@@ -1309,6 +1309,30 @@ impl Node {
         self.modified();
         self.mark_dirty(index..index + 1, &promised);
         drop(page);
+        Ok(())
+    }
+
+    /// [`Inode::ready_ahead`]. A page that has a block needs no promise of
+    /// one, so the first without ends the run, promised or not.
+    pub(super) fn ready_stores(&self, pages: Range<u64>) -> Result<(), Errno> {
+        if !may_be_dirty((pages.end - pages.start) as usize) {
+            return Ok(());
+        }
+        let _io = self.io.write();
+        let whole = self.size() / PAGE;
+        let held = self.pages.ready_run(pages.start..pages.end.min(whole));
+        let mut end = pages.start + held.len() as u64;
+        if let Some(run) = self.unsaved.lock().writing.runs(pages.start..end).next() {
+            end = run.start;
+        }
+        let hole = self
+            .shared
+            .volume
+            .look(|volume| volume.next_hole(self.id, pages.start as usize, end as usize))?;
+        end = hole.map_or(end, |hole| hole.start as u64);
+        if pages.start < end {
+            self.mark_dirty(pages.start..end, &Rows::default());
+        }
         Ok(())
     }
 }

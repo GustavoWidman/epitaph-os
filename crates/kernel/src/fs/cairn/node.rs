@@ -1172,6 +1172,10 @@ impl Inode for Node {
         self.dirty_mapped(index)
     }
 
+    fn ready_ahead(&self, pages: Range<u64>) {
+        let _ = self.changeable().and_then(|()| self.ready_stores(pages));
+    }
+
     fn lost(&self) -> Option<&WriteErrors> {
         Some(&self.lost)
     }
