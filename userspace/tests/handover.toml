@@ -83,6 +83,7 @@ refused = [
     # What the machine has.
     "a mount of type devpts, is devpts with terminals",
     "a mount of type mqueue, is message queues",
+    "a mount of type nfs4, is a filesystem that the next kernel cannot make again",
     "a mount of type nsfs, is a filesystem that the next kernel cannot make again",
     "a mount of type overlay, is a filesystem that the next kernel cannot make again",
     "a mount of type sysfs, is a sysfs of another network namespace",
