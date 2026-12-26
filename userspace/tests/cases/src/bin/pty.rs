@@ -427,6 +427,55 @@ fn termio() {
     pty::close(slave);
 }
 
+/// What `TIOCSLCKTRMIOS` locks stays as it is, whoever changes the settings.
+fn locked_settings() {
+    const TIOCGLCKTRMIOS: u64 = 0x5456;
+    const TIOCSLCKTRMIOS: u64 = 0x5457;
+    const CAP_SYS_ADMIN: u32 = 21;
+    const CAP_CHECKPOINT_RESTORE: u32 = 40;
+    let (master, slave) = pair();
+    let locks = |fd| {
+        let mut locks = Termios::default();
+        let address = &raw mut locks as u64;
+        must(control(fd, TIOCGLCKTRMIOS, address), "TIOCGLCKTRMIOS");
+        locks
+    };
+    let lock = |fd, locks: Termios| control(fd, TIOCSLCKTRMIOS, &raw const locks as u64);
+    expect(locks(slave), Termios::default(), "the locks at first");
+
+    let mut some = Termios {
+        lflag: ECHO | TOSTOP,
+        ..Termios::default()
+    };
+    some.cc[0] = 1;
+    must(lock(master, some), "TIOCSLCKTRMIOS");
+    expect(locks(master), some, "the locks from the master");
+    expect(locks(slave), some, "the locks from the terminal");
+
+    let old = termios(slave);
+    let mut new = old;
+    new.lflag ^= ECHO | TOSTOP | ISIG;
+    new.cc[0] ^= 1;
+    new.cc[1] ^= 1;
+    must(set_termios(slave, new), "TCSETS");
+    let mut want = old;
+    want.lflag ^= ISIG;
+    want.cc[1] ^= 1;
+    expect(termios(slave), want, "what is not locked");
+
+    must(lock(slave, Termios::default()), "unlocking");
+    must(set_termios(slave, new), "TCSETS");
+    expect(termios(slave), new, "all of it");
+    for request in [TIOCGLCKTRMIOS, TIOCSLCKTRMIOS] {
+        expect(control(slave, request, 0), Err(EFAULT), "a bad pointer");
+    }
+    let capabilities = [CAP_SYS_ADMIN, CAP_CHECKPOINT_RESTORE];
+    let action = || lock(slave, Termios::default());
+    takes_capability(("TIOCSLCKTRMIOS", &capabilities, EPERM, &action), || {});
+    pty::close(master);
+    pty::close(slave);
+}
+
 /// The instances of other mount namespaces leave a quarter of all terminals
 /// to those of the first.
 fn reserve() {
@@ -464,6 +513,7 @@ fn reserve() {
 
 fn main() {
     termio();
+    locked_settings();
     names();
     data();
     long_line();
