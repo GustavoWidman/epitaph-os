@@ -12,7 +12,8 @@ const TICK: u64 = if cfg!(target_arch = "aarch64") {
     1_000_000
 };
 pub const PERIOD: u64 = 2_000_000_000 + TICK;
-const STALLS: usize = State::NonIdle as usize;
+/// How many states make a line of a file.
+pub const STALLS: usize = State::NonIdle as usize;
 const ONE: u64 = 1 << 11;
 const DECAY: [u64; 3] = [1677, 1981, 2034];
 
@@ -47,6 +48,17 @@ impl Totals {
         for (cpu, last) in self.last.iter_mut().enumerate() {
             *last = read(cpu).times;
         }
+    }
+
+    /// The nanoseconds of each [`State`] but [`State::NonIdle`].
+    pub fn times(&self) -> [u64; STALLS] {
+        self.ns
+    }
+
+    /// Goes on from the [`Totals::times`] of another kernel.
+    pub fn go_on(&mut self, times: [u64; STALLS], read: impl FnMut(usize) -> Reading) {
+        self.ns = times;
+        self.resume(read);
     }
 
     /// Add each CPU's stall time weighted by the whole ticks it was
@@ -131,6 +143,20 @@ fn power(mut base: u64, mut periods: u64) -> u64 {
     result
 }
 
+/// What a group lost so far, on its way to another kernel, by [`State`] but
+/// for [`State::NonIdle`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub totals: [u64; STALLS],
+    /// What the totals were when the averages were last worked out, and those
+    /// in parts of 2048.
+    pub sampled: [u64; STALLS],
+    pub averages: [[u64; 3]; STALLS],
+    /// When that was, and when it is to be again.
+    pub last: u64,
+    pub next: u64,
+}
+
 /// Running totals, with a separate cursor for the last average update.
 pub struct Averages {
     totals: Totals,
@@ -147,6 +173,33 @@ impl Averages {
             last: now,
             next: now + PERIOD,
         }
+    }
+
+    pub fn kept(&self) -> Kept {
+        Kept {
+            totals: self.totals.ns,
+            sampled: self.sampled.map(|line| line.total),
+            averages: self.sampled.map(|line| line.avg),
+            last: self.last,
+            next: self.next,
+        }
+    }
+
+    /// Goes on from what another kernel `kept`, with nothing lost since then.
+    pub fn go_on(&mut self, kept: Kept, read: impl FnMut(usize) -> Reading) {
+        let Kept {
+            totals,
+            sampled,
+            averages,
+            last,
+            next,
+        } = kept;
+        self.totals.go_on(totals, read);
+        for ((line, total), avg) in self.sampled.iter_mut().zip(sampled).zip(averages) {
+            *line = Line { avg, total };
+        }
+        self.last = last;
+        self.next = next;
     }
 
     /// A read also collects the partial period but changes the averages

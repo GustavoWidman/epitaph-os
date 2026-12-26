@@ -290,3 +290,48 @@ fn quiet_windows_expire_stalls_without_polling() {
     assert!(!t.update(2000 * MS, 120 * MS));
     assert!(t.update(2060 * MS, 180 * MS));
 }
+
+#[test]
+fn averages_and_triggers_go_on_under_another_kernel() {
+    let limit = Threshold::parse(Resource::Cpu, b"some 400000 2000000", false).unwrap();
+    // Each period loses a third of itself but for one, in which nobody runs.
+    let lost = |period: u64| (period - u64::from(period > 4)) * PERIOD / 3;
+    let mut old = Averages::new(1, 0);
+    let mut trigger = Trigger::new(limit, 0, 0);
+    let mut told = std::vec![];
+    for period in 1..=4 {
+        let at = period * PERIOD;
+        old.update(at, |_| stalled(at, lost(period)));
+        told.push(trigger.update(at, old.time(State::CpuSome)));
+    }
+    let kept = old.kept();
+    // By then the CPUs of the next kernel lost some for themselves.
+    let own = |period: u64| {
+        let since = lost(period) - lost(5);
+        stalled(PERIOD + since, PERIOD / 2 + since)
+    };
+    let mut new = Averages::new(2, 5 * PERIOD);
+    new.update(5 * PERIOD, |_| own(5));
+    new.go_on(kept, |_| own(5));
+    assert_eq!(new.kept(), kept);
+    let mut again = trigger;
+    for period in 5..=9 {
+        let at = period * PERIOD;
+        old.update(at, |_| stalled(4 * PERIOD + lost(period), lost(period)));
+        new.update(at, |cpu| match cpu {
+            0 => own(period),
+            _ => own(5),
+        });
+        assert_eq!(
+            std::format!("{}", new.line(State::CpuSome)),
+            std::format!("{}", old.line(State::CpuSome)),
+            "{period}"
+        );
+        let value = old.time(State::CpuSome);
+        told.push(trigger.update(at, value));
+        let time = new.time(State::CpuSome);
+        assert_eq!(again.update(at, time), *told.last().unwrap());
+        assert_eq!(again, trigger);
+    }
+    assert!(told.contains(&true) && told.contains(&false), "{told:?}");
+}
