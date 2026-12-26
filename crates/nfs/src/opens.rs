@@ -111,6 +111,7 @@ struct Open {
     /// As it was after the last downgrade. An open from before has nothing left
     /// of what it asked for.
     reduced: StateId,
+    reducing: Reducing,
     /// The server has a later state than `state`.
     is_behind: bool,
     /// Some of its changes have not been heard of, so the reply to an open may
@@ -128,6 +129,21 @@ struct Open {
     not_before: u64,
     /// The last one after the server said "not now".
     pause: u64,
+}
+
+/// What it takes to have a file open for less. A server may reduce an open only
+/// to what it was once opened for by itself, which is lost when the client has
+/// it back or opens it again for all that it is wanted for. To have each file
+/// back once for each way to open it would avoid that, with up to three
+/// requests for each file after a restart, most of them for nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reducing {
+    /// To ask.
+    Plain,
+    /// To open it once more, for this alone, as the server refused.
+    Needs(u32),
+    /// To ask again. After another refusal it stays as it is.
+    Has(u32),
 }
 
 /// Memory for opens.
@@ -201,6 +217,7 @@ impl Open {
         is_vague: false,
         heard: 0,
         reduced: StateId::ANONYMOUS,
+        reducing: Reducing::Plain,
         is_behind: false,
         waits_for: None,
         users: [0; 3],
@@ -238,7 +255,13 @@ impl Open {
                 None => {
                     let is_vague = self.is_vague && wanted != share::BOTH;
                     let has_more = wanted != self.held | self.unsure;
-                    (is_vague || has_more).then_some(Work::Downgrade(wanted))
+                    if !is_vague && !has_more {
+                        None
+                    } else if self.reducing == Reducing::Needs(wanted) {
+                        is_complete.then_some(Work::Reopen)
+                    } else {
+                        Some(Work::Downgrade(wanted))
+                    }
                 }
             },
             Health::Reclaim => (!is_complete).then_some(Work::Reclaim),
@@ -797,11 +820,12 @@ impl Opens {
                 Work::Downgrade(_) if status.has_lost_state() => {
                     open.health = Health::Doubt;
                 }
-                // It stays open for more than anybody wants, which harms
-                // nobody.
-                Work::Downgrade(access) if status != Status::OK => {
-                    (open.held, open.unsure, open.is_vague) = (access, 0, false);
+                Work::Downgrade(access)
+                    if status == Status::INVAL && open.reducing != Reducing::Has(access) =>
+                {
+                    open.reducing = Reducing::Needs(access);
                 }
+                Work::Downgrade(access) if status != Status::OK => open.settle_for(access),
                 Work::Downgrade(_) | Work::Reclaim | Work::Reopen => {}
             }
         }
@@ -835,8 +859,17 @@ impl Opens {
                 open.unsure = 0;
                 open.pause = 0;
                 former = open.learn(&opened, task.access);
+                if open.reducing == Reducing::Needs(task.access) {
+                    open.reducing = Reducing::Has(task.access);
+                }
             }
             Err(Failure::Status(Status::DELAY)) | Err(Failure::Error(_)) => open.postpone(now),
+            // It is open, only for more than that.
+            Err(Failure::Status(_))
+                if open.health == Health::Good && open.reducing == Reducing::Needs(task.access) =>
+            {
+                open.settle_for(task.access);
+            }
             Err(Failure::Status(status)) => {
                 open.unsure = 0;
                 open.health = match (task.work, status) {
@@ -860,7 +893,7 @@ impl Opens {
             if state.is_after(&open.state) {
                 open.follow(state);
                 open.reduced = state;
-                (open.held, open.unsure, open.is_vague) = (task.access, 0, false);
+                open.settle_for(task.access);
             }
         }
         self.done(now, task, answer.map(drop));
@@ -882,9 +915,17 @@ impl Open {
     /// Nothing is known of a state but its name.
     fn start_over(&mut self) {
         self.reduced = StateId::ANONYMOUS;
+        self.reducing = Reducing::Plain;
         (self.held, self.heard) = (0, 0);
         self.is_behind = false;
         self.is_vague = true;
+    }
+
+    /// The server has it open for this. If it did not want to reduce it, it is
+    /// open for more than anybody wants, which harms nobody.
+    fn settle_for(&mut self, access: u32) {
+        (self.held, self.unsure, self.is_vague) = (access, 0, false);
+        self.reducing = Reducing::Plain;
     }
 
     /// The state changed to `state` once.
