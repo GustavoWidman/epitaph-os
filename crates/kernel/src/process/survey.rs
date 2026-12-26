@@ -21,7 +21,7 @@ use crate::{
     block, dev,
     epoll::Epoll,
     eventfd::EventFd,
-    fs::{self, written},
+    fs::{self, nsfs::NsFile, written},
     inet::{
         icmp::RawSocket,
         netfilter,
@@ -295,11 +295,11 @@ fn look_at_places(
 ) {
     let cred = thread.cred();
     for (index, name) in LINKS.iter().enumerate() {
-        let goes_on = match namespaces.link(index, process, &cred) {
-            Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) => true,
-            other => other.is_initial(),
-        };
-        lines.add_if(!goes_on, &format!("its {name} namespace is a new one"));
+        let own = namespaces.link(index, process, &cred);
+        lines.add_if(
+            !has_place(&own),
+            &format!("its {name} namespace is a new one"),
+        );
     }
     let top = namespaces.mounts.root();
     if let Some(fs) = thread.live_fs() {
@@ -311,6 +311,14 @@ fn look_at_places(
                 lines.add(format_args!("its {what} directory {name} is on {why}"));
             }
         }
+    }
+}
+
+/// Whether the record has a place for `namespace`.
+fn has_place(namespace: &Namespace) -> bool {
+    match namespace {
+        Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) => true,
+        other => other.is_initial(),
     }
 }
 
@@ -326,7 +334,7 @@ fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
 }
 
 /// Those of a namespace that the next kernel cannot make again, with the first
-/// thread that is in it.
+/// thread that is in it or has its file.
 fn look_at_mounts(mounts: &Arc<MountNs>, seen: &mut Seen, lines: &mut Lines<'_>) {
     if !seen.trees.insert(mounts.serial()) {
         return;
@@ -396,6 +404,7 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         if let Some(why) = why_no_file(&file, &top, root.as_ref()) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
+        look_at_kept_mounts(&file, seen, lines);
         if file.is_ops::<unix::Socket>() {
             let whose = format_args!("descriptor {number}");
             look_through(file, &whose, &top, root.as_ref(), seen, lines);
@@ -426,10 +435,20 @@ fn look_through(
         if let Some(why) = why_no_file(file, top, root) {
             lines.add(format_args!("a file on its way through {whose} {why}"));
         }
+        look_at_kept_mounts(file, seen, lines);
     }
     for socket in &reached.sockets {
         if let Some(why) = socket.why_not() {
             lines.add(format_args!("{whose} leads to {why}"));
+        }
+    }
+}
+
+/// The same as [`look_at_mounts`] for the namespace that `file` keeps.
+fn look_at_kept_mounts(file: &OpenFile, seen: &mut Seen, lines: &mut Lines<'_>) {
+    if let Some(own) = file.ops_as::<NsFile>() {
+        if let Namespace::Mount(mounts) = own.namespace() {
+            look_at_mounts(mounts, seen, lines);
         }
     }
 }
@@ -487,6 +506,9 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         let name = file.path().map(|path| path.name_from(top));
         shown(&name.unwrap_or_else(|| file.anonymous_name()))
     };
+    if let Some(own) = file.ops_as::<NsFile>() {
+        return (!has_place(own.namespace())).then(|| format!("leads to {}", name()));
+    }
     let written = written::of(file);
     if let Some(written) = &written {
         let has_other_names = || {

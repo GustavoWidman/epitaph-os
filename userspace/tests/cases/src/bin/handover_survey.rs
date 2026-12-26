@@ -38,7 +38,7 @@ use cases::{
     trace::{own_tid, ptrace, wait_status, SEIZE, WALL},
     tunnel::{Tunnel, IFF_NO_PI, IFF_TAP},
     turns::is_epitaph,
-    unix::{pair, send_files},
+    unix::{pair, receive_files, send_files},
     watches::{Inotify, IN_ATTRIB},
 };
 
@@ -359,6 +359,63 @@ fn look_at_other_mounts() {
         here.give();
     }
     expect_success(pid, "in a mount namespace of its own");
+    must(fs::remove_dir(PLACE), PLACE);
+}
+
+/// The files of namespaces that nobody is in any more.
+fn look_at_kept_namespaces() {
+    const PLACE: &str = "/tmp/handover-kept";
+    must(fs::create_dir_all(PLACE), PLACE);
+    let of_own = |kind: &str| -> OwnedFd {
+        let path = format!("/proc/self/ns/{kind}");
+        must(File::open(&path), &path).into()
+    };
+    // What one that ends sends of the namespaces of these kinds that it made.
+    let made = |flags: u64, kind: &str| {
+        let [one, other] = pair(SOCK_STREAM);
+        let pid = sys::spawn(|| {
+            must(unshare(flags), "new namespaces");
+            if kind == "mnt" {
+                must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+                must(mount("devpts", PLACE, "devpts", 0), "a devpts");
+            }
+            send_files(&one, b".", &[&of_own(kind)]);
+            0
+        });
+        expect_success(pid, "with new namespaces");
+        receive_files(&other, &mut [0], 24, 0).2.remove(0)
+    };
+    let own = std::process::id();
+    let before = lines(own);
+    let told = |file: &OwnedFd| {
+        let mut all = lines(own);
+        all.retain(|line| !before.contains(line));
+        let start = format!("descriptor {} ", file.as_raw_fd());
+        let of_file = |line: String| line.replace(&start, "it ");
+        all.into_iter().map(of_file).collect::<Vec<_>>()
+    };
+    let nothing: [&str; 0] = [];
+    for kind in ["user", "uts", "ipc", "net"] {
+        assert_eq!(told(&of_own(kind)), nothing, "the {kind} namespace of all");
+    }
+    for (flags, kind) in [(CLONE_NEWUSER, "user"), (CLONE_NEWUTS, "uts")] {
+        assert_eq!(told(&made(flags, kind)), nothing, "a new one of {kind}");
+    }
+    let net = made(CLONE_NEWNET, "net");
+    let link = fs::read_link(format!("/proc/self/fd/{}", net.as_raw_fd()));
+    let link = must(link, "its name");
+    assert_eq!(told(&net), [format!("it leads to {}", link.display())]);
+    drop(net);
+    let mounts = made(CLONE_NEWNS, "mnt");
+    let in_the_way = [format!(
+        "{PLACE}, of type devpts, is devpts of another mount namespace"
+    )];
+    assert_eq!(told(&mounts), in_the_way);
+    let [one, _other] = pair(SOCK_STREAM);
+    send_files(&one, b".", &[&mounts]);
+    drop(mounts);
+    assert_eq!(told(&one), in_the_way, "one on its way");
+    drop(one);
     must(fs::remove_dir(PLACE), PLACE);
 }
 
@@ -1188,6 +1245,7 @@ fn main() {
         look_at_autofs();
         look_at_other_mounts();
         look_at_mount_of_process();
+        look_at_kept_namespaces();
         look_at_watches();
         look_at_written();
         look_at_mappings();

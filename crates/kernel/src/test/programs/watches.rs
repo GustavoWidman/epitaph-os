@@ -18,7 +18,6 @@ use crate::{
     inotify::Inotify,
     kexec::programs::Programs,
     log,
-    namespace::UtsNs,
     test::{
         check,
         process::{as_root, Lone},
@@ -76,7 +75,7 @@ pub fn watches_come_back() -> TestResult {
     open_all(&program.vfs, &files).map_err(|_| "a file is not watched")?;
     let lone = first(&program, files)?;
     let left = || {
-        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = left(&lone, &program.vfs);
         holding.map_err(|_| "the process cannot be kept")
     };
     let holding = left().and_then(|holding| {

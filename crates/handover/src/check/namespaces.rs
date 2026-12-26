@@ -8,6 +8,15 @@ use crate::{
     sort_by_key, Error, Record, Why,
 };
 
+const CLONE_NEWTIME: u64 = 0x80;
+const CLONE_NEWNS: u64 = 0x2_0000;
+const CLONE_NEWCGROUP: u64 = 0x200_0000;
+const CLONE_NEWUTS: u64 = 0x400_0000;
+const CLONE_NEWIPC: u64 = 0x800_0000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const CLONE_NEWNET: u64 = 0x4000_0000;
+
 pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.user_namespaces, |own| own.number)?;
     each(&record.user_namespaces, |own| check_one(record, own))?;
@@ -43,9 +52,22 @@ fn is_given(record: &Record, inode: u64) -> Checked {
 }
 
 fn check_view(record: &Record, own: &View) -> Checked {
-    let names = |kind: &Kind| matches!(kind, Kind::Names(_));
-    is_of_kind(record, own.names, names)?;
-    is_of_kind(record, own.mounts, |kind| *kind == Kind::Mounts)
+    is_there(record, CLONE_NEWUTS, own.names)?;
+    is_there(record, CLONE_NEWNS, own.mounts)
+}
+
+/// Whether `number` stands for a namespace of the kind that this `CLONE_NEW*`
+/// asks for.
+pub fn is_there(record: &Record, kind: u64, number: u32) -> Checked {
+    match kind {
+        CLONE_NEWUSER => exists(record, number),
+        CLONE_NEWUTS => is_of_kind(record, number, |own| matches!(own, Kind::Names(_))),
+        CLONE_NEWNS => is_of_kind(record, number, |own| *own == Kind::Mounts),
+        CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWTIME => {
+            is_of_kind(record, number, |_| false)
+        }
+        _ => Err("no such kind of namespaces"),
+    }
 }
 
 /// Whether `number` stands for a namespace of the right kind.

@@ -315,8 +315,20 @@ impl Lone {
         files: FdTable,
         body: impl FnOnce() + Send + 'static,
     ) -> Result<Lone, &'static str> {
-        let fs = Arc::new(FsContext::new(tree.root()));
         let namespaces = Namespaces::initial(tree.mounts().clone());
+        Self::among(namespaces, number, tree, mm, files, body)
+    }
+
+    /// The same in these `namespaces`.
+    pub(super) fn among(
+        namespaces: Arc<Namespaces>,
+        number: pid::NewPid,
+        tree: &Vfs,
+        mm: Option<Arc<Mm>>,
+        files: FdTable,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<Lone, &'static str> {
+        let fs = Arc::new(FsContext::new(tree.root()));
         let made = orphan(&number, mm, Arc::new(files), fs, namespaces, move || {
             body();
             sched::exit

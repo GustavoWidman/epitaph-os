@@ -262,7 +262,8 @@ impl Record {
             | To::Unix(_)
             | To::Watcher(_)
             | To::BpfProgram(_)
-            | To::BpfMap(_) => Ok(()),
+            | To::BpfMap(_)
+            | To::Namespace(_) => Ok(()),
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;

@@ -55,7 +55,7 @@ use crate::{
         user::arrive::{self, Copied, Own},
         VirtAddr, PAGE_SIZE,
     },
-    namespace::{self, Namespaces, Net},
+    namespace::{self, Net},
     netdev::{config::record::routes, netlink, packet},
     percpu::{self, CpuSet},
     pidfd::record::Targets,
@@ -82,7 +82,7 @@ pub struct Arrived {
     terminals: files::Terminals,
     behind: files::Behind,
     targets: Targets,
-    namespaces: Arc<Namespaces>,
+    views: Views,
     /// Those that they have mapped.
     mapped: files::Mapped,
     /// What they map besides their own pages.
@@ -157,7 +157,7 @@ impl Arrived {
             processes: &self.processes,
             credentials: &self.credentials,
             tables: &self.tables,
-            namespaces: &self.namespaces,
+            views: &self.views,
             mapped: &self.mapped,
             threads: &self.threads,
             contexts: &self.contexts,
@@ -308,7 +308,7 @@ pub fn all(
     eventfd::go_on_from(record.machine.next_eventfd);
     NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
     let users = among.users();
-    let views = Views::of(record, &users, among, vfs.mounts().clone())?;
+    let views = Views::of(record, users.clone(), among, vfs.mounts().clone())?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,
@@ -385,7 +385,7 @@ pub fn all(
         tables: parts.tables,
         terminals,
         targets: parts.targets,
-        namespaces: parts.views.first,
+        views: parts.views,
         mapped,
         objects,
         contexts,

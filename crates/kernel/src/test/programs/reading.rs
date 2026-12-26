@@ -15,7 +15,6 @@ use super::{
 use crate::{
     kexec::programs::Programs,
     log,
-    namespace::UtsNs,
     test::{
         check,
         process::{as_root, Lone},
@@ -68,7 +67,7 @@ pub fn readers_of_the_log_come_back() -> TestResult {
     open_all(&program.vfs, &files).map_err(|_| "the log does not open")?;
     let lone = first(&program, files)?;
     let left = || {
-        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = left(&lone, &program.vfs);
         let holding = holding.and_then(|holding| holding.with_log());
         holding.map_err(|_| "the process cannot be kept")
     };

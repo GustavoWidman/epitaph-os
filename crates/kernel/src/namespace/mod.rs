@@ -146,6 +146,19 @@ impl Namespaces {
         }
     }
 
+    /// One of each kind but the user namespace.
+    pub fn each(&self) -> [Namespace; 7] {
+        [
+            Namespace::Mount(self.mounts.clone()),
+            Namespace::Pid(self.pids.clone()),
+            Namespace::Uts(self.uts.clone()),
+            Namespace::Ipc(self.ipc.clone()),
+            Namespace::Cgroup(self.cgroup.clone()),
+            Namespace::Net(self.net.clone()),
+            Namespace::Time(self.time.clone()),
+        ]
+    }
+
     /// Those of the kinds `flags` asks for of a thread of `process` with
     /// `cred`, the user namespace first, whose capabilities the others may
     /// take.

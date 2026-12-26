@@ -14,8 +14,8 @@ pub const MOST_EXTENTS: usize = 340;
 pub const KINDS: usize = 8;
 
 fields! {
-    /// A user namespace that somebody is in, that a mount has, or that is around
-    /// such a one.
+    /// A user namespace that somebody is in, that a mount or a file has, or that
+    /// is around such a one.
     pub struct UserNamespace {
         pub number: u32,
         /// What programs call it by.
@@ -38,7 +38,7 @@ fields! {
         pub limits: [u32; KINDS],
     }
 
-    /// A namespace of another kind that somebody is in.
+    /// A namespace of another kind that somebody is in or has the file of.
     pub struct Namespace {
         pub number: u32,
         /// No other namespace has it either.
@@ -55,6 +55,17 @@ fields! {
         pub number: u32,
         pub names: u32,
         pub mounts: u32,
+    }
+
+    /// A file of `/proc/<pid>/ns`, which keeps its namespace.
+    pub struct NamespaceFile {
+        /// The `CLONE_NEW*` that asks for one of its kind.
+        pub kind: u64,
+        /// Among the user namespaces or among the others. Of a kind that has none
+        /// there it is [`INITIAL`].
+        pub namespace: u32,
+        /// The credentials of who opened it, or 0.
+        pub opener: u32,
     }
 
     /// `sethostname` and `setdomainname`.
