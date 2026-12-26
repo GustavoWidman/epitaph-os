@@ -49,6 +49,7 @@ use super::{
     Common, Family, Origin, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
 };
 use crate::{
+    cgroup,
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
     netdev::{config::scope_of, ioctl, LOOPBACK},
@@ -1297,11 +1298,23 @@ impl TcpSocket {
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let (mut sent, mut told) = (0, 0);
-        let mut given = None;
+        let mut given: Option<Given> = None;
         let result = loop {
             let left = length - sent;
-            let Some(mut room) = self.room(left) else {
-                break Err(Errno::ENOMEM);
+            let room = self.room(left).map_or_else(
+                || {
+                    // Who reads may be who gives memory back.
+                    told = sent;
+                    if let Some(given) = given.take() {
+                        given.tell();
+                    }
+                    cgroup::memory::with_room(|| self.room(left))
+                },
+                Ok,
+            );
+            let mut room = match room {
+                Ok(room) => room,
+                Err(error) => break Err(error),
             };
             let count = room.room().min(left);
             if gather(&mut room, count) < count {
