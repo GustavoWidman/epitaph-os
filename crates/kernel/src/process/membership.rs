@@ -2,9 +2,10 @@
 //! forks count there, a freeze holds its threads, and `cgroup.kill` ends
 //! it.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
+use ::paged::Row;
 use abi::Errno;
 use vfs::OpenFile;
 
@@ -118,7 +119,7 @@ impl Process {
     }
 
     /// Runs `f` on the process's threads and its group.
-    fn with_place<R>(&self, f: impl FnOnce(&mut Vec<Arc<Task>>, Place) -> R) -> R {
+    fn with_place<R>(&self, f: impl FnOnce(&mut Row<Arc<Task>>, Place) -> R) -> R {
         if self.membership.group() == ROOT {
             let mut threads = self.threads.lock();
             if self.membership.group() == ROOT {
@@ -282,7 +283,7 @@ impl Process {
 
     /// Has the scheduler run `threads`, all of the process, and its helpers
     /// as ones of group `id`.
-    fn place_all(&self, threads: &[Arc<Task>], tree: &Tree, id: Id) {
+    fn place_all(&self, threads: &Row<Arc<Task>>, tree: &Tree, id: Id) {
         let place = cgroup::place(tree, id);
         let helpers = self.helpers.lock();
         for task in threads.iter().chain(&*helpers) {
@@ -301,7 +302,7 @@ impl Process {
 
     /// Has `threads`, all of the process, and its helpers run on the CPUs of
     /// group `id`.
-    fn grant_all(&self, threads: &[Arc<Task>], tree: &Tree, id: Id) {
+    fn grant_all(&self, threads: &Row<Arc<Task>>, tree: &Tree, id: Id) {
         let cpus = cgroup::cpus(tree, id);
         let helpers = self.helpers.lock();
         for task in threads.iter().chain(&*helpers) {
@@ -508,7 +509,7 @@ impl Birthplace {
 
 /// Makes `task` one of `threads`, with the limits of the calling `thread`,
 /// whom nobody puts under more between the two.
-fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
+fn enter(threads: &mut Row<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
     let user = task.user().expect("a user task");
     user.inherit_limits(thread);
     add(threads, task);
@@ -516,9 +517,9 @@ fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
 }
 
 /// Adds `task`, which is new, to `threads`, and has its id name it.
-fn add(threads: &mut Vec<Arc<Task>>, task: &Arc<Task>) {
+fn add(threads: &mut Row<Arc<Task>>, task: &Arc<Task>) {
     let user = task.user().expect("a user task");
-    threads.push(task.clone());
+    threads.push_back(task.clone());
     table::enter(user.tid(), task);
 }
 

@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{cell::Cell, sync::atomic::Ordering};
 
+use ::paged::Row;
 use abi::{ptrace::TraceEvent, AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, IdKind, UserNs, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, FdTable, OpenFile, Running, S_ISGID, S_ISUID};
@@ -463,7 +464,7 @@ pub(crate) fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> R
         .is_some_and(|thread| thread.tid() == process.pid);
     // Under the lock, so that no two have each other end, and so that the id
     // of the process names the caller once the first thread is gone.
-    let end_others = |threads: &[Arc<Task>]| {
+    let end_others = |threads: &Row<Arc<Task>>| {
         if ends(caller) {
             return Err(Errno::EAGAIN);
         }
