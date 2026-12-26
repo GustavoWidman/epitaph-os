@@ -14,7 +14,6 @@
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     sync::atomic::{AtomicU64, Ordering},
@@ -74,6 +73,8 @@ static SETS: AtomicU64 = AtomicU64::new(0);
 static SLEEPERS: IrqSpinLock<BTreeMap<usize, Arc<Task>>> = IrqSpinLock::new(BTreeMap::new());
 /// How many of them are woken in one go.
 const WOKEN_AT_ONCE: usize = 64;
+/// How many watchers are looked up in one go.
+const TOLD_AT_ONCE: usize = 16;
 /// What else does, by address.
 static WATCHERS: IrqSpinLock<BTreeMap<usize, Weak<dyn Watcher>>> =
     IrqSpinLock::new(BTreeMap::new());
@@ -100,12 +101,21 @@ pub fn unwatch<T: Watcher>(watcher: &T) {
 /// Tells whoever waits for a time on the clock that it was set.
 fn announce() {
     SETS.fetch_add(1, Ordering::AcqRel);
-    let watchers: Vec<_> = {
-        let watchers = WATCHERS.lock();
-        watchers.values().filter_map(Weak::upgrade).collect()
-    };
-    for watcher in watchers {
-        watcher.clock_set();
+    let mut next = Some(0);
+    while let Some(first) = next {
+        let mut some = [const { None }; TOLD_AT_ONCE];
+        {
+            let watchers = WATCHERS.lock();
+            let mut left = watchers.range(first..);
+            for (room, (_, watcher)) in some.iter_mut().zip(&mut left) {
+                *room = watcher.upgrade();
+            }
+            // Who comes meanwhile goes by the clock as it was set.
+            next = left.next().map(|(&address, _)| address);
+        }
+        for watcher in some.into_iter().flatten() {
+            watcher.clock_set();
+        }
     }
     let mut next = Some(0);
     while let Some(first) = next {
