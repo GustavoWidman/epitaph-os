@@ -24,13 +24,14 @@ use crate::{
     fs::{self, written},
     inet::{
         icmp::RawSocket,
+        netfilter,
         tcp::{self, TcpSocket},
         udp::UdpSocket,
     },
     inotify::Inotify,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
-    namespace::{Namespaces, Net, LINKS},
+    namespace::{Namespaces, LINKS},
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket},
     pidfd::PidFd,
     pipe,
@@ -337,11 +338,9 @@ fn look_at_network(lines: &mut Lines<'_>) {
     config::start::changes()
         .iter()
         .for_each(|line| lines.add(line));
-    let filter = &Net::INITIAL.netfilter;
-    let has_rules = !filter.ruleset().is_empty();
-    lines.add_if(has_rules, "there are rules of a packet filter");
-    let has_sets = !filter.ipsets.is_empty();
-    lines.add_if(has_sets, "there are sets of a packet filter");
+    if let Some(why) = netfilter::record::in_the_way() {
+        lines.add(why);
+    }
     match tcp::record::in_the_way() {
         Ok(all) => all
             .iter()

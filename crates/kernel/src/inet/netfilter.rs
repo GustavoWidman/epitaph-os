@@ -14,7 +14,7 @@ use alloc::{format, string::String, sync::Arc};
 use core::{
     cell::Cell,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -69,6 +69,7 @@ use crate::{
 
 pub mod bridge;
 pub mod frame;
+pub mod record;
 
 /// Set by the first rule of any namespace that looks at the supplementary
 /// groups of socket owners, and never cleared.
@@ -116,6 +117,10 @@ pub struct Netfilter {
     published: Published<Arc<Ruleset>>,
     /// Held by who changes the ruleset.
     writer: Mutex<()>,
+    /// How often programs changed the ruleset or a set of ipset.
+    changes: AtomicU64,
+    /// How often they had when the next kernel could have gone on with it.
+    checked: AtomicU64,
     /// Namespace switches under `/proc/sys/net/bridge`.
     pub bridge: bridge::Settings,
     /// NFLOG subscriptions indexed by the 16-bit group number.
@@ -156,10 +161,17 @@ impl Netfilter {
         self.writer.lock()
     }
 
+    /// Says that programs changed something, while the [writer](Self::writer) is
+    /// held.
+    pub fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Makes `ruleset` the one that packets go through, in the place of
     /// `old`. Waits for those on their way through that: much may go with
     /// it, and not in an interrupt, where the last of them may be.
     pub fn publish(&self, net: &Net, old: Arc<Ruleset>, ruleset: Ruleset) {
+        self.changed();
         let hooks = &ruleset.hooks;
         if hooks.asks_groups() {
             // Before the rules, so that what is sent once they are there

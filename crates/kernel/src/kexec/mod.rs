@@ -336,6 +336,7 @@ fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> 
     let paths = config::record::routes::recorded()?;
     let programs = programs.with_network(network);
     let programs = programs.with_interfaces(interfaces, paths);
+    let programs = programs.with_filter(inet::netfilter::record::recorded()?);
     programs.with_payers()?.with_log()
 }
 

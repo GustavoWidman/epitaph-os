@@ -28,7 +28,7 @@ use cases::{
     net::{socket_of, AF_INET, SOCK_RAW, SOCK_STREAM},
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
-    nftables::{Batch, NETLINK_NETFILTER},
+    nftables::{self, Batch, NETLINK_NETFILTER},
     raw::{at, call, text, Sys, CWD},
     supervise::put_down,
     sys, timers,
@@ -562,23 +562,51 @@ fn look_at_requests() {
     must(context.destroy(), "io_destroy");
 }
 
-/// What no process has for itself is told with the first one.
-fn look_at_machine() {
-    let look_for = |line: &str| {
-        let first = lines(1);
-        if !first.iter().any(|one| one == line) {
-            fail(format!("{line}: that should be in {first:?}"));
+/// A packet filter goes on, but for what needs connections that the kernel
+/// tracks. It is told with the first process, as no process has it for itself.
+fn look_at_filter() {
+    const NEW: u32 = 1 << 3;
+    const HOOK: (&str, u32, i32) = ("filter", nftables::INPUT, 0);
+    let told = || {
+        let all = lines(1).into_iter();
+        let all = all.filter(|line| line.contains("packet filter"));
+        all.collect::<Vec<_>>()
+    };
+    let table = || Batch::new().table().chain("goes").set("set");
+    let rule = |batch: Batch, chain, expressions: Vec<Vec<u8>>| batch.rule(chain, &[expressions]);
+    let plain = |batch| rule(batch, "goes", nftables::verdict(nftables::DROP, ""));
+    let expect = |batch: Batch, wanted: Option<&str>| {
+        let socket = netlink::open_of(NETLINK_NETFILTER, 0);
+        let batch = batch.numbers("set", 0..9);
+        let added = batch.send(&socket);
+        let first = told();
+        let removed = Batch::new().forget().send(&socket);
+        if added.iter().chain(&removed).any(|&error| error != 0) {
+            fail(format!(
+                "a table came with {added:?} and went with {removed:?}"
+            ));
+        }
+        let is_it = match (&first[..], wanted) {
+            ([], None) => true,
+            ([line], Some(end)) => {
+                line.starts_with("in the packet filter, ") && line.ends_with(end)
+            }
+            _ => false,
+        };
+        if !is_it || !told().is_empty() {
+            fail(format!("a packet filter: {first:?} and not {wanted:?}"));
         }
     };
-    let socket = netlink::open_of(NETLINK_NETFILTER, 0);
-    let added = Batch::new().table().send(&socket);
-    look_for("there are rules of a packet filter");
-    let removed = Batch::new().forget().send(&socket);
-    if added.iter().chain(&removed).any(|&error| error != 0) {
-        fail(format!(
-            "a table came with {added:?} and went with {removed:?}"
-        ));
-    }
+    expect(plain(table()), None);
+    expect(
+        rule(plain(table()), "goes", nftables::in_state(NEW)),
+        Some("in chain goes of table inet tests needs tracked connections: ct"),
+    );
+    let translates = table().base("to", ("nat", HOOK.1, HOOK.2), nftables::ACCEPT);
+    expect(
+        translates,
+        Some("chain to of table inet tests translates addresses"),
+    );
 }
 
 /// The network of the machine is told with the first process, too. Addresses,
@@ -1004,7 +1032,7 @@ fn main() {
         look_at_sockets();
         look_at_openers();
         look_at_timers();
-        look_at_machine();
+        look_at_filter();
         look_at_bpf();
         look_at_sockets_of_gone();
         look_at_requests();
