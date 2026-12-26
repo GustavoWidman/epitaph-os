@@ -4,18 +4,22 @@
 //! between addresses of the link, over connections that they opened or that the
 //! other machine did. The first process has others that are full, quiet or
 //! closed as a kernel starts the next, and a listener that takes connections
-//! by that card alone. The other machine looks whether a kernel resets one.
+//! by that card alone. The other machine looks whether a kernel resets one. It
+//! takes a silence for that between two kernels, so a sixth program never stops
+//! speaking.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::thread;
+use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::networks::Machine;
 use cases::raw::{call, Sys};
+use cases::sys;
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::settle;
 use disk::together::{at, Words, Worker};
@@ -36,6 +40,10 @@ const ECHO: u16 = 7;
 const DEAF: u16 = 9;
 const CALLS: u16 = 10;
 const CALLED: u16 = 8000;
+/// The port of UDP at which it hears that a kernel runs.
+const SPOKEN_TO: u16 = 11;
+/// How often it hears that, which it waits for three times as long.
+const OFTEN: Duration = Duration::from_millis(50);
 
 fn main() {
     match std::env::args().next().as_deref() {
@@ -93,6 +101,15 @@ impl Far {
         expect(is_it, true, "whether the other machine connects");
         stream
     }
+}
+
+/// Has the other machine hear all the while that a kernel runs.
+fn speak() {
+    let socket = must(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)), "bind for UDP");
+    sys::spawn(|| loop {
+        must(socket.send_to(b"here", (FAR, SPOKEN_TO)), "speaking");
+        thread::sleep(OFTEN);
+    });
 }
 
 /// Listens at all addresses, for what comes by the card alone.
@@ -184,6 +201,7 @@ impl Moment {
 fn go_on() -> ! {
     let next = Next::found();
     let far = Far::reached();
+    speak();
     let listener = listen();
     let (mut words, mut rng) = (Words::shared(), Rng(7));
     let streams = [
