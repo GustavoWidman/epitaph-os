@@ -2726,7 +2726,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 23] = [
+    let cases: [(&str, Damage); 28] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -2793,6 +2793,21 @@ fn user_namespaces_fit_together() {
             record.views[1].number = 1
         }),
         ("thread: no such view", |record| record.threads[0].view = 3),
+        ("file: no such namespace", |record| {
+            of_namespace(record, 0).namespace = 2
+        }),
+        ("file: no such user namespace", |record| {
+            of_namespace(record, 1).namespace = 3
+        }),
+        ("file: no such namespace", |record| {
+            of_namespace(record, 2).namespace = 1
+        }),
+        ("file: no such credentials", |record| {
+            of_namespace(record, 0).opener = 99
+        }),
+        ("file: no such kind of namespaces", |record| {
+            of_namespace(record, 2).kind = 1
+        }),
         ("user namespace: one that is too deep", |record| {
             nest(record, 34)
         }),
@@ -2803,6 +2818,18 @@ fn user_namespaces_fit_together() {
     let mut record = sample::x86();
     nest(&mut record, 33);
     assert_eq!(sample::check(&record), Ok(()));
+}
+
+/// The one that a file leads to, by its `place` among those that lead to one.
+fn of_namespace(record: &mut Record, place: usize) -> &mut NamespaceFile {
+    let mut all = record
+        .files
+        .iter_mut()
+        .filter_map(|file| match &mut file.to {
+            To::Namespace(own) => Some(own),
+            _ => None,
+        });
+    all.nth(place).expect("a file of a namespace")
 }
 
 /// Makes `count` user namespaces of the two, each in the last one.

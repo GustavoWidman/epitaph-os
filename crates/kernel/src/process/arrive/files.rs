@@ -15,14 +15,14 @@ use handover::{
 };
 use vfs::{Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 
-use super::{of, wrong, Made, Numbered};
+use super::{of, views::Views, wrong, Made, Numbered};
 use crate::{
     aio, dev,
     epoll::Epoll,
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        places,
+        nsfs, places,
         written::{self, Arriving},
     },
     inet::{
@@ -34,7 +34,6 @@ use crate::{
     kexec::memory::{make_room, push},
     locks,
     log::kmsg::Kmsg,
-    namespace::Namespaces,
     netdev::{
         netlink::NetlinkSocket,
         packet::{self, PacketSocket},
@@ -124,8 +123,7 @@ pub struct Needs<'a> {
     pub credentials: &'a Numbered<Arc<Cred>>,
     /// Those of `record`, still without a file.
     pub tables: &'a Numbered<Arc<FdTable>>,
-    /// Those of all programs.
-    pub namespaces: &'a Arc<Namespaces>,
+    pub views: &'a Views,
     /// Those that are open already.
     pub mapped: &'a Mapped,
     /// In any order.
@@ -323,7 +321,8 @@ impl Needs<'_> {
                 | To::Unix(_)
                 | To::Watcher(_)
                 | To::BpfProgram(_)
-                | To::BpfMap(_) => None,
+                | To::BpfMap(_)
+                | To::Namespace(_) => None,
                 To::Line(line) => Some((file, &line.node)),
                 To::Fifo(fifo) => Some((file, &fifo.node)),
                 To::Tun(opening) => Some((file, &opening.node)),
@@ -382,6 +381,11 @@ impl Needs<'_> {
             To::BpfMap(number) => {
                 let map = self.behind.bpf.map(*number);
                 without_place(map.ok_or(wrong("no such map"))?, flags)
+            }
+            To::Namespace(own) => {
+                let opener = who_opened(own.opener, self.credentials)?;
+                let file = nsfs::arrived(self.views.of_file(own)?, opener, flags);
+                file.map_err(|_| wrong(NOT_OPEN))
             }
         }?;
         let credentials = |number| self.credentials.get(number);
@@ -458,7 +462,7 @@ impl Needs<'_> {
             left,
             unread,
             opener: &opener,
-            namespaces: self.namespaces,
+            namespaces: &self.views.first,
         };
         let ops = written::go_on(path.inode(), arriving)?;
         opened(OpenFile::go_on(
@@ -499,7 +503,11 @@ fn at_place(
 }
 
 fn opener(left: &Node, credentials: &Numbered<Arc<Cred>>) -> Made<Option<Arc<Cred>>> {
-    match left.opener {
+    who_opened(left.opener, credentials)
+}
+
+fn who_opened(number: u32, credentials: &Numbered<Arc<Cred>>) -> Made<Option<Arc<Cred>>> {
+    match number {
         0 => Ok(None),
         number => credentials.get(number).map(Some),
     }

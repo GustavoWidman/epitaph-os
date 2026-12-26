@@ -112,15 +112,6 @@ pub struct Everybody {
 }
 
 impl Everybody {
-    /// The names of the machine for whoever has none of their own.
-    pub fn names(&self) -> Arc<UtsNs> {
-        let threads = self.threads.iter().filter_map(|own| own.task.user());
-        let mut names = threads.filter_map(|thread| Some(thread.live_namespaces()?.uts.clone()));
-        let first = names.find(|names| names.origin.is_initial());
-        // Nobody finds out what they were.
-        first.unwrap_or_else(UtsNs::initial)
-    }
-
     /// Everybody but `caller` rests, as `freeze` says, and that one goes on
     /// where its call returns 0. Fails if one does not rest any more.
     pub fn at_rest(freeze: &Freeze, caller: &Arc<Task>) -> Result<Self, Errno> {
@@ -175,7 +166,12 @@ struct Numbers {
 impl Numbers {
     /// Adds the files of `all` to `record`, with their terminals and locks, and
     /// the timers, as those are read before any signal.
-    fn of(all: &Everybody, places: &mut Places<'_>, record: &mut Record) -> Result<Self, Errno> {
+    fn of(
+        all: &Everybody,
+        places: &mut Places<'_>,
+        users: &mut UserNamespaces,
+        record: &mut Record,
+    ) -> Result<Self, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
@@ -187,7 +183,10 @@ impl Numbers {
             let of_files = files.all().flat_map(|(_, file)| files::credentials(file));
             Shared::of(of_threads.chain(of_processes).chain(of_files))?
         };
-        let views = Views::of(threads())?;
+        let views = Views::of(threads(), &files)?;
+        if let Some(names) = &views.first_names {
+            name(&mut record.machine, names);
+        }
         views.add_trees(places)?;
         let behind = files::Behind::of(&files, sockets, &all.processes)?;
         let numbers = files::Numbers {
@@ -196,8 +195,9 @@ impl Numbers {
             behind: &behind,
             credentials: &credentials,
             processes: &all.processes,
+            views: &views,
         };
-        numbers.add(places, record)?;
+        numbers.add(places, users, record)?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
         Ok(Self {
@@ -274,17 +274,16 @@ impl<'a> Families<'a> {
     }
 }
 
-/// The record of `all`, on a machine whose names are in `uts`, whose changed
+/// The record of `all`, on a machine whose changed
 /// settings are these and whose filesystems have these `mounts`, in which
 /// [`super::survey`] found nothing in the way. Those on disks are at rest, as `on_disks` says.
 pub fn programs(
     all: Everybody,
-    uts: &UtsNs,
     settings: Vec<Setting>,
     mounts: &MountNs,
     on_disks: Vec<DiskFilesystem>,
 ) -> Result<Holding, Errno> {
-    let mut record = machine_only(uts);
+    let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
     record.disk_filesystems = on_disks;
     cgroup::record::leave(&mut record)?;
@@ -348,7 +347,7 @@ fn add(
     record: &mut Record,
 ) -> Result<Added, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
-    let numbers = Numbers::of(&all, places, record)?;
+    let numbers = Numbers::of(&all, places, namespaces, record)?;
     add_numbered(&all, &numbers, places, namespaces, record)?;
     let Everybody { processes, threads } = all;
     add_registers(threads, record)?;
@@ -564,6 +563,11 @@ pub fn nothing(uts: &UtsNs, filesystems: Vec<DiskFilesystem>) -> Result<Holding,
 #[inline(never)]
 pub fn machine_only(uts: &UtsNs) -> Box<Record> {
     Box::new(Record::of_machine(machine(uts), wall::recorded()))
+}
+
+fn name(machine: &mut Machine, uts: &UtsNs) {
+    machine.host_name = Bytes(uts.host.get());
+    machine.domain_name = Bytes(uts.domain.get());
 }
 
 fn machine(uts: &UtsNs) -> Machine {

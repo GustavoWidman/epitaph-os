@@ -318,8 +318,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let network = inet::record::recorded(quiet.since());
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let mounts = fs::vfs().mounts();
-    let names = everybody.names();
-    let programs = process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())?;
+    let programs = process::leave::programs(everybody, changed, mounts, rest.take_parts())?;
     with_the_rest(programs, network)
 }
 

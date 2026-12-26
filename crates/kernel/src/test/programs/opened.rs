@@ -24,7 +24,6 @@ use crate::{
     kexec::programs::Programs,
     locks::{self, leases},
     log,
-    namespace::UtsNs,
     process::{alarm::Setting, signal},
     sigio,
     test::{
@@ -286,7 +285,7 @@ fn look(vfs: &Vfs, files: &FdTable) -> Result<TestResult, Errno> {
 pub fn open_files_come_back() -> TestResult {
     let program = Program::new()?;
     let lone = filled(&program)?;
-    let leave = || left(&lone, &UtsNs::initial(), &program.vfs);
+    let leave = || left(&lone, &program.vfs);
     let left = || leave().map_err(|_| "the process cannot be kept");
     let result = left().and_then(|holding| {
         has_what_it_asked_for(holding.record())?;
@@ -342,7 +341,7 @@ fn come_back(record: &Record) -> TestResult {
 fn lets_go(vfs: &Vfs, lone: &Lone) -> TestResult {
     let written = write_to(vfs, b"/leased").map(drop);
     check(written == Err(Errno::EAGAIN), "a lease keeps nobody out")?;
-    let holding = left(lone, &UtsNs::initial(), vfs);
+    let holding = left(lone, vfs);
     let holding = holding.map_err(|_| "it cannot be kept again")?;
     let pending = &holding.record().processes[0].pending;
     let is_told = pending
@@ -399,7 +398,7 @@ pub fn takes_no_file_that_it_cannot_open() -> TestResult {
     ];
     let program = Program::new()?;
     let lone = filled(&program)?;
-    let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+    let holding = left(&lone, &program.vfs);
     lone.end();
     let holding = holding.map_err(|_| "the process cannot be kept")?;
     let record = holding.record();

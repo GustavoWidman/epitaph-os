@@ -2,8 +2,9 @@
 
 use alloc::sync::Arc;
 
+use abi::CloneFlags;
 use handover::{
-    parts::{self, Kind, View, INITIAL},
+    parts::{self, Kind, NamespaceFile, View, INITIAL},
     section::Section,
     Error, Record, Why,
 };
@@ -18,6 +19,9 @@ use crate::{
 pub struct Views {
     /// What the first process of a machine sees.
     pub first: Arc<Namespaces>,
+    users: Arc<UserNamespaces>,
+    /// Those that a thread or a file has.
+    each: Numbered<Namespace>,
     all: Numbered<Arc<Namespaces>>,
 }
 
@@ -26,14 +30,14 @@ impl Views {
     /// `among` these. The first tree is `mounts`.
     pub fn of(
         record: &Record,
-        users: &UserNamespaces,
+        users: Arc<UserNamespaces>,
         among: &places::Arrived,
         mounts: Arc<MountNs>,
     ) -> Result<Self, Error> {
         let first = Namespaces::initial(mounts);
         let named = first.uts.go_on_as(&record.machine);
         named.map_err(|_| of("machine")(TOO_LONG))?;
-        let make = |left: &parts::Namespace| made(left, users, among);
+        let make = |left: &parts::Namespace| made(left, &users, among);
         let namespaces = Numbered::of(&record.namespaces, |left| left.number, make);
         let namespaces = namespaces.map_err(of(parts::Namespace::NAME))?;
         let make = |left: &View| {
@@ -57,7 +61,26 @@ impl Views {
             Ok(Arc::new(view))
         };
         let all = Numbered::of(&record.views, |left| left.number, make).map_err(of(View::NAME))?;
-        Ok(Self { first, all })
+        Ok(Self {
+            first,
+            users,
+            each: namespaces,
+            all,
+        })
+    }
+
+    /// The one that a file `left` by the last kernel leads to.
+    pub fn of_file(&self, left: &NamespaceFile) -> Made<Namespace> {
+        let number = left.namespace;
+        let of_kind = |own: &Namespace| own.flag() == left.kind;
+        if left.kind == CloneFlags::CLONE_NEWUSER.0 {
+            return self.users.get(number).map(Namespace::User);
+        }
+        let found = match number {
+            INITIAL => self.first.each().into_iter().find(of_kind),
+            _ => Some(self.each.get(number)?).filter(of_kind),
+        };
+        found.ok_or(Why::Value("a file of no such namespace"))
     }
 
     pub fn get(&self, number: u32) -> Made<Arc<Namespaces>> {

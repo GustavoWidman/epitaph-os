@@ -647,6 +647,13 @@ fn files() -> Vec<File> {
             alone_since: Some(6),
         },
     };
+    let namespace = |kind, namespace| {
+        To::Namespace(NamespaceFile {
+            kind,
+            namespace,
+            opener: 1,
+        })
+    };
     let to = [
         (0o2, None, line(true)),
         (0, None, end(1, Some(0))),
@@ -673,6 +680,9 @@ fn files() -> Vec<File> {
         (0o2, None, To::BpfMap(5)),
         (0o2, None, To::BpfProgram(12)),
         (0o4000, None, To::Fifo(fifo)),
+        (0o100_000, None, namespace(0x400_0000, 1)),
+        (0o100_000, None, namespace(0x1000_0000, 2)),
+        (0o100_000, None, namespace(0x4000_0000, INITIAL)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {

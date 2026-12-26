@@ -131,6 +131,7 @@ pub(super) const TESTS: &[Test] = &[
         "takes_no_process_that_it_cannot_run",
         process::takes_no_process_that_it_cannot_run,
     ),
+    ("a_file_keeps_the_names", process::a_file_keeps_the_names),
     (
         "an_alarm_that_runs_out_stays",
         process::an_alarm_that_runs_out_stays,

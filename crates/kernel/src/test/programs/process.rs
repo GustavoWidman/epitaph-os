@@ -9,15 +9,17 @@ use core::{
 };
 
 use abi::{
-    EpollEvent, EpollFlags, Errno, EventFlags, KernelSigaction, OpenFlags, Signal, AT_FDCWD,
+    CloneFlags, EpollEvent, EpollFlags, Errno, EventFlags, KernelSigaction, OpenFlags, Signal,
+    AT_FDCWD,
 };
+use cred::Cred;
 use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, Extent, File, First, Gone, Handler,
-        Handlers, Holder, Kind, Life, Like, Nameless, Names, Namespace, News, Phase, Place, Places,
-        Sleeping, TcpLife, Timer, TimerClock, TimerTells, To, Usage, UserNamespace, View, Worker,
-        INITIAL,
+        Handlers, Holder, Kind, Life, Like, Nameless, Names, Namespace, NamespaceFile, News, Phase,
+        Place, Places, Sleeping, TcpLife, Timer, TimerClock, TimerTells, To, Usage, UserNamespace,
+        View, Worker, INITIAL,
     },
     Bytes, Record,
 };
@@ -32,6 +34,7 @@ use crate::{
     cgroup::ROOT,
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
+    fs::nsfs,
     inet::{
         tcp::{Data, SendFlags, TcpSocket},
         Family, Owner,
@@ -43,7 +46,7 @@ use crate::{
     },
     log,
     mm::{frame, PhysAddr, PAGE_SIZE},
-    namespace::{NetNs, UtsNs},
+    namespace::{self, Namespaces, NetNs},
     pipe::Pipe,
     process::{
         self,
@@ -421,9 +424,18 @@ fn change(lone: &Lone) -> TestResult {
 
 /// The first process, which has `files`.
 pub(super) fn first(program: &Program, files: FdTable) -> Result<Lone, &'static str> {
+    let namespaces = Namespaces::initial(program.vfs.mounts().clone());
+    first_among(namespaces, program, files)
+}
+
+fn first_among(
+    namespaces: Arc<Namespaces>,
+    program: &Program,
+    files: FdTable,
+) -> Result<Lone, &'static str> {
     let number = pid::claim(1).map_err(|_| "there is a first process")?;
     let mm = Some(program.mm.clone());
-    let lone = Lone::with(number, &program.vfs, mm, files, || {})?;
+    let lone = Lone::among(namespaces, number, &program.vfs, mm, files, || {})?;
     lone.process.begin_with(&lone.task);
     Ok(lone)
 }
@@ -462,14 +474,43 @@ pub fn no_memory_for_registers() -> TestResult {
 }
 
 /// The record of `lone`, which goes on at [`ENTRY`] and has its files in `vfs`.
-pub(super) fn left(lone: &Lone, names: &UtsNs, vfs: &Vfs) -> Result<Holding, Errno> {
+pub(super) fn left(lone: &Lone, vfs: &Vfs) -> Result<Holding, Errno> {
     let goes_on = GoesOn::ToUser(None);
     let thread = Leaving::with(lone.task.clone(), goes_on, registers());
     let all = Everybody {
         processes: vec![lone.process.clone()],
         threads: vec![thread],
     };
-    leave::programs(all, names, Vec::new(), vfs.mounts(), Vec::new())
+    leave::programs(all, Vec::new(), vfs.mounts(), Vec::new())
+}
+
+/// The names of the machine are those of a namespace that only a file leads to.
+pub fn a_file_keeps_the_names() -> TestResult {
+    let program = Program::new()?;
+    let mut own = (*Namespaces::initial(program.vfs.mounts().clone())).clone();
+    let first = own.uts.clone();
+    let copy = first.copy(&Cred::root());
+    own.uts = copy.map_err(|_| "no other names")?;
+    let named = first.host.set(b"kept").and(own.uts.host.set(b"own"));
+    named.map_err(|_| "a name is not taken")?;
+    let files = FdTable::new(1);
+    let file = nsfs::arrived(namespace::Namespace::Uts(first), None, OpenFlags::O_RDONLY);
+    let file = file.map_err(|_| "no file")?;
+    files.insert(file, false).map_err(|_| "no descriptor")?;
+
+    let lone = first_among(Arc::new(own), &program, files)?;
+    let look = || {
+        let holding = left(&lone, &program.vfs);
+        let holding = holding.map_err(|_| "the process cannot be kept")?;
+        let record = holding.record();
+        check(record.machine.host_name.0 == b"kept", "another name")?;
+        let own = record.namespaces.first().map(|own| &own.kind);
+        let has_own = matches!(own, Some(Kind::Names(names)) if names.host.0 == b"own");
+        check(has_own, "another name of its own")
+    };
+    let result = look();
+    lone.end();
+    result
 }
 
 /// The timer has run out and the signal is not sent yet, or it is: the record
@@ -484,7 +525,7 @@ pub fn an_alarm_that_runs_out_stays() -> TestResult {
         interval: Duration::ZERO,
     });
     let look = || {
-        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = left(&lone, &program.vfs);
         let holding = holding.map_err(|_| "the process cannot be kept")?;
         let process = &holding.record().processes[0];
         Ok::<_, &str>((process.timers[0].next != 0, process.pending.len()))
@@ -504,7 +545,7 @@ pub fn a_timer_that_runs_out_stays() -> TestResult {
     let lone = first(&program, FdTable::new(0))?;
     lone.process.signal_handlers().set_action(CALLS, HANDLER);
     let look = || {
-        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = left(&lone, &program.vfs);
         let holding = holding.map_err(|_| "the process cannot be kept")?;
         let (process, timers) = (&holding.record().processes[0], &holding.record().timers);
         let timer = &timers[WAITS as usize];
@@ -562,7 +603,7 @@ pub fn has_all_of_a_process() -> TestResult {
     let lone = first(&program, files(&program)?)?;
     let before = time::now().as_nanos();
     let result = change(&lone).and_then(|()| {
-        let holding = || left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = || left(&lone, &program.vfs);
         let first = holding().map_err(|_| "the process cannot be kept")?;
         has_what_changed(first.record(), before)?;
         // That checks whether the parts of the record fit together, too.
@@ -586,7 +627,7 @@ fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
 fn left_with(program: &Program, files: FdTable) -> Result<Holding, &'static str> {
     let lone = first(program, files)?;
     let holding = change(&lone).and_then(|()| {
-        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = left(&lone, &program.vfs);
         holding.map_err(|_| "the process cannot be kept")
     });
     let _ = lone.process.set_alarm(Setting::default());
@@ -786,7 +827,8 @@ fn in_order(record: &Record) -> Record {
             | To::Watcher(_)
             | To::BpfProgram(_)
             | To::BpfMap(_)
-            | To::Written(_) => {}
+            | To::Written(_)
+            | To::Namespace(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
             // `tuns` makes those without a file.
@@ -852,6 +894,7 @@ fn in_order(record: &Record) -> Record {
             To::Written(written) => credentials.put(&mut written.node.opener),
             To::Line(line) => credentials.put(&mut line.node.opener),
             To::Fifo(fifo) => credentials.put(&mut fifo.node.opener),
+            To::Namespace(own) => credentials.put(&mut own.opener),
             _ => {}
         }
         let chooser = file.notice.as_mut().and_then(|own| own.chooser.as_mut());
@@ -966,7 +1009,8 @@ fn by_name(record: &Record) -> Record {
             | To::Unix(_)
             | To::Watcher(_)
             | To::BpfProgram(_)
-            | To::BpfMap(_) => None,
+            | To::BpfMap(_)
+            | To::Namespace(_) => None,
         });
     let all = programs.chain(own).chain(open);
     all.for_each(|place| new(&mut place.file));
@@ -1248,10 +1292,11 @@ fn add_family(record: &mut Record) -> TestResult {
 }
 
 /// Has all be in a user namespace within another one, and the last view have names
-/// that belong to the outer one and a tree of mounts of the inner one.
+/// that belong to the outer one and a tree of mounts of the inner one. Files lead
+/// to some of them, and one to a tree that nobody sees otherwise.
 fn add_namespaces(record: &mut Record) {
     let first = record.machine.next_namespace;
-    record.machine.next_namespace += 4;
+    record.machine.next_namespace += 5;
     let extent = Extent {
         inside: 0,
         outside: 100_000,
@@ -1291,14 +1336,20 @@ fn add_namespaces(record: &mut Record) {
         host: Bytes(b"crypt".to_vec()),
         domain: Bytes(Vec::new()),
     };
-    let kinds = [(1, Kind::Names(names)), (2, Kind::Mounts)].into_iter();
-    let namespaces = kinds.map(|(number, kind)| Namespace {
-        number,
-        inode: first + 1 + 2 * u64::from(number / 2),
-        owner: number,
-        maker: 100_004,
-        kind,
-    });
+    let kinds = [
+        (1, 1, Kind::Names(names)),
+        (2, 3, Kind::Mounts),
+        (2, 4, Kind::Mounts),
+    ];
+    let namespaces = (1..)
+        .zip(kinds)
+        .map(|(number, (owner, place, kind))| Namespace {
+            number,
+            inode: first + place,
+            owner,
+            maker: 100_004,
+            kind,
+        });
     record.namespaces = namespaces.collect();
     record.views.push(View {
         number: record.views[0].number + 1,
@@ -1306,6 +1357,33 @@ fn add_namespaces(record: &mut Record) {
         mounts: 2,
     });
     add_tree(record, 2);
+    add_tree(record, 3);
+    let files = [
+        (CloneFlags::CLONE_NEWUTS, 1),
+        (CloneFlags::CLONE_NEWUTS, INITIAL),
+        (CloneFlags::CLONE_NEWUSER, 1),
+        (CloneFlags::CLONE_NEWNS, 3),
+        (CloneFlags::CLONE_NEWNET, INITIAL),
+    ];
+    for (kind, namespace) in files {
+        let last = record.files.last().map_or(0, |file| file.number);
+        let own = &mut record.descriptors[0].descriptors;
+        own.push(Descriptor {
+            number: own.last().map_or(0, |one| one.number) + 1,
+            is_closed_by_exec: true,
+            file: last + 1,
+        });
+        record.files.push(File {
+            number: last + 1,
+            flags: 0,
+            notice: None,
+            to: To::Namespace(NamespaceFile {
+                kind: kind.0,
+                namespace,
+                opener: 0,
+            }),
+        });
+    }
 }
 
 /// Adds the lowest two mounts of the first tree once more, as those of the
@@ -1394,7 +1472,6 @@ fn leaves_family(
         Ok::<_, &str>((task, goes_on))
     });
     let threads = threads.collect::<Result<Vec<_>, _>>()?;
-    let names = tasks[0].user().ok_or("no user task")?.namespaces();
     let leaving = |(task, goes_on): &(&Arc<Task>, GoesOn)| {
         let mut own = registers();
         if let GoesOn::WithChild(child) = goes_on {
@@ -1407,7 +1484,7 @@ fn leaves_family(
             processes: processes.to_vec(),
             threads: threads.iter().map(leaving).collect(),
         };
-        leave::programs(all, &names.uts, Vec::new(), vfs.mounts(), Vec::new())
+        leave::programs(all, Vec::new(), vfs.mounts(), Vec::new())
     };
     let first = again().map_err(|_| "they cannot be kept again")?;
     is_same(&first, record)?;
@@ -1446,8 +1523,7 @@ pub(super) fn leaves(lone: &Lone, record: &Record, vfs: &Vfs) -> TestResult {
     let found = process::find(1).ok_or("nobody finds it")?;
     check(Arc::ptr_eq(&found, &lone.process), "another first process")?;
     drop(found);
-    let names = lone.thread().namespaces().uts.clone();
-    let holding = left(lone, &names, vfs);
+    let holding = left(lone, vfs);
     is_same(&holding.map_err(|_| "it cannot be kept again")?, record)
 }
 

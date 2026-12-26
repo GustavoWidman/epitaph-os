@@ -6,12 +6,15 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Descriptor, Fifo, GroupOpening, Interests, Line, Node, To, TunOpening, Unread},
+    parts::{
+        self, Descriptor, Fifo, GroupOpening, Interests, Line, NamespaceFile, Node, To, TunOpening,
+        Unread,
+    },
     Record, Why,
 };
 use vfs::{FdTable, OpenFile};
 
-use super::shared::Shared;
+use super::{shared::Shared, views::Views, UserNamespaces};
 use crate::{
     epoll::{
         record::{in_order, Watched},
@@ -21,6 +24,7 @@ use crate::{
     exec::HOST_PERSONALITY,
     fs::{
         autofs,
+        nsfs::NsFile,
         places::Places,
         written::{self, OfGroup, Written},
     },
@@ -283,11 +287,18 @@ pub struct Numbers<'a> {
     pub behind: &'a Behind,
     pub credentials: &'a Shared<Cred>,
     pub processes: &'a [Arc<Process>],
+    pub views: &'a Views,
 }
 
 impl Numbers<'_> {
-    /// Adds the files to `record`, with their tables, terminals and locks.
-    pub fn add(&self, places: &mut Places<'_>, record: &mut Record) -> Result<(), Errno> {
+    /// Adds the files to `record`, with their tables, terminals and locks. The
+    /// user namespaces that they lead to join the `users`.
+    pub fn add(
+        &self,
+        places: &mut Places<'_>,
+        users: &mut UserNamespaces,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
         let behind = self.behind;
         behind.add(self.files, self.credentials, self.processes, places, record)?;
         let pidfds = self.files.all();
@@ -301,7 +312,7 @@ impl Numbers<'_> {
         let senders = senders.into_iter().map(Target::from);
         record.gone = pidfd::record::gone(pidfds.chain(senders))?;
         for (number, file) in self.files.all() {
-            let recorded = self.recorded(file, number, places, record)?;
+            let recorded = self.recorded(file, number, places, users, record)?;
             push(&mut record.files, recorded)?;
         }
         for (number, table) in self.tables.all() {
@@ -328,6 +339,7 @@ impl Numbers<'_> {
         file: &OpenFile,
         number: u32,
         places: &mut Places<'_>,
+        users: &mut UserNamespaces,
         record: &mut Record,
     ) -> Result<parts::File, Errno> {
         let place = |places: &mut Places<'_>| {
@@ -344,6 +356,12 @@ impl Numbers<'_> {
             To::Tun(TunOpening {
                 node: self.node(file, place(places)?)?,
                 queue: self.behind.tuns.number_of(&tun)?,
+            })
+        } else if let Some(own) = file.ops_as::<NsFile>() {
+            To::Namespace(NamespaceFile {
+                kind: own.namespace().flag(),
+                namespace: self.views.number_in_file(own.namespace(), users)?,
+                opener: self.opener(file)?,
             })
         } else if file.path().is_some() {
             let node = self.node(file, place(places)?)?;
@@ -404,9 +422,15 @@ impl Numbers<'_> {
             to,
         })
     }
+
+    /// 0 if nobody did.
+    fn opener(&self, file: &OpenFile) -> Result<u32, Errno> {
+        let number = file.opener().map(|cred| self.credentials.number_of(cred));
+        Ok(number.transpose()?.unwrap_or(0))
+    }
+
     fn node(&self, file: &OpenFile, place: parts::Place) -> Result<Node, Errno> {
-        let opener = file.opener().map(|cred| self.credentials.number_of(cred));
-        let node = file.recorded(place, opener.transpose()?.unwrap_or(0));
+        let node = file.recorded(place, self.opener(file)?);
         node.map_err(|why| match why {
             Why::NoMemory => Errno::ENOMEM,
             why => refused(&why),

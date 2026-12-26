@@ -123,6 +123,17 @@ pub fn install(namespace: Namespace) -> Result<u64> {
     Ok(process::install(file, true)? as u64)
 }
 
+/// A file of `namespace` that `opener` opened with `flags` under the last
+/// kernel.
+pub fn arrived(
+    namespace: Namespace,
+    opener: Option<Arc<Cred>>,
+    flags: OpenFlags,
+) -> Result<Arc<OpenFile>> {
+    let ops = Arc::new(NsFile(namespace.clone()));
+    OpenFile::arrived(file(namespace), ops, opener, flags)
+}
+
 /// The thread or process that `from` calls `number`, by the number that
 /// `to` calls it or, with `whole`, its process.
 fn renumbered(from: &PidNs, to: &PidNs, number: u64, whole: bool) -> Result<u64> {
