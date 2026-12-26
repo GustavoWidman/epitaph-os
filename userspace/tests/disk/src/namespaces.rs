@@ -19,10 +19,12 @@ use cases::namespaces::{
     get, listns, mount_at, mounts_of, namespace, pivot_root, put, turns, unshare, CLONE_NEWNS,
     CLONE_NEWUSER, CLONE_NEWUTS, MS_PRIVATE, MS_REC,
 };
+use cases::net::SOCK_STREAM;
 use cases::pty;
 use cases::raw::*;
 use cases::supervise::PATIENCE;
 use cases::sys::{self, Pid};
+use cases::unix::{pair, receive_files, send_files};
 use disk::next::{self, say, Next};
 use disk::stay::{
     self, compare, make, mount, unmount, Child, BIND, NODEV, NOEXEC, NOSUID, SHARED, SLAVE,
@@ -34,6 +36,7 @@ const KERNELS: u32 = 6;
 const GUARDED: &CStr = c"guarded";
 const NS_GET_USERNS: u64 = 0xb701;
 const NS_GET_PARENT: u64 = 0xb702;
+const NS_GET_NSTYPE: u64 = 0xb703;
 const NS_GET_OWNER_UID: u64 = 0xb704;
 const NAME: &str = "/proc/sys/kernel/hostname";
 const DOMAIN: &str = "/proc/sys/kernel/domainname";
@@ -117,6 +120,7 @@ fn children() -> Vec<Child> {
         Child::new("with a root of its own", with_root),
         Child::new("that is root among its mounts", master),
         Child::new("whose threads see different mounts", parted),
+        Child::new("that keeps what nobody is in", keeps),
     ]
 }
 
@@ -196,11 +200,18 @@ fn tables(directory: &Path) -> [(String, String); 2] {
 /// The namespace that `path` names, and the user namespaces around it with their
 /// owners.
 fn around(path: &str) -> String {
-    let mut at = OwnedFd::from(must(File::open(path), path));
+    owners(must(File::open(path), path).into())
+}
+
+/// The same of the one whose file this is.
+fn owners(mut at: OwnedFd) -> String {
     let mut text = String::new();
     let mut ask = NS_GET_USERNS;
     loop {
-        let file = must(File::from(must(at.try_clone(), "a copy")).metadata(), path);
+        let file = must(
+            File::from(must(at.try_clone(), "a copy")).metadata(),
+            "a file",
+        );
         let mut owner = 0u32;
         let fd = at.as_raw_fd() as u64;
         // Only a user namespace has one.
@@ -652,6 +663,72 @@ fn master() -> impl FnMut() {
         must(unmount("/tmp/its/more", 0), "one more");
         round += 1;
     }
+}
+
+/// Has files of namespaces that nobody is in, one of them on its way through a
+/// socket, and of some of the machine's.
+fn keeps() -> impl FnMut() {
+    const PLACE: &str = "/tmp/of-nobody";
+    make(PLACE);
+    let (here, there) = turns();
+    let maker = sys::spawn(|| {
+        enter("0 500000 1000\n");
+        must(unshare(CLONE_NEWUTS | CLONE_NEWNS), "names and mounts");
+        mount("of nobody", PLACE, "tmpfs", 0, "size=64k");
+        there.pass();
+        0
+    });
+    here.take();
+    let of = |pid: Pid, kind: &str| {
+        let path = format!("/proc/{pid}/ns/{kind}");
+        OwnedFd::from(must(File::open(&path), &path))
+    };
+    let [users, names, mounts] = ["user", "uts", "mnt"].map(|kind| of(maker, kind));
+    let others = ["user", "uts", "mnt", "net", "pid", "time"].map(|kind| of(1, kind));
+    here.give();
+    expect(sys::exit_code(sys::wait(maker)), Some(0), "its end");
+    let [one, other] = pair(SOCK_STREAM);
+    send_files(&one, b".", &[&mounts]);
+    drop(mounts);
+    let mut first = None;
+    let mut round = 0;
+    move || {
+        let (_, _, files) = receive_files(&other, &mut [0], 24, 0);
+        let own = [&users, &names, &files[0]];
+        let all = own.into_iter().chain(&others).map(about);
+        let all: Vec<_> = all.collect();
+        expect(&all, first.get_or_insert_with(|| all.clone()), "its files");
+        isolated(|| {
+            for file in own {
+                must(call(Sys::setns, [file.as_raw_fd() as u64, 0]), "setns");
+            }
+            must(call(Sys::setresgid, [0, 0, 0]), "setresgid");
+            must(call(Sys::setresuid, [0, 0, 0]), "setresuid");
+            for older in 0..round {
+                let path = format!("{PLACE}/{older}");
+                let uid = must(fs::metadata(&path), &path).uid();
+                expect(uid, 0, "whose file it is");
+            }
+            let path = format!("{PLACE}/{round}");
+            must(File::create(&path), &path);
+            if round > 0 {
+                expect(name(), format!("nobody's {round}"), "the name");
+            }
+            let next = format!("nobody's {}", round + 1);
+            let args = [next.as_ptr() as u64, next.len() as u64];
+            must(call(Sys::sethostname, args), "sethostname");
+        });
+        expect(fs::exists(format!("{PLACE}/0")).ok(), Some(false), "a file");
+        send_files(&one, b".", &[&files[0]]);
+        round += 1;
+    }
+}
+
+/// What the kernel says of the namespace that `file` keeps.
+fn about(file: &OwnedFd) -> (u64, String) {
+    let kind = call(Sys::ioctl, [file.as_raw_fd() as u64, NS_GET_NSTYPE]);
+    let owners = owners(must(file.try_clone(), "a copy"));
+    (must(kind, "its kind"), owners)
 }
 
 /// Its second thread sees a mount that the first one does not.
