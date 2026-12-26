@@ -1,16 +1,19 @@
 //! Advisory locks: `flock`, the record locks of `fcntl` and those of open
 //! file descriptions. Who owns each, what ends it, what it keeps out, how a
-//! wait for one ends, and that two processes cannot wait for each other.
+//! wait for one ends, that two processes cannot wait for each other, and whom
+//! `/proc/locks` names.
 
 use std::ffi::c_int;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::ev::{must, must_fail};
+use cases::identity::isolated;
+use cases::namespaces::{self, inside, CLONE_NEWPID};
 use cases::{fail, sys};
 
 const PATH: &str = "/tmp/file-locks";
@@ -491,6 +494,81 @@ fn locks_exclude() {
     }
 }
 
+/// The kind and the process of each lock on `file` that `/proc/locks` lists.
+fn listed(file: &File) -> Vec<(String, i32)> {
+    let ino = file.metadata().expect("fstat").ino().to_string();
+    let text = fs::read_to_string("/proc/locks").expect("/proc/locks");
+    let rows = text.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [_, class, _, _, pid, id, ..] = fields[..] else {
+            fail(format!("/proc/locks says {line}"));
+        };
+        let is_of_file = id.rsplit(':').next() == Some(&ino);
+        is_of_file.then(|| (class.to_string(), pid.parse().expect("a number")))
+    });
+    let mut rows: Vec<_> = rows.collect();
+    rows.sort();
+    rows
+}
+
+fn expect_listed(file: &File, want: &[(&str, i32)], what: &str) {
+    let got = listed(file);
+    let want: Vec<_> = want.iter().map(|&(kind, pid)| (kind.into(), pid)).collect();
+    if got != want {
+        fail(format!("{what}: /proc/locks has {got:?}, not {want:?}"));
+    }
+}
+
+/// A child takes a lock on its parent's description, and ends.
+fn flock_in_child(file: &File) -> i32 {
+    let child = sys::spawn(|| {
+        must(flock(file, LOCK_EX), "LOCK_EX in a child");
+        0
+    });
+    expect(sys::exit_code(sys::wait(child)) == Some(0), "the child");
+    child
+}
+
+/// The list names who took a lock with `flock` even once that process is
+/// gone, and nobody for a lock of a description. In another PID namespace it
+/// leaves out the locks of those who have no number there.
+fn the_list_names_the_taker() {
+    let me = std::process::id() as i32;
+    let (whole, own, records) = (open(), open(), open());
+    let child = flock_in_child(&whole);
+    must(
+        record(&own, F_OFD_SETLK, bytes(F_WRLCK, 0, 1)),
+        "F_OFD_SETLK",
+    );
+    must(record(&records, F_SETLK, bytes(F_WRLCK, 10, 1)), "F_SETLK");
+    let outside = [("FLOCK", child), ("OFDLCK", -1), ("POSIX", me)];
+    expect_listed(&whole, &outside, "three locks");
+    // Taking it again changes nothing.
+    must(flock(&whole, LOCK_EX), "LOCK_EX again");
+    expect_listed(&whole, &outside, "the same lock again");
+
+    inside(CLONE_NEWPID, || {
+        isolated(|| {
+            let mounted = namespaces::mount("proc", "/proc", "proc", 0);
+            namespaces::must(mounted, "a mount of proc");
+            expect_listed(&whole, &[("OFDLCK", -1)], "another namespace");
+            let path = format!("{PATH}-inside");
+            let file = File::create(&path).expect("a file");
+            must(flock(&file, LOCK_EX), "LOCK_EX inside");
+            expect_listed(&file, &[("FLOCK", 1)], "the first process");
+            must(flock(&file, LOCK_UN), "LOCK_UN");
+            flock_in_child(&file);
+            expect_listed(&file, &[], "a process that is gone");
+            fs::remove_file(&path).expect("unlink");
+        });
+    });
+
+    // A conversion takes it anew.
+    must(flock(&whole, LOCK_SH), "LOCK_SH");
+    let converted = [("FLOCK", me), ("OFDLCK", -1), ("POSIX", me)];
+    expect_listed(&whole, &converted, "a conversion");
+}
+
 fn main() {
     fs::write(PATH, "").unwrap_or_else(|err| fail(format!("create {PATH}: {err}")));
     flock_belongs_to_the_description();
@@ -501,5 +579,6 @@ fn main() {
     a_signal_ends_a_wait();
     no_deadlocks();
     locks_exclude();
+    the_list_names_the_taker();
     let _ = fs::remove_file(PATH);
 }
