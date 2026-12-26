@@ -94,6 +94,8 @@ pub fn keeps_open(place: &str) -> impl FnMut() {
     let path = format!("{place}/mapped");
     let first = new(&path);
     must(first.set_len(PAGE as u64), "the length");
+    // Nothing but the lock keeps this one open.
+    let first = open(&path, File::options().read(true));
     must(flock(&first, LOCK_EX), "flock");
     let locked = map(&first, 1, PROT_READ, MAP_PRIVATE);
     drop(first);
@@ -139,20 +141,26 @@ pub fn sealed() -> impl FnMut() {
     // SAFETY: the descriptor is nobody else's.
     let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd as i32) };
     must(file.set_len(PAGE as u64), "the length");
-    let before = map(&file, 1, PROT_RW, MAP_SHARED);
+    let mut before = Some(map(&file, 1, PROT_RW, MAP_SHARED));
     must(control(&file, F_ADD_SEALS, F_SEAL_FUTURE_WRITE), "a seal");
     let after = map(&file, 1, PROT_READ, MAP_SHARED);
     let mut number = 0;
     move || {
-        expect(before.get(0), number, "what was stored");
+        let stores = before.as_ref().expect("it stays to the end");
+        expect(stores.get(0), number, "what was stored");
         number += 1;
-        before.set(0, number);
+        stores.set(0, number);
         expect(after.get(0), number, "what is stored");
         expect(protect(&after, PROT_RW), Err(EACCES), "a mapping to read");
         let new = Region::map(1, PROT_RW, MAP_SHARED, file.as_raw_fd());
         expect(new.map(drop), Err(EPERM), "a new mapping for stores");
         let seal = control(&file, F_ADD_SEALS, F_SEAL_WRITE);
         expect(seal, Err(EBUSY), "a seal against the mapping");
+        if u32::from(number) == KERNELS + 1 {
+            before = None;
+            let seal = control(&file, F_ADD_SEALS, F_SEAL_WRITE);
+            must(seal, "a seal once the mapping is gone");
+        }
     }
 }
 
