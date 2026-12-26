@@ -11,8 +11,9 @@ use std::{
 
 use super::{parse, sample, with_runs, written};
 use crate::{
-    parts::{Runs, READS},
-    Record,
+    parts::{Payload, Runs, READS},
+    section::Sink,
+    Record, Why,
 };
 
 /// Counts what each thread allocates, and keeps how much it was at most in one
@@ -22,7 +23,13 @@ struct Counting;
 thread_local! {
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    /// Whether it looks for [`SECRET`] in what is freed, and in how many blocks
+    /// it was.
+    static LOOKS: Cell<bool> = const { Cell::new(false) };
+    static LEFT_BEHIND: Cell<usize> = const { Cell::new(0) };
 }
+
+const SECRET: [u8; 16] = *b"nobody reads it.";
 
 // SAFETY: the system's allocator does everything.
 unsafe impl GlobalAlloc for Counting {
@@ -30,10 +37,20 @@ unsafe impl GlobalAlloc for Counting {
         let _ = ALLOCATED.try_with(|sum| sum.set(sum.get() + layout.size()));
         let _ = LARGEST.try_with(|most| most.set(most.get().max(layout.size())));
         // SAFETY: the caller sees to what the other one asks for.
-        unsafe { System.alloc(layout) }
+        match LOOKS.try_with(Cell::get) {
+            Ok(true) => unsafe { System.alloc_zeroed(layout) },
+            _ => unsafe { System.alloc(layout) },
+        }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        if let Ok(true) = LOOKS.try_with(Cell::get) {
+            // SAFETY: whoever looks frees only what it allocated meanwhile, all
+            // of which was written.
+            let bytes = unsafe { std::slice::from_raw_parts(at, layout.size()) };
+            let has_it = bytes.windows(SECRET.len()).any(|bytes| bytes == SECRET);
+            LEFT_BEHIND.set(LEFT_BEHIND.get() + usize::from(has_it));
+        }
         // SAFETY: as above.
         unsafe { System.dealloc(at, layout) }
     }
@@ -236,4 +253,38 @@ fn bytes_that_are_no_record() {
         try_to_read(&bytes, &mut seen);
     }
     assert_eq!(seen.read, 0);
+}
+
+/// Room for a record, which stays where it is.
+struct Fixed<'a>(&'a mut Vec<u8>);
+
+impl Sink for Fixed<'_> {
+    fn add(&mut self, bytes: &[u8]) -> Result<(), Why> {
+        assert!(self.0.capacity() - self.0.len() >= bytes.len());
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// The payload of a key is in no memory that anybody gets, wherever the record
+/// goes through.
+#[test]
+fn no_secret_stays_behind() {
+    let mut bytes = Vec::with_capacity(1 << 20);
+    LOOKS.set(true);
+    {
+        let mut record = sample::x86();
+        let mut payload = Vec::with_capacity(SECRET.len() * 2000);
+        (0..2000).for_each(|_| payload.extend_from_slice(&SECRET));
+        record.keys.last_mut().unwrap().payload = Payload(payload);
+        let (_, sum) = record.write(Fixed(&mut bytes)).unwrap();
+        // One piece ends within the payload, and more than one does.
+        for piece in [bytes.len() / 2, 4096, PIECE] {
+            assert!(record.is_in(bytes.chunks(piece), sum).unwrap());
+            assert!(Record::read(bytes.chunks(piece), sum).unwrap() == record);
+        }
+    }
+    LOOKS.set(false);
+    assert!(bytes.windows(SECRET.len()).any(|bytes| bytes == SECRET));
+    assert_eq!(LEFT_BEHIND.get(), 0);
 }

@@ -16,19 +16,55 @@ pub trait Field: Sized {
     fn get(input: &mut Input<'_>) -> Result<Self, Why>;
 }
 
+/// Bytes on their way into a record or out of it. Some are secrets, so every
+/// block of memory that they leave is wiped.
+#[derive(Default)]
+pub(crate) struct Passing(Vec<u8>);
+
+impl Passing {
+    /// Adds `bytes`. If there is no room, it makes some for `more`.
+    pub fn add(&mut self, bytes: &[u8], more: usize) -> Result<(), Why> {
+        if self.0.capacity() - self.0.len() < bytes.len() {
+            let mut all = Vec::new();
+            let room = all.try_reserve_exact(self.0.len() + more.max(bytes.len()));
+            room.map_err(|_| Why::NoMemory)?;
+            all.extend_from_slice(&self.0);
+            *self = Self(all);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        // There may have been more before.
+        self.0.resize(self.0.capacity(), 0);
+        random::wipe(&mut self.0);
+    }
+}
+
 /// The bytes of one section, until they are complete.
 #[derive(Default)]
 pub struct Output {
     len: usize,
     /// None if only their number counts.
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Passing>,
 }
 
 impl Output {
     pub fn new() -> Self {
         Self {
             len: 0,
-            bytes: Some(Vec::new()),
+            bytes: Some(Passing::default()),
         }
     }
 
@@ -38,8 +74,7 @@ impl Output {
             return Err(TOO_LONG);
         }
         if let Some(all) = &mut self.bytes {
-            all.try_reserve(bytes.len()).map_err(|_| Why::NoMemory)?;
-            all.extend_from_slice(bytes);
+            all.add(bytes, len)?;
         }
         self.len = len;
         Ok(())
@@ -50,12 +85,12 @@ impl Output {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        self.bytes.as_deref().unwrap_or_default()
+        self.bytes.as_ref().map_or(&[], Passing::bytes)
     }
 
     pub fn clear(&mut self) {
         self.len = 0;
-        self.bytes.iter_mut().for_each(Vec::clear);
+        self.bytes.iter_mut().for_each(Passing::clear);
     }
 }
 
