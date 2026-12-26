@@ -25,7 +25,7 @@ use epitaph_boot::{map, UEFI_MEMORY_TYPE_CONVENTIONAL};
 use handover::{
     parts::{
         Contents, Holder, Key, KeyKind, MemoryNode, Object, Owner, Payload, Place, Run, RunMarks,
-        LONGEST_PAYLOAD,
+        INITIAL, LONGEST_PAYLOAD,
     },
     waiting::Writer,
     Record,
@@ -619,7 +619,7 @@ fn no_secret_stays_behind() -> TestResult {
             serial: 3,
             kind: KeyKind::User,
             description: handover::Bytes(b"a".to_vec()),
-            is_of_first: true,
+            namespace: Some(INITIAL),
             is_of_user: false,
             made: 1,
             counts_for: 0,

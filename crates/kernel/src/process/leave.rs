@@ -378,11 +378,12 @@ fn add_numbered(
     for thread in all.threads.iter().filter_map(|leaving| leaving.task.user()) {
         keyrings.add(thread.tid(), &thread.keyrings().lock());
     }
-    let (keys, keyrings) = syscall::keys::ALL.leave(keyrings)?;
+    let number_of = &mut |ns: &_| namespaces.number_of(ns);
+    let (keys, keyrings) = syscall::keys::ALL.leave(keyrings, number_of)?;
     record.keyrings = keyrings;
     record.keys = list_of(keys.len())?;
     for key in keys {
-        record.keys.push(key.recorded()?);
+        record.keys.push(key.recorded(number_of)?);
         sched::reschedule_if_needed();
     }
     let families = Families::of(&all.processes, &all.threads)?;

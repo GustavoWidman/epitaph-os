@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use abi::Errno;
 use cred::{UserNs, WeakUserNs};
 use handover::parts::{self, KeyKind, Keyrings, Payload, ThreadKeyrings, UserKeyrings};
-use handover::{Bytes, Why};
+use handover::{sort_by_key, Bytes, Why};
 use lock::Mutex;
 
 use crate::desk::put;
@@ -69,23 +69,27 @@ impl Arrived {
 
 impl Keys {
     /// Every key that somebody has, by serial number, and which of them
-    /// `threads` and the users of the first namespace have. Another one has no
-    /// users any more. Keys that only those had are there still, and go as they
-    /// arrive.
-    pub fn leave(&self, threads: Leaving) -> Result<(Vec<Arc<Key>>, Vec<Keyrings>)> {
+    /// `threads` and the users of each namespace have, of which `number_of` gives
+    /// the number. A namespace that is gone has no users. Keys that only those
+    /// had are there still, and go as they arrive.
+    pub fn leave(
+        &self,
+        threads: Leaving,
+        number_of: &mut impl FnMut(&UserNs) -> Result<u32>,
+    ) -> Result<(Vec<Arc<Key>>, Vec<Keyrings>)> {
         let Leaving(threads) = threads;
-        let (mut keys, mut keyrings) = (Vec::new(), Vec::new());
+        let (mut keys, mut users) = (Vec::new(), Vec::new());
         // Nobody asks for memory with the lock held.
         let state = loop {
             let state = self.state.lock();
             let count = state.by_serial.len();
-            let has = state.of_users.len() + threads.len();
-            if keys.capacity() >= count && keyrings.capacity() >= has {
+            let has = state.of_users.len();
+            if keys.capacity() >= count && users.capacity() >= has {
                 break state;
             }
             drop(state);
             make_room(&mut keys, count)?;
-            make_room(&mut keyrings, has)?;
+            make_room(&mut users, has)?;
         };
         keys.extend(state.keys());
         for ((_, user), of) in &state.of_users {
@@ -95,33 +99,44 @@ impl Keys {
                 user: own,
                 session,
             } = of;
-            if ns.is(&UserNs::INITIAL) {
-                keyrings.push(Keyrings::OfUser(UserKeyrings {
-                    user: *user,
-                    own: own.serial,
-                    session: session.serial,
-                }));
-            }
+            users.push((ns.clone(), *user, own.serial, session.serial));
         }
         drop(state);
-        keyrings.extend(threads.into_iter().map(Keyrings::OfThread));
-        Ok((keys, keyrings))
+        let mut keyrings = Vec::new();
+        make_room(&mut keyrings, users.len())?;
+        for (ns, user, own, session) in users {
+            if let Some(ns) = ns.upgrade() {
+                keyrings.push(UserKeyrings {
+                    namespace: number_of(&ns)?,
+                    user,
+                    own,
+                    session,
+                });
+            }
+        }
+        sort_by_key(&mut keyrings, |own| (own.namespace, own.user));
+        let mut all = Vec::new();
+        make_room(&mut all, keyrings.len() + threads.len())?;
+        all.extend(keyrings.into_iter().map(Keyrings::OfUser));
+        all.extend(threads.into_iter().map(Keyrings::OfThread));
+        Ok((keys, all))
     }
 
     /// Makes `keys` again and hands them to who has `keyrings`. That may be more
     /// than the limits allow, as those keep nobody from what they have. There is
     /// no key yet, and the record that they are from has been checked. A key
-    /// that nobody has goes at the end.
+    /// that nobody has goes at the end. `namespace` finds the one of a number.
     pub fn arrive(
         &self,
         keys: &[parts::Key],
         keyrings: &[Keyrings],
+        namespace: impl Fn(u32) -> core::result::Result<UserNs, Why>,
     ) -> core::result::Result<Arrived, Why> {
         // It outlives the lock, as those that go take a while.
         let mut all = BTreeMap::new();
         let mut state = self.state.lock();
         for left in keys {
-            let key = made(left, &mut state)?;
+            let key = made(left, &namespace, &mut state)?;
             state.made = state.made.max(left.made);
             state.by_serial.insert(left.serial, Arc::downgrade(&key));
             all.insert(left.serial, key);
@@ -141,12 +156,13 @@ impl Keys {
         for left in keyrings {
             match left {
                 Keyrings::OfUser(left) => {
+                    let ns = namespace(left.namespace)?;
                     let of = OfUser {
-                        ns: UserNs::INITIAL.downgrade(),
+                        ns: ns.downgrade(),
                         user: find(left.own)?,
                         session: find(left.session)?,
                     };
-                    let name = (UserNs::INITIAL.inode(), left.user);
+                    let name = (ns.inode(), left.user);
                     state.of_users.insert(name, of);
                 }
                 Keyrings::OfThread(left) => {
@@ -165,8 +181,12 @@ impl Keys {
 }
 
 impl Key {
-    /// What another kernel makes it again from.
-    pub fn recorded(&self) -> Result<parts::Key> {
+    /// What another kernel makes it again from. `number_of` gives the number of
+    /// its namespace.
+    pub fn recorded(
+        &self,
+        number_of: &mut impl FnMut(&UserNs) -> Result<u32>,
+    ) -> Result<parts::Key> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Key {
             serial,
@@ -178,6 +198,7 @@ impl Key {
             dissolved: _,
             body,
         } = self;
+        let namespace = ns.upgrade().map(|ns| number_of(&ns)).transpose()?;
         let mut name = Vec::new();
         make_room(&mut name, description.len())?;
         name.extend_from_slice(description);
@@ -216,7 +237,7 @@ impl Key {
                 KeyType::Logon => KeyKind::Logon,
             },
             description: Bytes(name),
-            is_of_first: ns.is(&UserNs::INITIAL),
+            namespace,
             is_of_user: *of_user,
             made: *made,
             counts_for: counts_for.uid,
@@ -235,13 +256,17 @@ impl Key {
 }
 
 /// The key `left`, with nothing in it yet if it is a keyring.
-fn made(left: &parts::Key, state: &mut State) -> core::result::Result<Arc<Key>, Why> {
+fn made(
+    left: &parts::Key,
+    namespace: impl Fn(u32) -> core::result::Result<UserNs, Why>,
+    state: &mut State,
+) -> core::result::Result<Arc<Key>, Why> {
     // Without `..`, as whoever adds a field has to see to it here.
     let parts::Key {
         serial,
         kind,
         description,
-        is_of_first,
+        namespace: within,
         is_of_user,
         made,
         counts_for,
@@ -265,9 +290,9 @@ fn made(left: &parts::Key, state: &mut State) -> core::result::Result<Arc<Key>, 
     let key = Key {
         serial: *serial,
         index: (kind, Arc::from(&description.0[..])),
-        ns: match is_of_first {
-            true => UserNs::INITIAL.downgrade(),
-            false => WeakUserNs::GONE,
+        ns: match within {
+            Some(number) => namespace(*number)?.downgrade(),
+            None => WeakUserNs::GONE,
         },
         made: *made,
         of_user: *is_of_user,

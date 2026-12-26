@@ -24,9 +24,9 @@ fields! {
         pub kind: KeyKind,
         /// Not empty, and without a zero.
         pub description: Bytes,
-        /// Whether it was made in the first user namespace. One of another that
-        /// is gone is found by its name in none.
-        pub is_of_first: bool,
+        /// The user namespace that it was made in, where a keyring is found by
+        /// its name. None if that is gone.
+        pub namespace: Option<u32>,
         /// Whether it is one of [`UserKeyrings`].
         pub is_of_user: bool,
         /// Counts up with each key.
@@ -62,8 +62,10 @@ fields! {
         pub default: i32,
     }
 
-    /// The keyrings that a user has in the first user namespace.
+    /// The keyrings that a user has in a user namespace, which may have another
+    /// name for the user or none.
     pub struct UserKeyrings {
+        pub namespace: u32,
         pub user: u32,
         pub own: i32,
         /// That of their sessions that have none.

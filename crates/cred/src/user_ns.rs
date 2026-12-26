@@ -135,6 +135,14 @@ impl WeakUserNs {
         }
     }
 
+    /// It, if anything keeps it.
+    pub fn upgrade(&self) -> Option<UserNs> {
+        match &self.0 {
+            None => Some(UserNs::INITIAL),
+            Some(nested) => nested.upgrade().map(|nested| UserNs(Some(nested))),
+        }
+    }
+
     /// Whether anything keeps it.
     pub fn is_alive(&self) -> bool {
         let kept = self.0.as_ref().map(|nested| nested.strong_count() != 0);
