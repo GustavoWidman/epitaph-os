@@ -1357,7 +1357,11 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 2] = [NO_SCREEN, LAST_WORDS_TEST];
+pub(super) const OWN_BOOT: [&str; 4] = [NO_SCREEN, LAST_WORDS_TEST, MAIL_RESETS[0], MAIL_RESETS[1]];
+
+/// The host resets the machine in the middle of these, and they go on after
+/// the next boot.
+pub(super) const MAIL_RESETS: [&str; 2] = ["mail::reset", "mail-epitaph::reset"];
 
 /// This test takes all the room of the firmware's variables.
 pub(super) const FULL_STORE_TEST: &str = "firmware::full";
@@ -1527,6 +1531,10 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => match self.variant.alone {
                 Some(NO_SCREEN) => "boot::headless".to_string(),
+                // Two systems have a test of the same name.
+                Some(test) if MAIL_RESETS.contains(&test) => {
+                    format!("boot::{}", test.replace("::", "-"))
+                }
                 Some(test) => test.replace(image.as_str(), "boot"),
                 None => format!("boot::{}", image.as_str()),
             },

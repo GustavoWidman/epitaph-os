@@ -14,9 +14,9 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
-    FAMILY_TEST, FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, MOUNTS_TEST,
-    NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
-    SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    FAMILY_TEST, FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST,
+    MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
+    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
     XFSTESTS_DISKS,
 };
@@ -172,6 +172,14 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         }
         BootKind::Image(Image::Kexec) if boot.expected.iter().any(|it| has_own_machine(it)) => {
             return run_kexec_apart(boot, work_dir, log);
+        }
+        BootKind::Image(_)
+            if boot
+                .variant
+                .alone
+                .is_some_and(|name| MAIL_RESETS.contains(&name)) =>
+        {
+            return super::crash::reset(boot, work_dir, log);
         }
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
@@ -545,7 +553,7 @@ pub(super) struct Session {
     pub(super) rx: mpsc::Receiver<QemuOutput>,
     /// The machine's gdbstub, when it runs Epitaph.
     gdb: Option<GdbSocket>,
-    monitor: Monitor,
+    pub(super) monitor: Monitor,
     hooks: Vec<Hook>,
     /// The servers its network card reaches, until the boot ends.
     _host: Option<Host>,
@@ -1511,7 +1519,7 @@ fn check_shutdown(output: &str) -> Raw {
 }
 
 /// The disk image's file in a boot's work directory.
-const DISK: &str = "disk.img";
+pub(super) const DISK: &str = "disk.img";
 
 /// How the command line names the root partition. A machine's disks need
 /// not come up in the order they are attached in, on Linux above all, so it

@@ -356,5 +356,23 @@ in
   };
   environment.pathsToLink = [ "/lib/dovecot" ];
 
+  # The test of a reset has it look at the files while nothing uses them.
+  systemd.services.mail-look = {
+    description = "Look at the mail after a reset";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "postfix-setup.service" "postfix.service" "postfix-two.service" "dovecot.service" ];
+    path = [ postfix ];
+    unitConfig.ConditionPathExists = [ "/var/lib/mail-taken" "!/var/lib/mail-looked" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.python3}/bin/python3 /etc/mail-tests/look.py";
+    };
+  };
+
+  systemd.tmpfiles.rules = [ "d /var/vmail 0750 vmail vmail -" ];
+
+  # What its tests use besides.
+  environment.systemPackages = [ pkgs.dovecot.passthru.dovecot_pigeonhole pkgs.python3 pkgs.valkey ];
   environment.etc."mail-tests/mail.py".source = ../userspace/tests/mail/mail.py;
+  environment.etc."mail-tests/look.py".source = ../userspace/tests/mail/look.py;
 }
