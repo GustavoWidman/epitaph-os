@@ -1,6 +1,7 @@
 //! Files in memory as the next kernel gets them.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{Errno, FallocFlags};
 use handover::Record;
@@ -8,13 +9,20 @@ use vfs::{tmpfs::Tmpfs, FileSystem, Inode, NodeKind, WriteAt};
 
 use super::{each_request_fails, machine, page, room, Before, PAGE};
 use crate::{
-    fs::{self, memory},
+    block::Partition,
+    fs::{self, disk::Links, memory},
     kexec::{
         kept::Kept,
         programs::{Holding, Programs},
     },
     mm::frame,
-    test::{check, storage::new_node, TestResult},
+    sched::reschedule_if_needed,
+    test::{
+        check,
+        sched::Join,
+        storage::{new_node, ram_device_with},
+        TestResult,
+    },
 };
 
 /// A filesystem that nobody has mounted, with a file that has a hole and pages
@@ -123,4 +131,36 @@ pub fn a_file_is_in_the_record_once() -> TestResult {
         matches!(result, Err(Errno::EIO)),
         "a page went to two filesystems",
     )
+}
+
+/// Drivers find devices and lose them while all programs rest. Each name in the
+/// record has its inode there.
+pub fn drivers_find_devices_meanwhile() -> TestResult {
+    const ROUNDS: usize = 300;
+    let fs = Tmpfs::new(fs::next_dev(), fs::host(), 0o755);
+    let (mut device, _) = ram_device_with(vec![0; PAGE as usize], PAGE, |_| ());
+    let own = Arc::get_mut(&mut device).ok_or("somebody else has the device")?;
+    own.partition = Some(Partition {
+        number: 1,
+        label: "one".into(),
+        uuid: Partition::gpt_uuid([1; 16]),
+    });
+    let over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let (nodes, is_over) = (fs.clone(), over.clone());
+    join.spawn(move || {
+        while !is_over.load(Ordering::Relaxed) {
+            Links::create_in(&nodes, &device).remove_in(&nodes, &device);
+            reschedule_if_needed();
+        }
+        Ok(())
+    })?;
+    let fs = [fs];
+    let left = (0..ROUNDS).try_for_each(|_| {
+        let left = holding(&fs).map_err(|_| "it cannot be left")?;
+        read_again(left.record()).map(drop)
+    });
+    over.store(true, Ordering::Relaxed);
+    join.wait(1)?;
+    left
 }

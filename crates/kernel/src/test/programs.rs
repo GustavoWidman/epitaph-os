@@ -82,6 +82,10 @@ pub(super) const TESTS: &[Test] = &[
         "a_file_is_in_the_record_once",
         files::a_file_is_in_the_record_once,
     ),
+    (
+        "drivers_find_devices_meanwhile",
+        files::drivers_find_devices_meanwhile,
+    ),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),

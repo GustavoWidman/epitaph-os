@@ -10,7 +10,7 @@ use vfs::{
     FileSystem, Inode, NodeKind, Result,
 };
 
-use super::{make, root::Volume, DEVFS};
+use super::{make, root::Volume, DEVFS, NODES};
 use crate::block::BlockDevice;
 
 /// libblkid's blkid_encode_string, used by udev for both kinds of label.
@@ -128,7 +128,11 @@ impl Links {
                 true => Ok(()),
                 false => Err(Errno::ENOENT),
             };
-            if vfs::directories::unlink(fs, &dir, name.as_bytes(), is_own).is_ok() {
+            let unlink = || {
+                let _nodes = NODES.lock();
+                vfs::directories::unlink(fs, &dir, name.as_bytes(), is_own)
+            };
+            if unlink().is_ok() {
                 notify::tell(WatchMask::IN_DELETE, || {
                     Happened::in_directory(&*dir, name.as_bytes())
                 });

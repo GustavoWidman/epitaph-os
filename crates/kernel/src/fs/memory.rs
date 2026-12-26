@@ -25,7 +25,7 @@ use vfs::{
 
 #[cfg(feature = "handover")]
 use super::MEMFD;
-use super::{Kernel, DEVFS_DEV, MEMFD_DEV, ROOT_DEV};
+use super::{Kernel, DEVFS_DEV, MEMFD_DEV, NODES, ROOT_DEV};
 use crate::{
     kexec::{
         kept::{self, Kept},
@@ -56,8 +56,8 @@ pub fn leave(record: &mut Record, kept: &mut Kept) -> Result<(), Errno> {
 }
 
 /// Adds these `filesystems`, each with its number, to `record`, and the pages
-/// of their files to `kept`. Files that are `nameless` go along. Nothing
-/// changes them meanwhile.
+/// of their files to `kept`. Files that are `nameless` go along. No program
+/// changes them meanwhile, and the drivers wait with the nodes of their devices.
 pub(crate) fn leave_all(
     filesystems: &[(u32, Arc<Tmpfs>)],
     nameless: &Nameless,
@@ -65,6 +65,7 @@ pub(crate) fn leave_all(
     kept: &mut Kept,
 ) -> Result<(), Errno> {
     let mut tree = Tree::default();
+    let _nodes = NODES.lock();
     for (number, filesystem) in filesystems {
         let mut held = Vec::new();
         for (_, inode) in nameless.iter().filter(|(of, _)| of == number) {

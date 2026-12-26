@@ -51,13 +51,16 @@ use crate::{
     mm::{self, PhysAddr, PAGE_SIZE},
     namespace::{CgroupNs, Net},
     percpu, process, procfs,
-    sync::check_unlocked,
+    sync::{check_unlocked, Mutex},
     sysfs, time,
 };
 
 static VFS: Once<(Vfs, Option<&'static str>)> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
 static DEVFS: Once<Arc<Tmpfs>> = Once::new();
+/// Whoever adds or takes away a node or a link of a device has it for that.
+/// Drivers do so while all programs rest, too.
+static NODES: Mutex<()> = Mutex::new(());
 /// The tmpfs that holds every memfd and shared memory segment, and its root.
 static MEMFD: Once<(Arc<Tmpfs>, Path)> = Once::new();
 /// The device numbers of mounts after the root and devtmpfs.
@@ -407,6 +410,7 @@ fn remove(dir: &Arc<dyn Inode>, name: &str, dev: Dev) {
         false => Err(Errno::ENOENT),
     };
     check_unlocked();
+    let _nodes = NODES.lock();
     let _ = directories::unlink(&**fs, dir, name.as_bytes(), is_own);
 }
 
@@ -425,7 +429,10 @@ fn make(
     };
     // Seldom does it wait for the directory, and a driver may have called it.
     check_unlocked();
-    let inode = directories::create(dir, name.as_bytes(), node)?;
+    let inode = {
+        let _nodes = NODES.lock();
+        directories::create(dir, name.as_bytes(), node)?
+    };
     notify::tell(WatchMask::IN_CREATE, || {
         Happened::in_directory(&**dir, name.as_bytes())
             .of_directory(matches!(kind, NodeKind::Directory))
