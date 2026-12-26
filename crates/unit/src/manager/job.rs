@@ -1,7 +1,7 @@
 //! Jobs: one change of one unit's state each, run when their ordering lets
 //! them.
 
-use super::{Action, Active, Manager, Refusal, UnitId};
+use super::{Action, Active, Manager, Refusal, State, UnitId};
 use crate::config::{Dep, EmergencyAction, JobMode, Load};
 use crate::load::Files;
 use crate::name::{Kind, Name};
@@ -417,9 +417,45 @@ impl<F: Files> Manager<F> {
 
     pub(super) fn run_jobs(&mut self) {
         self.thaw_for_shutdown();
-        while let Some(id) = self.queue.pop_front() {
+        while let Some(id) = self.next_job() {
             self.run_job(id);
         }
+    }
+
+    /// The next job to look at. Services start once every socket that starts
+    /// at the same time is open: whatever they do may send something there,
+    /// such as an event of the kernel for udev, which nobody sends again.
+    fn next_job(&mut self) -> Option<JobId> {
+        while let Some(id) = self.queue.pop_front() {
+            if !self.starts_service(id) {
+                return Some(id);
+            }
+            self.held.push_back(id);
+        }
+        if self.held.is_empty() || self.has_sockets_to_open() {
+            return None;
+        }
+        self.held.pop_front()
+    }
+
+    fn starts_service(&self, id: JobId) -> bool {
+        self.jobs.get(&id).is_some_and(|job| {
+            job.kind == JobKind::Start && matches!(self.units[job.unit].state, State::Service(_))
+        })
+    }
+
+    /// Whether a socket is about to open. That takes the manager alone, so it
+    /// is over soon. One that waits for something else, such as a command of
+    /// its own, is not about to.
+    fn has_sockets_to_open(&mut self) -> bool {
+        let units = &self.units;
+        self.opening.retain(|&unit| {
+            units.get(unit).is_some_and(|entry| match &entry.state {
+                State::Socket(socket) => entry.checking || socket.is_opening(),
+                _ => false,
+            })
+        });
+        !self.opening.is_empty()
     }
 
     fn run_job(&mut self, id: JobId) {
@@ -445,6 +481,10 @@ impl<F: Files> Manager<F> {
             job.kind = if up { JobKind::Reload } else { JobKind::Start };
         }
         let kind = self.jobs[&id].kind;
+        let is_socket = matches!(self.units[unit].state, State::Socket(_));
+        if kind == JobKind::Start && is_socket && !self.opening.contains(&unit) {
+            self.opening.push(unit);
+        }
         let result = match kind {
             _ if self.held_by_freezer(unit, kind) => Err(JobResult::Frozen),
             JobKind::Start => self.start(unit),

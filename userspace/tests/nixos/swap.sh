@@ -34,3 +34,14 @@ systemctl stop "$unit"
 if used; then exit 1; fi
 systemctl start "$unit"
 used
+
+# A service that makes a device needs udev to listen already, as the kernel
+# sends the event once.
+if [ "$(cat /proc/1/comm)" != systemd ]; then
+    socket=$(systemctl show -P ActiveEnterTimestampMonotonic systemd-udevd-kernel.socket)
+    service=$(systemctl show -P InactiveExitTimestampMonotonic mkswap-dev-vda2.service)
+    if [ "$socket" -gt "$service" ]; then
+        echo "udev's socket opened at $socket, after the start of the service at $service"
+        exit 1
+    fi
+fi
