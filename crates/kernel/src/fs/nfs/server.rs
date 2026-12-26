@@ -1,0 +1,623 @@
+//! A server, the connection to it, and the requests that are on their way.
+//!
+//! One thread for each server connects, receives and does what the client has
+//! to do for itself. Whoever wants something of the server sends its request
+//! and waits, and nobody else waits with it: neither the thread nor any other
+//! filesystem.
+
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use abi::Errno;
+use buffer::Bytes;
+use nfs::{
+    callback,
+    client::{Ask, Begun, Client, Do, Introduction, Opening, Received},
+    ops::{Channel, ClientOwner, Request, Turn},
+    record::{Record, Records},
+    rpc::{Credential, Identity, Message},
+    slots::Sending,
+    status::Status,
+};
+use vfs::{FileOps, PollEvents, PollHead, WatchPlace, Watcher};
+
+use crate::{
+    fs::served::{turns::wait_killably, WRITABLE},
+    inet::{
+        tcp::{Data, SendFlags, TcpSocket},
+        Family, Owner,
+    },
+    namespace::NetNs,
+    poll::Head,
+    sched::{self, WaitQueue},
+    sync::{Mutex, SpinLock},
+    time,
+};
+
+type Result<T> = core::result::Result<T, Errno>;
+
+/// The most data in one read or write, as on Linux.
+pub const MOST_DATA: u32 = 1 << 20;
+/// What a message has beside that data, at most.
+const OVERHEAD: u32 = 4096;
+const SLOTS: u32 = 64;
+/// The ports that only a privileged program can have, from the last one down
+/// to the first that Linux takes for this.
+const RESERVED: core::ops::RangeInclusive<u16> = 665..=1023;
+/// How much of what arrived the thread takes at a time.
+const ARRIVED: usize = 1 << 18;
+const EVENTS: PollEvents =
+    PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
+
+/// What tells one server from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub address: SocketAddr,
+    pub minor: u32,
+    /// Connects from a port that only a privileged program can have.
+    pub is_reserved: bool,
+}
+
+/// How long callers wait for an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patience {
+    /// See [`Ask::limit`].
+    pub limit: Option<u64>,
+    /// What they are told then.
+    pub error: Errno,
+}
+
+/// What became of a request.
+pub enum End {
+    /// The server's answer to all of it.
+    Answer(Record),
+    /// It was not carried out, or nobody can know. It is to be put together
+    /// anew.
+    Again,
+    Refused(Status),
+    Late,
+}
+
+/// Somebody who waits for the end of a request.
+struct Waiting {
+    head: Head,
+    end: SpinLock<Option<End>>,
+}
+
+/// A request that has a slot.
+struct Call {
+    request: Request,
+    /// `None` once the caller is gone.
+    waiting: Option<Arc<Waiting>>,
+}
+
+struct State {
+    client: Client,
+    calls: Vec<Option<Call>>,
+}
+
+/// What goes out. Records follow each other whole, whoever sends them.
+#[derive(Default)]
+struct Out {
+    socket: Option<Arc<TcpSocket>>,
+    /// What the socket had no room for.
+    left: VecDeque<Bytes>,
+}
+
+pub struct Server {
+    pub place: Place,
+    net: NetNs,
+    /// What the server knows this client by.
+    name: Vec<u8>,
+    verifier: [u8; 8],
+    /// Taken before `state`.
+    out: Mutex<Out>,
+    state: SpinLock<State>,
+    /// Announces that a request may go that could not before.
+    room: Head,
+    bell: Arc<Bell>,
+    is_over: AtomicBool,
+}
+
+/// Wakes the thread of a server.
+struct Bell {
+    waits: WaitQueue,
+    has_rung: AtomicBool,
+}
+
+impl Bell {
+    fn ring(&self) {
+        self.has_rung.store(true, Ordering::Release);
+        self.waits.wake_all();
+    }
+}
+
+impl Watcher for Bell {
+    fn wake(self: Arc<Self>, _events: PollEvents) {
+        self.ring();
+    }
+}
+
+fn now() -> u64 {
+    time::now().as_nanos()
+}
+
+impl Server {
+    /// A server that nobody has asked for anything, with its thread.
+    pub fn start(place: Place, net: NetNs, name: Vec<u8>) -> Result<Arc<Server>> {
+        let mut calls = Vec::new();
+        calls
+            .try_reserve_exact(SLOTS as usize)
+            .map_err(|_| Errno::ENOMEM)?;
+        calls.resize_with(SLOTS as usize, || None);
+        let server = Arc::new(Server {
+            place,
+            net,
+            name,
+            // It is another one after each boot, which tells the server that
+            // what it has for this name is of nobody.
+            verifier: (time::timestamp().as_nanos() as u64).to_ne_bytes(),
+            out: Mutex::new(Out::default()),
+            state: SpinLock::new(State {
+                client: Client::new(now()).map_err(|_| Errno::ENOMEM)?,
+                calls,
+            }),
+            room: Head::new(),
+            bell: Arc::new(Bell {
+                waits: WaitQueue::new(),
+                has_rung: AtomicBool::new(false),
+            }),
+            is_over: AtomicBool::new(false),
+        });
+        let own = server.clone();
+        sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
+        Ok(server)
+    }
+
+    /// Lets go of what the server has for this client, if the server is there
+    /// to be told, and ends the thread.
+    pub fn leave(&self) {
+        self.state.lock().client.leave();
+        self.bell.ring();
+    }
+
+    /// Ends the thread whatever the server says.
+    pub fn abandon(&self) {
+        self.is_over.store(true, Ordering::Release);
+        self.bell.ring();
+    }
+
+    /// Has the server carry out what `make` puts together, and waits for the
+    /// answer. A signal that ends the caller ends the wait with `EINTR`; the
+    /// request may be carried out all the same.
+    pub fn ask(
+        &self,
+        patience: &Patience,
+        opening: Option<Opening>,
+        make: &dyn Fn() -> nfs::Result<Request>,
+    ) -> Result<Record> {
+        loop {
+            let request = make().map_err(|_| Errno::ENOMEM)?;
+            let ask = Ask {
+                changes_state: request.changes_state(),
+                limit: patience.limit,
+                opening,
+            };
+            let waiting = Arc::new(Waiting {
+                head: Head::new(),
+                end: SpinLock::new(None),
+            });
+            let slot = self.send(&ask, request, &waiting)?;
+            let end = wait_killably(&waiting.head, || waiting.end.lock().take());
+            match end {
+                Ok(End::Answer(record)) => return Ok(record),
+                Ok(End::Again | End::Refused(Status::DELAY)) => {}
+                Ok(End::Refused(status)) => return Err(status.errno()),
+                Ok(End::Late) => return Err(patience.error),
+                Err(error) => {
+                    self.give_up(slot, &waiting);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Sends `request` as soon as there is a place for it, and returns its slot.
+    fn send(&self, ask: &Ask, request: Request, waiting: &Arc<Waiting>) -> Result<u32> {
+        let mut request = Some(request);
+        wait_killably(&self.room, || {
+            self.try_send(ask, &mut request, waiting).transpose()
+        })?
+    }
+
+    /// `None` if there is no place for it now.
+    fn try_send(
+        &self,
+        ask: &Ask,
+        request: &mut Option<Request>,
+        waiting: &Arc<Waiting>,
+    ) -> Result<Option<u32>> {
+        loop {
+            let wanted = {
+                let mut out = self.out.lock();
+                let mut state = self.state.lock();
+                match state.client.begin(now(), ask) {
+                    Begun::Go(sending) => {
+                        let call = Call {
+                            request: request.take().expect("it is sent once"),
+                            waiting: Some(waiting.clone()),
+                        };
+                        let message = state.keep(call, &sending);
+                        drop(state);
+                        self.push(&mut out, message);
+                        return Ok(Some(sending.slot));
+                    }
+                    Begun::Wait => return Ok(None),
+                    Begun::Failed(status) => return Err(status.errno()),
+                    Begun::NeedsRoom => state.client.room_wanted(),
+                }
+            };
+            // Neither made nor freed under the lock.
+            let room = nfs::opens::Room::new(wanted).map_err(|_| Errno::ENOMEM)?;
+            let old = self.state.lock().client.grow(room);
+            drop(old);
+        }
+    }
+
+    /// The caller of the request in `slot` does not wait any more.
+    fn give_up(&self, slot: u32, waiting: &Arc<Waiting>) {
+        let mut state = self.state.lock();
+        let State { client, calls } = &mut *state;
+        let Some(call) = &mut calls[slot as usize] else {
+            return;
+        };
+        // The slot may be somebody else's by now.
+        if call
+            .waiting
+            .as_ref()
+            .is_some_and(|other| Arc::ptr_eq(other, waiting))
+        {
+            call.waiting = None;
+            client.give_up(slot);
+        }
+    }
+
+    /// Puts a record behind those that go out, and as many as there is room for
+    /// into the socket. The thread sees to the rest.
+    fn push(&self, out: &mut Out, message: Bytes) {
+        out.left.push_back(message);
+        if !out.flush() {
+            self.bell.ring();
+        }
+    }
+
+    fn serve(self: Arc<Server>) {
+        let mut link = None;
+        while !self.is_over.load(Ordering::Acquire) {
+            self.receive(&mut link);
+            if self.poll(&mut link) {
+                break;
+            }
+            let next = self.state.lock().client.next_time();
+            let deadline = next.map(time::Instant::from_nanos);
+            let bell = &self.bell;
+            let has_rung = || bell.has_rung.swap(false, Ordering::AcqRel).then_some(());
+            bell.waits.wait_until_deadline(deadline, has_rung);
+        }
+        self.disconnect(&mut link);
+        self.end_all();
+    }
+
+    /// Does what the client wants done. Returns whether that was the last.
+    fn poll(&self, link: &mut Option<Link>) -> bool {
+        loop {
+            let mut out = self.out.lock();
+            let mut state = self.state.lock();
+            let Some(what) = state.client.poll(now()) else {
+                drop(state);
+                let is_there = out.flush();
+                drop(out);
+                self.room.notify_all(WRITABLE);
+                if !is_there {
+                    self.disconnect(link);
+                    continue;
+                }
+                return false;
+            };
+            match what {
+                Do::Connect => {
+                    drop((state, out));
+                    *link = self.connect();
+                }
+                Do::Send(sending, errand) => {
+                    drop(state);
+                    // Without memory it is as if it was lost on the way.
+                    match self.message(&sending, &errand) {
+                        Some(message) => self.push(&mut out, message),
+                        None => self.state.lock().client.unsent(now(), &sending),
+                    }
+                }
+                Do::Resend(sending) => {
+                    let message = state.again(&sending);
+                    drop(state);
+                    self.push(&mut out, message);
+                }
+                Do::Return { slot } => {
+                    let call = state.calls[slot as usize].take();
+                    drop((state, out));
+                    tell(call, End::Again);
+                }
+                Do::Expire { slot } => {
+                    let waiting = state.calls[slot as usize]
+                        .as_mut()
+                        .and_then(|call| call.waiting.take());
+                    drop((state, out));
+                    if let Some(waiting) = waiting {
+                        waiting.tell(End::Late);
+                    }
+                }
+                Do::Finished => return true,
+            }
+        }
+    }
+
+    fn message(&self, sending: &Sending, errand: &nfs::client::Errand) -> Option<Bytes> {
+        let who = Introduction {
+            owner: ClientOwner {
+                verifier: self.verifier,
+                id: &self.name,
+            },
+            minor: self.place.minor,
+            channel: Channel {
+                most_request: MOST_DATA + OVERHEAD,
+                most_reply: MOST_DATA + OVERHEAD,
+                most_kept: OVERHEAD,
+                most_operations: 16,
+                slots: SLOTS,
+            },
+        };
+        let machine = Credential::Sys(Identity {
+            stamp: 0,
+            machine: &self.name,
+            uid: 0,
+            gid: 0,
+            groups: &[],
+        });
+        let mut request = errand.request(machine, &who).ok()?;
+        Some(addressed(&mut request, sending.xid, sending.turn))
+    }
+
+    /// Begins a connection. How it ends the socket tells.
+    fn connect(&self) -> Option<Link> {
+        let link = self.open().ok();
+        match &link {
+            Some(link) => self.out.lock().socket = Some(link.socket.clone()),
+            None => self.state.lock().client.disconnected(now()),
+        }
+        link
+    }
+
+    fn open(&self) -> Result<Link> {
+        let remote = self.place.address;
+        let family = match remote.is_ipv4() {
+            true => Family::V4,
+            false => Family::V6,
+        };
+        let socket = self.bound(family)?;
+        let link = Link::watch(socket, &self.bell)?;
+        link.socket.set_options(|options| {
+            options.nodelay = true;
+            options.common.keepalive = true;
+            options.keep_idle = Some(Duration::from_secs(60));
+            options.keep_interval = Some(Duration::from_secs(60));
+            options.keep_count = Some(2);
+            options.user_timeout = 180_000;
+        });
+        match link.socket.connect(remote, true) {
+            Ok(()) | Err(Errno::EINPROGRESS) => Ok(link),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A socket with a port that the server takes for a privileged one's.
+    fn bound(&self, family: Family) -> Result<Arc<TcpSocket>> {
+        let new = || {
+            let owner = Owner::default();
+            TcpSocket::opened(family, owner, self.net.clone(), Arc::default(), None)
+        };
+        let any = match family {
+            Family::V4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Family::V6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        if !self.place.is_reserved {
+            return Ok(new());
+        }
+        let socket = new();
+        for port in RESERVED.rev() {
+            match socket.bind(SocketAddr::new(any, port)) {
+                Ok(()) => return Ok(socket),
+                Err(Errno::EADDRINUSE) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Errno::EADDRINUSE)
+    }
+
+    fn disconnect(&self, link: &mut Option<Link>) {
+        let mut out = self.out.lock();
+        *out = Out::default();
+        if link.take().is_some() {
+            self.state.lock().client.disconnected(now());
+        }
+    }
+
+    /// Takes what has arrived.
+    fn receive(&self, link: &mut Option<Link>) {
+        let Some(open) = link else { return };
+        if !open.is_up {
+            match open.socket.go_on_connecting(true) {
+                Some(Err(Errno::EALREADY)) => return,
+                Some(Err(_)) => return self.disconnect(link),
+                Some(Ok(())) | None => {
+                    open.is_up = true;
+                    self.state.lock().client.connected(now());
+                }
+            }
+        }
+        if self.hear(open).is_err() {
+            self.disconnect(link);
+        }
+    }
+
+    /// An error means that the connection is over, or has to be.
+    fn hear(&self, link: &mut Link) -> Result<()> {
+        let most = (MOST_DATA + OVERHEAD) as usize;
+        loop {
+            let mut pieces = VecDeque::new();
+            match link
+                .socket
+                .take_arrived(ARRIVED, &mut |piece| pieces.push_back(piece))
+            {
+                Ok(0) => return Err(Errno::ECONNRESET),
+                Ok(_) => {}
+                Err(Errno::EAGAIN) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            while let Some(mut piece) = pieces.pop_front() {
+                let records = &mut link.records;
+                while let Some(record) = records.take(&mut piece, most).map_err(|_| Errno::EIO)? {
+                    self.take(record)?;
+                }
+            }
+        }
+    }
+
+    fn take(&self, record: Record) -> Result<()> {
+        let mut state = self.state.lock();
+        let received = state.client.received(now(), record.reader());
+        let mut call = |slot: u32| state.calls[slot as usize].take();
+        let (call, end) = match received.map_err(|_| Errno::EIO)? {
+            Received::Nothing => return Ok(()),
+            Received::Call => {
+                drop(state);
+                return self.called(&record);
+            }
+            Received::Answer { slot, .. } => (call(slot), End::Answer(record)),
+            Received::Refused { slot, status } => (call(slot), End::Refused(status)),
+            Received::Again { slot } => (call(slot), End::Again),
+        };
+        drop(state);
+        tell(call, end);
+        Ok(())
+    }
+
+    /// The server asks something of the client.
+    fn called(&self, record: &Record) -> Result<()> {
+        let Ok(Message::Call(call)) = Message::read(record.reader()) else {
+            return Err(Errno::EIO);
+        };
+        let reply = match callback::read(&call, self.place.minor) {
+            Ok(callback) => self.state.lock().client.called(callback).write(call.xid),
+            Err(refused) => refused.write(call.xid),
+        };
+        let reply = reply.map_err(|_| Errno::ENOMEM)?;
+        self.push(&mut self.out.lock(), Bytes::from_vec(reply.bytes));
+        Ok(())
+    }
+
+    /// Nobody answers any more.
+    fn end_all(&self) {
+        for slot in 0..SLOTS as usize {
+            let call = self.state.lock().calls[slot].take();
+            tell(call, End::Refused(Status::IO));
+        }
+    }
+}
+
+impl State {
+    /// Keeps `call` in its slot, and returns what goes to the server.
+    fn keep(&mut self, mut call: Call, sending: &Sending) -> Bytes {
+        let message = addressed(&mut call.request, sending.xid, sending.turn);
+        self.calls[sending.slot as usize] = Some(call);
+        message
+    }
+
+    fn again(&mut self, sending: &Sending) -> Bytes {
+        let call = self.calls[sending.slot as usize].as_mut();
+        let call = call.expect("the client names slots with a request");
+        addressed(&mut call.request, sending.xid, sending.turn)
+    }
+}
+
+fn addressed(request: &mut Request, xid: u32, turn: Option<Turn>) -> Bytes {
+    request.address(xid, turn);
+    Bytes::from_vec(request.message().bytes.clone())
+}
+
+fn tell(call: Option<Call>, end: End) {
+    if let Some(waiting) = call.and_then(|call| call.waiting) {
+        waiting.tell(end);
+    }
+}
+
+impl Waiting {
+    fn tell(&self, end: End) {
+        *self.end.lock() = Some(end);
+        self.head.notify_all(WRITABLE);
+    }
+}
+
+impl Out {
+    /// Returns whether the connection takes what there is, now or later.
+    fn flush(&mut self) -> bool {
+        let Some(socket) = &self.socket else {
+            return true;
+        };
+        while let Some(next) = self.left.front_mut() {
+            match socket.send(Data::Owned(next.clone()), SendFlags::default(), true) {
+                Ok(count) if count < next.len() => next.advance(count),
+                Ok(_) => _ = self.left.pop_front(),
+                Err(Errno::EAGAIN) => return true,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+/// A connection, or one that begins.
+struct Link {
+    socket: Arc<TcpSocket>,
+    head: Arc<dyn PollHead>,
+    place: Pin<Box<WatchPlace>>,
+    records: Records,
+    is_up: bool,
+}
+
+impl Link {
+    /// Has `bell` ring whenever something happens to `socket`.
+    fn watch(socket: Arc<TcpSocket>, bell: &Arc<Bell>) -> Result<Link> {
+        let head = FileOps::poll_head(&*socket).ok_or(Errno::EIO)?;
+        let place = Box::pin(WatchPlace::new());
+        head.watch(place.as_ref(), bell.clone(), EVENTS);
+        Ok(Link {
+            socket,
+            head,
+            place,
+            records: Records::new(),
+            is_up: false,
+        })
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.head.unwatch(self.place.as_ref());
+        self.socket.release();
+    }
+}

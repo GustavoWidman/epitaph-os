@@ -1680,6 +1680,31 @@ impl TcpSocket {
         sink(byte.as_slice())
     }
 
+    /// Hands up to `most` bytes that have arrived to `sink`, in the buffers that
+    /// they are in, and returns how many: none at the end of all. Waits for
+    /// nothing, and fails with `EAGAIN` if there is nothing yet.
+    pub fn take_arrived(&self, most: usize, sink: &mut dyn FnMut(Bytes)) -> Result<usize, Errno> {
+        let mut out = Queue::new(&self.net);
+        let mut pieces: [Bytes; PIECES] = Default::default();
+        let mut waiting = None;
+        let taken = {
+            let mut state = self.look();
+            self.take(&mut state, most, false, &mut pieces, &mut waiting, &mut out)
+        };
+        out.flush();
+        if let Some(head) = waiting.as_ref().and_then(|pair| pair.other_head()) {
+            head.notify(WRITABLE);
+        }
+        match taken? {
+            Take::Data(count) => {
+                let pieces = pieces.into_iter().take(count);
+                Ok(pieces.map(|piece| (piece.len(), sink(piece)).0).sum())
+            }
+            Take::End => Ok(0),
+            Take::Empty => Err(Errno::EAGAIN),
+        }
+    }
+
     /// Receives up to `length` bytes into `sink`.
     pub fn recv(
         &self,

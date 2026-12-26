@@ -1230,6 +1230,7 @@ dependencies = [
  "lock",
  "mapper",
  "net",
+ "nfs",
  "nvme",
  "order",
  "overlay",

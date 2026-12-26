@@ -69,6 +69,7 @@ filter = { path = "../filter" }
 fuse = { path = "../fuse" }
 gpt = { path = "../gpt" }
 net = { path = "../net" }
+nfs = { path = "../nfs" }
 intel-net = { path = "../intel-net" }
 queue = { path = "../queue" }
 mapper = { path = "../mapper" }
