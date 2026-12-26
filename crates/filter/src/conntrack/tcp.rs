@@ -75,13 +75,13 @@ pub mod flag {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct End {
     /// The sequence number after the last byte it sent.
-    sent: u32,
+    pub(super) sent: u32,
     /// The last sequence number the other end lets it send.
-    allowed: u32,
+    pub(super) allowed: u32,
     /// The largest window it offered.
-    window: u32,
+    pub(super) window: u32,
     /// The largest acknowledgment it sent.
-    acknowledged: u32,
+    pub(super) acknowledged: u32,
     pub scale: u8,
     pub flags: u8,
 }
@@ -91,23 +91,23 @@ pub struct Tcp {
     pub state: State,
     pub ends: [End; 2],
     /// The last segment: several alike are retransmissions.
-    last: Last,
-    retransmitted: u8,
+    pub(super) last: Last,
+    pub(super) retransmitted: u8,
     /// Each end began the connection on its own.
-    simultaneous: bool,
+    pub(super) simultaneous: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Last {
-    reply: bool,
-    flags: u8,
-    seq: u32,
-    ack: u32,
-    end: u32,
-    window: u16,
+pub(super) struct Last {
+    pub(super) reply: bool,
+    pub(super) flags: u8,
+    pub(super) seq: u32,
+    pub(super) ack: u32,
+    pub(super) end: u32,
+    pub(super) window: u16,
     /// What a SYN says its sender can do.
-    scale: u8,
-    offers: u8,
+    pub(super) scale: u8,
+    pub(super) offers: u8,
 }
 
 /// How long a connection may be silent.

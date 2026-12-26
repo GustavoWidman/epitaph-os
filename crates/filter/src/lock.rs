@@ -67,7 +67,7 @@ impl<T> PerCpu<T> {
         &self.0[cpu % self.0.len()].0
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
+    pub fn iter(&self) -> impl Iterator<Item = &T> + Clone {
         self.0.iter().map(|line| &line.0)
     }
 }

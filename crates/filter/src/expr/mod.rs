@@ -7,6 +7,7 @@ use abi::Errno;
 use net::netlink::AttributeWriter;
 
 use crate::{
+    conntrack::Counts,
     context::{Context, Hook},
     data::{Reg, Registers, Stored, Value, Verdict, DATA_VALUE},
     record::attribute,
@@ -102,6 +103,9 @@ pub enum Keeps {
     /// [`Expression::resume`] takes it. A time is one since the machine
     /// started, in nanoseconds: the next kernel counts on.
     Number(u64),
+    /// The [connections that it counts](Expression::counts), which come with all
+    /// the others.
+    Connections,
     /// Something that no record has a form for.
     Unknown,
 }
@@ -115,6 +119,10 @@ pub trait Expression: Send + Sync {
     fn keeps(&self) -> Keeps;
     /// Goes on with the number that one like it kept.
     fn resume(&mut self, _number: u64) {}
+    /// Its lists, if it [keeps](Self::keeps) connections.
+    fn counts(&self) -> Option<&dyn Counts> {
+        None
+    }
     /// Writes the attributes. `reset` makes counters zero once they are
     /// written.
     fn write(&self, out: &mut AttributeWriter, table: &Table, reset: bool);

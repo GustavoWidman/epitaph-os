@@ -347,6 +347,15 @@ impl Charge {
         }
         fits
     }
+
+    /// Counts `bytes` instead even if that is too much, for what the kernel
+    /// before had.
+    pub fn must_resize(&mut self, bytes: usize) {
+        let used = &self.allowance.budget.used;
+        used.fetch_add(bytes, Relaxed);
+        used.fetch_sub(self.bytes, Relaxed);
+        self.bytes = bytes;
+    }
 }
 
 impl Drop for Charge {

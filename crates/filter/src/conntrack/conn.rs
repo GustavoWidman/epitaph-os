@@ -63,7 +63,7 @@ pub struct Conn {
     pub(super) status: AtomicU32,
     pub mark: AtomicU32,
     /// When it is forgotten, unless another packet comes.
-    expires: AtomicU64,
+    pub(super) expires: AtomicU64,
     /// Packets and bytes of both directions, while anyone wants them.
     pub counters: [Counter; 2],
     pub tcp: Lock<Tcp>,

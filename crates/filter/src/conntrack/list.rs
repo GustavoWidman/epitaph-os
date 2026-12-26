@@ -6,6 +6,7 @@ use core::time::Duration;
 use net::Instant;
 
 use super::{status, tcp, Conn};
+use crate::recent::Key;
 
 /// Connections by their numbers. Whoever has one keeps it under a lock.
 ///
@@ -82,6 +83,51 @@ impl List {
     pub fn add(&mut self, conn: Arc<Conn>) {
         self.conns.insert(conn.id, conn);
     }
+
+    /// Those with the number `from` or a higher one, in their order.
+    pub(crate) fn since(&self, from: u32) -> impl Iterator<Item = &Arc<Conn>> {
+        self.conns.range(from..).map(|(_, conn)| conn)
+    }
+}
+
+/// Whom a connection counts for: an address, or `None` for everybody, and the
+/// number of a zone.
+pub type Whose = (Option<Key>, u16);
+
+/// A connection in a list, for a [record](super::record).
+#[derive(Clone, Copy)]
+pub struct Counted {
+    pub whose: Whose,
+    pub id: u32,
+    /// Whether it is in the table. One that is not does not count for whoever
+    /// looks next.
+    pub is_there: bool,
+}
+
+impl Counted {
+    pub const NONE: Counted = Counted {
+        whose: (None, 0),
+        id: 0,
+        is_there: false,
+    };
+
+    pub fn of(whose: Whose, conn: &Conn) -> Counted {
+        Counted {
+            whose,
+            id: conn.id,
+            is_there: conn.has(status::CONFIRMED) && !conn.has(status::DYING),
+        }
+    }
+}
+
+/// An expression that counts connections.
+pub trait Counts {
+    /// Fills `some` with those that come after `last`, in an order that does not
+    /// change, and says how many there were.
+    fn some(&self, last: Option<Counted>, some: &mut [Counted]) -> usize;
+
+    /// Counts a connection as the kernel before did, however many there are.
+    fn count_again(&self, whose: Whose, conn: Arc<Conn>);
 }
 
 /// Whether a connection still counts.
