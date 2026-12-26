@@ -334,6 +334,34 @@ fn programs_that_take_more_in_bursts_do_not_start_over() {
     assert!((200..=400).contains(&end), "{end}");
 }
 
+/// One takes half of 16,000 pages of files within a second and 300 more every
+/// two seconds, and `back` of 100 pages that go are read again. Returns when
+/// it was over, in ms.
+fn takes_a_little_every_two_seconds(back: u32) -> Option<u64> {
+    let mut need = Need::new();
+    (0..3000u64).map(|at| at * 10).find(|at| {
+        let taken = (at * 10).min(10_000) + at.saturating_sub(1000) / 2000 * 300;
+        let memory = Memory {
+            all: ALL,
+            files: 16_000 - taken,
+            programs: 200_000 + taken,
+        };
+        let now = (5000 + at) * MS;
+        let looks = *at as u32 / 10;
+        let is_over = need.look(now, memory, [looks * 100, looks * back]).is_over;
+        need.asked(now - 10 * MS, now, true);
+        need.found_enough();
+        is_over
+    })
+}
+
+#[test]
+fn pages_that_come_right_back_are_not_what_one_wanted() {
+    let end = takes_a_little_every_two_seconds(25).expect("it is over");
+    assert!((3000..6000).contains(&end), "{end}");
+    assert_eq!(takes_a_little_every_two_seconds(5), None);
+}
+
 #[test]
 fn many_pages_that_go_at_once_take_a_while_to_come_back() {
     let mut need = Need::new();

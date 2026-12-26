@@ -33,6 +33,8 @@ pub struct Need {
     /// first look after that found them, and when that was.
     has_found: bool,
     found: Option<([u32; 2], u64)>,
+    /// Whether the pages that were dropped after that were in use.
+    come_back: bool,
     /// For how long somebody waited for servers, and the last look at that.
     served_for: u64,
     served: u64,
@@ -80,7 +82,9 @@ impl Need {
     const LONGEST: u64 = 1500 * MS;
     /// How often programs must take more meanwhile, and at least which part of
     /// the memory. The time in which they took less is taken from the rest: if
-    /// it lasts, whoever wanted more has it.
+    /// it lasts, whoever wanted more has it. While the pages that go are read
+    /// again right away the time stays as it is, as whoever wanted more may
+    /// still go without.
     const GROWN: u64 = 500 * MS;
     const GROWN_BY: u64 = 1024;
     /// For how long the files are kept after programs took more. Less than
@@ -123,6 +127,7 @@ impl Need {
             is_waiting: false,
             has_found: false,
             found: None,
+            come_back: false,
             served_for: 0,
             served: 0,
         }
@@ -152,7 +157,8 @@ impl Need {
         match self.found {
             Some((before, at)) if now.saturating_sub(at) >= Self::COUNTED => {
                 let [dropped, returned] = [0, 1].map(|at| counts[at].wrapping_sub(before[at]));
-                if returned <= dropped / Self::RETURNS {
+                self.come_back = returned > dropped / Self::RETURNS;
+                if !self.come_back {
                     (self.short_for, self.low_for, self.stuck_for) = (0, None, 0);
                 }
                 self.found = None;
@@ -190,6 +196,7 @@ impl Need {
             _ if files > kept + few || !have_taken => None,
             None => Some(0),
             Some(low_for) if grown < Self::GROWN => Some(low_for + since),
+            Some(low_for) if self.come_back => Some(low_for),
             Some(low_for) => Some(low_for.saturating_sub(since)),
         };
         self.short_for += since;
