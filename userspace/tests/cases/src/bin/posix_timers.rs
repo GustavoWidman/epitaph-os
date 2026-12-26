@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cases::identity::{become_user, expect, isolated, must, GROUP, USER};
 use cases::namespaces::{unshare, CLONE_NEWPID};
 use cases::raw::{at, call, text, Sys, EAGAIN, EFAULT, EINVAL, EOPNOTSUPP};
-use cases::signals::{block, pending, take, take_within, SI_TIMER};
+use cases::signals::{block, pending, take, take_within, unblock, SI_TIMER};
 use cases::timers::{
     create, create_with, delete, get, now, overrun, set, start, ABSTIME, BOOTTIME, MONOTONIC,
     MONOTONIC_RAW, MS, PROCESS_CPU, REALTIME, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID,
@@ -155,6 +155,40 @@ fn ignored() {
     }
     delete(id);
     sys::set_handler(OTHER_RT, sys::SIG_DFL, 0);
+}
+
+/// A signal that all threads block waits although it is ignored. Once one of
+/// them does not block it, it goes with the periods that passed until then, and
+/// the timer goes on with the next.
+fn ignored_and_blocked() {
+    const PERIOD: i64 = 20 * MS;
+    sys::set_handler(OTHER_RT, sys::SIG_IGN, 0);
+    block(&[OTHER_RT]);
+    let id = create(MONOTONIC, OTHER_RT, 0);
+    let began = now(MONOTONIC);
+    must(set(id, ABSTIME, began + PERIOD, PERIOD), "timer_settime");
+    let periods = || (now(MONOTONIC) - began) / PERIOD;
+    thread::sleep(Duration::from_millis(70));
+    expect(pending(OTHER_RT), true, "an ignored signal that is blocked");
+
+    let mut gone = [periods(), 0];
+    unblock(&[OTHER_RT]);
+    gone[1] = periods();
+    expect(pending(OTHER_RT), false, "the same once it is not");
+    thread::sleep(Duration::from_millis(50));
+    block(&[OTHER_RT]);
+    sys::set_handler(OTHER_RT, sys::SIG_DFL, 0);
+    let first = periods();
+    let told = 1 + i64::from(take(OTHER_RT).second);
+    let last = periods();
+    let wanted = first - gone[1]..=last - gone[0];
+    if !wanted.contains(&told) {
+        fail(format!(
+            "the timer told of {told} periods, not {wanted:?}, after {gone:?}"
+        ));
+    }
+    delete(id);
+    unblock(&[OTHER_RT]);
 }
 
 fn unheard() {
@@ -429,6 +463,7 @@ fn main() {
     single_shots();
     overruns();
     ignored();
+    ignored_and_blocked();
     unheard();
     to_a_thread();
     cpu_time();

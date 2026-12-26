@@ -98,6 +98,13 @@ impl Periodic {
         expect(overruns, Ok(taken.second as u64), "timer_getoverrun");
     }
 
+    /// Waits until the timer, whose signal is ignored, has run out and stands
+    /// still. The C library blocks all signals for a moment to start a thread or
+    /// a process, and an ignored one that comes just then takes its period along.
+    fn stand_still(&self) {
+        thread::sleep(Duration::from_nanos(2 * self.interval as u64));
+    }
+
     /// The same twice: what waited, and what comes after that.
     fn look(&mut self) {
         for _ in 0..2 {
@@ -210,6 +217,7 @@ fn look_at_ignored(timer: &mut Periodic) {
     sys::set_handler(IGNORED, sys::SIG_DFL, 0);
     timer.look();
     ignore();
+    timer.stand_still();
 }
 
 /// Those that run out while the next kernel starts.
@@ -297,6 +305,7 @@ fn go_on() -> ! {
         .collect();
     ignore();
     let mut ignored = Periodic::new(MONOTONIC, IGNORED, 30 * MS);
+    ignored.stand_still();
     let far = [
         ("a timer", Far::new(MONOTONIC, SIGEV_SIGNAL)),
         ("one on the wall clock", Far::new(REALTIME, SIGEV_SIGNAL)),
