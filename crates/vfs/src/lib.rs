@@ -33,7 +33,6 @@ mod hooks;
 mod idmap;
 mod initramfs;
 mod inode;
-mod line;
 mod lock;
 mod mount;
 mod mount_ns;
@@ -76,7 +75,6 @@ pub use self::inode::{
     RenameMode, RunSink, SetAttr, Shown, TimeSet, TrimRange, Way, WriteAt, LISTING_END, S_ISGID,
     S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
-pub use self::line::Line;
 pub use self::lock::{
     Held as HeldLocks, Lock, LockKind, LockRequest, LockWaiters, Locks, Span, LAST_BYTE,
 };

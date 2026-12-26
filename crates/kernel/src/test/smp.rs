@@ -15,10 +15,16 @@ use abi::{Errno, OpenFlags};
 use order::store_first;
 use vfs::{OpenFile, PollEvents, SleepyMutex};
 
-use super::{check, sched::Join, Test, TestResult};
+use super::{
+    check,
+    last_pages::space_with_a_word,
+    process::{Gone, Lone},
+    sched::Join,
+    Test, TestResult,
+};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Paging, Platform},
-    console, irq, kprintln,
+    console, futex, irq, kprintln,
     mm::{
         self, frame,
         paging::{self, PageFlags},
@@ -76,6 +82,7 @@ pub(super) const TESTS: &[Test] = &[
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
     ("head_without_memory", head_without_memory),
+    ("futexes_without_memory", futexes_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -623,6 +630,46 @@ fn head_without_memory() -> TestResult {
     let is_open = move || is_open.load(Ordering::Acquire).then_some(());
     let wait = move || head.wait_kernel(PollEvents::IN, None, &is_open);
     wait_without_memory(open, move || while wait().is_none() {})
+}
+
+/// Waiters go from one futex to another, and are all woken there, when there is
+/// no memory.
+fn futexes_without_memory() -> TestResult {
+    let (mm, word) = space_with_a_word()?;
+    let (gone, join) = (Arc::new(Gone::default()), Join::new());
+    let ends = join.clone();
+    let lone = Lone::in_space(&gone, mm, move || ends.end(move_waiters(word)))?;
+    sched::set_affinity(&lone.task, only(percpu::this().id));
+    sched::wake(&lone.task);
+    let result = join.wait(1);
+    lone.end();
+    result
+}
+
+fn move_waiters(word: u64) -> TestResult {
+    struct Counts(AtomicUsize);
+    impl vfs::Watcher for Counts {
+        fn wake(self: Arc<Self>, _: PollEvents) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let all = MANY_WAITERS as u32;
+    let key = |address| futex::key(address, true).map_err(|_| "no key");
+    let (from, to) = (key(word)?, key(word + 4)?);
+    let counts = Arc::new(Counts(AtomicUsize::new(0)));
+    for _ in 0..all {
+        let queued = futex::enlist(word, from, 0, futex::MATCH_ANY, counts.clone());
+        queued.map_err(|_| "a waiter was not queued")?;
+    }
+    let (mut moved, mut woken) = (Ok(0), Ok(0));
+    without_memory(|_| {
+        moved = futex::requeue(word, from, to, 1, all, None);
+        woken = futex::wake(to, all, futex::MATCH_ANY);
+    })?;
+    check(moved == Ok(all.into()), "a waiter was not moved")?;
+    check(woken == Ok(u64::from(all) - 1), "a waiter was not woken")?;
+    let heard = counts.0.load(Ordering::Relaxed);
+    check(heard == MANY_WAITERS, "a waiter did not hear of it")
 }
 
 /// The sampler of pressure looks at every group and tells of a stall while
