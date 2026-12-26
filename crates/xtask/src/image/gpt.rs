@@ -17,10 +17,11 @@ pub(crate) struct Partition<'a> {
 
 /// Writes a protective MBR and a GPT, primary and backup, that holds
 /// `partitions` in order to the image at `image_path`, for a disk with logical blocks
-/// of `block` bytes: 512 or 4096.
+/// of `block` bytes: 512 or 4096. `guid` is the disk's own; a random one if not given.
 pub(crate) fn write_gpt(
     image_path: &Path,
     block: u64,
+    guid: Option<&str>,
     partitions: &[Partition],
 ) -> Result<(), String> {
     let failed = |what: &str, err: &dyn std::fmt::Display| {
@@ -45,10 +46,14 @@ pub(crate) fn write_gpt(
         4096 => LogicalBlockSize::Lb4096,
         _ => return Err(format!("no GPT has logical blocks of {block} bytes")),
     };
+    let guid = guid
+        .map(str::parse)
+        .transpose()
+        .map_err(|err| failed("name the disk of", &err))?;
     let mut disk = gpt::GptConfig::new()
         .writable(true)
         .logical_block_size(block_size)
-        .create_from_device(image, None)
+        .create_from_device(image, guid)
         .map_err(|err| failed("initialize the GPT of", &err))?;
     for (number, partition) in (1..).zip(partitions) {
         disk.add_partition_at(

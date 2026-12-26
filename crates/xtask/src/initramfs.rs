@@ -198,6 +198,7 @@ pub(crate) fn test_root(
 /// `/etc/ssh/ssh_host_ed25519_key`, which has sshd take connections.
 pub(crate) fn packages_root(
     target: Target,
+    manager: &Path,
     store: &Store,
     ssh_host_key: Option<&Path>,
 ) -> Result<Tree, String> {
@@ -205,7 +206,7 @@ pub(crate) fn packages_root(
         sandbox = false\n\
         experimental-features = nix-command flakes\n\
         nix-path = nixpkgs=flake:nixpkgs\n";
-    let mut extra = console_files(&build_service_manager(target)?)?;
+    let mut extra = console_files(manager)?;
     extra.insert("usr/bin".to_string(), Node::directory(0o755));
     extra.insert("usr/bin/env".to_string(), Node::symlink("/bin/env"));
     add_store(&mut extra, store, "nix/profile/bin")?;

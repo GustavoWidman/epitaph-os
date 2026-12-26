@@ -39,6 +39,10 @@ pub(crate) const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
 const GPT_BYTES: u64 = MIB;
 const BLOCK_SIZE: u64 = 4096;
+/// The GUID of a disk with a root partition, and of the ESP beside it. Random
+/// ones would make each build of a disk another one.
+const DISK_GUID: &str = "2d9a7c61-8e14-4f0b-a3d5-7b60c2e9f418";
+const ESP_PARTUUID: &str = "c5a8e0b3-1f72-4d96-8b2c-e4730d5f9a16";
 /// What a boot may name the root partition and its filesystem by.
 pub(crate) const ROOT_PARTUUID: &str = "6f4c2f5e-3a0b-4d7c-9b1e-0a5d5c1f7e21";
 pub(crate) const ROOT_UUID: &str = "b1d6f1a4-52c7-4c0e-8f43-9d2a6f0e7c35";
@@ -274,10 +278,12 @@ pub(crate) fn build_disk(
 /// blocks for it until something is written there.
 const PACKAGES_ROOM: u64 = 8 * 1024 * MIB;
 
-/// Builds the disk that `cargo xtask run --with` boots into, with `store`
-/// under `/nix/store` and the key `ssh_host_key` for sshd, if it is to run.
+/// Builds the disk that `cargo xtask run --with` boots into, with the service
+/// manager `manager`, `store` under `/nix/store` and the key `ssh_host_key`
+/// for sshd, if it is to run.
 pub(crate) fn build_packages_disk(
     target: Target,
+    manager: &Path,
     store: &Store,
     ssh_host_key: Option<&Path>,
     disk_size: Option<u64>,
@@ -285,7 +291,7 @@ pub(crate) fn build_packages_disk(
     let dir = build_dir(target);
     fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     let image = dir.join("root.img");
-    let tree = packages_root(target, store, ssh_host_key)?;
+    let tree = packages_root(target, manager, store, ssh_host_key)?;
     let size = Size::of(&tree, PACKAGES_ROOM, disk_size)?;
     write_disk(&image, &tree, &size)?;
     Ok(image)
@@ -405,7 +411,8 @@ pub(crate) fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<Strin
             "-N",
             &inodes,
             "-E",
-            "nodiscard,assume_storage_prezeroed=1",
+            // A seed that is not random gives the same tree the same disk.
+            &format!("nodiscard,assume_storage_prezeroed=1,hash_seed={ROOT_UUID}"),
         ],
     )
 }
@@ -488,7 +495,12 @@ pub(crate) fn write_table(image: &Path, block: u64) -> Result<(), String> {
     for at in [0, len - GPT_BYTES] {
         file.write_all_at(&zeros, at).map_err(failed)?;
     }
-    write_gpt(image, block, &[root_partition(len - GPT_BYTES)])
+    write_gpt(
+        image,
+        block,
+        Some(DISK_GUID),
+        &[root_partition(len - GPT_BYTES)],
+    )
 }
 
 fn root_partition(end: u64) -> Partition<'static> {
@@ -519,7 +531,7 @@ pub(crate) fn add_esp(image: &Path, files: &[(&Path, &str)]) -> Result<(), Strin
     file.set_len(end).map_err(failed)?;
     run_command(
         Command::new("mkfs.fat")
-            .args(["-F", "32", "-n", ESP_LABEL])
+            .args(["--invariant", "-F", "32", "-n", ESP_LABEL])
             // Clusters of 4 KiB. mkfs.fat goes by the size of the whole disk,
             // and with larger ones the ESP has too few of them for FAT32.
             .args(["-s", "8", "--offset"])
@@ -553,9 +565,9 @@ pub(crate) fn add_esp(image: &Path, files: &[(&Path, &str)]) -> Result<(), Strin
         kind: gpt::partition_types::EFI,
         start,
         end,
-        guid: None,
+        guid: Some(ESP_PARTUUID),
     };
-    write_gpt(image, 512, &[root_partition(start), esp])
+    write_gpt(image, 512, Some(DISK_GUID), &[root_partition(start), esp])
 }
 
 const SWAP_BYTES: u64 = 16 * MIB;
@@ -578,7 +590,7 @@ pub(crate) fn add_swap(image: &Path) -> Result<(), String> {
         end,
         guid: None,
     };
-    write_gpt(image, 512, &[root_partition(start), swap])
+    write_gpt(image, 512, Some(DISK_GUID), &[root_partition(start), swap])
 }
 
 /// An independent log volume, retained while the system disk is replaced.
@@ -594,7 +606,7 @@ pub(crate) fn journal_volume(image: &Path) -> Result<(), String> {
         end: GPT_BYTES + bytes,
         guid: None,
     };
-    write_gpt(image, 512, &[part])?;
+    write_gpt(image, 512, None, &[part])?;
     make_filesystem(image, GPT_BYTES, bytes, &Tree::new(), &["-L", "journal"])?;
     Ok(())
 }
@@ -1329,6 +1341,7 @@ pub(crate) fn test_esp(image: &Path) -> Result<(), String> {
     write_gpt(
         image,
         512,
+        None,
         &[Partition {
             name: "Test ESP",
             kind: gpt::partition_types::EFI,
