@@ -556,10 +556,10 @@ mod tests {
         assert_eq!(more(&named), 30 + 11);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
-        // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
+        // Three pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
         // four timers, two that are gone, two requests to an autofs and an
         // opening that looks at a control group.
-        assert_eq!(count(|costs| costs.object = 1), 15);
+        assert_eq!(count(|costs| costs.object = 1), 16);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
         assert_eq!(
             count(|costs| costs.unix_socket = 1),

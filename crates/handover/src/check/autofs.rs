@@ -54,7 +54,7 @@ fn check_autofs(record: &Record, own: &Autofs) -> Checked {
     if let Some(daemon) = &own.daemon {
         let file = find(&record.files, |file| file.number, daemon.file);
         let file = file.ok_or("no such file")?;
-        if !matches!(file.to, To::Pipe(_)) || file.flags & ACCESS == 0 {
+        if !matches!(file.to, To::Pipe(_) | To::Fifo(_)) || file.flags & ACCESS == 0 {
             return Err("a daemon without a pipe to write to");
         }
     }

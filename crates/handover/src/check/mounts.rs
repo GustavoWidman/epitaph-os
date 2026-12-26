@@ -169,6 +169,15 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     }
 }
 
+/// The filesystem of what is at `place`, and its number there, by which all its
+/// names lead to one file.
+pub fn inode_at(record: &Record, place: &Place) -> Result<(u32, u64), &'static str> {
+    let file = named(record, place.file)?;
+    let filesystem = mounted(record, file.mounted)?.filesystem;
+    let inode = file.inode.ok_or("a file that the kernel makes itself")?;
+    Ok((filesystem, inode))
+}
+
 /// Whether the place is there. Returns its mount if it has one.
 pub fn check_place<'a>(
     record: &'a Record,

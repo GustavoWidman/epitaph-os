@@ -3,12 +3,14 @@
 //! a file through a mapping may.
 
 use super::{
-    each, exists, find, mounts::keeps_numbers, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE,
-    NO_OBJECT, NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
+    each, exists, find, list_of,
+    mounts::{inode_at, keeps_numbers},
+    sort_by_key, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE, NO_OBJECT, NO_PROCESS, NO_TERMINAL,
+    NO_THREAD, SIGNALS,
 };
 use crate::{
     parts::{
-        Contents, Event, File, Heard, Hearer, Lease, Lock, Locks, MappedFile, Mapping, Node,
+        Contents, End, Event, File, Heard, Hearer, Lease, Lock, Locks, MappedFile, Mapping, Node,
         Notice, Protection, To, Unread, Watch, Watcher, Watches,
     },
     section::Section,
@@ -36,6 +38,7 @@ const NOBODY: i32 = -1;
 
 pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.files, |file| check_file(record, file))?;
+    check_fifos(record).map_err(|why| why.of(File::NAME))?;
     each(&record.locks, |locks| check_locks(record, locks))?;
     let last_of = |locks: &Locks| locks.locks.last().map(|lock| lock.last);
     let first_of = |locks: &Locks| locks.locks.first().map(|lock| lock.first);
@@ -119,7 +122,11 @@ fn check_file(record: &Record, file: &File) -> Checked {
             line.terminal,
             NO_TERMINAL,
         ),
-        To::Pipe(end) => exists(&record.pipes, |pipe| pipe.number, end.pipe, "no such pipe"),
+        To::Pipe(end) => check_end(record, end),
+        To::Fifo(fifo) => {
+            check_end(record, &fifo.end)?;
+            check_node(record, &fifo.node)
+        }
         To::EventFd(number) => exists(&record.eventfds, |at| at.number, *number, "no such eventfd"),
         To::TimerFd(number) => exists(&record.timerfds, |at| at.number, *number, "no such timerfd"),
         To::Signals(_) => Ok(()),
@@ -148,6 +155,43 @@ fn check_file(record: &Record, file: &File) -> Checked {
         },
         To::BpfProgram(number) => super::bpf::is_program(record, *number),
         To::BpfMap(number) => super::bpf::is_map(record, *number),
+    }
+}
+
+fn check_end(record: &Record, end: &End) -> Checked {
+    exists(&record.pipes, |pipe| pipe.number, end.pipe, "no such pipe")
+}
+
+/// Whether all who open one FIFO meet at one pipe, and nobody else has that.
+fn check_fifos(record: &Record) -> Result<(), Why> {
+    let mut named = list_of(record.files.len())?;
+    let mut nameless = list_of(record.files.len())?;
+    for file in &record.files {
+        match &file.to {
+            To::Fifo(fifo) => {
+                let inode = inode_at(record, &fifo.node.place).map_err(Why::Value)?;
+                named.push((fifo.end.pipe, inode));
+            }
+            To::Pipe(end) => nameless.push(end.pipe),
+            _ => {}
+        }
+    }
+    sort_by_key(&mut nameless, |pipe| *pipe);
+    if named
+        .iter()
+        .any(|(pipe, _)| nameless.binary_search(pipe).is_ok())
+    {
+        return Err(Why::Value("a pipe with a name and without"));
+    }
+    sort_by_key(&mut named, |own| *own);
+    named.dedup();
+    if !named.is_sorted_by(|(one, _), (next, _)| one < next) {
+        return Err(Why::Value("one pipe for two files"));
+    }
+    sort_by_key(&mut named, |(_, inode)| *inode);
+    match named.is_sorted_by(|(_, one), (_, next)| one < next) {
+        true => Ok(()),
+        false => Err(Why::Value("two pipes for one file")),
     }
 }
 
@@ -193,7 +237,7 @@ fn check_notice(record: &Record, notice: &Notice) -> Checked {
 pub(super) fn is_node(record: &Record, number: u32) -> Checked {
     let file = find(&record.files, |at| at.number, number).ok_or(NO_FILE)?;
     match file.to {
-        To::Node(_) | To::Written(_) => Ok(()),
+        To::Node(_) | To::Written(_) | To::Fifo(_) => Ok(()),
         To::Line(_)
         | To::Pipe(_)
         | To::EventFd(_)
@@ -227,7 +271,8 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::Node(_)
         | To::Written(_)
         | To::BpfProgram(_)
-        | To::BpfMap(_) => Err("a file that watches nothing"),
+        | To::BpfMap(_)
+        | To::Fifo(_) => Err("a file that watches nothing"),
     }
 }
 
@@ -322,6 +367,7 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         | To::Node(_)
         | To::Watcher(_)
         | To::BpfProgram(_)
-        | To::BpfMap(_) => Err("a text of another file"),
+        | To::BpfMap(_)
+        | To::Fifo(_) => Err("a text of another file"),
     }
 }

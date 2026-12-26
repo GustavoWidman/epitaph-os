@@ -741,6 +741,7 @@ fn in_order(record: &Record) -> Record {
     for file in &mut record.files {
         match &mut file.to {
             To::Pipe(end) => pipes.put(&mut end.pipe),
+            To::Fifo(fifo) => pipes.put(&mut fifo.end.pipe),
             To::EventFd(number) => eventfds.put(number),
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
@@ -813,6 +814,7 @@ fn in_order(record: &Record) -> Record {
         match &mut file.to {
             To::Node(node) => credentials.put(&mut node.opener),
             To::Written(written) => credentials.put(&mut written.node.opener),
+            To::Fifo(fifo) => credentials.put(&mut fifo.node.opener),
             _ => {}
         }
         let chooser = file.notice.as_mut().and_then(|own| own.chooser.as_mut());
@@ -909,6 +911,7 @@ fn by_name(record: &Record) -> Record {
             To::Line(line) => Some(&mut line.place),
             To::Node(node) => Some(&mut node.place),
             To::Written(written) => Some(&mut written.node.place),
+            To::Fifo(fifo) => Some(&mut fifo.node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

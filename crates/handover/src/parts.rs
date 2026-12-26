@@ -112,7 +112,7 @@ sections! {
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
-    7 File "file" version 11,
+    7 File "file" version 12,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
@@ -1233,6 +1233,7 @@ choices! {
         34 => Written(Written),
         35 => BpfProgram(u32),
         36 => BpfMap(u32),
+        37 => Fifo(Fifo),
     }
 
     pub enum Host {
