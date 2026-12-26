@@ -414,10 +414,9 @@ impl CpuSched {
 
     /// Takes `task`, which waits here, out of the queue.
     pub(super) fn remove(&mut self, task: &Arc<Task>) -> Option<Arc<Task>> {
-        let is = |other: &Task| ptr::eq(other, Arc::as_ptr(task));
         match task.rank().is_realtime() {
-            true => self.take_realtime(is),
-            false => task.in_place(|place| self.queue.remove(weighed(place), is)),
+            true => self.take_realtime(|other| ptr::eq(other, &**task)),
+            false => task.in_place(|place| self.queue.remove(weighed(place), task)),
         }
     }
 

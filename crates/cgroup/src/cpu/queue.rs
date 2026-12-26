@@ -11,16 +11,16 @@
 //! Tasks that give way are next only when their group has nothing else to
 //! run, or has kept them waiting for long.
 
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-    vec,
-    vec::Vec,
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use sched::turn::{behind, Waiting, Waits};
 
 use super::{
-    timeline::{behind, distance, foremost, resume, Standing, Waiting},
+    timeline::{distance, foremost, resume, Standing},
     TASK_SHARES,
 };
 use crate::Id;
@@ -36,7 +36,7 @@ pub trait Group {
 }
 
 /// A task as the queue knows it.
-pub trait Task {
+pub trait Task: Waits {
     fn standing(&self) -> &Standing;
 
     /// What it weighs. It stays so while it is in a queue.
@@ -101,7 +101,7 @@ impl Share {
 /// A node by its place in [`RunQueue::groups`], or the top.
 type At = Option<usize>;
 
-struct Node<G, T> {
+struct Node<G, T: Waits> {
     /// `None` at the top.
     group: Option<Arc<G>>,
     above: At,
@@ -110,7 +110,7 @@ struct Node<G, T> {
     /// The group's own tasks that wait.
     tasks: Waiting<T>,
     /// Those of them that give way to the others.
-    idlers: VecDeque<Arc<T>>,
+    idlers: Waiting<T>,
     /// Since when others went before those.
     passed_over: Option<u64>,
     /// How many tasks here and below wait or run, and what they weigh.
@@ -145,7 +145,7 @@ impl<G, T: Task> Node<G, T> {
             above,
             depth,
             tasks: Waiting::new(),
-            idlers: VecDeque::new(),
+            idlers: Waiting::new(),
             passed_over: None,
             count: 0,
             weight: 0,
@@ -187,7 +187,7 @@ static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1 << 32);
 /// A task counts in the queue from when it [joins](RunQueue::join) until it
 /// [leaves](RunQueue::leave), whether it waits or runs. The caller says
 /// which group a task is in, the same each time, with `None` for the root.
-pub struct RunQueue<G, T> {
+pub struct RunQueue<G, T: Waits> {
     top: Node<G, T>,
     groups: Vec<Option<Node<G, T>>>,
     /// Which of those are nobody's.
@@ -399,8 +399,11 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         let mut at = self.place(group);
         let node = self.node_mut(at);
         match task.gives_way() {
-            false => node.tasks.push(task),
-            true => node.idlers.push_back(task),
+            false => {
+                let position = task.standing().position();
+                node.tasks.push(task, position);
+            }
+            true => node.idlers.push(task, 0),
         }
         loop {
             let node = self.node_mut(at);
@@ -455,7 +458,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             let node = self.node_mut(at);
             let first = first.filter(|_| !node.is_overdue(now));
             let Some((position, below)) = first else {
-                let task = node.idlers.pop_front()?;
+                let task = node.idlers.pop()?;
                 node.passed_over = None;
                 self.unqueue(at);
                 return Some(task);
@@ -570,14 +573,8 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// next one if there is another. It leaves the queue.
     fn take_from(&mut self, at: At, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
         let node = self.node_mut(at);
-        let found = node.tasks.iter().rfind(|(_, task)| fits(task));
-        let task = match found.map(|(place, _)| place) {
-            Some(place) => node.tasks.take(place),
-            None => {
-                let place = node.idlers.iter().rposition(|task| fits(task))?;
-                node.idlers.remove(place)?
-            }
-        };
+        let task = node.tasks.take(&fits);
+        let task = task.or_else(|| node.idlers.take(&fits))?;
         Some(self.taken(at, task))
     }
 
@@ -590,8 +587,8 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// Takes a waiting task that `fits`, for another CPU that has none, and
     /// one that gives way only if there is no other. It leaves the queue.
     pub fn steal(&mut self, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
-        let waits = |at: &At| self.node(*at).tasks.iter().any(|(_, task)| fits(task));
-        let idles = |at: &At| self.node(*at).idlers.iter().any(|task| fits(task));
+        let waits = |at: &At| self.node(*at).tasks.iter().any(&fits);
+        let idles = |at: &At| self.node(*at).idlers.iter().any(&fits);
         let found = self.all().find(waits).or_else(|| self.all().find(idles))?;
         self.take_from(found, fits)
     }
@@ -601,9 +598,8 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         let mut left = Vec::new();
         let mut node = &self.top;
         loop {
-            let own = node.tasks.iter().map(|(_, task)| task);
-            let idlers = node.idlers.iter().map(|task| &**task);
-            if let Some(found) = own.chain(idlers).find(|task| is(task)) {
+            let mut own = node.tasks.iter().chain(node.idlers.iter());
+            if let Some(found) = own.find(|task| is(task)) {
                 return Some(found);
             }
             // A line of groups with one below each takes no memory.
@@ -618,11 +614,13 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         }
     }
 
-    /// Takes the waiting task of `group` that `is` the one meant. It leaves
-    /// the queue.
-    pub fn remove(&mut self, group: Option<&Arc<G>>, is: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    /// Takes `task` of `group`, if it waits. It leaves the queue.
+    pub fn remove(&mut self, group: Option<&Arc<G>>, task: &T) -> Option<Arc<T>> {
         let at = self.place(group);
-        self.take_from(at, is)
+        let node = self.node_mut(at);
+        let found = node.tasks.remove(task);
+        let found = found.or_else(|| node.idlers.remove(task))?;
+        Some(self.taken(at, found))
     }
 
     /// What the busy tasks here weigh, those of a group as much as the group
@@ -672,17 +670,18 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// and at others the next time.
     pub fn take_lighter(&mut self, load: u64, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
         const LOOKS_AT: usize = 32;
+        type Rank = (u64, Option<Id>);
         let groups = self.busy.len().min(GROUPS_AT_ONCE);
         let first = self.looked;
         self.looked = first.wrapping_add(groups);
         let some = (0..groups).map(|n| first.wrapping_add(n) % self.busy.len());
         let some = some.map(|place| Some(self.busy[place]));
-        let mut found: Option<((u64, Option<Id>), At, usize)> = None;
+        let mut found: Option<(Rank, At, NonNull<T>)> = None;
         for at in core::iter::once(None).chain(some) {
             let id = self.node(at).group.as_ref().map(|group| group.id());
             // Most weigh the same.
             let mut last = None;
-            for (place, task) in self.node(at).tasks.iter().take(LOOKS_AT) {
+            for task in self.node(at).tasks.iter().take(LOOKS_AT) {
                 let shares = task.shares();
                 if !task.is_busy() || !fits(task) {
                     continue;
@@ -694,12 +693,14 @@ impl<G: Group, T: Task> RunQueue<G, T> {
                 last = Some((shares, weighs));
                 let rank = (weighs, id);
                 if weighs < load && found.is_none_or(|(most, ..)| rank >= most) {
-                    found = Some((rank, at, place));
+                    found = Some((rank, at, NonNull::from(task)));
                 }
             }
         }
-        let (_, at, place) = found?;
-        let task = self.node_mut(at).tasks.take(place);
+        let (_, at, found) = found?;
+        // SAFETY: it waits here, and nothing changed since.
+        let found = unsafe { found.as_ref() };
+        let task = self.node_mut(at).tasks.remove(found)?;
         Some(self.taken(at, task))
     }
 

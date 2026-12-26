@@ -9,7 +9,6 @@
 
 use alloc::sync::Arc;
 use core::{
-    cell::Cell,
     ptr,
     sync::atomic::{fence, AtomicU64, Ordering},
     time::Duration,
@@ -38,7 +37,7 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// The real-time tasks that wait on a CPU.
 pub(super) struct Realtime {
-    queue: Queue<Arc<Task>>,
+    queue: Queue<Task>,
     relief: Relief,
 }
 
@@ -106,8 +105,8 @@ impl CpuSched {
     /// A task that waits here and `is`.
     #[cold]
     pub(super) fn find_waiting(&self, is: impl Fn(&Task) -> bool) -> Option<&Task> {
-        let realtime = self.realtime.queue.find(|task| is(task));
-        realtime.map(|task| &**task).or_else(|| self.queue.find(is))
+        let realtime = self.realtime.queue.find(&is);
+        realtime.or_else(|| self.queue.find(is))
     }
 
     /// Whether a task waits that goes before one of `rank`.
@@ -145,7 +144,7 @@ impl CpuSched {
 
     /// Takes the first real-time task that waits and `fits`.
     fn pop_realtime(&mut self, fits: impl Fn(&Task) -> bool) -> Option<Arc<Task>> {
-        let task = self.realtime.queue.take(|task| fits(task));
+        let task = self.realtime.queue.take(fits);
         if self.realtime.is_empty() {
             WAITING.fetch_and(!(1 << self.id), Ordering::AcqRel);
         }
@@ -261,22 +260,23 @@ pub(super) fn lowest(allowed: CpuSet, home: usize) -> Option<(usize, Rank)> {
 pub(super) fn spread(cpu: &PerCpu) {
     let online = percpu::online();
     let others = CpuSet(online.0 & !(1 << cpu.id));
-    let target = Cell::new(None);
+    let lowest = |task: &Task| lowest(task.affinity().intersect(others), cpu.id);
     let sent = {
         let mut sched = cpu.sched.lock();
-        let sent = sched.take_realtime(|task| {
-            let found = lowest(task.affinity().intersect(others), cpu.id);
-            let found = found.filter(|&(_, rank)| rank < task.rank());
-            target.set(found.and_then(|(id, _)| percpu::get(id)));
-            target.get().is_some()
-        });
-        if let (Some(task), Some(target)) = (&sent, target.get()) {
+        let sent = sched
+            .take_realtime(|task| lowest(task).is_some_and(|(_, rank)| rank < task.rank()))
+            .map(|task| {
+                // It goes back if it may run nowhere else any more.
+                let found = lowest(&task).and_then(|(id, _)| percpu::get(id));
+                (task, found.unwrap_or(cpu))
+            });
+        if let Some((task, target)) = &sent {
             pressure::dequeued(cpu.id, task, time::now());
             task.set_cpu(target.id);
         }
         sent
     };
-    if let (Some(task), Some(target)) = (sent, target.get()) {
+    if let Some((task, target)) = sent {
         enqueue(target, task);
     }
     pull(cpu);

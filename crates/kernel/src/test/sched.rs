@@ -238,7 +238,7 @@ const MOVES: u64 = 12_000;
 const NAP: (Duration, Duration) = (Duration::from_micros(50), Duration::from_millis(1));
 
 /// Gives `task` a policy and a priority.
-fn set_policy(task: &Arc<Task>, policy: Policy, priority: u8) {
+pub(super) fn set_policy(task: &Arc<Task>, policy: Policy, priority: u8) {
     let set = sched::set_scheduling(task, |now| {
         Ok(Scheduling {
             policy,

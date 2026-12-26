@@ -18,6 +18,7 @@ mod registers;
 mod spell;
 mod steal;
 pub mod tree;
+pub mod turn;
 pub mod waiters;
 
 pub use self::{

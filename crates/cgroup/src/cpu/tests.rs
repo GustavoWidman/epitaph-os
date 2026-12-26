@@ -1,6 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use abi::Errno;
+use sched::{
+    tree::Place,
+    turn::{Turn, Waits},
+};
 
 use super::*;
 use crate::Id;
@@ -47,6 +51,14 @@ struct Task {
     gives_way: bool,
     shares: u32,
     standing: Standing,
+    place: Place<Task, Turn>,
+}
+
+// SAFETY: each task is its test's own.
+unsafe impl Waits for Task {
+    fn place(&self) -> &Place<Task, Turn> {
+        &self.place
+    }
 }
 
 impl super::Task for Task {
@@ -76,6 +88,7 @@ fn busy(group: Option<&G>, number: usize) -> Task {
         gives_way: false,
         shares: TASK_SHARES,
         standing: Standing::new(),
+        place: Place::new(),
     }
 }
 
@@ -229,7 +242,7 @@ fn groups_decide_who_goes_first_between_their_tasks() {
     let other = Arc::new(busy(Some(&a), 1));
     for task in [&hog, &other] {
         add(&mut queue, task.clone());
-        queue.remove(task.group.as_ref(), |_| true).unwrap();
+        queue.remove(task.group.as_ref(), task).unwrap();
         queue.join(task.group.as_ref(), task);
     }
     queue.charge(Some(&low), &hog, 10 * MS);
@@ -259,7 +272,7 @@ fn a_task_takes_its_lead_to_another_queue() {
     queues[1].charge(None, &hog, 7 * MS);
     assert!(queues[1].goes_before((None, &first), (None, &hog)));
     // Half the weight makes the lead twice as long.
-    let first = queues[1].remove(None, |task| task.number == 0).unwrap();
+    let first = queues[1].remove(None, &first).unwrap();
     queues[0].join(None, &first);
     queues[0].charge(None, &first, 4 * MS);
     queues[0].leave(None, &first);
@@ -417,6 +430,7 @@ fn only_busy_tasks_are_a_load() {
     let naps = queue.pop(0).unwrap();
     let hog = Task {
         standing: Standing::new(),
+        place: Place::new(),
         ..busy(None, 0)
     };
     queue.turn_busy(None, &hog);
@@ -473,9 +487,11 @@ fn an_idle_cpu_takes_tasks_that_give_way_last() {
 fn a_task_is_found_in_its_group_and_a_group_is_let_go() {
     let (a, b) = (group(2, None, 100), group(3, None, 100));
     let mut queue = Queue::new(0);
-    add(&mut queue, Arc::new(busy(Some(&a), 7)));
-    assert!(queue.remove(Some(&b), |_| true).is_none());
-    let found = queue.remove(Some(&a), |task| task.number == 7);
+    let task = Arc::new(busy(Some(&a), 7));
+    add(&mut queue, task.clone());
+    assert!(queue.remove(Some(&b), &task).is_none());
+    let found = queue.remove(Some(&a), &task);
+    drop(task);
     assert_eq!(found.map(|task| task.number), Some(7));
     assert!(queue.is_empty());
     queue.forget(a.id());
@@ -624,11 +640,12 @@ fn a_group_can_be_deeper_than_a_stack_would_hold() {
         groups.push(deeper);
     }
     let mut queue = Queue::new(0);
-    add(&mut queue, Arc::new(busy(groups.last(), 7)));
+    let task = Arc::new(busy(groups.last(), 7));
+    add(&mut queue, task.clone());
     let found = queue.find(|task| task.number == 7);
     assert_eq!(found.map(|task| task.number), Some(7));
-    let task = queue.remove(groups.last(), |task| task.number == 7);
-    assert_eq!(task.map(|task| task.number), Some(7));
+    assert!(queue.remove(groups.last(), &task).is_some());
+    drop(task);
     // The deepest first, as the groups of this test hold those above them.
     drop(queue);
     while groups.pop().is_some() {}

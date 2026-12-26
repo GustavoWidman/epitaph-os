@@ -1,73 +1,65 @@
 //! The real-time tasks of one CPU, and what they leave to the others.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 
 use super::Rank;
+use crate::turn::{Waiting, Waits};
 
 /// The tasks that wait, by rank; those of one rank take turns.
-pub struct Queue<T> {
-    /// Only ranks with a task.
-    lists: BTreeMap<Rank, VecDeque<T>>,
+pub struct Queue<T: Waits>(Waiting<T>);
+
+/// The higher a rank, the further behind.
+fn position(rank: Rank) -> u64 {
+    u64::from(u8::MAX - rank.to_bits())
 }
 
-impl<T> Queue<T> {
+impl<T: Waits> Queue<T> {
     pub const fn new() -> Queue<T> {
-        Queue {
-            lists: BTreeMap::new(),
-        }
+        Queue(Waiting::new())
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.lists.is_empty()
+        self.0.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.lists.values().map(VecDeque::len).sum()
+        self.0.len()
     }
 
     /// The rank of the task that is next.
     pub fn highest(&self) -> Option<Rank> {
-        self.lists.last_key_value().map(|(&rank, _)| rank)
+        let position = self.0.first()?;
+        Some(Rank::from_bits(u8::MAX - position as u8))
     }
 
     /// Makes `task` wait behind the others of its rank.
-    pub fn push_back(&mut self, rank: Rank, task: T) {
-        self.lists.entry(rank).or_default().push_back(task);
+    pub fn push_back(&mut self, rank: Rank, task: Arc<T>) {
+        self.0.push(task, position(rank));
     }
 
     /// Makes `task`, whose turn is not over, the next of its rank.
-    pub fn push_front(&mut self, rank: Rank, task: T) {
-        self.lists.entry(rank).or_default().push_front(task);
+    pub fn push_front(&mut self, rank: Rank, task: Arc<T>) {
+        self.0.push_first(task, position(rank));
     }
 
     /// The task that runs next.
-    pub fn pop(&mut self) -> Option<T> {
-        self.take(|_| true)
+    pub fn pop(&mut self) -> Option<Arc<T>> {
+        self.0.pop()
     }
 
     /// A waiting task that `is`, which stays in the queue.
     pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
-        self.lists.values().flatten().find(|task| is(task))
+        self.0.iter().find(|task| is(task))
     }
 
     /// Takes the task that would run next of those that `fit`.
-    pub fn take(&mut self, fits: impl Fn(&T) -> bool) -> Option<T> {
-        let found = self.lists.iter().rev().find_map(|(&rank, tasks)| {
-            let at = tasks.iter().position(&fits)?;
-            Some((rank, at))
-        });
-        let (rank, at) = found?;
-        let tasks = self.lists.get_mut(&rank)?;
-        let task = tasks.remove(at);
-        if tasks.is_empty() {
-            self.lists.remove(&rank);
-        }
-        task
+    pub fn take(&mut self, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+        self.0.take_first(fits)
     }
 }
 
-impl<T> Default for Queue<T> {
+impl<T: Waits> Default for Queue<T> {
     fn default() -> Queue<T> {
         Queue::new()
     }
@@ -143,54 +135,75 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+    use crate::{tree::Place, turn::Turn};
 
     const LOW: Rank = Rank::from_bits(10);
     const HIGH: Rank = Rank::from_bits(20);
+
+    struct Task(usize, Place<Task, Turn>);
+
+    // SAFETY: each task is its test's own.
+    unsafe impl Waits for Task {
+        fn place(&self) -> &Place<Task, Turn> {
+            &self.1
+        }
+    }
+
+    fn task(number: usize) -> Arc<Task> {
+        Arc::new(Task(number, Place::new()))
+    }
+
+    fn all(queue: &mut Queue<Task>) -> Vec<usize> {
+        core::iter::from_fn(|| queue.pop().map(|task| task.0)).collect()
+    }
 
     #[test]
     fn the_highest_rank_goes_first_and_equals_take_turns() {
         let mut queue = Queue::new();
         assert_eq!(queue.highest(), None);
-        queue.push_back(LOW, "low");
-        queue.push_back(HIGH, "first");
-        queue.push_back(HIGH, "second");
+        queue.push_back(LOW, task(1));
+        queue.push_back(HIGH, task(2));
+        queue.push_back(HIGH, task(3));
         assert_eq!((queue.highest(), queue.len()), (Some(HIGH), 3));
         let first = queue.pop().expect("three wait");
         queue.push_back(HIGH, first);
-        let order: Vec<_> = core::iter::from_fn(|| queue.pop()).collect();
-        assert_eq!(order, ["second", "first", "low"]);
+        assert_eq!(all(&mut queue), [3, 2, 1]);
         assert!(queue.is_empty());
     }
 
     #[test]
     fn a_preempted_task_goes_on_before_its_equals() {
         let mut queue = Queue::new();
-        queue.push_back(LOW, "other");
-        queue.push_front(LOW, "preempted");
-        assert_eq!(queue.pop(), Some("preempted"));
+        queue.push_back(LOW, task(1));
+        queue.push_front(LOW, task(2));
+        queue.push_back(HIGH, task(3));
+        queue.push_front(LOW, task(4));
+        queue.push_back(LOW, task(5));
+        assert_eq!(all(&mut queue), [3, 4, 2, 1, 5]);
     }
 
     #[test]
     fn another_cpu_takes_the_highest_that_fits() {
         let mut queue = Queue::new();
-        queue.push_back(LOW, 1);
-        queue.push_back(LOW, 2);
-        queue.push_back(HIGH, 3);
-        assert_eq!(queue.take(|&task| task != 3), Some(1));
-        assert_eq!(queue.take(|&task| task > 3), None);
-        assert_eq!(
-            (queue.pop(), queue.pop(), queue.pop()),
-            (Some(3), Some(2), None)
-        );
+        for number in 0..40 {
+            queue.push_back(if number % 4 == 0 { HIGH } else { LOW }, task(number));
+        }
+        let mut take = |fits: fn(usize) -> bool| queue.take(|task| fits(task.0)).map(|task| task.0);
+        assert_eq!(take(|number| number % 4 != 0), Some(1));
+        assert_eq!(take(|number| number > 13), Some(16));
+        assert_eq!(take(|number| number % 4 == 1), Some(5));
+        assert_eq!(take(|number| number >= 40), None);
+        assert_eq!((queue.len(), queue.highest()), (37, Some(HIGH)));
+        assert_eq!(all(&mut queue)[..3], [0, 4, 8]);
     }
 
     #[test]
     fn a_task_is_found_where_it_waits() {
         let mut queue = Queue::new();
-        queue.push_back(LOW, 1);
-        queue.push_back(HIGH, 2);
-        assert_eq!(queue.find(|&task| task == 1), Some(&1));
-        assert_eq!(queue.find(|&task| task > 2), None);
+        queue.push_back(LOW, task(1));
+        queue.push_back(HIGH, task(2));
+        assert_eq!(queue.find(|task| task.0 == 1).map(|task| task.0), Some(1));
+        assert!(queue.find(|task| task.0 > 2).is_none());
         assert_eq!(queue.len(), 2);
     }
 

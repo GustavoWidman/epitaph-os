@@ -12,6 +12,7 @@ use ::{
     order::store_first,
     sched::{
         tree,
+        turn::{Turn, Waits},
         waiters::{Link, Waiter},
         Rank, Scheduling,
     },
@@ -168,6 +169,8 @@ pub struct Task {
     link: Link<Task>,
     /// Its place among those that sleep until a time.
     pub(super) sleeps: tree::Place<Task, Due>,
+    /// Its place among those that wait for a CPU.
+    turn_at: tree::Place<Task, Turn>,
     /// The control group the task is in, if not the root.
     place: IrqSpinLock<Option<Place>>,
     /// Whether there is a `place`, so that a task without one takes no
@@ -193,6 +196,14 @@ unsafe impl Sync for Task {}
 unsafe impl Waiter for Task {
     fn link(&self) -> &Link<Task> {
         &self.link
+    }
+}
+
+// SAFETY: a task is made ready with its `wake_lock` held, or by the CPU that ran
+// it or took it out of the queue of another, and by nobody else meanwhile.
+unsafe impl Waits for Task {
+    fn place(&self) -> &tree::Place<Task, Turn> {
+        &self.turn_at
     }
 }
 
@@ -257,6 +268,7 @@ impl Task {
             busy: AtomicBool::new(false),
             link: Link::new(),
             sleeps: tree::Place::new(),
+            turn_at: tree::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
@@ -301,6 +313,7 @@ impl Task {
             busy: AtomicBool::new(false),
             link: Link::new(),
             sleeps: tree::Place::new(),
+            turn_at: tree::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
