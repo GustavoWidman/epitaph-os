@@ -923,6 +923,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "namespaces",
     "overlays_stay",
     "container_stays",
+    "units_stay",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

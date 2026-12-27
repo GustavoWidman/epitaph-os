@@ -208,8 +208,8 @@ jobs:
             root: disk
             kernel: epitaph
             scale: 4
-            suffix: " (crash, cairn)"
-            filters: crash boot::cairn
+            suffix: " (crash, cairn, units)"
+            filters: crash boot::cairn kexec::units
             key: "-crash"
           - arch: aarch64
             root: disk
@@ -220,6 +220,7 @@ jobs:
               boot::kexec --skip kexec::network --skip kexec::far_end
               --skip kexec::filter --skip kexec::confined --skip kexec::namespaces
               --skip kexec::overlays --skip kexec::pids --skip kexec::container
+              --skip kexec::units
             key: "-kexec"
           - arch: aarch64
             root: disk
