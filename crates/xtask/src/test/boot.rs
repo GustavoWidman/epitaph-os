@@ -47,6 +47,7 @@ use crate::elf::loadable_kernel;
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
+use crate::names::Names;
 use crate::net::{tap_args, Cable, Card, Model};
 use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
@@ -557,14 +558,7 @@ fn run_to(
     boot.variant.options = Some(options.to_string());
     let mut machine = Session::start(&boot, work_dir)?;
     let (mut console, mut stderr) = (Vec::new(), String::new());
-    let result = wait_for_serial_contains(
-        &mut machine.child,
-        &machine.rx,
-        Instant::now() + scaled(boot.time_limit()),
-        &mut console,
-        &mut stderr,
-        last.as_bytes(),
-    );
+    let result = machine.wait_for(&boot, last, &mut console, &mut stderr);
     let result = result.and_then(|()| then(&mut machine.child));
     let _ = machine.child.kill();
     let _ = machine.child.wait();
@@ -572,6 +566,26 @@ fn run_to(
     fs::write(log, format!("{text}{stderr}"))
         .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
     result.map(|_| text)
+}
+
+/// The build of the kernel that said last on `console` where its first function
+/// is. The programs of a kexec boot choose which one they start.
+fn running_kernel(boot: &Boot, console: &str) -> PathBuf {
+    const ENTRY: &str = " entry=0x";
+    let first = kernel_path(boot.target, boot.kind);
+    let digits = console
+        .rsplit_once(ENTRY)
+        .and_then(|(_, rest)| rest.get(..16));
+    let entry = digits.and_then(|digits| u64::from_str_radix(digits, 16).ok());
+    let is_of = |kernel: &Path, entry| {
+        let names = Names::find(kernel, [entry].into());
+        names.function(entry).ends_with("kernel_main")
+    };
+    let other = other_kernel_path(boot.target);
+    match entry {
+        Some(entry) if !is_of(&first, entry) && is_of(&other, entry) => other,
+        _ => first,
+    }
 }
 
 /// Has the second kernel of the machine leave a damaged bitmap to the third,
@@ -1196,6 +1210,51 @@ impl Session {
         }
         let printed = String::from_utf8_lossy(&console[start..]);
         Some(hang::describe(snapshot, &printed, kernel))
+    }
+
+    /// Waits until the machine has printed `text`. If it takes longer than the
+    /// boot may, `console` gets what the machine is doing instead.
+    fn wait_for(
+        &mut self,
+        boot: &Boot,
+        text: &str,
+        console: &mut Vec<u8>,
+        stderr: &mut String,
+    ) -> Result<(), String> {
+        let limit = scaled(boot.time_limit());
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            let first = self.rx.recv_timeout(POLL);
+            let is_over = matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
+            for output in first.into_iter().chain(self.rx.try_iter()) {
+                match output {
+                    QemuOutput::Stdout(chunk) => console.extend_from_slice(&chunk),
+                    QemuOutput::Stderr(text) => stderr.push_str(&text),
+                }
+            }
+            let printed = String::from_utf8_lossy(console);
+            if printed.contains(text) {
+                return Ok(());
+            }
+            if is_over {
+                let tail = tail(&printed);
+                return Err(format!(
+                    "QEMU ended before the console said {text:?}\n{tail}"
+                ));
+            }
+        }
+        let printed = String::from_utf8_lossy(console).into_owned();
+        let kernel = running_kernel(boot, &printed);
+        let mut why = format!(
+            "the console did not say {text:?} within {} s\n{}",
+            limit.as_secs(),
+            tail(&printed)
+        );
+        if let Some(Description { summary, report }) = self.describe(&kernel, console, stderr) {
+            console.extend_from_slice(format!("\nThe machine hung:\n{report}").as_bytes());
+            why.push_str(&format!("\n{}", summary.trim_end()));
+        }
+        Err(why)
     }
 
     pub(super) fn run(mut self, boot: &Boot, work_dir: &Path, log: &Path) -> Report {
