@@ -107,8 +107,9 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
         refuses(&arguments, generation, reason)?;
     }
     names_the_unsupported(&arguments)?;
-    passes_the_restarts(&arguments)?;
-    turns_zram_off(&arguments)?;
+    for claim in ["packages", "restarts", "zram"] {
+        evaluates(&arguments, claim)?;
+    }
 
     let mut tree = Tree::new();
     for (name, permissions) in DIRECTORIES {
@@ -234,18 +235,10 @@ fn names_the_unsupported(arguments: &[&str]) -> Result<(), String> {
     }
 }
 
-/// The boot entry keeps zram-generator from setting up a swap area.
-fn turns_zram_off(arguments: &[&str]) -> Result<(), String> {
-    let output = eval(arguments, &["zram", "--json"])?;
-    match output.status.success() {
-        true => Ok(()),
-        false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
-    }
-}
-
-/// `boot.epitaph.restarts` reaches the program that counts the crashes.
-fn passes_the_restarts(arguments: &[&str]) -> Result<(), String> {
-    let output = eval(arguments, &["restarts", "--json"])?;
+/// Some values of `tests/nixos/installed.nix` evaluate only if what the file
+/// says of them is so.
+fn evaluates(arguments: &[&str], claim: &str) -> Result<(), String> {
+    let output = eval(arguments, &[claim, "--json"])?;
     match output.status.success() {
         true => Ok(()),
         false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
