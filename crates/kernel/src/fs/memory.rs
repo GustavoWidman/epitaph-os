@@ -14,7 +14,7 @@ use ::cgroup::memory::Kind;
 use abi::Errno;
 use handover::{
     parts::{Contents, MemoryFilesystem, MemoryNode, Object, Owner},
-    Error, Record, Why,
+    sort_by_key, Error, Record, Why,
 };
 use spin::Once;
 use vfs::{
@@ -52,23 +52,27 @@ pub fn leave(record: &mut Record, kept: &mut Kept) -> Result<(), Errno> {
     let on_disks = record.disk_filesystems.last().map_or(0, |at| at.number);
     let all = root.into_iter().chain(nameless);
     let all: Vec<_> = (on_disks + 1..).zip(all).collect();
-    leave_all(&all, &Vec::new(), record, kept)
+    leave_all(&all, Nameless::new(), record, kept)
 }
 
-/// Adds these `filesystems`, each with its number, to `record`, and the pages
-/// of their files to `kept`. Files that are `nameless` go along. No program
-/// changes them meanwhile, and the drivers wait with the nodes of their devices.
+/// Adds these `filesystems`, each with its number, which rise, to `record`, and
+/// the pages of their files to `kept`. Files that are `nameless` go along. No
+/// program changes them meanwhile, and the drivers wait with the nodes of their
+/// devices.
 pub(crate) fn leave_all(
     filesystems: &[(u32, Arc<Tmpfs>)],
-    nameless: &Nameless,
+    mut nameless: Nameless,
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<(), Errno> {
     let mut tree = Tree::default();
     let _nodes = NODES.lock();
+    sort_by_key(&mut nameless, |(of, _)| *of);
     for (number, filesystem) in filesystems {
         let mut held = Vec::new();
-        for (_, inode) in nameless.iter().filter(|(of, _)| of == number) {
+        let first = nameless.partition_point(|(of, _)| of < number);
+        let from_there = nameless[first..].iter();
+        for (_, inode) in from_there.take_while(|(of, _)| of == number) {
             push(&mut held, inode.clone())?;
         }
         let mut keeping = Keeping {
@@ -137,7 +141,10 @@ impl Keeper for Keeping<'_> {
 /// The filesystems that the last kernel had in memory. What nobody took from
 /// here is gone with this.
 #[derive(Default)]
-pub struct Arrived(Vec<(u32, tmpfs::Arrived)>);
+pub struct Arrived(
+    /// The numbers rise, as they do in the record.
+    Vec<(u32, tmpfs::Arrived)>,
+);
 
 impl Arrived {
     /// What an initramfs was unpacked into, under whichever kernel that was.
@@ -157,8 +164,8 @@ impl Arrived {
 
     /// The one that has this number in the record.
     pub(super) fn with_number(&self, number: u32) -> Option<&tmpfs::Arrived> {
-        let mut all = self.0.iter();
-        Some(&all.find(|(own, _)| *own == number)?.1)
+        let at = self.0.binary_search_by_key(&number, |(own, _)| *own);
+        Some(&self.0[at.ok()?].1)
     }
 
     pub(crate) fn with_dev(&self, dev: Dev) -> Option<Arc<Tmpfs>> {
@@ -216,8 +223,7 @@ fn build(
     own: Own<'_>,
 ) -> Result<tmpfs::Arrived, Why> {
     let arrived = tmpfs::Arrived::build(filesystem, tree, Arc::new(Kernel)).map_err(Why::Value)?;
-    let sections = tree.inodes.iter();
-    let sections = sections.filter(|section| section.filesystem == filesystem.number);
+    let sections = tree.inodes_of(filesystem.number).iter();
     for inode in sections.flat_map(|section| &section.inodes) {
         let Some(object) = object_of(&inode.node) else {
             continue;

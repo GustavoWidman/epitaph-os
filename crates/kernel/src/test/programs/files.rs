@@ -48,7 +48,7 @@ fn holding(filesystems: &[Arc<Tmpfs>]) -> Result<Holding, Errno> {
     let mut record = machine();
     let mut kept = Kept::default();
     let filesystems: Vec<_> = (1..).zip(filesystems.iter().cloned()).collect();
-    memory::leave_all(&filesystems, &Vec::new(), &mut record, &mut kept)?;
+    memory::leave_all(&filesystems, Vec::new(), &mut record, &mut kept)?;
     Holding::new(record, kept, Vec::new())
 }
 

@@ -75,6 +75,9 @@ fn is_of_process(dentry: &Arc<Dentry>) -> bool {
 pub struct Leaving<'a> {
     know: &'a mut Know<'a>,
     mounted: Vec<(Arc<Mounted>, Known, MountedFilesystem)>,
+    /// The number of each of those, by its address, which stays taken as long
+    /// as `mounted` has it.
+    mounted_at: BTreeMap<*const Mounted, u32>,
     files: Vec<(Arc<Dentry>, NamedFile)>,
     /// The number of each file, by the address of its dentry, which stays
     /// taken as long as this has the dentry.
@@ -92,6 +95,7 @@ impl<'a> Leaving<'a> {
         Self {
             know,
             mounted: Vec::new(),
+            mounted_at: BTreeMap::new(),
             files: Vec::new(),
             numbers: BTreeMap::new(),
             mounts: Vec::new(),
@@ -243,11 +247,11 @@ impl<'a> Leaving<'a> {
     /// The number of `mounted`, of which `internal` is the mount if the kernel
     /// has it for itself.
     fn mounted(&mut self, mounted: &Arc<Mounted>, internal: Option<u64>) -> Result<u32, Why> {
-        let is_it = |(known, _, _): &&(Arc<Mounted>, _, _)| Arc::ptr_eq(known, mounted);
-        if let Some((_, _, part)) = self.mounted.iter().find(is_it) {
+        if let Some(&number) = self.mounted_at.get(&Arc::as_ptr(mounted)) {
+            let (_, _, part) = &self.mounted[number as usize - 1];
             // One of these is of a mount that nobody has put anywhere yet.
             return match part.internal == internal {
-                true => Ok(part.number),
+                true => Ok(number),
                 false => Err(Why::Value("a mount that is being made")),
             };
         }
@@ -277,7 +281,9 @@ impl<'a> Leaving<'a> {
             has_strays: strays.load(Ordering::Relaxed) != 0,
             internal,
         };
+        self.stock.take().map_err(no_memory)?;
         push(&mut self.mounted, (mounted.clone(), known, part))?;
+        self.mounted_at.insert(Arc::as_ptr(mounted), number);
         Ok(number)
     }
 

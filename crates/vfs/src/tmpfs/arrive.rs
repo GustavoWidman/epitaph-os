@@ -74,20 +74,20 @@ impl Arrived {
         });
         shared.synchrony.mounted(*synchrony);
         let mut nodes = Vec::new();
-        let sections = || tree.inodes.iter().filter(|at| at.filesystem == *number);
-        let count = sections().map(|section| section.inodes.len()).sum();
+        let sections = tree.inodes_of(*number);
+        let count = sections.iter().map(|section| section.inodes.len()).sum();
         nodes.try_reserve_exact(count).map_err(|_| "no memory")?;
-        for inode in sections().flat_map(|section| &section.inodes) {
+        for inode in sections.iter().flat_map(|section| &section.inodes) {
             nodes.push(Node::left(&shared, inode)?);
         }
         let find = |ino: u64| find(&nodes, ino).ok_or("no such inode");
 
-        for inode in sections().flat_map(|section| &section.inodes) {
+        for inode in sections.iter().flat_map(|section| &section.inodes) {
             if inode.above != 0 {
                 find(inode.inode)?.state.lock().above = find(inode.above)?.this.clone();
             }
         }
-        let names = tree.names.iter().filter(|at| at.filesystem == *number);
+        let names = tree.names_of(*number).iter();
         for name in names.flat_map(|section| &section.names) {
             let node = find(name.inode)?.clone();
             let directory = find(name.directory)?;
@@ -96,7 +96,7 @@ impl Arrived {
                 return Err("a name that is there twice");
             }
         }
-        let attributes = tree.attributes.iter().filter(|at| at.filesystem == *number);
+        let attributes = tree.attributes_of(*number).iter();
         for attribute in attributes.flat_map(|section| &section.attributes) {
             let mut state = find(attribute.inode)?.state.lock();
             let before = state.xattrs.room();

@@ -22,12 +22,34 @@ use handover::{
 use super::{Body, Huge, Node, Options, Room, Shared, State, Tmpfs, INODE_SIZE};
 use crate::{Acl, Errno, FileType, Inode, Page, Result, NAME_MAX};
 
-/// The sections of any number of filesystems.
+/// The sections of any number of filesystems, in the order of their numbers.
 #[derive(Default)]
 pub struct Tree {
     pub inodes: Vec<MemoryInodes>,
     pub names: Vec<MemoryNames>,
     pub attributes: Vec<MemoryAttributes>,
+}
+
+impl Tree {
+    /// The sections with the inodes of the filesystem `number`.
+    pub fn inodes_of(&self, number: u32) -> &[MemoryInodes] {
+        part_of(&self.inodes, number, |section| section.filesystem)
+    }
+
+    pub(super) fn names_of(&self, number: u32) -> &[MemoryNames] {
+        part_of(&self.names, number, |section| section.filesystem)
+    }
+
+    pub(super) fn attributes_of(&self, number: u32) -> &[MemoryAttributes] {
+        part_of(&self.attributes, number, |section| section.filesystem)
+    }
+}
+
+fn part_of<T>(sections: &[T], number: u32, filesystem: impl Fn(&T) -> u32) -> &[T] {
+    let first = sections.partition_point(|section| filesystem(section) < number);
+    let from_there = &sections[first..];
+    let count = from_there.partition_point(|section| filesystem(section) == number);
+    &from_there[..count]
 }
 
 /// Who keeps the pages of files for the next kernel.
