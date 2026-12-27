@@ -1,11 +1,12 @@
 //! Whether the control groups make a tree, and whoever is in one or pays with
 //! one names a group that is there.
 
-use super::{each, files::is_node, find, list_of, rising, Checked};
+use super::{each, files::is_node, find, list_of, namespaces, rising, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
-        Group, GroupFile, GroupInode, GroupPressure, Life, Payer, Payers, PressureTrigger, Process,
+        Group, GroupFile, GroupInode, GroupPressure, Kind, Life, Payer, Payers, PressureTrigger,
+        Process,
     },
     section::Section,
     Error, Record, Why,
@@ -44,7 +45,13 @@ pub fn check(record: &Record) -> Result<(), Error> {
     })?;
     each(&record.group_openings, |opening| {
         is_node(record, opening.file)?;
-        opening.trigger.as_ref().map_or(Ok(()), check_trigger)
+        let is_right = |own: &Kind| matches!(own, Kind::Groups(_));
+        namespaces::is_of_kind(record, opening.namespace, is_right)?;
+        match &opening.trigger {
+            Some(_) if opening.takes_none => Err("no such trigger"),
+            Some(trigger) => check_trigger(trigger),
+            None => Ok(()),
+        }
     })?;
     rising(&record.group_openings, |opening| opening.file)
 }

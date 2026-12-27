@@ -59,6 +59,7 @@ pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, E
                 .as_ref()
                 .map(|End { pid, status, dump }| Ended {
                     pid: *pid,
+                    numbers: Vec::new(),
                     status: status.wait_status(),
                     dump: dump.recorded(),
                 }),
@@ -66,6 +67,7 @@ pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, E
         let gone = parts::Gone {
             serial: target.serial(),
             control_group: target.group(),
+            namespace: parts::INITIAL,
             process,
         };
         push(&mut all, gone)?;
@@ -79,6 +81,7 @@ fn ended(process: &Process) -> Option<Ended> {
     match process.life() {
         Life::Zombie(status) => Some(Ended {
             pid: process.pid(),
+            numbers: Vec::new(),
             status: status.wait_status(),
             dump: process.controls.dumped.recorded(),
         }),
@@ -120,9 +123,16 @@ impl Targets {
             let parts::Gone {
                 serial,
                 control_group,
+                namespace: _,
                 process,
             } = left;
-            let ended = |Ended { pid, status, dump }: &Ended| {
+            let ended = |left: &Ended| {
+                let Ended {
+                    pid,
+                    numbers: _,
+                    status,
+                    dump,
+                } = left;
                 Some(End {
                     pid: *pid,
                     status: ExitStatus::arrived(*status)?,

@@ -1,12 +1,14 @@
 //! Mounts, what they show, and the names under which files were found.
 
-use crate::wire::{fields, Bytes};
+use crate::wire::{choices, fields, Bytes};
 
 /// The type of the [`KernelFilesystem`] that has the variables of the firmware.
 pub const VARIABLES: &[u8] = b"efivarfs";
 /// That of one that has the control groups, whose files are the only ones there
 /// with the same inode numbers under each kernel.
 pub const CONTROL_GROUPS: &[u8] = b"cgroup2";
+/// That of one that has the processes.
+pub const PROCESSES: &[u8] = b"proc";
 /// The kind of filesystem that has the files of namespaces.
 pub const NAMESPACES: &[u8] = b"nsfs";
 
@@ -21,6 +23,7 @@ fields! {
         pub device: u64,
         /// In the form that `mount` takes.
         pub options: Bytes,
+        pub shows: Shows,
     }
 
     /// A file of an efivarfs that somebody changed since the kernel made it.
@@ -141,6 +144,18 @@ fields! {
         /// The id of the mount that the files of namespaces are in, once
         /// there was one of them.
         pub namespace_files: Option<u64>,
+    }
+}
+
+choices! {
+    /// What a [`KernelFilesystem`] shows.
+    pub enum Shows {
+        /// The same as every other of its kind.
+        1 => All,
+        /// A `proc`: the processes of this PID namespace.
+        2 => Processes(u32),
+        /// A `cgroup2`: the control groups from this one down.
+        3 => Groups(u64),
     }
 }
 

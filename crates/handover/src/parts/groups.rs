@@ -173,9 +173,15 @@ fields! {
     /// about the pressure of the machine.
     pub struct GroupOpening {
         pub file: u32,
+        /// The control group namespace of who opened it, which says where they
+        /// may move a process.
+        pub namespace: u32,
         /// The pages in use when it wrote to `memory.peak`.
         pub peak: Option<u64>,
         pub trigger: Option<PressureTrigger>,
+        /// It is about the pressure of a group that was handed over to who
+        /// opened it, and takes no trigger.
+        pub takes_none: bool,
     }
 
     /// Tells of tasks that could not go on for `threshold` nanoseconds within a

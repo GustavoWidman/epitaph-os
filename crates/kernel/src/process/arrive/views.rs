@@ -46,6 +46,9 @@ impl Views {
                 number: _,
                 names,
                 mounts,
+                // Of these there are only the first ones.
+                processes: _,
+                groups: _,
             } = left;
             let mut view = (*first).clone();
             for number in [names, mounts] {
@@ -95,5 +98,6 @@ fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
     Ok(match &left.kind {
         Kind::Names(_) => Namespace::Uts(among.names(left.number)?),
         Kind::Mounts => Namespace::Mount(among.with_number(left.number)?),
+        Kind::Numbers(_) | Kind::Groups(_) => return Err(Why::Value(places::NOT_MADE)),
     })
 }

@@ -63,6 +63,8 @@ pub fn made(
         first,
         serial,
         dump,
+        // There is only the first one, or it would not have got here.
+        namespace: _,
         // The caller sees to them.
         parent: _,
         place: _,

@@ -189,6 +189,8 @@ impl Views {
                 number,
                 names: self.number_of_names(uts)?,
                 mounts: self.number_of_tree(mounts)?,
+                processes: INITIAL,
+                groups: INITIAL,
             };
             push(&mut views, view)?;
         }

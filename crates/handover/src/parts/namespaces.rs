@@ -1,4 +1,4 @@
-//! The namespaces of users.
+//! The namespaces of programs.
 
 use alloc::vec::Vec;
 
@@ -13,6 +13,12 @@ pub const DEEPEST: usize = 33;
 pub const MOST_EXTENTS: usize = 340;
 /// How many kinds of namespaces there are.
 pub const KINDS: usize = 8;
+/// How deep PID namespaces are below the initial one.
+pub const DEEPEST_NUMBERS: usize = 32;
+/// Every id and every number of a process is below it.
+pub const MOST_NUMBERS: i32 = 1 << 22;
+/// The number of the first process of a PID namespace.
+pub const FIRST_NUMBER: i32 = 1;
 
 fields! {
     /// A user namespace that somebody is in, that a mount or a file has, or that
@@ -56,6 +62,10 @@ fields! {
         pub number: u32,
         pub names: u32,
         pub mounts: u32,
+        /// Where its children go: the PID namespace of its process, or one
+        /// below that.
+        pub processes: u32,
+        pub groups: u32,
     }
 
     /// A file of `/proc/<pid>/ns`, which keeps its namespace.
@@ -69,6 +79,27 @@ fields! {
         pub opener: u32,
         /// Where a mount shows it, if it was opened there and not in `/proc`.
         pub place: Option<Place>,
+    }
+
+    /// Who has which number in a PID namespace.
+    pub struct Numbers {
+        /// The PID namespace that it was made in, whose number is lower.
+        pub parent: u32,
+        /// The device number of every procfs of it that has no options.
+        pub device: u64,
+        /// From where it looks for the next free one.
+        pub next: i32,
+        /// Its first process has come.
+        pub has_started: bool,
+        /// Its first process has ended, and nobody comes any more.
+        pub is_closed: bool,
+        /// The signal that `reboot` has its first process end with, or 0.
+        pub reboot: u32,
+        /// The id in the initial namespace and the number in this one: of its
+        /// processes and their threads, of those in the namespaces below, and
+        /// of their groups and sessions, whose leaders may be gone. In the
+        /// order of the ids.
+        pub all: Vec<[i32; 2]>,
     }
 
     /// `sethostname` and `setdomainname`.
@@ -92,5 +123,10 @@ choices! {
         /// One of `CLONE_NEWNS`, which comes after all that are older. Its mounts
         /// name it.
         2 => Mounts,
+        /// One of `CLONE_NEWPID`.
+        3 => Numbers(Numbers),
+        /// One of `CLONE_NEWCGROUP`, by the control group that is the root in
+        /// there.
+        4 => Groups(u64),
     }
 }

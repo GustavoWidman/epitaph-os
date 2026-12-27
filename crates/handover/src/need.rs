@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use crate::{
     parts::{
-        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, MemoryNode,
+        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Kind, MemoryNode,
         NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, INSTRUCTION_BYTES,
     },
     waiting::PART,
@@ -89,6 +89,8 @@ pub struct Costs {
     pub extent: u64,
     /// A namespace of another kind.
     pub namespace: u64,
+    /// The number that somebody has in a PID namespace.
+    pub number: u64,
     /// What a thread sees the system through.
     pub view: u64,
     /// A pseudo-terminal, without what is typed there and what it says.
@@ -391,6 +393,10 @@ impl Record {
             let extents = own.users.iter().chain(&own.groups).map(Vec::len);
             costs.user_namespace + extents.sum::<usize>() as u64 * costs.extent
         });
+        let numbers = self.namespaces.iter().map(|own| match &own.kind {
+            Kind::Numbers(numbers) => numbers.all.len(),
+            Kind::Names(_) | Kind::Mounts | Kind::Groups(_) => 0,
+        });
         let typed = self.terminals.iter().map(|own| match &own.input {
             Typed::Lines(own) => {
                 let lines = own.lines.iter().map(|line| line.0.len());
@@ -438,6 +444,7 @@ impl Record {
             + of_limits.sum::<u64>()
             + namespaces.sum::<u64>()
             + self.namespaces.len() as u64 * costs.namespace
+            + numbers.sum::<usize>() as u64 * costs.number
             + self.views.len() as u64 * costs.view
             + self.pseudo_terminals.len() as u64 * costs.terminal
             + lines.sum::<usize>() as u64 * costs.line
@@ -581,6 +588,7 @@ impl Costs {
             user_namespace: 0,
             extent: 0,
             namespace: 0,
+            number: 0,
             view: 0,
             terminal: 0,
             line: 0,
@@ -721,7 +729,8 @@ mod tests {
         assert_eq!(lines, 2 * 2);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
-        assert_eq!(count(|costs| costs.namespace = 1), 2);
+        assert_eq!(count(|costs| costs.namespace = 1), 5);
+        assert_eq!(count(|costs| costs.number = 1), 3);
         assert_eq!(count(|costs| costs.view = 1), 2);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);

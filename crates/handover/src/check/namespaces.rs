@@ -1,11 +1,14 @@
-//! Whether whoever makes the user namespaces of a record in their order finds
-//! the one around each, and can translate each id in both directions.
+//! Whether whoever makes the namespaces of a record in their order finds the
+//! one around each, and can translate each id in both directions.
 
 use alloc::vec::Vec;
 
-use super::{each, find, list_of, rising, Checked};
+use super::{each, find, groups, list_of, rising, Checked, SIGNALS};
 use crate::{
-    parts::{Extent, Kind, Namespace, UserNamespace, View, DEEPEST, INITIAL, MOST_EXTENTS},
+    parts::{
+        Extent, Kind, Life, Namespace, Numbers, Process, Thread, UserNamespace, View, DEEPEST,
+        DEEPEST_NUMBERS, FIRST_NUMBER, INITIAL, MOST_EXTENTS, MOST_NUMBERS,
+    },
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -25,7 +28,12 @@ pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.namespaces, |own| own.number)?;
     each(&record.namespaces, |own| {
         exists(record, own.owner)?;
-        is_given(record, own.inode)
+        is_given(record, own.inode)?;
+        match &own.kind {
+            Kind::Names(_) | Kind::Mounts => Ok(()),
+            Kind::Numbers(numbers) => check_numbers(record, own, numbers),
+            Kind::Groups(group) => groups::is_there(record, *group),
+        }
     })?;
     rising(&record.views, |own| own.number)?;
     each(&record.views, |own| check_view(record, own))?;
@@ -51,6 +59,8 @@ pub enum Of {
     Users,
     Names,
     Mounts,
+    Numbers,
+    Groups,
     /// Of these the next kernel has only its own.
     Others(u64),
 }
@@ -62,6 +72,8 @@ impl Of {
             Of::Users => CLONE_NEWUSER,
             Of::Names => CLONE_NEWUTS,
             Of::Mounts => CLONE_NEWNS,
+            Of::Numbers => CLONE_NEWPID,
+            Of::Groups => CLONE_NEWCGROUP,
             Of::Others(flag) => flag,
         }
     }
@@ -72,8 +84,8 @@ const FIRST: [(u64, Of); 8] = [
     (0xefff_fff8, Of::Mounts),
     (0xefff_fff9, Of::Others(CLONE_NEWNET)),
     (0xefff_fffa, Of::Others(CLONE_NEWTIME)),
-    (0xefff_fffb, Of::Others(CLONE_NEWCGROUP)),
-    (0xefff_fffc, Of::Others(CLONE_NEWPID)),
+    (0xefff_fffb, Of::Groups),
+    (0xefff_fffc, Of::Numbers),
     (0xefff_fffd, Of::Users),
     (0xefff_fffe, Of::Names),
     (0xefff_ffff, Of::Others(CLONE_NEWIPC)),
@@ -113,6 +125,8 @@ pub fn by_inode(record: &Record) -> Result<ByInode, Why> {
         let of = match own.kind {
             Kind::Names(_) => Of::Names,
             Kind::Mounts => Of::Mounts,
+            Kind::Numbers(_) => Of::Numbers,
+            Kind::Groups(_) => Of::Groups,
         };
         (own.inode, of, own.number)
     }));
@@ -130,7 +144,9 @@ fn is_given(record: &Record, inode: u64) -> Checked {
 
 fn check_view(record: &Record, own: &View) -> Checked {
     is_there(record, CLONE_NEWUTS, own.names)?;
-    is_there(record, CLONE_NEWNS, own.mounts)
+    is_there(record, CLONE_NEWNS, own.mounts)?;
+    is_there(record, CLONE_NEWPID, own.processes)?;
+    is_there(record, CLONE_NEWCGROUP, own.groups)
 }
 
 /// Whether `number` stands for a namespace of the kind that this `CLONE_NEW*`
@@ -140,9 +156,9 @@ pub fn is_there(record: &Record, kind: u64, number: u32) -> Checked {
         CLONE_NEWUSER => exists(record, number),
         CLONE_NEWUTS => is_of_kind(record, number, |own| matches!(own, Kind::Names(_))),
         CLONE_NEWNS => is_of_kind(record, number, |own| *own == Kind::Mounts),
-        CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWTIME => {
-            is_of_kind(record, number, |_| false)
-        }
+        CLONE_NEWPID => is_of_kind(record, number, |own| matches!(own, Kind::Numbers(_))),
+        CLONE_NEWCGROUP => is_of_kind(record, number, |own| matches!(own, Kind::Groups(_))),
+        CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWTIME => is_of_kind(record, number, |_| false),
         _ => Err("no such kind of namespaces"),
     }
 }
@@ -195,6 +211,167 @@ fn check_one(record: &Record, own: &UserNamespace) -> Checked {
     }
     own.users.iter().try_for_each(|map| check_map(map))?;
     own.groups.iter().try_for_each(|map| check_map(map))
+}
+
+/// The PID namespace with this `number`, unless it is the initial one.
+fn numbers_of(record: &Record, number: u32) -> Option<&Numbers> {
+    match &find(&record.namespaces, |own| own.number, number)?.kind {
+        Kind::Numbers(numbers) => Some(numbers),
+        _ => None,
+    }
+}
+
+/// Those with this `number` and around it, but for the initial one. Each number
+/// is lower than the last, so there is an end.
+fn around(record: &Record, number: u32) -> impl Iterator<Item = (u32, &Numbers)> {
+    let one = move |number| Some((number, numbers_of(record, number)?));
+    core::iter::successors(one(number), move |(_, own)| one(own.parent))
+}
+
+fn is_within(record: &Record, number: u32, other: u32) -> bool {
+    other == INITIAL || around(record, number).any(|(own, _)| own == other)
+}
+
+/// Whether the user namespace `number` is `other` or below it.
+fn is_user_within(record: &Record, mut number: u32, other: u32) -> bool {
+    while number > other {
+        number = get(record, number).map_or(INITIAL, |own| own.parent);
+    }
+    number == other
+}
+
+/// What can be said of a PID namespace without its processes.
+fn check_numbers(record: &Record, own: &Namespace, numbers: &Numbers) -> Checked {
+    if numbers.parent >= own.number {
+        return Err("one before its parent");
+    }
+    is_there(record, CLONE_NEWPID, numbers.parent)?;
+    if around(record, own.number).count() > DEEPEST_NUMBERS {
+        return Err("one that is too deep");
+    }
+    let outer = find(&record.namespaces, |at| at.number, numbers.parent);
+    let owner = outer.map_or(INITIAL, |outer| outer.owner);
+    if !is_user_within(record, own.owner, owner) {
+        return Err("one of a user namespace that its parent is not of");
+    }
+    // A program may have said that the last one was the highest that there is.
+    if !(1..=MOST_NUMBERS + 1).contains(&numbers.next) || numbers.reboot > SIGNALS {
+        return Err("no such number or signal");
+    }
+    let all = &numbers.all;
+    let is_number = |number: &i32| (1..MOST_NUMBERS).contains(number);
+    if !all.iter().flatten().all(is_number) || !all.is_sorted_by(|[one, _], [next, _]| one < next) {
+        return Err("ids or numbers that there are not");
+    }
+    if let Some(outer) = numbers_of(record, numbers.parent) {
+        let has = |id: &i32| outer.all.binary_search_by_key(id, |[own, _]| *own).is_ok();
+        if !all.iter().all(|[id, _]| has(id)) {
+            return Err("somebody whom its parent does not know");
+        }
+    }
+    let mut sorted = list_of(all.len()).map_err(|_| "more numbers than there is memory for")?;
+    sorted.extend(all.iter().map(|[_, number]| *number));
+    sort_by_key(&mut sorted, |number| *number);
+    if !sorted.is_sorted_by(|one, next| one < next) {
+        return Err("a number that is there twice");
+    }
+    let has_first = sorted.first() == Some(&FIRST_NUMBER);
+    match (numbers.has_started, numbers.is_closed) {
+        (false, true) => Err("one that ended before it started"),
+        (false, false) if !all.is_empty() => Err("somebody before the first process"),
+        (true, false) if !has_first => Err("no first process"),
+        _ => Ok(()),
+    }
+}
+
+/// Whether each PID namespace has the numbers of those that are in it, and no
+/// others.
+pub fn check_members(record: &Record) -> Result<(), Error> {
+    each(&record.processes, |process| check_process(record, process))?;
+    let wrong = |why: Why| why.of(Namespace::NAME);
+    let depth = |process: &Process| around(record, process.namespace).count();
+    let of_threads = record.threads.iter().filter_map(|thread| {
+        let process = find(&record.processes, |at| at.pid, thread.process)?;
+        Some((thread, process.namespace))
+    });
+    let processes = record.processes.iter();
+    let of_processes = processes.map(|own| 3 * depth(own)).sum::<usize>();
+    let depths = of_threads
+        .clone()
+        .map(|(_, number)| around(record, number).count());
+    let mut used = list_of(of_processes + depths.sum::<usize>()).map_err(wrong)?;
+    for process in &record.processes {
+        let Process {
+            pid,
+            group,
+            session,
+            ..
+        } = *process;
+        for (number, _) in around(record, process.namespace) {
+            used.extend([pid, group, session].map(|id| (number, id)));
+        }
+    }
+    for (thread, namespace) in of_threads.clone() {
+        let own = numbers_of(record, namespace);
+        if own.is_some_and(|own| !has_number(own, thread.tid)) {
+            return Err(Why::Value("one without a number").of(Thread::NAME));
+        }
+        let all = around(record, namespace);
+        used.extend(all.map(|(number, _)| (number, thread.tid)));
+    }
+    sort_by_key(&mut used, |one| *one);
+    each(&record.namespaces, |own| {
+        let Kind::Numbers(numbers) = &own.kind else {
+            return Ok(());
+        };
+        let is_used = |id: i32| used.binary_search(&(own.number, id)).is_ok();
+        match numbers.all.iter().all(|[id, _]| is_used(*id)) {
+            true => Ok(()),
+            false => Err("a number of nobody"),
+        }
+    })?;
+    each(&record.threads, |thread| {
+        let process = find(&record.processes, |at| at.pid, thread.process);
+        let view = find(&record.views, |at| at.number, thread.view);
+        match process.zip(view) {
+            Some((process, view)) if !is_within(record, view.processes, process.namespace) => {
+                Err("one whose children go around it")
+            }
+            _ => Ok(()),
+        }
+    })?;
+    each(&record.gone, |gone| {
+        is_there(record, CLONE_NEWPID, gone.namespace)?;
+        let Some(ended) = &gone.process else {
+            return Ok(());
+        };
+        let depth = around(record, gone.namespace).count();
+        match ended.numbers.len() == depth && ended.numbers.iter().all(|&own| own > 0) {
+            true => Ok(()),
+            false => Err("another number than it had"),
+        }
+    })
+}
+
+fn has_number(own: &Numbers, id: i32) -> bool {
+    own.all.binary_search_by_key(&id, |[own, _]| *own).is_ok()
+}
+
+fn check_process(record: &Record, process: &Process) -> Checked {
+    is_there(record, CLONE_NEWPID, process.namespace)?;
+    let Some(own) = numbers_of(record, process.namespace) else {
+        return Ok(());
+    };
+    if !has_number(own, process.pid) {
+        return Err("one without a number");
+    }
+    let has_ended = matches!(process.life, Life::Ended(_));
+    // Those around it end with it.
+    let is_over = around(record, process.namespace).any(|(_, own)| own.is_closed);
+    match is_over && !has_ended {
+        true => Err("one that outlives its namespace"),
+        false => Ok(()),
+    }
 }
 
 fn check_map(map: &[Extent]) -> Checked {

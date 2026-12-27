@@ -1148,8 +1148,10 @@ fn add_pidfds(record: &mut Record) {
         Gone {
             serial: first + 3,
             control_group: ROOT,
+            namespace: INITIAL,
             process: Some(Ended {
                 pid: 20099,
+                numbers: Vec::new(),
                 status,
                 dump,
             }),
@@ -1157,6 +1159,7 @@ fn add_pidfds(record: &mut Record) {
         Gone {
             serial: first + 4,
             control_group: ROOT,
+            namespace: INITIAL,
             process: None,
         },
     ];
@@ -1361,6 +1364,8 @@ fn add_namespaces(record: &mut Record) {
         number: record.views[0].number + 1,
         names: 1,
         mounts: 2,
+        processes: INITIAL,
+        groups: INITIAL,
     });
     add_tree(record, 2);
     add_tree(record, 3);
@@ -1576,8 +1581,10 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
             record.gone.push(Gone {
                 serial: 1,
                 control_group: ROOT,
+                namespace: INITIAL,
                 process: Some(Ended {
                     pid: 7,
+                    numbers: Vec::new(),
                     status: 0x7e,
                     dump: None,
                 }),

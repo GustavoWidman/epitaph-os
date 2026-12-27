@@ -477,8 +477,10 @@ fn leave_written(
     if let Some(OfGroup { peak, trigger }) = left.of_group {
         let opening = GroupOpening {
             file,
+            namespace: parts::INITIAL,
             peak,
             trigger,
+            takes_none: false,
         };
         push(&mut record.group_openings, opening)?;
     }

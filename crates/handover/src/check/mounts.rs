@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::iter;
 
 use super::{
-    each, find, list_of,
+    each, find, groups, list_of,
     namespaces::{self, ByInode, Of},
     overlay::is_overlay,
     rising, Checked,
@@ -12,8 +12,9 @@ use super::{
 use crate::{
     order::sort_by_key,
     parts::{
-        Kind, Made, Mount, MountedFilesystem, NamedFile, NamespaceFile, NextNumbers, Place,
-        VariableFile, CONTROL_GROUPS, INITIAL, NAMESPACES, VARIABLES,
+        Group, KernelFilesystem, Kind, Made, Mount, MountedFilesystem, NamedFile, NamespaceFile,
+        NextNumbers, Place, Shows, VariableFile, CONTROL_GROUPS, INITIAL, NAMESPACES, PROCESSES,
+        VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -34,7 +35,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.kernel_filesystems, |at| {
         match is_disk_or_memory(record, at.number) {
             true => Err("the number of another filesystem"),
-            false => Ok(()),
+            false => check_shown(record, at),
         }
     })?;
     each(&record.variable_files, |file| check_variable(record, file))?;
@@ -62,6 +63,20 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(record.next_numbers.as_slice(), |next| {
         check_next(record, next)
     })
+}
+
+fn check_shown(record: &Record, at: &KernelFilesystem) -> Checked {
+    match at.shows {
+        Shows::All => Ok(()),
+        Shows::Processes(number) if at.kind.0 == PROCESSES && number != INITIAL => {
+            let is_right = |own: &Kind| matches!(own, Kind::Numbers(_));
+            namespaces::is_of_kind(record, number, is_right)
+        }
+        Shows::Groups(group) if at.kind.0 == CONTROL_GROUPS && group != Group::ROOT => {
+            groups::is_there(record, group)
+        }
+        _ => Err("one that shows what others of its kind do not"),
+    }
 }
 
 fn check_variable(record: &Record, file: &VariableFile) -> Checked {

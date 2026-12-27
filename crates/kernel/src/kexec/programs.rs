@@ -119,6 +119,8 @@ const COSTS: Costs = Costs {
     // They are in one block, which may be twice as long.
     extent: 24,
     namespace: 512,
+    // It is in two trees, whose nodes may be half empty.
+    number: 96,
     view: 256,
     signal: 256,
     run: 2 * size_of::<Run>() as u64,
