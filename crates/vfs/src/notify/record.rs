@@ -1,7 +1,12 @@
 //! What an instance of `inotify` watches and heard, on its way to another
 //! kernel.
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{ops::Bound, result::Result, sync::atomic::Ordering};
 
 use abi::WatchMask;
@@ -25,10 +30,47 @@ pub type FileOf<'a> = dyn FnMut(u32, u64) -> Result<Watched, Why> + 'a;
 const AT_ONCE: usize = 16;
 
 impl Instance {
+    /// Calls `visit` for each filesystem that it watches files of, once for all
+    /// watches in a row that are on the same one. Leaves out one that is gone.
+    /// Ends with the first error.
+    pub fn visit_filesystems<E>(
+        &self,
+        mut visit: impl FnMut(&Arc<dyn FileSystem>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut last = Bound::Unbounded;
+        let mut known = None;
+        loop {
+            let mut seen = 0;
+            let other = with(|registry, _| {
+                let state = self.queue.state.lock();
+                let rest = state.watches.range((last, Bound::Unbounded));
+                for (&wd, &identity) in rest.take(AT_ONCE) {
+                    seen += 1;
+                    last = Bound::Excluded(wd);
+                    let filesystem = &registry.mark(identity, &self.queue).filesystem;
+                    let is_same = |known| Weak::ptr_eq(known, filesystem);
+                    if !known.as_ref().is_some_and(is_same) {
+                        return Some(filesystem.clone());
+                    }
+                }
+                None
+            });
+            if let Some(filesystem) = &other {
+                if let Some(filesystem) = filesystem.upgrade() {
+                    visit(&filesystem)?;
+                }
+                known = other;
+            } else if seen < AT_ONCE {
+                return Ok(());
+            }
+            pause();
+        }
+    }
+
     /// Calls `visit` for each file that it watches, with its filesystem, in the
     /// order of the watches. Leaves out one whose filesystem is gone, which is
     /// about to end. Ends with the first error.
-    pub fn visit<E>(
+    fn visit<E>(
         &self,
         mut visit: impl FnMut(i32, WatchMask, &Arc<dyn FileSystem>, &Arc<dyn Inode>) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -39,8 +81,7 @@ impl Instance {
                 let state = self.queue.state.lock();
                 let rest = state.watches.range((last, Bound::Unbounded));
                 for (place, (&wd, &identity)) in some.iter_mut().zip(rest) {
-                    let index = registry.index(identity, &self.queue);
-                    let mark = &registry.marks[&identity][index];
+                    let mark = registry.mark(identity, &self.queue);
                     let filesystem = mark.filesystem.clone();
                     *place = Some((wd, mark.mask, filesystem, mark.inode.clone()));
                 }
