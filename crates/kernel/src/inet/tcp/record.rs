@@ -363,47 +363,50 @@ impl TcpSocket {
 }
 
 /// Adds the connections that consist of `parts` to `record`, with their bytes.
-/// The next kernel has to be able to make one of that, so this one does so
-/// first.
 ///
 /// A connection is large and the stack is not, so they are in a list, and each
 /// step has one for itself alone.
 fn leave(mut parts: Vec<(Parts, Around)>, record: &mut Record) -> Result<(), Errno> {
-    let errno = |why| match why {
+    let connections = &mut record.tcp_connections;
+    while let Some(queues) = connection::recorded(&mut parts, connections).map_err(errno_of)? {
+        let left = connections.last().ok_or(Errno::EINVAL)?;
+        let holder = handover::parts::Holder::connection(left.socket);
+        let mut writer = Writer::new(&mut record.waiting, holder);
+        for piece in queues.pieces() {
+            writer.add(piece.as_slice()).map_err(errno_of)?;
+            reschedule_if_needed();
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless the next kernel can make each connection in `record`, which has
+/// all of its sockets, by making it here as that one will. Whoever calls this
+/// has little on the stack, as a connection is large.
+#[inline(never)]
+pub fn check(record: &Record) -> Result<(), Errno> {
+    for left in &record.tcp_connections {
+        made_again(left, record).map(drop).map_err(errno_of)?;
+        reschedule_if_needed();
+    }
+    Ok(())
+}
+
+fn errno_of(why: Why) -> Errno {
+    match why {
         Why::NoMemory => Errno::ENOMEM,
         why => refused(&handover::Error {
             part: "a TCP connection",
             why,
         }),
-    };
-    let connections = &mut record.tcp_connections;
-    while let Some(queues) = connection::recorded(&mut parts, connections).map_err(errno)? {
-        let left = connections.last().ok_or(Errno::EINVAL)?;
-        let holder = handover::parts::Holder::connection(left.socket);
-        let mut writer = Writer::new(&mut record.waiting, holder);
-        for piece in queues.pieces() {
-            writer.add(piece.as_slice()).map_err(errno)?;
-            reschedule_if_needed();
-        }
-        can_be_made(left, queues).map_err(errno)?;
     }
-    Ok(())
-}
-
-#[inline(never)]
-fn can_be_made(left: &TcpConnection, queues: Queues) -> Result<(), Why> {
-    again(left, queues).map(drop)
 }
 
 /// The connection `left`, with the bytes in `record`.
 #[inline(never)]
 fn made_again(left: &TcpConnection, record: &Record) -> Result<Connection, Why> {
     let mut bytes = record.waiting_in(&handover::parts::Holder::connection(left.socket));
-    again(left, Queues::arrived(left, &mut bytes)?)
-}
-
-fn again(left: &TcpConnection, queues: Queues) -> Result<Connection, Why> {
-    let parts = connection::parts_again(left, queues)?;
+    let parts = connection::parts_again(left, Queues::arrived(left, &mut bytes)?)?;
     Connection::from_parts(parts).map_err(|wrong| Why::Value(wrong.0))
 }
 
