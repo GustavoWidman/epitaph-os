@@ -35,7 +35,7 @@ use crate::{
     },
     inotify::Inotify,
     kexec::{
-        memory::{bytes_of, list_of, push},
+        memory::{bytes_of, list_of, make_room, push},
         programs::refused,
     },
     locks,
@@ -145,6 +145,24 @@ impl Behind {
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
+    }
+
+    /// Those that a pidfd among `files` names, or a message in a socket.
+    pub fn named(&self, files: &Shared<OpenFile>) -> Result<Vec<Target>, Errno> {
+        let mut all = Vec::new();
+        for (_, file) in files.all() {
+            if let Some(pidfd) = file.ops_as::<PidFd>() {
+                push(&mut all, pidfd.target().clone())?;
+            }
+        }
+        let sockets = self.unix.all().map(|(_, socket)| socket);
+        let mut senders = unix::record::senders(sockets)?;
+        for (_, socket) in self.netlink_sockets.all() {
+            socket.senders(&mut senders)?;
+        }
+        make_room(&mut all, senders.len())?;
+        all.extend(senders.into_iter().map(Target::from));
+        Ok(all)
     }
 
     /// Adds all to `record`, which `files` lead to.
@@ -298,6 +316,8 @@ pub struct Numbers<'a> {
     pub credentials: &'a Shared<Cred>,
     pub processes: &'a [Arc<Process>],
     pub views: &'a Views,
+    /// Whom files name by a serial number.
+    pub named: &'a [Target],
 }
 
 impl Numbers<'_> {
@@ -311,16 +331,8 @@ impl Numbers<'_> {
     ) -> Result<(), Errno> {
         let behind = self.behind;
         behind.add(self.files, self.credentials, self.processes, places, record)?;
-        let pidfds = self.files.all();
-        let pidfds = pidfds.filter_map(|(_, file)| file.ops_as::<PidFd>());
-        let pidfds = pidfds.map(|pidfd| pidfd.target().clone());
-        let sockets = self.behind.unix.all().map(|(_, socket)| socket);
-        let mut senders = unix::record::senders(sockets)?;
-        for (_, socket) in self.behind.netlink_sockets.all() {
-            socket.senders(&mut senders)?;
-        }
-        let senders = senders.into_iter().map(Target::from);
-        record.gone = pidfd::record::gone(pidfds.chain(senders))?;
+        let number_of = |pids: &_| self.views.number_of_pids(pids);
+        record.gone = pidfd::record::gone(self.named, number_of)?;
         for (number, file) in self.files.all() {
             let recorded = self.recorded(file, number, places, users, record)?;
             push(&mut record.files, recorded)?;

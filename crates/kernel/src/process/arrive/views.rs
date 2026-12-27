@@ -46,18 +46,19 @@ impl Views {
                 number: _,
                 names,
                 mounts,
-                // Of these there are only the first ones.
-                processes: _,
+                processes,
+                // Of these there is only the first one.
                 groups: _,
             } = left;
             let mut view = (*first).clone();
-            for number in [names, mounts] {
+            for number in [names, mounts, processes] {
                 if *number == INITIAL {
                     continue;
                 }
                 match namespaces.get(*number)? {
                     Namespace::Uts(uts) => view.uts = uts,
                     Namespace::Mount(mounts) => view.mounts = mounts,
+                    Namespace::Pid(pids) => view.pids = pids,
                     _ => return Err(Why::Value("a namespace that no thread has")),
                 }
             }
@@ -98,6 +99,7 @@ fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
     Ok(match &left.kind {
         Kind::Names(_) => Namespace::Uts(among.names(left.number)?),
         Kind::Mounts => Namespace::Mount(among.with_number(left.number)?),
-        Kind::Numbers(_) | Kind::Groups(_) => return Err(Why::Value(places::NOT_MADE)),
+        Kind::Numbers(_) => Namespace::Pid(among.pids(left.number)?),
+        Kind::Groups(_) => return Err(Why::Value(places::NOT_MADE)),
     })
 }

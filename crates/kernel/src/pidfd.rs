@@ -12,7 +12,7 @@ use vfs::{AnonymousInode, Dev, FileOps, Handle, OpenFile, PollEvents, PollHead};
 
 use crate::{
     cgroup,
-    namespace::PidNs,
+    namespace::{Identity, PidNs},
     poll::Head,
     process::{self, coredump::Told, current, ExitStatus, Life, Pid, Process, ThreadEnd},
     sched::Task,
@@ -52,6 +52,8 @@ pub struct Gone {
     serial: u64,
     /// The control group that it was in last.
     group: cgroup::Id,
+    /// The PID namespace that it was in.
+    pids: PidNs,
     /// None for a thread.
     process: Option<End>,
     /// Nothing comes there any more.
@@ -60,8 +62,8 @@ pub struct Gone {
 
 /// How a process that is gone ended.
 struct End {
-    /// The id that it had, which another may have.
-    pid: Pid,
+    /// Who it was. Another may have its numbers.
+    identity: Identity,
     status: ExitStatus,
     dump: Told,
 }
@@ -78,11 +80,10 @@ impl Known {
     pub fn shown(&self, reader: &PidNs) -> Pid {
         match self {
             Known::Process(process) => process.identity().shown(reader),
-            // It was in no other namespace than the first.
-            Known::Gone(gone) => match &gone.process {
-                Some(end) if reader.is_initial() => end.pid,
-                _ => 0,
-            },
+            Known::Gone(gone) => {
+                let end = gone.process.as_ref();
+                end.map_or(0, |end| end.identity.shown(reader))
+            }
         }
     }
 }
@@ -111,8 +112,7 @@ impl Target {
     pub fn pid_ns(&self) -> &PidNs {
         match self {
             Target::Process(process) | Target::Thread(process, _) => process.pid_ns(),
-            // A namespace of its own went with it, and was within this one.
-            Target::Gone(_) => &PidNs::INITIAL,
+            Target::Gone(gone) => &gone.pids,
         }
     }
 

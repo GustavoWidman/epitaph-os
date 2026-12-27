@@ -51,7 +51,7 @@ use crate::{
     },
     log,
     mm::asked,
-    namespace::{CgroupNs, First, Namespace, Net, UtsNs},
+    namespace::{CgroupNs, First, Namespace, Net, PidNs, UtsNs},
     process::arrive,
     procfs::ProcFs,
     sysfs::SysFs,
@@ -107,9 +107,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     if any.is::<Ext4Fs>() || filesystem.name() == vfat::NAME {
         return Ok(Way::Disk);
     }
-    let why_not = if let Some(proc) = any.downcast_ref::<ProcFs>() {
-        (!proc.is_of_host()).then_some("a procfs of another pid namespace")
-    } else if let Some(sys) = any.downcast_ref::<SysFs>() {
+    let why_not = if let Some(sys) = any.downcast_ref::<SysFs>() {
         (!sys.is_of_host()).then_some("a sysfs of another network namespace")
     } else if let Some(autofs) = any.downcast_ref::<Autofs>() {
         autofs.why_not_left()
@@ -117,7 +115,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         match filesystem.name() {
             // There are no files in the last unless something in the way is
             // mounted.
-            NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" => None,
+            NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" | "proc" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
             "mqueue" => mqueue::why_not_left(&**filesystem),
@@ -141,6 +139,8 @@ pub struct Filesystems {
     made_at: ByDevice,
     /// Those of `made` that have the names of terminals.
     terminals: Vec<Devpts>,
+    /// Those of `made` that show the processes of a nested namespace.
+    processes: Vec<(u32, PidNs)>,
     /// Those of `made` that have layers.
     overlays: Vec<(u32, Arc<Overlay>)>,
     /// The numbers rise, those of disks come first.
@@ -188,6 +188,7 @@ impl Filesystems {
             made: Vec::new(),
             made_at: ByDevice::default(),
             terminals: Vec::new(),
+            processes: Vec::new(),
             overlays: Vec::new(),
             last: parts.last().map_or(0, |last| last.number),
         };
@@ -262,6 +263,7 @@ impl Filesystems {
             kind: bytes_of(filesystem.name().as_bytes())?,
             device: filesystem.dev().encode(),
             options: bytes_of(options.as_bytes())?,
+            // `leave` finds out which processes.
             shows: Shows::All,
         };
         for place in self.made_at.at(part.device) {
@@ -278,6 +280,11 @@ impl Filesystems {
         if let Some(terminals) = any.downcast_ref::<DevPts>() {
             push(&mut self.terminals, terminals.recorded(self.last))?;
         }
+        if let Some(proc) = any.downcast_ref::<ProcFs>() {
+            if !proc.namespace().is_initial() {
+                push(&mut self.processes, (self.last, proc.namespace().clone()))?;
+            }
+        }
         Ok(self.last)
     }
 
@@ -293,6 +300,17 @@ impl Filesystems {
     ) -> Result<(), Errno> {
         record.kernel_filesystems = self.made;
         record.devpts = self.terminals;
+        for (number, own) in &self.processes {
+            let mut all = record.namespaces.iter();
+            let namespace = all.find(|left| left.inode == own.inode());
+            let namespace = namespace.ok_or_else(|| {
+                refused(&"a procfs of a PID namespace that nothing else leads to")
+            })?;
+            let all = &mut record.kernel_filesystems;
+            if let Ok(at) = all.binary_search_by_key(number, |at| at.number) {
+                all[at].shows = Shows::Processes(namespace.number);
+            }
+        }
         let variables = record.kernel_filesystems.iter();
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
@@ -410,6 +428,8 @@ pub struct Arrived {
     first: First,
     /// The others of UTS, by their numbers.
     names: Vec<(u32, Arc<UtsNs>)>,
+    /// The same of processes.
+    pids: Vec<(u32, PidNs)>,
     /// Those whose files mounts show, by their inodes, until the mounts are
     /// there.
     shown: BTreeMap<u64, Shown>,
@@ -453,17 +473,38 @@ impl Arrived {
         Ok(self.names[at].1.clone())
     }
 
-    /// Makes the namespaces of UTS in `record`.
-    fn make_names(&mut self, record: &Record) -> Result<(), Why> {
+    /// The PID namespace with this number in the record.
+    pub fn pids(&self, number: u32) -> Result<PidNs, Why> {
+        if number == INITIAL {
+            return Ok(PidNs::INITIAL);
+        }
+        let at = self.pids.binary_search_by_key(&number, |(own, _)| *own);
+        let at = at.map_err(|_| Why::Value("no such PID namespace"))?;
+        Ok(self.pids[at].1.clone())
+    }
+
+    /// Makes the namespaces in `record` that are not of mounts.
+    fn make_namespaces(&mut self, record: &Record) -> Result<(), Why> {
         for left in &record.namespaces {
-            let names = match &left.kind {
-                Kind::Names(names) => names,
-                Kind::Mounts => continue,
-                Kind::Numbers(_) | Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
+            let owner = || self.users.get(left.owner);
+            let made = match &left.kind {
+                Kind::Names(names) => {
+                    let own = UtsNs::arrived(left, names, owner()?);
+                    let own = own.map_err(|_| Why::Value("a name that is too long"))?;
+                    push(&mut self.names, (left.number, own))
+                }
+                // Those of mounts are made with these.
+                Kind::Mounts => Ok(()),
+                Kind::Numbers(numbers) => {
+                    // That comes before it.
+                    let parent = self.pids(numbers.parent)?;
+                    let own = PidNs::arrived(left, numbers, parent, owner()?);
+                    let own = own.ok_or(Why::Value("a number that is there twice"))?;
+                    push(&mut self.pids, (left.number, own))
+                }
+                Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
             };
-            let own = UtsNs::arrived(left, names, self.users.get(left.owner)?);
-            let own = own.map_err(|_| Why::Value("a name that is too long"))?;
-            push(&mut self.names, (left.number, own)).map_err(|_| Why::NoMemory)?;
+            made.map_err(|_| Why::NoMemory)?;
         }
         Ok(())
     }
@@ -484,7 +525,8 @@ impl Arrived {
             let own = match left.kind {
                 Kind::Mounts => Shown::Mounts(left.number),
                 Kind::Names(_) => Shown::Other(Namespace::Uts(self.names(left.number)?)),
-                Kind::Numbers(_) | Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
+                Kind::Numbers(_) => Shown::Other(Namespace::Pid(self.pids(left.number)?)),
+                Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
             };
             shown.insert(left.inode, own);
         }
@@ -500,8 +542,8 @@ impl Arrived {
     /// Makes the mounts of `record`, if it has any, and what the kernel makes
     /// itself for them. Those are not in the record any more then.
     pub fn mount(&mut self, record: &mut Record) -> Result<(), Error> {
-        let named = self.make_names(record);
-        let found = named.and_then(|()| self.find_shown(record));
+        let made = self.make_namespaces(record);
+        let found = made.and_then(|()| self.find_shown(record));
         found.map_err(|why| Error {
             part: parts::Namespace::NAME,
             why,
@@ -515,7 +557,13 @@ impl Arrived {
             why,
         })?;
         for part in kinds.iter().filter(|part| part.kind.0 != OVERLAY) {
-            let made = make(part, record, &mut self.terminals).map_err(|why| Error {
+            let shown = match part.shows {
+                Shows::All => Ok(PidNs::INITIAL),
+                Shows::Processes(number) => self.pids(number),
+                Shows::Groups(_) => Err(Why::Value(NOT_MADE)),
+            };
+            let made = shown.and_then(|shown| make(part, record, shown, &mut self.terminals));
+            let made = made.map_err(|why| Error {
                 part: "kernel filesystem",
                 why,
             })?;
@@ -659,10 +707,11 @@ impl Files for Arrived {
 
 /// The filesystem `part` of `record` as the last kernel had it. Those of its
 /// files that are `terminals` are there with it, as something may be mounted on
-/// one.
+/// one. If it is a procfs, it shows the processes of `shown`.
 fn make(
     part: &KernelFilesystem,
     record: &Record,
+    shown: PidNs,
     terminals: &mut BTreeMap<u32, Arc<Terminal>>,
 ) -> Result<Arc<dyn FileSystem>, Why> {
     let KernelFilesystem {
@@ -670,16 +719,14 @@ fn make(
         kind,
         device,
         options,
-        shows,
+        // The caller has looked.
+        shows: _,
     } = part;
-    if *shows != Shows::All {
-        return Err(Why::Value(NOT_MADE));
-    }
     let (dev, options) = (Dev::decode(*device), &options.0[..]);
     let kind = str::from_utf8(&kind.0).unwrap_or_default();
     let made: Result<Arc<dyn FileSystem>, Errno> = match kind {
         NOTHING => Ok(nothing()),
-        "proc" => ProcFs::arrived(options, dev).map(|made| made as _),
+        "proc" => ProcFs::arrived(shown, options, dev).map(|made| made as _),
         "sysfs" => Ok(SysFs::new(&Net::INITIAL)),
         "devpts" => {
             let mut all = record.devpts.iter();

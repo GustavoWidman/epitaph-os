@@ -21,7 +21,7 @@ use crate::{
     arch::{TrapFrame, UserFrame as _},
     exec::HOST_PERSONALITY,
     kexec::memory::scarce,
-    namespace::{self, PidNs},
+    namespace::PidNs,
     process::{
         current,
         rest::{self, Freeze, GoesOn},
@@ -361,7 +361,7 @@ fn one_that_others_hold() -> TestResult {
     }
     for by in [By::Parent, By::Tracer, By::Itself] {
         with(1, |programs| {
-            let pids = PidNs::INITIAL.nest(&Cred::root(), namespace::next_inode());
+            let pids = PidNs::INITIAL.nest(&Cred::root());
             let pids = pids.map_err(|_| "no pid namespace")?;
             let first = Lone::in_pids(&pids, || {})?;
             pids.set_reaper(&first.process);

@@ -15,7 +15,7 @@ use crate::{
     cgroup::memory::Preference,
     exec::HOST_PERSONALITY,
     mm::PAGE_SIZE,
-    namespace::Identity,
+    namespace::PidNs,
     process::{
         coredump::Told, cputime::Account, cred::Login, limits::RLIMIT_CPU, timers::Timers,
         trace::access::Exception, usage::Usage, Birth, Controls, Counted, ExitStatus, Group, Life,
@@ -25,10 +25,12 @@ use crate::{
     time::Instant,
 };
 
-/// The process `left` with `cred`, whose threads used what is in `used`. Its
-/// relatives, its timers and its terminal have functions of their own.
+/// The process `left` in `pids` with `cred`, whose threads used what is in
+/// `used`. Its relatives, its timers and its terminal have functions of their
+/// own.
 pub fn made(
     left: &parts::Process,
+    pids: &PidNs,
     used: &Usage,
     cred: &Arc<Cred>,
     signal_handlers: Arc<SignalHandlers>,
@@ -63,9 +65,8 @@ pub fn made(
         first,
         serial,
         dump,
-        // There is only the first one, or it would not have got here.
-        namespace: _,
         // The caller sees to them.
+        namespace: _,
         parent: _,
         place: _,
         mother: _,
@@ -105,7 +106,7 @@ pub fn made(
                 ..usage(used)
             }
         });
-    let mut process = Process::new(Identity::of_host(*pid), birth);
+    let mut process = Process::new(pids.identity(*pid), birth);
     let made = Arc::get_mut(&mut process).expect("nobody else knows of it");
     made.started = Instant::from_nanos(*started);
     made.execs = AtomicU64::new(*programs_run);

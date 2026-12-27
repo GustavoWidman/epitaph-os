@@ -99,10 +99,10 @@ impl View {
     }
 
     /// One with a device number that it had under another kernel.
-    pub fn arrived(options: &[u8], dev: Dev) -> Result<View> {
+    pub fn arrived(namespace: PidNs, options: &[u8], dev: Dev) -> Result<View> {
         let options = DEFAULT.with(options, &Cred::root())?;
         Ok(View {
-            namespace: PidNs::INITIAL,
+            namespace,
             dev,
             options: IrqSpinLock::new(options),
         })

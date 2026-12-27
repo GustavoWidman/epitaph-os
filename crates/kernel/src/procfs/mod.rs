@@ -74,15 +74,15 @@ impl ProcFs {
         Ok(Arc::new(ProcFs { view }))
     }
 
-    /// One of the first namespace, as it was under another kernel.
-    pub fn arrived(options: &[u8], dev: Dev) -> Result<Arc<ProcFs>> {
-        let view = Arc::new(View::arrived(options, dev)?);
+    /// One of `namespace`, as it was under another kernel.
+    pub fn arrived(namespace: PidNs, options: &[u8], dev: Dev) -> Result<Arc<ProcFs>> {
+        let view = Arc::new(View::arrived(namespace, options, dev)?);
         Ok(Arc::new(ProcFs { view }))
     }
 
-    /// Whether it shows the first namespace.
-    pub fn is_of_host(&self) -> bool {
-        self.view.namespace == PidNs::INITIAL
+    /// The one whose processes it shows.
+    pub fn namespace(&self) -> &PidNs {
+        &self.view.namespace
     }
 }
 
