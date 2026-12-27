@@ -199,6 +199,9 @@ def effects(text, native=None):
                 age and kind in ("ArithmCmd", "ArithmExp", "BinaryArithm", "UnaryArithm")):
             state.unknown_read = state.unknown_write = state.ambient = "shell construct " + kind
         for key, value in node.items():
+            # Most nodes only say where something is in the text.
+            if key in ("Pos", "End") or not isinstance(value, (dict, list)):
+                continue
             after_command = (kind == "BinaryCmd" and key == "Y" and node["Op"] in ("&&", "||")
                              or kind == "IfClause" and key == "Then"
                              or kind == "ForClause" and key == "Do"
