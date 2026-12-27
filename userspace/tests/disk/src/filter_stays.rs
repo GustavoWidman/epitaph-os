@@ -11,7 +11,7 @@
 
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
@@ -21,15 +21,17 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::get_opt;
 use cases::netlink::{self, dump, Request, NLM_F_CREATE, NLM_F_DUMP};
-use cases::networks::{eventually, nest, with, Machine};
+use cases::networks::{eventually, eventually_or, nest, with, Machine};
 use cases::nftables::{
     self, generation, packets_in, Batch, ACCEPT, INET, INPUT, NETLINK_NETFILTER, NEW_ELEMENT,
     NEW_RULE, NEW_TABLE, SUBSYSTEM,
 };
+use cases::sys::Pid;
+use disk::ends;
 use disk::next::{self, say, Next, INIT};
 use disk::paths::settle;
 use disk::stay::{make, mount, BIND};
-use disk::together::{around, Words, Worker};
+use disk::together::{around, descriptor_of, Words, Worker};
 use disk::tracked::{self, Brief};
 
 /// How many kernels it goes on under before the one with the large rules.
@@ -478,12 +480,45 @@ fn open(far: &str, port: u16) -> TcpStream {
     must(TcpStream::connect(format!("{far}:{port}")), "connect")
 }
 
+/// The programs that send all the while.
+struct Talks {
+    workers: Vec<Worker>,
+    /// What each says, which process it is, and its descriptor.
+    streams: Vec<(&'static str, Pid, i32)>,
+}
+
+impl Talks {
+    fn look(&mut self, before: &tracked::Listing) {
+        for worker in &mut self.workers {
+            worker.look_or(|| state(&self.streams, before));
+        }
+    }
+}
+
+/// What both machines and the packet filter know of `streams` and those that
+/// this machine passes on, and once more after some time: whoever only waits for
+/// the end of a long timeout goes on meanwhile.
+fn state(streams: &[(&str, Pid, i32)], before: &tracked::Listing) -> String {
+    const LATER: Duration = Duration::from_secs(15);
+    let ends = streams
+        .iter()
+        .map(|&(name, pid, fd)| (name, descriptor_of(pid, fd).into()));
+    let ends: Vec<(&str, TcpStream)> = ends.collect();
+    let look = || {
+        let rows = ends::FILES.map(|file| must(std::fs::read_to_string(file), file));
+        connections().state(before) + &ends::state(&ends, &rows)
+    };
+    let first = look();
+    sleep(LATER);
+    format!("{first}\n{LATER:?} later:{}", look())
+}
+
 /// Connections with the other machine, over which programs send all the while.
 /// By each family there are one that this machine opened, one that the other did,
 /// and one of each kind that a rule leads elsewhere. The other machine has one
 /// more to itself, which this one passes on with its own address. From then on
 /// no rule lets in what opens one.
-fn connect(words: &mut Words) -> Vec<Worker> {
+fn connect(words: &mut Words) -> Talks {
     let listener = must(TcpListener::bind((Ipv6Addr::UNSPECIFIED, CALLED)), "listen");
     let mut streams = Vec::new();
     for (far, nowhere) in FAR.into_iter().zip(NOWHERE) {
@@ -508,17 +543,20 @@ fn connect(words: &mut Words) -> Vec<Worker> {
         run("nft", &["flush", "chain", "inet", "wire", chain], "");
     }
     let worker = |(name, stream, led): (&'static str, TcpStream, Option<SocketAddr>)| {
-        let mut round = 0;
-        Worker::new(name, words, move || {
+        let (fd, mut round) = (stream.as_raw_fd(), 0);
+        let worker = Worker::new(name, words, move || {
             round += 1;
             let bytes: Vec<u8> = (0..5000).map(|at| (at + round) as u8).collect();
             around(&stream, &bytes, name);
             if let Some(led) = led {
                 expect(original(&stream), led, "where a connection went at first");
             }
-        })
+        });
+        let of = (name, worker.pid, fd);
+        (worker, of)
     };
-    streams.into_iter().map(worker).collect()
+    let (workers, streams) = streams.into_iter().map(worker).unzip();
+    Talks { workers, streams }
 }
 
 /// The connections that this machine passes on, one by each family.
@@ -653,7 +691,7 @@ fn go_on() -> ! {
     let mut words = Words::shared();
     let mut talks = connect(&mut words);
     tracked::add(0..CONNECTIONS);
-    let count = CONNECTIONS as usize + talks.len() + PASSED_ON;
+    let count = CONNECTIONS as usize + talks.workers.len() + PASSED_ON;
     expect(
         connections().count(),
         count,
@@ -678,10 +716,11 @@ fn go_on() -> ! {
         brief.end();
         let now = connections();
         tracked.compare(&now);
-        eventually("packets over all connections", || {
-            connections().went_on_since(&now)
+        let went_on = || connections().went_on_since(&now);
+        eventually_or("packets over all connections", went_on, || {
+            state(&talks.streams, &now)
         });
-        talks.iter_mut().for_each(Worker::look);
+        talks.look(&now);
         if took > BRIEF {
             expect(
                 has_brief(&changes),
@@ -723,8 +762,8 @@ fn go_on() -> ! {
     expect(next::reboot(), Ok(0), "starting the last kernel");
     expect(list_many() == before, true, "whether many rules go on");
     tracked.compare(&connections());
-    talks.iter_mut().for_each(Worker::look);
-    talks.into_iter().for_each(Worker::end);
+    talks.look(&tracked);
+    talks.workers.into_iter().for_each(Worker::end);
     sockets.look();
     next::look_at_count(last);
     changes.worker.end();

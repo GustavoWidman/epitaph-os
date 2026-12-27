@@ -17,7 +17,7 @@ use net::wire::{icmp, protocol, tcp, tcp::Flags, udp};
 use net::{Bytes, Packet, Payload};
 
 use super::far_end::{answer_arp, answer_ndp, frame_of, write_frame, Machine, Saw};
-use super::far_end::{BEYOND, CALLED, CALLS, ECHO, HOSTS, LEADS, LED, PASSED};
+use super::far_end::{BEYOND, CALLED, CALLS, ECHO, HOSTS, LEADS, LED, PASSED, TOLD};
 
 /// What `userspace/tests/disk/src/filter_stays.rs` has of all this: where the
 /// machine is, and what is behind it, of which nothing may go to the first.
@@ -196,6 +196,7 @@ impl Flood {
             }
             protocol::UDP => match datagram.udp()?.0.dst_port {
                 HEARD => self.heard += 1,
+                TOLD => return self.connections.receive(frame),
                 port => self.wrong(format!("the machine sends to port {port}")),
             },
             protocol::ICMP if upper.first() == Some(&icmp::v4::DEST_UNREACHABLE) => {

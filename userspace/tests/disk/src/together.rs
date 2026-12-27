@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -158,6 +159,16 @@ impl Waiter {
         let name = format!("how the one with {} ended", self.name);
         expect(sys::wait(self.pid), 0, &name);
     }
+}
+
+/// The descriptor `fd` of the process `pid`, for whoever looks at what that one
+/// waits for.
+pub fn descriptor_of(pid: Pid, fd: i32) -> OwnedFd {
+    let pidfd = must(pidfd_open(pid, 0), "pidfd_open");
+    let theirs = call(Sys::pidfd_getfd, [pidfd as u64, fd as u64, 0]);
+    close(pidfd);
+    // SAFETY: it is new, and nobody else has it.
+    unsafe { OwnedFd::from_raw_fd(must(theirs, "pidfd_getfd") as i32) }
 }
 
 /// One that does something over and over, and counts how often it did.
