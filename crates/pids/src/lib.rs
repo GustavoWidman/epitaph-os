@@ -46,6 +46,16 @@ pub struct Numbers {
     closed: bool,
 }
 
+/// What a table has besides its numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    /// From where it looks for a free number.
+    pub next: Pid,
+    /// Whether the first process has come to be.
+    pub started: bool,
+    pub closed: bool,
+}
+
 /// What the namespace calls an id, and how many hold that.
 #[derive(Debug)]
 struct Name {
@@ -68,6 +78,55 @@ impl Numbers {
             started: false,
             closed: false,
         }
+    }
+
+    /// The table that had this `state` and these ids with their numbers. Nobody
+    /// holds one yet. None if there is an id or a number twice.
+    pub fn of(state: State, all: impl IntoIterator<Item = [Pid; 2]>) -> Option<Numbers> {
+        let State {
+            next,
+            started,
+            closed,
+        } = state;
+        let mut numbers = Numbers {
+            names: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            next,
+            started,
+            closed,
+        };
+        for [id, number] in all {
+            let name = Name { number, holds: 0 };
+            let is_new = numbers.names.insert(id, name).is_none();
+            if !is_new || numbers.ids.insert(number, id).is_some() {
+                return None;
+            }
+        }
+        Some(numbers)
+    }
+
+    pub fn state(&self) -> State {
+        State {
+            next: self.next,
+            started: self.started,
+            closed: self.closed,
+        }
+    }
+
+    /// Each id with its number, in the order of the ids.
+    pub fn all(&self) -> impl Iterator<Item = [Pid; 2]> + '_ {
+        let names = self.names.iter();
+        names.map(|(&id, name)| [id, name.number])
+    }
+
+    /// Whether each number is held as often as its id is in `held`, which is in
+    /// order, and at least once. Ids without a number may be in there.
+    pub fn are_held_by(&self, held: &[Pid]) -> bool {
+        self.names.iter().all(|(id, name)| {
+            let from = held.partition_point(|other| other < id);
+            let to = held.partition_point(|other| other <= id);
+            name.holds != 0 && name.holds == to - from
+        })
     }
 
     /// Gives `id`, which has none, a number and holds it once: `wanted`, or
