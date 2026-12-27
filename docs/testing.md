@@ -482,6 +482,8 @@ EPITAPH_SWAP_STRESS=7:200000 EPITAPH_TIMEOUT_SCALE=20 nix develop -c cargo xtask
 
 `swap::beside_idle` fills swap with memory that its program does not use again, and has another write and read a file of twice the memory that is left for eight seconds. Halfway the first takes an eighth of what is left as well, bit by bit. Both must live. Linux ends the first at times, and the case is skipped then.
 
+`swap::crowded_files` has one program take memory and swap until files have little more than an eighth of the memory left and then stand still for eight seconds, while four others read all of a mapped file, over and over, that is a quarter larger than what is left. All of them must live, and every page must hold what the file does. It prints how often the file was read meanwhile.
+
 `swap::crowd_beside_server` does what `swap::crowd` does while 4 MiB of changed pages are on their way to a FUSE server that never answers. The hog must end as well, and the server must live. It prints the same as `bench swap_crowd_beside_server_<what>`.
 
 `swap::crowded_group` does what `swap::crowd` does in a control group with a limit of 32 MiB and 4 MiB of swap, half of the limit in files that 30 processes run. The hog must end by itself. It prints when, and how long after the group's swap was full, as `bench swap_crowded_group_<what>`.
