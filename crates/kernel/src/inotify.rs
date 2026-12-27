@@ -60,7 +60,7 @@ impl Inotify {
 
     /// What of it the next kernel cannot have, if there is any.
     pub fn why_not_left(&self) -> Option<String> {
-        let found = self.instance.visit(|_, _, filesystem, _| {
+        let found = self.instance.visit_filesystems(|filesystem| {
             let why = places::why_not_watched(filesystem);
             why.map_or(Ok(()), Err)
         });

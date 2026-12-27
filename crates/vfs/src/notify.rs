@@ -1024,6 +1024,14 @@ impl Registry {
             .position(|mark| Arc::ptr_eq(&mark.queue, queue))
             .expect("a watch has its mark")
     }
+
+    /// That mark, with one search for whoever looks at thousands.
+    fn mark(&self, identity: Identity, queue: &Arc<Queue>) -> &Mark {
+        self.marks[&identity]
+            .iter()
+            .find(|mark| Arc::ptr_eq(&mark.queue, queue))
+            .expect("a watch has its mark")
+    }
 }
 
 impl Drop for Instance {

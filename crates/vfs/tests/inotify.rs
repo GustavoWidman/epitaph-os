@@ -14,7 +14,7 @@ use handover::parts::{Heard, Watcher, Watches};
 use handover::{Record, Why};
 use record::empty_record;
 use vfs::notify::{self, Happened, Instance, LIMITS};
-use vfs::{Errno, MountFlags};
+use vfs::{Errno, FileSystem, MountFlags};
 
 const ALL: WatchMask = WatchMask::IN_ALL_EVENTS;
 
@@ -103,6 +103,48 @@ fn a_watch_keeps_its_file_until_the_instance_goes() {
         filesystem.upgrade().is_none(),
         "a watch kept the filesystem"
     );
+}
+
+#[test]
+fn filesystems_come_once_for_all_watches_in_a_row() {
+    let world = World::new();
+    let tmpfs = world.tmpfs(9);
+    let (first, second) = (world.lookup("/").unwrap().filesystem().dev(), tmpfs.dev());
+    world.mkdir("/mnt").unwrap();
+    let at = world.lookup("/mnt").unwrap();
+    let mounted = world.mounts.mount(&at, tmpfs, MountFlags::default());
+    mounted.unwrap();
+    let instance = instance(3);
+    let watch = |name: &str| {
+        world.write_file(name, b"data");
+        let path = world.lookup(name).unwrap();
+        instance.watch(&path, WatchMask::IN_OPEN).unwrap();
+    };
+    let found = || {
+        let mut found = Vec::new();
+        let ended = instance.visit_filesystems(|own| {
+            found.push(own.dev());
+            Ok::<_, ()>(())
+        });
+        ended.unwrap();
+        found
+    };
+    assert_eq!(found(), []);
+    // More than are looked at in one turn, and once as many as in two.
+    (0..32).for_each(|number| watch(&format!("/{number}")));
+    assert_eq!(found(), [first]);
+    (32..40).for_each(|number| watch(&format!("/{number}")));
+    assert_eq!(found(), [first]);
+    watch("/mnt/file");
+    assert_eq!(found(), [first, second]);
+    watch("/last");
+    assert_eq!(found(), [first, second, first]);
+    let mut asked = 0;
+    let ended = instance.visit_filesystems(|_| {
+        asked += 1;
+        Err(asked)
+    });
+    assert_eq!(ended, Err(1));
 }
 
 #[test]
