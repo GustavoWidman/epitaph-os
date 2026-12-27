@@ -192,6 +192,7 @@ fields! {
 }
 
 choices! {
+    /// 0 stands for a thread, a process or a group that is gone.
     pub enum Hearer {
         0 => Nobody,
         1 => Thread(i32),

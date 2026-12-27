@@ -1,6 +1,6 @@
 //! Whom open files signal, on its way to the next kernel.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::Ordering;
 
 use ::cred::Cred;
@@ -45,13 +45,14 @@ pub fn recorded(
         place: _,
     } = &*notice;
     let (owner, by) = owner.lock().clone();
-    // One that has ended hears nothing any more.
+    // One that is gone hears nothing, but `F_GETOWN_EX` says what it was.
+    let is_there = owner.is_there();
+    let number = |number| if is_there { number } else { 0 };
     let to = match owner {
-        gone if !gone.is_there() => Hearer::Nobody,
         Owner::Nobody => Hearer::Nobody,
-        Owner::Thread(tid, _) => Hearer::Thread(tid),
-        Owner::Process(pid, _) => Hearer::Process(pid),
-        Owner::Group(pgid) => Hearer::Group(pgid),
+        Owner::Thread(tid, _) => Hearer::Thread(number(tid)),
+        Owner::Process(pid, _) => Hearer::Process(number(pid)),
+        Owner::Group(pgid) => Hearer::Group(number(pgid)),
     };
     let chooser = match by {
         Some(by) => Some(Chooser {
@@ -100,6 +101,8 @@ pub fn go_on(
         }
         let owner = match *to {
             Hearer::Nobody => Owner::Nobody,
+            Hearer::Thread(0) => Owner::Thread(0, Weak::new()),
+            Hearer::Process(0) => Owner::Process(0, Weak::new()),
             Hearer::Thread(tid) => {
                 let task = process::find_thread(tid).ok_or(wrong("no such thread"))?;
                 Owner::Thread(tid, Arc::downgrade(&task))
