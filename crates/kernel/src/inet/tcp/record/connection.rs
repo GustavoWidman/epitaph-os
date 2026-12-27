@@ -422,15 +422,16 @@ fn again<L, T>(left: &[L], each: impl FnMut(&L) -> T) -> Result<Vec<T>, Why> {
     Ok(all)
 }
 
-/// Adds the section of the last connection in `from` to `all`, and returns its
-/// bytes, which go elsewhere. It takes and leaves each where it lies, as a
-/// connection is large for the stack of the thread that leaves this kernel.
+/// Adds the section of the connection in `from`, if there is one, to `all`, and
+/// returns its bytes, which go elsewhere. It takes and leaves it where it lies,
+/// as a connection is large for the stack of the thread that leaves this kernel.
 #[inline(never)]
 pub fn recorded(
-    from: &mut Vec<(Parts, Around)>,
+    from: &mut Vec<Parts>,
+    around: Around,
     all: &mut Vec<TcpConnection>,
 ) -> Result<Option<Queues>, Why> {
-    let Some((parts, around)) = from.pop() else {
+    let Some(parts) = from.pop() else {
         return Ok(None);
     };
     let Around {
