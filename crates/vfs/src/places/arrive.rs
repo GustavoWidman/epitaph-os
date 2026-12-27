@@ -354,7 +354,7 @@ fn made_again(
     made: &Made,
     is_gone: bool,
 ) -> Result<Arc<Dentry>, Why> {
-    let gone = Gone::new(made)?;
+    let gone = Gone::new(made, directory)?;
     let kind = gone.metadata().file_type;
     let is_in_process = made.is_of_process
         && directory.inode().is_of_process()

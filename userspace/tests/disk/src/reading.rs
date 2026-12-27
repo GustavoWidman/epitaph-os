@@ -13,7 +13,7 @@ use cases::ev::{epoll_add, epoll_events, O_CLOEXEC};
 use cases::identity::{capset, expect, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty;
-use cases::raw::{at, call, text as text_of, Sys, ENODEV, ESRCH};
+use cases::raw::{at, call, text as text_of, Sys, ENODEV, ENOENT, ESRCH};
 use cases::sys::{self, Pid, SIGUSR1};
 use disk::stay::{make, mount, unmount};
 use disk::written::PAGE;
@@ -322,8 +322,8 @@ pub fn memory() -> impl FnMut() {
     }
 }
 
-/// Files about a process that has ended and of a control group that is
-/// removed.
+/// Files and directories about a process that has ended, and a file of a control
+/// group that is removed.
 pub fn gone() -> impl FnMut() {
     const GROUP: &str = "/sys/fs/cgroup/gone";
     let read = |path: String| {
@@ -332,6 +332,11 @@ pub fn gone() -> impl FnMut() {
     };
     let pid = other();
     let of_process = |name: &str| read(format!("/proc/{pid}/{name}"));
+    let directories = [
+        (read(format!("/proc/{pid}")), ESRCH),
+        (of_process("fd"), ENOENT),
+        (of_process(&format!("task/{pid}")), ENOENT),
+    ];
     let names = ["status", "cmdline", "maps", "smaps_rollup"];
     let mut wrong = Vec::from(names.map(|name| (of_process(name), ESRCH)));
     let empty = ["environ", "mem"].map(of_process);
@@ -352,6 +357,13 @@ pub fn gone() -> impl FnMut() {
         };
         for ((file, path), errno) in &wrong {
             expect(start(file), Err(Some(*errno)), path);
+        }
+        // What is in them may be of another process by then.
+        for ((directory, path), errno) in &directories {
+            let name = format!("/proc/self/fd/{}/status", directory.as_raw_fd());
+            let found = fs::metadata(name).map(drop);
+            let found = found.map_err(|why| why.raw_os_error());
+            expect(found, Err(Some(*errno)), path);
         }
         for (file, path) in &empty {
             expect(start(file), Ok(Vec::new()), path);
