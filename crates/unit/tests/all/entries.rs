@@ -30,6 +30,20 @@ fn an_entry_is_preferred_while_it_has_tries() {
 }
 
 #[test]
+fn an_entry_names_the_system_that_it_starts() {
+    let system = |options: &str| {
+        let text = format!("efi /EFI/epitaph/loader.efi\noptions {options}\n");
+        let entry = Entry::parse("a.conf", &text).unwrap();
+        let system = entry.kernel("x86_64").unwrap().system().map(String::from);
+        system
+    };
+    assert_eq!(system("ro epitaph.system=/a").as_deref(), Some("/a"));
+    let twice = "epitaph.system=/a epitaph.system=/b -- epitaph.system=/c";
+    assert_eq!(system(twice).as_deref(), Some("/b"));
+    assert_eq!(system("ro -- epitaph.system=/c"), None);
+}
+
+#[test]
 fn the_default_needs_no_try() {
     let files = [("Epitaph-One+0-1.conf", EPITAPH), ("nixos-1.conf", NIXOS)];
     let started = |config| chosen(config, &files);

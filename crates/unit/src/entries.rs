@@ -105,6 +105,16 @@ impl Entry {
     }
 }
 
+impl Kernel {
+    /// The system that the kernel is to start, if the entry names one.
+    pub fn system(&self) -> Option<&str> {
+        let own = self.command_line.split(' ');
+        own.take_while(|&word| word != "--")
+            .filter_map(|word| word.strip_prefix("epitaph.system="))
+            .last()
+    }
+}
+
 /// The entry that systemd-boot starts with `config` as its `loader.conf`:
 /// the preferred one if it has a try left, else the default one. Fails where
 /// that depends on more than those two, as on the order of the menu.
