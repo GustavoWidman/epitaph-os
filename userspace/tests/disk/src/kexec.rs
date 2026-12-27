@@ -80,8 +80,8 @@ const NOT_KEPT: &str = "cannot keep programs under the next kernel: ";
 const SYS_KEXEC_FILE_LOAD: c_long = 320;
 #[cfg(target_arch = "aarch64")]
 const SYS_KEXEC_FILE_LOAD: c_long = 294;
-/// What a file that is no kernel gives: `EINVAL` or `ENOEXEC`.
-const NO_KERNEL: i32 = if cfg!(target_arch = "aarch64") { 22 } else { 8 };
+/// What a file that is no kernel gives: `ENOEXEC`.
+const NO_KERNEL: i32 = 8;
 
 const AF_PACKET: c_int = 17;
 const SOCK_RAW: c_int = 3;

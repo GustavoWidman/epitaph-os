@@ -13,11 +13,7 @@ const NO_INITRAMFS: u64 = 4;
 /// Epitaph's own, which Linux does not know.
 const KEEP_PROGRAMS: u64 = 1 << 31;
 const CMD_KEXEC: u64 = 0x4558_4543;
-const NO_KERNEL: i32 = if cfg!(target_arch = "aarch64") {
-    EINVAL
-} else {
-    8 // ENOEXEC
-};
+const ENOEXEC: i32 = 8;
 const ETXTBSY: i32 = 26;
 
 fn load(kernel: i64, flags: u64) -> Result<u64, i32> {
@@ -48,7 +44,7 @@ fn main() {
         let path = "/tmp/kernel";
         fs::write(path, [0x55; 8192]).unwrap();
         let file = File::open(path).unwrap();
-        expect("no kernel", load(fd(&file), NO_INITRAMFS), Err(NO_KERNEL));
+        expect("no kernel", load(fd(&file), NO_INITRAMFS), Err(ENOEXEC));
         expect("a flag of nobody's", load(fd(&file), 1 << 20), Err(EINVAL));
 
         let writer = OpenOptions::new().write(true).open(path).unwrap();
