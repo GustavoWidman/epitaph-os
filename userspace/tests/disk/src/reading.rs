@@ -256,7 +256,10 @@ pub fn memory() -> impl FnMut() {
     let path = format!("/proc/{pid}/maps");
     let mut table = must(fs::read(&path), &path);
     let mut look_at_table = move || {
-        let mut bytes = [0; 10];
+        // Only the first line is there once the memory is gone, for a read
+        // under each kernel and two before. A random place may put a mapping
+        // without a name below the program, whose line has 48 bytes.
+        let mut bytes = [0; 5];
         must(old_table.read_exact(&mut bytes), "a table");
         let rest = table.split_off(bytes.len());
         expect(bytes[..] == table[..], true, "a table that somebody reads");
