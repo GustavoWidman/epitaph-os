@@ -1856,7 +1856,7 @@ impl<'a> Batch<'a> {
             });
             view.change(changes, &mut leaving);
         }
-        self.ruleset.hooks = Arc::new(Hooks::build(&self.ruleset));
+        self.ruleset.hooks = Hooks::build(&self.ruleset);
         self.retell();
         (self.ruleset, self.events, leaving)
     }

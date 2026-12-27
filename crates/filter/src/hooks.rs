@@ -200,9 +200,17 @@ pub fn compile(rules: &Pieces<Arc<Rule>>) -> Result<Vec<Op>, Errno> {
 }
 
 impl Hooks {
-    /// The hooks of the tables of `ruleset`.
-    pub fn build(ruleset: &Ruleset) -> Hooks {
-        let mut hooks = Hooks::default();
+    /// None in any place. They take 1 KiB, which is on the stack of nobody who
+    /// calls this.
+    #[inline(never)]
+    fn none() -> Arc<Hooks> {
+        Arc::default()
+    }
+
+    /// The hooks of the tables of `ruleset`, made where they stay.
+    pub fn build(ruleset: &Ruleset) -> Arc<Hooks> {
+        let mut built = Hooks::none();
+        let hooks = Arc::get_mut(&mut built).expect("nobody else has them");
         let mut needs = [0; FAMILIES];
         // By priority; of two with the same one, the newer goes first.
         let mut found: BTreeMap<_, Based> = BTreeMap::new();
@@ -283,7 +291,7 @@ impl Hooks {
             }
         }
         hooks.needs = needs[V4] | needs[V6] | needs[BRIDGE];
-        hooks
+        built
     }
 
     /// Whether packets go through something in some hook.
