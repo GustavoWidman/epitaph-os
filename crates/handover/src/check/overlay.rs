@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::{
     check_synchrony, each, exists, find, list_of,
-    mounts::{filesystem_of, keeps_numbers},
+    mounts::{filesystem_of, inode_at, keeps_numbers},
     rising,
     tmpfs::LONGEST_NAME,
     Checked,
@@ -13,8 +13,8 @@ use super::{
 use crate::{
     order::sort_by_key,
     parts::{
-        KernelFilesystem, LayerFile, NamedFile, Overlay, OverlayFile, OverlayFiles, OverlayLayer,
-        OverlayNumbers, Watches, OVERLAY, OVERLAY_ROOT,
+        File, KernelFilesystem, LayerFile, NamedFile, Overlay, OverlayFile, OverlayFiles,
+        OverlayLayer, OverlayNumbers, To, Watches, OVERLAY, OVERLAY_ROOT,
     },
     section::Section,
     Error, Record, Why,
@@ -60,7 +60,56 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.watches, |own: &Watches| {
         let mut watches = own.watches.iter();
         watches.try_for_each(|watch| is_there(watch.filesystem, Some(watch.inode)))
+    })?;
+    each(&record.files, |file: &File| {
+        check_opened(record, &files, file)
     })
+}
+
+/// Whether a file that is open on the one of a layer below was copied from
+/// there.
+fn check_opened(record: &Record, files: &Files<'_>, file: &File) -> Checked {
+    let (node, may_be) = match &file.to {
+        To::Node(node) => (node, true),
+        To::Line(line) => (&line.node, false),
+        To::Master(master) => (&master.node, false),
+        To::Written(written) => (&written.node, false),
+        To::Fifo(fifo) => (&fifo.node, false),
+        To::Tun(opening) => (&opening.node, false),
+        To::Pipe(_)
+        | To::EventFd(_)
+        | To::TimerFd(_)
+        | To::Signals(_)
+        | To::TcpSocket(_)
+        | To::UdpSocket(_)
+        | To::RawSocket(_)
+        | To::PacketSocket(_)
+        | To::NetlinkSocket(_)
+        | To::Epoll(_)
+        | To::PidFd(_)
+        | To::Unix(_)
+        | To::Watcher(_)
+        | To::BpfProgram(_)
+        | To::BpfMap(_)
+        | To::Namespace(_) => return Ok(()),
+    };
+    if !node.is_from_below {
+        return Ok(());
+    }
+    let own = match may_be {
+        true => {
+            let (filesystem, inode) = inode_at(record, &node.place)?;
+            files.find(filesystem, inode)
+        }
+        false => None,
+    };
+    let is_copied = |file: &&OverlayFile| {
+        file.kind == REGULAR && file.upper.is_some() && file.is_whole && !file.lower.is_empty()
+    };
+    match own.filter(is_copied).filter(|own| own.data_at.is_none()) {
+        Some(_) => Ok(()),
+        None => Err("open on a file below that nobody copied"),
+    }
 }
 
 pub fn is_overlay(at: &KernelFilesystem) -> bool {

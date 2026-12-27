@@ -803,6 +803,12 @@ pub trait Inode: Any + Send + Sync {
         None
     }
 
+    /// What [`Inode::backing`] was before the data were copied. A file that was
+    /// open by then goes on to map that one.
+    fn backing_before(&self) -> Option<Arc<dyn Inode>> {
+        None
+    }
+
     /// What the table of names knows the directory by, if walks may go by
     /// what they found in it before: every change to its entries, owner,
     /// mode and access list is told there. Nothing else decides who may

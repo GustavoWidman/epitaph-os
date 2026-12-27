@@ -12,7 +12,7 @@ use handover::{
 use landlock::Fs;
 
 use super::{Io, OpenFile};
-use crate::{AccessMode, Errno, FileOps, Listing, Path, Told, WriteErrors};
+use crate::{same_object, AccessMode, Errno, FileOps, Inode, Listing, Path, Told, WriteErrors};
 
 impl OpenFile {
     /// Why another kernel cannot have the description again, if it cannot.
@@ -22,8 +22,26 @@ impl OpenFile {
         if matches!(self.io, Io::Path { _with: Some(_) }) {
             return Some("a tree of mounts that is in no place");
         }
-        let has_other = self.backing.is_some() || self.view.is_some();
-        has_other.then_some("a file whose data is elsewhere")
+        let is_elsewhere = self.view.is_some() || self.is_from_below().is_none();
+        is_elsewhere.then_some("a file whose data is elsewhere")
+    }
+
+    /// Whether its data were copied since it was opened. `None` if they went
+    /// elsewhere in another way.
+    fn is_from_below(&self) -> Option<bool> {
+        let (Some(own), Some(inode)) = (&self.backing, self.inode()) else {
+            return Some(false);
+        };
+        let is = |other: Option<Arc<dyn Inode>>| other.is_some_and(|it| same_object(own, &it));
+        match is(inode.backing()) {
+            true => Some(false),
+            false => is(inode.backing_before()).then_some(true),
+        }
+    }
+
+    /// Whether it maps what its file had before the data were copied.
+    pub fn maps_the_old(&self) -> bool {
+        self.is_from_below() != Some(false)
     }
 
     /// Who opened the file by a name.
@@ -83,6 +101,7 @@ impl OpenFile {
             rights: rights.0,
             is_writer: *writes,
             is_unheard: *is_unheard,
+            is_from_below: self.maps_the_old(),
             errors: [
                 unheard(path.inode().lost(), told),
                 unheard(filesystem.lost(), filesystem_told),
@@ -109,6 +128,7 @@ impl OpenFile {
             rights,
             is_writer,
             is_unheard,
+            is_from_below,
             errors: _,
         } = left;
         let io = match flags.contains(OpenFlags::O_PATH) {
@@ -130,11 +150,17 @@ impl OpenFile {
             };
             usage.open(writable, flags).inspect_err(undo)?;
         }
+        let backing = match io {
+            Io::Inode(_) if *is_from_below => path.inode().backing_before(),
+            Io::Inode(_) => path.inode().backing(),
+            _ => None,
+        };
         // From here on the end of the description takes back what was counted.
         let mut file = OpenFile::new(Some(path), io, flags);
         file.writes = *is_writer;
         file.rights = Fs(*rights);
         file.is_unheard = *is_unheard;
+        file.backing = backing;
         file.opener = opener;
         file.offset.hold()?.set(*position);
         if !listed.0.is_empty() {

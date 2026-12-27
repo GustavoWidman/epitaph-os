@@ -592,6 +592,7 @@ fn files() -> Vec<File> {
         rights: 0x3fff,
         is_writer: false,
         is_unheard: false,
+        is_from_below: false,
         errors: [0, 0],
     };
     let on = |terminal, is_hung_up| {
@@ -638,6 +639,7 @@ fn files() -> Vec<File> {
         rights: 0x3fff,
         is_writer: true,
         is_unheard: false,
+        is_from_below: false,
         errors: [5, 28],
     });
     let watcher = Watcher {
@@ -654,6 +656,7 @@ fn files() -> Vec<File> {
             rights: 0x3fff,
             is_writer: false,
             is_unheard: false,
+            is_from_below: false,
             errors: [0, 0],
         },
         end: 0x78,
@@ -674,6 +677,7 @@ fn files() -> Vec<File> {
             rights: 0x3fff,
             is_writer: false,
             is_unheard: false,
+            is_from_below: false,
             errors: [0, 0],
         },
         end: End {

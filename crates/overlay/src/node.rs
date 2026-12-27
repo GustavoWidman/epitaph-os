@@ -690,6 +690,13 @@ impl Inode for Node {
         }
     }
 
+    fn backing_before(&self) -> Option<Arc<dyn Inode>> {
+        let body = self.body();
+        let is_copied = self.file_type == FileType::Regular && body.upper.is_some() && body.whole;
+        let below = body.lower.last().filter(|_| is_copied)?;
+        Some(below.inode.clone())
+    }
+
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
         self.shared.as_mounter(|| {
             let rights = self.known().filter(|_| attr.changes_rights());

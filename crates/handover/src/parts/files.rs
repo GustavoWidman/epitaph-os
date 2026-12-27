@@ -28,6 +28,9 @@ fields! {
         pub is_writer: bool,
         /// `inotify` hears of nothing that is done through it.
         pub is_unheard: bool,
+        /// It was opened while an overlay had its data in a layer below. They
+        /// were copied since, and what is mapped through it stays the old file.
+        pub is_from_below: bool,
         /// The error of data that the file lost and that somebody heard of, but
         /// not this one, which its next `fsync` returns; or 0. Then the same
         /// for the whole filesystem and `syncfs`.
