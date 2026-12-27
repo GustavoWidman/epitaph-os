@@ -240,10 +240,16 @@ pub(crate) mod pause {
 
     use crate::{percpu, time};
 
-    pub const LENGTH: Duration = Duration::from_millis(20);
+    /// How long the CPU is held once the test has seen that it is.
+    const LENGTH: Duration = Duration::from_millis(20);
+    /// How long it waits for the test to see it, whose own CPU the host may
+    /// have taken away.
+    const PATIENCE: Duration = Duration::from_secs(1);
     /// The CPU to hold once, plus one.
     pub static CPU: AtomicUsize = AtomicUsize::new(0);
     pub static IS_HELD: AtomicBool = AtomicBool::new(false);
+    /// Whether the test has seen that it is held.
+    pub static IS_SEEN: AtomicBool = AtomicBool::new(false);
 
     pub(super) fn between() {
         let me = percpu::this().id + 1;
@@ -252,6 +258,10 @@ pub(crate) mod pause {
         }
         CPU.store(0, Ordering::Relaxed);
         IS_HELD.store(true, Ordering::SeqCst);
+        let until = time::now() + PATIENCE;
+        while !IS_SEEN.swap(false, Ordering::SeqCst) && time::now() < until {
+            core::hint::spin_loop();
+        }
         let until = time::now() + LENGTH;
         while time::now() < until {
             core::hint::spin_loop();
