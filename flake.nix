@@ -8,12 +8,9 @@
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
-    systemd-boot-assets.url = "github:GustavoWidman/systemd-boot-assets";
-    systemd-boot-assets.inputs.nixpkgs.follows = "nixpkgs";
-    systemd-boot-assets.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { self, nixpkgs, home-manager, flake-utils, rust-overlay, systemd-boot-assets, ... }:
+  outputs = { self, nixpkgs, home-manager, flake-utils, rust-overlay, ... }:
     let
       # The NixOS system that `modules` describe, for the Linux system
       # `target`, evaluated and held together on `system` with no builder of
@@ -83,7 +80,20 @@
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxHeaders;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxHeaders;
         };
-        bootAssets = systemd-boot-assets.packages.${system}.default;
+        # The boot loader, from its release: a flake input would bring another
+        # nixpkgs and a build of it along.
+        surtr =
+          let
+            version = "0.4.0";
+            program = name: hash: pkgs.fetchurl {
+              url = "https://github.com/GustavoWidman/surtr/releases/download/v${version}/${name}";
+              inherit hash;
+            };
+          in
+          {
+            x86_64 = program "surtrx64.efi" "sha256-pyD3uuGhUfeHHwdzTLtxNAMiSTUxTXBaO0b9VF1LRNs=";
+            aarch64 = program "surtraa64.efi" "sha256-nAenRweOJu1HXj2ltPflXsPbiM9c5QxExok96S+QzNw=";
+          };
         busybox = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
@@ -243,7 +253,6 @@
           pkgs.openssl
           # The unit tests run the same snapshot builder as the image.
           pkgs.python3
-          bootAssets
           pkgs.dosfstools
           pkgs.mtools
           pkgs.e2fsprogs
@@ -278,8 +287,8 @@
           export EPITAPH_AAVMF_CODE="${pkgs.qemu}/share/qemu/edk2-aarch64-code.fd"
           export EPITAPH_AAVMF_VARS="${pkgs.qemu}/share/qemu/edk2-arm-vars.fd"
           export EPITAPH_SBSA_FIRMWARE="${sbsaFirmware}"
-          export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
-          export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
+          export EPITAPH_SURTR_X64="${surtr.x86_64}"
+          export EPITAPH_SURTR_AA64="${surtr.aarch64}"
           export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
           export EPITAPH_NIX_X86_64="${nixPrograms "x86_64-linux"}"

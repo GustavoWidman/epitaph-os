@@ -103,7 +103,7 @@ elif [ $accel = tcg ]; then
     say "/dev/kvm is not open to you, so the machine is emulated, which is many times slower"
 fi
 
-# systemd-boot adds this to the kernel's command line. A serial console knows
+# surtr adds this to the kernel's command line. A serial console knows
 # neither the type nor the size of the terminal at its other end.
 options=
 [[ ! ${TERM:-} =~ ^[A-Za-z0-9._+-]+$ ]] || options=TERM=$TERM

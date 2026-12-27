@@ -4,14 +4,14 @@ Both architectures boot through UEFI, in QEMU and on [a machine that runs NixOS]
 
 ## Run it in QEMU
 
-`nix develop` has the toolchain, QEMU, the UEFI firmware, systemd-boot and e2fsprogs. `cargo xtask run <arch>` builds the image and boots it with the serial console on the terminal:
+`nix develop` has the toolchain, QEMU, the UEFI firmware, [surtr](https://github.com/GustavoWidman/surtr) and e2fsprogs. `cargo xtask run <arch>` builds the image and boots it with the serial console on the terminal:
 
 ```sh
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
 ```
 
-systemd-boot starts Epitaph's loader, which loads the kernel and the initramfs and jumps to the kernel. The kernel brings up every CPU that the ACPI tables list, unpacks the initramfs into tmpfs, mounts devtmpfs on `/dev` and runs `/init` as PID 1. That is Epitaph's [service manager](architecture.md#the-service-manager). The units of `userspace/console` lease an address if there is a network card, and run busybox `sh` on the console:
+surtr, the boot loader, starts Epitaph's loader, which loads the kernel and the initramfs and jumps to the kernel. The kernel brings up every CPU that the ACPI tables list, unpacks the initramfs into tmpfs, mounts devtmpfs on `/dev` and runs `/init` as PID 1. That is Epitaph's [service manager](architecture.md#the-service-manager). The units of `userspace/console` lease an address if there is a network card, and run busybox `sh` on the console:
 
 ```text
 Epitaph kernel entered version=0.252.4 entry=0xffffffff806b1cb0 memory_total_kib=497288 memory_free_kib=495216 initrd_bytes=6546716
@@ -119,11 +119,11 @@ Dec 23 02:44:33 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0
 
 ## UEFI path
 
-Use systemd-boot only. Both `x86_64` and `aarch64` boot from a FAT EFI system partition stored in `build/<arch>/epitaph.img`.
+Both `x86_64` and `aarch64` boot from a FAT EFI system partition stored in `build/<arch>/epitaph.img`.
 
 The image layout is:
 
-- `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: systemd-boot
+- `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: surtr, which reads the files of systemd-boot
 - `/EFI/epitaph/loader-<arch>.efi`: Epitaph loader
 - `/EFI/epitaph/initramfs-<arch>.cpio`: the optional initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox, the service manager and the files in `userspace/rootfs/` and `userspace/console/`, or the one of the disk boot, as under `cargo xtask run --with`
 - `/loader/loader.conf`
@@ -224,7 +224,7 @@ The kernel's file has a `PT_NOTE` segment with the version of `BootInfo` that th
 
 For calls to the firmware's runtime services the loader passes on the address of the EFI system table, the services that `EFI_RT_PROPERTIES_TABLE` says work after the start, and a copy of the memory attributes table, since the firmware keeps that in memory that the kernel takes. The loader does not call `SetVirtualAddressMap`: the kernel maps the firmware's ranges at their physical addresses, which any UEFI has to allow for, as Linux does on `aarch64`. Linux calls it on `x86_64` and maps the ranges at their physical addresses all the same, for firmware that goes on using those. The exceptions are Ampere's eMAG, Altra and Altra Max, whose `SetTime` stops with an exception if the call was never made. On these, which the loader knows by the processor in the SMBIOS tables, it makes the call with virtual addresses that are the physical ones.
 
-The loader gathers a seed for the kernel's random number generator: 32 bytes from the firmware's `EFI_RNG_PROTOCOL`, and up to 32 that a boot loader before it, such as systemd-boot, left in the `LINUX_EFI_RANDOM_SEED_TABLE` configuration table, which it wipes. The kernel wipes the seed in turn once it is mixed in. `seed_len` is zero when neither is there. OVMF has the protocol on a CPU with RDRAND; edk2 for QEMU's `virt` machine has it with a virtio entropy device. The device tree's `/chosen/rng-seed` is out of reach, since that firmware describes the machine with ACPI and passes on no device tree.
+The loader gathers a seed for the kernel's random number generator: 32 bytes from the firmware's `EFI_RNG_PROTOCOL`, and up to 32 that a boot loader before it, such as surtr or systemd-boot, left in the `LINUX_EFI_RANDOM_SEED_TABLE` configuration table, which it wipes. The kernel wipes the seed in turn once it is mixed in. `seed_len` is zero when neither is there. OVMF has the protocol on a CPU with RDRAND; edk2 for QEMU's `virt` machine has it with a virtio entropy device. The device tree's `/chosen/rng-seed` is out of reach, since that firmware describes the machine with ACPI and passes on no device tree.
 
 It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
 

@@ -1,6 +1,6 @@
 //! A machine that Epitaph is installed on beside NixOS, from the switch that
 //! installs it to the boots that fail: one disk and one set of firmware
-//! variables through all boots, each of which systemd-boot chooses. A
+//! variables through all boots, each of which surtr chooses. A
 //! service of the machine, `tests/nixos/installed.sh`, checks what started
 //! and leads to the next step. After each boot the host checks the root with
 //! `e2fsck`, whose journal it first replays on a copy if the boot crashed.
@@ -39,12 +39,12 @@ const NIXOS: Duration = Duration::from_secs(60);
 /// up to two seconds and then checks for several whether its address is free.
 const SILENCE: Duration = Duration::from_secs(20);
 
-/// The step whose boot stops at the menu of systemd-boot. The newest entry of
-/// NixOS is the first there, above the selected one of Epitaph. More steps up
-/// than the menu has entries end there.
+/// The step whose boot stops at the menu of surtr. The selected entry, which
+/// starts by itself, is the first there, and it is Epitaph's. The next one has
+/// all generations of NixOS and starts the newest.
 const MENU: &str = "menu";
-const MENU_ENTRY: &str = "Epitaph 1.2.3 (NixOS";
-const NEWEST_NIXOS: &[u8] = b"kkkkkkkk\r";
+const MENU_ENTRY: &str = "(epitaph 1.2.3)";
+const NEWEST_NIXOS: &[u8] = b"j\r";
 
 /// How long after a hang the machine resets at the latest: the watchdog of the
 /// generation `strict`, and what the kernel grants after it.
@@ -127,7 +127,7 @@ impl Life {
         }
     }
 
-    /// The boots in order. Only systemd-boot and the state of the machine say
+    /// The boots in order. Only surtr and the state of the machine say
     /// which system each one starts; the steps check it.
     fn boots(self) -> &'static [End] {
         match self {

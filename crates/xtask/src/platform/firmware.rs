@@ -1,10 +1,10 @@
 use super::Target;
 
 impl Target {
-    pub(crate) fn systemd_boot_env(self) -> &'static str {
+    pub(crate) fn surtr_env(self) -> &'static str {
         match self {
-            Self::X86_64 => "EPITAPH_SYSTEMD_BOOT_X64",
-            Self::Aarch64 => "EPITAPH_SYSTEMD_BOOT_AA64",
+            Self::X86_64 => "EPITAPH_SURTR_X64",
+            Self::Aarch64 => "EPITAPH_SURTR_AA64",
         }
     }
 

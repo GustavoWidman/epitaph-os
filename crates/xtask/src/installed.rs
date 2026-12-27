@@ -1,4 +1,4 @@
-//! The disk of the `nixos-installed` boots: a machine with systemd-boot on an
+//! The disk of the `nixos-installed` boots: a machine with surtr on an
 //! ESP and NixOS on ext4, whose store also has the generations that
 //! `tests/nixos/installed.nix` describes. See docs/installed.md.
 
@@ -8,7 +8,7 @@ use std::{env, fs};
 
 use crate::commands::{package, Flavor, Part};
 use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
-use crate::image::systemd_boot_path;
+use crate::image::surtr_path;
 use crate::initramfs::build_disk_initramfs;
 use crate::linux_modules;
 use crate::nix_store::{self, closure, registration};
@@ -162,7 +162,7 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     add_esp(
         &image,
         &[
-            (&systemd_boot_path(target)?, &removable),
+            (&surtr_path(target)?, &removable),
             (&kernel, "/EFI/plain/linux"),
             (&initramfs, "/EFI/plain/initrd"),
             (&entry, "/loader/entries/plain.conf"),

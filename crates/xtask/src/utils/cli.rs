@@ -74,7 +74,7 @@ enum CommandLine {
     Build { target: Target },
     #[command(about = "Build the initramfs archive for an architecture")]
     Initramfs { target: Target },
-    #[command(about = "Build a bootable systemd-boot disk image")]
+    #[command(about = "Build a bootable disk image")]
     Image {
         target: Target,
         /// Build one disk that boots into a shell with these packages of
