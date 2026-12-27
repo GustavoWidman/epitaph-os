@@ -255,6 +255,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         context: _,
         restart: _,
         resume: _,
+        semaphore_wait: _,
         vfork: _,
         // These get a line, or what is in them does.
         seccomp: _,

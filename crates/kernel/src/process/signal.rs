@@ -1807,6 +1807,13 @@ fn stand_by(
             rest::stand(thread, GoesOn::ToUser(*restart));
             continue;
         }
+        // The operations of `semop` are still in their set. So whatever else
+        // there is finds the thread in that call, which may be done by now.
+        if let Some(Restart::Rested(call)) = *restart {
+            if thread.waits_for_semaphores() {
+                return Err(Outcome::Again(call));
+            }
+        }
         if trace::trap(current.task(), frame, restart) {
             continue;
         }

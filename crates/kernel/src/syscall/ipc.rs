@@ -12,7 +12,8 @@ use crate::{
         Namespace,
     },
     mm::{asked, user::Placement, VirtAddr, PAGE_SIZE},
-    process, uaccess,
+    process::{self, current},
+    uaccess,
 };
 
 fn encode_perm(id: i32, perm: &Perm) -> IpcPerm {
@@ -166,6 +167,11 @@ pub fn semop(id: i32, ops: u64, count: u32) -> Result {
 }
 
 pub fn semtimedop(id: i32, ops: u64, count: u32, timeout: u64) -> Result {
+    if let Some(wait) = current().thread().take_semaphore_wait() {
+        // The call is made again, and has what is left of its time.
+        wait.go_on(None)?;
+        return Ok(0);
+    }
     let timeout = match timeout {
         0 => None,
         address => Some(time::duration(uaccess::read(address)?)?),

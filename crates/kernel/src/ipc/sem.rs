@@ -265,14 +265,10 @@ impl Sets {
                 Ok((Some(waiter), Touched::No))
             }
         })?;
-        let Some(waiter) = waiter else {
-            return Ok(());
-        };
-        waiter.wait(deadline, || {
-            let cancelled = set.with(|set, _| Ok((set.cancel(&waiter), Touched::No)));
-            // Without the set, its removal finished the waiter.
-            cancelled.unwrap_or(false)
-        })
+        match waiter {
+            Some(waiter) => Wait { set, waiter }.go_on(deadline),
+            None => Ok(()),
+        }
     }
 
     /// The id of the set in the place `index`.
@@ -375,6 +371,45 @@ impl Sets {
         let table = self.table.lock();
         let each = table.ids.iter_from(from).take(most);
         each.map(|(id, perm, set)| (id, set.status(perm))).collect()
+    }
+}
+
+/// The operations of a thread that wait in a set.
+///
+/// They stay there while all programs rest, and the thread keeps this for the
+/// call that is made again after that. Otherwise a semaphore that is zero for a
+/// moment before the thread comes back would not let it go.
+pub struct Wait {
+    set: Arc<Shared>,
+    waiter: Arc<Waiter>,
+}
+
+impl Wait {
+    /// Waits until `deadline` for the operations of the calling thread to be
+    /// done (`EAGAIN`), or until a signal comes.
+    pub fn go_on(self, deadline: Option<Instant>) -> Result<(), Errno> {
+        let why = match self.waiter.wait_within(deadline) {
+            Ok(outcome) => return outcome,
+            Err(why) => why,
+        };
+        let current = current();
+        let thread = current.thread();
+        // A translator makes the call again itself.
+        if why == Errno::EINTR && thread.makes_call_again() && !thread.is_translated() {
+            thread.keep_semaphore_wait(self);
+            return Err(why);
+        }
+        self.waiter.give_up(why, self.cancel())
+    }
+
+    /// Takes the operations out of the set. False if they are done, or never
+    /// will be.
+    pub fn cancel(&self) -> bool {
+        let cancelled = self
+            .set
+            .with(|set, _| Ok((set.cancel(&self.waiter), Touched::No)));
+        // Without the set, its removal finished the waiter.
+        cancelled.unwrap_or(false)
     }
 }
 

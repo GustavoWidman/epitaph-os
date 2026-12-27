@@ -2,8 +2,8 @@
 //! flags and commands, and what a test reads of other processes and of `/proc`.
 
 use std::ffi::c_int;
-use std::fs;
 use std::time::{Duration, Instant};
+use std::{fs, mem};
 
 use super::identity::must;
 use super::raw::{call, Sys};
@@ -42,6 +42,21 @@ pub fn until(what: &str, mut done: impl FnMut() -> bool) {
             fail(format!("{what} did not happen"));
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Returns when the machine has just stood still, as it does while all programs
+/// rest for another kernel, or after a while without that.
+pub fn look_for_a_rest() {
+    const LOOK: Duration = Duration::from_millis(10);
+    const STILL: Duration = Duration::from_micros(300);
+    let start = Instant::now();
+    let mut last = start;
+    while last - start < LOOK {
+        let now = Instant::now();
+        if now - mem::replace(&mut last, now) > STILL {
+            return;
+        }
     }
 }
 

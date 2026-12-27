@@ -245,6 +245,36 @@ fn waiting() {
     expect_end(orphan, EIDRM, "semop on a set that goes");
 }
 
+/// Whoever waits for a zero goes on with one that lasts no longer than a call,
+/// also if it comes right after all programs stood still for a moment.
+fn a_short_zero() {
+    const WAITERS: u64 = 8;
+    const ZEROS: u16 = 50;
+    const ANSWERS: u16 = 2;
+    let id = create(3);
+    must(operate(id, &[op(0, 1), op(1, 1)]), "semop");
+    let wait = || {
+        for zero in 0..ZEROS {
+            must(operate(id, &[op(zero % 2, 0), op(ANSWERS, 1)]), "semop");
+        }
+        0
+    };
+    let waiters: Vec<_> = (0..WAITERS).map(|_| sys::spawn(wait)).collect();
+    for zero in 0..ZEROS {
+        let one = zero % 2;
+        until_waiting(id, one.into(), GETZCNT, WAITERS);
+        look_for_a_rest();
+        must(operate(id, &[op(one, -1)]), "semop");
+        must(operate(id, &[op(one, 1)]), "semop");
+        let found = value(id, ANSWERS.into());
+        expect(found, WAITERS * (u64::from(zero) + 1), "who saw a zero");
+    }
+    for pid in waiters {
+        expect_end(pid, 0, "waiting for zeros");
+    }
+    remove(id);
+}
+
 fn waiters_go_in_turn() {
     let id = create(1);
     let two = operator(id, &[op(0, -2)]);
@@ -415,6 +445,7 @@ fn main() {
     keys_name_sets();
     operations_and_values();
     isolated(waiting);
+    a_short_zero();
     waiters_go_in_turn();
     undo();
     permissions();
