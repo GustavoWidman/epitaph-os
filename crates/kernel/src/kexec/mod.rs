@@ -183,6 +183,8 @@ pub fn start() -> Errno {
     let Some(mut next) = NEXT.lock().take() else {
         return Errno::EINVAL;
     };
+    // What the caller did before may have gone deeper than all of this.
+    let before = sched::current().stack_left();
     // What fails here changes nothing, and all goes on once `still` goes.
     let mut still = Still::default();
     let left = next.leave_programs(|settings| {
@@ -218,8 +220,11 @@ pub fn start() -> Errno {
     };
     say_how_long(still.held_from);
     move_to_boot_cpu();
-    if let Some(left) = sched::current().stack_left() {
-        log!(Info, "Epitaph leaving stack bytes left={left}");
+    if let Some((left, before)) = sched::current().stack_left().zip(before) {
+        log!(
+            Info,
+            "Epitaph leaving stack bytes left={left}, before={before}"
+        );
     }
     kprintln!("Epitaph starts the next kernel");
     if let Err(why) = device::shut_down(Shutdown::NextKernel) {
