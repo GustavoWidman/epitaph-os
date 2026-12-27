@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod batches;
 pub mod bitmap;
 mod check;
 mod need;
@@ -36,6 +37,7 @@ mod wire;
 
 use core::fmt;
 
+pub use batches::Batches;
 pub use check::{copied_frames, Surroundings};
 pub use need::Costs;
 pub use order::sort_by_key;

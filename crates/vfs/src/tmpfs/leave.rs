@@ -15,8 +15,7 @@ use handover::{
         FileTime, HugePages, Limit, MemoryAttribute, MemoryAttributes, MemoryFile,
         MemoryFilesystem, MemoryInode, MemoryInodes, MemoryName, MemoryNames, MemoryNode,
     },
-    section::MOST_BYTES,
-    sort_by_key, Bytes,
+    sort_by_key, Batches, Bytes, Why,
 };
 
 use super::{Body, Huge, Node, Options, Room, Shared, State, Tmpfs, INODE_SIZE};
@@ -123,9 +122,9 @@ impl Tmpfs {
             synchrony: synchrony.get(),
             huge: huge.map(|Huge { most, least }| HugePages { most, least }),
         };
-        let mut inodes = Batches::new();
-        let mut names = Batches::new();
-        let mut attributes = Batches::new();
+        let mut inodes = Batches::default();
+        let mut names = Batches::default();
+        let mut attributes = Batches::default();
         for node in self.nodes(held)? {
             node.leave_names(&mut names)?;
             node.leave_attributes(&mut attributes)?;
@@ -136,17 +135,17 @@ impl Tmpfs {
                 MemoryNode::Link(target) => target.0.len(),
                 _ => 0,
             };
-            inodes.add(lists + target, inode)?;
+            inodes.add(lists + target, inode).map_err(no_memory)?;
         }
-        for inodes in inodes.full {
+        for inodes in inodes.finish() {
             let filesystem = number;
             push(&mut tree.inodes, MemoryInodes { filesystem, inodes })?;
         }
-        for names in names.full {
+        for names in names.finish() {
             let filesystem = number;
             push(&mut tree.names, MemoryNames { filesystem, names })?;
         }
-        for attributes in attributes.full {
+        for attributes in attributes.finish() {
             let filesystem = number;
             let section = MemoryAttributes {
                 filesystem,
@@ -230,7 +229,7 @@ impl Node {
                 name: bytes_of(&copy)?,
                 inode,
             };
-            names.add(copy.len(), name)?;
+            names.add(copy.len(), name).map_err(no_memory)?;
             next = cookie + 1;
         }
     }
@@ -258,7 +257,8 @@ impl Node {
                 name: Bytes(name),
                 value: Bytes(value),
             };
-            attributes.add(sizes.0 + sizes.1, attribute)?;
+            let bytes = sizes.0 + sizes.1;
+            attributes.add(bytes, attribute).map_err(no_memory)?;
             at += 1;
         }
     }
@@ -393,36 +393,8 @@ fn time_of(time: Timespec) -> FileTime {
     }
 }
 
-/// Lists of which each fits in a section.
-struct Batches<T> {
-    full: Vec<Vec<T>>,
-    /// About how many bytes the last one takes.
-    len: usize,
-}
-
-impl<T> Batches<T> {
-    const fn new() -> Self {
-        Self {
-            full: Vec::new(),
-            len: 0,
-        }
-    }
-
-    /// Adds `item`, which has `bytes` bytes that are not in all of its kind.
-    fn add(&mut self, bytes: usize, item: T) -> Result<()> {
-        /// More than any item takes besides those.
-        const AROUND: usize = 256;
-        /// Far from what a section takes, as the bytes are not counted.
-        const MOST: usize = MOST_BYTES / 2;
-        let len = AROUND + bytes;
-        if self.full.is_empty() || self.len + len > MOST {
-            push(&mut self.full, Vec::new())?;
-            self.len = 0;
-        }
-        self.len += len;
-        let last = self.full.last_mut().ok_or(Errno::EIO)?;
-        push(last, item)
-    }
+fn no_memory(_: Why) -> Errno {
+    Errno::ENOMEM
 }
 
 fn push<T>(list: &mut Vec<T>, item: T) -> Result<()> {
