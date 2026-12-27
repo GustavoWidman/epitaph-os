@@ -121,6 +121,7 @@ fn children() -> Vec<Child> {
         Child::new("that is root among its mounts", master),
         Child::new("whose threads see different mounts", parted),
         Child::new("that keeps what nobody is in", keeps),
+        Child::new("with mounts that show namespaces", shows),
     ]
 }
 
@@ -698,28 +699,83 @@ fn keeps() -> impl FnMut() {
         let all = own.into_iter().chain(&others).map(about);
         let all: Vec<_> = all.collect();
         expect(&all, first.get_or_insert_with(|| all.clone()), "its files");
-        isolated(|| {
-            for file in own {
-                must(call(Sys::setns, [file.as_raw_fd() as u64, 0]), "setns");
-            }
-            must(call(Sys::setresgid, [0, 0, 0]), "setresgid");
-            must(call(Sys::setresuid, [0, 0, 0]), "setresuid");
-            for older in 0..round {
-                let path = format!("{PLACE}/{older}");
-                let uid = must(fs::metadata(&path), &path).uid();
-                expect(uid, 0, "whose file it is");
-            }
-            let path = format!("{PLACE}/{round}");
-            must(File::create(&path), &path);
-            if round > 0 {
-                expect(name(), format!("nobody's {round}"), "the name");
-            }
-            let next = format!("nobody's {}", round + 1);
-            let args = [next.as_ptr() as u64, next.len() as u64];
-            must(call(Sys::sethostname, args), "sethostname");
-        });
-        expect(fs::exists(format!("{PLACE}/0")).ok(), Some(false), "a file");
+        visit(own, PLACE, round);
         send_files(&one, b".", &[&files[0]]);
+        round += 1;
+    }
+}
+
+/// Has a child enter the namespaces `of`, where it finds what the one before it
+/// left at `place` and in the name, and leaves more.
+fn visit(of: [&OwnedFd; 3], place: &str, round: u32) {
+    isolated(|| {
+        for file in of {
+            must(call(Sys::setns, [file.as_raw_fd() as u64, 0]), "setns");
+        }
+        must(call(Sys::setresgid, [0, 0, 0]), "setresgid");
+        must(call(Sys::setresuid, [0, 0, 0]), "setresuid");
+        for older in 0..round {
+            let path = format!("{place}/{older}");
+            let uid = must(fs::metadata(&path), &path).uid();
+            expect(uid, 0, "whose file it is");
+        }
+        let path = format!("{place}/{round}");
+        must(File::create(&path), &path);
+        if round > 0 {
+            expect(name(), format!("nobody's {round}"), "the name");
+        }
+        let next = format!("nobody's {}", round + 1);
+        let args = [next.as_ptr() as u64, next.len() as u64];
+        must(call(Sys::sethostname, args), "sethostname");
+    });
+    expect(fs::exists(format!("{place}/0")).ok(), Some(false), "a file");
+}
+
+/// Has mounts that show the namespaces of one that has ended, and nothing else
+/// that keeps those.
+fn shows() -> impl FnMut() {
+    const PLACE: &str = "/tmp/shown";
+    const WITHIN: &str = "/tmp/of-the-shown";
+    const KINDS: [&str; 4] = ["user", "uts", "mnt", "net"];
+    let at = |kind: &str| format!("{PLACE}/{kind}");
+    must(unshare(CLONE_NEWNS), "mounts of its own");
+    mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+    make(PLACE);
+    make(WITHIN);
+    mount("shown", PLACE, "tmpfs", 0, "");
+    let (here, there) = turns();
+    let maker = sys::spawn(|| {
+        enter("0 600000 1000\n");
+        must(unshare(CLONE_NEWUTS | CLONE_NEWNS), "names and mounts");
+        mount("of the shown", WITHIN, "tmpfs", 0, "size=64k");
+        there.pass();
+        0
+    });
+    here.take();
+    for kind in KINDS {
+        must(File::create(at(kind)), kind);
+        // The network is that of the machine.
+        mount(&format!("/proc/{maker}/ns/{kind}"), &at(kind), "", BIND, "");
+    }
+    here.give();
+    expect(sys::exit_code(sys::wait(maker)), Some(0), "its end");
+    let open = move || KINDS.map(|kind| OwnedFd::from(must(File::open(at(kind)), kind)));
+    let names = open()[1].try_clone();
+    let names = must(names, "a copy");
+    let describe = move |files: &[OwnedFd; 4]| {
+        let shown = KINDS.map(|kind| {
+            let of = must(fs::metadata(at(kind)), kind);
+            (of.dev(), of.ino(), mount_at(&at(kind)).map(|at| at.part))
+        });
+        (files.each_ref().map(about), about(&names), shown)
+    };
+    let mut first = None;
+    let mut round = 0;
+    move || {
+        let files = open();
+        let all = describe(&files);
+        expect(&all, first.get_or_insert_with(|| all.clone()), "its files");
+        visit([&files[0], &files[1], &files[2]], WITHIN, round);
         round += 1;
     }
 }
