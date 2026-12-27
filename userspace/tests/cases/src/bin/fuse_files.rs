@@ -288,12 +288,14 @@ fn listed(flags: u64) {
         "the next entry",
     );
 
-    // The server is asked for what the reader has room for, and a page.
+    // The server is asked for what the reader has room for, and at least a
+    // page, or on Linux the longest name with its attributes.
+    let least = [4096, 4096 + 152];
     let op = match is_plus {
         true => Opcode::Readdirplus,
         false => Opcode::Readdir,
     };
-    for (size, asked) in [(1024, 4096), (16384, 16384)] {
+    for (size, asked) in [(1024, &least[..]), (16384, &[16384])] {
         let fresh = must(File::open(HERE), "open");
         let before = server.count(op);
         let mut room = vec![0u8; size];
@@ -302,7 +304,9 @@ fn listed(flags: u64) {
             .iter()
             .map(|call| call.head::<ReadIn>().size)
             .collect();
-        expect(sizes, vec![asked], "how much of a listing is asked for");
+        let is_right = matches!(sizes[..], [size] if asked.contains(&size));
+        let what = format!("{size} bytes of room have it ask for {sizes:?}");
+        expect(is_right, true, &what);
     }
     drop((dir, other));
     server.end();

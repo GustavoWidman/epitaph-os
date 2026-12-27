@@ -95,7 +95,8 @@ fn refused() {
     assert_eq!(load(&[EXIT]), Err(EACCES));
     assert_eq!(load(&[allow]), Err(EINVAL));
     assert_eq!(load(&[i(0x61, 2, 1, 4096, 0), allow, EXIT]), Err(EACCES));
-    assert_eq!(load(&[i(0x62, 10, 0, -516, 0), allow, EXIT]), Err(EACCES));
+    // Linux has 2 KiB of stack where it compiles the program.
+    assert_eq!(load(&[i(0x62, 10, 0, -2052, 0), allow, EXIT]), Err(EACCES));
     let array = map(ARRAY, 4, 2).unwrap();
     let p = firewall(false, None, array);
     close(load(&p).unwrap());

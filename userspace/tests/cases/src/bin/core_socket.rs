@@ -27,6 +27,10 @@ const KERNEL: u64 = 1;
 const USERSPACE: u64 = 2;
 const REJECT: u64 = 4;
 const WAIT: u64 = 8;
+const NOBODY_KNOWS: u64 = 1 << 63;
+
+/// More bytes than any kernel takes as an answer.
+const FAR_TOO_LARGE: u32 = 1024;
 
 const REQACK: u32 = 0;
 const MINSIZE: u32 = 1;
@@ -143,12 +147,17 @@ fn ack(size: u32, spare: u32, mask: u64) -> Vec<u8> {
 /// Reads the question of a process that dumps core and answers it. Returns
 /// what the kernel makes of it.
 fn answer(socket: &mut UnixStream, ack: &[u8]) -> u32 {
-    let mut request = [0; 16];
+    let mut sizes = [0; 8];
+    socket.read_exact(&mut sizes).unwrap();
+    let sizes = [0, 4].map(|at| u32::from_ne_bytes(sizes[at..][..4].try_into().unwrap()));
+    // Linux says more since 7.4, which a server may leave aside.
+    let are_right = sizes.iter().all(|size| (16..FAR_TOO_LARGE).contains(size));
+    expect(are_right, true, &format!("sizes of {sizes:?}"));
+    let mut request = vec![0; sizes[0] as usize - 8];
     socket.read_exact(&mut request).unwrap();
-    let want = [16u32.to_ne_bytes(), 16u32.to_ne_bytes()].concat();
-    expect(&request[..8], &want[..], "the sizes");
+    let mask = u64::from_ne_bytes(request[..8].try_into().unwrap());
     let all = KERNEL | USERSPACE | REJECT | WAIT;
-    expect(&request[8..], &all.to_ne_bytes()[..], "what it can do");
+    expect(mask & (all | NOBODY_KNOWS), all, "what it can do");
     socket.write_all(ack).unwrap();
     let mut mark = [0; 4];
     socket.read_exact(&mut mark).unwrap();
@@ -186,8 +195,8 @@ fn asks(listener: &UnixListener) {
     for (bad, want) in [
         (ack(0, 0, KERNEL), MINSIZE),
         (ack(15, 0, KERNEL), MINSIZE),
-        (ack(17, 0, KERNEL), MAXSIZE),
-        (ack(16, 0, 16 | KERNEL), UNSUPPORTED),
+        (ack(FAR_TOO_LARGE, 0, KERNEL), MAXSIZE),
+        (ack(16, 0, NOBODY_KNOWS | KERNEL), UNSUPPORTED),
         (ack(16, 1, KERNEL), UNSUPPORTED),
         (ack(16, 1, KERNEL | REJECT), CONFLICTING),
         (ack(16, 0, WAIT), CONFLICTING),
