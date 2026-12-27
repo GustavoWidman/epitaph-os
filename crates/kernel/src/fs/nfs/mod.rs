@@ -132,6 +132,12 @@ fn remember(export: &Arc<Export>) {
     all.insert(last + 1, Arc::downgrade(export));
 }
 
+/// Whether any export is there. Keeps none.
+pub fn is_in_use() -> bool {
+    let all = EXPORTS.lock();
+    all.values().any(|known| known.strong_count() > 0)
+}
+
 /// The exports that are mounted. Holds no lock from one to the next, and
 /// allocates nothing.
 fn exports() -> impl Iterator<Item = Arc<Export>> {

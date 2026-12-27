@@ -34,6 +34,7 @@ use cases::{
     overlays::{self, Layers},
     pty,
     raw::{at, call, text, Sys, CWD},
+    served::{self, open_device, Setup},
     supervise::put_down,
     sys, timers,
     trace::{own_tid, ptrace, wait_status, SEIZE, WALL},
@@ -107,6 +108,29 @@ fn lines_with(pid: u32, thread: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix(&start))
         .map(String::from)
         .collect()
+}
+
+/// So does a filesystem of FUSE, which has a line of its own besides that of
+/// its mount.
+fn look_at_servers() {
+    let line = "files: there is a filesystem of FUSE";
+    let is_told = || {
+        let all = fs::read_to_string(FILE).unwrap();
+        all.lines().any(|one| one == line)
+    };
+    let on = "/tmp/handover-served";
+    fs::create_dir(on).unwrap();
+    let before = is_told();
+    let device = open_device();
+    must(served::mount(&device, on, &Setup::default()), "a mount");
+    let while_it_is = is_told();
+    must(umount(on, 0), "umount");
+    drop(device);
+    let after = is_told();
+    if (before, while_it_is, after) != (false, true, false) {
+        fail(format!("{line}: {before}, {while_it_is}, {after}"));
+    }
+    fs::remove_dir(on).unwrap();
 }
 
 /// A disk that is made of a file stands in the way for as long as it is.
@@ -1371,6 +1395,7 @@ fn main() {
         look_at_network();
         look_at_tunnels();
         look_at_disks();
+        look_at_servers();
         look_at_mounts();
         look_at_autofs();
         look_at_other_mounts();

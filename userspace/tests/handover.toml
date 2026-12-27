@@ -69,6 +69,8 @@ refused = [
     "its time_for_children namespace is a new one",
 
     # What the machine has.
+    "files: there is a filesystem of FUSE",
+    "files: there is a filesystem of NFS",
     "a mount of type autofs, is an autofs of another mount namespace",
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
     "a mount of type fuse, is a filesystem that the next kernel cannot make again",
@@ -152,14 +154,6 @@ may_fail = [
     "user::splice_shared",
     # What a line holds whose output is stopped is lost with its kernel.
     "user::serial_output",
-    # Whoever looks at open files holds them for a moment, as the kernel does
-    # before it refuses. The name of a socket that a program closes meanwhile
-    # is free only after that, and so is the room of a watcher's watches.
-    "user::inotify_many",
-    "user::landlock_binding",
-    "user::unix_datagram_poll",
-    "user::unix_name_races",
-    "user::unix_stream",
     # Whoever waits on a word looks at it again after a change, and the file
     # that has it may be cut short by then.
     "user::futex_places",

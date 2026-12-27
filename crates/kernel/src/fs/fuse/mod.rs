@@ -77,7 +77,6 @@ static MOUNTING: Mutex<()> = Mutex::new(());
 static CONNECTIONS: SpinLock<BTreeMap<u64, Weak<Connection>>> = SpinLock::new(BTreeMap::new());
 
 /// Whether any connection to a server is there.
-#[cfg(feature = "handover")]
 pub fn is_in_use() -> bool {
     let connections = CONNECTIONS.lock();
     connections.values().any(|one| one.strong_count() != 0)
