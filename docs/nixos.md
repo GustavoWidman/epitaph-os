@@ -160,6 +160,12 @@ To find that entry, `systemctl kexec` reads `loader/loader.conf` and `loader/ent
 
 It does not know of a choice in an EFI variable, such as that of `bootctl set-oneshot`, because Epitaph has no access to those.
 
+### A new kernel under the running services
+
+`epitaph-next-kernel start`, as root, starts the kernel of the same entry while the services go on. They keep their processes, files and connections, and see a pause. A unit with something that no kernel takes over stops for that and starts again, and what it holds only in its memory is lost. `epitaph-next-kernel` alone shows which units those are, and what stands in the way. [boot.md](boot.md#the-next-kernel-under-the-units-of-a-service-manager) has all of it: what is refused, what happens if it fails, and what the units see.
+
+The kernel has to be that of the generation whose services run. After `nixos-rebuild switch` it is, and after `nixos-rebuild boot` it is not, which takes a restart. The service manager stays the program that the machine booted with, and so does `/run/booted-system`. So a tool that compares that with `/run/current-system`, such as `system.autoUpgrade` with `allowReboot`, goes on saying that a restart is due.
+
 ### DHCP at boot
 
 dhcpcd waits before its first DHCP request and router solicitation, for a random time of up to two seconds, so that machines that start together do not all ask at once. `network-online.target` and every service behind it wait too. `nixos/network.nix` puts `nodelay` first in `networking.dhcpcd.extraConfig`, which makes dhcpcd ask at once, as systemd-networkd does. NixOS writes an `interface` block for each interface with a static IPv6 address before these lines, so on such a machine `nodelay` and `noarp` hold for the last of those interfaces only.

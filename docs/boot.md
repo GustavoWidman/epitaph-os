@@ -387,7 +387,7 @@ The kernel's log goes on with its messages and their numbers. After them comes w
 
 ### The next kernel under the units of a service manager
 
-`epitaph-next-kernel` starts the kernel of the default boot entry under the running programs. It asks the service manager through `systemctl` alone. A unit that cannot go on stops for that and starts again.
+`epitaph-next-kernel` starts the kernel of the default boot entry under the running programs. NixOS [has it on every Epitaph system](nixos.md#a-new-kernel-under-the-running-services). It asks the service manager through `systemctl` alone. A unit that cannot go on stops for that and starts again.
 
 ```console
 # epitaph-next-kernel          # what would stop, what goes on, what stands in the way
