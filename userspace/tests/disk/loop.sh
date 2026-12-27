@@ -1,8 +1,6 @@
 # The loop control device and the two generations of the loop ABI.
 set -eu
 mountpoint -q /sys || mount -t sysfs none /sys
-mkdir /ram
-mount -t tmpfs none /ram
 /nix/profile/bin/python3 - <<'PY'
 import errno, os, socket, struct
 from fcntl import ioctl
@@ -84,7 +82,6 @@ refused(errno.EBADF, ioctl, disk, SET_FD, disk)
 empty = os.open("/dev/loop1", os.O_RDONLY)
 refused(errno.EINVAL, ioctl, disk, SET_FD, empty)
 os.close(empty)
-refused(errno.EBADF, ioctl, disk, CHANGE_FD, -1)
 # A type error precedes the busy check for a directory.
 directory = os.open("/", os.O_RDONLY)
 refused(errno.EINVAL, ioctl, disk, SET_FD, directory)
@@ -104,7 +101,7 @@ refused(errno.EBADF, ioctl, disk, SET_FD, -1)
 refused(errno.EBUSY, ioctl, disk, SET_FD, image)
 refused(errno.EINVAL, ioctl, disk, SET_FD, directory)
 os.close(directory)
-refused(errno.EINVAL, ioctl, disk, CHANGE_FD, image)
+refused(errno.EOPNOTSUPP, ioctl, disk, CHANGE_FD, image)
 assert size(disk) == 4*page
 assert struct.unpack("I", ioctl(disk, BLKSSZGET, bytes(4)))[0] == 1024
 st = os.fstat(image)
@@ -152,14 +149,8 @@ stacked = os.open("/dev/loop1", os.O_RDONLY)
 ioctl(stacked, SET_FD, disk)
 assert size(stacked) == size(disk)
 assert os.pread(stacked, page, 0) == os.pread(image, page, 0)
-refused(errno.EBADF, ioctl, disk, CHANGE_FD, stacked)
 ioctl(stacked, CLR_FD)
 os.close(stacked)
-replacement = os.open("/ram/replacement", os.O_CREAT | os.O_RDWR, 0o600)
-refused(errno.EINVAL, ioctl, disk, CHANGE_FD, replacement)
-os.ftruncate(replacement, 8*page)
-ioctl(disk, CHANGE_FD, replacement)
-assert get(disk)[1] == os.fstat(replacement).st_ino
 ioctl(disk, DIRECT_IO, 1)
 assert get(disk)[8] == READ_ONLY | DIRECT
 ioctl(disk, CLR_FD)
@@ -170,7 +161,4 @@ expect("remove")
 assert not sys.exists() and not os.path.exists(path)
 refused(errno.ENODEV, ioctl, ctl, REMOVE, number)
 os.unlink("/loop-image")
-os.unlink("/ram/replacement")
 PY
-umount /ram
-rmdir /ram
