@@ -520,7 +520,8 @@ fn slows_down() {
         expect(sys::exit_code(sys::wait(child)), Some(0), "the process");
         start.elapsed()
     };
-    let free = took(&group);
+    // Something else may hold up one of them, such as the start of another kernel.
+    let free = took(&group).min(took(&group));
     group.set("memory.high", 8 * M);
     let slowed = took(&group);
     expect(
