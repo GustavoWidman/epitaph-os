@@ -5280,6 +5280,9 @@ impl Inode for Node {
 
     fn next_data(&self, from: u64) -> vfs::Result<Option<Range<u64>>> {
         self.data()?;
+        // The inode is read under the filesystem's lock: a writeback records the
+        // blocks in it before their pages count as clean.
+        let fs = self.shared.fs.read();
         let raw = self.raw();
         let size = self.size();
         if from >= size {
@@ -5290,7 +5293,6 @@ impl Inode for Node {
         }
         let bs = self.shared.block_size;
         let blocks = size.div_ceil(bs);
-        let fs = self.shared.fs.read();
         let mut index = from / bs;
         while index < blocks {
             let mapping = fs.map(&raw, index).map_err(report)?;

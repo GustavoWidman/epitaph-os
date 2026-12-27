@@ -69,6 +69,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_mapped_pages", ext4_mapped_pages),
     ("ext4_stores_in_order", ext4_stores_in_order),
     ("ext4_stores_beside_writeback", ext4_stores_beside_writeback),
+    ("ext4_data_beside_writeback", ext4_data_beside_writeback),
     ("ext4_failing_disk", ext4_failing_disk),
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
@@ -1195,6 +1196,60 @@ fn ext4_stores_beside_writeback() -> TestResult {
     file.unmap_writable();
     check(!early, "pages on their way to the disk took stores ahead")?;
     check(after, "pages that the disk has did not get ready")
+}
+
+/// Whether the first `len` bytes of `file` have no hole.
+fn finds_all(file: &dyn Inode, len: u64) -> TestResult {
+    let mut at = 0;
+    while at < len {
+        let found = file.next_data(at).map_err(|_| "looking for data failed")?;
+        at = match found {
+            Some(data) if data.start == at => data.end,
+            _ => return Err("data was a hole for a while"),
+        };
+    }
+    Ok(())
+}
+
+/// Whoever looks for the data of a file finds all of it while it is on its way
+/// to the disk and gets its blocks, as a copy leaves out what is a hole.
+fn ext4_data_beside_writeback() -> TestResult {
+    const ROUNDS: usize = 2000;
+    const LOOKERS: usize = 3;
+    const LEN: u64 = 4 * PAGE;
+    let fs = writable()?;
+    let root = fs.root();
+    let file = Arc::new(IrqSpinLock::new(None::<Arc<dyn Inode>>));
+    let is_over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    for _ in 0..LOOKERS {
+        let (file, is_over) = (file.clone(), is_over.clone());
+        join.spawn(move || {
+            let mut result = Ok(());
+            while !is_over.load(Ordering::Relaxed) {
+                let own = file.lock().clone();
+                if let (Some(own), Ok(())) = (own, result) {
+                    result = finds_all(&*own, LEN);
+                }
+                sched::reschedule_if_needed();
+            }
+            result
+        })?;
+    }
+    let data = pattern(7, LEN as usize);
+    let written = (0..ROUNDS).try_for_each(|_| {
+        let own = root
+            .create(b"new", new_node(vfs::NodeKind::Regular))
+            .map_err(|_| "creating a file failed")?;
+        own.write_at(vfs::WriteAt::Offset(0), &data)
+            .map_err(|_| "writing failed")?;
+        *file.lock() = Some(own.clone());
+        own.fsync(true).map_err(|_| "fdatasync failed")?;
+        root.unlink(b"new").map_err(|_| "removing a file failed")
+    });
+    is_over.store(true, Ordering::Relaxed);
+    join.wait(LOOKERS)?;
+    written
 }
 
 /// Direct transfers of a disk and of a file find their data in a large
