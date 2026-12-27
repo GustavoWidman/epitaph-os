@@ -681,13 +681,15 @@ fn files() -> Vec<File> {
             alone_since: Some(6),
         },
     };
-    let namespace = |kind, namespace| {
+    let namespace = |kind, namespace, place| {
         To::Namespace(NamespaceFile {
             kind,
             namespace,
             opener: 1,
+            place,
         })
     };
+    let mounted = Place { mount: 7, file: 13 };
     let to = [
         (0o2, None, line(true)),
         (0, None, end(1, Some(0))),
@@ -714,9 +716,10 @@ fn files() -> Vec<File> {
         (0o2, None, To::BpfMap(5)),
         (0o2, None, To::BpfProgram(12)),
         (0o4000, None, To::Fifo(fifo)),
-        (0o100_000, None, namespace(0x400_0000, 1)),
-        (0o100_000, None, namespace(0x1000_0000, 2)),
-        (0o100_000, None, namespace(0x4000_0000, INITIAL)),
+        (0o100_000, None, namespace(0x400_0000, 1, None)),
+        (0o100_000, None, namespace(0x1000_0000, 2, None)),
+        (0o100_000, None, namespace(0x4000_0000, INITIAL, None)),
+        (0o100_000, None, namespace(0x2_0000, 2, Some(mounted))),
         (0o2, None, To::Master(master)),
         (0o2, None, on(2, false)),
         (0o2, None, on(2, true)),
@@ -1730,12 +1733,13 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
         of(2, 2, None),
         of(3, 3, Some(b"proc")),
         of(4, 2, None),
+        of(5, 9, None),
     ]
 }
 
 /// `/run/b` and a FIFO in memory, a directory on the disk whose name is gone, a
 /// file of the kernel that never had one, the directory of a process that has
-/// ended, and a device that is gone.
+/// ended, a device that is gone, and a namespace of mounts.
 fn named_files() -> Vec<NamedFile> {
     let file = |number, mounted, directory, name, inode| NamedFile {
         number,
@@ -1767,10 +1771,12 @@ fn named_files() -> Vec<NamedFile> {
         file(10, 3, 4, b"99", None),
         file(11, 2, 2, b"initctl", Some(9)),
         file(12, 3, 4, b"ttyS7", None),
+        file(13, 5, 0, b"mnt:[4026532042]", Some(0xf000_00ca)),
     ]
 }
 
-/// A tree of three, one that is out of it, and the tree of another namespace.
+/// A tree of three, one that is out of it, the tree of another namespace, and
+/// the file of that one in the first tree.
 fn mounts() -> Vec<Mount> {
     let on = |mount, file| Some(Place { mount, file });
     let mount = |number, mounted, root, place| Mount {
@@ -1782,7 +1788,7 @@ fn mounts() -> Vec<Mount> {
         place,
         tree: match number {
             4 => None,
-            5.. => Some(2),
+            5 | 6 => Some(2),
             _ => Some(INITIAL),
         },
         flags: 0x1006,
@@ -1815,6 +1821,7 @@ fn mounts() -> Vec<Mount> {
             master: 6,
             ..mount(6, 1, 6, on(5, 2))
         },
+        mount(7, 5, 13, on(1, 11)),
     ]
 }
 
@@ -2367,6 +2374,12 @@ fn machine_and_program() -> Record {
                 kind: bytes(b"devpts"),
                 device: 0x1d,
                 options: bytes(b"mode=620,ptmxmode=666"),
+            },
+            KernelFilesystem {
+                number: 9,
+                kind: bytes(b"nsfs"),
+                device: 7,
+                options: bytes(b""),
             },
         ],
         variable_files: vec![VariableFile {

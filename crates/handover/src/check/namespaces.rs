@@ -1,6 +1,8 @@
 //! Whether whoever makes the user namespaces of a record in their order finds
 //! the one around each, and can translate each id in both directions.
 
+use alloc::vec::Vec;
+
 use super::{each, find, list_of, rising, Checked};
 use crate::{
     parts::{Extent, Kind, Namespace, UserNamespace, View, DEEPEST, INITIAL, MOST_EXTENTS},
@@ -41,6 +43,81 @@ fn check_once(record: &Record) -> Result<(), Why> {
         true => Ok(()),
         false => Err(Why::Value("an inode that is there twice")),
     }
+}
+
+/// What a namespace is one of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    Users,
+    Names,
+    Mounts,
+    /// Of these the next kernel has only its own.
+    Others(u64),
+}
+
+impl Of {
+    /// The `CLONE_NEW*` that asks for one.
+    pub fn flag(self) -> u64 {
+        match self {
+            Of::Users => CLONE_NEWUSER,
+            Of::Names => CLONE_NEWUTS,
+            Of::Mounts => CLONE_NEWNS,
+            Of::Others(flag) => flag,
+        }
+    }
+}
+
+/// The inodes of those that every machine starts with.
+const FIRST: [(u64, Of); 8] = [
+    (0xefff_fff8, Of::Mounts),
+    (0xefff_fff9, Of::Others(CLONE_NEWNET)),
+    (0xefff_fffa, Of::Others(CLONE_NEWTIME)),
+    (0xefff_fffb, Of::Others(CLONE_NEWCGROUP)),
+    (0xefff_fffc, Of::Others(CLONE_NEWPID)),
+    (0xefff_fffd, Of::Users),
+    (0xefff_fffe, Of::Names),
+    (0xefff_ffff, Of::Others(CLONE_NEWIPC)),
+];
+
+/// The inode of the one of this `kind` that `number` stands for.
+pub fn inode_of(record: &Record, kind: u64, number: u32) -> Option<u64> {
+    if number == INITIAL {
+        let mut first = FIRST.iter();
+        return first.find_map(|(inode, of)| (of.flag() == kind).then_some(*inode));
+    }
+    match kind {
+        CLONE_NEWUSER => get(record, number).map(|own| own.inode),
+        _ => find(&record.namespaces, |own| own.number, number).map(|own| own.inode),
+    }
+}
+
+/// The namespaces of a record by their inodes, which rise.
+pub struct ByInode(Vec<(u64, Of, u32)>);
+
+impl ByInode {
+    /// The kind and the number of the one with this `inode`.
+    pub fn get(&self, inode: u64) -> Option<(Of, u32)> {
+        let at = self.0.binary_search_by_key(&inode, |(own, _, _)| *own);
+        let (_, kind, number) = self.0[at.ok()?];
+        Some((kind, number))
+    }
+}
+
+pub fn by_inode(record: &Record) -> Result<ByInode, Why> {
+    let count = FIRST.len() + record.user_namespaces.len() + record.namespaces.len();
+    let mut all = list_of(count)?;
+    all.extend(FIRST.map(|(inode, of)| (inode, of, INITIAL)));
+    let users = record.user_namespaces.iter();
+    all.extend(users.map(|own| (own.inode, Of::Users, own.number)));
+    all.extend(record.namespaces.iter().map(|own| {
+        let of = match own.kind {
+            Kind::Names(_) => Of::Names,
+            Kind::Mounts => Of::Mounts,
+        };
+        (own.inode, of, own.number)
+    }));
+    sort_by_key(&mut all, |(inode, _, _)| *inode);
+    Ok(ByInode(all))
 }
 
 /// Whether the machine has given a namespace this `inode`.

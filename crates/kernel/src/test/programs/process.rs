@@ -1384,6 +1384,7 @@ fn add_namespaces(record: &mut Record) {
                 kind: kind.0,
                 namespace,
                 opener: 0,
+                place: None,
             }),
         });
     }

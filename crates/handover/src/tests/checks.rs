@@ -187,8 +187,8 @@ fn files_go_on_without_a_program() {
             // An autofs has a program behind it.
             kernel_filesystems: all.kernel_filesystems[..1].to_vec(),
             user_namespaces: all.user_namespaces,
-            mounted_filesystems: all.mounted_filesystems,
-            named_files: all.named_files,
+            mounted_filesystems: all.mounted_filesystems[..4].to_vec(),
+            named_files: all.named_files[..12].to_vec(),
             mounts: all.mounts[..4].to_vec(),
             next_numbers: all.next_numbers,
             ..Record::of_machine(all.machine, all.clock)
@@ -1046,7 +1046,7 @@ fn file(object: u32) -> MemoryNode {
 
 #[test]
 fn names_lead_to_files() {
-    let cases: [(&str, Damage); 27] = [
+    let cases: [(&str, Damage); 31] = [
         (
             "kernel filesystem: the number of another filesystem",
             |record| record.kernel_filesystems[0].number = 2,
@@ -1064,7 +1064,7 @@ fn names_lead_to_files() {
             record.named_files.swap(1, 2)
         }),
         ("named file: no such filesystem", |record| {
-            record.named_files[0].mounted = 5
+            record.named_files[0].mounted = 6
         }),
         (
             "named file: an inode where there is none, or none",
@@ -1094,7 +1094,7 @@ fn names_lead_to_files() {
             let made = record.named_files[3].made.as_mut();
             made.expect("the kernel makes it").is_removed = true;
         }),
-        ("named file: a name without a directory", |record| {
+        ("named file: a filesystem without a root", |record| {
             record.named_files[0].is_gone = true
         }),
         ("named file: a name without a directory", |record| {
@@ -1102,6 +1102,18 @@ fn names_lead_to_files() {
         }),
         ("named file: a name without a directory", |record| {
             record.named_files[7].name.0.push(b'x')
+        }),
+        ("named file: a name without a directory", |record| {
+            record.named_files[12].is_gone = true
+        }),
+        ("named file: a name without a directory", |record| {
+            record.named_files[12].made = record.named_files[3].made.clone()
+        }),
+        ("named file: a file of no such namespace", |record| {
+            record.named_files[12].inode = Some(0xf000_00cc)
+        }),
+        ("named file: a file of no such namespace", |record| {
+            record.named_files[12].inode = None
         }),
         ("named file: no such name", |record| {
             record.named_files[8].is_gone = false
@@ -1150,7 +1162,7 @@ fn mounts_make_a_tree() {
             record.mounts.swap(1, 2)
         }),
         ("mount: no such filesystem", |record| {
-            record.mounts[1].mounted = 5
+            record.mounts[1].mounted = 6
         }),
         ("mount: a mount of an internal filesystem", |record| {
             record.mounts[0].mounted = 4
@@ -1172,13 +1184,13 @@ fn mounts_make_a_tree() {
         }),
         ("mount: a file of a process", |record| {
             let file = NamedFile {
-                number: 13,
+                number: 14,
                 name: Bytes(b"98".to_vec()),
                 is_gone: false,
                 ..record.named_files[9].clone()
             };
             record.named_files.push(file);
-            record.mounts[2].place = Some(Place { mount: 2, file: 13 });
+            record.mounts[2].place = Some(Place { mount: 2, file: 14 });
         }),
         ("mount: no such flags", |record| record.mounts[1].flags = 16),
         ("mount: no such flags", |record| {
@@ -1327,7 +1339,7 @@ fn programs_have_places() {
     for (at, section) in sections.into_iter().enumerate() {
         let file = after(|record| wrong(record, at).file = 99);
         assert_eq!(file, alloc::format!("{section}: no such file"));
-        let mount = after(|record| wrong(record, at).mount = 7);
+        let mount = after(|record| wrong(record, at).mount = 8);
         assert_eq!(mount, alloc::format!("{section}: no such mount"));
         let other = after(|record| *wrong(record, at) = Place { mount: 2, file: 1 });
         assert_eq!(
@@ -2740,7 +2752,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 28] = [
+    let cases: [(&str, Damage); 34] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -2821,6 +2833,26 @@ fn user_namespaces_fit_together() {
         }),
         ("file: no such kind of namespaces", |record| {
             of_namespace(record, 2).kind = 1
+        }),
+        ("file: a file of another namespace", |record| {
+            of_namespace(record, 3).namespace = INITIAL
+        }),
+        ("file: a file of another namespace", |record| {
+            let place = of_namespace(record, 3).place.clone();
+            of_namespace(record, 0).place = place
+        }),
+        ("file: a file of another namespace", |record| {
+            of_namespace(record, 3).place = Some(Place { mount: 1, file: 1 })
+        }),
+        ("file: no such mount", |record| {
+            of_namespace(record, 3).place = Some(Place { mount: 8, file: 13 })
+        }),
+        ("mount: a namespace that keeps an older one", |record| {
+            record.mounts[6].tree = Some(2);
+            record.mounts[6].place = Some(Place { mount: 5, file: 11 })
+        }),
+        ("mount: a namespace that keeps an older one", |record| {
+            record.named_files[12].inode = Some(0xefff_fff8)
         }),
         ("user namespace: one that is too deep", |record| {
             nest(record, 34)
