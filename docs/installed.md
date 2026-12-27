@@ -133,6 +133,8 @@ That NixOS stays until another takes its place, even if its generation goes, by 
 
 `systemctl kexec` starts the kernel of [the entry that systemd-boot would start](nixos.md#a-new-kernel-without-the-firmware), but systemd-boot has no part in it and takes no try. The boot has its deadline as always. If it fails, the firmware starts the same entry once more, which takes the try, and NixOS after that. A boot that was started like this says nothing about the firmware, so it does not decide whether the firmware counts. While NixOS is the default, `systemctl kexec` refuses and `systemctl reboot` is the way to restart.
 
+`epitaph-next-kernel start` starts the kernel of the same entry [under the running services](nixos.md#a-new-kernel-under-the-running-services). That counts as the end of one boot, in order, and the start of another. The new kernel has its own deadline, and `epitaph-confirm.service` starts again, runs its checks and confirms it. Until then the tool refuses another change. If the checks do not pass, the service manager restarts the machine before the deadline, and if the kernel panics, it resets after five seconds. In both cases the firmware starts the same entry once more, which takes the try, and NixOS after that. The kernel of before does not come back.
+
 ### A boot that fails
 
 The kernel resets the machine when the deadline passes, [as in a boot on trial](boot.md#a-boot-on-trial). That covers a program, a driver or a CPU that hangs. A panic resets it after five seconds.
