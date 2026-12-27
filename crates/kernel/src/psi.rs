@@ -614,12 +614,16 @@ impl Written for Opened {
     }
 
     fn leave(&self) -> Result<Left> {
+        let of_group = OfGroup {
+            // All that follows from it is whether it takes a trigger.
+            opener: None,
+            peak: None,
+            trigger: self.trigger(),
+            takes_none: matches!(self.interface, Interface::Cgroup { delegated: true }),
+        };
         Ok(Left {
             reading: self.text.leave()?,
-            of_group: self.trigger().map(|trigger| OfGroup {
-                peak: None,
-                trigger: Some(trigger),
-            }),
+            of_group: (of_group.takes_none || of_group.trigger.is_some()).then_some(of_group),
             ..Left::default()
         })
     }

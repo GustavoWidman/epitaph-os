@@ -4,7 +4,8 @@
 use alloc::sync::Arc;
 
 use abi::Errno;
-use cred::{Cred, NsKind};
+use cred::{Cred, NsKind, UserNs};
+use handover::parts;
 
 use super::Origin;
 use crate::{
@@ -43,6 +44,19 @@ impl CgroupNs {
             root
         });
         Ok(Arc::new(CgroupNs { origin, root }))
+    }
+
+    /// The one that the last kernel `left`, which starts at `group` and belongs
+    /// to `owner`. None if there is no such group.
+    pub fn arrived(left: &parts::Namespace, group: Id, owner: UserNs) -> Option<Arc<CgroupNs>> {
+        let origin = Origin::arrived(NsKind::Cgroup, left, owner);
+        let root = cgroup::with_tree(|tree| {
+            tree.has_group(group).then(|| {
+                tree.hold(group);
+                group
+            })
+        })?;
+        Some(Arc::new(CgroupNs { origin, root }))
     }
 
     pub fn is_initial(&self) -> bool {

@@ -168,6 +168,8 @@ impl ProcInode {
             unread,
             opener,
             namespaces,
+            groups: _,
+            takes_none: _,
         } = arriving;
         let text = Text::arrived(opener, left, unread);
         let Some(of_memory) = &left.memory else {

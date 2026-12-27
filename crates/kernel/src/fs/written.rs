@@ -13,7 +13,11 @@ use handover::{
 use vfs::{places::Gone, FileOps, Inode, OpenFile, PollEvents};
 
 use super::text::{Reading, Text};
-use crate::{cgroup, namespace::Namespaces, procfs, psi, sysfs};
+use crate::{
+    cgroup,
+    namespace::{CgroupNs, Namespaces},
+    procfs, psi, sysfs,
+};
 
 /// An opening of such a file.
 pub trait Written: FileOps {
@@ -44,8 +48,13 @@ pub struct Left {
 /// one about the pressure of the machine.
 #[derive(Default)]
 pub struct OfGroup {
+    /// The control group namespace of who opened it, unless that is the first
+    /// one.
+    pub opener: Option<Arc<CgroupNs>>,
     pub peak: Option<u64>,
     pub trigger: Option<PressureTrigger>,
+    /// It takes no trigger, as who opened it was handed the group.
+    pub takes_none: bool,
 }
 
 /// What `file` is an opening of, if the kernel writes that.
@@ -63,8 +72,12 @@ pub struct Arriving<'a> {
     /// The text that it was about to read.
     pub unread: Vec<u8>,
     pub opener: &'a Arc<Cred>,
-    /// Those of all programs.
+    /// Those that the machine started with.
     pub namespaces: &'a Arc<Namespaces>,
+    /// The control group namespace of who opened it.
+    pub groups: Arc<CgroupNs>,
+    /// [`OfGroup::takes_none`].
+    pub takes_none: bool,
 }
 
 /// Opens the file at `inode` as it was.
@@ -90,10 +103,11 @@ pub fn go_on_with(file: &OpenFile, left: &GroupOpening, record: &Record) -> Resu
     // Without `..`, as whoever adds a field has to see to it here.
     let GroupOpening {
         file: _,
+        // It was opened with these.
         namespace: _,
+        takes_none: _,
         peak,
         trigger,
-        takes_none: _,
     } = left;
     if file.is_ops::<GoneFile>() {
         return Ok(());
@@ -124,6 +138,8 @@ impl GoneFile {
             unread,
             opener,
             namespaces: _,
+            groups: _,
+            takes_none: _,
         } = arriving;
         Self {
             text: Text::arrived(opener, left, unread),

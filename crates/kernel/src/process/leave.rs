@@ -188,6 +188,7 @@ impl Numbers {
         let named = behind.named(&files)?;
         let views = Views::of(all, &files, &named, places.first())?;
         views.check_numbers(all)?;
+        views.check_groups(&record.control_groups)?;
         if let Some(names) = &views.first_names {
             name(&mut record.machine, names);
         }

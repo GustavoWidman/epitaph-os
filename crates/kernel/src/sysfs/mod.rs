@@ -387,6 +387,8 @@ impl Node {
             unread,
             opener,
             namespaces: _,
+            groups: _,
+            takes_none: _,
         } = arriving;
         Arc::new(Opened {
             node: self.clone(),
