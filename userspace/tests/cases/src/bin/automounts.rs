@@ -313,23 +313,18 @@ fn requests_of_rings(autofs: &Autofs) {
         );
         autofs.fill();
         autofs.ready(&request);
-        expect(
-            visitor.finish(what),
-            Ok(()),
-            &format!("{what} that goes on"),
-        );
+        let goes_on = format!("{what} that goes on");
+        expect(visitor.finish(&goes_on), Ok(()), &goes_on);
         autofs.empty();
 
         let failed = autofs.visitor(|| open_by(&ring(), flags));
         let request = autofs.expect(MISSING, what);
         autofs.fail(&request, EIO);
-        expect(
-            failed.finish(what),
-            Err(EIO),
-            &format!("a failure by {what}"),
-        );
+        let fails = format!("a failure by {what}");
+        expect(failed.finish(&fails), Err(EIO), &fails);
 
-        // A program that ends does not wait for its requests.
+        // A program that ends does not wait for its requests. On Linux it does
+        // since 7.4, so there the daemon answers first.
         let leaving = autofs.visitor(|| {
             let ring = ring();
             let name = text(&path("at"));
@@ -343,8 +338,14 @@ fn requests_of_rings(autofs: &Autofs) {
         });
         let request = autofs.expect(MISSING, what);
         must(call(Sys::write, [write as u64, at(&text("x")), 1]), "write");
-        expect(leaving.finish(what), Ok(()), &format!("an end with {what}"));
-        autofs.fail(&request, EIO);
+        let ends = format!("an end with {what}");
+        if is_epitaph() {
+            expect(leaving.finish(&ends), Ok(()), &ends);
+            autofs.fail(&request, EIO);
+        } else {
+            autofs.fail(&request, EIO);
+            expect(leaving.finish(&ends), Ok(()), &ends);
+        }
         close(read);
         close(write);
 

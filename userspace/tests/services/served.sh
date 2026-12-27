@@ -4,7 +4,7 @@
 # manager itself holds when their server is gone, one of them in use to the end.
 . /usr/lib/epitaph/lib
 
-[ -e /dev/fuse ] || insmod /lib/modules/*-fuse.ko || fail "no /dev/fuse"
+[ -e /dev/fuse ] || insert_modules || fail "no /dev/fuse"
 units=/run/systemd/system
 # Whoever closes the file, if only a copy of the descriptor, waits for the
 # server: once that is stopped, the shell starts no program and keeps its output.

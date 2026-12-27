@@ -69,7 +69,7 @@ systemctl daemon-reload
 
 # A program that serves a filesystem is started by `mount`, which knows it by
 # the type. It belongs to the unit, as a process of a service does.
-[ -e /dev/fuse ] || insmod /lib/modules/*-fuse.ko || fail "no /dev/fuse"
+[ -e /dev/fuse ] || insert_modules || fail "no /dev/fuse"
 cat > /bin/mount.fuse.epitaph <<'SH'
 #!/bin/sh
 echo "serves for $MANAGERS_OWN on $2"

@@ -21,6 +21,13 @@ until_() {
     until "$@"; do sleep 0.01; done
 }
 
+# The modules the initramfs brings for Linux, each after those it needs.
+insert_modules() {
+    for module in /lib/modules/*.ko; do
+        insmod "$module" || return
+    done
+}
+
 is() {
     [ "$(systemctl show -P ActiveState "$1")" = "$2" ]
 }

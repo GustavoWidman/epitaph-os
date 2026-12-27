@@ -46,8 +46,9 @@ fn interface() {
         let fd = must(ask(here, size, 0), "a structure of another kernel");
         sys_close(fd);
     }
-    let tail = [READ_FILE, 0, 0, 0, 0, 0, 1];
-    let long = ask(tail.as_ptr() as u64, 56, 0);
+    let mut tail = [0; 32];
+    (tail[0], tail[31]) = (READ_FILE, 1);
+    let long = ask(tail.as_ptr() as u64, 256, 0);
     expect(long, Err(E2BIG), "a field nobody knows");
 
     tree(&["dir/", "file"]);
