@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use super::{check_synchrony, each, rising, Checked, NO_OBJECT};
 use crate::{
+    order::sort_by_key,
     parts::{
         Contents, FileTime, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInode,
         MemoryInodes, MemoryName, MemoryNames, MemoryNode,
@@ -175,7 +176,7 @@ impl<'a> Tree<'a> {
             }
             all.push(number);
         }
-        all.sort_unstable();
+        sort_by_key(&mut all, |number| *number);
         match all.is_sorted_by(|one, next| one < next) {
             true => Ok(()),
             false => Err(Why::Value("two files with one object")),
@@ -226,7 +227,10 @@ impl<'a> Tree<'a> {
             self.names()
                 .map(|(filesystem, name)| (filesystem, name.directory, &name.name.0[..])),
         );
-        all.sort_unstable();
+        // The names of a directory are next to each other already.
+        for names in all.chunk_by_mut(|one, next| (one.0, one.1) == (next.0, next.1)) {
+            sort_by_key(names, |(_, _, name)| *name);
+        }
         match all.is_sorted_by(|one, next| one < next) {
             true => Ok(()),
             false => Err(Why::Value("a name that is there twice")),

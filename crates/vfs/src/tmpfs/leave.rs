@@ -16,7 +16,7 @@ use handover::{
         MemoryFilesystem, MemoryInode, MemoryInodes, MemoryName, MemoryNames, MemoryNode,
     },
     section::MOST_BYTES,
-    Bytes,
+    sort_by_key, Bytes,
 };
 
 use super::{Body, Huge, Node, Options, Room, Shared, State, Tmpfs, INODE_SIZE};
@@ -180,7 +180,7 @@ impl Tmpfs {
                 push(&mut nodes, above)?;
             }
         }
-        nodes.sort_unstable_by_key(|node| node.ino);
+        sort_by_key(&mut nodes, |node| node.ino);
         nodes.dedup_by_key(|node| node.ino);
         Ok(nodes)
     }
