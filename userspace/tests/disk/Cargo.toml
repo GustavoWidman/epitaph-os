@@ -122,6 +122,10 @@ name = "confined"
 path = "src/confined.rs"
 
 [[bin]]
+name = "units_stay"
+path = "src/units_stay.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"
 

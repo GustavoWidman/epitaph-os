@@ -1120,6 +1120,7 @@ pub(super) const CONFINED_TEST: &str = "kexec::confined";
 pub(super) const NAMESPACES_TEST: &str = "kexec::namespaces";
 pub(super) const OVERLAYS_TEST: &str = "kexec::overlays";
 pub(super) const CONTAINER_TEST: &str = "kexec::container";
+pub(super) const UNITS_TEST: &str = "kexec::units";
 /// All of them.
 pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
@@ -1146,6 +1147,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     NAMESPACES_TEST,
     OVERLAYS_TEST,
     CONTAINER_TEST,
+    UNITS_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.

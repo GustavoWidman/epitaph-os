@@ -21,7 +21,7 @@ use super::catalog::{
     OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
     SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
-    VOLUME_TEST, XFSTESTS_DISKS,
+    UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
@@ -269,6 +269,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (NAMESPACES_TEST, run_namespaces),
         (OVERLAYS_TEST, run_overlays),
         (CONTAINER_TEST, run_container),
+        (UNITS_TEST, run_units),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -525,6 +526,13 @@ fn run_bpf(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
 fn run_confined(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: programs kept their keys and limits under 6 kernels";
     let options = "init=/libexec/confined panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has the units of a service manager go on, as `epitaph-next-kernel` does it.
+fn run_units(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: units stopped in order before the trial ended";
+    let options = "init=/libexec/units_stay panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
