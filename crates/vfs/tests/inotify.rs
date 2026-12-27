@@ -203,7 +203,7 @@ fn unread_events_take_a_bounded_share_of_memory() {
 /// What `instance` leaves as the file 7, with all files of the filesystem 3.
 fn left(instance: &Instance) -> (Watcher, Record) {
     let mut record = empty_record();
-    let watcher = instance.recorded(7, |_| Ok(3), &mut record).unwrap();
+    let watcher = instance.recorded(7, |_, _| Ok(3), &mut record).unwrap();
     (watcher, record)
 }
 
@@ -366,10 +366,10 @@ fn a_watch_on_what_is_gone_is_refused() {
     let next = Instance::go_on(&watcher, || {});
     let mut file_of = |_, _| Ok((world.tmpfs(77) as _, file.inode().clone()));
     next.take_watches(&record.watches[0], &mut file_of).unwrap();
-    let recorded = next.recorded(7, |_| Ok(3), &mut empty_record());
+    let recorded = next.recorded(7, |_, _| Ok(3), &mut empty_record());
     assert_eq!(recorded.err(), Some(Why::Value("its filesystem is gone")));
     next.unwatch(watch).unwrap();
-    assert!(next.recorded(7, |_| Ok(3), &mut empty_record()).is_ok());
+    assert!(next.recorded(7, |_, _| Ok(3), &mut empty_record()).is_ok());
 }
 
 /// More than are looked at in one go, and more than a user may have.

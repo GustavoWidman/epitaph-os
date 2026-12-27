@@ -76,7 +76,7 @@ impl Inotify {
         places: &mut Places<'_>,
         record: &mut Record,
     ) -> Result<Watcher, Errno> {
-        let number_of = |filesystem: &_| places.number_of(filesystem);
+        let number_of = |filesystem: &_, inode: &_| places.number_of(filesystem, inode);
         let watcher = self.instance.recorded(file, number_of, record);
         watcher.map_err(|why| match why {
             Why::NoMemory => Errno::ENOMEM,

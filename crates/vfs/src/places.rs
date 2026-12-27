@@ -6,9 +6,9 @@ mod arrive;
 mod gone;
 mod leave;
 
-pub use arrive::{Arrived, Files, Trees};
+pub use arrive::{Arrived, Files, Mounts, Trees, NO_FILESYSTEM};
 pub use gone::Gone;
-pub use leave::{in_the_way, Know, Known, Leaving, Nameless, MADE};
+pub use leave::{in_the_way, Held, HeldFiles, Know, Known, Leaving, MADE};
 
 use handover::Why;
 

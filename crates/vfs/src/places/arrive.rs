@@ -21,8 +21,9 @@ use crate::{
 
 /// Where a kernel has the files of the filesystems that go on.
 pub trait Files {
-    /// The filesystem that has this number in the record.
-    fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>>;
+    /// The filesystem that has this number in the record. `mounts` has those
+    /// that are there by then, among them the ones of its layers.
+    fn filesystem(&mut self, number: u32, mounts: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why>;
 
     /// The root of the filesystem as the kernel has it for itself, outside
     /// every tree.
@@ -54,6 +55,20 @@ impl Trees {
     }
 }
 
+/// The roots of mounts, by their numbers in the record.
+pub struct Mounts<'a>(&'a [(u32, Arc<Mount>)]);
+
+impl Mounts<'_> {
+    pub fn root(&self, number: u32) -> Option<Path> {
+        Some(root_of(find(self.0, number)?))
+    }
+}
+
+fn find(mounts: &[(u32, Arc<Mount>)], number: u32) -> Option<&Arc<Mount>> {
+    let at = mounts.binary_search_by_key(&number, |(own, _)| *own);
+    Some(&mounts[at.ok()?].1)
+}
+
 /// The mounts, and the files that places are made of as somebody asks for
 /// them: one of the kernel's own may only be there once its programs are. What
 /// nobody took from here is gone with this.
@@ -70,7 +85,7 @@ impl Arrived {
     /// programs gives them the same `users`.
     pub fn build(
         record: &mut Record,
-        files: &dyn Files,
+        files: &mut dyn Files,
         users: &UserNamespaces,
     ) -> Result<Arrived, Why> {
         let next = record.next_numbers.take();
@@ -192,7 +207,7 @@ impl Arrived {
     }
 
     /// The location that the last kernel had at `place`.
-    pub fn path(&mut self, place: &Place, files: &dyn Files) -> Result<Path, Why> {
+    pub fn path(&mut self, place: &Place, files: &mut dyn Files) -> Result<Path, Why> {
         locate(place, &mut self.names, &self.mounts, files)
     }
 }
@@ -213,7 +228,12 @@ impl Names {
     }
 
     /// The filesystem `number` as it is mounted, and its number in the record.
-    fn mounted(&mut self, number: u32, files: &dyn Files) -> Result<(Arc<Mounted>, u32), Why> {
+    fn mounted(
+        &mut self,
+        number: u32,
+        mounts: &Mounts<'_>,
+        files: &mut dyn Files,
+    ) -> Result<(Arc<Mounted>, u32), Why> {
         let place = self
             .mounted
             .binary_search_by_key(&number, |(at, _)| at.number);
@@ -228,14 +248,14 @@ impl Names {
                 root.ok_or(Why::Value(NO_FILESYSTEM))?.mount.fs.clone()
             }
             false => {
-                let fs = files.filesystem(part.filesystem);
+                let fs = files.filesystem(part.filesystem, mounts)?;
                 let with = NewMount {
                     source: part.source.take().map(|Bytes(source)| source),
                     read_only: part.is_read_only,
                     owner: self.owners[place].clone(),
                     ..NewMount::default()
                 };
-                let (mounted, _) = Mounted::new(fs.ok_or(Why::Value(NO_FILESYSTEM))?, with);
+                let (mounted, _) = Mounted::new(fs, with);
                 mounted
                     .strays
                     .store(part.has_strays.into(), Ordering::Relaxed);
@@ -247,7 +267,12 @@ impl Names {
     }
 
     /// The dentry of `file`, after those of the directories that it is in.
-    fn dentry(&mut self, file: u32, files: &dyn Files) -> Result<Arc<Dentry>, Why> {
+    fn dentry(
+        &mut self,
+        file: u32,
+        mounts: &Mounts<'_>,
+        files: &mut dyn Files,
+    ) -> Result<Arc<Dentry>, Why> {
         let mut line = Vec::new();
         let mut next = file;
         let mut above = None;
@@ -262,7 +287,7 @@ impl Names {
             propagation::push(&mut line, place).map_err(no_memory)?;
         }
         while let Some(place) = line.pop() {
-            let made = self.make(place, above, files)?;
+            let made = self.make(place, above, mounts, files)?;
             self.files[place].1 = Some(made.clone());
             above = Some(made);
         }
@@ -273,9 +298,10 @@ impl Names {
         &mut self,
         place: usize,
         directory: Option<Arc<Dentry>>,
-        files: &dyn Files,
+        mounts: &Mounts<'_>,
+        files: &mut dyn Files,
     ) -> Result<Arc<Dentry>, Why> {
-        let (mounted, filesystem) = self.mounted(self.files[place].0.mounted, files)?;
+        let (mounted, filesystem) = self.mounted(self.files[place].0.mounted, mounts, files)?;
         let (part, _) = &self.files[place];
         let name = &part.name.0[..];
         let dentry = match directory {
@@ -296,7 +322,7 @@ impl Names {
                 (None, false) => named(&directory, name)?.ok_or(NO_NAME)?,
             },
         };
-        let is_it = |inode| dentry.inode().metadata().ino == inode;
+        let is_it = |inode| dentry.inode().kept_number() == inode;
         match part.inode.is_none_or(is_it) {
             true => Ok(dentry),
             false => Err(Why::Value("a name that leads to another file")),
@@ -350,24 +376,24 @@ fn made_again(
     })
 }
 
-const NO_FILESYSTEM: &str = "no such filesystem";
+/// Why there is no filesystem with a number of the record.
+pub const NO_FILESYSTEM: &str = "no such filesystem";
 
 fn locate(
     place: &Place,
     names: &mut Names,
     mounts: &[(u32, Arc<Mount>)],
-    files: &dyn Files,
+    files: &mut dyn Files,
 ) -> Result<Path, Why> {
-    let dentry = names.dentry(place.file, files)?;
+    let dentry = names.dentry(place.file, &Mounts(mounts), files)?;
     if place.mount == 0 {
         let of = names.files[names.place_of(place.file)?].0.mounted;
-        let (_, filesystem) = names.mounted(of, files)?;
+        let (_, filesystem) = names.mounted(of, &Mounts(mounts), files)?;
         let root = files.internal(filesystem);
         let mount = root.ok_or(Why::Value(NO_FILESYSTEM))?.mount;
         return Ok(Path { mount, dentry });
     }
-    let at = mounts.binary_search_by_key(&place.mount, |(number, _)| *number);
-    let (_, mount) = &mounts[at.map_err(|_| Why::Value("no such mount"))?];
+    let mount = find(mounts, place.mount).ok_or(Why::Value("no such mount"))?;
     Ok(Path {
         mount: Hold::from(mount),
         dentry,
@@ -386,10 +412,10 @@ fn make(
     part: &parts::Mount,
     names: &mut Names,
     mounts: &[(u32, Arc<Mount>)],
-    files: &dyn Files,
+    files: &mut dyn Files,
 ) -> Result<(Arc<Mount>, Option<Path>), Why> {
-    let (mounted, _) = names.mounted(part.mounted, files)?;
-    let root = names.dentry(part.root, files)?;
+    let (mounted, _) = names.mounted(part.mounted, &Mounts(mounts), files)?;
+    let root = names.dentry(part.root, &Mounts(mounts), files)?;
     let mount = Mount::numbered(
         part.id,
         mounted,

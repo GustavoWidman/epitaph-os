@@ -1725,6 +1725,12 @@ pub trait FileSystem: Any + Send + Sync {
     /// The `st_dev` of every inode in this filesystem.
     fn dev(&self) -> Dev;
 
+    /// Of a filesystem that is made of directories in others: the one with this
+    /// place, counted from 0, in a mount that only the filesystem has.
+    fn layer(&self, _at: usize) -> Option<&Path> {
+        None
+    }
+
     /// The type name `/proc/mounts` and `/proc/filesystems` show, such as
     /// `tmpfs`.
     fn name(&self) -> &'static str;

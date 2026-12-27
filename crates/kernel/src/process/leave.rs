@@ -311,13 +311,34 @@ pub fn with_files(
     let (spaces, files) = add(&mut places, &mut namespaces, &mut record)?;
     let mut kept = Kept::default();
     let shown = show(&spaces, &files, &mut places, &mut record, &mut kept)?;
-    let nameless = places.finish(mounts, &mut record, &mut namespaces)?;
-    filesystems.leave(nameless, &mut record, &mut kept)?;
+    let held = places.finish(mounts, &mut record, &mut namespaces)?;
+    let mut mounters = Vec::new();
+    filesystems.leave(held, &mut record, &mut kept, &mut |cred, record| {
+        with_credentials(cred, &mut mounters, &mut namespaces, record)
+    })?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
     tcp::record::check(&record)?;
     memory(&spaces, shown, &mut namespaces, &mut record, &mut kept)?;
     record.user_namespaces = namespaces.record()?;
     Holding::new(record, kept, spaces)
+}
+
+/// The number of `cred` in `record`, which has it from here on. `known` are those
+/// that came in this way, with their numbers.
+fn with_credentials(
+    cred: &Arc<Cred>,
+    known: &mut Vec<(Arc<Cred>, u32)>,
+    namespaces: &mut UserNamespaces,
+    record: &mut Record,
+) -> Result<u32, Errno> {
+    if let Some((_, number)) = known.iter().find(|(own, _)| Arc::ptr_eq(own, cred)) {
+        return Ok(*number);
+    }
+    let number = record.credentials.last().map_or(0, |last| last.number) + 1;
+    let own = thread::credentials(number, cred, namespaces)?;
+    push(&mut record.credentials, own)?;
+    push(known, (cred.clone(), number))?;
+    Ok(number)
 }
 
 /// Adds what the memory of `spaces` shows, with the requests of `io_submit` in

@@ -6,6 +6,7 @@
 refused = [
     # Open files.
     "leads to a file, on a filesystem that the next kernel cannot make again",
+    "leads to a file, on an overlay with a layer that the next kernel cannot have",
     "leads to a file, half read from another root",
     "leads to a file, on a tree of mounts that is in no place",
     "watches a file on a filesystem whose files the kernel makes itself",
@@ -79,7 +80,7 @@ refused = [
     "a mount of type mqueue, is message queues",
     "a mount of type nfs4, is a filesystem that the next kernel cannot make again",
     "a mount of type nsfs, is the file of a namespace that the next kernel cannot have",
-    "a mount of type overlay, is a filesystem that the next kernel cannot make again",
+    "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
     "a mount of type sysfs, is a sysfs of another network namespace",
     "there is shared memory of shmget",
     "there are message queues of mq_open",
