@@ -875,6 +875,12 @@ pub trait Inode: Any + Send + Sync {
         true
     }
 
+    /// The number by which the next kernel finds the file, if it goes on with
+    /// the filesystem.
+    fn kept_number(&self) -> u64 {
+        self.metadata().ino
+    }
+
     /// Whether the directory was removed, so that it takes no names any more,
     /// or the last name of the file. A filesystem whose count of links means
     /// something else knows better.

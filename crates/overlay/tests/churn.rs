@@ -7,9 +7,10 @@ mod common;
 use std::sync::Arc;
 
 use abi::{Errno, OpenFlags};
-use common::{acl, mkdirs, mount, setxattr, survey, unmount, write_at, World};
+use common::{acl, go_on, mkdirs, mount, numbers, setxattr, survey, unmount, write_at, World};
 use common::{ACCESS_ACL, DEFAULT_ACL};
 use overlay::Overlay;
+use vfs::{Inode, SetAttr, WriteAt};
 
 struct Rng(u64);
 
@@ -42,6 +43,9 @@ struct Case {
     links: bool,
     /// Whether each layer is on a filesystem of its own.
     apart: bool,
+    /// Whether another kernel goes on with it now and then, and with files that
+    /// somebody has.
+    goes_on: bool,
 }
 
 struct Rig {
@@ -51,6 +55,8 @@ struct Rig {
     overlay: Option<Arc<Overlay>>,
     /// Where the changes go that are compared with those of `/plain`.
     root: &'static str,
+    /// Files that somebody has on both sides, whose names may be gone.
+    held: Vec<[Arc<dyn Inode>; 2]>,
 }
 
 impl Rig {
@@ -63,6 +69,7 @@ impl Rig {
             layers: 0,
             overlay: None,
             root: "/base",
+            held: Vec::new(),
         };
         // What the lowest layer has.
         let mut rng = Rng(seed);
@@ -99,7 +106,106 @@ impl Rig {
         self.overlay = Some(mount(world, "/m", &options).unwrap());
     }
 
+    /// Has somebody take a file, or let one go, or change one.
+    fn use_held(&mut self, rng: &mut Rng) -> String {
+        let one = path(rng);
+        let at = rng.below(self.held.len().max(1));
+        let byte = [rng.next() as u8];
+        let number = rng.below(20000) as u64;
+        match rng.below(4) {
+            0 | 1 => {
+                let [here, there] = ["/m", "/plain"].map(|root| {
+                    let found = self.world.lookup(&format!("{root}{one}"));
+                    found.map(|found| found.inode().clone())
+                });
+                if let (Ok(here), Ok(there)) = (here, there) {
+                    self.held.push([here, there]);
+                }
+                format!("take {one}")
+            }
+            2 if self.held.len() > 6 => {
+                self.held.swap_remove(at);
+                format!("let {at} go")
+            }
+            _ => {
+                if let Some(both) = self.held.get(at) {
+                    let [here, there] = both.each_ref().map(|inode| {
+                        let mode = SetAttr {
+                            perm: Some(0o600 + u32::from(byte[0] % 0o100)),
+                            ..SetAttr::default()
+                        };
+                        match inode.metadata().is_dir() || byte[0] < 80 {
+                            true => inode.setattr(&mode),
+                            false => {
+                                let written = inode.write_at(WriteAt::Offset(number), &byte);
+                                written.map(drop)
+                            }
+                        }
+                    });
+                    assert_eq!(here, there, "a change of {at}");
+                }
+                format!("change {at}")
+            }
+        }
+    }
+
+    fn check_held(&self, after: &str) {
+        for (at, both) in self.held.iter().enumerate() {
+            let [here, there] = both.each_ref().map(|inode| {
+                let meta = inode.metadata();
+                // That of a directory is what its filesystem likes.
+                let len = if meta.is_dir() { 0 } else { meta.size };
+                let mut data = vec![0; len as usize];
+                let mut names = Vec::new();
+                match meta.is_dir() {
+                    true => inode
+                        .readdir(0, &mut |entry| {
+                            names.push(entry.name.to_vec());
+                            true
+                        })
+                        .unwrap(),
+                    false => {
+                        let len = inode.read_at(0, &mut data).unwrap();
+                        assert_eq!(len, data.len());
+                    }
+                }
+                names.sort();
+                (meta.mode(), len, data, names)
+            });
+            let said = |(mode, len, data, names): &(u32, u64, Vec<u8>, Vec<Vec<u8>>)| {
+                format!("{mode:o} {len} {:?} {names:?}", data.first())
+            };
+            assert!(
+                here == there,
+                "{at} is {}, and not {}, after {after}",
+                said(&here),
+                said(&there)
+            );
+        }
+    }
+
+    /// Has the next kernel go on with the overlay.
+    fn go_on(&mut self) {
+        let of_held = |held: &[[Arc<dyn Inode>; 2]]| {
+            let numbers = held.iter().map(|[inode, _]| {
+                let meta = inode.metadata();
+                (inode.dev(), meta.ino, meta.nlink)
+            });
+            numbers.collect::<Vec<_>>()
+        };
+        let before = (numbers(&self.world, "/m"), of_held(&self.held));
+        let (held, plain): (Vec<_>, Vec<_>) = self.held.drain(..).map(|[a, b]| (a, b)).unzip();
+        let overlay = self.overlay.take().unwrap();
+        let (overlay, held) = go_on(&self.world, "/m", overlay, held);
+        self.overlay = Some(overlay);
+        let both = held.into_iter().zip(plain);
+        self.held.extend(both.map(|(here, there)| [here, there]));
+        assert_eq!(of_held(&self.held), before.1);
+        assert_eq!(numbers(&self.world, "/m"), before.0);
+    }
+
     fn unmount(&mut self) {
+        self.held.clear();
         self.overlay = None;
         unmount(&self.world, "/m");
     }
@@ -227,12 +333,18 @@ impl Rig {
 }
 
 fn churn(case: Case, seeds: u64) {
-    let (options, links, apart) = (case.options, case.links, case.apart);
+    let Case {
+        options,
+        links,
+        apart,
+        goes_on,
+    } = case;
     for seed in 1..=seeds {
         let case = Case {
             options,
             links,
             apart,
+            goes_on,
         };
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut rig = Rig::new(case, rng.next() | 1);
@@ -246,6 +358,21 @@ fn churn(case: Case, seeds: u64) {
                     &log[log.len().saturating_sub(30)..]
                 ));
                 rig.check_work();
+                rig.check_held(&format!(
+                    "seed {seed}: {:#?}",
+                    &log[log.len().saturating_sub(60)..]
+                ));
+            }
+            if goes_on && step % 3 == 0 {
+                log.push(rig.use_held(&mut rng));
+            }
+            if goes_on && step % 13 == 0 {
+                rig.go_on();
+                log.push("another kernel".into());
+                rig.check_held(&format!(
+                    "seed {seed}: {:#?}",
+                    &log[log.len().saturating_sub(60)..]
+                ));
             }
             if step % 40 == 0 {
                 rig.unmount();
@@ -271,6 +398,7 @@ fn defaults() {
             options: "",
             links: false,
             apart: false,
+            goes_on: false,
         },
         40,
     );
@@ -284,6 +412,7 @@ fn layers_on_filesystems_of_their_own() {
                 options,
                 links: false,
                 apart: true,
+                goes_on: false,
             },
             15,
         );
@@ -297,6 +426,7 @@ fn directories_that_move() {
             options: ",redirect_dir=on",
             links: false,
             apart: false,
+            goes_on: false,
         },
         40,
     );
@@ -309,6 +439,7 @@ fn files_without_their_data() {
             options: ",redirect_dir=on,metacopy=on",
             links: false,
             apart: false,
+            goes_on: false,
         },
         40,
     );
@@ -322,8 +453,47 @@ fn an_index_keeps_links_together() {
                 options,
                 links: true,
                 apart: false,
+                goes_on: false,
             },
             100,
+        );
+    }
+}
+
+/// Another kernel makes the overlay again from what this one says of it, with
+/// the files that somebody has.
+#[test]
+fn other_kernels_go_on() {
+    let same = ["", ",redirect_dir=on", ",redirect_dir=on,metacopy=on"];
+    let apart = ["", ",xino=on", ",xino=auto,redirect_dir=on"];
+    let options = same.map(|options| (options, false));
+    for (options, apart) in options
+        .into_iter()
+        .chain(apart.map(|options| (options, true)))
+    {
+        churn(
+            Case {
+                options,
+                links: false,
+                apart,
+                goes_on: true,
+            },
+            10,
+        );
+    }
+}
+
+#[test]
+fn other_kernels_go_on_with_links() {
+    for options in [",redirect_dir=on,index=on", ",metacopy=on,index=on"] {
+        churn(
+            Case {
+                options,
+                links: true,
+                apart: false,
+                goes_on: true,
+            },
+            25,
         );
     }
 }

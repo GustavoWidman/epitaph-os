@@ -31,6 +31,10 @@ impl Mounter {
         }
     }
 
+    pub fn cred(&self) -> &Arc<Cred> {
+        &self.cred
+    }
+
     /// Whose rights the layers are read with. `None` for a mounter who may
     /// read and search everything, which takes no check.
     pub fn reader(&self) -> Option<&Cred> {

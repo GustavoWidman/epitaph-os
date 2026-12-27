@@ -128,7 +128,7 @@ pub fn set_room(room: fn(usize) -> bool) {
 }
 
 /// `ENOMEM` if there is no room for `bytes` more.
-fn room_for(bytes: usize) -> Result<()> {
+pub fn room_for(bytes: usize) -> Result<()> {
     match ROOM.get() {
         Some(room) if !room(bytes) => Err(Errno::ENOMEM),
         _ => Ok(()),
