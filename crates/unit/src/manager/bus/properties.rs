@@ -1015,6 +1015,9 @@ const SERVICE: Table<Service, ServiceState> = &[
     row("NotifyAccess", "s", |it, _| {
         string(it.notify_access().as_str())
     }),
+    row("FileDescriptorStorePreserve", "s", |it, _| {
+        string(it.fd_store_preserve.as_str())
+    }),
     row("RootDirectoryStartOnly", "b", |it, _| {
         Bool(it.exec.sandbox.root_start_only)
     }),

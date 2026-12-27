@@ -7,7 +7,7 @@ use super::{
     Action, Active, Clock, JobKind, JobResult, Manager, Notification, Pid, Request, Role, Spawn,
     SpawnWith, State, Task, UnitId, Whom,
 };
-use crate::config::exec::Command;
+use crate::config::exec::{Command, Preserve};
 use crate::config::resources::OomPolicy;
 use crate::config::service::{KillMode, NotifyAccess, Restart, RestartMode, Service, Type};
 use crate::config::{Body, Dep, JobMode, Load};
@@ -1024,7 +1024,8 @@ impl<F: Files> Manager<F> {
         self.log_end(unit, outcome.as_str());
         let service = self.service(unit);
         let exec = service.exec.clone();
-        let keeps_descriptors = service.fd_store_preserve || service.fd_store_max == 0;
+        let keeps_descriptors =
+            service.fd_store_preserve == Preserve::Yes || service.fd_store_max == 0;
         // Whoever reads it next must not take it for that of another run.
         if let Some(path) = self.service(unit).pid_file.clone() {
             self.actions.push(Action::RemovePidFile { path });

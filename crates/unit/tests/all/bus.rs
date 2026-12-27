@@ -122,6 +122,7 @@ fn signature(name: &str) -> &'static str {
         | "Group"
         | "PAMName"
         | "NotifyAccess"
+        | "FileDescriptorStorePreserve"
         | "WorkingDirectory"
         | "RootDirectory"
         | "KeyringMode"
@@ -3471,7 +3472,7 @@ fn a_unit_tells_what_its_processes_run_in() {
              AmbientCapabilities=CAP_NET_BIND_SERVICE\nReadWritePaths=-+/a /b\n\
              BindPaths=-/a:/b\nBindReadOnlyPaths=/c:/d:norbind\nTemporaryFileSystem=/t:ro\n\
              StateDirectory=a:b a:c d::ro\nRuntimeDirectoryPreserve=restart\n\
-             ProtectHostname=private:box\nMountFlags=slave\nRestrictNamespaces=user net\n\
+             FileDescriptorStorePreserve=yes\nProtectHostname=private:box\nMountFlags=slave\nRestrictNamespaces=user net\n\
              RestrictAddressFamilies=AF_NETLINK AF_UNIX\nSystemCallArchitectures=native\n\
              SystemCallFilter=~@raw-io reboot:1\nSystemCallFilter=iopl\n\
              SystemCallErrorNumber=EPERM\nNotifyAccess=all\nIPAddressDeny=any\n\
@@ -3500,6 +3501,7 @@ fn a_unit_tells_what_its_processes_run_in() {
         ("UMask", U32(0o022)),
         ("StateDirectoryMode", U32(0o755)),
         ("NotifyAccess", string("none")),
+        ("FileDescriptorStorePreserve", string("restart")),
     ] {
         assert_eq!(plain[name], value, "{name}");
     }
@@ -3590,6 +3592,7 @@ fn a_unit_tells_what_its_processes_run_in() {
         ),
         ("SystemCallErrorNumber", I32(1)),
         ("NotifyAccess", string("all")),
+        ("FileDescriptorStorePreserve", string("yes")),
         (
             "IPAddressAllow",
             list(
