@@ -328,23 +328,10 @@ let
     passthru.activationInputs = inputs;
     inherit spec;
   } ''
-    mkdir nixos
-    cp ${./sysctl.py} nixos/sysctl.py
-    cp ${./tmpfiles.py} nixos/tmpfiles.py
-    cp ${../tests/nixos/test_snippets.py} test_snippets.py
-    cp ${./accounts.py} nixos/accounts.py
-    cp ${../tests/nixos/test_accounts.py} test_accounts.py
-    cp ${../tests/nixos/test_tmpfiles.py} test_tmpfiles.py
-    cp ${./agenix.py} nixos/agenix.py
-    cp ${../tests/nixos/test_sysctl.py} test_sysctl.py
-    cp ${../tests/nixos/test_agenix.py} test_agenix.py
-    cp ${../tests/nixos/test_activation.py} test_activation.py
-    cp ${./activation.py} nixos/activation.py
     ${lib.concatMapStrings (name: ''
-      cp ${./. + "/${name}.py"} nixos/${name}.py
-    '') (import ./script-modules.nix ++ [ "activation_script" ])}
-    PYTHONPATH=nixos python3 -m unittest test_accounts test_tmpfiles test_sysctl test_agenix test_snippets test_activation
-    python3 nixos/activation.py "$spec" "$out" "$report" "$scripts" \
+      cp ${./. + "/${name}.py"} ${name}.py
+    '') (import ./activation-modules.nix)}
+    python3 activation.py "$spec" "$out" "$report" "$scripts" \
       ${closure}/store-paths ${pkgs.coreutils}/bin
   '';
 in

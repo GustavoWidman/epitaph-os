@@ -25,6 +25,8 @@ let
     system.activationScripts.users.deps = [ "myPrerequisite" ];
   };
   late = { system.activationScripts.myPrerequisite = "echo prepare"; };
+  # What compiles the activation, on small configurations.
+  tests = [ "test_accounts" "test_tmpfiles" "test_sysctl" "test_agenix" "test_snippets" "test_activation" ];
   dependencyError = "Compiled activation snippet 'users' depends on 'myPrerequisite' "
     + "(declared in ordering.nix), which compiled activation can't run before it. "
     + "Drop the dependency or provide its result before activation.";
@@ -377,6 +379,19 @@ in
       check /home/reader/.cache /home/reader/.cache/bat
       touch "$out"
     ''))
+    (pkgs.runCommandLocal "test-activation" {
+      nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt ];
+    } ''
+      mkdir nixos
+      ${lib.concatMapStrings (name: ''
+        cp ${./. + "/${name}.py"} nixos/${name}.py
+      '') (import ./activation-modules.nix)}
+      ${lib.concatMapStrings (name: ''
+        cp ${../tests/nixos + "/${name}.py"} ${name}.py
+      '') tests}
+      PYTHONPATH=nixos python3 -m unittest ${toString tests}
+      touch "$out"
+    '')
     (pkgs.runCommandLocal "test-prefetch" {
       nativeBuildInputs = [ (pkgs.buildPackages.python3.withPackages (p: [ p.pyelftools ])) ];
       PREFETCH_NFT = "${pkgs.nftables}/bin/nft";
