@@ -10,7 +10,10 @@ use net::time::Instant;
 use spin::Once;
 
 use super::table::half_the_places;
-use crate::percpu::{self, MAX_CPUS};
+use crate::{
+    percpu::{self, MAX_CPUS},
+    sync::get_or_make,
+};
 
 /// How old the sum may be that the limit goes by, in milliseconds.
 const SPACING: u64 = 100;
@@ -38,7 +41,7 @@ static BOUNDS: Bounds = Bounds {
 
 /// `net.ipv4.tcp_max_orphans`
 pub fn limit() -> &'static AtomicI32 {
-    BOUNDS.most.call_once(|| AtomicI32::new(half_the_places()))
+    get_or_make(&BOUNDS.most, || AtomicI32::new(half_the_places()))
 }
 
 /// Counts one connection for as long as it is there.

@@ -4,22 +4,24 @@
 //! Each socket has a [`Share`], which follows what its queues keep.
 
 use net::budget::Budget;
-use spin::Once;
 
 use crate::{
     mm::{self, PAGE_SIZE},
     percpu::{self, MAX_CPUS},
 };
 
+static TCP: Budget<MAX_CPUS> = Budget::new();
+
+/// Sets the marks that hold until `net.ipv4.tcp_mem` is written, once the CPUs
+/// are up and before there is a socket.
+pub fn init() {
+    // `tcp_init_mem` of Linux: 4.7, 6.3 and 9.4 % of memory.
+    let most = (mm::stats().total_bytes as usize / PAGE_SIZE / 16).max(128);
+    let low = most / 4 * 3;
+    set_tcp([low, most, 2 * low]);
+}
+
 pub fn tcp() -> &'static Budget<MAX_CPUS> {
-    static TCP: Budget<MAX_CPUS> = Budget::new();
-    static MARKS: Once = Once::new();
-    MARKS.call_once(|| {
-        // `tcp_init_mem` of Linux: 4.7, 6.3 and 9.4 % of memory.
-        let most = (mm::stats().total_bytes as usize / PAGE_SIZE / 16).max(128);
-        let low = most / 4 * 3;
-        TCP.set_marks([low, most, 2 * low], percpu::all().count());
-    });
     &TCP
 }
 

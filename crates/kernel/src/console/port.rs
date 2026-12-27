@@ -40,7 +40,7 @@ use crate::{
         timer::{self, Expiry, TimerKey},
         WaitQueue,
     },
-    sync::{relax, IrqSpinLock, IrqSpinLockGuard},
+    sync::{get_or_make, relax, IrqSpinLock, IrqSpinLockGuard},
     terminal, time,
 };
 
@@ -572,7 +572,7 @@ fn leave_to_timer() {
 /// Arms the timer, for who set [`TIMER`] to [`TIMER_ARMED`].
 fn arm_timer() {
     static WATCH: Once<Arc<Watch>> = Once::new();
-    let watch = WATCH.call_once(|| Arc::new(Watch)).clone();
+    let watch = get_or_make(&WATCH, || Arc::new(Watch)).clone();
     SEEN.store(SERVED.load(Ordering::Relaxed), Ordering::Relaxed);
     timer::arm(time::now() + LOOK, watch);
 }

@@ -42,7 +42,7 @@ use crate::{
     mm,
     namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
-    sync::IrqSpinLock,
+    sync::{get_or_make, IrqSpinLock},
 };
 
 /// The addresses of a connection, its own first. That of the peer has the
@@ -70,7 +70,7 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 
 fn most_closed() -> usize {
     static MOST: Once<usize> = Once::new();
-    *MOST.call_once(|| (mm::stats().total_bytes / SHARE / COST) as usize)
+    *get_or_make(&MOST, || (mm::stats().total_bytes / SHARE / COST) as usize)
 }
 
 /// Half as many as Linux's table has places, one for each 128 KiB of memory.

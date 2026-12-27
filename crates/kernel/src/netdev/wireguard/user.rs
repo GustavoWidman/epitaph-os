@@ -17,7 +17,7 @@ use wireguard::{limit::Limiter, share};
 use super::workers::Turn;
 use crate::{
     mm,
-    sync::{IrqSpinLock, Mutex},
+    sync::{get_or_make, IrqSpinLock, Mutex},
 };
 
 /// The most memory that waiting packets take, which is also held to a part of
@@ -32,7 +32,7 @@ static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
 fn most() -> usize {
     static LIMIT: Once<usize> = Once::new();
-    *LIMIT.call_once(|| MOST.min(mm::stats().total_bytes as usize / PART))
+    *get_or_make(&LIMIT, || MOST.min(mm::stats().total_bytes as usize / PART))
 }
 
 /// One that is held to a share of its own.
