@@ -116,7 +116,7 @@ fn peaks_stay() {
         (group.pages(), group.peak(), group.recent_peak()),
         (2, 7, 7)
     );
-    assert_eq!(group.watch_peak(), 2);
+    assert_eq!(group.restart_peak(), (2, 7));
     group.charge(3);
     assert_eq!((group.peak(), group.recent_peak()), (7, 5));
 }
@@ -126,7 +126,7 @@ fn an_account_goes_on_from_what_it_counted() {
     let old = account("old", None);
     old.charge(9);
     old.uncharge(7, |_| {});
-    old.watch_peak();
+    old.restart_peak();
     old.charge(1);
     assert!(old.try_charge_swap().is_ok());
     old.uncharge_swap(|_| {});

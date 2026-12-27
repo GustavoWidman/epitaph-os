@@ -96,7 +96,7 @@ pub struct Account<T> {
     /// [`LIVE`].
     pages: AtomicU64,
     /// The most that were charged at once: ever, and since
-    /// [`Account::watch_peak`].
+    /// [`Account::restart_peak`].
     peak: AtomicU64,
     recent_peak: AtomicU64,
     max: AtomicU64,
@@ -279,17 +279,16 @@ impl<T> Account<T> {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// The most that were charged at once since [`Account::watch_peak`].
+    /// The most that were charged at once since [`Account::restart_peak`].
     pub fn recent_peak(&self) -> u64 {
         self.recent_peak.load(Ordering::Relaxed)
     }
 
-    /// Looks for the most charged pages again, from now on, and returns how
-    /// many there are.
-    pub fn watch_peak(&self) -> u64 {
+    /// Looks for the most charged pages again, from now on. Returns how many
+    /// there are, and the most until now.
+    pub fn restart_peak(&self) -> (u64, u64) {
         let pages = self.pages();
-        self.recent_peak.store(pages, Ordering::Relaxed);
-        pages
+        (pages, self.recent_peak.swap(pages, Ordering::Relaxed))
     }
 
     pub fn counted(&self) -> Counted {
