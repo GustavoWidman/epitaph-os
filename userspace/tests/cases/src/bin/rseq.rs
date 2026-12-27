@@ -8,7 +8,9 @@
 
 use std::ffi::{c_int, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,10 @@ const SIGNATURE: u32 = if cfg!(target_arch = "x86_64") {
 } else {
     0xd428_bc00
 };
+/// The turns of a section that something interrupts, which takes long enough for
+/// that. It ends all the same, as what comes just before it is over by then, and
+/// nothing else may run on the CPU.
+const LONG: u64 = 1 << 28;
 /// `cpu_id` without a registration.
 const NO_CPU: u32 = u32::MAX;
 
@@ -56,8 +62,8 @@ struct Section {
 struct Counter(AtomicU64);
 
 // Adds one to the counter of this CPU in a section that takes `turns` turns
-// of a loop, or forever for 0, between the load and the store. Returns
-// whether it did, or else the section was left.
+// of a loop between the load and the store. Returns whether it did, or else
+// the section was left.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     "rseq_add:",
@@ -240,7 +246,8 @@ fn note_signals() {
 }
 
 /// Runs `interrupt` on the id of a thread again and again while that thread,
-/// on `on`, stays in an endless section until `is_enough`.
+/// first on `on`, is in one long section after another, until it left one and
+/// `is_enough`.
 fn interrupted(on: usize, interrupt: impl Fn(u64), is_enough: impl Fn(&Area) -> bool + Sync) {
     let id = AtomicU64::new(0);
     let done = AtomicBool::new(false);
@@ -252,11 +259,9 @@ fn interrupted(on: usize, interrupt: impl Fn(u64), is_enough: impl Fn(&Area) -> 
             id.store(must(call(Sys::gettid, []), "gettid"), SeqCst);
             let (section, counters) = (section(rseq_add_abort), counters());
             loop {
-                expect(
-                    area.add(&section, &counters, 0),
-                    false,
-                    "an endless section",
-                );
+                if area.add(&section, &counters, LONG) {
+                    continue;
+                }
                 expect(
                     area.section.load(SeqCst),
                     null_mut(),
@@ -305,12 +310,15 @@ fn starts_over_after_a_move(cpus: &[usize]) {
     let [from, to, ..] = *cpus else {
         return;
     };
-    let mask = cpu::mask_of(&[to]);
-    let args = |id| [id, size_of_val(&mask) as u64, mask.as_ptr() as u64];
+    let masks = [to, from].map(|cpu| cpu::mask_of(&[cpu]));
+    let moves = AtomicUsize::new(0);
     interrupted(
         from,
         |id| {
-            let _ = call(Sys::sched_setaffinity, args(id));
+            // Back as well: a thread that is there already does not move.
+            let mask = &masks[moves.fetch_add(1, SeqCst) % 2];
+            let args = [id, size_of_val(mask) as u64, mask.as_ptr() as u64];
+            let _ = call(Sys::sched_setaffinity, args);
         },
         |area| area.cpu_id.load(SeqCst) == to as u32,
     );
@@ -356,7 +364,8 @@ fn needs_the_signature(area: &Area) {
     let pid = sys::spawn(|| {
         // Rust has a handler, which returns from an error it knows nothing of.
         sys::set_handler(sys::SIGSEGV, SIG_DFL, 0);
-        area.add(&section(rseq_add_unsigned), &counters(), 0);
+        let (section, counters) = (section(rseq_add_unsigned), counters());
+        while area.add(&section, &counters, LONG) {}
         0
     });
     let mut status = 0;
