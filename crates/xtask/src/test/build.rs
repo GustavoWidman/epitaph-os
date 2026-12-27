@@ -914,6 +914,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "bpf_stays",
     "confined",
     "namespaces",
+    "overlays_stay",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

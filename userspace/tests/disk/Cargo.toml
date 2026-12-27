@@ -123,3 +123,7 @@ path = "src/direct_reads.rs"
 [[bin]]
 name = "namespaces"
 path = "src/namespaces.rs"
+
+[[bin]]
+name = "overlays_stay"
+path = "src/overlays_stay.rs"
