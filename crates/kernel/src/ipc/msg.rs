@@ -136,6 +136,15 @@ impl Shared {
     }
 }
 
+/// Why a queue is not there, for a call that may be made again after all programs
+/// have rested. It was there before that, so somebody has removed it.
+fn since_rest(why: Errno) -> Errno {
+    match why {
+        Errno::EINVAL if signal::left().is_some() => Errno::EIDRM,
+        why => why,
+    }
+}
+
 impl Queues {
     pub(super) fn next_id(&self) -> Option<u32> {
         self.table.lock().next_id()
@@ -222,7 +231,7 @@ impl Queues {
 
     /// `msgsnd`: waits for room in the queue, or fails with `EAGAIN`.
     pub fn send(&self, id: i32, message: Message, nowait: bool) -> Result<(), Errno> {
-        let mut allowed = self.access(id, WRITE)?;
+        let mut allowed = self.access(id, WRITE).map_err(since_rest)?;
         let len = message.data.len();
         let mut message = Some(message);
         let mut send = |state: &mut State| {
@@ -275,7 +284,7 @@ impl Queues {
 
     /// `msgrcv`: waits for a message `how` asks for, or fails with `ENOMSG`.
     pub fn receive(&self, id: i32, how: Receive, nowait: bool) -> Result<Message, Errno> {
-        let mut allowed = self.access(id, READ)?;
+        let mut allowed = self.access(id, READ).map_err(since_rest)?;
         loop {
             match self.receive_once(id, &mut allowed, how, nowait) {
                 Err(ASK_AGAIN) => {}

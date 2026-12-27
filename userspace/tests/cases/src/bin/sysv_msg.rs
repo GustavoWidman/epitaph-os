@@ -243,6 +243,27 @@ fn waiting() {
     expect_end(receiver, EIDRM, "msgrcv from a queue that goes");
 }
 
+/// Whoever waits for a queue that goes hears of that also if it goes right after
+/// all programs stood still for a moment.
+fn a_queue_that_goes() {
+    const LONGEST: [u8; 8192] = [b'x'; 8192];
+    let error = |outcome: Result<(), i32>| outcome.err().unwrap_or(0);
+    for _ in 0..30 {
+        let id = create();
+        for _ in 0..2 {
+            must(send_with(id, 1, &LONGEST, IPC_NOWAIT), "msgsnd");
+        }
+        let sender = sys::spawn(|| error(send_with(id, 1, b"more", 0).map(drop)));
+        let receiver = sys::spawn(|| error(receive_with(id, 2, 10, 0).map(drop)));
+        until_asleep(sender);
+        until_asleep(receiver);
+        look_for_a_rest();
+        remove(id);
+        expect_end(sender, EIDRM, "msgsnd to one that goes at once");
+        expect_end(receiver, EIDRM, "msgrcv from one that goes at once");
+    }
+}
+
 fn permissions() {
     let id = must(get(KEY, IPC_CREAT | 0o602), "msgget");
     isolated(|| {
@@ -367,6 +388,7 @@ fn main() {
     keys_name_queues();
     messages_by_kind();
     isolated(waiting);
+    a_queue_that_goes();
     permissions();
     permissions_of_who_waits();
     lists_and_limits();
