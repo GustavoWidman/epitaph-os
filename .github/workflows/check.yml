@@ -123,6 +123,7 @@ jobs:
               --skip boot::nixos-installed-confirmed
               --skip boot::nixos-installed-failed
               --skip boot::nixos-installed-leave --skip boot::nixos-installed-hang
+              --skip boot::nixos-installed-onward
           - arch: x86_64
             root: disk
             kernel: both
@@ -138,6 +139,7 @@ jobs:
             filters: >-
               nixos-installed-confirmed nixos-installed-failed
               nixos-installed-leave nixos-installed-hang
+              nixos-installed-onward
             key: "-installed"
           - arch: x86_64
             root: disk
@@ -188,6 +190,7 @@ jobs:
               --skip boot::nixos-installed-confirmed
               --skip boot::nixos-installed-failed
               --skip boot::nixos-installed-leave --skip boot::nixos-installed-hang
+              --skip boot::nixos-installed-onward
           - arch: aarch64
             root: disk
             kernel: epitaph

@@ -103,10 +103,19 @@ pub(crate) enum Life {
     Leave,
     /// It hangs after its boots were confirmed, and has to return to NixOS.
     Hang,
+    /// Other kernels start under its services, and the boot of the last one
+    /// is never confirmed.
+    Onward,
 }
 
 impl Life {
-    pub(crate) const ALL: [Life; 4] = [Life::Confirmed, Life::Failed, Life::Leave, Life::Hang];
+    pub(crate) const ALL: [Life; 5] = [
+        Life::Confirmed,
+        Life::Failed,
+        Life::Leave,
+        Life::Hang,
+        Life::Onward,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -114,6 +123,7 @@ impl Life {
             Life::Failed => "nixos-installed-failed",
             Life::Leave => "nixos-installed-leave",
             Life::Hang => "nixos-installed-hang",
+            Life::Onward => "nixos-installed-onward",
         }
     }
 
@@ -124,6 +134,7 @@ impl Life {
             Life::Failed => "good",
             Life::Leave => "leave",
             Life::Hang => "strict",
+            Life::Onward => "onward",
         }
     }
 
@@ -188,6 +199,13 @@ impl Life {
                 End::Shutdown("thawed"),
                 End::Hang("locked", Hung::Kernel),
                 End::Shutdown("unlocked"),
+            ],
+            Life::Onward => &[
+                End::Shutdown("install"),
+                End::Crash("onward"),
+                End::Shutdown("again"),
+                End::Failure("a check that never passes", "epitaph-root: mounted", 60),
+                End::Shutdown("rejected"),
             ],
         }
     }

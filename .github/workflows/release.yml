@@ -151,6 +151,7 @@ jobs:
         tests:
           - nixos-installed-confirmed nixos-installed-failed
           - nixos-installed-leave nixos-installed-hang
+          - nixos-installed-onward
           - crash::epitaph-epitaph::journal-1
     defaults:
       run:
