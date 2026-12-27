@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
+use super::catalog::{
+    userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST,
+};
 use crate::commands::build::{
     build_kernel, build_loader, build_translator, helpers, service_manager, Flavor,
 };
@@ -648,6 +650,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                         UserTest::Program(_) | UserTest::Applet(_) => None,
                     }));
                 }
+                let containers = boots
+                    .iter()
+                    .any(|boot| boot.expected.iter().any(|test| test == CONTAINER_TEST));
                 for root in [RootFs::Ext4, RootFs::Cairn] {
                     if !uses(root.image_path(target)) {
                         continue;
@@ -660,6 +665,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                         &files(&suites.disk, &binaries),
                         &programs,
                         &store,
+                        containers,
                     )?;
                 }
                 build_spare(target)?;
@@ -916,6 +922,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "confined",
     "namespaces",
     "overlays_stay",
+    "container_stays",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

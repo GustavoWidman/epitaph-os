@@ -131,3 +131,7 @@ path = "src/namespaces.rs"
 [[bin]]
 name = "overlays_stay"
 path = "src/overlays_stay.rs"
+
+[[bin]]
+name = "container_stays"
+path = "src/container_stays.rs"
