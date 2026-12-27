@@ -181,7 +181,6 @@ fn waiter_gives_up() {
 /// An owner whose group has no time left runs nevertheless.
 fn owner_without_time() {
     let group = Group::new("spent", "+cpu");
-    group.set("cpu.max", "1000 1000000");
     let [memory] = shared();
     // SAFETY: the first half of a word of 64 bits is one of 32.
     let word = unsafe { AtomicU32::from_ptr(memory.as_ptr().cast()) };
@@ -196,6 +195,8 @@ fn owner_without_time() {
         0
     });
     until("the owner", || word.load(SeqCst) != 0);
+    // On a slow machine the way to the lock takes the time of many periods.
+    group.set("cpu.max", "1000 1000000");
     until_out_of_time(&group);
     must(set(0, FIFO, 10), "sched_setscheduler");
     let start = Instant::now();
