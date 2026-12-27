@@ -412,7 +412,8 @@ def attach_sources(node, read):
             attach_sources(child, read)
     elif isinstance(node, dict):
         for child in list(node.values()):
-            attach_sources(child, read)
+            if isinstance(child, (dict, list)):
+                attach_sources(child, read)
         args = node.get("Args", []) if node.get("Type") == "CallExpr" else []
         if len(args) == 2 and literal(args[0]) in ("source", ".") and (path := literal(args[1])).startswith("/"):
             text = read(path)

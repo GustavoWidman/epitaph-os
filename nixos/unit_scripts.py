@@ -1,7 +1,11 @@
 """Compile the shell scripts of services to programs beside their units."""
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import re
 import shlex
@@ -27,6 +31,11 @@ DIRECTORIES = {
 }
 
 
+@lru_cache(maxsize=None)
+def split(value):
+    return tuple(shlex.split(value))
+
+
 def setting_words(settings, key):
     for value in settings.get(key, []):
         # Both managers split the quoted assignments NixOS emits alike.
@@ -34,7 +43,7 @@ def setting_words(settings, key):
         if "\\" in value or "%" in value:
             raise Keep(f"dynamic {key}=")
         try:
-            yield from shlex.split(value)
+            yield from split(value)
         except ValueError:
             raise Keep(f"invalid {key}=")
 
@@ -347,10 +356,22 @@ def compile_unit(text, shell, closure, blocked=None):
     return programs, kept
 
 
+def prepare(*args):
+    """Give a worker what is the same for all units."""
+    global common
+    common = args
+
+
+def compile_text(unit):
+    text, blocked = unit
+    return compile_unit(text, *common, blocked)
+
+
 def compile_units(source, root, shell, closure, report):
     """Put the programs for the units of source into root, a copy of it. A
     switch restarts a service whose unit has changed, so the units
     themselves stay as they are."""
+    units = []
     # generateUnits links the fragments and makes relative aliases and
     # dependency links.
     fragments = sorted(source.glob("*.service")) + sorted(source.glob("*.service.d/*.conf"))
@@ -372,7 +393,15 @@ def compile_units(source, root, shell, closure, report):
             data.decode()
         except UnicodeError:
             blocked = "unit is not UTF-8"
-        programs, kept = compile_unit(data.decode("utf-8", "surrogateescape"), shell, closure, blocked)
+        units.append((path, name, data, blocked))
+
+    # Nothing in one unit changes the programs of another.
+    cores = int(os.environ.get("NIX_BUILD_CORES", 0)) or os.cpu_count()
+    with ProcessPoolExecutor(min(cores, len(units)) or 1, multiprocessing.get_context("fork"),
+                             prepare, (shell, closure)) as pool:
+        results = list(pool.map(compile_text, [(data.decode("utf-8", "surrogateescape"), blocked)
+                                               for _, _, data, blocked in units]))
+    for (path, name, data, _), (programs, kept) in zip(units, results):
         if programs and (root / path.relative_to(source)).read_bytes() != data:
             programs = {}
             kept.append(("unit", "the copy differs from its source"))
