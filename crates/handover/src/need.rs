@@ -10,7 +10,7 @@ use crate::{
         NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, INSTRUCTION_BYTES,
     },
     waiting::PART,
-    Record, PAGE_SIZE,
+    Bytes, Record, PAGE_SIZE,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -117,6 +117,13 @@ pub struct Costs {
     /// A file that a mount or a program has a place at, but for the bytes of
     /// its name.
     pub named_file: u64,
+    /// An overlay, and each layer that it has.
+    pub overlay: u64,
+    pub layer: u64,
+    /// A file of one that somebody has, without the bytes of its names, and
+    /// each file of a layer that it stands for.
+    pub overlay_file: u64,
+    pub layer_file: u64,
     /// A control group, but for the bytes of its name.
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
@@ -152,9 +159,9 @@ pub struct Costs {
 const LEVELS: [u32; 3] = [9, 18, 27];
 
 impl Record {
-    /// The bytes that a kernel takes to make the mounts, what daemons made in an
-    /// autofs, and the filesystems in memory besides the pages that their files
-    /// have.
+    /// The bytes that a kernel takes to make the mounts, the overlays, what
+    /// daemons made in an autofs, and the filesystems in memory besides the
+    /// pages that their files have.
     pub fn bytes_for_files(&self, costs: &Costs) -> u64 {
         let inodes = self.memory_inodes.iter().flat_map(|all| &all.inodes);
         let inodes = inodes.map(|inode| {
@@ -194,8 +201,25 @@ impl Record {
             + inodes.sum::<u64>()
             + names.sum::<u64>()
             + of_autofs.sum::<u64>()
+            + self.bytes_for_overlays(costs)
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
+    }
+
+    /// The bytes that a kernel takes to make the overlays.
+    fn bytes_for_overlays(&self, costs: &Costs) -> u64 {
+        let layers = self.overlays.iter().map(|own| own.layers.len() as u64);
+        let files = self.overlay_files.iter().flat_map(|all| &all.files);
+        let files = files.map(|file| {
+            let length = |name: &Option<Bytes>| name.as_ref().map_or(0, |name| name.0.len());
+            // The file and its directory have the name.
+            let bytes = 2 * file.name.0.len() + length(&file.data_at) + length(&file.redirect);
+            let stands_for = file.lower.len() + usize::from(file.upper.is_some());
+            costs.overlay_file + stands_for as u64 * costs.layer_file + bytes as u64 * costs.byte
+        });
+        self.overlays.len() as u64 * costs.overlay
+            + layers.sum::<u64>() * costs.layer
+            + files.sum::<u64>()
     }
 
     /// The bytes that a kernel takes to read where packets go, over what it takes
@@ -570,6 +594,10 @@ impl Costs {
             attribute: 0,
             mount: 0,
             named_file: 0,
+            overlay: 0,
+            layer: 0,
+            overlay_file: 0,
+            layer_file: 0,
             control_group: 0,
             payer: 0,
             tun_device: 0,
@@ -811,8 +839,10 @@ mod tests {
         let sources: usize = sources.map(|source| source.0.len()).sum();
         // `srv`, `www`, and `link`, which leads to `/mnt`.
         let of_autofs = 3 + 3 + 4 + 4;
+        // `etc` and `hosts`, each twice, and where a file was and where its data is.
+        let of_overlay = 2 * (3 + 5) + "/was/there".len() + "/objects/ab".len();
         let bytes = 2 * bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named;
-        let bytes = (bytes + of_inodes + sources + of_autofs) as u64;
+        let bytes = (bytes + of_inodes + sources + of_autofs + of_overlay) as u64;
         assert_eq!(count(|costs| costs.byte = 1), bytes);
         let inodes = inodes.len() as u64 + 3;
         assert_eq!(count(|costs| costs.inode = 1), inodes);
@@ -823,6 +853,10 @@ mod tests {
         assert_eq!(count(|costs| costs.named_file = 1), of_named);
         let mounts = record.mounts.len() + record.mounted_filesystems.len();
         assert_eq!(count(|costs| costs.mount = 1), mounts as u64);
+        assert_eq!(count(|costs| costs.overlay = 1), 1);
+        assert_eq!(count(|costs| costs.layer = 1), 3);
+        assert_eq!(count(|costs| costs.overlay_file = 1), 4);
+        assert_eq!(count(|costs| costs.layer_file = 1), 2 + 1 + 3 + 1);
         // Two of a file, and one of the memory that programs share.
         assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));

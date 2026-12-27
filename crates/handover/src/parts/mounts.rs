@@ -11,8 +11,8 @@ pub const CONTROL_GROUPS: &[u8] = b"cgroup2";
 pub const NAMESPACES: &[u8] = b"nsfs";
 
 fields! {
-    /// A filesystem whose files the kernel makes itself, as `proc` does. The
-    /// next one makes them anew.
+    /// A filesystem whose files the kernel makes itself, as `proc` does, or finds
+    /// in others, as an overlay does. The next one makes them anew.
     pub struct KernelFilesystem {
         pub number: u32,
         /// Its type as `/proc/mounts` has it.
@@ -105,6 +105,8 @@ fields! {
         pub place: Option<Place>,
         /// The mount namespace whose tree it is in, if it is in one.
         pub tree: Option<u32>,
+        /// The kernel has it for itself, as the layer of an overlay.
+        pub is_internal: bool,
         /// `MNT_*` as `statfs` shows them, and those that stay whatever
         /// `mount` says.
         pub flags: u32,

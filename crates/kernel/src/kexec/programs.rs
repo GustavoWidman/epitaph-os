@@ -134,6 +134,13 @@ const COSTS: Costs = Costs {
     mount: 1536,
     // One on a disk has an inode as well.
     named_file: 2048,
+    overlay: 4096,
+    // Its mount counts as one.
+    layer: 256,
+    // With its place in its directory and in two lists of all files.
+    overlay_file: 2048,
+    // One on a disk has an inode.
+    layer_file: 1536,
     // Its directory, its account, its pressure and its place in the tree, with
     // what it has for each CPU.
     control_group: 4096 + GROUP_ON_CPU,

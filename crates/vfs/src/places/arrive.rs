@@ -390,7 +390,13 @@ fn make(
 ) -> Result<(Arc<Mount>, Option<Path>), Why> {
     let (mounted, _) = names.mounted(part.mounted, files)?;
     let root = names.dentry(part.root, files)?;
-    let mount = Mount::numbered(part.id, mounted, root, MountFlags(part.flags), false);
+    let mount = Mount::numbered(
+        part.id,
+        mounted,
+        root,
+        MountFlags(part.flags),
+        part.is_internal,
+    );
     mount.kept_flags.store(part.kept_flags, Ordering::Relaxed);
     mount.expiring.store(part.is_expiring, Ordering::Relaxed);
     mount.lock(part.is_locked);

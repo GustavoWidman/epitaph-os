@@ -45,6 +45,7 @@ mod keys;
 mod log;
 mod mounts;
 mod namespaces;
+mod overlay;
 mod requests;
 mod seccomp;
 mod terminals;
@@ -58,6 +59,7 @@ pub use keys::*;
 pub use log::*;
 pub use mounts::*;
 pub use namespaces::*;
+pub use overlay::*;
 pub use requests::*;
 pub use seccomp::*;
 pub use terminals::*;
@@ -108,7 +110,7 @@ sections! {
     37 KernelFilesystem "kernel filesystem" version 1,
     38 MountedFilesystem "mounted filesystem" version 3,
     39 NamedFile "named file" version 3,
-    40 Mount "mount" version 3,
+    40 Mount "mount" version 4,
     41 NextNumbers "next numbers" version 2,
     64 Network "network" version 2,
     71 Interfaces "interfaces" version 1,
@@ -160,6 +162,8 @@ sections! {
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 1,
     31 Devpts "devpts" version 1,
+    24 Overlay "overlay" version 1,
+    25 OverlayFiles "files of an overlay" version 1,
     9 Process "process" version 5,
     107 CallFilter "seccomp filter" version 1,
     111 CallLimits "limits of calls" version 1,

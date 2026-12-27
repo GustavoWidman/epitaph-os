@@ -1734,12 +1734,14 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
         of(3, 3, Some(b"proc")),
         of(4, 2, None),
         of(5, 9, None),
+        of(9, 12, Some(b"all")),
     ]
 }
 
 /// `/run/b` and a FIFO in memory, a directory on the disk whose name is gone, a
 /// file of the kernel that never had one, the directory of a process that has
-/// ended, a device that is gone, and a namespace of mounts.
+/// ended, a device that is gone, a namespace of mounts, and a directory of an
+/// overlay.
 fn named_files() -> Vec<NamedFile> {
     let file = |number, mounted, directory, name, inode| NamedFile {
         number,
@@ -1772,11 +1774,13 @@ fn named_files() -> Vec<NamedFile> {
         file(11, 2, 2, b"initctl", Some(9)),
         file(12, 3, 4, b"ttyS7", None),
         file(13, 5, 0, b"mnt:[4026532042]", Some(0xf000_00ca)),
+        file(14, 9, 0, b"", Some(OVERLAY_ROOT)),
+        file(15, 9, 14, b"etc", Some(4)),
     ]
 }
 
-/// A tree of three, one that is out of it, the tree of another namespace, and
-/// the file of that one in the first tree.
+/// A tree of three, the tree of another namespace, the file of that one in the
+/// first tree, and three layers of an overlay.
 fn mounts() -> Vec<Mount> {
     let on = |mount, file| Some(Place { mount, file });
     let mount = |number, mounted, root, place| Mount {
@@ -1787,10 +1791,11 @@ fn mounts() -> Vec<Mount> {
         root,
         place,
         tree: match number {
-            4 => None,
+            4 | 8 | 9 => None,
             5 | 6 => Some(2),
             _ => Some(INITIAL),
         },
+        is_internal: matches!(number, 4 | 8 | 9),
         flags: 0x1006,
         kept_flags: 6,
         is_locked: number == 3,
@@ -1822,6 +1827,106 @@ fn mounts() -> Vec<Mount> {
             ..mount(6, 1, 6, on(5, 2))
         },
         mount(7, 5, 13, on(1, 11)),
+        mount(8, 2, 2, None),
+        mount(9, 1, 6, None),
+    ]
+}
+
+/// One with a layer for changes on the disk, one in memory and one on the disk
+/// that only has data.
+fn overlay() -> Overlay {
+    let layer = |mount, source| OverlayLayer {
+        mount,
+        source,
+        is_marked: mount == 8,
+    };
+    let source = |device, uuid| OverlaySource { device, uuid };
+    Overlay {
+        filesystem: 12,
+        mounter: 1,
+        config: OverlayConfig {
+            default_permissions: true,
+            redirect: OverlayRedirect::On,
+            uuid: OverlayUuid::Null,
+            xino: OverlayXino::Auto,
+            metacopy: true,
+            durable: OverlayDurable::Strict,
+            userxattr: true,
+            verity: OverlayVerity::Require,
+        },
+        numbers: OverlayNumbers::Tagged(2),
+        sources: vec![source(0x1e, Some([7; 16])), source(0x1f, None)],
+        layers: vec![layer(4, 0), layer(8, 1), layer(9, 2)],
+        has_upper: true,
+        data_only: 1,
+        work_base: Some(80),
+        work: Some(81),
+        index: Some(82),
+        owner: [1000, 100],
+        has_marks: true,
+        is_read_only: true,
+        is_unmounted: true,
+        synchrony: 8,
+        uuid: Some([9; 16]),
+        next_file: 10,
+        next_temporary: 6,
+        seed: [0x1234, 0x5678],
+    }
+}
+
+/// The root, a directory below it, a file there of which only the attributes were
+/// copied, and one from below that lost its name before anybody read it.
+fn overlay_files() -> Vec<OverlayFiles> {
+    let of = |layer, inode| LayerFile { layer, inode };
+    let file = |number, kind, directory, name, lower| OverlayFile {
+        number,
+        kind,
+        directory,
+        name: bytes(name),
+        upper: None,
+        lower,
+        is_whole: true,
+        data_at: None,
+        came: None,
+        redirect: None,
+        is_opaque: false,
+        is_impure: false,
+        is_marked: false,
+        links: None,
+        is_removed: false,
+        is_covered: false,
+    };
+    let root = OverlayFile {
+        upper: Some(2),
+        is_impure: true,
+        is_marked: true,
+        ..file(OVERLAY_ROOT, 0o4, 0, b"", vec![of(1, 3)])
+    };
+    let copied = OverlayFile {
+        upper: Some(30),
+        is_whole: false,
+        came: Some(CameFrom {
+            source: 1,
+            inode: 2,
+        }),
+        redirect: Some(bytes(b"/was/there")),
+        links: Some(2),
+        ..file(7, 0o10, 4, b"hosts", vec![of(1, 2), of(2, 77)])
+    };
+    let nameless = OverlayFile {
+        data_at: Some(bytes(b"/objects/ab")),
+        is_covered: true,
+        ..file(9, 0o10, 0, b"", vec![of(1, 5)])
+    };
+    vec![
+        OverlayFiles {
+            filesystem: 12,
+            files: vec![root, file(4, 0o4, 1, b"etc", vec![of(1, 9)])],
+        },
+        OverlayFiles {
+            filesystem: 12,
+            files: vec![copied, nameless],
+        },
     ]
 }
 
@@ -2382,6 +2487,12 @@ fn machine_and_program() -> Record {
                 device: 7,
                 options: bytes(b""),
             },
+            KernelFilesystem {
+                number: 12,
+                kind: bytes(OVERLAY),
+                device: 0x20,
+                options: bytes(b"lowerdir=/run::/srv,upperdir=/up,workdir=/work"),
+            },
         ],
         variable_files: vec![VariableFile {
             filesystem: 7,
@@ -2397,6 +2508,8 @@ fn machine_and_program() -> Record {
             ptmx: owned(0o666),
             has_reserve: true,
         }],
+        overlays: vec![overlay()],
+        overlay_files: overlay_files(),
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
         requests: vec![requests()],

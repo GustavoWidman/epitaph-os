@@ -32,6 +32,7 @@ mod log;
 mod mounts;
 mod namespaces;
 mod netfilter;
+mod overlay;
 mod raw;
 mod requests;
 mod routes;
@@ -98,6 +99,7 @@ impl Record {
         log::check(self)?;
         autofs::check(self)?;
         terminals::check(self)?;
+        overlay::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
         udp::check(self)?;
@@ -192,6 +194,7 @@ impl Record {
         self.check_filesystems()?;
         autofs::check(self)?;
         terminals::check(self)?;
+        overlay::check(self)?;
         self.check_frames(take)
     }
 

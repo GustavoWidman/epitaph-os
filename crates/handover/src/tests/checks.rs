@@ -187,6 +187,7 @@ fn files_go_on_without_a_program() {
             // An autofs has a program behind it.
             kernel_filesystems: all.kernel_filesystems[..1].to_vec(),
             user_namespaces: all.user_namespaces,
+            // So does an overlay.
             mounted_filesystems: all.mounted_filesystems[..4].to_vec(),
             named_files: all.named_files[..12].to_vec(),
             mounts: all.mounts[..4].to_vec(),
@@ -1184,13 +1185,13 @@ fn mounts_make_a_tree() {
         }),
         ("mount: a file of a process", |record| {
             let file = NamedFile {
-                number: 14,
+                number: 16,
                 name: Bytes(b"98".to_vec()),
                 is_gone: false,
                 ..record.named_files[9].clone()
             };
             record.named_files.push(file);
-            record.mounts[2].place = Some(Place { mount: 2, file: 14 });
+            record.mounts[2].place = Some(Place { mount: 2, file: 16 });
         }),
         ("mount: no such flags", |record| record.mounts[1].flags = 16),
         ("mount: no such flags", |record| {
@@ -1213,9 +1214,11 @@ fn mounts_make_a_tree() {
             record.mounts[2].place = None
         }),
         ("mount: a tree without one bottom", |record| {
+            record.mounts[3].is_internal = false;
             record.mounts[3].tree = Some(INITIAL)
         }),
         ("mount: a tree without one bottom", |record| {
+            record.mounts[3].is_internal = false;
             record.mounts[3].tree = Some(2)
         }),
         ("mount: a tree without one bottom", |record| {
@@ -1339,7 +1342,7 @@ fn programs_have_places() {
     for (at, section) in sections.into_iter().enumerate() {
         let file = after(|record| wrong(record, at).file = 99);
         assert_eq!(file, alloc::format!("{section}: no such file"));
-        let mount = after(|record| wrong(record, at).mount = 8);
+        let mount = after(|record| wrong(record, at).mount = 10);
         assert_eq!(mount, alloc::format!("{section}: no such mount"));
         let other = after(|record| *wrong(record, at) = Place { mount: 2, file: 1 });
         assert_eq!(
@@ -2182,7 +2185,7 @@ fn whoever_opens_a_fifo_meets_the_others() {
             fifo(record).node.opener = 9
         }),
         ("file: no such mount", |record| {
-            fifo(record).node.place.mount = 9
+            fifo(record).node.place.mount = 10
         }),
         ("file: a file that the kernel makes itself", |record| {
             fifo(record).node.place = Place { mount: 2, file: 4 }
@@ -2845,7 +2848,10 @@ fn user_namespaces_fit_together() {
             of_namespace(record, 3).place = Some(Place { mount: 1, file: 1 })
         }),
         ("file: no such mount", |record| {
-            of_namespace(record, 3).place = Some(Place { mount: 8, file: 13 })
+            of_namespace(record, 3).place = Some(Place {
+                mount: 10,
+                file: 13,
+            })
         }),
         ("mount: a namespace that keeps an older one", |record| {
             record.mounts[6].tree = Some(2);
@@ -2876,6 +2882,404 @@ fn of_namespace(record: &mut Record, place: usize) -> &mut NamespaceFile {
             _ => None,
         });
     all.nth(place).expect("a file of a namespace")
+}
+
+fn on_top(record: &mut Record) -> &mut Overlay {
+    &mut record.overlays[0]
+}
+
+/// The file `at` among those of the overlay.
+fn of_layers(record: &mut Record, at: usize) -> &mut OverlayFile {
+    &mut record.overlay_files[at / 2].files[at % 2]
+}
+
+#[test]
+fn an_overlay_has_its_layers() {
+    let cases: [(&str, Damage); 30] = [
+        (
+            "kernel filesystem: an overlay without its state",
+            |record| record.overlays.clear(),
+        ),
+        ("overlay: numbers out of order", |record| {
+            record.overlays.push(record.overlays[0].clone())
+        }),
+        ("overlay: no such filesystem", |record| {
+            record.overlays.push(Overlay {
+                filesystem: 13,
+                ..record.overlays[0].clone()
+            })
+        }),
+        ("overlay: no such filesystem", |record| {
+            let another = Overlay {
+                filesystem: 8,
+                ..record.overlays[0].clone()
+            };
+            record.overlays.insert(0, another);
+        }),
+        ("overlay: no such credentials", |record| {
+            on_top(record).mounter = 2
+        }),
+        ("overlay: no such synchrony", |record| {
+            on_top(record).synchrony = 2
+        }),
+        ("overlay: no such bits of a number", |record| {
+            on_top(record).numbers = OverlayNumbers::Tagged(1)
+        }),
+        ("overlay: no such bits of a number", |record| {
+            on_top(record).numbers = OverlayNumbers::Tagged(33)
+        }),
+        ("overlay: no such bits of a number", |record| {
+            let source = on_top(record).sources[1].clone();
+            on_top(record).sources.push(source);
+        }),
+        (
+            "overlay: a work directory for no changes, or none",
+            |record| on_top(record).work_base = None,
+        ),
+        (
+            "overlay: a work directory for no changes, or none",
+            |record| on_top(record).has_upper = false,
+        ),
+        (
+            "overlay: a work directory for no changes, or none",
+            |record| {
+                let own = on_top(record);
+                (own.has_upper, own.work_base, own.index) = (false, None, None);
+            },
+        ),
+        ("overlay: an index without a work directory", |record| {
+            on_top(record).work = None
+        }),
+        ("overlay: a number that is taken", |record| {
+            on_top(record).next_file = OVERLAY_ROOT
+        }),
+        ("overlay: no layer below", |record| {
+            on_top(record).layers.clear()
+        }),
+        ("overlay: no layer below", |record| {
+            on_top(record).data_only = 2
+        }),
+        ("overlay: no layer below", |record| {
+            on_top(record).data_only = u32::MAX
+        }),
+        ("overlay: no such mount", |record| {
+            on_top(record).layers[1].mount = 10
+        }),
+        ("overlay: a layer that others see", |record| {
+            on_top(record).layers[1].mount = 1
+        }),
+        ("mount: an internal mount in a tree", |record| {
+            record.mounts[0].is_internal = true
+        }),
+        ("mount: an internal mount in a tree", |record| {
+            record.mounts[7].tree = Some(INITIAL)
+        }),
+        ("overlay: a layer that others see", |record| {
+            on_top(record).layers[1].mount = 6
+        }),
+        (
+            "overlay: a layer whose files are not found again",
+            |record| {
+                record.mounts[7].mounted = 3;
+                record.mounts[7].root = 4;
+            },
+        ),
+        ("overlay: an overlay before its layers", |record| {
+            record.mounts[7].mounted = 9;
+            record.mounts[7].root = 14;
+        }),
+        ("overlay: no such source", |record| {
+            on_top(record).layers[0].source = 1
+        }),
+        ("overlay: no such source", |record| {
+            on_top(record).layers[1].source = 2
+        }),
+        ("overlay: no such source", |record| {
+            on_top(record).layers[2].source = 1
+        }),
+        ("overlay: a source of two filesystems", |record| {
+            on_top(record).layers[1].source = 0
+        }),
+        ("overlay: a source of no filesystem of its own", |record| {
+            on_top(record).layers[1].mount = 9
+        }),
+        ("overlay: a source of no filesystem of its own", |record| {
+            on_top(record).numbers = OverlayNumbers::Apart;
+            let source = on_top(record).sources[1].clone();
+            on_top(record).sources.push(source);
+            on_top(record).layers[2].source = 3;
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+/// Without a layer for changes the first source is nothing.
+#[test]
+fn an_overlay_may_have_layers_below_alone() {
+    let below = |record: &mut Record| {
+        let own = on_top(record);
+        (own.has_upper, own.work_base) = (false, None);
+        (own.work, own.index) = (None, None);
+        own.layers.remove(0);
+        for at in 0..4 {
+            let file = of_layers(record, at);
+            (file.upper, file.links) = (None, None);
+            file.lower.iter_mut().for_each(|lower| lower.layer -= 1);
+        }
+    };
+    assert_eq!(after(below), "fits");
+    let first = after(|record| {
+        below(record);
+        on_top(record).layers[0].source = 0;
+    });
+    assert_eq!(first, "overlay: no such source");
+    let copy = after(|record| {
+        below(record);
+        of_layers(record, 0).upper = Some(2);
+    });
+    assert_eq!(copy, "files of an overlay: a copy where nothing changes");
+    let came = after(|record| {
+        below(record);
+        of_layers(record, 2).came.as_mut().unwrap().source = 0;
+    });
+    assert_eq!(came, "files of an overlay: no such source");
+}
+
+/// Adds an overlay with the number `filesystem` whose only layers are the root
+/// of the last one and `/srv`.
+fn add_overlay(record: &mut Record, filesystem: u32) {
+    let last = record.kernel_filesystems.last().unwrap().clone();
+    let below = record.mounted_filesystems.last().unwrap().clone();
+    let mut root = record.named_files.iter().rev();
+    let root = root.find(|file| file.directory == 0).unwrap().clone();
+    let mounted = below.number + 1;
+    let (mount, file) = (
+        record.mounts.len() as u32 + 1,
+        record.named_files.len() as u32 + 1,
+    );
+    let layer = Mount {
+        number: mount,
+        id: u64::from(mount) + 2,
+        mounted: below.number,
+        root: root.number,
+        ..record.mounts[7].clone()
+    };
+    record.mounts.push(layer);
+    record.next_numbers.as_mut().unwrap().mount = 100;
+    record.kernel_filesystems.push(KernelFilesystem {
+        number: filesystem,
+        ..last
+    });
+    record.mounted_filesystems.push(MountedFilesystem {
+        number: mounted,
+        filesystem,
+        ..below
+    });
+    record.named_files.push(NamedFile {
+        number: file,
+        mounted,
+        ..root
+    });
+    let own = record.overlays[0].clone();
+    let layers = [(mount, 1), (9, 2)].map(|(mount, source)| OverlayLayer {
+        mount,
+        source,
+        is_marked: false,
+    });
+    let source = own.sources[1].clone();
+    record.overlays.push(Overlay {
+        filesystem,
+        numbers: OverlayNumbers::Apart,
+        sources: vec![source.clone(), source.clone(), source],
+        layers: layers.to_vec(),
+        has_upper: false,
+        data_only: 0,
+        work_base: None,
+        work: None,
+        index: None,
+        ..own
+    });
+    let files = &record.overlay_files[0];
+    let root = OverlayFile {
+        upper: None,
+        lower: vec![LayerFile { layer: 0, inode: 1 }],
+        ..files.files[0].clone()
+    };
+    record.overlay_files.push(OverlayFiles {
+        filesystem,
+        files: vec![root],
+    });
+}
+
+#[test]
+fn two_overlays_may_be_on_top_of_each_other() {
+    assert_eq!(after(|record| add_overlay(record, 13)), "fits");
+    let three = after(|record| {
+        add_overlay(record, 13);
+        add_overlay(record, 14);
+    });
+    assert_eq!(three, "overlay: too many overlays on top of each other");
+}
+
+#[test]
+fn files_of_an_overlay_stand_for_others() {
+    let cases: [(&str, Damage); 37] = [
+        ("files of an overlay: files out of order", |record| {
+            record.overlay_files.swap(0, 1)
+        }),
+        ("files of an overlay: files out of order", |record| {
+            of_layers(record, 1).number = OVERLAY_ROOT
+        }),
+        ("files of an overlay: no such filesystem", |record| {
+            record.overlay_files[1].filesystem = 13
+        }),
+        (
+            "files of an overlay: a number that is still free",
+            |record| on_top(record).next_file = 9,
+        ),
+        (
+            "files of an overlay: a number that is still free",
+            |record| of_layers(record, 0).number = 0,
+        ),
+        ("files of an overlay: no such type", |record| {
+            of_layers(record, 3).kind = 0o3
+        }),
+        ("files of an overlay: no root directory", |record| {
+            record.overlay_files[0].files.remove(0);
+            of_layers(record, 0).directory = 0;
+            of_layers(record, 0).name.0.clear();
+        }),
+        ("files of an overlay: no root directory", |record| {
+            of_layers(record, 0).kind = 0o10
+        }),
+        ("files of an overlay: no root directory", |record| {
+            of_layers(record, 0).directory = 4
+        }),
+        ("files of an overlay: no root directory", |record| {
+            of_layers(record, 0).is_removed = true
+        }),
+        ("files of an overlay: a file of no layer", |record| {
+            of_layers(record, 1).lower.clear()
+        }),
+        ("files of an overlay: layers out of order", |record| {
+            of_layers(record, 2).lower.swap(0, 1)
+        }),
+        ("files of an overlay: layers out of order", |record| {
+            of_layers(record, 2).lower[1].layer = 1
+        }),
+        ("files of an overlay: no such layer", |record| {
+            of_layers(record, 2).lower[0].layer = 0
+        }),
+        ("files of an overlay: no such layer", |record| {
+            of_layers(record, 2).lower[1].layer = 3
+        }),
+        (
+            "files of an overlay: a file of a layer that only has data",
+            |record| of_layers(record, 1).lower[0].layer = 2,
+        ),
+        (
+            "files of an overlay: a file of a layer that only has data",
+            |record| {
+                let data = LayerFile { layer: 2, inode: 6 };
+                of_layers(record, 1).lower.push(data);
+            },
+        ),
+        ("files of an overlay: a file without its data", |record| {
+            of_layers(record, 2).lower.clear()
+        }),
+        ("files of an overlay: a file without its data", |record| {
+            of_layers(record, 1).data_at = Some(Bytes(vec![b'/']))
+        }),
+        ("files of an overlay: no such source", |record| {
+            of_layers(record, 2).came.as_mut().unwrap().source = 2
+        }),
+        ("files of an overlay: names that nobody counts", |record| {
+            on_top(record).index = None
+        }),
+        ("files of an overlay: names that nobody counts", |record| {
+            of_layers(record, 1).links = Some(1)
+        }),
+        (
+            "files of an overlay: a file that is gone in another way",
+            |record| of_layers(record, 3).is_removed = true,
+        ),
+        (
+            "files of an overlay: a file that is gone in another way",
+            |record| of_layers(record, 1).is_covered = true,
+        ),
+        (
+            "files of an overlay: a name without a directory",
+            |record| of_layers(record, 3).name.0.push(b'x'),
+        ),
+        ("files of an overlay: no such name", |record| {
+            of_layers(record, 2).name.0.clear()
+        }),
+        ("files of an overlay: no such name", |record| {
+            of_layers(record, 2).name.0.push(b'/')
+        }),
+        ("files of an overlay: no such name", |record| {
+            of_layers(record, 2).name.0 = vec![b'x'; 256]
+        }),
+        (
+            "files of an overlay: a name of a file that has none",
+            |record| of_layers(record, 2).is_covered = true,
+        ),
+        ("files of an overlay: no such directory", |record| {
+            of_layers(record, 2).directory = 5
+        }),
+        ("files of an overlay: no such directory", |record| {
+            of_layers(record, 2).directory = 9
+        }),
+        (
+            "files of an overlay: a name in a removed directory",
+            |record| {
+                let directory = of_layers(record, 1);
+                (directory.directory, directory.is_removed) = (0, true);
+                directory.name.0.clear();
+            },
+        ),
+        (
+            "files of an overlay: a name that is there twice",
+            |record| {
+                let name = of_layers(record, 2).name.clone();
+                let file = of_layers(record, 3);
+                (file.directory, file.is_covered, file.name) = (4, false, name);
+            },
+        ),
+        ("files of an overlay: two files with one copy", |record| {
+            of_layers(record, 3).upper = Some(30)
+        }),
+        ("files of an overlay: a directory below itself", |record| {
+            of_layers(record, 1).directory = 4
+        }),
+        ("named file: no such file of an overlay", |record| {
+            record.named_files[14].inode = Some(5)
+        }),
+        ("watches: no such file of an overlay", |record| {
+            let watch = &mut record.watches[0].watches[0];
+            (watch.filesystem, watch.inode) = (12, 5);
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // One that is gone may still have a file in it, whose name went with it.
+    let removed = after(|record| {
+        let directory = of_layers(record, 1);
+        (directory.directory, directory.is_removed) = (0, true);
+        directory.name.0.clear();
+        let file = of_layers(record, 2);
+        file.directory = 0;
+        file.name.0.clear();
+    });
+    assert_eq!(removed, "fits");
+    let watched = after(|record| {
+        let watch = &mut record.watches[0].watches[0];
+        (watch.filesystem, watch.inode) = (12, 9);
+    });
+    assert_eq!(watched, "fits");
 }
 
 /// Makes `count` user namespaces of the two, each in the last one.
