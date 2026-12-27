@@ -3,12 +3,16 @@
 use alloc::vec::Vec;
 use core::iter;
 
-use super::{each, find, list_of, namespaces, rising, Checked};
+use super::{
+    each, find, list_of,
+    namespaces::{self, ByInode, Of},
+    rising, Checked,
+};
 use crate::{
     order::sort_by_key,
     parts::{
-        Kind, Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile,
-        CONTROL_GROUPS, INITIAL, VARIABLES,
+        Kind, Made, Mount, MountedFilesystem, NamedFile, NamespaceFile, NextNumbers, Place,
+        VariableFile, CONTROL_GROUPS, INITIAL, NAMESPACES, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -46,11 +50,13 @@ pub fn check(record: &Record) -> Result<(), Error> {
         namespaces::exists(record, at.owner)
     })?;
     rising(&record.named_files, |file| file.number)?;
-    each(&record.named_files, |file| check_file(record, file))?;
+    let all = namespaces::by_inode(record).map_err(|why| why.of(NamedFile::NAME))?;
+    each(&record.named_files, |file| check_file(record, file, &all))?;
     rising(&record.mounts, |mount| mount.number)?;
     each(&record.mounts, |mount| check_mount(record, mount))?;
     check_once(record)?;
     check_trees(record).map_err(|why| why.of(Mount::NAME))?;
+    each(&record.mounts, |mount| keeps_newer(record, mount, &all))?;
     each(record.next_numbers.as_slice(), |next| {
         check_next(record, next)
     })
@@ -95,8 +101,20 @@ fn named(record: &Record, number: u32) -> Result<&NamedFile, &'static str> {
     find(&record.named_files, |at| at.number, number).ok_or(NO_FILE)
 }
 
-fn check_file(record: &Record, file: &NamedFile) -> Checked {
+fn check_file(record: &Record, file: &NamedFile, all: &ByInode) -> Checked {
     let mounted = mounted(record, file.mounted)?;
+    if file.is_of_namespace() {
+        let at = find(
+            &record.kernel_filesystems,
+            |at| at.number,
+            mounted.filesystem,
+        );
+        if at.is_none_or(|at| at.kind.0 != NAMESPACES) || file.is_gone || file.made.is_some() {
+            return Err("a name without a directory");
+        }
+        let own = file.inode.and_then(|inode| all.get(inode));
+        return own.map(drop).ok_or("a file of no such namespace");
+    }
     let is_made = is_made(record, mounted.filesystem);
     if file.inode.is_none() != is_made || file.made.is_some() != is_made {
         return Err("an inode where there is none, or none");
@@ -113,9 +131,9 @@ fn check_file(record: &Record, file: &NamedFile) -> Checked {
     }
     let name = &file.name.0[..];
     if file.directory == 0 {
-        return match name.is_empty() && !file.is_gone {
-            true => Ok(()),
-            false => Err("a name without a directory"),
+        return match file.is_gone {
+            false => Ok(()),
+            true => Err("a filesystem without a root"),
         };
     }
     // That of a `memfd` is whatever a program says.
@@ -142,7 +160,8 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     if shown.internal.is_some() {
         return Err("a mount of an internal filesystem");
     }
-    if named(record, mount.root)?.mounted != mount.mounted {
+    let root = named(record, mount.root)?;
+    if root.mounted != mount.mounted {
         return Err("a file of another filesystem");
     }
     // The mounts are there before the processes.
@@ -179,6 +198,19 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     }
 }
 
+/// Whether the mount shows no namespace of mounts that is as old as the one it
+/// is in: one that kept itself, through others or not, would never go.
+fn keeps_newer(record: &Record, mount: &Mount, all: &ByInode) -> Checked {
+    let root = named(record, mount.root)?;
+    let inode = root.inode.filter(|_| root.is_of_namespace());
+    match inode.and_then(|inode| all.get(inode)) {
+        Some((Of::Mounts, kept)) if kept <= mount.tree.unwrap_or(INITIAL) => {
+            Err("a namespace that keeps an older one")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The filesystem of what is at `place`, and its number there, by which all its
 /// names lead to one file.
 pub fn inode_at(record: &Record, place: &Place) -> Result<(u32, u64), &'static str> {
@@ -186,6 +218,16 @@ pub fn inode_at(record: &Record, place: &Place) -> Result<(u32, u64), &'static s
     let filesystem = mounted(record, file.mounted)?.filesystem;
     let inode = file.inode.ok_or("a file that the kernel makes itself")?;
     Ok((filesystem, inode))
+}
+
+/// Whether what is at `place` is the file of the same namespace as `own`.
+pub fn is_file_of(record: &Record, own: &NamespaceFile, place: &Place) -> Checked {
+    let file = named(record, place.file)?;
+    let inode = file.inode.filter(|_| file.is_of_namespace());
+    match inode == namespaces::inode_of(record, own.kind, own.namespace) && inode.is_some() {
+        true => Ok(()),
+        false => Err("a file of another namespace"),
+    }
 }
 
 /// Whether each tree has one bottom, and the first tree that of the machine.

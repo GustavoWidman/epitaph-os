@@ -7,6 +7,8 @@ pub const VARIABLES: &[u8] = b"efivarfs";
 /// That of one that has the control groups, whose files are the only ones there
 /// with the same inode numbers under each kernel.
 pub const CONTROL_GROUPS: &[u8] = b"cgroup2";
+/// The kind of filesystem that has the files of namespaces.
+pub const NAMESPACES: &[u8] = b"nsfs";
 
 fields! {
     /// A filesystem whose files the kernel makes itself, as `proc` does. The
@@ -59,12 +61,14 @@ fields! {
     pub struct NamedFile {
         pub number: u32,
         pub mounted: u32,
-        /// 0 for the root of the filesystem, which has no name.
+        /// 0 for the root of the filesystem, which has no name, and for the file
+        /// of a namespace, which has one.
         pub directory: u32,
         pub name: Bytes,
-        /// Nothing for one that the kernel makes itself.
+        /// Nothing for one that the kernel makes itself, but for the file of a
+        /// namespace, which has the number of that.
         pub inode: Option<u64>,
-        /// Only of one that the kernel makes itself.
+        /// Only of one that the kernel makes itself, and not of a namespace.
         pub made: Option<Made>,
         /// The name does not lead to the file, or not any more.
         pub is_gone: bool,
@@ -135,5 +139,12 @@ fields! {
         /// The id of the mount that the files of namespaces are in, once
         /// there was one of them.
         pub namespace_files: Option<u64>,
+    }
+}
+
+impl NamedFile {
+    /// Whether the file is that of a namespace, which is in no directory.
+    pub fn is_of_namespace(&self) -> bool {
+        self.directory == 0 && !self.name.0.is_empty()
     }
 }

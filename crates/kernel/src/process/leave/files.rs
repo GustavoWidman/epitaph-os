@@ -378,6 +378,7 @@ impl Numbers<'_> {
                 kind: own.namespace().flag(),
                 namespace: self.views.number_in_file(own.namespace(), users)?,
                 opener: self.opener(file)?,
+                place: None,
             })
         } else if file.path().is_some() {
             let node = self.node(file, place(places)?)?;

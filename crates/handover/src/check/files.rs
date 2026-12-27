@@ -4,7 +4,7 @@
 
 use super::{
     each, exists, find, list_of,
-    mounts::{inode_at, keeps_numbers},
+    mounts::{inode_at, is_file_of, keeps_numbers},
     namespaces, sort_by_key, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE, NO_OBJECT, NO_PROCESS,
     NO_TERMINAL, NO_THREAD, SIGNALS,
 };
@@ -165,7 +165,10 @@ fn check_file(record: &Record, file: &File) -> Checked {
         }
         To::Namespace(own) => {
             has_credentials(record, own.opener)?;
-            namespaces::is_there(record, own.kind, own.namespace)
+            namespaces::is_there(record, own.kind, own.namespace)?;
+            own.place
+                .iter()
+                .try_for_each(|place| is_file_of(record, own, place))
         }
         To::Watcher(watcher) => match watcher.last < 0 {
             true => Err("a descriptor below 0"),

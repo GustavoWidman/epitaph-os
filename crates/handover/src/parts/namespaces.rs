@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use super::Place;
 use crate::wire::{choices, fields, Bytes};
 
 /// The number of the initial namespace, which has no section.
@@ -66,6 +67,8 @@ fields! {
         pub namespace: u32,
         /// The credentials of who opened it, or 0.
         pub opener: u32,
+        /// Where a mount shows it, if it was opened there and not in `/proc`.
+        pub place: Option<Place>,
     }
 
     /// `sethostname` and `setdomainname`.
