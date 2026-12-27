@@ -25,6 +25,7 @@ pub mod mount_table;
 pub mod mounts;
 pub mod name;
 pub mod networks;
+pub mod next_kernel;
 pub mod notify;
 pub mod pattern;
 pub mod progress;
