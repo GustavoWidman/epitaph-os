@@ -145,15 +145,15 @@ jobs:
             root: disk
             kernel: both
             scale: 2
-            suffix: " (crash)"
-            filters: crash
+            suffix: " (crash, units)"
+            filters: crash kexec::units
             key: "-crash"
           - arch: x86_64
             root: disk
             kernel: both
             scale: 2
             suffix: " (kexec)"
-            filters: boot::kexec
+            filters: boot::kexec --skip kexec::units
             key: "-kexec"
           # Emulated, and so many times slower: reference.yml runs Linux.
           - arch: aarch64
