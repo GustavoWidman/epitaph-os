@@ -546,46 +546,6 @@ impl Loop {
         uaccess::write(arg, &legacy)
     }
 
-    fn change(&self, open: &BlockFile, source: Arc<OpenFile>) -> Result<()> {
-        let _attach = ATTACH.lock();
-        let disk = &open.device.disk;
-        let users = disk.users.lock();
-        let old = self.snapshot()?;
-        if self.rundown.load(Ordering::Acquire) {
-            return Err(Errno::ENXIO);
-        }
-        if old.info.lo_flags & LO_FLAGS_READ_ONLY == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let mut new = Backing::new(source, old.info, disk)?;
-        let below: Vec<_> = new.below.iter().cloned().collect();
-        stack::check(ptr::from_ref(self).addr(), &below)?;
-        if new.sectors() != old.sectors() {
-            return Err(Errno::EINVAL);
-        }
-        if new.file.flags().contains(OpenFlags::O_DIRECT) {
-            new.info.lo_flags |= LO_FLAGS_DIRECT_IO;
-        }
-        new.check_direct(disk.logical());
-        let _ = new.flush();
-        let mut state = self.state.lock();
-        let binding = state.as_mut().ok_or(Errno::ENXIO)?;
-        binding.queue.drain();
-        binding.backing = Arc::new(new);
-        let below = self.below.lock().replace(below);
-        open.device.cache.invalidate();
-        self.media.sequence.store(
-            super::SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
-            Ordering::Release,
-        );
-        drop(state);
-        self.changed(&users, old.info.lo_flags & LO_FLAGS_PARTSCAN != 0);
-        drop(users);
-        drop(_attach);
-        drop((old, below));
-        Ok(())
-    }
-
     pub(super) fn ioctl(
         &self,
         open: &BlockFile,
@@ -605,7 +565,8 @@ impl Loop {
                 };
                 return self.configure(open, file, config).map(|()| 0);
             }
-            LOOP_CHANGE_FD => return self.change(open, backing_file(arg as u32)?).map(|()| 0),
+            // Linux does not have it any more since 7.4.
+            LOOP_CHANGE_FD => return Err(Errno::EOPNOTSUPP),
             LOOP_GET_STATUS | LOOP_GET_STATUS64 => return self.status(cmd, arg).map(|()| 0),
             LOOP_CLR_FD => LoopInfo64::zeroed(),
             LOOP_SET_STATUS | LOOP_SET_STATUS64 | LOOP_SET_CAPACITY | LOOP_SET_BLOCK_SIZE
