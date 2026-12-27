@@ -49,8 +49,9 @@ const OPEN: u16 = 7000;
 const CLOSED: [u16; 4] = [7001, 7002, 7003, 7005];
 /// The machine may send to this port alone.
 const HEARD: u16 = 7006;
-/// Where a connection to [`ECHO`] might come from.
-const ANY: u16 = 40_000;
+/// Where a connection to [`ECHO`] might come from, and none does: it is below
+/// the ports that the machine gives to its own (`ip_local_port_range`).
+const ANY: u16 = 30_000;
 
 /// How long after one round of frames the next one goes out.
 const PAUSE: Duration = Duration::from_millis(4);
