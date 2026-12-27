@@ -18,12 +18,18 @@ host.stdenvNoCC.mkDerivation {
   # before the test, which looks at the ring in between, counts what is left.
   # It says so only after the completions of a round, so that the count that
   # `io_uring_submit` returns may have the entries of the last round in it.
+  # `bind-listen` waits for as long as what lies on its stack says, and reads
+  # the completion without asking whether there is one.
   postPatch = ''
     substituteInPlace test/fdinfo.c \
       --replace-fail 'if (!mixed && ret != BUFFERS)' 'if (!sqthread && !mixed && ret != BUFFERS)' \
       --replace-fail 'else if (mixed && ret !=' 'else if (!sqthread && mixed && ret !='
     substituteInPlace test/reg-fd-only.c \
       --replace-fail 'if (ret != todo)' 'if (ret != todo && !(ring->flags & IORING_SETUP_SQPOLL))'
+    substituteInPlace test/bind-listen.c \
+      --replace-fail 'io_uring_wait_cqe_timeout(&ring, &cqe, &ts);' 'msec_to_ts(&ts, 1000);
+      if (io_uring_wait_cqe_timeout(&ring, &cqe, &ts))
+        return T_EXIT_FAIL;'
   '';
   # `configure` is not autoconf's.
   configurePhase = ''
