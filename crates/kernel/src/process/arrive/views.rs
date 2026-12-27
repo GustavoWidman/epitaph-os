@@ -13,7 +13,7 @@ use vfs::MountNs;
 use super::{of, Made, Numbered, UserNamespaces};
 use crate::{
     fs::places,
-    namespace::{Namespace, Namespaces},
+    namespace::{CgroupNs, Namespace, Namespaces},
 };
 
 pub struct Views {
@@ -47,11 +47,10 @@ impl Views {
                 names,
                 mounts,
                 processes,
-                // Of these there is only the first one.
-                groups: _,
+                groups,
             } = left;
             let mut view = (*first).clone();
-            for number in [names, mounts, processes] {
+            for number in [names, mounts, processes, groups] {
                 if *number == INITIAL {
                     continue;
                 }
@@ -59,6 +58,7 @@ impl Views {
                     Namespace::Uts(uts) => view.uts = uts,
                     Namespace::Mount(mounts) => view.mounts = mounts,
                     Namespace::Pid(pids) => view.pids = pids,
+                    Namespace::Cgroup(groups) => view.cgroup = groups,
                     _ => return Err(Why::Value("a namespace that no thread has")),
                 }
             }
@@ -87,6 +87,17 @@ impl Views {
         found.ok_or(Why::Value("a file of no such namespace"))
     }
 
+    /// The control group namespace with this number.
+    pub fn groups(&self, number: u32) -> Made<Arc<CgroupNs>> {
+        if number == INITIAL {
+            return Ok(self.first.cgroup.clone());
+        }
+        match self.each.get(number)? {
+            Namespace::Cgroup(own) => Ok(own),
+            _ => Err(Why::Value("no such control group namespace")),
+        }
+    }
+
     pub fn get(&self, number: u32) -> Made<Arc<Namespaces>> {
         self.all.get(number)
     }
@@ -100,6 +111,6 @@ fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
         Kind::Names(_) => Namespace::Uts(among.names(left.number)?),
         Kind::Mounts => Namespace::Mount(among.with_number(left.number)?),
         Kind::Numbers(_) => Namespace::Pid(among.pids(left.number)?),
-        Kind::Groups(_) => return Err(Why::Value(places::NOT_MADE)),
+        Kind::Groups(_) => Namespace::Cgroup(among.groups(left.number)?),
     })
 }

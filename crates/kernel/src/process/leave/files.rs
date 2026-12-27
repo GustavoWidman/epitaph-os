@@ -398,7 +398,9 @@ impl Numbers<'_> {
         } else if file.path().is_some() {
             let node = self.node(file, place(places)?)?;
             match written::of(file) {
-                Some(opened) => To::Written(leave_written(&*opened, number, node, record)?),
+                Some(opened) => {
+                    To::Written(leave_written(&*opened, number, node, self.views, record)?)
+                }
                 None if pipe::is_pipe(file) => {
                     let pipe = pipe::record::behind(file).ok_or(Errno::EAGAIN)?;
                     let end = end_of(file, self.behind.pipes.number_of(&pipe)?);
@@ -476,6 +478,7 @@ fn leave_written(
     opened: &dyn Written,
     file: u32,
     node: Node,
+    views: &Views,
     record: &mut Record,
 ) -> Result<parts::Written, Errno> {
     if let Some(why) = opened.why_not_left() {
@@ -486,13 +489,20 @@ fn leave_written(
         let text = bytes_of(text)?;
         push(&mut record.unread, Unread { file, text })?;
     }
-    if let Some(OfGroup { peak, trigger }) = left.of_group {
-        let opening = GroupOpening {
-            file,
-            namespace: parts::INITIAL,
+    if let Some(of_group) = left.of_group {
+        let OfGroup {
+            opener,
             peak,
             trigger,
-            takes_none: false,
+            takes_none,
+        } = of_group;
+        let namespace = opener.map_or(Ok(parts::INITIAL), |own| views.number_of_groups(&own))?;
+        let opening = GroupOpening {
+            file,
+            namespace,
+            peak,
+            trigger,
+            takes_none,
         };
         push(&mut record.group_openings, opening)?;
     }

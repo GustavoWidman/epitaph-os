@@ -98,10 +98,15 @@ impl<T: Clone> Tree<T> {
     }
 
     /// Whether nothing is under way in group `id`: no fork that puts its child
-    /// there, and nobody who names other groups from it.
+    /// there.
     pub fn is_at_rest(&self, id: Id) -> bool {
-        let group = self.group(id);
-        group.starting == 0 && group.viewpoints == 0
+        self.group(id).starting == 0
+    }
+
+    /// How many [hold](Tree::hold) group `id`. The next kernel has them hold it
+    /// again.
+    pub fn viewpoints(&self, id: Id) -> u32 {
+        self.group(id).viewpoints
     }
 
     /// Whether each thread of group `id` rests if the group is to. Another

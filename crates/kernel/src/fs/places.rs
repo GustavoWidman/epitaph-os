@@ -58,9 +58,6 @@ use crate::{
     terminal::Terminal,
 };
 
-/// Why a namespace of this kind does not go on.
-pub const NOT_MADE: &str = "a namespace that this kernel does not make again";
-
 /// How the next kernel has a filesystem again.
 enum Way {
     /// From its disk.
@@ -263,8 +260,11 @@ impl Filesystems {
             kind: bytes_of(filesystem.name().as_bytes())?,
             device: filesystem.dev().encode(),
             options: bytes_of(options.as_bytes())?,
-            // `leave` finds out which processes.
-            shows: Shows::All,
+            shows: match cgroup::files::first_of(filesystem) {
+                Some(group) if group != cgroup::ROOT => Shows::Groups(group),
+                // `leave` finds out which processes.
+                _ => Shows::All,
+            },
         };
         for place in self.made_at.at(part.device) {
             let own = &self.made[place];
@@ -430,6 +430,8 @@ pub struct Arrived {
     names: Vec<(u32, Arc<UtsNs>)>,
     /// The same of processes.
     pids: Vec<(u32, PidNs)>,
+    /// The same of control groups.
+    groups: Vec<(u32, Arc<CgroupNs>)>,
     /// Those whose files mounts show, by their inodes, until the mounts are
     /// there.
     shown: BTreeMap<u64, Shown>,
@@ -483,6 +485,13 @@ impl Arrived {
         Ok(self.pids[at].1.clone())
     }
 
+    /// The control group namespace with this number in the record.
+    pub fn groups(&self, number: u32) -> Result<Arc<CgroupNs>, Why> {
+        let at = self.groups.binary_search_by_key(&number, |(own, _)| *own);
+        let at = at.map_err(|_| Why::Value("no such control group namespace"))?;
+        Ok(self.groups[at].1.clone())
+    }
+
     /// Makes the namespaces in `record` that are not of mounts.
     fn make_namespaces(&mut self, record: &Record) -> Result<(), Why> {
         for left in &record.namespaces {
@@ -502,7 +511,11 @@ impl Arrived {
                     let own = own.ok_or(Why::Value("a number that is there twice"))?;
                     push(&mut self.pids, (left.number, own))
                 }
-                Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
+                Kind::Groups(group) => {
+                    let own = CgroupNs::arrived(left, *group, owner()?);
+                    let own = own.ok_or(Why::Value("no such control group"))?;
+                    push(&mut self.groups, (left.number, own))
+                }
             };
             made.map_err(|_| Why::NoMemory)?;
         }
@@ -526,7 +539,7 @@ impl Arrived {
                 Kind::Mounts => Shown::Mounts(left.number),
                 Kind::Names(_) => Shown::Other(Namespace::Uts(self.names(left.number)?)),
                 Kind::Numbers(_) => Shown::Other(Namespace::Pid(self.pids(left.number)?)),
-                Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
+                Kind::Groups(_) => Shown::Other(Namespace::Cgroup(self.groups(left.number)?)),
             };
             shown.insert(left.inode, own);
         }
@@ -558,9 +571,8 @@ impl Arrived {
         })?;
         for part in kinds.iter().filter(|part| part.kind.0 != OVERLAY) {
             let shown = match part.shows {
-                Shows::All => Ok(PidNs::INITIAL),
+                Shows::All | Shows::Groups(_) => Ok(PidNs::INITIAL),
                 Shows::Processes(number) => self.pids(number),
-                Shows::Groups(_) => Err(Why::Value(NOT_MADE)),
             };
             let made = shown.and_then(|shown| make(part, record, shown, &mut self.terminals));
             let made = made.map_err(|why| Error {
@@ -719,8 +731,7 @@ fn make(
         kind,
         device,
         options,
-        // The caller has looked.
-        shows: _,
+        shows,
     } = part;
     let (dev, options) = (Dev::decode(*device), &options.0[..]);
     let kind = str::from_utf8(&kind.0).unwrap_or_default();
@@ -735,7 +746,13 @@ fn make(
             let all = &record.pseudo_terminals;
             DevPts::arrived(dev, options, left, all, terminals).map(|made| made as _)
         }
-        cgroup::files::NAME => cgroup::files::filesystem(|| dev, options, &CgroupNs::initial()),
+        cgroup::files::NAME => {
+            let group = match shows {
+                Shows::Groups(group) => *group,
+                _ => cgroup::ROOT,
+            };
+            cgroup::files::arrived(dev, options, group)
+        }
         "autofs" => Autofs::arrived(dev, options, *number, record).map(|made| made as _),
         "configfs" | "debugfs" | "tracefs" => pseudo::arrived(kind, options, dev),
         "efivarfs" => {

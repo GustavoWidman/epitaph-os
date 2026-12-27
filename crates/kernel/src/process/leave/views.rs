@@ -13,6 +13,7 @@ use vfs::{MountNs, OpenFile, Path};
 
 use super::{shared::Shared, Everybody, UserNamespaces};
 use crate::{
+    cgroup::{self, Id},
     fs::{
         nsfs::{self, NsFile},
         places::Places,
@@ -21,7 +22,7 @@ use crate::{
         memory::{list_of, make_room, push},
         programs::refused,
     },
-    namespace::{Namespace, Namespaces, PidNs, UtsNs},
+    namespace::{CgroupNs, Namespace, Namespaces, PidNs, UtsNs},
     pidfd::Target,
     process::{Group, Pid, Thread},
     procfs::ProcFs,
@@ -38,6 +39,8 @@ pub struct Views {
     /// The same, the ones that others were made in before those. Their numbers
     /// come after those of the mounts.
     pids: Vec<PidNs>,
+    /// The same as of the names. Their numbers come after those of the PIDs.
+    groups: Shared<CgroupNs>,
     /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
@@ -106,6 +109,15 @@ impl Views {
             });
             all.list().iter().map(|own| own.uts.clone()).chain(kept)
         };
+        let of_kept = kept.iter().filter_map(|own| match own {
+            Namespace::Cgroup(own) => Some(own.clone()),
+            _ => None,
+        });
+        let of_files = files.list().iter();
+        let of_files = of_files.filter_map(|file| cgroup::files::namespace_of(file));
+        let of_threads = all.list().iter().map(|own| own.cgroup.clone());
+        let groups = of_threads.chain(of_kept).chain(of_files);
+        let groups = Shared::of(groups.filter(|own| !own.is_initial()))?;
         let first_names = names().find(|uts| uts.origin.is_initial());
         let names = Shared::of(names().filter(|uts| !uts.origin.is_initial()))?;
         Ok(Self {
@@ -114,6 +126,7 @@ impl Views {
             names,
             mounts,
             pids,
+            groups,
             kept,
         })
     }
@@ -155,6 +168,34 @@ impl Views {
 
     fn pids(&self) -> impl Iterator<Item = (u32, &PidNs)> {
         ((self.names.len() + self.mounts.len()) as u32 + 1..).zip(&self.pids)
+    }
+
+    pub fn number_of_groups(&self, own: &Arc<CgroupNs>) -> Result<u32, Errno> {
+        match own.is_initial() {
+            true => Ok(INITIAL),
+            false => Ok(self.before_groups() + self.groups.number_of(own)?),
+        }
+    }
+
+    /// The last number that is not of control groups.
+    fn before_groups(&self) -> u32 {
+        (self.names.len() + self.mounts.len() + self.pids.len()) as u32
+    }
+
+    /// Whether nobody but the namespaces here names others from one of `all`
+    /// groups. The next kernel would forget one that is removed.
+    pub fn check_groups(&self, all: &[parts::Group]) -> Result<(), Errno> {
+        let mut held = list_of(self.groups.len())?;
+        held.extend(self.groups.list().iter().map(|own| own.root()));
+        sort_by_key(&mut held, |group| *group);
+        for parts::Group { number, .. } in all {
+            let up_to = |last: Id| held.partition_point(|group| *group <= last);
+            let count = up_to(*number) - up_to(*number - 1);
+            if cgroup::with_tree(|tree| tree.viewpoints(*number)) as usize != count {
+                return Err(refused(&"a control group that something else names"));
+            }
+        }
+        Ok(())
     }
 
     /// Whether the PID namespaces have the numbers that `everybody` holds, and
@@ -210,6 +251,7 @@ impl Views {
             Namespace::Uts(own) => self.number_of_names(own),
             Namespace::Mount(own) => self.number_of_tree(own),
             Namespace::Pid(own) => self.number_of_pids(own),
+            Namespace::Cgroup(own) => self.number_of_groups(own),
             other if other.is_initial() => Ok(INITIAL),
             other => Err(refused(&format_args!(
                 "a file of a new {} namespace",
@@ -228,7 +270,7 @@ impl Views {
         for own in &self.kept {
             self.number_in_file(own, users)?;
         }
-        let mut namespaces = list_of(self.names.len() + self.mounts.len() + self.pids.len())?;
+        let mut namespaces = list_of(self.before_groups() as usize + self.groups.len())?;
         for (number, uts) in self.names.all() {
             let origin = &uts.origin;
             let namespace = parts::Namespace {
@@ -264,6 +306,17 @@ impl Views {
             };
             push(&mut namespaces, namespace)?;
         }
+        for (_, groups) in self.groups.all() {
+            let origin = &groups.origin;
+            let namespace = parts::Namespace {
+                number: self.number_of_groups(groups)?,
+                inode: origin.inode,
+                owner: users.number_of(&origin.owner)?,
+                maker: origin.maker(),
+                kind: Kind::Groups(groups.root()),
+            };
+            push(&mut namespaces, namespace)?;
+        }
         let mut views = list_of(self.all.len())?;
         for (number, own) in self.all.all() {
             // Without `..`, as whoever adds a field has to see to it here.
@@ -271,9 +324,9 @@ impl Views {
                 uts,
                 mounts,
                 pids,
+                cgroup,
                 // The survey found that they are the first ones.
                 ipc: _,
-                cgroup: _,
                 net: _,
                 time: _,
                 time_for_children: _,
@@ -283,7 +336,7 @@ impl Views {
                 names: self.number_of_names(uts)?,
                 mounts: self.number_of_tree(mounts)?,
                 processes: self.number_of_pids(pids)?,
-                groups: INITIAL,
+                groups: self.number_of_groups(cgroup)?,
             };
             push(&mut views, view)?;
         }

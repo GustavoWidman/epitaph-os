@@ -91,10 +91,12 @@ fn file_number(group: Id, file: File) -> u64 {
 /// finds any more but who watched it.
 pub fn with_number(ino: u64) -> Option<Arc<dyn Inode>> {
     let (group, file) = (ino / INO_STRIDE, ino % INO_STRIDE);
-    let dir = with_tree(|tree| tree.find(group));
     if file == 0 {
+        // Also that of one which is removed, as long as something holds it.
+        let dir = with_tree(|tree| tree.has_group(group).then(|| tree.handle(group)));
         return dir.map(|dir| dir as _);
     }
+    let dir = with_tree(|tree| tree.find(group));
     let file = File::all().find(|&own| file_number(group, own) == ino)?;
     let node = dir.map(|dir| dir.file(file));
     Some(node.unwrap_or_else(|| Node::new(group, file, (0, 0))))
@@ -120,29 +122,49 @@ pub fn filesystem(
     ns: &CgroupNs,
 ) -> Result<Arc<dyn FileSystem>> {
     let options = parse(options)?;
+    let made = from_group(dev, ns.root());
+    choose(options, ns);
+    Ok(made)
+}
+
+/// The one that the last kernel had with these `options` and the number `dev`,
+/// which shows the groups from `group` on.
+pub fn arrived(dev: Dev, options: &[u8], group: Id) -> Result<Arc<dyn FileSystem>> {
+    let options = parse(options)?;
+    if !with_tree(|tree| tree.has_group(group)) {
+        return Err(Errno::ENOENT);
+    }
+    CHOSEN.store(options, Ordering::Relaxed);
+    Ok(from_group(|| dev, group))
+}
+
+fn from_group(dev: impl FnOnce() -> Dev, group: Id) -> Arc<dyn FileSystem> {
     let host = HOST.call_once(|| {
         Arc::new(Filesystem {
             dev: dev(),
             root: with_tree(|tree| tree.handle(ROOT)),
         })
     });
-    choose(options, ns);
-    Ok(match ns.root() {
+    match group {
         ROOT => host.clone(),
         from => Arc::new(Filesystem {
             dev: host.dev,
             root: with_tree(|tree| tree.handle(from)),
         }),
-    })
+    }
 }
 
-/// Why the next kernel cannot make `filesystem`, which is one of these, from
-/// its options, if it cannot.
+/// The group from which `filesystem` shows the others, if it is one of these.
+pub fn first_of(filesystem: &dyn FileSystem) -> Option<Id> {
+    let any: &dyn Any = filesystem;
+    Some(any.downcast_ref::<Filesystem>()?.root.id)
+}
+
+/// Why the next kernel cannot make `filesystem`, which is one of these, if it
+/// cannot. A mount does not hold its group.
 pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
-    let shows_all = (&*filesystem.root() as &dyn Any)
-        .downcast_ref()
-        .is_some_and(|shown: &Dir| shown.id == ROOT);
-    (!shows_all).then_some("the control groups of another namespace")
+    let is_known = first_of(filesystem).is_some_and(|own| with_tree(|tree| tree.has_group(own)));
+    (!is_known).then_some("the control groups below one that is gone")
 }
 
 pub(crate) fn parse(text: &[u8]) -> Result<u32> {
@@ -878,6 +900,12 @@ impl Opened {
     }
 }
 
+/// The control group namespace of who opened `file`, if it is a file here that
+/// has one.
+pub fn namespace_of(file: &OpenFile) -> Option<Arc<CgroupNs>> {
+    file.ops_as::<Opened>()?.ns.clone()
+}
+
 /// What `file` is an opening of, if it is a file here.
 pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
     file.ops_as::<Opened>().map(|it| it as _)
@@ -890,19 +918,22 @@ pub fn node(inode: &Arc<dyn Inode>) -> Option<&Node> {
 }
 
 impl Node {
-    /// An opening of the file as it was under the last kernel, by a program in
-    /// the first namespace.
+    /// An opening of the file as it was under the last kernel.
     pub fn go_on(&self, arriving: Arriving<'_>) -> core::result::Result<Arc<dyn FileOps>, Why> {
         let Arriving {
             left,
             unread,
             opener,
-            namespaces,
+            namespaces: _,
+            groups,
+            takes_none,
         } = arriving;
         let text = Text::arrived(opener, left, unread);
         if let Some(resource) = resource(self.file) {
             let monitor = super::pressure(self.group);
-            let interface = crate::psi::Interface::Cgroup { delegated: false };
+            let interface = crate::psi::Interface::Cgroup {
+                delegated: takes_none,
+            };
             let opened = monitor.and_then(|own| own.open(resource, opener, interface, text));
             return opened.map_err(|_| Why::Value("pressure that nobody measures"));
         }
@@ -910,7 +941,7 @@ impl Node {
         Ok(Arc::new(Opened {
             node: self.this.upgrade().expect("somebody opens it"),
             cred: (**opener).clone(),
-            ns: Some(namespaces.cgroup.clone()),
+            ns: Some(groups),
             text,
             seen: changes.wrapping_sub(left.has_news.into()).into(),
             peak: self.own_peak(),
@@ -929,21 +960,22 @@ pub fn go_on_with_peak(file: &OpenFile, pages: u64) -> core::result::Result<(), 
 
 impl Written for Opened {
     fn why_not_left(&self) -> Option<&'static str> {
-        let is_of_another = self.ns.as_ref().is_some_and(|ns| !ns.is_initial());
-        is_of_another.then_some("of another cgroup namespace")
+        None
     }
 
     fn leave(&self) -> Result<Left> {
         let changes = self.node.changes.load(Ordering::Acquire);
-        let peak = self.peak.as_ref().and_then(|peak| peak.get());
+        let of_group = OfGroup {
+            opener: self.ns.clone().filter(|ns| !ns.is_initial()),
+            peak: self.peak.as_ref().and_then(|peak| peak.get()),
+            trigger: None,
+            takes_none: false,
+        };
         Ok(Left {
             reading: self.text.leave()?,
             has_news: self.seen.load(Ordering::Relaxed) != changes,
             memory: None,
-            of_group: peak.map(|peak| OfGroup {
-                peak: Some(peak),
-                trigger: None,
-            }),
+            of_group: (of_group.opener.is_some() || of_group.peak.is_some()).then_some(of_group),
         })
     }
 }

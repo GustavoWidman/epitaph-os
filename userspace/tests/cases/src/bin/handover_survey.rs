@@ -428,7 +428,11 @@ fn look_at_kept_namespaces() {
     for kind in ["user", "uts", "ipc", "net"] {
         assert_eq!(told(&of_own(kind)), nothing, "the {kind} namespace of all");
     }
-    for (flags, kind) in [(CLONE_NEWUSER, "user"), (CLONE_NEWUTS, "uts")] {
+    for (flags, kind) in [
+        (CLONE_NEWUSER, "user"),
+        (CLONE_NEWUTS, "uts"),
+        (CLONE_NEWCGROUP, "cgroup"),
+    ] {
         assert_eq!(told(&made(flags, kind)), nothing, "a new one of {kind}");
     }
     let net = made(CLONE_NEWNET, "net");
@@ -1172,21 +1176,21 @@ fn look_at_written() {
             CLONE_NEWNET,
             "net",
             "/proc/sys/net/ipv4/ip_forward",
-            "network",
+            Some("network"),
         ),
-        (CLONE_NEWCGROUP, "cgroup", &controllers, "cgroup"),
+        (CLONE_NEWCGROUP, "cgroup", &controllers, None),
     ];
-    for (kind, file, path, name) in places {
+    for (kind, file, path, in_the_way) in places {
         let pid = sys::spawn(|| {
             let first = open(&format!("/proc/self/ns/{file}"));
             must(unshare(kind), "unshare");
             let setting = open(path);
             must(call(Sys::setns, [first.as_raw_fd() as u64, kind]), "setns");
-            let of_other = format!("{path}, of another {name} namespace");
-            sees(std::process::id(), &setting, Some(&of_other));
+            let of_other = in_the_way.map(|name| format!("{path}, of another {name} namespace"));
+            sees(std::process::id(), &setting, of_other.as_deref());
             0
         });
-        expect_success(pid, &format!("with a file of another {name} namespace"));
+        expect_success(pid, &format!("with a file of another {file} namespace"));
     }
 
     let (here, there) = turns();

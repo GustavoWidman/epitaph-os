@@ -365,9 +365,11 @@ impl Namespace {
     /// Whether the record of the programs has a place for it.
     pub fn goes_on(&self) -> bool {
         match self {
-            Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) | Namespace::Pid(_) => {
-                true
-            }
+            Namespace::User(_)
+            | Namespace::Uts(_)
+            | Namespace::Mount(_)
+            | Namespace::Pid(_)
+            | Namespace::Cgroup(_) => true,
             other => other.is_initial(),
         }
     }

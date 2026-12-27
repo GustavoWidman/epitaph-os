@@ -485,11 +485,17 @@ impl Needs<'_> {
         let len = own().map(|own| own.text.0.len()).sum();
         make_room(&mut unread, len).map_err(|_| Why::NoMemory)?;
         own().for_each(|own| unread.extend_from_slice(&own.text.0));
+        let openings = &self.record.group_openings;
+        let at = openings.binary_search_by_key(&number, |own| own.file);
+        let opening = at.ok().map(|at| &openings[at]);
+        let groups = opening.map_or(parts::INITIAL, |own| own.namespace);
         let arriving = Arriving {
             left,
             unread,
             opener: &opener,
             namespaces: &self.views.first,
+            groups: self.views.groups(groups)?,
+            takes_none: opening.is_some_and(|own| own.takes_none),
         };
         let ops = written::go_on(path.inode(), arriving)?;
         opened(OpenFile::go_on(
