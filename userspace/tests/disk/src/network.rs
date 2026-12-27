@@ -1,12 +1,14 @@
 //! Programs with sockets of TCP and UDP go on together under one kernel after
 //! another. Some wait at a listener for as long as the test runs, and who
 //! connects comes only under the last kernel. Two never stop: one takes
-//! connections, and the other makes them and sends bytes around. The first
+//! connections, and the other makes them and sends bytes around. Two more close
+//! something over and over, which has to be closed at once. The first
 //! process has more sockets, connections and tunnels, each in another state,
 //! and looks under each kernel whether they are as it left them. One of the
 //! kernels gives up its first starts, once it has written down all, and nobody
 //! may see anything of that.
 
+mod closes;
 mod datagrams;
 mod netlink_sockets;
 mod packet_sockets;
@@ -674,6 +676,7 @@ fn go_on() -> ! {
     let mut endless = Endless::new(&mut words);
     let mut asking = datagrams::Endless::new(&mut words);
     let mut tunnel = tunnels::Endless::new(&mut words);
+    let mut closes = closes::Endless::new(&mut words);
     waiters.extend(streams::waiters());
     waiters.extend(datagrams::waiters());
     waiters.push(packet_sockets::waiter());
@@ -703,6 +706,7 @@ fn go_on() -> ! {
             endless.look();
             asking.look();
             tunnel.look();
+            closes.look();
             kept.note();
         }
         // Its process has none of the connections that come next.
@@ -731,6 +735,7 @@ fn go_on() -> ! {
         endless.look();
         asking.look();
         tunnel.look();
+        closes.look();
         timed.into_iter().for_each(|one| one.end(after));
         words.free(used);
         say(&format!(
@@ -742,6 +747,7 @@ fn go_on() -> ! {
     endless.end();
     asking.end();
     tunnel.end();
+    closes.end();
     must(call(Sys::kill, [server as u64, SIGKILL]), "kill");
     expect(sys::wait(server), SIGKILL as i32, "how the server ended");
     kept.end();

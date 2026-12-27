@@ -15,14 +15,14 @@ use abi::Errno;
 use handover::parts::{Requests, Space};
 use vfs::{Cred, FdTable, MountNs, OpenFile, Path};
 
-use super::{leave::files, Controls, Life, Mm, Process, Thread};
+use super::{leave::files, Controls, Life, Mm, Pid, Process, Thread};
 use crate::{
     aio::{record::TOO_MANY, Contexts},
     block, dev,
     epoll::Epoll,
     eventfd::EventFd,
     fs::{
-        self,
+        self, fuse, nfs,
         nsfs::{self, NsFile},
         written,
     },
@@ -48,8 +48,67 @@ use crate::{
     unix::{self, record::Reached},
 };
 
+/// What processes and threads have themselves and what else may keep them from
+/// coming to rest, a line for each thing. Programs may run meanwhile, and
+/// whatever they close or leave is gone at once: this holds no file, memory,
+/// path or namespace of theirs. [`report`] has all of these lines too.
+///
+/// It also looks at the packet filter, which takes as long as loading that did.
+/// [`report`] finds that done, unless somebody changes a rule meanwhile.
+pub fn before_rest() -> Result<String, Errno> {
+    let mut all = String::new();
+    let mut last = 0;
+    let mut has_machine = false;
+    let mut found = Vec::new();
+    while let Some(process) = super::next_after(last).map_err(|_| Errno::EAGAIN)? {
+        last = process.pid();
+        let mut lines = Lines {
+            all: &mut all,
+            about: name_of(&process, last),
+        };
+        keeps_process(&process).for_each(|what| lines.add(what));
+        if !mem::replace(&mut has_machine, true) {
+            look_at_filter(&mut lines);
+        }
+        gather(&mut found, |take| {
+            process.with_threads(|threads| {
+                for thread in threads.iter().filter_map(|task| task.user()) {
+                    keeps_thread(thread).for_each(|what| take(&(thread.tid(), what)));
+                }
+            });
+        })?;
+        for &(tid, what) in &found {
+            lines.about = name_of(&process, tid);
+            lines.add(what);
+        }
+        reschedule_if_needed();
+    }
+    look_at_servers(&mut Lines {
+        all: &mut all,
+        about: String::from("files"),
+    });
+    Ok(all)
+}
+
+/// A server may be a program that rests before those that wait for it.
+fn look_at_servers(lines: &mut Lines<'_>) {
+    lines.add_if(fuse::is_in_use(), "there is a filesystem of FUSE");
+    lines.add_if(nfs::is_in_use(), "there is a filesystem of NFS");
+}
+
+/// How a line names thread `tid` of `process`.
+fn name_of(process: &Process, tid: Pid) -> String {
+    let pid = process.pid();
+    let name = format!("{pid} {}", shown(&process.comm()));
+    match tid == pid {
+        true => name,
+        false => format!("{name}, thread {tid}"),
+    }
+}
+
 /// One line for each thing, and nothing if there is none. What no process has
-/// for itself gets its line with the first one.
+/// for itself gets its line with the first one. While programs run, what they
+/// close may stay open until this has looked at it.
 pub fn report() -> Result<String, Errno> {
     let mut all = String::new();
     let mut last = 0;
@@ -59,7 +118,7 @@ pub fn report() -> Result<String, Errno> {
         last = process.pid();
         let mut lines = Lines {
             all: &mut all,
-            about: format!("{last} {}", shown(&process.comm())),
+            about: name_of(&process, last),
         };
         look_at(&process, &mut lines);
         let threads = process.with_threads(|threads| {
@@ -70,11 +129,7 @@ pub fn report() -> Result<String, Errno> {
         seen.files = None;
         seen.memory = None;
         for thread in threads.iter().filter_map(|task| task.user()) {
-            let name = format!("{last} {}", shown(&process.comm()));
-            lines.about = match thread.tid() {
-                tid if tid == last => name,
-                tid => format!("{name}, thread {tid}"),
-            };
+            lines.about = name_of(&process, thread.tid());
             look_at_thread(thread, &mut lines);
             look_at_files(thread, &mut seen, &mut lines);
             look_at_memory(thread, &mut seen, &mut lines)?;
@@ -94,6 +149,7 @@ pub fn report() -> Result<String, Errno> {
         all: &mut all,
         about: String::from("files"),
     };
+    look_at_servers(&mut lines);
     fs::rest::in_the_way().iter().for_each(|why| lines.add(why));
     lines.about = String::from("disks");
     block::made_disks()
@@ -170,10 +226,10 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         last_guard: _,
         last_login: _,
         // These get a line, or what is in them does.
-        family,
+        family: _,
         is_native: _,
         timers: _,
-        state,
+        state: _,
         threads: _,
         // Those of the first process are always the same, and so are those of
         // others.
@@ -208,30 +264,56 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         // For the time after the end.
         dumped: _,
     } = controls;
-    let is_traced = {
-        let state = state.lock();
-        // That of a living one has a thread that is attached.
-        matches!(state.life, Life::Zombie(_)) && state.tracer.is_some()
-    };
-    lines.add_if(is_traced, "it is traced");
-    // No process has it among its threads any more.
-    let has_gone = {
-        let family = family.lock();
-        let mut threads = family.tracees.iter().filter_map(|task| task.user());
-        threads.any(|thread| thread.trace().is_gone())
-    };
-    lines.add_if(has_gone, "it has yet to collect a thread that it traced");
-    lines.add_if(
-        process.waits_for_others(),
-        "it ends only once others have waited",
-    );
-    lines.add_if(process.is_native(), "it makes calls of Epitaph's own");
+    keeps_process(process).for_each(|what| lines.add(what));
     lines.add_if(
         process.times_the_gone(),
         "it has a timer on the CPU time of something that is gone",
     );
     let is_virtual = job::of(process).is_some_and(|terminal| terminal.is_virtual());
     lines.add_if(is_virtual, "its terminal is a virtual one");
+}
+
+/// What `process` has itself that may keep it from coming to rest.
+fn keeps_process(process: &Arc<Process>) -> impl Iterator<Item = &'static str> {
+    let is_traced = {
+        let state = process.state.lock();
+        // That of a living one has a thread that is attached.
+        matches!(state.life, Life::Zombie(_)) && state.tracer.is_some()
+    };
+    // No process has it among its threads any more.
+    let has_gone = {
+        let family = process.family.lock();
+        let mut threads = family.tracees.iter().filter_map(|task| task.user());
+        threads.any(|thread| thread.trace().is_gone())
+    };
+    let all = [
+        (is_traced, "it is traced"),
+        (has_gone, "it has yet to collect a thread that it traced"),
+        (
+            process.waits_for_others(),
+            "it ends only once others have waited",
+        ),
+        (process.is_native(), "it makes calls of Epitaph's own"),
+    ];
+    those_there(all)
+}
+
+/// The same for a thread.
+fn keeps_thread(thread: &Thread) -> impl Iterator<Item = &'static str> {
+    let all = [
+        (thread.trace().is_attached(), "it is traced"),
+        (thread.is_supervised(), "a supervisor answers for its calls"),
+        (!thread.rings.is_empty(), "it uses io_uring"),
+        (thread.is_translated(), "it is of another architecture"),
+    ];
+    those_there(all)
+}
+
+fn those_there<const N: usize>(
+    all: [(bool, &'static str); N],
+) -> impl Iterator<Item = &'static str> {
+    let there = all.into_iter().filter(|(is_there, _)| *is_there);
+    there.map(|(_, what)| what)
 }
 
 fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
@@ -263,9 +345,9 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         vfork: _,
         // These get a line, or what is in them does.
         seccomp: _,
-        trace,
+        trace: _,
         resources: _,
-        rings,
+        rings: _,
         translation: _,
         store_bypass,
         branches,
@@ -291,11 +373,8 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         stake: _,
         end: _,
     } = thread;
-    lines.add_if(trace.is_attached(), "it is traced");
-    lines.add_if(thread.is_supervised(), "a supervisor answers for its calls");
+    keeps_thread(thread).for_each(|what| lines.add(what));
     lines.add_if(thread.cred().domain.is_some(), "Landlock confines it");
-    lines.add_if(!rings.is_empty(), "it uses io_uring");
-    lines.add_if(thread.is_translated(), "it is of another architecture");
     lines.add_if(
         !store_bypass.is_default() || !branches.is_default(),
         "it chose how its CPU speculates",
@@ -384,14 +463,18 @@ fn look_at_network(lines: &mut Lines<'_>) {
     config::start::changes()
         .iter()
         .for_each(|line| lines.add(line));
-    if let Some(why) = netfilter::record::in_the_way() {
-        lines.add(why);
-    }
+    look_at_filter(lines);
     match tcp::record::in_the_way() {
         Ok(all) => all
             .iter()
             .for_each(|why| lines.add(format_args!("there is a connection {why}"))),
         Err(_) => lines.add("there are connections that come and go"),
+    }
+}
+
+fn look_at_filter(lines: &mut Lines<'_>) {
+    if let Some(why) = netfilter::record::in_the_way() {
+        lines.add(why);
     }
 }
 

@@ -294,8 +294,13 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
             process::leave::nothing(&crate::namespace::UtsNs::current(), rest.take_parts())?;
         return Ok(nothing.with_network(network));
     }
-    // While everything runs, so that what cannot go on costs no pause.
-    look_around(settings)?;
+    // While everything runs, so that nobody waits in vain for those that such
+    // things keep from resting, nor for what takes long.
+    let in_the_way = process::survey::before_rest()?;
+    if !in_the_way.is_empty() {
+        name_all(&in_the_way);
+        return Err(Errno::EBUSY);
+    }
     bpf::record::try_programs()?;
     let current = process::current();
     still.held_from = Some(time::now());
@@ -303,10 +308,10 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     process::work::finish_transfers();
     let freeze = Freeze::begin(current.task())?;
     let freeze = still.programs.insert(freeze);
-    // Something may have come since.
     let rested = freeze.lasts().as_micros();
-    let changed = look_around(settings);
-    let changed = changed.inspect_err(|_| freeze.give_up(&"something came in the way"))?;
+    // This holds what programs have open, and one that ran and closed something
+    // would find it open still.
+    let changed = look_around(settings)?;
     let looked = freeze.lasts().as_micros();
     log!(
         Info,
@@ -357,13 +362,18 @@ fn quiet_network() -> Result<Quiet, Errno> {
     Ok(quiet)
 }
 
+/// Has the log name each line of what stands `in_the_way`.
+fn name_all(in_the_way: &str) {
+    for line in in_the_way.lines() {
+        log!(Error, "Epitaph cannot leave its programs: {line}");
+    }
+}
+
 /// The settings that somebody changed. Fails with `EBUSY` if something stands in
 /// the way of the next kernel, which takes `settings`.
 fn look_around(settings: &[u8]) -> Result<Vec<Setting>, Errno> {
     let in_the_way = process::survey::report()?;
-    for line in in_the_way.lines() {
-        log!(Error, "Epitaph cannot leave its programs: {line}");
-    }
+    name_all(&in_the_way);
     let changed = settings::changed()?;
     let is_unknown = |setting: &&Setting| !has_setting(settings, &setting.path.0);
     for setting in changed.iter().filter(is_unknown) {
