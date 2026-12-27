@@ -152,7 +152,8 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     if (mount.flags | mount.kept_flags) & !FLAGS != 0 {
         return Err("no such flags");
     }
-    if mount.peers != 0 && (mount.is_unbindable || mount.peers == mount.master) {
+    // Who hears from a group is in a later one, so nobody follows a ring.
+    if mount.peers != 0 && (mount.is_unbindable || mount.peers <= mount.master) {
         return Err("no such propagation");
     }
     let is_bottom = record.mounts.first().is_some_and(|first| first == mount);
