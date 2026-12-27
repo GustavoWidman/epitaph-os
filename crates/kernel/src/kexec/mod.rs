@@ -16,7 +16,7 @@ mod load;
 pub(crate) mod memory;
 pub(crate) mod programs;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ::cred::Capability;
@@ -212,8 +212,13 @@ pub fn start() -> Errno {
         Ok(programs) => programs,
         Err(why) => {
             let held_from = still.held_from;
+            let in_the_way = core::mem::take(&mut still.in_the_way);
             drop(still);
             say_how_long(held_from);
+            // Nobody stands still for a slow console.
+            for line in in_the_way.lines() {
+                log!(Error, "Epitaph cannot leave its programs: {line}");
+            }
             *NEXT.lock() = Some(next);
             return why;
         }
@@ -272,6 +277,8 @@ struct Still {
     clock: Option<wall::Held>,
     programs: Option<Freeze>,
     held_from: Option<Instant>,
+    /// Lines for the log, which come once all this goes on.
+    in_the_way: String,
 }
 
 /// What the next kernel gets to go on with. From then on no program runs and no
@@ -296,9 +303,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     }
     // While everything runs, so that nobody waits in vain for those that such
     // things keep from resting, nor for what takes long.
-    let in_the_way = process::survey::before_rest()?;
-    if !in_the_way.is_empty() {
-        name_all(&in_the_way);
+    still.in_the_way = process::survey::before_rest()?;
+    if !still.in_the_way.is_empty() {
         return Err(Errno::EBUSY);
     }
     bpf::record::try_programs()?;
@@ -311,7 +317,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let rested = freeze.lasts().as_micros();
     // This holds what programs have open, and one that ran and closed something
     // would find it open still.
-    let changed = look_around(settings)?;
+    let changed = look_around(settings, &mut still.in_the_way)?;
     let looked = freeze.lasts().as_micros();
     log!(
         Info,
@@ -362,28 +368,17 @@ fn quiet_network() -> Result<Quiet, Errno> {
     Ok(quiet)
 }
 
-/// Has the log name each line of what stands `in_the_way`.
-fn name_all(in_the_way: &str) {
-    for line in in_the_way.lines() {
-        log!(Error, "Epitaph cannot leave its programs: {line}");
-    }
-}
-
-/// The settings that somebody changed. Fails with `EBUSY` if something stands in
-/// the way of the next kernel, which takes `settings`.
-fn look_around(settings: &[u8]) -> Result<Vec<Setting>, Errno> {
-    let in_the_way = process::survey::report()?;
-    name_all(&in_the_way);
+/// The settings that somebody changed. Fails with `EBUSY` if something stands
+/// `in_the_way` of the next kernel, which takes `settings`.
+fn look_around(settings: &[u8], in_the_way: &mut String) -> Result<Vec<Setting>, Errno> {
+    *in_the_way = process::survey::report()?;
     let changed = settings::changed()?;
     let is_unknown = |setting: &&Setting| !has_setting(settings, &setting.path.0);
     for setting in changed.iter().filter(is_unknown) {
-        log!(
-            Error,
-            "Epitaph cannot leave its programs: the next kernel has no /proc/sys/{}",
-            setting.path.0.escape_ascii()
-        );
+        let path = setting.path.0.escape_ascii();
+        *in_the_way += &format!("the next kernel has no /proc/sys/{path}\n");
     }
-    match in_the_way.is_empty() && !changed.iter().any(|setting| is_unknown(&setting)) {
+    match in_the_way.is_empty() {
         true => Ok(changed),
         false => Err(Errno::EBUSY),
     }
