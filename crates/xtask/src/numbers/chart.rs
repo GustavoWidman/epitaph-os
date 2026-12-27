@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 
 use super::{value, Numbers, Row, Verdict};
 
-const BLUE: &str = "#338ced";
+const RUST: &str = "#d9602a";
 const GRAY: &str = "#8f8f8f";
-const RED: &str = "#eb6263";
+const BLUE: &str = "#338ced";
 /// How thick a bar is, and what a row of the speed chart and one of two bars take.
 const BAR: f64 = 14.0;
 const ROW: f64 = 24.0;
@@ -156,8 +156,8 @@ impl<'a> Chart<'a> {
         let x = |speed: f64| look.left + (speed / SLOWEST).log2() * per_doubling;
         let faster = format!("epitaph {} is faster", self.numbers.fact("epitaph"));
         let mut body = legend(&[
-            (BLUE, &faster),
-            (RED, "slower"),
+            (RUST, &faster),
+            (BLUE, "slower"),
             (look.even, "rounds overlap"),
         ]);
         for (speed, label) in [
@@ -174,8 +174,8 @@ impl<'a> Chart<'a> {
             let y = TOP + ROW * at as f64 + (ROW - BAR) / 2.0;
             let speed = row.speed().unwrap_or(1.0);
             let color = match row.verdict {
-                Some(Verdict::Better) => BLUE,
-                Some(Verdict::Worse) => RED,
+                Some(Verdict::Better) => RUST,
+                Some(Verdict::Worse) => BLUE,
                 _ => look.even,
             };
             text(&mut body, look.left - 10.0, y, "end", label);
@@ -200,7 +200,7 @@ impl<'a> Chart<'a> {
         let x = |value: f64| look.left + value / most * (look.right() - look.left);
         let linux = format!("linux {}", self.numbers.fact("linux"));
         let epitaph = format!("epitaph {}", self.numbers.fact("epitaph"));
-        let mut body = legend(&[(GRAY, &linux), (BLUE, &epitaph)]);
+        let mut body = legend(&[(GRAY, &linux), (RUST, &epitaph)]);
         let unit = self
             .rows
             .first()
@@ -230,7 +230,7 @@ impl<'a> Chart<'a> {
             let linux = row.linux.as_deref().map(|cell| (cell, above, GRAY));
             for (cell, y, color) in linux
                 .into_iter()
-                .chain([(row.epitaph.as_str(), below, BLUE)])
+                .chain([(row.epitaph.as_str(), below, RUST)])
             {
                 let value = value(cell).unwrap_or_default();
                 bar(&mut body, x(0.0), x(value), y, color);
