@@ -342,10 +342,21 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         net.ctrl.call_once(|| Mutex::new(queue));
     }
     net.pairs.call_once(|| pairs);
+    // Before the first frame can come: an interrupt leaves what it does not get
+    // done to the thread, and would find nobody to wake.
+    for (index, pair) in net.pairs().iter().enumerate() {
+        let poller = net.clone();
+        let task = sched::spawn_on("virtio-net", CpuSet(1 << pair.cpu), move || {
+            poller.poll_forever(index)
+        })
+        .map_err(|_| "cannot start a receive thread")?;
+        pair.poller.call_once(|| task);
+    }
     net.transport.driver_ok();
-    // The device may be told of buffers only once it is running.
-    for pair in net.pairs() {
-        net.refill(&mut pair.rx.lock());
+    // The device may be told of buffers only once it is running. Without memory
+    // for them no interrupt would come, so this leaves it to the thread then.
+    for index in 0..net.pairs().len() {
+        net.rx_interrupt(index);
     }
 
     if has(F_MQ) && count > 1 {
@@ -367,16 +378,6 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
     let interface = super::add_ethernet(net.clone(), mac, max_mtu, max_mtu);
     net.port.call_once(|| interface.port.clone());
     interface.set_carrier(!has(F_STATUS) || status & STATUS_LINK_UP != 0);
-    for (index, pair) in net.pairs().iter().enumerate() {
-        let poller = net.clone();
-        let task = sched::spawn_on("virtio-net", CpuSet(1 << pair.cpu), move || {
-            poller.poll_forever(index)
-        })
-        .map_err(|_| "cannot start a receive thread")?;
-        pair.poller.call_once(|| task);
-        // Frames that came before the thread did.
-        net.rx_interrupt(index);
-    }
     #[cfg(feature = "ktest")]
     match entries {
         0 => test::WITHOUT_VECTORS.call_once(|| net.clone()),

@@ -132,7 +132,7 @@ impl Net {
     /// Gives the device fresh buffers up to the number wanted, as far as
     /// there is memory. Returns whether the device has enough of them for any
     /// frame.
-    pub(super) fn refill(&self, rx: &mut Rx) -> bool {
+    fn refill(&self, rx: &mut Rx) -> bool {
         let mut added = false;
         while rx.held() < rx.wanted {
             let Some(mut buffer) = self.receive_buffer(rx) else {
