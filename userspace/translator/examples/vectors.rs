@@ -530,6 +530,10 @@ fn main() {
         Some("integer") => integer::check(),
         Some("packed-strings") => packed_strings::check(),
         Some("extensions") => extensions::check(),
+        Some("floats") => {
+            mxcsr::check();
+            mxcsr::half_precision();
+        }
         Some("loops") => program::loops::check(),
         Some(kind @ ("inventory" | "avx")) => {
             inventory::check(args.get(1).is_some_and(|s| s == "record"), kind == "avx")
