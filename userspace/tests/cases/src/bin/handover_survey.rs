@@ -214,6 +214,15 @@ fn look_at_mounts() {
         });
     }
 
+    with_mount("debugfs", 0, |place| {
+        let file = format!("{place}/provoke-crash/DIRECT");
+        in_first(|| mode(&file, 0o600));
+        let other = "files of debugfs with other owners or permissions";
+        sees(place, "debugfs", Some(other));
+        in_first(|| mode(&file, 0o644));
+        sees(place, "debugfs", None);
+    });
+
     with_mount("mqueue", 0, |place| {
         let queue = format!("{place}/handover-survey");
         in_first(|| drop(must(File::create(&queue), &queue)));
