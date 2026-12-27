@@ -251,6 +251,10 @@ impl FileSystem for Overlay {
         self.shared.dev
     }
 
+    fn layer(&self, at: usize) -> Option<&Path> {
+        self.layers().nth(at)
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }

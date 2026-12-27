@@ -31,7 +31,7 @@ use cases::{
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{self, Batch, NETLINK_NETFILTER},
-    overlays::Layers,
+    overlays::{self, Layers},
     pty,
     raw::{at, call, text, Sys, CWD},
     supervise::put_down,
@@ -453,7 +453,14 @@ fn look_at_kept_namespaces() {
     let listener = sent_by(|| {
         must(unshare(CLONE_NEWNS), "new mounts");
         must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
-        Layers::new(PLACE).mount("");
+        // Each kernel makes the files of the lower layer itself.
+        let layers = Layers::new(PLACE);
+        let own = format!("{}:/sys/kernel", layers.at("low2"));
+        let options = layers.options("").replace(&layers.at("low2"), &own);
+        must(
+            overlays::mount(&layers.at("merged"), &options),
+            "an overlay",
+        );
         let path = format!("{PLACE}/merged/listener");
         must(UnixListener::bind(&path), &path).into()
     });
@@ -461,7 +468,7 @@ fn look_at_kept_namespaces() {
         fail(format!("of a listener: {:?}", told(&listener)));
     };
     let is_right = line.starts_with("it leads to /")
-        && line.ends_with("/listener, on a filesystem that the next kernel cannot make again");
+        && line.ends_with("/listener, on an overlay with a layer that the next kernel cannot have");
     assert!(is_right, "{line}");
     drop(listener);
     must(fs::remove_dir_all(PLACE), PLACE);

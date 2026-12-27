@@ -67,12 +67,12 @@ impl Instance {
     }
 
     /// The instance that is open as `file`, whose watches and events go to
-    /// `record`. `number_of` has the number of each filesystem in there.
-    /// Nobody uses it meanwhile.
+    /// `record`. `number_of` has the number that the filesystem of each file has
+    /// in there. Nobody uses it meanwhile.
     pub fn recorded(
         &self,
         file: u32,
-        mut number_of: impl FnMut(&Arc<dyn FileSystem>) -> Result<u32, Why>,
+        mut number_of: impl FnMut(&Arc<dyn FileSystem>, &Arc<dyn Inode>) -> Result<u32, Why>,
         record: &mut Record,
     ) -> Result<Watcher, Why> {
         let mut watches = Vec::new();
@@ -86,8 +86,8 @@ impl Instance {
             let watch = Watch {
                 descriptor,
                 mask: mask.0,
-                filesystem: number_of(filesystem)?,
-                inode: inode.metadata().ino,
+                filesystem: number_of(filesystem, inode)?,
+                inode: inode.kept_number(),
             };
             push(&mut watches, watch)
         })?;

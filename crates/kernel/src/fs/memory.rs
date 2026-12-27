@@ -18,7 +18,7 @@ use handover::{
 };
 use spin::Once;
 use vfs::{
-    places::Nameless,
+    places::HeldFiles,
     tmpfs::{self, Keeper, Tmpfs, Tree},
     Dev, FileSystem, Inode, Page,
 };
@@ -52,7 +52,7 @@ pub fn leave(record: &mut Record, kept: &mut Kept) -> Result<(), Errno> {
     let on_disks = record.disk_filesystems.last().map_or(0, |at| at.number);
     let all = root.into_iter().chain(nameless);
     let all: Vec<_> = (on_disks + 1..).zip(all).collect();
-    leave_all(&all, Nameless::new(), record, kept)
+    leave_all(&all, HeldFiles::new(), record, kept)
 }
 
 /// Adds these `filesystems`, each with its number, which rise, to `record`, and
@@ -61,7 +61,7 @@ pub fn leave(record: &mut Record, kept: &mut Kept) -> Result<(), Errno> {
 /// devices.
 pub(crate) fn leave_all(
     filesystems: &[(u32, Arc<Tmpfs>)],
-    mut nameless: Nameless,
+    mut nameless: HeldFiles,
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<(), Errno> {

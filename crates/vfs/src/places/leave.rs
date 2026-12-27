@@ -38,8 +38,20 @@ pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> 
 /// Why the next kernel does not find a file by its number.
 pub const MADE: &str = "a filesystem whose files the kernel makes itself";
 
-/// Files that no name leads to, each with the number of its filesystem.
-pub type Nameless = Vec<(u32, Arc<dyn Inode>)>;
+/// Files, each with the number of its filesystem.
+pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
+
+/// What the record of a filesystem has to know of those who use it.
+#[derive(Default)]
+pub struct Held {
+    /// Files that no name leads to, in filesystems of their own.
+    pub nameless: HeldFiles,
+    /// The filesystems with [layers](FileSystem::layer), and the number of the
+    /// mount that each of these is in.
+    pub layered: Vec<(u32, Vec<u32>)>,
+    /// The files of those that somebody has, some of them more than once.
+    pub in_layers: HeldFiles,
+}
 
 /// Why no record has a place for the mount that `path` is in, if none has.
 pub fn in_the_way(path: &Path) -> Option<&'static str> {
@@ -87,7 +99,19 @@ pub struct Leaving<'a> {
     owners: Vec<(usize, UserNs)>,
     /// The number of each mount, by its id.
     ids: BTreeMap<u64, u32>,
+    /// The filesystems with layers, by their addresses, which stay taken as
+    /// long as this has them.
+    layered: BTreeMap<*const (), Layered>,
+    /// Files of those that somebody has without a place.
+    in_layers: HeldFiles,
     stock: Stock,
+}
+
+/// A filesystem that is made of others.
+struct Layered {
+    known: Known,
+    mounts: Vec<u32>,
+    _own: Arc<dyn FileSystem>,
 }
 
 impl<'a> Leaving<'a> {
@@ -101,6 +125,8 @@ impl<'a> Leaving<'a> {
             mounts: Vec::new(),
             owners: Vec::new(),
             ids: BTreeMap::new(),
+            layered: BTreeMap::new(),
+            in_layers: HeldFiles::new(),
             stock: Stock::default(),
         }
     }
@@ -134,40 +160,76 @@ impl<'a> Leaving<'a> {
 
     /// How the record has `filesystem`, whether or not it is mounted.
     pub fn known(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<Known, Why> {
-        (self.know)(filesystem, false)
+        let at = Arc::as_ptr(filesystem).cast();
+        if let Some(own) = self.layered.get(&at) {
+            return Ok(own.known);
+        }
+        // Those below have lower numbers.
+        let mut mounts = Vec::new();
+        while let Some(Path { mount, .. }) = filesystem.layer(mounts.len()) {
+            self.add_mount(mount, None)?;
+            push(&mut mounts, self.ids[&mount.id])?;
+        }
+        let known = (self.know)(filesystem, false)?;
+        if !mounts.is_empty() {
+            self.stock.take().map_err(no_memory)?;
+            let own = Layered {
+                known,
+                mounts,
+                _own: filesystem.clone(),
+            };
+            self.layered.insert(at, own);
+        }
+        Ok(known)
     }
 
-    /// The number of `filesystem`, if the next kernel finds its files by theirs.
-    pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
+    /// The number of `filesystem` for who has its file `inode` without a place,
+    /// if the next kernel finds its files by their numbers.
+    pub fn number_of(
+        &mut self,
+        filesystem: &Arc<dyn FileSystem>,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<u32, Why> {
         let known = self.known(filesystem)?;
-        match known.keeps_numbers {
-            true => Ok(known.number),
-            false => Err(Why::Value(MADE)),
+        if !known.keeps_numbers {
+            return Err(Why::Value(MADE));
         }
+        if filesystem.layer(0).is_some() {
+            push(&mut self.in_layers, (known.number, inode.clone()))?;
+        }
+        Ok(known.number)
     }
 
     /// Puts everything into `record`, with the user namespaces of mounts and of
     /// filesystems among `users`. The next filesystem without a disk gets the
-    /// minor number `device`. Returns the files that no name leads to, each with
-    /// the number of its filesystem.
+    /// minor number `device`.
     pub fn finish(
         mut self,
         record: &mut Record,
         users: &mut UserNamespaces,
         device: u32,
-    ) -> Result<Nameless, Why> {
+    ) -> Result<Held, Why> {
         for (mounted, _, part) in &mut self.mounted {
             part.owner = users.number_of(&mounted.owner).map_err(no_memory)?;
         }
         for (at, owners) in &self.owners {
             self.mounts[*at].owners = users.number_of(owners).map_err(no_memory)?;
         }
-        let mut nameless = Nameless::new();
+        let mut held = Held {
+            in_layers: self.in_layers,
+            ..Held::default()
+        };
         for (dentry, part) in &self.files {
-            let (_, known, _) = &self.mounted[part.mounted as usize - 1];
-            if part.is_gone && !known.is_made {
-                push(&mut nameless, (known.number, dentry.inode().clone()))?;
-            }
+            let (mounted, known, _) = &self.mounted[part.mounted as usize - 1];
+            let list = match mounted.fs.layer(0) {
+                Some(_) => &mut held.in_layers,
+                None if part.is_gone && !known.is_made => &mut held.nameless,
+                None => continue,
+            };
+            push(list, (known.number, dentry.inode().clone()))?;
+        }
+        for (_, own) in self.layered {
+            push(&mut held.layered, (own.known.number, own.mounts))?;
         }
         record.mounted_filesystems = room(self.mounted.len())?;
         let mounted = self.mounted.into_iter().map(|(_, _, part)| part);
@@ -183,7 +245,7 @@ impl<'a> Leaving<'a> {
             device,
             namespace_files: None,
         });
-        Ok(nameless)
+        Ok(held)
     }
 
     fn add_mount(&mut self, mount: &Arc<Mount>, tree: Option<u32>) -> Result<(), Why> {
@@ -276,7 +338,10 @@ impl<'a> Leaving<'a> {
             // Of programs that go on with their rules or not at all.
             ruled: _,
         } = &**mounted;
-        let known = (self.know)(fs, internal.is_some())?;
+        let known = match internal {
+            Some(_) => (self.know)(fs, true)?,
+            None => self.known(fs)?,
+        };
         let number = number_after(self.mounted.len())?;
         let part = MountedFilesystem {
             number,
@@ -340,7 +405,7 @@ impl<'a> Leaving<'a> {
             mounted: of,
             directory,
             name: bytes_of(&name)?,
-            inode: keeps_number.then(|| dentry.inode().metadata().ino),
+            inode: keeps_number.then(|| dentry.inode().kept_number()),
             made: (!keeps_number).then(|| gone::made(&dentry)),
             is_gone,
         };

@@ -394,6 +394,14 @@ pub fn all(
     })
 }
 
+/// Those with this number in `record`, whose user namespaces are `users`.
+pub fn credentials(record: &Record, number: u32, users: &UserNamespaces) -> Made<Arc<Cred>> {
+    let all = &record.credentials;
+    let at = all.binary_search_by_key(&number, |own| own.number);
+    let left = &all[at.map_err(|_| wrong("no such credentials"))?];
+    thread::credentials(left, users).map(Arc::new)
+}
+
 /// The error that says why there is no section with this name.
 fn of(part: &'static str) -> impl Fn(Why) -> Error {
     move |why| Error { part, why }

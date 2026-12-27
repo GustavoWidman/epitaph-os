@@ -15,7 +15,7 @@ use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
 use vfs::notify::Identity;
-use vfs::places::{Arrived, Files, Gone, Known, Leaving, Trees};
+use vfs::places::{Arrived, Files, Gone, Known, Leaving, Mounts, Trees, NO_FILESYSTEM};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
     Access, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
@@ -293,7 +293,7 @@ impl Kernel {
         let places = places.collect::<Result<Vec<_>, _>>()?;
         let mut record = empty();
         let mut users = LeavingUsers::default();
-        let nameless = leaving.finish(&mut record, &mut users, 77)?;
+        let held = leaving.finish(&mut record, &mut users, 77)?;
         for (number, other) in (1..).zip(&self.others) {
             record.namespaces.push(Namespace {
                 number,
@@ -305,13 +305,13 @@ impl Kernel {
         }
         record.user_namespaces = users.record().unwrap();
         record.machine.next_namespace = u64::MAX;
-        assert!(nameless.iter().all(|(of, _)| *of != MADE));
+        assert!(held.nameless.iter().all(|(of, _)| *of != MADE));
         let mut tree = Tree::default();
         let mut filesystems = self.filesystems.clone();
         filesystems.sort_by_key(|filesystem| filesystem.dev().minor);
         for filesystem in filesystems {
             let number = filesystem.dev().minor;
-            let own = nameless.iter().filter(|(of, _)| *of == number);
+            let own = held.nameless.iter().filter(|(of, _)| *of == number);
             let own: Vec<_> = own.map(|(_, inode)| inode.clone()).collect();
             let left = filesystem.leave(number, &own, &mut tree, &mut Empty);
             record.memory_filesystems.push(left.unwrap());
@@ -364,7 +364,7 @@ impl Kernel {
         let internal = internal.next().unwrap().clone();
         let mut mounted = record.mounted_filesystems.iter();
         let id = mounted.find_map(|mounted| mounted.internal);
-        let next = Next {
+        let mut next = Next {
             internal: match id {
                 Some(id) => Vfs::detached_as(id, internal),
                 None => Vfs::detached(internal),
@@ -373,7 +373,7 @@ impl Kernel {
             filesystems,
         };
         let users = Users::of(&record.user_namespaces)?;
-        let mut arrived = Arrived::build(&mut record, &next, &users)?;
+        let mut arrived = Arrived::build(&mut record, &mut next, &users)?;
         let others = record.namespaces.iter();
         let others = others.map(|left| arrived.with_number(left.number).unwrap().clone());
         let others = others.collect();
@@ -386,7 +386,7 @@ impl Kernel {
             arrived.namespace().clone(),
             Arc::new(SpecialHandle(special.clone())),
         );
-        let places = places.iter().map(|place| arrived.path(place, &next));
+        let places = places.iter().map(|place| arrived.path(place, &mut next));
         let places = places.collect::<Result<_, _>>()?;
         let filesystems = next.filesystems.iter().map(|at| at.filesystem().clone());
         let kernel = Kernel {
@@ -453,13 +453,14 @@ impl Next {
 }
 
 impl Files for Next {
-    fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
-        match number {
+    fn filesystem(&mut self, number: u32, _: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why> {
+        let found = match number {
             BOTTOM => Some(vfs::nothing()),
-            MADE => Some(Arc::new(Mounted(self.made.clone()))),
-            NAMESPACES => Some(Arc::new(OfNamespaces)),
+            MADE => Some(Arc::new(Mounted(self.made.clone())) as _),
+            NAMESPACES => Some(Arc::new(OfNamespaces) as _),
             _ => self.find(number).map(|at| at.filesystem().clone() as _),
-        }
+        };
+        found.ok_or(Why::Value(NO_FILESYSTEM))
     }
 
     fn internal(&self, filesystem: u32) -> Option<Path> {
@@ -766,13 +767,148 @@ fn only_files_with_the_same_numbers_are_found_by_them() {
                 keeps_numbers,
             })
         };
-        let number = Leaving::new(&mut know).number_of(&filesystem);
+        let number = Leaving::new(&mut know).number_of(&filesystem, &filesystem.root());
         let expected = match keeps_numbers {
             true => Ok(7),
             false => Err(Why::Value(vfs::places::MADE)),
         };
         assert_eq!(number, expected);
     }
+}
+
+/// A filesystem that is made of others, with its own files in memory.
+struct Layers {
+    root: Arc<Tmpfs>,
+    layers: Vec<Path>,
+}
+
+impl FileSystem for Layers {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.root()
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        self.root.name_lock()
+    }
+    fn dev(&self) -> Dev {
+        self.root.dev()
+    }
+    fn name(&self) -> &'static str {
+        "layers"
+    }
+    fn layer(&self, at: usize) -> Option<&Path> {
+        self.layers.get(at)
+    }
+}
+
+/// Gives the same filesystems again, and the one that is made of others with
+/// the mounts that the record has for it.
+struct SameAgain {
+    all: Vec<Arc<dyn FileSystem>>,
+    root: Arc<Tmpfs>,
+    layers: Vec<u32>,
+    made: Option<Arc<Layers>>,
+}
+
+impl Files for SameAgain {
+    fn filesystem(&mut self, number: u32, mounts: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why> {
+        if number as usize <= self.all.len() {
+            return Ok(self.all[number as usize - 1].clone());
+        }
+        let layers = self.layers.iter().map(|&layer| mounts.root(layer).unwrap());
+        let made = Arc::new(Layers {
+            root: self.root.clone(),
+            layers: layers.collect(),
+        });
+        self.made = Some(made.clone());
+        Ok(made)
+    }
+
+    fn internal(&self, _: u32) -> Option<Path> {
+        None
+    }
+
+    fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
+        None
+    }
+
+    fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
+        None
+    }
+}
+
+/// Those below come first, and what somebody has of the filesystem on them is
+/// not for those that have files without a name. The mounts of its layers are
+/// in no tree under either kernel.
+#[test]
+fn a_filesystem_on_others_comes_after_those() {
+    let mut kernel = Kernel::new();
+    kernel.directories(&["/a", "/b", "/c"]);
+    kernel.mount("/a", 7, MountFlags::default());
+    kernel.mount("/b", 8, MountFlags::default());
+    let (mounts, root) = (&kernel.world.mounts, vfs::Cred::root());
+    let layer = |path: &str| mounts.layer(&kernel.at(path), &root).unwrap();
+    let above = Arc::new(Layers {
+        root: kernel.world.tmpfs(9),
+        layers: ["/a", "/b", "/a"].map(layer).to_vec(),
+    });
+    let filesystem: Arc<dyn FileSystem> = above.clone();
+    let flags = MountFlags::default();
+    mounts
+        .mount(&kernel.at("/c"), above.clone(), flags)
+        .unwrap();
+    let mut seen: Vec<Arc<dyn FileSystem>> = Vec::new();
+    let mut know = |filesystem: &Arc<dyn FileSystem>, _: bool| {
+        let at = seen.iter().position(|own| Arc::ptr_eq(own, filesystem));
+        let at = at.unwrap_or_else(|| {
+            seen.push(filesystem.clone());
+            seen.len() - 1
+        });
+        Ok(Known {
+            number: at as u32 + 1,
+            is_made: false,
+            keeps_numbers: true,
+        })
+    };
+    let mut leaving = Leaving::new(&mut know);
+    leaving.add_tree(mounts, INITIAL).unwrap();
+    let place = leaving.place(&kernel.at("/c")).unwrap();
+    let number = leaving.number_of(&filesystem, &filesystem.root()).unwrap();
+    let mut record = empty_record();
+    let mut users = LeavingUsers::default();
+    let held = leaving.finish(&mut record, &mut users, 77).unwrap();
+    let below = seen.iter().position(|own| Arc::ptr_eq(own, &filesystem));
+    assert_eq!(below, Some(seen.len() - 1));
+    assert_eq!(number as usize, seen.len());
+    let layers = &held.layered[0].1;
+    assert_eq!(held.layered, [(number, layers.clone())]);
+    let of = |mount: u32| &record.mounts[mount as usize - 1];
+    assert!(layers.iter().all(|&layer| {
+        let mount = of(layer);
+        layer < place.mount && mount.is_internal && mount.tree.is_none()
+    }));
+    let ids = layers.iter().map(|&layer| of(layer).id);
+    assert!(ids.eq(above.layers.iter().map(Path::mount_id)));
+    assert!(!of(place.mount).is_internal);
+    let numbers: Vec<_> = held.in_layers.iter().map(|(of, _)| *of).collect();
+    assert_eq!(numbers, [number, number]);
+    assert!(held.nameless.is_empty());
+
+    let mut next = SameAgain {
+        root: above.root.clone(),
+        layers: layers.clone(),
+        made: None,
+        all: seen[..seen.len() - 1].to_vec(),
+    };
+    record.user_namespaces = users.record().unwrap();
+    let users = Users::of(&record.user_namespaces).unwrap();
+    let mut arrived = Arrived::build(&mut record, &mut next, &users).unwrap();
+    let again = next.made.clone().unwrap();
+    for (own, last) in again.layers.iter().zip(&above.layers) {
+        assert_eq!(own.mount_id(), last.mount_id());
+        assert!(!own.is_in_tree() && !last.is_in_tree());
+    }
+    assert_eq!(seen_in(arrived.namespace()), seen_in(mounts));
+    arrived.path(&place, &mut next).unwrap();
 }
 
 #[test]
@@ -809,7 +945,7 @@ fn mounts_hear_of_the_same_changes() {
             .map(|mount| mount.groups.shared)
             .collect()
     };
-    let before = groups(&next);
+    let before = groups(&mut next);
     next.set("/e", Propagation::Shared);
     let new = next.at("/e").peer_groups(&next.world.mounts.root());
     assert!(new.shared.is_some() && !before.contains(&new.shared));
@@ -936,7 +1072,7 @@ fn every_namespace_has_its_tree() {
     };
 
     let (mut next, paths) = kernel.next_from(record.clone(), &places);
-    assert_eq!(all(&next), all(&kernel));
+    assert_eq!(all(&mut next), all(&kernel));
     assert_eq!(Had::of(&paths[0], &next.others[1].root()), {
         Had::of(&file, &slave.root())
     });
@@ -1243,13 +1379,14 @@ fn a_filesystem_is_the_one_that_is_mounted() {
     /// The filesystems of a kernel, with another handle each time.
     struct Handles<'a>(&'a Kernel);
     impl Files for Handles<'_> {
-        fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
+        fn filesystem(&mut self, number: u32, _: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why> {
             let mut all = self.0.filesystems.iter();
             let found = all.find(|at| at.dev().minor == number);
-            match number {
+            let found = match number {
                 BOTTOM => Some(vfs::nothing()),
                 _ => found.map(|at| Arc::new(Handle(at.clone())) as _),
-            }
+            };
+            found.ok_or(Why::Value(NO_FILESYSTEM))
         }
         fn internal(&self, _: u32) -> Option<Path> {
             None
@@ -1265,9 +1402,9 @@ fn a_filesystem_is_the_one_that_is_mounted() {
     let path = kernel.open("/c/d/named");
     let number = path.filesystem().dev().minor;
     let (mut record, places) = kernel.leave(&[&path]).unwrap();
-    let handles = Handles(&kernel);
-    let mut arrived = Arrived::build(&mut record, &handles, &Users::default()).unwrap();
-    let path = arrived.path(&places[0], &handles).unwrap();
+    let mut handles = Handles(&kernel);
+    let mut arrived = Arrived::build(&mut record, &mut handles, &Users::default()).unwrap();
+    let path = arrived.path(&places[0], &mut handles).unwrap();
     let there = arrived.filesystem(number).unwrap();
     assert!(Arc::ptr_eq(there, path.filesystem()));
     assert!(arrived.filesystem(98).is_none());
@@ -1279,26 +1416,29 @@ fn a_place_has_the_file_that_it_had() {
     let kernel = a_few_mounts();
     let path = kernel.open("/c/d/named");
     let (record, places) = kernel.leave(&[&path]).unwrap();
-    let next = Next {
+    let mut next = Next {
         made: Making::new(&[]),
         filesystems: vec![],
         internal: kernel.internal.clone(),
     };
     let nobody = Users::default();
     let mut without = record.clone();
-    let why = Arrived::build(&mut without, &next, &nobody).err().unwrap();
+    let why = Arrived::build(&mut without, &mut next, &nobody)
+        .err()
+        .unwrap();
     assert_eq!(why, Why::Value("no such filesystem"));
 
     /// The filesystems of the first kernel, which go on changing.
     struct Same<'a>(&'a Kernel);
     impl Files for Same<'_> {
-        fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
+        fn filesystem(&mut self, number: u32, _: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why> {
             let mut all = self.0.filesystems.iter();
             let found = all.find(|at| at.dev().minor == number);
-            match number {
+            let found = match number {
                 BOTTOM => Some(vfs::nothing()),
                 _ => found.map(|at| at.clone() as _),
-            }
+            };
+            found.ok_or(Why::Value(NO_FILESYSTEM))
         }
         fn internal(&self, _: u32) -> Option<Path> {
             None
@@ -1310,10 +1450,11 @@ fn a_place_has_the_file_that_it_had() {
             None
         }
     }
-    let same = Same(&kernel);
     let place = |record: &Record| {
-        let mut arrived = Arrived::build(&mut record.clone(), &same, &nobody).unwrap();
-        arrived.path(&places[0], &same).map(|path| path.name())
+        let mut arrived = Arrived::build(&mut record.clone(), &mut Same(&kernel), &nobody).unwrap();
+        arrived
+            .path(&places[0], &mut Same(&kernel))
+            .map(|path| path.name())
     };
     assert_eq!(place(&record), Ok(b"named".to_vec()));
     // One name with two numbers, and a mount on each.
@@ -1327,7 +1468,7 @@ fn a_place_has_the_file_that_it_had() {
     };
     doubled.named_files.push(again);
     doubled.mounts[3].place = Some(Place { file: number, ..on });
-    let why = Arrived::build(&mut doubled, &same, &nobody).err();
+    let why = Arrived::build(&mut doubled, &mut Same(&kernel), &nobody).err();
     assert_eq!(why, Some(Why::Value("two mounts in one place")));
 
     kernel.world.unlink("/c/d/named").unwrap();

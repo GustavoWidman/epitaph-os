@@ -16,15 +16,17 @@ use abi::Errno;
 use cred::record;
 use handover::{
     parts::{
-        self, Devpts, KernelFilesystem, Kind, NamedFile, Place, CONTROL_GROUPS, INITIAL, VARIABLES,
+        self, Devpts, KernelFilesystem, Kind, NamedFile, Place, CONTROL_GROUPS, INITIAL, OVERLAY,
+        VARIABLES,
     },
     section::Section,
     Error, Record, Why,
 };
+use overlay::Overlay;
 use vfs::{
     nothing,
     notify::Watched,
-    places::{self, Files, Known, Nameless, Trees},
+    places::{self, Files, Held, Known, Mounts, Trees, NO_FILESYSTEM},
     tmpfs::Tmpfs,
     Dev, FileSystem, Inode, MountNs, OpenFile, Path, NOTHING,
 };
@@ -34,7 +36,7 @@ use super::{
     devpts::DevPts,
     efivars,
     ext4::Ext4Fs,
-    fuse, memory, nsfs,
+    fuse, memory, nsfs, overlays,
     pseudo::{self, Huge},
     resume::Resumed,
     vfat, vfs, DEVFS, MEMFD, NEXT_MINOR,
@@ -50,6 +52,7 @@ use crate::{
     log,
     mm::asked,
     namespace::{CgroupNs, First, Namespace, Net, UtsNs},
+    process::arrive,
     procfs::ProcFs,
     sysfs::SysFs,
     terminal::Terminal,
@@ -60,6 +63,8 @@ enum Way {
     /// From its disk.
     Disk,
     Memory(Arc<Tmpfs>),
+    /// From its layers.
+    Overlay(Arc<Overlay>),
     /// Made by itself.
     Made,
 }
@@ -83,6 +88,14 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     let any: Arc<dyn Any + Send + Sync> = filesystem.clone();
     let any = match any.downcast::<Tmpfs>() {
         Ok(tmpfs) => return Ok(Way::Memory(tmpfs)),
+        Err(any) => any,
+    };
+    let any = match any.downcast::<Overlay>() {
+        Ok(overlay) => {
+            let is_there = overlay.layers().all(has_numbers);
+            let why = "an overlay with a layer that the next kernel cannot have";
+            return is_there.then_some(Way::Overlay(overlay)).ok_or(why);
+        }
         Err(any) => any,
     };
     if let Some(huge) = any.downcast_ref::<Huge>() {
@@ -111,6 +124,11 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     why_not.map_or(Ok(Way::Made), Err)
 }
 
+/// Whether the next kernel has the file at `path` and finds it by its number.
+fn has_numbers(path: &Path) -> bool {
+    places::in_the_way(path).is_none() && why_not_watched(path.filesystem()).is_none()
+}
+
 /// The filesystems that go into a record, with a number each.
 pub struct Filesystems {
     on_disks: Vec<(Dev, u32)>,
@@ -120,6 +138,8 @@ pub struct Filesystems {
     made_at: ByDevice,
     /// Those of `made` that have the names of terminals.
     terminals: Vec<Devpts>,
+    /// Those of `made` that have layers.
+    overlays: Vec<(u32, Arc<Overlay>)>,
     /// The numbers rise, those of disks come first.
     last: u32,
 }
@@ -165,6 +185,7 @@ impl Filesystems {
             made: Vec::new(),
             made_at: ByDevice::default(),
             terminals: Vec::new(),
+            overlays: Vec::new(),
             last: parts.last().map_or(0, |last| last.number),
         };
         if let Some(devices) = DEVFS.get() {
@@ -190,6 +211,7 @@ impl Filesystems {
                 (Ok(own.1), false)
             }
             Way::Memory(tmpfs) => (self.number_in_memory(&tmpfs), false),
+            Way::Overlay(overlay) => (self.number_overlay(&overlay), false),
             Way::Made => (self.number_made(&**filesystem), true),
         };
         let number = number.map_err(|_| Why::NoMemory)?;
@@ -212,6 +234,15 @@ impl Filesystems {
         self.last += 1;
         push(&mut self.in_memory, (self.last, filesystem.clone()))?;
         Ok(self.last)
+    }
+
+    fn number_overlay(&mut self, overlay: &Arc<Overlay>) -> Result<u32, Errno> {
+        let last = self.last;
+        let number = self.number_made(&**overlay)?;
+        if number > last {
+            push(&mut self.overlays, (number, overlay.clone()))?;
+        }
+        Ok(number)
     }
 
     /// Two that look the same are one to whoever uses them.
@@ -247,12 +278,14 @@ impl Filesystems {
     }
 
     /// Adds all but those on disks to `record`, and the pages of files to
-    /// `kept`. Those files that are `nameless` go along.
+    /// `kept`. The files that are `held` go along, and among the `credentials`
+    /// those of who mounted an overlay.
     pub fn leave(
         self,
-        nameless: Nameless,
+        held: Held,
         record: &mut Record,
         kept: &mut Kept,
+        credentials: &mut overlays::Credentials<'_>,
     ) -> Result<(), Errno> {
         record.kernel_filesystems = self.made;
         record.devpts = self.terminals;
@@ -260,6 +293,7 @@ impl Filesystems {
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
         }
+        let nameless = overlays::leave_all(&self.overlays, held, record, credentials)?;
         memory::leave_all(&self.in_memory, nameless, record, kept)
     }
 }
@@ -294,9 +328,13 @@ impl<'a> Places<'a> {
     }
 
     /// The number of `filesystem`, whose files have the same numbers under the
-    /// next kernel.
-    pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
-        self.0.number_of(filesystem)
+    /// next kernel, for who has its file `inode` without a place.
+    pub fn number_of(
+        &mut self,
+        filesystem: &Arc<dyn FileSystem>,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<u32, Why> {
+        self.0.number_of(filesystem, inode)
     }
 
     /// The number of the devpts `terminals`, which may be mounted nowhere any
@@ -309,26 +347,26 @@ impl<'a> Places<'a> {
     }
 
     /// Puts all into `record`, with the user namespaces of mounts among
-    /// `users`. Returns the files that no name leads to.
+    /// `users`. Returns the files that others have to see to.
     pub fn finish(
         self,
         namespace: &MountNs,
         record: &mut Record,
         users: &mut record::Leaving,
-    ) -> Result<Nameless, Errno> {
+    ) -> Result<Held, Errno> {
         let device = NEXT_MINOR.load(Ordering::Relaxed);
-        let nameless = self.0.finish(record, users, device);
+        let held = self.0.finish(record, users, device);
         if let Some(next) = &mut record.next_numbers {
             next.namespace_files = nsfs::mount_id();
         }
-        nameless.map_err(|why| refused_at(&namespace.root(), why))
+        held.map_err(|why| refused_at(&namespace.root(), why))
     }
 }
 
 /// Why the next kernel cannot watch files of `filesystem`, if it cannot.
 pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str> {
     match way_of(filesystem) {
-        Ok(Way::Disk | Way::Memory(_)) => None,
+        Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_)) => None,
         Ok(Way::Made) if is_of_groups(filesystem) => None,
         Ok(Way::Made) => Some(places::MADE),
         Err(why) => Some(why),
@@ -360,6 +398,7 @@ pub struct Arrived {
     pub(super) in_memory: memory::Arrived,
     /// The numbers rise.
     made: Vec<(u32, Arc<dyn FileSystem>)>,
+    overlays: overlays::Arrived,
     /// Those with a master, by their numbers, until who has them open does.
     terminals: BTreeMap<u32, Arc<Terminal>>,
     tree: Option<places::Arrived>,
@@ -390,6 +429,7 @@ impl Arrived {
             on_disks,
             in_memory,
             made: Vec::new(),
+            overlays: overlays::Arrived::default(),
             terminals: BTreeMap::new(),
             tree: None,
             users: Arc::new(users),
@@ -459,8 +499,16 @@ impl Arrived {
             part: parts::Namespace::NAME,
             why,
         })?;
-        for part in mem::take(&mut record.kernel_filesystems) {
-            let made = make(&part, record, &mut self.terminals).map_err(|why| Error {
+        let kinds = mem::take(&mut record.kernel_filesystems);
+        let users = self.users.clone();
+        let credentials = |record: &Record, number| arrive::credentials(record, number, &users);
+        let overlays = overlays::Arrived::of(record, &kinds, credentials);
+        self.overlays = overlays.map_err(|why| Error {
+            part: "overlay",
+            why,
+        })?;
+        for part in kinds.iter().filter(|part| part.kind.0 != OVERLAY) {
+            let made = make(part, record, &mut self.terminals).map_err(|why| Error {
                 part: "kernel filesystem",
                 why,
             })?;
@@ -475,7 +523,7 @@ impl Arrived {
                 nsfs::go_on_as(id);
             }
         }
-        let tree = places::Arrived::build(record, &*self, &self.users);
+        let tree = places::Arrived::build(record, &mut *self, &users);
         let tree = tree.map_err(|why| Error { part: "mount", why })?;
         for name in tree.let_go() {
             let name = String::from_utf8_lossy(name);
@@ -513,7 +561,7 @@ impl Arrived {
             return Ok(());
         };
         let filesystem: Option<Arc<dyn Any + Send + Sync>> =
-            Files::filesystem(self, left.filesystem).map(|own| own as _);
+            self.made_with(left.filesystem).map(|own| own.clone() as _);
         let autofs = filesystem.and_then(|own| own.downcast::<Autofs>().ok());
         let (autofs, mounts) = autofs
             .zip(self.namespace())
@@ -544,7 +592,7 @@ impl Arrived {
     pub fn path(&mut self, place: &Place) -> Result<Path, Why> {
         let tree = self.tree.take();
         let mut tree = tree.ok_or(Why::Value("no mounts"))?;
-        let path = tree.path(place, &*self);
+        let path = tree.path(place, &mut *self);
         self.tree = Some(tree);
         path
     }
@@ -556,14 +604,21 @@ impl Arrived {
 }
 
 impl Files for Arrived {
-    fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
-        if let Some((_, disk)) = self.on_disks.iter().find(|(own, _)| *own == number) {
-            return disk.mount();
+    fn filesystem(&mut self, number: u32, mounts: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why> {
+        if let Some(left) = self.overlays.take(number) {
+            let made = left.build(mounts, |of, inode| Files::inode(self, of, inode))?;
+            self.overlays.put(number, made);
         }
-        if let Some(memory) = self.in_memory.with_number(number) {
-            return Some(Huge::of(memory.filesystem().clone()));
-        }
-        self.made_with(number).cloned()
+        let on_disk = self.on_disks.iter().find(|(own, _)| *own == number);
+        let found = if let Some((_, disk)) = on_disk {
+            disk.mount()
+        } else if let Some(memory) = self.in_memory.with_number(number) {
+            Some(Huge::of(memory.filesystem().clone()))
+        } else {
+            let made = self.made_with(number).cloned();
+            made.or_else(|| self.overlays.made(number))
+        };
+        found.ok_or(Why::Value(NO_FILESYSTEM))
     }
 
     fn internal(&self, filesystem: u32) -> Option<Path> {
@@ -578,6 +633,9 @@ impl Files for Arrived {
         }
         if let Some(memory) = self.in_memory.with_number(filesystem) {
             return memory.inode(inode);
+        }
+        if let Some(found) = self.overlays.inode(filesystem, inode) {
+            return Some(found);
         }
         let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
         is_groups.then(|| cgroup::files::with_number(inode))?
