@@ -166,7 +166,8 @@ pub(crate) fn build_services_initramfs(
 }
 
 /// The tools that the service manager is as well.
-const SERVICE_TOOLS: [&str; 7] = [
+const SERVICE_TOOLS: [&str; 8] = [
+    "epitaph-next-kernel",
     "halt",
     "journalctl",
     "poweroff",

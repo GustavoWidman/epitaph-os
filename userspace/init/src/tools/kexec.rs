@@ -1,5 +1,6 @@
-//! `systemctl kexec` without a loaded kernel: loads the one that systemd-boot
-//! would start by itself.
+//! Loads the kernel that systemd-boot would start by itself: for `systemctl
+//! kexec` without a loaded one, which ends the programs, and for
+//! `epitaph-next-kernel`, under which they go on.
 
 use std::env::consts::ARCH;
 use std::ffi::CString;
@@ -14,6 +15,8 @@ use unit::entries::{self, Entry};
 const PARTITIONS: [&str; 3] = ["/efi", "/boot", "/boot/efi"];
 const UNLOAD: libc::c_ulong = 1 << 0;
 const NO_INITRAMFS: libc::c_ulong = 1 << 2;
+/// Epitaph's own.
+const KEEP_PROGRAMS: libc::c_ulong = 1 << 31;
 /// `libc` has the number for x86_64 alone.
 const KEXEC_FILE_LOAD: libc::c_long = if cfg!(target_arch = "x86_64") {
     320
@@ -21,17 +24,38 @@ const KEXEC_FILE_LOAD: libc::c_long = if cfg!(target_arch = "x86_64") {
     294
 };
 
+/// What becomes of the running programs when the kernel starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Programs {
+    End,
+    GoOn,
+}
+
 /// Whether the kernel has another one ready to start.
 pub fn is_loaded() -> bool {
     fs::read_to_string("/sys/kernel/kexec_loaded").is_ok_and(|text| text.trim() == "1")
 }
 
-pub fn load_default() -> Result<(), String> {
+/// The kernel of the entry that systemd-boot would start.
+pub struct Next {
+    entry: String,
+    options: entries::Kernel,
+    partition: &'static Path,
+}
+
+pub fn load_default(programs: Programs) -> Result<(), String> {
+    let next = find_default().map_err(|problem| format!("No kexec kernel loaded. {problem}"))?;
+    next.load(programs)?;
+    println!("Loaded the kernel of the boot entry {}.", next.entry);
+    Ok(())
+}
+
+pub fn find_default() -> Result<Next, String> {
     let partition = PARTITIONS
         .map(Path::new)
         .into_iter()
         .find(|path| path.join("loader/loader.conf").is_file())
-        .ok_or("No kexec kernel loaded, and no partition of systemd-boot is mounted.")?;
+        .ok_or("No partition of systemd-boot is mounted.")?;
     let read = |path: &Path| {
         fs::read_to_string(path).map_err(|error| format!("Cannot read {}: {error}", path.display()))
     };
@@ -48,21 +72,55 @@ pub fn load_default() -> Result<(), String> {
         }
     }
     let entry = entries::default(&config, &found)?;
-    let next = entry.kernel(ARCH)?;
+    Ok(Next {
+        entry: entry.id.clone(),
+        options: entry.kernel(ARCH)?,
+        partition,
+    })
+}
 
-    let at = |path: &str| partition.join(path.trim_start_matches('/'));
-    let open = |path: &Path| {
-        File::open(path).map_err(|error| format!("Cannot open {}: {error}", path.display()))
-    };
-    let kernel = open(&at(&next.kernel))?;
-    let initramfs = match File::open(at(&next.initramfs)) {
-        Err(error) if error.kind() == ErrorKind::NotFound && !next.needs_initramfs => None,
-        _ => Some(open(&at(&next.initramfs))?),
-    };
-    load(&kernel, initramfs.as_ref(), next.command_line)
-        .map_err(|error| format!("Cannot load {} of {}: {error}", next.kernel, entry.id))?;
-    println!("Loaded the kernel of the boot entry {}.", entry.id);
-    Ok(())
+impl Next {
+    /// The name of the boot entry.
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    /// The system that the kernel starts at a boot, if the entry names one.
+    pub fn system(&self) -> Option<&str> {
+        self.options.system()
+    }
+
+    /// Its own file and that of its initramfs.
+    pub fn files(&self) -> Result<(File, Option<File>), String> {
+        let options = &self.options;
+        let at = |path: &str| self.partition.join(path.trim_start_matches('/'));
+        let open = |path: &Path| {
+            File::open(path).map_err(|error| format!("Cannot open {}: {error}", path.display()))
+        };
+        let kernel = open(&at(&options.kernel))?;
+        let initramfs = match File::open(at(&options.initramfs)) {
+            Err(error) if error.kind() == ErrorKind::NotFound && !options.needs_initramfs => None,
+            _ => Some(open(&at(&options.initramfs))?),
+        };
+        Ok((kernel, initramfs))
+    }
+
+    pub fn load(&self, programs: Programs) -> Result<(), String> {
+        let options = &self.options;
+        let (kernel, initramfs) = self.files()?;
+        let line = options.command_line.clone();
+        let loaded = load(&kernel, initramfs.as_ref(), line, programs);
+        loaded.map_err(|error| {
+            let hint = match error.raw_os_error() {
+                Some(libc::EOPNOTSUPP) if programs == Programs::GoOn => {
+                    "\nIt does not take the programs of the running one."
+                }
+                _ => "",
+            };
+            let (kernel, entry) = (&options.kernel, &self.entry);
+            format!("Cannot load {kernel} of {entry}: {error}{hint}")
+        })
+    }
 }
 
 /// Forgets the loaded kernel.
@@ -75,9 +133,26 @@ pub fn unload() {
     }
 }
 
-fn load(kernel: &File, initramfs: Option<&File>, command_line: String) -> io::Result<()> {
+/// Has the loaded kernel start. It returns under that one if programs go on.
+pub fn start() -> io::Result<()> {
+    // SAFETY: the call takes no pointers.
+    match unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn load(
+    kernel: &File,
+    initramfs: Option<&File>,
+    command_line: String,
+    programs: Programs,
+) -> io::Result<()> {
     let line = CString::new(command_line)?;
-    let flags = if initramfs.is_some() { 0 } else { NO_INITRAMFS };
+    let mut flags = if initramfs.is_some() { 0 } else { NO_INITRAMFS };
+    if programs == Programs::GoOn {
+        flags |= KEEP_PROGRAMS;
+    }
     // SAFETY: the pointer and the length are those of the command line.
     let result = unsafe {
         libc::syscall(

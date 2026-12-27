@@ -385,6 +385,34 @@ Files under `/proc/sys` have no line either, but keep their values: what somebod
 
 The kernel's log goes on with its messages and their numbers. After them comes what the next kernel said before it read the record, with the time 0 until its clock runs. If there is no room for all, the oldest are gone. An opening of `/dev/kmsg` goes on with the message after the last one that it read, and gets `EPIPE` if that is gone. The reader of `/proc/kmsg` and `syslog` goes on in the middle of a line, and what somebody cleared stays hidden. What the last kernel says once the record is made, such as for how long it held the programs, is on its console alone.
 
+### The next kernel under the units of a service manager
+
+`epitaph-next-kernel` starts the kernel of the default boot entry under the running programs. It asks the service manager through `systemctl` alone. A unit that cannot go on stops for that and starts again.
+
+```console
+# epitaph-next-kernel          # what would stop, what goes on, what stands in the way
+# epitaph-next-kernel start    # does it
+```
+
+`/sys/kernel/epitaph_handover` has a line for all that stands in the way of a start. The tool gives each line to the unit of its process. PID 1 holds the network of a unit with `PrivateNetwork=`, so a line about that is the unit's. What stops along with such a unit by its dependencies is named as well. Before anything stops, `start` refuses for all of these reasons at once, and the look tells the same ones:
+
+- Nobody has confirmed yet that the running kernel works. Wait for the confirmation, or give it.
+- The boot entry starts another system (`epitaph.system=`) than the one whose units run, `/run/current-system`. The boot of the next kernel would be confirmed for units that never ran. Switch to that system first.
+- The entry or a file of it cannot be read.
+- Something in the way belongs to no unit, or to one that a start does not bring back: a session, the manager of a user with all that runs in it, a transient unit, one that may not be stopped or started by hand. End that program or that session.
+- A unit has descriptors in the manager's store that stay there after a stop (`FileDescriptorStorePreserve=yes`), and a network of its own. Stop it and run `systemctl clean --what=fdstore` on it, which throws away what is in there, and start it again afterwards.
+- A job is in the middle of its work, for longer than the 10 seconds that `start` waits for it.
+
+A restart of the machine with `systemctl reboot` needs none of this. Only `start` finds out whether the kernel in the file takes the programs, and says what the kernel's log has on it.
+
+`start` has `epitaph-next-kernel.service` do the work, prints what that says and ends with its status. Whoever types it over SSH may lose the connection or press Ctrl-C, and the unit goes on. A session is in the way only if a program in it is. The unit loads the kernel, stops units, and starts the kernel, up to four times if a unit is back or something else came up. A connection that all programs have closed may take a minute to end if the other end does not answer, and it waits for that. If the change fails, all that it stopped starts again. The same happens if the unit is killed, under either kernel, as its `ExecStopPost=` finds the list of them in `/run/epitaph/next-kernel`.
+
+At the end it says for how long programs stood still, by a thread that sleeps for a millisecond at a time, and for each unit that it stopped how long that was away, which is longer. Epitaph's manager does not kill a service whose `WatchdogSec=` ran out meanwhile. It looks halfway to the end and at the end, and if a look comes more than 100 ms late, it gives the service its whole time again.
+
+After the start it has the service manager read its files again. Epitaph's also reads again what it knows of the kernel: the command line and the release, for the conditions of units and for `%v`, the end of a trial, the watchdog and the devices that are gone. With `epitaph.trial=` in the entry the machine restarts through the firmware if nobody confirms the next kernel, and PID 1 stops the units in order before the time is over.
+
+**Nothing resets a machine whose next kernel hangs before its timers run.** The end of a trial and the watchdog are looked at by the kernel itself. Between the last look of the one kernel and the first of the next, a hang lasts until somebody resets the machine, as [between the firmware and the kernel](installed.md) at every boot.
+
 ## Real hardware
 
 Every test boots in QEMU. Outside of it Epitaph has run on one kind of machine, a small aarch64 cloud server, where a hypervisor is between the kernel and the hardware. No Intel, USB, SATA or NVMe device has met its driver outside QEMU. The only way in is UEFI, on real hardware as well.

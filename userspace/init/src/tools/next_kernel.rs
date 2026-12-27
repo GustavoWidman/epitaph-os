@@ -1,0 +1,594 @@
+//! `epitaph-next-kernel`: starts another kernel under the running programs. It
+//! stops the units that cannot go on for that time and starts them again.
+//!
+//! All it asks of the service manager is what `systemctl` does under any.
+
+use std::collections::BTreeSet;
+use std::ffi::CStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::mem::MaybeUninit;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use unit::next_kernel::{in_turn, reasons, unit_of, Blocked, Plan, Survey, Units, PROPERTIES};
+
+use super::kexec::{self, Next, Programs};
+
+const SURVEY: &str = "/sys/kernel/epitaph_handover";
+const TRIAL: &str = "/proc/sys/kernel/epitaph_trial";
+/// The generation of NixOS whose units run.
+const SYSTEM: &str = "/run/current-system";
+/// The units that this has stopped, there from before the first one stops until
+/// all are back. A process that was killed in between leaves it behind.
+const STOPPED: &str = "/run/epitaph/next-kernel";
+/// What the unit says, for whoever started it.
+const TOLD: &str = "/run/epitaph/next-kernel.log";
+const SERVICE: &str = "epitaph-next-kernel.service";
+/// How often to try. A socket or a timer may start a unit again meanwhile.
+const TRIES: u32 = 4;
+/// How long to wait for connections that all programs closed. The kernel holds
+/// the ports of one for a minute after its end.
+const CLOSED: Duration = Duration::from_secs(70);
+/// How long to wait for units in the middle of their work.
+const WORK: Duration = Duration::from_secs(10);
+/// How often to look whether something has happened.
+const TURN: Duration = Duration::from_millis(100);
+/// The same while something is in the way. Each look is one at all processes of
+/// the machine, and has the service manager show all units.
+const LOOK: Duration = Duration::from_millis(500);
+
+const HELP: &str = "epitaph-next-kernel [COMMAND]
+
+  look      Show what would stop for another kernel and what stands in the way
+  start     Start the kernel of the default boot entry under the running programs
+
+Without a command it looks. `start` has epitaph-next-kernel.service do it, which
+goes on if the connection to this machine ends.";
+
+pub fn run(name: &str, arguments: &[String]) -> i32 {
+    let words: Vec<_> = arguments.iter().map(String::as_str).collect();
+    let done = match words.as_slice() {
+        [] | ["look"] => look(),
+        ["start"] => match start() {
+            Ok(status) => return status,
+            Err(problem) => Err(problem),
+        },
+        // These two are for the unit alone.
+        ["change"] => change(),
+        ["restore"] => restore(),
+        ["-h" | "--help"] => {
+            println!("{HELP}");
+            Ok(())
+        }
+        _ => Err(format!("no such command\n\n{HELP}")),
+    };
+    match done {
+        Ok(()) => 0,
+        Err(problem) => {
+            let problem = format!("{name}: {problem}");
+            tell(&problem);
+            eprintln!("{problem}");
+            1
+        }
+    }
+}
+
+/// Prints `line`, also to whoever started the unit.
+fn say(line: &str) {
+    // A journal that is away for a moment ends nothing.
+    let _ = writeln!(std::io::stdout(), "{line}");
+    tell(line);
+}
+
+/// The file of [`TOLD`], for a process of the unit.
+static HEARD: OnceLock<File> = OnceLock::new();
+
+fn tell(text: &str) {
+    if let Some(mut file) = HEARD.get() {
+        // Without it, the journal has the text.
+        let _ = writeln!(file, "{text}");
+    }
+}
+
+/// All that can be known of a change before anything stops for it.
+struct Found {
+    /// The kernel to start, if there is one.
+    next: Option<Next>,
+    blocked: Blocked,
+    units: Units,
+    plan: Plan,
+    /// Why there can be no change.
+    problems: Vec<String>,
+    /// The same, for as long as units are in the middle of their work.
+    at_work: Vec<String>,
+}
+
+impl Found {
+    fn now() -> Result<Self, String> {
+        let mut problems = Vec::new();
+        let left = fs::read_to_string(TRIAL).unwrap_or_default();
+        let left = left.trim();
+        if !matches!(left, "" | "0") {
+            problems.push(format!(
+                "nobody has confirmed that the running kernel works, \
+                 and the machine resets in {left} s"
+            ));
+        }
+        let next = kexec::find_default();
+        let next = next.map_err(|problem| problems.push(problem)).ok();
+        if let Some(next) = &next {
+            problems.extend(is_of_these_units(next).err());
+            problems.extend(next.files().err());
+        }
+        let survey = survey()?;
+        let units = units()?;
+        let group = |pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+        let mut blocked = survey.blocked(&units, group);
+        problems.append(&mut blocked.for_good);
+        let mut at_work = Vec::new();
+        let plan = units.plan(blocked.units.keys(), SERVICE);
+        let plan = plan.unwrap_or_else(|lost| {
+            for (reasons, all) in [(lost.for_good, &mut problems), (lost.at_work, &mut at_work)] {
+                for reason in reasons {
+                    let unit = reason.split(": ").next().unwrap_or_default();
+                    let lines = blocked.units.get(unit).into_iter().flatten();
+                    let lines: Vec<_> = lines.map(|line| format!("  {line}")).collect();
+                    all.push(reason);
+                    all.extend(lines);
+                }
+            }
+            Plan::default()
+        });
+        Ok(Self {
+            next,
+            blocked,
+            units,
+            plan,
+            problems,
+            at_work,
+        })
+    }
+
+    fn verdict(&self) -> Result<(), String> {
+        let problems: Vec<_> = self.problems.iter().chain(&self.at_work).cloned().collect();
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let ways = "End what is named here, or restart the machine with `systemctl reboot`.";
+        let why = told("as these stand in the way", &problems);
+        Err(format!(
+            "another kernel cannot start under these programs, {why}\n{ways}"
+        ))
+    }
+}
+
+/// Fails if the kernel comes with other units than those that run, which the
+/// boot of that kernel would then stand for although none of them ever ran.
+fn is_of_these_units(next: &Next) -> Result<(), String> {
+    let (Some(own), Ok(runs)) = (next.system(), fs::read_link(SYSTEM)) else {
+        return Ok(());
+    };
+    match runs == Path::new(own) {
+        true => Ok(()),
+        false => Err(format!(
+            "the boot entry {} starts {own}, and the units that run are of {}: \
+             switch to that system first",
+            next.entry(),
+            runs.display()
+        )),
+    }
+}
+
+fn look() -> Result<(), String> {
+    let found = Found::now()?;
+    let mut stops: BTreeSet<_> = found.blocked.units.keys().collect();
+    for unit in &found.plan.stop {
+        println!("Stops and starts again: {unit}");
+        let lines = &found.blocked.units[unit];
+        lines.iter().for_each(|line| println!("  {line}"));
+    }
+    for unit in &found.plan.follow {
+        println!("Does so along with them: {unit}");
+        stops.insert(unit);
+    }
+    for unit in found.units.running() {
+        if !stops.iter().any(|stop| *stop == unit) {
+            println!("Goes on: {unit}");
+        }
+    }
+    for line in &found.blocked.passing {
+        println!("Has to end before that, which takes up to a minute: {line}");
+    }
+    found.verdict()
+}
+
+/// Has the unit do it and prints what that says, and gives its exit status.
+fn start() -> Result<i32, String> {
+    let mut told = Told::from_here();
+    let mut child = Command::new("systemctl")
+        .args(["start", SERVICE])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot run systemctl: {error}"))?;
+    let status = loop {
+        let done = child.try_wait().map_err(|error| error.to_string())?;
+        told.print();
+        if let Some(status) = done {
+            break status;
+        }
+        thread::sleep(TURN);
+    };
+    // Some managers answer before the unit has cleaned up after itself.
+    while !status.success() && unit_state()? == "deactivating" {
+        told.print();
+        thread::sleep(TURN);
+    }
+    told.print();
+    if !told.is_heard {
+        let mut why = String::new();
+        let _ = child
+            .stderr
+            .take()
+            .map(|mut it| it.read_to_string(&mut why));
+        eprint!("{why}");
+    }
+    Ok(status.code().unwrap_or(1))
+}
+
+fn unit_state() -> Result<String, String> {
+    let output = Command::new("systemctl")
+        .args(["show", "--property=ActiveState", "--value", SERVICE])
+        .output()
+        .map_err(|error| format!("cannot run systemctl: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Reads [`TOLD`], of which each run of the unit makes a new one.
+struct Told {
+    /// The number of the file that was read last, and how much of it.
+    inode: u64,
+    read: u64,
+    is_heard: bool,
+}
+
+impl Told {
+    fn from_here() -> Self {
+        let last = fs::metadata(TOLD).ok();
+        Self {
+            inode: last.as_ref().map_or(0, MetadataExt::ino),
+            read: last.map_or(0, |last| last.len()),
+            is_heard: false,
+        }
+    }
+
+    fn print(&mut self) {
+        let Ok(mut file) = File::open(TOLD) else {
+            return;
+        };
+        let Ok(now) = file.metadata() else {
+            return;
+        };
+        if now.ino() != self.inode || now.len() < self.read {
+            (self.inode, self.read) = (now.ino(), 0);
+        }
+        let mut text = Vec::new();
+        let _ = file.seek(SeekFrom::Start(self.read));
+        let _ = file.read_to_end(&mut text);
+        self.read += text.len() as u64;
+        self.is_heard |= !text.is_empty();
+        // Whoever reads this may be gone.
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&text).and_then(|()| out.flush());
+    }
+}
+
+fn change() -> Result<(), String> {
+    let group = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    if unit_of(&group).as_deref() != Some(SERVICE) {
+        return Err("only its unit can do that: epitaph-next-kernel start".into());
+    }
+    let mut stopped = Stopped::new()?;
+    let _ = fs::remove_file(TOLD);
+    let mut new = OpenOptions::new();
+    // The kernel shows root alone what is in the way.
+    new.create_new(true).append(true).mode(0o600);
+    if let Ok(file) = new.open(TOLD) {
+        let _ = HEARD.set(file);
+    }
+    let changed = stopped.change();
+    match &changed {
+        Ok(pause) => {
+            // What starts next may depend on the kernel.
+            reload();
+            say(&format!("The machine runs {}.", kernel()));
+            say(&format!(
+                "Programs stood still for {:.2} s.",
+                pause.as_secs_f64()
+            ));
+        }
+        Err(_) => kexec::unload(),
+    }
+    let back = bring_back(&stopped.units);
+    let _ = fs::remove_file(STOPPED);
+    changed.and(back)
+}
+
+/// Ends what a change that was killed has left, which may be under either of
+/// the two kernels.
+fn restore() -> Result<(), String> {
+    let text = match fs::read_to_string(STOPPED) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        text => text.map_err(|error| format!("cannot read {STOPPED}: {error}"))?,
+    };
+    if let Ok(file) = OpenOptions::new().append(true).open(TOLD) {
+        let _ = HEARD.set(file);
+    }
+    say("The change was cut short.");
+    // `systemctl reboot` would start it, with the last programs in it.
+    if kexec::is_loaded() {
+        kexec::unload();
+    }
+    reload();
+    say(&format!("The machine runs {}.", kernel()));
+    let back = bring_back(&text.lines().map(str::to_owned).collect());
+    let _ = fs::remove_file(STOPPED);
+    back
+}
+
+/// Has the manager read again what it knows of the kernel, such as until when
+/// somebody has to confirm this one.
+fn reload() {
+    let done = Command::new("systemctl").arg("daemon-reload").status();
+    if !done.is_ok_and(|status| status.success()) {
+        say("The service manager did not read its files again for this kernel.");
+    }
+}
+
+struct Stopped {
+    units: BTreeSet<String>,
+}
+
+impl Stopped {
+    fn new() -> Result<Self, String> {
+        let new = Self {
+            units: BTreeSet::new(),
+        };
+        new.note().map(|()| new)
+    }
+
+    /// Writes down what is to start again.
+    fn note(&self) -> Result<(), String> {
+        let write = || {
+            let directory = Path::new(STOPPED).parent().expect("it is in a directory");
+            fs::create_dir_all(directory)?;
+            let new = format!("{STOPPED}.new");
+            let mut file = File::create(&new)?;
+            for unit in &self.units {
+                writeln!(file, "{unit}")?;
+            }
+            fs::rename(new, STOPPED)
+        };
+        write().map_err(|error| format!("cannot write {STOPPED}: {error}"))
+    }
+
+    /// Gives for how long programs stood still. Whatever this does, all that it
+    /// stopped is in its list before.
+    fn change(&mut self) -> Result<Duration, String> {
+        let mut found = Found::now()?;
+        if let Some(next) = found.next.take() {
+            let loaded = with_reasons(|| next.load(Programs::GoOn));
+            match loaded {
+                Ok(()) => say(&format!(
+                    "Loaded the kernel of the boot entry {}.",
+                    next.entry()
+                )),
+                // Its files may be known to be gone.
+                Err(problem) if found.problems.contains(&problem) => {}
+                Err(problem) => found.problems.push(problem),
+            }
+        }
+        let mut problem = String::new();
+        for _ in 0..TRIES {
+            found = once_over(found)?;
+            if found.blocked.is_empty() {
+                let (started, pause) = pause_during(|| with_reasons(start_loaded));
+                match started {
+                    Ok(()) => return Ok(pause),
+                    Err(error) => problem = error,
+                }
+            } else {
+                for (unit, lines) in &found.blocked.units {
+                    say(&format!("Stopping {unit}:"));
+                    lines.iter().for_each(|line| say(&format!("  {line}")));
+                }
+                self.units.append(&mut found.plan.start);
+                self.note()?;
+                systemctl(&["stop"], &found.plan.stop)?;
+                problem = told("these started again", &found.plan.stop);
+            }
+            found = Found::now()?;
+        }
+        Err(problem)
+    }
+}
+
+fn start_loaded() -> Result<(), String> {
+    kexec::start().map_err(|error| format!("the next kernel does not start: {error}"))
+}
+
+/// What is `found` once all of it is over that ends by itself: the work of
+/// units, and connections that all programs closed.
+fn once_over(mut found: Found) -> Result<Found, String> {
+    let since = Instant::now();
+    let (mut told_of_work, mut told_of_closed) = (false, false);
+    loop {
+        if !found.problems.is_empty() || since.elapsed() > WORK {
+            found.verdict()?;
+        }
+        let closed = &found.blocked.passing;
+        if found.at_work.is_empty() && closed.is_empty() {
+            return Ok(found);
+        }
+        if since.elapsed() > CLOSED {
+            return Err(told("these connections do not end", closed));
+        }
+        for (lines, what, is_told) in [
+            (&found.at_work, "the work of units", &mut told_of_work),
+            (
+                closed,
+                "connections that all programs closed",
+                &mut told_of_closed,
+            ),
+        ] {
+            if !lines.is_empty() && !*is_told {
+                say(&told(&format!("Waiting for {what}"), lines));
+                *is_told = true;
+            }
+        }
+        thread::sleep(LOOK);
+        found = Found::now()?;
+    }
+}
+
+/// Adds to what goes wrong with `what` why the kernel says so in its log.
+fn with_reasons(what: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut log = OpenOptions::new();
+    let log = log.read(true).custom_flags(libc::O_NONBLOCK);
+    let mut log = log.open("/dev/kmsg").ok();
+    if let Some(log) = &mut log {
+        let _ = log.seek(SeekFrom::End(0));
+    }
+    let Err(problem) = what() else {
+        return Ok(());
+    };
+    let said = log.map(messages).unwrap_or_default();
+    match reasons(&said).as_slice() {
+        [] => Err(problem),
+        reasons => Err(told(&problem, reasons)),
+    }
+}
+
+/// What is left to read of the kernel's log.
+fn messages(mut log: File) -> String {
+    let mut said = String::new();
+    let mut message = [0; 8192];
+    loop {
+        match log.read(&mut message) {
+            Ok(length) if length > 0 => said += &String::from_utf8_lossy(&message[..length]),
+            // Some have made room for newer ones.
+            Err(error) if error.raw_os_error() == Some(libc::EPIPE) => {}
+            _ => return said,
+        }
+    }
+}
+
+/// For how long a program that only ever sleeps for a moment stands still while
+/// `what` runs.
+fn pause_during<T>(what: impl FnOnce() -> T) -> (T, Duration) {
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+            while !is_over.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+                let now = Instant::now();
+                longest = longest.max(now - last);
+                last = now;
+            }
+            longest
+        });
+        let done = what();
+        is_over.store(true, Ordering::Relaxed);
+        (done, watcher.join().unwrap_or_default())
+    })
+}
+
+/// Starts those of `stopped` that are not there, and says for how long each was
+/// away.
+fn bring_back(stopped: &BTreeSet<String>) -> Result<(), String> {
+    if stopped.is_empty() {
+        return Ok(());
+    }
+    // Without an answer, all of them.
+    let missing = || match units() {
+        Ok(units) => units.missing(stopped),
+        Err(_) => stopped.iter().cloned().collect(),
+    };
+    let (first, then) = in_turn(missing());
+    // What fails is missing after that.
+    let _ = systemctl(&["start"], &first);
+    let _ = systemctl(&["start", "--job-mode=ignore-requirements"], &then);
+    if let Ok(units) = units() {
+        for unit in stopped {
+            if let Some(away) = units.away(unit) {
+                say(&format!("{unit} was away for {:.1} s.", away.as_secs_f64()));
+            }
+        }
+    }
+    match missing().as_slice() {
+        [] => Ok(()),
+        missing => Err(told("these did not start again", missing)),
+    }
+}
+
+fn survey() -> Result<Survey, String> {
+    let text = fs::read_to_string(SURVEY).map_err(|error| match error.kind() {
+        ErrorKind::PermissionDenied => "only root sees what stands in the way".into(),
+        ErrorKind::NotFound => "this kernel does not hand over programs".to_string(),
+        _ => format!("cannot read {SURVEY}: {error}"),
+    })?;
+    Ok(Survey::parse(&text))
+}
+
+fn units() -> Result<Units, String> {
+    let output = Command::new("systemctl")
+        .args(["show", "--property", &PROPERTIES.join(","), "*"])
+        .output()
+        .map_err(|error| format!("cannot run systemctl: {error}"))?;
+    if !output.status.success() {
+        let why = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("systemctl does not show the units: {}", why.trim()));
+    }
+    Ok(Units::parse(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Has the manager do that for `units`, and waits for it.
+fn systemctl(what: &[&str], units: &[String]) -> Result<(), String> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let mut command = Command::new("systemctl");
+    // A name may begin with a dash.
+    let status = command.args(what).arg("--").args(units).status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("systemctl {}: {status}", what[0])),
+        Err(error) => Err(format!("cannot run systemctl: {error}")),
+    }
+}
+
+fn told(what: &str, lines: &[String]) -> String {
+    format!("{what}:\n  {}", lines.join("\n  "))
+}
+
+/// The name of the running kernel.
+fn kernel() -> String {
+    let mut names = MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: the kernel fills in all of them, each with a zero at its end.
+    let names = unsafe {
+        libc::uname(names.as_mut_ptr());
+        names.assume_init()
+    };
+    let text = |name: &[libc::c_char]| {
+        // SAFETY: as above.
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+        name.to_string_lossy().into_owned()
+    };
+    format!("{} {}", text(&names.release), text(&names.version))
+}

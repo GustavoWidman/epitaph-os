@@ -1,6 +1,7 @@
-//! The command-line tools, by the names systemd gives them.
+//! The command-line tools, by the names systemd gives them, and one of our own.
 
 pub(crate) mod kexec;
+mod next_kernel;
 mod notify;
 pub(crate) mod tmpfiles;
 
@@ -21,6 +22,7 @@ pub fn find(name: &str) -> Option<Tool> {
     Some(match name {
         "systemctl" | "journalctl" => ask,
         "poweroff" | "reboot" | "halt" => power,
+        "epitaph-next-kernel" => next_kernel::run,
         "systemd-notify" => notify::run,
         "systemd-tmpfiles" => tmpfiles::run,
         _ => return None,
@@ -74,7 +76,7 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
     let mut loaded = false;
     if name == "systemctl" {
         if unit::systemctl::needs_kernel(arguments) && !kexec::is_loaded() {
-            if let Err(problem) = kexec::load_default() {
+            if let Err(problem) = kexec::load_default(kexec::Programs::End) {
                 eprintln!("{problem}");
                 return 1;
             }
