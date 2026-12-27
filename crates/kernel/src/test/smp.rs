@@ -14,6 +14,7 @@ use core::{
 
 use abi::{Errno, OpenFlags};
 use order::store_first;
+use spin::Once;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, SleepyMutex, WatchPlace};
 
 use super::{
@@ -56,7 +57,7 @@ use crate::{
         WaitQueue,
     },
     smp,
-    sync::{relax, IrqSpinLock, Mutex, Own, SpinLock, SplitLock},
+    sync::{get_or_make, relax, IrqSpinLock, Mutex, Own, SpinLock, SplitLock},
     time::{self, wall},
     uaccess,
 };
@@ -72,6 +73,7 @@ const NEW: u64 = 0x9e3_f4a3e;
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
     ("control_registers", control_registers),
+    ("value_made_twice", value_made_twice),
     #[cfg(target_arch = "x86_64")]
     ("guarded_branches", guarded_branches),
     ("late_cpu", late_cpu),
@@ -167,6 +169,39 @@ fn spin_until(mut done: impl FnMut() -> bool) -> bool {
         spin_loop();
     }
     true
+}
+
+/// An interrupt asks for a value that the CPU is making. It gets one and does
+/// not wait, and who was making it gets the same.
+fn value_made_twice() -> TestResult {
+    #[derive(Default)]
+    struct Shared {
+        value: Once<u32>,
+        got: AtomicU32,
+    }
+    const BY_TASK: u32 = 1;
+    const BY_INTERRUPT: u32 = 2;
+    struct Asks(Arc<Shared>);
+    impl Expiry for Asks {
+        fn expire(self: Arc<Self>, _: TimerKey) {
+            let value = get_or_make(&self.0.value, || BY_INTERRUPT);
+            self.0.got.store(*value, Ordering::Release);
+        }
+    }
+    let shared = Arc::new(Shared::default());
+    let got = || shared.got.load(Ordering::Acquire);
+    let value = *get_or_make(&shared.value, || {
+        timer::arm(time::now(), Arc::new(Asks(shared.clone())));
+        spin_until(|| got() != 0);
+        BY_TASK
+    });
+    check(got() != 0, "the interrupt did not come")?;
+    check(
+        (value, got()) == (BY_INTERRUPT, BY_INTERRUPT),
+        "a value came after the first",
+    )?;
+    let again = *get_or_make(&shared.value, || BY_TASK);
+    check(again == value, "the value changed")
 }
 
 /// A CPU that comes only when it was given up and the next one is being

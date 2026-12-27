@@ -86,7 +86,7 @@ use crate::{
     percpu::{self, MAX_CPUS},
     random,
     stamp::Stamps,
-    sync::IrqSpinLock,
+    sync::{get_or_make, IrqSpinLock},
 };
 
 /// The most payload a TCP packet to another machine carries. What is more
@@ -1014,7 +1014,7 @@ static SENT: Once<Secret> = Once::new();
 static TABLES: Once<Secret> = Once::new();
 
 fn sent_key() -> &'static Secret {
-    SENT.call_once(new_key)
+    get_or_make(&SENT, new_key)
 }
 
 /// Takes the keys of the last kernel, before anybody asks for a hash. The
@@ -1028,7 +1028,7 @@ pub fn go_on_from(left: &handover::parts::Network) {
 }
 
 pub(crate) fn secret() -> &'static Secret {
-    TABLES.call_once(new_key)
+    get_or_make(&TABLES, new_key)
 }
 
 fn new_key() -> Secret {
@@ -1762,7 +1762,7 @@ pub fn fragment_id(packet: &Packet) -> u32 {
 /// The id for the next IPv4 packet that somebody may cut.
 pub fn next_id() -> u16 {
     static IDS: Once<frag::Ids> = Once::new();
-    let ids = IDS.call_once(|| {
+    let ids = get_or_make(&IDS, || {
         let mut seed = alloc::vec![0; frag::Ids::SEED];
         random::fill(&mut seed);
         frag::Ids::new(seed.into())

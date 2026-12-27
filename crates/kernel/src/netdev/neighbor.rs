@@ -34,7 +34,7 @@ use crate::{
     namespace::Net,
     percpu::{self, MAX_CPUS},
     sched::timer::{self, Expiry, TimerKey},
-    sync::IrqSpinLock,
+    sync::{get_or_make, IrqSpinLock},
 };
 
 pub const SHARDS: usize = 16;
@@ -117,7 +117,7 @@ impl Neighbors {
 
 impl Net {
     fn neighbors(&self) -> &Neighbors {
-        self.neighbors.call_once(Neighbors::default)
+        get_or_make(&self.neighbors, Neighbors::default)
     }
 }
 

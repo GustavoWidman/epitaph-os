@@ -31,6 +31,31 @@ pub fn relax() {
     spin_loop();
 }
 
+/// The value of `cell`, for one that interrupts ask for as well. If there is
+/// none yet, `make` makes one, with interrupts as they are. Several callers may
+/// make one at the same time, and all get the first that is there.
+///
+/// With [`Once::call_once`] the others wait for who makes it. An interrupt
+/// that comes to that very CPU would do so for good.
+#[inline]
+pub fn get_or_make<T>(cell: &Once<T>, make: impl FnOnce() -> T) -> &T {
+    match cell.get() {
+        Some(value) => value,
+        None => keep_first(cell, make()),
+    }
+}
+
+/// Puts `made` in `cell` if that is empty, which takes no longer than to move
+/// it there, and drops it otherwise.
+#[cold]
+fn keep_first<T>(cell: &Once<T>, made: T) -> &T {
+    let mut made = Some(made);
+    let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+    let value = cell.call_once(|| made.take().expect("a value is kept once"));
+    CurrentArch::cpu().restore_interrupts(interrupts_enabled);
+    value
+}
+
 /// Fails if interrupts are let in under a lock that masks them, as it is let
 /// go of: a handler that takes the lock would wait for good. The guard that
 /// masked them lets them in, so it has to go after those taken later.

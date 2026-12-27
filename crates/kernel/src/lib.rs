@@ -219,6 +219,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         );
     }
     interruptibly(|| {
+        inet::memory::init();
         inet::netfilter::init();
         netdev::init();
     });

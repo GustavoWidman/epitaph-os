@@ -40,7 +40,7 @@ use crate::{
     percpu,
     poll::Head,
     process::signal::Restart,
-    sync::IrqSpinLock,
+    sync::{get_or_make, IrqSpinLock},
     time, vdso,
 };
 
@@ -161,7 +161,7 @@ pub fn generation() -> u64 {
 /// Where the pool announces that it is seeded.
 pub fn seeded_head() -> &'static Arc<Head> {
     static HEAD: Once<Arc<Head>> = Once::new();
-    HEAD.call_once(|| Arc::new(Head::new()))
+    get_or_make(&HEAD, || Arc::new(Head::new()))
 }
 
 /// Blocks until the pool is seeded, or a signal arrives.
