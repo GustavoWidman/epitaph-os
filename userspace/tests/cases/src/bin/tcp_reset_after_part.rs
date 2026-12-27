@@ -42,6 +42,7 @@ fn main() {
         }
         let bytes = vec![7; LONG];
         let resets = spawn(move || {
+            must(far.peek(&mut [0]), "the first of it");
             sleep(Duration::from_millis(200));
             must(set_opt(&far, SOL_SOCKET, SO_LINGER, &[1, 0]), "SO_LINGER");
         });
