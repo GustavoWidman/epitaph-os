@@ -6,7 +6,8 @@
 //! that something is out of reach tells that a kernel did not know a connection.
 //! [`super::flood`] has another one, which sends what the machine must not take.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::{self, Display, Formatter};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +47,7 @@ pub(super) const CALLED: u16 = 8000;
 pub(super) const LED: u16 = 11;
 pub(super) const LEADS: u16 = 8001;
 /// The machine sends a datagram of UDP here if a connection does not go on.
-const TOLD: u16 = 12;
+pub(super) const TOLD: u16 = 12;
 /// Whoever connects to this port gets a connection to pass on: one that sends
 /// all the while, from here to [`BEYOND`], which is here as well. The machine has
 /// to give it an address of its own.
@@ -256,8 +257,61 @@ impl Talk {
     }
 }
 
+/// A segment that came or went.
+struct Seen {
+    at: Instant,
+    is_own: bool,
+    is_lost: bool,
+    flags: Flags,
+    seq: Seq,
+    ack: Seq,
+    window: u16,
+    length: usize,
+}
+
+impl Seen {
+    fn new(at: Instant, is_own: bool, is_lost: bool, segment: &Segment) -> Self {
+        let header = &segment.header;
+        Self {
+            at,
+            is_own,
+            is_lost,
+            flags: header.flags,
+            seq: Seq(header.seq),
+            ack: Seq(header.ack),
+            window: header.window,
+            length: segment.payload.len(),
+        }
+    }
+}
+
+impl Display for Seen {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let flags = [
+            (Flags::SYN, "SYN "),
+            (Flags::FIN, "FIN "),
+            (Flags::RST, "RST "),
+        ];
+        let flags = flags.map(|(flag, name)| if self.flags.has(flag) { name } else { "" });
+        write!(
+            f,
+            "{} ms: {} {}seq {} length {} ack {} window {}{}",
+            self.at.since(Instant(0)).as_millis(),
+            if self.is_own { "sent" } else { "came" },
+            flags.concat(),
+            self.seq.0,
+            self.length,
+            self.ack.0,
+            self.window,
+            if self.is_lost { ", lost" } else { "" },
+        )
+    }
+}
+
 struct Known {
     connection: Connection,
+    /// The last segments either way.
+    seen: VecDeque<Seen>,
     talk: Option<Talk>,
     /// Until when the machine's segments are lost, once both ends are closed.
     deaf_until: Option<Instant>,
@@ -271,6 +325,8 @@ pub(super) struct Machine {
     /// The one of the card at the other end.
     mac: Option<Mac>,
     connections: BTreeMap<Key, Known>,
+    /// The last segments of those that are closed.
+    closed: BTreeMap<Key, VecDeque<Seen>>,
     /// When something came, and the longest time in which nothing did.
     heard_at: Instant,
     longest: Duration,
@@ -292,6 +348,7 @@ impl Machine {
             start: std::time::Instant::now(),
             mac: None,
             connections: BTreeMap::new(),
+            closed: BTreeMap::new(),
             heard_at: Instant(0),
             longest: Duration::ZERO,
             numbers: 0,
@@ -412,10 +469,12 @@ impl Machine {
         Ok(())
     }
 
-    /// Says what its ends of the connections are like that are not over.
+    /// Says what its ends of the connections are like that are not over. What it
+    /// is asked for later goes with the first.
     fn tell(&mut self) {
+        const WHAT: &str = "a connection does not go on";
         let now = self.now();
-        let mut all = String::from("a connection does not go on");
+        let mut all = format!("{WHAT} at {} ms", now.since(Instant(0)).as_millis());
         for ((local, remote), known) in &self.connections {
             let connection = &known.connection;
             if connection.is_over() {
@@ -423,8 +482,14 @@ impl Machine {
             }
             let (timer, info) = (connection.timer(now), connection.info(now));
             all += &format!("\n{remote} to {local}: {timer:?} {info:?}\n");
+            for seen in &known.seen {
+                all += &format!("    {seen}\n");
+            }
         }
-        self.wrong(all);
+        match self.wrong.iter_mut().find(|one| one.starts_with(WHAT)) {
+            Some(first) => first.push_str(&all),
+            None => self.wrong.push(all),
+        }
     }
 
     fn wrong(&mut self, what: impl Into<String>) {
@@ -437,7 +502,11 @@ impl Machine {
         if segment.has(Flags::RST) {
             self.wrong(format!("the machine resets {remote} to {local}"));
         }
-        if self.loses() {
+        let is_lost = self.loses();
+        let seen = Seen::new(now, false, is_lost, segment);
+        let what = seen.to_string();
+        self.note(key, seen);
+        if is_lost {
             self.lost += 1;
             return;
         }
@@ -477,10 +546,25 @@ impl Machine {
                 _ => {}
             }
         } else if !self.connections.contains_key(&key) && !segment.has(Flags::RST) {
-            self.wrong(format!("{remote} sends to {local}, which is no connection"));
+            let mut all = format!("{remote} sends to {local}, which is no connection: {what}");
+            for seen in self.closed.get(&key).into_iter().flatten() {
+                all += &format!("\n    {seen}");
+            }
+            self.wrong(all);
         }
-        self.send_all(&out);
+        self.send_all(key, &out);
         self.serve(key);
+    }
+
+    /// Remembers `seen` for a while, if its connection is there.
+    fn note(&mut self, key: Key, seen: Seen) {
+        const MOST: usize = 16;
+        if let Some(known) = self.connections.get_mut(&key) {
+            if known.seen.len() == MOST {
+                known.seen.pop_front();
+            }
+            known.seen.push_back(seen);
+        }
     }
 
     fn know(&mut self, key: Key, connection: Connection, talk: Option<Talk>) {
@@ -490,6 +574,7 @@ impl Machine {
             key,
             Known {
                 connection,
+                seen: VecDeque::new(),
                 talk,
                 deaf_until,
             },
@@ -507,7 +592,7 @@ impl Machine {
         let mut out = Vec::new();
         connection.output(now, &mut out);
         self.know(key, connection, talk);
-        self.send_all(&out);
+        self.send_all(key, &out);
     }
 
     /// Sends back what came, and closes what the machine closed.
@@ -527,7 +612,7 @@ impl Machine {
             if !is_right {
                 self.wrong(format!("{} gets something else back", key.0));
             }
-            return self.send_all(&out);
+            return self.send_all(key, &out);
         }
         let is_echoed = key.0.port() != DEAF;
         loop {
@@ -555,10 +640,12 @@ impl Machine {
             }
         }
         connection.output(now, &mut out);
-        if connection.state() == State::Closed {
-            self.connections.remove(&key);
+        let is_closed = connection.state() == State::Closed;
+        self.send_all(key, &out);
+        if is_closed {
+            let known = self.connections.remove(&key);
+            self.closed.extend(known.map(|known| (key, known.seen)));
         }
-        self.send_all(&out);
     }
 
     pub(super) fn timers(&mut self) {
@@ -575,7 +662,7 @@ impl Machine {
             if let Some(error) = known.connection.take_error() {
                 self.wrong(format!("{error:?} of {} to {}", key.0, key.1));
             }
-            self.send_all(&out);
+            self.send_all(key, &out);
             self.serve(key);
         }
         let talks = |(key, known): (&Key, &Known)| {
@@ -593,14 +680,19 @@ impl Machine {
         self.random().is_multiple_of(ONE_LOST_OF)
     }
 
-    fn send_all(&mut self, packets: &[Packet]) {
+    fn send_all(&mut self, key: Key, packets: &[Packet]) {
         for packet in packets.iter().flat_map(gso::on_wire) {
-            if self.now().since(self.heard_at) >= SILENCE {
-                self.lost_in_silence += 1;
-            } else if self.loses() {
-                self.lost += 1;
-            } else {
-                self.send_packet(&packet);
+            let now = self.now();
+            let is_silent = now.since(self.heard_at) >= SILENCE;
+            let is_lost = is_silent || self.loses();
+            let segment = ip::parse(packet.clone()).and_then(|datagram| Segment::parse(&datagram));
+            if let Ok(segment) = segment {
+                self.note(key, Seen::new(now, true, is_lost, &segment));
+            }
+            match (is_silent, is_lost) {
+                (true, _) => self.lost_in_silence += 1,
+                (_, true) => self.lost += 1,
+                _ => self.send_packet(&packet),
             }
         }
     }

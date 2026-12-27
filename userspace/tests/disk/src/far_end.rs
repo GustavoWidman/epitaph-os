@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::net::{get_opt, TcpInfo, IPPROTO_TCP, TCP_INFO};
 use cases::networks::Machine;
 use cases::raw::{call, Sys};
 use cases::sys;
+use disk::ends;
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::settle;
 use disk::together::{around, at, comes_back, Words, Worker};
@@ -41,10 +41,8 @@ const ECHO: u16 = 7;
 const DEAF: u16 = 9;
 const CALLS: u16 = 10;
 const CALLED: u16 = 8000;
-/// Ports of UDP: at one it hears that a kernel runs, and at the other that a
-/// connection does not go on, so that it says what it knows of all.
+/// The port of UDP at which it hears that a kernel runs.
 const SPOKEN_TO: u16 = 11;
-const TOLD: u16 = 12;
 /// How often it hears that, which it waits for three times as long.
 const OFTEN: Duration = Duration::from_millis(50);
 
@@ -104,32 +102,12 @@ impl Far {
         expect(is_it, true, "whether the other machine connects");
         stream
     }
+}
 
-    /// What this end of `streams` is like. The other machine says it of its own
-    /// ends as the test fails.
-    fn state(&self, streams: &[(&str, TcpStream)]) -> String {
-        let told = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0));
-        let told = told.and_then(|socket| socket.send_to(b"look", (FAR, TOLD)));
-        let files = ["/proc/net/tcp", "/proc/net/tcp6"];
-        let rows = with_proc(|| files.map(|file| must(std::fs::read_to_string(file), file)));
-        let mut all = format!("\nthe other machine is asked: {told:?}");
-        for (name, stream) in streams {
-            let port = |end: std::io::Result<SocketAddr>| must(end, "the address of an end").port();
-            let ports = [port(stream.local_addr()), port(stream.peer_addr())];
-            let ends = ports.map(|port| format!(":{port:04X}"));
-            let is_its = |row: &&str| {
-                let mut fields = row.split_whitespace().skip(1);
-                ends.iter()
-                    .all(|end| fields.next().is_some_and(|field| field.ends_with(end)))
-            };
-            let row = rows.iter().flat_map(|rows| rows.lines()).find(is_its);
-            let info: std::io::Result<TcpInfo> = get_opt(stream, IPPROTO_TCP, TCP_INFO);
-            all += &format!("\n{name}, {ports:?}: {row:?} {info:?}");
-        }
-        // The other machine answers nothing, and has to hear it before a reset.
-        thread::sleep(Duration::from_millis(200));
-        all
-    }
+/// What is known of `streams`.
+fn state(streams: &[(&str, TcpStream)]) -> String {
+    let rows = with_proc(|| ends::FILES.map(|file| must(std::fs::read_to_string(file), file)));
+    ends::state(streams, &rows)
 }
 
 /// Has the other machine hear all the while that a kernel runs.
@@ -241,7 +219,7 @@ fn go_on() -> ! {
         let moment = Moment::new(&far, &mut rng);
         expect(next::reboot(), Ok(0), "starting the next kernel");
         for worker in &mut workers {
-            worker.look_or(|| far.state(&kept));
+            worker.look_or(|| state(&kept));
         }
         moment.look();
         for which in 0..far.all.len() {

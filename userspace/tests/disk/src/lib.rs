@@ -4,6 +4,7 @@
 
 pub mod automounts;
 pub mod changes;
+pub mod ends;
 pub mod next;
 pub mod objects;
 pub mod paths;

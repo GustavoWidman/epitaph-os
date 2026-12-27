@@ -194,6 +194,35 @@ impl Listing {
         })
     }
 
+    /// What is known of each connection that is used, and which had no packets
+    /// since `before`.
+    pub fn state(&self, before: &Self) -> String {
+        let mut all = String::new();
+        for (id, now) in self.used() {
+            let had = before.all.get(id);
+            let count = |all: &Attributes, kind| {
+                let counters = attribute(all, kind).unwrap_or_default();
+                let first = counters.get(4..12).and_then(|bytes| bytes.try_into().ok());
+                first.map(u64::from_be_bytes)
+            };
+            let counts = [PACKETS_THERE, PACKETS_BACK].map(|kind| {
+                let before = had.and_then(|had| count(had, kind));
+                format!("{before:?} to {:?}", count(now, kind))
+            });
+            let of = |kind| attribute(now, kind).unwrap_or_default();
+            all += &format!(
+                "\nthe filter's {id:x}: packets {counts:?}, between {:x?} and {:x?}, state {:x?}, \
+                 status {:x?}, timeout {:x?}",
+                of(ORIGINAL),
+                of(REPLY),
+                of(STATE),
+                of(STATUS),
+                of(TIMEOUT)
+            );
+        }
+        all
+    }
+
     /// Fails unless `after` has the same connections, where only counters went
     /// on and as much time is gone as went by.
     pub fn compare(&self, after: &Self) {
