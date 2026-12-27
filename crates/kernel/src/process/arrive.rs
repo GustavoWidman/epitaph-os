@@ -383,6 +383,8 @@ pub fn all(
         done.map_err(of(parts::SemaphoreUndo::NAME))?;
         sched::reschedule_if_needed();
     }
+    let waiting = wait_for_semaphores(&record.semaphore_waits, &ipc, &threads);
+    waiting.map_err(of(parts::SemaphoreWait::NAME))?;
     let timed = timers(record, &processes, &threads);
     if timed.is_err() {
         // One on the CPU time of its own process would keep that.
@@ -580,6 +582,38 @@ fn threads(
     Ok(made)
 }
 
+/// The `threads` by their ids.
+fn by_tid(threads: &[Arc<Task>]) -> Made<Vec<(Pid, &Arc<Task>)>> {
+    let mut all = list_of(threads.len()).map_err(|_| Why::NoMemory)?;
+    let own = threads.iter();
+    all.extend(own.filter_map(|task| Some((task.user()?.tid(), task))));
+    sort_by_key(&mut all, |(tid, _)| *tid);
+    Ok(all)
+}
+
+/// Has those of the `threads` that rested in `semop` wait there, in the order of
+/// `all`.
+fn wait_for_semaphores(
+    all: &[parts::SemaphoreWait],
+    ipc: &ipc::record::Arrived,
+    threads: &[Arc<Task>],
+) -> Made<()> {
+    if all.is_empty() {
+        return Ok(());
+    }
+    let by_tid = by_tid(threads)?;
+    for left in all {
+        let at = by_tid.binary_search_by_key(&left.thread, |(tid, _)| *tid);
+        let at = at.map_err(|_| wrong("no such thread"))?;
+        let thread = by_tid[at].1.user().ok_or(wrong("no such thread"))?;
+        let undo = thread.live_undo();
+        let wait = ipc.wait(left, thread.process().pid(), undo.as_deref())?;
+        thread.keep_semaphore_wait(wait);
+        sched::reschedule_if_needed();
+    }
+    Ok(())
+}
+
 /// Gives the `processes` the timers of `timer_create`, which do not run yet.
 fn timers(record: &Record, processes: &[Arc<Process>], threads: &[Arc<Task>]) -> Made<()> {
     if record.timers.is_empty() {
@@ -589,13 +623,7 @@ fn timers(record: &Record, processes: &[Arc<Process>], threads: &[Arc<Task>]) ->
         let at = processes.binary_search_by_key(&pid, |process| process.pid());
         at.ok().map(|at| processes[at].clone())
     };
-    let mut by_tid = list_of(threads.len()).map_err(|_| Why::NoMemory)?;
-    by_tid.extend(
-        threads
-            .iter()
-            .filter_map(|task| Some((task.user()?.tid(), task))),
-    );
-    sort_by_key(&mut by_tid, |(tid, _)| *tid);
+    let by_tid = by_tid(threads)?;
     let thread = |tid: Pid| {
         let at = by_tid.binary_search_by_key(&tid, |(tid, _)| *tid);
         at.ok().map(|at| by_tid[at].1.clone())

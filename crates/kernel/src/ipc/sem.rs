@@ -266,7 +266,10 @@ impl Sets {
             }
         })?;
         match waiter {
-            Some(waiter) => Wait { set, waiter }.go_on(deadline),
+            Some(waiter) => {
+                let set = Some(set);
+                Wait { set, waiter }.go_on(deadline)
+            }
             None => Ok(()),
         }
     }
@@ -380,8 +383,9 @@ impl Sets {
 /// call that is made again after that. Otherwise a semaphore that is zero for a
 /// moment before the thread comes back would not let it go.
 pub struct Wait {
-    set: Arc<Shared>,
-    waiter: Arc<Waiter>,
+    /// None if they are done, or never will be, and the waiter knows that.
+    pub(super) set: Option<Arc<Shared>>,
+    pub(super) waiter: Arc<Waiter>,
 }
 
 impl Wait {
@@ -405,9 +409,10 @@ impl Wait {
     /// Takes the operations out of the set. False if they are done, or never
     /// will be.
     pub fn cancel(&self) -> bool {
-        let cancelled = self
-            .set
-            .with(|set, _| Ok((set.cancel(&self.waiter), Touched::No)));
+        let Some(set) = &self.set else {
+            return false;
+        };
+        let cancelled = set.with(|set, _| Ok((set.cancel(&self.waiter), Touched::No)));
         // Without the set, its removal finished the waiter.
         cancelled.unwrap_or(false)
     }

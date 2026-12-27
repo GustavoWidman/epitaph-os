@@ -1110,6 +1110,19 @@ fn limits() -> Vec<CallLimits> {
     ]
 }
 
+/// One that gives up then and is not made again after a signal.
+fn until_the_end(end: u64) -> Call {
+    Call {
+        like: Like::Never,
+        is_interrupted: false,
+        until: Some(end),
+        done: 0,
+        part: 0,
+        room: None,
+        began: None,
+    }
+}
+
 fn threads() -> Vec<Thread> {
     let other = |tid, process, goes_on| Thread {
         tid,
@@ -1120,7 +1133,7 @@ fn threads() -> Vec<Thread> {
     };
     vec![
         thread(),
-        other(2, 2, GoesOn::InUserMode),
+        other(2, 2, GoesOn::InCall(until_the_end(1_790_000_009))),
         Thread {
             pending: vec![signal_of_timer(34, 3)],
             serial: 88,
@@ -2251,6 +2264,22 @@ fn semaphore_undos() -> Vec<SemaphoreUndo> {
     ]
 }
 
+fn semaphore_waits() -> Vec<SemaphoreWait> {
+    let operation = |semaphore, change, is_hasty| Operation {
+        semaphore,
+        change,
+        is_hasty,
+        is_undone: !is_hasty,
+    };
+    vec![SemaphoreWait {
+        thread: 2,
+        now: WaitNow::For(Waited {
+            set: 1,
+            operations: vec![operation(2, -1, true), operation(1, -2, false)],
+        }),
+    }]
+}
+
 fn message_queues() -> Vec<MessageQueue> {
     let letter = |kind, len| Letter { kind, len };
     let queue = |number, granted, letters| MessageQueue {
@@ -2640,6 +2669,7 @@ fn machine_and_program() -> Record {
         semaphore_sets: semaphore_sets(),
         message_queues: message_queues(),
         semaphore_undos: semaphore_undos(),
+        semaphore_waits: semaphore_waits(),
         timers: timers(),
         gone: gone(),
         x86_registers: Vec::new(),

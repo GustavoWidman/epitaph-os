@@ -140,6 +140,7 @@ impl Record {
             && self.semaphore_sets.is_empty()
             && self.message_queues.is_empty()
             && self.semaphore_undos.is_empty()
+            && self.semaphore_waits.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()

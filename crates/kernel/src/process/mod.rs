@@ -2036,6 +2036,11 @@ impl Thread {
         self.semaphore_wait.lock().take()
     }
 
+    /// What `look` says of that, if there is any.
+    pub fn look_at_semaphore_wait<R>(&self, look: impl FnOnce(&sem::Wait) -> R) -> Option<R> {
+        self.semaphore_wait.lock().as_ref().map(look)
+    }
+
     fn waits_for_semaphores(&self) -> bool {
         self.semaphore_wait.lock().is_some()
     }

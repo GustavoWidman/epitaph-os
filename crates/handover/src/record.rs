@@ -13,10 +13,10 @@ use crate::{
         MountedFilesystem, NamedFile, Namespace, Neighbor, NetlinkSocket, Network, NextNumbers,
         Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers,
         Pipe, Places, Process, ProcessTimer, PseudoTerminal, RawSocket, Requests, Route, RouteRule,
-        Routing, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SentDatagram, Setting,
-        SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
-        TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
-        UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
+        Routing, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
+        Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
+        TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket,
+        Unread, UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -146,6 +146,7 @@ pub struct Record {
     pub message_queues: Vec<MessageQueue>,
     /// In the order of their sets and owners.
     pub semaphore_undos: Vec<SemaphoreUndo>,
+    pub semaphore_waits: Vec<SemaphoreWait>,
     /// By their holders, and then in order.
     pub waiting: Vec<Waiting>,
 }
@@ -271,6 +272,7 @@ impl Record {
             semaphore_sets: Vec::new(),
             message_queues: Vec::new(),
             semaphore_undos: Vec::new(),
+            semaphore_waits: Vec::new(),
             waiting: Vec::new(),
         }
     }
@@ -377,6 +379,7 @@ impl Record {
         all(taker, &self.keys)?;
         all(taker, &self.keyrings)?;
         all(taker, &self.semaphore_undos)?;
+        all(taker, &self.semaphore_waits)?;
         all(taker, &self.timers)?;
         all(taker, &self.gone)?;
         all(taker, &self.interests)?;
@@ -607,6 +610,7 @@ pub(crate) struct Parts {
     semaphore_sets: Vec<SemaphoreSet>,
     message_queues: Vec<MessageQueue>,
     semaphore_undos: Vec<SemaphoreUndo>,
+    semaphore_waits: Vec<SemaphoreWait>,
     waiting: Vec<Waiting>,
 }
 
@@ -711,6 +715,7 @@ impl Parts {
             SemaphoreSet::KIND => push(&mut self.semaphore_sets, found),
             MessageQueue::KIND => push(&mut self.message_queues, found),
             SemaphoreUndo::KIND => push(&mut self.semaphore_undos, found),
+            SemaphoreWait::KIND => push(&mut self.semaphore_waits, found),
             Waiting::KIND => push(&mut self.waiting, found),
             _ => found.skip(),
         }
@@ -834,6 +839,7 @@ impl Parts {
             semaphore_sets: self.semaphore_sets,
             message_queues: self.message_queues,
             semaphore_undos: self.semaphore_undos,
+            semaphore_waits: self.semaphore_waits,
             waiting: self.waiting,
         })
     }
