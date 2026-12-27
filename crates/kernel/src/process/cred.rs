@@ -30,6 +30,9 @@ impl Login {
     };
 }
 
+/// The number of the audit session that began last.
+pub(super) static LAST_SESSION: AtomicU32 = AtomicU32::new(0);
+
 /// Where a thread or a process has its credentials.
 pub(super) struct Slot {
     held: IrqSpinLock<Held>,
@@ -278,8 +281,6 @@ impl Current {
     /// A thread may start its first login without privilege. Each later
     /// assignment, even of the same user, begins another audit session.
     pub fn set_loginuid(&self, uid: u32) -> Result<(), Errno> {
-        static SESSION: AtomicU32 = AtomicU32::new(0);
-
         let mut login = self.thread().login.lock();
         if login.uid != u32::MAX {
             require(Capability::AuditControl)?;
@@ -290,7 +291,7 @@ impl Current {
         }
         // Skip the reserved session number when the counter wraps.
         loop {
-            let session = SESSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let session = LAST_SESSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             if session != u32::MAX {
                 *login = Login { uid, session };
                 return Ok(());

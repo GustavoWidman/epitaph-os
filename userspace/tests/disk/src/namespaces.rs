@@ -65,6 +65,7 @@ fn main() -> ! {
     mount_for_all(0);
     let children = children();
     let mut last = youngest();
+    let mut login = new_login();
     for number in 1..=KERNELS {
         next.load(number);
         // What it is called, for those without a name of their own.
@@ -76,6 +77,9 @@ fn main() -> ! {
         let youngest = youngest();
         expect(youngest > last, true, "a number that no other had");
         last = youngest;
+        let session = new_login();
+        expect(session, login + 1, "the next number of a login");
+        login = session;
         mount_for_all(number);
         children.iter().for_each(Child::look);
         say(&format!("namespaces are kept under kernel {number}"));
@@ -123,6 +127,22 @@ fn children() -> Vec<Child> {
         Child::new("that keeps what nobody is in", keeps),
         Child::new("with mounts that show namespaces", shows),
     ]
+}
+
+/// The number of the audit session of a login just now.
+fn new_login() -> u32 {
+    let (here, there) = turns();
+    let child = sys::spawn(|| {
+        must(fs::write("/proc/self/loginuid", "0"), "a login");
+        there.pass();
+        0
+    });
+    here.take();
+    let path = format!("/proc/{child}/sessionid");
+    let session = must(fs::read_to_string(&path), &path);
+    here.give();
+    expect(sys::exit_code(sys::wait(child)), Some(0), "its end");
+    must(session.parse(), &path)
 }
 
 /// The number of a namespace that is made just now.

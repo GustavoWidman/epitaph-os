@@ -89,7 +89,7 @@ macro_rules! sections {
 }
 
 sections! {
-    1 Machine "machine" version 4,
+    1 Machine "machine" version 5,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     50 Log "log" version 1,
@@ -203,6 +203,8 @@ fields! {
         pub next_serial: u64,
         /// The inode number of the next namespace.
         pub next_namespace: u64,
+        /// The number of the audit session that a login began last.
+        pub last_session: u32,
     }
 
     /// The clock, by the counter of the CPUs, which runs on through the
