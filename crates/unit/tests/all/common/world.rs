@@ -692,6 +692,13 @@ impl World {
         self.settle();
     }
 
+    /// Lets `seconds` pass in which nobody runs, the manager neither.
+    pub fn stand_still(&mut self, seconds: f64) {
+        self.advance(self.clock.monotonic + (seconds * SEC as f64) as Usec);
+        self.event(Event::Tick);
+        self.settle();
+    }
+
     fn advance(&mut self, to: Usec) {
         if to > self.clock.monotonic {
             self.events = 0;

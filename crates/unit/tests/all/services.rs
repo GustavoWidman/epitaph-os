@@ -1745,6 +1745,24 @@ fn a_watchdog_has_to_be_fed() {
 }
 
 #[test]
+fn a_watchdog_does_not_count_a_time_in_which_nobody_ran() {
+    let mut world = started("Type=notify\nExecStart=/daemon\nWatchdogSec=2");
+    world.notify("a.service", "READY=1");
+    // The last one ends just before the time would be over.
+    for seconds in [30.0, 1.95] {
+        world.stand_still(seconds);
+        assert_eq!(world.state("a.service"), "active (running)");
+        world.pass(1.9);
+        assert_eq!(world.state("a.service"), "active (running)");
+        world.notify("a.service", "WATCHDOG=1");
+    }
+    world.pass(1.9);
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.pass(0.1);
+    assert_eq!(world.result("a.service"), "watchdog");
+}
+
+#[test]
 fn a_service_changes_or_trips_its_watchdog() {
     let mut world = started("Type=notify\nExecStart=/daemon\nWatchdogSec=10");
     world.notify("a.service", "READY=1\nWATCHDOG_USEC=2000000");
