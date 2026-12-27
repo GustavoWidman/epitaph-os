@@ -1128,7 +1128,7 @@ fn names_lead_to_files() {
 
 #[test]
 fn mounts_make_a_tree() {
-    let cases: [(&str, Damage); 31] = [
+    let cases: [(&str, Damage); 33] = [
         ("mount: numbers out of order", |record| {
             record.mounts.swap(1, 2)
         }),
@@ -1173,6 +1173,10 @@ fn mounts_make_a_tree() {
         ("mount: no such propagation", |record| {
             record.mounts[2].peers = 5
         }),
+        // Two groups that hear from each other.
+        ("mount: no such propagation", |record| {
+            record.mounts[0].master = 6
+        }),
         ("mount: a tree without one bottom", |record| {
             record.mounts[0].is_in_tree = false
         }),
@@ -1199,6 +1203,11 @@ fn mounts_make_a_tree() {
         }),
         ("mount: a mount before the one below", |record| {
             place(record).mount = 3
+        }),
+        // Two mounts on each other.
+        ("mount: a mount before the one below", |record| {
+            record.mounts[1].place = Some(Place { mount: 3, file: 7 });
+            record.mounts[2].place = Some(Place { mount: 2, file: 4 });
         }),
         ("mount: no such mount", |record| place(record).mount = 0),
         ("mount: no such mount", |record| {
