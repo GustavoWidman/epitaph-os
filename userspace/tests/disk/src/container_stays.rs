@@ -3,8 +3,8 @@
 //! layers below an overlay on the disk, each given other owners by an ID-mapped
 //! mount, namespaces of users, processes, mounts, names, groups and IPC, a
 //! control group with limits, a filter of system calls, hooks and a volume. It
-//! has the network of the machine and no `/dev/mqueue`, as a kernel leaves
-//! neither a network namespace nor queues of messages to the next one.
+//! has the network of the machine, as a kernel leaves no network namespace to
+//! the next one.
 //!
 //! In it one program serves files on a socket and another never stops to change
 //! them. The first process of the machine asks the server, runs more programs
@@ -64,6 +64,8 @@ cat /data/release
 hostname other 2>&1
 (echo > /proc/sys/kernel/domainname) 2>&1
 echo "$1" >> /volume/seen
+: > /dev/mqueue/$1
+echo /dev/mqueue/*
 "#;
 
 const HOOK: &str = r#"#!/bin/sh
@@ -340,6 +342,8 @@ impl Container {
 
     /// Has one program come and go, and another one come.
     fn look(&mut self, number: u32) {
+        let queues = (0..=number).map(|number| format!("/dev/mqueue/kernel-{number}"));
+        let queues = queues.collect::<Vec<_>>().join(" ");
         let want = "0:0 box serve\n\
             0 100000 65536 , 0 200000 65536\n\
             67108864 100\n\
@@ -349,9 +353,10 @@ impl Container {
             change\n\
             hostname: sethostname: Function not implemented\n\
             /bin/look: line 8: can't create /proc/sys/kernel/domainname: Read-only file system\n";
+        let want = format!("{want}{queues}\n");
         let name = format!("kernel-{number}");
         let looked = crun(&["exec", "--no-new-privs", "box", "look", &name]);
-        expect(looked.as_str(), want, "what one sees who comes later");
+        expect(looked, want, "what one sees who comes later");
         self.seen += &format!("{name}\n");
         let seen = must(fs::read_to_string(at("volume/seen")), "the volume");
         expect(&seen, &self.seen, "what is in the volume");
