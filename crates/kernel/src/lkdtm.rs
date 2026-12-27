@@ -58,26 +58,39 @@ fn spin_lockup() -> ! {
     unreachable!("nobody lets go of the lock")
 }
 
-pub(crate) struct Directory(Attributes);
+pub(crate) struct Directory {
+    own: Attributes,
+    direct: Arc<Direct>,
+}
+
+impl Default for Directory {
+    fn default() -> Self {
+        Self {
+            own: Attributes::new(0o755, 0, 0),
+            direct: Arc::new(Direct(Attributes::new(0o644, 0, 0))),
+        }
+    }
+}
 
 impl Directory {
-    pub fn new() -> Self {
-        Self(Attributes::new(0o755, 0, 0))
+    /// Whether nobody changed who may do what with it and its file.
+    pub fn is_new(&self) -> bool {
+        self.own.are_new(0o755, 0, 0) && self.direct.0.are_new(0o644, 0, 0)
     }
 }
 
 impl Inode for Directory {
     fn metadata(&self) -> Metadata {
-        self.0.metadata(INO, FileType::Directory, Dev::new(0, 0))
+        self.own.metadata(INO, FileType::Directory, Dev::new(0, 0))
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        self.0.set(attr)
+        self.own.set(attr)
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         match name {
-            DIRECT => Ok(Arc::new(Direct(Attributes::new(0o644, 0, 0)))),
+            DIRECT => Ok(self.direct.clone()),
             _ => Err(Errno::ENOENT),
         }
     }

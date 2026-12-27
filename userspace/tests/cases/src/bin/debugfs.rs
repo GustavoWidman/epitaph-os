@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use cases::identity::{all_caps, become_user, become_user_with, cap, capset, expect, isolated};
@@ -43,6 +43,11 @@ fn provoke_crash(debugfs: &Path) {
     let direct = dir.join("DIRECT");
     let stat = fs::metadata(&direct).unwrap();
     assert_eq!((stat.mode(), stat.uid(), stat.gid()), (0o100644, 0, 0));
+    let mode = || fs::metadata(&direct).unwrap().mode() & 0o7777;
+    let set = |mode| fs::set_permissions(&direct, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o600);
+    assert_eq!(mode(), 0o600, "the mode after a chmod");
+    set(0o644);
     let text = fs::read_to_string(&direct).unwrap();
     assert!(text.starts_with("Available crash types:\n"), "{text}");
     for name in ["PANIC", "SOFTLOCKUP", "HARDLOCKUP", "SPINLOCKUP"] {

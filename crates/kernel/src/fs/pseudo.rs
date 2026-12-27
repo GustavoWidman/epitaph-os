@@ -107,9 +107,15 @@ pub fn arrived(kind: &str, text: &[u8], dev: Dev) -> Result<Arc<dyn FileSystem>>
 /// cannot.
 pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
     let filesystem: Option<&Empty> = (filesystem as &dyn Any).downcast_ref();
-    let is_shown = |own: &Empty| own.name != "configfs" || own.root.own.are_new(0o755, 0, 0);
-    let is_left = filesystem.is_some_and(is_shown);
-    (!is_left).then_some("configfs with other owners or permissions")
+    let Some(filesystem) = filesystem else {
+        return Some("a filesystem that the next kernel cannot make again");
+    };
+    // The options of the others say it of their roots.
+    if filesystem.name == "configfs" && !filesystem.root.own.are_new(0o755, 0, 0) {
+        return Some("configfs with other owners or permissions");
+    }
+    let are_new = filesystem.root.debugs.as_ref().is_none_or(Debugs::are_new);
+    (!are_new).then_some("files of debugfs with other owners or permissions")
 }
 
 /// The one filesystem of `kind`, which gets the number of `dev` if nobody has
@@ -138,7 +144,7 @@ fn single(
             magic,
             root: Arc::new(Root {
                 own: Attributes::new(perm, 0, 0),
-                debugs: name == "debugfs",
+                debugs: (name == "debugfs").then(Debugs::default),
             }),
         })
     });
@@ -150,8 +156,33 @@ fn single(
 
 struct Root {
     own: Attributes,
-    /// It is that of debugfs.
-    debugs: bool,
+    /// Only of debugfs.
+    debugs: Option<Debugs>,
+}
+
+/// The files of debugfs, each of which is the same one at every lookup.
+#[derive(Default)]
+struct Debugs {
+    crashes: Arc<lkdtm::Directory>,
+    #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+    coverage: Arc<crate::kcov::Node>,
+}
+
+impl Debugs {
+    /// Whether nobody changed who may do what with them.
+    fn are_new(&self) -> bool {
+        #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
+        if !self.coverage.is_new() {
+            return false;
+        }
+        self.crashes.is_new()
+    }
+}
+
+impl Root {
+    fn debugs(&self) -> Result<&Debugs> {
+        self.debugs.as_ref().ok_or(Errno::ENOENT)
+    }
 }
 
 impl Inode for Root {
@@ -165,9 +196,9 @@ impl Inode for Root {
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         match name {
-            lkdtm::NAME if self.debugs => Ok(Arc::new(lkdtm::Directory::new())),
+            lkdtm::NAME => Ok(self.debugs()?.crashes.clone()),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
-            crate::kcov::NAME if self.debugs => Ok(Arc::new(crate::kcov::Node::new())),
+            crate::kcov::NAME => Ok(self.debugs()?.coverage.clone()),
             _ => Err(Errno::ENOENT),
         }
     }
@@ -177,7 +208,7 @@ impl Inode for Root {
     }
 
     fn readdir(&self, pos: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        if self.debugs && pos == 0 {
+        if self.debugs.is_some() && pos == 0 {
             emit(DirEntry {
                 ino: lkdtm::INO,
                 file_type: Some(FileType::Directory),

@@ -190,9 +190,16 @@ fn end(area: &Arc<Area>) -> Result<()> {
 /// The file in debugfs.
 pub(crate) struct Node(Attributes);
 
-impl Node {
-    pub fn new() -> Self {
+impl Default for Node {
+    fn default() -> Self {
         Self(Attributes::new(0o600, 0, 0))
+    }
+}
+
+impl Node {
+    /// Whether nobody changed who may do what with it.
+    pub fn is_new(&self) -> bool {
+        self.0.are_new(0o600, 0, 0)
     }
 }
 
