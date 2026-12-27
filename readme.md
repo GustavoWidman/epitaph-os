@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mark-dark.svg">
-  <img src="docs/assets/mark.svg" width="112" alt="a tombstone with a shell prompt on it">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/planet-dark.webp">
+  <img src="docs/assets/planet.webp" width="400" alt="a worn gray planet drawn in characters, with a wedge cut out of it. the cut goes through three shells of stone, down to a bright rust-colored core">
 </picture>
 
 # epitaph
@@ -10,9 +10,9 @@
 a kernel in rust that speaks linux's system call abi, so linux programs never find out.
 
 [![check](https://github.com/GustavoWidman/epitaph-os/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/GustavoWidman/epitaph-os/actions/workflows/check.yml?query=branch%3Amain)
-[![release](https://img.shields.io/github/v/release/GustavoWidman/epitaph-os?label=release&color=338ced)](https://github.com/GustavoWidman/epitaph-os/releases/latest)
-[![x86_64 and aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-338ced)](docs/boot.md)
-[![license: mit or apache-2.0](https://img.shields.io/badge/license-mit%20or%20apache--2.0-338ced)](#license)
+[![release](https://img.shields.io/github/v/release/GustavoWidman/epitaph-os?label=release&color=d9602a)](https://github.com/GustavoWidman/epitaph-os/releases/latest)
+[![x86_64 and aarch64](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-d9602a)](docs/boot.md)
+[![license: mit or apache-2.0](https://img.shields.io/badge/license-mit%20or%20apache--2.0-d9602a)](#license)
 
 </div>
 
@@ -24,7 +24,8 @@ the typing. what comes before epitaph's loader is cut, the build and the firmwar
 epitaph boots on x86_64 and aarch64 under uefi and runs unmodified linux binaries, straight from
 the nixpkgs binary cache: bash and python, nix, podman and its containers, and a whole nixos with
 sshd and nginx. there is no linux kernel underneath. a program makes a linux system call, and
-epitaph's own code answers it.
+epitaph's own code answers it. that's the planet up there: linux on the surface, rust all the way
+down.
 
 an epitaph is what gets carved on a tombstone. this one is still deciding whose.
 
