@@ -1,6 +1,6 @@
 //! Has control groups go on under one kernel after another, with those that are
-//! in them: what somebody set, what was counted, who pays for memory, and
-//! whoever waits for news of a group.
+//! in them: what somebody set, what was counted, who pays for memory, whoever
+//! waits for news of a group, and namespaces that begin at one.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -12,13 +12,16 @@ use cases::cpu;
 use cases::cputime::{clock, clock_of};
 use cases::groups::{hog, map, memfd, spawn_in, touch, usage, Group};
 use cases::identity::{expect, must};
+use cases::namespaces::{
+    get, mount_at, turns, unshare, CLONE_NEWCGROUP, CLONE_NEWNS, MS_PRIVATE, MS_REC,
+};
 use cases::pty::{self, TIOCSCTTY};
-use cases::raw::{at, call, text, Sys, EAGAIN};
-use cases::supervise::{alive, pause, poll, ready, shared, until, POLLPRI};
+use cases::raw::{at, call, text, Sys, EAGAIN, ENOENT, EPERM};
+use cases::supervise::{alive, pause, poll, put_down, ready, shared, until, POLLPRI};
 use cases::sys::{self, Pid};
 use cases::watches::{shown, Inotify, IN_MODIFY};
 use disk::next::{self, say, Next};
-use disk::stay::{self, compare, make, mount, Child, NODEV, NOEXEC, NOSUID, RDONLY, REMOUNT};
+use disk::stay::{self, compare, make, mount, Child, BIND, NODEV, NOEXEC, NOSUID, RDONLY, REMOUNT};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -184,6 +187,8 @@ struct Scene {
     moved: Moved,
     ended: Ended,
     watched: Watched,
+    contained: Contained,
+    kept: KeptNamespaces,
     /// The most that an opening of `memory.peak` saw since it was written to.
     peak: File,
     seen_peak: u64,
@@ -222,6 +227,8 @@ impl Scene {
             moved: Moved::new(&slice),
             ended: Ended::new(&slice),
             watched: Watched::new(&slice),
+            contained: Contained::new(&slice),
+            kept: KeptNamespaces::new(&slice),
             slice,
             service,
             in_service,
@@ -264,6 +271,8 @@ impl Scene {
         self.moved.look();
         self.ended.look();
         self.watched.look(number);
+        self.contained.0.look();
+        self.kept.look();
         let peak = Self::read_peak(&mut self.peak);
         expect(peak >= self.seen_peak, true, "the peak of an opening");
         expect(peak < 32 * MIB, true, "a peak of its own");
@@ -279,6 +288,8 @@ impl Scene {
         self.moved.end();
         self.ended.end();
         self.busy.end();
+        self.contained.end();
+        self.kept.end();
         drop(self.watched);
         // It had one CPU for as long as its group had no more.
         let cpus_of = |pid| must(cpu::affinity_of(pid), "sched_getaffinity");
@@ -733,5 +744,192 @@ impl Watched {
 
     fn heard(&self) -> String {
         shown(&self.inotify.events(), &[(self.watch, "events")])
+    }
+}
+
+/// A group that is handed to a namespace which begins at it, with somebody who
+/// makes groups in there and has files open that take no more than that allows.
+struct Contained(Child, Group);
+
+impl Contained {
+    /// Where it sees its own groups.
+    const INNER: &str = "/inner-groups";
+
+    fn new(above: &Group) -> Self {
+        let root = Group::root();
+        mount("none", &root.at(""), "", REMOUNT, "nsdelegate");
+        make(Self::INNER);
+        let group = above.below("contained");
+        let outside = above.at("cgroup.procs");
+        let begin = || {
+            must(unshare(CLONE_NEWCGROUP | CLONE_NEWNS), "namespaces");
+            mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+            mount("inner", Self::INNER, "cgroup2", 0, "");
+            Self::goes_on(&outside)
+        };
+        let pid = spawn_in(&group, || stay::answer(begin()));
+        let child = Child {
+            name: "in a namespace of groups",
+            pid,
+        };
+        Self(child.ready(), group)
+    }
+
+    fn goes_on(outside: &str) -> impl FnMut() {
+        let inner = |name: &str| format!("{}/{name}", Self::INNER);
+        let open = |path: &str| {
+            let mut options = OpenOptions::new();
+            must(options.read(true).write(true).open(path), path)
+        };
+        let write = |mut file: &File, text: &str| {
+            let written = file.write_all(text.as_bytes()).err();
+            written.and_then(|err| err.raw_os_error())
+        };
+        let outside = open(outside);
+        let [procs, freeze, pressure] =
+            ["cgroup.procs", "cgroup.freeze", "cpu.pressure"].map(|name| open(&inner(name)));
+        let mut round = 0;
+        move || {
+            expect(&*get("self", "cgroup"), "0::/\n", "its group");
+            expect(&*get("1", "cgroup"), "0::/../..\n", "one above");
+            let shown = mount_at(Self::INNER).map(|mount| mount.part);
+            expect(shown.as_deref(), Some("/"), "what its mount shows");
+            let trigger = "some 100000 2000000\0";
+            expect(write(&freeze, "0"), Some(EPERM), "a setting of its root");
+            expect(write(&pressure, trigger), Some(EPERM), "a trigger there");
+            expect(write(&outside, "0"), Some(ENOENT), "a way out");
+            for older in 0..round {
+                let path = inner(&format!("below-{older}"));
+                expect(fs::exists(&path).ok(), Some(true), &path);
+            }
+            let below = inner(&format!("below-{round}"));
+            must(fs::create_dir(&below), &below);
+            must(fs::write(format!("{below}/cgroup.procs"), "0"), &below);
+            let line = format!("0::/below-{round}\n");
+            expect(get("self", "cgroup"), line, "its group further down");
+            expect(write(&procs, "0"), None, "the way back");
+            round += 1;
+        }
+    }
+
+    fn end(self) {
+        let Self(child, group) = self;
+        child.end();
+        for number in 0..=KERNELS {
+            let below = group.at(&format!("below-{number}"));
+            must(fs::remove_dir(&below), &below);
+        }
+        group.remove();
+        mount("none", &Group::root().at(""), "", REMOUNT, "");
+    }
+}
+
+/// Namespaces that begin at groups which are removed: somebody is in one, and
+/// nothing but an open file and nothing but a mount keeps the others.
+struct KeptNamespaces {
+    inside: Child,
+    /// Has the mount.
+    shows: Child,
+    file: File,
+    inode: u64,
+    /// What somebody in the first and the second sees of its own group.
+    seen: [String; 2],
+}
+
+impl KeptNamespaces {
+    const PLACE: &str = "/kept-namespace";
+
+    fn new(above: &Group) -> Self {
+        let inside = Child {
+            name: "whose namespace begins at a group that is removed",
+            pid: Self::begins_at(above, "leaves", || stay::answer(|| {})),
+        }
+        .ready();
+        let ends = Self::begins_at(above, "opened", pause);
+        let path = format!("/proc/{ends}/ns/cgroup");
+        let file = must(File::open(&path), &path);
+        put_down(ends);
+        let ends = Self::begins_at(above, "mounted", pause);
+        must(File::create(Self::PLACE), Self::PLACE);
+        let shows = Child::new("with a mount that shows a namespace of groups", || {
+            must(unshare(CLONE_NEWNS), "mounts of its own");
+            mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+            mount(
+                &format!("/proc/{ends}/ns/cgroup"),
+                Self::PLACE,
+                "",
+                BIND,
+                "",
+            );
+            let mut seen = None;
+            move || {
+                let now = Self::seen_from(&must(File::open(Self::PLACE), Self::PLACE));
+                expect(&now, seen.get_or_insert_with(|| now.clone()), "its group");
+            }
+        });
+        put_down(ends);
+        let mut own = Self {
+            inode: must(file.metadata(), "a namespace").ino(),
+            seen: Default::default(),
+            inside,
+            shows,
+            file,
+        };
+        own.seen = own.sees();
+        for seen in &own.seen {
+            expect(seen.starts_with("0::/.."), true, "a group above it");
+        }
+        own
+    }
+
+    /// One in a namespace that begins at a new group, which it has left and
+    /// which is gone.
+    fn begins_at(above: &Group, name: &str, then: impl FnOnce() -> i32) -> Pid {
+        let group = above.below(name);
+        let (here, there) = turns();
+        let pid = spawn_in(&group, || {
+            must(unshare(CLONE_NEWCGROUP), "a namespace");
+            there.pass();
+            then()
+        });
+        here.take();
+        Group::root().set("cgroup.procs", pid);
+        group.remove();
+        here.give();
+        pid
+    }
+
+    /// What somebody who enters the namespace that `file` is of sees of itself.
+    fn seen_from(file: &File) -> String {
+        let (from, to) = sys::pipe_pair();
+        let pid = sys::spawn(|| {
+            must(call(Sys::setns, [file.as_raw_fd() as u64, 0]), "setns");
+            must(sys::write_all(to, get("self", "cgroup").as_bytes()), "it");
+            0
+        });
+        cases::supervise::close(to);
+        let text = must(sys::read_to_end(from), "what it sees");
+        cases::supervise::close(from);
+        expect(sys::exit_code(sys::wait(pid)), Some(0), "how it ended");
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
+    fn sees(&self) -> [String; 2] {
+        let path = format!("/proc/{}/ns/cgroup", self.inside.pid);
+        let of_inside = must(File::open(&path), &path);
+        [&of_inside, &self.file].map(Self::seen_from)
+    }
+
+    fn look(&self) {
+        self.inside.look();
+        self.shows.look();
+        let inode = must(self.file.metadata(), "a namespace").ino();
+        expect(inode, self.inode, "the number of a namespace");
+        expect(self.sees(), self.seen.clone(), "its group from inside");
+    }
+
+    fn end(self) {
+        self.inside.end();
+        self.shows.end();
     }
 }
