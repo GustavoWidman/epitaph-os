@@ -36,6 +36,7 @@ use crate::{
         autofs, nameless,
         places::{Filesystems, Places},
     },
+    inet::tcp,
     ipc::sem::Undo,
     kexec::{
         kept::Kept,
@@ -296,6 +297,7 @@ pub fn with_files(
     let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
+    tcp::record::check(&record)?;
     memory(spaces, shown, record, kept)
 }
 
