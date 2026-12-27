@@ -20,12 +20,12 @@ use crate::{
         user::{Access, AddressSpace, Advice, Backing, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
-    namespace::Namespaces,
+    namespace::{Namespaces, PidNs},
     percpu::{self, CpuSet},
     pipe::pause,
     process::{
         self, current, group,
-        init::{end_apart, orphan},
+        init::{end_apart, orphan, orphan_on},
         membership::Birthplace,
         pid::{self, FIRST_REUSED, PID_MAX},
         signal, Mm, Process,
@@ -334,6 +334,30 @@ impl Lone {
             sched::exit
         });
         let (process, task) = made.map_err(|_| "no kernel stack")?;
+        Ok(Lone {
+            process,
+            task,
+            number: Some(number),
+        })
+    }
+
+    /// [`Lone::new`] as a member of the pid namespace `pids`.
+    pub(super) fn in_pids(
+        pids: &PidNs,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<Lone, &'static str> {
+        let number = pid::allocate().map_err(|_| "no id is free")?;
+        let identity = pids.enter(number.get(), &[]);
+        let identity = identity.map_err(|_| "no number is free")?;
+        let stack = sched::user_stack().map_err(|_| "no kernel stack")?;
+        let tree = tree(&Arc::default());
+        let namespaces = Namespaces::initial(tree.mounts().clone());
+        let (files, fs) = (FdTable::new(0), FsContext::new(tree.root()));
+        let (files, fs) = (Arc::new(files), Arc::new(fs));
+        let (process, task) = orphan_on(stack, identity, None, files, fs, namespaces, move || {
+            body();
+            sched::exit
+        });
         Ok(Lone {
             process,
             task,

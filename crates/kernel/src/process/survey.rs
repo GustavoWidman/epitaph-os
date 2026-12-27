@@ -217,6 +217,10 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         threads.any(|thread| thread.trace().is_gone())
     };
     lines.add_if(has_gone, "it has yet to collect a thread that it traced");
+    lines.add_if(
+        process.waits_for_others(),
+        "it ends only once others have waited",
+    );
     lines.add_if(process.is_native(), "it makes calls of Epitaph's own");
     lines.add_if(
         process.times_the_gone(),
