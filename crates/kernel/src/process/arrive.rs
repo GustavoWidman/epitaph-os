@@ -36,6 +36,7 @@ use super::{
     clone::{self, Behind},
     coredump,
     cputime::CpuClock,
+    cred::LAST_SESSION,
     limits, rest,
     rseq::Registration,
     seccomp, signal, table, timers,
@@ -307,6 +308,7 @@ pub fn all(
     namespace::go_on_from(record.machine.next_namespace);
     eventfd::go_on_from(record.machine.next_eventfd);
     NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
+    LAST_SESSION.store(record.machine.last_session, Ordering::Relaxed);
     let users = among.users();
     let views = Views::of(record, users.clone(), among, vfs.mounts().clone())?;
     let credentials = Numbered::of(

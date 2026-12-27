@@ -23,6 +23,7 @@ use vfs::{FdTable, FsContext, MountNs, OpenFile};
 
 use self::{shared::Shared, views::Views};
 use super::{
+    cred::LAST_SESSION,
     following, pid,
     rest::{Freeze, GoesOn},
     seccomp,
@@ -581,5 +582,6 @@ fn machine(uts: &UtsNs) -> Machine {
         next_namespace: namespace::next(),
         next_eventfd: eventfd::next(),
         next_serial: NEXT_SERIAL.load(Ordering::Relaxed),
+        last_session: LAST_SESSION.load(Ordering::Relaxed),
     }
 }

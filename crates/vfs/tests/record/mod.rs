@@ -16,6 +16,7 @@ pub fn empty_record() -> Record {
         next_namespace: 1,
         next_eventfd: 0,
         next_serial: 1,
+        last_session: 0,
     };
     let clock = Clock {
         base_ticks: 0,
