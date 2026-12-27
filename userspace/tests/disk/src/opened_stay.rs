@@ -1,11 +1,11 @@
 //! Has programs go on with their open files under one kernel after another:
-//! files on a disk and in memory, with and without a name, directories that are
-//! half read, devices, locks and leases, also those that somebody waits for,
-//! FIFOs, sockets with a path, requests of `io_submit`, what `inotify` watches,
-//! what the kernel writes as somebody reads it, its log, files that are mapped,
-//! and pseudo-terminals. Each looks itself whether all is as it was. The first
-//! process looks whether the kernel says the same of all of them, and starts
-//! the next one.
+//! files on a disk, in memory and of an overlay, with and without a name,
+//! directories that are half read, devices, locks and leases, also those that
+//! somebody waits for, FIFOs, sockets with a path, requests of `io_submit`, what
+//! `inotify` watches, what the kernel writes as somebody reads it, its log,
+//! files that are mapped, and pseudo-terminals. Each looks itself whether all is
+//! as it was. The first process looks whether the kernel says the same of all of
+//! them, and starts the next one.
 
 use std::collections::BTreeSet;
 use std::ffi::c_int;
@@ -44,6 +44,9 @@ const WAIT: &str = "wait";
 const DISK: &str = "/dev/vda1";
 /// A place on the disk, and one in memory.
 const PLACES: [&str; 2] = ["/disk/opened", "/run/opened"];
+/// An overlay that shows a directory of the disk and has all changes in memory.
+const OVERLAY: &str = "/overlay";
+const LAYERS: [&str; 3] = ["/disk/lower", "/run/upper", "/run/work"];
 
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_GETFL: u64 = 3;
@@ -106,7 +109,8 @@ fn main() -> ! {
     // Those that they had.
     while call(Sys::wait4, [u64::MAX, 0, 0, 0]).is_ok() {}
     expect(locks().is_empty(), true, "a lock is left");
-    for place in PLACES {
+    must(unmount(OVERLAY, 0), OVERLAY);
+    for place in PLACES.into_iter().chain([LAYERS[0]]) {
         must(fs::remove_dir_all(place), place);
     }
     // Whoever still used a file there would keep the disk from that.
@@ -132,6 +136,10 @@ fn mount_all() {
     mount(DISK, "/disk", "ext4", 0, "");
     ptys::mount_first();
     PLACES.into_iter().for_each(make);
+    LAYERS.into_iter().chain([OVERLAY]).for_each(make);
+    let [lower, upper, work] = LAYERS;
+    let options = format!("lowerdir={lower},upperdir={upper},workdir={work}");
+    mount("overlay", OVERLAY, "overlay", 0, &options);
     // Who waits for a lease does so until its holder lets go.
     let path = "/proc/sys/fs/lease-break-time";
     must(fs::write(path, "1000"), path);
@@ -206,6 +214,19 @@ fn children() -> Vec<Child> {
         Child::new("that unmapped a ring", requests::unmapped),
         Child::new("with threads in io_getevents", requests::hears),
         Child::new("that submits transfers", || requests::transfers(disk)),
+        Child::new("that writes to an overlay", || bytes(OVERLAY)),
+        Child::new("that lists a directory of one", || listing(OVERLAY)),
+        Child::new("with locks on one", || locked(OVERLAY)),
+        Child::new("with leases on one", || leased(OVERLAY)),
+        Child::new("that sends files of one", || sent(OVERLAY)),
+        Child::new("with FIFOs on one", || fifos::meets(OVERLAY)),
+        Child::new("that waits at FIFOs of one", || fifos::waits(OVERLAY)),
+        Child::new("that watches one", || watching::events(OVERLAY)),
+        Child::new("that maps files of one", || mapped::stores(OVERLAY)),
+        Child::new("that keeps files of one open", || {
+            mapped::keeps_open(OVERLAY)
+        }),
+        Child::new("with sockets on one", || bound::at_paths(OVERLAY)),
     ]
 }
 
