@@ -76,6 +76,17 @@ pub trait Numbers {
     fn number_of(&self, socket: &Arc<TcpSocket>) -> Result<u32, Errno>;
 }
 
+/// What the record has of a socket and takes memory or other locks to find.
+struct Before<'a> {
+    number: u32,
+    file: handover::parts::Nameless,
+    group: Arc<PacketFilters>,
+    /// Its place at its port, if it has that alone.
+    place: Option<&'a Place>,
+    /// The numbers of the connections in its accept queue.
+    waiting: Vec<u32>,
+}
+
 impl TcpSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
@@ -122,27 +133,47 @@ impl TcpSocket {
             return Err(refused(&format_args!("a socket {why}")));
         }
         self.filter().record(&Socket::tcp(number), record)?;
+        let mut waiting = Vec::new();
+        for child in &self.accept_queue()? {
+            push(&mut waiting, numbers.number_of(child)?)?;
+        }
+        let before = Before {
+            number,
+            file: file(&self.inode),
+            group: self.group(),
+            place: places.of(self),
+            waiting,
+        };
         let mut parts = list_of(1)?;
-        let sockets = &mut record.tcp_sockets;
-        let around = self.record_socket(number, places, numbers, &mut parts, sockets)?;
+        // From here on nothing may ask for memory, as interrupts wait for the
+        // lock: the timers of connections go on.
+        let state = self.taken_apart(&mut parts)?;
+        let around = self.record_socket(before, state, numbers, &mut record.tcp_sockets)?;
         leave(parts, around, record)
     }
 
-    /// Adds the socket to `sockets`, and its connection to `parts`, which has
-    /// room for one, if it has any.
+    /// Adds the socket, which is in this `state`, to `sockets`. Never inlined,
+    /// as the stack has no room for this and a connection that is taken apart.
     #[inline(never)]
     fn record_socket(
         &self,
-        number: u32,
-        places: &Places<Self>,
+        before: Before<'_>,
+        state: Locked<'_>,
         numbers: &impl Numbers,
-        parts: &mut Vec<Parts>,
         sockets: &mut Vec<handover::parts::TcpSocket>,
     ) -> Result<Around, Errno> {
+        let Before {
+            number,
+            file,
+            group,
+            place,
+            waiting,
+        } = before;
         let Self {
             family,
             state: _,
-            inode,
+            // `before` has it.
+            inode: _,
             // What somebody delivers now is lost, as on any network that is
             // quiet.
             order: _,
@@ -159,16 +190,6 @@ impl TcpSocket {
             // Nothing is on its way out.
             memory: _,
         } = self;
-        let file = file(inode);
-        let group = self.state.lock().group.clone();
-        let place = places.of(self);
-        let mut waiting = Vec::new();
-        for child in &self.accept_queue()? {
-            push(&mut waiting, numbers.number_of(child)?)?;
-        }
-        // From here on nothing may ask for memory, as interrupts wait for the
-        // lock: the timers of connections go on.
-        let state = self.taken_apart(parts)?;
         let State {
             groups,
             phase,
