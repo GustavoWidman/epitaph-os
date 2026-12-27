@@ -297,6 +297,7 @@ impl Init {
             generating.again.get_or_insert_default();
             return false;
         }
+        self.learn_kernel();
         let settings = setup::system_settings();
         let kernel = kernel(self.inherited_limits, &self.host);
         let (defaults, unsupported) = settings.unit_defaults(&kernel);

@@ -228,6 +228,22 @@ struct TrialCheck {
     grace: u64,
 }
 
+impl TrialCheck {
+    /// That of a boot with this command line, if it is on trial.
+    fn of(command_line: &str) -> Option<Self> {
+        let seconds = command_line
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("epitaph.trial="))
+            .next_back()
+            .and_then(|seconds| seconds.parse::<u32>().ok())
+            .filter(|&seconds| seconds > 0)?;
+        Some(Self {
+            next: 0,
+            grace: u64::from((seconds / 3).clamp(1, 90)),
+        })
+    }
+}
+
 struct Init {
     homes: ::activation::home::Results,
     sysctl: Option<::activation::sysctl::Sysctl>,
@@ -481,16 +497,7 @@ impl Init {
             host,
             inherited_limits,
             first_boot,
-            trial_check: command_line
-                .split_whitespace()
-                .filter_map(|word| word.strip_prefix("epitaph.trial="))
-                .next_back()
-                .and_then(|seconds| seconds.parse::<u32>().ok())
-                .filter(|&seconds| seconds > 0)
-                .map(|seconds| TrialCheck {
-                    next: 0,
-                    grace: u64::from((seconds / 3).clamp(1, 90)),
-                }),
+            trial_check: TrialCheck::of(&command_line),
             turns: Turns::default(),
             command_line,
             epoll: Epoll::new()?,
@@ -756,6 +763,22 @@ impl Init {
         self.epoll.add(&fd.as_raw_fd(), events, token)?;
         self.sources.insert(token, source);
         Ok(token)
+    }
+
+    /// Reads again what the kernel said at boot, as another one may have begun
+    /// under the running programs. That one may be on trial while the boot was
+    /// confirmed long ago, and told nobody of devices that are gone.
+    fn learn_kernel(&mut self) {
+        self.command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        self.trial_check = TrialCheck::of(&self.command_line);
+        self.manager.watchdog().follow(&self.command_line);
+        let release = setup::kernel_release();
+        if release != self.host.kernel_release {
+            self.say(None, 6, format!("the kernel is Linux {release} now"));
+            self.manager.set_kernel_release(release.clone());
+            self.host.kernel_release = release;
+        }
+        self.events.extend(self.devices.read(None));
     }
 
     // Reserve grace seconds for stopping services and syncing before the
