@@ -1,6 +1,6 @@
 //! A process that has changed whatever it can, and its record.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     array,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -26,8 +26,8 @@ use handover::{
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
-    by_use, datagrams, each_request_fails, leaves_alone, machine, name_at, of_programs, packets,
-    page, pages_in, room, sockets, Before, Next, Program,
+    by_use, copy_of, datagrams, each_request_fails, leaves_alone, machine, name_at, of_programs,
+    packets, page, pages_in, room, sockets, Before, Next, Program,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
@@ -707,7 +707,7 @@ pub(super) fn arrive_all(record: &Record) -> Result<(Arrived, Next), handover::E
 pub fn a_process_comes_back() -> TestResult {
     let program = Program::new()?;
     let holding = left_by_one(&program)?;
-    let mut record = holding.record().clone();
+    let mut record = copy_of(holding.record());
     let before = owners(&record);
     let terminal = record.terminals[0].clone();
     add_history(&mut record);
@@ -780,8 +780,7 @@ impl Order {
 /// `record` with what processes and threads name in the order in which they
 /// name it first. A record has it by its addresses, which other processes have
 /// in another order.
-fn in_order(record: &Record) -> Record {
-    let mut record = record.clone();
+fn in_order(mut record: Box<Record>) -> Box<Record> {
     let (mut credentials, mut handlers) = <(Order, Order)>::default();
     let (mut places, mut tables, mut files) = <(Order, Order, Order)>::default();
     let (mut priorities, mut undos, mut views) = <(Order, Order, Order)>::default();
@@ -955,7 +954,7 @@ fn in_order(record: &Record) -> Record {
 
 /// `record` with its named files in the order of their paths, as the kernel
 /// numbers them as it comes to look at them.
-fn by_name(record: &Record) -> Record {
+fn by_name(mut record: Box<Record>) -> Box<Record> {
     let mut order: Vec<_> = (1..)
         .zip(&record.named_files)
         .map(|(number, own)| {
@@ -963,7 +962,7 @@ fn by_name(record: &Record) -> Record {
                 mount: 0,
                 file: number,
             };
-            ((own.mounted, name_at(record, &place), own.inode), number)
+            ((own.mounted, name_at(&record, &place), own.inode), number)
         })
         .collect();
     order.sort_unstable();
@@ -971,7 +970,6 @@ fn by_name(record: &Record) -> Record {
         let place = order.iter().position(|(_, number)| number == file);
         *file = place.map_or(0, |place| place as u32 + 1);
     };
-    let mut record = record.clone();
     for file in &mut record.named_files {
         new(&mut file.number);
         new(&mut file.directory);
@@ -1027,8 +1025,8 @@ fn by_name(record: &Record) -> Record {
 
 /// Whether `holding` has what `record` has.
 fn is_same(holding: &Holding, record: &Record) -> TestResult {
-    let record = &by_name(&in_order(&by_use(record)));
-    let again = &by_name(&in_order(&by_use(holding.record())));
+    let record = &by_name(in_order(by_use(copy_of(record))));
+    let again = &by_name(in_order(by_use(copy_of(holding.record()))));
     let host_name = &again.machine.host_name;
     let same = [
         (again.processes == record.processes, "another process"),
@@ -1422,7 +1420,7 @@ fn add_tree(record: &mut Record, tree: u32) {
 pub fn a_family_comes_back() -> TestResult {
     let program = Program::new()?;
     let holding = left_by_one(&program)?;
-    let mut record = holding.record().clone();
+    let mut record = copy_of(holding.record());
     let before = owners(&record);
     let terminal = record.terminals[0].clone();
     add_history(&mut record);
@@ -1603,7 +1601,7 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
     let holding = left_with(&program, files_but_sockets(&program)?)?;
     let before = owners(holding.record());
     let result = wrong.iter().try_for_each(|(what, change)| {
-        let mut record = holding.record().clone();
+        let mut record = copy_of(holding.record());
         change(&mut record);
         let is_refused = arrive_all(&record).is_err();
         if !is_refused {

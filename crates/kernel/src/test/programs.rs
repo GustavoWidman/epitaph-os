@@ -417,10 +417,16 @@ fn pages_in(record: &Record) -> Vec<(Owner, u64, u64, bool)> {
     all
 }
 
+/// A copy of `record`, which has room for a list of each kind of section and so
+/// takes too much of a stack that has several.
+#[inline(never)]
+fn copy_of(record: &Record) -> Box<Record> {
+    Box::new(record.clone())
+}
+
 /// `record` with its objects in the order in which the mappings name them
 /// first. The kernel numbers them as it comes to look at them.
-fn by_use(record: &Record) -> Record {
-    let mut record = record.clone();
+fn by_use(mut record: Box<Record>) -> Box<Record> {
     let mut order: Vec<u32> = Vec::new();
     let mut place_of = |object: u32| -> u32 {
         let place = order.iter().position(|one| *one == object);
@@ -786,7 +792,7 @@ fn memory_comes_back() -> TestResult {
     let is_resident = resident(&mm).anonymous == resident(&program.mm).anonymous;
     let again = left(vec![mm], &next.vfs);
     let again = again.map_err(|_| "it cannot be kept again")?;
-    let (found, wanted) = (by_use(again.record()), by_use(record));
+    let (found, wanted) = (by_use(copy_of(again.record())), by_use(copy_of(record)));
     check(found.spaces == wanted.spaces, "another address space")?;
     check(found.objects == wanted.objects, "other objects")?;
     check(pages_in(&found) == pages_in(&wanted), "other pages")?;
@@ -878,7 +884,7 @@ fn shared_memory_comes_back() -> TestResult {
     }
     drop((copied, find, objects));
     let again = left(made.clone(), &next.vfs).map_err(|_| "they cannot be kept again")?;
-    let (found, wanted) = (by_use(again.record()), by_use(record));
+    let (found, wanted) = (by_use(copy_of(again.record())), by_use(copy_of(record)));
     let same = [
         (found.spaces == wanted.spaces, "other spaces"),
         (found.objects == wanted.objects, "other objects"),
