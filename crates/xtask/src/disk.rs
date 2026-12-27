@@ -572,6 +572,21 @@ pub(crate) fn add_esp(image: &Path, files: &[(&Path, &str)]) -> Result<(), Strin
     write_gpt(image, 512, Some(DISK_GUID), &[root_partition(start), esp])
 }
 
+/// Puts the file `source` in place of the one at `path` on the ESP of the disk
+/// at `image`, which it has from [`add_esp`].
+pub(crate) fn replace_on_esp(image: &Path, source: &Path, path: &str) -> Result<(), String> {
+    let len = fs::metadata(image)
+        .map_err(|err| format!("failed to look at {}: {err}", image.display()))?
+        .len();
+    let start = len - GPT_BYTES - ESP_BYTES;
+    run_command(
+        Command::new("mcopy")
+            .args(["-o", "-i", &format!("{}@@{start}", path_as_str(image)?)])
+            .args([path_as_str(source)?, &format!("::{path}")]),
+        &format!("copy {} to the ESP", source.display()),
+    )
+}
+
 const SWAP_BYTES: u64 = 16 * MIB;
 
 /// Gives the disk at `image`, as [`write_disk`] made it, a second partition

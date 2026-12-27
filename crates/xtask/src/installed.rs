@@ -43,6 +43,16 @@ pub(crate) fn disk_path(target: Target) -> PathBuf {
     build_dir(target).join("nixos-installed.img")
 }
 
+/// The systemd-boot of the first generation, for a boot that starts through it.
+pub(crate) fn systemd_boot_path(target: Target) -> PathBuf {
+    build_dir(target).join("installed/systemd-boot.efi")
+}
+
+/// What the firmware starts from the ESP.
+pub(crate) fn removable(target: Target) -> String {
+    format!("/EFI/BOOT/{}", target.boot_binary_name())
+}
+
 pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
@@ -158,11 +168,13 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     let loader = dir.join("loader.conf");
     write_file(&loader, b"default plain.conf\ntimeout 0\n")?;
     let kernel = required_env(target.linux_kernel_env())?;
-    let removable = format!("/EFI/BOOT/{}", target.boot_binary_name());
+    let program = target.boot_binary_name().to_lowercase();
+    let systemd_boot = first.join(format!("systemd/lib/systemd/boot/efi/systemd-{program}"));
+    copy(&systemd_boot, &systemd_boot_path(target))?;
     add_esp(
         &image,
         &[
-            (&surtr_path(target)?, &removable),
+            (&surtr_path(target)?, &removable(target)),
             (&kernel, "/EFI/plain/linux"),
             (&initramfs, "/EFI/plain/initrd"),
             (&entry, "/loader/entries/plain.conf"),

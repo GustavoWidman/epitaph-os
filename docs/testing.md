@@ -1356,7 +1356,7 @@ The timing test runs only when named. It puts both endpoints in one group. Each 
 nix develop -c cargo xtask test nixos-installed-confirmed nixos-installed-failed nixos-installed-leave nixos-installed-hang --kernel epitaph
 ```
 
-Each of these boots takes a machine of its own, with surtr, an ESP and an ext4 root, through a part of [the life of an installation](installed.md), from the switch that installs Epitaph on.
+Each of these boots takes a machine of its own, with an ESP and an ext4 root, through a part of [the life of an installation](installed.md), from the switch that installs Epitaph on. The firmware starts surtr in the boots of `confirmed` and `leave`, and the systemd-boot of NixOS in those of `failed` and `hang`.
 
 `boot::nixos-installed-confirmed` has what happens to boots that were confirmed, in 9 boots. NixOS installs Epitaph with `switch-to-configuration`, as `nixos-rebuild` does. Epitaph switches to a second generation, starts it and crashes once after it was confirmed. The watchdog has to be on after each confirmation, except in that generation, which turns it off. `system.autoUpgrade` to that generation has to switch without a restart, as the kernel is the same. The module's check has to fail while sshd is stopped by a signal and without a default route. The journal then has to have the last lines before the crash. Without sshd the machine has to restart by itself, which has to count like a crash. After another switch `systemctl kexec` starts the first generation without the firmware. That one switches back to the second, whose NixOS starts from the menu of surtr. A switch there has to lead back to Epitaph although a power cut left the temporary file of an unfinished `loader.conf`.
 

@@ -1,6 +1,6 @@
 //! A machine that Epitaph is installed on beside NixOS, from the switch that
 //! installs it to the boots that fail: one disk and one set of firmware
-//! variables through all boots, each of which surtr chooses. A
+//! variables through all boots, each of which the boot loader chooses. A
 //! service of the machine, `tests/nixos/installed.sh`, checks what started
 //! and leads to the next step. After each boot the host checks the root with
 //! `e2fsck`, whose journal it first replays on a copy if the boot crashed.
@@ -24,7 +24,7 @@ use crate::commands::{
     drive_args, prepare_firmware_vars, qemu_command, scaled, Drive, HEADLESS, RNG_ARGS,
 };
 use crate::disk;
-use crate::installed::disk_path;
+use crate::installed::{disk_path, removable, systemd_boot_path};
 use crate::net::{free_port, Card};
 use crate::utils::copy_file;
 
@@ -127,7 +127,13 @@ impl Life {
         }
     }
 
-    /// The boots in order. Only surtr and the state of the machine say
+    /// Whether the firmware starts systemd-boot and not surtr, as on a machine
+    /// that has no other boot loader than that of NixOS.
+    fn has_systemd_boot(self) -> bool {
+        matches!(self, Life::Failed | Life::Hang)
+    }
+
+    /// The boots in order. Only the boot loader and the state of the machine say
     /// which system each one starts; the steps check it.
     fn boots(self) -> &'static [End] {
         match self {
@@ -215,6 +221,10 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
     copy_file(&disk_path(boot.target), &image)?;
     let step = format!("{}\n", life.first());
     disk::set_etc(&image, work_dir, &[("installed-life", step.as_bytes())])?;
+    if life.has_systemd_boot() {
+        let program = systemd_boot_path(boot.target);
+        disk::replace_on_esp(&image, &program, &removable(boot.target))?;
+    }
     let vars = prepare_firmware_vars(boot.target, work_dir)?;
     // How long the machine was away already, and since when.
     let mut away: Option<(String, Duration)> = None;
