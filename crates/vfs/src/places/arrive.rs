@@ -72,7 +72,8 @@ impl Arrived {
         // By the number of their namespace.
         let mut trees: BTreeMap<u32, Vec<Arc<Mount>>> = BTreeMap::new();
         let mut groups = BTreeMap::new();
-        // Those whose place is gone, and all that are on one of them.
+        // Those whose place is gone, and all that are on one of them. The
+        // numbers rise.
         let mut out = Vec::new();
         let mut let_go = Vec::new();
         for part in &parts {
@@ -83,7 +84,7 @@ impl Arrived {
             let is_gone = place
                 .as_ref()
                 .is_some_and(|at| Gone::at(at.inode()).is_some());
-            let is_on_one = |place: &Place| out.contains(&place.mount);
+            let is_on_one = |place: &Place| out.binary_search(&place.mount).is_ok();
             mounts.push((part.number, mount.clone()));
             if is_gone || part.place.as_ref().is_some_and(is_on_one) {
                 propagation::push(&mut out, part.number).map_err(no_memory)?;

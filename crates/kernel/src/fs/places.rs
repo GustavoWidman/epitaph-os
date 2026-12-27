@@ -4,7 +4,7 @@
 //! in the record. A filesystem whose files the kernel makes itself is made
 //! anew, and has its device number and its options from the last one.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, sync::Arc, vec::Vec};
 use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
@@ -40,6 +40,7 @@ use crate::{
         programs::refused,
     },
     log,
+    mm::asked,
     namespace::{CgroupNs, Net},
     procfs::ProcFs,
     sysfs::SysFs,
@@ -99,9 +100,38 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
 pub struct Filesystems {
     on_disks: Vec<(Dev, u32)>,
     in_memory: Vec<(u32, Arc<Tmpfs>)>,
+    memory_at: ByDevice,
     made: Vec<KernelFilesystem>,
+    made_at: ByDevice,
     /// The numbers rise, those of disks come first.
     last: u32,
+}
+
+/// The places of filesystems in a list, by their device numbers: a machine has
+/// thousands of them, and asks for each several times.
+#[derive(Default)]
+struct ByDevice(BTreeSet<(u64, usize)>);
+
+impl ByDevice {
+    /// For how many it asks for memory at once.
+    const COUNT: usize = 512;
+    /// More than one of them takes, with the tree at its emptiest.
+    const EACH: usize = 64;
+
+    /// Those with the number `device`, which are few.
+    fn at(&self, device: u64) -> impl Iterator<Item = usize> + use<'_> {
+        let own = self.0.range((device, 0)..=(device, usize::MAX));
+        own.map(|(_, place)| *place)
+    }
+
+    fn add(&mut self, device: u64, place: usize) -> Result<(), Errno> {
+        let is_short = self.0.len().is_multiple_of(Self::COUNT);
+        if is_short && !asked::has_room(Self::COUNT * Self::EACH) {
+            return Err(Errno::ENOMEM);
+        }
+        self.0.insert((device, place));
+        Ok(())
+    }
 }
 
 impl Filesystems {
@@ -114,7 +144,9 @@ impl Filesystems {
         let mut filesystems = Self {
             on_disks,
             in_memory: Vec::new(),
+            memory_at: ByDevice::default(),
             made: Vec::new(),
+            made_at: ByDevice::default(),
             last: parts.last().map_or(0, |last| last.number),
         };
         if let Some(devices) = DEVFS.get() {
@@ -151,10 +183,14 @@ impl Filesystems {
     }
 
     fn number_in_memory(&mut self, filesystem: &Arc<Tmpfs>) -> Result<u32, Errno> {
-        let is_it = |(_, own): &&(u32, Arc<Tmpfs>)| Arc::ptr_eq(own, filesystem);
-        if let Some((number, _)) = self.in_memory.iter().find(is_it) {
-            return Ok(*number);
+        let device = filesystem.dev().encode();
+        for place in self.memory_at.at(device) {
+            let (number, own) = &self.in_memory[place];
+            if Arc::ptr_eq(own, filesystem) {
+                return Ok(*number);
+            }
         }
+        self.memory_at.add(device, self.in_memory.len())?;
         self.last += 1;
         push(&mut self.in_memory, (self.last, filesystem.clone()))?;
         Ok(self.last)
@@ -175,12 +211,14 @@ impl Filesystems {
             device: filesystem.dev().encode(),
             options: bytes_of(options.as_bytes())?,
         };
-        for own in &self.made {
+        for place in self.made_at.at(part.device) {
+            let own = &self.made[place];
             part.number = own.number;
             if *own == part {
                 return Ok(own.number);
             }
         }
+        self.made_at.add(part.device, self.made.len())?;
         self.last += 1;
         part.number = self.last;
         push(&mut self.made, part)?;
@@ -200,7 +238,7 @@ impl Filesystems {
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
         }
-        memory::leave_all(&self.in_memory, &nameless, record, kept)
+        memory::leave_all(&self.in_memory, nameless, record, kept)
     }
 }
 
@@ -281,6 +319,7 @@ fn refused_at(path: &Path, why: Why) -> Errno {
 pub struct Arrived {
     on_disks: Vec<(u32, Resumed)>,
     pub(super) in_memory: memory::Arrived,
+    /// The numbers rise.
     made: Vec<(u32, Arc<dyn FileSystem>)>,
     tree: Option<places::Arrived>,
     users: Arc<record::Arrived>,
@@ -390,6 +429,11 @@ impl Arrived {
         self.tree = Some(tree);
         path
     }
+
+    fn made_with(&self, number: u32) -> Option<&Arc<dyn FileSystem>> {
+        let at = self.made.binary_search_by_key(&number, |(own, _)| *own);
+        Some(&self.made[at.ok()?].1)
+    }
 }
 
 impl Files for Arrived {
@@ -400,8 +444,7 @@ impl Files for Arrived {
         if let Some(memory) = self.in_memory.with_number(number) {
             return Some(Huge::of(memory.filesystem().clone()));
         }
-        let made = self.made.iter().find(|(own, _)| *own == number);
-        made.map(|(_, filesystem)| filesystem.clone())
+        self.made_with(number).cloned()
     }
 
     fn internal(&self, filesystem: u32) -> Option<Path> {
@@ -417,8 +460,7 @@ impl Files for Arrived {
         if let Some(memory) = self.in_memory.with_number(filesystem) {
             return memory.inode(inode);
         }
-        let made = self.made.iter().find(|(own, _)| *own == filesystem)?;
-        let is_groups = made.1.name() == cgroup::files::NAME;
+        let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
         is_groups.then(|| cgroup::files::with_number(inode))?
     }
 }
