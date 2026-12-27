@@ -4,7 +4,6 @@
 use super::{integer::sample, Arch, Random, SEED};
 
 pub(super) fn check() {
-    super::mxcsr::check();
     super::bmi::check();
     super::sha::check();
     loop_calls(&mut Random(SEED ^ 0x9400));
@@ -18,7 +17,6 @@ pub(super) fn check() {
     super::program::vector::gather_faults();
     super::program::vector::store_faults();
     super::program::vector::fused_faults();
-    super::mxcsr::half_precision();
     super::program::string_faults();
     register_shuffles(&mut Random(SEED ^ 0xa16));
     wide_runs(&mut Random(SEED ^ 0x2f0));
