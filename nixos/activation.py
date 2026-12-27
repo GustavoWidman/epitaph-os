@@ -16,7 +16,7 @@ from job_script import Keep
 from snippets import groups
 from sysctl import compile_sysctl
 from tmpfiles import check_mount, compile_rules
-from unit_scripts import Closure
+from unit_scripts import Closure, closure_paths
 
 spec = json.loads(Path(sys.argv[1]).read_text())
 uids = {u["name"]: u["name"] for u in spec.get("users", [])}
@@ -132,7 +132,7 @@ report = []
 scripts = Path(sys.argv[4]) if len(sys.argv) > 4 else None
 if scripts:
     scripts.mkdir()
-closure = Closure(Path(sys.argv[5]).read_text().splitlines(), Path(sys.argv[6])) if len(sys.argv) > 6 else None
+closure = Closure(closure_paths(Path(sys.argv[5]).read_text()), Path(sys.argv[6])) if len(sys.argv) > 6 else None
 
 
 def record(name, tier, reason):

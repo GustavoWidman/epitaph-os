@@ -319,11 +319,11 @@ let
     ];
   };
   spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
-  # The programs may only name files which the scripts can use, too.
-  closure = pkgs.closureInfo { rootPaths = [ spec ]; };
   manifest = pkgs.runCommandLocal "epitaph-activation" {
     outputs = [ "out" "report" "scripts" ];
     nativeBuildInputs = with pkgs.buildPackages; [ python3 coreutils shfmt ];
+    # The programs may only name files which the scripts can use, too.
+    exportReferencesGraph = [ "closure" spec ];
     # Allow evaluation-only inspection without realising the target closure.
     passthru.activationInputs = inputs;
     inherit spec;
@@ -331,8 +331,7 @@ let
     ${lib.concatMapStrings (name: ''
       cp ${./. + "/${name}.py"} ${name}.py
     '') (import ./activation-modules.nix)}
-    python3 activation.py "$spec" "$out" "$report" "$scripts" \
-      ${closure}/store-paths ${pkgs.coreutils}/bin
+    python3 activation.py "$spec" "$out" "$report" "$scripts" closure ${pkgs.coreutils}/bin
   '';
 in
 {

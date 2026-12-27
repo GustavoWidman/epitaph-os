@@ -74,6 +74,17 @@ def search_path(settings):
     return path.split(":")
 
 
+def closure_paths(graph):
+    """The paths of a closure as exportReferencesGraph lists them: each with
+    its deriver and with the number of its references before those."""
+    lines = iter(graph.splitlines())
+    for path in lines:
+        yield path
+        next(lines)
+        for _ in range(int(next(lines))):
+            next(lines)
+
+
 class Closure:
     formats = (b"\x7fELF", b"#!")
 
@@ -376,5 +387,5 @@ def compile_units(source, root, shell, closure, report):
 if __name__ == "__main__":
     source, root, shell, paths, coreutils, report = sys.argv[1:]
     with open(report, "w") as output:
-        closure = Closure(Path(paths).read_text().splitlines(), Path(coreutils))
+        closure = Closure(closure_paths(Path(paths).read_text()), Path(coreutils))
         compile_units(Path(source), Path(root), shell, closure, output)
