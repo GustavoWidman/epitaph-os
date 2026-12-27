@@ -61,6 +61,7 @@ pub fn recorded(
         branches: _,
         // The caller has what is in them.
         resources: _,
+        semaphore_wait: _,
         keyrings: _,
         seccomp: _,
         // What follows from the rest.

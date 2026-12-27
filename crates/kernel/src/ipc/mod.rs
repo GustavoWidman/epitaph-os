@@ -104,21 +104,26 @@ impl<T> Waiter<T> {
     /// comes. `cancel` then takes the waiter from the object, and returns
     /// false if somebody has done so to finish it, which counts.
     fn wait(&self, deadline: Option<Instant>, cancel: impl FnOnce() -> bool) -> Result<T, Errno> {
+        match self.wait_within(deadline) {
+            Ok(outcome) => outcome,
+            Err(why) => self.give_up(why, cancel()),
+        }
+    }
+
+    /// The outcome, or why the calling thread is to give up or to rest.
+    fn wait_within(&self, deadline: Option<Instant>) -> Result<Result<T, Errno>, Errno> {
         let outcome = || self.outcome.lock().take();
-        let given_up = match signal::wait_within(
-            &self.done,
-            deadline,
-            slack::own(),
-            Restart::Never,
-            outcome,
-        ) {
-            Ok(Some(outcome)) => return outcome,
-            Ok(None) => Errno::EAGAIN,
-            Err(err) => err,
-        };
-        match cancel() {
-            true => Err(given_up),
-            false => self.done.wait_until(outcome),
+        let slack = slack::own();
+        let done = signal::wait_within(&self.done, deadline, slack, Restart::Never, outcome)?;
+        done.ok_or(Errno::EAGAIN)
+    }
+
+    /// The end of a wait because of `why`. If the waiter `is_cancelled`, nobody
+    /// finishes it any more. Otherwise somebody has, and that counts.
+    fn give_up(&self, why: Errno, is_cancelled: bool) -> Result<T, Errno> {
+        match is_cancelled {
+            true => Err(why),
+            false => self.done.wait_until(|| self.outcome.lock().take()),
         }
     }
 }

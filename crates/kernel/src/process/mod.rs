@@ -102,7 +102,7 @@ use crate::{
     arch::{TrapFrame, UserContext},
     cgroup::memory::{self, Choice, Preference},
     futex,
-    ipc::sem::Undo,
+    ipc::sem::{self, Undo},
     mm::{
         asked,
         tlb::{self, Root, Scope},
@@ -1756,6 +1756,8 @@ pub struct Thread {
     makes_again: AtomicBool,
     /// The interrupted call that `restart_syscall` or the kernel goes on with.
     resume: IrqSpinLock<Option<signal::Kept>>,
+    /// What the thread waits for in `semop` while it rests.
+    semaphore_wait: IrqSpinLock<Option<sem::Wait>>,
     /// `set_tid_address`: where to clear the tid and wake a futex at exit.
     clear_child_tid: AtomicU64,
     /// `set_robust_list`: the head of the robust futex list.
@@ -1852,6 +1854,7 @@ impl Thread {
             may_restart: AtomicBool::new(false),
             makes_again: AtomicBool::new(false),
             resume: IrqSpinLock::new(None),
+            semaphore_wait: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
             persona: AtomicU32::new(0),
             robust_list: AtomicU64::new(0),
@@ -2023,9 +2026,26 @@ impl Thread {
         })
     }
 
+    /// Has the thread rest with its `wait` in `semop`.
+    pub fn keep_semaphore_wait(&self, wait: sem::Wait) {
+        *self.semaphore_wait.lock() = Some(wait);
+    }
+
+    /// What it rested with, for the call that is made again.
+    pub fn take_semaphore_wait(&self) -> Option<sem::Wait> {
+        self.semaphore_wait.lock().take()
+    }
+
+    fn waits_for_semaphores(&self) -> bool {
+        self.semaphore_wait.lock().is_some()
+    }
+
     /// The thread no longer shares what takes back its semaphore
     /// operations, which happens if nobody else does either.
     pub fn leave_semaphores(&self) {
+        if let Some(wait) = self.take_semaphore_wait() {
+            wait.cancel();
+        }
         let undo = self.change_resources(|resources| resources.undo.take());
         if let Some(undo) = undo {
             Undo::leave(undo, self.process.pid());
@@ -2126,6 +2146,11 @@ impl Thread {
             }
             _ => false,
         }
+    }
+
+    /// Whether a rest has interrupted the call, and nothing else.
+    pub fn makes_call_again(&self) -> bool {
+        self.change_left(|_| {})
     }
 
     #[inline]
