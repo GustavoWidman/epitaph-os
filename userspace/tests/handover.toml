@@ -73,6 +73,7 @@ refused = [
     "files: there is a filesystem of NFS",
     "a mount of type autofs, is an autofs of another mount namespace",
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
+    "a mount of type devtmpfs, is a mount in the directory of a process",
     "a mount of type fuse, is a filesystem that the next kernel cannot make again",
     "a mount of type mqueue, is message queues",
     "a mount of type nfs4, is a filesystem that the next kernel cannot make again",
