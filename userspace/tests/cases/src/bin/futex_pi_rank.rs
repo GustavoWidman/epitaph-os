@@ -148,6 +148,7 @@ fn owner_passes_it_on(one: usize) {
 /// It is taken back from an owner when nobody waits any more.
 fn waiter_gives_up() {
     let (word, over) = (&AtomicU32::new(0), &AtomicBool::new(false));
+    let was_lent = &AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(move || {
             must(call(Sys::setpriority, [0, 0, 5]), "setpriority");
@@ -160,12 +161,17 @@ fn waiter_gives_up() {
         must(set(0, FIFO, 10), "sched_setscheduler");
         scope.spawn(move || {
             until("a rank that is lent", || shown(owner) == LENT);
+            was_lent.store(true, SeqCst);
         });
-        let end = clock(MONOTONIC) + Duration::from_millis(300);
-        let end = [end.as_secs() as i64, end.subsec_nanos().into()];
-        let op = LOCK_PI2 | PRIVATE;
-        let args = [word.as_ptr() as u64, op, 0, end.as_ptr() as u64, 0, 0];
-        expect(call(Sys::futex, args), Err(ETIMEDOUT), "a wait that ends");
+        // The machine may take longer than one wait to let the other look.
+        until("a look at the rank", || {
+            let end = clock(MONOTONIC) + Duration::from_millis(300);
+            let end = [end.as_secs() as i64, end.subsec_nanos().into()];
+            let op = LOCK_PI2 | PRIVATE;
+            let args = [word.as_ptr() as u64, op, 0, end.as_ptr() as u64, 0, 0];
+            expect(call(Sys::futex, args), Err(ETIMEDOUT), "a wait that ends");
+            was_lent.load(SeqCst)
+        });
         expect(shown(owner), ORDINARY, "the owner after it");
         must(set(0, OTHER, 0), "sched_setscheduler");
         over.store(true, SeqCst);
