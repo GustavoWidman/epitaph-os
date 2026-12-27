@@ -121,7 +121,7 @@ may_fail = [
     # waited for.
     "user::core_pipe",
     # The next kernel counts the load, the times of the CPUs, interrupts,
-    # faults and started threads from 0.
+    # faults, started threads and what TCP sent again from 0.
     "user::loadavg",
     "user::cpu_clocks",
     "user::cgroup_cpu",
@@ -129,6 +129,7 @@ may_fail = [
     "user::nmi",
     "user::proc_forks",
     "user::schedstat",
+    "user::socket_filters",
     "user::stolen_time",
     "user::vmstat",
     # These say how long something may take at most, or how much of a time a
