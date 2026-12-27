@@ -16,10 +16,13 @@ use crate::{
 pub struct Gone {
     metadata: Metadata,
     is_of_process: bool,
+    /// It is the directory of a process, and in none of another one.
+    is_process: bool,
 }
 
 impl Gone {
-    pub(super) fn new(made: &Made) -> core::result::Result<Self, Why> {
+    /// What is left of the one in `directory` of which the record says `made`.
+    pub(super) fn new(made: &Made, directory: &Dentry) -> core::result::Result<Self, Why> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Made {
             inode,
@@ -40,6 +43,9 @@ impl Gone {
                 ..Metadata::kept_by_kernel(inode, kind, mode & 0o7777)
             },
             is_of_process,
+            is_process: is_of_process
+                && kind == FileType::Directory
+                && !directory.inode().is_of_process(),
         })
     }
 
@@ -103,8 +109,11 @@ impl Inode for Gone {
         Err(self.error())
     }
 
+    /// Who may enter the directory of a process is up to that process, and
+    /// comes before what is there.
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         match self.metadata.is_dir() {
+            true if self.is_process => Err(self.error()),
             true => Err(Errno::ENOENT),
             false => Err(Errno::ENOTDIR),
         }
@@ -119,6 +128,7 @@ impl Inode for Gone {
 
     fn readlink(&self) -> Result<Vec<u8>> {
         match self.metadata.file_type {
+            FileType::Symlink if self.is_of_process => Err(self.error()),
             FileType::Symlink => Err(Errno::ENOENT),
             _ => Err(Errno::EINVAL),
         }

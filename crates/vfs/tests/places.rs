@@ -1289,7 +1289,9 @@ fn files_that_were_made_may_be_gone() {
         // Both are in one directory that is gone as well.
         let above = |path: &Path| path.lineage()[1].clone();
         assert!(Arc::ptr_eq(&above(&found[1]), &found[0].lineage()[1]));
-        assert!(Gone::at(&above(&found[1])).is_some());
+        let process = above(&found[1]);
+        assert!(Gone::at(&process).is_some());
+        assert_eq!(process.lookup(b"status").err(), Some(Errno::ESRCH));
         assert!(Gone::at(&above(&found[2])).is_none());
     };
     check(&found);
