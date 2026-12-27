@@ -15,6 +15,20 @@ use crate::load::Files;
 use crate::name::Name;
 use crate::value::{format_span, Exit, Usec, INFINITY, MSEC, SEC, SIGCONT, SIGHUP, SIGKILL};
 
+/// By how much a look at a watchdog comes late if the machine stood still, as
+/// it does while another kernel begins. The service had no chance to say that
+/// it lives, and gets its whole time again.
+const AWAY: Usec = SEC / 10;
+
+/// The watchdog of a service that runs. The manager also looks at it halfway,
+/// as the machine may go on just before the end. A service that says twice in
+/// its time that it lives is not looked at.
+#[derive(Clone, Copy, Debug)]
+struct Watched {
+    look: Usec,
+    end: Usec,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
     #[default]
@@ -128,7 +142,7 @@ pub(super) struct ServiceState {
     /// The end of the main process, until its PID file was looked at.
     leaving: Option<(Pid, Exit, bool)>,
     watchdog: Usec,
-    watchdog_deadline: Option<Usec>,
+    watched: Option<Watched>,
     runtime_deadline: Option<Usec>,
     bus_name: Option<String>,
     bus_owned: bool,
@@ -230,7 +244,7 @@ impl ServiceState {
         [
             self.deadline,
             self.pid_file_at,
-            self.watchdog_deadline,
+            self.watched.map(|watched| watched.look),
             self.runtime_deadline,
             self.bus_grace,
         ]
@@ -381,7 +395,7 @@ impl<F: Files> Manager<F> {
         };
         state.pid_file_at = None;
         if !phase.has_main_program() {
-            state.watchdog_deadline = None;
+            state.watched = None;
             state.runtime_deadline = None;
         }
         if phase != Phase::Running {
@@ -724,8 +738,11 @@ impl<F: Files> Manager<F> {
         let now = self.clock.monotonic;
         let frozen = self.is_frozen(unit);
         let state = self.service_state_mut(unit);
-        let watched = state.watchdog > 0 && !frozen;
-        state.watchdog_deadline = watched.then(|| now.saturating_add(state.watchdog));
+        let is_watched = state.watchdog > 0 && !frozen;
+        state.watched = is_watched.then(|| Watched {
+            look: now.saturating_add(state.watchdog / 2),
+            end: now.saturating_add(state.watchdog),
+        });
     }
 
     /// Stops the watchdog of a service that freezes, and gives one that is
@@ -734,9 +751,9 @@ impl<F: Files> Manager<F> {
         let State::Service(state) = &self.units[unit].state else {
             return;
         };
-        let running = state.phase == Phase::Running && state.watchdog_deadline.is_none();
+        let running = state.phase == Phase::Running && state.watched.is_none();
         if self.is_frozen(unit) {
-            self.service_state_mut(unit).watchdog_deadline = None;
+            self.service_state_mut(unit).watched = None;
         } else if running && self.service(unit).kind != Type::Forking {
             self.arm_watchdog(unit);
         }
@@ -758,7 +775,7 @@ impl<F: Files> Manager<F> {
                 let at = now.saturating_add(runtime_max);
                 self.service_state_mut(unit).runtime_deadline = Some(at);
             }
-            if self.service_state(unit).watchdog_deadline.is_none() && kind != Type::Forking {
+            if self.service_state(unit).watched.is_none() && kind != Type::Forking {
                 self.arm_watchdog(unit);
             }
             self.set_phase(unit, Phase::Running, INFINITY);
@@ -1679,7 +1696,7 @@ impl<F: Files> Manager<F> {
     fn watchdog_failed(&mut self, unit: UnitId) {
         let limit = format_span(self.service_state(unit).watchdog);
         self.log_unit(unit, 3, format!("Watchdog timeout (limit {limit})!"));
-        self.service_state_mut(unit).watchdog_deadline = None;
+        self.service_state_mut(unit).watched = None;
         self.enter_signal(unit, Phase::StopWatchdog, Outcome::Watchdog);
     }
 
@@ -1688,11 +1705,18 @@ impl<F: Files> Manager<F> {
     pub(super) fn service_timeout(&mut self, unit: UnitId) {
         let now = self.clock.monotonic;
         let due = |at: Option<Usec>| at.is_some_and(|at| at <= now);
-        let state = self.service_state(unit);
-        if due(state.watchdog_deadline) {
-            self.watchdog_failed(unit);
-            return;
+        let watched = self.service_state(unit).watched;
+        if let Some(Watched { look, end }) = watched.filter(|it| it.look <= now) {
+            if now - look > AWAY {
+                self.arm_watchdog(unit);
+            } else if look == end {
+                self.watchdog_failed(unit);
+                return;
+            } else {
+                self.service_state_mut(unit).watched = Some(Watched { look: end, end });
+            }
         }
+        let state = self.service_state(unit);
         if due(state.bus_grace) {
             self.log_unit(unit, 4, "bus name still unowned after 2s");
             self.exited_or_stop(unit);
