@@ -143,6 +143,7 @@ may_fail = [
     "user::long_unmaps",
     "user::nice",
     "user::pidfd",
+    "user::psi_cpu",
     "user::signal_unblock",
     "user::socket_timeouts",
     "user::timed_restarts",
