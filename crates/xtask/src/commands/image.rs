@@ -6,7 +6,7 @@ use super::package::package;
 use crate::disk::{add_esp, build_packages_disk, write_file, ROOT_LABEL};
 use crate::elf::loadable_kernel;
 use crate::image::{
-    copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
+    copy_into_image, create_esp_layout, create_fat_image, surtr_path, write_loader_configs,
 };
 use crate::initramfs::{build_disk_initramfs, build_initramfs};
 use crate::nix_store::fetch_packages;
@@ -45,12 +45,8 @@ pub(crate) fn assemble(
 
     let loadable = build_dir.join(target.kernel_binary_name());
     write_loadable(kernel, &loadable)?;
-    let systemd_boot = systemd_boot_path(target)?;
-    let files = [
-        systemd_boot.as_path(),
-        &target.loader_output_path(),
-        &loadable,
-    ];
+    let surtr = surtr_path(target)?;
+    let files = [surtr.as_path(), &target.loader_output_path(), &loadable];
     let mut content_bytes = 0;
     for file in files.into_iter().chain(initramfs) {
         content_bytes += fs::metadata(file)
@@ -62,7 +58,7 @@ pub(crate) fn assemble(
 
     copy_into_image(
         image_path,
-        &systemd_boot,
+        &surtr,
         &format!("::/EFI/BOOT/{}", target.boot_binary_name()),
     )?;
     copy_into_image(
@@ -131,7 +127,7 @@ pub(crate) fn disk(
     let loader_conf = dir.join("loader.conf");
     let entry_conf = dir.join("epitaph.conf");
     write_loader_configs(target, &loader_conf, &entry_conf, Some(&options))?;
-    // systemd-boot adds what SMBIOS has for the command line to entries of
+    // surtr adds what SMBIOS has for the command line to entries of
     // this type alone.
     let entry = fs::read_to_string(&entry_conf)
         .map_err(|err| format!("failed to read {}: {err}", entry_conf.display()))?
@@ -142,7 +138,7 @@ pub(crate) fn disk(
         &image,
         &[
             (
-                &systemd_boot_path(target)?,
+                &surtr_path(target)?,
                 &format!("/EFI/BOOT/{}", target.boot_binary_name()),
             ),
             (

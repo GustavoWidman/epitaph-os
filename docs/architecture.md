@@ -18,7 +18,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 .
 ├── crates/
 │   ├── kernel/        # the kernel, with arch/x86_64 and arch/aarch64 beside the shared code
-│   ├── loader/        # the uefi loader systemd-boot starts
+│   ├── loader/        # the uefi loader surtr starts
 │   ├── boot/          # what the loader hands the kernel
 │   ├── efi/           # uefi's runtime services, and the variables of `efivarfs`
 │   ├── smbios/        # what the firmware says the machine is
@@ -104,7 +104,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── nixos/         # nixos systems, and the life of an installed machine
 │   ├── translate/     # the programs that try the translator
 │   └── expected-failures
-├── loader/            # systemd-boot configuration
+├── loader/            # what surtr reads: its settings and the entry of epitaph
 ├── targets/           # custom target specs, kept for reference
 └── docs/              # what each part does and how to use it
 ```

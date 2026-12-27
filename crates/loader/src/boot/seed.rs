@@ -1,5 +1,5 @@
 //! Random bytes for the kernel: the firmware's generator, and the seed that
-//! systemd-boot keeps on the boot volume and hands to the next stage.
+//! surtr keeps on the boot volume and hands to the next stage.
 
 use core::{ptr, slice};
 

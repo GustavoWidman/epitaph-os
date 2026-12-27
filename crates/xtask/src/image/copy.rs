@@ -17,6 +17,6 @@ pub(crate) fn copy_into_image(
     )
 }
 
-pub(crate) fn systemd_boot_path(target: Target) -> Result<PathBuf, String> {
-    required_env(target.systemd_boot_env())
+pub(crate) fn surtr_path(target: Target) -> Result<PathBuf, String> {
+    required_env(target.surtr_env())
 }
