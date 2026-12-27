@@ -100,6 +100,24 @@ fn a_request_says_whether_its_reply_is_kept() {
     assert!(!keeps(&|compound| compound.read(STATE, 0, 1)));
     assert!(!keeps(&|compound| compound.write(STATE, 0, Stable::No, 1)));
     assert!(!keeps(&|compound| compound.commit(0, 0)));
+    let opens = |access, making, claim| {
+        keeps(&|compound| {
+            compound.open(&Open {
+                access: access | share::NO_DELEGATION,
+                owner: b"a",
+                making,
+                claim,
+            });
+            compound.read(StateId::CURRENT, 0, 1);
+        })
+    };
+    assert!(!opens(share::READ, None, Claim::Current));
+    assert!(opens(share::READ, None, Claim::Previous(None)));
+    assert!(opens(share::WRITE, None, Claim::Current));
+    assert!(opens(share::BOTH, None, Claim::Current));
+    let nothing = Changes::default();
+    let making = Some(Making::IfMissing(&nothing));
+    assert!(opens(share::READ, making, Claim::Name(b"a")));
     assert!(keeps(&|compound| compound.remove(b"a")));
     assert!(keeps(&|compound| compound.rename(b"a", b"b")));
     assert!(keeps(&|compound| compound.close(STATE)));

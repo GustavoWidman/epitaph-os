@@ -87,7 +87,8 @@ impl Operation {
     }
 
     /// Whether carrying it out twice is not the same as once. The server has to
-    /// keep the reply to such a one for a client that lost it.
+    /// keep the reply to such a one for a client that lost it. For an OPEN see
+    /// [`Open::is_once`].
     fn is_once(self) -> bool {
         matches!(
             self,
@@ -97,7 +98,6 @@ impl Operation {
                 | Operation::LINK
                 | Operation::LOCK
                 | Operation::LOCKU
-                | Operation::OPEN
                 | Operation::OPEN_DOWNGRADE
                 | Operation::REMOVE
                 | Operation::RENAME
@@ -164,6 +164,15 @@ pub struct Open<'a> {
     /// Makes the file if it is not there.
     pub making: Option<Making<'a>>,
     pub claim: Claim<'a>,
+}
+
+impl Open<'_> {
+    /// As [`Operation::is_once`]. A file that is opened twice to be read is open
+    /// once, and what the second reply names closes it.
+    fn is_once(&self) -> bool {
+        let only_reads = self.access & share::BOTH == share::READ && self.making.is_none();
+        !only_reads || matches!(self.claim, Claim::Previous(_))
+    }
 }
 
 /// How a file is made.
@@ -460,6 +469,7 @@ impl Compound {
     }
 
     pub fn open(&mut self, open: &Open<'_>) {
+        self.is_once |= open.is_once();
         let writer = self.operation(Operation::OPEN);
         writer.u32(0);
         writer.u32(open.access);

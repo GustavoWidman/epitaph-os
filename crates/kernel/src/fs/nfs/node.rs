@@ -770,9 +770,9 @@ impl Inode for Node {
         self.open_view_by(flags, &|| None)
     }
 
-    fn open_view_by(&self, _flags: OpenFlags, by: By<'_>) -> Result<Option<Arc<dyn Inode>>> {
+    fn open_view_by(&self, flags: OpenFlags, by: By<'_>) -> Result<Option<Arc<dyn Inode>>> {
         match self.file_type {
-            FileType::Regular => Ok(Some(View::open(self.arc()?, by)?)),
+            FileType::Regular => Ok(Some(View::open(self.arc()?, flags, by)?)),
             FileType::Directory if self.export.options.close_to_open => {
                 self.update()?;
                 Ok(None)
@@ -871,7 +871,7 @@ impl Inode for Node {
 
 impl Node {
     fn view(&self) -> Result<Arc<View>> {
-        View::open(self.arc()?, &|| None)
+        View::open(self.arc()?, OpenFlags::empty(), &|| None)
     }
 
     /// Whether `name` is remembered in the directory as one of `node`.

@@ -286,7 +286,8 @@ struct Kept {
     opening: Option<Opening>,
     /// That of the opening, if it is one.
     number: u64,
-    /// It was sent in an earlier session, and may have been carried out there.
+    /// It was sent before, in an earlier session or with a reply that nobody
+    /// has any more, and may have been carried out then.
     is_unsure: bool,
     /// The server took something away while the opening was under way, maybe
     /// also what this opened.
@@ -1005,7 +1006,7 @@ impl Client {
                 self.slots.postpone(slot, now);
                 return Ok(Received::Nothing);
             }
-            Verdict::Forgotten => return Ok(self.again(slot, &entry, true)),
+            Verdict::Forgotten => return Ok(self.forgotten(slot, &entry)),
             Verdict::Unbound => {
                 self.is_bound = false;
                 self.slots.put_back(slot, 0);
@@ -1030,9 +1031,8 @@ impl Client {
         // The server is there and in order.
         self.retry = FIRST_RETRY;
         match answers.status() {
-            // It was carried out, and what came of it is gone.
             Status::RETRY_UNCACHED_REP if sort == Sort::Whole => {
-                return Ok(self.again(slot, &entry, true));
+                return Ok(self.forgotten(slot, &entry));
             }
             Status::OK => self.pause = 0,
             // The session is from before a restart.
@@ -1152,6 +1152,19 @@ impl Client {
             return Received::Nothing;
         }
         Received::Refused { slot, status }
+    }
+
+    /// The request in `slot` was carried out, and what came of it is gone. One
+    /// that opened a file is carried out once more even if nobody waits for it:
+    /// only its reply names what has to be closed.
+    fn forgotten(&mut self, slot: u32, entry: &Entry<Own>) -> Received {
+        let kept = &mut self.kept[slot as usize];
+        if kept.opening.is_none() {
+            return self.again(slot, entry, true);
+        }
+        kept.is_unsure = true;
+        self.slots.repeat_now(slot);
+        Received::Nothing
     }
 
     fn again(&mut self, slot: u32, entry: &Entry<Own>, is_used: bool) -> Received {

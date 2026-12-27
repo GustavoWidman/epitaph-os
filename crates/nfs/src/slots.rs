@@ -283,10 +283,20 @@ impl<T: Copy> Slots<T> {
     /// Has the request in `slot` carried out once more after a while, under its
     /// next number.
     pub fn repeat(&mut self, slot: u32, now: u64) {
+        self.number_anew(slot);
+        self.postpone(slot, now);
+    }
+
+    /// The same at once.
+    pub fn repeat_now(&mut self, slot: u32) {
+        self.number_anew(slot);
+        self.put_back(slot, 0);
+    }
+
+    fn number_anew(&mut self, slot: u32) {
         if let Some(slot) = self.slots.get_mut(slot as usize) {
             slot.sequence = slot.sequence.wrapping_add(1);
         }
-        self.postpone(slot, now);
     }
 
     /// The connection is gone, and what it carried has to be sent again. Callers

@@ -11,13 +11,13 @@ use core::{
     ops::{ControlFlow, Range},
 };
 
-use abi::{Errno, Statx};
+use abi::{Errno, OpenFlags, Statx};
 use cred::Cred;
 use nfs::{
     answer::{Answer, Answers},
     attr::Attributes,
     client::{owner_name, Opening},
-    handle::Handle,
+    handle::{Handle, StateId},
     opens::OpenId,
     ops::{share, Claim, Open, Operation},
     status::{Failure, Status},
@@ -41,6 +41,8 @@ type Result<T> = core::result::Result<T, Errno>;
 
 /// The least and the most that is read ahead of a reader.
 const AHEAD: Range<u64> = (128 << 10)..(4 << 20);
+/// A file of up to so many bytes is read by the request that opens it.
+const SMALL: u64 = 16 << 10;
 
 /// One opening of a regular file.
 pub struct View {
@@ -60,6 +62,29 @@ struct Filling {
 impl Filling {
     fn len(&self) -> usize {
         self.pages.pages.len() * PAGE_SIZE
+    }
+
+    /// Where they are in the file, and how many bytes they have.
+    fn range(&self) -> (u64, u32) {
+        (self.pages.first * PAGE, self.len() as u32)
+    }
+
+    /// Takes what the server read. Returns whether that is all that there is
+    /// for them.
+    fn take(&mut self, answers: &mut Answers<'_>) -> Answer<bool> {
+        let data = answers.data(self.len() as u32)?;
+        self.done = 0;
+        data.bytes.slices().for_each(|piece| self.put(piece));
+        Ok(data.is_end || self.done == self.len())
+    }
+
+    /// They have all that there is for them, which the server read after it was
+    /// at `change`.
+    fn are_read(self, node: &Arc<Node>, change: u64) {
+        if self.done < self.len() {
+            node.ends_at(self.pages.first * PAGE + self.done as u64, change);
+        }
+        self.finish(node, change);
     }
 
     fn put(&mut self, mut bytes: &[u8]) {
@@ -91,11 +116,24 @@ impl Filling {
     }
 }
 
+/// Claims the pages of `node` if it is small, as far as that is known, and
+/// nothing of it is in memory or changes.
+fn claim_small(node: &Node) -> Option<Arriving> {
+    let data = node.contents()?;
+    let pages = node.size().div_ceil(PAGE);
+    let most = SMALL.min(node.export.agreed.read_size.into());
+    let is_idle = data.pages.is_empty() && !data.has_span(&(0..u64::MAX));
+    let is_meant = is_idle && pages * PAGE <= most;
+    // Without memory for them it is opened all the same.
+    is_meant.then(|| data.claim(0..pages, pages as usize).ok())??
+}
+
 /// Whether the name that the server looked up last leads to the file with
 /// `handle`, as far as it says.
 fn leads_to(answers: &mut Answers<'_>, handle: &Handle) -> Answer<bool> {
     let found = answers
-        .done(Operation::PUTFH)
+        .done(Operation::SAVEFH)
+        .and_then(|()| answers.done(Operation::PUTFH))
         .and_then(|()| answers.done(Operation::LOOKUP))
         .and_then(|()| answers.handle());
     match found {
@@ -112,7 +150,12 @@ impl View {
     /// The name [by](By) which it was found may be older than that. The server
     /// says in the same answer what it leads to, and if that is another file the
     /// name is forgotten.
-    pub fn open(node: Arc<Node>, by: By<'_>) -> Result<Arc<View>> {
+    ///
+    /// A small file of which nothing is in memory is read in the same request,
+    /// unless `flags` have reads go past the memory. What is read is at least as
+    /// new as the attributes, which come before it. If that does not work out
+    /// the file is open all the same, and who reads it asks for itself.
+    pub fn open(node: Arc<Node>, flags: OpenFlags, by: By<'_>) -> Result<Arc<View>> {
         let cred = process::cred();
         let opening = Opening {
             owner: u64::from(cred.fsuid),
@@ -125,6 +168,11 @@ impl View {
         let by = by
             .as_ref()
             .and_then(|(dir, name)| Some((Node::of(&**dir)?, &name[..])));
+        let mut whole = match flags.contains(OpenFlags::O_DIRECT) {
+            true => None,
+            false => claim_small(&node).map(|pages| Filling { pages, done: 0 }),
+        };
+        let range = whole.as_ref().map(Filling::range);
         let asked = node.export.next_ask();
         let opened = node.export.try_ask(
             &cred,
@@ -140,9 +188,17 @@ impl View {
                 compound.handle();
                 compound.attributes(Attributes::ALL);
                 if let Some((dir, name)) = by {
+                    compound.save();
                     compound.put(&dir.handle);
                     compound.look_up(name);
                     compound.handle();
+                }
+                if let Some((offset, count)) = range {
+                    if by.is_some() {
+                        // With the state that it was opened with.
+                        compound.restore();
+                    }
+                    compound.read(StateId::CURRENT, offset, count);
                 }
             },
             |answers| {
@@ -151,11 +207,21 @@ impl View {
                 answers.handle()?;
                 let attributes = answers.attributes()?;
                 let is_there = by.is_none() || leads_to(answers, &node.handle)?;
-                Ok((attributes, is_there))
+                let read = whole.as_mut().map_or(Ok(false), |whole| {
+                    if by.is_some() {
+                        answers.done(Operation::RESTOREFH)?;
+                    }
+                    whole.take(answers)
+                });
+                let is_whole = match read {
+                    Err(Failure::Status(_)) => false,
+                    read => read?,
+                };
+                Ok((attributes, is_there, is_whole))
             },
         )?;
         let opened = node.heard(opened.map_err(|status| status.errno()))?;
-        let ((attributes, is_there), open) = opened;
+        let ((attributes, is_there, is_whole), open) = opened;
         // The client had no memory for it.
         let open = open.ok_or(Errno::ENOMEM)?;
         let view = Arc::new_cyclic(|this| View {
@@ -165,6 +231,9 @@ impl View {
             open,
         });
         view.node.take(&attributes, asked);
+        if let Some(whole) = whole.filter(|_| is_whole) {
+            whole.are_read(&view.node, attributes.change);
+        }
         if let Some((dir, name)) = by.filter(|_| !is_there) {
             dir.forget_name(name);
             return Err(Errno::ESTALE);
@@ -239,29 +308,23 @@ impl View {
     fn read_later(self: &Arc<Self>, pages: Arriving) -> Result<()> {
         let export = self.export();
         let state = export.server.state(self.open)?;
-        let (change, start) = (self.node.change(), pages.first * PAGE);
+        let (view, change) = (self.clone(), self.node.change());
         let mut filling = Filling { pages, done: 0 };
-        let (view, len) = (self.clone(), filling.len());
+        let (offset, count) = filling.range();
         let then = move |end| {
             let is_whole = read_end(end, |answers| {
                 answers.done(Operation::PUTFH)?;
-                let data = answers.data(len as u32)?;
-                data.bytes.slices().for_each(|piece| filling.put(piece));
-                Ok(data.is_end || filling.done == len)
+                filling.take(answers)
             });
-            if is_whole != Some(true) {
-                return;
+            if is_whole == Some(true) {
+                filling.are_read(&view.node, change);
             }
-            if filling.done < len {
-                view.node.ends_at(start + filling.done as u64, change);
-            }
-            filling.finish(&view.node, change);
         };
         export.start(
             &self.cred,
             |compound| {
                 compound.put(&self.node.handle);
-                compound.read(state, start, len as u32);
+                compound.read(state, offset, count);
             },
             Box::new(then),
         )

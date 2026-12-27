@@ -1150,7 +1150,7 @@ fn a_lost_reply_comes_over_the_next_connection() {
     let wish = Wish::Open {
         owner: 1,
         file: b'a',
-        access: share::READ,
+        access: share::BOTH,
     };
     machine.ask(wish).unwrap();
     machine.serve();
@@ -1159,6 +1159,50 @@ fn a_lost_reply_comes_over_the_next_connection() {
     assert!(matches!(machine.ends[..], [(_, End::Opened(_))]));
     let held = machine.server.opens.values().next().unwrap();
     assert_eq!(held.state.sequence, 1);
+}
+
+/// The server does not keep the reply to an open that only reads. What it
+/// opened is open once all the same, and closed by whoever has it, or by the
+/// client if nobody waits any more.
+#[test]
+fn an_open_whose_reply_nobody_kept_is_open_once() {
+    for (is_wanted, of_the_call) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut machine = Machine::ready(4);
+        let wish = Wish::Open {
+            owner: 1,
+            file: b'a',
+            access: share::READ,
+        };
+        let slot = machine.ask(wish).unwrap();
+        machine.serve();
+        if !is_wanted {
+            machine.give_up(slot);
+        }
+        machine.cut();
+        machine.now += SECOND;
+        // The connection has to be the session's first.
+        while machine.server.bound.is_empty() {
+            machine.poll();
+            machine.serve();
+            machine.hear();
+        }
+        if of_the_call {
+            machine.server.refuses = Some(Status::RETRY_UNCACHED_REP);
+        }
+        machine.settle();
+        assert!(machine.kept.is_empty());
+        assert_eq!(machine.server.openings, 2);
+        if is_wanted {
+            let held: Vec<_> = machine.server.opens.values().collect();
+            assert!(matches!(held[..], [held] if held.access() == share::READ));
+            assert_eq!(machine.ends.len(), 1);
+            machine.close_all(share::READ);
+            machine.settle();
+        }
+        assert!(machine.server.opens.is_empty() && machine.ends.is_empty());
+        // The number of the slot still fits.
+        machine.open(1, b'b', share::READ);
+    }
 }
 
 /// It was a write, whose reply the server does not keep.
