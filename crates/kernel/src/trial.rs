@@ -182,15 +182,19 @@ fn end(reason: &str) {
     power::reset()
 }
 
-/// Takes `epitaph.trial=` from the command line, and says whether this boot
-/// is on trial.
-pub(crate) fn init() -> bool {
-    let seconds = cmdline::value("epitaph.trial").and_then(|text| text.parse::<u32>().ok());
-    let Some(seconds) = seconds.filter(|&seconds| seconds > 0) else {
-        return false;
-    };
-    TRIAL.set(seconds, Instant::from_nanos(0));
-    true
+/// The seconds of `epitaph.trial=` on the command line, if this boot is on
+/// trial.
+pub(crate) fn asked() -> Option<u32> {
+    let seconds = cmdline::value("epitaph.trial")?.parse().ok();
+    seconds.filter(|&seconds| seconds > 0)
+}
+
+/// Starts the trial of this boot, if it is on one. Runs once the clock does,
+/// which may go on from another kernel and be past any number of seconds.
+pub(crate) fn begin() {
+    if let Some(seconds) = asked() {
+        TRIAL.set(seconds, time::now());
+    }
 }
 
 /// Has the calling CPU watch the trial. Each does at boot, as one that hangs

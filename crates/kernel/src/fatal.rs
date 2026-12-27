@@ -54,7 +54,7 @@ const SPINS: u32 = 4_000_000;
 /// after a few seconds, as a machine that stands still never goes back. This
 /// comes before anything that can fail.
 pub(crate) fn init() {
-    let on_trial = trial::init();
+    let on_trial = trial::asked().is_some();
     if let Some(seconds) = asked().or(on_trial.then_some(UNASKED)) {
         RESET_AFTER.store(seconds, Ordering::Relaxed);
     }
