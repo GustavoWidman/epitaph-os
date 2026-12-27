@@ -33,7 +33,7 @@ use cases::memory::{
 use cases::namespaces::{mount, umount};
 use cases::raw::{at, call, text, Sys};
 use cases::served::{self, Hook, Setup, Tree, S_IFREG};
-use cases::supervise::{alive, close, end_with_parent, put_down, shared, until, PATIENCE};
+use cases::supervise::{alive, close, end_with_parent, put_down, shared, until, PATIENCE, WEXITED};
 use cases::turns::is_epitaph;
 use cases::{cpu, fail, sys};
 use fuse::proto::{flags, Opcode};
@@ -574,9 +574,17 @@ fn cpu_times() -> [f64; 2] {
     [times[2], times.iter().take(8).sum()]
 }
 
+/// Whether the child `pid` has ended, which leaves its status to be asked for.
 fn has_ended(pid: sys::Pid) -> bool {
-    // SAFETY: no status is asked for.
-    unsafe { sys::waitpid(pid, std::ptr::null_mut(), sys::WNOHANG) == pid }
+    const P_PID: u64 = 1;
+    const WNOWAIT: u64 = 0x0100_0000;
+    /// Where `siginfo_t` has the process.
+    const PROCESS: usize = 4;
+    let mut info = [0 as c_int; 32];
+    let options = WEXITED | WNOWAIT | sys::WNOHANG as u64;
+    let args = [P_PID, pid as u64, info.as_mut_ptr() as u64, options, 0];
+    must(call(Sys::waitid, args), "waitid");
+    info[PROCESS] == pid
 }
 
 /// Keeps the longest time in `most`, in µs, above when that was, in ms after
@@ -1382,6 +1390,9 @@ fn crowded_files(disk: &str) {
         meminfo("Cached"),
         meminfo("SwapFree"),
     );
+    if !is_epitaph() && held == SIGKILL {
+        cases::skip("Linux ended the one that stands still");
+    }
     check("the one that stands still", held, 0);
     is_over.store(1, Ordering::SeqCst);
     for reader in readers {
