@@ -1177,6 +1177,27 @@ fn requisite_holds_for_a_unit_that_another_one_wants() {
 }
 
 #[test]
+fn a_target_that_is_up_does_not_start_again_two_that_ask_for_each_other() {
+    let once = |unit| service(unit, "/true").replace("[Service]", "[Service]\nType=oneshot");
+    let mut world = World::new(&[
+        ("all.target", "[Unit]\nWants=a.service\n"),
+        ("a.service", &once("Upholds=b.service")),
+        ("b.service", &once("BindsTo=a.service\nAfter=a.service")),
+        (
+            "c.service",
+            &service("Requires=all.target\nAfter=all.target", "/daemon"),
+        ),
+    ]);
+    world.start("all.target");
+    assert_eq!(world.state("all.target"), "active (active)");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    world.started.clear();
+    world.start("c.service");
+    assert_eq!(world.started, ["c.service: /daemon"]);
+    world.assert_idle();
+}
+
+#[test]
 fn restarting_a_unit_does_not_bring_back_what_is_being_stopped() {
     let mut world = World::new(&[
         ("a.service", DAEMON),

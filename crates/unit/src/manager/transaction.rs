@@ -97,20 +97,24 @@ impl Plan {
         }
     }
 
-    /// Drops the jobs that only dropped ones had asked for.
+    /// Drops the jobs that the anchor does not lead to any more, those that
+    /// ask for each other included.
     fn collect_garbage(&mut self) {
-        loop {
-            let orphan = self.live().find(|&job| {
-                job != 0
-                    && !self.jobs[job]
-                        .links
-                        .iter()
-                        .any(|link| !self.jobs[link.from].gone)
-            });
-            match orphan {
-                Some(job) => self.jobs[job].gone = true,
-                None => return,
+        let mut asks = vec![Vec::new(); self.jobs.len()];
+        for job in self.live() {
+            for link in &self.jobs[job].links {
+                asks[link.from].push(job);
             }
+        }
+        let mut kept = vec![false; self.jobs.len()];
+        let mut reached = vec![0];
+        while let Some(job) = reached.pop() {
+            if !self.jobs[job].gone && !std::mem::replace(&mut kept[job], true) {
+                reached.append(&mut asks[job]);
+            }
+        }
+        for (job, kept) in self.jobs.iter_mut().zip(kept) {
+            job.gone |= !kept;
         }
     }
 }
