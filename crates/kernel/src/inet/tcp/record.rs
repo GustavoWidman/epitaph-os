@@ -122,22 +122,23 @@ impl TcpSocket {
             return Err(refused(&format_args!("a socket {why}")));
         }
         self.filter().record(&Socket::tcp(number), record)?;
+        let mut parts = list_of(1)?;
         let sockets = &mut record.tcp_sockets;
-        leave(
-            self.record_socket(number, places, numbers, sockets)?,
-            record,
-        )
+        let around = self.record_socket(number, places, numbers, &mut parts, sockets)?;
+        leave(parts, around, record)
     }
 
-    /// Adds the socket to `sockets`, and returns its connection if it has one.
+    /// Adds the socket to `sockets`, and its connection to `parts`, which has
+    /// room for one, if it has any.
     #[inline(never)]
     fn record_socket(
         &self,
         number: u32,
         places: &Places<Self>,
         numbers: &impl Numbers,
+        parts: &mut Vec<Parts>,
         sockets: &mut Vec<handover::parts::TcpSocket>,
-    ) -> Result<Vec<(Parts, Around)>, Errno> {
+    ) -> Result<Around, Errno> {
         let Self {
             family,
             state: _,
@@ -167,7 +168,7 @@ impl TcpSocket {
         }
         // From here on nothing may ask for memory, as interrupts wait for the
         // lock: the timers of connections go on.
-        let (state, parts) = self.taken_apart()?;
+        let state = self.taken_apart(parts)?;
         let State {
             groups,
             phase,
@@ -263,24 +264,22 @@ impl TcpSocket {
         socket.groups = list_of(groups.len())?;
         socket.groups.extend_from_slice(groups);
         push(sockets, socket)?;
-        let mut connection = Vec::new();
-        if let Some(parts) = parts {
-            push(&mut connection, (parts, around))?;
-        }
-        Ok(connection)
+        Ok(around)
     }
 
-    /// Its state, with what came without segments taken in, and the parts of its
-    /// connection as it is then.
-    fn taken_apart(&self) -> Result<(Locked<'_>, Option<Parts>), Errno> {
+    /// Its state, with what came without segments taken in. The parts of its
+    /// connection as it is then go to `all`, which has room for them.
+    #[inline(never)]
+    fn taken_apart(&self, all: &mut Vec<Parts>) -> Result<Locked<'_>, Errno> {
         let mut room = Room::default();
         loop {
             let state = self.look();
             let Phase::Connected(connection) = &state.phase else {
-                return Ok((state, None));
+                return Ok(state);
             };
             if let Some(parts) = connection.parts(now(), &mut room) {
-                return Ok((state, Some(parts)));
+                all.push(parts);
+                return Ok(state);
             }
             drop(state);
             ask(|| room.grow())?;
@@ -362,20 +361,22 @@ impl TcpSocket {
     }
 }
 
-/// Adds the connections that consist of `parts` to `record`, with their bytes.
+/// Adds the connection that consists of `parts` to `record`, with its bytes.
 ///
-/// A connection is large and the stack is not, so they are in a list, and each
-/// step has one for itself alone.
-fn leave(mut parts: Vec<(Parts, Around)>, record: &mut Record) -> Result<(), Errno> {
+/// A connection is large and the stack is not, so it is in a list, and each step
+/// has it for itself alone.
+fn leave(mut parts: Vec<Parts>, around: Around, record: &mut Record) -> Result<(), Errno> {
     let connections = &mut record.tcp_connections;
-    while let Some(queues) = connection::recorded(&mut parts, connections).map_err(errno_of)? {
-        let left = connections.last().ok_or(Errno::EINVAL)?;
-        let holder = handover::parts::Holder::connection(left.socket);
-        let mut writer = Writer::new(&mut record.waiting, holder);
-        for piece in queues.pieces() {
-            writer.add(piece.as_slice()).map_err(errno_of)?;
-            reschedule_if_needed();
-        }
+    let queues = connection::recorded(&mut parts, around, connections).map_err(errno_of)?;
+    let Some(queues) = queues else {
+        return Ok(());
+    };
+    let left = connections.last().ok_or(Errno::EINVAL)?;
+    let holder = handover::parts::Holder::connection(left.socket);
+    let mut writer = Writer::new(&mut record.waiting, holder);
+    for piece in queues.pieces() {
+        writer.add(piece.as_slice()).map_err(errno_of)?;
+        reschedule_if_needed();
     }
     Ok(())
 }

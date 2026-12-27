@@ -589,7 +589,7 @@ pub fn connections_are_the_same_again() -> TestResult {
             found_at: left.found_at.clone(),
         };
         let mut again = Vec::new();
-        recorded(&mut vec![(parts, around)], &mut again).map_err(|_| "no memory for a record")?;
+        recorded(&mut vec![parts], around, &mut again).map_err(|_| "no memory for a record")?;
         if again[..] != [left.clone()] {
             log!(Error, "ktest: {again:?} and not {left:?}");
             return Err("another connection");
