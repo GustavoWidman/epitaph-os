@@ -252,6 +252,7 @@ fn all_lines(number: u32) -> String {
 fn bytes(place: &str) -> impl FnMut() {
     const LINE: u64 = 11;
     const O_APPEND: u64 = 0o2000;
+    const F_CREATED_QUERY: u64 = 1028;
     let path = format!("{place}/bytes");
     let mut appended = open(&path, File::options().read(true).append(true).create(true));
     let mut reader = open(&path, File::options().read(true));
@@ -286,6 +287,10 @@ fn bytes(place: &str) -> impl FnMut() {
         }
         let flags = control(&appended, F_GETFL, 0);
         expect(flags.map(|flags| flags & O_APPEND), Ok(O_APPEND), "flags");
+        for (file, created) in [(&appended, 1), (&reader, 0)] {
+            let answer = control(file, F_CREATED_QUERY, 0);
+            expect(answer, Ok(created), "whether it made the file");
+        }
         let name = text(&program);
         let runs = [at(&name), 0, 0];
         const ETXTBSY: i32 = 26;

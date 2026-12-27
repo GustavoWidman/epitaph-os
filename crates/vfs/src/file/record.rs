@@ -66,8 +66,7 @@ impl OpenFile {
             unlock: _,
             rights,
             writes,
-            // Of interest while it is opened.
-            created: _,
+            created,
             // The caller has the number.
             opener: _,
             // `why_not_left` looks at these.
@@ -100,6 +99,7 @@ impl OpenFile {
             opener,
             rights: rights.0,
             is_writer: *writes,
+            created: *created,
             is_unheard: *is_unheard,
             is_from_below: self.maps_the_old(),
             errors: [
@@ -127,6 +127,7 @@ impl OpenFile {
             opener: _,
             rights,
             is_writer,
+            created,
             is_unheard,
             is_from_below,
             errors: _,
@@ -158,6 +159,7 @@ impl OpenFile {
         // From here on the end of the description takes back what was counted.
         let mut file = OpenFile::new(Some(path), io, flags);
         file.writes = *is_writer;
+        file.created = *created;
         file.rights = Fs(*rights);
         file.is_unheard = *is_unheard;
         file.backing = backing;

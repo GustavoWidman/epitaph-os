@@ -1512,6 +1512,7 @@ fn an_open_file_goes_on() {
     assert_eq!(there.flags(), file.flags());
     assert_eq!(there.position(), 4999);
     assert!(there.opener().is_some());
+    assert!(there.created());
     let mut last = [1; 4];
     assert_eq!(there.read(&mut last), Ok(1));
     assert_eq!(last, [0, 1, 1, 1]);

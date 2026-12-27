@@ -26,6 +26,9 @@ fields! {
         pub rights: u64,
         /// It keeps others from running the file as a program.
         pub is_writer: bool,
+        /// The open that it comes from created the file, which
+        /// `F_CREATED_QUERY` tells.
+        pub created: bool,
         /// `inotify` hears of nothing that is done through it.
         pub is_unheard: bool,
         /// It was opened while an overlay had its data in a layer below. They
