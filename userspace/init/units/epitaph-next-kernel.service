@@ -1,0 +1,15 @@
+[Unit]
+Description=Another kernel under the running programs
+# It must not go along with any of the units that it stops.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+# Each start tells anew what is in the way.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=epitaph-next-kernel change
+ExecStopPost=epitaph-next-kernel restore
+# It waits for units to start, each of which has its own limit.
+TimeoutStopSec=infinity
