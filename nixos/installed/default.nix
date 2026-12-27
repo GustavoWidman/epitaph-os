@@ -91,6 +91,30 @@ let
       '';
     };
 
+    # The boot of each kernel has a deadline, also of one that starts under the
+    # running units, where the service above has confirmed the last one.
+    systemd.services.epitaph-next-kernel.unitConfig = {
+      OnSuccess = "epitaph-confirm-next.service";
+      OnFailure = "epitaph-confirm-next.service";
+    };
+    systemd.services.epitaph-confirm-next = {
+      description = "Have the boot of another kernel confirmed";
+      unitConfig.DefaultDependencies = false;
+      conflicts = [ "shutdown.target" ];
+      before = [ "shutdown.target" ];
+      restartIfChanged = false;
+      path = [ config.systemd.package ];
+      serviceConfig.Type = "oneshot";
+      script = ''
+        # Without a change there is no deadline, or the service still runs.
+        if [ "$(< /proc/sys/kernel/epitaph_trial)" != 0 ] &&
+          systemctl is-active --quiet epitaph-confirm.service; then
+          # Its stop counts as the end of the last boot.
+          systemctl --no-block restart epitaph-confirm.service
+        fi
+      '';
+    };
+
     systemd.services.epitaph-watch = lib.mkIf (cfg.patience != null) {
       description = "Restart the machine when its checks fail for long";
       wantedBy = [ "multi-user.target" ];
