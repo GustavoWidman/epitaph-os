@@ -3282,6 +3282,67 @@ fn files_of_an_overlay_stand_for_others() {
     assert_eq!(watched, "fits");
 }
 
+/// Opens the file of the overlay that has a copy, on the one that this is of.
+fn open_below(record: &mut Record) {
+    let mount = Mount {
+        number: 10,
+        id: 40,
+        mounted: 9,
+        root: 14,
+        ..record.mounts[8].clone()
+    };
+    record.mounts.push(mount);
+    record.next_numbers.as_mut().unwrap().mount = 41;
+    let file = NamedFile {
+        number: 16,
+        name: Bytes(b"hosts".to_vec()),
+        directory: 15,
+        inode: Some(7),
+        ..record.named_files[14].clone()
+    };
+    record.named_files.push(file);
+    of_layers(record, 2).is_whole = true;
+    node(record).is_from_below = true;
+    move_to(record, 16);
+}
+
+/// Has it lead to this `file` of the overlay, as what is mapped through it.
+fn move_to(record: &mut Record, file: u32) {
+    let place = Place { mount: 10, file };
+    node(record).place = place.clone();
+    let number = record.mapped_files[0].object;
+    let object = record.objects.iter_mut().find(|at| at.number == number);
+    object.unwrap().contents = Contents::File(place);
+}
+
+#[test]
+fn a_file_stays_open_on_what_was_copied() {
+    assert_eq!(after(open_below), "fits");
+    let nobody = "file: open on a file below that nobody copied";
+    let cases: [Damage; 5] = [
+        |record| move_to(record, 15),
+        |record| of_layers(record, 2).upper = None,
+        |record| of_layers(record, 2).is_whole = false,
+        |record| of_layers(record, 2).lower.clear(),
+        |record| of_layers(record, 2).data_at = Some(Bytes(vec![b'/'])),
+    ];
+    for change in cases {
+        let damaged = after(|record| {
+            open_below(record);
+            change(record);
+        });
+        assert_eq!(damaged, nobody);
+    }
+    assert_eq!(after(|record| node(record).is_from_below = true), nobody);
+    let line = after(|record| {
+        let To::Line(line) = &mut record.files[0].to else {
+            unreachable!()
+        };
+        line.node.is_from_below = true;
+    });
+    assert_eq!(line, nobody);
+}
+
 /// Makes `count` user namespaces of the two, each in the last one.
 fn nest(record: &mut Record, count: u32) {
     let model = record.user_namespaces[0].clone();

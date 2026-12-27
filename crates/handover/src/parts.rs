@@ -145,7 +145,7 @@ sections! {
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
     82 TrackedConnections "tracked connections" version 1,
-    7 File "file" version 17,
+    7 File "file" version 18,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
