@@ -11,7 +11,7 @@ use cases::net::{
     SOCK_RAW,
 };
 use cases::netlink::{self, IFLA_PROMISCUITY};
-use cases::networks::{read_message, Got};
+use cases::networks::{eventually, read_message, Got};
 use cases::packet::{
     attach, bind_to, bound, frame, insn, SockaddrLl, ETH_P_ALL, JEQ_K, LD_H_ABS, PACKET_HOST,
     PACKET_OUTGOING, RET_K, SOL_PACKET, SO_DETACH_FILTER, SO_LOCK_FILTER,
@@ -185,8 +185,18 @@ fn filtered(_: &mut Rng) -> Look {
         let error = detach(&locked).err().and_then(|error| error.raw_os_error());
         expect(error, Some(EPERM), "to detach a locked filter");
         must(detach(&open), "SO_DETACH_FILTER");
-        send_frame(OTHER, b"whole");
-        while take(&open, "a frame without a filter").0 != frame(OTHER, b"whole") {}
+        // Everything on `lo` comes to it by then, which may leave no room for
+        // one frame.
+        let whole = frame(OTHER, b"whole");
+        let is_next = || {
+            let mut data = vec![0; whole.len() + 1];
+            let got = cases::net::recv(&open, &mut data, MSG_DONTWAIT);
+            got.is_ok_and(|length| data[..length] == whole)
+        };
+        eventually("a frame without a filter", || {
+            send_frame(OTHER, b"whole");
+            (0..1000).any(|_| is_next())
+        });
         has_nothing(&locked, "a socket with a locked filter");
     })
 }
