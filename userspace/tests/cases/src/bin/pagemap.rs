@@ -112,8 +112,9 @@ fn main() {
         const PR_SET_DUMPABLE: u64 = 4;
         must(call(Sys::prctl, [PR_SET_DUMPABLE, 1]), "prctl");
         let map = open();
-        // A fork may leave the pages of files to be mapped on a touch.
-        let _ = first.get(1);
+        // A fork may leave the pages of files to be mapped on a touch, and so
+        // does another kernel in all processes.
+        let _ = [&first, &second].map(|mapped| mapped.get(1));
         let entry = entries(&map, &first)[1];
         expect(
             entry & !SOFT_DIRTY,
