@@ -27,6 +27,8 @@
       "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] },
     { "destination": "/dev/shm", "type": "tmpfs", "source": "shm",
       "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=1m"] },
+    { "destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue",
+      "options": ["nosuid", "noexec", "nodev"] },
     { "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
       "options": ["rprivate", "nosuid", "noexec", "nodev", "relatime", "ro"] },
     { "destination": "/volume", "type": "bind", "source": "/disk/container/volume",
