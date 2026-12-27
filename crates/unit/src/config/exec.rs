@@ -296,6 +296,14 @@ pub enum Preserve {
 }
 
 impl Preserve {
+    pub(super) fn parse(value: &str) -> Result<Self, String> {
+        Ok(match value {
+            "restart" => Preserve::Restart,
+            _ if flag(value)? => Preserve::Yes,
+            _ => Preserve::No,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Preserve::No => "no",
@@ -999,11 +1007,7 @@ impl Exec {
             }
             "LogExtraFields" => return self.add_log_fields(value, scope),
             "RuntimeDirectoryPreserve" => {
-                self.runtime_preserve = match value {
-                    "restart" => Preserve::Restart,
-                    _ if flag(value)? => Preserve::Yes,
-                    _ => Preserve::No,
-                };
+                self.runtime_preserve = Preserve::parse(value)?;
             }
             "LoadCredential" | "SetCredential" | "ImportCredential" => {
                 return self.credential(key, value, scope);

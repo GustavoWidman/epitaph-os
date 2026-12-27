@@ -1,6 +1,6 @@
 //! `[Service]`: `systemd.service(5)` and the killing of `systemd.kill(5)`.
 
-use super::exec::{commands, Command, Exec};
+use super::exec::{commands, Command, Exec, Preserve};
 use super::{flag, number, span, timeout, EmergencyAction, Outcome, Scope};
 use crate::name::{Kind, Name};
 use crate::value::{self, ExitSet, Usec, INFINITY, MSEC, SEC, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
@@ -228,7 +228,7 @@ pub struct Service {
     /// Leave the sockets it is passed non-blocking.
     pub non_blocking: bool,
     pub fd_store_max: u32,
-    pub fd_store_preserve: bool,
+    pub fd_store_preserve: Preserve,
     pub bus_name: Option<String>,
     pub kill: Kill,
     pub exec: Exec,
@@ -267,7 +267,7 @@ impl Default for Service {
             sockets: Vec::new(),
             non_blocking: false,
             fd_store_max: 0,
-            fd_store_preserve: false,
+            fd_store_preserve: Preserve::Restart,
             bus_name: None,
             kill: Kill::default(),
             exec: Exec::default(),
@@ -318,10 +318,9 @@ impl Service {
                 self.kind_given = true;
             }
             "RemainAfterExit" => self.remain_after_exit = flag(value)?,
-            "GuessMainPID" | "ExitType" | "FileDescriptorStorePreserve" => {
-                if key == "FileDescriptorStorePreserve" {
-                    self.fd_store_preserve = value == "yes" || value::boolean(value) == Some(true);
-                } else if value::boolean(value) != Some(true) && value != "main" {
+            "FileDescriptorStorePreserve" => self.fd_store_preserve = Preserve::parse(value)?,
+            "GuessMainPID" | "ExitType" => {
+                if value::boolean(value) != Some(true) && value != "main" {
                     return Ok(Outcome::NotApplied);
                 }
             }

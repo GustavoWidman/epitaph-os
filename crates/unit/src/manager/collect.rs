@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{Action, Active, Manager, State, UnitId};
+use crate::config::exec::Preserve;
 use crate::config::Body;
 use crate::load::Files;
 use crate::name::Name;
@@ -58,7 +59,8 @@ impl<F: Files> Manager<F> {
         };
         let holds_descriptors = matches!(
             (&entry.unit.body, &entry.state),
-            (Body::Service(service), State::Service(_)) if service.fd_store_preserve
+            (Body::Service(service), State::Service(_))
+                if service.fd_store_preserve == Preserve::Yes
         );
         let has_job = entry.job.is_some() || entry.nop_job.is_some();
         // The kernel's table may have another mount there than the one that
