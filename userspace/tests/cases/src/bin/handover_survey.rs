@@ -317,6 +317,13 @@ fn look_at_autofs() {
 /// Whoever is alone in a mount namespace is told of what is in the way there.
 fn look_at_other_mounts() {
     const PLACE: &str = "/tmp/handover-own";
+    const SHOWN: [(u64, &str); 4] = [
+        (CLONE_NEWUSER, "user"),
+        (CLONE_NEWUTS, "uts"),
+        // Has a copy of all mounts so far.
+        (CLONE_NEWNS, "mnt"),
+        (CLONE_NEWNET, "net"),
+    ];
     let (here, there) = turns();
     let pid = sys::spawn(|| {
         must(fs::create_dir_all(PLACE), PLACE);
@@ -330,12 +337,17 @@ fn look_at_other_mounts() {
         let options = format!("fd={},minproto=5,maxproto=5,direct", sys::pipe_pair().1);
         must(mount_autofs(PLACE, &options), "an autofs");
         there.pass();
+        for (flags, kind) in SHOWN {
+            show(flags, kind, &format!("{PLACE}-{kind}"));
+            there.pass();
+        }
         0
     });
     let told = || {
         let mut all = lines(pid as u32);
         // Of the machine's own mounts another test may have some.
         all.retain(|line| line.starts_with(PLACE) || line.contains(" namespace is "));
+        all.sort();
         all
     };
     let own = |kind: &str| format!("{PLACE}, of type {kind}, is ");
@@ -345,14 +357,44 @@ fn look_at_other_mounts() {
         None,
         None,
         Some(own("autofs") + "an autofs of another mount namespace"),
+        None,
+        None,
+        // What is mounted in the one that is shown.
+        Some(own("autofs") + "an autofs of another mount namespace"),
+        Some(format!(
+            "{PLACE}-net, of type nsfs, is the file of a namespace that the next kernel cannot have"
+        )),
     ] {
         here.take();
         wanted.extend(more);
+        wanted.sort();
         assert_eq!(told(), wanted);
         here.give();
     }
     expect_success(pid, "in a mount namespace of its own");
     must(fs::remove_dir(PLACE), PLACE);
+    for (_, kind) in SHOWN {
+        let place = format!("{PLACE}-{kind}");
+        must(fs::remove_file(&place), &place);
+    }
+}
+
+/// Mounts on a file at `place` that of a namespace that nobody else keeps.
+fn show(flags: u64, kind: &str, place: &str) {
+    must(File::create(place), place);
+    let (here, there) = turns();
+    let pid = sys::spawn(|| {
+        must(unshare(flags), kind);
+        there.pass();
+        0
+    });
+    here.take();
+    must(
+        mount(&format!("/proc/{pid}/ns/{kind}"), place, "", MS_BIND),
+        place,
+    );
+    here.give();
+    expect_success(pid, "with a namespace to show");
 }
 
 /// The files of namespaces that nobody is in any more.
@@ -365,19 +407,15 @@ fn look_at_kept_namespaces() {
     };
     // What one that ends sends of the namespaces of these kinds that it made.
     let made = |flags: u64, kind: &str| {
-        let [one, other] = pair(SOCK_STREAM);
-        let pid = sys::spawn(|| {
+        sent_by(|| {
             must(unshare(flags), "new namespaces");
             if kind == "mnt" {
                 must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
                 let options = format!("fd={},minproto=5,maxproto=5,direct", sys::pipe_pair().1);
                 must(mount_autofs(PLACE, &options), "an autofs");
             }
-            send_files(&one, b".", &[&of_own(kind)]);
-            0
-        });
-        expect_success(pid, "with new namespaces");
-        receive_files(&other, &mut [0], 24, 0).2.remove(0)
+            of_own(kind)
+        })
     };
     let own = std::process::id();
     let before = lines(own);
@@ -405,12 +443,23 @@ fn look_at_kept_namespaces() {
         "{PLACE}, of type autofs, is an autofs of another mount namespace"
     )];
     assert_eq!(told(&mounts), in_the_way);
-    let [one, _other] = pair(SOCK_STREAM);
+    let [one, other] = pair(SOCK_STREAM);
     send_files(&one, b".", &[&mounts]);
     drop(mounts);
     assert_eq!(told(&one), in_the_way, "one on its way");
-    drop(one);
+    drop((one, other));
     must(fs::remove_dir(PLACE), PLACE);
+}
+
+/// The file that `make` has in a process that ends.
+fn sent_by(make: impl FnOnce() -> OwnedFd) -> OwnedFd {
+    let [one, other] = pair(SOCK_STREAM);
+    let pid = sys::spawn(|| {
+        send_files(&one, b".", &[&make()]);
+        0
+    });
+    expect_success(pid, "that passes a file on");
+    receive_files(&other, &mut [0], 24, 0).2.remove(0)
 }
 
 /// A mount in the directory of a process.

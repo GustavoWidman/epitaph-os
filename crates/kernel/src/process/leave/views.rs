@@ -12,7 +12,10 @@ use vfs::{MountNs, OpenFile};
 
 use super::{shared::Shared, UserNamespaces};
 use crate::{
-    fs::{nsfs::NsFile, places::Places},
+    fs::{
+        nsfs::{self, NsFile},
+        places::Places,
+    },
     kexec::{
         memory::{list_of, push},
         programs::refused,
@@ -29,23 +32,47 @@ pub struct Views {
     names: Shared<UtsNs>,
     /// The same, the oldest first. Their numbers come after those of the names.
     mounts: Vec<Arc<MountNs>>,
+    /// Those whose files are open or mounted.
+    kept: Vec<Namespace>,
 }
 
 impl Views {
-    /// Those of `threads`, and the ones that `files` lead to.
+    /// Those of `threads`, and the ones whose files are among `files` or
+    /// mounted, in the namespace `first` or in one of these.
     pub fn of<'a>(
         threads: impl Iterator<Item = &'a Thread>,
         files: &Shared<OpenFile>,
+        first: &MountNs,
     ) -> Result<Self, Errno> {
         let all = Shared::of(threads.filter_map(Thread::live_namespaces))?;
-        let of_files = || {
-            files
-                .list()
-                .iter()
-                .filter_map(|file| file.ops_as::<NsFile>())
-        };
+        let mut kept = Vec::new();
+        let mut of_files = files.list().iter().filter_map(|file| kept_by(file));
+        of_files.try_for_each(|own| push(&mut kept, own))?;
+        mounted_in(first, &mut kept)?;
+        let mounts = all.list().iter().map(|own| own.mounts.clone());
+        let mounts = Shared::of(
+            mounts
+                .chain(kept.iter().filter_map(of_mounts))
+                .filter(is_later),
+        )?;
+        let mut mounts = mounts.into_all();
+        sort_by_key(&mut mounts, |mounts| mounts.serial());
+        // One shows only the files of younger ones, which come later here.
+        let mut next = 0;
+        while let Some(own) = mounts.get(next).cloned() {
+            next += 1;
+            let known = kept.len();
+            mounted_in(&own, &mut kept)?;
+            for more in kept[known..].iter().filter_map(of_mounts) {
+                let at = mounts.binary_search_by_key(&more.serial(), |mounts| mounts.serial());
+                if let Err(at) = at {
+                    mounts.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                    mounts.insert(at, more);
+                }
+            }
+        }
         let names = || {
-            let kept = of_files().filter_map(|file| match file.namespace() {
+            let kept = kept.iter().filter_map(|own| match own {
                 Namespace::Uts(uts) => Some(uts.clone()),
                 _ => None,
             });
@@ -53,19 +80,12 @@ impl Views {
         };
         let first_names = names().find(|uts| uts.origin.is_initial());
         let names = Shared::of(names().filter(|uts| !uts.origin.is_initial()))?;
-        let kept = of_files().filter_map(|file| match file.namespace() {
-            Namespace::Mount(mounts) => Some(mounts.clone()),
-            _ => None,
-        });
-        let mounts = all.list().iter().map(|own| own.mounts.clone()).chain(kept);
-        let mounts = Shared::of(mounts.filter(|mounts| !mounts.is_initial()))?;
-        let mut mounts = mounts.into_all();
-        sort_by_key(&mut mounts, |mounts| mounts.serial());
         Ok(Self {
             all,
             first_names,
             names,
             mounts,
+            kept,
         })
     }
 
@@ -125,6 +145,10 @@ impl Views {
         &self,
         users: &mut UserNamespaces,
     ) -> Result<(Vec<parts::Namespace>, Vec<View>), Errno> {
+        // A mount has only the inode of the one that it shows the file of.
+        for own in &self.kept {
+            self.number_in_file(own, users)?;
+        }
         let mut namespaces = list_of(self.names.len() + self.mounts.len())?;
         for (number, uts) in self.names.all() {
             let origin = &uts.origin;
@@ -170,4 +194,36 @@ impl Views {
         }
         Ok((namespaces, views))
     }
+}
+
+/// The namespace whose file this is.
+fn kept_by(file: &OpenFile) -> Option<Namespace> {
+    // That of one that `O_PATH` opened is only at its place.
+    match file.ops_as::<NsFile>() {
+        Some(own) => Some(own.namespace().clone()),
+        None => nsfs::at(file.path()?).cloned(),
+    }
+}
+
+/// Adds those whose files are mounted in `mounts`.
+fn mounted_in(mounts: &MountNs, all: &mut Vec<Namespace>) -> Result<(), Errno> {
+    let mut done = Ok(());
+    mounts.visit_roots(|root| {
+        if let (Some(own), Ok(())) = (nsfs::at(root), done) {
+            done = push(all, own.clone());
+        }
+    });
+    done
+}
+
+fn of_mounts(own: &Namespace) -> Option<Arc<MountNs>> {
+    match own {
+        Namespace::Mount(mounts) => Some(mounts.clone()),
+        _ => None,
+    }
+}
+
+/// Whether the machine did not start with it.
+fn is_later(mounts: &Arc<MountNs>) -> bool {
+    !mounts.is_initial()
 }

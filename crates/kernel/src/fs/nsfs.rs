@@ -2,6 +2,7 @@
 //! is open or mounted somewhere.
 
 use alloc::{format, sync::Arc, vec::Vec};
+use core::any::Any;
 
 use abi::{Errno, OpenFlags};
 use spin::Once;
@@ -102,6 +103,22 @@ pub fn mount_id() -> Option<u64> {
     ROOT.get().map(Path::mount_id)
 }
 
+/// The namespace whose file is at `path`, if one is.
+pub fn at(path: &Path) -> Option<&Namespace> {
+    let inode: &dyn Any = &**path.inode();
+    inode.downcast_ref::<NsInode>().map(|inode| &inode.0)
+}
+
+/// The filesystem of all these files, for mounts of an earlier kernel.
+pub fn filesystem() -> Arc<dyn FileSystem> {
+    Arc::new(NsFs)
+}
+
+/// What a mount of the file of `namespace` shows.
+pub fn inode(namespace: Namespace) -> Arc<dyn Inode> {
+    Arc::new(NsInode(namespace))
+}
+
 /// Gives that mount the `id` that it had under the last kernel.
 pub fn go_on_as(id: u64) {
     ROOT.call_once(|| Vfs::detached_as(id, Arc::new(NsFs)));
@@ -134,15 +151,17 @@ pub fn install(namespace: Namespace) -> Result<u64> {
     Ok(process::install(file, true)? as u64)
 }
 
-/// A file of `namespace` that `opener` opened with `flags` under the last
-/// kernel.
+/// The file of `namespace` that `opener` opened with `flags` under the last
+/// kernel, at `path` if a mount shows it there.
 pub fn arrived(
     namespace: Namespace,
+    path: Option<Path>,
     opener: Option<Arc<Cred>>,
     flags: OpenFlags,
 ) -> Result<Arc<OpenFile>> {
     let ops = Arc::new(NsFile(namespace.clone()));
-    OpenFile::arrived(file(namespace), ops, opener, flags)
+    let path = path.unwrap_or_else(|| file(namespace));
+    OpenFile::arrived(path, ops, opener, flags)
 }
 
 /// The thread or process that `from` calls `number`, by the number that

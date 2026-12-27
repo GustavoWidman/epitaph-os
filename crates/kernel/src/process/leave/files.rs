@@ -24,7 +24,7 @@ use crate::{
     exec::HOST_PERSONALITY,
     fs::{
         autofs,
-        nsfs::NsFile,
+        nsfs::{self, NsFile},
         places::Places,
         written::{self, OfGroup, Written},
     },
@@ -378,7 +378,10 @@ impl Numbers<'_> {
                 kind: own.namespace().flag(),
                 namespace: self.views.number_in_file(own.namespace(), users)?,
                 opener: self.opener(file)?,
-                place: None,
+                place: match file.path() {
+                    Some(path) if nsfs::mount_id() != Some(path.mount_id()) => Some(place(places)?),
+                    _ => None,
+                },
             })
         } else if file.path().is_some() {
             let node = self.node(file, place(places)?)?;

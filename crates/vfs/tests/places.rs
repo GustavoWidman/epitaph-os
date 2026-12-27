@@ -15,7 +15,7 @@ use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
 use vfs::notify::Identity;
-use vfs::places::{Arrived, Files, Gone, Known, Leaving};
+use vfs::places::{Arrived, Files, Gone, Known, Leaving, Trees};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
     Access, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
@@ -29,6 +29,8 @@ const BOTTOM: u32 = 99;
 const INTERNAL: u32 = 50;
 /// That of one whose files the kernel makes itself.
 const MADE: u32 = 60;
+/// That of the one with the files of namespaces.
+const NAMESPACES: u32 = 61;
 
 /// What the kernel makes itself: the directories `on` and `on/42`, which is of
 /// a process, and files in each of them.
@@ -55,6 +57,45 @@ impl Making {
 
     fn remove(&self, path: &'static str) {
         self.without.lock().unwrap().push(path);
+    }
+}
+
+/// Has the files of namespaces.
+struct OfNamespaces;
+
+struct OfNamespace {
+    inode: u64,
+    /// The one of mounts, if it is one.
+    mounts: Option<Arc<MountNs>>,
+}
+
+impl FileSystem for OfNamespaces {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(OfNamespace {
+            inode: 1,
+            mounts: None,
+        })
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, NAMESPACES)
+    }
+    fn name(&self) -> &'static str {
+        "nsfs"
+    }
+}
+
+impl Inode for OfNamespace {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(self.inode, FileType::Regular, 0o444)
+    }
+    fn setattr(&self, _: &SetAttr) -> vfs::Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn pins_mounts(&self) -> Option<&Arc<MountNs>> {
+        self.mounts.as_ref()
     }
 }
 
@@ -233,7 +274,7 @@ impl Kernel {
                 NOTHING => BOTTOM,
                 _ => filesystem.dev().minor,
             };
-            let is_made = [BOTTOM, MADE].contains(&number);
+            let is_made = [BOTTOM, MADE, NAMESPACES].contains(&number);
             match is_internal == (number == INTERNAL) {
                 true => Ok(Known {
                     number,
@@ -416,6 +457,7 @@ impl Files for Next {
         match number {
             BOTTOM => Some(vfs::nothing()),
             MADE => Some(Arc::new(Mounted(self.made.clone()))),
+            NAMESPACES => Some(Arc::new(OfNamespaces)),
             _ => self.find(number).map(|at| at.filesystem().clone() as _),
         }
     }
@@ -426,6 +468,13 @@ impl Files for Next {
 
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>> {
         self.find(filesystem)?.inode(inode)
+    }
+
+    /// Those of mounts have the numbers from 1 and the inodes from 1001 on.
+    fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {
+        let number = inode.checked_sub(1000).filter(|number| *number < 1000);
+        let mounts = number.and_then(|number| trees.with_number(number as u32).cloned());
+        Some(Arc::new(OfNamespace { inode, mounts }))
     }
 }
 
@@ -455,7 +504,8 @@ impl Keeper for Empty {
 /// A record of the filesystems whose files the kernel makes itself.
 fn empty() -> Record {
     let mut record = empty_record();
-    for (number, kind) in [(MADE, "made"), (BOTTOM, NOTHING)] {
+    let made = [(MADE, "made"), (NAMESPACES, "nsfs"), (BOTTOM, NOTHING)];
+    for (number, kind) in made {
         record.kernel_filesystems.push(KernelFilesystem {
             number,
             kind: Bytes(kind.into()),
@@ -763,6 +813,73 @@ fn mounts_hear_of_the_same_changes() {
     next.set("/e", Propagation::Shared);
     let new = next.at("/e").peer_groups(&next.world.mounts.root());
     assert!(new.shared.is_some() && !before.contains(&new.shared));
+}
+
+/// Shows the file of a namespace at `path` in `mounts`.
+fn show(vfs: &Vfs, mounts: &MountNs, path: &[u8], inode: u64, of: Option<&Arc<MountNs>>) {
+    let own = OfNamespace {
+        inode,
+        mounts: of.cloned(),
+    };
+    let name = format!("ns:[{inode}]");
+    let internal = Vfs::detached(Arc::new(OfNamespaces));
+    let file = internal.standing_alone(name.as_bytes(), Arc::new(own));
+    let at = within(vfs, mounts, path);
+    mounts.bind(&file, &at, false).unwrap();
+}
+
+/// What is at `path` in `mounts`.
+fn within(vfs: &Vfs, mounts: &MountNs, path: &[u8]) -> Path {
+    let fs = FsContext::new(mounts.root());
+    let caller = Caller {
+        fs: &fs,
+        files: &vfs::FdTable::new(vfs::DEFAULT_NOFILE),
+        cred: &Arc::new(vfs::Cred::root()),
+    };
+    let found = vfs.lookup(&caller, abi::AT_FDCWD, path, abi::AtFlags::empty());
+    found.unwrap()
+}
+
+/// A mount keeps the namespace whose file it shows, also one of mounts that is
+/// made after the one that the mount is in, and that may show the next.
+#[test]
+fn a_mount_shows_the_file_of_a_namespace() {
+    let mut kernel = a_few_mounts();
+    for path in ["/one", "/two"] {
+        kernel.open(path);
+    }
+    let second = kernel.copy(&UserNs::INITIAL, 1001);
+    let third = kernel.copy(&lesser(), 1002);
+    let vfs = &kernel.world.vfs;
+    show(vfs, &kernel.world.mounts, b"/one", 1001, Some(&second));
+    show(vfs, &kernel.world.mounts, b"/two", 5, None);
+    show(vfs, &second, b"/one", 1002, Some(&third));
+    let shown = kernel.at("/two");
+    let (next, paths) = kernel.next(&[&shown]);
+    assert_eq!(paths[0].metadata().ino, 5);
+    assert_eq!(
+        Had::of(&paths[0], &next.at("/")),
+        Had::of(&shown, &kernel.at("/"))
+    );
+    assert_eq!(next.mounts(), kernel.mounts());
+    let trees =
+        |kernel: &Kernel| -> Vec<_> { kernel.others.iter().map(|own| seen_in(own)).collect() };
+    assert_eq!(trees(&next), trees(&kernel));
+    let vfs = &next.world.vfs;
+    let kept = |mounts: &MountNs| within(vfs, mounts, b"/one").inode().pins_mounts().cloned();
+    let found = kept(&next.world.mounts).unwrap();
+    assert!(Arc::ptr_eq(&found, &next.others[0]));
+    let last = kept(&found).unwrap();
+    assert!(Arc::ptr_eq(&last, &next.others[1]));
+    // They are only kept there, and end with the mount.
+    let ends = Arc::downgrade(&last);
+    let mut next = next;
+    next.others.clear();
+    drop((found, last, paths));
+    assert!(ends.upgrade().is_some());
+    let at = next.at("/one");
+    next.world.mounts.unmount(at, false).unwrap();
+    assert!(ends.upgrade().is_none());
 }
 
 /// Each namespace has its tree again, and hears of the changes in others that it
@@ -1140,6 +1257,9 @@ fn a_filesystem_is_the_one_that_is_mounted() {
         fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
             None
         }
+        fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
+            None
+        }
     }
     let kernel = a_few_mounts();
     let path = kernel.open("/c/d/named");
@@ -1184,6 +1304,9 @@ fn a_place_has_the_file_that_it_had() {
             None
         }
         fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
+            None
+        }
+        fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
             None
         }
     }

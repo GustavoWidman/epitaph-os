@@ -248,17 +248,16 @@ impl MountNs {
         ns
     }
 
-    /// The first namespace as an earlier kernel left it, whose `tree` has each
-    /// mount after the one it is on.
-    pub(crate) fn arrived(tree: &[Arc<Mount>]) -> Result<Arc<MountNs>> {
-        let ns = MountNs::new(&Arc::default(), INITIAL_INODE, UserNs::INITIAL, None);
-        ns.settle_again(tree)?;
-        Ok(ns)
+    /// The first namespace as an earlier kernel left it, for
+    /// [`MountNs::settle_again`] to give it its tree.
+    pub(crate) fn arrived() -> Arc<MountNs> {
+        MountNs::new(&Arc::default(), INITIAL_INODE, UserNs::INITIAL, None)
     }
 
-    /// Gives the namespace the `tree` that it had under an earlier kernel, which
-    /// is no change to anybody who saw it there.
-    fn settle_again(self: &Arc<Self>, tree: &[Arc<Mount>]) -> Result<()> {
+    /// Gives the namespace the `tree` that it had under an earlier kernel, each
+    /// mount after the one it is on. That is no change to anybody who saw it
+    /// there.
+    pub(crate) fn settle_again(self: &Arc<Self>, tree: &[Arc<Mount>]) -> Result<()> {
         self.settle(tree, &mut Stock::default())?;
         self.changes.store(0, Ordering::Relaxed);
         Ok(())
@@ -266,17 +265,9 @@ impl MountNs {
 
     /// The same of one that was made after this one and all that came back so
     /// far. It counts for the user `maker` of `owner`, whatever the limits are.
-    pub(crate) fn next_arrived(
-        &self,
-        inode: u64,
-        owner: UserNs,
-        maker: u32,
-        tree: &[Arc<Mount>],
-    ) -> Result<Arc<MountNs>> {
+    pub(crate) fn next_arrived(&self, inode: u64, owner: UserNs, maker: u32) -> Arc<MountNs> {
         let counted = owner.count_on(NsKind::Mount, maker).named(inode);
-        let ns = MountNs::new(&self.family, inode, owner, Some(counted));
-        ns.settle_again(tree)?;
-        Ok(ns)
+        MountNs::new(&self.family, inode, owner, Some(counted))
     }
 
     /// The mount that has no other below it.
