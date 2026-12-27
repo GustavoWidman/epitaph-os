@@ -163,6 +163,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "crowd_beside_server" => crowd(disk, true),
         "streamed" => streamed(disk),
         "beside_idle" => beside_idle(disk),
+        "crowded_files" => crowded_files(disk),
         "crowded_group" => crowded_group(disk),
         "killed" => killed(disk),
         "low" => low(disk),
@@ -1309,6 +1310,83 @@ fn streamed(disk: &str) {
     check("whether the other one ended", has_ended(holder), false);
     is_over.store(1, Ordering::SeqCst);
     check("the other one", sys::wait(holder), 0);
+    let _ = fs::remove_file(FILE);
+    area.off();
+}
+
+/// Programs read more of a mapped file, over and over, than has room beside one
+/// that fills swap and takes memory until files have little more than an eighth
+/// of it. From then on that one stands still for eight seconds. The pages of the
+/// file that go come right back, which is slow at worst, so nobody has to end.
+fn crowded_files(disk: &str) {
+    const FILE: &str = "/crowded-files";
+    const LONG: Duration = Duration::from_secs(8);
+    const READERS: usize = 4;
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(1, memory::MAP_SHARED);
+    // SAFETY: the page is there until the case ends, and only used as this.
+    let [is_held, is_over, rounds] = unsafe { &*shared.at.cast::<[AtomicU32; 3]>() };
+    let left = memory() as usize / 64 * 9;
+    let pages = pages_of((left / 4 * 5) as u64);
+    let mut file = File::create(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    for page in 0..pages {
+        file.write_all(&[(page % 251) as u8; PAGE])
+            .unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    }
+    let file = File::open(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    call(Sys::sync, [0; 6]).unwrap_or_else(|errno| fail(format!("sync: {errno}")));
+
+    let readers = [(); READERS].map(|()| {
+        sys::spawn(|| {
+            end_with_parent();
+            unlock();
+            let at = mapped(pages * PAGE, 1, 1, Some(&file));
+            while is_over.load(Ordering::SeqCst) == 0 {
+                for page in 0..pages {
+                    // SAFETY: the file is mapped there, and nobody shortens it.
+                    let got = unsafe { ((at + page * PAGE) as *const u8).read_volatile() };
+                    let wanted = (page % 251) as u8;
+                    check("a page of the file", (page, got), (page, wanted));
+                }
+                rounds.fetch_add(1, Ordering::SeqCst);
+            }
+            0
+        })
+    });
+    let holder = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        while meminfo("SwapFree") > meminfo("SwapTotal") / 128
+            || meminfo("Cached") as usize * 1024 > left
+        {
+            let more = private(32);
+            fill(&more, 0..32, 9);
+            std::mem::forget(more);
+            if meminfo("SwapFree") <= meminfo("SwapTotal") / 128 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        is_held.store(1, Ordering::SeqCst);
+        std::thread::sleep(LONG);
+        0
+    });
+    while is_held.load(Ordering::SeqCst) == 0 && !has_ended(holder) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = rounds.load(Ordering::SeqCst);
+    let held = sys::wait(holder);
+    eprintln!(
+        "read {} times, {} kB of files, {} kB of swap free",
+        rounds.load(Ordering::SeqCst) - before,
+        meminfo("Cached"),
+        meminfo("SwapFree"),
+    );
+    check("the one that stands still", held, 0);
+    is_over.store(1, Ordering::SeqCst);
+    for reader in readers {
+        check("a reader", sys::wait(reader), 0);
+    }
     let _ = fs::remove_file(FILE);
     area.off();
 }
