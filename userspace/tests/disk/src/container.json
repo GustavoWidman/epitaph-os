@@ -1,0 +1,63 @@
+{
+  "ociVersion": "1.2.0",
+  "process": {
+    "user": { "uid": 0, "gid": 0, "umask": 18, "additionalGids": [0, 10] },
+    "args": ["serve"],
+    "env": ["PATH=/bin", "container=oci"],
+    "cwd": "/data",
+    "capabilities": {
+      "bounding": ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_SETGID", "CAP_SETUID"],
+      "effective": ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_SETGID", "CAP_SETUID"],
+      "permitted": ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_SETGID", "CAP_SETUID"]
+    },
+    "rlimits": [{ "type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024 }],
+    "noNewPrivileges": true,
+    "oomScoreAdj": 100
+  },
+  "root": { "path": "/disk/container/merged" },
+  "hostname": "box",
+  "mounts": [
+    { "destination": "/proc", "type": "proc", "source": "proc",
+      "options": ["nosuid", "noexec", "nodev"] },
+    { "destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+      "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] },
+    { "destination": "/sys", "type": "bind", "source": "/sys",
+      "options": ["rprivate", "nosuid", "noexec", "nodev", "ro", "rbind"] },
+    { "destination": "/dev/pts", "type": "devpts", "source": "devpts",
+      "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"] },
+    { "destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+      "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=1m"] },
+    { "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+      "options": ["rprivate", "nosuid", "noexec", "nodev", "relatime", "ro"] },
+    { "destination": "/volume", "type": "bind", "source": "/disk/container/volume",
+      "options": ["rbind", "rprivate", "rw"] }
+  ],
+  "hooks": {
+    "poststart": [{ "path": "/disk/container/hook", "args": ["hook", "started"] }],
+    "poststop": [{ "path": "/disk/container/hook", "args": ["hook", "stopped"] }]
+  },
+  "linux": {
+    "uidMappings": [{ "containerID": 0, "hostID": 100000, "size": 65536 }],
+    "gidMappings": [{ "containerID": 0, "hostID": 200000, "size": 65536 }],
+    "cgroupsPath": "/box",
+    "resources": {
+      "devices": [{ "allow": false, "access": "rwm" }],
+      "memory": { "limit": 67108864 },
+      "cpu": { "shares": 512, "quota": 50000, "period": 100000 },
+      "pids": { "limit": 100 }
+    },
+    "namespaces": [
+      { "type": "pid" }, { "type": "ipc" }, { "type": "uts" },
+      { "type": "mount" }, { "type": "cgroup" }, { "type": "user" }
+    ],
+    "seccomp": {
+      "defaultAction": "SCMP_ACT_ALLOW",
+      "syscalls": [
+        { "names": ["sethostname", "setdomainname", "keyctl"],
+          "action": "SCMP_ACT_ERRNO", "errnoRet": 38 }
+      ]
+    },
+    "maskedPaths": ["/proc/kcore", "/proc/keys", "/proc/acpi", "/sys/firmware"],
+    "readonlyPaths": ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
+  }
+}

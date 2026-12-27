@@ -110,6 +110,9 @@
         diskTools = storePaths (p: [ p.util-linux p.e2fsprogs p.procps p.cryptsetup p.lvm2.bin ]);
         # What a packet filter is set up with, likewise, for that disk.
         filterTools = storePaths (p: [ p.nftables p.iptables p.ipset ]);
+        # What runs a container, likewise, for `kexec::container`, whose disk
+        # alone holds it.
+        containerTools = storePaths (p: [ p.crun ]);
         # What the store image's disk holds, likewise: nix, what its tests
         # build with, programs that isolate others with namespaces, and a
         # tunnel and what measures it.
@@ -299,6 +302,8 @@
           export EPITAPH_DISK_AARCH64="${diskTools "aarch64-linux"}"
           export EPITAPH_FILTERS_X86_64="${filterTools "x86_64-linux"}"
           export EPITAPH_FILTERS_AARCH64="${filterTools "aarch64-linux"}"
+          export EPITAPH_CONTAINERS_X86_64="${containerTools "x86_64-linux"}"
+          export EPITAPH_CONTAINERS_AARCH64="${containerTools "aarch64-linux"}"
           export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"

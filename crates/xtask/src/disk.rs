@@ -217,7 +217,9 @@ impl RootFs {
 
 /// Builds the disk of `target`: `runner` is its `/init`, each `(name, file)`
 /// of `tests` is at `/tests/<name>`, each of `programs` likewise at
-/// `/libexec/<name>`, and `store` is under `/nix/store`.
+/// `/libexec/<name>`, and `store` is under `/nix/store`. With `containers`, it
+/// has what runs a container as well.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_disk(
     target: Target,
     root: RootFs,
@@ -226,6 +228,7 @@ pub(crate) fn build_disk(
     tests: &[TestFile],
     programs: &[(String, PathBuf)],
     store: &Store,
+    containers: bool,
 ) -> Result<PathBuf, String> {
     let image = root.image_path(target);
     let mut tree = test_root(target, "disk", deadline, runner, tests, store)?;
@@ -234,6 +237,10 @@ pub(crate) fn build_disk(
     crate::initramfs::add_store(&mut tree, &tools, "nix/profile/disk")?;
     let filters = crate::nix_store::fetch(target.filters_env())?;
     crate::initramfs::add_store(&mut tree, &filters, "nix/profile/filter")?;
+    if containers {
+        let tools = crate::nix_store::fetch(target.containers_env())?;
+        crate::initramfs::add_store(&mut tree, &tools, "nix/profile/container")?;
+    }
     add_fixtures(&mut tree);
     tree.insert(
         format!("fixtures/{CLOSURE_ARCHIVE}"),

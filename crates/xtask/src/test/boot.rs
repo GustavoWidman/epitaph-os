@@ -14,13 +14,14 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, Kernels, PROXY_BENCH,
 };
 use super::catalog::{
-    nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST, DAMAGE_TEST,
-    DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST,
-    GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST,
-    MOUNTS_TEST, NAMESPACES_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST,
-    PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST,
-    SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
-    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
+    CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
+    FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
+    MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORK_TEST, NO_SCREEN,
+    OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
+    SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
+    VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
@@ -267,6 +268,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (CONFINED_TEST, run_confined),
         (NAMESPACES_TEST, run_namespaces),
         (OVERLAYS_TEST, run_overlays),
+        (CONTAINER_TEST, run_container),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -537,6 +539,14 @@ fn run_namespaces(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String
 fn run_overlays(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: overlays went on under 6 kernels";
     let options = "init=/libexec/overlays_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has a container go on with its image on the disk.
+fn run_container(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: a container went on under 6 kernels";
+    let options = "init=/libexec/container_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }

@@ -213,6 +213,7 @@ jobs:
               boot::kexec --skip kexec::network --skip kexec::opened
               --skip kexec::far_end --skip kexec::filter --skip kexec::confined
               --skip kexec::namespaces --skip kexec::overlays --skip kexec::pids
+              --skip kexec::container
             key: "-kexec"
           - arch: aarch64
             root: disk
@@ -221,7 +222,7 @@ jobs:
             suffix: " (kexec, network)"
             filters: >-
               kexec::network kexec::opened kexec::far_end kexec::filter kexec::confined
-              kexec::namespaces kexec::overlays kexec::pids
+              kexec::namespaces kexec::overlays kexec::pids kexec::container
             key: "-kexec-network"
           - arch: aarch64
             root: disk
