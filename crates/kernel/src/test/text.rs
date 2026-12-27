@@ -72,6 +72,7 @@ fn arrived(user: &Cred, reading: Reading) -> Text {
             opener: 1,
             rights: 0,
             is_writer: false,
+            created: false,
             is_unheard: false,
             is_from_below: false,
             errors: [0; 2],
