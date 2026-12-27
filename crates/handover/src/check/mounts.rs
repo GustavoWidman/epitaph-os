@@ -6,6 +6,7 @@ use core::iter;
 use super::{
     each, find, list_of,
     namespaces::{self, ByInode, Of},
+    overlay::is_overlay,
     rising, Checked,
 };
 use crate::{
@@ -45,7 +46,8 @@ pub fn check(record: &Record) -> Result<(), Error> {
     }
     rising(&record.mounted_filesystems, |at| at.number)?;
     each(&record.mounted_filesystems, |at| {
-        let has = is_disk_or_memory(record, at.filesystem) || is_made(record, at.filesystem);
+        let is_made = find(&record.kernel_filesystems, |own| own.number, at.filesystem);
+        let has = is_made.is_some() || is_disk_or_memory(record, at.filesystem);
         has.then_some(()).ok_or(NO_FILESYSTEM)?;
         namespaces::exists(record, at.owner)
     })?;
@@ -85,16 +87,24 @@ fn is_disk_or_memory(record: &Record, number: u32) -> bool {
 /// numbers.
 pub fn keeps_numbers(record: &Record, number: u32) -> bool {
     let made = find(&record.kernel_filesystems, |at| at.number, number);
-    made.is_some_and(|at| at.kind.0 == CONTROL_GROUPS) || is_disk_or_memory(record, number)
+    made.is_some_and(|at| at.kind.0 == CONTROL_GROUPS || is_overlay(at))
+        || is_disk_or_memory(record, number)
 }
 
-/// Whether the kernel makes the files of the filesystem itself.
+/// Whether the kernel makes the files of the filesystem itself. Those of an
+/// overlay are in its layers.
 fn is_made(record: &Record, number: u32) -> bool {
-    find(&record.kernel_filesystems, |at| at.number, number).is_some()
+    let made = find(&record.kernel_filesystems, |at| at.number, number);
+    made.is_some_and(|at| !is_overlay(at))
 }
 
 fn mounted(record: &Record, number: u32) -> Result<&MountedFilesystem, &'static str> {
     find(&record.mounted_filesystems, |at| at.number, number).ok_or(NO_FILESYSTEM)
+}
+
+/// The filesystem that `number`, one of the mounted ones, is.
+pub fn filesystem_of(record: &Record, number: u32) -> Result<u32, &'static str> {
+    Ok(mounted(record, number)?.filesystem)
 }
 
 fn named(record: &Record, number: u32) -> Result<&NamedFile, &'static str> {
@@ -184,6 +194,9 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     }
     if let Some(tree) = mount.tree {
         namespaces::is_of_kind(record, tree, |kind| *kind == Kind::Mounts)?;
+    }
+    if mount.is_internal && (mount.tree.is_some() || mount.place.is_some()) {
+        return Err("an internal mount in a tree");
     }
     let Some(place) = &mount.place else {
         return Ok(());

@@ -10,12 +10,13 @@ use crate::{
         Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Key,
         Keyrings, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
         MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile,
-        Namespace, Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object, Owner,
-        PacketFilter, PacketSocket, Payers, Pipe, Places, Process, ProcessTimer, PseudoTerminal,
-        RawSocket, Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting,
-        SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
-        TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
-        UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
+        Namespace, Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object,
+        Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, Process,
+        ProcessTimer, PseudoTerminal, RawSocket, Requests, Route, RouteRule, Routing, Run, Runs,
+        SentDatagram, Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
+        Thread, TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket,
+        UnixSocket, Unread, UserNamespace, VariableFile, View, Waiting, Watches, X86Registers,
+        READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -111,6 +112,9 @@ pub struct Record {
     pub variable_files: Vec<VariableFile>,
     pub group_openings: Vec<GroupOpening>,
     pub devpts: Vec<Devpts>,
+    pub overlays: Vec<Overlay>,
+    /// By their filesystems, and then by their numbers.
+    pub overlay_files: Vec<OverlayFiles>,
     pub processes: Vec<Process>,
     pub call_filters: Vec<CallFilter>,
     pub limits: Vec<CallLimits>,
@@ -233,6 +237,8 @@ impl Record {
             variable_files: Vec::new(),
             group_openings: Vec::new(),
             devpts: Vec::new(),
+            overlays: Vec::new(),
+            overlay_files: Vec::new(),
             processes: Vec::new(),
             call_filters: Vec::new(),
             limits: Vec::new(),
@@ -346,6 +352,8 @@ impl Record {
         all(taker, &self.variable_files)?;
         all(taker, &self.group_openings)?;
         all(taker, &self.devpts)?;
+        all(taker, &self.overlays)?;
+        all(taker, &self.overlay_files)?;
         all(taker, &self.processes)?;
         all(taker, &self.call_filters)?;
         all(taker, &self.limits)?;
@@ -555,6 +563,8 @@ pub(crate) struct Parts {
     variable_files: Vec<VariableFile>,
     group_openings: Vec<GroupOpening>,
     devpts: Vec<Devpts>,
+    overlays: Vec<Overlay>,
+    overlay_files: Vec<OverlayFiles>,
     processes: Vec<Process>,
     call_filters: Vec<CallFilter>,
     limits: Vec<CallLimits>,
@@ -652,6 +662,8 @@ impl Parts {
             VariableFile::KIND => push(&mut self.variable_files, found),
             GroupOpening::KIND => push(&mut self.group_openings, found),
             Devpts::KIND => push(&mut self.devpts, found),
+            Overlay::KIND => push(&mut self.overlays, found),
+            OverlayFiles::KIND => push(&mut self.overlay_files, found),
             Process::KIND => push(&mut self.processes, found),
             CallFilter::KIND => push(&mut self.call_filters, found),
             CallLimits::KIND => push(&mut self.limits, found),
@@ -768,6 +780,8 @@ impl Parts {
             variable_files: self.variable_files,
             group_openings: self.group_openings,
             devpts: self.devpts,
+            overlays: self.overlays,
+            overlay_files: self.overlay_files,
             processes: self.processes,
             call_filters: self.call_filters,
             limits: self.limits,

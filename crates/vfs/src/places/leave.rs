@@ -194,8 +194,7 @@ impl<'a> Leaving<'a> {
             slots: _,
             fs,
             root,
-            // Nobody puts one like that into a tree.
-            internal: _,
+            internal,
             usage,
             kept_flags,
             locked,
@@ -232,6 +231,7 @@ impl<'a> Leaving<'a> {
             root,
             place,
             tree,
+            is_internal: *internal,
             flags: usage.flags().0,
             kept_flags: kept_flags.load(Ordering::Relaxed),
             is_locked: locked.load(Ordering::Relaxed),
