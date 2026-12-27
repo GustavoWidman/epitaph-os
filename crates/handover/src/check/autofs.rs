@@ -153,8 +153,8 @@ fn check_once(record: &Record) -> Result<(), Why> {
         let requests = own.requests.iter();
         asked.extend(requests.map(|request| (own.filesystem, &request.name.0[..])));
     }
-    names.sort_unstable();
-    asked.sort_unstable();
+    sort_by_key(&mut names, |name| *name);
+    sort_by_key(&mut asked, |name| *name);
     let are_single =
         names.is_sorted_by(|one, next| one < next) && asked.is_sorted_by(|one, next| one < next);
     match are_single {
