@@ -2,10 +2,10 @@
 
 use abi::{ControlChar, Flow, FlushQueue, LocalFlags, PacketStatus, Winsize};
 use handover::{
-    parts::{Lines, Typed},
+    parts::{Lines, PseudoTerminal, Terminal, Typed},
     Bytes,
 };
-use tty::{Read, Tty, OUTPUT_LIMIT};
+use tty::{Read, Tty, Waiting, OUTPUT_LIMIT};
 
 const CTRL_D: u8 = 0x04;
 const CTRL_V: u8 = 0x16;
@@ -14,6 +14,29 @@ fn type_keys(tty: &mut Tty, keys: &[u8]) {
     for &key in keys {
         let _ = tty.receive(key);
     }
+}
+
+/// What `copy` gives once there is room for what waits, which comes with it.
+fn copied<T>(copy: impl Fn(&mut Waiting) -> Option<T>) -> (T, Waiting) {
+    let mut waiting = Waiting::default();
+    loop {
+        if let Some(copied) = copy(&mut waiting) {
+            return (copied, waiting);
+        }
+        waiting.make_room().unwrap();
+    }
+}
+
+fn recorded(tty: &Tty) -> Terminal {
+    let (mut left, waiting) = copied(|waiting| tty.recorded(waiting));
+    waiting.put_into(&mut left).unwrap();
+    left
+}
+
+fn of_master(tty: &Tty) -> PseudoTerminal {
+    let (left, waiting) = copied(|waiting| tty.recorded_for_master(waiting));
+    let output = waiting.into_output();
+    PseudoTerminal { output, ..left }
 }
 
 #[test]
@@ -30,7 +53,7 @@ fn has_the_lines_that_nobody_has_read() {
         editing,
         is_literal_next,
         ..
-    }) = tty.recorded().unwrap().input
+    }) = recorded(&tty).input
     else {
         panic!("not in lines");
     };
@@ -47,16 +70,13 @@ fn has_the_bytes_without_lines() {
     tty.set_termios(termios);
     type_keys(&mut tty, b"abc");
     assert_eq!(tty.read(&mut [0; 1]), Read::Done(1));
-    assert_eq!(
-        tty.recorded().unwrap().input,
-        Typed::Raw(Bytes(b"bc".to_vec()))
-    );
+    assert_eq!(recorded(&tty).input, Typed::Raw(Bytes(b"bc".to_vec())));
 }
 
 #[test]
 fn has_its_settings() {
     let mut tty = Tty::serial();
-    let first = tty.recorded().unwrap();
+    let first = recorded(&tty);
     assert_eq!(first.settings, first.initial);
     let mut termios = tty.termios2();
     termios.termios.c_lflag &= !LocalFlags::ECHO.0;
@@ -73,7 +93,7 @@ fn has_its_settings() {
     });
     tty.set_foreground_group(Some(7));
     tty.flow(Flow::TCOOFF).unwrap();
-    let now = tty.recorded().unwrap();
+    let now = recorded(&tty);
     assert_eq!(now.initial, first.initial);
     assert_eq!(now.settings, abi::Pod::as_bytes(&tty.termios2()));
     assert_ne!(now.settings, first.settings);
@@ -84,10 +104,10 @@ fn has_its_settings() {
 }
 
 fn goes_on(old: &Tty) -> Tty {
-    let left = old.recorded().unwrap();
+    let left = recorded(old);
     let mut new = Tty::serial();
     new.go_on_as(&left).unwrap();
-    assert_eq!(new.recorded().unwrap(), left);
+    assert_eq!(recorded(&new), left);
     new
 }
 
@@ -124,9 +144,9 @@ fn goes_on_without_lines() {
 
 #[test]
 fn takes_no_input_that_no_kernel_records() {
-    let mut raw = Tty::serial().recorded().unwrap();
+    let mut raw = recorded(&Tty::serial());
     raw.input = Typed::Raw(Bytes(b"a".to_vec()));
-    let mut many = Tty::serial().recorded().unwrap();
+    let mut many = recorded(&Tty::serial());
     many.input = Typed::Lines(Lines {
         lines: vec![Bytes(vec![b'a'; 4097])],
         editing: Bytes(Vec::new()),
@@ -136,7 +156,7 @@ fn takes_no_input_that_no_kernel_records() {
     for left in [raw, many] {
         let mut tty = Tty::serial();
         assert!(tty.go_on_as(&left).is_err());
-        assert_eq!(tty.recorded(), Tty::serial().recorded());
+        assert_eq!(recorded(&tty), recorded(&Tty::serial()));
     }
 }
 
@@ -147,12 +167,12 @@ fn a_master_reads_on() {
     assert_eq!(tty.transmit(&mut [0; 3]), 3);
     tty.flush(FlushQueue::TCIFLUSH).unwrap();
     type_keys(&mut tty, b"\tx");
-    let (left, for_master) = (tty.recorded().unwrap(), tty.recorded_for_master().unwrap());
+    let (left, for_master) = (recorded(&tty), of_master(&tty));
     assert_eq!(for_master.output, Bytes(b"e\tthing\tx".to_vec()));
     let mut new = Tty::pseudo();
     new.go_on_as(&left).unwrap();
     new.go_on_for_master(&for_master).unwrap();
-    assert_eq!(new.recorded_for_master().unwrap(), for_master);
+    assert_eq!(of_master(&new), for_master);
     // The tab goes back to where it began.
     for tty in [&mut tty, &mut new] {
         let mut out = [0; 64];
@@ -168,7 +188,7 @@ fn a_master_reads_on() {
 
 #[test]
 fn takes_no_output_that_no_kernel_records() {
-    let mut left = Tty::pseudo().recorded_for_master().unwrap();
+    let mut left = of_master(&Tty::pseudo());
     let mut tty = Tty::pseudo();
     left.output = Bytes(vec![b'a'; OUTPUT_LIMIT]);
     assert_eq!(tty.go_on_for_master(&left), Ok(()));
@@ -177,4 +197,29 @@ fn takes_no_output_that_no_kernel_records() {
     assert!(tty.go_on_for_master(&left).is_err());
     assert_eq!(tty.pending_output(), OUTPUT_LIMIT);
     assert!(!tty.has_packet_status());
+}
+
+#[test]
+fn copies_nothing_without_room_for_all() {
+    let mut tty = Tty::pseudo();
+    let mut waiting = Waiting::default();
+    assert!(tty.recorded(&mut waiting).is_some());
+    type_keys(&mut tty, b"one\n");
+    assert!(tty.recorded(&mut waiting).is_none());
+    waiting.make_room().unwrap();
+    // More came while the lock was free.
+    type_keys(&mut tty, &[b'x'; 64]);
+    type_keys(&mut tty, b"\n");
+    assert!(tty.recorded(&mut waiting).is_none());
+    waiting.make_room().unwrap();
+    assert!(tty.recorded(&mut waiting).is_some());
+    // A line without a byte needs a place, too.
+    type_keys(&mut tty, &[CTRL_D]);
+    let Typed::Lines(Lines { lines, .. }) = recorded(&tty).input else {
+        panic!("not in lines");
+    };
+    let lens: Vec<_> = lines.iter().map(|line| line.0.len()).collect();
+    assert_eq!(lens, [4, 65, 0]);
+    // The echo of all that is more than the lines were.
+    assert!(tty.recorded_for_master(&mut waiting).is_none());
 }

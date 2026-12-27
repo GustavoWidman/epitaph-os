@@ -61,7 +61,7 @@ impl Lines {
         Some(n)
     }
 
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.lines.iter().map(Vec::len).sum()
     }
 }

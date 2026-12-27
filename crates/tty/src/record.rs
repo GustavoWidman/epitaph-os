@@ -1,6 +1,6 @@
 //! A terminal in the form that the next kernel reads, and back.
 
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use abi::{Errno, LocalFlags, Pod, Termios, Termios2, Winsize};
 use handover::{
@@ -14,10 +14,98 @@ use crate::{
     Tty, OUTPUT_LIMIT,
 };
 
+/// A copy of what waits in a terminal. Others wait for the lock of that with
+/// interrupts masked, so whoever holds it gets no memory for the copy, but
+/// hears that there is too little.
+#[derive(Default)]
+pub struct Waiting {
+    /// The lines one after the other, and then the one that is typed. Or the
+    /// input without lines, or the output.
+    bytes: Vec<u8>,
+    /// Where each line ends.
+    ends: Vec<u32>,
+    /// How many of both the last terminal has.
+    needs: [usize; 2],
+}
+
+impl Waiting {
+    /// Asks for the memory that the last copy lacked.
+    pub fn make_room(&mut self) -> Result<(), Errno> {
+        let [bytes, ends] = self.needs;
+        self.clear();
+        let has_room = self
+            .bytes
+            .try_reserve_exact(bytes)
+            .and_then(|()| self.ends.try_reserve_exact(ends));
+        has_room.map_err(|_| Errno::ENOMEM)
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    /// Clears it for a copy of `bytes` bytes in `ends` lines, if it has room.
+    fn begin(&mut self, bytes: usize, ends: usize) -> Option<()> {
+        self.needs = [bytes, ends];
+        self.clear();
+        (bytes <= self.bytes.capacity() && ends <= self.ends.capacity()).then_some(())
+    }
+
+    fn copy(&mut self, input: &Input) -> Option<()> {
+        match input {
+            Input::Canonical { lines, editing, .. } => {
+                self.begin(lines.bytes() + editing.len(), lines.all().len())?;
+                for line in lines.all() {
+                    self.bytes.extend_from_slice(line);
+                    self.ends.push(self.bytes.len() as u32);
+                }
+                self.bytes.extend_from_slice(editing);
+            }
+            Input::Raw(bytes) => self.copy_queue(bytes)?,
+        }
+        Some(())
+    }
+
+    fn copy_queue(&mut self, queue: &VecDeque<u8>) -> Option<()> {
+        self.begin(queue.len(), 0)?;
+        let (front, back) = queue.as_slices();
+        self.bytes.extend_from_slice(front);
+        self.bytes.extend_from_slice(back);
+        Some(())
+    }
+
+    /// Puts the copy of [`Tty::recorded`] into what that gave.
+    pub fn put_into(self, terminal: &mut Terminal) -> Result<(), Errno> {
+        let lines = match &mut terminal.input {
+            Typed::Raw(bytes) => {
+                *bytes = Bytes(self.bytes);
+                return Ok(());
+            }
+            Typed::Lines(lines) => lines,
+        };
+        let whole = lines.lines.try_reserve_exact(self.ends.len());
+        whole.map_err(|_| Errno::ENOMEM)?;
+        let mut from = 0;
+        for end in self.ends {
+            let end = end as usize;
+            lines.lines.push(copy_of(&self.bytes[from..end])?);
+            from = end;
+        }
+        lines.editing = copy_of(&self.bytes[from..])?;
+        Ok(())
+    }
+
+    /// The output that [`Tty::recorded_for_master`] copied.
+    pub fn into_output(self) -> Bytes {
+        Bytes(self.bytes)
+    }
+}
+
 impl Tty {
     /// All but what the terminal is and whose session it controls, which is 0
-    /// here. `ENOMEM` without memory for it.
-    pub fn recorded(&self) -> Result<Terminal, Errno> {
+    /// here, and its input, which goes to `waiting`. `None` without room there.
+    pub fn recorded(&self, waiting: &mut Waiting) -> Option<Terminal> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Tty {
             initial,
@@ -41,7 +129,8 @@ impl Tty {
             ws_xpixel,
             ws_ypixel,
         } = *window;
-        Ok(Terminal {
+        waiting.copy(input)?;
+        Some(Terminal {
             number: 0,
             device: 0,
             settings: bytes_of(*termios, [*c_ispeed, *c_ospeed]),
@@ -53,7 +142,7 @@ impl Tty {
             is_stopped: *stopped,
             is_stopped_by_call: *stopped_by_call,
             is_exclusive: false,
-            input: typed(input)?,
+            input: kind_of(input),
         })
     }
 
@@ -96,10 +185,12 @@ impl Tty {
         Ok(())
     }
 
-    /// What the master of a pseudo-terminal has yet to read. The rest of the
-    /// record is the kernel's. `ENOMEM` without memory for it.
-    pub fn recorded_for_master(&self) -> Result<PseudoTerminal, Errno> {
-        Ok(PseudoTerminal {
+    /// What the master of a pseudo-terminal has yet to read, of which the
+    /// output goes to `waiting`. `None` without room there. The rest of the
+    /// record is the kernel's.
+    pub fn recorded_for_master(&self, waiting: &mut Waiting) -> Option<PseudoTerminal> {
+        waiting.copy_queue(&self.output.queue)?;
+        Some(PseudoTerminal {
             terminal: 0,
             filesystem: 0,
             index: 0,
@@ -108,7 +199,7 @@ impl Tty {
             has_packets: false,
             news: self.packet,
             is_left: false,
-            output: copied(self.output.queue.as_slices().into())?,
+            output: Bytes(Vec::new()),
             column: self.output.column as u32,
         })
     }
@@ -135,33 +226,26 @@ fn bytes_of(termios: Termios, [c_ispeed, c_ospeed]: [u32; 2]) -> [u8; 44] {
     all.as_bytes().try_into().expect("the size of termios2")
 }
 
-fn typed(input: &Input) -> Result<Typed, Errno> {
-    Ok(match input {
+/// How `input` is read, without what waits.
+fn kind_of(input: &Input) -> Typed {
+    match input {
         Input::Canonical {
-            lines,
-            editing,
+            // `Waiting` has both.
+            lines: _,
+            editing: _,
             start_column,
             literal_next,
-        } => {
-            let mut whole = Vec::new();
-            whole
-                .try_reserve_exact(lines.all().len())
-                .map_err(|_| Errno::ENOMEM)?;
-            for line in lines.all() {
-                whole.push(copied([line, &[]])?);
-            }
-            Typed::Lines(Lines {
-                lines: whole,
-                editing: copied([editing, &[]])?,
-                start_column: *start_column as u32,
-                is_literal_next: *literal_next,
-            })
-        }
-        Input::Raw(bytes) => Typed::Raw(copied(bytes.as_slices().into())?),
-    })
+        } => Typed::Lines(Lines {
+            lines: Vec::new(),
+            editing: Bytes(Vec::new()),
+            start_column: *start_column as u32,
+            is_literal_next: *literal_next,
+        }),
+        Input::Raw(_) => Typed::Raw(Bytes(Vec::new())),
+    }
 }
 
-/// The opposite of [`typed`], for a terminal that `has_lines` or not.
+/// What `typed` says, for a terminal that `has_lines` or not.
 fn untyped(typed: &Typed, has_lines: bool) -> Result<Input, &'static str> {
     let input = match typed {
         Typed::Lines(left) if has_lines => {
@@ -185,13 +269,10 @@ fn untyped(typed: &Typed, has_lines: bool) -> Result<Input, &'static str> {
     }
 }
 
-/// Both halves as one.
-fn copied(halves: [&[u8]; 2]) -> Result<Bytes, Errno> {
-    let mut bytes = Vec::new();
-    let len = halves.iter().map(|half| half.len()).sum();
-    bytes.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
-    for half in halves {
-        bytes.extend_from_slice(half);
-    }
-    Ok(Bytes(bytes))
+fn copy_of(bytes: &[u8]) -> Result<Bytes, Errno> {
+    let mut copy = Vec::new();
+    let has_room = copy.try_reserve_exact(bytes.len());
+    has_room.map_err(|_| Errno::ENOMEM)?;
+    copy.extend_from_slice(bytes);
+    Ok(Bytes(copy))
 }
