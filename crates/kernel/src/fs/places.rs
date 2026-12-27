@@ -16,8 +16,8 @@ use abi::Errno;
 use cred::record;
 use handover::{
     parts::{
-        self, Devpts, KernelFilesystem, Kind, NamedFile, Place, CONTROL_GROUPS, INITIAL, OVERLAY,
-        VARIABLES,
+        self, Devpts, KernelFilesystem, Kind, NamedFile, Place, Shows, CONTROL_GROUPS, INITIAL,
+        OVERLAY, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -57,6 +57,9 @@ use crate::{
     sysfs::SysFs,
     terminal::Terminal,
 };
+
+/// Why a namespace of this kind does not go on.
+pub const NOT_MADE: &str = "a namespace that this kernel does not make again";
 
 /// How the next kernel has a filesystem again.
 enum Way {
@@ -259,6 +262,7 @@ impl Filesystems {
             kind: bytes_of(filesystem.name().as_bytes())?,
             device: filesystem.dev().encode(),
             options: bytes_of(options.as_bytes())?,
+            shows: Shows::All,
         };
         for place in self.made_at.at(part.device) {
             let own = &self.made[place];
@@ -452,8 +456,10 @@ impl Arrived {
     /// Makes the namespaces of UTS in `record`.
     fn make_names(&mut self, record: &Record) -> Result<(), Why> {
         for left in &record.namespaces {
-            let Kind::Names(names) = &left.kind else {
-                continue;
+            let names = match &left.kind {
+                Kind::Names(names) => names,
+                Kind::Mounts => continue,
+                Kind::Numbers(_) | Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
             };
             let own = UtsNs::arrived(left, names, self.users.get(left.owner)?);
             let own = own.map_err(|_| Why::Value("a name that is too long"))?;
@@ -478,6 +484,7 @@ impl Arrived {
             let own = match left.kind {
                 Kind::Mounts => Shown::Mounts(left.number),
                 Kind::Names(_) => Shown::Other(Namespace::Uts(self.names(left.number)?)),
+                Kind::Numbers(_) | Kind::Groups(_) => return Err(Why::Value(NOT_MADE)),
             };
             shown.insert(left.inode, own);
         }
@@ -663,7 +670,11 @@ fn make(
         kind,
         device,
         options,
+        shows,
     } = part;
+    if *shows != Shows::All {
+        return Err(Why::Value(NOT_MADE));
+    }
     let (dev, options) = (Dev::decode(*device), &options.0[..]);
     let kind = str::from_utf8(&kind.0).unwrap_or_default();
     let made: Result<Arc<dyn FileSystem>, Errno> = match kind {

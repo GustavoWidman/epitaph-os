@@ -185,7 +185,10 @@ fn files_go_on_without_a_program() {
             memory_names: all.memory_names,
             memory_attributes: all.memory_attributes,
             // An autofs has a program behind it.
-            kernel_filesystems: all.kernel_filesystems[..1].to_vec(),
+            kernel_filesystems: vec![KernelFilesystem {
+                shows: Shows::All,
+                ..all.kernel_filesystems[0].clone()
+            }],
             user_namespaces: all.user_namespaces,
             // So does an overlay.
             mounted_filesystems: all.mounted_filesystems[..4].to_vec(),
@@ -252,7 +255,11 @@ fn files_go_on_without_a_program() {
     assert_eq!(twice, "pages: a frame that was not kept, or is there twice");
     let inode = wrong(|record| inodes(record)[1].links = 1);
     assert_eq!(inode, "memory inodes: not as many links as names");
-    let autofs = wrong(|record| record.kernel_filesystems = sample::x86().kernel_filesystems);
+    let autofs = wrong(|record| {
+        let all = sample::x86().kernel_filesystems.into_iter();
+        let is_autofs = |own: &KernelFilesystem| own.kind.0 == b"autofs";
+        record.kernel_filesystems.extend(all.filter(is_autofs));
+    });
     assert_eq!(autofs, "kernel filesystem: an autofs without its state");
 }
 
@@ -382,6 +389,202 @@ fn without_sockets(record: &mut Record) {
     record.waiting.retain(|one| !has_socket(one));
 }
 
+/// The PID namespace with this `number`.
+fn numbers(record: &mut Record, number: u32) -> &mut Numbers {
+    match &mut record.namespaces[number as usize - 1].kind {
+        Kind::Numbers(numbers) => numbers,
+        _ => panic!("no PID namespace"),
+    }
+}
+
+#[test]
+fn everybody_has_a_number_in_each_pid_namespace() {
+    const NOBODY: &str = "namespace: a number of nobody";
+    let cases: [(&str, Damage); 37] = [
+        ("namespace: one before its parent", |record| {
+            numbers(record, 3).parent = 3
+        }),
+        ("namespace: no such namespace", |record| {
+            numbers(record, 4).parent = 2
+        }),
+        (
+            "namespace: one of a user namespace that its parent is not of",
+            |record| record.namespaces[3].owner = INITIAL,
+        ),
+        ("namespace: no such number or signal", |record| {
+            numbers(record, 3).next = 0
+        }),
+        ("namespace: no such number or signal", |record| {
+            numbers(record, 3).next = MOST_NUMBERS + 2
+        }),
+        ("namespace: no such number or signal", |record| {
+            numbers(record, 3).reboot = 65
+        }),
+        ("namespace: ids or numbers that there are not", |record| {
+            numbers(record, 3).all.swap(0, 1)
+        }),
+        ("namespace: ids or numbers that there are not", |record| {
+            numbers(record, 3).all[0][0] = 0
+        }),
+        ("namespace: ids or numbers that there are not", |record| {
+            numbers(record, 3).all[1][1] = MOST_NUMBERS
+        }),
+        ("namespace: ids or numbers that there are not", |record| {
+            numbers(record, 3).all[1][0] = 2
+        }),
+        ("namespace: a number that is there twice", |record| {
+            numbers(record, 3).all[1][1] = 1
+        }),
+        (
+            "namespace: somebody whom its parent does not know",
+            |record| numbers(record, 3).all.truncate(1),
+        ),
+        ("namespace: one that ended before it started", |record| {
+            numbers(record, 4).has_started = false
+        }),
+        ("namespace: somebody before the first process", |record| {
+            numbers(record, 3).has_started = false
+        }),
+        ("namespace: no first process", |record| {
+            numbers(record, 3).all[0][1] = 2
+        }),
+        ("namespace: no first process", |record| {
+            numbers(record, 4).is_closed = false;
+            numbers(record, 4).all.clear()
+        }),
+        (NOBODY, |record| numbers(record, 3).all.push([4, 7])),
+        ("process: no such namespace", |record| {
+            record.processes[1].namespace = 2
+        }),
+        ("process: no such namespace", |record| {
+            record.processes[1].namespace = 9
+        }),
+        ("process: one without a number", |record| {
+            record.processes[1].namespace = 4
+        }),
+        ("process: one without a number", |record| {
+            record.processes[0].namespace = 3
+        }),
+        ("process: one that outlives its namespace", |record| {
+            numbers(record, 3).is_closed = true
+        }),
+        ("thread: one without a number", |record| {
+            let model = record.threads[1].clone();
+            record.threads.push(Thread { tid: 9, ..model })
+        }),
+        ("thread: one whose children go around it", |record| {
+            record.views[0].processes = INITIAL
+        }),
+        ("view: no such namespace", |record| {
+            record.views[0].processes = 5
+        }),
+        ("view: no such namespace", |record| {
+            record.views[1].groups = 4
+        }),
+        ("namespace: no such control group", |record| {
+            record.namespaces[4].kind = Kind::Groups(77)
+        }),
+        ("something that is gone: no such namespace", |record| {
+            record.gone[0].namespace = 5
+        }),
+        (
+            "something that is gone: another number than it had",
+            |record| record.gone[0].namespace = 3,
+        ),
+        (
+            "something that is gone: another number than it had",
+            |record| record.gone[0].process.as_mut().unwrap().numbers[1] = 0,
+        ),
+        ("opening of a control group: no such namespace", |record| {
+            record.group_openings[0].namespace = 4
+        }),
+        ("kernel filesystem: no such namespace", |record| {
+            record.kernel_filesystems[0].shows = Shows::Processes(5)
+        }),
+        (ODD, |record| {
+            record.kernel_filesystems[0].shows = Shows::Processes(INITIAL)
+        }),
+        (ODD, |record| {
+            record.kernel_filesystems[0].shows = Shows::Groups(7)
+        }),
+        (ODD, |record| {
+            record.kernel_filesystems[1].shows = Shows::Processes(3)
+        }),
+        (ODD, |record| {
+            of_groups(record).shows = Shows::Groups(Group::ROOT)
+        }),
+        ("kernel filesystem: no such control group", |record| {
+            of_groups(record).shows = Shows::Groups(77)
+        }),
+    ];
+    const ODD: &str = "kernel filesystem: one that shows what others of its kind do not";
+    fn of_groups(record: &mut Record) -> &mut KernelFilesystem {
+        let mut all = record.kernel_filesystems.iter_mut();
+        all.find(|own| own.kind.0 == CONTROL_GROUPS).unwrap()
+    }
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "case {at}");
+    }
+    // The leader of a group may be outside, or be gone and have its number.
+    let grouped = |group, all: Vec<[i32; 2]>| {
+        after(move |record| {
+            record.processes[1].group = group;
+            numbers(record, 3).all = all;
+        })
+    };
+    assert_eq!(grouped(1, vec![[2, 1], [3, 4]]), "fits");
+    assert_eq!(grouped(9, vec![[2, 1], [3, 4], [9, 3]]), "fits");
+    assert_eq!(grouped(1, vec![[2, 1], [3, 4], [9, 3]]), NOBODY);
+}
+
+#[test]
+fn pid_namespaces_are_not_too_deep() {
+    let nested = |count: u32| {
+        after(move |record| {
+            without_numbers(record);
+            let model = record.namespaces[2].clone();
+            record
+                .processes
+                .iter_mut()
+                .for_each(|own| own.namespace = INITIAL);
+            record
+                .gone
+                .iter_mut()
+                .for_each(|own| own.namespace = INITIAL);
+            for gone in &mut record.gone {
+                gone.process.iter_mut().for_each(|own| own.numbers.clear());
+            }
+            let all = (0..count).map(|at| {
+                let mut own = Namespace {
+                    number: 6 + at,
+                    inode: u64::from(1 + at),
+                    ..model.clone()
+                };
+                if let Kind::Numbers(numbers) = &mut own.kind {
+                    numbers.parent = match at {
+                        0 => INITIAL,
+                        at => 5 + at,
+                    };
+                }
+                own
+            });
+            record.namespaces.extend(all);
+        })
+    };
+    assert_eq!(nested(32), "fits");
+    assert_eq!(nested(33), "namespace: one that is too deep");
+}
+
+/// Nobody has a number in a PID namespace any more.
+fn without_numbers(record: &mut Record) {
+    for own in &mut record.namespaces {
+        if let Kind::Numbers(numbers) = &mut own.kind {
+            numbers.all.clear();
+            (numbers.has_started, numbers.is_closed) = (false, false);
+        }
+    }
+}
+
 /// The first process and two more, whose parents these are.
 fn family(record: &mut Record, parents: [i32; 3]) {
     let (process, thread) = (record.processes[0].clone(), record.threads[0].clone());
@@ -397,6 +600,7 @@ fn family(record: &mut Record, parents: [i32; 3]) {
         message.sender = None;
     }
     record.gone.clear();
+    without_numbers(record);
     record.x86_registers.clear();
     for (pid, parent) in (1..).zip(parents) {
         record.processes.push(Process {
@@ -1111,7 +1315,7 @@ fn names_lead_to_files() {
             record.named_files[12].made = record.named_files[3].made.clone()
         }),
         ("named file: a file of no such namespace", |record| {
-            record.named_files[12].inode = Some(0xf000_00cc)
+            record.named_files[12].inode = Some(0xf000_00cf)
         }),
         ("named file: a file of no such namespace", |record| {
             record.named_files[12].inode = None
@@ -1580,6 +1784,7 @@ fn files_of_control_groups_may_be_watched() {
         after(|record| {
             let own = &mut record.kernel_filesystems[0];
             own.kind = Bytes(kind.to_vec());
+            own.shows = Shows::All;
             watch(record).filesystem = record.kernel_filesystems[0].number;
         })
     };
@@ -1985,7 +2190,7 @@ fn control_groups_make_a_tree() {
 
 #[test]
 fn who_is_in_a_control_group_names_one() {
-    let cases: [(&str, Damage); 19] = [
+    let cases: [(&str, Damage); 20] = [
         ("process: no such control group", |record| {
             record.processes[0].control_group = 8
         }),
@@ -2040,6 +2245,9 @@ fn who_is_in_a_control_group_names_one() {
             },
         ),
         ("opening of a control group: no such trigger", |record| {
+            record.group_openings[0].takes_none = true
+        }),
+        ("opening of a control group: no such trigger", |record| {
             trigger(record).state = 6
         }),
         ("opening of a control group: no such trigger", |record| {
@@ -2064,6 +2272,14 @@ fn who_is_in_a_control_group_names_one() {
     }
     // Everybody is in the root if there are no others.
     let alone = after(|record| {
+        record.namespaces.pop();
+        record.views[1].groups = INITIAL;
+        record.group_openings[0].namespace = INITIAL;
+        for own in &mut record.kernel_filesystems {
+            if matches!(own.shows, Shows::Groups(_)) {
+                own.shows = Shows::All;
+            }
+        }
         record.groups = None;
         record.control_groups.clear();
         record.group_files.clear();

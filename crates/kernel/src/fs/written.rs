@@ -90,8 +90,10 @@ pub fn go_on_with(file: &OpenFile, left: &GroupOpening, record: &Record) -> Resu
     // Without `..`, as whoever adds a field has to see to it here.
     let GroupOpening {
         file: _,
+        namespace: _,
         peak,
         trigger,
+        takes_none: _,
     } = left;
     if file.is_ops::<GoneFile>() {
         return Ok(());

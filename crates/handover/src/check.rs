@@ -111,6 +111,7 @@ impl Record {
         filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
+        namespaces::check_members(self)?;
         seccomp::check(self)?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         keys::check(self)?;

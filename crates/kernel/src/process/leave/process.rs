@@ -114,6 +114,7 @@ pub fn recorded(
     let mm = process.memory();
     Ok(parts::Process {
         pid: *pid,
+        namespace: parts::INITIAL,
         parent,
         place: families.place_of(*pid),
         mother: families.mother_of(process),

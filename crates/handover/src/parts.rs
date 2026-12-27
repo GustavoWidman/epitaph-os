@@ -103,11 +103,11 @@ sections! {
     101 BpfProgram "BPF program" version 1,
     102 GroupPrograms "BPF programs of a control group" version 1,
     104 UserNamespace "user namespace" version 1,
-    116 Namespace "namespace" version 2,
-    117 View "view" version 2,
+    116 Namespace "namespace" version 3,
+    117 View "view" version 3,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
-    37 KernelFilesystem "kernel filesystem" version 1,
+    37 KernelFilesystem "kernel filesystem" version 2,
     38 MountedFilesystem "mounted filesystem" version 3,
     39 NamedFile "named file" version 3,
     40 Mount "mount" version 4,
@@ -160,18 +160,18 @@ sections! {
     53 Requests "requests of io_setup" version 1,
     51 LogReader "reader of the log" version 1,
     52 VariableFile "file of a firmware variable" version 1,
-    103 GroupOpening "opening of a control group" version 1,
+    103 GroupOpening "opening of a control group" version 2,
     31 Devpts "devpts" version 1,
     24 Overlay "overlay" version 1,
     25 OverlayFiles "files of an overlay" version 1,
-    9 Process "process" version 5,
+    9 Process "process" version 6,
     107 CallFilter "seccomp filter" version 1,
     111 CallLimits "limits of calls" version 1,
     10 Thread "thread" version 6,
     108 Key "key" version 2,
     109 Keyrings "keyrings" version 2,
     23 ProcessTimer "timer" version 1,
-    28 Gone "something that is gone" version 3,
+    28 Gone "something that is gone" version 4,
     29 Interests "interests" version 1,
     30 Messages "messages" version 1,
     78 Datagrams "datagrams" version 1,
@@ -826,6 +826,8 @@ fields! {
 
     pub struct Process {
         pub pid: i32,
+        /// The PID namespace that it is in, which has its number there.
+        pub namespace: u32,
         /// 0 without a parent.
         pub parent: i32,
         /// Its place among the children of that, the oldest one first.
@@ -909,6 +911,8 @@ fields! {
         pub serial: u64,
         /// The number of its last control group, which may be gone as well.
         pub control_group: u64,
+        /// The PID namespace that it was in.
+        pub namespace: u32,
         /// None for a thread, of which there is nothing more to tell.
         pub process: Option<Ended>,
     }
@@ -916,6 +920,9 @@ fields! {
     pub struct Ended {
         /// The id that it had, which another may have.
         pub pid: i32,
+        /// The number that it had in each PID namespace below the initial one,
+        /// its own last.
+        pub numbers: Vec<i32>,
         /// As `wait4` had it.
         pub status: u32,
         pub dump: Option<Dump>,

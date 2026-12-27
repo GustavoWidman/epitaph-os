@@ -10,7 +10,7 @@ use abi::{OpenFlags, Seals};
 use common::*;
 use cred::record::{Arrived as Users, Leaving as LeavingUsers};
 use cred::{IdKind, NsKind, UserNs};
-use handover::parts::{KernelFilesystem, Kind, NamedFile, Namespace, Node, Place, INITIAL};
+use handover::parts::{KernelFilesystem, Kind, NamedFile, Namespace, Node, Place, Shows, INITIAL};
 use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
@@ -512,6 +512,7 @@ fn empty() -> Record {
             kind: Bytes(kind.into()),
             device: 0,
             options: Bytes(Vec::new()),
+            shows: Shows::All,
         });
     }
     record

@@ -850,6 +850,7 @@ fn handlers() -> Handlers {
 fn process() -> Process {
     Process {
         pid: 1,
+        namespace: INITIAL,
         parent: 0,
         place: 5,
         mother: 0,
@@ -920,12 +921,14 @@ fn processes() -> Vec<Process> {
         },
         Process {
             space: 2,
+            namespace: 3,
             news: News::Stopped(19),
             serial: 89,
             ..child(2, Life::Stopped(19))
         },
         Process {
             space: 0,
+            namespace: 4,
             dump: Some(dump()),
             control_group: 9,
             ..child(3, Life::Ended(0x8b))
@@ -1944,8 +1947,10 @@ fn gone() -> Vec<Gone> {
         Gone {
             serial: 70,
             control_group: 8,
+            namespace: 4,
             process: Some(Ended {
                 pid: 37,
+                numbers: vec![3, 2],
                 status: 0x8b,
                 dump: Some(dump()),
             }),
@@ -1953,6 +1958,7 @@ fn gone() -> Vec<Gone> {
         Gone {
             serial: 71,
             control_group: 1,
+            namespace: INITIAL,
             process: None,
         },
     ]
@@ -2279,17 +2285,58 @@ fn machine_and_program() -> Record {
                 maker: 1000,
                 kind: Kind::Mounts,
             },
+            Namespace {
+                number: 3,
+                inode: 0xf000_00cc,
+                owner: 1,
+                maker: 1000,
+                kind: Kind::Numbers(Numbers {
+                    parent: INITIAL,
+                    device: 0x21,
+                    next: 5,
+                    has_started: true,
+                    is_closed: false,
+                    reboot: 0,
+                    all: vec![[2, 1], [3, 4]],
+                }),
+            },
+            Namespace {
+                number: 4,
+                inode: 0xf000_00cd,
+                owner: 2,
+                maker: 1001,
+                kind: Kind::Numbers(Numbers {
+                    parent: 3,
+                    device: 0x22,
+                    next: 2,
+                    has_started: true,
+                    is_closed: true,
+                    reboot: 1,
+                    all: vec![[3, 1]],
+                }),
+            },
+            Namespace {
+                number: 5,
+                inode: 0xf000_00ce,
+                owner: 1,
+                maker: 1000,
+                kind: Kind::Groups(7),
+            },
         ],
         views: vec![
             View {
                 number: 1,
                 names: 1,
                 mounts: INITIAL,
+                processes: 3,
+                groups: INITIAL,
             },
             View {
                 number: 2,
                 names: INITIAL,
                 mounts: 2,
+                processes: 4,
+                groups: 5,
             },
         ],
         network: Some(Network {
@@ -2470,36 +2517,49 @@ fn machine_and_program() -> Record {
                 kind: bytes(b"proc"),
                 device: 0x1c,
                 options: bytes(b"hidepid=2"),
+                shows: Shows::Processes(3),
             },
             KernelFilesystem {
                 number: 6,
                 kind: bytes(b"autofs"),
                 device: 0x1b,
                 options: bytes(b"minproto=5,maxproto=5,indirect"),
+                shows: Shows::All,
             },
             KernelFilesystem {
                 number: 7,
                 kind: bytes(b"efivarfs"),
                 device: 0x1a,
                 options: bytes(b"gid=5"),
+                shows: Shows::All,
             },
             KernelFilesystem {
                 number: 8,
                 kind: bytes(b"devpts"),
                 device: 0x1d,
                 options: bytes(b"mode=620,ptmxmode=666"),
+                shows: Shows::All,
             },
             KernelFilesystem {
                 number: 9,
                 kind: bytes(b"nsfs"),
                 device: 7,
                 options: bytes(b""),
+                shows: Shows::All,
+            },
+            KernelFilesystem {
+                number: 10,
+                kind: bytes(CONTROL_GROUPS),
+                device: 0x23,
+                options: bytes(b"nsdelegate"),
+                shows: Shows::Groups(7),
             },
             KernelFilesystem {
                 number: 12,
                 kind: bytes(OVERLAY),
                 device: 0x20,
                 options: bytes(b"lowerdir=/run::/srv,upperdir=/up,workdir=/work"),
+                shows: Shows::All,
             },
         ],
         variable_files: vec![VariableFile {
@@ -2530,6 +2590,7 @@ fn machine_and_program() -> Record {
         }],
         group_openings: vec![GroupOpening {
             file: 22,
+            namespace: 5,
             peak: Some(0x31),
             trigger: Some(PressureTrigger {
                 state: 2,
@@ -2545,6 +2606,7 @@ fn machine_and_program() -> Record {
                 is_pending: true,
                 has_news: false,
             }),
+            takes_none: false,
         }],
         mounted_filesystems: mounted_filesystems(),
         named_files: named_files(),
