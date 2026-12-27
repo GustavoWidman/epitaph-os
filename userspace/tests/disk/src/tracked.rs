@@ -12,7 +12,7 @@ use cases::identity::expect;
 use cases::net::{recv, MSG_DONTWAIT};
 use cases::netlink::{self, dump, parse, Message, Request};
 use cases::netlink::{NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL};
-use cases::networks::{nest, with};
+use cases::networks::{eventually, nest, with};
 use cases::nftables::NETLINK_NETFILTER;
 
 /// The messages about connections: a new one or one that is there, a request
@@ -253,25 +253,36 @@ impl Brief {
         }
     }
 
-    /// It is over at its time, and the listener is told once.
+    /// It is over at its time, and the listener is told once. Whoever looks for
+    /// it may find that it is gone a moment before the listener is told, as the
+    /// kernel tells what it took away after that.
     pub fn end(self) {
         const LATEST: Duration = Duration::from_millis(1100);
         std::thread::sleep((self.end + LATEST).saturating_duration_since(Instant::now()));
         let own = tuple(self.number, false);
-        // Whoever looks for it finds that its time is over.
-        let get = Request::new(GET, NLM_F_ACK, 1, &OF_IPV4);
-        let get = with(get, &[(ORIGINAL | NESTED, &own)]);
-        const ENOENT: i32 = 2;
-        let code = netlink::ask(&open(0), get, GET, 1);
-        expect(code.abs(), ENOENT, "looking for a connection that is over");
+        let is_gone = || {
+            let get = Request::new(GET, NLM_F_ACK, 1, &OF_IPV4);
+            let get = with(get, &[(ORIGINAL | NESTED, &own)]);
+            const ENOENT: i32 = 2;
+            let code = netlink::ask(&open(0), get, GET, 1);
+            expect(code.abs(), ENOENT, "looking for a connection that is over");
+        };
         let (mut bytes, mut told) = (vec![0; 65536], 0);
-        while let Ok(length) = recv(&self.listener, &mut bytes, MSG_DONTWAIT) {
-            let messages = parse(&bytes[..length]);
-            let is_it = |message: &&Message| {
-                message.kind == GONE && message.attr(4, ORIGINAL).as_ref() == Some(&own)
-            };
-            told += messages.iter().filter(is_it).count();
-        }
+        let mut read = || {
+            while let Ok(length) = recv(&self.listener, &mut bytes, MSG_DONTWAIT) {
+                let messages = parse(&bytes[..length]);
+                let is_it = |message: &&Message| {
+                    message.kind == GONE && message.attr(4, ORIGINAL).as_ref() == Some(&own)
+                };
+                told += messages.iter().filter(is_it).count();
+            }
+            told
+        };
+        is_gone();
+        eventually("the listener is told of the end", || read() > 0);
+        // A request has the kernel tell what it has not told yet.
+        is_gone();
+        let told = read();
         expect(told, 1, "how often the end of a connection is told");
     }
 }
