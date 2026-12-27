@@ -2180,6 +2180,7 @@ fn root_in_use() -> TestResult {
             Ok(())
         })?;
         let began = spin_until(|| tlb::pause::IS_HELD.load(Ordering::SeqCst));
+        tlb::pause::IS_SEEN.store(began, Ordering::SeqCst);
         old_space.clear();
         let is_held = tlb::pause::IS_HELD.load(Ordering::SeqCst);
         join.wait(1)?;
