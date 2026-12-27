@@ -142,25 +142,30 @@ impl Terminal {
             side: _,
             number,
         } = self.master()?;
-        let state = self.state.lock();
-        let Ends {
-            locked,
-            packet,
-            // It has no name then.
-            master_closed: _,
-            // The record has each.
-            files: _,
-            left,
-        } = state.ends;
-        Some(state.tty.recorded_for_master().map(|tty| PseudoTerminal {
+        let copied = super::copied(&self.state, |state, waiting| {
+            let Ends {
+                locked,
+                packet,
+                // It has no name then.
+                master_closed: _,
+                // The record has each.
+                files: _,
+                left,
+            } = state.ends;
+            Some(PseudoTerminal {
+                is_locked: locked,
+                has_packets: packet,
+                is_left: left,
+                ..state.tty.recorded_for_master(waiting)?
+            })
+        });
+        Some(copied.map(|(own, waiting)| PseudoTerminal {
             terminal,
             filesystem,
             index: number.get(),
             node: number.recorded(),
-            is_locked: locked,
-            has_packets: packet,
-            is_left: left,
-            ..tty
+            output: waiting.into_output(),
+            ..own
         }))
     }
 

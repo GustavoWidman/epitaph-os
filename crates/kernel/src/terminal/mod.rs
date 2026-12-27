@@ -29,7 +29,7 @@ use abi::{
     Winsize,
 };
 use cred::Capability;
-use tty::{Read, Tty};
+use tty::{Read, Tty, Waiting};
 use vfs::{Dev, FileOps, OpenFile, PollEvents, PollHead};
 
 use self::pty::{Ends, Master};
@@ -150,6 +150,22 @@ pub struct Terminal {
     hangups: AtomicU32,
 }
 
+/// What `copy` has of `state`, with what waits in its terminal. Asks for memory
+/// while the lock is free, as others wait for that with interrupts masked.
+fn copied<T>(
+    state: &IrqSpinLock<State>,
+    copy: impl Fn(&State, &mut Waiting) -> Option<T>,
+) -> Result<(T, Waiting), Errno> {
+    let mut waiting = Waiting::default();
+    loop {
+        let copied = copy(&state.lock(), &mut waiting);
+        if let Some(copied) = copied {
+            return Ok((copied, waiting));
+        }
+        waiting.make_room()?;
+    }
+}
+
 impl Terminal {
     fn new(dev: Dev, line: Line, tty: Tty) -> Terminal {
         Terminal {
@@ -184,22 +200,27 @@ impl Terminal {
             Line::Serial | Line::Host(_) | Line::Pty(_) => {}
             Line::Virtual => return None,
         }
-        let state = state.lock();
-        let State {
-            tty,
-            session,
-            exclusive,
-            // Only a virtual one has it.
-            screen: _,
-            // `recorded_with_master` has them.
-            ends: _,
-        } = &*state;
-        Some(tty.recorded().map(|tty| handover::parts::Terminal {
-            number,
-            device: dev.encode(),
-            session: session.unwrap_or(0),
-            is_exclusive: *exclusive,
-            ..tty
+        let copied = copied(state, |state, waiting| {
+            let State {
+                tty,
+                session,
+                exclusive,
+                // Only a virtual one has it.
+                screen: _,
+                // `recorded_with_master` has them.
+                ends: _,
+            } = state;
+            Some(handover::parts::Terminal {
+                number,
+                device: dev.encode(),
+                session: session.unwrap_or(0),
+                is_exclusive: *exclusive,
+                ..tty.recorded(waiting)?
+            })
+        });
+        Some(copied.and_then(|(mut terminal, waiting)| {
+            waiting.put_into(&mut terminal)?;
+            Ok(terminal)
         }))
     }
 
