@@ -2150,21 +2150,6 @@ impl<F: Files> Manager<F> {
         if let Some(progress) = self.start_under_way(unit) {
             return progress;
         }
-        let lost = self.related(unit, &[Dep::BindsTo]).into_iter().any(|to| {
-            self.edges(unit, Dep::After).contains(&to)
-                && !matches!(self.active(to), Active::Active | Active::Reloading)
-        });
-        if lost {
-            return Err(JobResult::Dependency);
-        }
-        let has_limit = !matches!(
-            self.units[unit].state,
-            State::Plain { .. } | State::Device { .. }
-        );
-        if has_limit && !self.count_start(unit) {
-            self.start_limited(unit);
-            return Err(JobResult::Failed);
-        }
         let Unit {
             conditions,
             asserts,
@@ -2255,7 +2240,27 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Starts a unit whose conditions and assertions hold.
+    ///
+    /// A start that they skip does not count against the unit's limit: until
+    /// `sysinit.target` is up, every service that requires it pulls in what it
+    /// wants once more.
     fn start_body(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        let lost = self.related(unit, &[Dep::BindsTo]).into_iter().any(|to| {
+            self.edges(unit, Dep::After).contains(&to)
+                && !matches!(self.active(to), Active::Active | Active::Reloading)
+        });
+        if lost {
+            return Err(JobResult::Dependency);
+        }
+        let has_limit = !matches!(
+            self.units[unit].state,
+            State::Plain { .. } | State::Device { .. }
+        );
+        if has_limit && !self.count_start(unit) {
+            self.start_limited(unit);
+            return Err(JobResult::Failed);
+        }
         self.unit_changed(unit);
         self.units[unit].refused.clear();
         self.report_not_applied(unit);
