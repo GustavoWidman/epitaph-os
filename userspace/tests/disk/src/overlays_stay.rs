@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
+use cases::fail;
 use cases::identity::{expect, must};
 use cases::idmapped_mounts::{mount_with, owners};
 use cases::kernel_log::KernelLog;
@@ -713,13 +714,33 @@ fn volatile() -> impl FnMut() {
     }
 }
 
+/// How many bytes `has`, and which of its pages are not as in `wanted`.
+fn difference(has: &[u8], wanted: &[u8]) -> String {
+    let pages = has.chunks(PAGE).zip(wanted.chunks(PAGE)).enumerate();
+    let other = pages.filter(|(_, (has, wanted))| !has.starts_with(wanted));
+    let other: Vec<(usize, &[u8])> = other.map(|(page, (has, _))| (page, has)).collect();
+    let empty = other
+        .iter()
+        .filter(|(_, has)| has.iter().all(|byte| *byte == 0));
+    let ends = [other.first(), other.last()].map(|end| end.map(|(page, _)| page));
+    format!(
+        "{} bytes, of whose pages {} differ, from {:?} to {:?}, {} of them empty",
+        has.len(),
+        other.len(),
+        ends[0],
+        ends[1],
+        empty.count()
+    )
+}
+
 /// Has a thread copy a file from below again and again, each time in a new
 /// overlay.
 fn copying() -> impl FnMut() {
     const LEN: usize = 8 << 20;
     mounts_of_its_own();
     let layers = Layers::new("copying", DISK, MEMORY);
-    let bytes: Vec<u8> = (0..LEN).map(|at| (at / 7) as u8).collect();
+    let pattern = || (0..LEN).map(|at| (at / 7) as u8).collect::<Vec<u8>>();
+    let bytes = pattern();
     layers.put("low1/large", &bytes);
     let copies = Arc::new(AtomicU32::new(0));
     let count = copies.clone();
@@ -728,9 +749,27 @@ fn copying() -> impl FnMut() {
         let path = layers.at("large");
         append(&path, "!");
         let has = must(fs::read(&path), &path);
-        let is_same = has.len() == LEN + 1 && has[..LEN] == bytes;
-        expect(is_same, true, "a file that was copied");
+        if has.len() != LEN + 1 || has[..LEN] != bytes {
+            let read = |path: &str| must(fs::read(path), path);
+            let above = format!("{}/upper/large", layers.above);
+            let all = [
+                ("the copy", has),
+                ("once more", read(&path)),
+                ("above", read(&above)),
+                ("below", read(&layers.low("low1/large"))),
+                ("in memory", bytes),
+            ];
+            let wanted = pattern();
+            let all = all.map(|(what, has)| format!("{what}: {}", difference(&has, &wanted)));
+            let copies = count.load(Ordering::Relaxed);
+            fail(format!(
+                "after {copies} copies one is wrong\n{}",
+                all.join("\n")
+            ));
+        }
         layers.unmount();
+        // The next copy meets data that is still on its way to the disk.
+        layers.put("low1/large", &bytes);
         for layer in ["upper", "work"] {
             let layer = format!("{}/{layer}", layers.above);
             must(fs::remove_dir_all(&layer), &layer);
