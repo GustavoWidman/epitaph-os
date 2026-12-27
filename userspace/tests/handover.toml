@@ -72,6 +72,7 @@ refused = [
     "its time_for_children namespace is a new one",
 
     # What the machine has.
+    "a mount of type autofs, is an autofs of another mount namespace",
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
     "a mount of type fuse, is a filesystem that the next kernel cannot make again",
     "a mount of type mqueue, is message queues",
