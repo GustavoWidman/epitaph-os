@@ -238,6 +238,8 @@ fn check_notice(record: &Record, notice: &Notice) -> Checked {
         return Err("no such signal");
     }
     match notice.to {
+        // Those are gone.
+        Hearer::Thread(0) | Hearer::Process(0) => {}
         Hearer::Thread(tid) => exists(&record.threads, |at| at.tid, tid, NO_THREAD)?,
         Hearer::Process(pid) => process(pid)?,
         Hearer::Nobody | Hearer::Group(_) => {}

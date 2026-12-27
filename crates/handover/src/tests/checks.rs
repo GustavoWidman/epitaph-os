@@ -1705,6 +1705,10 @@ fn open_files_name_what_is_there() {
     node(&mut without).opener = 0;
     notice(&mut without).chooser.as_mut().unwrap().process = 0;
     assert_eq!(sample::check(&without), Ok(()));
+    for gone in [Hearer::Thread(0), Hearer::Process(0), Hearer::Group(0)] {
+        notice(&mut without).to = gone;
+        assert_eq!(sample::check(&without), Ok(()));
+    }
 }
 
 #[test]

@@ -20,6 +20,7 @@ use std::process;
 use cases::identity::{expect, must};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EAGAIN, EBADF, ENOENT, ENOSPC};
+use cases::supervise::until;
 use cases::sys::{self, Pid};
 use cases::unix::{receive_files, send_files};
 use disk::next::{self, say, Next};
@@ -60,6 +61,8 @@ const F_SETLKW: u64 = 7;
 const F_SETOWN: u64 = 8;
 const F_GETOWN: u64 = 9;
 const F_SETSIG: u64 = 10;
+const F_SETOWN_EX: u64 = 15;
+const F_GETOWN_EX: u64 = 16;
 const F_GETSIG: u64 = 11;
 const F_OFD_GETLK: u64 = 36;
 const F_OFD_SETLK: u64 = 37;
@@ -709,18 +712,44 @@ fn signaling() -> impl FnMut() {
         must(control(&file, F_SETOWN, ended as u64), "F_SETOWN");
         file
     };
+    // `F_GETOWN_EX` says of what kind one was that is gone.
+    let (tell, told) = std::sync::mpsc::channel();
+    let (end, is_over) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        tell.send(must(call(Sys::gettid, []), "gettid")).unwrap();
+        let _ = is_over.recv();
+    });
+    let thread_id = must(told.recv(), "a thread");
+    must(call(Sys::setpgid, [ended as u64; 2]), "setpgid");
+    let gone = [thread_id as i32, ended, ended];
+    let to_gone = [0, 1, 2].map(|kind: i32| {
+        let file = new(&format!("/run/opened/signals-{kind}"));
+        let owner = [kind, gone[kind as usize]];
+        let result = control(&file, F_SETOWN_EX, owner.as_ptr() as u64);
+        must(result, "F_SETOWN_EX");
+        file
+    });
+    drop(end);
+    thread.join().expect("the thread ends");
     expect(sys::exit_code(sys::wait(ended)), Some(0), "a child");
+    let owner_of = |file: &File| {
+        let mut owner = [0i32; 2];
+        let result = control(file, F_GETOWN_EX, owner.as_mut_ptr() as u64);
+        must(result, "F_GETOWN_EX");
+        owner
+    };
+    // Somebody may have joined it before it has left.
+    until("a thread is gone", || owner_of(&to_gone[0]) == [0, 0]);
     move || {
+        for (file, kind) in to_gone.iter().zip(0..) {
+            expect(owner_of(file), [kind, 0], "the kind of one that is gone");
+        }
         expect(control(&to_itself, F_GETOWN, 0), Ok(own), "F_GETOWN");
         let signal = control(&to_itself, F_GETSIG, 0);
         expect(signal, Ok(TOLD as u64), "F_GETSIG");
         let flags = must(control(&to_itself, F_GETFL, 0), "F_GETFL");
         expect(flags & O_ASYNC, O_ASYNC, "O_ASYNC");
-        let mut group = [0u32; 2];
-        const F_GETOWN_EX: u64 = 16;
-        let result = control(&to_group, F_GETOWN_EX, group.as_mut_ptr() as u64);
-        must(result, "F_GETOWN_EX");
-        expect(group, [2, 1], "a group");
+        expect(owner_of(&to_group), [2, 1], "a group");
         expect(control(&to_nobody, F_GETOWN, 0), Ok(0), "one that ended");
     }
 }
