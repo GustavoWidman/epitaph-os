@@ -136,7 +136,7 @@ impl Socket {
     }
 
     /// The file at which others find it, if it has one.
-    fn found_at(&self) -> Option<Path> {
+    pub fn found_at(&self) -> Option<Path> {
         let bound = self.state.lock().bound.clone()?;
         let inodes = INODES.lock();
         let found = inodes.get(&inode_key(&bound))?;
