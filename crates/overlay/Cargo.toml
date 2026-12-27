@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 cred.workspace = true
+handover = { path = "../handover" }
 lock.workspace = true
 spin = { version = "0.9", default-features = false, features = ["rwlock"] }
 vfs.workspace = true

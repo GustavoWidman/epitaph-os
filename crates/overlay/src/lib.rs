@@ -37,8 +37,10 @@
 
 extern crate alloc;
 
+mod arrive;
 mod change;
 pub mod layer;
+mod leave;
 mod listing;
 pub mod marks;
 mod mount;
@@ -50,5 +52,7 @@ mod rights;
 mod search;
 mod shared;
 
+pub use arrive::{Around, Arrived, Find};
+pub use leave::Needs;
 pub use mount::{Overlay, MAX_DEPTH, NAME};
 pub use shared::forget_names;

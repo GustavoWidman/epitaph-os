@@ -42,12 +42,12 @@ static IN_USE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Directories that nobody else may use as theirs while this lives.
 #[derive(Default)]
-struct Claims(Vec<Real>);
+pub(crate) struct Claims(Vec<Real>);
 
 impl Claims {
     /// Claims `dir`. `EBUSY` if another mount has it, which only counts with
     /// an index: two would not agree on it.
-    fn claim(&mut self, dir: &Real, index: bool) -> Result<()> {
+    pub(crate) fn claim(&mut self, dir: &Real, index: bool) -> Result<()> {
         let mut in_use = IN_USE.lock();
         if in_use.contains(&dir.address()) {
             return match index {
@@ -71,15 +71,17 @@ impl Drop for Claims {
 
 /// A mounted overlay.
 pub struct Overlay {
-    shared: Arc<Shared>,
-    root: Arc<Node>,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) root: Arc<Node>,
     /// What [`FileSystem::options`] gives. The mounts that the layers were
     /// named through are not kept, so that they can be unmounted.
-    options: String,
+    pub(crate) options: String,
     /// The number `statfs` reports, if the overlay has one of its own.
-    uuid: Option<[u8; 16]>,
-    depth: u32,
-    _claims: Claims,
+    pub(crate) uuid: Option<[u8; 16]>,
+    pub(crate) depth: u32,
+    /// The directory that was given to it to work in.
+    pub(crate) work_base: Option<Real>,
+    pub(crate) _claims: Claims,
 }
 
 impl Overlay {
@@ -103,10 +105,7 @@ impl Overlay {
         let mounter = Mounter::new(cred);
         let apart = |path: &Path| mounts.layer(path, cred);
         let trusted = cred.capable(Capability::SysAdmin);
-        let prefix = match config.userxattr {
-            true => Prefix::User,
-            false => Prefix::Trusted,
-        };
+        let prefix = Prefix::of(&config);
         let mut marks = false;
         let mut small = true;
 
@@ -233,6 +232,7 @@ impl Overlay {
             options,
             uuid,
             depth,
+            work_base: base,
             _claims: claims,
         }))
     }

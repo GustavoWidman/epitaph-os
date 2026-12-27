@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 
 use vfs::Handle;
 
+use crate::options::Config;
+
 /// The attributes of an overlay, each named by what comes after the prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -71,6 +73,13 @@ pub enum Seen {
 }
 
 impl Prefix {
+    pub fn of(config: &Config) -> Prefix {
+        match config.userxattr {
+            true => Prefix::User,
+            false => Prefix::Trusted,
+        }
+    }
+
     const fn text(self) -> &'static [u8] {
         match self {
             Prefix::Trusted => b"trusted.overlay.",

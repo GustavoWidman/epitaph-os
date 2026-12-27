@@ -1489,6 +1489,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "cred",
+ "handover",
  "lock",
  "spin",
  "vfs",

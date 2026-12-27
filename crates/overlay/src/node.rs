@@ -218,6 +218,12 @@ impl Drop for Leaving<'_> {
 
 impl Node {
     pub fn new(shared: &Arc<Shared>, body: Body) -> Arc<Node> {
+        let number = shared.next_number.fetch_add(1, Ordering::Relaxed);
+        Node::numbered(shared, body, number)
+    }
+
+    /// The node that the overlay gave the number `made`.
+    pub fn numbered(shared: &Arc<Shared>, body: Body, made: u64) -> Arc<Node> {
         let file_type = body.top().metadata().file_type;
         let usage = FileUsage::default();
         if file_type == FileType::Regular {
@@ -227,7 +233,7 @@ impl Node {
             me: me.clone(),
             shared: shared.clone(),
             file_type,
-            made: shared.next_number.fetch_add(1, Ordering::Relaxed),
+            made,
             raising: SleepyMutex::new(()),
             body: RwLock::new(Arc::new(body)),
             place: Mutex::new(None),
@@ -293,6 +299,16 @@ impl Node {
     fn put(&self, place: Option<Place>) {
         let old = core::mem::replace(&mut *self.place.lock(), place);
         drop(old);
+    }
+
+    /// Puts a node that the last kernel had where it was, for as long as
+    /// somebody has it.
+    pub fn arrived_in(&self, place: Place) {
+        let known = Entry::Loose(self.weak());
+        let name = place.name.clone();
+        let old = place.dir.names.lock().entries.insert(name, known);
+        drop(old);
+        self.put(Some(place));
     }
 
     /// Forgets the name the file had as entry `name` of `dir`.
@@ -610,6 +626,11 @@ impl Inode for Node {
 
     fn tag(&self) -> Option<&Tag> {
         Some(&self.tag)
+    }
+
+    /// Files of two layers may have one inode number.
+    fn kept_number(&self) -> u64 {
+        self.made
     }
 
     fn is_removed(&self) -> bool {

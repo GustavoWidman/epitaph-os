@@ -12,8 +12,8 @@ use std::{
 };
 
 use abi::{AtFlags, OpenFlags, AT_FDCWD};
-use overlay::{options::Asked, Overlay};
-use vfs::{AclKind, Dev, FileSystem, Host, Path, Result};
+use overlay::{options::Asked, Around, Arrived, Overlay};
+use vfs::{AclKind, Dev, FileSystem, FileType, Host, Inode, Path, Result};
 pub use world::World;
 
 /// Parses `options` as `mount` does.
@@ -52,6 +52,100 @@ pub fn mount(world: &World, at: &str, options: &str) -> Result<Arc<Overlay>> {
 pub fn unmount(world: &World, at: &str) {
     let place = world.lookup(at).unwrap();
     world.mounts.unmount(place, false).unwrap();
+}
+
+/// Has the next kernel go on with the overlay at `at`, which nobody else has:
+/// takes it apart, unmounts it, and mounts what is made again from that. Gives
+/// the files that were `held`.
+pub fn go_on(
+    world: &World,
+    at: &str,
+    overlay: Arc<Overlay>,
+    held: Vec<Arc<dyn Inode>>,
+) -> (Arc<Overlay>, Vec<Arc<dyn Inode>>) {
+    let layers: Vec<Path> = overlay.layers().cloned().collect();
+    let mounts: Vec<u32> = (1..).take(layers.len()).collect();
+    let mut needed: BTreeMap<(usize, u64), Arc<dyn Inode>> = BTreeMap::new();
+    let mut needs = |layer: usize, inode: &Arc<dyn Inode>| {
+        needed.insert((layer, inode.kept_number()), inode.clone());
+        Ok(())
+    };
+    let files = overlay.leave_files(7, held.iter(), &mut needs).unwrap();
+    let part = overlay.leave(7, 1, &mounts).unwrap();
+    let all = || files.iter().flat_map(|section| &section.files);
+    let mut names: Vec<_> = all().filter(|file| file.directory != 0).collect();
+    names.sort_by_key(|file| (file.directory, &file.name.0));
+    let is_same = |one: &&_, next: &&_| {
+        let name = |file: &handover::parts::OverlayFile| (file.directory, file.name.clone());
+        name(one) != name(next)
+    };
+    assert!(names.is_sorted_by(is_same), "a name that is there twice");
+    let mut copies: Vec<u64> = all().filter_map(|file| file.upper).collect();
+    copies.sort_unstable();
+    assert!(copies.is_sorted_by(|one, next| one < next));
+
+    let around = Around {
+        dev: overlay.dev(),
+        options: overlay.options(),
+        mounter: overlay.mounter().clone(),
+        host: world.clock.clone(),
+        layers,
+    };
+    let numbers: Vec<u64> = held.iter().map(|inode| inode.kept_number()).collect();
+    drop(held);
+    let old = Arc::downgrade(&overlay);
+    drop(overlay);
+    unmount(world, at);
+    assert!(old.upgrade().is_none(), "somebody has the overlay");
+
+    let find = |layer: usize, number: u64| needed.get(&(layer, number)).cloned();
+    let arrived = Arrived::build(&part, &files, around, &find).unwrap();
+    let place = world.lookup(at).unwrap();
+    let overlay = arrived.overlay().clone();
+    world
+        .mounts
+        .mount(&place, overlay.clone(), vfs::MountFlags::default())
+        .unwrap();
+    // Nothing is lost on the way.
+    let files_again = numbers.iter().map(|number| arrived.file(*number).unwrap());
+    let files_again: Vec<_> = files_again.collect();
+    let mut needs = |_: usize, _: &Arc<dyn Inode>| Ok(());
+    let again = overlay.leave_files(7, files_again.iter(), &mut needs);
+    assert_eq!(again.unwrap(), files);
+    assert_eq!(overlay.leave(7, 1, &mounts).unwrap(), part);
+    (overlay, files_again)
+}
+
+/// The number of each file below `root` but for directories, and the places of
+/// the names in those.
+pub fn numbers(world: &World, root: &str) -> BTreeMap<String, (u64, u64)> {
+    let mut all = BTreeMap::new();
+    let mut left = vec![String::new()];
+    while let Some(dir) = left.pop() {
+        let fd = world
+            .open(&format!("{root}{dir}"), OpenFlags::O_DIRECTORY, 0)
+            .unwrap();
+        loop {
+            let some = world::getdents(&world.file(fd), 4096).unwrap();
+            if some.is_empty() {
+                break;
+            }
+            for entry in some {
+                if matches!(&entry.name[..], "." | "..") {
+                    continue;
+                }
+                let path = format!("{dir}/{}", entry.name);
+                all.insert(format!("{path} in the list"), (0, entry.off as u64));
+                let stat = world.lstat(&format!("{root}{path}")).unwrap();
+                match FileType::from_mode(stat.mode) {
+                    Some(FileType::Directory) => left.push(path),
+                    _ => drop(all.insert(path, (stat.dev, stat.ino))),
+                }
+            }
+        }
+        world.files.close(fd).unwrap();
+    }
+    all
 }
 
 /// Makes the directories `names`.
