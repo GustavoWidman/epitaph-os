@@ -56,6 +56,8 @@ refused = [
     # What a process or a thread has for itself.
     # One that writes a core dump into a pipe waits for its reader.
     "a thread does not come to rest; they rested for N ms",
+    "a process ends only once others have waited; they rested for N ms",
+    "it ends only once others have waited",
     "it is traced",
     "it has yet to collect a thread that it traced",
     "it stands still for a tracer",

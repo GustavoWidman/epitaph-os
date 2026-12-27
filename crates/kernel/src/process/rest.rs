@@ -45,6 +45,9 @@ const STUCK: Duration = Duration::from_secs(1);
 /// before.
 const BETWEEN_WALKS: Duration = Duration::from_millis(1);
 
+/// Why a process has not ended that [waits](Process::waits_for_others).
+pub(super) const NEEDS_A_WAIT: &str = "a process ends only once others have waited";
+
 /// How many that are missing the log names.
 const NAMED: usize = 10;
 
@@ -260,6 +263,8 @@ struct Walk {
     /// Changes if one of the missing ran meanwhile, or is another one.
     sign: u64,
     all_sleep: bool,
+    /// How many of the missing end only once somebody else has waited.
+    waiting: usize,
 }
 
 impl Freeze {
@@ -304,6 +309,13 @@ impl Freeze {
             if signal::is_killed(caller) {
                 freeze.give_up(&"the thread that asked ends");
                 return Err(Errno::EINTR);
+            }
+            // Whoever is to wait rests, and all rest until this is over.
+            let is_hopeless = walk.missing != 0 && walk.missing == walk.waiting;
+            if is_hopeless && LIST.lock().changes == changes {
+                name_missing(task)?;
+                freeze.give_up(&NEEDS_A_WAIT);
+                return Err(Errno::EBUSY);
             }
             let now = time::now();
             if !walk.all_sleep || walk.missing == 0 || walk.sign != quiet.0 {
@@ -400,6 +412,7 @@ fn walk(task: &Arc<Task>) -> Walk {
         missing: 0,
         sign: 0,
         all_sleep: true,
+        waiting: 0,
     };
     let mut last = 0;
     while let Some(process) = following(last) {
@@ -428,6 +441,7 @@ fn walk(task: &Arc<Task>) -> Walk {
             found.missing += 1;
             // Who sees to it is in no table.
             found.all_sleep = false;
+            found.waiting += usize::from(process.waits_for_others());
         }
         sched::reschedule_if_needed();
     }

@@ -10,6 +10,7 @@ use core::{
 
 use abi::{syscall_return, Errno, Signal, Sysno};
 use cgroup::cpu::{Limit, Settings};
+use cred::Cred;
 
 use super::{
     check,
@@ -20,6 +21,7 @@ use crate::{
     arch::{TrapFrame, UserFrame as _},
     exec::HOST_PERSONALITY,
     kexec::memory::scarce,
+    namespace::{self, PidNs},
     process::{
         current,
         rest::{self, Freeze, GoesOn},
@@ -40,6 +42,7 @@ pub(super) const TESTS: &[Test] = &[
     ("one_that_goes_through", one_that_goes_through),
     ("one_whose_peer_closes", one_whose_peer_closes),
     ("one_between_its_end", one_between_its_end),
+    ("one_that_others_hold", one_that_others_hold),
     ("one_that_starts_others", one_that_starts_others),
     ("one_without_time", one_without_time),
     ("no_memory_for_the_list", no_memory_for_the_list),
@@ -343,6 +346,63 @@ fn one_between_its_end() -> TestResult {
         result.map_err(|_| "they do not rest")?;
         check(took >= LASTS, "a process that was about to end is at rest")
     })
+}
+
+/// The first process of a pid namespace has ended and waits for a zombie in it.
+/// If the parent or the tracer of that rests, nobody can have it go on, and all
+/// go on at once. If the zombie is its own child, it is waited for.
+fn one_that_others_hold() -> TestResult {
+    const LASTS: Duration = Duration::from_millis(100);
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        Parent,
+        Tracer,
+        Itself,
+    }
+    for by in [By::Parent, By::Tracer, By::Itself] {
+        with(1, |programs| {
+            let pids = PidNs::INITIAL.nest(&Cred::root(), namespace::next_inode());
+            let pids = pids.map_err(|_| "no pid namespace")?;
+            let first = Lone::in_pids(&pids, || {})?;
+            pids.set_reaper(&first.process);
+            let zombie = Lone::in_pids(&pids, || {})?;
+            for one in [&zombie, &first] {
+                one.process.publish();
+                one.process.begin_with(&one.task);
+                one.process.remove_thread(&one.task, one.thread(), false);
+            }
+            pids.close();
+            let outside = &programs.all[0].process;
+            let (parent, tracer) = match by {
+                By::Parent => (outside, None),
+                By::Tracer => (&first.process, Some(outside)),
+                By::Itself => (&first.process, None),
+            };
+            zombie.process.end_as_child_of(parent, tracer);
+            let start = time::now();
+            let end = super::sched::Join::new();
+            end.spawn(move || {
+                sched::sleep_until(start + LASTS);
+                zombie.end();
+                first.end();
+                Ok(())
+            })?;
+            let result = programs.freeze().map(drop);
+            let took = since(start);
+            end.wait(1)?;
+            match by {
+                By::Itself => {
+                    result.map_err(|_| "they do not rest")?;
+                    check(took >= LASTS, "a process that was about to end is at rest")
+                }
+                By::Parent | By::Tracer => {
+                    check(result == Err(Errno::EBUSY), "all rest without one")?;
+                    check(took < LASTS, "they wait for what nobody does")
+                }
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// It starts one after the other, and they rest as well.

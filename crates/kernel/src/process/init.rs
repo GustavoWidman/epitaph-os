@@ -222,7 +222,8 @@ fn run_apart(
     let files = Arc::new(FdTable::new(0));
     let stack = KernelStack::new(LARGE_STACK_PAGES, Purpose::Contents);
     let stack = stack.map_err(|_| Errno::ENOMEM)?;
-    let (process, task) = orphan_on(stack, &number, None, files, fs, namespaces, move || {
+    let identity = Identity::of_host(number.get());
+    let (process, task) = orphan_on(stack, identity, None, files, fs, namespaces, move || {
         body();
         tell.complete();
         sched::exit
@@ -276,20 +277,21 @@ pub(crate) fn orphan(
     body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let stack = sched::user_stack()?;
-    Ok(orphan_on(stack, number, mm, files, fs, namespaces, body))
+    let identity = Identity::of_host(number.get());
+    Ok(orphan_on(stack, identity, mm, files, fs, namespaces, body))
 }
 
-/// [`orphan`] whose first thread has `stack`.
-fn orphan_on(
+/// [`orphan`] with this `identity`, whose first thread has `stack`.
+pub(crate) fn orphan_on(
     stack: KernelStack,
-    number: &pid::NewPid,
+    identity: Identity,
     mm: Option<Arc<Mm>>,
     files: Arc<FdTable>,
     fs: Arc<FsContext>,
     namespaces: Arc<Namespaces>,
     body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> (Arc<Process>, Arc<Task>) {
-    let pid = number.get();
+    let pid = identity.pid();
     limits::count_most_threads();
     table::init();
     let birth = Birth {
@@ -308,7 +310,7 @@ fn orphan_on(
         rlimits: limits::default_limits(),
         signal_handlers: SignalHandlers::new(),
     };
-    let process = Process::new(Identity::of_host(pid), birth);
+    let process = Process::new(identity, birth);
     let resources = Resources::new(mm, files, fs, namespaces);
     let task = thread_of(&process, pid, resources, stack, body);
     (process, task)

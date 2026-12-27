@@ -189,6 +189,64 @@ fn end_namespace(process: &Arc<Process>) {
 }
 
 impl Process {
+    /// Whether the process, whose last thread has gone, ends only once somebody
+    /// else has waited: a tracer for a thread of it, or, if it is the first of
+    /// a pid namespace, whoever still has the others that ended in there.
+    pub(super) fn waits_for_others(self: &Arc<Self>) -> bool {
+        if !self.with_threads(|threads| threads.is_empty()) {
+            return false;
+        }
+        let lingers = {
+            let state = self.state.lock();
+            let lingers = !state.lingering.is_empty();
+            if state.over {
+                return lingers;
+            }
+            lingers
+        };
+        let ns = self.pid_ns();
+        if !self.identity.is_reaper() || !ns.is_closed() {
+            return false;
+        }
+        let (mut are_left, mut goes_on) = (lingers, false);
+        super::for_each(|other| {
+            if !Arc::ptr_eq(other, self) && other.pid_ns().is_within(ns) {
+                are_left = true;
+                goes_on |= !other.is_left_to_others(self);
+            }
+        });
+        are_left && !goes_on
+    }
+
+    /// Whether the process has nothing to do any more before it goes, and
+    /// `reaper`, the first one of its pid namespace, cannot collect it. One
+    /// between its last thread and its end is looked at for itself.
+    fn is_left_to_others(&self, reaper: &Arc<Process>) -> bool {
+        let is_child = self.parent().is_some_and(|own| Arc::ptr_eq(&own, reaper));
+        let has_threads = !self.with_threads(|threads| threads.is_empty());
+        let state = self.state.lock();
+        match state.life {
+            Life::Zombie(_) => {
+                let is_over = !state.alone && !self.is_untold();
+                is_over && (!is_child || state.tracer.is_some())
+            }
+            _ => !has_threads,
+        }
+    }
+
+    /// Has the process, which has no thread, be a zombie that is a child of
+    /// `parent` and that `tracer` has yet to collect.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn end_as_child_of(&self, parent: &Arc<Process>, tracer: Option<&Arc<Process>>) {
+        let mut family = self.family.lock();
+        self.set_parent(&mut family, parent);
+        family.closed = true;
+        let mut state = self.state.lock();
+        state.over = true;
+        state.life = Life::Zombie(ExitStatus::Exited(0));
+        state.tracer = tracer.map(Arc::downgrade);
+    }
+
     /// Takes a child that has ended, and that no tracer has yet to collect,
     /// out of the children, if there is one.
     fn take_ended(&self) -> Option<Arc<Process>> {
