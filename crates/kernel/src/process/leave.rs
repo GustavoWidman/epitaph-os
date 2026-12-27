@@ -184,12 +184,14 @@ impl Numbers {
             let of_files = files.all().flat_map(|(_, file)| files::credentials(file));
             Shared::of(of_threads.chain(of_processes).chain(of_files))?
         };
-        let views = Views::of(threads(), &files, places.first())?;
+        let behind = files::Behind::of(&files, sockets, &all.processes)?;
+        let named = behind.named(&files)?;
+        let views = Views::of(all, &files, &named, places.first())?;
+        views.check_numbers(all)?;
         if let Some(names) = &views.first_names {
             name(&mut record.machine, names);
         }
         views.add_trees(places)?;
-        let behind = files::Behind::of(&files, sockets, &all.processes)?;
         let numbers = files::Numbers {
             files: &files,
             tables: &tables,
@@ -197,6 +199,7 @@ impl Numbers {
             credentials: &credentials,
             processes: &all.processes,
             views: &views,
+            named: &named,
         };
         numbers.add(places, users, record)?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;

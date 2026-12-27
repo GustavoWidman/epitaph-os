@@ -174,10 +174,7 @@ fn look_at_mounts() {
     with_mount("sysfs", CLONE_NEWNET, |place| {
         sees(place, "sysfs", Some(other))
     });
-    let other = "a procfs of another pid namespace";
-    with_mount("proc", CLONE_NEWPID, |place| {
-        sees(place, "proc", Some(other))
-    });
+    with_mount("proc", CLONE_NEWPID, |place| sees(place, "proc", None));
     with_mount("sysfs", 0, |place| sees(place, "sysfs", None));
     let other = "the message queues of another namespace";
     with_mount("mqueue", CLONE_NEWIPC, |place| {

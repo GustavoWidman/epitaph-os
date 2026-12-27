@@ -6,14 +6,15 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use abi::Errno;
 use handover::{
-    parts::{self, Ended},
+    parts::{self, Dump, Ended},
     sort_by_key, Record, Why,
 };
 
 use super::{End, Gone, Known, PidFd, Target};
 use crate::{
     cgroup::Id,
-    kexec::memory::push,
+    kexec::memory::{list_of, push},
+    namespace::{Identity, PidNs},
     poll::Head,
     process::{coredump::Told, ExitStatus, Life, Process, ThreadEnd},
 };
@@ -47,27 +48,23 @@ impl From<Known> for Target {
 }
 
 /// Those of `targets` that are gone, in the order of the numbers and each once.
-pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, Errno> {
+/// The number of each one's PID namespace is `number_of` that.
+pub fn gone(
+    targets: &[Target],
+    number_of: impl Fn(&PidNs) -> Result<u32, Errno>,
+) -> Result<Vec<parts::Gone>, Errno> {
     let mut all = Vec::new();
     for target in targets {
-        let process = match &target {
+        let process = match target {
             target if target.process().is_ok() => continue,
-            Target::Process(process) => ended(process),
+            Target::Process(process) => ended(process)?,
             Target::Thread(..) => None,
-            Target::Gone(gone) => gone
-                .process
-                .as_ref()
-                .map(|End { pid, status, dump }| Ended {
-                    pid: *pid,
-                    numbers: Vec::new(),
-                    status: status.wait_status(),
-                    dump: dump.recorded(),
-                }),
+            Target::Gone(gone) => gone.process.as_ref().map(recorded).transpose()?,
         };
         let gone = parts::Gone {
             serial: target.serial(),
             control_group: target.group(),
-            namespace: parts::INITIAL,
+            namespace: number_of(target.pid_ns())?,
             process,
         };
         push(&mut all, gone)?;
@@ -77,16 +74,27 @@ pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, E
     Ok(all)
 }
 
-fn ended(process: &Process) -> Option<Ended> {
-    match process.life() {
-        Life::Zombie(status) => Some(Ended {
-            pid: process.pid(),
-            numbers: Vec::new(),
-            status: status.wait_status(),
-            dump: process.controls.dumped.recorded(),
-        }),
-        _ => None,
-    }
+fn ended(process: &Process) -> Result<Option<Ended>, Errno> {
+    let Life::Zombie(status) = process.life() else {
+        return Ok(None);
+    };
+    let dump = process.controls.dumped.recorded();
+    of(process.identity(), status, dump).map(Some)
+}
+
+fn recorded(end: &End) -> Result<Ended, Errno> {
+    of(&end.identity, end.status, end.dump.recorded())
+}
+
+fn of(who: &Identity, status: ExitStatus, dump: Option<Dump>) -> Result<Ended, Errno> {
+    let mut numbers = list_of(who.numbers().len())?;
+    numbers.extend_from_slice(who.numbers());
+    Ok(Ended {
+        pid: who.pid(),
+        numbers,
+        status: status.wait_status(),
+        dump,
+    })
 }
 
 impl PidFd {
@@ -105,8 +113,12 @@ pub struct Targets {
 
 impl Targets {
     /// The threads of the `processes`, which are in the order of `record`, are
-    /// not made yet.
-    pub fn of(record: &Record, processes: &[Arc<Process>]) -> Result<Self, Why> {
+    /// not made yet. The PID namespaces are `with_number`.
+    pub fn of(
+        record: &Record,
+        processes: &[Arc<Process>],
+        with_number: impl Fn(u32) -> Result<PidNs, Why>,
+    ) -> Result<Self, Why> {
         let (mut all, mut ends) = (BTreeMap::new(), BTreeMap::new());
         for (process, left) in processes.iter().zip(&record.processes) {
             all.insert(left.serial, Target::Process(process.clone()));
@@ -123,18 +135,19 @@ impl Targets {
             let parts::Gone {
                 serial,
                 control_group,
-                namespace: _,
+                namespace,
                 process,
             } = left;
+            let pids = with_number(*namespace)?;
             let ended = |left: &Ended| {
                 let Ended {
                     pid,
-                    numbers: _,
+                    numbers,
                     status,
                     dump,
                 } = left;
                 Some(End {
-                    pid: *pid,
+                    identity: pids.identity_with(*pid, numbers.clone()),
                     status: ExitStatus::arrived(*status)?,
                     dump: Told::arrived(dump.as_ref())?,
                 })
@@ -146,6 +159,7 @@ impl Targets {
             let gone = Gone {
                 serial: *serial,
                 group: *control_group,
+                pids,
                 process,
                 head: Arc::new(Head::new()),
             };

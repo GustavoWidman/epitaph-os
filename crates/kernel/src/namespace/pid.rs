@@ -16,16 +16,21 @@ use core::{
 };
 
 use abi::{Errno, Signal};
-use cred::{Cred, NsCount, NsKind, UserNs};
-use pids::{Numbers, Pid, REAPER};
+use cred::{Cred, NsKind, UserNs};
+use handover::parts;
+use pids::{Numbers, Pid, State, REAPER};
 use vfs::Dev;
 
-use crate::{fs, process::Process, sync::IrqSpinLock};
+use super::Origin;
+use crate::{fs, kexec::memory::gather, process::Process, sync::IrqSpinLock};
 
 /// The device number of the initial namespace's procfs.
 const PROC_DEV: Dev = Dev::new(0, 3);
 /// How deep one may be below the initial one.
 const MAX_LEVEL: usize = 32;
+
+// The next kernel reads no more of either.
+const _: () = assert!(pids::MAX == parts::MOST_NUMBERS && MAX_LEVEL == parts::DEEPEST_NUMBERS);
 
 /// A pid namespace. `None` is the initial one.
 #[derive(Clone, Default)]
@@ -35,16 +40,14 @@ struct Nested {
     parent: PidNs,
     /// How many are above it.
     level: usize,
-    inode: u64,
+    origin: Origin,
     /// The device number of its procfs.
     proc_dev: Dev,
-    owner: UserNs,
     numbers: IrqSpinLock<Numbers>,
     /// The process that takes the orphans, once there is one.
     reaper: IrqSpinLock<Weak<Process>>,
     /// The signal that `reboot` had it end with, or 0.
     reboot: AtomicU32,
-    _counted: NsCount,
 }
 
 impl PartialEq for PidNs {
@@ -62,7 +65,7 @@ impl PidNs {
 
     /// A new namespace below this one, which is the caller's, for a thread
     /// with `cred`. `ENOSPC` past the depth or the number its user may have.
-    pub fn nest(&self, cred: &Cred, inode: u64) -> Result<PidNs, Errno> {
+    pub fn nest(&self, cred: &Cred) -> Result<PidNs, Errno> {
         if self.level() == MAX_LEVEL {
             return Err(Errno::ENOSPC);
         }
@@ -72,14 +75,92 @@ impl PidNs {
         Ok(PidNs(Some(Arc::new(Nested {
             parent: self.clone(),
             level: self.level() + 1,
-            inode,
+            origin: Origin::new(NsKind::Pid, cred)?,
             proc_dev: fs::next_dev(),
-            owner: cred.user_ns.clone(),
             numbers: IrqSpinLock::new(Numbers::new()),
             reaper: IrqSpinLock::new(Weak::new()),
             reboot: AtomicU32::new(0),
-            _counted: cred.user_ns.count(NsKind::Pid, cred.euid)?.named(inode),
         }))))
+    }
+
+    /// The one that the last kernel `left` with these `numbers`, below
+    /// `parent`, which belongs to `owner`. Nobody holds a number yet, and it
+    /// has no reaper. None for numbers that do not fit together.
+    pub fn arrived(
+        left: &parts::Namespace,
+        numbers: &parts::Numbers,
+        parent: PidNs,
+        owner: UserNs,
+    ) -> Option<PidNs> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let parts::Numbers {
+            parent: _,
+            device,
+            next,
+            has_started,
+            is_closed,
+            reboot,
+            all,
+        } = numbers;
+        let state = State {
+            next: *next,
+            started: *has_started,
+            closed: *is_closed,
+        };
+        Some(PidNs(Some(Arc::new(Nested {
+            level: parent.level() + 1,
+            parent,
+            origin: Origin::arrived(NsKind::Pid, left, owner),
+            proc_dev: Dev::decode(*device),
+            numbers: IrqSpinLock::new(Numbers::of(state, all.iter().copied())?),
+            reaper: IrqSpinLock::new(Weak::new()),
+            reboot: AtomicU32::new(*reboot),
+        }))))
+    }
+
+    /// The numbers of a nested one for the next kernel, which knows that above
+    /// it as `parent`.
+    pub fn recorded(&self, parent: u32) -> Result<parts::Numbers, Errno> {
+        let ns = self.0.as_ref().ok_or(Errno::EINVAL)?;
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Nested {
+            parent: _,
+            // Follows from the parents.
+            level: _,
+            // The record has it for a namespace of any kind.
+            origin: _,
+            proc_dev,
+            numbers,
+            // Who has the first number.
+            reaper: _,
+            reboot,
+        } = &**ns;
+        let mut all = Vec::new();
+        gather(&mut all, |take| {
+            numbers.lock().all().for_each(|own| take(&own));
+        })?;
+        let State {
+            next,
+            started,
+            closed,
+        } = numbers.lock().state();
+        Ok(parts::Numbers {
+            parent,
+            device: proc_dev.encode(),
+            next,
+            has_started: started,
+            is_closed: closed,
+            reboot: reboot.load(Ordering::Relaxed),
+            all,
+        })
+    }
+
+    /// Whether each number is held as often as its id is in `held`, which is in
+    /// order. Ids that have none may be in there.
+    pub fn is_held_by(&self, held: &[Pid]) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|ns| ns.numbers.lock().are_held_by(held))
     }
 
     #[inline]
@@ -92,7 +173,9 @@ impl PidNs {
     }
 
     pub fn inode(&self) -> u64 {
-        self.0.as_ref().map_or(super::INITIAL_PID, |ns| ns.inode)
+        self.0
+            .as_ref()
+            .map_or(super::INITIAL_PID, |ns| ns.origin.inode)
     }
 
     /// The device number of every procfs that shows this namespace.
@@ -101,7 +184,13 @@ impl PidNs {
     }
 
     pub fn owner(&self) -> &UserNs {
-        self.0.as_ref().map_or(&UserNs::INITIAL, |ns| &ns.owner)
+        let origin = self.origin();
+        origin.map_or(&UserNs::INITIAL, |origin| &origin.owner)
+    }
+
+    /// That of a nested one.
+    pub fn origin(&self) -> Option<&Origin> {
+        self.0.as_ref().map(|ns| &ns.origin)
     }
 
     pub fn parent(&self) -> Option<&PidNs> {
@@ -111,6 +200,12 @@ impl PidNs {
     /// This namespace and those above it, but for the initial one.
     fn nested(&self) -> impl Iterator<Item = &Nested> {
         core::iter::successors(self.0.as_deref(), |ns| ns.parent.0.as_deref())
+    }
+
+    /// The same, for who asks about each.
+    pub fn upward(&self) -> impl Iterator<Item = &PidNs> {
+        let up = core::iter::successors(Some(self), |ns| ns.parent());
+        up.take_while(|ns| !ns.is_initial())
     }
 
     /// Whether it is `other` or below it, so that those in `other` can name
@@ -204,18 +299,23 @@ impl PidNs {
     /// Who `pid` is, with `numbers` from here up.
     fn named(&self, pid: Pid, mut numbers: Vec<Pid>) -> Identity {
         numbers.reverse();
-        let ns = self.clone();
-        let nested = !numbers.is_empty();
-        Identity {
-            pid,
-            names: nested.then(|| Arc::new(Names { ns, numbers })),
-        }
+        self.identity_with(pid, numbers)
     }
 
     /// Who `pid`, a member, is.
     pub fn identity(&self, pid: Pid) -> Identity {
         let numbers = self.nested().map(|ns| ns.numbers.lock().number(pid));
         self.named(pid, numbers.map(|number| number.unwrap_or(0)).collect())
+    }
+
+    /// Who `pid` was, a member with these `numbers`, its own last.
+    pub fn identity_with(&self, pid: Pid, numbers: Vec<Pid>) -> Identity {
+        let ns = self.clone();
+        let nested = !self.is_initial();
+        Identity {
+            pid,
+            names: nested.then(|| Arc::new(Names { ns, numbers })),
+        }
     }
 
     /// Keeps the numbers of `pid` in use: a member has it for its own id,
@@ -371,6 +471,11 @@ impl Identity {
             Some(names) if names.ns.is_within(ns) => names.numbers[ns.level() - 1],
             _ => 0,
         }
+    }
+
+    /// The number in each namespace below the initial one, its own last.
+    pub fn numbers(&self) -> &[Pid] {
+        self.names.as_ref().map_or(&[], |names| &names.numbers)
     }
 
     /// Whether it is the first process of a nested namespace.

@@ -22,6 +22,7 @@ use super::{machine, process::Order};
 use crate::{
     eventfd::EventFd,
     fs::nameless,
+    namespace::PidNs,
     pidfd::record::Targets,
     test::{check, TestResult},
     unix::{
@@ -298,7 +299,8 @@ pub fn sockets_are_gone_to_once() -> TestResult {
     let ends = left.iter().map(Socket::arrived);
     let ends = ends.collect::<Result<Vec<_>, _>>();
     let ends = ends.map_err(|_| "a socket cannot be made")?;
-    let targets = Targets::of(&machine(), &[]).map_err(|_| "there is no process")?;
+    let targets =
+        Targets::of(&machine(), &[], |_| Ok(PidNs::INITIAL)).map_err(|_| "there is no process")?;
     let end = |number| Ok(ends[number as usize - 1].clone());
     for (one, left) in ends.iter().zip(&left) {
         let done = one.go_on_as(left, end, &targets);

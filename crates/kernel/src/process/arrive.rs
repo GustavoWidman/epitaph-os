@@ -344,9 +344,11 @@ pub fn all(
         &terminals,
         &mut making,
         &users,
+        among,
     )
     .map_err(of("process"))?;
-    let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
+    let targets = Targets::of(record, &processes, |number| among.pids(number));
+    let targets = targets.map_err(of("pidfd"))?;
     let behind = files::Behind::of(record, &targets, &credentials)?;
     let tables = Numbered::of(
         &record.descriptors,
@@ -466,6 +468,7 @@ fn processes(
     terminals: &files::Terminals,
     making: &mut Making,
     users: &UserNamespaces,
+    among: &places::Arrived,
 ) -> Made<Vec<Arc<Process>>> {
     let left = &record.processes;
     let place_of = |pid: Pid| {
@@ -482,7 +485,12 @@ fn processes(
         making.is_for(left.control_group);
         let cred = credentials.get(left.credentials)?;
         let handlers = handlers.get(left.handlers)?;
-        let process = process::made(left, used, &cred, handlers, users)?;
+        let pids = among.pids(left.namespace)?;
+        let process = process::made(left, &pids, used, &cred, handlers, users)?;
+        process.hold_numbers();
+        if process.identity().is_reaper() {
+            pids.set_reaper(&process);
+        }
         let has_ended = matches!(left.life, Life::Ended(_));
         process.go_on_in(left.control_group, has_ended);
         let terminal = match left.terminal {
@@ -529,6 +537,10 @@ fn threads(
         let process = &processes[at.map_err(|_| wrong("no such process"))?];
         making.is_for(process.membership().group());
         made.push(one(record, left, process, parts)?);
+        // The process holds that of its first one.
+        if left.tid != left.process {
+            process.pid_ns().hold(left.tid);
+        }
         sched::reschedule_if_needed();
     }
     making.is_for(0);

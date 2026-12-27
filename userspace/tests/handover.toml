@@ -25,7 +25,6 @@ refused = [
     "leads to cgroup:[N]",
     "leads to ipc:[N]",
     "leads to net:[N]",
-    "leads to pid:[N]",
     "leads to time:[N]",
     "was opened by somebody that the next kernel does not know",
     "is on a virtual terminal",
@@ -71,8 +70,6 @@ refused = [
     "its cgroup namespace is a new one",
     "its ipc namespace is a new one",
     "its net namespace is a new one",
-    "its pid namespace is a new one",
-    "its pid_for_children namespace is a new one",
     "its time namespace is a new one",
     "its time_for_children namespace is a new one",
 

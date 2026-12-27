@@ -293,7 +293,7 @@ impl Namespaces {
             if self.pids != *pid_ns {
                 return Err(Errno::EINVAL);
             }
-            new.pids = pid_ns.nest(cred, next_inode())?;
+            new.pids = pid_ns.nest(cred)?;
         }
         Ok(Arc::new(new))
     }
@@ -365,7 +365,9 @@ impl Namespace {
     /// Whether the record of the programs has a place for it.
     pub fn goes_on(&self) -> bool {
         match self {
-            Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) => true,
+            Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) | Namespace::Pid(_) => {
+                true
+            }
             other => other.is_initial(),
         }
     }

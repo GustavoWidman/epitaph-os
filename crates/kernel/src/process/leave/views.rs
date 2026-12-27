@@ -1,27 +1,30 @@
 //! What the threads that leave see the system through, and the namespaces that
-//! only a file keeps.
+//! only a file or a mount keeps.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::any::Any;
 
 use abi::Errno;
 use handover::{
     parts::{self, Kind, View, INITIAL},
     sort_by_key,
 };
-use vfs::{MountNs, OpenFile};
+use vfs::{MountNs, OpenFile, Path};
 
-use super::{shared::Shared, UserNamespaces};
+use super::{shared::Shared, Everybody, UserNamespaces};
 use crate::{
     fs::{
         nsfs::{self, NsFile},
         places::Places,
     },
     kexec::{
-        memory::{list_of, push},
+        memory::{list_of, make_room, push},
         programs::refused,
     },
-    namespace::{Namespace, Namespaces, UtsNs},
-    process::Thread,
+    namespace::{Namespace, Namespaces, PidNs, UtsNs},
+    pidfd::Target,
+    process::{Group, Pid, Thread},
+    procfs::ProcFs,
 };
 
 pub struct Views {
@@ -32,22 +35,34 @@ pub struct Views {
     names: Shared<UtsNs>,
     /// The same, the oldest first. Their numbers come after those of the names.
     mounts: Vec<Arc<MountNs>>,
-    /// Those whose files are open or mounted.
+    /// The same, the ones that others were made in before those. Their numbers
+    /// come after those of the mounts.
+    pids: Vec<PidNs>,
+    /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
 
 impl Views {
-    /// Those of `threads`, and the ones whose files are among `files` or
-    /// mounted, in the namespace `first` or in one of these.
-    pub fn of<'a>(
-        threads: impl Iterator<Item = &'a Thread>,
+    /// Those of `everybody` and of what they `named`, and the ones whose files
+    /// are among `files` or mounted, in the namespace `first` or in one of
+    /// these.
+    pub fn of(
+        everybody: &Everybody,
         files: &Shared<OpenFile>,
+        named: &[Target],
         first: &MountNs,
     ) -> Result<Self, Errno> {
-        let all = Shared::of(threads.filter_map(Thread::live_namespaces))?;
+        let threads = everybody.threads.iter();
+        let threads = || threads.clone().filter_map(|leaving| leaving.task.user());
+        let all = Shared::of(threads().filter_map(Thread::live_namespaces))?;
         let mut kept = Vec::new();
         let mut of_files = files.list().iter().filter_map(|file| kept_by(file));
         of_files.try_for_each(|own| push(&mut kept, own))?;
+        for (root, working, _) in threads().filter_map(Thread::live_fs).map(|fs| fs.all()) {
+            for own in [root, working].iter().filter_map(kept_at) {
+                push(&mut kept, own)?;
+            }
+        }
         mounted_in(first, &mut kept)?;
         let mounts = all.list().iter().map(|own| own.mounts.clone());
         let mounts = Shared::of(
@@ -71,6 +86,19 @@ impl Views {
                 }
             }
         }
+        let mut pids = Vec::new();
+        let of_processes = everybody.processes.iter().map(|process| process.pid_ns());
+        let of_children = all.list().iter().map(|own| &own.pids);
+        let of_kept = kept.iter().filter_map(|own| match own {
+            Namespace::Pid(own) => Some(own),
+            _ => None,
+        });
+        let of_named = named.iter().map(Target::pid_ns);
+        let mut all_pids = of_processes
+            .chain(of_children)
+            .chain(of_kept)
+            .chain(of_named);
+        all_pids.try_for_each(|own| add_pids(&mut pids, own))?;
         let names = || {
             let kept = kept.iter().filter_map(|own| match own {
                 Namespace::Uts(uts) => Some(uts.clone()),
@@ -85,6 +113,7 @@ impl Views {
             first_names,
             names,
             mounts,
+            pids,
             kept,
         })
     }
@@ -116,6 +145,55 @@ impl Views {
         Ok((self.names.len() + place) as u32 + 1)
     }
 
+    pub fn number_of_pids(&self, own: &PidNs) -> Result<u32, Errno> {
+        if own.is_initial() {
+            return Ok(INITIAL);
+        }
+        let place = place_of(&self.pids, own).map_err(|_| Errno::EAGAIN)?;
+        Ok((self.names.len() + self.mounts.len() + place) as u32 + 1)
+    }
+
+    fn pids(&self) -> impl Iterator<Item = (u32, &PidNs)> {
+        ((self.names.len() + self.mounts.len()) as u32 + 1..).zip(&self.pids)
+    }
+
+    /// Whether the PID namespaces have the numbers that `everybody` holds, and
+    /// each as often as it is held. The next kernel cannot tell one that is
+    /// missing from that of somebody outside.
+    pub fn check_numbers(&self, everybody: &Everybody) -> Result<(), Errno> {
+        let mut held: Vec<(u32, Pid)> = Vec::new();
+        let mut hold = |own: &PidNs, ids: &[Pid]| {
+            own.upward().try_for_each(|own| {
+                let number = self.number_of_pids(own)?;
+                let mut ids = ids.iter();
+                ids.try_for_each(|id| push(&mut held, (number, *id)))
+            })
+        };
+        for process in &everybody.processes {
+            let Group { pgid, sid } = process.group();
+            hold(process.pid_ns(), &[process.pid(), pgid, sid])?;
+        }
+        for leaving in &everybody.threads {
+            let thread = leaving.task.user().ok_or(Errno::ESRCH)?;
+            let process = thread.process();
+            if thread.tid() != process.pid() {
+                hold(process.pid_ns(), &[thread.tid()])?;
+            }
+        }
+        sort_by_key(&mut held, |one| *one);
+        for (number, own) in self.pids() {
+            let from = held.partition_point(|(other, _)| *other < number);
+            let held = &held[from..];
+            let held = &held[..held.partition_point(|(other, _)| *other == number)];
+            let mut ids = list_of(held.len())?;
+            ids.extend(held.iter().map(|(_, id)| *id));
+            if !own.is_held_by(&ids) {
+                return Err(refused(&"a PID namespace with the number of nobody"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn number_of(&self, thread: &Thread) -> Result<u32, Errno> {
         self.all
             .number_of(&thread.live_namespaces().ok_or(Errno::ESRCH)?)
@@ -131,6 +209,7 @@ impl Views {
             Namespace::User(own) => users.number_of(own),
             Namespace::Uts(own) => self.number_of_names(own),
             Namespace::Mount(own) => self.number_of_tree(own),
+            Namespace::Pid(own) => self.number_of_pids(own),
             other if other.is_initial() => Ok(INITIAL),
             other => Err(refused(&format_args!(
                 "a file of a new {} namespace",
@@ -149,7 +228,7 @@ impl Views {
         for own in &self.kept {
             self.number_in_file(own, users)?;
         }
-        let mut namespaces = list_of(self.names.len() + self.mounts.len())?;
+        let mut namespaces = list_of(self.names.len() + self.mounts.len() + self.pids.len())?;
         for (number, uts) in self.names.all() {
             let origin = &uts.origin;
             let namespace = parts::Namespace {
@@ -171,14 +250,28 @@ impl Views {
             };
             push(&mut namespaces, namespace)?;
         }
+        for (number, pids) in self.pids() {
+            let origin = pids.origin().ok_or(Errno::EINVAL)?;
+            let parent = pids
+                .parent()
+                .map_or(Ok(INITIAL), |own| self.number_of_pids(own))?;
+            let namespace = parts::Namespace {
+                number,
+                inode: origin.inode,
+                owner: users.number_of(&origin.owner)?,
+                maker: origin.maker(),
+                kind: Kind::Numbers(pids.recorded(parent)?),
+            };
+            push(&mut namespaces, namespace)?;
+        }
         let mut views = list_of(self.all.len())?;
         for (number, own) in self.all.all() {
             // Without `..`, as whoever adds a field has to see to it here.
             let Namespaces {
                 uts,
                 mounts,
+                pids,
                 // The survey found that they are the first ones.
-                pids: _,
                 ipc: _,
                 cgroup: _,
                 net: _,
@@ -189,7 +282,7 @@ impl Views {
                 number,
                 names: self.number_of_names(uts)?,
                 mounts: self.number_of_tree(mounts)?,
-                processes: INITIAL,
+                processes: self.number_of_pids(pids)?,
                 groups: INITIAL,
             };
             push(&mut views, view)?;
@@ -198,21 +291,50 @@ impl Views {
     }
 }
 
-/// The namespace whose file this is.
+/// Where `own` is among `all`, or where it would be.
+fn place_of(all: &[PidNs], own: &PidNs) -> Result<usize, usize> {
+    let key = |own: &PidNs| (own.level(), own.inode());
+    all.binary_search_by_key(&key(own), key)
+}
+
+/// Adds `own` and those that it is within to `all`, unless they are there.
+fn add_pids(all: &mut Vec<PidNs>, own: &PidNs) -> Result<(), Errno> {
+    for own in own.upward() {
+        // Those around it came with it.
+        let Err(place) = place_of(all, own) else {
+            break;
+        };
+        make_room(all, 1)?;
+        all.insert(place, own.clone());
+    }
+    Ok(())
+}
+
+/// The namespace whose file this is, or that it shows.
 fn kept_by(file: &OpenFile) -> Option<Namespace> {
     // That of one that `O_PATH` opened is only at its place.
     match file.ops_as::<NsFile>() {
         Some(own) => Some(own.namespace().clone()),
-        None => nsfs::at(file.path()?).cloned(),
+        None => kept_at(file.path()?),
     }
 }
 
-/// Adds those whose files are mounted in `mounts`.
+/// The namespace whose file is at `path`, or whose processes are there.
+fn kept_at(path: &Path) -> Option<Namespace> {
+    let of_file = nsfs::at(path).cloned();
+    of_file.or_else(|| {
+        let shown: &dyn Any = &**path.filesystem();
+        let shown = shown.downcast_ref::<ProcFs>()?.namespace();
+        (!shown.is_initial()).then(|| Namespace::Pid(shown.clone()))
+    })
+}
+
+/// Adds those whose files or processes the mounts of `mounts` show.
 fn mounted_in(mounts: &MountNs, all: &mut Vec<Namespace>) -> Result<(), Errno> {
     let mut done = Ok(());
     mounts.visit_roots(|root| {
-        if let (Some(own), Ok(())) = (nsfs::at(root), done) {
-            done = push(all, own.clone());
+        if let (Some(own), Ok(())) = (kept_at(root), done) {
+            done = push(all, own);
         }
     });
     done
