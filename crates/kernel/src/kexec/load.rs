@@ -123,10 +123,7 @@ fn zeros(len: u64) -> Result<Vec<u8>, Errno> {
 }
 
 /// What Linux answers to a file that is no kernel, or not one for this CPU.
-const NO_KERNEL: Errno = match cfg!(target_arch = "aarch64") {
-    true => Errno::EINVAL,
-    false => Errno::ENOEXEC,
-};
+const NO_KERNEL: Errno = Errno::ENOEXEC;
 
 pub fn parse(file: &[u8]) -> Result<KernelImage<'_>, Errno> {
     kexec::kernel(file).map_err(|why| {
