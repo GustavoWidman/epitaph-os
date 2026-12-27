@@ -93,12 +93,13 @@ fn no_room(what: impl Display) -> Errno {
 }
 
 /// Reads the kernel's file as far as its segments go. The debug information
-/// behind them is many times their size.
+/// behind them is many times their size. Of what is no kernel it reads a page,
+/// in which `parse` finds what is wrong.
 pub fn read_kernel(fd: i32) -> Result<Vec<u8>, Errno> {
     let source = Source::open(fd)?;
     let mut file = zeros(source.size.min(PAGE))?;
     source.read(0, &mut file)?;
-    let end = elf::segments_end(&file).ok_or(NO_KERNEL)? as u64;
+    let end = elf::segments_end(&file).unwrap_or(0) as u64;
     let read = file.len();
     let rest = end.min(source.size).saturating_sub(read as u64) as usize;
     file.try_reserve_exact(rest)
