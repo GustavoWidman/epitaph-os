@@ -396,7 +396,9 @@ impl Needs<'_> {
             }
             To::Namespace(own) => {
                 let opener = who_opened(own.opener, self.credentials)?;
-                let file = nsfs::arrived(self.views.of_file(own)?, opener, flags);
+                let path = own.place.as_ref().map(|place| among.path(place));
+                let own = self.views.of_file(own)?;
+                let file = nsfs::arrived(own, path.transpose()?, opener, flags);
                 file.map_err(|_| wrong(NOT_OPEN))
             }
         }?;

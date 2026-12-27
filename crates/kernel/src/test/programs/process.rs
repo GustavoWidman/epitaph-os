@@ -494,7 +494,12 @@ pub fn a_file_keeps_the_names() -> TestResult {
     let named = first.host.set(b"kept").and(own.uts.host.set(b"own"));
     named.map_err(|_| "a name is not taken")?;
     let files = FdTable::new(1);
-    let file = nsfs::arrived(namespace::Namespace::Uts(first), None, OpenFlags::O_RDONLY);
+    let file = nsfs::arrived(
+        namespace::Namespace::Uts(first),
+        None,
+        None,
+        OpenFlags::O_RDONLY,
+    );
     let file = file.map_err(|_| "no file")?;
     files.insert(file, false).map_err(|_| "no descriptor")?;
 

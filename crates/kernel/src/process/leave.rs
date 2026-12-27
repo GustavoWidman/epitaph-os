@@ -183,7 +183,7 @@ impl Numbers {
             let of_files = files.all().flat_map(|(_, file)| files::credentials(file));
             Shared::of(of_threads.chain(of_processes).chain(of_files))?
         };
-        let views = Views::of(threads(), &files)?;
+        let views = Views::of(threads(), &files, places.first())?;
         if let Some(names) = &views.first_names {
             name(&mut record.machine, names);
         }

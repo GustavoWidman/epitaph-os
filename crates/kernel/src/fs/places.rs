@@ -15,13 +15,16 @@ use core::{any::Any, mem, sync::atomic::Ordering};
 use abi::Errno;
 use cred::record;
 use handover::{
-    parts::{self, Devpts, KernelFilesystem, Place, CONTROL_GROUPS, INITIAL, VARIABLES},
+    parts::{
+        self, Devpts, KernelFilesystem, Kind, NamedFile, Place, CONTROL_GROUPS, INITIAL, VARIABLES,
+    },
+    section::Section,
     Error, Record, Why,
 };
 use vfs::{
     nothing,
     notify::Watched,
-    places::{self, Files, Known, Nameless},
+    places::{self, Files, Known, Nameless, Trees},
     tmpfs::Tmpfs,
     Dev, FileSystem, Inode, MountNs, OpenFile, Path, NOTHING,
 };
@@ -46,7 +49,7 @@ use crate::{
     },
     log,
     mm::asked,
-    namespace::{CgroupNs, Net},
+    namespace::{CgroupNs, First, Namespace, Net, UtsNs},
     procfs::ProcFs,
     sysfs::SysFs,
     terminal::Terminal,
@@ -65,7 +68,15 @@ enum Way {
 /// it cannot.
 pub fn in_the_way(path: &Path) -> Option<&'static str> {
     let of_mount = places::in_the_way(path);
-    of_mount.or_else(|| way_of(path.filesystem()).err())
+    let of_namespace = || match nsfs::at(path)? {
+        _ if nsfs::mount_id() == Some(path.mount_id()) => Some("a mount that only this kernel has"),
+        own => {
+            (!own.goes_on()).then_some("the file of a namespace that the next kernel cannot have")
+        }
+    };
+    of_mount
+        .or_else(of_namespace)
+        .or_else(|| way_of(path.filesystem()).err())
 }
 
 fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
@@ -90,7 +101,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         match filesystem.name() {
             // There are no files in the last unless something in the way is
             // mounted.
-            NOTHING | "devpts" | "efivarfs" | "fusectl" => None,
+            NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
             "mqueue" => mqueue::why_not_left(&**filesystem),
@@ -255,14 +266,19 @@ impl Filesystems {
 
 /// Where in the tree of files somebody has something, by the numbers of a
 /// record.
-pub struct Places<'a>(places::Leaving<'a>);
+pub struct Places<'a>(places::Leaving<'a>, &'a MountNs);
 
 impl<'a> Places<'a> {
     /// With all mounts of `namespace`, whose filesystems `know` numbers.
-    pub fn of(namespace: &MountNs, know: &'a mut places::Know<'a>) -> Result<Self, Errno> {
-        let mut places = Self(places::Leaving::new(know));
+    pub fn of(namespace: &'a MountNs, know: &'a mut places::Know<'a>) -> Result<Self, Errno> {
+        let mut places = Self(places::Leaving::new(know), namespace);
         places.add_tree(namespace, INITIAL)?;
         Ok(places)
+    }
+
+    /// The namespace that the machine started with.
+    pub fn first(&self) -> &'a MountNs {
+        self.1
     }
 
     /// Adds the mounts of another namespace, which has this `number`, before
@@ -348,6 +364,19 @@ pub struct Arrived {
     terminals: BTreeMap<u32, Arc<Terminal>>,
     tree: Option<places::Arrived>,
     users: Arc<record::Arrived>,
+    first: First,
+    /// The others of UTS, by their numbers.
+    names: Vec<(u32, Arc<UtsNs>)>,
+    /// Those whose files mounts show, by their inodes, until the mounts are
+    /// there.
+    shown: BTreeMap<u64, Shown>,
+}
+
+/// A namespace whose file a mount shows.
+enum Shown {
+    /// By its number.
+    Mounts(u32),
+    Other(Namespace),
 }
 
 impl Arrived {
@@ -364,7 +393,56 @@ impl Arrived {
             terminals: BTreeMap::new(),
             tree: None,
             users: Arc::new(users),
+            ..Self::default()
         }
+    }
+
+    /// The namespaces that this machine starts with, but for its mounts.
+    pub fn first(&self) -> &First {
+        &self.first
+    }
+
+    /// The namespace of UTS with this number in the record.
+    pub fn names(&self, number: u32) -> Result<Arc<UtsNs>, Why> {
+        let at = self.names.binary_search_by_key(&number, |(own, _)| *own);
+        let at = at.map_err(|_| Why::Value("no such namespace of names"))?;
+        Ok(self.names[at].1.clone())
+    }
+
+    /// Makes the namespaces of UTS in `record`.
+    fn make_names(&mut self, record: &Record) -> Result<(), Why> {
+        for left in &record.namespaces {
+            let Kind::Names(names) = &left.kind else {
+                continue;
+            };
+            let own = UtsNs::arrived(left, names, self.users.get(left.owner)?);
+            let own = own.map_err(|_| Why::Value("a name that is too long"))?;
+            push(&mut self.names, (left.number, own)).map_err(|_| Why::NoMemory)?;
+        }
+        Ok(())
+    }
+
+    /// Finds the namespaces of `record` by their inodes, if a mount shows the
+    /// file of one.
+    fn find_shown(&mut self, record: &Record) -> Result<(), Why> {
+        if !record.named_files.iter().any(NamedFile::is_of_namespace) {
+            return Ok(());
+        }
+        let first = self.first.each().into_iter();
+        let mut shown: BTreeMap<_, _> = first.map(|own| (own.inode(), Shown::Other(own))).collect();
+        for left in &record.user_namespaces {
+            let own = Namespace::User(self.users.get(left.number)?);
+            shown.insert(left.inode, Shown::Other(own));
+        }
+        for left in &record.namespaces {
+            let own = match left.kind {
+                Kind::Mounts => Shown::Mounts(left.number),
+                Kind::Names(_) => Shown::Other(Namespace::Uts(self.names(left.number)?)),
+            };
+            shown.insert(left.inode, own);
+        }
+        self.shown = shown;
+        Ok(())
     }
 
     /// The user namespaces of the last kernel, for its programs too.
@@ -375,6 +453,12 @@ impl Arrived {
     /// Makes the mounts of `record`, if it has any, and what the kernel makes
     /// itself for them. Those are not in the record any more then.
     pub fn mount(&mut self, record: &mut Record) -> Result<(), Error> {
+        let named = self.make_names(record);
+        let found = named.and_then(|()| self.find_shown(record));
+        found.map_err(|why| Error {
+            part: parts::Namespace::NAME,
+            why,
+        })?;
         for part in mem::take(&mut record.kernel_filesystems) {
             let made = make(&part, record, &mut self.terminals).map_err(|why| Error {
                 part: "kernel filesystem",
@@ -402,6 +486,7 @@ impl Arrived {
             );
         }
         self.tree = Some(tree);
+        self.shown.clear();
         Ok(())
     }
 
@@ -497,6 +582,14 @@ impl Files for Arrived {
         let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
         is_groups.then(|| cgroup::files::with_number(inode))?
     }
+
+    fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {
+        let own = match self.shown.get(&inode)? {
+            Shown::Mounts(number) => Namespace::Mount(trees.with_number(*number)?.clone()),
+            Shown::Other(own) => own.clone(),
+        };
+        Some(nsfs::inode(own))
+    }
 }
 
 /// The filesystem `part` of `record` as the last kernel had it. Those of its
@@ -536,6 +629,7 @@ fn make(
         }
         "fusectl" => Ok(fuse::control(|| dev)),
         "mqueue" => Ok(mqueue::arrived(dev)),
+        "nsfs" => Ok(nsfs::filesystem()),
         _ => return Err(Why::Value("no such kind of filesystem")),
     };
     let made = made.map_err(|_| Why::Value("options that are not known"))?;

@@ -121,6 +121,62 @@ pub fn link_of_ended(index: usize, process: &Process, cred: &Cred) -> Option<Nam
     }
 }
 
+/// Those that a machine starts with, but for that of its mounts, which it has
+/// with its files.
+#[derive(Clone)]
+pub struct First {
+    uts: Arc<UtsNs>,
+    ipc: Arc<ipc::Namespace>,
+    cgroup: Arc<CgroupNs>,
+    time: Arc<TimeNs>,
+}
+
+impl Default for First {
+    fn default() -> First {
+        First {
+            uts: UtsNs::initial(),
+            ipc: ipc::Namespace::initial(),
+            cgroup: CgroupNs::initial(),
+            time: TimeNs::initial(),
+        }
+    }
+}
+
+impl First {
+    /// What the first process sees, with `mounts` for the tree of files.
+    pub fn with(self, mounts: Arc<MountNs>) -> Arc<Namespaces> {
+        let First {
+            uts,
+            ipc,
+            cgroup,
+            time,
+        } = self;
+        Arc::new(Namespaces {
+            mounts,
+            pids: PidNs::INITIAL,
+            uts,
+            ipc,
+            cgroup,
+            net: NetNs::INITIAL,
+            time_for_children: time.clone(),
+            time,
+        })
+    }
+
+    /// One of each kind but that of mounts.
+    pub fn each(&self) -> [Namespace; 7] {
+        [
+            Namespace::User(UserNs::INITIAL),
+            Namespace::Pid(PidNs::INITIAL),
+            Namespace::Uts(self.uts.clone()),
+            Namespace::Ipc(self.ipc.clone()),
+            Namespace::Cgroup(self.cgroup.clone()),
+            Namespace::Net(NetNs::INITIAL),
+            Namespace::Time(self.time.clone()),
+        ]
+    }
+}
+
 impl Drop for Namespaces {
     fn drop(&mut self) {
         sync::check_unlocked();
@@ -180,17 +236,7 @@ impl Namespaces {
 
     /// What the first process sees, with `mounts` for the tree of files.
     pub fn initial(mounts: Arc<MountNs>) -> Arc<Namespaces> {
-        let time = TimeNs::initial();
-        Arc::new(Namespaces {
-            mounts,
-            pids: PidNs::INITIAL,
-            uts: UtsNs::initial(),
-            ipc: ipc::Namespace::initial(),
-            cgroup: CgroupNs::initial(),
-            net: NetNs::INITIAL,
-            time_for_children: time.clone(),
-            time,
-        })
+        First::default().with(mounts)
     }
 
     /// New namespaces of the kinds `flags` asks for other than user ones,
@@ -314,6 +360,14 @@ impl Namespace {
     /// Whether it is of those that the kernel starts with.
     pub fn is_initial(&self) -> bool {
         self.inode() < FIRST_NEW
+    }
+
+    /// Whether the record of the programs has a place for it.
+    pub fn goes_on(&self) -> bool {
+        match self {
+            Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) => true,
+            other => other.is_initial(),
+        }
     }
 
     pub fn inode(&self) -> u64 {

@@ -30,15 +30,34 @@ pub trait Files {
 
     /// A file of the filesystem that no name leads to.
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>>;
+
+    /// The file of the namespace whose number is `inode`. Those of mounts are
+    /// among `trees`, by their numbers in the record.
+    fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>>;
+}
+
+/// The namespaces of mounts: the first one, and the others in the order of
+/// their numbers.
+pub struct Trees {
+    first: Arc<MountNs>,
+    others: Vec<(u32, Arc<MountNs>)>,
+}
+
+impl Trees {
+    /// The one with this number in the record.
+    pub fn with_number(&self, number: u32) -> Option<&Arc<MountNs>> {
+        if number == INITIAL {
+            return Some(&self.first);
+        }
+        let at = self.others.binary_search_by_key(&number, |(own, _)| *own);
+        Some(&self.others[at.ok()?].1)
+    }
 }
 
 /// The mounts, and the files that places are made of as somebody asks for
 /// them: one of the kernel's own may only be there once its programs are. What
 /// nobody took from here is gone with this.
 pub struct Arrived {
-    /// The first one, and the others in the order of their numbers.
-    namespace: Arc<MountNs>,
-    others: Vec<(u32, Arc<MountNs>)>,
     names: Names,
     mounts: Vec<(u32, Arc<Mount>)>,
     let_go: Vec<Vec<u8>>,
@@ -62,7 +81,18 @@ impl Arrived {
         for part in &record.mounted_filesystems {
             owners.push(users.get(part.owner)?);
         }
+        // A mount may show one that is made after its own, so all are there
+        // before any mount is.
+        let first = MountNs::arrived();
+        let mut others = Vec::new();
+        for left in &record.namespaces {
+            if left.kind == Kind::Mounts {
+                let own = first.next_arrived(left.inode, users.get(left.owner)?, left.maker);
+                propagation::push(&mut others, (left.number, own)).map_err(no_memory)?;
+            }
+        }
         let mut names = Names {
+            trees: Trees { first, others },
             owners,
             mounted: with_nothing(take(&mut record.mounted_filesystems))?,
             files: with_nothing(take(&mut record.named_files))?,
@@ -109,37 +139,32 @@ impl Arrived {
                 propagation::push(trees.entry(tree).or_default(), mount).map_err(no_memory)?;
             }
         }
-        let tree = |number| trees.get(&number).map_or(&[][..], |tree| tree);
-        let namespace = MountNs::arrived(tree(INITIAL)).map_err(no_memory)?;
-        let mut others = Vec::new();
-        for left in &record.namespaces {
-            if left.kind == Kind::Mounts {
-                let owner = users.get(left.owner)?;
-                let own = namespace.next_arrived(left.inode, owner, left.maker, tree(left.number));
-                let own = (left.number, own.map_err(no_memory)?);
-                propagation::push(&mut others, own).map_err(no_memory)?;
-            }
+        let namespaces = names
+            .trees
+            .others
+            .iter()
+            .map(|(number, own)| (*number, own));
+        for (number, own) in [(INITIAL, &names.trees.first)]
+            .into_iter()
+            .chain(namespaces)
+        {
+            let tree = trees.get(&number).map_or(&[][..], |tree| tree);
+            own.settle_again(tree).map_err(no_memory)?;
         }
         Ok(Arrived {
             let_go,
-            namespace,
-            others,
             names,
             mounts,
         })
     }
 
     pub fn namespace(&self) -> &Arc<MountNs> {
-        &self.namespace
+        &self.names.trees.first
     }
 
     /// The one with this number in the record.
     pub fn with_number(&self, number: u32) -> Option<&Arc<MountNs>> {
-        if number == INITIAL {
-            return Some(&self.namespace);
-        }
-        let at = self.others.binary_search_by_key(&number, |(own, _)| *own);
-        Some(&self.others[at.ok()?].1)
+        self.names.trees.with_number(number)
     }
 
     /// The filesystem with this number in the record as it is mounted, if it is.
@@ -174,6 +199,7 @@ impl Arrived {
 
 /// The numbers of all rise.
 struct Names {
+    trees: Trees,
     mounted: Vec<(MountedFilesystem, Option<Arc<Mounted>>)>,
     /// The user namespace of each of those.
     owners: Vec<UserNs>,
@@ -253,7 +279,13 @@ impl Names {
         let (part, _) = &self.files[place];
         let name = &part.name.0[..];
         let dentry = match directory {
-            None => mounted.root.clone(),
+            None if name.is_empty() => mounted.root.clone(),
+            None => {
+                let inode = part
+                    .inode
+                    .and_then(|inode| files.namespace(inode, &self.trees));
+                Dentry::alone(name, inode.ok_or(Why::Value("no such namespace"))?)
+            }
             Some(directory) => match (&part.made, part.is_gone) {
                 (Some(made), is_gone) => made_again(&directory, name, made, is_gone)?,
                 (None, true) => {

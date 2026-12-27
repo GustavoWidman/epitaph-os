@@ -21,7 +21,11 @@ use crate::{
     block, dev,
     epoll::Epoll,
     eventfd::EventFd,
-    fs::{self, nsfs::NsFile, written},
+    fs::{
+        self,
+        nsfs::{self, NsFile},
+        written,
+    },
     inet::{
         icmp::RawSocket,
         netfilter,
@@ -106,6 +110,9 @@ struct Seen {
     memory: Option<Arc<Mm>>,
     /// The serial numbers of mount namespaces.
     trees: BTreeSet<u64>,
+    /// Mount namespaces whose files a mount shows, to look at after this one.
+    shown: Vec<Arc<MountNs>>,
+    is_looking: bool,
 }
 
 /// Whether `last` is another one than `this`, which takes its place.
@@ -297,7 +304,7 @@ fn look_at_places(
     for (index, name) in LINKS.iter().enumerate() {
         let own = namespaces.link(index, process, &cred);
         lines.add_if(
-            !has_place(&own),
+            !own.goes_on(),
             &format!("its {name} namespace is a new one"),
         );
     }
@@ -311,14 +318,6 @@ fn look_at_places(
                 lines.add(format_args!("its {what} directory {name} is on {why}"));
             }
         }
-    }
-}
-
-/// Whether the record has a place for `namespace`.
-fn has_place(namespace: &Namespace) -> bool {
-    match namespace {
-        Namespace::User(_) | Namespace::Uts(_) | Namespace::Mount(_) => true,
-        other => other.is_initial(),
     }
 }
 
@@ -341,13 +340,25 @@ fn look_at_mounts(mounts: &Arc<MountNs>, seen: &mut Seen, lines: &mut Lines<'_>)
     }
     let top = &mounts.root();
     let mut others = Vec::new();
+    let mut kept = Vec::new();
     mounts.visit_roots(|path| {
         if let Some(why) = fs::places::in_the_way(path) {
             others.push((path.name_from(top), path.filesystem_name(), why));
+        } else if let Some(Namespace::Mount(own)) = nsfs::at(path) {
+            kept.push(own.clone());
         }
     });
     for (name, kind, why) in others {
         lines.add(format_args!("{}, of type {kind}, is {why}", shown(&name)));
+    }
+    // Those are younger than this one, so this ends. There may be a long line
+    // of them.
+    seen.shown.append(&mut kept);
+    if !mem::replace(&mut seen.is_looking, true) {
+        while let Some(own) = seen.shown.pop() {
+            look_at_mounts(&own, seen, lines);
+        }
+        seen.is_looking = false;
     }
 }
 
@@ -503,7 +514,13 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         shown(&name.unwrap_or_else(|| file.anonymous_name()))
     };
     if let Some(own) = file.ops_as::<NsFile>() {
-        return (!has_place(own.namespace())).then(|| format!("leads to {}", name()));
+        if !own.namespace().goes_on() {
+            return Some(format!("leads to {}", name()));
+        }
+        let path = file.path()?;
+        let is_shown = nsfs::mount_id() != Some(path.mount_id());
+        let why = is_shown.then(|| fs::places::in_the_way(path)).flatten()?;
+        return Some(format!("leads to {}, on {why}", name()));
     }
     let written = written::of(file);
     if let Some(written) = &written {

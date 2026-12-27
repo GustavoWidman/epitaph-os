@@ -13,7 +13,7 @@ use vfs::MountNs;
 use super::{of, Made, Numbered, UserNamespaces};
 use crate::{
     fs::places,
-    namespace::{Namespace, Namespaces, UtsNs},
+    namespace::{Namespace, Namespaces},
 };
 
 pub struct Views {
@@ -34,10 +34,10 @@ impl Views {
         among: &places::Arrived,
         mounts: Arc<MountNs>,
     ) -> Result<Self, Error> {
-        let first = Namespaces::initial(mounts);
+        let first = among.first().clone().with(mounts);
         let named = first.uts.go_on_as(&record.machine);
         named.map_err(|_| of("machine")(TOO_LONG))?;
-        let make = |left: &parts::Namespace| made(left, &users, among);
+        let make = |left: &parts::Namespace| made(left, among);
         let namespaces = Numbered::of(&record.namespaces, |left| left.number, make);
         let namespaces = namespaces.map_err(of(parts::Namespace::NAME))?;
         let make = |left: &View| {
@@ -90,17 +90,10 @@ impl Views {
 
 const TOO_LONG: Why = Why::Value("a name that is too long");
 
-fn made(
-    left: &parts::Namespace,
-    users: &UserNamespaces,
-    among: &places::Arrived,
-) -> Made<Namespace> {
+/// It came with the files, as a mount may show the one of a namespace.
+fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
     Ok(match &left.kind {
-        Kind::Names(names) => {
-            let own = UtsNs::arrived(left, names, users.get(left.owner)?);
-            Namespace::Uts(own.map_err(|_| TOO_LONG)?)
-        }
-        // It came with the files.
+        Kind::Names(_) => Namespace::Uts(among.names(left.number)?),
         Kind::Mounts => Namespace::Mount(among.with_number(left.number)?),
     })
 }

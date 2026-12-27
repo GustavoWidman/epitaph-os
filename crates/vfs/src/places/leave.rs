@@ -322,12 +322,16 @@ impl<'a> Leaving<'a> {
     fn add_file(&mut self, of: u32, dentry: Arc<Dentry>, directory: u32) -> Result<u32, Why> {
         let (mounted, known, _) = &self.mounted[of as usize - 1];
         let name = dentry.name();
+        // The file of a namespace, which the next kernel finds by its number.
+        let is_alone = dentry.name_alone().is_some();
+        let keeps_number = is_alone || !known.is_made;
         let is_gone = match directory.checked_sub(1) {
             Some(directory) => {
                 let (directory, part) = &self.files[directory as usize];
                 part.is_gone || dentry.is_unlinked() || !leads(directory, &name, &dentry)?
             }
             None if Arc::ptr_eq(&dentry, &mounted.root) => false,
+            None if is_alone && known.is_made => false,
             None => return Err(Why::Value("a file in no directory")),
         };
         let number = number_after(self.files.len())?;
@@ -336,8 +340,8 @@ impl<'a> Leaving<'a> {
             mounted: of,
             directory,
             name: bytes_of(&name)?,
-            inode: (!known.is_made).then(|| dentry.inode().metadata().ino),
-            made: known.is_made.then(|| gone::made(&dentry)),
+            inode: keeps_number.then(|| dentry.inode().metadata().ino),
+            made: (!keeps_number).then(|| gone::made(&dentry)),
             is_gone,
         };
         self.stock.take().map_err(no_memory)?;
