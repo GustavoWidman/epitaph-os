@@ -564,7 +564,7 @@ fn peaks() {
     run(4 * M);
     let within = |got: u64, want: u64| (want..want + SLACK).contains(&got);
     let got = [say(&one), say(&two), group.number("memory.peak", "")];
-    let wanted = [4 * M, 4 * M, 12 * M];
+    let wanted = [8 * M, 4 * M, 12 * M];
     if !(0..3).all(|one| within(got[one], wanted[one])) {
         fail(format!("peaks of {got:?} and not {wanted:?}"));
     }

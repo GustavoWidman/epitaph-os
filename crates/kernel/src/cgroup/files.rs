@@ -44,7 +44,7 @@ use crate::{
     namespace::CgroupNs,
     poll::Head,
     sched,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 
 /// The mount options, each with its bit in [`CHOSEN`]. They are taken and
@@ -719,6 +719,15 @@ impl Node {
         })
     }
 
+    fn own_peak(&self) -> Option<Arc<OwnPeak>> {
+        (self.file == File::MemoryPeak).then(|| {
+            Arc::new(OwnPeak {
+                group: self.group,
+                pages: AtomicU64::new(NOT_WRITTEN),
+            })
+        })
+    }
+
     /// Whether nobody changed it since it was made for `owner`, but for its
     /// times.
     fn is_new(&self, (uid, gid): Owner) -> bool {
@@ -774,7 +783,7 @@ impl Inode for Node {
                 .map(|thread| thread.namespaces().cgroup.clone()),
             text: Text::new(cred),
             seen: AtomicU32::new(0),
-            peak: AtomicU64::new(NOT_WRITTEN),
+            peak: self.own_peak(),
         })))
     }
 
@@ -815,25 +824,69 @@ struct Opened {
     text: Text,
     /// [`Node::changes`] when `text` was last written.
     seen: AtomicU32,
-    /// The pages in use when `memory.peak` was written to through it, or
-    /// [`NOT_WRITTEN`].
-    peak: AtomicU64,
+    /// What it has of its own if it is of `memory.peak`.
+    peak: Option<Arc<OwnPeak>>,
+}
+
+/// The peak that an opening of `memory.peak` shows once it was written to.
+struct OwnPeak {
+    group: Id,
+    /// The most pages in use from the write to this opening to the last one
+    /// to any of the group, or [`NOT_WRITTEN`]. The account of the group
+    /// counts from there.
+    pages: AtomicU64,
 }
 
 const NOT_WRITTEN: u64 = u64::MAX;
+
+/// Those that were written to.
+static OWN_PEAKS: Mutex<Vec<Weak<OwnPeak>>> = Mutex::new(Vec::new());
+
+impl OwnPeak {
+    fn get(&self) -> Option<u64> {
+        let pages = self.pages.load(Ordering::Relaxed);
+        (pages != NOT_WRITTEN).then_some(pages)
+    }
+
+    /// Goes on from `pages`, and has the account tell of its writes.
+    fn set(self: &Arc<OwnPeak>, all: &mut Vec<Weak<OwnPeak>>, pages: u64) -> Result<()> {
+        all.retain(|peak| peak.strong_count() > 0);
+        if self.get().is_none() {
+            push(all, Arc::downgrade(self))?;
+        }
+        self.pages.store(pages, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Starts afresh, as the account does. What it has counted since the last
+    /// start goes to the others of the group.
+    fn restart(self: &Arc<OwnPeak>, account: &Account) -> Result<()> {
+        let mut all = OWN_PEAKS.lock();
+        self.set(&mut all, 0)?;
+        let (pages, before) = account.restart_peak();
+        for other in all.iter().filter_map(Weak::upgrade) {
+            if other.group == self.group {
+                other.pages.fetch_max(before, Ordering::Relaxed);
+            }
+        }
+        self.pages.store(pages, Ordering::Relaxed);
+        Ok(())
+    }
+}
 
 impl Opened {
     fn account(&self) -> Option<Arc<Account>> {
         with_tree(|tree| tree.find(self.node.group))?.memory()
     }
 
-    /// The most pages in use since `memory.peak` was written to, once it was
-    /// through this opening. A write through another one counts as well for
-    /// all but what was in use at the write to this one, as on Linux.
+    /// The most pages in use since `memory.peak` was written to through this
+    /// opening, once it was.
     fn peak(&self) -> Option<u64> {
-        let pages = self.peak.load(Ordering::Relaxed);
-        let recent = || self.account().map_or(0, |account| account.recent_peak());
-        (pages != NOT_WRITTEN).then(|| pages.max(recent()))
+        let peak = self.peak.as_ref().filter(|peak| peak.get().is_some())?;
+        let _no_restart = OWN_PEAKS.lock();
+        let pages = peak.get()?;
+        let recent = self.account().map_or(0, |account| account.recent_peak());
+        Some(pages.max(recent))
     }
 }
 
@@ -872,7 +925,7 @@ impl Node {
             ns: Some(namespaces.cgroup.clone()),
             text,
             seen: changes.wrapping_sub(left.has_news.into()).into(),
-            peak: AtomicU64::new(NOT_WRITTEN),
+            peak: self.own_peak(),
         }))
     }
 }
@@ -880,10 +933,10 @@ impl Node {
 /// Has `file` go on with its own peak, of so many `pages`.
 pub fn go_on_with_peak(file: &OpenFile, pages: u64) -> core::result::Result<(), Why> {
     let opened = file.ops_as::<Opened>();
-    let opened = opened.filter(|opened| opened.node.file == File::MemoryPeak);
-    let opened = opened.ok_or(Why::Value("a file without a peak"))?;
-    opened.peak.store(pages, Ordering::Relaxed);
-    Ok(())
+    let peak = opened.and_then(|opened| opened.peak.clone());
+    let peak = peak.ok_or(Why::Value("a file without a peak"))?;
+    let set = peak.set(&mut OWN_PEAKS.lock(), pages);
+    set.map_err(|_| Why::NoMemory)
 }
 
 impl Written for Opened {
@@ -894,12 +947,12 @@ impl Written for Opened {
 
     fn leave(&self) -> Result<Left> {
         let changes = self.node.changes.load(Ordering::Acquire);
-        let peak = self.peak.load(Ordering::Relaxed);
+        let peak = self.peak.as_ref().and_then(|peak| peak.get());
         Ok(Left {
             reading: self.text.leave()?,
             has_news: self.seen.load(Ordering::Relaxed) != changes,
             memory: None,
-            of_group: (peak != NOT_WRITTEN).then_some(OfGroup {
+            of_group: peak.map(|peak| OfGroup {
                 peak: Some(peak),
                 trigger: None,
             }),
@@ -939,9 +992,8 @@ impl FileOps for Opened {
             from: self.ns.as_ref().map_or(ROOT, |ns| ns.root()),
         };
         super::write(self.node.group, self.node.file, buf, &doer)?;
-        if self.node.file == File::MemoryPeak {
-            let pages = self.account().map_or(0, |account| account.watch_peak());
-            self.peak.store(pages, Ordering::Relaxed);
+        if let (Some(peak), Some(account)) = (&self.peak, self.account()) {
+            peak.restart(&account)?;
         }
         Ok(buf.len())
     }
