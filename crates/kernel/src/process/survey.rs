@@ -9,7 +9,10 @@
 //! get a line, or with those that the next kernel makes anew.
 
 use alloc::{collections::BTreeSet, format, string::String, sync::Arc, vec::Vec};
-use core::{fmt::Display, iter, mem};
+use core::{
+    fmt::{self, Display, Formatter},
+    iter, mem,
+};
 
 use abi::Errno;
 use handover::parts::{Requests, Space};
@@ -64,7 +67,7 @@ pub fn before_rest() -> Result<String, Errno> {
         last = process.pid();
         let mut lines = Lines {
             all: &mut all,
-            about: name_of(&process, last),
+            about: About::Thread(&process, last),
         };
         keeps_process(&process).for_each(|what| lines.add(what));
         if !mem::replace(&mut has_machine, true) {
@@ -78,14 +81,14 @@ pub fn before_rest() -> Result<String, Errno> {
             });
         })?;
         for &(tid, what) in &found {
-            lines.about = name_of(&process, tid);
+            lines.about = About::Thread(&process, tid);
             lines.add(what);
         }
         reschedule_if_needed();
     }
     look_at_servers(&mut Lines {
         all: &mut all,
-        about: String::from("files"),
+        about: About::Part("files"),
     });
     Ok(all)
 }
@@ -94,16 +97,6 @@ pub fn before_rest() -> Result<String, Errno> {
 fn look_at_servers(lines: &mut Lines<'_>) {
     lines.add_if(fuse::is_in_use(), "there is a filesystem of FUSE");
     lines.add_if(nfs::is_in_use(), "there is a filesystem of NFS");
-}
-
-/// How a line names thread `tid` of `process`.
-fn name_of(process: &Process, tid: Pid) -> String {
-    let pid = process.pid();
-    let name = format!("{pid} {}", shown(&process.comm()));
-    match tid == pid {
-        true => name,
-        false => format!("{name}, thread {tid}"),
-    }
 }
 
 /// One line for each thing, and nothing if there is none. What no process has
@@ -118,7 +111,7 @@ pub fn report() -> Result<String, Errno> {
         last = process.pid();
         let mut lines = Lines {
             all: &mut all,
-            about: name_of(&process, last),
+            about: About::Thread(&process, last),
         };
         look_at(&process, &mut lines);
         let threads = process.with_threads(|threads| {
@@ -129,7 +122,7 @@ pub fn report() -> Result<String, Errno> {
         seen.files = None;
         seen.memory = None;
         for thread in threads.iter().filter_map(|task| task.user()) {
-            lines.about = name_of(&process, thread.tid());
+            lines.about = About::Thread(&process, thread.tid());
             look_at_thread(thread, &mut lines);
             look_at_files(thread, &mut seen, &mut lines);
             look_at_memory(thread, &mut seen, &mut lines)?;
@@ -147,11 +140,11 @@ pub fn report() -> Result<String, Errno> {
     }
     let mut lines = Lines {
         all: &mut all,
-        about: String::from("files"),
+        about: About::Part("files"),
     };
     look_at_servers(&mut lines);
     fs::rest::in_the_way().iter().for_each(|why| lines.add(why));
-    lines.about = String::from("disks");
+    lines.about = About::Part("disks");
     block::made_disks()
         .iter()
         .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
@@ -183,7 +176,31 @@ fn is_new<T>(last: &mut Option<Arc<T>>, this: &Arc<T>) -> bool {
 
 struct Lines<'a> {
     all: &'a mut String,
-    about: String,
+    about: About<'a>,
+}
+
+/// What a line is about. Most have nothing to say, so the name is only looked
+/// up for a line.
+enum About<'a> {
+    /// The thread of a process with this number.
+    Thread(&'a Process, Pid),
+    /// A part of the machine.
+    Part(&'static str),
+}
+
+impl Display for About<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let (process, tid) = match self {
+            Self::Thread(process, tid) => (process, *tid),
+            Self::Part(name) => return f.write_str(name),
+        };
+        let pid = process.pid();
+        write!(f, "{pid} {}", shown(&process.comm()))?;
+        match tid == pid {
+            true => Ok(()),
+            false => write!(f, ", thread {tid}"),
+        }
+    }
 }
 
 impl Lines<'_> {
@@ -702,20 +719,24 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
         has_grown: _,
         threads: _,
     } = &*mm;
-    let count = mm.with(|space| space.vmas().count());
-    let is_full = count > Space::MOST_MAPPINGS;
-    lines.add_if(is_full, "it has more mappings than the next kernel takes");
+    let (mut count, mut has_segments) = (0, false);
     let (mappings, swapped) = mm.with(|space| {
         let odd = space.vmas().filter_map(|vma| {
+            count += 1;
+            has_segments |= matches!(vma.name, VmaName::Segment(_));
             let why = why_not(vma)?;
             Some((vma.start.as_u64(), vma.end.as_u64(), why))
         });
         (odd.collect::<Vec<_>>(), space.swapped())
     });
+    let is_full = count > Space::MOST_MAPPINGS;
+    lines.add_if(is_full, "it has more mappings than the next kernel takes");
     let mut shown = Vec::new();
-    gather(&mut shown, |take| {
-        mm.with(|space| ipc::record::shown_in(space).for_each(take));
-    })?;
+    if has_segments {
+        gather(&mut shown, |take| {
+            mm.with(|space| ipc::record::shown_in(space).for_each(take));
+        })?;
+    }
     for ipc in &shown {
         look_at_ipc(ipc, seen, lines);
     }
