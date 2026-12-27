@@ -206,7 +206,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 45] = [
+    let of_a_program: [fn(&mut Record); 46] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -252,6 +252,7 @@ fn files_go_on_without_a_program() {
         |record| record.semaphore_sets = sample::x86().semaphore_sets,
         |record| record.message_queues = sample::x86().message_queues,
         |record| record.semaphore_undos = sample::x86().semaphore_undos,
+        |record| record.semaphore_waits = sample::x86().semaphore_waits,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -596,6 +597,7 @@ fn family(record: &mut Record, parents: [i32; 3]) {
     let registers = record.x86_registers[0].clone();
     record.processes.clear();
     record.threads.clear();
+    record.semaphore_waits.clear();
     record.timers.clear();
     // The pidfds are of others, and so are the senders.
     let is_kept = |file: &File| !matches!(file.to, To::PidFd(_) | To::Unix(_));
@@ -3708,9 +3710,24 @@ fn line(record: &mut Record, terminal: u32) -> &mut Line {
     found.unwrap()
 }
 
+fn waited(record: &mut Record) -> &mut Waited {
+    match &mut record.semaphore_waits[0].now {
+        WaitNow::For(waited) => waited,
+        _ => panic!("nobody waits"),
+    }
+}
+
+/// The call of the one who waits.
+fn again(record: &mut Record) -> &mut Call {
+    match &mut record.threads[1].goes_on {
+        GoesOn::InCall(call) => call,
+        _ => panic!("a thread in no call"),
+    }
+}
+
 #[test]
 fn an_object_of_ipc_is_in_one_table() {
-    let cases: [(&str, Damage); 27] = [
+    let cases: [(&str, Damage); 39] = [
         ("IPC tables: numbers out of order", |record| {
             record.ipc.swap(0, 1)
         }),
@@ -3794,6 +3811,53 @@ fn an_object_of_ipc_is_in_one_table() {
         ("semaphore undo: changes out of order", |record| {
             record.semaphore_undos[0].changes.swap(0, 1)
         }),
+        ("wait for semaphores: a thread that waits twice", |record| {
+            let again = record.semaphore_waits[0].clone();
+            record.semaphore_waits.push(again)
+        }),
+        ("wait for semaphores: no such thread", |record| {
+            record.semaphore_waits[0].thread = 3
+        }),
+        (
+            "wait for semaphores: a thread that does not make its call again",
+            |record| record.semaphore_waits[0].thread = 4,
+        ),
+        (
+            "wait for semaphores: a thread that does not make its call again",
+            |record| again(record).is_interrupted = true,
+        ),
+        (
+            "wait for semaphores: a thread that does not make its call again",
+            |record| again(record).like = Like::NoHandler,
+        ),
+        ("wait for semaphores: no such error", |record| {
+            record.semaphore_waits[0].now = WaitNow::Failed(0)
+        }),
+        ("wait for semaphores: no such set", |record| {
+            waited(record).set = 4
+        }),
+        (
+            "wait for semaphores: a set of another namespace",
+            |record| waited(record).set = 2,
+        ),
+        (
+            "wait for semaphores: operations that no call has",
+            |record| waited(record).operations.clear(),
+        ),
+        (
+            "wait for semaphores: operations that no call has",
+            |record| waited(record).operations[1].semaphore = 3,
+        ),
+        (
+            "wait for semaphores: operations that no call has",
+            |record| waited(record).operations[1].change = 32768,
+        ),
+        (
+            "wait for semaphores: operations that nobody takes back",
+            |record| {
+                record.semaphore_undos.remove(0);
+            },
+        ),
     ];
     for (why, change) in cases {
         assert_eq!(after(change), why);
@@ -3804,5 +3868,59 @@ fn an_object_of_ipc_is_in_one_table() {
             record.semaphore_undos[0].changes = vec![Change { semaphore, by }];
         });
         assert_eq!(changed, "semaphore undo: a change that no semaphore has");
+    }
+    for now in [WaitNow::Done, WaitNow::Failed(43)] {
+        assert_eq!(after(|record| record.semaphore_waits[0].now = now), "fits");
+    }
+}
+
+/// The set has the values 32767, 0 and 3, and the end of the thread adds -32768
+/// to the first and 32767 to the last.
+#[test]
+fn whoever_waits_for_semaphores_has_to() {
+    const HASTY: bool = true;
+    const UNDONE: bool = true;
+    let one = |semaphore, change| (semaphore, change, !HASTY, !UNDONE);
+    let undone = |semaphore, change| (semaphore, change, !HASTY, UNDONE);
+    let hasty = |semaphore, change| (semaphore, change, HASTY, !UNDONE);
+    let after = |operations: &[(u32, i32, bool, bool)]| {
+        after(|record| {
+            let operations = operations
+                .iter()
+                .map(|&(semaphore, change, hasty, undone)| Operation {
+                    semaphore,
+                    change,
+                    is_hasty: hasty,
+                    is_undone: undone,
+                });
+            waited(record).operations = operations.collect();
+        })
+    };
+    let waits: [&[_]; 7] = [
+        &[one(1, -1)],
+        &[one(0, 0)],
+        &[one(1, 2), one(1, -3)],
+        &[one(1, 2), one(0, -1), one(1, 0)],
+        // Those after the first that waits do not count yet.
+        &[one(1, -1), one(0, 1), hasty(2, 0)],
+        &[one(2, -1), one(1, -1)],
+        &[undone(0, -1), one(1, -1)],
+    ];
+    for operations in waits {
+        assert_eq!(after(operations), "fits", "{operations:?}");
+    }
+    let others: [&[_]; 7] = [
+        &[one(1, 0)],
+        &[one(2, -3), one(2, 0)],
+        &[one(1, 2), one(1, -2)],
+        &[hasty(1, -1)],
+        &[hasty(2, 0), one(1, -1)],
+        &[one(0, 1), one(1, -1)],
+        // More than can be taken back.
+        &[undone(2, -1), one(1, -1)],
+    ];
+    for operations in others {
+        let why = "wait for semaphores: operations that need not wait";
+        assert_eq!(after(operations), why, "{operations:?}");
     }
 }

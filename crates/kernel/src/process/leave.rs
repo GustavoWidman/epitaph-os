@@ -199,7 +199,7 @@ impl Numbers {
         }
         views.add_trees(places)?;
         let undos = Shared::of(threads().filter_map(Thread::live_undo))?;
-        let segments = ipc_record::add(views.ipcs(), &undos, places, record)?;
+        let segments = ipc_record::add(views.ipcs(), &undos, threads(), places, record)?;
         let numbers = files::Numbers {
             files: &files,
             tables: &tables,

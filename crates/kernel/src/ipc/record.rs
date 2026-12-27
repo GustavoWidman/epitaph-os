@@ -1,20 +1,20 @@
 //! The objects of System V on their way to the next kernel. It has the memory
 //! of a segment with the other files that have no name, and those that attach
-//! one find it by its number. Whoever waited for a semaphore or a message asks
-//! again.
+//! one find it by its number. Whoever waited for a semaphore is in the line of its
+//! set all the time, and whoever waited for a message or for room asks again.
 
 use alloc::{sync::Arc, vec::Vec};
 
 use ::ipc::{
     msg::{Message, Queue},
-    sem::{Owner, Semaphore, Set},
+    sem::{Attempt, Caller, Op, Owner, Semaphore, Set},
     Ids, Next, Perm,
 };
 use abi::Errno;
 use handover::{
     parts::{
-        self, Change, Granted, Holder, Ipc, Letter, MessageQueue, Place, SemaphoreSet,
-        SemaphoreUndo, Table,
+        self, Change, Granted, Holder, Ipc, Letter, MessageQueue, Operation, Place, SemaphoreSet,
+        SemaphoreUndo, SemaphoreWait, Table, WaitNow, Waited,
     },
     sort_by_key,
     waiting::{Reader, Writer},
@@ -34,7 +34,7 @@ use crate::{
         programs::refused,
     },
     mm::user::{AddressSpace, VmaName},
-    process::leave::shared::Shared,
+    process::{leave::shared::Shared, Pid, Thread},
     sched::reschedule_if_needed,
     sync::IrqSpinLock,
 };
@@ -77,23 +77,110 @@ fn has_too_many(set: &sem::Shared) -> bool {
     set.count > SemaphoreSet::MOST
 }
 
+/// Who rests with operations that wait in a set, by the address of the waiter.
+struct Waiting(Vec<(usize, Pid)>);
+
+impl Waiting {
+    /// Those of `threads`. The ones whose operations wait no more get into
+    /// `record`.
+    fn of<'a>(
+        threads: impl Iterator<Item = &'a Thread>,
+        record: &mut Record,
+    ) -> Result<Self, Errno> {
+        let mut all = Vec::new();
+        for thread in threads {
+            let look = |wait: &sem::Wait| {
+                let outcome = *wait.waiter.outcome.lock();
+                (Arc::as_ptr(&wait.waiter).addr(), outcome)
+            };
+            let now = match thread.look_at_semaphore_wait(look) {
+                None => continue,
+                Some((waiter, None)) => {
+                    push(&mut all, (waiter, thread.tid()))?;
+                    continue;
+                }
+                Some((_, Some(Ok(())))) => WaitNow::Done,
+                Some((_, Some(Err(why)))) => WaitNow::Failed(why as i32),
+            };
+            let thread = thread.tid();
+            push(&mut record.semaphore_waits, SemaphoreWait { thread, now })?;
+        }
+        sort_by_key(&mut all, |(waiter, _)| *waiter);
+        Ok(Self(all))
+    }
+
+    /// Adds those in the line of `set`, which has this `number`, to `record`.
+    fn add(&self, set: &sem::Shared, number: u32, record: &mut Record) -> Result<(), Errno> {
+        // The operations of one after those of another.
+        let mut line = Vec::new();
+        gather(&mut line, |take| {
+            let state = set.state.lock();
+            let all = state.set.iter().flat_map(Set::line);
+            for (waiter, ops) in all {
+                let waiter = Arc::as_ptr(waiter).addr();
+                ops.iter().for_each(|op| take(&(waiter, *op)));
+            }
+        })?;
+        for own in line.chunk_by(|(one, _), (next, _)| one == next) {
+            let known = self
+                .0
+                .binary_search_by_key(&own[0].0, |(waiter, _)| *waiter);
+            // Whoever waits is at rest.
+            let (_, thread) = self.0[known.map_err(|_| Errno::EAGAIN)?];
+            let mut operations = list_of(own.len())?;
+            operations.extend(own.iter().map(|(_, op)| operation(op)));
+            let now = WaitNow::For(Waited {
+                set: number,
+                operations,
+            });
+            push(&mut record.semaphore_waits, SemaphoreWait { thread, now })?;
+            reschedule_if_needed();
+        }
+        Ok(())
+    }
+}
+
+fn operation(op: &Op) -> Operation {
+    let Op {
+        semaphore,
+        change,
+        nowait,
+        undo,
+    } = *op;
+    Operation {
+        // No set has as many.
+        semaphore: semaphore as u32,
+        change,
+        is_hasty: nowait,
+        is_undone: undo,
+    }
+}
+
 /// Adds what is in the `namespaces`, which are in the order of their numbers, to
-/// `record`. What `SEM_UNDO` takes back belongs to those in `undos`.
-pub fn add<'a>(
+/// `record`. What `SEM_UNDO` takes back belongs to those in `undos`, and `threads`
+/// are those that may wait in there.
+pub fn add<'a, 'b>(
     namespaces: impl Iterator<Item = (u32, &'a Arc<Namespace>)>,
     undos: &Shared<sem::Undo>,
+    threads: impl Iterator<Item = &'b Thread>,
     places: &mut Places<'_>,
     record: &mut Record,
 ) -> Result<Segments, Errno> {
     let mut owners = list_of(undos.len())?;
     owners.extend(undos.all().map(|(number, undo)| (undo.owner, number)));
     sort_by_key(&mut owners, |(owner, _)| *owner);
+    let waiting = Waiting::of(threads, record)?;
+    let before = record.semaphore_waits.len();
     let mut segments = Segments::default();
     for (number, namespace) in namespaces {
         push(&mut record.ipc, tables(number, namespace))?;
         add_segments(number, namespace, places, record, &mut segments)?;
-        add_sets(number, namespace, &owners, record)?;
+        add_sets(number, namespace, &owners, &waiting, record)?;
         add_queues(number, namespace, record)?;
+    }
+    if record.semaphore_waits.len() - before != waiting.0.len() {
+        // One is in no set that the next kernel has.
+        return Err(Errno::EAGAIN);
     }
     sort_by_key(&mut segments.0, |(key, _)| *key);
     Ok(segments)
@@ -214,6 +301,7 @@ fn add_sets(
     number: u32,
     namespace: &Namespace,
     owners: &[(Owner, u32)],
+    waiting: &Waiting,
     record: &mut Record,
 ) -> Result<(), Errno> {
     for (id, perm, set) in listed(|see| see(&namespace.sem.table.lock().ids))? {
@@ -238,7 +326,9 @@ fn add_sets(
                 operated,
                 changed,
             } = &*state;
-            let set = set.as_ref().ok_or(Errno::EAGAIN)?;
+            // Whoever changes it does not rest before that has settled.
+            let set = set.as_ref().filter(|set| set.is_settled());
+            let set = set.ok_or(Errno::EAGAIN)?;
             for number in 0..set.len() {
                 semaphores.push(parts::Semaphore {
                     value: set.value(number)? as u16,
@@ -268,6 +358,7 @@ fn add_sets(
             reschedule_if_needed();
         }
         sort_by_key(&mut record.semaphore_undos[first..], |undo| undo.owner);
+        waiting.add(&set, own, record)?;
         reschedule_if_needed();
     }
     Ok(())
@@ -416,6 +507,66 @@ impl Arrived {
                 .map_err(|_| Why::Value("a change that no semaphore has"))?;
         }
         Ok(())
+    }
+
+    /// What a thread of process `pid` waits for as it did when the last kernel
+    /// `left`, and has its end `undo`. All that this [takes
+    /// back](Self::take_back) is there by now, and so is whoever comes before the
+    /// thread in the line.
+    pub fn wait(
+        &self,
+        left: &SemaphoreWait,
+        pid: Pid,
+        undo: Option<&sem::Undo>,
+    ) -> Result<sem::Wait, Why> {
+        let waiter = Arc::new(sem::Waiter::new());
+        let waited = match &left.now {
+            WaitNow::For(waited) => waited,
+            WaitNow::Done => {
+                waiter.finish(Ok(()));
+                return Ok(sem::Wait { set: None, waiter });
+            }
+            WaitNow::Failed(why) => {
+                let known = Errno::ALL.into_iter().find(|own| *own as i32 == *why);
+                waiter.finish(Err(known.ok_or(Why::Value("no such error"))?));
+                return Ok(sem::Wait { set: None, waiter });
+            }
+        };
+        let mut ops = list_of(waited.operations.len()).map_err(|_| Why::NoMemory)?;
+        ops.extend(waited.operations.iter().map(op));
+        let owner = match ops.iter().any(|op| op.undo) {
+            true => undo.map(|undo| undo.owner),
+            false => Some(0),
+        };
+        let caller = Caller {
+            pid,
+            owner: owner.ok_or(Why::Value("operations that nobody takes back"))?,
+        };
+        let at = self.sets.binary_search_by_key(&waited.set, |own| own.0);
+        let own = &self.sets[at.map_err(|_| Why::Value("no such set"))?].1;
+        let mut state = own.state.lock();
+        let set = state.set.as_mut().ok_or(Why::Value("a set that is gone"))?;
+        match set.operate(&ops, caller, &mut Vec::new()) {
+            Ok(Attempt::Blocked(blocking)) => set.wait(ops, caller, blocking, waiter.clone()),
+            _ => return Err(Why::Value("operations that need not wait")),
+        }
+        let set = Some(own.clone());
+        Ok(sem::Wait { set, waiter })
+    }
+}
+
+fn op(left: &Operation) -> Op {
+    let Operation {
+        semaphore,
+        change,
+        is_hasty,
+        is_undone,
+    } = *left;
+    Op {
+        semaphore: semaphore as usize,
+        change,
+        nowait: is_hasty,
+        undo: is_undone,
     }
 }
 

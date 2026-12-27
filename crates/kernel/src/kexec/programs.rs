@@ -129,6 +129,7 @@ const COSTS: Costs = Costs {
     // The heap has up to a quarter more room than was asked for.
     semaphore: 16,
     semaphore_undo: 8,
+    semaphore_operation: 20,
     signal: 256,
     run: 2 * size_of::<Run>() as u64,
     // A node of the tree has 7 of them, and takes 224 bytes. Those above it

@@ -6,8 +6,9 @@ use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
     parts::{
-        Change, Granted, Holder, Ipc, Kind, Letter, MessageQueue, Namespace as Left, Place,
-        Segment, Semaphore, SemaphoreSet, SemaphoreUndo, Table, INITIAL,
+        Change, Granted, Holder, Ipc, Kind, Letter, MessageQueue, Namespace as Left, Operation,
+        Place, Segment, Semaphore, SemaphoreSet, SemaphoreUndo, SemaphoreWait, Table, WaitNow,
+        Waited, INITIAL,
     },
     waiting::Writer,
     Record,
@@ -16,7 +17,11 @@ use handover::{
 use super::{machine, Before, PAGE};
 use crate::{
     fs,
-    ipc::{record::Arrived, sem::Undo, Namespace},
+    ipc::{
+        record::Arrived,
+        sem::{Undo, Wait},
+        Namespace,
+    },
     kexec::programs::pages_to_make,
     mm,
     test::{check, TestResult},
@@ -26,6 +31,8 @@ const OBJECTS: u32 = 200;
 /// Those of one set.
 const SEMAPHORES: usize = 1000;
 const MESSAGES: usize = 40;
+/// Those who wait for one set.
+const WAITERS: u32 = 20;
 
 fn granted(namespace: u32, id: i32) -> Granted {
     Granted {
@@ -78,6 +85,20 @@ fn set(number: u32, granted: Granted, count: usize) -> SemaphoreSet {
     }
 }
 
+/// The first semaphore has the value 0.
+fn waited(set: u32) -> Waited {
+    let operation = |semaphore, change| Operation {
+        semaphore,
+        change,
+        is_hasty: false,
+        is_undone: true,
+    };
+    Waited {
+        set,
+        operations: vec![operation(2, 1), operation(0, -1), operation(1, 0)],
+    }
+}
+
 /// With these messages, whose bytes go to `record`.
 fn queue(record: &mut Record, number: u32, granted: Granted, messages: &[&[u8]]) {
     let mut writer = Writer::new(&mut record.waiting, Holder::messages(number));
@@ -101,8 +122,8 @@ fn queue(record: &mut Record, number: u32, granted: Granted, messages: &[&[u8]])
 
 /// Has the first namespace of `record` and the one with the number `inner` have
 /// sets and queues, some with one id. Threads with `semaphores` 1, which are in
-/// the first one, take something back.
-pub fn add(record: &mut Record, inner: u32) {
+/// the first one, take something back, and `thread` of them waits for a semaphore.
+pub fn add(record: &mut Record, inner: u32, thread: i32) {
     let first = tables(INITIAL);
     let other = Ipc {
         queue_limits: [9, 8, 7],
@@ -122,6 +143,8 @@ pub fn add(record: &mut Record, inner: u32) {
         owner: 1,
         changes: vec![change(0, -7), change(2, 32767)],
     });
+    let now = WaitNow::For(waited(1));
+    record.semaphore_waits.push(SemaphoreWait { thread, now });
     let long = vec![b'x'; 100_000];
     queue(record, 1, one, &[b"first", b"", &long, b"last"]);
     queue(record, 2, another, &[]);
@@ -155,6 +178,11 @@ pub fn objects_of_system_v_come_back() -> TestResult {
                 owner: 1,
                 changes: Vec::new(),
             });
+            for thread in 0..WAITERS {
+                let thread = (at * WAITERS + thread) as i32 + 1;
+                let now = WaitNow::For(waited(number));
+                record.semaphore_waits.push(SemaphoreWait { thread, now });
+            }
             queue(&mut record, number, granted, &messages);
         }
         let left = Left {
@@ -174,12 +202,18 @@ pub fn objects_of_system_v_come_back() -> TestResult {
             let done = arrived.take_back(left, &undo);
             done.map_err(|_| "nobody takes anything back")?;
         }
+        let mut waits = Vec::with_capacity(record.semaphore_waits.len());
+        for left in &record.semaphore_waits {
+            let wait = arrived.wait(left, left.thread, Some(&undo));
+            waits.push(wait.map_err(|_| "nobody waits")?);
+        }
         let took = had.saturating_sub(free());
         check(
             took <= pages_to_make(&record) - pages_to_make(&machine()),
             "they take more than the last kernel thought",
         )?;
         is_there(&namespace, &arrived)?;
+        check(waits.iter().all(Wait::cancel), "one waits no more")?;
         let again = Arrived::of(&record, |_| Ok(namespace.clone()), |_| Ok(file.clone()));
         check(again.is_err(), "two have one place")?;
         Undo::leave(undo, 1);

@@ -177,6 +177,7 @@ sections! {
     108 Key "key" version 2,
     109 Keyrings "keyrings" version 2,
     119 SemaphoreUndo "semaphore undo" version 1,
+    124 SemaphoreWait "wait for semaphores" version 1,
     23 ProcessTimer "timer" version 1,
     28 Gone "something that is gone" version 4,
     29 Interests "interests" version 1,

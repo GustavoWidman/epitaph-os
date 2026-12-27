@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use super::Place;
-use crate::wire::fields;
+use crate::wire::{choices, fields};
 
 fields! {
     /// The tables of an IPC namespace, without the objects in them.
@@ -103,6 +103,30 @@ fields! {
         pub by: i32,
     }
 
+    /// What a thread waits for in `semop`, which it calls again. The set has the
+    /// operations all the time.
+    pub struct SemaphoreWait {
+        pub thread: i32,
+        pub now: WaitNow,
+    }
+
+    /// Those of one set wait in the order in which they are in the record.
+    pub struct Waited {
+        pub set: u32,
+        pub operations: Vec<Operation>,
+    }
+
+    /// A `struct sembuf`.
+    pub struct Operation {
+        /// The place of the semaphore in its set.
+        pub semaphore: u32,
+        pub change: i32,
+        /// `IPC_NOWAIT`
+        pub is_hasty: bool,
+        /// `SEM_UNDO`
+        pub is_undone: bool,
+    }
+
     /// A queue of `msgget`.
     pub struct MessageQueue {
         pub number: u32,
@@ -125,6 +149,16 @@ fields! {
         /// Above 0.
         pub kind: i64,
         pub len: u32,
+    }
+}
+
+choices! {
+    pub enum WaitNow {
+        1 => For(Waited),
+        /// Somebody let the operations go on while programs came to rest.
+        2 => Done,
+        /// They end with this error, as those of a set that is gone.
+        3 => Failed(i32),
     }
 }
 

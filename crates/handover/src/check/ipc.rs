@@ -2,13 +2,15 @@
 //! there, and what processes have of it is something that it has.
 
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use super::{each, find, list_of, mounts::check_place, namespaces, rising, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
-        Contents, Granted, Ipc, Kind, Mapping, MessageQueue, Name, Object, Place, Segment,
-        SemaphoreSet, SemaphoreUndo, Space, Table,
+        Call, Change, Contents, GoesOn, Granted, Ipc, Kind, Like, Mapping, MessageQueue, Name,
+        Object, Operation, Place, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, Space,
+        Table, Thread, WaitNow, Waited,
     },
     section::Section,
     Error, Record, Why,
@@ -24,6 +26,8 @@ const DOOMED: u32 = 0o1000;
 const LOCKED: u32 = 0o2000;
 /// `SEMVMX`, and `SEMAEM` too.
 const MOST: i32 = 32767;
+/// What can be taken back from a semaphore.
+const UNDO: RangeInclusive<i32> = -MOST - 1..=MOST;
 
 const NO_SEGMENT: &str = "no such segment";
 
@@ -46,6 +50,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.message_queues, |own| check_queue(record, own))?;
     check_once(&record.message_queues, |own| &own.granted)?;
     check_undo(record)?;
+    check_waits(record)?;
     check_mappings(record)
 }
 
@@ -185,7 +190,7 @@ fn check_undo(record: &Record) -> Result<(), Error> {
             return Err("threads of another namespace");
         }
         let is_there = |semaphore: u32| (semaphore as usize) < set.semaphores.len();
-        let fits = |by: i32| by != 0 && (-MOST - 1..=MOST).contains(&by);
+        let fits = |by: i32| by != 0 && UNDO.contains(&by);
         if !own
             .changes
             .iter()
@@ -198,6 +203,108 @@ fn check_undo(record: &Record) -> Result<(), Error> {
             .is_sorted_by(|one, next| one.semaphore < next.semaphore);
         rises.then_some(()).ok_or("changes out of order")
     })
+}
+
+/// Whether each is that of one thread, which makes its call again and has all that
+/// this takes.
+fn check_waits(record: &Record) -> Result<(), Error> {
+    let of = |why: Why| why.of(SemaphoreWait::NAME);
+    let all = &record.semaphore_waits;
+    let mut waiting = list_of(all.len()).map_err(of)?;
+    waiting.extend(all.iter().map(|own| own.thread));
+    sort_by_key(&mut waiting, |thread| *thread);
+    if !waiting.is_sorted_by(|one, next| one < next) {
+        return Err(of(Why::Value("a thread that waits twice")));
+    }
+    each(all, |own| {
+        let thread = find(&record.threads, |thread| thread.tid, own.thread);
+        let thread = thread.ok_or("no such thread")?;
+        let makes_again = |call: &Call| call.like == Like::Never && !call.is_interrupted;
+        match &thread.goes_on {
+            GoesOn::InCall(call) if makes_again(call) => {}
+            _ => return Err("a thread that does not make its call again"),
+        }
+        match &own.now {
+            WaitNow::For(waited) => check_waited(record, thread, waited),
+            WaitNow::Done => Ok(()),
+            WaitNow::Failed(error) => match (1..4096).contains(error) {
+                true => Ok(()),
+                false => Err("no such error"),
+            },
+        }
+    })
+}
+
+fn check_waited(record: &Record, thread: &Thread, waited: &Waited) -> Checked {
+    let Waited { set, operations } = waited;
+    let set = find(&record.semaphore_sets, |own| own.number, *set).ok_or("no such set")?;
+    let view = find(&record.views, |view| view.number, thread.view);
+    if view.is_none_or(|view| view.ipc != set.granted.namespace) {
+        return Err("a set of another namespace");
+    }
+    let is_one = |one: &Operation| {
+        (one.semaphore as usize) < set.semaphores.len() && i16::try_from(one.change).is_ok()
+    };
+    if operations.is_empty() || !operations.iter().all(is_one) {
+        return Err("operations that no call has");
+    }
+    let key = (set.number, thread.semaphores);
+    let undos = &record.semaphore_undos;
+    let undo = undos.binary_search_by_key(&key, |own| (own.set, own.owner));
+    let changes: &[Change] = match undo {
+        Ok(at) => &undos[at].changes,
+        Err(_) if operations.iter().any(|one| one.is_undone) => {
+            return Err("operations that nobody takes back");
+        }
+        Err(_) => &[],
+    };
+    match has_to_wait(operations, set, changes).map_err(|_| "no memory to look at them")? {
+        true => Ok(()),
+        false => Err("operations that need not wait"),
+    }
+}
+
+/// Whether the first of `operations` that `set` does not allow is one that waits
+/// for another value. The end of who asks for them makes these `changes`.
+fn has_to_wait(
+    operations: &[Operation],
+    set: &SemaphoreSet,
+    changes: &[Change],
+) -> Result<bool, Why> {
+    // Those on one semaphore after each other, so that each finds what the ones
+    // before it leave.
+    let mut order: Vec<(u32, usize)> = list_of(operations.len())?;
+    order.extend((0..).zip(operations).map(|(at, one)| (one.semaphore, at)));
+    sort_by_key(&mut order, |place| *place);
+    // Where the first is, and whether it waits.
+    let mut first: Option<(usize, bool)> = None;
+    for own in order.chunk_by(|(one, _), (next, _)| one == next) {
+        let semaphore = own[0].0;
+        let taken_back = changes.binary_search_by_key(&semaphore, |one| one.semaphore);
+        let mut taken_back = taken_back.map_or(0, |at| changes[at].by);
+        let mut value = i32::from(set.semaphores[semaphore as usize].value);
+        for &(_, at) in own {
+            let Operation {
+                semaphore: _,
+                change,
+                is_hasty,
+                is_undone,
+            } = operations[at];
+            let result = value + change;
+            let is_blocked = change == 0 && value != 0 || result < 0;
+            if is_undone {
+                taken_back -= change;
+            }
+            if is_blocked || result > MOST || !UNDO.contains(&taken_back) {
+                if first.is_none_or(|(before, _)| at < before) {
+                    first = Some((at, is_blocked && !is_hasty));
+                }
+                break;
+            }
+            value = result;
+        }
+    }
+    Ok(first.is_some_and(|(_, waits)| waits))
 }
 
 /// Whether each mapping of a segment shows that, and each that is to go has one.

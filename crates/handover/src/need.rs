@@ -7,7 +7,7 @@ use core::ops::Range;
 use crate::{
     parts::{
         AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Kind, MemoryNode,
-        NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, INSTRUCTION_BYTES,
+        NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, WaitNow, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Bytes, Record, PAGE_SIZE,
@@ -100,6 +100,8 @@ pub struct Costs {
     /// back.
     pub semaphore: u64,
     pub semaphore_undo: u64,
+    /// One of the operations that a thread waits for in `semop`.
+    pub semaphore_operation: u64,
     /// A pseudo-terminal, without what is typed there and what it says.
     pub terminal: u64,
     /// A line that was typed there, without its bytes.
@@ -527,12 +529,17 @@ impl Record {
                 + set.map_or(0, |at| self.semaphore_sets[at].semaphores.len()) as u64
                     * costs.semaphore_undo
         });
+        let waits = self.semaphore_waits.iter().map(|own| match &own.now {
+            WaitNow::For(waited) => waited.operations.len(),
+            WaitNow::Done | WaitNow::Failed(_) => 0,
+        });
         let queues = self
             .message_queues
             .iter()
             .map(|queue| queue.letters.len() as u64 * costs.message + queue.waiting() * costs.byte);
         self.ipc.len() as u64 * costs.ipc
-            + objects as u64 * costs.ipc_object
+            + (objects + self.semaphore_waits.len()) as u64 * costs.ipc_object
+            + waits.sum::<usize>() as u64 * costs.semaphore_operation
             + semaphores.sum::<usize>() as u64 * costs.semaphore
             + undos.sum::<u64>()
             + queues.sum::<u64>()
@@ -627,6 +634,7 @@ impl Costs {
             ipc_object: 0,
             semaphore: 0,
             semaphore_undo: 0,
+            semaphore_operation: 0,
             view: 0,
             terminal: 0,
             line: 0,
@@ -771,8 +779,10 @@ mod tests {
         assert_eq!(count(|costs| costs.namespace = 1), 6);
         assert_eq!(count(|costs| costs.number = 1), 3);
         assert_eq!(count(|costs| costs.ipc = 1), 2);
-        // Two segments, three sets, and what somebody takes back in two.
-        assert_eq!(count(|costs| costs.ipc_object = 1), 7);
+        // Two segments, three sets, what somebody takes back in two, and who
+        // waits.
+        assert_eq!(count(|costs| costs.ipc_object = 1), 8);
+        assert_eq!(count(|costs| costs.semaphore_operation = 1), 2);
         assert_eq!(count(|costs| costs.semaphore = 1), 5);
         assert_eq!(count(|costs| costs.semaphore_undo = 1), 4);
         let mut queued = record.clone();

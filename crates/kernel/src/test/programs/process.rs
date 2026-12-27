@@ -1053,6 +1053,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             "others that take something back",
         ),
         (
+            again.semaphore_waits == record.semaphore_waits,
+            "others that wait for a semaphore",
+        ),
+        (
             again.message_queues == record.message_queues,
             "other queues of messages",
         ),
@@ -1278,12 +1282,16 @@ fn add_family(record: &mut Record) -> TestResult {
         room: Some([16, 64]),
         began: Some(1 << 59),
     };
+    let waits = Call {
+        like: Like::Never,
+        ..call.clone()
+    };
     record.threads = vec![
         other(first, first, parts::GoesOn::BehindChild(child)),
         parts::Thread {
             io_context: 2,
             semaphores: 1,
-            ..other(child, child, parts::GoesOn::InUserMode)
+            ..other(child, child, parts::GoesOn::InCall(waits))
         },
         parts::Thread {
             started: thread.started + 1,
@@ -1383,7 +1391,7 @@ fn add_namespaces(record: &mut Record) {
         groups: INITIAL,
         ipc: 4,
     });
-    ipc::add(record, 4);
+    ipc::add(record, 4, 20001);
     add_tree(record, 2);
     add_tree(record, 3);
     let files = [
