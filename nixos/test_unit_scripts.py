@@ -26,7 +26,7 @@ import service_tests
 import service_words
 from activation_script import compile_script
 from script_cases import Grammar, shrink
-from unit_scripts import Closure, Keep, PHASES, compile_unit, compile_units, convert, encode
+from unit_scripts import Closure, Keep, PHASES, closure_paths, compile_unit, compile_units, convert, encode
 
 
 SHELL = "/nix/store/bash/bin/bash"
@@ -357,6 +357,11 @@ true; :; exec tool end;'''
             if name not in changed:
                 self.assertEqual((root / name).read_bytes(), (source / name).read_bytes(), name)
         return found, report.getvalue()
+
+    def test_closure_paths(self):
+        # The second path refers to itself and to the first one.
+        graph = "/nix/store/a\n\n0\n/nix/store/b\n/nix/store/b.drv\n2\n/nix/store/a\n/nix/store/b\n/nix/store/c\n\n0\n"
+        self.assertEqual(list(closure_paths(graph)), ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
 
     def test_program_files(self):
         wrapper, closure = self.wrapper("if [ ! -e /run/file ]; then tool; fi")

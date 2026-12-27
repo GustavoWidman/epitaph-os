@@ -5,22 +5,19 @@
 { config, lib, pkgs, ... }:
 let
   enabled = with config.boot.epitaph.compiled; enable && serviceScripts;
-  compile = source:
-    let
-      closure = pkgs.closureInfo { rootPaths = [ source ]; };
-    in
-    pkgs.runCommandLocal "compiled-system-units" {
-      nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt ];
-      outputs = [ "out" "report" ];
-    } ''
-      cp -R ${source} "$out"
-      chmod u+w "$out"
-      ${lib.concatMapStrings (name: ''
-        cp ${./. + "/${name}.py"} ${name}.py
-      '') (import ./script-modules.nix)}
-      python3 unit_scripts.py ${source} "$out" ${pkgs.runtimeShell} \
-        ${closure}/store-paths ${pkgs.coreutils}/bin "$report"
-    '';
+  compile = source: pkgs.runCommandLocal "compiled-system-units" {
+    nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt ];
+    exportReferencesGraph = [ "closure" source ];
+    outputs = [ "out" "report" ];
+  } ''
+    cp -R ${source} "$out"
+    chmod u+w "$out"
+    ${lib.concatMapStrings (name: ''
+      cp ${./. + "/${name}.py"} ${name}.py
+    '') (import ./script-modules.nix)}
+    python3 unit_scripts.py ${source} "$out" ${pkgs.runtimeShell} \
+      closure ${pkgs.coreutils}/bin "$report"
+  '';
 in
 {
   options.boot.epitaph.compiled.serviceScripts = lib.mkOption {

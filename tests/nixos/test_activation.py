@@ -36,7 +36,7 @@ class Activation(unittest.TestCase):
         for name, text in {"capabilities": "", "template": f"#!{self.tools}/bash\n\n@snippets@\n",
                            "post-boot": f"#! {self.tools}/bash\nexport PATH={self.tools}\ntrue\n"}.items():
             (self.root / name).write_text(text)
-        (self.root / "store-paths").write_text(f"{self.tools}\n")
+        (self.root / "closure").write_text(f"{self.tools}\n\n0\n")
 
     def build(self, snippets, **changes):
         head = HEAD.replace("@tools@", str(self.tools))
@@ -54,7 +54,7 @@ class Activation(unittest.TestCase):
         shutil.rmtree(self.root / "scripts", ignore_errors=True)
         result = subprocess.run(
             [sys.executable, "-B", Path(modules.__file__).with_name("activation.py"),
-             "spec", "plan", "report", "scripts", "store-paths", self.tools],
+             "spec", "plan", "report", "scripts", "closure", self.tools],
             cwd=self.root, capture_output=True, text=True)
         if result.returncode:
             return result.stderr
