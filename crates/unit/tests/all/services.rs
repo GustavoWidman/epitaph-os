@@ -1369,6 +1369,29 @@ fn restarts_stop_at_the_start_limit() {
     assert_eq!(world.last_result(), Some(JobResult::Done));
 }
 
+#[test]
+fn a_start_that_a_condition_skips_does_not_count_against_the_limit() {
+    let mut world = World::new(&[(
+        "a.service",
+        "[Unit]\nDefaultDependencies=no\nStartLimitBurst=3\nStartLimitIntervalSec=20\n\
+         ConditionPathExists=/x\n[Service]\nExecStart=/daemon\n",
+    )]);
+    world.holds = false;
+    for _ in 0..5 {
+        world.start("a.service");
+        assert_eq!(world.last_result(), Some(JobResult::Done));
+        assert_eq!(world.state("a.service"), "inactive (dead)");
+    }
+    world.holds = true;
+    for start in 1..=3 {
+        world.start("a.service");
+        assert_eq!(starts(&world, "a.service"), start);
+        world.stop("a.service");
+    }
+    world.start("a.service");
+    assert_eq!(world.result("a.service"), "start-limit-hit");
+}
+
 /// `a.service`, which restarts as `settings` say until three starts are its
 /// limit, with units that are told how it ends.
 fn told(settings: &str) -> World {
