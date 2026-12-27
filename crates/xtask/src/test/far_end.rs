@@ -283,6 +283,11 @@ impl Seen {
             length: segment.payload.len(),
         }
     }
+
+    /// Whether it says no more than up to where all has come.
+    fn is_answer(&self) -> bool {
+        self.flags == Flags::ACK && self.length == 0
+    }
 }
 
 impl Display for Seen {
@@ -504,6 +509,13 @@ impl Machine {
         }
         let is_lost = self.loses();
         let seen = Seen::new(now, false, is_lost, segment);
+        // The machine says again what closed the connection if this end had
+        // sent its own last segment again before that came.
+        let is_said_again = self.closed.get(&key).is_some_and(|all| {
+            let last = all.iter().rfind(|one| !one.is_own && !one.is_lost);
+            seen.is_answer()
+                && last.is_some_and(|last| (last.seq, last.ack) == (seen.seq, seen.ack))
+        });
         let what = seen.to_string();
         self.note(key, seen);
         if is_lost {
@@ -545,7 +557,8 @@ impl Machine {
                 }
                 _ => {}
             }
-        } else if !self.connections.contains_key(&key) && !segment.has(Flags::RST) {
+        } else if !self.connections.contains_key(&key) && !segment.has(Flags::RST) && !is_said_again
+        {
             let mut all = format!("{remote} sends to {local}, which is no connection: {what}");
             for seen in self.closed.get(&key).into_iter().flatten() {
                 all += &format!("\n    {seen}");
@@ -707,5 +720,71 @@ impl Machine {
     fn send_frame(&mut self, frame: &[u8]) {
         // The machine may be off by now.
         self.is_cut |= write_frame(&self.cable, frame).is_err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The segments that wait at the end of a cable.
+    fn segments(cable: &mut TcpStream) -> Vec<Segment> {
+        let mut all = Vec::new();
+        while let Ok(frame) = read_frame(cable) {
+            let length = ethernet::Header::parse(&frame).expect("a frame").len();
+            let packet = Packet::from_wire(Bytes::copy_from(&frame[length..]));
+            all.push(Segment::parse(&ip::parse(packet).expect("a packet")).expect("a segment"));
+        }
+        all
+    }
+
+    #[test]
+    fn a_last_answer_comes_again() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let cable = TcpStream::connect(listener.local_addr().expect("its address"));
+        let (mut other, _) = listener.accept().expect("the cable");
+        let pause = Some(Duration::from_millis(2));
+        other.set_read_timeout(pause).expect("a limit");
+        let mut machine = Machine::new(cable.expect("a cable"));
+        machine.mac = Some(MAC);
+
+        let own = SocketAddr::from(([10, 7, 0, 1], 50_000));
+        let key = (SocketAddr::new(HOSTS[0], ECHO), own);
+        let (config, now) = (Config::default(), machine.now());
+        let mut end = Connection::connect(config, own, key.0, Seq(1), 1, now);
+        let mut answer = None;
+        while !machine.closed.contains_key(&key) {
+            assert!(machine.now().since(now) < Duration::from_secs(20), "stuck");
+            let (now, mut out) = (machine.now(), Vec::new());
+            for segment in segments(&mut other) {
+                end.input(now, &segment, &mut out);
+            }
+            if end.deadline().is_some_and(|at| at <= now) {
+                end.on_timer(now, &mut out);
+            }
+            if end.state() == State::Established {
+                end.shutdown();
+            }
+            end.output(now, &mut out);
+            machine.hear();
+            for packet in out {
+                let segment = Segment::parse(&ip::parse(packet).expect("a packet"));
+                let segment = segment.expect("a segment");
+                machine.segment(key, &segment);
+                answer = Some(segment);
+            }
+            machine.timers();
+        }
+
+        let mut answer = answer.expect("something closed the connection");
+        for _ in 0..5 {
+            machine.segment(key, &answer);
+        }
+        assert_eq!(machine.wrong, [""; 0]);
+        answer.header.seq += 1;
+        for _ in 0..5 {
+            machine.segment(key, &answer);
+        }
+        assert!(machine.wrong[0].contains("which is no connection"));
     }
 }
