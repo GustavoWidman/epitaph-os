@@ -220,6 +220,32 @@ rec {
     };
   }).outPath;
 
+  # Evaluates if both halves of a machine have one set of packages, and if
+  # Epitaph's has another one with an overlay of its own.
+  packages = map (own: (import "${epitaph.inputs.nixpkgs}/nixos/lib/eval-config.nix" {
+    system = null;
+    modules = [ ../../nixos/installed base installed {
+      # The other generations get packages that this host can build.
+      nixpkgs.hostPlatform = target;
+      nixpkgs.overlays = [ (_: _: { ofMachine = true; }) ];
+      boot.epitaph.configuration = { lib, options, pkgs, ... }: {
+        nixpkgs.overlays = lib.mkIf own [ (_: _: { ofEpitaph = true; }) ];
+        assertions = [
+          {
+            assertion = own ==
+              ((lib.modules.mergeAttrDefinitionsWithPrio options._module.args).pkgs.highestPrio
+                == lib.modules.defaultOverridePriority);
+            message = "nixpkgs is evaluated ${if own then "once" else "twice"}";
+          }
+          {
+            assertion = pkgs ? ofMachine && pkgs ? ofEpitaph == own;
+            message = "the packages lack an overlay or have one too many";
+          }
+        ];
+      };
+    } ];
+  }).config.system.build.toplevel.drvPath) [ false true ];
+
   # Evaluates if the service that confirms a boot gets the number of restarts.
   restarts = map ({ expected, set }: (machine "restarts" {
     imports = [ installed ];

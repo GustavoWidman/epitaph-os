@@ -1,7 +1,7 @@
 # Epitaph on a machine that NixOS runs: each generation gets a second system
 # under Epitaph's service manager, and a boot entry for it beside its own.
 # See docs/installed.md.
-{ config, lib, pkgs, extendModules, ... }:
+{ config, options, lib, pkgs, extendModules, ... }:
 let
   cfg = config.boot.epitaph;
   efi = config.boot.loader.efi.efiSysMountPoint;
@@ -16,10 +16,26 @@ let
       ./unsupported.nix
       (import ./restart.nix { inherit kernel; initrd = initramfs; })
       cfg.configuration
+      packages
       inner
     ];
   };
   toplevel = system.config.system.build.toplevel;
+
+  # Both halves have the packages of the first one, as nixpkgs takes long to
+  # evaluate. A definition of nixpkgs.* that is there for one of them alone
+  # gives the second its own.
+  packages = inner: {
+    _module.args.pkgs = lib.mkIf (definitions inner.options == definitions options)
+      # Stronger than what nixpkgs defines and weaker than mkForce.
+      (lib.mkOverride 90 pkgs);
+  };
+  definitions = { nixpkgs, ... }: lib.mapAttrs
+    # Some defaults throw where another option has no value.
+    (_: option:
+      let found = [ option.highestPrio (map (d: d.file) option.definitionsWithLocations) ];
+      in builtins.tryEval (builtins.deepSeq found found))
+    (lib.filterAttrs (_: lib.isOption) nixpkgs);
 
   inner = { config, lib, pkgs, ... }: {
     boot.epitaph = {
@@ -155,7 +171,7 @@ let
     exec ${pkgs.python3}/bin/python3 -B ${./entries.py} "$@"
   '';
 
-  options = lib.concatStringsSep " " (
+  commandLine = lib.concatStringsSep " " (
     system.config.boot.kernelParams
     ++ lib.optional (root.noCheck or false) "fsck.mode=skip"
     ++ [
@@ -174,7 +190,7 @@ let
     initramfs = "${initramfs}";
     # For the boot menu. It is empty for a package whose name has none.
     version = lib.getVersion (builtins.unsafeDiscardStringContext (baseNameOf "${cfg.package}"));
-    inherit options;
+    options = commandLine;
   });
 
   # On Epitaph the generation's Epitaph half takes the place of the running
