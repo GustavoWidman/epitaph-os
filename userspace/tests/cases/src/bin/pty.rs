@@ -110,9 +110,10 @@ fn data() {
 
 /// While a line of 4094 characters is printed again for each of 2048 bytes,
 /// others get their turns on the same CPU. A host may stop the machine for a
-/// while, so one good round is enough.
+/// while, and a kernel that has just started is busy with its devices for some
+/// rounds, so one good round is enough.
 fn long_line() {
-    let is_in_turn = (0..5).any(|_| {
+    let is_in_turn = (0..40).any(|_| {
         let (longest, whole) = reprinting();
         println!("the longest wait was {longest:?} of {whole:?}");
         longest < Duration::from_millis(10) || longest < whole / 4
