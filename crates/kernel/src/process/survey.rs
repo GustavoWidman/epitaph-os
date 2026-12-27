@@ -452,6 +452,14 @@ fn look_through(
         if let Some(why) = socket.why_not() {
             lines.add(format_args!("{whose} leads to {why}"));
         }
+        let Some(bound) = socket.found_at() else {
+            continue;
+        };
+        // Nobody else may be in the namespace of that any more.
+        if let Some(why) = fs::places::in_the_way(&bound) {
+            let name = shown(&bound.name_from(top));
+            lines.add(format_args!("{whose} leads to {name}, on {why}"));
+        }
     }
 }
 

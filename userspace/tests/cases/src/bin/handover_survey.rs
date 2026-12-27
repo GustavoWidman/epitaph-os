@@ -31,6 +31,7 @@ use cases::{
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{self, Batch, NETLINK_NETFILTER},
+    overlays::Layers,
     pty,
     raw::{at, call, text, Sys, CWD},
     supervise::put_down,
@@ -448,7 +449,22 @@ fn look_at_kept_namespaces() {
     drop(mounts);
     assert_eq!(told(&one), in_the_way, "one on its way");
     drop((one, other));
-    must(fs::remove_dir(PLACE), PLACE);
+    // A service that has passed on its listener and ended.
+    let listener = sent_by(|| {
+        must(unshare(CLONE_NEWNS), "new mounts");
+        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+        Layers::new(PLACE).mount("");
+        let path = format!("{PLACE}/merged/listener");
+        must(UnixListener::bind(&path), &path).into()
+    });
+    let [line] = &told(&listener)[..] else {
+        fail(format!("of a listener: {:?}", told(&listener)));
+    };
+    let is_right = line.starts_with("it leads to /")
+        && line.ends_with("/listener, on a filesystem that the next kernel cannot make again");
+    assert!(is_right, "{line}");
+    drop(listener);
+    must(fs::remove_dir_all(PLACE), PLACE);
 }
 
 /// The file that `make` has in a process that ends.
