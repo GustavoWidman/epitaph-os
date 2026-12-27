@@ -129,8 +129,13 @@ let
   };
   installed = {
     boot.epitaph.enable = true;
-    # It comes after the module's own checks.
-    boot.epitaph.confirm = "touch /run/host-check";
+    # It comes after the module's own checks. The steps hold a boot back with
+    # either of the files.
+    boot.epitaph.confirm = ''
+      touch /run/host-check
+      [ ! -e /run/hold ]
+      [ ! -e /var/lib/installed-test/hold ]
+    '';
   };
   other = { lib, ... }: { boot.epitaph.package = lib.mkForce (builtins.storePath release); };
   # Has the script stand in for the service manager.
@@ -163,6 +168,12 @@ rec {
     # The first hang after a confirmation leads to NixOS.
     strict = machine "strict" { imports = [ installed ]; boot.epitaph = { watchdog = 30; restarts = 0; }; };
     newer = machine "newer" { imports = [ installed other ]; };
+    # Its boot has to be confirmed within 40 seconds, or the service manager
+    # restarts the machine.
+    brief = machine "brief" ({ lib, ... }: {
+      imports = [ installed other ];
+      boot.epitaph.deadline = lib.mkForce 60;
+    });
 
     # The service manager ends as soon as it starts.
     exits = machine "exits" ({ lib, pkgs, ... }: {

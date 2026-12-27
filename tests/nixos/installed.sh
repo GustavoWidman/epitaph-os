@@ -82,6 +82,53 @@ guarded() {
     test "$left" -le $most
 }
 
+# whole: that all units are up that were at the time of `remember`, or soon.
+whole() {
+    for _ in $(seq 100); do
+        up | comm -13 - /run/up > /tmp/missing
+        [ -s /tmp/missing ] || return 0
+        sleep 0.2
+    done
+    cat /tmp/missing
+    return 1
+}
+
+# refused PATTERN COMMAND...: that the command changes nothing and says why.
+refused() {
+    pattern=$1
+    shift
+    if "$@" > /tmp/said 2>&1; then return 1; fi
+    cat /tmp/said
+    grep -q "$pattern" /tmp/said
+    test "$(cat /sys/kernel/kexec_loaded)" = 0
+    whole
+}
+
+# mains: the main processes of the services that go on under another kernel.
+mains() {
+    for unit in sshd nginx dbus dhcpcd nscd systemd-udevd installed-test; do
+        echo "$unit $(systemctl show --value --property MainPID $unit)"
+    done
+}
+
+# onward GENERATION: starts its kernel under the running services.
+onward() {
+    mains | tee /tmp/mains
+    links /run/booted-system > /tmp/booted
+    epitaph-next-kernel start
+    mains | cmp - /tmp/mains
+    system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
+    grep -qw "epitaph.system=$system" /proc/cmdline
+    # The service manager is still that of the first kernel.
+    links /run/booted-system | cmp - /tmp/booted
+}
+
+# held: that nobody confirms the boot of the kernel that runs.
+held() {
+    test "$(cat /proc/sys/kernel/epitaph_trial)" != 0
+    until [ "$(systemctl is-active epitaph-confirm)" = activating ]; do sleep 0.1; done
+}
+
 # checks: that the module's check passes, but not while sshd hangs or after
 # the way out is gone.
 checks() {
@@ -599,6 +646,107 @@ case $step in
         falls_back one
         grep -A 1 '^installed: ' /tmp/status | grep -q 'its boot failed'
         test "$(readlink -f $profile)" = "$(readlink $test/systems/hangs)"
+        next end
+        away poweroff
+        ;;
+
+    # The life with other kernels under the running services.
+    onward)
+        started epitaph one
+        confirmed
+        remember
+        # The entry of a generation whose units do not run.
+        to newer boot
+        for how in look start; do
+            refused 'and the units that run are of ' epitaph-next-kernel $how
+        done
+        to newer switch
+        remember
+        # A session with something that no kernel takes.
+        admin unshare --time --fork sleep 1000 &
+        until pgrep -x sleep -a | grep -q ' 1000$'; do sleep 0.1; done
+        for how in look start; do
+            refused '^ *session-.*\.scope: ' epitaph-next-kernel $how
+        done
+        pkill -f '^sleep 1000$'
+        wait $! || :
+        # A file that is no kernel.
+        chosen=$(cat /var/lib/epitaph/chosen)
+        file=/boot$(sed -n 's/^options .*epitaph.kernel=\([^ ]*\).*/\1/p' "$entries/${chosen%.conf}+1"*.conf)
+        cp "$file" /tmp/kernel
+        echo none > "$file"
+        refused 'kernel ELF' epitaph-next-kernel start
+        cp /tmp/kernel "$file"
+        # Somebody kills the change while a unit stops for it.
+        slow=/run/systemd/system/getty@tty1.service.d
+        mkdir -p $slow
+        printf '[Service]\nExecStop=%s 5\n' "$(command -v sleep)" > $slow/slow.conf
+        systemctl daemon-reload
+        systemctl --no-block start epitaph-next-kernel
+        until [ "$(systemctl is-active getty@tty1)" = deactivating ]; do sleep 0.1; done
+        systemctl kill -s KILL epitaph-next-kernel
+        until systemctl is-failed epitaph-next-kernel; do sleep 0.1; done
+        systemctl reset-failed epitaph-next-kernel
+        test "$(cat /sys/kernel/kexec_loaded)" = 0
+        whole
+        rm $slow/slow.conf
+        systemctl daemon-reload
+
+        # A connection that stays, by the address that others have.
+        coproc admin 'while read -r word; do echo "$word again"; done'
+        echo before >&"${COPROC[1]}"
+        read -r word <&"${COPROC[0]}"
+        test "$word" = "before again"
+        ls $entries > /tmp/entries
+        onward newer
+        echo after >&"${COPROC[1]}"
+        read -r word <&"${COPROC[0]}"
+        test "$word" = "after again"
+        admin cat /etc/test-generation | grep -qx newer
+        for _ in $(seq 300); do
+            [ "$(cat /proc/sys/kernel/epitaph_trial)" != 0 ] || break
+            sleep 0.2
+        done
+        confirmed
+        whole
+        # The last boot ended in order. The firmware had no part in this one.
+        test "$(cat /var/lib/epitaph/crashes)" = 1
+        ls $entries | cmp - /tmp/entries
+        systemctl --failed --no-legend --plain | tee /tmp/failed
+        test ! -s /tmp/failed
+
+        # The next one crashes before anybody has confirmed it.
+        : > /run/hold
+        onward newer
+        held
+        for how in look start; do
+            if epitaph-next-kernel $how > /tmp/said 2>&1; then exit 1; fi
+            grep 'nobody has confirmed' /tmp/said
+        done
+        next again
+        crash
+        ;;
+    again)
+        # The firmware starts the same entry, which had its try left.
+        started epitaph newer
+        confirmed
+        test "$(cat /var/lib/epitaph/crashes)" = 1
+        to brief switch
+        # No check passes from now on.
+        : > $test/hold
+        onward brief
+        held
+        next rejected
+        # The service manager restarts the machine before the deadline, and the
+        # firmware starts the entry for the last time.
+        exit 0
+        ;;
+    rejected)
+        started linux one
+        answered
+        logged again epitaph
+        falls_back one
+        grep -A 1 '^installed: ' /tmp/status | grep -q 'its boot failed'
         next end
         away poweroff
         ;;
