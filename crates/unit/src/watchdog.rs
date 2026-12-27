@@ -45,14 +45,21 @@ pub struct Watchdog {
 impl Watchdog {
     /// The one of the kernel's command line. The last option counts.
     pub fn new(command_line: &str) -> Watchdog {
+        let mut watchdog = Watchdog::default();
+        watchdog.follow(command_line);
+        watchdog
+    }
+
+    /// Takes the seconds of the command line of another kernel, which began
+    /// under the running programs.
+    pub fn follow(&mut self, command_line: &str) {
         let asked = command_line
             .split_whitespace()
             .filter_map(|word| word.strip_prefix("epitaph.watchdog="))
             .next_back()
             .and_then(|seconds| seconds.parse().ok());
-        Watchdog {
-            asked,
-            ..Watchdog::default()
+        if asked != self.asked {
+            (self.asked, self.next) = (asked, 0);
         }
     }
 
@@ -223,6 +230,18 @@ mod tests {
         assert_eq!(watchdog.renew(SEC), None);
         assert_eq!(watchdog.next(), None);
         assert_eq!(watchdog.end(true), None);
+    }
+
+    #[test]
+    fn another_kernel_has_another_command_line() {
+        let (mut watchdog, _) = with("epitaph.watchdog=300", "");
+        assert_eq!(watchdog.renew(7 * SEC), Some(300));
+        watchdog.follow("ro epitaph.watchdog=300");
+        assert_eq!(watchdog.renew(8 * SEC), None);
+        watchdog.follow("epitaph.watchdog=60");
+        assert_eq!(watchdog.renew(9 * SEC), Some(60));
+        watchdog.follow("");
+        assert_eq!(watchdog.renew(10 * SEC), Some(0));
     }
 
     #[test]

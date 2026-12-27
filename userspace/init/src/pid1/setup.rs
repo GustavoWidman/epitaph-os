@@ -196,7 +196,7 @@ pub fn host(problems: &mut Vec<String>) -> (Host, bool, Identity) {
         machine_id: identity.machine.to_string(),
         pretty_hostname: pretty.map_or(hostname.clone(), |(_, name)| name.clone()),
         hostname,
-        kernel_release: read_line("/proc/sys/kernel/osrelease"),
+        kernel_release: kernel_release(),
         memory: memory(),
         tasks: ["pid_max", "threads-max"]
             .into_iter()
@@ -210,6 +210,10 @@ pub fn host(problems: &mut Vec<String>) -> (Host, bool, Identity) {
             .unwrap_or(COREDUMP_FILTER),
     };
     (host, existing.is_none(), identity)
+}
+
+pub fn kernel_release() -> String {
+    read_line("/proc/sys/kernel/osrelease")
 }
 
 fn virtualization() -> &'static str {

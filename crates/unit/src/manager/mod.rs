@@ -1085,6 +1085,11 @@ impl<F: Files> Manager<F> {
         self.loader.set_defaults(defaults);
     }
 
+    /// Another kernel runs from here on, for the units that are read then.
+    pub fn set_kernel_release(&mut self, release: String) {
+        self.loader.set_kernel_release(release);
+    }
+
     /// Takes over what was timed before the manager was there.
     pub fn set_boot(&mut self, boot: Boot) {
         self.boot = boot;

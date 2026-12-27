@@ -166,6 +166,11 @@ impl<F: Files> Loader<F> {
         &self.host
     }
 
+    /// Another kernel runs from here on, for the units that are read then.
+    pub fn set_kernel_release(&mut self, release: String) {
+        self.host.kernel_release = release;
+    }
+
     /// The directories unit files are in, the first winning.
     pub fn paths(&self) -> &[String] {
         &self.paths
