@@ -128,7 +128,9 @@ pub(super) fn load(
             .vaddr
             .checked_add(ph.memsz)
             .filter(|&end| end <= USER_END);
-        if !fits_file || ph.filesz > ph.memsz || ph.vaddr % PAGE != ph.offset % PAGE {
+        // Where a segment without bytes would have them says nothing.
+        let is_in_file = fits_file && ph.vaddr % PAGE == ph.offset % PAGE;
+        if ph.filesz > ph.memsz || ph.filesz > 0 && !is_in_file {
             return Err(Errno::ENOEXEC);
         }
         low = low.min(page_floor(ph.vaddr));
@@ -186,7 +188,7 @@ pub(super) fn load(
     let phdr = match headers.iter().find(|ph| ph.kind == PT_PHDR) {
         Some(ph) => ph.vaddr,
         None => loads()
-            .find(|ph| ph.offset <= phoff && phoff < ph.offset + ph.filesz)
+            .find(|ph| ph.filesz > 0 && ph.offset <= phoff && phoff < ph.offset + ph.filesz)
             .map_or(0, |ph| ph.vaddr + (phoff - ph.offset)),
     };
     let interpreter = match headers.iter().find(|ph| ph.kind == PT_INTERP) {
@@ -216,8 +218,8 @@ pub(super) fn load(
     })
 }
 
-/// Maps one `PT_LOAD` segment. The pages that hold file bytes map the
-/// file's own pages when `object` has them and are copies otherwise; the
+/// Maps one `PT_LOAD` segment. The pages that hold file bytes, if any do, map
+/// the file's own pages when `object` has them and are copies otherwise; the
 /// rest of the last of them reads as zeros, and the pages past it are
 /// anonymous.
 fn load_segment(
@@ -231,11 +233,7 @@ fn load_segment(
     let start = page_floor(ph.vaddr + bias);
     let end = page_ceil(ph.vaddr + bias + ph.memsz);
     let file_bytes_end = ph.vaddr + bias + ph.filesz;
-    let file_pages_end = if ph.filesz == 0 {
-        start
-    } else {
-        page_ceil(file_bytes_end)
-    };
+    let file_pages_end = page_ceil(file_bytes_end);
     let mut protection = Protection::NONE;
     for (flag, right) in [
         (PF_R, Protection::READ),
@@ -261,7 +259,8 @@ fn load_segment(
     };
 
     match object {
-        Some(object) if file_pages_end > start => {
+        _ if ph.filesz == 0 => map(start, end, Backing::Anonymous, VmaName::Anonymous)?,
+        Some(object) => {
             map(
                 start,
                 file_pages_end,
@@ -279,7 +278,7 @@ fn load_segment(
                 space.write_ignoring_protection(VirtAddr::new(file_bytes_end), &zeros, runs)?;
             }
         }
-        _ => {
+        None => {
             map(start, end, Backing::Anonymous, VmaName::Path(name.clone()))?;
             let mut buffer = vec![0u8; PAGE_SIZE];
             let file_end = ph.offset + ph.filesz;
