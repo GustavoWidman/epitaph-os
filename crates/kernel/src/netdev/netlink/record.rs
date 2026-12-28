@@ -203,7 +203,7 @@ impl NetlinkSocket {
         } = left;
         let holder = Holder::netlink(*number);
         let queue = messages_again(&holder, record, targets)?;
-        let protocol = Protocol::from_raw(*protocol).ok_or(Why::Value("no such protocol"))?;
+        let protocol = protocol_again(*protocol)?;
         let peer = peer.as_ref().map(|NetlinkPeer { port, group }| {
             let group = Some(*group).filter(|&group| group != 0);
             (*port, group)
@@ -238,6 +238,18 @@ impl NetlinkSocket {
             inode: inode_again(file, c"NETLINK")?,
         }))
     }
+}
+
+/// Whether this kernel has what the socket `left` says of itself. This takes no
+/// memory.
+pub fn check(left: &parts::NetlinkSocket) -> Result<(), Why> {
+    protocol_again(left.protocol)?;
+    Settings::arrived(&left.options)?;
+    error_again(left.error).map(drop)
+}
+
+fn protocol_again(number: u32) -> Result<Protocol, Why> {
+    Protocol::from_raw(number).ok_or(Why::Value("no such protocol"))
 }
 
 fn record_messages(

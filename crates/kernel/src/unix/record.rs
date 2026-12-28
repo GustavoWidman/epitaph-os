@@ -27,7 +27,7 @@ use handover::{
     Record, Why,
 };
 use landlock::Domain;
-use vfs::{FileType, OpenFile, OwnedInode, Path, SetAttr};
+use vfs::{FileType, OpenFile, OwnedInode, Path, SetAttr, SocketXattrs};
 
 pub use self::reached::{Reached, Seen};
 use super::{
@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     fs::{nameless::kept_socket_inode, places::Places},
+    inet::errors::record::error_again,
     kexec::{
         memory::{buffer_of, bytes_of, gather, list_of, push},
         programs::refused,
@@ -553,20 +554,14 @@ impl Socket {
             SocketKind::Packets => Kind::SeqPacket,
         };
         let inode = kept_socket_inode(file.inode, kind.protocol());
-        own(&inode, file, attributes).map_err(|_| Why::Value("a file that no socket has"))?;
+        own(&inode, file, attributes).map_err(|_| Why::Value(NO_FILE))?;
         let socket = Self::made(kind, net, domain, inode);
         {
             let mut state = socket.state.lock();
             state.settings = Settings::arrived(options)?;
             state.read_shut = *is_read_shut;
             state.write_shut = *is_write_shut;
-            state.error = match *error {
-                0 => None,
-                error => {
-                    let error = u16::try_from(error).ok().and_then(Errno::from_raw);
-                    Some(error.ok_or(Why::Value("no such error"))?)
-                }
-            };
+            state.error = error_again(*error)?;
             state.waiting = *is_unaccepted;
             state.closed = *is_closed;
         }
@@ -628,6 +623,18 @@ impl Socket {
         Ok(())
     }
 }
+
+/// Whether this kernel has what the socket `left` says of itself. This takes no
+/// memory.
+pub fn check(left: &parts::UnixSocket) -> Result<(), Why> {
+    Settings::arrived(&left.options)?;
+    error_again(left.error)?;
+    let attributes = left.attributes.iter();
+    let attributes = attributes.map(|own| (&own.name.0[..], &own.value.0[..]));
+    SocketXattrs::check(attributes).map_err(|_| Why::Value(NO_FILE))
+}
+
+const NO_FILE: &str = "a file that no socket has";
 
 /// Makes `inode` what `file` says, with these `attributes`.
 fn own(inode: &OwnedInode, file: &Nameless, attributes: &[parts::Attribute]) -> Result<(), Errno> {

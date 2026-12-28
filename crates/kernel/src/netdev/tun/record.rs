@@ -117,6 +117,14 @@ impl Tun {
     }
 }
 
+/// Whether this kernel has what the device `left` leaves to its packets.
+pub fn check(left: &TunDevice) -> Result<(), Why> {
+    match offload::possible(left.offloads) {
+        true => Ok(()),
+        false => Err(Why::Value("offloads that no device has")),
+    }
+}
+
 /// The device `left`, still without queues and in no namespace, and what its
 /// interface begins with that has to be `own` again.
 pub fn arrived<'a>(
@@ -137,9 +145,7 @@ pub fn arrived<'a>(
         group,
         has_carrier,
     } = left;
-    if !offload::possible(*offloads) {
-        return Err(Errno::EINVAL);
-    }
+    check(left).map_err(|_| Errno::EINVAL)?;
     let tap = marks & flags::TAP != 0;
     let port = port(tap, marks & !flags::TAP);
     let tun = tun_of(&port)?;

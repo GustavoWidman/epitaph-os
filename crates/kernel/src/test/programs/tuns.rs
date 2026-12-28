@@ -43,7 +43,7 @@ const HEADER: usize = 12;
 const LONG: usize = 30_000;
 const SEGMENT: u16 = 1400;
 
-fn devices() -> Vec<TunDevice> {
+pub fn devices() -> Vec<TunDevice> {
     let tap = TunDevice {
         net: INITIAL,
         interface: TAP,
