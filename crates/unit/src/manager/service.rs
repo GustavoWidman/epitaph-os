@@ -615,6 +615,9 @@ impl<F: Files> Manager<F> {
         if let Some(pid) = state.main {
             set("MAINPID", pid.to_string());
         }
+        if let Some(path) = &service.pid_file {
+            set("PIDFILE", path.clone());
+        }
         if state.watchdog > 0 && role == Role::Main {
             set("WATCHDOG_USEC", state.watchdog.to_string());
         }
