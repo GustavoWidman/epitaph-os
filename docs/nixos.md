@@ -147,6 +147,10 @@ A service that needs a device node can require and order itself after the corres
 systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 ```
 
+### The hardware clock
+
+The kernel takes the hardware clock for one that shows UTC. With `time.hardwareClockInLocalTime` NixOS writes `LOCAL` to `/etc/adjtime`, and PID 1 then tells the kernel the offset of `/etc/localtime` at boot, which sets the clock to UTC. Otherwise it tells the kernel the zone UTC. The first zone that the kernel hears of moves the clock, as on Linux, and `timedatectl set-timezone` tells it one.
+
 ### Ctrl-Alt-Del
 
 PID 1 has the kernel send it `SIGINT` for the keys and starts `ctrl-alt-del.target`, which NixOS makes a link to the unit of `systemd.ctrlAltDelUnit`, `reboot.target` by default. So the units stop and the filesystems are unmounted before the machine restarts. Once the units have stopped, or if PID 1 fails, the kernel restarts the machine for the keys at once. Whoever presses them more than seven times within two seconds gets `CtrlAltDelBurstAction=` of `system.conf`: `reboot-force` unless it says otherwise, which waits for no unit.

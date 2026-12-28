@@ -200,6 +200,18 @@ pub fn queue_to_process(process: &OwnedFd, signal: i32, value: i32) -> io::Resul
     check(result as libc::c_int).map(drop)
 }
 
+/// Tells the kernel a time zone. If it is the first one since boot, the kernel
+/// takes the clock for one of that zone and sets it to UTC.
+pub fn set_kernel_zone(minutes_west: i32) -> io::Result<()> {
+    // `struct timezone`, without a kind of summer time.
+    let zone = [minutes_west, 0];
+    let no_time = std::ptr::null::<libc::timeval>();
+    // SAFETY: `zone` outlives the call. The C library's function leaves the
+    // zone out.
+    let result = unsafe { libc::syscall(libc::SYS_settimeofday, no_time, &raw const zone) };
+    check(result as libc::c_int).map(drop)
+}
+
 pub fn clock() -> Clock {
     let read = |id| {
         let mut time = MaybeUninit::<libc::timespec>::zeroed();

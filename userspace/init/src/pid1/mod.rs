@@ -415,6 +415,10 @@ impl Init {
         activation_watch::arm()?;
         let mut problems = Vec::new();
         let mut pending = activation::activate(&mut problems);
+        if let Err(error) = setup::settle_clock() {
+            let text = "cannot set the clock from a hardware clock in local time";
+            problems.push(format!("{text}: {error}"));
+        }
         problems.extend(setup::mount_kernel_filesystems());
         setup::datagram_queues();
         std::env::set_current_dir("/")?;
