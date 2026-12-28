@@ -23,6 +23,8 @@ const HOLD: Duration = Duration::from_secs(1);
 /// The messages a port takes within a second. A neighbor sends one, or a few
 /// while the tree changes.
 pub const MOST_IN_SECOND: u16 = 64;
+/// How many messages of a neighbor may get lost before it counts as silent.
+const SPOKEN: u32 = 3;
 /// Times are in 256ths of a second in messages.
 const TICKS: u64 = 256;
 /// What a bridge adds to the age of what it passes on.
@@ -211,7 +213,7 @@ pub struct Port {
     /// What is said on its link, by this bridge if nobody does it better.
     pub claim: Claim,
     /// When the root said it.
-    since: Instant,
+    pub since: Instant,
     /// The next configuration acknowledges a notice.
     pub acknowledge: bool,
     /// A configuration waits for the hold time.
@@ -226,6 +228,25 @@ pub struct Port {
     taken: (Instant, u16),
     /// The configuration that is to be sent. A later one takes its place.
     said: Option<Config>,
+}
+
+impl Port {
+    /// A port for [`Tree::again`] that is in `state`, with nothing under way.
+    pub fn again(wanted: Wanted, state: State, claim: Claim, since: Instant) -> Port {
+        Port {
+            wanted,
+            state,
+            claim,
+            since,
+            acknowledge: false,
+            pending: false,
+            aged: None,
+            forward: None,
+            hold: None,
+            taken: (since, 0),
+            said: None,
+        }
+    }
 }
 
 /// What became of a message.
@@ -281,6 +302,44 @@ impl Tree {
             ports: Vec::new(),
             noticed: None,
         }
+    }
+
+    /// The tree that another kernel knew, whose bridge was as `setup` says and
+    /// had `ports`, which come by number. The caller sets what is under way:
+    /// the fields that anybody can read. Messages that were still to be sent
+    /// are lost, as any may be.
+    pub fn again(setup: Setup, ports: Vec<Port>) -> Tree {
+        Tree {
+            setup,
+            ports,
+            ..Tree::new(setup)
+        }
+    }
+
+    /// Has what neighbors said count for as long at least as they take to say
+    /// it [a few times](SPOKEN) more: nobody listened for a while before `now`.
+    pub fn excuse_silence(&mut self, now: Instant) {
+        let least = now + self.times.hello * SPOKEN;
+        for aged in self.ports.iter_mut().filter_map(|port| port.aged.as_mut()) {
+            *aged = (*aged).max(least);
+        }
+    }
+
+    /// Finds the root anew if the port that led there is not among those that
+    /// the tree was made [again](Tree::again) with.
+    pub fn seek_lost_root(&mut self, now: Instant) {
+        if self.root_port != 0 && self.port(self.root_port).is_none() {
+            self.follow(false, now);
+        }
+    }
+
+    pub fn setup(&self) -> &Setup {
+        &self.setup
+    }
+
+    /// By number.
+    pub fn ports(&self) -> &[Port] {
+        &self.ports
     }
 
     pub fn is_root(&self) -> bool {

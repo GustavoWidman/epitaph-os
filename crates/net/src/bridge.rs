@@ -95,6 +95,20 @@ impl Vlans {
     pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
         (1..=LAST_VLAN).filter(|&vid| self.has(vid))
     }
+
+    /// The first and the last of VLANs in a row, and whether the frames of
+    /// these leave without a tag.
+    pub fn ranges(&self) -> impl Iterator<Item = (u16, u16, bool)> + Clone + '_ {
+        let mut from = 1;
+        core::iter::from_fn(move || {
+            let first = (from..=LAST_VLAN).find(|&vid| self.has(vid))?;
+            let untagged = self.untagged(first);
+            let goes_on = |vid: &u16| self.has(*vid) && self.untagged(*vid) == untagged;
+            let last = (first..=LAST_VLAN).take_while(goes_on).last()?;
+            from = last + 1;
+            Some((first, last, untagged))
+        })
+    }
 }
 
 /// `BR_STATE_*`.
@@ -679,9 +693,15 @@ mod tests {
         assert_eq!(switch.enter(&vlans, Some(tag(9))), Some(1));
         assert_eq!(switch.leave(&vlans, 1, Some(tag(9))), Some(Some(tag(9))));
         assert_eq!(vlans.iter().collect::<Vec<_>>(), [1, 9]);
+        vlans.add(10, false, false);
+        let ranges: Vec<_> = vlans.ranges().collect();
+        assert_eq!(ranges, [(1, 1, true), (9, 10, false)]);
+        vlans.remove(10);
         assert!(vlans.remove(1) && !vlans.remove(1));
         assert_eq!(vlans.pvid, 0);
         vlans.add(LAST_VLAN, false, true);
+        let last = (LAST_VLAN, LAST_VLAN, false);
+        assert_eq!(vlans.ranges().last(), Some(last));
         vlans.add(LAST_VLAN, false, false);
         assert_eq!(vlans.pvid, 0);
     }

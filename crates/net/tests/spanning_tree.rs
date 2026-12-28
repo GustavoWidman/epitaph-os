@@ -7,7 +7,9 @@ mod sim;
 use std::time::Duration;
 
 use net::bridge::State;
-use net::spanning_tree::{Config, Heard, Id, Message, Setup, Times, Tree, Wanted, MOST_IN_SECOND};
+use net::spanning_tree::{
+    Config, Heard, Id, Message, Port, Setup, Times, Tree, Wanted, MOST_IN_SECOND,
+};
 use net::wire::ethernet::Mac;
 use net::Instant;
 use sim::Rng;
@@ -64,6 +66,8 @@ struct Net {
     bridges: Vec<Bridge>,
     links: Vec<Link>,
     sent: usize,
+    /// The number of a bridge that does nothing, and hears nothing.
+    stopped: Option<usize>,
 }
 
 impl Net {
@@ -79,6 +83,7 @@ impl Net {
             bridges: (0..bridges).map(bridge).collect(),
             links: Vec::new(),
             sent: 0,
+            stopped: None,
         };
         for link in links {
             net.join(link);
@@ -127,7 +132,7 @@ impl Net {
                 let frame = message.emit();
                 let message = Message::parse(&frame).unwrap();
                 for &(to, number) in link.unwrap() {
-                    if (to, number) != (from, port) {
+                    if (to, number) != (from, port) && self.stopped != Some(to) {
                         self.bridges[to].tree.receive(number, &message, self.now);
                     }
                 }
@@ -171,15 +176,19 @@ impl Net {
             let due = self
                 .bridges
                 .iter()
-                .filter_map(|bridge| bridge.tree.deadline())
+                .enumerate()
+                .filter(|(at, _)| self.stopped != Some(*at))
+                .filter_map(|(_, bridge)| bridge.tree.deadline())
                 .min();
             let Some(due) = due.filter(|due| *due <= end) else {
                 break;
             };
             assert!(due >= self.now, "a deadline that is over");
             self.now = due;
-            for bridge in &mut self.bridges {
-                bridge.tree.expire(due);
+            for (at, bridge) in self.bridges.iter_mut().enumerate() {
+                if self.stopped != Some(at) {
+                    bridge.tree.expire(due);
+                }
             }
             self.deliver();
         }
@@ -466,4 +475,96 @@ fn message_is_what_the_standard_says() {
     let old = Message::Config(old).emit();
     assert_eq!(Message::parse(&old), Some(Message::Other));
     assert_eq!(Message::parse(&[0x42, 0x42, 3, 0, 0, 2, 2]), None);
+}
+
+/// The tree of a kernel that goes on with what another one knew.
+fn known_again(old: &Tree, wanted: &[Wanted], now: Instant) -> Tree {
+    let ports = old.ports().iter().zip(wanted).map(|(port, wanted)| {
+        let mut again = Port::again(*wanted, port.state, port.claim, port.since);
+        (again.acknowledge, again.pending) = (port.acknowledge, port.pending);
+        (again.aged, again.forward, again.hold) = (port.aged, port.forward, port.hold);
+        again
+    });
+    let mut tree = Tree::again(*old.setup(), ports.collect());
+    (tree.times, tree.root, tree.cost) = (old.times, old.root, old.cost);
+    tree.root_port = old.root_port;
+    (tree.change, tree.detected) = (old.change, old.detected);
+    (tree.hello, tree.notice, tree.settled) = (old.hello, old.notice, old.settled);
+    tree.excuse_silence(now);
+    tree
+}
+
+/// A bridge whose kernel gives way to another hears nothing meanwhile, and
+/// forwards as it did, or once it has listened for long enough.
+#[test]
+fn a_bridge_goes_on_under_another_kernel() {
+    let states = |net: &Net| -> Vec<State> {
+        let ports = (0..3).flat_map(|at| [(at, 1), (at, 2)]);
+        ports.map(|(at, port)| net.state(at, port)).collect()
+    };
+    for at in 0..3 {
+        // Before a port opens, while it learns, and when all are as they stay.
+        for seconds in [3, 20, 200] {
+            let mut net = Net::new(3, &RING);
+            net.run(Duration::from_secs(seconds));
+            let before = states(&net);
+            net.stopped = Some(at);
+            net.run(Duration::from_secs(12));
+            net.stopped = None;
+            let (now, bridge) = (net.now, &mut net.bridges[at]);
+            bridge.tree = known_again(&bridge.tree, &bridge.ports, now);
+            let kept = states(&net);
+            net.align(at);
+            assert_eq!(states(&net), kept, "bridge {at} after {seconds} s");
+            net.bridges[at].tree.expire(now);
+            net.deliver();
+            if seconds == 200 {
+                net.run(Duration::from_secs(60));
+                assert_eq!(states(&net), before, "bridge {at}");
+            }
+            net.run(SETTLED);
+            assert_eq!(net.groups(), Some(1), "bridge {at} after {seconds} s");
+        }
+    }
+}
+
+/// The port that led to the root is gone with its card, so the way there is by
+/// the other one, or this bridge is the root.
+#[test]
+fn a_lost_port_does_not_lead_to_the_root() {
+    for links in [&RING[..], &[&[0, 2], &[1]]] {
+        let mut net = Net::new(3, links);
+        net.run(Duration::from_secs(200));
+        let now = net.now;
+        for bridge in net.bridges.iter().filter(|one| !one.tree.is_root()) {
+            let old = &bridge.tree;
+            let ports = old.ports().iter().zip(&bridge.ports);
+            let ports = ports.filter(|(_, wanted)| wanted.number != old.root_port);
+            let ports = ports.map(|(port, _)| port.clone()).collect();
+            let mut tree = Tree::again(*old.setup(), ports);
+            (tree.times, tree.root, tree.cost) = (old.times, old.root, old.cost);
+            tree.root_port = old.root_port;
+            tree.seek_lost_root(now);
+            let leads = tree.port(tree.root_port).is_some();
+            assert!(leads != tree.is_root(), "{tree:?}");
+            assert_eq!(leads, tree.root == old.root, "{tree:?}");
+        }
+    }
+}
+
+/// Without that, a neighbor would count as gone after a long silence.
+#[test]
+fn silence_is_excused_for_a_while() {
+    let mut net = Net::new(2, &[&[0, 1]]);
+    net.run(SETTLED);
+    let later = net.now + Duration::from_secs(60);
+    let tree = &mut net.bridges[1].tree;
+    let mut other = tree.clone();
+    other.expire(later);
+    assert!(!tree.is_root() && other.is_root());
+    tree.excuse_silence(later);
+    tree.expire(later + Duration::from_millis(5900));
+    assert!(!tree.is_root());
+    tree.expire(later + Duration::from_secs(6));
+    assert!(tree.is_root());
 }
