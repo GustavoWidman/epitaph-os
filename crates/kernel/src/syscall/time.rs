@@ -185,8 +185,9 @@ pub fn settimeofday(tv: u64, tz: u64) -> Result {
             return Err(Errno::EINVAL);
         }
         TIMEZONE.store(zone, Ordering::Relaxed);
-        // The hardware clock was in local time if only the zone is told.
-        let first = MAY_BE_LOCAL.swap(false, Ordering::Relaxed);
+        // The hardware clock was in local time if only the zone is told. One
+        // that goes on from the last kernel is right.
+        let first = MAY_BE_LOCAL.swap(false, Ordering::Relaxed) && !time::goes_on();
         if first && wall.is_none() && west != 0 {
             wall::step(i128::from(west) * 60 * 1_000_000_000)?;
         }

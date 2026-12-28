@@ -56,6 +56,8 @@ fn go_on() -> ! {
     let next = Next::found();
     let mut state = State::new();
     let mut clock = Steered::new();
+    // This kernel has just started, and a zone that is UTC moves no clock.
+    tell_zone(0);
     for number in 1..=KERNELS {
         next.load(number);
         if number == 1 {
@@ -67,6 +69,7 @@ fn go_on() -> ! {
         next::look_at_count(number);
         settings::check();
         clock.check();
+        tell_zone(180);
         say(&format!("goes on under kernel {number}"));
     }
     // That kernel leaves the one after it no page more than it counted.
@@ -84,6 +87,23 @@ fn go_on() -> ! {
     say(&format!("the program went on under {KERNELS} kernels"));
     loop {
         thread::park();
+    }
+}
+
+/// Tells the kernel that the machine is so many `minutes` west of UTC. The first
+/// one to do so after a start says with it that the wall clock is in local time,
+/// and has it set. For a clock that goes on, that is long over.
+fn tell_zone(minutes: i32) {
+    let zone = [minutes, 0];
+    let before = SystemTime::now();
+    let args = [0, zone.as_ptr() as u64];
+    must(call(Sys::settimeofday, args), "settimeofday of a zone");
+    let passed = SystemTime::now().duration_since(before);
+    if !passed
+        .as_ref()
+        .is_ok_and(|passed| *passed < Duration::from_secs(60))
+    {
+        fail(format!("a time zone moved the clock: {passed:?}"));
     }
 }
 
