@@ -181,12 +181,18 @@ impl OpenFile {
     /// its filesystem and `syncfs`.
     pub fn lose(&self, left: &Node) -> Result<(), Errno> {
         for (errors, _, error) in self.losses(left) {
-            if let (Some(errors), 1..) = (errors, error) {
-                let error = u16::try_from(error).ok().and_then(Errno::from_raw);
-                errors.lost_before(error.ok_or(Errno::EINVAL)?);
+            if let (Some(errors), Some(error)) = (errors, error_of(error)?) {
+                errors.lost_before(error);
             }
         }
         Ok(())
+    }
+
+    /// Whether [`OpenFile::lose`] knows the errors of `left`.
+    pub fn check_losses(left: &Node) -> Result<(), Errno> {
+        left.errors
+            .into_iter()
+            .try_for_each(|error| error_of(error).map(drop))
     }
 
     /// Has the description `left` know of all lost data that it has nothing to
@@ -211,6 +217,15 @@ impl OpenFile {
             ),
         ]
     }
+}
+
+/// The error with this number, or none for 0.
+fn error_of(number: u32) -> Result<Option<Errno>, Errno> {
+    if number == 0 {
+        return Ok(None);
+    }
+    let error = u16::try_from(number).ok().and_then(Errno::from_raw);
+    error.map(Some).ok_or(Errno::EINVAL)
 }
 
 fn copy_of(bytes: &[u8]) -> Result<Vec<u8>, Why> {

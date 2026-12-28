@@ -99,7 +99,7 @@ pub use self::vfs::{
 };
 pub use self::watchers::{WatchPlace, Watchers, Watching};
 pub use self::write_errors::{Told, WriteErrors};
-pub use self::xattr::Xattrs;
+pub use self::xattr::{SocketXattrs, Xattrs};
 pub use asked::room;
 
 pub type Result<T> = core::result::Result<T, Errno>;

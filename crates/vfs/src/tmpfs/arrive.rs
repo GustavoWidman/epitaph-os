@@ -5,17 +5,20 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::AtomicU64;
+use core::{iter, sync::atomic::AtomicU64};
 
 use abi::{Seals, Timespec};
-use handover::parts::{FileTime, HugePages, MemoryFilesystem, MemoryInode, MemoryNode};
+use handover::{
+    parts::{FileTime, HugePages, MemoryAttributes, MemoryFilesystem, MemoryInode, MemoryNode},
+    Why,
+};
 use lock::Mutex;
 
 use super::{
     default_limit, leave::Tree, Body, Data, Directory, Entry, Huge, Node, Options, Room, Shared,
     State, Target, Tmpfs, INODE_SIZE, MAX_FILE_SIZE,
 };
-use crate::{Acl, Acls, Dev, FileType, Host, Inode, NameLock, Page, Synchrony, Xattrs};
+use crate::{Acl, Acls, Dev, Errno, FileType, Host, Inode, NameLock, Page, Synchrony, Xattrs};
 
 /// A filesystem whose files do not have their pages yet.
 pub struct Arrived {
@@ -25,8 +28,65 @@ pub struct Arrived {
     nodes: Vec<Arc<Node>>,
 }
 
-/// Why a filesystem is not built, though the record passed its checks.
-type Refused = &'static str;
+const NO_ATTRIBUTE: Why = Why::Value("an attribute that no file has");
+
+/// Fails unless this kernel has filesystems of the kind of `left`.
+pub fn check(left: &MemoryFilesystem) -> Result<(), Why> {
+    kind_of(left).map(drop)
+}
+
+/// Fails unless there can be a file like `left`.
+pub fn check_inode(left: &MemoryInode) -> Result<(), Why> {
+    check_len(left)?;
+    let lists = [&left.access, &left.default_access];
+    lists
+        .into_iter()
+        .try_for_each(|list| acl_of(&list.0).map(drop))
+}
+
+/// Fails unless the files can have the attributes `left`, which are in the order
+/// of the files. This takes no memory.
+pub fn check_attributes(left: &[MemoryAttributes]) -> Result<(), Why> {
+    let all = left.iter().flat_map(|section| {
+        let own = section.attributes.iter();
+        own.map(|one| ((section.filesystem, one.inode), one))
+    });
+    let mut all = all.peekable();
+    while let Some(&(file, _)) = all.peek() {
+        let own = iter::from_fn(|| all.next_if(|(of, _)| *of == file));
+        let own = own.map(|(_, one)| (&one.name.0[..], &one.value.0[..]));
+        Xattrs::check(own).map_err(|_| NO_ATTRIBUTE)?;
+    }
+    Ok(())
+}
+
+fn kind_of(left: &MemoryFilesystem) -> Result<&'static str, Why> {
+    let kinds = ["tmpfs", "ramfs", "devtmpfs", "hugetlbfs"];
+    let name = kinds
+        .into_iter()
+        .find(|name| name.as_bytes() == left.kind.0);
+    name.ok_or(Why::Value("no such kind of filesystem"))
+}
+
+fn check_len(left: &MemoryInode) -> Result<(), Why> {
+    match &left.node {
+        MemoryNode::File(file) if file.len > MAX_FILE_SIZE => {
+            Err(Why::Value("a file longer than any may be"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn acl_of(value: &[u8]) -> Result<Option<Acl>, Why> {
+    match value {
+        [] => Ok(None),
+        value => match Acl::from_xattr(value) {
+            Ok(Some(acl)) => Ok(Some(acl)),
+            Err(Errno::ENOMEM) => Err(Why::NoMemory),
+            _ => Err(Why::Value("an access list that is none")),
+        },
+    }
+}
 
 impl Arrived {
     /// The filesystem with the number `number` of the record, whose inodes,
@@ -35,10 +95,10 @@ impl Arrived {
         filesystem: &MemoryFilesystem,
         tree: &Tree,
         host: Arc<dyn Host>,
-    ) -> Result<Arrived, Refused> {
+    ) -> Result<Arrived, Why> {
         let MemoryFilesystem {
             number,
-            kind,
+            kind: _,
             device,
             uuid,
             root,
@@ -52,15 +112,13 @@ impl Arrived {
             synchrony,
             huge,
         } = filesystem;
-        let kinds = ["tmpfs", "ramfs", "devtmpfs", "hugetlbfs"];
-        let name = kinds.into_iter().find(|name| name.as_bytes() == kind.0);
         // The memory may have another size for this kernel. Who uses the
         // filesystem sees no change of it.
         let mut limits = [pages, inodes].into_iter();
         let usual = limits.find(|limit| limit.is_usual);
         let usual_limit = usual.map_or_else(|| default_limit(&*host), |limit| limit.most);
         let shared = Arc::new(Shared {
-            name: name.ok_or("no such kind of filesystem")?,
+            name: kind_of(filesystem)?,
             synchrony: Synchrony::default(),
             dev: Dev::decode(*device),
             uuid: *uuid,
@@ -76,11 +134,11 @@ impl Arrived {
         let mut nodes = Vec::new();
         let sections = tree.inodes_of(*number);
         let count = sections.iter().map(|section| section.inodes.len()).sum();
-        nodes.try_reserve_exact(count).map_err(|_| "no memory")?;
+        nodes.try_reserve_exact(count).map_err(|_| Why::NoMemory)?;
         for inode in sections.iter().flat_map(|section| &section.inodes) {
             nodes.push(Node::left(&shared, inode)?);
         }
-        let find = |ino: u64| find(&nodes, ino).ok_or("no such inode");
+        let find = |ino: u64| find(&nodes, ino).ok_or(Why::Value("no such inode"));
 
         for inode in sections.iter().flat_map(|section| &section.inodes) {
             if inode.above != 0 {
@@ -93,7 +151,7 @@ impl Arrived {
             let directory = find(name.directory)?;
             let is_new = directory.with_dir(|dir| dir.put(name.cookie, &name.name.0, node));
             if is_new != Ok(true) {
-                return Err("a name that is there twice");
+                return Err(Why::Value("a name that is there twice"));
             }
         }
         let attributes = tree.attributes_of(*number).iter();
@@ -101,7 +159,7 @@ impl Arrived {
             let mut state = find(attribute.inode)?.state.lock();
             let before = state.xattrs.room();
             let set = state.xattrs.set(&attribute.name.0, &attribute.value.0, 0);
-            set.map_err(|_| "an attribute that no file has")?;
+            set.map_err(|_| NO_ATTRIBUTE)?;
             shared.inodes.add(state.xattrs.room() - before);
         }
         let root = find(*root)?.clone();
@@ -159,7 +217,7 @@ fn find(nodes: &[Arc<Node>], ino: u64) -> Option<&Arc<Node>> {
 impl Node {
     /// The inode as the last kernel left it, but for what is said of it
     /// elsewhere: its names, the directory above, its pages and attributes.
-    fn left(fs: &Arc<Shared>, inode: &MemoryInode) -> Result<Arc<Node>, Refused> {
+    fn left(fs: &Arc<Shared>, inode: &MemoryInode) -> Result<Arc<Node>, Why> {
         let MemoryInode {
             inode: ino,
             node,
@@ -178,11 +236,13 @@ impl Node {
             access,
             default_access,
         } = inode;
+        check_len(inode)?;
+        let acls = Acls {
+            access: acl_of(&access.0)?.map(Arc::new),
+            default: acl_of(&default_access.0)?.map(Arc::new),
+        };
         let (file_type, body) = match node {
             MemoryNode::File(file) => {
-                if file.len > MAX_FILE_SIZE {
-                    return Err("a file longer than any may be");
-                }
                 let data = Data {
                     size: file.len,
                     seals: Seals(file.seals),
@@ -207,17 +267,6 @@ impl Node {
             }
             MemoryNode::Fifo => (FileType::Fifo, Body::Special),
             MemoryNode::Socket => (FileType::Socket, Body::Special),
-        };
-        let list = |value: &[u8]| match value {
-            [] => Ok(None),
-            value => match Acl::from_xattr(value) {
-                Ok(Some(acl)) => Ok(Some(Arc::new(acl))),
-                _ => Err("an access list that is none"),
-            },
-        };
-        let acls = Acls {
-            access: list(&access.0)?,
-            default: list(&default_access.0)?,
         };
         // Each name but the first counts as an inode of its own, which for a
         // directory are not its links.

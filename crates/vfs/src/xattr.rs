@@ -19,6 +19,30 @@ pub(crate) fn room(name: &[u8], value: &[u8]) -> u64 {
     (OVERHEAD + name.len() + value.len()) as u64
 }
 
+/// `ENOSPC` if one with a value of `more` bytes has no room beside `count` others,
+/// whose values have so many `bytes`.
+fn check_room(count: usize, bytes: usize, more: usize) -> Result<()> {
+    match count >= MAX_COUNT || bytes + more > MAX_BYTES {
+        true => Err(Errno::ENOSPC),
+        false => Ok(()),
+    }
+}
+
+/// Whether an inode can have `all` of these, by name and value. `check` says
+/// which names it takes.
+fn check_all<'a>(
+    all: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    check: fn(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let (mut count, mut bytes) = (0, 0);
+    for (name, value) in all {
+        check(name)?;
+        check_room(count, bytes, value.len())?;
+        (count, bytes) = (count + 1, bytes + value.len());
+    }
+    Ok(())
+}
+
 /// The attributes of one inode, in the `user.`, `trusted.` and `security.`
 /// namespaces; any other is refused with `EOPNOTSUPP`. The methods return
 /// what those of [`Inode`](crate::Inode) do.
@@ -28,6 +52,12 @@ pub struct Xattrs(BTreeMap<Vec<u8>, Vec<u8>>);
 impl Xattrs {
     pub const fn new() -> Xattrs {
         Xattrs(BTreeMap::new())
+    }
+
+    /// Whether an inode can have `all` of these, by name and value. This takes
+    /// no memory.
+    pub fn check<'a>(all: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<()> {
+        check_all(all, check_namespace)
     }
 
     /// The bytes that all of them count for.
@@ -75,9 +105,7 @@ impl Xattrs {
         let (count, bytes) = others.fold((0, 0), |(count, bytes), (_, value)| {
             (count + 1, bytes + value.len())
         });
-        if count >= MAX_COUNT || bytes + value.len() > MAX_BYTES {
-            return Err(Errno::ENOSPC);
-        }
+        check_room(count, bytes, value.len())?;
         self.0.insert(name.to_vec(), value.to_vec());
         Ok(())
     }
@@ -147,17 +175,26 @@ impl SocketXattrs {
         names
     }
 
-    pub fn set(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
-        if !name.starts_with(b"user.") {
-            return Err(Errno::EOPNOTSUPP);
+    /// [`Xattrs::check`] for a socket.
+    pub fn check<'a>(all: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<()> {
+        check_all(all, Self::check_name)
+    }
+
+    /// `EOPNOTSUPP` for the name of an attribute that a program cannot set.
+    fn check_name(name: &[u8]) -> Result<()> {
+        match name.starts_with(b"user.") {
+            true => Ok(()),
+            false => Err(Errno::EOPNOTSUPP),
         }
+    }
+
+    pub fn set(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        Self::check_name(name)?;
         let mut entries = self.entries.lock();
         // Linux charges the new value before looking up the old one,
         // even for a replacement or a failing CREATE.
         let bytes: usize = entries.iter().map(|(_, value)| value.len()).sum();
-        if entries.len() >= MAX_COUNT || bytes + value.len() > MAX_BYTES {
-            return Err(Errno::ENOSPC);
-        }
+        check_room(entries.len(), bytes, value.len())?;
         match entries.iter_mut().find(|(key, _)| key == name) {
             Some(_) if flags & XATTR_CREATE != 0 => return Err(Errno::EEXIST),
             Some((_, old)) => *old = value.to_vec(),
