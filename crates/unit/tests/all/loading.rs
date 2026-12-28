@@ -281,6 +281,12 @@ fn default_dependencies_of_each_type() {
         "[Mount]\nWhat=host:/x\nWhere=/srv/x\nType=nfs",
     );
     assert!(names(&unit, Dep::Before).contains(&"remote-fs.target"));
+    assert!(!names(&unit, Dep::After).contains(&"swap.target"));
+    let unit = load(
+        "srv-x.mount",
+        "[Mount]\nWhat=tmpfs\nWhere=/srv/x\nType=tmpfs",
+    );
+    assert!(names(&unit, Dep::After).contains(&"swap.target"));
     let unit = load("a-b.slice", "[Slice]\n");
     assert_eq!(names(&unit, Dep::Requires), ["a.slice"]);
 }

@@ -325,6 +325,10 @@ impl Unit {
     fn add_mount_order(&mut self, kind: &str, options: &str) {
         let has = |option: &str| options.split(',').any(|it| it == option);
         self.until_unmounted();
+        // What is swapped out of it need not come back when the swap goes.
+        if kind == "tmpfs" {
+            self.add_dep(Dep::After, Name::new("swap.target"));
+        }
         // Nothing waits for a mount that may fail.
         let required = kind == "swap" || !has("nofail");
         if is_network(kind, options) {
