@@ -367,3 +367,47 @@ fn entries_in_an_inode_are_not_taken_for_blocks() {
     assert!(inode.is_inline());
     assert!(fs.lookup(&inode, b"file").unwrap().is_none());
 }
+
+/// The root of a tree has room for four entries. One that claims more, or
+/// more than it says it has room for, is damage to every call.
+#[test]
+fn a_root_with_too_many_entries_is_an_error() {
+    let args = ["-b", "1024", "-O", "none,ext_attr,filetype,extent"];
+    let image = rw::mkfs(16 << 20, &args);
+    let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(1)).unwrap();
+    let node = rw::Rig::new_node(ext4::NodeKind::Regular);
+    let ino = fs.create(2, b"file", node, rw::at(2)).unwrap().inode.ino;
+    for i in 0..4 {
+        fs.fallocate(ino, i * 2048, 1024, false, rw::at(2)).unwrap();
+    }
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+
+    type Change = fn(&mut Filesystem<rw::Mem>, u32) -> Result<(), Error>;
+    let changes: [Change; 4] = [
+        |fs, ino| fs.fallocate(ino, 8192, 1024, false, rw::at(4)).map(drop),
+        |fs, ino| fs.allocate_unwritten(ino, 8, 1).map(drop),
+        |fs, ino| fs.truncate(ino, 1000, rw::at(4)).map(drop),
+        |fs, ino| fs.release(ino, rw::at(4)),
+    ];
+    // The entries, the room for them and the levels below.
+    for (entries, max, depth) in [(4u32, 5u32, 0u32), (5, 5, 0), (4, 3, 0), (9, 9, 1)] {
+        let script = format!(
+            "sif /file block[0] {}\nsif /file block[1] {}\n",
+            0xF30A | entries << 16,
+            max | depth << 16
+        );
+        let damaged = rw::debugfs_script(&image, &script, &[]);
+        for (at, change) in changes.iter().enumerate() {
+            let mut fs = Filesystem::mount(rw::Mem::new(damaged.clone()), rw::at(3)).unwrap();
+            if at == 3 {
+                fs.unlink(2, b"file", rw::at(4)).unwrap();
+            }
+            let changed = change(&mut fs, ino);
+            assert!(
+                matches!(changed, Err(Error::Corrupt(_))),
+                "{entries} of {max}, {depth} deep, change {at}: {changed:?}"
+            );
+        }
+    }
+}
