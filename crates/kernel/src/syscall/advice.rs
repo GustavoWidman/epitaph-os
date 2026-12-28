@@ -256,10 +256,7 @@ pub fn mlock(address: u64, len: u64, flags: u32) -> Result {
         if !may_lock_more(others, range.end - range.start) {
             return Err(Errno::ENOMEM);
         }
-        space.for_mappings(range.clone(), |space, piece| {
-            space.change_traits(piece, traits, Traits::LOCK);
-            Ok(())
-        })
+        change_lock(space, range.clone(), traits)
     })?;
     populate(&mm, range, AddressSpace::bring_in)?.map_err(|fault| match fault {
         Fault::OutOfMemory => Errno::EAGAIN,
@@ -271,13 +268,16 @@ pub fn mlock(address: u64, len: u64, flags: u32) -> Result {
 pub fn munlock(address: u64, len: u64) -> Result {
     let range = pages_around(address, len)?;
     let mm = current().thread().mm();
-    mm.with(|space| {
-        space.for_mappings(range, |space, piece| {
-            space.change_traits(piece, Traits::NONE, Traits::LOCK);
-            Ok(())
-        })
-    })?;
+    mm.with(|space| change_lock(space, range, Traits::NONE))?;
     Ok(0)
+}
+
+/// Has the mappings in `range` locked as `traits` says, up to the first hole,
+/// which is an error.
+fn change_lock(space: &mut AddressSpace, range: Range<u64>, traits: Traits) -> Result<()> {
+    let (end, outcome) = space.reach(range.clone(), |_| Ok(()));
+    space.change_traits(range.start..end, traits, Traits::LOCK);
+    outcome
 }
 
 const MCL_CURRENT: u32 = 1;

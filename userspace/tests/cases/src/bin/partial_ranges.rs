@@ -1,6 +1,6 @@
-//! `mprotect` goes through a range from its start to the first hole or mapping
-//! that refuses. What lies before that is changed, and what lies behind it is
-//! not.
+//! `mprotect`, `mlock` and `munlock` go through a range from its start to the
+//! first hole or mapping that refuses. What lies before that is changed, and
+//! what lies behind it is not.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -84,7 +84,25 @@ fn refusing() {
     check("the pages around it", writable(&memory, 3), after.to_vec());
 }
 
+fn locking() {
+    let holed = with_hole(MAP_SHARED);
+    let locked = || kib("status", "VmLck");
+    check(
+        "locking a hole",
+        over(Sys::mlock, &holed, 4, 0),
+        Err(ENOMEM),
+    );
+    check("before it", locked(), 8);
+    let last = [holed.page(3) as u64, PAGE as u64];
+    check("the last page", call(Sys::mlock, last), Ok(0));
+    check("and that", locked(), 12);
+    let unlocked = over(Sys::munlock, &holed, 4, 0);
+    check("unlocking a hole", unlocked, Err(ENOMEM));
+    check("behind it", locked(), 4);
+}
+
 fn main() {
     protecting();
     refusing();
+    locking();
 }
