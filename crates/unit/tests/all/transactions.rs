@@ -263,6 +263,26 @@ fn upholds_keeps_a_unit_up() {
 }
 
 #[test]
+fn a_unit_that_comes_up_starts_what_it_upholds() {
+    let mut world = World::new(&[
+        (
+            "a.service",
+            &service("Upholds=b.service", "/daemon\nType=notify"),
+        ),
+        ("b.service", &service("StopWhenUnneeded=yes", "/daemon")),
+    ]);
+    world.start("a.service");
+    world.exit("b.service", unit::value::Exit::SUCCESS);
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.state("b.service"), "inactive (dead)");
+    world.notify("a.service", "READY=1");
+    assert_eq!(world.state("b.service"), "active (running)");
+    world.stop("a.service");
+    assert_eq!(world.state("b.service"), "inactive (dead)");
+}
+
+#[test]
 fn conflicts_stops_the_other() {
     let mut world = World::new(&[
         ("a.service", &service("Conflicts=b.service", "/daemon")),
