@@ -5,9 +5,12 @@
 //! [`World::run`] has another kernel go on after every batch.
 
 mod common;
+#[path = "../../asked/tests/scarce/mod.rs"]
+mod scarce;
 
 use std::{net::IpAddr, time::Duration};
 
+use abi::Errno;
 use common::{
     datagram, equals, expression, extension, hook, load, masquerading, packet, payload, tcp, udp,
     verdict, Batch, World, ACCEPT, ACK, DROP, INSIDE, OUTSIDE, ROUTER, RST, SYN,
@@ -484,6 +487,23 @@ fn who_counts_connections_goes_on_counting() {
         // Those of one that is gone make room again.
         world.machine.wait(LONG);
         assert!(asks(&world, one, 5), "{what}: after a while");
+    }
+}
+
+/// All programs rest while the last kernel writes its connections, and no
+/// memory for that is no reason to stop.
+#[test]
+fn no_memory_leaves_connections_alone() {
+    for (what, world) in counting() {
+        assert!(asks(&world, client(0).0, 1), "{what}");
+        let written = scarce::each_request_fails(
+            || {
+                let room = &mut |bytes| Ok(asked::room(bytes)?);
+                connections::write(&world.space, &world.ruleset, room, &mut |_| Ok(()))
+            },
+            |result| *result == Err(Unfit::Errno(Errno::ENOMEM)),
+        );
+        assert!(written > 0, "{what}: {written}");
     }
 }
 

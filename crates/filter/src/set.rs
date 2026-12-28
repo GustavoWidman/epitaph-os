@@ -263,9 +263,15 @@ impl Sorted {
         self.list.take(|one| order.is_after(one))
     }
 
-    /// Up to `most` elements after `last`, or before it if they go
-    /// `backwards`.
-    fn some(&self, last: Option<Order>, backwards: bool, most: usize) -> Vec<Arc<Element>> {
+    /// Adds up to `most` elements after `last` to `some`, or before it if they
+    /// go `backwards`.
+    fn some(
+        &self,
+        last: Option<Order>,
+        backwards: bool,
+        most: usize,
+        some: &mut Vec<Arc<Element>>,
+    ) {
         let is_before = |one: &Arc<Element>| match (&last, backwards) {
             (Some(last), true) => last.is_after(one),
             (Some(last), false) => last.is_after(one) || last.is_of(one),
@@ -273,8 +279,8 @@ impl Sorted {
         };
         let (before, after) = self.list.split(is_before);
         match backwards {
-            true => before.rev().take(most).cloned().collect(),
-            false => after.take(most).cloned().collect(),
+            true => some.extend(before.rev().take(most).cloned()),
+            false => some.extend(after.take(most).cloned()),
         }
     }
 }
@@ -289,6 +295,20 @@ pub(crate) struct Expiry {
 
 /// How many elements somebody gets at a time who goes through a set.
 const SOME: usize = 32;
+
+/// Where the elements go that somebody gets at a time.
+#[derive(Default)]
+struct Room {
+    some: Vec<Arc<Element>>,
+    /// The same with their hashes, from a set that changes in place. It does not
+    /// grow, as the elements come under a lock.
+    of_part: Vec<(u64, Arc<Element>)>,
+}
+
+impl Room {
+    /// A few more may come than were asked for.
+    const MOST: usize = 2 * SOME;
+}
 
 /// How far somebody got in the elements of a set.
 pub struct Place {
@@ -471,15 +491,42 @@ impl Set {
     /// The next elements of [`Set::all`] for somebody who got as far as
     /// `place`, or none at the end. Others that come or go hide none.
     pub fn some(&self, place: &mut Place) -> Vec<Arc<Element>> {
-        let some: Vec<_> = match &self.elements {
+        let room = match &self.elements {
+            Elements::Fixed(_) => Room::default(),
+            Elements::Live(_) => Room {
+                some: Vec::new(),
+                of_part: Vec::with_capacity(Room::MOST),
+            },
+        };
+        self.some_in(room, place)
+    }
+
+    /// [`Set::some`], or `ENOMEM` if there is no memory for them.
+    pub(crate) fn some_if_room(
+        &self,
+        place: &mut Place,
+    ) -> core::result::Result<Vec<Arc<Element>>, Errno> {
+        let room = Room {
+            some: asked::room(Room::MOST)?,
+            of_part: match &self.elements {
+                Elements::Fixed(_) => Vec::new(),
+                Elements::Live(_) => asked::room(Room::MOST)?,
+            },
+        };
+        Ok(self.some_in(room, place))
+    }
+
+    fn some_in(&self, room: Room, place: &mut Place) -> Vec<Arc<Element>> {
+        let Room { mut some, of_part } = room;
+        match &self.elements {
             Elements::Fixed(fixed) => {
                 // Programs rely on getting the end of an interval before its
                 // start.
                 let backwards = self.is(flag::INTERVAL) && self.fields.len() < 2;
-                fixed.some(place.last, backwards)
+                fixed.tree.some(place.last, backwards, SOME, &mut some);
             }
-            Elements::Live(live) => live.some(place),
-        };
+            Elements::Live(live) => live.some(place, of_part, &mut some),
+        }
         if let Some(last) = some.last() {
             place.last = Some(Order::of(last));
             return some;
@@ -491,7 +538,8 @@ impl Set {
             Elements::Fixed(fixed) => fixed.catch_all.clone(),
             Elements::Live(live) => live.catch_all(),
         };
-        catch_all.into_iter().collect()
+        some.extend(catch_all);
+        some
     }
 
     /// How many elements there are, without the ends of intervals.
@@ -551,12 +599,6 @@ impl Fixed {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// The next elements after `last`, or before it, but for the one for all
-    /// other keys.
-    fn some(&self, last: Option<Order>, backwards: bool) -> Vec<Arc<Element>> {
-        self.tree.some(last, backwards, SOME)
     }
 
     /// Looks at `most` elements or one more, and takes out the intervals that
@@ -1139,21 +1181,25 @@ impl View {
         }
     }
 
-    /// The next elements after `place`, but for the one for all other keys.
-    fn some(&self, place: &mut Place) -> Vec<Arc<Element>> {
+    /// Adds the next elements after `place` to `some`, but for the one for all
+    /// other keys. They come by way of `of_part`.
+    fn some(
+        &self,
+        place: &mut Place,
+        mut of_part: Vec<(u64, Arc<Element>)>,
+        some: &mut Vec<Arc<Element>>,
+    ) {
         while let Some(part) = self.live.parts.get(place.part) {
             let pick = |one: &Arc<Element>| one.is_in(self.state).then(|| one.clone());
-            // A few more may come than were asked for.
-            let room = Vec::with_capacity(2 * SOME);
-            let some = part.lock().some_in(room, place.from, SOME, pick);
-            if let Some(&(last, _)) = some.last() {
+            of_part = part.lock().some_in(of_part, place.from, SOME, pick);
+            if let Some(&(last, _)) = of_part.last() {
                 place.from = Excluded(last);
-                return some.into_iter().map(|(_, one)| one).collect();
+                some.extend(of_part.into_iter().map(|(_, one)| one));
+                return;
             }
             place.part += 1;
             place.from = Unbounded;
         }
-        Vec::new()
     }
 
     /// Takes out what has timed out.
@@ -1507,7 +1553,9 @@ mod tests {
         for backwards in [false, true] {
             let (mut last, mut seen) = (None, Vec::new());
             loop {
-                let some = keys(&tree.some(last, backwards, 7));
+                let mut some = Vec::new();
+                tree.some(last, backwards, 7, &mut some);
+                let some = keys(&some);
                 let Some(&end) = some.last() else {
                     break;
                 };
