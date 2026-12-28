@@ -678,6 +678,19 @@ fn a_long_line_of_processes_is_gone_up_once() {
 }
 
 #[test]
+fn many_may_wait_for_a_child_each() {
+    let mut record = sample::x86();
+    family(&mut record, 0..3 * MANY);
+    let last = record.threads.len() - 1;
+    for thread in &mut record.threads[..last] {
+        thread.goes_on = GoesOn::BehindChild(thread.tid + 1);
+    }
+    let start = Instant::now();
+    assert_eq!(sample::check(&record), Ok(()));
+    assert!(start.elapsed() < NOT_LONG, "{:?}", start.elapsed());
+}
+
+#[test]
 fn a_thread_has_no_number_of_another_process() {
     let swapped = after(|record| {
         family(record, [0, 1, 1]);
