@@ -385,6 +385,12 @@ Files under `/proc/sys` have no line either, but keep their values: what somebod
 
 The kernel's log goes on with its messages and their numbers. After them comes what the next kernel said before it read the record, with the time 0 until its clock runs. If there is no room for all, the oldest are gone. An opening of `/dev/kmsg` goes on with the message after the last one that it read, and gets `EPIPE` if that is gone. The reader of `/proc/kmsg` and `syslog` goes on in the middle of a line, and what somebody cleared stays hidden. What the last kernel says once the record is made, such as for how long it held the programs, is on its console alone.
 
+These begin anew, and nothing says so:
+
+- The kernel's counts: the load averages, the times of the CPUs, the interrupts and the started threads in `/proc/stat`, and what `/proc/vmstat`, `/proc/schedstat`, `/proc/diskstats`, `/proc/net/snmp` and `/proc/net/netstat` have. Those of interfaces, control groups, processes and connections go on.
+- The read-ahead of a disk, and whether `BLKROSET` made one read-only that has no mounted filesystem.
+- The keymap, the repeat rate and the fonts of the virtual consoles. A unit that set them, such as `systemd-vconsole-setup.service`, has to run again.
+
 ### The next kernel under the units of a service manager
 
 `epitaph-next-kernel` starts the kernel of the default boot entry under the running programs. NixOS [has it on every Epitaph system](nixos.md#a-new-kernel-under-the-running-services). It asks the service manager through `systemctl` alone. A unit that cannot go on stops for that and starts again.
