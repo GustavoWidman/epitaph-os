@@ -242,10 +242,12 @@ fn bind_ip(address: SocketAddr, kind: i32, socket: &Socket) -> io::Result<OwnedF
     // SAFETY: no pointers.
     let fd = sys::owned(unsafe { libc::socket(domain, kind | flags, 0) })?;
     set_option(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    // UDP holds nothing back, and does not know the option.
+    let no_delay = socket.no_delay && kind == libc::SOCK_STREAM;
     for (wanted, level, option) in [
         (socket.reuse_port, libc::SOL_SOCKET, libc::SO_REUSEPORT),
         (socket.keep_alive, libc::SOL_SOCKET, libc::SO_KEEPALIVE),
-        (socket.no_delay, libc::IPPROTO_TCP, libc::TCP_NODELAY),
+        (no_delay, libc::IPPROTO_TCP, libc::TCP_NODELAY),
         (socket.free_bind, libc::IPPROTO_IP, libc::IP_FREEBIND),
     ] {
         if wanted {
