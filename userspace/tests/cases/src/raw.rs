@@ -396,6 +396,7 @@ pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
 pub const EOVERFLOW: i32 = 75;
 pub const EBADFD: i32 = 77;
+pub const ELIBBAD: i32 = 80;
 pub const EUSERS: i32 = 87;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;

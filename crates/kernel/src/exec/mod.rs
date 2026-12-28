@@ -154,11 +154,8 @@ pub fn load(
     let interpreter = match &program.interpreter {
         Some(path) => {
             let file = open_interpreter(path)?;
-            let interpreter = load(file.as_ref(), path, Role::Interpreter)?;
-            if interpreter.interpreter.is_some() {
-                return Err(Errno::ELIBBAD);
-            }
-            Some(interpreter)
+            let interpreter = load(file.as_ref(), path, Role::Interpreter);
+            Some(interpreter.map_err(|err| interpreter_error(file.as_ref(), err))?)
         }
         None => None,
     };
@@ -193,6 +190,17 @@ pub fn load(
         }
     };
     Ok(Loaded::Image(Box::new(image)))
+}
+
+/// What `execve` fails with when loading the interpreter in `file` failed with
+/// `err`. `ENOEXEC` would say that the program itself is none, which a shell
+/// then runs as a script.
+fn interpreter_error(file: &dyn ExecFile, err: Errno) -> Errno {
+    match err {
+        Errno::ENOEXEC if file.size() < elf::HEADER_SIZE as u64 => Errno::EIO,
+        Errno::ENOEXEC => Errno::ELIBBAD,
+        err => err,
+    }
 }
 
 /// Puts the translator in `file` above a program of another architecture that

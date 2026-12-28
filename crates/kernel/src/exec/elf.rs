@@ -23,7 +23,7 @@ const NT_GNU_BUILD_ID: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
-const HEADER_SIZE: usize = 64;
+pub(super) const HEADER_SIZE: usize = 64;
 pub(super) const PHDR_SIZE: usize = 56;
 const PHDRS_MAX: usize = 65536 / PHDR_SIZE;
 const PATH_MAX: u64 = 4096;
@@ -192,8 +192,9 @@ pub(super) fn load(
             .map_or(0, |ph| ph.vaddr + (phoff - ph.offset)),
     };
     let interpreter = match headers.iter().find(|ph| ph.kind == PT_INTERP) {
-        Some(ph) => Some(interpreter_path(file, ph)?),
-        None => None,
+        // An interpreter runs without one, whatever it names.
+        Some(ph) if role != Role::Interpreter => Some(interpreter_path(file, ph)?),
+        _ => None,
     };
     let executable_stack = headers
         .iter()
@@ -302,9 +303,12 @@ fn interpreter_path(file: &dyn ExecFile, ph: &ProgramHeader) -> Result<Vec<u8>, 
     }
     let mut path = vec![0u8; ph.filesz as usize];
     read_exact(file, ph.offset, &mut path)?;
-    if path.pop() != Some(0) || path.contains(&0) {
+    if path.pop() != Some(0) {
         return Err(Errno::ENOEXEC);
     }
+    // A tool that put a shorter path there may have filled up the rest.
+    let len = path.iter().position(|&byte| byte == 0);
+    path.truncate(len.unwrap_or(path.len()));
     Ok(path)
 }
 
