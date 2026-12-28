@@ -482,6 +482,7 @@ impl Exit {
     pub fn is_clean(self, extra: &ExitSet, long_running: bool) -> bool {
         match self {
             Exit::Status(status) => status == 0 || extra.statuses.contains(&status),
+            Exit::Signal { core: true, .. } => false,
             Exit::Signal { signal, .. } => {
                 long_running && [SIGHUP, SIGINT, SIGTERM, SIGPIPE].contains(&signal)
                     || extra.signals.contains(&signal)
