@@ -5,7 +5,7 @@
 mod common;
 mod rw;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -349,11 +349,23 @@ fn releases_the_orphan_file() {
     );
 }
 
-/// A device in memory that records which blocks were read.
+/// A device in memory that records which blocks were read, and the bytes of
+/// the largest write.
 #[derive(Clone)]
 struct Reads {
     mem: Mem,
     blocks: Rc<RefCell<BTreeSet<u64>>>,
+    largest: Rc<Cell<usize>>,
+}
+
+impl Reads {
+    fn new(image: Vec<u8>) -> Self {
+        Self {
+            mem: Mem::new(image),
+            blocks: Rc::default(),
+            largest: Rc::default(),
+        }
+    }
 }
 
 impl BlockSource for Reads {
@@ -367,6 +379,8 @@ impl BlockSource for Reads {
 
 impl BlockDevice for Reads {
     fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        let bytes = blocks.iter().map(|(_, bytes)| bytes.len()).sum();
+        self.largest.set(self.largest.get().max(bytes));
         self.mem.write(blocks)
     }
 
@@ -390,10 +404,7 @@ fn skips_an_orphan_file_without_entries() {
         .collect();
     assert!(!blocks.is_empty(), "the orphan file has no blocks");
 
-    let dev = Reads {
-        mem: Mem::new(image),
-        blocks: Rc::default(),
-    };
+    let dev = Reads::new(image);
     let mut fs = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).expect("mount");
     fs.unmount().unwrap();
     drop(fs);
@@ -430,4 +441,46 @@ fn a_crafted_journal_works() {
         assert_eq!(rig.fs.committed_sequence(), running);
         rw::assert_clean(&rw::e2fsck_replay(&rig.dev.bytes()));
     }
+}
+
+/// `image` with a log in which `blocks` have the bytes that `contents` gives,
+/// 40 of them in each transaction. `open` are the flags of debugfs's
+/// `journal_open`.
+fn with_log<'a>(
+    image: &[u8],
+    open: &str,
+    blocks: &[usize],
+    contents: impl Fn(usize) -> &'a [u8],
+) -> Vec<u8> {
+    let mut script = format!("jo {open}\n");
+    let mut files = Vec::new();
+    for (at, blocks) in blocks.chunks(40).enumerate() {
+        let list: Vec<String> = blocks.iter().map(usize::to_string).collect();
+        script += &format!("jw -b {} {{dir}}/t{at}\n", list.join(","));
+        let bytes: Vec<u8> = blocks.iter().flat_map(|&n| contents(n)).copied().collect();
+        files.push((format!("t{at}"), bytes));
+    }
+    script += "jc\n";
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), &bytes[..]))
+        .collect();
+    debugfs_script(image, &script, &files)
+}
+
+/// A log may be a gigabyte long, more than a machine has memory for. Its blocks
+/// go to their places a few at a time.
+#[test]
+fn a_replay_holds_a_part_of_the_log() {
+    let blocks: Vec<usize> = (2000..2600).collect();
+    let data = pattern(7, blocks.len() * BS);
+    let image = ext4_image(32 * MIB, &[]);
+    let logged = with_log(&image, "-c", &blocks, |n| &data[(n - 2000) * BS..][..BS]);
+
+    let dev = Reads::new(logged);
+    let mut fs = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).unwrap();
+    fs.unmount().unwrap();
+    assert!(dev.mem.bytes()[2000 * BS..][..data.len()] == data);
+    let largest = dev.largest.get();
+    assert!(largest <= 1 << 20, "{largest} bytes at once");
 }
