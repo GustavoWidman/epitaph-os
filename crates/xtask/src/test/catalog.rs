@@ -931,7 +931,7 @@ const CAIRN_TESTS: [&str; 77] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 61] = [
+const NOT_ON_CAIRN: [(&str, &str); 62] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -952,6 +952,7 @@ const NOT_ON_CAIRN: [(&str, &str); 61] = [
         "extent_queries",
         "`FS_IOC_FIEMAP`, which Cairn does not have",
     ),
+    ("failed_journal.sh", "the journal of ext4"),
     ("failed_mount.sh", "a damaged ext4"),
     ("far_times", "the range of times of ext4's inodes"),
     ("fat_listings", "FAT"),
