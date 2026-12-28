@@ -130,7 +130,7 @@ impl Ruleset {
             for (_, set) in table.sets.since(0) {
                 let mut place = Default::default();
                 while set.needs() & need::TRACK != 0 {
-                    let some = set.some(&mut place);
+                    let some = set.some_if_room(&mut place)?;
                     if some.is_empty() {
                         break;
                     }
