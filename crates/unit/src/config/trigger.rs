@@ -25,15 +25,22 @@ impl TriggerLimit {
     }
 
     /// Adds a start at `now` to those before it, and says whether it is
-    /// within the limit.
+    /// within the limit. The first start begins an interval, and the first one
+    /// after that the next.
     pub fn count(&self, starts: &mut VecDeque<Usec>, now: Usec) -> bool {
         let burst = self.burst.unwrap_or(self.default_burst);
         if self.interval == 0 || burst == 0 {
             return true;
         }
-        starts.retain(|at| now.saturating_sub(*at) < self.interval);
-        starts.push_back(now);
-        starts.len() <= burst
+        let first = starts.front().copied().unwrap_or(now);
+        if now.saturating_sub(first) > self.interval {
+            starts.clear();
+        }
+        let is_within = starts.len() < burst;
+        if is_within {
+            starts.push_back(now);
+        }
+        is_within
     }
 }
 
