@@ -87,6 +87,23 @@ until_ is waited.socket inactive
 property holder.service Result success
 property waited.service ActiveState inactive
 
+# The directories that are missing on the way to a socket get the mode that its
+# unit names. Those that are there keep theirs.
+units=/run/systemd/system
+printf '[Service]\nExecStart=/bin/true\n' > $units/each@.service
+printf '[Socket]\nListenStream=/run/kept/door\nService=waited.service\n' > $units/kept.socket
+printf '[Socket]\nListenFIFO=/run/pipe/door\nService=waited.service\n' > $units/pipe.socket
+printf '[Socket]\nListenStream=/run/each/door\nAccept=yes\n' > $units/each.socket
+printf '[Socket]\nListenStream=/run/new/in/door\nDirectoryMode=0770\nService=waited.service\n' \
+    > $units/new.socket
+mkdir -m 700 /run/kept
+mkdir -m 750 /run/pipe /run/each
+systemctl daemon-reload
+systemctl start kept.socket pipe.socket each.socket new.socket || fail "a socket did not start"
+modes=$(stat -c %a /run/kept /run/pipe /run/each /run/new /run/new/in | xargs)
+same "the modes of the directories" "$modes" "700 750 750 770 770"
+systemctl stop kept.socket pipe.socket each.socket new.socket
+
 # Its condition does not hold.
 systemctl start local.socket || fail "an unmet condition is an error"
 property local.socket ActiveState inactive
