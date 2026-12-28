@@ -5,10 +5,11 @@ use alloc::vec;
 use handover::{
     parts::{
         Attribute, CallFilter, CallsOf, Credentials, Descriptors, File, FilterInstruction, Gone,
-        Group, GroupFile, GroupInode, Holder, Interests, KernelFilesystem, MemoryAttribute,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode, NetlinkSocket, PacketSocket,
-        Pipe, Process, RawSocket, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd,
-        To, TunDevice, UdpSocket, UnixSocket,
+        Group, GroupFile, GroupInode, Holder, Interests, KernelFilesystem, Kind, Machine,
+        MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode, Namespace,
+        NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait, SentDatagram,
+        SocketFilter, Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket, UnixSocket,
+        WaitNow,
     },
     section::Section,
     Bytes, Record,
@@ -179,6 +180,25 @@ const VALUES: &[Value] = &[
         let mut devices = tuns::devices();
         devices[0].offloads = 1 << 31;
         record.tun_devices = devices
+    }),
+    (Machine::NAME, |record| {
+        record.machine.host_name = text(&"n".repeat(65))
+    }),
+    (Machine::NAME, |record| {
+        record.machine.domain_name = text(&"n".repeat(65))
+    }),
+    (Namespace::NAME, |record| {
+        let mut names = record
+            .namespaces
+            .iter_mut()
+            .filter_map(|own| match &mut own.kind {
+                Kind::Names(names) => Some(names),
+                _ => None,
+            });
+        names.next().expect("one of names").domain = text(&"n".repeat(65))
+    }),
+    (SemaphoreWait::NAME, |record| {
+        record.semaphore_waits[0].now = WaitNow::Failed(NO_ERROR as i32)
     }),
 ];
 

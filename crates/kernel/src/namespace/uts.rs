@@ -8,7 +8,7 @@ use abi::Errno;
 use cred::{Cred, NsKind, UserNs};
 use handover::{
     parts::{self, Machine, Names},
-    Bytes,
+    Bytes, Why,
 };
 
 use super::Origin;
@@ -20,6 +20,8 @@ pub const NAME_MAX: usize = 64;
 /// The number Linux keeps for the initial one.
 const INITIAL: u64 = 0xeffffffe;
 
+const TOO_LONG: Why = Why::Value("a name that is too long");
+
 static HOST_CHANGES: AtomicU64 = AtomicU64::new(0);
 static DOMAIN_CHANGES: AtomicU64 = AtomicU64::new(0);
 
@@ -27,6 +29,14 @@ pub struct UtsNs {
     pub origin: Origin,
     pub host: Name,
     pub domain: Name,
+}
+
+/// Whether a machine can have these names.
+pub fn check(host: &Bytes, domain: &Bytes) -> Result<(), Why> {
+    match host.0.len().max(domain.0.len()) > NAME_MAX {
+        true => Err(TOO_LONG),
+        false => Ok(()),
+    }
 }
 
 impl UtsNs {
@@ -44,9 +54,10 @@ impl UtsNs {
     }
 
     /// Has the names that the last kernel `left`.
-    pub fn go_on_as(&self, left: &Machine) -> Result<(), Errno> {
-        self.host.set(&left.host_name.0)?;
-        self.domain.set(&left.domain_name.0)
+    pub fn go_on_as(&self, left: &Machine) -> Result<(), Why> {
+        let set = self.host.set(&left.host_name.0);
+        let set = set.and_then(|()| self.domain.set(&left.domain_name.0));
+        set.map_err(|_| TOO_LONG)
     }
 
     /// Its names, for the next kernel.
@@ -62,11 +73,9 @@ impl UtsNs {
         left: &parts::Namespace,
         names: &Names,
         owner: UserNs,
-    ) -> Result<Arc<UtsNs>, Errno> {
+    ) -> Result<Arc<UtsNs>, Why> {
         let Names { host, domain } = names;
-        if host.0.len().max(domain.0.len()) > NAME_MAX {
-            return Err(Errno::EINVAL);
-        }
+        check(host, domain)?;
         Ok(Arc::new(UtsNs {
             origin: Origin::arrived(NsKind::Uts, left, owner),
             host: Name::new(&host.0, &HOST_CHANGES),

@@ -12,9 +12,9 @@
 use handover::{
     parts::{
         self, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile, Interests,
-        KernelFilesystem, MemoryAttributes, MemoryFilesystem, MemoryInodes, NetlinkSocket,
-        PacketSocket, Pipe, Process, RawSocket, SentDatagram, SocketFilter, Space, TcpSocket,
-        Thread, TunDevice, UdpSocket, UnixSocket,
+        KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names,
+        Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
+        SentDatagram, SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket,
     },
     section::Section,
     Error, Record,
@@ -26,6 +26,8 @@ use crate::{
     cgroup, epoll,
     fs::places,
     inet::{errors::record::error_again, filter, Common},
+    ipc,
+    namespace::uts,
     netdev::{netlink, socket::Settings, tun},
     pidfd, pipe,
     process::seccomp,
@@ -56,6 +58,26 @@ pub fn check(record: &Record) -> Result<(), Error> {
     })?;
     check_files(record)?;
     check_sockets(record)?;
+    let Machine {
+        host_name,
+        domain_name,
+        ..
+    } = &record.machine;
+    uts::check(host_name, domain_name).map_err(|why| Error {
+        part: Machine::NAME,
+        why,
+    })?;
+    each(&record.namespaces, Namespace::NAME, |left| {
+        match &left.kind {
+            Kind::Names(Names { host, domain }) => uts::check(host, domain),
+            _ => Ok(()),
+        }
+    })?;
+    each(
+        &record.semaphore_waits,
+        SemaphoreWait::NAME,
+        ipc::record::check,
+    )?;
     each(
         &record.call_filters,
         CallFilter::NAME,

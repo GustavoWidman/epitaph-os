@@ -527,8 +527,7 @@ impl Arrived {
                 return Ok(sem::Wait { set: None, waiter });
             }
             WaitNow::Failed(why) => {
-                let known = Errno::ALL.into_iter().find(|own| *own as i32 == *why);
-                waiter.finish(Err(known.ok_or(Why::Value("no such error"))?));
+                waiter.finish(Err(error_again(*why)?));
                 return Ok(sem::Wait { set: None, waiter });
             }
         };
@@ -553,6 +552,19 @@ impl Arrived {
         let set = Some(own.clone());
         Ok(sem::Wait { set, waiter })
     }
+}
+
+/// Whether this kernel has what the thread of `left` hears of its wait.
+pub fn check(left: &SemaphoreWait) -> Result<(), Why> {
+    match left.now {
+        WaitNow::Failed(why) => error_again(why).map(drop),
+        WaitNow::For(_) | WaitNow::Done => Ok(()),
+    }
+}
+
+fn error_again(number: i32) -> Result<Errno, Why> {
+    let known = Errno::ALL.into_iter().find(|own| *own as i32 == number);
+    known.ok_or(Why::Value("no such error"))
 }
 
 fn op(left: &Operation) -> Op {
