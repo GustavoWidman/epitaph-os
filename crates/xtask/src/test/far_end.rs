@@ -32,7 +32,8 @@ pub(super) const HOSTS: [IpAddr; 3] = [
     IpAddr::V6(Ipv6Addr::new(0xfd07, 0, 0, 0, 0, 0, 0, 2)),
     IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
 ];
-/// Everything that comes to this port goes back.
+/// Everything that comes to this port goes back, a datagram of UDP to the very
+/// station that sent it, in the same VLAN.
 pub(super) const ECHO: u16 = 7;
 /// Whoever closes a connection to this port first waits for long: its last
 /// answer is lost for some time.
@@ -168,6 +169,24 @@ pub(super) fn frame_of(packet: &Packet, mac: Mac) -> Vec<u8> {
         _ => ethertype::IPV6,
     };
     ethernet::frame(&ethernet::Header::new(mac, MAC, kind), &bytes)
+}
+
+/// The frame with `packet`, a datagram of UDP by IPv4 that came with `header`,
+/// back to who sent it. Neither checksum changes with the places of the two
+/// addresses and ports.
+fn sent_back(header: &ethernet::Header, packet: &[u8]) -> Vec<u8> {
+    let mut packet = packet.to_vec();
+    let ports = usize::from(packet[0] & 0xf) * 4;
+    for (at, length) in [(12, 4), (ports, 2)] {
+        let (one, other) = packet[at..at + 2 * length].split_at_mut(length);
+        one.swap_with_slice(other);
+    }
+    let back = ethernet::Header {
+        dst: header.src,
+        src: MAC,
+        ..*header
+    };
+    ethernet::frame(&back, &packet)
 }
 
 /// The answer to who asks by ARP for one of [`HOSTS`].
@@ -333,7 +352,8 @@ pub(super) struct Machine {
     cable: TcpStream,
     is_cut: bool,
     start: std::time::Instant,
-    /// The one of the card at the other end.
+    /// The one of the card at the other end, which speaks before any other
+    /// station there.
     mac: Option<Mac>,
     connections: BTreeMap<Key, Known>,
     /// The last segments of those that are closed.
@@ -426,7 +446,7 @@ impl Machine {
 
     pub(super) fn receive(&mut self, frame: &[u8]) -> net::wire::Result<()> {
         let header = ethernet::Header::parse(frame)?;
-        self.mac = Some(header.src);
+        self.mac.get_or_insert(header.src);
         let body = &frame[header.len()..];
         match header.ethertype {
             ethertype::ARP => {
@@ -446,6 +466,9 @@ impl Machine {
                         self.segment((local, remote), &segment);
                     }
                     (protocol::UDP, _) if datagram.udp()?.0.dst_port == TOLD => self.tell(),
+                    (protocol::UDP, IpAddr::V4(_)) if datagram.udp()?.0.dst_port == ECHO => {
+                        self.send_frame(&sent_back(&header, &body[..datagram.end]));
+                    }
                     (protocol::ICMP, _) if upper.first() == Some(&icmp::v4::DEST_UNREACHABLE) => {
                         self.wrong("the machine says that something is out of reach");
                     }
