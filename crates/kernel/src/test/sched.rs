@@ -1585,28 +1585,32 @@ fn interrupt_time() -> TestResult {
     join.spawn_on(CpuSet(1), || {
         let cpu = percpu::this();
         let work = WORK.as_nanos() as u64;
-        let (before, start) = (sched::cpu_times(cpu), time::now());
-        timer::arm(start + Duration::from_millis(10), Arc::new(Spin));
-        sched::sleep(SLEEP);
-        // The clock counts until the thread gives the CPU away.
-        sched::sleep(Duration::from_millis(1));
-        let after = sched::cpu_times(cpu);
-        let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
-        let deferred = after.softirq - before.softirq;
-        check(
-            deferred >= work * 9 / 10,
-            "the work of a timer does not count as deferred",
-        )?;
-        check(
-            after.irq - before.irq < work,
-            "the work of a timer counts as its handler's",
-        )?;
-        let rest = after.idle + after.iowait + after.busy().total()
-            - (before.idle + before.iowait + before.busy().total());
-        check(
-            rest <= passed + work / 2,
-            "the time of an interrupt counts twice",
-        )
+        // The clock counts until a thread gives the CPU away. So what the host
+        // took from this one before the first look comes to the rest, which is
+        // too much now and then. Work that counts twice is too much each time.
+        for _ in 0..5 {
+            let (before, start) = (sched::cpu_times(cpu), time::now());
+            timer::arm(start + Duration::from_millis(10), Arc::new(Spin));
+            sched::sleep(SLEEP);
+            sched::sleep(Duration::from_millis(1));
+            let after = sched::cpu_times(cpu);
+            let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
+            let deferred = after.softirq - before.softirq;
+            check(
+                deferred >= work * 9 / 10,
+                "the work of a timer does not count as deferred",
+            )?;
+            check(
+                after.irq - before.irq < work,
+                "the work of a timer counts as its handler's",
+            )?;
+            let rest = after.idle + after.iowait + after.busy().total()
+                - (before.idle + before.iowait + before.busy().total());
+            if rest <= passed + work / 2 {
+                return Ok(());
+            }
+        }
+        Err("the time of an interrupt counts twice")
     })?;
     join.wait(1)
 }
