@@ -1932,7 +1932,7 @@ impl<F: Files> Manager<F> {
                     Dep::Requisite,
                     Dep::Wants,
                     Dep::BindsTo,
-                    Dep::UpheldBy,
+                    Dep::Upholds,
                     Dep::BoundBy,
                 ],
             ) {
