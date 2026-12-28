@@ -500,12 +500,6 @@ pub fn waiter() -> Waiter {
     Waiter::new("read of a tunnel", Ok(0), wait, give)
 }
 
-/// With this open they cannot go on: its devices are in a namespace that nobody
-/// else has. While `/proc` is mounted.
-pub fn of_another_namespace() -> Tunnel {
-    Machine::new().on(Tunnel::open)
-}
-
 /// A stream through a tunnel, which never stops. One process passes on the
 /// packets, as a VPN does.
 pub struct Endless {

@@ -382,9 +382,7 @@ fn look_at_other_mounts() {
         None,
         // What is mounted in the one that is shown.
         Some(own("autofs") + "an autofs of another mount namespace"),
-        Some(format!(
-            "{PLACE}-net, of type nsfs, is the file of a namespace that the next kernel cannot have"
-        )),
+        None,
     ] {
         here.take();
         wanted.extend(more);
@@ -456,14 +454,10 @@ fn look_at_kept_namespaces() {
         (CLONE_NEWUTS, "uts"),
         (CLONE_NEWCGROUP, "cgroup"),
         (CLONE_NEWIPC, "ipc"),
+        (CLONE_NEWNET, "net"),
     ] {
         assert_eq!(told(&made(flags, kind)), nothing, "a new one of {kind}");
     }
-    let net = made(CLONE_NEWNET, "net");
-    let link = fs::read_link(format!("/proc/self/fd/{}", net.as_raw_fd()));
-    let link = must(link, "its name");
-    assert_eq!(told(&net), [format!("it leads to {}", link.display())]);
-    drop(net);
     let mounts = made(CLONE_NEWNS, "mnt");
     let in_the_way = [format!(
         "{PLACE}, of type autofs, is an autofs of another mount namespace"
@@ -961,8 +955,7 @@ fn look_at_network() {
     look("nothing", &[]);
 }
 
-/// A tunnel of the first network goes on with the file that has it open. It does
-/// not in a bridge, nor in another network.
+/// A tunnel goes on with the file that has it open, but not in a bridge.
 fn look_at_tunnels() {
     const NAME: &str = "handover1";
     const BRIDGE: &str = "handover2";
@@ -997,11 +990,7 @@ fn look_at_tunnels() {
         let other = Machine::new();
         other.on(Tunnel::open)
     };
-    let line = format!(
-        "descriptor {} leads to a TUN device of another network namespace",
-        elsewhere.file.as_raw_fd()
-    );
-    look("one of another network", &[line]);
+    look("one of another network", &[]);
     drop((elsewhere, tunnel));
     look("no tunnel", &[]);
 }
@@ -1373,11 +1362,12 @@ fn look_at_written() {
     // Each goes back to where it was.
     let controllers = Group::root().at("cgroup.controllers");
     let places = [
+        // Nobody has that network any more.
         (
             CLONE_NEWNET,
             "net",
             "/proc/sys/net/ipv4/ip_forward",
-            Some("network"),
+            Some("of a network namespace that is gone"),
         ),
         (CLONE_NEWCGROUP, "cgroup", &controllers, None),
     ];
@@ -1387,7 +1377,7 @@ fn look_at_written() {
             must(unshare(kind), "unshare");
             let setting = open(path);
             must(call(Sys::setns, [first.as_raw_fd() as u64, kind]), "setns");
-            let of_other = in_the_way.map(|name| format!("{path}, of another {name} namespace"));
+            let of_other = in_the_way.map(|why| format!("{path}, {why}"));
             sees(std::process::id(), &setting, of_other.as_deref());
             0
         });

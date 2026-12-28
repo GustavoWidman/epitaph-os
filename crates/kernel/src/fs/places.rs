@@ -112,10 +112,8 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         return Ok(Way::Disk);
     }
     let why_not = if let Some(sys) = any.downcast_ref::<SysFs>() {
-        match sys.net().try_hold() {
-            None => Some("a sysfs of a network namespace that is gone"),
-            Some(net) => (!net.goes_on()).then_some("a sysfs of another network namespace"),
-        }
+        let is_gone = sys.net().try_hold().is_none();
+        is_gone.then_some("a sysfs of a network namespace that is gone")
     } else if let Some(autofs) = any.downcast_ref::<Autofs>() {
         autofs.why_not_left()
     } else if let Some(queues) = any.downcast_ref::<Queues>() {

@@ -10,8 +10,6 @@ refused = [
     "leads to a file, half read from another root",
     "leads to a file, on a tree of mounts that is in no place",
     "watches a file on a filesystem whose files the kernel makes itself",
-    "leads to a file, of another network namespace",
-    "leads to a TUN device of another network namespace",
     "leads to a file, on an autofs of another mount namespace",
     "leads to a file, on the message queues of an IPC namespace that nobody is in",
     "leads to a message queue that tells a thread of messages",
@@ -23,26 +21,23 @@ refused = [
     "leads to anon_inode:[landlock-ruleset]",
     "leads to anon_inode:[queue]",
     "leads to anon_inode:seccomp notify",
-    "leads to net:[N]",
     "leads to time:[N]",
     "is on a virtual terminal",
 
     # Sockets.
-    "leads to a socket of another network namespace",
     "leads to a TCP socket that has attributes that a program set",
-    "leads to a TCP socket that is of another network namespace",
     "leads to a UDP socket that has a datagram that waits for the rest of it",
     "leads to a UDP socket that has attributes that a program set",
-    "leads to a UDP socket that is of another network namespace",
     "leads to a netlink socket that gets what a packet filter logs",
     "leads to a netlink socket that has more of a list than its program has read",
     "leads to a netlink socket that has attributes that a program set",
-    "leads to a netlink socket that is of another network namespace",
     "leads to a packet socket that has attributes that a program set",
-    "leads to a packet socket that is of another network namespace",
     "leads to a raw socket that has attributes that a program set",
-    "leads to a raw socket that is of another network namespace",
     "there is a connection one from N to N of no program, has attributes that a program set",
+
+    # Interfaces of a network namespace.
+    "the network interface is no card, in the network namespace N",
+    "the network interface has a queue of tc, in the network namespace N",
 
     # Objects of an IPC namespace.
     "there is a message queue that tells a thread of messages",
@@ -66,7 +61,6 @@ refused = [
     "it chose how its CPU speculates",
     "a supervisor answers for its calls",
     "its terminal is a virtual one",
-    "its net namespace is a new one",
     "its time namespace is a new one",
     "its time_for_children namespace is a new one",
 
@@ -83,7 +77,6 @@ refused = [
     "a mount of type overlay, is an overlay that somebody within a Landlock domain mounted",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
     "a mount of type sysfs, is a sysfs of a network namespace that is gone",
-    "a mount of type sysfs, is a sysfs of another network namespace",
 
     # More of it than a record takes.
     "a context of io_setup has too many requests that wait",
@@ -123,8 +116,10 @@ may_fail = [
     # waited for.
     "user::core_pipe",
     # The next kernel counts the load, the times of the CPUs, interrupts,
-    # faults, started threads and what TCP sent again from 0.
+    # faults, started threads and what TCP sent again or did without from 0.
     "user::loadavg",
+    "user::accept_queue",
+    "user::tcp_old_segments",
     "user::cpu_clocks",
     "user::cgroup_cpu",
     "user::interrupts",
@@ -156,6 +151,9 @@ may_fail = [
     # It counts what a connection sends again, and what it sends while the
     # network rests gets lost before the programs of a control group see it.
     "user::ip_programs",
+    # What a router is still to hear of a group that somebody left does not go
+    # on, nor that it speaks an older version of IGMP or MLD.
+    "user::multicast_reports",
     # A `sendfile` that waits goes on from where another process has moved the
     # position of the file meanwhile.
     "user::splice_shared",

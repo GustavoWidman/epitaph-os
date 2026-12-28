@@ -622,9 +622,6 @@ fn look_through(
         look_at_kept(file, seen, lines);
     }
     for socket in &reached.sockets {
-        if let Some(why) = socket.why_not() {
-            lines.add(format_args!("{whose} leads to {why}"));
-        }
         look_at_domain(socket.domain(), seen, lines);
         let Some(bound) = socket.found_at() else {
             continue;
