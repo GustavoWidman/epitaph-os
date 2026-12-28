@@ -4,7 +4,7 @@
 use alloc::sync::Arc;
 
 use abi::Errno;
-use bpf::{Instruction, Program};
+use bpf::{Instruction, Program, Refused};
 use handover::{
     parts::{FilterInstruction, Holder, SocketFilter},
     Record, Why,
@@ -46,21 +46,31 @@ impl Filter {
             is_locked,
             program,
         } = left;
-        if program.is_empty() {
-            return Ok(Self {
-                program: None,
-                locked: *is_locked,
-            });
-        }
-        let mut raw = list_of(program.len()).map_err(|_| Why::NoMemory)?;
-        raw.extend(program.iter().map(arrived));
-        let program = Program::for_packets(&raw);
-        let program = program.map_err(|_| Why::Value("instructions that no filter has"))?;
         Ok(Self {
-            program: Some(Arc::new(program)),
+            program: program_again(program)?.map(Arc::new),
             locked: *is_locked,
         })
     }
+}
+
+/// Whether this kernel takes the instructions of `left`.
+pub fn check(left: &SocketFilter) -> Result<(), Why> {
+    program_again(&left.program).map(drop)
+}
+
+/// The program of these instructions, if there are any.
+fn program_again(left: &[FilterInstruction]) -> Result<Option<Program>, Why> {
+    if left.is_empty() {
+        return Ok(None);
+    }
+    let mut raw = list_of(left.len()).map_err(|_| Why::NoMemory)?;
+    raw.extend(left.iter().map(arrived));
+    Program::for_packets(&raw)
+        .map(Some)
+        .map_err(|why| match why {
+            Refused::NoRoom => Why::NoMemory,
+            _ => Why::Value("instructions that no filter has"),
+        })
 }
 
 fn recorded(instruction: Instruction) -> FilterInstruction {

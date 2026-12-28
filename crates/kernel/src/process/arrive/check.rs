@@ -12,8 +12,9 @@
 use handover::{
     parts::{
         self, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile, Interests,
-        KernelFilesystem, MemoryAttributes, MemoryFilesystem, MemoryInodes, Pipe, Process, Space,
-        Thread,
+        KernelFilesystem, MemoryAttributes, MemoryFilesystem, MemoryInodes, NetlinkSocket,
+        PacketSocket, Pipe, Process, RawSocket, SentDatagram, SocketFilter, Space, TcpSocket,
+        Thread, TunDevice, UdpSocket, UnixSocket,
     },
     section::Section,
     Error, Record,
@@ -22,8 +23,15 @@ use vfs::tmpfs;
 
 use super::{choice, files, process, thread, Made};
 use crate::{
-    cgroup, epoll, fs::places, pidfd, pipe, process::seccomp, sched::reschedule_if_needed,
+    cgroup, epoll,
+    fs::places,
+    inet::{errors::record::error_again, filter, Common},
+    netdev::{netlink, socket::Settings, tun},
+    pidfd, pipe,
+    process::seccomp,
+    sched::reschedule_if_needed,
     timerfd::TimerFd,
+    unix,
 };
 
 /// Fails unless each value in `record`, which fits together, is one that this
@@ -47,11 +55,13 @@ pub fn check(record: &Record) -> Result<(), Error> {
         all.try_for_each(|left| epoll::record::descriptor(left).map(drop))
     })?;
     check_files(record)?;
+    check_sockets(record)?;
     each(
         &record.call_filters,
         CallFilter::NAME,
         seccomp::record::check,
-    )
+    )?;
+    each(&record.tun_devices, TunDevice::NAME, tun::record::check)
 }
 
 /// The same for the files that the record has all of.
@@ -80,6 +90,40 @@ fn check_files(record: &Record) -> Result<(), Error> {
     each(&record.group_files, GroupFile::NAME, |left| {
         cgroup::files::check(&left.inode)
     })
+}
+
+/// The same for sockets. Those of TCP and their connections have a check of
+/// their own.
+fn check_sockets(record: &Record) -> Result<(), Error> {
+    each(&record.tcp_sockets, TcpSocket::NAME, |left| {
+        Common::arrived(&left.options).map(drop)
+    })?;
+    each(&record.udp_sockets, UdpSocket::NAME, |left| {
+        Common::arrived(&left.options)?;
+        error_again(left.error).map(drop)
+    })?;
+    each(&record.raw_sockets, RawSocket::NAME, |left| {
+        Common::arrived(&left.options)?;
+        error_again(left.error).map(drop)
+    })?;
+    each(&record.packet_sockets, PacketSocket::NAME, |left| {
+        Settings::arrived(&left.options)?;
+        error_again(left.error).map(drop)
+    })?;
+    each(
+        &record.netlink_sockets,
+        NetlinkSocket::NAME,
+        netlink::record::check,
+    )?;
+    each(&record.unix_sockets, UnixSocket::NAME, unix::record::check)?;
+    each(&record.sent_datagrams, SentDatagram::NAME, |left| {
+        error_again(left.error).map(drop)
+    })?;
+    each(
+        &record.socket_filters,
+        SocketFilter::NAME,
+        filter::record::check,
+    )
 }
 
 fn each<T>(all: &[T], part: &'static str, check: impl Fn(&T) -> Made<()>) -> Result<(), Error> {

@@ -9,14 +9,17 @@ use filter::{
     ruleset::run_batch,
     wire::{Answer, Asker},
 };
-use handover::parts::INITIAL;
+use handover::{
+    parts::{TrackedConnections, INITIAL},
+    Bytes,
+};
 use net::netlink::messages;
 
 use super::network::with_each_refused;
 use crate::{
     inet::netfilter::{
         limits,
-        record::{in_the_way, recorded},
+        record::{check as check_connections, in_the_way, recorded},
         Machine,
     },
     inet::now,
@@ -193,6 +196,24 @@ fn look() -> TestResult {
     check(
         pieces[0].memory > u64::from(CONNECTIONS) * 256,
         "another need of memory for connections",
+    )?;
+    // Holds no rules when it returns, as the next change waits for that.
+    let try_again = |connections: Vec<u8>| {
+        let left = TrackedConnections {
+            net: INITIAL,
+            memory: 0,
+            connections: Bytes(connections),
+        };
+        check_connections(&[left], &Net::INITIAL.netfilter.ruleset())
+    };
+    let first = &pieces[0].connections.0;
+    check(
+        try_again(first.clone()).is_ok(),
+        "nobody can make connections again",
+    )?;
+    check(
+        try_again([&first[..], &[0xff]].concat()) == Err(Errno::EIO),
+        "connections are left that nobody can make",
     )?;
     let pieces = &left.filter;
     let bytes: usize = pieces.iter().map(|piece| piece.messages.0.len()).sum();

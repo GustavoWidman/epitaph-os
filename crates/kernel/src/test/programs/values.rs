@@ -4,9 +4,11 @@ use alloc::vec;
 
 use handover::{
     parts::{
-        Attribute, CallFilter, CallsOf, Credentials, Descriptors, File, Gone, Group, GroupFile,
-        GroupInode, Interests, KernelFilesystem, MemoryAttribute, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNode, Pipe, Process, Space, Thread, TimerFd, To,
+        Attribute, CallFilter, CallsOf, Credentials, Descriptors, File, FilterInstruction, Gone,
+        Group, GroupFile, GroupInode, Holder, Interests, KernelFilesystem, MemoryAttribute,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode, NetlinkSocket, PacketSocket,
+        Pipe, Process, RawSocket, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd,
+        To, TunDevice, UdpSocket, UnixSocket,
     },
     section::Section,
     Bytes, Record,
@@ -15,7 +17,7 @@ use handover::{
 use super::{
     check_values, copy_of,
     process::{left_by_one, make_family},
-    Program,
+    tuns, Program,
 };
 use crate::{
     log,
@@ -126,6 +128,58 @@ const VALUES: &[Value] = &[
             },
         })
     }),
+    (TcpSocket::NAME, |record| {
+        record.tcp_sockets[0].options.discover[0] = 9
+    }),
+    (UdpSocket::NAME, |record| {
+        record.udp_sockets[0].options.preferences = 7
+    }),
+    (UdpSocket::NAME, |record| {
+        record.udp_sockets[0].error = NO_ERROR
+    }),
+    (RawSocket::NAME, |record| {
+        record.raw_sockets[0].options.discover[1] = 9
+    }),
+    (RawSocket::NAME, |record| {
+        record.raw_sockets[0].error = NO_ERROR
+    }),
+    (PacketSocket::NAME, |record| {
+        record.packet_sockets[0].error = NO_ERROR
+    }),
+    (NetlinkSocket::NAME, |record| {
+        record.netlink_sockets[0].protocol = 77
+    }),
+    (NetlinkSocket::NAME, |record| {
+        record.netlink_sockets[0].error = NO_ERROR
+    }),
+    (UnixSocket::NAME, |record| {
+        record.unix_sockets[0].error = NO_ERROR
+    }),
+    (UnixSocket::NAME, |record| {
+        record.unix_sockets[0].attributes.push(nameless())
+    }),
+    (SentDatagram::NAME, |record| {
+        record.sent_datagrams[0].error = NO_ERROR
+    }),
+    (SocketFilter::NAME, |record| {
+        // One that ends without a verdict.
+        let program = vec![FilterInstruction {
+            code: 0,
+            jump_true: 0,
+            jump_false: 0,
+            operand: 1,
+        }];
+        record.socket_filters.push(SocketFilter {
+            socket: Holder::unix(1),
+            is_locked: false,
+            program,
+        })
+    }),
+    (TunDevice::NAME, |record| {
+        let mut devices = tuns::devices();
+        devices[0].offloads = 1 << 31;
+        record.tun_devices = devices
+    }),
 ];
 
 fn text(text: &str) -> Bytes {
@@ -152,6 +206,7 @@ pub fn leaves_no_value_that_nobody_has() -> TestResult {
     let holding = left_by_one(&program)?;
     let mut record = copy_of(holding.record());
     make_family(&mut record)?;
+    record.tun_devices = tuns::devices();
     check_values(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it refuses what each kernel has"

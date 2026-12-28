@@ -176,6 +176,7 @@ fn recorded_connections(net: &Net, number: u32) -> Result<Vec<TrackedConnections
     let ruleset = filter.ruleset();
     let need = tracked::write(&filter.space, &ruleset, &mut room, &mut take);
     let need = need.map_err(errno_of)?;
+    check(&parts, &ruleset)?;
     let Some(first) = parts.first_mut() else {
         return Ok(parts);
     };
@@ -188,6 +189,18 @@ fn recorded_connections(net: &Net, number: u32) -> Result<Vec<TrackedConnections
         since(from)
     );
     Ok(parts)
+}
+
+/// Fails unless a kernel with this `ruleset` can read `connections` again.
+pub fn check(connections: &[TrackedConnections], ruleset: &Ruleset) -> Result<(), Errno> {
+    tracked::check(pieces_of(connections), ruleset).map_err(|why| match why {
+        Errno::ENOMEM => why,
+        _ => refused(&"nobody can make a connection of the packet filter again"),
+    })
+}
+
+fn pieces_of(connections: &[TrackedConnections]) -> impl Iterator<Item = &[u8]> {
+    connections.iter().map(|part| &part.connections.0[..])
 }
 
 fn errno_of(why: Unfit) -> Errno {
@@ -229,11 +242,9 @@ pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), String> {
     let from = time::now();
     let connections = of_net(&record.tracked_connections, number);
     if !connections.is_empty() {
-        let pieces = connections.iter();
-        let pieces = pieces.map(|part| &part.connections.0[..]);
         let old = filter.ruleset();
         let ruleset = rules.as_ref().unwrap_or(&old);
-        tracked::read(pieces, &filter.space, ruleset).map_err(reason_of)?;
+        tracked::read(pieces_of(connections), &filter.space, ruleset).map_err(reason_of)?;
         log!(
             Info,
             "Epitaph has {} connections of its packet filter again after {} us",
