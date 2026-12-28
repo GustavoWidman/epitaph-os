@@ -8,11 +8,12 @@
 //! and last steps only. [`Filesystem::commit`] and
 //! [`Filesystem::checkpoint`] run all three in a row.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
+use core::cell::Cell;
 
 use super::{say_in_use, InFlight, State, STATE_AT, VALID_FS};
 use crate::crc::crc32c;
-use crate::journal::{Block, BlockWrite};
+use crate::journal::{copy_of, list, Block, BlockWrite, Room};
 use crate::superblock::{self, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem};
 
@@ -53,15 +54,14 @@ struct Ordered {
     /// Whether the blocks go to their places, not to the log.
     in_place: bool,
     seal: Option<BlockWrite>,
+    /// Room for the list of `blocks` that the device gets.
+    sent: Cell<Vec<(u64, &'static [u8])>>,
 }
 
 impl Ordered {
     fn write<D: BlockDevice>(&self, device: &D) -> Result<(), Error> {
-        let list: Vec<(u64, &[u8])> = self
-            .blocks
-            .iter()
-            .map(|(at, bytes)| (*at, &bytes[..]))
-            .collect();
+        let mut list: Vec<(u64, &[u8])> = self.sent.take();
+        list.extend(self.blocks.iter().map(|(at, bytes)| (*at, &bytes[..])));
         match self.in_place {
             _ if list.is_empty() => {}
             true => device.write_in_place(&list)?,
@@ -106,12 +106,11 @@ impl Checkpoint {
 impl State {
     /// The blocks the running transaction freed that a transaction in the
     /// log holds a copy of: each needs a revoke record.
-    fn revokes(&self) -> Vec<u64> {
+    fn revokes(&self) -> impl Iterator<Item = u64> + '_ {
         self.freed
             .iter()
             .flat_map(|(start, len)| self.committed.range(start..start + len))
             .map(|(&block, _)| block)
-            .collect()
     }
 }
 
@@ -150,7 +149,7 @@ impl<S: BlockSource> Filesystem<S> {
         };
         let blocks = state.txn.blocks.len().max(self.transaction_limit());
         !journal.is_empty()
-            && (journal.free() as usize) < journal.log_blocks(blocks, state.revokes().len())
+            && (journal.free() as usize) < journal.log_blocks(blocks, state.revokes().count())
     }
 }
 
@@ -175,7 +174,7 @@ impl<S: BlockDevice> Filesystem<S> {
     /// for reads until a checkpoint. When the log lacks room, it
     /// checkpoints first. `NoSpace` for a transaction larger than the log.
     /// A failure leaves the filesystem failed, as [`Filesystem::commit`]
-    /// does, but for a read without memory or one that would have to wait:
+    /// does, but where there is no memory or a read would have to wait:
     /// the transaction runs on then, for a later commit.
     pub fn prepare_commit(&mut self) -> Result<Option<Commit>, Error> {
         let state = self.state()?;
@@ -185,10 +184,7 @@ impl<S: BlockDevice> Filesystem<S> {
         if state.in_flight.is_some() {
             return Err(Error::Invalid);
         }
-        let result = self.ready_to_commit().and_then(|()| {
-            // Nothing below reads from the disk.
-            self.take_transaction()
-        });
+        let result = self.take_transaction();
         if !matches!(result, Ok(_) | Err(Error::NoMemory | Error::WouldWait)) {
             if let Some(state) = self.state.as_mut() {
                 state.failed = true;
@@ -197,81 +193,78 @@ impl<S: BlockDevice> Filesystem<S> {
         result.map(Some)
     }
 
-    /// Reads what [`Filesystem::take_transaction`] needs, and marks the
-    /// filesystem in use if it is not. May be done again after a failure.
-    fn ready_to_commit(&mut self) -> Result<(), Error> {
+    /// [`Filesystem::prepare_commit`] for a transaction with blocks. Takes all
+    /// the memory that a large one needs, and reads what it has to, before it
+    /// changes anything, so it may be done again after a failure of either.
+    fn take_transaction(&mut self) -> Result<Commit, Error> {
         let state = self.state()?;
         if state.clean {
             self.mark_in_use()?;
             self.state()?.clean = false;
         }
-        let block = superblock::OFFSET >> self.sb.block_shift;
-        match self.state()?.latest(block) {
-            Some(_) => Ok(()),
-            None => self.sb_mut().map(drop),
+        self.ready_superblock()?;
+        let state = self.state()?;
+        if let Some(journal) = &state.journal {
+            let count = state.txn.blocks.len();
+            if journal.log_blocks(count, 0) > journal.capacity() as usize {
+                return Err(Error::NoSpace);
+            }
+            if (journal.free() as usize) < journal.log_blocks(count, state.revokes().count()) {
+                self.checkpoint()?;
+                // The log may have been the one to have it.
+                self.ready_superblock()?;
+            }
         }
-    }
-
-    fn take_transaction(&mut self) -> Result<Commit, Error> {
-        self.finish_transaction()?;
         let bs = self.sb.block_size as u64;
-        let state = self.state()?;
-        let Some(journal) = &state.journal else {
-            let blocks = core::mem::take(&mut state.txn.blocks);
-            let writes = blocks
-                .iter()
-                .map(|(&block, bytes)| (block * bs, bytes.clone()))
-                .collect();
-            state.committed = blocks;
-            let freed = core::mem::take(&mut state.freed);
-            let runs = freed
-                .iter()
-                .map(|(start, len)| (start * bs, len * bs))
-                .collect();
-            state.in_flight = Some(InFlight::Commit {
-                sequence: None,
-                freed,
-            });
-            return Ok(Commit {
-                sequence: None,
-                writes: Ordered {
-                    blocks: writes,
-                    in_place: true,
-                    seal: None,
-                },
-                freed: runs,
-            });
+        let state = self.state.as_ref().ok_or(Error::Invalid)?;
+        let blocks = &state.txn.blocks;
+        let (revoked, freed) = (state.revokes().count(), state.freed.iter().count());
+        let besides = revoked * size_of::<u64>() + freed * size_of::<(u64, u64)>();
+        let mut room = match &state.journal {
+            Some(journal) => journal.room(&self.source, blocks, revoked, besides)?,
+            None => Room::new(&self.source, blocks.len(), 0, bs as usize, besides)?,
         };
-        let count = state.txn.blocks.len();
-        if journal.log_blocks(count, 0) > journal.capacity() as usize {
-            return Err(Error::NoSpace);
-        }
-        if (journal.free() as usize) < journal.log_blocks(count, state.revokes().len()) {
-            self.checkpoint()?;
-        }
+        let sent = Cell::new(core::mem::take(&mut room.sent));
+        let mut revokes = list(revoked)?;
+        revokes.extend(state.revokes());
+        let mut runs = list(freed)?;
+        runs.extend(
+            state
+                .freed
+                .iter()
+                .map(|(start, len)| (start * bs, len * bs)),
+        );
+
+        self.finish_transaction()?;
         let state = self.state()?;
-        let revokes = state.revokes();
-        let blocks: Vec<(u64, Block)> =
-            core::mem::take(&mut state.txn.blocks).into_iter().collect();
         let now = (state.now.sec, state.now.nsec);
-        let journal = state.journal.as_mut().ok_or(Error::Invalid)?;
-        let logged = journal.log(&blocks, &revokes, now)?;
-        state.committed.extend(blocks);
+        let blocks = &state.txn.blocks;
+        let (sequence, writes, seal) = match &mut state.journal {
+            Some(journal) => {
+                let logged = journal.log(blocks, &revokes, now, room)?;
+                (Some(logged.sequence), logged.blocks, Some(logged.commit))
+            }
+            None => {
+                let writes = blocks.iter();
+                let writes = writes.map(|(&block, bytes)| (block * bs, bytes.clone()));
+                room.writes.extend(writes);
+                (None, room.writes, None)
+            }
+        };
+        let blocks = core::mem::take(&mut state.txn.blocks);
+        match state.committed.is_empty() {
+            true => state.committed = blocks,
+            false => state.committed.extend(blocks),
+        }
         let freed = core::mem::take(&mut state.freed);
-        let runs = freed
-            .iter()
-            .map(|(start, len)| (start * bs, len * bs))
-            .collect();
-        state.in_flight = Some(InFlight::Commit {
-            sequence: Some(logged.sequence),
-            freed,
-        });
+        state.in_flight = Some(InFlight::Commit { sequence, freed });
         Ok(Commit {
-            sequence: Some(logged.sequence),
+            sequence,
             writes: Ordered {
-                blocks: logged.blocks,
-                in_place: false,
-                seal: Some(logged.commit),
+                in_place: sequence.is_none(),
+                blocks: writes,
+                seal,
+                sent,
             },
             freed: runs,
         })
@@ -306,12 +299,11 @@ impl<S: BlockDevice> Filesystem<S> {
             _ => state.committed.clear(),
         }
         for (start, len) in freed.iter() {
-            let copies: Vec<u64> = state
-                .committed
-                .range(start..start + len)
-                .map(|(&block, _)| block)
-                .collect();
-            for block in copies {
+            let copy = |committed: &BTreeMap<u64, Block>| {
+                let mut copies = committed.range(start..start + len);
+                copies.next().map(|(&block, _)| block)
+            };
+            while let Some(block) = copy(&state.committed) {
                 state.committed.remove(&block);
             }
         }
@@ -337,7 +329,8 @@ impl<S: BlockDevice> Filesystem<S> {
     /// memory until [`Filesystem::finish_checkpoint`].
     pub fn prepare_checkpoint(&mut self) -> Result<Option<Checkpoint>, Error> {
         let bs = self.sb.block_size as u64;
-        let state = self.state()?;
+        self.state()?;
+        let state = self.state.as_mut().ok_or(Error::Invalid)?;
         if state.in_flight.is_some() {
             return Err(Error::Invalid);
         }
@@ -347,18 +340,19 @@ impl<S: BlockDevice> Filesystem<S> {
         if journal.is_empty() {
             return Ok(None);
         }
-        let seal = journal.checkpointed()?;
-        let blocks = state
-            .committed
-            .iter()
-            .map(|(&block, bytes)| (block * bs, bytes.clone()))
-            .collect();
+        let mut room = Room::new(&self.source, state.committed.len(), 1, bs as usize, 0)?;
+        let sent = Cell::new(core::mem::take(&mut room.sent));
+        let seal = journal.checkpointed(&mut room)?;
+        let blocks = state.committed.iter();
+        let blocks = blocks.map(|(&block, bytes)| (block * bs, bytes.clone()));
+        room.writes.extend(blocks);
         state.in_flight = Some(InFlight::Checkpoint);
         Ok(Some(Checkpoint {
             writes: Ordered {
-                blocks,
+                blocks: room.writes,
                 in_place: true,
                 seal: Some(seal),
+                sent,
             },
         }))
     }
@@ -394,12 +388,12 @@ impl<S: BlockDevice> Filesystem<S> {
     fn mark_in_use(&mut self) -> Result<(), Error> {
         let has_journal = self.state()?.journal.is_some();
         let shift = self.sb.block_shift;
-        let block = superblock::OFFSET >> shift;
-        let at = (superblock::OFFSET - (block << shift)) as usize;
+        let (block, at) = self.superblock_place();
+        self.own_block(block)?;
         let len = self.sb.block_size as usize;
         let mut bytes = match self.state()?.committed.get(&block) {
-            Some(committed) => committed.to_vec(),
-            None => crate::read_exact(&self.source, block << shift, len)?.to_vec(),
+            Some(committed) => copy_of(committed)?,
+            None => copy_of(&crate::read_exact(&self.source, block << shift, len)?)?,
         };
         let sb = &mut bytes[at..at + superblock::LEN];
         say_in_use(sb, has_journal);

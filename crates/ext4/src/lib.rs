@@ -160,6 +160,12 @@ pub trait BlockDevice: BlockSource {
         self.write(blocks)
     }
 
+    /// Whether there is memory for `bytes` more, in many pieces, for a commit or
+    /// a checkpoint that may be done again later.
+    fn has_memory(&self, _bytes: usize) -> bool {
+        true
+    }
+
     /// Returns once every write that returned is durable.
     fn flush(&self) -> Result<(), Error>;
 

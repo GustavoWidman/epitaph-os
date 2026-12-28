@@ -270,8 +270,9 @@ impl Journal {
         }
     }
 
-    /// The superblock with `start` and `sequence`, checksummed.
-    fn superblock_with(&mut self, start: u32, sequence: u32) -> Vec<u8> {
+    /// The superblock with `start` and `sequence`, checksummed, in the memory
+    /// of `block`.
+    fn superblock_with(&mut self, start: u32, sequence: u32, mut block: Vec<u8>) -> Vec<u8> {
         self.start = start;
         let checksummed = self.csum_v2v3();
         let sb = &mut self.superblock;
@@ -285,7 +286,9 @@ impl Journal {
             let crc = crc32c(!0, &sb[..SB_LEN]);
             put32(sb, SB_CHECKSUM_AT, crc);
         }
-        sb.clone()
+        block.clear();
+        block.extend_from_slice(sb);
+        block
     }
 }
 
@@ -702,7 +705,7 @@ impl<S: BlockDevice> Filesystem<S> {
         start: u32,
     ) -> Result<(), Error> {
         let sequence = journal.sequence;
-        let bytes = journal.superblock_with(start, sequence);
+        let bytes = journal.superblock_with(start, sequence, Vec::new());
         let at = journal.physical(0)? * self.sb.block_size as u64;
         self.source.write_durable(&[(at, &bytes)])
     }
@@ -737,6 +740,78 @@ pub(crate) type Block = Arc<Vec<u8>>;
 /// shared so that a write made without the filesystem's lock can hold them.
 pub(crate) type BlockWrite = (u64, Block);
 
+/// An empty list with room for `count` values.
+pub(crate) fn list<T>(count: usize) -> Result<Vec<T>, Error> {
+    let mut list = Vec::new();
+    let room = list.try_reserve_exact(count);
+    room.map(|()| list).map_err(|_| Error::NoMemory)
+}
+
+/// A block of the same bytes that shares nothing with `bytes`.
+pub(crate) fn copy_of(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut copy = list(bytes.len())?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}
+
+/// The memory of what a commit or a checkpoint writes, taken before it changes
+/// anything.
+pub(crate) struct Room {
+    /// The writes, none yet.
+    pub(crate) writes: Vec<BlockWrite>,
+    /// The list of them that the device gets.
+    pub(crate) sent: Vec<(u64, &'static [u8])>,
+    /// Blocks to fill.
+    spare: Vec<Vec<u8>>,
+    block_size: usize,
+}
+
+impl Room {
+    /// Room for `writes` writes, `spare` of them of blocks that are not there
+    /// yet, if `device` has memory for that and `besides` bytes.
+    pub(crate) fn new<D: BlockDevice>(
+        device: &D,
+        writes: usize,
+        spare: usize,
+        block_size: usize,
+        besides: usize,
+    ) -> Result<Room, Error> {
+        let each = size_of::<BlockWrite>() + size_of::<(u64, &[u8])>();
+        if !device.has_memory(writes * each + spare * block_size + besides) {
+            return Err(Error::NoMemory);
+        }
+        let mut room = Room {
+            writes: list(writes)?,
+            sent: list(writes)?,
+            spare: list(spare)?,
+            block_size,
+        };
+        for _ in 0..spare {
+            room.spare.push(list(block_size)?);
+        }
+        Ok(room)
+    }
+
+    /// A block of zeroes.
+    fn block(&mut self) -> Vec<u8> {
+        let mut block = self.spare.pop().unwrap_or_default();
+        block.resize(self.block_size, 0);
+        block
+    }
+
+    /// A copy of `bytes`.
+    fn copy(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut block = self.spare.pop().unwrap_or_default();
+        block.extend_from_slice(bytes);
+        block
+    }
+}
+
+/// Whether the log holds a copy of `contents` with another first word.
+fn is_escaped(contents: &[u8]) -> bool {
+    be32(contents, 0) == MAGIC
+}
+
 /// One transaction laid out in the log: the blocks to write and flush
 /// before the commit block, which hold the journal superblock too when the
 /// log was empty, and the commit block, which makes it count.
@@ -752,35 +827,51 @@ impl Journal {
         Ok(self.physical(logical)? * self.block_size as u64)
     }
 
+    /// The memory that [`Journal::log`] needs for `blocks` and `revokes` revoke
+    /// records, as [`Room::new`].
+    pub(crate) fn room<D: BlockDevice>(
+        &self,
+        device: &D,
+        blocks: &BTreeMap<u64, Block>,
+        revokes: usize,
+        besides: usize,
+    ) -> Result<Room, Error> {
+        let logged = self.log_blocks(blocks.len(), revokes);
+        let escaped = blocks.values().filter(|bytes| is_escaped(bytes)).count();
+        // With the journal superblock.
+        let spare = logged - blocks.len() + escaped + 1;
+        Room::new(device, logged + 1, spare, self.block_size, besides)
+    }
+
     /// Lays out the next transaction at the log head: revoke blocks for
     /// `revokes`, descriptors tagging `blocks` (filesystem block,
     /// contents) with their copies, the first word of a copy that starts
     /// with the journal magic escaped, and the commit block stamped `now`.
     /// The transaction takes the next sequence and its blocks of the log.
     /// `NoSpace` when the log has no room for it: the caller checkpoints
-    /// first.
+    /// first. Takes its memory from `room`.
     pub(crate) fn log(
         &mut self,
-        blocks: &[(u64, Block)],
+        blocks: &BTreeMap<u64, Block>,
         revokes: &[u64],
         now: (i64, u32),
+        mut room: Room,
     ) -> Result<Logged, Error> {
         let needed = self.log_blocks(blocks.len(), revokes.len());
         if needed > self.free() as usize {
             return Err(Error::NoSpace);
         }
-        let bs = self.block_size;
         let sequence = self.sequence;
-        let mut log: Vec<BlockWrite> = Vec::with_capacity(needed + 1);
+        let mut log = core::mem::take(&mut room.writes);
         if self.is_empty() {
             let at = self.offset(0)?;
-            let superblock = self.superblock_with(self.head, sequence);
+            let superblock = self.superblock_with(self.head, sequence, room.block());
             log.push((at, superblock.into()));
         }
         let mut position = self.head;
         let width = self.revoke_bytes();
         for chunk in revokes.chunks(self.per_revoke()) {
-            let mut block = alloc::vec![0u8; bs];
+            let mut block = room.block();
             put32(&mut block, 0, MAGIC);
             put32(&mut block, 4, REVOKE);
             put32(&mut block, 8, sequence);
@@ -802,20 +893,21 @@ impl Journal {
         let tag_bytes = self.tag_bytes();
         let v3 = self.incompat & INCOMPAT_CSUM_V3 != 0;
         let uuid: [u8; 16] = self.superblock[0x30..0x40].try_into().expect("16 bytes");
-        for chunk in blocks.chunks(self.per_descriptor()) {
-            let mut descriptor = alloc::vec![0u8; bs];
+        let mut blocks = blocks.iter();
+        while blocks.len() > 0 {
+            let count = blocks.len().min(self.per_descriptor());
+            let mut descriptor = room.block();
             put32(&mut descriptor, 0, MAGIC);
             put32(&mut descriptor, 4, DESCRIPTOR);
             put32(&mut descriptor, 8, sequence);
             let descriptor_at = position;
             position = self.next(position);
             let mut at = HEADER;
-            let mut copies = Vec::with_capacity(chunk.len());
-            for (index, (target, contents)) in chunk.iter().enumerate() {
-                let target = *target;
+            let first = log.len();
+            for (index, (&target, contents)) in blocks.by_ref().take(count).enumerate() {
                 let mut flags = 0;
-                let copy: Block = if be32(contents, 0) == MAGIC {
-                    let mut escaped = contents.to_vec();
+                let copy: Block = if is_escaped(contents) {
+                    let mut escaped = room.copy(contents);
                     put32(&mut escaped, 0, 0);
                     flags |= FLAG_ESCAPE;
                     escaped.into()
@@ -825,7 +917,7 @@ impl Journal {
                 if index > 0 {
                     flags |= FLAG_SAME_UUID;
                 }
-                if index + 1 == chunk.len() {
+                if index + 1 == count {
                     flags |= FLAG_LAST_TAG;
                 }
                 let tag = &mut descriptor[at..at + tag_bytes];
@@ -846,14 +938,13 @@ impl Journal {
                     descriptor[at..at + 16].copy_from_slice(&uuid);
                     at += 16;
                 }
-                copies.push((self.offset(position)?, copy));
+                log.push((self.offset(position)?, copy));
                 position = self.next(position);
             }
             self.set_tail(&mut descriptor);
-            log.push((self.offset(descriptor_at)?, descriptor.into()));
-            log.extend(copies);
+            log.insert(first, (self.offset(descriptor_at)?, descriptor.into()));
         }
-        let mut commit = alloc::vec![0u8; bs];
+        let mut commit = room.block();
         put32(&mut commit, 0, MAGIC);
         put32(&mut commit, 4, COMMIT);
         put32(&mut commit, 8, sequence);
@@ -876,10 +967,10 @@ impl Journal {
 
     /// Marks the log empty once every block in it is in its place: the
     /// journal superblock that says so, with the sequence the next
-    /// transaction takes. The log head stays where it is.
-    pub(crate) fn checkpointed(&mut self) -> Result<BlockWrite, Error> {
+    /// transaction takes, in memory from `room`. The log head stays where it is.
+    pub(crate) fn checkpointed(&mut self, room: &mut Room) -> Result<BlockWrite, Error> {
         let at = self.offset(0)?;
-        let superblock = self.superblock_with(0, self.sequence);
+        let superblock = self.superblock_with(0, self.sequence, room.block());
         self.used = 0;
         Ok((at, superblock.into()))
     }
