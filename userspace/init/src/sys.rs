@@ -1067,6 +1067,17 @@ pub fn ambient_capabilities() -> u64 {
     mask
 }
 
+/// Has the kernel send this process `SIGINT` for Ctrl-Alt-Del, or restart the
+/// machine at once, as it does unless told.
+pub fn hear_ctrl_alt_del(hear: bool) -> io::Result<()> {
+    let command = match hear {
+        true => libc::RB_DISABLE_CAD,
+        false => libc::RB_ENABLE_CAD,
+    };
+    // SAFETY: no pointers.
+    check(unsafe { libc::reboot(command) }).map(drop)
+}
+
 /// Where `reboot ARG` and `systemctl --reboot-argument=` leave the word for
 /// the kernel, as systemd's do.
 pub const REBOOT_PARAMETER: &str = "/run/systemd/reboot-param";

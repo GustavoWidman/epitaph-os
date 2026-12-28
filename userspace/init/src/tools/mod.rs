@@ -119,7 +119,7 @@ fn end(action: EmergencyAction, no_sync: bool) -> i32 {
             libc::sync();
         }
         // Ctrl-Alt-Del is the kernel's once the manager may not hear of it.
-        libc::reboot(libc::RB_ENABLE_CAD);
+        let _ = sys::hear_ctrl_alt_del(false);
         match action {
             EmergencyAction::RebootForce => sys::restart(),
             EmergencyAction::HaltForce => {

@@ -35,6 +35,8 @@ const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
 /// Ends every process, unmounts every filesystem and switches the machine
 /// off, or starts it again.
 pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
+    // Whoever sits at a machine that gets stuck here can still restart it.
+    let _ = sys::hear_ctrl_alt_del(false);
     for (signal, patience) in [(SIGTERM, PATIENCE), (SIGKILL, PATIENCE)] {
         if sys::kill(-1, signal).is_err() {
             break;
