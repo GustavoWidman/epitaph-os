@@ -933,7 +933,7 @@ fn an_entry_of_fstab_says_what_starts_it() {
 
 #[test]
 fn what_an_entry_of_fstab_asks_for_in_vain_is_named() {
-    let text = "/dev/vdb1 /data ext4 x-systemd.pcrfs,x-systemd.device-bound,x-systemd.after=net,x-systemd.wants=\n\
+    let text = "/dev/vdb1 /data ext4 x-mount.mode=0700,x-systemd.pcrfs,x-systemd.device-bound,x-systemd.after=net,x-systemd.wants=\n\
                 /dev/vdb2 /plain ext4 x-gvfs-show,x-initrd.mount,comment=mine\n\
                 /dev/vdb3 none swap x-systemd.device-bound,x-systemd.device-timeout=5\n\
                 /srv/image /image ext4 x-systemd.device-timeout=5,x-systemd.validatefs\n";
@@ -954,7 +954,10 @@ fn what_an_entry_of_fstab_asks_for_in_vain_is_named() {
     });
     let data = data.expect("it is there");
     assert!(data.contains("After=net.mount\n"), "{data}");
-    assert!(data.contains("Options=x-systemd.device-bound\n"), "{data}");
+    assert!(
+        data.contains("Options=x-mount.mode=0700,x-systemd.device-bound\n"),
+        "{data}"
+    );
 }
 
 #[test]
@@ -1139,6 +1142,8 @@ fn some_mounts_need_the_mount_program() {
         ("ext4", "ro,loop"),
         ("fuse", "allow_other"),
         ("fuse.sshfs", ""),
+        ("btrfs", "X-mount.subdir=home"),
+        ("none", "bind,x-mount.owner=alice"),
     ] {
         assert!(needs_program(kind, options), "{kind} {options}");
     }
@@ -1149,6 +1154,7 @@ fn some_mounts_need_the_mount_program() {
         ("none", "bind"),
         ("fuseblk", ""),
         ("fuse.sshfs", "ro,remount"),
+        ("ext4", "X-mount.mkdir=0700,x-gvfs-show"),
     ] {
         assert!(!needs_program(kind, options), "{kind} {options}");
     }

@@ -124,6 +124,10 @@ pub fn arguments(what: &str, place: &str, kind: &str, options: &str) -> Vec<Stri
     arguments.into_iter().map(String::from).collect()
 }
 
+/// What the `mount` program does itself besides the mount, for an option such
+/// as `X-mount.subdir`. The manager makes the mount point either way.
+const BY_PROGRAM: [&str; 5] = ["subdir", "owner", "group", "mode", "idmap"];
+
 /// Sorts comma-separated options. `None` if one of them needs the `mount`
 /// program, as `loop` does.
 pub fn options(text: &str) -> Option<Options> {
@@ -135,7 +139,7 @@ pub fn options(text: &str) -> Option<Options> {
             options.flags = options.flags & !clear | set;
         } else if let Some(propagation) = propagation(option) {
             options.propagation = propagation;
-        } else if key == "loop" || key == "offset" || key == "sizelimit" {
+        } else if key == "loop" || key == "offset" || key == "sizelimit" || is_by_program(key) {
             return None;
         } else if !(option.is_empty()
             || FOR_PROGRAMS.contains(&key)
@@ -148,6 +152,12 @@ pub fn options(text: &str) -> Option<Options> {
     }
     options.data = data.join(",");
     Some(options)
+}
+
+fn is_by_program(key: &str) -> bool {
+    let names = ["X-mount.", "x-mount."];
+    let name = names.iter().find_map(|prefix| key.strip_prefix(prefix));
+    name.is_some_and(|name| BY_PROGRAM.contains(&name))
 }
 
 fn propagation(option: &str) -> Option<u64> {
