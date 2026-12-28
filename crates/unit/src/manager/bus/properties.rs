@@ -1012,6 +1012,7 @@ const SERVICE: Table<Service, ServiceState> = &[
     row("RuntimeMaxUSec", "t", |it, _| U64(it.runtime_max)),
     row("WatchdogUSec", "t", |it, _| U64(it.watchdog)),
     row("RemainAfterExit", "b", |it, _| Bool(it.remain_after_exit)),
+    row("GuessMainPID", "b", |it, _| Bool(it.guess_main_pid)),
     live("NotifyAccess", "s", |it, state| {
         string(state.notify_access(it).as_str())
     }),

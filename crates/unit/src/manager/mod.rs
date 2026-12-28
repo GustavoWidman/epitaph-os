@@ -414,6 +414,11 @@ pub enum Action {
         unit: UnitId,
         path: String,
     },
+    /// Looks for the one process of the unit's own control group that is a
+    /// child of the manager. Answered by [`Event::MainGuessed`].
+    GuessMain {
+        unit: UnitId,
+    },
     /// Removes the PID file of a service that has ended.
     RemovePidFile {
         path: String,
@@ -773,6 +778,11 @@ pub enum Event {
         unit: UnitId,
         pid: Option<Pid>,
     },
+    /// Nothing if there is no such process or more than one.
+    MainGuessed {
+        unit: UnitId,
+        pid: Option<Pid>,
+    },
     /// What changed in the kernel's table, starting with an empty one.
     Mounts(Changes),
     /// All of /proc/swaps.
@@ -819,7 +829,8 @@ impl Event {
             | Event::Stamp { unit, .. }
             | Event::BusName { unit, .. }
             | Event::BusNamePid { unit, .. }
-            | Event::PidFile { unit, .. } => Some(*unit),
+            | Event::PidFile { unit, .. }
+            | Event::MainGuessed { unit, .. } => Some(*unit),
             _ => None,
         }
     }
@@ -847,6 +858,7 @@ impl Event {
                 | Event::Stamp { .. }
                 | Event::BusNamePid { .. }
                 | Event::PidFile { .. }
+                | Event::MainGuessed { .. }
         )
     }
 }
@@ -1464,6 +1476,7 @@ impl<F: Files> Manager<F> {
             } => self.service_bus_name(unit, owner, from_signal),
             Event::BusNamePid { unit, pid } => self.service_bus_pid(unit, pid),
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
+            Event::MainGuessed { unit, pid } => self.service_main_guessed(unit, pid),
             Event::Zone => self.zone_changed(),
             Event::ClockSet => self.clock_set(),
             Event::Mounts(changes) => self.mounts_changed(changes),

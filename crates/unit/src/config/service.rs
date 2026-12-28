@@ -203,6 +203,9 @@ pub struct Service {
     kind_given: bool,
     pub remain_after_exit: bool,
     pub pid_file: Option<String>,
+    /// Without a PID file, take for the main process the only one that can
+    /// be it.
+    pub guess_main_pid: bool,
     pub condition: Vec<Command>,
     pub start_pre: Vec<Command>,
     pub start: Vec<Command>,
@@ -248,6 +251,7 @@ impl Default for Service {
             kind_given: false,
             remain_after_exit: false,
             pid_file: None,
+            guess_main_pid: true,
             condition: Vec::new(),
             start_pre: Vec::new(),
             start: Vec::new(),
@@ -326,11 +330,9 @@ impl Service {
             }
             "RemainAfterExit" => self.remain_after_exit = flag(value)?,
             "FileDescriptorStorePreserve" => self.fd_store_preserve = Preserve::parse(value)?,
-            "GuessMainPID" | "ExitType" => {
-                if value::boolean(value) != Some(true) && value != "main" {
-                    return Ok(Outcome::NotApplied);
-                }
-            }
+            "GuessMainPID" => self.guess_main_pid = flag(value)?,
+            "ExitType" if value != "main" => return Ok(Outcome::NotApplied),
+            "ExitType" => {}
             "PIDFile" => {
                 let path = scope.expand(value)?;
                 self.pid_file = match path.as_str() {

@@ -453,6 +453,7 @@ const PROPERTY_KEYS: &[&str] = &[
     "KillSignal",
     "SendSIGHUP",
     "RemainAfterExit",
+    "GuessMainPID",
     "OOMPolicy",
     "Type",
     "User",
@@ -565,6 +566,7 @@ fn gen_property_pair(rng: &mut Rng, world: &World) -> Value {
         | "AddRef"
         | "SendSIGHUP"
         | "RemainAfterExit"
+        | "GuessMainPID"
         | "Delegate"
         | "MemoryAccounting"
         | "TasksAccounting"

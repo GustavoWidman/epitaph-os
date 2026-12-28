@@ -204,7 +204,7 @@ fn a_late_answer_for_a_unit_that_is_gone_does_nothing() {
 fn a_unit_stays_while_a_process_it_left_runs() {
     for mode in ["none", "process"] {
         let text = format!(
-            "[Unit]\nDefaultDependencies=no\n[Service]\nType=forking\nKillMode={mode}\nExecStart=/fork"
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=forking\nKillMode={mode}\nExecStart=/fork 2"
         );
         let mut world = World::new(&[("job@.service", &text)]);
         let name = "job@1.service";

@@ -223,6 +223,7 @@ fn signature(name: &str) -> &'static str {
         | "ConditionResult"
         | "SendSIGHUP"
         | "RemainAfterExit"
+        | "GuessMainPID"
         | "Accept"
         | "MemoryAccounting"
         | "TasksAccounting"
