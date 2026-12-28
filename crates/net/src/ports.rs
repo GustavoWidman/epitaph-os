@@ -10,6 +10,7 @@
 //! them. Here every port is tried.
 
 pub mod held;
+pub mod peers;
 
 use core::{
     ops::RangeInclusive,

@@ -12,7 +12,7 @@ use net::{
 };
 
 use super::{
-    ports::SHARDS,
+    ports::LISTS,
     proc::{tcp_sockets, TCP_SECTIONS},
     stats::{Stat, Stats},
     tcp::Row,
@@ -327,7 +327,7 @@ impl Used {
         let mut both = [Used::default(); 2];
         let place = |family| usize::from(family == Family::V6);
         let udp = |shard, from| net.inet.udp.sockets_from(shard, from, MOST);
-        Walk::default().on(SHARDS, udp, |socket| {
+        Walk::default().on(LISTS, udp, |socket| {
             let used = &mut both[place(socket.family)];
             used.udp += 1;
             used.udp_bytes += socket.buffered();

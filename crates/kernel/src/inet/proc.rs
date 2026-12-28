@@ -12,7 +12,7 @@ use abi::Errno;
 use cred::UserNs;
 
 use super::{
-    ports::SHARDS,
+    ports::{LISTS, SHARDS},
     tcp::{Row, TcpSocket, PARTS},
 };
 use crate::{
@@ -165,7 +165,7 @@ fn tcp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
 fn udp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
     write_header(piece, v6, true);
     let list = |shard, from| net.inet.udp.sockets_from(shard, from, MOST);
-    piece.sections(SHARDS, list, |piece, socket| {
+    piece.sections(LISTS, list, |piece, socket| {
         write_line(piece, socket.proc_entry(), names, v6, true);
     });
 }

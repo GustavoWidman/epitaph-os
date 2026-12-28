@@ -2,7 +2,8 @@
 //!
 //! A socket that a program bound, that listens or that takes datagrams is there
 //! itself. Connections can be very many on one port and nobody looks for one of
-//! them here, so they are only counted, those with equal rights together.
+//! them here, so they are only counted, those with equal rights together. So are
+//! datagram sockets with a peer, which are among the [`peers`](super::peers).
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
@@ -77,6 +78,7 @@ impl Hold {
 }
 
 /// A socket that holds a port, by what `S` finds it.
+#[derive(Clone)]
 pub struct Holder<S> {
     pub hold: Hold,
     /// The peer of a connected socket.
@@ -87,7 +89,7 @@ pub struct Holder<S> {
 /// How closely a socket fits what it can take, in the order in which that
 /// counts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Rank {
+pub(super) struct Rank {
     /// It has the address itself or is connected.
     is_close: bool,
     is_connected: bool,
@@ -98,7 +100,7 @@ struct Rank {
 
 impl<S> Holder<S> {
     /// None if it does not take traffic from `src` to `dst` by `index`.
-    fn rank(&self, dst: IpAddr, src: SocketAddr, index: Option<u32>) -> Option<Rank> {
+    pub(super) fn rank(&self, dst: IpAddr, src: SocketAddr, index: Option<u32>) -> Option<Rank> {
         let hold = &self.hold;
         let is_its_peer = self.remote.is_none_or(|remote| remote == src);
         let is_elsewhere = hold.device != 0 && index.is_some_and(|index| index != hold.device);
@@ -109,6 +111,21 @@ impl<S> Holder<S> {
             has_device: hold.device != 0,
             is_v4: !hold.v6,
         })
+    }
+
+    /// The last that came goes before others that are as close, but IPv6 ones
+    /// that share by `SO_REUSEPORT` are behind all others in the order in which
+    /// they came.
+    pub(super) fn is_behind(&self) -> bool {
+        self.hold.v6 && self.hold.reuseport
+    }
+
+    /// Whether it gets what `src` sends to the group or broadcast address `dst`
+    /// by the interface `index`.
+    pub(super) fn gets(&self, dst: IpAddr, src: SocketAddr, index: u32) -> bool {
+        self.hold.takes(dst)
+            && (self.hold.device == 0 || self.hold.device == index)
+            && self.remote.is_none_or(|peer| peer == src)
     }
 }
 
@@ -286,11 +303,8 @@ impl<S> Holders<S> {
         turn: impl FnOnce() -> u64,
         eligible: impl Fn(&Hold) -> bool,
     ) -> Option<&S> {
-        // The last that came is the first, but IPv6 ones that share by
-        // `SO_REUSEPORT` are behind all others in the order in which they came.
-        let is_behind = |holder: &&Holder<S>| holder.hold.v6 && holder.hold.reuseport;
-        let before = self.sockets.iter().rev().filter(|held| !is_behind(held));
-        let behind = self.sockets.iter().filter(is_behind);
+        let before = self.sockets.iter().rev().filter(|held| !held.is_behind());
+        let behind = self.sockets.iter().filter(|held| held.is_behind());
         let mut best: Option<(Rank, &Holder<S>)> = None;
         // How many of the best one's group take turns, if the group gets it.
         let mut sharers = 0;
@@ -325,6 +339,10 @@ impl<S> Holders<S> {
     /// How many sockets have the port with `hold`, or none if one of them is
     /// connected.
     fn sharers(&self, hold: &Hold) -> u64 {
+        let mut connections = self.connections.holds();
+        if connections.any(|held| held.is_grouped_with(hold)) {
+            return 0;
+        }
         let mut group = (self.sockets.iter()).filter(|held| held.hold.is_grouped_with(hold));
         let count = group.try_fold(0, |count, held| held.remote.is_none().then(|| count + 1));
         count.unwrap_or(0)
@@ -333,15 +351,9 @@ impl<S> Holders<S> {
     /// All sockets that get what `src` sends to the group or broadcast address
     /// `dst` by the interface `index`.
     pub fn recipients(&self, dst: IpAddr, src: SocketAddr, index: u32) -> impl Iterator<Item = &S> {
-        let gets = move |holder: &&Holder<S>| {
-            holder.hold.takes(dst)
-                && (holder.hold.device == 0 || holder.hold.device == index)
-                && holder.remote.is_none_or(|peer| peer == src)
-        };
-        self.sockets
-            .iter()
-            .filter(gets)
-            .map(|holder| &holder.socket)
+        let gets = move |holder: &&Holder<S>| holder.gets(dst, src, index);
+        let got = self.sockets.iter().filter(gets);
+        got.map(|holder| &holder.socket)
     }
 }
 
