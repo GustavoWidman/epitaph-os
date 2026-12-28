@@ -55,13 +55,27 @@ struct Shard {
 /// The timer of shard `.1` of a namespace.
 struct ShardTimer(Net, usize);
 
+/// How many marks the failed neighbors share. All that have one are of the same
+/// shard.
+const MARKS: usize = 64;
+const _: () = assert!(MARKS.is_multiple_of(SHARDS));
+
 fn shard_of(key: Key) -> usize {
+    hash(key) % SHARDS
+}
+
+/// The bit of `key` in [`Neighbors::failed`].
+fn mark_of(key: Key) -> u64 {
+    1 << (hash(key) % MARKS)
+}
+
+fn hash(key: Key) -> usize {
     let octets = net::checksum::ip_octets(key.addr);
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(key.ifindex);
     for byte in octets {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
-    (hash ^ (hash >> 29)) as usize % SHARDS
+    (hash ^ (hash >> 29)) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +98,9 @@ pub struct Neighbors {
     shards: Box<[IrqSpinLock<Shard>]>,
     /// Bumped by every update a CPU's next hops may not have seen.
     generation: AtomicU64,
+    /// The marks of the IPv6 neighbors that gave no answer, and maybe of some
+    /// that do again. The shard of a mark guards its bit.
+    failed: AtomicU64,
     /// Each CPU's next hops.
     next: Box<[IrqSpinLock<NextHops>]>,
 }
@@ -103,6 +120,7 @@ impl Default for Neighbors {
         Neighbors {
             shards: (0..SHARDS).map(|_| IrqSpinLock::new(shard())).collect(),
             generation: AtomicU64::new(1),
+            failed: AtomicU64::new(0),
             next: (0..MAX_CPUS).map(|_| IrqSpinLock::default()).collect(),
         }
     }
@@ -112,6 +130,13 @@ impl Neighbors {
     /// Makes every CPU ask its shard again.
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Notes that `key`, whose shard the caller holds, gave no answer.
+    fn mark_failed(&self, key: Key) {
+        if key.addr.is_ipv6() {
+            self.failed.fetch_or(mark_of(key), Ordering::Relaxed);
+        }
     }
 }
 
@@ -272,6 +297,40 @@ fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Opti
     }
 }
 
+/// Whether the IPv6 router `addr` on `interface` gave no answer, so that a
+/// packet goes by another that leads there too. While they ask for it here, it
+/// is solicited now and then.
+#[inline]
+pub fn has_failed(interface: &Interface, addr: IpAddr) -> bool {
+    let neighbors = interface.net.neighbors.get();
+    neighbors.is_some_and(|neighbors| {
+        neighbors.failed.load(Ordering::Relaxed) != 0 && look_for_failed(interface, neighbors, addr)
+    })
+}
+
+#[cold]
+fn look_for_failed(interface: &Interface, neighbors: &Neighbors, addr: IpAddr) -> bool {
+    let key = Key {
+        ifindex: interface.index,
+        addr,
+    };
+    let mark = mark_of(key);
+    if neighbors.failed.load(Ordering::Relaxed) & mark == 0 {
+        return false;
+    }
+    let index = shard_of(key);
+    let mut shard = neighbors.shards[index].lock();
+    if shard.cache.has_failed(inet::now(), key) {
+        rearm(&interface.net, index, &mut shard);
+        return true;
+    }
+    let is_marked = |entry: Neighbor| entry.state == State::Failed && mark_of(entry.key) == mark;
+    if !shard.cache.iter().any(is_marked) {
+        neighbors.failed.fetch_and(!mark, Ordering::Relaxed);
+    }
+    false
+}
+
 /// Takes what an ARP or Neighbor Discovery message says about neighbor
 /// `addr` on `interface`, and returns the packets that waited for its MAC.
 pub fn update(
@@ -364,6 +423,9 @@ pub fn set(interface: &Interface, addr: IpAddr, mac: Mac, state: State) {
     let waiting = {
         let mut shard = neighbors.shards[index].lock();
         let (waiting, _) = shard.cache.set(inet::now(), key, mac, state);
+        if matches!(state, State::Incomplete | State::Failed) {
+            neighbors.mark_failed(key);
+        }
         rearm(&interface.net, index, &mut shard);
         waiting
     };
@@ -443,6 +505,11 @@ impl Expiry for ShardTimer {
                 shard.armed = None;
             }
             let actions = shard.cache.poll(inet::now());
+            for action in &actions {
+                if let Action::Failed { key, .. } = action {
+                    neighbors.mark_failed(*key);
+                }
+            }
             rearm(net, *index, &mut shard);
             actions
         };

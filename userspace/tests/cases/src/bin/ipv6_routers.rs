@@ -1,5 +1,5 @@
 //! A machine with two IPv6 routers sends by the one that ranks higher, for as
-//! long as that one wants to be a router.
+//! long as that one wants to be a router and answers.
 
 use std::net::{Ipv6Addr, UdpSocket};
 use std::os::fd::OwnedFd;
@@ -52,9 +52,15 @@ impl Router {
     }
 
     fn advertise(&self, preference: u8, lifetime: u16) {
+        self.advertise_with(preference, lifetime, &[]);
+    }
+
+    /// The same with `options`.
+    fn advertise_with(&self, preference: u8, lifetime: u16, options: &[u8]) {
         let mut advert = vec![134, 0, 0, 0, 0, preference << 3];
         advert.extend(lifetime.to_be_bytes());
         advert.extend([0; 8]);
+        advert.extend(options);
         let all = SockaddrIn6 {
             family: AF_INET6 as u16,
             port: 0,
@@ -70,17 +76,19 @@ impl Router {
     }
 }
 
-fn main() {
+/// A machine and its two routers.
+fn network() -> (Machine, [Router; 2]) {
     let host = Machine::new();
     host.address("lo", "2001:db8:a::1/128");
-    let first = Router::new(&host, "lan1");
-    let second = Router::new(&host, "lan2");
-    let routers = [&first, &second];
-    let socket = host.on(|| UdpSocket::bind("[2001:db8:a::1]:0").unwrap());
+    let routers = ["lan1", "lan2"].map(|link| Router::new(&host, link));
+    (host, routers)
+}
 
-    // The link of the router that a datagram comes to.
-    let by = || loop {
-        while routers.iter().any(|router| router.got()) {}
+/// The link of the router that a datagram comes to.
+fn way(host: &Machine, routers: &[Router]) -> &'static str {
+    let socket = host.on(|| UdpSocket::bind("[2001:db8:a::1]:0").unwrap());
+    loop {
+        while routers.iter().any(Router::got) {}
         socket.send_to(b"far", (FAR, 7)).unwrap();
         for _ in 0..50 {
             if let Some(router) = routers.iter().find(|router| router.got()) {
@@ -88,7 +96,39 @@ fn main() {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-    };
+    }
+}
+
+fn main() {
+    ranks();
+    silence();
+}
+
+/// A router that does not answer comes last, whatever its rank.
+fn silence() {
+    const DISABLED: &str = "ipv6/conf/wan/disable_ipv6";
+    let (host, routers) = network();
+    let [first, second] = &routers;
+    first.advertise(HIGH, 1800);
+    second.advertise(LOW, 1800);
+    let count = |count| eventually("the routers", || defaults(&host).len() == count);
+    count(2);
+    first.machine.set(DISABLED, 1);
+    expect(way(&host, &routers), "lan2", "the way past a silent router");
+    first.machine.set(DISABLED, 0);
+    let is_ready = || ipv6_ready(&first.machine, "wan", 1);
+    eventually("the address of the router", is_ready);
+    let mac = first.machine.link("wan").attr(16, IFLA_ADDRESS);
+    let source = [&[1, 1][..], &mac.expect("a MAC")].concat();
+    first.advertise_with(HIGH, 1800, &source);
+    let is_back = || way(&host, &routers) == "lan1";
+    eventually("the way by the router that is back", is_back);
+}
+
+fn ranks() {
+    let (host, routers) = network();
+    let [first, second] = &routers;
+    let by = || way(&host, &routers);
     let ranks = |expected: &[(&str, u8)]| {
         let index = |(link, rank): &(&str, u8)| (host.index(link), *rank);
         let expected: Vec<_> = expected.iter().map(index).collect();
