@@ -88,6 +88,17 @@ refuses iptables -t nat -A INPUT -p tcp -j REDIRECT --to-ports 80
 refuses iptables -A INPUT -p tcp -j DNAT --to-destination 192.0.2.1
 refuses iptables -t mangle -A POSTROUTING -j MASQUERADE
 
+# NFQUEUE in any table, for packets that a program decides about.
+takes iptables -A FORWARD -j NFQUEUE
+takes iptables -t mangle -A POSTROUTING -j NFQUEUE --queue-num 5 --queue-bypass
+takes ip6tables -t raw -A PREROUTING -j NFQUEUE --queue-balance 0:3 --queue-cpu-fanout --queue-bypass
+takes iptables -t nat -A OUTPUT -j NFQUEUE --queue-balance 65533:65534
+queued=$($in iptables -S FORWARD; $in iptables -t mangle -S POSTROUTING; $in ip6tables -t raw -S PREROUTING)
+is "the rules with NFQUEUE" "$(echo "$queued" | grep NFQUEUE)" \
+    "-A FORWARD -j NFQUEUE --queue-num 0
+-A POSTROUTING -j NFQUEUE --queue-num 5 --queue-bypass
+-A PREROUTING -j NFQUEUE --queue-balance 0:3 --queue-bypass --queue-cpu-fanout"
+
 # Maps of a set, in mangle, and priorities only on the way out.
 refuses iptables -A FORWARD -j SET --map-set marks src --map-mark
 takes iptables -t mangle -A INPUT -j SET --map-set marks src --map-mark
