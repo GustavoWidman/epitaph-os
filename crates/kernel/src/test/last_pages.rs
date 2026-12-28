@@ -49,6 +49,7 @@ pub(super) const TESTS: &[Test] = &[
     ("no_reclaim_with_interrupts_masked", taken_at_once),
     ("reclaims_that_give_little_rest", few_reclaims),
     ("memory_back_in_a_rest", back_in_a_rest),
+    ("large_buffers", large_buffers),
 ];
 
 /// All memory that the kernel gets as long as it may wait for more.
@@ -429,6 +430,76 @@ fn back_in_a_rest() -> TestResult {
     frame::set_reclaim(caches::reclaim_at_once);
     lone.end();
     result
+}
+
+/// Pages that [`gives_little`] can give.
+static GIVEN: IrqSpinLock<Vec<PhysAddr>> = IrqSpinLock::new(Vec::new());
+/// The size of a large buffer.
+const LARGE: usize = 4 << 20;
+/// The fewest pages that were free when memory was to be reclaimed, before
+/// there were enough for a buffer of [`LARGE`]. One that has them may ask for
+/// more while it takes them.
+static LEAST_FREE: AtomicUsize = AtomicUsize::new(0);
+/// The most pages that were free after a reclaim.
+static MOST_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives 64 pages at a time.
+fn gives_little(_: usize) -> usize {
+    if MOST_FREE.load(Ordering::Relaxed) < LARGE / PAGE_SIZE {
+        LEAST_FREE.fetch_min(frame::free_pages(), Ordering::Relaxed);
+    }
+    let pages = core::iter::from_fn(|| GIVEN.lock().pop());
+    let given = pages
+        .take(64)
+        .map(|page| frame::free_frames(page, 0))
+        .count();
+    MOST_FREE.fetch_max(frame::free_pages(), Ordering::Relaxed);
+    given
+}
+
+/// Whether `alloc` gets [`LARGE`] with the last pages alone, where reclaims give
+/// `given` pages in all. It has to leave what is free until there is enough.
+fn gets_large_buffer(
+    given: usize,
+    alloc: fn(usize) -> Option<Vec<u8>>,
+) -> Result<bool, &'static str> {
+    // Others may take a page or two meanwhile.
+    const OTHERS: usize = 32;
+    *GIVEN.lock() = Vec::with_capacity(given);
+    let mut held = Held::new()?;
+    let kept = held.pages.len() - given;
+    GIVEN.lock().extend(held.pages.drain(kept..));
+    let before = frame::free_pages();
+    LEAST_FREE.store(before, Ordering::Relaxed);
+    MOST_FREE.store(before, Ordering::Relaxed);
+    frame::set_reclaim(gives_little);
+    let buffer = alloc(LARGE);
+    frame::set_reclaim(caches::reclaim_at_once);
+    held.pages.append(&mut GIVEN.lock());
+    let fits = buffer.is_some();
+    drop((buffer, held));
+    check(
+        LEAST_FREE.load(Ordering::Relaxed) + OTHERS >= before,
+        "a large buffer took pages before there were enough",
+    )?;
+    Ok(fits)
+}
+
+/// A large buffer has as many reclaims as it takes, if they make enough room.
+fn large_buffers() -> TestResult {
+    let for_program = |len| mm::asked::room(len).ok();
+    let for_kernel = |len| {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(len).ok().map(|()| buffer)
+    };
+    for alloc in [for_program, for_kernel] {
+        check(
+            gets_large_buffer(2048, alloc)?,
+            "a large buffer had no memory",
+        )?;
+        check(!gets_large_buffer(512, alloc)?, "a buffer without pages")?;
+    }
+    Ok(())
 }
 
 /// What the process of [`back_in_a_rest`] does once there is memory.
