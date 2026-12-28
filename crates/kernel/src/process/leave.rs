@@ -194,7 +194,7 @@ impl Numbers {
         };
         let behind = files::Behind::of(&files, sockets, &all.processes)?;
         let named = behind.named(&files)?;
-        let views = Views::of(all, &files, spaces.list(), &named, &behind, places.first())?;
+        let views = Views::of(all, &files, spaces.list(), &named, places.first())?;
         views.check_numbers(all)?;
         views.check_groups(&record.control_groups)?;
         if let Some(names) = &views.first_names {

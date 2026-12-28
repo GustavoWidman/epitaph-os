@@ -9,6 +9,8 @@ fields! {
     /// A raw socket, or one for echo requests of ICMP.
     pub struct RawSocket {
         pub number: u32,
+        /// The number of its network namespace.
+        pub net: u32,
         pub file: Nameless,
         pub is_v6: bool,
         pub protocol: u8,

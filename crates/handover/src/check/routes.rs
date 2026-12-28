@@ -1,10 +1,14 @@
 //! Whether addresses, routes, rules and neighbors name interfaces and nexthops
 //! that there are, and have values that a kernel can work with.
 
-use super::{each, exists, find, rising, Checked};
+use super::{
+    each, exists, find,
+    nets::{each_net, interface},
+    rising, Checked,
+};
 use crate::{
     parts::{
-        Host, Interface, InterfaceAddress, Nexthop, NexthopMember, NexthopWay, Route, RouteHop,
+        of_net, Host, InterfaceAddress, Nexthop, NexthopMember, NexthopWay, Route, RouteHop,
         RoutePrefix, RouteRule, RouteWay, RuleMarks,
     },
     Error, Record,
@@ -16,23 +20,34 @@ const TWO_FAMILIES: &str = "addresses of two families";
 const LONGEST_NAME: usize = 15;
 
 pub fn check(record: &Record) -> Result<(), Error> {
-    let on = |number| exists(&record.interfaces, number_of, number, NO_INTERFACE);
-    each(&record.addresses, |address| {
-        on(address.interface)?;
-        check_address(address)
+    each_net(record, &record.addresses, |own| {
+        each(own, |address| {
+            is_interface(record, address.net, address.interface)?;
+            check_address(address)
+        })
     })?;
-    rising(&record.nexthops, |nexthop| nexthop.number)?;
-    each(&record.nexthops, |nexthop| check_nexthop(record, nexthop))?;
-    each(&record.routes, |route| check_route(record, route))?;
-    each(&record.timed_routes, |timed| {
-        check_route(record, &timed.route)
+    each_net(record, &record.nexthops, |own| {
+        rising(own, |nexthop| nexthop.number)?;
+        each(own, |nexthop| check_nexthop(record, own, nexthop))
     })?;
-    each(&record.rules, check_rule)?;
-    each(&record.neighbors, |neighbor| on(neighbor.interface))
+    each_net(record, &record.routes, |own| {
+        each(own, |route| check_route(record, route))
+    })?;
+    each_net(record, &record.timed_routes, |own| {
+        each(own, |timed| check_route(record, &timed.route))
+    })?;
+    each_net(record, &record.rules, |own| each(own, check_rule))?;
+    each_net(record, &record.neighbors, |own| {
+        each(own, |neighbor| {
+            is_interface(record, neighbor.net, neighbor.interface)
+        })
+    })
 }
 
-fn number_of(interface: &Interface) -> u32 {
-    interface.number
+fn is_interface(record: &Record, net: u32, number: u32) -> Checked {
+    interface(record, net, number)
+        .map(|_| ())
+        .ok_or(NO_INTERFACE)
 }
 
 fn is_v6(host: &Host) -> bool {
@@ -76,13 +91,13 @@ fn check_prefix(prefix: &RoutePrefix) -> Checked {
     }
 }
 
-fn check_hop(record: &Record, hop: &RouteHop) -> Checked {
+fn check_hop(record: &Record, net: u32, hop: &RouteHop) -> Checked {
     if hop.weight == 0 {
         return Err("a hop that nothing goes by");
     }
     match hop.interface {
         0 => Ok(()),
-        number => exists(&record.interfaces, number_of, number, NO_INTERFACE),
+        number => is_interface(record, net, number),
     }
 }
 
@@ -97,24 +112,29 @@ fn check_route(record: &Record, route: &Route) -> Checked {
     }
     match &route.way {
         RouteWay::Hops(hops) if hops.is_empty() => Err("no way to go"),
-        RouteWay::Hops(hops) => hops.iter().try_for_each(|hop| check_hop(record, hop)),
+        RouteWay::Hops(hops) => {
+            let mut hops = hops.iter();
+            hops.try_for_each(|hop| check_hop(record, route.net, hop))
+        }
         RouteWay::Nexthop(number) => {
             let number_of = |nexthop: &Nexthop| nexthop.number;
-            exists(&record.nexthops, number_of, *number, "no such nexthop")
+            let own = of_net(&record.nexthops, route.net);
+            exists(own, number_of, *number, "no such nexthop")
         }
     }
 }
 
-fn check_nexthop(record: &Record, nexthop: &Nexthop) -> Checked {
+/// `all` are those of its namespace.
+fn check_nexthop(record: &Record, all: &[Nexthop], nexthop: &Nexthop) -> Checked {
     let members = match &nexthop.way {
-        NexthopWay::Hop(hop) => return check_hop(record, hop),
+        NexthopWay::Hop(hop) => return check_hop(record, nexthop.net, hop),
         NexthopWay::Nowhere => return Ok(()),
         NexthopWay::Group(members) if members.is_empty() => return Err("a group of none"),
         NexthopWay::Group(members) => members,
     };
     let check_member = |member: &NexthopMember| {
         let number_of = |nexthop: &Nexthop| nexthop.number;
-        let found = find(&record.nexthops, number_of, member.nexthop);
+        let found = find(all, number_of, member.nexthop);
         match found.ok_or("no such nexthop")?.way {
             _ if member.weight == 0 => Err("a hop that nothing goes by"),
             NexthopWay::Group(_) => Err("a group in a group"),

@@ -20,7 +20,7 @@ use abi::{
 };
 use cred::Cred;
 use handover::{
-    parts::{self, Holder, NetlinkMessage, NetlinkPeer, Notices},
+    parts::{self, of_net, Holder, NetlinkMessage, NetlinkPeer, Notices},
     waiting::{Reader, Writer},
     Record, Why,
 };
@@ -53,9 +53,6 @@ use crate::{
 impl NetlinkSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if !self.net.is_initial() {
-            return Some("is of another network namespace");
-        }
         if self.state.lock().dump.is_some() {
             return Some("has more of a list than its program has read");
         }
@@ -82,14 +79,20 @@ impl NetlinkSocket {
         own.into_iter().try_for_each(|process| push(all, process))
     }
 
-    /// Adds the socket to `record`, with its messages. Its opener has the number
-    /// `opener`.
-    pub fn record(&self, number: u32, opener: u32, record: &mut Record) -> Result<(), Errno> {
+    /// Adds the socket to `record`, with its messages. It is in the namespace
+    /// with the number `net`, and its opener has the number `opener`.
+    pub fn record(
+        &self,
+        number: u32,
+        net: u32,
+        opener: u32,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
         let Self {
-            // It is the first one.
+            // The caller has its number.
             net: _,
             kind,
             protocol,
@@ -139,6 +142,7 @@ impl NetlinkSocket {
         });
         let socket = parts::NetlinkSocket {
             number,
+            net,
             file: file(inode),
             is_raw: *kind == SOCK_RAW,
             protocol: *protocol as u32,
@@ -163,16 +167,18 @@ impl NetlinkSocket {
         push(&mut record.netlink_sockets, socket)
     }
 
-    /// The socket `left`, with its messages out of `record`, whom `opener`
-    /// opened. No message gets to it yet, which [`go_on`] sees to.
+    /// The socket `left` in `net`, with its messages out of `record`, whom
+    /// `opener` opened. No message gets to it yet, which [`go_on`] sees to.
     pub fn arrived(
         left: &parts::NetlinkSocket,
+        net: NetNs,
         opener: Arc<Cred>,
         record: &Record,
         targets: &Targets,
     ) -> Result<Arc<Self>, Why> {
         let parts::NetlinkSocket {
             number,
+            net: _,
             file,
             is_raw,
             protocol,
@@ -203,7 +209,7 @@ impl NetlinkSocket {
             (*port, group)
         });
         Ok(Arc::new(Self {
-            net: NetNs::INITIAL,
+            net,
             kind: if *is_raw { SOCK_RAW } else { SOCK_DGRAM },
             protocol,
             opener: opener.into(),
@@ -313,31 +319,39 @@ pub fn go_on(record: &Record, sockets: &Numbered) -> Result<(), Errno> {
     let Some(first) = record.netlink_sockets.first() else {
         return Ok(());
     };
-    let net = &Net::INITIAL;
     uevent::go_on_after(first.last_event);
-    {
-        make_room_behind(&net.netlink, sockets.len())?;
-        let mut all = net.netlink.lock();
-        all.extend(sockets.iter().map(|(_, socket)| socket.clone()));
-        handover::sort_by_key(&mut all, |socket| socket.inode.ino);
+    let mut own = list_of(sockets.len())?;
+    let nets = record.netlink_sockets.iter().map(|left| left.net);
+    own.extend(nets.zip(sockets.iter().map(|(_, socket)| socket)));
+    handover::sort_by_key(&mut own, |(net, _)| *net);
+    for own in own.chunk_by(|(one, _), (next, _)| one == next) {
+        let (number, first) = own[0];
+        let (net, all) = (&first.net, own.iter().map(|(_, socket)| *socket));
+        {
+            make_room_behind(&net.netlink, own.len())?;
+            let mut listed = net.netlink.lock();
+            listed.extend(all.clone().cloned());
+            handover::sort_by_key(&mut listed, |socket| socket.inode.ino);
+        }
+        let of_events = |socket: &&Arc<NetlinkSocket>| socket.protocol == Protocol::Uevent;
+        all.clone().filter(of_events).for_each(uevent::listen);
+        netfilter::groups_changed(net);
+        if has_other_links(of_net(&record.interfaces, number), net) {
+            all.for_each(|socket| socket.lose_track());
+        }
+        let tell = TellOfCut(Net::clone(net));
+        timer::arm(time::now() + CARRIER_COMES, Arc::new(tell));
     }
-    let of_events = |socket: &&Arc<NetlinkSocket>| socket.protocol == Protocol::Uevent;
-    let all = sockets.iter().map(|(_, socket)| socket);
-    all.clone().filter(of_events).for_each(uevent::listen);
-    netfilter::groups_changed(net);
-    if has_other_links(record) {
-        all.for_each(|socket| socket.lose_track());
-    }
-    timer::arm(time::now() + CARRIER_COMES, Arc::new(TellOfCut));
     Ok(())
 }
 
-/// Whether an interface of `record` is gone or there is one that it lacks.
-fn has_other_links(record: &Record) -> bool {
-    let config = Net::INITIAL.config();
-    let has = |index| record.interfaces.iter().any(|left| left.number == index);
+/// Whether an interface of those that are `left` is gone from `net`, or there
+/// is one that they lack.
+fn has_other_links(left: &[parts::Interface], net: &Net) -> bool {
+    let config = net.config();
+    let has = |index| left.iter().any(|left| left.number == index);
     let known = config.links.iter().filter(|link| has(link.index()));
-    let all = [config.links.iter().count(), record.interfaces.len()];
+    let all = [config.links.iter().count(), left.len()];
     all != [known.count(); 2]
 }
 
@@ -359,13 +373,13 @@ impl NetlinkSocket {
 /// none.
 const CARRIER_COMES: Duration = Duration::from_secs(10);
 
-/// Tells of the interfaces that are up and still without a carrier. Whoever
-/// listened to the last kernel may take it that they have one.
-struct TellOfCut;
+/// Tells of the interfaces of a namespace that are up and still without a
+/// carrier. Whoever listened to the last kernel may take it that they have one.
+struct TellOfCut(Net);
 
 impl Expiry for TellOfCut {
     fn expire(self: Arc<Self>, _: TimerKey) {
-        let config = Net::INITIAL.config();
+        let config = self.0.config();
         for link in config.links.iter() {
             let interface = &link.interface;
             if link.index() != LOOPBACK && link.is_up() && !interface.carrier() {

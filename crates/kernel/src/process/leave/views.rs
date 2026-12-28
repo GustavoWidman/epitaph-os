@@ -11,7 +11,7 @@ use handover::{
 };
 use vfs::{MountNs, OpenFile, Path};
 
-use super::{files::Behind, shared::Shared, Everybody, UserNamespaces};
+use super::{shared::Shared, Everybody, UserNamespaces};
 use crate::{
     cgroup::{self, Id},
     fs::{
@@ -23,12 +23,11 @@ use crate::{
         memory::{list_of, make_room, push},
         programs::refused,
     },
-    namespace::{CgroupNs, Namespace, Namespaces, Net, NetNs, PidNs, UtsNs},
+    namespace::{net, CgroupNs, Namespace, Namespaces, Net, NetNs, PidNs, UtsNs},
     pidfd::Target,
     process::{Group, Mm, Pid, Thread},
     procfs::ProcFs,
     sched::reschedule_if_needed,
-    sysfs::SysFs,
 };
 
 pub struct Views {
@@ -51,22 +50,19 @@ pub struct Views {
     /// But for the initial one, the oldest first. Their numbers come after
     /// those of System V.
     nets: Vec<NetNs>,
-    /// Those whose files are open or mounted, and those that a `proc` or a
-    /// `sysfs` shows.
+    /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
 
 impl Views {
     /// Those of `everybody` and of what they `named`, the ones whose files are
     /// among `files` or mounted, in the namespace `first` or in one of these,
-    /// those that have segments which `spaces` map, and those of the sockets
-    /// `behind` files.
+    /// those that have segments which `spaces` map, and all of the network.
     pub fn of(
         everybody: &Everybody,
         files: &Shared<OpenFile>,
         spaces: &[Arc<Mm>],
         named: &[Target],
-        behind: &Behind,
         first: &MountNs,
     ) -> Result<Self, Errno> {
         let threads = everybody.threads.iter();
@@ -145,16 +141,9 @@ impl Views {
         }
         let first_ipc = found.iter().find(|ipc| ipc.origin.is_initial()).cloned();
         let ipcs = Shared::of(found.into_iter().filter(|ipc| !ipc.origin.is_initial()))?;
-        let of_kept = kept.iter().filter_map(|own| match own {
-            Namespace::Net(own) => Some(&**own),
-            _ => None,
-        });
-        let of_threads = all.list().iter().map(|own| &*own.net);
-        let of_sockets = behind.unix_sockets().iter().map(|socket| socket.net());
-        let mut nets = Vec::new();
-        for own in of_threads.chain(of_kept).chain(of_sockets) {
-            add_net(&mut nets, own)?;
-        }
+        // Also one that only a socket has.
+        let mut nets = net::all()?;
+        nets.retain(|own| !own.is_initial());
         Ok(Self {
             all,
             first_names,
@@ -476,19 +465,6 @@ fn place_of_net(all: &[NetNs], own: &Net) -> Result<usize, usize> {
     all.binary_search_by_key(&own.origin.inode, |net| net.origin.inode)
 }
 
-/// Adds `own`, which somebody holds, to `all`, unless it is there or the
-/// initial one.
-fn add_net(all: &mut Vec<NetNs>, own: &Net) -> Result<(), Errno> {
-    if own.is_initial() {
-        return Ok(());
-    }
-    if let Err(place) = place_of_net(all, own) {
-        make_room(all, 1)?;
-        all.insert(place, own.hold());
-    }
-    Ok(())
-}
-
 /// The namespace whose file this is, or that it shows.
 fn kept_by(file: &OpenFile) -> Option<Namespace> {
     // That of one that `O_PATH` opened is only at its place.
@@ -498,16 +474,11 @@ fn kept_by(file: &OpenFile) -> Option<Namespace> {
     }
 }
 
-/// The namespace whose file is at `path`, or whose processes or interfaces are
-/// there.
+/// The namespace whose file is at `path`, or whose processes are there.
 fn kept_at(path: &Path) -> Option<Namespace> {
     let of_file = nsfs::at(path).cloned();
     of_file.or_else(|| {
         let shown: &dyn Any = &**path.filesystem();
-        if let Some(sys) = shown.downcast_ref::<SysFs>() {
-            let net = sys.net().try_hold()?;
-            return (!net.is_initial()).then_some(Namespace::Net(net));
-        }
         let shown = shown.downcast_ref::<ProcFs>()?.namespace();
         (!shown.is_initial()).then(|| Namespace::Pid(shown.clone()))
     })

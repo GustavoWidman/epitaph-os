@@ -46,14 +46,15 @@ pub struct Record {
     pub views: Vec<View>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
-    /// There if there are any.
-    pub all_interfaces: Option<Interfaces>,
-    /// In the order of their numbers, `lo` first.
+    /// All that are in network namespaces are in the order of these. There is one
+    /// of these for each namespace that has interfaces.
+    pub all_interfaces: Vec<Interfaces>,
+    /// Those of a namespace in the order of their numbers, `lo` first.
     pub interfaces: Vec<Interface>,
     pub tun_devices: Vec<TunDevice>,
     pub addresses: Vec<InterfaceAddress>,
-    /// There if there are interfaces.
-    pub routing: Option<Routing>,
+    /// One for each namespace that has interfaces.
+    pub routing: Vec<Routing>,
     pub nexthops: Vec<Nexthop>,
     pub routes: Vec<Route>,
     pub timed_routes: Vec<TimedRoute>,
@@ -195,11 +196,11 @@ impl Record {
             namespaces: Vec::new(),
             views: Vec::new(),
             network: None,
-            all_interfaces: None,
+            all_interfaces: Vec::new(),
             interfaces: Vec::new(),
             tun_devices: Vec::new(),
             addresses: Vec::new(),
-            routing: None,
+            routing: Vec::new(),
             nexthops: Vec::new(),
             routes: Vec::new(),
             timed_routes: Vec::new(),
@@ -334,11 +335,11 @@ impl Record {
         all(taker, &self.queue_directories)?;
         all(taker, &self.posix_queues)?;
         all(taker, self.network.as_slice())?;
-        all(taker, self.all_interfaces.as_slice())?;
+        all(taker, &self.all_interfaces)?;
         all(taker, &self.interfaces)?;
         all(taker, &self.tun_devices)?;
         all(taker, &self.addresses)?;
-        all(taker, self.routing.as_slice())?;
+        all(taker, &self.routing)?;
         all(taker, &self.nexthops)?;
         all(taker, &self.routes)?;
         all(taker, &self.timed_routes)?;
@@ -757,12 +758,10 @@ impl Parts {
         if bpf_numbers.is_none() && !(self.bpf_maps.is_empty() && self.bpf_programs.is_empty()) {
             return Err(NOT_ONCE.of(BpfNumbers::NAME));
         }
-        let all_interfaces = one(self.all_interfaces)?;
-        let routing = one(self.routing)?;
         let next_numbers = one(self.next_numbers)?;
         check_companions(
             &self.interfaces,
-            (&all_interfaces, &routing),
+            (&self.all_interfaces, &self.routing),
             &self.mounts,
             &next_numbers,
         )?;
@@ -782,8 +781,8 @@ impl Parts {
             namespaces: self.namespaces,
             views: self.views,
             network,
-            all_interfaces,
-            routing,
+            all_interfaces: self.all_interfaces,
+            routing: self.routing,
             interfaces: self.interfaces,
             tun_devices: self.tun_devices,
             addresses: self.addresses,
@@ -900,17 +899,20 @@ fn one<T: Section>(mut sections: Vec<T>) -> Result<Option<T>, Error> {
     }
 }
 
-/// Fails if interfaces or mounts are without what comes once with all of them.
+/// Fails if mounts, or the interfaces of a network namespace, are without what
+/// comes once with all of them.
 fn check_companions(
     interfaces: &[Interface],
-    (shared, routing): (&Option<Interfaces>, &Option<Routing>),
+    (shared, routing): (&[Interfaces], &[Routing]),
     mounts: &[Mount],
     next_numbers: &Option<NextNumbers>,
 ) -> Result<(), Error> {
-    if !interfaces.is_empty() && shared.is_none() {
+    let nets = || interfaces.chunk_by(|one, next| one.net == next.net);
+    let nets = || nets().map(|own| own[0].net);
+    if !shared.iter().map(|own| own.net).eq(nets()) {
         return Err(NOT_ONCE.of(Interfaces::NAME));
     }
-    if !interfaces.is_empty() && routing.is_none() {
+    if !routing.iter().map(|own| own.net).eq(nets()) {
         return Err(NOT_ONCE.of(Routing::NAME));
     }
     match !mounts.is_empty() && next_numbers.is_none() {

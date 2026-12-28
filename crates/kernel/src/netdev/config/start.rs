@@ -10,9 +10,8 @@ use core::sync::atomic::Ordering;
 use super::{Config, Interface, What};
 use crate::namespace::Net;
 
-/// What somebody set up in the first namespace, a line for each thing.
-pub fn changes() -> Vec<String> {
-    let net = &Net::INITIAL;
+/// What somebody set up in `net`, a line for each thing.
+pub fn changes(net: &Net) -> Vec<String> {
     let config = net.config();
     let mut lines = config.changes();
     for link in config.links.iter() {

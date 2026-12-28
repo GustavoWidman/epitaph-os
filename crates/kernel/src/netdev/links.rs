@@ -5,6 +5,7 @@ use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
 use core::{mem, sync::atomic::Ordering};
 
 use abi::Errno;
+use handover::parts::INITIAL;
 use net::wire::ethernet::Mac;
 
 use super::{
@@ -35,7 +36,7 @@ static NEXT: Mutex<()> = Mutex::new(());
 
 /// Takes [`MOVING`]. Who lets it go and takes it again at once finds the one
 /// that waited in [`NEXT`], and gets it after that one.
-fn moving() -> MutexGuard<'static, ()> {
+pub(super) fn moving() -> MutexGuard<'static, ()> {
     let _next = NEXT.lock();
     MOVING.lock()
 }
@@ -143,8 +144,13 @@ pub fn add_ethernet(
     let mtu = mtu.clamp(MIN_MTU, max_mtu);
     let _moving = moving();
     let card = record::card_of(&port).ok();
-    if let Some(left) = card.as_ref().and_then(known::of) {
-        match add_again(&port, &left, mac, mtu) {
+    let left = card.as_ref().and_then(known::of);
+    let (here, elsewhere) = match left {
+        Some(left) if left.net != INITIAL => (None, Some(left)),
+        left => (left, None),
+    };
+    if let Some(left) = here {
+        match add_again(&Net::INITIAL, &port, &left, mac, mtu) {
             Ok(interface) => return interface,
             // Whoever waits for it says that it is missing.
             Err(why) => log!(
@@ -157,17 +163,44 @@ pub fn add_ethernet(
     let wanted = Wanted {
         name: b"eth%d",
         not: &known::names(),
+        index: elsewhere.as_ref().map(|_| free_from_the_end(&Net::INITIAL)),
         mac,
         mtu,
         ..Wanted::default()
     };
     let added = attach(&Net::INITIAL, &port, &wanted, None);
-    added.expect("the first namespace takes interfaces")
+    let added = added.expect("the first namespace takes interfaces");
+    if let Some(left) = elsewhere {
+        known::arrived_elsewhere(left, added.clone());
+    }
+    added
 }
 
-/// Adds the card at `port`, which found it with the address `mac` and with
-/// `mtu`, as the last kernel left it, but down.
+/// The last number that no interface of `net` has. Whoever takes one that is
+/// free gets there last.
+fn free_from_the_end(net: &Net) -> u32 {
+    let config = net.config();
+    let mut all = (1..=i32::MAX as u32).rev();
+    let free = all.find(|&index| config.link(index).is_none());
+    free.expect("there are not that many interfaces")
+}
+
+/// Has `interface`, a card that was found before `net` was there, go to that as
+/// the last kernel left it there, but down.
+pub(super) fn move_again(
+    interface: &Interface,
+    net: &Net,
+    left: &handover::parts::Interface,
+) -> Result<(), Errno> {
+    let _moving = moving();
+    let link = detach(interface, None)?;
+    add_again(net, &interface.port, left, interface.mac, link.mtu).map(drop)
+}
+
+/// Adds the card at `port` to `net`, which found it with the address `mac` and
+/// with `mtu`, as the last kernel left it, but down.
 fn add_again(
+    net: &Net,
     port: &Arc<Port>,
     left: &handover::parts::Interface,
     mac: Mac,
@@ -184,9 +217,9 @@ fn add_again(
         mtu,
         ..Wanted::default()
     };
-    let interface = attach(&Net::INITIAL, port, &wanted, None)?;
+    let interface = attach(net, port, &wanted, None)?;
     let index = interface.index;
-    let changed = Net::INITIAL.change(|draft| draft.take_link_again(index, left));
+    let changed = net.change(|draft| draft.take_link_again(index, left));
     if let Err(why) = changed {
         let _ = detach(&interface, None);
         return Err(why);
@@ -196,17 +229,18 @@ fn add_again(
     Ok(interface)
 }
 
-/// Adds the TUN device of `left`, an interface without a card, as it was under
-/// the last kernel, but down and without queues.
+/// Adds the TUN device of `left`, an interface without a card, to `net` as it
+/// was under the last kernel, but down and without queues.
 pub fn add_tun_again(
+    net: &Net,
     left: &handover::parts::Interface,
     device: &handover::parts::TunDevice,
 ) -> Result<(), Errno> {
     let (port, wanted) = tun::record::arrived(device, left)?;
     let _moving = moving();
-    let index = attach(&Net::INITIAL, &port, &wanted, None)?.index;
+    let index = attach(net, &port, &wanted, None)?.index;
     port.go_on_from(left);
-    Net::INITIAL.change(|draft| draft.take_link_again(index, left))
+    net.change(|draft| draft.take_link_again(index, left))
 }
 
 /// Adds the two ends of a `veth`, each with the namespace it goes to: the

@@ -19,12 +19,12 @@ use core::sync::atomic::Ordering;
 
 use abi::Errno;
 use filter::{
-    conntrack::record as connections,
+    conntrack::record as tracked,
     record::{self, Unfit},
     ruleset::Ruleset,
 };
 use handover::{
-    parts::{PacketFilter, TrackedConnections},
+    parts::{of_net, PacketFilter, TrackedConnections},
     sort_by_key, Bytes, Record,
 };
 
@@ -86,9 +86,8 @@ impl Netfilter {
     }
 }
 
-/// Why the filter of the first namespace cannot go on, if so.
-pub fn in_the_way() -> Option<String> {
-    let net = &Net::INITIAL;
+/// Why the filter of `net` cannot go on, if so.
+pub fn in_the_way(net: &Net) -> Option<String> {
     let filter = &net.netfilter;
     if filter.is_new() {
         return None;
@@ -102,28 +101,28 @@ pub fn in_the_way() -> Option<String> {
     }
 }
 
-/// What a kernel leaves of its filter.
+/// What a kernel leaves of the filter of a namespace.
 #[derive(PartialEq)]
 pub struct Left {
     pub filter: Vec<PacketFilter>,
     pub connections: Vec<TrackedConnections>,
 }
 
-/// The filter of the first namespace, once no program runs and no packet comes.
-pub fn recorded() -> Result<Left, Errno> {
-    let filter = &Net::INITIAL.netfilter;
+/// The filter of `net`, which has this `number`, once no program runs and no
+/// packet comes.
+pub fn recorded(net: &Net, number: u32) -> Result<Left, Errno> {
+    let filter = &net.netfilter;
     // Who rests in the middle of a change does not end it.
     let Some(_writer) = filter.writer.try_lock() else {
         return Err(refused(&"somebody is changing the packet filter"));
     };
     Ok(Left {
-        filter: recorded_rules()?,
-        connections: recorded_connections()?,
+        filter: recorded_rules(net, number)?,
+        connections: recorded_connections(net, number)?,
     })
 }
 
-fn recorded_rules() -> Result<Vec<PacketFilter>, Errno> {
-    let net = &Net::INITIAL;
+fn recorded_rules(net: &Net, number: u32) -> Result<Vec<PacketFilter>, Errno> {
     let filter = &net.netfilter;
     if filter.is_new() {
         return Ok(Vec::new());
@@ -143,6 +142,7 @@ fn recorded_rules() -> Result<Vec<PacketFilter>, Errno> {
     for (at, messages) in pieces.into_iter().enumerate() {
         let is_first = at == 0;
         parts.push(PacketFilter {
+            net: number,
             owners: core::mem::take(&mut owners),
             memory: if is_first { need as u64 } else { 0 },
             messages: Bytes(messages),
@@ -158,14 +158,15 @@ fn recorded_rules() -> Result<Vec<PacketFilter>, Errno> {
 
 /// The connections. How many there are changes until the last packet, so only
 /// here it shows whether there is memory for them.
-fn recorded_connections() -> Result<Vec<TrackedConnections>, Errno> {
-    let filter = &Net::INITIAL.netfilter;
+fn recorded_connections(net: &Net, number: u32) -> Result<Vec<TrackedConnections>, Errno> {
+    let filter = &net.netfilter;
     let from = time::now();
     let mut parts = Vec::new();
     let mut bytes = 0;
     let mut take = |piece: Vec<u8>| {
         bytes += piece.len();
         let part = TrackedConnections {
+            net: number,
             memory: 0,
             connections: Bytes(piece),
         };
@@ -173,7 +174,7 @@ fn recorded_connections() -> Result<Vec<TrackedConnections>, Errno> {
     };
     let mut room = |bytes| Ok(list_of(bytes)?);
     let ruleset = filter.ruleset();
-    let need = connections::write(&filter.space, &ruleset, &mut room, &mut take);
+    let need = tracked::write(&filter.space, &ruleset, &mut room, &mut take);
     let need = need.map_err(errno_of)?;
     let Some(first) = parts.first_mut() else {
         return Ok(parts);
@@ -208,16 +209,16 @@ fn since(from: Instant) -> u128 {
     time::now().saturating_duration_since(from).as_micros()
 }
 
-/// Goes on with the filter and the connections that the last kernel left, before
-/// any packet comes. Without them this one must not go on. They
-/// [rest](super::rest) until the network goes on.
-pub fn go_on(record: &Record) -> Result<(), String> {
-    let net = &Net::INITIAL;
+/// Has `net` go on with the filter and the connections that the one with this
+/// `number` had under the last kernel, before any packet comes. Without them
+/// this kernel must not go on. They [rest](super::rest) until the network goes
+/// on.
+pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), String> {
     let filter = &net.netfilter;
     super::rest(net);
     let _writer = filter.writer();
     let from = time::now();
-    let rules = made_of(&record.packet_filter)?;
+    let rules = made_of(of_net(&record.packet_filter, number), net)?;
     if rules.is_some() {
         log!(
             Info,
@@ -226,12 +227,13 @@ pub fn go_on(record: &Record) -> Result<(), String> {
         );
     }
     let from = time::now();
-    if !record.tracked_connections.is_empty() {
-        let pieces = record.tracked_connections.iter();
+    let connections = of_net(&record.tracked_connections, number);
+    if !connections.is_empty() {
+        let pieces = connections.iter();
         let pieces = pieces.map(|part| &part.connections.0[..]);
         let old = filter.ruleset();
         let ruleset = rules.as_ref().unwrap_or(&old);
-        connections::read(pieces, &filter.space, ruleset).map_err(reason_of)?;
+        tracked::read(pieces, &filter.space, ruleset).map_err(reason_of)?;
         log!(
             Info,
             "Epitaph has {} connections of its packet filter again after {} us",
@@ -241,6 +243,7 @@ pub fn go_on(record: &Record) -> Result<(), String> {
     }
     // What happens until the sockets are there is told to them later.
     let sockets = record.netlink_sockets.iter();
+    let sockets = sockets.filter(|left| left.net == number);
     filter.space.listen(netlink::listening(sockets));
     if let Some(ruleset) = rules {
         filter.publish(net, filter.ruleset(), ruleset);
@@ -253,11 +256,10 @@ pub fn go_on(record: &Record) -> Result<(), String> {
 
 /// The rules in a record, if it has any, and the sets that they ask, which are
 /// the machine's by then.
-fn made_of(left: &[PacketFilter]) -> Result<Option<Ruleset>, String> {
+fn made_of(left: &[PacketFilter], net: &Net) -> Result<Option<Ruleset>, String> {
     let Some(first) = left.first() else {
         return Ok(None);
     };
-    let net = &Net::INITIAL;
     let filter = &net.netfilter;
     let config = net.config();
     let machine = Machine::of(net, &config);

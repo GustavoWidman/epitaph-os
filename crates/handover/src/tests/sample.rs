@@ -53,6 +53,7 @@ fn interface(number: u32, name: &[u8]) -> Interface {
     };
     let number_of = u64::from(number);
     Interface {
+        net: INITIAL,
         number,
         name: bytes(name),
         card: None,
@@ -105,6 +106,7 @@ const PUBLIC: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 
 fn addresses() -> Vec<InterfaceAddress> {
     let address = |interface, host, prefix_len, label| InterfaceAddress {
+        net: INITIAL,
         interface,
         host,
         prefix_len,
@@ -163,6 +165,7 @@ fn hop(gateway: Option<Host>, interface: u32, weight: u16) -> RouteHop {
 
 fn nexthops() -> Vec<Nexthop> {
     let nexthop = |number, way| Nexthop {
+        net: INITIAL,
         number,
         is_v6: false,
         protocol: 4,
@@ -183,6 +186,7 @@ fn nexthops() -> Vec<Nexthop> {
 
 fn route(to: Host, len: u8, way: RouteWay) -> Route {
     Route {
+        net: INITIAL,
         table: 254,
         to: RoutePrefix { host: to, len },
         kind: 1,
@@ -237,6 +241,7 @@ fn routes() -> Vec<Route> {
 
 fn rule() -> RouteRule {
     RouteRule {
+        net: INITIAL,
         priority: 100,
         from: Some(RoutePrefix {
             host: Host::V4([10, 0, 0, 0]),
@@ -281,6 +286,7 @@ fn other_rule() -> RouteRule {
 
 fn neighbors() -> Vec<Neighbor> {
     let neighbor = |host, is| Neighbor {
+        net: INITIAL,
         interface: 3,
         host,
         is,
@@ -1333,6 +1339,7 @@ fn listener() -> TcpSocket {
     };
     TcpSocket {
         number: 1,
+        net: INITIAL,
         file: Nameless {
             inode: 77,
             user: 2,
@@ -2639,16 +2646,20 @@ fn machine_and_program() -> Record {
             key_of_tables: [0x9abc, 0xdef0],
             quiet_since: 6_895_000_000,
         }),
-        all_interfaces: Some(Interfaces {
+        all_interfaces: vec![Interfaces {
+            net: INITIAL,
             last_number: 5,
             all: interface_settings(100),
             new: interface_settings(200),
             secret: Some([0x5a; 16]),
-        }),
+        }],
         interfaces: interfaces(),
         tun_devices: Vec::new(),
         addresses: addresses(),
-        routing: Some(Routing { last_nexthop: 12 }),
+        routing: vec![Routing {
+            net: INITIAL,
+            last_nexthop: 12,
+        }],
         nexthops: nexthops(),
         routes: routes(),
         timed_routes: vec![TimedRoute {
@@ -2956,6 +2967,7 @@ fn with_sockets() -> Record {
     super::tun::add(&mut record);
     super::filters::add(&mut record);
     super::netfilter::add(&mut record);
+    super::nets::add(&mut record);
     record
 }
 

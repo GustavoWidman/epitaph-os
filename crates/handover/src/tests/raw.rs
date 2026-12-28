@@ -19,6 +19,7 @@ const V6: Host = Host::V6([0xfe; 16]);
 fn sockets(options: SocketOptions) -> [RawSocket; 2] {
     let ping = RawSocket {
         number: 1,
+        net: INITIAL,
         file: Nameless {
             inode: 85,
             user: 2,

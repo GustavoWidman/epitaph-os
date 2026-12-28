@@ -205,6 +205,7 @@ fn waiting(socket: u32) -> TcpConnection {
 
 fn closed() -> TcpClosed {
     TcpClosed {
+        net: INITIAL,
         found_at: ends(999),
         is_v6: true,
         at: 6_896_000_000,

@@ -22,6 +22,8 @@ fields! {
     /// A socket of `AF_PACKET`.
     pub struct PacketSocket {
         pub number: u32,
+        /// The number of its network namespace.
+        pub net: u32,
         pub file: Nameless,
         /// The user who made it.
         pub user: u32,
@@ -96,6 +98,8 @@ fields! {
     /// A socket of `AF_NETLINK`.
     pub struct NetlinkSocket {
         pub number: u32,
+        /// The number of its network namespace.
+        pub net: u32,
         pub file: Nameless,
         /// Whether it is of `SOCK_RAW` or of `SOCK_DGRAM`, which do the same.
         pub is_raw: bool,

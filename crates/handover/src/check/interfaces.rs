@@ -1,8 +1,8 @@
 //! Whether each interface is another one, and has settings that there are.
 
-use super::{each, find, rising, Checked};
+use super::{each, find, nets::each_net, rising, Checked};
 use crate::{
-    parts::{Interface, InterfaceSettings, Interfaces},
+    parts::{of_net, Interface, InterfaceSettings, Interfaces},
     Error, Record,
 };
 
@@ -12,11 +12,14 @@ const LOOPBACK: u32 = 1;
 const LONGEST_NAME: usize = 15;
 
 pub fn check(record: &Record) -> Result<(), Error> {
-    let all = &record.interfaces;
-    rising(all, |at| at.number)?;
-    each(all, |interface| check_one(record, interface))?;
-    each(record.all_interfaces.as_slice(), |shared| {
-        check_shared(all, shared)
+    each_net(record, &record.interfaces, |all| {
+        rising(all, |at| at.number)?;
+        each(all, |interface| check_one(record, all, interface))
+    })?;
+    each_net(record, &record.all_interfaces, |own| {
+        each(own, |shared| {
+            check_shared(of_net(&record.interfaces, shared.net), shared)
+        })
     })
 }
 
@@ -28,9 +31,11 @@ fn check_shared(all: &[Interface], shared: &Interfaces) -> Checked {
     check_settings(&shared.new)
 }
 
-fn check_one(record: &Record, interface: &Interface) -> Checked {
-    let (all, number) = (&record.interfaces, interface.number);
-    let of_program = find(&record.tun_devices, |at| at.interface, number);
+/// `all` are those of its namespace.
+fn check_one(record: &Record, all: &[Interface], interface: &Interface) -> Checked {
+    let number = interface.number;
+    let devices = of_net(&record.tun_devices, interface.net);
+    let of_program = find(devices, |at| at.interface, number);
     let is_no_card = number == LOOPBACK || of_program.is_some();
     if interface.card.is_none() != is_no_card {
         return Err("neither lo nor a card nor one of a program");
@@ -39,11 +44,12 @@ fn check_one(record: &Record, interface: &Interface) -> Checked {
         return Err("a name that is too long or empty");
     }
     // There are few.
-    let mut others = all.iter().filter(|other| other.number != interface.number);
-    if others.clone().any(|other| other.name == interface.name) {
+    let mut others = all.iter().filter(|other| other.number != number);
+    if others.any(|other| other.name == interface.name) {
         return Err("two of one name");
     }
-    if interface.card.is_some() && others.any(|other| other.card == interface.card) {
+    let is_there = |other: &&Interface| other.card == interface.card;
+    if interface.card.is_some() && record.interfaces.iter().filter(is_there).count() > 1 {
         return Err("two at one place");
     }
     check_settings(&interface.settings)

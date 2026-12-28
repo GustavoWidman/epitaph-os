@@ -670,16 +670,16 @@ impl Behind {
         let tcp_sockets = Numbered::of(
             sockets,
             |left| left.number,
-            |left| TcpSocket::arrived(left, record),
+            |left| TcpSocket::arrived(left, views.net(left.net)?, record),
         );
         let tcp_sockets = tcp_sockets.and_then(|made| {
-            tcp::record::enter(record, &made.0)?;
+            tcp::record::enter(record, &made.0, |number| views.net(number))?;
             Ok(made)
         });
         let udp_sockets = Numbered::of(
             &record.udp_sockets,
             |left| left.number,
-            |left| UdpSocket::arrived(left, record),
+            |left| UdpSocket::arrived(left, views.net(left.net)?, record),
         );
         let udp_sockets = udp_sockets.and_then(|made| {
             udp::record::enter(record, &made.0)?;
@@ -688,7 +688,7 @@ impl Behind {
         let raw_sockets = Numbered::of(
             &record.raw_sockets,
             |left| left.number,
-            |left| RawSocket::arrived(left, record),
+            |left| RawSocket::arrived(left, views.net(left.net)?, record),
         );
         let raw_sockets = raw_sockets.and_then(|made| {
             icmp::record::enter(record, &made.0)?;
@@ -697,7 +697,7 @@ impl Behind {
         let packet_sockets = Numbered::of(
             &record.packet_sockets,
             |left| left.number,
-            |left| PacketSocket::arrived(left, record),
+            |left| PacketSocket::arrived(left, views.net(left.net)?, record),
         );
         let packet_sockets = packet_sockets.and_then(|made| {
             packet::record::enter(record, &made.0)?;
@@ -708,16 +708,16 @@ impl Behind {
             |left| left.number,
             |left| {
                 let opener = credentials.get(left.opener)?;
-                NetlinkSocket::arrived(left, opener, record, targets)
+                NetlinkSocket::arrived(left, views.net(left.net)?, opener, record, targets)
             },
         );
         let tuns = Numbered::of(
             &record.tun_queues,
             |left| left.number,
-            |left| TunFile::arrived(left, record),
+            |left| TunFile::arrived(left, views.net(left.net)?, record),
         );
         let tuns = tuns.and_then(|made| {
-            tun::record::enter(record, &made.0)?;
+            tun::record::enter(record, &made.0, |number| views.net(number))?;
             Ok(made)
         });
         let epolls = Numbered::of(

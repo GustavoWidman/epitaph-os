@@ -59,6 +59,7 @@ pub fn datagram(len: u32) -> Datagram {
 fn connected(options: SocketOptions) -> UdpSocket {
     UdpSocket {
         number: 1,
+        net: INITIAL,
         file: Nameless {
             inode: 75,
             user: 2,

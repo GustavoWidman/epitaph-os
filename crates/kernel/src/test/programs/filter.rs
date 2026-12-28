@@ -9,6 +9,7 @@ use filter::{
     ruleset::run_batch,
     wire::{Answer, Asker},
 };
+use handover::parts::INITIAL;
 use net::netlink::messages;
 
 use super::network::with_each_refused;
@@ -115,7 +116,10 @@ fn elements(first: u32) -> Vec<u8> {
 /// Only a filter that somebody has looked at since its last change is left, and
 /// a request for memory that is refused leaves nothing behind.
 pub fn a_filter_is_left_as_it_was_seen() -> TestResult {
-    check(in_the_way().is_none(), "a filter in the way of a start")?;
+    check(
+        in_the_way(&Net::INITIAL).is_none(),
+        "a filter in the way of a start",
+    )?;
     let mut messages = vec![message(NEW_TABLE, INET, 0, &[table()]), set()];
     messages.extend((0..ELEMENTS).step_by(AT_ONCE as usize).map(elements));
     change(&messages)?;
@@ -125,7 +129,10 @@ pub fn a_filter_is_left_as_it_was_seen() -> TestResult {
     net.netfilter.space.forget(now(), is_own);
     change(&[message(DEL_TABLE, INET, 0, &[table()])])?;
     result?;
-    check(in_the_way().is_none(), "no rules are in the way of a start")
+    check(
+        in_the_way(&Net::INITIAL).is_none(),
+        "no rules are in the way of a start",
+    )
 }
 
 /// Has the machine know of a connection, as `conntrack -I` does.
@@ -161,9 +168,13 @@ fn connect(number: u32) -> TestResult {
 }
 
 fn look() -> TestResult {
+    let recorded = || recorded(&Net::INITIAL, INITIAL);
     let is_refused = || matches!(recorded(), Err(Errno::EIO));
     check(is_refused(), "a filter is left that nobody has looked at")?;
-    check(in_the_way().is_none(), "a set is in the way of a start")?;
+    check(
+        in_the_way(&Net::INITIAL).is_none(),
+        "a set is in the way of a start",
+    )?;
     let space = &Net::INITIAL.netfilter.space;
     let had = space.count();
     (0..CONNECTIONS).try_for_each(connect)?;

@@ -34,7 +34,7 @@ use crate::{
         memory::{list_of, make_room_behind, push},
         programs::refused,
     },
-    namespace::{Net, NetNs},
+    namespace::NetNs,
     netdev::send_buffer::SendBuffer,
     poll::Head,
     sched::reschedule_if_needed,
@@ -72,9 +72,6 @@ impl RawSockets {
 impl RawSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if !self.net.is_initial() {
-            return Some("is of another network namespace");
-        }
         if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
             return Some("has attributes that a program set");
         }
@@ -82,9 +79,15 @@ impl RawSocket {
         is_lost.then_some("keeps to the BPF programs of a control group that is gone")
     }
 
-    /// Adds the socket to `record`, with its queues. Its place is among
-    /// `places`.
-    pub fn record(&self, number: u32, places: &Places, record: &mut Record) -> Result<(), Errno> {
+    /// Adds the socket to `record`, with its queues. It is in the namespace
+    /// with the number `net`, and its place is among `places`.
+    pub fn record(
+        &self,
+        number: u32,
+        net: u32,
+        places: &Places,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
@@ -99,7 +102,7 @@ impl RawSocket {
         };
         let filter = self.filter().record(&Holder::raw(number), record);
         let left =
-            filter.and_then(|()| self.record_with((number, place), (&inbox, &errors), record));
+            filter.and_then(|()| self.record_with((number, net, place), (&inbox, &errors), record));
         let mut state = self.state.lock();
         (state.inbox, state.errors) = (inbox, errors);
         drop(state);
@@ -108,7 +111,7 @@ impl RawSocket {
 
     fn record_with(
         &self,
-        (number, place): (u32, u32),
+        (number, net, place): (u32, u32, u32),
         (inbox, errors): (&Inbox, &Errors),
         record: &mut Record,
     ) -> Result<(), Errno> {
@@ -117,7 +120,7 @@ impl RawSocket {
             protocol,
             ping,
             ident,
-            // It is the first one.
+            // The caller has its number.
             net: _,
             // The next kernel knows it by its number, and has its programs.
             group,
@@ -154,6 +157,7 @@ impl RawSocket {
         } = &*state;
         let socket = parts::RawSocket {
             number,
+            net,
             file: file(inode),
             is_v6: *family == Family::V6,
             protocol: *protocol,
@@ -179,11 +183,12 @@ impl RawSocket {
         push(&mut record.raw_sockets, socket)
     }
 
-    /// The socket `left`, with its queues out of `record`. Nothing finds it yet,
-    /// which [`enter`] sees to.
-    pub fn arrived(left: &parts::RawSocket, record: &Record) -> Result<Arc<Self>, Why> {
+    /// The socket `left` in `net`, with its queues out of `record`. Nothing
+    /// finds it yet, which [`enter`] sees to.
+    pub fn arrived(left: &parts::RawSocket, net: NetNs, record: &Record) -> Result<Arc<Self>, Why> {
         let parts::RawSocket {
             number,
+            net: _,
             file,
             is_v6,
             protocol,
@@ -218,7 +223,7 @@ impl RawSocket {
             protocol: *protocol,
             ping: *is_ping,
             ident: AtomicU16::new(*ident),
-            net: NetNs::INITIAL,
+            net,
             group: PacketFilters::of_group(*control_group),
             groups: (!groups.is_empty()).then(|| Arc::from(&groups[..])),
             state: IrqSpinLock::new(State {
@@ -249,23 +254,27 @@ type Numbered = [(u32, Arc<RawSocket>)];
 pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
     let mut own = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
     let left = record.raw_sockets.iter();
-    own.extend(left.map(|left| left.place).zip(sockets));
+    let places = left.map(|left| (left.net, left.place));
+    own.extend(places.zip(sockets));
     handover::sort_by_key(&mut own, |(place, _)| *place);
-    let raw = &Net::INITIAL.inet.raw;
-    make_room_behind(&raw.all, own.len()).map_err(|_| Why::NoMemory)?;
-    let mut all = raw.all.lock();
-    all.extend(own.iter().map(|(_, (_, socket))| Arc::downgrade(socket)));
-    raw.open.store(all.len(), Ordering::Relaxed);
-    let taps = own.iter().filter(|(_, (_, socket))| socket.is_tap());
-    raw.taps.fetch_add(taps.count(), Ordering::Relaxed);
+    for own in own.chunk_by(|((one, _), _), ((next, _), _)| one == next) {
+        let (_, (_, first)) = &own[0];
+        let raw = &first.net.inet.raw;
+        make_room_behind(&raw.all, own.len()).map_err(|_| Why::NoMemory)?;
+        let mut all = raw.all.lock();
+        all.extend(own.iter().map(|(_, (_, socket))| Arc::downgrade(socket)));
+        raw.open.store(all.len(), Ordering::Relaxed);
+        let taps = own.iter().filter(|(_, (_, socket))| socket.is_tap());
+        raw.taps.fetch_add(taps.count(), Ordering::Relaxed);
+    }
     Ok(())
 }
 
 /// Has the `sockets` of `record` be in their multicast groups, once the
 /// interfaces are there. Routers hear of it again, which does no harm.
 pub fn go_on(record: &Record, sockets: &Numbered) {
-    let net = &Net::INITIAL;
     for (left, (_, socket)) in record.raw_sockets.iter().zip(sockets) {
+        let net = &socket.net;
         for joined in &left.joined {
             net.inet.groups.join_again(net, socket.inode.ino, joined);
             reschedule_if_needed();

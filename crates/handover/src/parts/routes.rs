@@ -6,8 +6,10 @@ use super::Host;
 use crate::wire::{bits, choices, fields, Bytes};
 
 fields! {
-    /// What belongs to no single route.
+    /// What belongs to no single route of a network namespace.
     pub struct Routing {
+        /// The number of its network namespace.
+        pub net: u32,
         /// The number that the last nexthop got whose request had none.
         pub last_nexthop: u32,
     }
@@ -15,6 +17,8 @@ fields! {
     /// An address of an interface. They follow each other as the interface has
     /// them, which says which one packets are sent from.
     pub struct InterfaceAddress {
+        /// The number of its network namespace.
+        pub net: u32,
         /// The number of the interface.
         pub interface: u32,
         pub host: Host,
@@ -59,6 +63,8 @@ fields! {
 
     /// A route. Those to one prefix follow each other as lookups try them.
     pub struct Route {
+        /// The number of its network namespace.
+        pub net: u32,
         pub table: u32,
         pub to: RoutePrefix,
         /// `RTN_*`.
@@ -94,6 +100,8 @@ fields! {
 
     /// `ip nexthop`.
     pub struct Nexthop {
+        /// The number of its network namespace.
+        pub net: u32,
         pub number: u32,
         pub is_v6: bool,
         /// `RTPROT_*`.
@@ -109,6 +117,8 @@ fields! {
 
     /// `ip rule`. Those of IPv4 come first, each family's in their order.
     pub struct RouteRule {
+        /// The number of its network namespace.
+        pub net: u32,
         pub priority: u32,
         pub from: Option<RoutePrefix>,
         pub to: Option<RoutePrefix>,
@@ -135,6 +145,8 @@ fields! {
     /// What somebody said of another machine on a link. What the kernel found
     /// out itself, the next one asks for again.
     pub struct Neighbor {
+        /// The number of its network namespace.
+        pub net: u32,
         /// The number of the interface.
         pub interface: u32,
         pub host: Host,

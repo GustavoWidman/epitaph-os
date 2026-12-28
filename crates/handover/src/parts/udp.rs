@@ -10,6 +10,8 @@ fields! {
     /// A socket of UDP.
     pub struct UdpSocket {
         pub number: u32,
+        /// The number of its network namespace.
+        pub net: u32,
         pub file: Nameless,
         /// Of IPv6, which may take datagrams of IPv4 too.
         pub is_v6: bool,

@@ -39,9 +39,6 @@ use crate::{
 impl UdpSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if !self.net.is_initial() {
-            return Some("is of another network namespace");
-        }
         if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
             return Some("has attributes that a program set");
         }
@@ -53,11 +50,12 @@ impl UdpSocket {
         is_begun.then_some("has a datagram that waits for the rest of it")
     }
 
-    /// Adds the socket to `record`, with its queues. Its place at its port is
-    /// among `places`.
+    /// Adds the socket to `record`, with its queues. It is in the namespace
+    /// with the number `net`, and its place at its port is among `places`.
     pub fn record(
         &self,
         number: u32,
+        net: u32,
         places: &Places<Self>,
         record: &mut Record,
     ) -> Result<(), Errno> {
@@ -71,8 +69,8 @@ impl UdpSocket {
             (mem::take(&mut state.inbox), mem::take(&mut state.errors))
         };
         let filter = self.filter().record(&parts::Holder::udp(number), record);
-        let left =
-            filter.and_then(|()| self.record_with(number, places, (&inbox, &errors), record));
+        let left = filter
+            .and_then(|()| self.record_with((number, net), places, (&inbox, &errors), record));
         let mut state = self.state.lock();
         (state.inbox, state.errors) = (inbox, errors);
         drop(state);
@@ -81,7 +79,7 @@ impl UdpSocket {
 
     fn record_with(
         &self,
-        number: u32,
+        (number, net): (u32, u32),
         places: &Places<Self>,
         (inbox, errors): (&Inbox, &Errors),
         record: &mut Record,
@@ -91,7 +89,7 @@ impl UdpSocket {
             family,
             // No file is of the socket of a tunnel.
             tunnel: _,
-            // It is the first one.
+            // The caller has its number.
             net: _,
             _hold: _,
             // The next kernel knows it by its number, and has its programs.
@@ -142,6 +140,7 @@ impl UdpSocket {
         } = &*state;
         let socket = parts::UdpSocket {
             number,
+            net,
             file: file(inode),
             is_v6: *family == Family::V6,
             options: options.recorded(),
@@ -199,11 +198,12 @@ impl UdpSocket {
         }))
     }
 
-    /// The socket `left`, with its queues out of `record`. Nothing finds it yet,
-    /// which [`enter`] sees to.
-    pub fn arrived(left: &parts::UdpSocket, record: &Record) -> Result<Arc<Self>, Why> {
+    /// The socket `left` in `net`, with its queues out of `record`. Nothing
+    /// finds it yet, which [`enter`] sees to.
+    pub fn arrived(left: &parts::UdpSocket, net: NetNs, record: &Record) -> Result<Arc<Self>, Why> {
         let parts::UdpSocket {
             number,
+            net: _,
             file,
             is_v6,
             options,
@@ -239,7 +239,6 @@ impl UdpSocket {
         let errors = Errors::arrived(record.sent_by(&holder), *error, path.as_ref())?;
         let filter = Filter::arrived(&holder, record)?;
         let inode = inode_again(file, protocol_name(family))?;
-        let net = NetNs::INITIAL;
         let socket = Arc::new_cyclic(|me| Self {
             groups: (!groups.is_empty()).then(|| Arc::from(&groups[..])),
             ..Self::bare(
@@ -279,7 +278,6 @@ type Numbered = [(u32, Arc<UdpSocket>)];
 /// Puts the `sockets` of `record` at their ports, each at the place that it had
 /// there, as that says who of several gets a datagram.
 pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
-    let ports = &Net::INITIAL.inet.udp;
     let mut own = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
     for (left, (_, socket)) in record.udp_sockets.iter().zip(sockets) {
         let (Some(UdpHold { host, port }), Some(local)) = (&left.hold, &left.local) else {
@@ -292,11 +290,13 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
             remote: left.remote.as_ref().map(address_again),
             socket: Arc::downgrade(socket),
         };
-        own.push((local.port, *place, holder));
+        own.push((local.port, *place, holder, socket));
     }
-    handover::sort_by_key(&mut own, |(port, place, _)| (*port, *place));
-    for (port, _, holder) in own {
-        let added = ports.add_as_before(port, holder);
+    // Those of one namespace need not be together, as each has ports of its
+    // own.
+    handover::sort_by_key(&mut own, |(port, place, ..)| (*port, *place));
+    for (port, _, holder, socket) in own {
+        let added = socket.net.inet.udp.add_as_before(port, holder);
         added.map_err(|_| Why::NoMemory)?;
     }
     Ok(())
@@ -305,8 +305,8 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
 /// Has the `sockets` of `record` be in their multicast groups, once the
 /// interfaces are there. Routers hear of it again, which does no harm.
 pub fn go_on(record: &Record, sockets: &Numbered) {
-    let net = &Net::INITIAL;
     for (left, (_, socket)) in record.udp_sockets.iter().zip(sockets) {
+        let net = &socket.net;
         for joined in &left.joined {
             net.inet.groups.join_again(net, socket.inode.ino, joined);
             reschedule_if_needed();

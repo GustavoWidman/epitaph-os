@@ -29,7 +29,7 @@ use crate::{
         memory::{gather, list_of, push},
         programs::refused,
     },
-    namespace::{Net, NetNs},
+    namespace::NetNs,
     netdev::{send_buffer::SendBuffer, socket::Settings},
     poll::Head,
     sched::reschedule_if_needed,
@@ -41,20 +41,18 @@ use crate::{
 impl PacketSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if !self.net.is_initial() {
-            return Some("is of another network namespace");
-        }
         let has_more = self.inode.socket_xattrs().is_some_and(|all| all.has_more());
         has_more.then_some("has attributes that a program set")
     }
 
-    /// Adds the socket to `record`, with its frames.
-    pub fn record(&self, number: u32, record: &mut Record) -> Result<(), Errno> {
+    /// Adds the socket to `record`, with its frames. It is in the namespace
+    /// with the number `net`.
+    pub fn record(&self, number: u32, net: u32, record: &mut Record) -> Result<(), Errno> {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
         let Self {
-            // It is the first one.
+            // The caller has its number.
             net: _,
             uid,
             raw,
@@ -111,6 +109,7 @@ impl PacketSocket {
         } = &*state;
         let socket = parts::PacketSocket {
             number,
+            net,
             file: file(inode),
             user: *uid,
             is_raw: *raw,
@@ -133,11 +132,16 @@ impl PacketSocket {
         push(&mut record.packet_sockets, socket)
     }
 
-    /// The socket `left`, with its frames out of `record`. No frame gets to it
-    /// yet, which [`enter`] sees to.
-    pub fn arrived(left: &parts::PacketSocket, record: &Record) -> Result<Arc<Self>, Why> {
+    /// The socket `left` in `net`, with its frames out of `record`. No frame
+    /// gets to it yet, which [`enter`] sees to.
+    pub fn arrived(
+        left: &parts::PacketSocket,
+        net: NetNs,
+        record: &Record,
+    ) -> Result<Arc<Self>, Why> {
         let parts::PacketSocket {
             number,
+            net: _,
             file,
             user,
             is_raw,
@@ -163,7 +167,7 @@ impl PacketSocket {
         asked.extend(members.iter().map(Member::arrived));
         let head = Arc::new(Head::new());
         Ok(Arc::new(Self {
-            net: NetNs::INITIAL,
+            net,
             uid: *user,
             raw: *is_raw,
             state: IrqSpinLock::new(State {
@@ -315,11 +319,22 @@ type Numbered = [(u32, Arc<PacketSocket>)];
 /// does so as that comes up, as if it came back after it went down, but nobody
 /// is told of it.
 pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
-    if sockets.is_empty() {
-        return Ok(());
+    let mut all = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
+    all.extend(record.packet_sockets.iter().zip(sockets));
+    handover::sort_by_key(&mut all, |(left, _)| left.net);
+    for own in all.chunk_by(|(one, _), (next, _)| one.net == next.net) {
+        enter_net(record, own)?;
     }
+    Ok(())
+}
+
+/// [`enter`] for the `sockets` of one namespace.
+fn enter_net(
+    record: &Record,
+    sockets: &[(&parts::PacketSocket, &(u32, Arc<PacketSocket>))],
+) -> Result<(), Why> {
     let mut own = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
-    for (left, (_, socket)) in record.packet_sockets.iter().zip(sockets) {
+    for (left, (_, socket)) in sockets {
         let waits = left.interface != 0 && left.protocol != 0;
         own.push(Hook {
             socket: socket.clone(),
@@ -331,7 +346,8 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
         });
     }
     handover::sort_by_key(&mut own, |hook| hook.socket.inode.ino);
-    let hooks = &Net::INITIAL.packets;
+    let (_, (_, first)) = &sockets[0];
+    let hooks = &first.net.packets;
     let more = own.len();
     let add = |hooks: &mut Vec<Hook>| {
         hooks.extend(own);

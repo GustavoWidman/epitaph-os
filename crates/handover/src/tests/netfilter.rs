@@ -31,12 +31,14 @@ pub fn add(record: &mut Record) {
         to: To::NetlinkSocket(number),
     });
     let part = |owners, messages: &[u8]| PacketFilter {
+        net: INITIAL,
         owners,
         memory: 4096,
         messages: Bytes(messages.into()),
     };
     record.packet_filter = vec![part(vec![OWNER], b"rules"), part(vec![], b"more")];
     let part = |connections: &[u8]| TrackedConnections {
+        net: INITIAL,
         memory: 1024,
         connections: Bytes(connections.into()),
     };

@@ -2,7 +2,7 @@
 
 use super::{
     datagrams::{check_groups, check_what_all_have, one_file_each},
-    each, list_of, rising, Checked,
+    each, list_of, nets, rising, Checked,
 };
 use crate::{
     order::sort_by_key,
@@ -43,15 +43,16 @@ fn check_socket(record: &Record, socket: &RawSocket) -> Checked {
     if !socket.is_ping && socket.ident != 0 {
         return Err("a number for echo requests that it does not send");
     }
+    nets::exists(record, socket.net)?;
     check_what_all_have(record, socket.error, socket.control_group)?;
-    check_groups(record, &socket.joined)
+    check_groups(record, socket.net, &socket.joined)
 }
 
-/// Each has a place of its own.
+/// Each has a place of its own in its namespace.
 fn check_places(all: &[RawSocket]) -> Result<(), Error> {
     let wrong = |why: Why| why.of(RawSocket::NAME);
     let mut places = list_of(all.len()).map_err(wrong)?;
-    places.extend(all.iter().map(|socket| socket.place));
+    places.extend(all.iter().map(|socket| (socket.net, socket.place)));
     sort_by_key(&mut places, |place| *place);
     match places.is_sorted_by(|one, next| one < next) {
         true => Ok(()),

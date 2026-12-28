@@ -49,7 +49,7 @@ use crate::{
         swap,
         user::{Backing, Sharing, Vma, VmaName},
     },
-    namespace::{Namespace, Namespaces, LINKS},
+    namespace::{self, Namespace, Namespaces, Net, LINKS},
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
     pidfd::PidFd,
     pipe,
@@ -498,18 +498,40 @@ fn look_at_mounts(mounts: &Arc<MountNs>, seen: &mut Seen, lines: &mut Lines<'_>)
     }
 }
 
-/// The next kernel starts with a network that nobody set up. Others than the
-/// first there are none, as a process or a file would have them.
+/// What somebody set up in the network that the next kernel does not get.
 fn look_at_network(lines: &mut Lines<'_>) {
-    config::start::changes()
-        .iter()
-        .for_each(|line| lines.add(line));
-    look_at_filter(lines);
-    match tcp::record::in_the_way() {
-        Ok(all) => all
+    each_net(lines, |net, lines| {
+        config::start::changes(net)
             .iter()
-            .for_each(|why| lines.add(format_args!("there is a connection {why}"))),
-        Err(_) => lines.add("there are connections that come and go"),
+            .for_each(|line| lines.add(OfNet(net, line)));
+        match tcp::record::in_the_way(net) {
+            Ok(all) => all.iter().for_each(|why| {
+                lines.add(OfNet(net, format_args!("there is a connection {why}")));
+            }),
+            Err(_) => lines.add(OfNet(net, "there are connections that come and go")),
+        }
+    });
+    look_at_filter(lines);
+}
+
+fn each_net(lines: &mut Lines<'_>, look: impl Fn(&Net, &mut Lines<'_>)) {
+    match namespace::net::all() {
+        Ok(all) => all.iter().for_each(|net| look(net, lines)),
+        Err(_) => lines.add("there are more network namespaces than there is memory for"),
+    }
+}
+
+/// A line about something in a network namespace.
+struct OfNet<'a, T>(&'a Net, T);
+
+impl<T: Display> Display for OfNet<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(net, line) = self;
+        line.fmt(f)?;
+        match net.is_initial() {
+            true => Ok(()),
+            false => write!(f, ", in the network namespace {}", net.origin.inode),
+        }
     }
 }
 
@@ -532,9 +554,11 @@ fn look_at_domain(domain: Option<&Domain>, seen: &mut Seen, lines: &mut Lines<'_
 }
 
 fn look_at_filter(lines: &mut Lines<'_>) {
-    if let Some(why) = netfilter::record::in_the_way() {
-        lines.add(why);
-    }
+    each_net(lines, |net, lines| {
+        if let Some(why) = netfilter::record::in_the_way(net) {
+            lines.add(OfNet(net, why));
+        }
+    });
 }
 
 /// The objects of a namespace that the record has no place for, with the first
@@ -650,9 +674,6 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
     }
     if let Some(inotify) = file.ops_as::<Inotify>() {
         return inotify.why_not_left();
-    }
-    if let Some(why) = file.ops_as::<TunFile>().and_then(|tun| tun.why_not_kept()) {
-        return Some(format!("leads to a TUN device {why}"));
     }
     if let Some(why) = file.ops_as::<Queue>().and_then(|own| own.why_not_left()) {
         return Some(format!("leads to {why}"));

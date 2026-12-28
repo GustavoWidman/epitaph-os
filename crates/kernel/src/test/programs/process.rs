@@ -17,9 +17,9 @@ use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, Extent, File, First, Gone, Handler,
-        Handlers, Holder, Kind, Life, Like, Nameless, Names, Namespace, NamespaceFile, News, Phase,
-        Place, Places, Sleeping, TcpLife, Timer, TimerClock, TimerTells, To, Usage, UserNamespace,
-        View, Worker, INITIAL,
+        Handlers, Holder, Interface, Interfaces, Kind, Life, Like, Nameless, Names, Namespace,
+        NamespaceFile, News, Phase, Place, Places, Routing, Sleeping, TcpLife, Timer, TimerClock,
+        TimerTells, To, Usage, UserNamespace, View, Worker, INITIAL,
     },
     Bytes, Record,
 };
@@ -46,7 +46,8 @@ use crate::{
     },
     log,
     mm::{frame, PhysAddr, PAGE_SIZE},
-    namespace::{self, Namespaces, NetNs},
+    namespace::{self, Namespaces, Net, NetNs},
+    netdev::config::record::{recorded, routes::Paths},
     pipe::Pipe,
     process::{
         self,
@@ -723,7 +724,7 @@ pub fn a_process_comes_back() -> TestResult {
         // It would wake the thread before all else is there.
         let is_early = lone.process.alarm().value != Duration::ZERO;
         let (state, _) = procfs::state(&lone.process, Some(&lone.task));
-        entered.set_timers(&record);
+        entered.set_timers(&record, &next.files);
         let result = leaves(&lone, &record, &next.vfs);
         lone.process.set_alarm(Setting::default());
         lone.process.delete_timers();
@@ -1319,7 +1320,7 @@ fn add_family(record: &mut Record) -> TestResult {
             ..other(stopped, stopped, parts::GoesOn::InUserMode)
         },
     ];
-    add_namespaces(record);
+    add_namespaces(record)?;
     (record.x86_registers, record.aarch64_registers) = Default::default();
     for thread in &record.threads.clone() {
         let mut own = registers();
@@ -1332,11 +1333,21 @@ fn add_family(record: &mut Record) -> TestResult {
     Ok(())
 }
 
+/// The number of the network namespace of [`add_namespaces`].
+const NETWORK: u32 = 5;
+
+/// The interfaces of [`NETWORK`]: every network has its `lo`.
+fn loopback() -> Result<(Interfaces, Vec<Interface>), Errno> {
+    let (all, mut interfaces) = recorded(&Net::INITIAL, NETWORK)?;
+    interfaces.retain(|one| one.number == 1);
+    Ok((all, interfaces))
+}
+
 /// Has all be in a user namespace within another one, and the last view have names
 /// that belong to the outer one, and a tree of mounts and objects of System V of
 /// the inner one. Files lead
 /// to some of them, and one to a tree that nobody sees otherwise.
-fn add_namespaces(record: &mut Record) {
+fn add_namespaces(record: &mut Record) -> TestResult {
     let first = record.machine.next_namespace;
     record.machine.next_namespace += 7;
     let extent = Extent {
@@ -1395,6 +1406,9 @@ fn add_namespaces(record: &mut Record) {
             kind,
         });
     record.namespaces = namespaces.collect();
+    let (all, mut interfaces) = loopback().map_err(|_| "no interfaces")?;
+    record.all_interfaces.push(all);
+    record.interfaces.append(&mut interfaces);
     record.views.push(View {
         number: record.views[0].number + 1,
         names: 1,
@@ -1402,7 +1416,7 @@ fn add_namespaces(record: &mut Record) {
         processes: INITIAL,
         groups: INITIAL,
         ipc: 4,
-        net: 5,
+        net: NETWORK,
     });
     ipc::add(record, 4, 20001);
     add_tree(record, 2);
@@ -1414,7 +1428,7 @@ fn add_namespaces(record: &mut Record) {
         (CloneFlags::CLONE_NEWNS, 3),
         (CloneFlags::CLONE_NEWIPC, 4),
         (CloneFlags::CLONE_NEWIPC, INITIAL),
-        (CloneFlags::CLONE_NEWNET, 5),
+        (CloneFlags::CLONE_NEWNET, NETWORK),
         (CloneFlags::CLONE_NEWNET, INITIAL),
     ];
     for (kind, namespace) in files {
@@ -1437,6 +1451,7 @@ fn add_namespaces(record: &mut Record) {
             }),
         });
     }
+    Ok(())
 }
 
 /// Adds the lowest two mounts of the first tree once more, as those of the
@@ -1486,7 +1501,7 @@ pub fn a_family_comes_back() -> TestResult {
             log!(Error, "ktest: {error}");
             "one has no place"
         })?;
-        entered.set_timers(&record);
+        entered.set_timers(&record, &next.files);
         let tasks = entered.threads;
         let found = FAMILY.iter().map(|pid| process::find(*pid));
         let found: Option<Vec<_>> = found.collect();
@@ -1541,9 +1556,26 @@ fn leaves_family(
     };
     let first = again().map_err(|_| "they cannot be kept again")?;
     is_same(&first, record)?;
+    drop(first);
     // That checks whether the parts of the record fit together, too.
+    let again = || {
+        let paths = Paths {
+            routing: Routing {
+                net: NETWORK,
+                last_nexthop: 0,
+            },
+            addresses: Vec::new(),
+            nexthops: Vec::new(),
+            routes: Vec::new(),
+            timed_routes: Vec::new(),
+            rules: Vec::new(),
+            neighbors: Vec::new(),
+        };
+        again()?.with_interfaces(loopback()?, Vec::new(), paths)
+    };
+    let whole = again().map_err(|_| "they have no interfaces")?;
     let mut page = page()?;
-    let programs = Programs::leave(first, &mut page, &room(u64::MAX));
+    let programs = Programs::leave(whole, &mut page, &room(u64::MAX));
     drop(programs.map_err(|_| "leaving them failed")?);
     let before = Before::at_rest()?;
     each_request_fails(&mut page, again, || before.is_back())

@@ -283,16 +283,23 @@ fn finish_boot(left: Option<Box<Record>>) {
 #[cfg(not(feature = "ktest"))]
 #[inline(never)]
 fn expect_what_was_left(record: &Record) {
+    use handover::parts::{of_net, INITIAL};
+
     if let Err(why) = block::known::expect(&record.disk_filesystems) {
         fail(format_args!("cannot go on with the files: {why}"));
     }
-    if let Some(all) = &record.all_interfaces {
-        if let Err(why) = netdev::known::expect(all, &record.interfaces, &record.tun_devices) {
+    // The others are there later.
+    netdev::known::expect(&record.interfaces);
+    let (net, number) = (&namespace::Net::INITIAL, INITIAL);
+    if let Some(all) = of_net(&record.all_interfaces, number).first() {
+        let interfaces = of_net(&record.interfaces, number);
+        let devices = of_net(&record.tun_devices, number);
+        if let Err(why) = netdev::known::take_again(net, all, interfaces, devices) {
             fail(format_args!("cannot go on with the network: {why:?}"));
         }
     }
     // No packet comes before the filter is whole, as no card is there.
-    if let Err(why) = inet::netfilter::record::go_on(record) {
+    if let Err(why) = inet::netfilter::record::go_on(record, net, number) {
         fail(format_args!("cannot go on with the packet filter: {why}"));
     }
 }

@@ -5,9 +5,12 @@ use alloc::vec::Vec;
 use crate::wire::{bits, fields, Bytes};
 
 fields! {
-    /// What all interfaces have together. A kernel that does not find it has
-    /// `lo` as it makes that, and cards that nobody set anything of.
+    /// What all interfaces of a network namespace have together. A kernel that
+    /// does not find that of the initial one has `lo` as it makes that, and
+    /// cards that nobody set anything of.
     pub struct Interfaces {
+        /// The number of its network namespace.
+        pub net: u32,
         /// The number that the last one got.
         pub last_number: u32,
         /// `net.ipv4.conf.all` and `net.ipv6.conf.all`.
@@ -20,6 +23,8 @@ fields! {
 
     /// `lo`, a card, or a [`TunDevice`](super::TunDevice).
     pub struct Interface {
+        /// The number of its network namespace.
+        pub net: u32,
         pub number: u32,
         pub name: Bytes,
         /// None for `lo`, and for one that is in no slot.

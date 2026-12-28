@@ -41,6 +41,7 @@ pub fn add(record: &mut Record) {
     let interfaces = [interface(TAP, b"tap0"), interface(TUN, b"vpn")];
     record.interfaces.extend(interfaces);
     let tap = TunDevice {
+        net: INITIAL,
         interface: TAP,
         address: [2, 0, 0, 7, 8, 9],
         marks: (TunMarks::TAP.with(TunMarks::NO_PI))
@@ -56,6 +57,7 @@ pub fn add(record: &mut Record) {
         has_carrier: true,
     };
     let tun = TunDevice {
+        net: INITIAL,
         interface: TUN,
         address: [0; 6],
         marks: TunMarks::PERSIST,
@@ -71,12 +73,14 @@ pub fn add(record: &mut Record) {
     record.tun_devices = vec![tap, tun];
     let of_tap = |place| {
         Some(TunPlace {
+            net: INITIAL,
             interface: TAP,
             place,
         })
     };
     let queue = |number, device, waiting| TunQueue {
         number,
+        net: INITIAL,
         wanted: 7 * (number - 1),
         device,
         waiting,
@@ -212,11 +216,13 @@ fn a_device_has_no_more_queues_than_it_can() {
             let last = record.files.iter().find(is_tun).unwrap().clone();
             for number in 4..=count + 1 {
                 let place = Some(TunPlace {
+                    net: INITIAL,
                     interface: TAP,
                     place: Some(number as u16 - 3),
                 });
                 record.tun_queues.push(TunQueue {
                     number,
+                    net: INITIAL,
                     wanted: 0,
                     device: place,
                     waiting: 0,
