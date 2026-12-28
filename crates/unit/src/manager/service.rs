@@ -1716,6 +1716,12 @@ impl<F: Files> Manager<F> {
         if let Some(access) = message.notify_access {
             self.service_state_mut(unit).notify_access = Some(access);
         }
+        let state = self.service_state_mut(unit);
+        if message.restart_reset && matches!(state.phase, Phase::Running | Phase::Stop) {
+            let restarts = std::mem::take(&mut state.restarts);
+            let text = format!("Got RESTART_RESET=1, resetting restart counter from {restarts}.");
+            self.log_unit(unit, 5, text);
+        }
         let watched = self.service_state(unit).phase.has_main_program();
         if message.watchdog_trigger && watched {
             self.watchdog_failed(unit);
