@@ -2845,12 +2845,28 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamp_of_zero_says_nothing_of_the_clock() {
+        for value in [1, u32::MAX / 2 + 2, u32::MAX] {
+            let (mut tx, mut rx) = connected(Config::default());
+            assert_eq!(rx.peer_clock.recent(), 0);
+            let mut sent = stream(&mut tx, 2);
+            stamp(&mut sent[0], value);
+            stamp(&mut sent[1], value.wrapping_sub(2));
+            rx.input(Instant(0), &sent[0], &mut Vec::new());
+            assert_eq!((rx.readable(), rx.peer_clock.recent()), (tx.mss(), value));
+            rx.input(Instant(0), &sent[1], &mut Vec::new());
+            assert_eq!(rx.readable(), tx.mss());
+        }
+    }
+
+    #[test]
     fn a_silent_peer_may_have_any_timestamp() {
         let (mut tx, mut rx) = connected(Config::default());
+        rx.peer_clock.set(1, Instant(0));
         let mss = tx.mss();
         let mut sent = stream(&mut tx, 2);
         for sent in &mut sent {
-            stamp(sent, u32::MAX / 2 + 2);
+            stamp(sent, u32::MAX / 2 + 3);
         }
         let hour = Instant(0) + Duration::from_secs(3600);
         rx.input(Instant(0), &sent[0], &mut Vec::new());

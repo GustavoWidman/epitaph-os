@@ -42,9 +42,10 @@ impl PeerClock {
     }
 
     /// How many ticks older than the newest timestamp `value` is. It is newer
-    /// if that is negative.
+    /// if that is negative. Some systems have a timestamp of zero in the SYN and
+    /// that of their clock from then on, so zero says nothing.
     pub fn age(&self, value: u32, now: Instant) -> i32 {
-        if now.since(self.taken_at) >= WRAP {
+        if self.recent == 0 || now.since(self.taken_at) >= WRAP {
             return 0;
         }
         self.recent.wrapping_sub(value) as i32
