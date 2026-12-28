@@ -78,6 +78,8 @@ fields! {
         pub protocol: u8,
         /// `RT_SCOPE_*`.
         pub scope: u8,
+        /// `ICMPV6_ROUTER_PREF_*`, 0 for one of IPv4.
+        pub preference: u8,
         /// `RTAX_*`, each at its number.
         pub metrics: Option<[u32; 18]>,
     }
@@ -157,6 +159,8 @@ fields! {
 impl Route {
     /// `RTN_THROW`, the last of the kinds that there are from 1 on.
     pub const LAST_KIND: u8 = 9;
+    /// Medium, high and low.
+    pub const PREFERENCES: [u8; 3] = [0, 1, 3];
 }
 
 choices! {

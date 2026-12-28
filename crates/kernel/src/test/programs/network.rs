@@ -26,8 +26,8 @@ use net::{
     neighbor::State,
     nexthop::{self, Member, Nexthop, Way},
     route::{
-        protocol, scope, table, Action, Hop, Insert, Interface as Named, Kind as RouteKind, Prefix,
-        Route, Rule,
+        protocol, scope, table, Action, Hop, Insert, Interface as Named, Kind as RouteKind,
+        Preference, Prefix, Route, Rule,
     },
     wire::{
         ethernet::Mac,
@@ -232,6 +232,7 @@ fn route_somewhere(number: u32) -> handover::parts::Route {
         metric: 0,
         protocol: protocol::STATIC,
         scope: scope::UNIVERSE,
+        preference: 0,
         metrics: None,
     }
 }
@@ -289,6 +290,7 @@ fn set_paths(draft: &mut Draft, index: u32) -> Result<(), Errno> {
         hop_limit: 64,
         managed: false,
         other: false,
+        preference: Preference::High,
         lifetime: 1800,
         reachable_time: 0,
         retrans_timer: 0,
@@ -352,6 +354,12 @@ fn set_paths(draft: &mut Draft, index: u32) -> Result<(), Errno> {
             metric,
             ..route(far6(1)?, RouteKind::Unicast)
         });
+    }
+    for (gateway, preference) in [(None, Preference::Low), (Some(v6(1)), Preference::High)] {
+        let mut ranks = route(far6(3)?, RouteKind::Unicast);
+        ranks.gateway = gateway;
+        ranks.set_preference(preference);
+        routes.push(ranks);
     }
     let ends = route(far6(2)?, RouteKind::Unicast);
     routes.push(ends.clone());

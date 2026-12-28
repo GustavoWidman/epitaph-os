@@ -196,6 +196,7 @@ fn route(to: Host, len: u8, way: RouteWay) -> Route {
         metric: 0,
         protocol: 2,
         scope: 0,
+        preference: 0,
         metrics: None,
     }
 }
@@ -206,6 +207,7 @@ fn advertised() -> Route {
     Route {
         metric: 1024,
         protocol: 9,
+        preference: 3,
         ..route(Host::V6([0; 16]), 0, RouteWay::Hops(vec![hop]))
     }
 }
