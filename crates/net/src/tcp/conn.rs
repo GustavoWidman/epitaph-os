@@ -760,6 +760,12 @@ impl Connection {
         self.finish(None)
     }
 
+    /// The program gives up a connection that is being made, which who waits
+    /// for it hears of.
+    pub fn give_up(&mut self) -> Events {
+        self.finish(Some(Error::Reset))
+    }
+
     fn finish(&mut self, error: Option<Error>) -> Events {
         if self.state != State::Closed {
             self.ended = self.state;
