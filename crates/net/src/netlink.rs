@@ -1281,6 +1281,16 @@ impl AttributeWriter<'_> {
         self.0.pad();
     }
 
+    /// One with a value of `length` bytes that lies in `pieces`.
+    pub fn pieces<'a>(&mut self, kind: u16, length: usize, pieces: impl Iterator<Item = &'a [u8]>) {
+        let whole = ATTRIBUTE + length;
+        debug_assert!(whole <= usize::from(u16::MAX), "attribute {kind} is long");
+        self.0.extend((whole as u16).to_ne_bytes());
+        self.0.extend(kind.to_ne_bytes());
+        pieces.for_each(|piece| self.0.extend_from_slice(piece));
+        self.0.pad();
+    }
+
     pub fn u8(&mut self, kind: u16, value: u8) {
         self.bytes(kind, &[value]);
     }

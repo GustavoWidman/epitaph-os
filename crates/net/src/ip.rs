@@ -40,12 +40,25 @@ pub struct Datagram {
 
 /// Parses the IP header of `packet`.
 pub fn parse(packet: Packet) -> Result<Datagram> {
+    parse_with(packet, ipv4::Header::parse)
+}
+
+/// [`parse`] for a packet that a program of this machine changed: whether it
+/// made its header checksum right is for the next one on the way to see.
+pub fn parse_unsummed(packet: Packet) -> Result<Datagram> {
+    parse_with(packet, ipv4::Header::parse_unchecked)
+}
+
+fn parse_with(
+    packet: Packet,
+    parse_v4: fn(&[u8], usize) -> Result<ipv4::Header>,
+) -> Result<Datagram> {
     let front = packet.front();
     let version = front.first().ok_or(Malformed::Truncated)? >> 4;
     let available = packet.len();
     match version {
         4 => {
-            let header = ipv4::Header::parse(front, available)?;
+            let header = parse_v4(front, available)?;
             Ok(Datagram {
                 src: IpAddr::V4(header.src),
                 dst: IpAddr::V4(header.dst),
