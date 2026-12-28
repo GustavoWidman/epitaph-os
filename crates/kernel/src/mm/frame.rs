@@ -2,6 +2,7 @@
 //! every usable frame.
 
 use core::{
+    iter,
     ops::Range,
     ptr,
     sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
@@ -867,6 +868,41 @@ fn entry_of(pfn: usize) -> Option<&'static PageInfo> {
         let runs = &raw const RUNS;
         (&*runs).index(pfn).map(|index| &*PAGES.add(index))
     }
+}
+
+/// What the free lists have.
+pub(super) struct FreeBlocks {
+    pub pages: usize,
+    /// With fewer free pages the machine is short of memory.
+    pub low: usize,
+    /// How many blocks there are of each order, if the machine is short of
+    /// memory. Else there may be too many to count.
+    pub blocks: Option<[usize; MAX_ORDER + 1]>,
+}
+
+/// What the free lists have, or `None` if somebody changes them.
+pub(super) fn free_blocks() -> Option<FreeBlocks> {
+    let lists = FRAMES.try_lock()?;
+    let count = |head| {
+        let next = |pfn: &u32| Some(entry_of(*pfn as usize)?.next.load(Ordering::Relaxed));
+        let blocks = iter::successors(Some(head), next);
+        blocks
+            .take_while(|pfn| *pfn != NO_PFN)
+            .take(lists.free_pages)
+            .count()
+    };
+    Some(FreeBlocks {
+        pages: lists.free_pages,
+        low: lists.low,
+        blocks: (lists.free_pages < lists.low).then(|| lists.heads.map(count)),
+    })
+}
+
+/// Whether the machine is short of memory, or somebody changes the free lists.
+pub(crate) fn may_be_short() -> bool {
+    FRAMES
+        .try_lock()
+        .is_none_or(|lists| lists.free_pages < lists.low)
 }
 
 pub fn stats() -> MemoryStats {

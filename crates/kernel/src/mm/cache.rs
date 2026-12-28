@@ -187,6 +187,11 @@ fn with<R>(f: impl FnOnce(&CpuCaches) -> R) -> Option<R> {
     Some(result)
 }
 
+/// How many frames the CPUs keep, which nobody owns.
+pub(super) fn cached_frames() -> usize {
+    CACHED_FRAMES.load(Ordering::Relaxed)
+}
+
 pub(super) fn count_cached(delta: isize) {
     if delta >= 0 {
         CACHED_FRAMES.fetch_add(delta as usize, Ordering::Relaxed);
