@@ -518,7 +518,8 @@ pub fn leave_robust(mm: &Arc<Mm>, tid: u32, head: u64) {
 }
 
 /// Lets go of the futex at `address` if `tid` holds it. While it was being
-/// `changed`, the thread may have let go of it but woken nobody. One that
+/// `changed`, the thread may have let go of it but woken nobody, or have been
+/// woken for it and not taken it, also after an owner that died. One that
 /// `is_pi` is handed over later.
 fn leave_word(mm: &Arc<Mm>, tid: u32, address: u64, is_pi: bool, changed: bool) {
     if !address.is_multiple_of(4) {
@@ -532,7 +533,7 @@ fn leave_word(mm: &Arc<Mm>, tid: u32, address: u64, is_pi: bool, changed: bool) 
     match word {
         _ if is_pi => {}
         Ok(Ok(word)) if word & FUTEX_WAITERS != 0 => wake_address(mm, address, 1),
-        Ok(Err(0)) if changed => wake_address(mm, address, 1),
+        Ok(Err(word)) if changed && word & FUTEX_TID_MASK == 0 => wake_address(mm, address, 1),
         _ => {}
     }
 }
