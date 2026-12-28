@@ -10,11 +10,11 @@
 
 use alloc::vec::Vec;
 
-use super::{InFlight, State};
+use super::{say_in_use, InFlight, State, STATE_AT, VALID_FS};
 use crate::crc::crc32c;
 use crate::journal::{Block, BlockWrite};
 use crate::superblock::{self, INCOMPAT_RECOVER};
-use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem};
+use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem};
 
 /// A committed transaction on its way to the disk, from
 /// [`Filesystem::prepare_commit`]: [`Commit::write`] writes it, then
@@ -201,7 +201,7 @@ impl<S: BlockDevice> Filesystem<S> {
     /// filesystem in use if it is not. May be done again after a failure.
     fn ready_to_commit(&mut self) -> Result<(), Error> {
         let state = self.state()?;
-        if state.clean && state.journal.is_some() {
+        if state.clean {
             self.mark_in_use()?;
             self.state()?.clean = false;
         }
@@ -387,11 +387,12 @@ impl<S: BlockDevice> Filesystem<S> {
         Ok(())
     }
 
-    /// Sets `needs_recovery` in the superblock on the disk, and nothing
-    /// else, before a transaction enters an empty log: Linux and e2fsck
-    /// throw away a log whose filesystem does not say it needs recovery.
-    /// The transaction carries the flag too.
+    /// Has the superblock on the disk say that the filesystem is in use, and
+    /// changes nothing else there, before a transaction enters an empty log or
+    /// goes to its place: Linux and e2fsck throw away a log whose filesystem
+    /// does not say it needs recovery. The transaction says so too.
     fn mark_in_use(&mut self) -> Result<(), Error> {
+        let has_journal = self.state()?.journal.is_some();
         let shift = self.sb.block_shift;
         let block = superblock::OFFSET >> shift;
         let at = (superblock::OFFSET - (block << shift)) as usize;
@@ -401,15 +402,13 @@ impl<S: BlockDevice> Filesystem<S> {
             None => crate::read_exact(&self.source, block << shift, len)?.to_vec(),
         };
         let sb = &mut bytes[at..at + superblock::LEN];
-        set32(sb, 0x60, le32(sb, 0x60) | INCOMPAT_RECOVER);
+        say_in_use(sb, has_journal);
         if self.sb.csum_seed.is_some() {
             let crc = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
             set32(sb, superblock::CHECKSUM_AT, crc);
         }
         self.source.write_durable(&[(block << shift, &bytes)])?;
-        let sb = self.sb_mut()?;
-        let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
-        set32(sb, 0x60, incompat);
+        say_in_use(self.sb_mut()?, has_journal);
         Ok(())
     }
 
@@ -444,10 +443,15 @@ impl<S: BlockDevice> Filesystem<S> {
     pub fn unmount(&mut self) -> Result<(), Error> {
         self.commit()?;
         self.checkpoint()?;
-        if self.state()?.journal.is_some() {
-            let sb = self.sb_mut()?;
+        let state = self.state()?;
+        let (has_journal, was_whole) = (state.journal.is_some(), state.was_whole);
+        let sb = self.sb_mut()?;
+        if has_journal {
             let incompat = le32(sb, 0x60) & !INCOMPAT_RECOVER;
             set32(sb, 0x60, incompat);
+        } else if was_whole {
+            let state = le16(sb, STATE_AT) | VALID_FS;
+            set16(sb, STATE_AT, state);
         }
         self.finish_transaction()?;
         self.write_in_place()?;

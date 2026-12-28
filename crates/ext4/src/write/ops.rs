@@ -11,6 +11,7 @@ use super::dir::Place;
 use super::extent::Extent;
 use super::search::Request;
 use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
+use super::{ERROR_FS, STATE_AT};
 use crate::data::{FILE_BLOCKS_MAX, LOGICAL_LIMIT};
 use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
@@ -1377,8 +1378,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// `e2fsck` looks at all of it.
     pub(super) fn mark_errors(&mut self) -> Result<(), Error> {
         let sb = self.sb_mut()?;
-        let state = le16(sb, 0x3A) | ERROR_FS;
-        set16(sb, 0x3A, state);
+        let state = le16(sb, STATE_AT) | ERROR_FS;
+        set16(sb, STATE_AT, state);
         Ok(())
     }
 }
@@ -1423,9 +1424,6 @@ impl<S: BlockDevice> Filesystem<S> {
         }
     }
 }
-
-/// The bit of `s_state` for a filesystem that has errors.
-const ERROR_FS: u16 = 2;
 
 /// `orphan_file`: Linux keeps orphans in a file of inode-number slots.
 const COMPAT_ORPHAN_FILE: u32 = 0x1000;
