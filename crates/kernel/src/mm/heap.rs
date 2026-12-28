@@ -17,11 +17,10 @@
 //! allocated until they drop theirs.
 
 use alloc::vec::Vec;
-#[cfg(feature = "ktest")]
-use core::sync::atomic::{AtomicI64, Ordering};
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::{self, null_mut, NonNull},
+    sync::atomic::{AtomicI64, Ordering},
 };
 
 #[cfg(feature = "check-heap")]
@@ -389,9 +388,7 @@ impl Heap {
     }
 }
 
-/// How many pages the slabs of each class have, for tests to say whose memory
-/// is missing.
-#[cfg(feature = "ktest")]
+/// How many pages the slabs of each class have.
 static PAGES: [AtomicI64; SIZE_CLASSES.len()] = [const { AtomicI64::new(0) }; SIZE_CLASSES.len()];
 
 /// How many objects of each class are in use or in the cache of a CPU.
@@ -420,13 +417,16 @@ pub(crate) fn slabs() -> [Slabs; SLAB_SIZES] {
     })
 }
 
+/// The size of the objects of each class, and how many pages its slabs have.
+pub(super) fn slab_pages() -> impl Iterator<Item = (usize, i64)> {
+    let pages = PAGES.iter().map(|pages| pages.load(Ordering::Relaxed));
+    SIZE_CLASSES.into_iter().zip(pages)
+}
+
 /// Counts `pages` more of slabs of `class`, fewer if negative.
 fn count_slab(class: usize, pages: i64) {
     tally::add(Use::Slabs, pages);
-    #[cfg(feature = "ktest")]
     PAGES[class].fetch_add(pages, Ordering::Relaxed);
-    #[cfg(not(feature = "ktest"))]
-    let _ = class;
 }
 
 /// A slab of free objects, linked in order of their addresses. When there is

@@ -12,6 +12,7 @@ mod heap_check;
 pub(crate) mod left;
 pub mod paging;
 pub mod promise;
+mod report;
 mod row;
 mod scattered;
 pub mod stack;
@@ -29,6 +30,7 @@ pub use cache::{drain_if_asked, empty_bytes, CpuCaches};
 pub(crate) use heap::{alloc_at_hand, object_if_left, slabs, Slabs, SLAB_SIZES};
 pub use heap::{bytes_taken, shared_size, zeroes_if_spare};
 use left::Left;
+pub(crate) use report::Report;
 pub use row::{kept_page, Row};
 
 use core::{

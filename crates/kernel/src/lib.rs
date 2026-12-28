@@ -311,6 +311,10 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
     fatal::stop_others();
     {
         let _console = console::hold();
+        // Before the panic, as the calls that led to it follow that at once.
+        if mm::frame::may_be_short() {
+            console::print_unlocked(format_args!("{}\n", mm::Report));
+        }
         console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
         calls::Stop::here().print();
         #[cfg(feature = "ktest")]
