@@ -64,8 +64,9 @@ pub fn programs(
     programs
 }
 
-/// A file that systemd passes over in a directory of programs.
-fn is_hidden_or_backup(name: &str) -> bool {
+/// A file that systemd passes over in a directory of programs, and when it
+/// looks for `DirectoryNotEmpty=`.
+pub fn is_hidden_or_backup(name: &str) -> bool {
     const SUFFIXES: [&str; 18] = [
         "ignore",
         "rpmnew",

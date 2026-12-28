@@ -11,7 +11,7 @@ use unit::specifier::Host;
 use unit::value::{boolean, size};
 use unit::virtualization::is_container;
 
-use super::paths::{is_mount_point, not_empty};
+use super::paths::{has_files, is_mount_point, not_empty};
 use super::programs::is_executable;
 use crate::sys::{self, c_string};
 use crate::users;
@@ -36,7 +36,7 @@ impl Checks<'_> {
             "PathIsSocket" => fs::metadata(path).is_ok_and(|found| found.file_type().is_socket()),
             "PathIsMountPoint" => is_mount_point(argument),
             "PathIsReadWrite" => path.exists() && !is_read_only(argument),
-            "DirectoryNotEmpty" => not_empty(argument),
+            "DirectoryNotEmpty" => has_files(argument),
             "FileNotEmpty" => {
                 fs::metadata(path).is_ok_and(|found| found.is_file() && found.len() > 0)
             }
