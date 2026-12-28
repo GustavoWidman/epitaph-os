@@ -1,7 +1,7 @@
 //! A system for the manager to run, with processes that do what their
 //! command line says.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use unit::config::resources::Resources;
 use unit::config::{Condition, JobMode};
@@ -59,6 +59,8 @@ pub struct World {
     /// The disks that are gone from the machine.
     pub pulled: Vec<Disk>,
     pub device_watches: BTreeMap<UnitId, String>,
+    /// The path units whose paths are watched.
+    path_watches: BTreeSet<UnitId>,
     pub pid_files: BTreeMap<String, Pid>,
     pub bus_names: BTreeMap<UnitId, String>,
     pub mounts: Vec<String>,
@@ -141,6 +143,7 @@ impl World {
             devices: Vec::new(),
             pulled: Vec::new(),
             device_watches: BTreeMap::new(),
+            path_watches: BTreeSet::new(),
             pid_files: BTreeMap::new(),
             bus_names: BTreeMap::new(),
             mounts: Vec::new(),
@@ -388,11 +391,12 @@ impl World {
                 });
             }
             Action::WatchPaths { unit, .. } => {
+                self.path_watches.insert(unit);
                 return Some(Event::PathChanged {
                     unit,
                     holds: self.path_holds,
                     changed: false,
-                })
+                });
             }
             Action::FindDevice { unit, path } => {
                 return Some(Event::Device {
@@ -467,6 +471,7 @@ impl World {
             Action::ForgetDescriptors { name } => self.forgotten.push(name.to_string()),
             Action::UnwatchPaths { unit } => {
                 self.device_watches.remove(&unit);
+                self.path_watches.remove(&unit);
             }
             Action::MakeDirectory { .. } => {}
             Action::Automount { unit, .. } => {
@@ -746,6 +751,11 @@ impl World {
 
     pub fn stop(&mut self, name: &str) {
         self.request(Request::Stop, name, JobMode::Replace);
+    }
+
+    /// Whether the paths of a path unit are watched.
+    pub fn is_watched(&self, name: &str) -> bool {
+        self.path_watches.contains(&self.id(name))
     }
 
     pub fn id(&self, name: &str) -> UnitId {

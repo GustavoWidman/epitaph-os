@@ -722,15 +722,54 @@ fn a_path_starts_its_unit() {
 
     let mut world = World::new(&units);
     world.start("b.path");
+    assert!(world.is_watched("b.path"));
     world.event(event(&world, "b.path", false));
     assert_eq!(world.state("b.service"), "active (running)");
+    // Nobody watches while the unit runs, which may change the path itself.
+    assert!(!world.is_watched("b.path"));
     world.event(event(&world, "b.path", false));
     world.exit("b.service", Exit::SUCCESS);
-    assert_eq!(
-        world.started.len(),
-        2,
-        "it changed again while the unit ran"
-    );
+    assert_eq!(world.state("b.path"), "active (waiting)");
+    assert!(world.is_watched("b.path"));
+    assert_eq!(world.started.len(), 1);
+    world.event(event(&world, "b.path", false));
+    assert_eq!(world.started.len(), 2);
+}
+
+#[test]
+fn a_path_watches_nothing_while_its_unit_runs() {
+    let service = format!("{DAEMON}ExecStopPost=/sleep 5\n");
+    let units = [
+        (
+            "a.path",
+            "[Unit]\nDefaultDependencies=no\n[Path]\nPathChanged=/run/x",
+        ),
+        ("a.service", &*service),
+    ];
+    let mut world = World::new(&units);
+    // Somebody else started the unit before the path.
+    world.start("a.service");
+    world.start("a.path");
+    assert_eq!(world.state("a.path"), "active (running)");
+    assert!(!world.is_watched("a.path"));
+    // Its new files say what to watch once the unit has ended.
+    world.event(Event::DaemonReload);
+    assert!(!world.is_watched("a.path"));
+    // A unit that is about to end has done what it was started for.
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "deactivating (stop-post)");
+    assert_eq!(world.state("a.path"), "active (waiting)");
+    assert!(world.is_watched("a.path"));
+    let unit = world.id("a.path");
+    world.event(Event::PathChanged {
+        unit,
+        holds: false,
+        changed: true,
+    });
+    world.pass(6.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    let starts = world.started.iter().filter(|line| line.contains("/daemon"));
+    assert_eq!(starts.count(), 2);
 }
 
 #[test]

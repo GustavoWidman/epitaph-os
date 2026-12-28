@@ -41,3 +41,28 @@ property watched.service ActiveState inactive
 touch /run/spool/job
 until_ is watched.service active
 systemctl stop watched.path watched.service
+
+# A service may change the path that starts it: nobody watches as long as it runs.
+cat > /run/systemd/system/self.path <<'UNIT'
+[Path]
+PathChanged=/run/self
+UNIT
+cat > /run/systemd/system/self.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo run >> /run/self; echo run >> /run/runs'
+UNIT
+systemctl daemon-reload
+systemctl start self.path || fail "self.path did not start"
+has_run() {
+    [ "$(wc -l < /run/runs)" = "$1" ] && is self.service inactive
+}
+: > /run/runs
+echo change > /run/self
+until_ has_run 1
+sleep 1
+has_run 1 || fail "self.service started itself: $(wc -l < /run/runs) runs"
+property self.path ActiveState active
+echo change > /run/self
+until_ has_run 2
+systemctl stop self.path
