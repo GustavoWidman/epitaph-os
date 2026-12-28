@@ -181,6 +181,8 @@ choices! {
         1 => Vlan(Vlan),
         2 => Macvlan(Macvlan),
         3 => Bridge(Box<Bridge>),
+        /// An end of a `veth`, whose other end is there.
+        4 => Veth(InterfacePlace),
     }
 
     pub enum StationIs {
@@ -217,7 +219,7 @@ impl MadeOf {
         match self {
             Self::Vlan(vlan) => Some(&vlan.lower),
             Self::Macvlan(macvlan) => Some(&macvlan.lower),
-            Self::Nothing | Self::Bridge(_) => None,
+            Self::Nothing | Self::Bridge(_) | Self::Veth(_) => None,
         }
     }
 }

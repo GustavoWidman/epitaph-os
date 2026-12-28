@@ -138,7 +138,7 @@ sections! {
     71 Interfaces "interfaces" version 2,
     65 Interface "interface" version 3 with the bytes of 2,
     90 TunDevice "tun device" version 2,
-    92 MadeInterface "made interface" version 1,
+    92 MadeInterface "made interface" version 2 with the bytes of 1,
     93 BridgePort "port of a bridge" version 1,
     106 BridgeStations "stations of a bridge" version 1,
     66 InterfaceAddress "interface address" version 2,

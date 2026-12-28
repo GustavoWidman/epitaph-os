@@ -1,4 +1,4 @@
-//! Bridges, VLANs, `macvlan` and `dummy` that go on.
+//! Bridges, VLANs, `macvlan`, `veth` and `dummy` that go on.
 
 use alloc::{vec, vec::Vec};
 use core::time::Duration;
@@ -36,9 +36,12 @@ const VLAN: u32 = 7102;
 const MACVLAN: u32 = 7103;
 const BELOW: u32 = 7104;
 const PORT: u32 = 7105;
+/// The ends of a `veth`.
+const ONE: u32 = 7106;
+const OTHER: u32 = 7107;
 /// One that is not there.
-const GONE: u32 = 7106;
-const ALL: [u32; 5] = [BRIDGE, VLAN, MACVLAN, BELOW, PORT];
+const GONE: u32 = 7108;
+const ALL: [u32; 7] = [BRIDGE, VLAN, MACVLAN, BELOW, PORT, ONE, OTHER];
 /// The time of something that is still to come, in seconds from now.
 const LATER: u64 = 1000;
 
@@ -167,6 +170,8 @@ fn add(record: &mut Record, lo: &Left) {
         MadeOf::Macvlan(macvlan),
         MadeOf::Nothing,
         MadeOf::Nothing,
+        MadeOf::Veth(on(OTHER)),
+        MadeOf::Veth(on(ONE)),
     ];
     let made = ALL.into_iter().zip(kinds);
     let made = made.map(|(interface, is)| MadeInterface {
@@ -248,7 +253,7 @@ fn has_forgotten(here: &[BridgeStation]) -> TestResult {
 /// What stands on another one goes with it.
 fn remove_all() -> TestResult {
     let config = Net::INITIAL.config();
-    for number in [BRIDGE, BELOW, PORT] {
+    for number in [BRIDGE, BELOW, PORT, ONE] {
         if let Some(link) = config.link(number) {
             let gone = links::delete(&link.interface, None);
             gone.map_err(|_| "an interface does not go")?;
@@ -279,10 +284,46 @@ fn are_the_same(record: &Record) -> TestResult {
     }
     let config = net.config();
     let masters = ALL.map(|number| config.link(number).map(|link| link.master));
-    let wanted = [0, BRIDGE, 0, 0, BRIDGE].map(Some);
+    let wanted = [0, BRIDGE, 0, 0, BRIDGE, 0, 0].map(Some);
     check(masters == wanted, "ports of another bridge")?;
     let wrong: Vec<_> = same.iter().filter(|(is_same, _)| !is_same).collect();
     wrong.first().map_or(Ok(()), |(_, why)| Err(*why))
+}
+
+/// The ends of a `veth` that had their link do not lose it while only one of
+/// them is up yet.
+pub fn a_veth_keeps_its_link() -> TestResult {
+    let mut record = machine();
+    let (_, interfaces) = record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
+    add(&mut record, interfaces.first().ok_or("no lo")?);
+    let made = made::go_on(&record, &places::Arrived::default());
+    let result = made
+        .map_err(|_| "no such interfaces")
+        .and_then(|()| raise_ends(&record));
+    remove_all()?;
+    result
+}
+
+fn raise_ends(record: &Record) -> TestResult {
+    let net = &Net::INITIAL;
+    let ends = [ONE, OTHER].map(|end| net.config().link(end).map(|link| link.interface.clone()));
+    let [Some(one), Some(other)] = ends else {
+        return Err("no ends");
+    };
+    for end in [&one, &other] {
+        let left = record
+            .interfaces
+            .iter()
+            .find(|left| left.number == end.index);
+        let mut left = left.ok_or("an end is not in the record")?.clone();
+        left.marks = left.marks.with(InterfaceMarks::UP);
+        net.change(|draft| draft.raise_again(&left))
+            .map_err(|_| "an end does not come up")?;
+        check(one.carrier() && other.carrier(), "an end lost its link")?;
+    }
+    net.change(|draft| draft.set_flags(one.index, 0))
+        .map_err(|_| "an end does not go down")?;
+    check(!one.carrier() && !other.carrier(), "an end kept its link")
 }
 
 /// A port that forwarded does so while its card looks for its link, and what

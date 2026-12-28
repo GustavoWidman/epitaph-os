@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 
-use super::sample;
+use super::{nets::OTHER, sample};
 use crate::{parts::*, Bytes, Record};
 
 /// The numbers of the interfaces: a card and one of a program, which `tun`
@@ -18,6 +18,9 @@ const BRIDGE: u32 = 6;
 const VLAN: u32 = 7;
 const MACVLAN: u32 = 8;
 const DUMMY: u32 = 9;
+const VETH: u32 = 10;
+/// Its other end, in another network namespace.
+const PEER: u32 = 2;
 
 /// What is wrong with it.
 type Damage = fn(&mut Record);
@@ -27,6 +30,10 @@ fn on(interface: u32) -> InterfacePlace {
         net: INITIAL,
         interface,
     }
+}
+
+fn end(net: u32, interface: u32) -> InterfacePlace {
+    InterfacePlace { net, interface }
 }
 
 fn vlans() -> PortVlans {
@@ -73,7 +80,8 @@ fn port(number: u16, interface: u32) -> BridgePort {
 }
 
 /// Gives `record` a bridge of a TAP device and a `dummy`, which speaks with
-/// others and knows stations, and a VLAN and a `macvlan` of a card.
+/// others and knows stations, a VLAN and a `macvlan` of a card, and an end of a
+/// `veth`.
 pub fn add(record: &mut Record) {
     let first = record.interfaces[0].clone();
     let card = record.interfaces.iter().find(|at| at.number == CARD);
@@ -83,6 +91,7 @@ pub fn add(record: &mut Record) {
         (VLAN, "lan0.20"),
         (MACVLAN, "service"),
         (DUMMY, "nowhere"),
+        (VETH, "outside"),
     ];
     let interfaces = names.map(|(number, name)| Interface {
         number,
@@ -136,6 +145,7 @@ pub fn add(record: &mut Record) {
         made(VLAN, MadeOf::Vlan(vlan)),
         made(MACVLAN, MadeOf::Macvlan(macvlan)),
         made(DUMMY, MadeOf::Nothing),
+        made(VETH, MadeOf::Veth(end(OTHER, PEER))),
     ];
     record.bridge_ports = vec![port(1, TAP), port(7, DUMMY)];
     let station = |last, port, is| BridgeStation {
@@ -160,6 +170,23 @@ pub fn add(record: &mut Record) {
         ]),
         some(vec![station(3, 0, StationIs::Local)]),
     ];
+}
+
+/// Gives the other network namespace of `record` the other end.
+pub fn add_elsewhere(record: &mut Record) {
+    let own = record.interfaces.last().unwrap().clone();
+    record.interfaces.push(Interface {
+        number: PEER,
+        name: Bytes(b"inside".into()),
+        ..own
+    });
+    let own = record.made_interfaces.last().unwrap().clone();
+    record.made_interfaces.push(MadeInterface {
+        net: OTHER,
+        interface: PEER,
+        is: MadeOf::Veth(on(VETH)),
+        ..own
+    });
 }
 
 fn after(change: impl FnOnce(&mut Record)) -> String {
@@ -283,6 +310,35 @@ fn a_port_is_one_of_a_bridge() {
     ]);
 }
 
+#[test]
+fn both_ends_of_a_veth_are_there() {
+    let alone = "made interface: an end without the other";
+    look(&[
+        (alone, |record| {
+            record.made_interfaces.pop();
+        }),
+        (alone, |record| {
+            record.made_interfaces[4].is = MadeOf::Veth(on(DUMMY))
+        }),
+        (alone, |record| {
+            record.made_interfaces[4].is = MadeOf::Veth(on(VETH))
+        }),
+        (alone, |record| {
+            record.made_interfaces[5].is = MadeOf::Veth(on(DUMMY))
+        }),
+        (alone, |record| {
+            record.made_interfaces[5].is = MadeOf::Nothing
+        }),
+        // Both in one namespace.
+        ("fits", |record| {
+            record.made_interfaces.pop();
+            record.interfaces.pop();
+            record.made_interfaces[3].is = MadeOf::Veth(on(VETH));
+            record.made_interfaces[4].is = MadeOf::Veth(on(DUMMY))
+        }),
+    ]);
+}
+
 /// A `macvlan` in another network namespace, as containers have it.
 #[test]
 fn one_may_stand_on_another_in_another_namespace() {
@@ -329,11 +385,13 @@ fn a_pile_has_an_end() {
                 };
                 record.interfaces.insert(at, own);
                 let lower = on(if number == 0 { CARD } else { interface - 1 });
-                record.made_interfaces.push(MadeInterface {
+                let at = of_net(&record.made_interfaces, INITIAL).len();
+                let own = MadeInterface {
                     interface,
                     is: MadeOf::Macvlan(Macvlan { lower, mode: 1 }),
                     ..record.made_interfaces[3].clone()
-                });
+                };
+                record.made_interfaces.insert(at, own);
             }
         })
     };

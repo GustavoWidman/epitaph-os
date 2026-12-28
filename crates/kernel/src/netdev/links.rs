@@ -546,11 +546,16 @@ pub fn went_on(interface: &Interface, is_up: bool) {
     if let What::Bridge(bridge) = interface.what() {
         bridge.went_on();
     }
+    // The ends of a `veth` have the carrier that they had. They come up one
+    // after the other, before which none may lose it.
     have_noticed(interface, Some(is_up));
     above::follow(&interface.port, None);
 }
 
 fn have_followed(interface: &Interface, turned: Option<bool>) {
+    if turned.is_some() {
+        veth::changed(&interface.port);
+    }
     have_noticed(interface, turned);
     above::follow(&interface.port, turned);
 }
@@ -558,7 +563,6 @@ fn have_followed(interface: &Interface, turned: Option<bool>) {
 /// [`have_followed`] for what is not above `interface`.
 fn have_noticed(interface: &Interface, turned: Option<bool>) {
     if turned.is_some() {
-        veth::changed(&interface.port);
         if let Some(device) = interface.device() {
             device.state_changed()
         }

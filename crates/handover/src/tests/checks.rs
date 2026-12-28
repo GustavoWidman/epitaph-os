@@ -987,7 +987,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.made_interfaces.clear();
             record.bridge_ports.clear();
             record.bridge_stations.clear();
-            record.interfaces.retain(|at| at.number < 4);
+            (record.interfaces).retain(|at| at.number == 1 || at.card.is_some());
             record.frames.clear();
             record.netlink_sockets.clear();
             record.notices.clear();

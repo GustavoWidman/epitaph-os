@@ -85,7 +85,16 @@ fn check_one(record: &Record, one: &MadeInterface) -> Checked {
         MadeOf::Vlan(vlan) if vlan.id > LAST_VLAN + 1 => Err("no such VLAN"),
         MadeOf::Macvlan(macvlan) if !matches!(macvlan.mode, 1 | 2 | 4 | 8) => Err("no such mode"),
         MadeOf::Bridge(bridge) => check_vlans(&bridge.vlans),
+        MadeOf::Veth(other) => check_ends(&record.made_interfaces, at(one), place(other)),
         MadeOf::Nothing | MadeOf::Vlan(_) | MadeOf::Macvlan(_) => Ok(()),
+    }
+}
+
+/// Each end of a `veth` is where the other says.
+fn check_ends(made: &[MadeInterface], one: At, other: At) -> Checked {
+    match find(made, at, other).map(|other| &other.is) {
+        Some(MadeOf::Veth(back)) if place(back) == one && other != one => Ok(()),
+        _ => Err("an end without the other"),
     }
 }
 

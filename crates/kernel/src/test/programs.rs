@@ -204,6 +204,7 @@ pub(super) const TESTS: &[Test] = &[
         "made_interfaces_are_known_again",
         made::made_interfaces_are_known_again,
     ),
+    ("a_veth_keeps_its_link", made::a_veth_keeps_its_link),
     (
         "a_bridge_forgets_a_port_that_is_gone",
         made::a_bridge_forgets_a_port_that_is_gone,
