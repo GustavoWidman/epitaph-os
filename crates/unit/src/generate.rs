@@ -352,6 +352,11 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
                 }
                 continue;
             }
+            "x-systemd.automount" | "x-systemd.growfs" => continue,
+            _ if key.starts_with("x-systemd.") => {
+                problems.push(format!("{option} of {place} has no effect"));
+                continue;
+            }
             // `x-` options are for programs; mount(2) never sees them.
             _ if key.starts_with("x-") || key == "comment" => continue,
             _ => {
@@ -359,15 +364,19 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
                 continue;
             }
         };
-        let Some(other) = Name::parse(value).or_else(|| {
-            let path = normalize_path(value)?;
+        let named = Name::parse(value).or_else(|| {
+            let Some(path) = normalize_path(value) else {
+                return Name::parse(&format!("{value}.mount"));
+            };
             let kind = if path.starts_with("/dev/") || path.starts_with("/sys/") {
                 Kind::Device
             } else {
                 Kind::Mount
             };
             Name::from_path(&path, kind)
-        }) else {
+        });
+        let Some(other) = named else {
+            problems.push(format!("{option} of {place} names no unit"));
             continue;
         };
         unit.push_str(&format!("{dependency}={other}\n"));
