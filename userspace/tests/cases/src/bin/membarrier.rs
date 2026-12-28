@@ -16,7 +16,11 @@ const PRIVATE_EXPEDITED: u64 = 1 << 3;
 const REGISTER_PRIVATE_EXPEDITED: u64 = 1 << 4;
 const PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 5;
 const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 6;
+const PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 7;
+const REGISTER_PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 8;
 const GET_REGISTRATIONS: u64 = 1 << 9;
+/// The flag that says that the third argument is a CPU.
+const FLAG_CPU: u64 = 1;
 
 const ROUNDS: u32 = 20_000;
 
@@ -33,11 +37,19 @@ fn commands() {
         | REGISTER_PRIVATE_EXPEDITED
         | PRIVATE_EXPEDITED_SYNC_CORE
         | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | PRIVATE_EXPEDITED_RSEQ
+        | REGISTER_PRIVATE_EXPEDITED_RSEQ
         | GET_REGISTRATIONS;
     check("the commands it knows", known & wanted, wanted);
     check("two at once", membarrier(3), Err(EINVAL));
-    let flags = call(Sys::membarrier, [GLOBAL, 8, 0]);
-    check("flags", flags, Err(EINVAL));
+    for (command, flags) in [
+        (GLOBAL, 8),
+        (PRIVATE_EXPEDITED, FLAG_CPU),
+        (PRIVATE_EXPEDITED_RSEQ, FLAG_CPU | 2),
+    ] {
+        let flags = call(Sys::membarrier, [command, flags, 0]);
+        check("flags", flags, Err(EINVAL));
+    }
 
     check("at first", membarrier(GET_REGISTRATIONS), Ok(0));
     for (command, register) in [
@@ -46,16 +58,22 @@ fn commands() {
             PRIVATE_EXPEDITED_SYNC_CORE,
             REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
         ),
+        (PRIVATE_EXPEDITED_RSEQ, REGISTER_PRIVATE_EXPEDITED_RSEQ),
     ] {
         check("unregistered", membarrier(command), Err(EPERM));
         check("registering", membarrier(register), Ok(0));
         check("registered", membarrier(command), Ok(0));
     }
+    for cpu in [0, 1 << 20, u64::MAX] {
+        let one = call(Sys::membarrier, [PRIVATE_EXPEDITED_RSEQ, FLAG_CPU, cpu]);
+        check("for one CPU", one, Ok(0));
+    }
     check("for everyone", membarrier(GLOBAL_EXPEDITED), Ok(0));
     check("registering", membarrier(REGISTER_GLOBAL_EXPEDITED), Ok(0));
     let all = REGISTER_GLOBAL_EXPEDITED
         | REGISTER_PRIVATE_EXPEDITED
-        | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+        | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | REGISTER_PRIVATE_EXPEDITED_RSEQ;
     check("at last", membarrier(GET_REGISTRATIONS), Ok(all));
     let child = sys::spawn(|| i32::from(membarrier(GET_REGISTRATIONS) != Ok(all)));
     let status = sys::exit_code(sys::wait(child));

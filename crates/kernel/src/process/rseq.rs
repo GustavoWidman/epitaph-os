@@ -2,7 +2,8 @@
 //! memory, where the kernel keeps the number of the CPU the thread runs on.
 //! The structure also names a section of code, which the thread leaves for an
 //! address of its choice if it loses the CPU or takes a signal on the way
-//! through: what it did there for this CPU alone starts over.
+//! through, or if another thread asks for that with `membarrier(2)`: what it
+//! did there for this CPU alone starts over.
 //!
 //! A switch of threads costs a registered one no more than a note of it.
 //! Memory is written on the way to user mode, if the CPU changed, and the
@@ -20,7 +21,7 @@ use super::{current, signal};
 use crate::{
     arch::{TrapFrame, UserFrame},
     mm::USER_END,
-    percpu, uaccess,
+    percpu, sched, uaccess,
 };
 
 /// Whether a structure of `size` bytes can be at `address`.
@@ -38,7 +39,8 @@ fn check_place(address: u64, size: u32) -> Result<(), Errno> {
 }
 
 /// What a thread registered. The thread itself changes it; the scheduler
-/// notes a switch while the thread does not run.
+/// notes a switch while the thread does not run, and an interrupt on its CPU
+/// that it is to leave its section.
 #[derive(Default)]
 pub struct Registration {
     /// Where the structure is, or 0 without one.
@@ -47,7 +49,8 @@ pub struct Registration {
     signature: AtomicU32,
     /// The CPU that the structure names.
     cpu: AtomicU32,
-    /// The thread lost a CPU since the section of code was last looked at.
+    /// The thread lost a CPU, or was told to leave the section of code, since
+    /// that was last looked at.
     was_switched: AtomicBool,
 }
 
@@ -143,7 +146,7 @@ impl Registration {
         self.cpu.load(Ordering::Relaxed) != cpu
     }
 
-    /// Whether the thread may have lost the CPU in a section of code.
+    /// Whether the thread has to leave the section of code it may be in.
     #[inline]
     pub fn was_switched(&self) -> bool {
         self.was_switched.load(Ordering::Relaxed)
@@ -215,6 +218,17 @@ fn unregistered() -> Rseq {
         cpu_id: NO_CPU,
         ..Rseq::zeroed()
     }
+}
+
+/// Has the thread that runs on this CPU leave the section of code it may be in
+/// when it goes on there, for an interrupt.
+pub(crate) fn interrupt() {
+    sched::with_current(|task| {
+        let registration = task.user().map(|thread| &thread.rseq);
+        if let Some(registration) = registration.filter(|it| it.is_registered()) {
+            registration.was_switched.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Brings the calling thread's structure up to date on its way to user mode,
