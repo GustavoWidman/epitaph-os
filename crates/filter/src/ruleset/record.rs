@@ -83,6 +83,9 @@ fn check<'a>(
     Ok(())
 }
 
+/// What a visit comes to. The first error ends them all.
+type Visited<E> = core::result::Result<(), E>;
+
 impl Ruleset {
     /// What it counts for, but for elements that come and go without a batch.
     pub(crate) fn cost(&self) -> usize {
@@ -115,10 +118,10 @@ impl Ruleset {
 
     /// Visits whatever counts connections, in an order that is the same in the
     /// ruleset that a kernel makes of a record of this one.
-    pub(crate) fn counting(
+    pub(crate) fn counting<E: From<Errno>>(
         &self,
-        visit: &mut dyn FnMut(&Arc<dyn Expression>) -> Recorded,
-    ) -> Recorded {
+        visit: &mut dyn FnMut(&Arc<dyn Expression>) -> Visited<E>,
+    ) -> Visited<E> {
         let mut all = |expressions: &[Arc<dyn Expression>]| {
             let mut counting = expressions.iter().filter(|one| one.counts().is_some());
             counting.try_for_each(&mut *visit)

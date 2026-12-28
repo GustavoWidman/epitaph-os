@@ -38,7 +38,7 @@ use super::{
 use crate::{
     expr::Expression,
     recent::Key,
-    record::{because, Result},
+    record::{because, Result, Unfit},
     ruleset::Ruleset,
 };
 
@@ -226,12 +226,47 @@ impl Put<'_> {
     }
 }
 
+/// What the pieces of a record are made of.
+// Nearly all are connections, and a box would cost each an allocation.
+#[allow(clippy::large_enum_variant)]
+enum Item {
+    Space {
+        secret: Secret,
+        next: u32,
+        count: u32,
+    },
+    Statistics([u32; 8]),
+    Connection(Conn),
+    /// The one at `place` among all that count has the connection `id` for
+    /// `whose`.
+    Counted {
+        place: u32,
+        whose: (Option<Key>, u16),
+        id: u32,
+    },
+}
+
 /// Reads them again. What [`Put`] can't have written is refused.
 struct Take<'a>(&'a [u8]);
 
 type Taken<T> = core::result::Result<T, Errno>;
 
 impl Take<'_> {
+    /// The next item, unless this was the last one of the piece.
+    fn item(&mut self) -> Taken<Option<Item>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let taken = match self.u8()? {
+            item::SPACE => self.space(),
+            item::STATISTICS => self.statistics(),
+            item::CONNECTION => self.conn().map(Item::Connection),
+            item::COUNTED => self.counted(),
+            _ => Err(Errno::EINVAL),
+        };
+        taken.map(Some)
+    }
+
     #[inline]
     fn bytes<const N: usize>(&mut self) -> Taken<[u8; N]> {
         let (bytes, rest) = self.0.split_first_chunk().ok_or(Errno::EINVAL)?;
@@ -361,6 +396,41 @@ impl Take<'_> {
             masquerade: AtomicU32::new(masquerade),
         })
     }
+
+    fn space(&mut self) -> Taken<Item> {
+        Ok(Item::Space {
+            secret: Secret([self.u64()?, self.u64()?]),
+            next: self.u32()?,
+            count: self.u32()?,
+        })
+    }
+
+    fn statistics(&mut self) -> Taken<Item> {
+        let mut numbers = [0; 8];
+        for number in &mut numbers {
+            *number = self.u32()?;
+        }
+        Ok(Item::Statistics(numbers))
+    }
+
+    fn counted(&mut self) -> Taken<Item> {
+        let place = self.u32()?;
+        let (kind, bytes) = (self.u8()?, self.bytes()?);
+        let address = match kind {
+            0 => None,
+            1 | 2 => Some(Key::of_parts(bytes, kind == 2)),
+            _ => return Err(Errno::EINVAL),
+        };
+        Ok(Item::Counted {
+            place,
+            whose: (address, self.u16()?),
+            id: self.u32()?,
+        })
+    }
+}
+
+fn unfit<T>(errno: Errno) -> Result<T> {
+    because(format!("a connection cannot be made: {errno:?}"))
 }
 
 /// Hands whole items on in pieces.
@@ -410,6 +480,12 @@ impl Statistics {
             errors,
             clash,
         ]
+    }
+
+    fn add(&self, more: [u32; 8]) {
+        for (number, more) in self.numbers().into_iter().zip(more) {
+            number.fetch_add(more, Relaxed);
+        }
     }
 }
 
@@ -469,7 +545,7 @@ pub fn write(
     }
     let (mut place, mut counted) = (0, 0);
     let mut some = asked::filled(Counted::NONE, SOME)?;
-    ruleset.counting(&mut |expression| {
+    ruleset.counting::<Unfit>(&mut |expression| {
         counted += write_counted(expression.counts(), place, &mut some, &mut pieces)?;
         place += 1;
         Ok(())
@@ -531,6 +607,34 @@ fn write_counted(
     Ok(all)
 }
 
+/// Fails with the error for which [`read`] would not take `pieces` with this
+/// `ruleset`, or with `ENOMEM` if there is no memory to look. No connection is
+/// made. Whether there is one for each that somebody counts it does not say.
+pub fn check<'p>(
+    pieces: impl IntoIterator<Item = &'p [u8]>,
+    ruleset: &Ruleset,
+) -> core::result::Result<(), Errno> {
+    let mut counting = 0;
+    ruleset.counting(&mut |_| {
+        counting += 1;
+        Ok(())
+    })?;
+    let mut has_space = false;
+    for piece in pieces {
+        let mut from = Take(piece);
+        while let Some(item) = from.item()? {
+            match item {
+                Item::Space { .. } if has_space => return Err(Errno::EEXIST),
+                Item::Connection(_) if !has_space => return Err(Errno::EINVAL),
+                Item::Counted { place, .. } if place >= counting => return Err(Errno::ENOENT),
+                Item::Space { .. } => has_space = true,
+                Item::Statistics(_) | Item::Connection(_) | Item::Counted { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Has `space`, where there are none, go on with the connections in `pieces`, and
 /// what counts them in the `ruleset` of the same record.
 pub fn read<'p>(
@@ -542,22 +646,28 @@ pub fn read<'p>(
     let mut statistics = space.statistics.iter().cycle();
     for piece in pieces {
         let mut from = Take(piece);
-        while !from.0.is_empty() {
-            let taken = match from.u8() {
-                Ok(item::SPACE) => read_space(&mut from, space),
-                Ok(item::STATISTICS) => read_statistics(&mut from, statistics.next()),
-                Ok(item::CONNECTION) => from
-                    .conn()
-                    .and_then(|conn| space.put_again(&Arc::new(conn))),
-                Ok(item::COUNTED) => {
+        while let Some(item) = from.item().or_else(unfit)? {
+            let made = match item {
+                Item::Space {
+                    secret,
+                    next,
+                    count,
+                } => space.begin_again(secret, next, count),
+                // Adds up what several CPUs counted if there are fewer of them.
+                Item::Statistics(numbers) => statistics
+                    .next()
+                    .map(|own| own.add(numbers))
+                    .ok_or(Errno::EINVAL),
+                Item::Connection(conn) => space.put_again(&Arc::new(conn)),
+                Item::Counted { place, whose, id } => {
                     if counting.is_none() {
                         counting = Some(Counting::of(space, ruleset)?);
                     }
-                    counting.as_ref().map_or(Ok(()), |all| all.take(&mut from))
+                    let all = counting.as_ref();
+                    all.map_or(Ok(()), |all| all.count(place, whose, id))
                 }
-                _ => Err(Errno::EINVAL),
             };
-            taken.or_else(|errno| because(format!("a connection cannot be made: {errno:?}")))?;
+            made.or_else(unfit)?;
         }
     }
     Ok(())
@@ -572,7 +682,7 @@ struct Counting {
 impl Counting {
     fn of(space: &Space, ruleset: &Ruleset) -> Result<Counting> {
         let mut expressions = Vec::new();
-        ruleset.counting(&mut |expression| {
+        ruleset.counting::<Unfit>(&mut |expression| {
             expressions.push(expression.clone());
             Ok(())
         })?;
@@ -584,41 +694,24 @@ impl Counting {
         Ok(Counting { expressions, conns })
     }
 
-    fn take(&self, from: &mut Take) -> Taken<()> {
-        let place = from.u32()? as usize;
-        let expression = self.expressions.get(place).ok_or(Errno::ENOENT)?;
-        let (kind, bytes) = (from.u8()?, from.bytes()?);
-        let address = match kind {
-            0 => None,
-            1 | 2 => Some(Key::of_parts(bytes, kind == 2)),
-            _ => return Err(Errno::EINVAL),
-        };
-        let whose = (address, from.u16()?);
-        let conn = self.conns.get(&from.u32()?).ok_or(Errno::ENOENT)?;
+    fn count(&self, place: u32, whose: (Option<Key>, u16), id: u32) -> Taken<()> {
+        let expression = self.expressions.get(place as usize).ok_or(Errno::ENOENT)?;
+        let conn = self.conns.get(&id).ok_or(Errno::ENOENT)?;
         let counts = expression.counts().ok_or(Errno::EINVAL)?;
         counts.count_again(whose, conn.clone());
         Ok(())
     }
 }
 
-fn read_space(from: &mut Take, space: &Space) -> Taken<()> {
-    if space.table.get().is_some() {
-        return Err(Errno::EEXIST);
+impl Space {
+    /// Makes the table that another kernel had, with as many places.
+    fn begin_again(&self, secret: Secret, next: u32, count: u32) -> Taken<()> {
+        if self.table.get().is_some() {
+            return Err(Errno::EEXIST);
+        }
+        // No number that somebody spoiled takes all memory.
+        self.make((count as usize).min(MOST_AT_ONCE), || secret);
+        self.next.store(next, Relaxed);
+        Ok(())
     }
-    let secret = Secret([from.u64()?, from.u64()?]);
-    let next = from.u32()?;
-    // No number that somebody spoiled takes all memory.
-    let count = (from.u32()? as usize).min(MOST_AT_ONCE);
-    space.make(count, || secret);
-    space.next.store(next, Relaxed);
-    Ok(())
-}
-
-/// Adds up what several CPUs counted if there are fewer of them.
-fn read_statistics(from: &mut Take, own: Option<&Statistics>) -> Taken<()> {
-    let own = own.ok_or(Errno::EINVAL)?;
-    for number in own.numbers() {
-        number.fetch_add(from.u32()?, Relaxed);
-    }
-    Ok(())
 }

@@ -490,12 +490,13 @@ fn who_counts_connections_goes_on_counting() {
     }
 }
 
-/// All programs rest while the last kernel writes its connections, and no
-/// memory for that is no reason to stop.
+/// All programs rest while the last kernel writes its connections and looks at
+/// what it has written, and no memory for that is no reason to stop.
 #[test]
 fn no_memory_leaves_connections_alone() {
     for (what, world) in counting() {
         assert!(asks(&world, client(0).0, 1), "{what}");
+        let pieces = world.record_connections();
         let written = scarce::each_request_fails(
             || {
                 let room = &mut |bytes| Ok(asked::room(bytes)?);
@@ -504,6 +505,12 @@ fn no_memory_leaves_connections_alone() {
             |result| *result == Err(Unfit::Errno(Errno::ENOMEM)),
         );
         assert!(written > 0, "{what}: {written}");
+        let checked = scarce::each_request_fails(
+            || connections::check(pieces.iter().map(Vec::as_slice), &world.ruleset),
+            |result| *result == Err(Errno::ENOMEM),
+        );
+        let has_set = what == "the elements of a set";
+        assert_eq!(checked > 0, has_set, "{what}: {checked}");
     }
 }
 
@@ -541,6 +548,10 @@ fn spoiled_records() {
     let resume = |world: &mut World, piece: &[u8]| {
         let space = Space::default();
         let result = connections::read([piece], &space, &world.ruleset);
+        let check = connections::check([piece], &world.ruleset);
+        let check = check
+            .map_err(|errno| Unfit::Because(format!("a connection cannot be made: {errno:?}")));
+        assert_eq!(check, result, "the kernel that leaves them sees it as well");
         world.space = space;
         result
     };
