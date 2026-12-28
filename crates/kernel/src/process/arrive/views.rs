@@ -50,9 +50,10 @@ impl Views {
                 processes,
                 groups,
                 ipc,
+                net,
             } = left;
             let mut view = (*first).clone();
-            for number in [names, mounts, processes, groups, ipc] {
+            for number in [names, mounts, processes, groups, ipc, net] {
                 if *number == INITIAL {
                     continue;
                 }
@@ -62,6 +63,7 @@ impl Views {
                     Namespace::Pid(pids) => view.pids = pids,
                     Namespace::Cgroup(groups) => view.cgroup = groups,
                     Namespace::Ipc(ipc) => view.ipc = ipc,
+                    Namespace::Net(net) => view.net = net,
                     _ => return Err(Why::Value("a namespace that no thread has")),
                 }
             }

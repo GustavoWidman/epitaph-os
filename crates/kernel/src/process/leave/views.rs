@@ -427,8 +427,8 @@ impl Views {
                 pids,
                 cgroup,
                 ipc,
+                net,
                 // The survey found that they are the first ones.
-                net: _,
                 time: _,
                 time_for_children: _,
             } = &**own;
@@ -439,6 +439,7 @@ impl Views {
                 processes: self.number_of_pids(pids)?,
                 groups: self.number_of_groups(cgroup)?,
                 ipc: self.number_of_ipc(ipc)?,
+                net: self.number_of_net(net)?,
             };
             push(&mut views, view)?;
         }
