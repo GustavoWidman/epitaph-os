@@ -32,7 +32,7 @@ const GROWTH: u64 = 16;
 
 impl<S: BlockSource> Filesystem<S> {
     /// An inode to change: in use, links or not.
-    fn load(&self, ino: u32) -> Result<Inode, Error> {
+    pub(super) fn load(&self, ino: u32) -> Result<Inode, Error> {
         self.read_inode(ino, true)
     }
 
@@ -194,15 +194,24 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Frees an inode that nothing names, and its blocks. When it fails the
-    /// inode keeps those not freed yet.
+    /// inode keeps those not freed yet, and also when the transaction has no
+    /// room for more: then it is on the orphan list and unfinished.
     fn erase_inode(&mut self, inode: &mut Inode, now: Time) -> Result<(), Error> {
         let is_dir = inode.file_type() == FileType::Directory;
         self.ready_inode(inode.ino)?;
         self.ready_to_free_inode(inode.ino, is_dir)?;
-        if let Err(err) = self.free_contents(inode) {
-            self.write_inode(inode)?;
-            return Err(err);
+        match self.free_contents(inode) {
+            Ok(false) => {}
+            Ok(true) => {
+                inode.size = 0;
+                return self.write_inode(inode);
+            }
+            Err(err) => {
+                self.write_inode(inode)?;
+                return Err(err);
+            }
         }
+        self.state()?.unfinished.remove(&inode.ino);
         inode.links = 0;
         inode.dtime = now.sec as u32;
         inode.size = 0;
@@ -303,7 +312,9 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Exists);
         }
         self.ready_inode(dir)?;
-        if inode.links == 0 {
+        // A file that is being cut stays on the list until that is over.
+        let leaves_list = inode.links == 0 && !self.is_unfinished(ino);
+        if leaves_list {
             self.ready_to_unorphan(&inode)?;
         }
         let kind = self.dirent_type(inode.file_type());
@@ -311,7 +322,7 @@ impl<S: BlockSource> Filesystem<S> {
         parent.mtime = now;
         parent.ctime = now;
         self.write_inode(&parent)?;
-        if inode.links == 0 {
+        if leaves_list {
             self.unorphan(&inode)?;
             inode.dtime = 0;
         }
@@ -1251,7 +1262,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Takes a freshly loaded inode off the orphan list if it is on it.
-    fn unorphan(&mut self, inode: &Inode) -> Result<(), Error> {
+    pub(super) fn unorphan(&mut self, inode: &Inode) -> Result<(), Error> {
         let Some(previous) = self.ready_to_unorphan(inode)? else {
             return Ok(());
         };
@@ -1277,7 +1288,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// Frees inode `ino`, which has no links: its blocks, its attribute
     /// block and the inode itself, and takes it off the orphan list. One
     /// that cannot be read right now stays on the list, or goes there, for
-    /// the next mount to free.
+    /// the next mount to free; so does one with more blocks than fit into the
+    /// transaction, see [`Filesystem::is_unfinished`].
     pub fn release(&mut self, ino: u32, now: Time) -> Result<(), Error> {
         self.state()?;
         self.stamp(now)?;
@@ -1292,19 +1304,26 @@ impl<S: BlockSource> Filesystem<S> {
                 self.orphan(ino)?;
                 Err(err)
             }
+            Ok(()) if self.is_unfinished(ino) => Ok(()),
             erased => {
+                // One that went on the list only now failed there.
+                let listed = match self.state()?.unfinished.remove(&ino) {
+                    true => self.load(ino)?,
+                    false => listed,
+                };
                 self.unorphan(&listed)?;
                 erased
             }
         }
     }
 
-    fn free_contents(&mut self, inode: &mut Inode) -> Result<(), Error> {
-        if self.has_data_blocks(inode) {
-            self.remove_extents(inode, 0, LOGICAL_LIMIT)?;
+    /// Frees the blocks of `inode`. Whether some are left for the next step.
+    fn free_contents(&mut self, inode: &mut Inode) -> Result<bool, Error> {
+        if self.has_data_blocks(inode) && self.cut_tail(inode, 0)? {
+            return Ok(true);
         }
         self.release_xattr_block(inode)?;
-        Ok(())
+        Ok(false)
     }
 
     /// Indexes the list on disk up to its end, or to an inode that cannot be
@@ -1397,11 +1416,9 @@ impl<S: BlockDevice> Filesystem<S> {
                 break;
             }
             let inode = self.load(ino)?;
-            let freed = if inode.links == 0 {
-                self.release(ino, now)
-            } else {
-                self.unorphan(&inode)?;
-                self.cut_to_size(ino)
+            let freed = match inode.links {
+                0 => self.release(ino, now),
+                _ => self.cut_to_size(ino),
             };
             if self.state()?.orphans.head == ino {
                 freed?;
@@ -1424,17 +1441,26 @@ impl<S: BlockDevice> Filesystem<S> {
     }
 
     /// Frees the blocks of inode `ino` past its size, which a truncate that
-    /// a crash cut short left.
+    /// a crash cut short left, and takes it off the orphan list unless that
+    /// needs another step.
     fn cut_to_size(&mut self, ino: u32) -> Result<(), Error> {
         let mut inode = self.load_to_change(ino)?;
-        let size = inode.size;
-        let cut = self.truncate_inode(&mut inode, 0, size);
+        let end = inode.size.div_ceil(u64::from(self.sb.block_size));
+        let cut = match self.has_data_blocks(&inode) {
+            true => self.cut_tail(&mut inode, end),
+            false => Ok(false),
+        };
+        if cut == Ok(true) {
+            return self.write_inode(&inode);
+        }
         if cut.is_err() {
             inode = self.load(ino)?;
         }
+        self.state()?.unfinished.remove(&ino);
+        self.unorphan(&inode)?;
         inode.dtime = 0;
         self.write_inode(&inode)?;
-        cut
+        cut.map(drop)
     }
 
     fn commit_if_full(&mut self) -> Result<(), Error> {

@@ -932,7 +932,7 @@ const CAIRN_TESTS: [&str; 78] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 62] = [
+const NOT_ON_CAIRN: [(&str, &str); 63] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -968,6 +968,7 @@ const NOT_ON_CAIRN: [(&str, &str); 62] = [
     ),
     ("host_console", "a console that only the disk boot has"),
     ("kept_blocks", "the blocks that ext4 keeps for root"),
+    ("large_files.sh", "the journal of ext4"),
     ("largest_file", "the largest file of ext4"),
     (
         "loop_errors.sh",

@@ -33,11 +33,12 @@ mod names;
 mod ops;
 mod rest;
 mod search;
+mod steps;
 mod trim;
 mod xattr;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 
 use crate::crc::crc32c;
@@ -212,6 +213,8 @@ pub(crate) struct State {
     pub(crate) dirty_groups: BTreeMap<u32, Group>,
     journal: Option<Journal>,
     orphans: Orphans,
+    /// See [`Filesystem::is_unfinished`].
+    unfinished: BTreeSet<u32>,
     above: dir::Above,
     /// The generation the next inode gets.
     generation: u32,
@@ -494,8 +497,9 @@ impl<S: BlockDevice> Filesystem<S> {
         fs.begin(now)?;
         fs.write_in_place()?;
         fs.clear_journal_error()?;
-        fs.release_orphans()?;
+        // What the file names may move on to the list.
         fs.release_orphan_file()?;
+        fs.release_orphans()?;
         fs.commit()?;
         Ok(fs)
     }
@@ -606,6 +610,7 @@ impl<S: BlockDevice> Filesystem<S> {
             dirty_groups: BTreeMap::new(),
             journal,
             orphans,
+            unfinished: BTreeSet::new(),
             above: dir::Above::new(),
             generation: (now.sec as u32) ^ now.nsec.rotate_left(16),
             now,

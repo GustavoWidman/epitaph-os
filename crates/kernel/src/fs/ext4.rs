@@ -128,6 +128,9 @@ const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
 /// inode to let go of it: the kernel holds one for a moment while it writes
 /// files back or reclaims memory, a program for as long as it likes.
 const ORPHAN_WAIT: Duration = Duration::from_secs(1);
+/// How long somebody who has more to do with the journal lets others who wait
+/// for it go first.
+const GIVE_WAY: Duration = Duration::from_millis(1);
 /// The most blocks adding a name or a small file takes: the new inode's, one
 /// for the access control lists it gets from the directory, and the
 /// directory's as it grows or turns into an indexed one.
@@ -613,7 +616,7 @@ struct Shared {
 
 /// `committing`, held.
 struct Turn<'a> {
-    /// Some until it is dropped.
+    /// Some until it is dropped, but while others have their turn.
     one: Option<MutexGuard<'a, ()>>,
     room: &'a sched::WaitQueue,
 }
@@ -927,8 +930,7 @@ impl Shared {
             return Ok(false);
         }
         self.with_memory(without, || {
-            let _one = self.turn_to_commit();
-            self.commit_in_turn(sequence)
+            self.commit_in_turn(&mut self.turn_to_commit(), sequence)
         })
     }
 
@@ -956,21 +958,32 @@ impl Shared {
         })
     }
 
-    /// [`Shared::commit_through`] for a caller that holds `committing`.
-    fn commit_in_turn(&self, sequence: Option<u32>) -> Result<bool, Errno> {
-        self.is_up()?;
-        if sequence.is_some_and(|sequence| self.fs.has_committed(sequence)) {
-            return Ok(false);
-        }
-        if self.freezing.is_frozen() || !self.fs.read().writable() {
-            return Ok(false);
-        }
+    /// [`Shared::commit_through`] for a caller that has its turn. Between two
+    /// commits others who wait for theirs have it.
+    fn commit_in_turn<'a>(
+        &'a self,
+        turn: &mut Turn<'a>,
+        sequence: Option<u32>,
+    ) -> Result<bool, Errno> {
         let mut committed = false;
         loop {
+            self.is_up()?;
+            if sequence.is_some_and(|sequence| self.fs.has_committed(sequence)) {
+                return Ok(committed);
+            }
+            if self.freezing.is_frozen() || !self.fs.read().writable() {
+                return Ok(committed);
+            }
             let more = !self.read_only.load(Ordering::Relaxed) && self.reap();
             committed |= self.commit_running()?;
             if !more || sequence.is_some() {
                 return Ok(committed);
+            }
+            if self.commits_waiting.load(Ordering::Relaxed) != 0 {
+                turn.one = None;
+                self.room.wake_all();
+                sched::sleep(GIVE_WAY);
+                turn.one = Some(self.committing.lock());
             }
         }
     }
@@ -1076,7 +1089,7 @@ impl Shared {
             return Err(Errno::EAGAIN);
         }
         pause::come_to(pause::Point::NoRoom);
-        let _one = self.turn_to_commit();
+        let mut turn = self.turn_to_commit();
         let claim = Claim(self);
         claim.raise(lacks);
         for commits in 0.. {
@@ -1092,7 +1105,7 @@ impl Shared {
             if lacks != 0 && is_killed() {
                 return Err(Errno::EINTR);
             }
-            self.commit_in_turn(None)?;
+            self.commit_in_turn(&mut turn, None)?;
         }
         Err(Errno::ENOSPC)
     }
@@ -1200,8 +1213,8 @@ impl Shared {
         self.writable()?;
         change(&mut self.fs.write()).map_err(report)?;
         self.with_memory(Without::Waits, || {
-            let _one = turn.take().unwrap_or_else(|| self.turn_to_commit());
-            self.commit_in_turn(None)?;
+            let mut turn = turn.take().unwrap_or_else(|| self.turn_to_commit());
+            self.commit_in_turn(&mut turn, None)?;
             self.checkpoint()
         })
     }
@@ -1422,17 +1435,17 @@ impl Shared {
             false => Some(None),
         });
         self.commits_waiting.fetch_sub(1, Ordering::Relaxed);
-        if turn.is_some() && !self.read_only.load(Ordering::Relaxed) {
+        if let Some(mut turn) = turn.filter(|_| !self.read_only.load(Ordering::Relaxed)) {
             // An error is for the next change and the next `fsync` to tell.
-            let _ = self.commit_in_turn(None);
+            let _ = self.commit_in_turn(&mut turn, None);
         }
     }
 
     /// Commits for [`Shared::after_change`], unless that has been done.
     fn commit_filling(&self) -> Result<(), Errno> {
-        let _one = self.turn_to_commit();
+        let mut turn = self.turn_to_commit();
         match self.fs.filling() {
-            true => self.commit_in_turn(None).map(drop),
+            true => self.commit_in_turn(&mut turn, None).map(drop),
             false => Ok(()),
         }
     }
@@ -1569,9 +1582,9 @@ impl Shared {
         self.wait_for_removed()?;
         let helps = || lacks() && self.any_doomed();
         if helps() {
-            let _one = self.turn_to_commit();
+            let mut turn = self.turn_to_commit();
             if helps() {
-                self.commit_in_turn(None)?;
+                self.commit_in_turn(&mut turn, None)?;
             }
         }
         Ok(())
@@ -1632,15 +1645,26 @@ impl Shared {
         // From the choice of an inode to its end, so that nobody finds it
         // in between.
         let mut fs = self.fs.write();
+        // As a commit that finds no memory is made again, and so is this: what
+        // is freed each time could make the transaction larger than the log.
+        if fs.pending_blocks() > fs.transaction_limit() {
+            return self.any_doomed();
+        }
         let mut next = 0;
         while let Some(node) = self.take_doomed(next) {
-            next = node.ino + 1;
+            next = node.ino;
             node.forget_dirty(0..u64::MAX);
-            if let Err(err) = fs.release(node.ino, now()) {
+            let released = fs.release(node.ino, now());
+            if released.is_ok() && fs.is_unfinished(node.ino) {
+                self.free_later(&fs, node);
+            } else {
+                next += 1;
+            }
+            if let Err(err) = released {
                 log!(
                     Error,
                     "Epitaph ext4: freeing inode {} failed: {err}",
-                    node.ino
+                    next - 1
                 );
             }
             if fs.pending_blocks() > fs.transaction_limit() {
@@ -1648,6 +1672,17 @@ impl Shared {
             }
         }
         false
+    }
+
+    /// Puts the unlinked file `node`, of which a transaction had no room for
+    /// all the blocks, among those that the next one frees.
+    fn free_later(&self, fs: &Filesystem<Source>, node: Arc<Node>) {
+        if let Ok(raw) = fs.unlinked_inode(node.ino) {
+            *node.raw.lock() = raw;
+        }
+        let ino = node.ino;
+        self.nodes.lock().insert(ino, node);
+        self.orphans.lock().insert(ino);
     }
 
     /// Takes the first orphan from inode `from` on that has no links and
@@ -1680,11 +1715,16 @@ impl Shared {
             self.orphans.lock().insert(ino);
             return Ok(());
         }
-        if let Some(node) = unused {
+        if let Some(node) = &unused {
             self.dirty.lock().remove(&ino);
             node.forget_dirty(0..u64::MAX);
         }
-        fs.release(ino, now()).map_err(report)
+        fs.release(ino, now()).map_err(report)?;
+        // Without a node the next mount has the rest.
+        if let Some(node) = unused.filter(|_| fs.is_unfinished(ino)) {
+            self.free_later(fs, node);
+        }
+        Ok(())
     }
 
     /// Takes `raw`, which a change just wrote and gave its `ctime`, into its

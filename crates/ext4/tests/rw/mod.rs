@@ -10,8 +10,8 @@ pub mod cut;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -255,6 +255,11 @@ impl TempFile {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         Self(std::env::temp_dir().join(format!("ext4-{tag}-{}-{n}.img", std::process::id())))
     }
+
+    /// Makes the file `image`.
+    pub fn fill(&self, image: &[u8]) {
+        write_sparse(&self.0, image.chunks(PAGE)).expect("write the image");
+    }
 }
 
 impl Drop for TempFile {
@@ -263,13 +268,13 @@ impl Drop for TempFile {
     }
 }
 
-/// Writes `pages` to `file` one after the other, and leaves holes for those of
-/// zeros alone, which most of an image is.
-fn write_sparse<'a>(file: &TempFile, pages: impl Iterator<Item = &'a [u8]>) -> std::io::Result<()> {
-    let mut file = File::create(&file.0)?;
+/// Writes `pages` to the file `path` one after the other, and leaves holes for
+/// those of zeros alone, which most of an image is.
+fn write_sparse<'a>(path: &Path, pages: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
+    let mut file = File::create(path)?;
     let mut len = 0;
     for page in pages {
-        if page.iter().any(|&byte| byte != 0) {
+        if page != &[0; PAGE][..page.len()] {
             file.seek(SeekFrom::Start(len))?;
             file.write_all(page)?;
         }
@@ -293,7 +298,8 @@ pub fn mkfs(size: u64, args: &[&str]) -> Vec<u8> {
         .expect("mke2fs runs (it ships in the dev shell)");
     assert!(
         out.status.success(),
-        "mke2fs: {}",
+        "mke2fs: {}{}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::read(&file.0).expect("read the image")
@@ -302,7 +308,7 @@ pub fn mkfs(size: u64, args: &[&str]) -> Vec<u8> {
 /// `image` with a filesystem that resize2fs made `size` bytes long.
 pub fn grow(image: &[u8], size: u64) -> Vec<u8> {
     let file = TempFile::new("grow");
-    std::fs::write(&file.0, image).expect("write the image");
+    file.fill(image);
     let out = Command::new("resize2fs")
         .arg(&file.0)
         .arg(format!("{}k", size / 1024))
@@ -341,7 +347,7 @@ pub fn fsck_image(image: &Image) -> (bool, String) {
 
 fn fsck_pages<'a>(pages: impl Iterator<Item = &'a [u8]>) -> (bool, String) {
     let file = TempFile::new("fsck");
-    write_sparse(&file, pages).expect("write the image");
+    write_sparse(&file.0, pages).expect("write the image");
     let out = Command::new("e2fsck")
         .args(["-fn"])
         .arg(&file.0)
@@ -366,7 +372,7 @@ pub fn assert_clean(image: &[u8]) {
 /// Replays `image`'s journal with e2fsck, as Linux would at mount.
 pub fn e2fsck_replay(image: &[u8]) -> Vec<u8> {
     let file = TempFile::new("replay");
-    std::fs::write(&file.0, image).expect("write the image");
+    file.fill(image);
     let out = Command::new("e2fsck")
         .args(["-E", "journal_only", "-y"])
         .arg(&file.0)
@@ -385,7 +391,7 @@ pub fn e2fsck_replay(image: &[u8]) -> Vec<u8> {
 /// Runs debugfs request `request` against `image` and returns its output.
 pub fn debugfs(image: &[u8], request: &str) -> String {
     let file = TempFile::new("debugfs");
-    std::fs::write(&file.0, image).expect("write the image");
+    file.fill(image);
     let out = Command::new("debugfs")
         .args(["-R", request])
         .arg(&file.0)
@@ -833,7 +839,7 @@ pub fn debugfs_script(image: &[u8], script: &str, files: &[(&str, &[u8])]) -> Ve
     let script = script.replace("{dir}", dir.to_str().unwrap());
     let commands = dir.join("commands");
     std::fs::write(&commands, script).unwrap();
-    std::fs::write(&file.0, image).unwrap();
+    file.fill(image);
     let out = Command::new("debugfs")
         .arg("-w")
         .arg("-f")
@@ -865,7 +871,7 @@ pub fn mkfs_tree(size: u64, args: &[&str], tree: &[(&str, &[u8])]) -> Vec<u8> {
             std::fs::create_dir_all(&at).unwrap();
         } else {
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(&at, contents).unwrap();
+            write_sparse(&at, contents.chunks(PAGE)).unwrap();
         }
     }
     std::fs::create_dir_all(&dir).unwrap();
