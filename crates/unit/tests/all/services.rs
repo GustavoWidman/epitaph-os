@@ -1771,6 +1771,28 @@ fn the_start_limit_forgets() {
 }
 
 #[test]
+fn the_start_limit_counts_anew_in_each_interval() {
+    let mut world = World::new(&[(
+        "a.service",
+        "[Unit]\nDefaultDependencies=no\nStartLimitBurst=3\nStartLimitIntervalSec=10\n\
+         [Service]\nExecStart=/daemon\n",
+    )]);
+    let mut starts_after = |seconds: f64| {
+        world.pass(seconds);
+        world.request(Request::Restart, "a.service", JobMode::Replace);
+        world.result("a.service")
+    };
+    // The interval runs from the first start to second 10.
+    for seconds in [0.0, 8.0, 1.0, 1.1, 1.0, 1.0] {
+        assert_eq!(starts_after(seconds), "success");
+    }
+    assert_eq!(starts_after(1.0), "start-limit-hit");
+    // One that was refused begins none.
+    assert_eq!(starts_after(6.0), "start-limit-hit");
+    assert_eq!(starts_after(1.1), "success");
+}
+
+#[test]
 fn a_service_is_told_how_many_descriptors_it_may_store() {
     let told = |settings: &str| {
         let world = started(&format!("ExecStart=/daemon\n{settings}"));
