@@ -358,7 +358,7 @@ fn what_is_of_a_namespace_is_found() {
         let own = of_net(&record.interfaces, net).iter();
         own.map(|at| at.number).collect::<vec::Vec<_>>()
     };
-    assert_eq!(numbers(INITIAL), [1, 3, 4, 5]);
+    assert_eq!(numbers(INITIAL), [1, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(numbers(OTHER), [1]);
     assert_eq!(numbers(6), []);
     assert_eq!(numbers(8), []);

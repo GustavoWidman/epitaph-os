@@ -3,8 +3,9 @@
 use alloc::vec::Vec;
 
 use super::{
-    Interface, InterfaceAddress, Interfaces, Neighbor, Nexthop, PacketFilter, Route, RouteRule,
-    Routing, Setting, TimedRoute, TrackedConnections, TunDevice,
+    BridgePort, BridgeStations, Interface, InterfaceAddress, Interfaces, MadeInterface, Neighbor,
+    Nexthop, PacketFilter, Route, RouteRule, Routing, Setting, TimedRoute, TrackedConnections,
+    TunDevice,
 };
 use crate::wire::fields;
 
@@ -45,8 +46,9 @@ macro_rules! in_nets {
 }
 
 in_nets! {
-    NetNamespace Interfaces Interface TunDevice InterfaceAddress Routing Nexthop
-    Route RouteRule Neighbor PacketFilter TrackedConnections
+    NetNamespace Interfaces Interface TunDevice MadeInterface BridgePort
+    BridgeStations InterfaceAddress Routing Nexthop Route RouteRule Neighbor
+    PacketFilter TrackedConnections
 }
 
 impl InNet for TimedRoute {

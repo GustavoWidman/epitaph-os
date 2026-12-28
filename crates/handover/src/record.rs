@@ -4,21 +4,21 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, CallFilter,
-        CallLimits, Clock, Consoles, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem,
-        DiskSettings, Epoll, EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening,
-        GroupPrograms, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
-        Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
-        MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue,
-        Messages, Mount, MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace,
-        NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles,
-        Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer,
-        PseudoTerminal, QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules,
-        Ruleset, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
-        Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
-        TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket,
-        Unread, UserNamespace, VariableFile, View, VirtualConsole, Waiting, Watches, X86Registers,
-        READS,
+        Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, BridgePort,
+        BridgeStations, CallFilter, CallLimits, Clock, Consoles, Credentials, Datagrams,
+        Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File, Frames, Gone,
+        Group, GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests,
+        Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem, Key, Keyrings, Layer,
+        Lease, Locks, Log, LogReader, Machine, MadeInterface, MappedFile, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
+        MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace, NetlinkSocket, Network,
+        NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
+        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
+        QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
+        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter,
+        Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
+        TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
+        VariableFile, View, VirtualConsole, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -57,6 +57,11 @@ pub struct Record {
     /// Those of a namespace in the order of their numbers, `lo` first.
     pub interfaces: Vec<Interface>,
     pub tun_devices: Vec<TunDevice>,
+    /// In the order of their namespaces and numbers.
+    pub made_interfaces: Vec<MadeInterface>,
+    /// In the order of the bridges, and of their numbers there.
+    pub bridge_ports: Vec<BridgePort>,
+    pub bridge_stations: Vec<BridgeStations>,
     pub addresses: Vec<InterfaceAddress>,
     /// One for each namespace that has interfaces.
     pub routing: Vec<Routing>,
@@ -209,6 +214,9 @@ impl Record {
             all_interfaces: Vec::new(),
             interfaces: Vec::new(),
             tun_devices: Vec::new(),
+            made_interfaces: Vec::new(),
+            bridge_ports: Vec::new(),
+            bridge_stations: Vec::new(),
             addresses: Vec::new(),
             routing: Vec::new(),
             nexthops: Vec::new(),
@@ -353,6 +361,9 @@ impl Record {
         all(taker, &self.all_interfaces)?;
         all(taker, &self.interfaces)?;
         all(taker, &self.tun_devices)?;
+        all(taker, &self.made_interfaces)?;
+        all(taker, &self.bridge_ports)?;
+        all(taker, &self.bridge_stations)?;
         all(taker, &self.addresses)?;
         all(taker, &self.routing)?;
         all(taker, &self.nexthops)?;
@@ -565,6 +576,9 @@ pub(crate) struct Parts {
     all_interfaces: Vec<Interfaces>,
     interfaces: Vec<Interface>,
     tun_devices: Vec<TunDevice>,
+    made_interfaces: Vec<MadeInterface>,
+    bridge_ports: Vec<BridgePort>,
+    bridge_stations: Vec<BridgeStations>,
     addresses: Vec<InterfaceAddress>,
     routing: Vec<Routing>,
     nexthops: Vec<Nexthop>,
@@ -679,6 +693,9 @@ impl Parts {
             Interfaces::KIND => push(&mut self.all_interfaces, found),
             Interface::KIND => push(&mut self.interfaces, found),
             TunDevice::KIND => push(&mut self.tun_devices, found),
+            MadeInterface::KIND => push(&mut self.made_interfaces, found),
+            BridgePort::KIND => push(&mut self.bridge_ports, found),
+            BridgeStations::KIND => push(&mut self.bridge_stations, found),
             InterfaceAddress::KIND => push(&mut self.addresses, found),
             Routing::KIND => push(&mut self.routing, found),
             Nexthop::KIND => push(&mut self.nexthops, found),
@@ -812,6 +829,9 @@ impl Parts {
             routing: self.routing,
             interfaces: self.interfaces,
             tun_devices: self.tun_devices,
+            made_interfaces: self.made_interfaces,
+            bridge_ports: self.bridge_ports,
+            bridge_stations: self.bridge_stations,
             addresses: self.addresses,
             nexthops: self.nexthops,
             routes: self.routes,

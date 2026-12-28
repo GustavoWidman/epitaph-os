@@ -984,6 +984,9 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.packet_sockets.clear();
             record.tun_queues.clear();
             record.tun_devices.clear();
+            record.made_interfaces.clear();
+            record.bridge_ports.clear();
+            record.bridge_stations.clear();
             record.interfaces.retain(|at| at.number < 4);
             record.frames.clear();
             record.netlink_sockets.clear();
@@ -3028,10 +3031,7 @@ fn each_interface_is_another_one() {
         with(|card| card.number = 1),
         "interface: numbers out of order"
     );
-    assert_eq!(
-        with(|card| card.card = None),
-        "interface: neither lo nor a card nor one of a program"
-    );
+    assert_eq!(with(|card| card.card = None), "interface: not of one kind");
     assert_eq!(
         with(|card| card.name = Bytes(b"lo".to_vec())),
         "interface: two of one name"
@@ -3057,7 +3057,7 @@ fn each_interface_is_another_one() {
     );
     let again = |all: &mut Vec<Interface>| {
         let mut other = all[1].clone();
-        (other.number, other.name) = (6, Bytes(b"lan1".to_vec()));
+        (other.number, other.name) = (20, Bytes(b"lan1".to_vec()));
         all.insert(of_net(all, INITIAL).len(), other);
     };
     assert_eq!(of_both(again), "interface: two at one place");

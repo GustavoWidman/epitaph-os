@@ -2707,6 +2707,9 @@ fn machine_and_program() -> Record {
         }],
         interfaces: interfaces(),
         tun_devices: Vec::new(),
+        made_interfaces: Vec::new(),
+        bridge_ports: Vec::new(),
+        bridge_stations: Vec::new(),
         addresses: addresses(),
         routing: vec![Routing {
             net: INITIAL,
@@ -3025,6 +3028,7 @@ fn with_sockets() -> Record {
     super::links::add(&mut record);
     super::links::add_netlink(&mut record);
     super::tun::add(&mut record);
+    super::made::add(&mut record);
     super::filters::add(&mut record);
     super::netfilter::add(&mut record);
     super::nets::add(&mut record);

@@ -1,7 +1,7 @@
 //! How a value becomes bytes and the other way round. A value has one form
 //! only: what [`Field::get`] takes, [`Field::put`] writes again.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
     section::{MOST_BYTES, TOO_LONG},
@@ -176,6 +176,18 @@ impl<T: Field> Field for Option<T> {
 
     fn get(input: &mut Input<'_>) -> Result<Self, Why> {
         bool::get(input)?.then(|| T::get(input)).transpose()
+    }
+}
+
+impl<T: Field> Field for Box<T> {
+    const LEAST: usize = T::LEAST;
+
+    fn put(&self, out: &mut Output) -> Result<(), Why> {
+        T::put(self, out)
+    }
+
+    fn get(input: &mut Input<'_>) -> Result<Self, Why> {
+        T::get(input).map(Box::new)
     }
 }
 

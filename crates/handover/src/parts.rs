@@ -14,6 +14,7 @@ mod disks;
 mod filters;
 mod interfaces;
 mod links;
+mod made;
 mod net;
 mod netfilter;
 mod raw;
@@ -29,6 +30,7 @@ pub use disks::*;
 pub use filters::*;
 pub use interfaces::*;
 pub use links::*;
+pub use made::*;
 pub use net::*;
 pub use netfilter::*;
 pub use raw::*;
@@ -136,6 +138,9 @@ sections! {
     71 Interfaces "interfaces" version 2,
     65 Interface "interface" version 3 with the bytes of 2,
     90 TunDevice "tun device" version 2,
+    92 MadeInterface "made interface" version 1,
+    93 BridgePort "port of a bridge" version 1,
+    106 BridgeStations "stations of a bridge" version 1,
     66 InterfaceAddress "interface address" version 2,
     75 Routing "routing" version 2,
     70 Nexthop "nexthop" version 2,
