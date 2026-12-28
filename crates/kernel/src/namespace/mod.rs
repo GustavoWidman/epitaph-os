@@ -376,7 +376,8 @@ impl Namespace {
             | Namespace::Pid(_)
             | Namespace::Cgroup(_)
             | Namespace::Ipc(_) => true,
-            other => other.is_initial(),
+            Namespace::Net(own) => own.goes_on(),
+            Namespace::Time(_) => self.is_initial(),
         }
     }
 

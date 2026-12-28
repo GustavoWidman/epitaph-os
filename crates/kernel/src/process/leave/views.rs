@@ -11,7 +11,7 @@ use handover::{
 };
 use vfs::{MountNs, OpenFile, Path};
 
-use super::{shared::Shared, Everybody, UserNamespaces};
+use super::{files::Behind, shared::Shared, Everybody, UserNamespaces};
 use crate::{
     cgroup::{self, Id},
     fs::{
@@ -57,12 +57,14 @@ pub struct Views {
 impl Views {
     /// Those of `everybody` and of what they `named`, the ones whose files are
     /// among `files` or mounted, in the namespace `first` or in one of these,
-    /// and those that have segments which `spaces` map.
+    /// those that have segments which `spaces` map, and those of the sockets
+    /// `behind` files.
     pub fn of(
         everybody: &Everybody,
         files: &Shared<OpenFile>,
         spaces: &[Arc<Mm>],
         named: &[Target],
+        behind: &Behind,
         first: &MountNs,
     ) -> Result<Self, Errno> {
         let threads = everybody.threads.iter();
@@ -142,12 +144,13 @@ impl Views {
         let first_ipc = found.iter().find(|ipc| ipc.origin.is_initial()).cloned();
         let ipcs = Shared::of(found.into_iter().filter(|ipc| !ipc.origin.is_initial()))?;
         let of_kept = kept.iter().filter_map(|own| match own {
-            Namespace::Net(own) => Some(own),
+            Namespace::Net(own) => Some(&**own),
             _ => None,
         });
-        let of_threads = all.list().iter().map(|own| &own.net);
+        let of_threads = all.list().iter().map(|own| &*own.net);
+        let of_sockets = behind.unix_sockets().iter().map(|socket| socket.net());
         let mut nets = Vec::new();
-        for own in of_threads.chain(of_kept) {
+        for own in of_threads.chain(of_kept).chain(of_sockets) {
             add_net(&mut nets, own)?;
         }
         Ok(Self {
@@ -471,14 +474,15 @@ fn place_of_net(all: &[NetNs], own: &Net) -> Result<usize, usize> {
     all.binary_search_by_key(&own.origin.inode, |net| net.origin.inode)
 }
 
-/// Adds `own` to `all`, unless it is there or the initial one.
-fn add_net(all: &mut Vec<NetNs>, own: &NetNs) -> Result<(), Errno> {
+/// Adds `own`, which somebody holds, to `all`, unless it is there or the
+/// initial one.
+fn add_net(all: &mut Vec<NetNs>, own: &Net) -> Result<(), Errno> {
     if own.is_initial() {
         return Ok(());
     }
     if let Err(place) = place_of_net(all, own) {
         make_room(all, 1)?;
-        all.insert(place, own.clone());
+        all.insert(place, own.hold());
     }
     Ok(())
 }

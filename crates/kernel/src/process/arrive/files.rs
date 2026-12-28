@@ -651,6 +651,7 @@ impl Behind {
         targets: &Targets,
         credentials: &Numbered<Arc<Cred>>,
         domains: &Domains,
+        views: &Views,
     ) -> Result<Self, Error> {
         // A socket looks for the programs of its control group.
         let bpf = bpf::record::Arrived::of(record)?;
@@ -735,7 +736,7 @@ impl Behind {
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
             epolls: epolls.map_err(of("epoll"))?,
-            unix: unix_sockets(record, targets, domains).map_err(of(UnixSocket::NAME))?,
+            unix: unix_sockets(record, targets, domains, views).map_err(of(UnixSocket::NAME))?,
             bpf,
         })
     }
@@ -768,11 +769,12 @@ fn unix_sockets(
     record: &Record,
     targets: &Targets,
     domains: &Domains,
+    views: &Views,
 ) -> Made<Numbered<Arc<unix::Socket>>> {
     let all = Numbered::of(
         &record.unix_sockets,
         |left| left.number,
-        |left| unix::Socket::arrived(left, domains.get(left.domain)?),
+        |left| unix::Socket::arrived(left, domains.get(left.domain)?, views.net(left.net)?),
     )?;
     for ((_, socket), left) in all.0.iter().zip(&record.unix_sockets) {
         socket.go_on_as(left, |number| all.get(number), targets)?;

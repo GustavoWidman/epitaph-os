@@ -960,6 +960,10 @@ fn a_connection_has_two_ends() {
     assert_eq!(socket(5, |at| at.is_found = false), lost);
     let place = |at: &mut UnixSocket| at.bound.as_mut().expect("it has one").file = 99;
     assert_eq!(socket(5, place), "UNIX socket: no such file");
+    let nowhere = "UNIX socket: no such namespace";
+    assert_eq!(socket(0, |at| at.net = 7), "fits");
+    assert_eq!(socket(0, |at| at.net = 6), nowhere);
+    assert_eq!(socket(0, |at| at.net = 8), nowhere);
 }
 
 #[test]

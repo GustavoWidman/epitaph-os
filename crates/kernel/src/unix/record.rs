@@ -42,7 +42,7 @@ use crate::{
     },
     namespace::NetNs,
     pidfd::{record::Targets, Known, Target},
-    process::leave::{confine::Domains, shared::Shared},
+    process::leave::{confine::Domains, shared::Shared, views::Views},
     sched::reschedule_if_needed,
 };
 
@@ -51,6 +51,7 @@ pub struct Numbers<'a> {
     pub files: &'a Shared<OpenFile>,
     pub sockets: &'a Shared<Socket>,
     pub domains: &'a Domains,
+    pub views: &'a Views,
     /// Those of the sockets, by the address of what counts the datagrams that
     /// they sent, in the order of the addresses.
     senders: Vec<(usize, u32)>,
@@ -63,6 +64,7 @@ impl<'a> Numbers<'a> {
         files: &'a Shared<OpenFile>,
         sockets: &'a Shared<Socket>,
         domains: &'a Domains,
+        views: &'a Views,
     ) -> Result<Self, Errno> {
         let mut has_file = list_of(sockets.len())?;
         has_file.resize(sockets.len(), false);
@@ -78,6 +80,7 @@ impl<'a> Numbers<'a> {
             files,
             sockets,
             domains,
+            views,
             senders,
             has_file,
         })
@@ -134,10 +137,9 @@ pub fn senders<'a>(sockets: impl Iterator<Item = &'a Arc<Socket>>) -> Result<Vec
 }
 
 impl Socket {
-    /// What the record has no place for in the socket.
+    /// Why the next kernel cannot have the socket, if it cannot.
     pub fn why_not(&self) -> Option<&'static str> {
-        let is_apart = *self.net != *NetNs::INITIAL;
-        is_apart.then_some("a socket of another network namespace")
+        (!self.net.goes_on()).then_some("a socket of another network namespace")
     }
 
     pub fn domain(&self) -> Option<&Domain> {
@@ -160,15 +162,11 @@ impl Socket {
         places: &mut Places<'_>,
         record: &mut Record,
     ) -> Result<parts::UnixSocket, Errno> {
-        if let Some(why) = self.why_not() {
-            return Err(refused(&why));
-        }
         // Without `..`, as whoever adds a field has to see to it here.
         let Self {
             me: _,
             kind,
-            // The survey found the first.
-            net: _,
+            net,
             domain,
             address,
             state,
@@ -267,6 +265,7 @@ impl Socket {
             options: settings.recorded(),
             waiting: messages.bytes,
             domain: numbers.domains.number_of(domain.as_ref())?,
+            net: numbers.views.number_of_net(net)?,
         })
     }
 
@@ -522,9 +521,13 @@ fn nanos(timeout: Duration) -> u64 {
 }
 
 impl Socket {
-    /// The socket `left`, whose maker was in `domain`. It has no peer and no
-    /// messages yet.
-    pub fn arrived(left: &parts::UnixSocket, domain: Option<Domain>) -> Result<Arc<Self>, Why> {
+    /// The socket `left` in `net`, whose maker was in `domain`. It has no peer
+    /// and no messages yet.
+    pub fn arrived(
+        left: &parts::UnixSocket,
+        domain: Option<Domain>,
+        net: NetNs,
+    ) -> Result<Arc<Self>, Why> {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::UnixSocket {
             number: _,
@@ -545,8 +548,9 @@ impl Socket {
             peer: _,
             options,
             waiting: _,
-            // The caller has found it.
+            // The caller has found them.
             domain: _,
+            net: _,
         } = left;
         let kind = match kind {
             SocketKind::Stream => Kind::Stream,
@@ -555,7 +559,7 @@ impl Socket {
         };
         let inode = kept_socket_inode(file.inode, kind.protocol());
         own(&inode, file, attributes).map_err(|_| Why::Value("a file that no socket has"))?;
-        let socket = Self::made(kind, NetNs::INITIAL, domain, inode);
+        let socket = Self::made(kind, net, domain, inode);
         {
             let mut state = socket.state.lock();
             state.settings = Settings::arrived(options)?;

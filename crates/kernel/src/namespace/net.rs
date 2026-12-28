@@ -130,6 +130,11 @@ impl Net {
         self.0.is_none()
     }
 
+    /// Whether the next kernel has what is in it.
+    pub fn goes_on(&self) -> bool {
+        self.is_initial()
+    }
+
     /// The calling thread's.
     pub fn current() -> NetNs {
         current().thread().namespaces().net.clone()
@@ -255,7 +260,8 @@ pub struct NetNs(Net);
 impl NetNs {
     pub const INITIAL: NetNs = NetNs(Net::INITIAL);
     /// What one without interfaces and sockets takes at most, in a block that
-    /// may be twice as long, and with the empty configuration that it points to.
+    /// may be twice as long, and with the empty configuration that it points
+    /// to.
     pub const BYTES: usize = 2 * mem::size_of::<Stack>() + PAGE_SIZE;
 
     /// A new one for a thread with `cred`, with `lo` alone, down.

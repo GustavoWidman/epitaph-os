@@ -183,6 +183,7 @@ impl Behind {
             credentials,
             domains,
             processes,
+            views,
             ..
         } = *numbers;
         for (number, terminal) in self.terminals.all() {
@@ -254,7 +255,7 @@ impl Behind {
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
         unix::record::add(
-            &unix::record::Numbers::of(files, &self.unix, domains)?,
+            &unix::record::Numbers::of(files, &self.unix, domains, views)?,
             places,
             record,
         )?;
