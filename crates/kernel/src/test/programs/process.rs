@@ -626,7 +626,7 @@ pub fn has_all_of_a_process() -> TestResult {
 }
 
 /// The record of a process that has changed whatever it can, and that is gone.
-fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
+pub(super) fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
     left_with(program, files(program)?)
 }
 
@@ -1333,6 +1333,19 @@ fn add_family(record: &mut Record) -> TestResult {
     Ok(())
 }
 
+/// Makes `record`, which is that of one process, one with something of everything
+/// that processes have.
+pub(super) fn make_family(record: &mut Record) -> TestResult {
+    add_history(record);
+    add_family(record)?;
+    add_pidfds(record);
+    let of = |pid| record.processes.iter().find(|process| process.pid == pid);
+    let living = of(20001).map_or(0, |process| process.serial);
+    let gone = record.gone[0].serial;
+    sockets::add(record, [gone, living]);
+    Ok(())
+}
+
 /// The number of the network namespace of [`add_namespaces`].
 const NETWORK: u32 = 5;
 
@@ -1484,13 +1497,7 @@ pub fn a_family_comes_back() -> TestResult {
     let mut record = copy_of(holding.record());
     let before = owners(&record);
     let terminal = record.terminals[0].clone();
-    add_history(&mut record);
-    add_family(&mut record)?;
-    add_pidfds(&mut record);
-    let of = |pid| record.processes.iter().find(|process| process.pid == pid);
-    let living = of(20001).map_or(0, |process| process.serial);
-    let gone = record.gone[0].serial;
-    sockets::add(&mut record, [gone, living]);
+    make_family(&mut record)?;
     let arrived = arrive_all(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it cannot be made"
@@ -1617,24 +1624,65 @@ pub(super) type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 16] = [
-        ("a thread of a process that ended", |record| {
-            record.processes[0].life = Life::Ended(0)
-        }),
+    let wrong: [Damage; 24] = [
         ("an end by no signal", |record| {
             record.processes[0].life = Life::Ended(0x7e)
         }),
         ("another architecture", |record| {
             record.processes[0].machine ^= 1
         }),
-        ("a parent that is not there", |record| {
-            record.processes[0].parent = 7
-        }),
         ("a signal 0", |record| {
             record.processes[0].pending[0].info = [0; 128]
         }),
-        ("a line that is not there", |record| {
-            record.terminals[0].device ^= 1 << 8
+        ("an oom_score_adj", |record| {
+            record.processes[0].oom_score_adj = [1001, 0]
+        }),
+        ("a core dump by no signal", |record| {
+            record.processes[0].dump = Some(Dump {
+                signal: 0,
+                code: 0,
+                dumpable: 1,
+            })
+        }),
+        ("memory that is seen by nobody known", |record| {
+            record.spaces[0].dumpable = 7
+        }),
+        ("securebits", |record| {
+            record.credentials[0].securebits = 1 << 31
+        }),
+        ("groups out of order", |record| {
+            record.credentials[0].others = vec![2, 1]
+        }),
+        ("a place for rseq", |record| {
+            record.threads[0].rseq = [1, 32, 0]
+        }),
+        ("a signal past the last one", |record| {
+            let mut signal = record.processes[0].pending[0].clone();
+            signal.info[..4].copy_from_slice(&65_u32.to_ne_bytes());
+            record.threads[0].pending = vec![signal]
+        }),
+        ("a priority that no context has", |record| {
+            (record.threads[0].io_priority, record.threads[0].io_context) = (4, 0)
+        }),
+        ("a policy", |record| record.threads[0].policy = 77),
+        ("a priority", |record| record.threads[0].priority = 1),
+        ("a nice value", |record| record.threads[0].nice = 20),
+        ("a part of no message", |record| {
+            record.threads[0].goes_on = parts::GoesOn::InCall(Call {
+                like: Like::Restart,
+                is_interrupted: false,
+                until: None,
+                done: 0,
+                part: 1,
+                room: None,
+                began: None,
+            })
+        }),
+        ("a thread of a process that ended", |record| {
+            record.processes[0].life = Life::Ended(0)
+        }),
+        ("a parent that is not there", |record| {
+            record.processes[0].parent = 7
         }),
         ("a pipe that is too large", |record| {
             record.pipes[0].size = 1 << 27
@@ -1663,14 +1711,9 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
                 }),
             });
         }),
-        ("securebits", |record| {
-            record.credentials[0].securebits = 1 << 31
+        ("a line that is not there", |record| {
+            record.terminals[0].device ^= 1 << 8
         }),
-        ("a priority that no context has", |record| {
-            (record.threads[0].io_priority, record.threads[0].io_context) = (4, 0)
-        }),
-        ("a policy", |record| record.threads[0].policy = 77),
-        ("a priority", |record| record.threads[0].priority = 1),
         ("a kernel address", |record| match Machine::THIS {
             Machine::X86_64 => record.x86_registers[0].general[21] = 1 << 63,
             Machine::Aarch64 => record.aarch64_registers[0].general[33] = 5,

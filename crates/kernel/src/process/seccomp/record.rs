@@ -13,7 +13,7 @@ use handover::{
 
 use super::{Filter, Filters, Mode};
 use crate::{
-    kexec::memory::push,
+    kexec::memory::{list_of, push},
     process::{leave::shared::Shared, Thread},
     sched,
 };
@@ -98,6 +98,11 @@ impl Arrived {
     }
 }
 
+/// Whether this kernel takes the filter `left`.
+pub fn check(left: &CallFilter) -> Result<(), Why> {
+    Filter::arrived(left).map(drop)
+}
+
 impl Filter {
     fn recorded(&self, number: u32) -> Result<CallFilter, Errno> {
         // Without `..`, as whoever adds a field has to see to it here.
@@ -140,7 +145,11 @@ impl Filter {
             CallsOf::Aarch64 => Personality::LinuxAarch64,
         };
         let instructions = program.0.as_chunks().0.iter().copied();
-        let listing = instructions.map(Instruction::decode).collect();
-        Filter::new(listing, *logs, None, personality).map_err(|_| Why::Value("no filter"))
+        let mut listing = list_of(instructions.len()).map_err(|_| Why::NoMemory)?;
+        listing.extend(instructions.map(Instruction::decode));
+        Filter::new(listing, *logs, None, personality).map_err(|why| match why {
+            Errno::ENOMEM => Why::NoMemory,
+            _ => Why::Value("no filter"),
+        })
     }
 }

@@ -7,6 +7,7 @@
 //! has does not compile until somebody goes on with it.
 
 mod call;
+mod check;
 mod confine;
 mod files;
 mod process;
@@ -36,6 +37,7 @@ use handover::{
 };
 use vfs::{FdTable, FsContext, Vfs};
 
+pub use self::check::check;
 use self::{confine::Domains, views::Views};
 use super::{
     clone::{self, Behind},
@@ -488,9 +490,7 @@ fn memory(
         making.is_for(groups.get(&space.number).copied().unwrap_or(0));
         let made = arrive::space(record, space, shown, &mut find, own).map_err(why)?;
         let mm = Mm::new(made, users.get(space.user_namespace)?);
-        let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
-        let core = core.ok_or(wrong("no such choice of who may see it"))?;
-        mm.core.inherit(&core);
+        mm.core.inherit(&choice(space)?);
         mm.barriers().store(space.barriers, Ordering::Relaxed);
         aio::record::arrive(record, space.number, &mm, &objects, &mut contexts)?;
         Ok(mm)
@@ -498,6 +498,12 @@ fn memory(
     let spaces = Numbered::of(&record.spaces, |space| space.number, make)?;
     making.is_for(0);
     Ok((spaces, objects, contexts))
+}
+
+/// Who may see the memory of `space`, and what of it goes into a core dump.
+fn choice(space: &parts::Space) -> Made<coredump::Choice> {
+    let choice = coredump::Choice::arrived(space.dumpable, space.dump_filter);
+    choice.ok_or(wrong("no such choice of who may see it"))
 }
 
 /// All processes, without their threads.
@@ -708,12 +714,8 @@ fn one(
     }
     let cred = parts.credentials.get(left.credentials)?;
     let thread = thread::made(left, process, cred, resources, context)?;
-    let priority = u16::try_from(left.io_priority).map_err(|_| wrong("no such I/O priority"))?;
-    if left.io_context == 0 {
-        if priority != 0 {
-            return Err(wrong("an I/O priority that no context has"));
-        }
-    } else {
+    let priority = thread::io_priority(left)?;
+    if left.io_context != 0 {
         let shared = parts.priorities.entry(left.io_context);
         let shared = shared.or_insert_with(|| Arc::new(priority.into()));
         thread.io_context.call_once(|| shared.clone());

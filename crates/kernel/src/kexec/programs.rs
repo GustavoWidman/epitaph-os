@@ -41,7 +41,7 @@ use crate::{
     namespace::NetNs,
     netdev::config::record::routes::Paths,
     percpu,
-    process::Mm,
+    process::{arrive, Mm},
     sched::reschedule_if_needed,
 };
 
@@ -478,6 +478,7 @@ impl Programs {
             }),
         };
         checked.map_err(errno_of)?;
+        arrive::check(own).map_err(errno_of)?;
         let spaces = &self.holding.spaces;
         spaces
             .iter()

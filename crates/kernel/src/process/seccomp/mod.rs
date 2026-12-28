@@ -3,7 +3,7 @@
 //! pass it on.
 
 mod listener;
-pub(super) mod record;
+pub(in crate::process) mod record;
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};

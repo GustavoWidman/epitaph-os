@@ -111,6 +111,20 @@ pub struct Targets {
     ends: BTreeMap<i32, Arc<ThreadEnd>>,
 }
 
+/// How a process ended, and its core dump.
+fn how(status: u32, dump: Option<&Dump>) -> Result<(ExitStatus, Told), Why> {
+    let ended = ExitStatus::arrived(status).zip(Told::arrived(dump));
+    ended.ok_or(Why::Value("no such end"))
+}
+
+/// Whether this kernel can say how `left` ended. This takes no memory.
+pub fn check(left: &parts::Gone) -> Result<(), Why> {
+    match &left.process {
+        Some(Ended { status, dump, .. }) => how(*status, dump.as_ref()).map(drop),
+        None => Ok(()),
+    }
+}
+
 impl Targets {
     /// The threads of the `processes`, which are in the order of `record`, are
     /// not made yet. The PID namespaces are `with_number`.
@@ -146,16 +160,14 @@ impl Targets {
                     status,
                     dump,
                 } = left;
-                Some(End {
+                let (status, dump) = how(*status, dump.as_ref())?;
+                Ok(End {
                     identity: pids.identity_with(*pid, numbers.clone()),
-                    status: ExitStatus::arrived(*status)?,
-                    dump: Told::arrived(dump.as_ref())?,
+                    status,
+                    dump,
                 })
             };
-            let process = match process {
-                Some(left) => Some(ended(left).ok_or(Why::Value("no such end"))?),
-                None => None,
-            };
+            let process = process.as_ref().map(ended).transpose()?;
             let gone = Gone {
                 serial: *serial,
                 group: *control_group,

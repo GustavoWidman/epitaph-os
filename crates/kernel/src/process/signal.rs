@@ -562,6 +562,11 @@ pub(super) fn recorded<T: Show>(
     }
 }
 
+/// Whether [`arrived`] makes these `signals`, as far as it is up to them.
+pub(super) fn are_there(signals: &[handover::parts::Signal]) -> bool {
+    signals.iter().all(|signal| info_left(signal).is_some())
+}
+
 /// The opposite of [`recorded`], for a receiver of the user `uid`. The limit
 /// on signals that wait keeps none of them out, as it let them in before. None
 /// for a signal that there is not.
@@ -652,6 +657,13 @@ impl Drop for Making<'_> {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// The `siginfo_t` of `left`. None if there is no such signal.
+fn info_left(left: &handover::parts::Signal) -> Option<Siginfo> {
+    let info = Siginfo::read_from(&left.info)?;
+    let is_signal = (1..=NSIG as u32).contains(&signal_of(&info).0);
+    is_signal.then_some(info)
 }
 
 fn signal_of(info: &Siginfo) -> Signal {
@@ -748,18 +760,16 @@ impl Message {
     fn arrived(left: &handover::parts::Signal) -> Option<Message> {
         // Without `..`, as whoever adds a field has to see to it here.
         let handover::parts::Signal {
-            info,
+            info: _,
             is_claimed,
             is_of_timer,
         } = left;
-        let message = Message {
-            info: Siginfo::read_from(info)?,
+        Some(Message {
+            info: info_left(left)?,
             claimed: *is_claimed,
             shot: is_of_timer.then(next_shot),
             wide: false,
-        };
-        let is_signal = (1..=NSIG as u32).contains(&message.signal().0);
-        is_signal.then_some(message)
+        })
     }
 
     /// `info`, which the caller made up.

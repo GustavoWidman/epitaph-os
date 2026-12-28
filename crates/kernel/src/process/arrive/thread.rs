@@ -23,6 +23,19 @@ use crate::{
     time::Instant,
 };
 
+/// Whether the thread `left` can be made, as far as it is up to that alone.
+/// This takes no memory.
+pub fn check(left: &parts::Thread) -> Made<()> {
+    are_there(&left.pending)?;
+    registration(left)?;
+    io_priority(left)?;
+    scheduling(left)?;
+    match &left.goes_on {
+        parts::GoesOn::InCall(call) => call::restart(call).map(drop),
+        parts::GoesOn::InUserMode | parts::GoesOn::BehindChild(_) => Ok(()),
+    }
+}
+
 /// The thread `left` of `process`, but for how it is scheduled.
 pub fn made(
     left: &parts::Thread,
@@ -38,7 +51,6 @@ pub fn made(
         name,
         clear_child_tid,
         robust_list,
-        rseq,
         blocked,
         blocked_before,
         resumes,
@@ -52,6 +64,8 @@ pub fn made(
         persona,
         login: [uid, session],
         used,
+        // It is read below.
+        rseq: _,
         // The caller sees to them.
         serial: _,
         process: _,
@@ -100,8 +114,7 @@ pub fn made(
     thread.over_nproc = (*is_over_limit).into();
     thread.clear_child_tid = AtomicU64::new(*clear_child_tid);
     thread.robust_list = AtomicU64::new(*robust_list);
-    let registration = Registration::arrived(*rseq);
-    thread.rseq = registration.map_err(|_| wrong("no place for rseq"))?;
+    thread.rseq = registration(left)?;
     thread.persona = AtomicU32::new(*persona);
     thread.policy = AtomicU64::new(memory_nodes << 32 | u64::from(*memory_policy));
     thread.timer_slack = TimerSlack::arrived(*timer_slack);
@@ -113,6 +126,19 @@ pub fn made(
     // It may have a signal to take, or have to learn its CPU.
     thread.notify();
     Ok(thread)
+}
+
+fn registration(left: &parts::Thread) -> Made<Registration> {
+    Registration::arrived(left.rseq).map_err(|_| wrong("no place for rseq"))
+}
+
+/// The priority of its I/O, which is that of its context.
+pub fn io_priority(left: &parts::Thread) -> Made<u16> {
+    match (left.io_context, u16::try_from(left.io_priority)) {
+        (_, Err(_)) => Err(wrong("no such I/O priority")),
+        (0, Ok(1..)) => Err(wrong("an I/O priority that no context has")),
+        (_, Ok(priority)) => Ok(priority),
+    }
 }
 
 pub fn scheduling(left: &parts::Thread) -> Made<Scheduling> {
@@ -131,9 +157,28 @@ pub fn scheduling(left: &parts::Thread) -> Made<Scheduling> {
     })
 }
 
+/// Whether there are the signals `waiting` for a thread or a process.
+pub fn are_there(waiting: &[parts::Signal]) -> Made<()> {
+    match signal::are_there(waiting) {
+        true => Ok(()),
+        false => Err(wrong(NO_SIGNAL)),
+    }
+}
+
 /// The signals `waiting` for a thread or a process with `cred`.
 pub fn pending(waiting: &[parts::Signal], cred: &Cred) -> Made<Pending> {
-    signal::arrived(waiting, cred.uid).ok_or(wrong("no such signal"))
+    signal::arrived(waiting, cred.uid).ok_or(wrong(NO_SIGNAL))
+}
+
+const NO_SIGNAL: &str = "no such signal";
+
+/// The securebits of `left`, whose other groups are in the order that whoever
+/// looks for one needs. This takes no memory.
+pub fn securebits(left: &parts::Credentials) -> Made<Securebits> {
+    if !left.others.is_sorted() {
+        return Err(wrong("groups out of order"));
+    }
+    Securebits::from_bits(left.securebits).ok_or(wrong("no such securebits"))
 }
 
 pub fn credentials(
@@ -152,14 +197,11 @@ pub fn credentials(
         effective,
         bounding,
         ambient,
-        securebits,
+        // It is read below.
+        securebits: _,
         user_namespace,
         domain,
     } = left;
-    if !others.is_sorted() {
-        return Err(wrong("groups out of order"));
-    }
-    let securebits = Securebits::from_bits(*securebits);
     Ok(Cred {
         uid: *uid,
         gid: *gid,
@@ -175,7 +217,7 @@ pub fn credentials(
         effective: CapSet::from_bits(*effective),
         bounding: CapSet::from_bits(*bounding),
         ambient: CapSet::from_bits(*ambient),
-        securebits: securebits.ok_or(wrong("no such securebits"))?,
+        securebits: securebits(left)?,
         user_ns: namespaces.get(*user_namespace)?,
         domain: domains.get(*domain)?,
     })
