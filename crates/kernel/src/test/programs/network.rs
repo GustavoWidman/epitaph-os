@@ -39,6 +39,7 @@ use crate::{
     inet::{
         now,
         tcp::{
+            self,
             record::connection::{parts_again, recorded, Around, Queues},
             Connections,
         },
@@ -617,6 +618,19 @@ pub fn closed_ones_go_on() -> TestResult {
     let mut ports: Vec<u16> = left.iter().map(|it| it.found_at.local.port).collect();
     ports.sort_unstable();
     check(ports == [1, 2, 3, 4], "not all closed connections go on")
+}
+
+/// A closed connection that the next kernel could not make keeps it from
+/// starting.
+pub fn a_wrong_closed_one_is_found() -> TestResult {
+    let mut record = super::machine();
+    record.tcp_closed = vec![closed_one(1, 0, 0)];
+    let checked = tcp::record::check(&record);
+    checked.map_err(|_| "a closed connection is refused")?;
+    // No shift of a window goes that far.
+    record.tcp_closed[0].window_scale = 15;
+    let checked = tcp::record::check(&record);
+    check(checked.is_err(), "a wrong one is not found")
 }
 
 /// A connection at the port `port` that both ends closed. Its socket was bound
