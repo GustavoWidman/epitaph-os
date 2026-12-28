@@ -104,8 +104,9 @@ impl Process {
             timer::cancel(key);
         }
         state.ran_out = None;
-        state.interval = new.interval;
+        state.interval = Duration::ZERO;
         if new.value != Duration::ZERO {
+            state.interval = new.interval;
             state.armed = Some(timer::arm(time::now() + new.value, self.clone()));
         }
         old

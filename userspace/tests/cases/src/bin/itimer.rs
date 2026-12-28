@@ -79,6 +79,9 @@ fn main() {
         "alarms once taken back",
     );
 
+    must(set([3, 0, 0, 0]), "setitimer");
+    expect(get(), [0; 4], "the interval of a timer that is off");
+
     // It stands still while the program does not take its signal.
     block_alarms(true);
     must(set([0, 1_000, 0, 1_000]), "setitimer");
