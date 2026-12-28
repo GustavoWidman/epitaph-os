@@ -1102,6 +1102,47 @@ impl TcpSocket {
         Some(self.wait_connected())
     }
 
+    /// `connect` to `AF_UNSPEC`: ends what the socket does, a connection by a
+    /// reset, and leaves it as it was before. `tcp_disconnect` of Linux.
+    pub fn disconnect(&self) -> Result<(), Errno> {
+        {
+            let mut state = self.state.lock();
+            if let Phase::Listening(_) = state.phase {
+                drop(state);
+                return self.shutdown(abi::socket::SHUT_RD);
+            }
+            // A `connect` that waits hears of this rather than of the next.
+            let is_connecting = matches!(&state.phase,
+                Phase::Connected(connection) if connection.state() == TcpState::SynSent);
+            if is_connecting {
+                state.is_connecting = false;
+                drop(state);
+                return self.shutdown(abi::socket::SHUT_RDWR);
+            }
+        }
+        let mut out = Queue::new(&self.net);
+        let after = {
+            let mut state = self.look();
+            let sender = state.sender();
+            let Some((connection, waiting)) = state.connected() else {
+                return Ok(());
+            };
+            let events = connection.abort(&mut self.ordered(waiting, &mut out, sender));
+            let after = self.after(&mut state, events | Events::CLOSED);
+            state.phase = Phase::Idle;
+            state.is_connecting = false;
+            state.read_shut = false;
+            if !state.chosen {
+                let bound = state.local.filter(|local| !local.ip().is_unspecified());
+                state.local = bound.map(|local| SocketAddr::new(local.ip(), 0));
+            }
+            after
+        };
+        out.flush();
+        self.finish(after);
+        Ok(())
+    }
+
     /// Whether the socket is free to connect. If not, that is the error of
     /// `connect`.
     pub fn may_connect(&self) -> Result<(), Errno> {
