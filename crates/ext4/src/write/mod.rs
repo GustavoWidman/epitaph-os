@@ -46,7 +46,7 @@ use crate::journal::{Block, Journal};
 use crate::superblock::{self, Group, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
 use crate::{Time, Xattr};
-use bitmap::Runs;
+use bitmap::{Damaged, Runs};
 pub use commit::{Checkpoint, Commit};
 pub use rest::{NoResume, Rest, Unlinked};
 use search::Longest;
@@ -206,6 +206,7 @@ pub(crate) struct State {
     in_flight: Option<InFlight>,
     trims: Trims,
     longest: Longest,
+    damaged: Damaged,
     /// Descriptors written in this transaction, until their bitmap
     /// checksums are finalized. Inode lookups reuse the parsed fields.
     pub(crate) dirty_groups: BTreeMap<u32, Group>,
@@ -511,6 +512,7 @@ impl<S: BlockDevice> Filesystem<S> {
             in_flight: None,
             trims: Trims::default(),
             longest: Longest::new(self.sb.groups),
+            damaged: Damaged::default(),
             dirty_groups: BTreeMap::new(),
             journal,
             orphans,
