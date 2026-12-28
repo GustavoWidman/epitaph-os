@@ -766,9 +766,12 @@ impl Shared {
         fs
     }
 
+    /// Whether the filesystem may be changed. Once the disk failed a commit
+    /// nothing more reaches it, so a write must not end in the cache and look
+    /// as if it had gone well.
     fn writable(&self) -> Result<(), Errno> {
         self.is_up()?;
-        match self.read_only.load(Ordering::Relaxed) {
+        match self.read_only.load(Ordering::Relaxed) || !self.fs.takes_changes() {
             true => Err(Errno::EROFS),
             false => Ok(()),
         }
