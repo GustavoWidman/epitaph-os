@@ -8,7 +8,7 @@ use abi::{KernelSigaction, Rlimit, Signal};
 use handover::parts;
 
 use super::{
-    thread::{pending, usage},
+    thread::{are_there, pending, usage},
     wrong, Made, UserNamespaces,
 };
 use crate::{
@@ -24,6 +24,44 @@ use crate::{
     sync::{IrqSpinLock, SignedLock, SpinLock},
     time::Instant,
 };
+
+/// What of a process a record has as a number or a word that not every value
+/// stands for something in.
+struct Known {
+    dump: Told,
+    oom: Preference,
+    life: Life,
+}
+
+impl Known {
+    fn of(left: &parts::Process) -> Made<Self> {
+        let life = match left.life {
+            parts::Life::Runs => Life::Running,
+            parts::Life::Stopped(signal) => Life::Stopped(Signal(signal)),
+            parts::Life::Ended(status) => {
+                let status = ExitStatus::arrived(status);
+                Life::Zombie(status.ok_or(wrong("no such end"))?)
+            }
+        };
+        let runs = !matches!(life, Life::Zombie(_));
+        if runs && left.machine != HOST_PERSONALITY.elf_machine() {
+            return Err(wrong("a program of another architecture"));
+        }
+        let oom = Preference::arrived(left.oom_score_adj);
+        Ok(Self {
+            dump: Told::arrived(left.dump.as_ref()).ok_or(wrong("no such core dump"))?,
+            oom: oom.ok_or(wrong("no such oom_score_adj"))?,
+            life,
+        })
+    }
+}
+
+/// Whether [`made`] makes the process `left`, as far as it is up to that alone.
+/// This takes no memory.
+pub fn check(left: &parts::Process) -> Made<()> {
+    are_there(&left.pending)?;
+    Known::of(left).map(drop)
+}
 
 /// The process `left` in `pids` with `cred`, whose threads used what is in
 /// `used`. Its relatives, its timers and its terminal have functions of their
@@ -44,11 +82,9 @@ pub fn made(
         leaves_no_zombie,
         group,
         session,
-        life,
         news,
         stops,
         last_stop,
-        machine,
         is_native,
         started,
         limits,
@@ -57,7 +93,6 @@ pub fn made(
         death_signal,
         tracer,
         is_subreaper,
-        oom_score_adj,
         is_randomized,
         programs_run,
         ended,
@@ -65,7 +100,11 @@ pub fn made(
         most_resident,
         first,
         serial,
-        dump,
+        // They are among what is `known`.
+        life: _,
+        machine: _,
+        oom_score_adj: _,
+        dump: _,
         // The caller sees to them.
         namespace: _,
         parent: _,
@@ -79,10 +118,8 @@ pub fn made(
         timers: _,
         control_group: _,
     } = left;
-    let has_ended = matches!(life, parts::Life::Ended(_));
-    if !has_ended && *machine != HOST_PERSONALITY.elf_machine() {
-        return Err(wrong("a program of another architecture"));
-    }
+    let known = Known::of(left)?;
+    let has_ended = matches!(known.life, Life::Zombie(_));
     let birth = Birth {
         autoreap: *leaves_no_zombie,
         parent: Weak::new(),
@@ -117,11 +154,10 @@ pub fn made(
     made.controls = Controls {
         death_signal: AtomicU32::new(*death_signal),
         subreaper: AtomicBool::new(*is_subreaper),
-        dumped: Told::arrived(dump.as_ref()).ok_or(wrong("no such core dump"))?,
+        dumped: known.dump,
         exception: IrqSpinLock::new((*tracer == -1).then_some(Exception::Anyone)),
     };
-    let preference = Preference::arrived(*oom_score_adj);
-    made.oom = preference.ok_or(wrong("no such oom_score_adj"))?;
+    made.oom = known.oom;
     made.account = Account::arrived(limit, &ended, used, children);
     if let Some(first) = first {
         // Without `..`, as whoever adds a field has to see to it here.
@@ -149,14 +185,7 @@ pub fn made(
             parts::News::Stopped(signal) => Some(Notice::Stopped(Signal(signal))),
             parts::News::Continued => Some(Notice::Continued),
         };
-        state.life = match *life {
-            parts::Life::Runs => Life::Running,
-            parts::Life::Stopped(signal) => Life::Stopped(Signal(signal)),
-            parts::Life::Ended(status) => {
-                let status = ExitStatus::arrived(status);
-                Life::Zombie(status.ok_or(wrong("no such end"))?)
-            }
-        };
+        state.life = known.life;
         state.over = has_ended;
     }
     Ok(process)

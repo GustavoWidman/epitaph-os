@@ -17,6 +17,7 @@ mod settings;
 mod sockets;
 mod terminals;
 mod tuns;
+mod values;
 mod watches;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
@@ -66,6 +67,7 @@ use crate::{
     },
     namespace::UtsNs,
     process::{
+        arrive::check as check_values,
         leave::{self as left_by, shared::Shared},
         Mm,
     },
@@ -135,6 +137,10 @@ pub(super) const TESTS: &[Test] = &[
     (
         "takes_no_process_that_it_cannot_run",
         process::takes_no_process_that_it_cannot_run,
+    ),
+    (
+        "leaves_no_value_that_nobody_has",
+        values::leaves_no_value_that_nobody_has,
     ),
     ("a_file_keeps_the_names", process::a_file_keeps_the_names),
     (
