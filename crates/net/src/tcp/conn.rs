@@ -202,7 +202,7 @@ pub struct Connection {
     probe: Probe,
     /// Where what was sent ended after the probe.
     probe_end: Seq,
-    /// When data first waited for an acknowledgment or for a closed
+    /// When a SYN or data first waited for an acknowledgment or for a closed
     /// window to reopen. A probe reply alone makes no progress.
     unacked_since: Option<Instant>,
     ack_at: Option<Instant>,
@@ -1293,6 +1293,7 @@ impl Connection {
             self.max_snd_wnd = self.snd_wnd;
             self.snd_wl1 = segment.seq();
             self.rto_at = None;
+            self.unacked_since = None;
             self.retries = 0;
             if let Some((_, at)) = self.rtt_sample.take() {
                 if self.backoff == 0 {
@@ -1474,6 +1475,7 @@ impl Connection {
             }
             self.state = State::Established;
             self.rto_at = None;
+            self.unacked_since = None;
             self.retries = 0;
             if let Some((_, at)) = self.rtt_sample.take() {
                 if self.backoff == 0 {
@@ -2294,7 +2296,7 @@ impl Connection {
         if !syn {
             self.came_again = None;
         }
-        if length > 0 {
+        if length > 0 || self.state == State::SynSent {
             self.unacked_since.get_or_insert(now);
         }
         if end > seq && (self.rto_at.is_none() || self.probes_then) {
@@ -3713,6 +3715,41 @@ mod tests {
             let (time, error) = time_alone(tx, Instant(0));
             assert_eq!(time.as_secs(), seconds, "{timeout}");
             assert_eq!(error, Some(Error::TimedOut));
+        }
+    }
+
+    #[test]
+    fn the_user_timeout_ends_a_connect() {
+        let config = Config {
+            user_timeout: Duration::from_secs(5),
+            ..Config::default()
+        };
+        let connect = || {
+            let (local, remote) = ("192.0.2.1:1234", "192.0.2.2:5678");
+            let (local, remote) = (local.parse().unwrap(), remote.parse().unwrap());
+            let mut tx = Connection::connect(config, local, remote, Seq(1), 0, Instant(0));
+            let mut wire = Vec::new();
+            tx.output(Instant(0), &mut wire);
+            (tx, segment(wire.pop().unwrap()))
+        };
+        let (tx, _) = connect();
+        let (time, error) = time_alone(tx, Instant(0));
+        assert_eq!((time.as_secs(), error), (5, Some(Error::TimedOut)));
+        // Once it is connected nothing waits, also if both began.
+        for is_mutual in [false, true] {
+            let (mut tx, syn) = connect();
+            let (local, remote) = (tx.local, tx.remote);
+            let mut rx = match is_mutual {
+                true => Connection::connect(config, remote, local, Seq(10), 0, Instant(0)),
+                false => Connection::accept(config, remote, local, &syn, Seq(10), 0, Instant(0)),
+            };
+            let mut wire = Vec::new();
+            rx.output(Instant(0), &mut wire);
+            if is_mutual {
+                rx.input(Instant(0), &syn, &mut Vec::new());
+            }
+            converse(&mut rx, &mut tx, Instant(0), wire);
+            assert_eq!((tx.state, tx.unacked_since), (State::Established, None));
         }
     }
 
