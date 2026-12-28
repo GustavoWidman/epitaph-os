@@ -42,6 +42,7 @@ BindReadOnlyPaths=/srv/file:/run/named' \
     'cat /srv/a/new/file /srv/b/file; cmp /srv/file /run/named && writes /srv/a/new /srv/b; ls /srv')" \
     "secret secret /srv/a/new a b c file"
 [ ! -e /srv/b/file ] || fail "a bind of the service is seen outside"
+same "the places made for it" "$(stat -c %a /srv/a/new /run/named | xargs)" "755 644"
 same "what is empty" "$(as_service 'TemporaryFileSystem=/srv:ro /var/lib:size=1M,mode=0700
 BindPaths=/srv/c' 'ls /srv /var/lib; stat -c %a /var/lib; writes /srv /srv/c /var/lib')" \
     "/srv: c /var/lib: 700 /srv/c /var/lib"

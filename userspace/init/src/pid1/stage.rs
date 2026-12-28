@@ -344,7 +344,7 @@ fn bind(source: &str, target: &str, recursive: bool) -> io::Result<()> {
     }
     match fs::metadata(source)?.is_dir() {
         true => make_directory(target)?,
-        false => make_node(target, libc::S_IFREG, 0)?,
+        false => make_node(target, libc::S_IFREG | 0o644, 0)?,
     }
     sys::mount(source, target, "", flags, "")
 }
