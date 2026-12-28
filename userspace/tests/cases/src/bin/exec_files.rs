@@ -1,12 +1,12 @@
-//! What `execve` makes of the files it reads: how far it follows `#!` lines,
-//! an interpreter of a program that is none, and a segment that has no bytes in
-//! the file.
+//! What `execve` makes of the files it reads: how far it follows `#!` lines
+//! and where one ends, an interpreter of a program that is none, and a
+//! segment that has no bytes in the file.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys, EIO, ELIBBAD, ELOOP};
+use cases::raw::{at, call, text, Sys, EIO, ELIBBAD, ELOOP, ENOEXEC};
 use cases::{fail, sys};
 
 const DIR: &str = "/tmp/exec-files";
@@ -155,6 +155,19 @@ fn scripts() {
         let wanted = if depth < 6 { Ok(0) } else { Err(ELOOP) };
         expect(run(&interpreter), wanted, &format!("{depth} scripts"));
     }
+    // As much as counts of a line, whose rest would be another file's name.
+    const COUNTS: usize = 256;
+    let filled = format!("{DIR}/{:/>1$}program", "", COUNTS - DIR.len() - 10);
+    expect(filled.len(), COUNTS - 2, "a path that fills the line");
+    let cut = write("cut", format!("#!{filled}-or-another\n"));
+    expect(run(&cut), Err(ENOEXEC), "a path that is cut");
+    let long = format!("#!{DIR}/program {}\n", "x".repeat(COUNTS));
+    let long = write("long", long);
+    expect(run(&long), Ok(0), "an argument that is cut");
+    let open = write("open", format!("#!{DIR}/program"));
+    expect(run(&open), Ok(0), "a line that ends with the file");
+    let zero = write("zero", format!("#!{DIR}/program\0more\n"));
+    expect(run(&zero), Ok(0), "a line that a zero ends");
 }
 
 fn main() {

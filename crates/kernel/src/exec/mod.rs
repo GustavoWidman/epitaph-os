@@ -257,17 +257,17 @@ fn load_translator(
 const SCRIPT_LINE_MAX: usize = 256;
 
 fn parse_script(head: &[u8]) -> Result<Option<Script>, Errno> {
-    let Some(line) = head.strip_prefix(b"#!") else {
+    let Some(read) = head.strip_prefix(b"#!") else {
         return Ok(None);
     };
-    let line = match line.iter().position(|&byte| byte == b'\n') {
-        Some(end) => &line[..end],
-        None => line,
-    };
+    let end = read.iter().position(|&byte| byte == b'\n' || byte == 0);
     let is_blank = |byte: &u8| *byte == b' ' || *byte == b'\t';
-    let line = trim(line, is_blank);
+    let line = trim(&read[..end.unwrap_or(read.len())], is_blank);
+    let is_cut = end.is_none() && head.len() == SCRIPT_LINE_MAX;
     let (interpreter, rest) = match line.iter().position(is_blank) {
         Some(end) => (&line[..end], trim(&line[end..], is_blank)),
+        // The path goes on past what was read. Its start may name another file.
+        None if is_cut && !read.last().is_some_and(is_blank) => return Err(Errno::ENOEXEC),
         None => (line, &[][..]),
     };
     if interpreter.is_empty() {
