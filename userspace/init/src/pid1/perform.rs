@@ -732,6 +732,14 @@ impl Init {
             _ => mounts.as_ref(),
         };
         let is_program = command.is_some();
+        // Only a unit that has all of its files is started at all.
+        let mut files = spawn.exec.environment_files.iter();
+        if let Some((pattern, _)) = files
+            .find(|(pattern, optional)| is_program && !optional && sys::glob(pattern).is_empty())
+        {
+            let problem = format!("there is no environment file {pattern}");
+            return Err(io::Error::other(problem));
+        }
         let cgroup = match is_program {
             true => Some(self.join(spawn)?),
             false => None,

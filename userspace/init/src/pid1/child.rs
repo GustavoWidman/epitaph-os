@@ -560,7 +560,10 @@ fn command_line(
             });
         }
         for file in files {
-            let text = fs::read_to_string(&file).step(EXEC, || format!("read {file}"))?;
+            let text = match fs::read_to_string(&file) {
+                Err(_) if *optional => continue,
+                read => read.step(EXEC, || format!("read {file}"))?,
+            };
             environment.extend(words::environment_file(&text));
         }
     }
