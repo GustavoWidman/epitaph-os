@@ -302,13 +302,11 @@ pub fn tgkill(tgid: Pid, tid: Pid, number: u32) -> Result {
     send_to_thread(Some(tgid), tid, number, None)
 }
 
-/// The signal a caller of `rt_sigqueueinfo` makes up. Only a process
-/// signalling itself may claim the codes the kernel uses.
-fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Message> {
+/// The signal a caller of `rt_sigqueueinfo` makes up for `to`. Only a thread
+/// that names itself may claim the codes the kernel uses.
+fn queued_info(to: Pid, number: u32, address: u64) -> Result<Message> {
     let mut info: Siginfo = uaccess::read(address)?;
-    if (info.si_code >= 0 || info.si_code == SI_TKILL)
-        && tgid != current().process().identity().own()
-    {
+    if (info.si_code >= 0 || info.si_code == SI_TKILL) && to != current().thread().shown_tid() {
         return Err(Errno::EPERM);
     }
     info.si_signo = number as i32;
@@ -329,6 +327,6 @@ pub fn rt_sigqueueinfo(tgid: Pid, number: u32, info: u64) -> Result {
 }
 
 pub fn rt_tgsigqueueinfo(tgid: Pid, tid: Pid, number: u32, info: u64) -> Result {
-    let info = queued_info(tgid, number, info)?;
+    let info = queued_info(tid, number, info)?;
     send_to_thread(Some(tgid), tid, number, Some(info))
 }
