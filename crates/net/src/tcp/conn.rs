@@ -1053,6 +1053,11 @@ impl Connection {
         if due(self.keepalive_at) && self.keepalive_probes == 0 && patience > now {
             self.keepalive_at = Some(patience);
         }
+        if due(self.keepalive_at) && (self.is_under_way() || self.unsent() > 0) {
+            // What waits for an acknowledgment or for room asks already, and
+            // goes on for longer.
+            self.keepalive_at = Some(now + self.config.keep_idle);
+        }
         if due(self.keepalive_at) {
             self.keepalive_at = None;
             if u32::from(self.keepalive_probes) >= self.config.keep_count {
@@ -3577,6 +3582,30 @@ mod tests {
             assert_eq!(window, tx.rcv_adv.since(tx.rcv_nxt));
             assert!(window > 0);
         }
+    }
+
+    /// A connection that asks after 10 s, and twice more, each 5 s later.
+    fn kept_alive(user_timeout: Duration) -> Connection {
+        let config = Config {
+            keepalive: true,
+            keep_idle: Duration::from_secs(10),
+            keep_interval: Duration::from_secs(5),
+            keep_count: 3,
+            user_timeout,
+            ..Config::default()
+        };
+        connected(config).0
+    }
+
+    #[test]
+    fn data_on_its_way_outlasts_the_keepalive() {
+        let (time, error) = time_alone(kept_alive(Duration::ZERO), Instant(0));
+        assert_eq!((time.as_secs(), error), (25, Some(Error::TimedOut)));
+        let mut tx = kept_alive(Duration::ZERO);
+        stream(&mut tx, 1);
+        let (time, error) = time_alone(tx, Instant(0));
+        assert!(time.as_secs() > 900, "{time:?}");
+        assert_eq!(error, Some(Error::TimedOut));
     }
 
     #[test]
