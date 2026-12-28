@@ -1,8 +1,16 @@
-use std::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 
 use abi::Errno;
 
-use super::*;
+use super::{Task as _, *};
 use crate::Id;
 
 struct Shared {
@@ -47,6 +55,8 @@ struct Task {
     gives_way: bool,
     shares: u32,
     standing: Standing,
+    /// The CPUs it may run on, a bit for each.
+    cpus: AtomicU64,
 }
 
 impl super::Task for Task {
@@ -65,6 +75,10 @@ impl super::Task for Task {
     fn gives_way(&self) -> bool {
         self.gives_way
     }
+
+    fn cpus(&self) -> u64 {
+        self.cpus.load(Ordering::Relaxed)
+    }
 }
 
 fn busy(group: Option<&G>, number: usize) -> Task {
@@ -76,6 +90,7 @@ fn busy(group: Option<&G>, number: usize) -> Task {
         gives_way: false,
         shares: TASK_SHARES,
         standing: Standing::new(),
+        cpus: AtomicU64::new(u64::MAX),
     }
 }
 
@@ -94,6 +109,17 @@ fn idler(group: Option<&G>, number: usize) -> Task {
 }
 
 type Queue = RunQueue<Shared, Task>;
+
+/// `task`, which may run on `cpus` alone, a bit for each.
+fn on(cpus: u64, task: Task) -> Arc<Task> {
+    task.cpus.store(cpus, Ordering::Relaxed);
+    Arc::new(task)
+}
+
+/// Whether a task may run on `cpu`.
+fn fits(cpu: usize) -> impl Fn(&Task) -> bool {
+    move |task| task.cpus.load(Ordering::Relaxed) & 1 << cpu != 0
+}
 
 fn add(queue: &mut Queue, task: Arc<Task>) {
     queue.join(task.group.as_ref(), &task);
@@ -807,4 +833,191 @@ fn many_groups_are_looked_at_in_turn() {
         .map(|(number, group)| Arc::new(busy(Some(group), number)))
         .collect();
     assert_eq!(queues[0].load(), level_of(&here, &groups, None));
+}
+
+/// Whatever happens in a queue, a CPU that one of its tasks may run on is among
+/// those that look, and finds one in as many looks as go over the queue once and
+/// a part of it twice. One that none may run on learns it as soon.
+#[test]
+fn a_queue_knows_where_its_tasks_may_run() {
+    let mut random = Random(11);
+    for round in 0..200 {
+        let groups = tree(1 + round % 12, &mut random);
+        let mut queue = Queue::new(0);
+        let mut list: Vec<Arc<Task>> = Vec::new();
+        let some = [0b1, 0b1, 0b1, 0b1, 0b11, 0b1100, 0b10_0000, u64::MAX];
+        // Few that may run anywhere, or none, as those hide what is wrong.
+        let some = &some[..some.len() - round as usize % 4];
+        for number in 0..1500 {
+            // Many come at first, and then again.
+            let grows = number / 300 % 2 == 0 && random.below(2) == 0;
+            let gone = match random.below(if grows { 7 } else { 16 }) {
+                0..7 => {
+                    let group = match random.below(4) {
+                        0 => None,
+                        _ => Some(random.pick(&groups)),
+                    };
+                    let task = Task {
+                        gives_way: random.below(3) == 0,
+                        ..busy(group, number)
+                    };
+                    let task = on(*random.pick(some), task);
+                    // Some come before others that wait.
+                    task.standing.set_position(random.below(1000));
+                    list.push(task.clone());
+                    let group = task.group.clone();
+                    queue.join(group.as_ref(), &task);
+                    let position = task.standing.position();
+                    let position = position.wrapping_add(random.below(1000));
+                    task.standing.set_position(position);
+                    queue.push(group.as_ref(), task);
+                    None
+                }
+                7..9 => {
+                    let task = queue.pop(number as u64 * MS);
+                    assert_eq!(task.is_some(), !list.is_empty());
+                    if let Some(task) = &task {
+                        queue.leave(task.group.as_ref(), task);
+                    }
+                    task
+                }
+                9 if !list.is_empty() => {
+                    let task = random.pick(&list).clone();
+                    let is = |it: &Task| it.number == task.number;
+                    queue.remove(task.group.as_ref(), is)
+                }
+                10 => queue.take_lighter(u64::MAX, fits(2 + random.below(5) as usize)),
+                11..14 => queue.steal(fits(1 + random.below(6) as usize)),
+                14.. if !list.is_empty() => {
+                    let task = random.pick(&list);
+                    task.cpus.store(*random.pick(some), Ordering::Relaxed);
+                    queue.rebind(task);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(gone) = gone {
+                list.retain(|it| !Arc::ptr_eq(it, &gone));
+                // It waits no more, so this changes nothing.
+                queue.rebind(&gone);
+            }
+            assert_eq!(queue.len(), list.len());
+            let all = list.iter().fold(0, |all, it| all | it.cpus());
+            assert_eq!(all & !queue.reach(), 0, "a CPU does not know of a task");
+        }
+        for cpu in 1..8 {
+            loop {
+                let waits = list.iter().any(|it| fits(cpu)(it));
+                let most = 2 * list.len().div_ceil(LOOKS_AT) + 2;
+                let task = (0..most).find_map(|_| {
+                    let looks = queue.reach() & 1 << cpu != 0;
+                    looks.then(|| queue.steal(fits(cpu))).flatten()
+                });
+                assert_eq!(task.is_some(), waits);
+                let Some(task) = task else {
+                    assert_eq!(queue.reach() & 1 << cpu, 0, "it looks for nothing");
+                    break;
+                };
+                list.retain(|it| !Arc::ptr_eq(it, &task));
+            }
+        }
+        while let Some(task) = queue.pop(0) {
+            queue.leave(task.group.as_ref(), &task);
+        }
+        assert_eq!((queue.reach(), queue.len()), (0, 0));
+    }
+}
+
+/// A look goes over a few tasks, and the next one goes on behind them, also
+/// while the CPU of the queue runs its tasks in turn.
+#[test]
+fn a_task_for_a_cpu_is_found_behind_many_that_are_not() {
+    const MANY: usize = 2000;
+    for gives_way in [false, true] {
+        for cpus in [0b101, u64::MAX] {
+            let mut queue = Queue::new(0);
+            let task = |number| Task {
+                gives_way,
+                ..busy(None, number)
+            };
+            add(&mut queue, on(cpus, task(MANY)));
+            for number in 0..MANY {
+                add(&mut queue, on(0b11, task(number)));
+            }
+            let looked = Cell::new(0);
+            let looks = 1..=MANY.div_ceil(LOOKS_AT) + 1;
+            let found = looks.clone().find_map(|_| {
+                let before = looked.get();
+                let found = queue.steal(|task| {
+                    looked.set(looked.get() + 1);
+                    fits(2)(task)
+                });
+                assert!(looked.get() - before <= LOOKS_AT);
+                found
+            });
+            assert_eq!(found.map(|task| task.number), Some(MANY));
+            for _ in looks.clone().chain(looks) {
+                assert!(queue.steal(fits(2)).is_none());
+                let task = queue.pop(0).unwrap();
+                queue.charge(None, &task, 4 * MS);
+                queue.push(None, task);
+            }
+            assert_eq!(queue.reach(), 0b11);
+        }
+    }
+}
+
+/// An idle CPU takes one of those that run latest each time, also if others
+/// come.
+#[test]
+fn an_idle_cpu_leaves_the_next_task() {
+    let mut queue = Queue::new(0);
+    for number in 0..200 {
+        let task = Arc::new(busy(None, number));
+        queue.join(None, &task);
+        task.standing.set_position(number as u64 * MS);
+        queue.push(None, task);
+        if number >= 100 {
+            assert!(queue.steal(|_| true).unwrap().number >= 50);
+        }
+    }
+}
+
+#[test]
+fn busy_tasks_that_may_not_move_hide_none_that_may() {
+    let group = group(2, None, 100);
+    for bound in [31, 32, 2000] {
+        let mut queue = Queue::new(0);
+        for number in 0..bound {
+            add(&mut queue, on(0b11, busy(Some(&group), number)));
+        }
+        add(&mut queue, on(0b101, busy(Some(&group), bound)));
+        let looks = 0..=bound.div_ceil(LOOKS_AT);
+        let taken = looks
+            .into_iter()
+            .find_map(|_| queue.take_lighter(u64::MAX, fits(2)));
+        assert_eq!(taken.map(|task| task.number), Some(bound));
+    }
+    // Every task of every one of many groups has its turn.
+    const GROUPS: usize = 128;
+    let mut queue = Queue::new(0);
+    let groups: Vec<_> = (0..GROUPS)
+        .map(|n| self::group(n as Id + 3, None, 100))
+        .collect();
+    for number in 0..GROUPS * 2 * LOOKS_AT {
+        add(
+            &mut queue,
+            Arc::new(busy(Some(&groups[number % GROUPS]), number)),
+        );
+    }
+    let seen = RefCell::new(BTreeSet::new());
+    // Twice as many as there are groups to look at at once, for both parts.
+    for _ in 0..4 {
+        let taken = queue.take_lighter(u64::MAX, |task| {
+            seen.borrow_mut().insert(task.number);
+            false
+        });
+        assert!(taken.is_none());
+    }
+    assert_eq!(seen.borrow().len(), queue.len());
 }

@@ -118,6 +118,8 @@ pub(super) const TESTS: &[Test] = &[
     ("root_left_to_halt", root_left_to_halt),
     ("own_value", own_value),
     ("work_stealing", work_stealing),
+    ("bound_tasks", bound_tasks),
+    ("behind_bound_tasks", behind_bound_tasks),
     ("interrupt_stack", interrupt_stack),
     #[cfg(target_arch = "x86_64")]
     ("nmi_with_any_base", nmi_with_any_base),
@@ -2409,6 +2411,143 @@ fn work_stealing() -> TestResult {
     check(
         stolen && ran_on.load(Ordering::Acquire) != me,
         "a queued task stayed on a busy CPU while others were idle",
+    )
+}
+
+/// Threads on the CPUs `cpus` alone that never sleep, and how to end them.
+struct Crowd {
+    join: Arc<Join>,
+    over: Arc<AtomicBool>,
+    count: usize,
+}
+
+impl Crowd {
+    fn new(count: usize, cpus: CpuSet) -> Result<Crowd, &'static str> {
+        let (join, over) = (Join::new(), Arc::new(AtomicBool::new(false)));
+        for _ in 0..count {
+            let ends = over.clone();
+            let spawned = join.spawn_on(cpus, move || {
+                while !ends.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                Ok(())
+            });
+            if let Err(why) = spawned {
+                over.store(true, Ordering::Release);
+                return Err(why);
+            }
+        }
+        Ok(Crowd { join, over, count })
+    }
+
+    fn end(self) -> TestResult {
+        self.over.store(true, Ordering::Release);
+        self.join.wait(self.count)
+    }
+}
+
+/// CPUs that switch between threads which may run on them alone wake no idle one
+/// for those. Once another CPU may have one of them, it takes that one at its
+/// first look, however many wait there that it may not have.
+fn bound_tasks() -> TestResult {
+    const SWITCHES: u64 = 2000;
+    const ROUNDS: usize = 20;
+    /// Long enough for emulated CPUs of a busy host, as only counts matter.
+    const LONGEST: Duration = Duration::from_secs(10);
+    let online: Vec<usize> = percpu::online().iter().collect();
+    for (busy, count) in [(1, 50), (2, 300)] {
+        let Some((busy, idle)) = online.split_at_checked(busy).filter(|it| !it.1.is_empty()) else {
+            continue;
+        };
+        let cpus = |some: &[usize]| CpuSet(some.iter().fold(0, |all, cpu| all | 1 << cpu));
+        let kicks = || {
+            let of = |&cpu: &usize| sched::KICKS[cpu].load(Ordering::Relaxed);
+            busy.iter().map(of).sum::<u64>()
+        };
+        let switches = || {
+            let of = |&cpu: &usize| percpu::get(cpu).map_or(0, sched::context_switches);
+            busy.iter().map(of).sum::<u64>()
+        };
+        let (first, others) = (busy[0], cpus(idle));
+        // The test keeps its CPU while it waits for the busy ones, so it goes to
+        // another first.
+        sched::set_affinity(&sched::current(), others);
+        sched::yield_now();
+        let crowd = Crowd::new(count, cpus(busy));
+        let join = Join::new();
+        let looks = (idle.len() * ROUNDS) as u64;
+        let test = || -> TestResult {
+            let before = (kicks(), switches());
+            check(
+                comes_within(LONGEST, || switches() - before.1 >= SWITCHES),
+                "the CPUs do not switch",
+            )?;
+            let (woken, switched) = (kicks() - before.0, switches() - before.1);
+            kprintln!("bound_tasks: {switched} switches of {count} threads woke {woken} CPUs");
+            // A thread of the kernel that wakes here meanwhile may go elsewhere.
+            check(
+                woken * 100 <= switched,
+                "a CPU woke idle ones for threads that they may not run",
+            )?;
+            let before = kicks();
+            for round in 1..=ROUNDS {
+                let task = join.spawn_on(only(first), move || {
+                    // Until it is elsewhere.
+                    let moved = comes_within(LONGEST, || {
+                        sched::yield_now();
+                        percpu::this().id != first
+                    });
+                    check(moved, "a thread that may go elsewhere was left waiting")
+                })?;
+                sched::set_affinity(&task, others);
+                join.wait(round)?;
+            }
+            // Each idle CPU is woken once at most before the thread has gone. The
+            // rest is for those of the kernel.
+            let woken = kicks() - before;
+            kprintln!("bound_tasks: {ROUNDS} threads left {count} others after {woken} wakeups");
+            check(
+                woken <= 2 * looks,
+                "an idle CPU did not find the thread that it may run",
+            )
+        };
+        let tested = crowd.and_then(|crowd| {
+            let tested = test();
+            crowd.end()?;
+            tested
+        });
+        sched::set_affinity(&sched::current(), CpuSet::ALL);
+        tested?;
+    }
+    Ok(())
+}
+
+/// An idle CPU that is told once of a thread finds it behind many that it may
+/// not run, as the CPU that they wait for does not switch and tells it nothing
+/// more.
+fn behind_bound_tasks() -> TestResult {
+    const MANY: usize = 2000;
+    let me = percpu::this().id;
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let (join, moved) = (Join::new(), Arc::new(AtomicBool::new(false)));
+    // This thread keeps the CPU, so all of them wait. The first one is the next
+    // to run, so it is looked at last.
+    let runs = moved.clone();
+    let first = join.spawn_on(only(me), move || {
+        runs.store(percpu::this().id != me, Ordering::Release);
+        Ok(())
+    })?;
+    for _ in 1..MANY {
+        join.spawn_on(only(me), || Ok(()))?;
+    }
+    sched::set_affinity(&first, CpuSet::ALL);
+    let found = comes_within(Duration::from_secs(1), || moved.load(Ordering::Acquire));
+    join.wait(MANY)?;
+    check(
+        found,
+        "a thread stayed behind others that are bound to a busy CPU",
     )
 }
 

@@ -71,6 +71,9 @@ pub struct PerCpu {
     /// How many ordinary tasks wait in the queue of `sched`, for other CPUs
     /// that look for work. It changes under that lock.
     pub(crate) waiting: AtomicU32,
+    /// The CPUs that one of those may run on, while there are any. It may have
+    /// others, but lacks none.
+    pub(crate) reach: AtomicU64,
     pub(crate) idle: Idle,
     pub(crate) kicks: Kicks,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
@@ -179,6 +182,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),
         waiting: AtomicU32::new(0),
+        reach: AtomicU64::new(0),
         idle: Idle::new(),
         kicks: Kicks::new(),
         tlb: tlb::CpuTlb::new(),

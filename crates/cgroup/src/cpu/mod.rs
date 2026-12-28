@@ -12,7 +12,7 @@ use alloc::{format, string::String};
 use abi::Errno;
 
 pub use self::pool::{Kept, Pool, SLICE};
-pub use self::queue::{Group, RunQueue, Share, Task};
+pub use self::queue::{Group, RunQueue, Share, Task, LOOKS_AT};
 pub use self::timeline::Standing;
 use super::{number::integer, Result};
 
