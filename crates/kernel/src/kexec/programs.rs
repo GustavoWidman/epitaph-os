@@ -394,8 +394,8 @@ impl Programs {
     pub fn leave(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
         let (written, record_sum) = write_record(holding.record())?;
         let mut bitmap = Bitmap::new(frames_end())?;
-        let lists = [list(&written.memory)?, list(&bitmap.memory)?];
-        let own = [&written.memory, &lists[0], &lists[1]];
+        let lists = [list(&written.0)?, list(&bitmap.memory)?];
+        let own = [&written.0, &lists[0], &lists[1]];
         let own = own.into_iter().flat_map(frames_in);
         let own: Vec<Range<u64>> = {
             let mut frames = list_of(own.clone().count() + bitmap.memory.pieces().len())?;
@@ -497,7 +497,7 @@ impl Programs {
 
     /// The frames that have to have a bit in the bitmap, and no others.
     pub fn marked(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        let own = [&self.written.memory, &self.bitmap.memory];
+        let own = [&self.written.0, &self.bitmap.memory];
         let own = own.into_iter().chain(&self.lists);
         let own = own.flat_map(frames_in);
         self.holding.frames().chain(own)
@@ -544,31 +544,24 @@ impl Sink for Filling<'_> {
     }
 }
 
-/// The pages of a record. The payloads of keys are secrets, so those that have
-/// any are wiped before they are free.
-struct Written {
-    memory: Memory,
-    has_secrets: bool,
-}
+/// The pages of a record. It has secrets, such as the payloads of keys, what the
+/// sequence numbers of connections are made from, and what programs wrote to each
+/// other, so they are wiped before they are free.
+struct Written(Memory);
 
 impl Drop for Written {
     fn drop(&mut self) {
-        if self.has_secrets {
-            let _ = self.memory.fill(0..self.memory.len(), |bytes| {
-                ::random::wipe(bytes);
-                Ok(())
-            });
-        }
+        let _ = self.0.fill(0..self.0.len(), |bytes| {
+            ::random::wipe(bytes);
+            Ok(())
+        });
     }
 }
 
 fn write_record(record: &Record) -> Result<(Written, Sum), Errno> {
-    let mut written = Written {
-        memory: anywhere(record.length().map_err(errno_of)?)?,
-        has_secrets: !record.keys.is_empty(),
-    };
+    let mut written = Written(anywhere(record.length().map_err(errno_of)?)?);
     let filling = Filling {
-        memory: &mut written.memory,
+        memory: &mut written.0,
         at: 0,
     };
     let (_, sum) = record.write(filling).map_err(errno_of)?;

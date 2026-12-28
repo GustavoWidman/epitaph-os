@@ -30,7 +30,7 @@ use epitaph_boot::{map, UEFI_MEMORY_TYPE_CONVENTIONAL};
 use handover::{
     parts::{
         Contents, Holder, Key, KeyKind, MemoryNode, Object, Owner, Payload, Place, Run, RunMarks,
-        INITIAL, LONGEST_PAYLOAD,
+        Setting, INITIAL, LONGEST_PAYLOAD,
     },
     waiting::Writer,
     Record, Surroundings,
@@ -93,6 +93,7 @@ pub(super) const TESTS: &[Test] = &[
         no_memory_leaves_a_program_alone,
     ),
     ("no_secret_stays_behind", no_secret_stays_behind),
+    ("a_record_is_wiped", a_record_is_wiped),
     ("bpf_maps_come_back", bpf::bpf_maps_come_back),
     ("contexts_come_back", requests::contexts_come_back),
     (
@@ -661,27 +662,30 @@ fn each_request_fails(
     Err("it never has enough memory")
 }
 
+/// Whether the page with this number, which is RAM, has the `text` all over.
+fn is_full_of(frame: usize, text: [u8; 8]) -> bool {
+    // Whoever has a free page may have written to its start.
+    const BEHIND: usize = 64;
+    let words = PhysAddr::from_pfn(frame).to_virt().as_ptr::<u64>();
+    // SAFETY: it is RAM, and whatever somebody writes there meanwhile is a number
+    // as well.
+    let word = |at| unsafe { words.add(at).read_volatile() };
+    // It may begin at any byte of a word.
+    let first: u64 = word(BEHIND);
+    (0..u64::BITS)
+        .step_by(8)
+        .any(|bits| first == u64::from_ne_bytes(text).rotate_left(bits))
+        && (BEHIND..PAGE_SIZE / size_of::<u64>()).all(|at| word(at) == first)
+}
+
 /// The payload of a key is in no page any more once its record is gone, wherever
 /// the way of that ended.
 fn no_secret_stays_behind() -> TestResult {
     // No other test fills a page with it.
     const SECRET: [u8; 8] = *b"a secret";
-    // Whoever has a free page may have written to its start.
-    const BEHIND: usize = 64;
     let is_somewhere = || {
-        let ram = map::usable(map::in_reach(mm::firmware_map(mm::boot_info())));
-        ram.flatten().any(|frame| {
-            let words = PhysAddr::from_pfn(frame).to_virt().as_ptr::<u64>();
-            // SAFETY: it is RAM, and whatever somebody writes there meanwhile
-            // is a number as well.
-            let word = |at| unsafe { words.add(at).read_volatile() };
-            // It may begin at any byte of a word.
-            let first: u64 = word(BEHIND);
-            (0..u64::BITS)
-                .step_by(8)
-                .any(|bits| first == u64::from_ne_bytes(SECRET).rotate_left(bits))
-                && (BEHIND..PAGE_SIZE / size_of::<u64>()).all(|at| word(at) == first)
-        })
+        let mut ram = map::usable(map::in_reach(mm::firmware_map(mm::boot_info())));
+        ram.any(|mut frames| frames.any(|frame| is_full_of(frame, SECRET)))
     };
     let program = Program::new()?;
     let holding = || {
@@ -740,6 +744,29 @@ fn no_secret_stays_behind() -> TestResult {
             "a page has the payload though there was no memory",
         )
     })
+}
+
+/// Whatever is in a record is a secret, so its pages have nothing of that once it
+/// is gone.
+fn a_record_is_wiped() -> TestResult {
+    const SECRET: [u8; 8] = *b"a letter";
+    let mut record = machine();
+    record.settings = vec![Setting {
+        path: handover::Bytes(b"a".to_vec()),
+        value: handover::Bytes(SECRET.repeat(PAGE_SIZE)),
+    }];
+    let holding = Holding::new(record, Kept::default(), Vec::new());
+    let mut page = page()?;
+    let programs = holding.and_then(|holding| Programs::leave(holding, &mut page, &room(u64::MAX)));
+    let programs = programs.map_err(|_| "leaving a setting failed")?;
+    let own: Vec<_> = programs.marked().collect();
+    let is_there = || {
+        let mut own = own.iter().cloned().flatten();
+        own.any(|frame| is_full_of(frame as usize, SECRET))
+    };
+    check(is_there(), "no page of the record has the secret")?;
+    drop(programs);
+    check(!is_there(), "a page of the record has the secret still")
 }
 
 /// Whoever has only the record finds each page that the program has in place,

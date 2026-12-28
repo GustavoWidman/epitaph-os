@@ -87,14 +87,15 @@ impl<'a> Left<'a> {
                 take,
             })?,
         }
-        let has_secrets = !record.keys.is_empty();
         // The lists are read to the end before the first page of them is free.
-        let mut own = Vec::new();
-        self.add_pages_of(&self.handover.record, &mut own)?;
-        self.add_pages_of(&self.handover.bitmap, &mut own)?;
-        for pages in own {
-            if !frame::take_back(pages, has_secrets) {
-                return Err(fail("a page that something else is in"));
+        let [mut of_record, mut of_bitmap] = [Vec::new(), Vec::new()];
+        self.add_pages_of(&self.handover.record, &mut of_record)?;
+        self.add_pages_of(&self.handover.bitmap, &mut of_bitmap)?;
+        for (all, has_secrets) in [(of_record, true), (of_bitmap, false)] {
+            for pages in all {
+                if !frame::take_back(pages, has_secrets) {
+                    return Err(fail("a page that something else is in"));
+                }
             }
         }
         *RECORD.lock() = Some(Box::new(record));
