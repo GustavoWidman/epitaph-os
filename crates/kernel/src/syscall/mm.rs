@@ -281,11 +281,19 @@ pub fn munmap(address: u64, len: u64) -> Result {
     Ok(0)
 }
 
+/// The bits that `mprotect` takes. No mapping here grows up. `PROT_BTI` and
+/// `PROT_MTE` are not among them, for no program finds either feature in
+/// `AT_HWCAP2`.
+const PROTECTIONS: u32 = ProtFlags::PROT_READ.0
+    | ProtFlags::PROT_WRITE.0
+    | ProtFlags::PROT_EXEC.0
+    | ProtFlags::PROT_SEM.0
+    | ProtFlags::PROT_GROWSDOWN.0;
+
 pub fn mprotect(mut address: u64, mut len: u64, prot: u32) -> Result {
     let protection = Protection::from_prot(ProtFlags(prot));
     let down = ProtFlags(prot).contains(ProtFlags::PROT_GROWSDOWN);
-    if ProtFlags(prot).contains(ProtFlags::PROT_GROWSUP) {
-        // No mapping here grows up.
+    if prot & !PROTECTIONS != 0 && len != 0 {
         return Err(Errno::EINVAL);
     }
     let current = current();
