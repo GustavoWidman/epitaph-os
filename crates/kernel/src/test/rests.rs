@@ -25,7 +25,7 @@ use crate::{
     process::{
         current,
         rest::{self, Freeze, GoesOn},
-        signal, Life, Like, Restart, Rested,
+        signal, work, Life, Like, Restart, Rested,
     },
     sched::{self, Group, Place, WaitQueue},
     sync::Mutex,
@@ -71,6 +71,8 @@ struct Programs {
 }
 
 fn lone(body: impl FnOnce() + Send + 'static) -> Result<Lone, &'static str> {
+    // All rest only once the work of threads that have ended is done.
+    work::start_orphans();
     let lone = Lone::new(&Arc::new(Gone::default()), body)?;
     lone.process.publish();
     lone.process.begin_with(&lone.task);

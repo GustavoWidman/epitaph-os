@@ -100,6 +100,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pile_of_many_namespaces", pile_of_many_namespaces),
     ("failed_change_of_tunnel", failed_change_of_tunnel),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
+    ("all_end_before_work_is_held", all_end_before_work_is_held),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
     ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
@@ -1351,10 +1352,11 @@ fn last_hold_in_interrupt() -> TestResult {
     work::start_orphans();
     let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
     let id = cred::namespace_id(net.origin.inode);
+    let before = ENDS.load(Ordering::Acquire);
     WATCHED.store(net.origin.inode, Ordering::Release);
     drop_in_interrupt(net)?;
     check(
-        ENDS.load(Ordering::Acquire) == 1,
+        ENDS.load(Ordering::Acquire) == before + 1,
         "wrong number of teardowns",
     )?;
     check(
@@ -1369,6 +1371,25 @@ fn last_hold_in_interrupt() -> TestResult {
         cred::NsCount::next_after(id - 1).is_none_or(|(next, ..)| next != id),
         "the namespace is still counted",
     )
+}
+
+/// The next kernel starts while the worker is held, and waits for namespaces
+/// that nobody has any more.
+fn all_end_before_work_is_held() -> TestResult {
+    const MANY: usize = 50;
+    work::start_orphans();
+    let mut nets = Vec::new();
+    for _ in 0..MANY {
+        nets.push(NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?);
+    }
+    let before = ENDS.load(Ordering::Acquire);
+    let last = nets.last().map_or(0, |net| net.origin.inode);
+    WATCHED.store(last, Ordering::Release);
+    drop(nets);
+    let held = work::hold_orphans(time::now() + Duration::from_secs(5));
+    let ends = ENDS.load(Ordering::Acquire) - before;
+    check(held.is_some(), "the work does not end")?;
+    check(ends == 1, "a namespace waits for work that is held")
 }
 
 /// An old configuration can outlive the worker, as a router solicitation
