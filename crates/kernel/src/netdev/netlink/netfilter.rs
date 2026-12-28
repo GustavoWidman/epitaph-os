@@ -3,27 +3,35 @@
 //! the `filter` crate's; here they find the namespace they are about, and
 //! what changed is published and told.
 
-use alloc::{collections::LinkedList, vec::Vec};
+use alloc::{collections::LinkedList, sync::Arc, vec::Vec};
 
 use abi::Errno;
 use filter::{
-    compat, conntrack, ipset,
+    compat, conntrack, ipset, queue,
     ruleset::{self, run_batch, Ack, Ruleset},
     wire,
 };
 use handover::parts;
-use net::netlink::{messages, Header, Message, Writer};
+use net::{
+    netlink::{messages, Header, Message, Writer},
+    Bytes,
+};
 
 use super::{
     broadcast, group_bit,
     request::{Answer, Dump, Refused, Result},
-    NetlinkSocket, Protocol, Queued, Rights,
+    NetlinkSocket, Protocol, Queued, Rights, READABLE,
 };
 use crate::{
     cgroup::memory::{self, Holds},
-    inet::netfilter::{limits, tell, Machine},
+    inet::{
+        self,
+        netfilter::{limits, tell, Machine},
+        Queue,
+    },
     namespace::Net,
     process::current,
+    sched,
 };
 
 /// `NFNLGRP_MAX`
@@ -161,11 +169,56 @@ pub fn filter_log(socket: &NetlinkSocket, message: Vec<u8>) {
     socket.deliver(Queued::new(message, 0));
 }
 
-/// Takes the tables with a socket that they belong to.
+impl queue::Listener for NetlinkSocket {
+    fn shared(&self) -> Option<Arc<NetlinkSocket>> {
+        let sockets = self.net.netlink.lock();
+        let mut sockets = sockets.iter();
+        let own = sockets.find(|candidate| core::ptr::eq(&***candidate, self));
+        own.cloned()
+    }
+
+    fn take(&self, message: Bytes) -> bool {
+        self.state.lock().push(Queued {
+            data: message,
+            group: 0,
+            from: None,
+        })
+    }
+
+    fn wake(&self) {
+        self.head.notify(READABLE);
+    }
+}
+
+/// Does what a message says about a queue of packets, and takes those on that
+/// it lets go.
+fn decide(socket: &NetlinkSocket, port: u32, message: &Message) -> wire::Result<wire::Answer> {
+    /// How many go on before others get to run.
+    const AT_ONCE: usize = 64;
+    let net = &*socket.net;
+    let mut out = Queue::new(net);
+    let mut release = |released| {
+        out.let_go(released);
+        if out.waiting() >= AT_ONCE {
+            core::mem::replace(&mut out, Queue::new(net)).flush();
+            sched::reschedule_if_needed();
+        }
+    };
+    // As on Linux, a user's own namespace is no way to bytes that the code
+    // behind the hooks would not see otherwise.
+    let may_write = net.origin.owner.is_initial();
+    let (queues, now) = (&net.netfilter.queues, inet::now());
+    let answer = queues.request(socket, port, message, now, may_write, &mut release);
+    out.flush();
+    answer
+}
+
+/// Takes the tables with a socket that they belong to, and the queues.
 pub(super) fn closed(socket: &NetlinkSocket, port: u32) {
     let net = &*socket.net;
     groups_changed(net);
     net.netfilter.logs.closed(socket);
+    net.netfilter.queues.close(Some(socket));
     let filter = &net.netfilter;
     if port == 0 || !filter.ruleset().has_owner(port) {
         return;
@@ -218,6 +271,7 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
                 .ok_or(Errno::EBADF)?;
             filter.logs.configure(listener, message)
         }
+        queue::SUBSYSTEM => decide(socket, port, message),
         compat::SUBSYSTEM => compat::request(asker, message),
         ipset::SUBSYSTEM => {
             let _writer = filter.writer();

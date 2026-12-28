@@ -2,8 +2,11 @@
 //! before a device transmits it. The frame keeps the connection and mark
 //! across these hooks, including when a bridge floods copies to many ports.
 
-use super::{Machine, Reject};
-use crate::netdev::{backlog, bridge::Layout, neighbor, Config, Direction, Frame, Interface, Link};
+use super::{queue::comes_to, LetGo, Machine, Next, Passage, Queue, Reject};
+use crate::netdev::{
+    above, backlog, bridge::Layout, neighbor, Config, Direction, Frame, Interface, Link,
+};
+use alloc::boxed::Box;
 use core::{net::IpAddr, sync::atomic::Ordering};
 use filter::{
     context::{family, Bridge, Context, Device, Hook, Origin},
@@ -69,7 +72,8 @@ fn single(
         output: (!input).then_some(link),
         direction,
     };
-    path.pass(&link.interface.net.config(), frame, hook, None)
+    let config = link.interface.net.config();
+    path.pass(&config, frame, hook, None, None, None).goes_on()
 }
 
 /// The ports a frame came and goes by. Neither is the bridge interface.
@@ -100,26 +104,116 @@ pub fn needed(frame: &Frame, hook: Hook) -> bool {
                 .is_some_and(|meta| meta.bridge_input != 0))
 }
 
+/// Where a frame is at a bridge.
+pub struct Way<'a> {
+    pub layout: &'a Layout,
+    /// The places of the ports that it came by and leaves by.
+    pub from: Option<usize>,
+    pub to: Option<usize>,
+    /// The first hook that comes. That of departure may follow it.
+    pub hook: Hook,
+    /// It is for this machine.
+    pub ours: bool,
+}
+
+/// What a frame needs to go on that waits at a bridge.
+#[derive(Clone)]
+pub struct Held {
+    /// The interface of the bridge.
+    pub(super) bridge: u32,
+    /// The numbers of the ports.
+    pub from: Option<u16>,
+    pub to: Option<u16>,
+    pub hook: Hook,
+    pub ours: bool,
+    pub(super) carries_ip: bool,
+    /// What else there is of a packet that waits in a hook of IP.
+    pub(super) inner: Option<super::bridge::Inner>,
+}
+
+impl Held {
+    fn of(own: &Link, way: &Way, carries_ip: bool) -> Held {
+        let number = |at: usize| way.layout.switch.ports[at].number;
+        Held {
+            bridge: own.index(),
+            from: way.from.map(number),
+            to: way.to.map(number),
+            hook: way.hook,
+            ours: way.ours,
+            carries_ip,
+            inner: None,
+        }
+    }
+
+    /// Takes `frame` on from where it waited, if the bridge is still there.
+    pub(super) fn go_on(self, config: &Config, frame: Frame, let_go: LetGo) {
+        let own = config.link(self.bridge);
+        if let Some(bridge) = own.and_then(|own| above::bridge_of(&own.interface.port)) {
+            bridge.go_on(frame, Again { held: self, let_go });
+        }
+    }
+}
+
+/// A frame goes on that waited.
+pub struct Again {
+    pub held: Held,
+    pub(super) let_go: LetGo,
+}
+
+/// The parts of a bridge's hook, with that of IP in the middle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// What does not go through IP takes both sides at once.
+    Whole,
+    Before,
+    Ip,
+    Behind,
+}
+
+impl Part {
+    fn of(let_go: &LetGo) -> Part {
+        match (let_go.spot.family, let_go.spot.queued.behind_ip) {
+            (family::BRIDGE, None) => Part::Whole,
+            (family::BRIDGE, Some(false)) => Part::Before,
+            (family::BRIDGE, Some(true)) => Part::Behind,
+            _ => Part::Ip,
+        }
+    }
+
+    fn behind_ip(self) -> Option<bool> {
+        match self {
+            Part::Whole | Part::Ip => None,
+            Part::Before => Some(false),
+            Part::Behind => Some(true),
+        }
+    }
+}
+
 /// What a frame passes on arrival, delivery to the bridge, or departure
-/// through a port. A locally generated frame starts at output.
+/// through a port. A locally generated frame starts at output, and one that
+/// waited goes on `again` from there.
 pub fn bridge(
     config: &Config,
     own: &Link,
-    layout: &Layout,
-    from: Option<usize>,
-    to: Option<usize>,
+    way: &Way,
     frame: &mut Frame,
-    hook: Hook,
-) -> bool {
-    let carries_ip = super::bridge::enabled(own, layout, frame, hook);
-    if !carries_ip && frame.hooks & hooks::BRIDGE_MASK == 0 {
-        return true;
+    mut again: Option<Again>,
+) -> Passage {
+    let &Way {
+        layout, from, to, ..
+    } = way;
+    let carries_ip = match &again {
+        Some(again) => again.held.carries_ip,
+        None => super::bridge::enabled(own, layout, frame, way.hook),
+    };
+    if again.is_none() && !carries_ip && frame.hooks & hooks::BRIDGE_MASK == 0 {
+        return Passage::On;
     }
     let link = |index: usize| layout.members[index].port.link_in(config);
     let input = from.and_then(link);
     let output = to.and_then(link);
     if from.is_some() != input.is_some() || to.is_some() != output.is_some() {
-        return false;
+        return Passage::Stopped;
     }
     let switch = &layout.switch;
     let vlan = from
@@ -150,49 +244,81 @@ pub fn bridge(
     };
     // A neighbour resolved while DNAT was waiting. The packet already
     // crossed IP prerouting and the earlier bridge chains.
-    if hook == Hook::Prerouting
-        && frame
-            .filter
-            .as_mut()
-            .is_some_and(|meta| core::mem::take(&mut meta.resume_bridge))
-    {
-        return path.pass(config, frame, hook, Some(true));
-    }
-    let mut pass = |path: &Path, hook| {
-        if frame.hooks & hooks::BRIDGE_MASK == 0 {
-            return super::bridge::pass(config, own, input, output, frame, hook);
+    let meta = frame.filter.as_mut();
+    let is_translated = way.hook == Hook::Prerouting
+        && meta.is_some_and(|meta| core::mem::take(&mut meta.resume_bridge));
+    let held = Held::of(own, way, carries_ip);
+    let hooks = [Some(way.hook), to.map(|_| Hook::Postrouting)];
+    for hook in hooks.into_iter().flatten() {
+        let let_go = again.as_ref().map(|again| again.let_go);
+        if !comes_to(hook, &let_go) {
+            continue;
         }
-        if !carries_ip {
-            return path.pass(config, frame, hook, None);
+        if hook == Hook::Postrouting {
+            path.input = None;
         }
-        path.pass(config, frame, hook, Some(false))
-            && super::bridge::pass(config, own, input, output, frame, hook)
-            && path.pass(config, frame, hook, Some(true))
-    };
-    if !pass(&path, hook) {
-        return false;
+        let parts: &[Part] = match frame.hooks & hooks::BRIDGE_MASK {
+            _ if !carries_ip => &[Part::Whole],
+            0 => &[Part::Ip],
+            _ => &[Part::Before, Part::Ip, Part::Behind],
+        };
+        let first = match let_go {
+            Some(let_go) => Part::of(&let_go),
+            None if is_translated => Part::Behind,
+            None => parts[0],
+        };
+        for &part in parts.iter().filter(|&&part| part >= first) {
+            let again = again.take();
+            let passage = match part {
+                Part::Ip => {
+                    super::bridge::pass(config, own, (input, output), frame, hook, &held, again)
+                }
+                _ => {
+                    let let_go = again.map(|again| again.let_go);
+                    path.pass(config, frame, hook, part.behind_ip(), let_go, Some(&held))
+                }
+            };
+            if !passage.goes_on() {
+                return passage;
+            }
+        }
+        // The part that it waited in is not there any more.
+        if again.is_some() {
+            return Passage::Stopped;
+        }
     }
-    if to.is_some() {
-        path.input = None;
-        return pass(&path, Hook::Postrouting);
-    }
-    true
+    Passage::On
 }
 
 impl Path<'_> {
-    fn pass(&self, config: &Config, frame: &mut Frame, hook: Hook, after: Option<bool>) -> bool {
+    /// Takes a frame through a hook, or at a bridge through a side of it, from
+    /// the start or from where a program `let_go` of it. It can only wait there
+    /// when it is `held` for that.
+    fn pass(
+        &self,
+        config: &Config,
+        frame: &mut Frame,
+        hook: Hook,
+        behind_ip: Option<bool>,
+        let_go: Option<LetGo>,
+        held: Option<&Held>,
+    ) -> Passage {
         let Some(link) = self.input.or(self.output) else {
-            return false;
+            return Passage::Stopped;
         };
         let net = &link.interface.net;
         let Some(rules) = net.netfilter.published.get() else {
-            return true;
+            return match let_go {
+                None => Passage::On,
+                Some(_) => Passage::Stopped,
+            };
         };
         if self.family == family::BRIDGE
-            && (!rules.hooks.has_bridge(hook, after)
+            && let_go.is_none()
+            && (!rules.hooks.has_bridge(hook, behind_ip)
                 || rules.hooks.misses_bridge(hook, frame.packet.front()))
         {
-            return true;
+            return Passage::On;
         }
         let machine = Machine::of(net, config);
         let mut bytes = [0; 14 + TAG];
@@ -218,27 +344,39 @@ impl Path<'_> {
             nfproto: 0,
             reject: None,
         };
-        let outcome = match after {
-            Some(after) => rules.hooks.bridge(&mut context, after),
-            None => rules.hooks.frame(self.family, &mut context),
+        let mut outcome = match (let_go, behind_ip) {
+            (Some(let_go), _) => let_go.go_on(&rules.hooks, &mut context),
+            (None, Some(behind)) => rules.hooks.bridge(&mut context, behind),
+            (None, None) => rules.hooks.frame(self.family, &mut context),
         };
+        if let (Outcome::Queue(_), Some(held)) = (outcome, held) {
+            let mut out = Queue::new(net);
+            let next = || Next::Bridge(Box::new(held.clone()));
+            match out.settle(&rules.hooks, &mut context, outcome, &next) {
+                Some(settled) => outcome = settled,
+                None => {
+                    drop(rules);
+                    out.flush();
+                    return Passage::Taken;
+                }
+            }
+        }
         match outcome {
-            // Nobody can listen.
-            Outcome::Drop | Outcome::Queue(_) => return false,
+            Outcome::Drop | Outcome::Queue(_) => return Passage::Stopped,
             Outcome::Reject(reject) => {
                 if let Some(input) = self.input {
                     answer(input, frame.header, &datagram, reject);
                 }
-                return false;
+                return Passage::Stopped;
             }
             Outcome::Accept | Outcome::Reroute => {}
         }
         let Ok(header) = Header::parse(bytes) else {
-            return false;
+            return Passage::Stopped;
         };
         frame.header = header;
         frame.packet = datagram.packet;
-        true
+        Passage::On
     }
 }
 

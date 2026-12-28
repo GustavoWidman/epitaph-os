@@ -24,7 +24,7 @@ use net::{
 
 use super::{
     count_output, icmp, leave,
-    netfilter::{Crossing, Passage},
+    netfilter::{queue::comes_to, Crossing, LetGo, Next},
     now,
     stats::Stat,
     Entrance, Queue,
@@ -181,6 +181,16 @@ pub fn unroutable(
     icmp::error(datagram, error, link.index(), out);
 }
 
+/// How a packet goes on to another machine.
+#[derive(Clone, Copy)]
+pub struct Onward {
+    path: Path,
+    /// What the sender hears when the packet is too big after all.
+    mtu: usize,
+    /// How short its fragments have to be if it is of IPv6, zero for none.
+    cuts6: usize,
+}
+
 /// Sends `datagram`, which came through `entrance` for another machine, on
 /// along the route of `flow`.
 pub fn forward(
@@ -243,18 +253,35 @@ pub fn forward(
         redirect(config, link, &datagram, flow, &path, out);
     }
     ip::decrement_ttl(&mut datagram);
-    let mut crossing = Crossing {
-        oif: config.link(path.oif),
-        ..Crossing::arriving(Hook::Forward, link, entrance.ethernet)
-    };
-    if out.is_filtered(Hook::Forward, v6)
-        && out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped
-    {
-        return;
-    }
-    if out.is_filtered(Hook::Postrouting, v6) {
-        crossing.hook = Hook::Postrouting;
-        if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
+    let onward = Onward { path, mtu, cuts6 };
+    go_on(config, entrance, datagram, onward, meta, None, out);
+}
+
+/// Takes a packet that this machine forwards through the hooks, or through what
+/// is left of them once a program `let_go` of it, and out.
+#[inline]
+pub fn go_on(
+    config: &Config,
+    entrance: &Entrance,
+    mut datagram: Datagram,
+    onward: Onward,
+    meta: &mut Meta,
+    mut let_go: Option<LetGo>,
+    out: &mut Queue,
+) {
+    let v6 = datagram.dst.is_ipv6();
+    let Onward { path, mtu, cuts6 } = onward;
+    for hook in [Hook::Forward, Hook::Postrouting] {
+        if !comes_to(hook, &let_go) || let_go.is_none() && !out.is_filtered(hook, v6) {
+            continue;
+        }
+        let crossing = Crossing {
+            oif: config.link(path.oif),
+            ..Crossing::arriving(hook, entrance.link, entrance.ethernet)
+        };
+        let (let_go, next) = (let_go.take(), || Next::Forward(onward));
+        let passage = out.pass(config, crossing, &mut datagram, meta, let_go, &next);
+        if !passage.goes_on() {
             return;
         }
     }
@@ -265,7 +292,7 @@ pub fn forward(
     if let Some(packet) = leave(config, &path, dst, packet, cuts6, meta, out) {
         // The rules made it longer, or its headers leave no room for data.
         if let Ok(datagram) = ip::parse(packet) {
-            icmp::error(&datagram, Error::TooBig(mtu), index, out);
+            icmp::error(&datagram, Error::TooBig(mtu), entrance.link.index(), out);
         }
     }
 }

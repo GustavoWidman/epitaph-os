@@ -32,8 +32,8 @@ use core::{
     time::Duration,
 };
 
+use ::filter::context::Hook;
 use abi::Errno;
-use filter::context::Hook;
 use net::{
     bridge::{Audience, Flags, Heard, Origin, State, Station, Stations, Switch},
     netlink::{ifla_br, ifla_brport},
@@ -52,7 +52,13 @@ use super::{
     above, backlog, Count, Device, Frame, Kind, Link, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
-    inet,
+    inet::{
+        self,
+        netfilter::{
+            frame::{self as filter, Again, Way},
+            Passage,
+        },
+    },
     sched::timer::{self, Expiry, TimerKey},
     sync::{IrqSpinLock, Published},
 };
@@ -798,7 +804,7 @@ impl Bridge {
     }
 
     /// A frame that came by port `number`.
-    pub(super) fn input(&self, number: u16, mut frame: Frame) {
+    pub(super) fn input(&self, number: u16, frame: Frame) {
         let Some(layout) = self.layout.get() else {
             return;
         };
@@ -818,8 +824,45 @@ impl Bridge {
         if !matches!(port.state, State::Learning | State::Forwarding) || !header.src.is_unicast() {
             return drop();
         }
-        if !self.pass(&layout, Some(from), None, &mut frame, Hook::Prerouting) {
-            return drop();
+        self.arrive(&layout, from, frame, None);
+    }
+
+    /// Takes a frame on that waited for what a program says of it, as far as the
+    /// ports are still there.
+    pub(crate) fn go_on(&self, frame: Frame, again: Again) {
+        let Some(layout) = self.layout.get() else {
+            return;
+        };
+        let place = |number: Option<u16>| number.and_then(|number| layout.switch.place(number));
+        let (from, to) = (place(again.held.from), place(again.held.to));
+        let (hook, ours) = (again.held.hook, again.held.ours);
+        let is_there = from.is_some() == again.held.from.is_some();
+        match (hook, from, to) {
+            _ if !is_there => {}
+            (Hook::Prerouting, Some(from), _) => self.arrive(&layout, from, frame, Some(again)),
+            (Hook::Input, Some(from), _) => self.hand_up(&layout, from, frame, ours, Some(again)),
+            (_, from, Some(to)) => self.send(&layout, from, to, frame, Some(again)),
+            _ => {}
+        }
+    }
+
+    /// Takes a frame through the first hook, or what is left of it if it goes on
+    /// `again`, and to where its station is.
+    fn arrive(&self, layout: &Layout, from: usize, mut frame: Frame, again: Option<Again>) {
+        let port = &layout.switch.ports[from];
+        let number = port.number;
+        let drop = || layout.members[from].port.count(Count::ReceiveDropped);
+        let way = Way {
+            layout,
+            from: Some(from),
+            to: None,
+            hook: Hook::Prerouting,
+            ours: false,
+        };
+        match self.pass(&way, &mut frame, again) {
+            Passage::On | Passage::Elsewhere => {}
+            Passage::Stopped => return drop(),
+            Passage::Taken => return,
         }
         let header = frame.header;
         let Some(vid) = layout.switch.enter(&port.vlans, header.tag) else {
@@ -828,29 +871,29 @@ impl Bridge {
         // Source learning and destination lookup share the arrival time.
         let now = inet::now();
         if port.flags.has(Flags::LOCKED) {
-            let there = self.find(&layout, header.src, vid, now);
+            let there = self.find(layout, header.src, vid, now);
             if there.is_none_or(|station| station.port != number) {
                 return drop();
             }
         } else if port.flags.has(Flags::LEARNING) {
-            self.hear(&layout, header.src, vid, number, now);
+            self.hear(layout, header.src, vid, number, now);
         }
         if port.state != State::Forwarding {
             return drop();
         }
         if header.dst.is_multicast() {
-            self.flood(&layout, Some(from), vid, &frame);
-            return self.up(&layout, from, vid, frame, false);
+            self.flood(layout, Some(from), vid, &frame);
+            return self.up(layout, from, vid, frame, false);
         }
-        let there = self.find(&layout, header.dst, vid, now);
+        let there = self.find(layout, header.dst, vid, now);
         let ours = there.is_some_and(|station| station.origin == Origin::Local);
         if self.promiscuous.load(Ordering::Relaxed) && !ours {
-            self.up(&layout, from, vid, frame.clone(), false);
+            self.up(layout, from, vid, frame.clone(), false);
         }
         match there {
-            _ if ours => self.up(&layout, from, vid, frame, true),
-            Some(station) => self.forward(&layout, Some(from), vid, station.port, frame),
-            None => self.flood(&layout, Some(from), vid, &frame),
+            _ if ours => self.up(layout, from, vid, frame, true),
+            Some(station) => self.forward(layout, Some(from), vid, station.port, frame),
+            None => self.flood(layout, Some(from), vid, &frame),
         }
     }
 
@@ -883,7 +926,25 @@ impl Bridge {
             return;
         };
         frame.header.tag = tag;
-        if !self.pass(layout, Some(from), None, &mut frame, Hook::Input) {
+        self.hand_up(layout, from, frame, ours, None);
+    }
+
+    fn hand_up(
+        &self,
+        layout: &Layout,
+        from: usize,
+        mut frame: Frame,
+        ours: bool,
+        again: Option<Again>,
+    ) {
+        let way = Way {
+            layout,
+            from: Some(from),
+            to: None,
+            hook: Hook::Input,
+            ours,
+        };
+        if !self.pass(&way, &mut frame, again).goes_on() {
             return;
         }
         if let Some(own) = self.own() {
@@ -909,41 +970,51 @@ impl Bridge {
         let vlans = &layout.switch.ports[to].vlans;
         if let Some(tag) = layout.switch.leave(vlans, vid, frame.header.tag) {
             frame.header.tag = tag;
-            self.send(layout, from, to, frame);
+            self.send(layout, from, to, frame, None);
         }
     }
 
     #[inline]
-    fn pass(
+    fn pass(&self, way: &Way, frame: &mut Frame, again: Option<Again>) -> Passage {
+        if again.is_none() && !filter::needed(frame, way.hook) {
+            return Passage::On;
+        }
+        let Some(port) = self.own() else {
+            return Passage::Stopped;
+        };
+        let Some(place) = port.place.get() else {
+            return Passage::Stopped;
+        };
+        let config = place.net.config();
+        match config.link(place.index) {
+            Some(own) if core::ptr::eq(&*own.interface.port, &*port) => {
+                filter::bridge(&config, own, way, frame, again)
+            }
+            _ => Passage::Stopped,
+        }
+    }
+
+    fn send(
         &self,
         layout: &Layout,
         from: Option<usize>,
-        to: Option<usize>,
-        frame: &mut Frame,
-        hook: Hook,
-    ) -> bool {
-        if !inet::netfilter::frame::needed(frame, hook) {
-            return true;
-        }
-        let Some(port) = self.own() else { return false };
-        let Some(place) = port.place.get() else {
-            return false;
-        };
-        let config = place.net.config();
-        let Some(own) = config.link(place.index) else {
-            return false;
-        };
-        core::ptr::eq(&*own.interface.port, &*port)
-            && inet::netfilter::frame::bridge(&config, own, layout, from, to, frame, hook)
-    }
-
-    fn send(&self, layout: &Layout, from: Option<usize>, to: usize, mut frame: Frame) {
+        to: usize,
+        mut frame: Frame,
+        again: Option<Again>,
+    ) {
         let hook = if from.is_some() {
             Hook::Forward
         } else {
             Hook::Output
         };
-        if self.pass(layout, from, Some(to), &mut frame, hook) {
+        let way = Way {
+            layout,
+            from,
+            to: Some(to),
+            hook,
+            ours: false,
+        };
+        if self.pass(&way, &mut frame, again).goes_on() {
             let member = &layout.members[to];
             let longest = frame.filter.as_ref().map_or(0, |meta| meta.longest);
             let too_long = frame.packet.len() > member.mtu && frame.packet.gso.is_none();
@@ -967,7 +1038,7 @@ impl Bridge {
             if let Some(tag) = switch.leave(vlans, vid, frame.header.tag) {
                 let mut frame = frame.clone();
                 frame.header.tag = tag;
-                self.send(layout, from, to, frame);
+                self.send(layout, from, to, frame, None);
             }
         }
     }
