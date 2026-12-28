@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 use unit::config::trigger::Watch;
+use unit::generate::is_hidden_or_backup;
 use unit::mount_table;
 
 use crate::sys::{self, c_string};
@@ -91,7 +92,7 @@ impl Paths {
             .iter()
             .map(|(watch, path)| match watch {
                 Watch::ExistsGlob => !sys::glob(path).is_empty(),
-                Watch::DirectoryNotEmpty => not_empty(path),
+                Watch::DirectoryNotEmpty => has_files(path),
                 _ => Path::new(path).exists(),
             })
             .collect()
@@ -178,6 +179,15 @@ pub fn not_empty(path: &str) -> bool {
     fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
+/// Whether there is more in a directory than hidden files and backups, which
+/// the settings for one that is not empty pass over.
+pub fn has_files(path: &str) -> bool {
+    let is_seen = |entry: io::Result<fs::DirEntry>| {
+        entry.is_ok_and(|entry| !is_hidden_or_backup(&entry.file_name().to_string_lossy()))
+    };
+    fs::read_dir(path).is_ok_and(|mut entries| entries.any(is_seen))
+}
+
 /// Whether a mount point is at `path`: what is there is on another device
 /// than its parent, or the kernel lists a mount there.
 pub fn is_mount_point(path: &str) -> bool {
@@ -190,4 +200,26 @@ pub fn is_mount_point(path: &str) -> bool {
         .lines()
         .filter_map(|line| line.split(' ').nth(4))
         .any(|place| mount_table::unescape(place) == path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_files_and_backups_leave_a_directory_empty() {
+        let root = std::env::temp_dir().join(format!("empty-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.to_str().unwrap();
+        for name in [".keep", "job~", "job.bak", "lost+found"] {
+            fs::write(root.join(name), "").unwrap();
+            assert!(!has_files(path), "{name}");
+        }
+        let mut watched = Paths::new(vec![(Watch::DirectoryNotEmpty, path.to_string())]).unwrap();
+        assert!(!watched.holds());
+        fs::write(root.join("job"), "").unwrap();
+        watched.read();
+        assert!(watched.holds());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

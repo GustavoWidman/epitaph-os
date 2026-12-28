@@ -25,3 +25,19 @@ property watched.service ActiveState inactive
 touch /run/second
 until_ is watched.service active
 systemctl stop watched.path watched.service
+
+# A directory with only hidden files and backups in it counts as empty.
+mkdir /run/spool
+touch /run/spool/.keep /run/spool/job~
+cat > /run/systemd/system/watched.path <<'UNIT'
+[Path]
+DirectoryNotEmpty=/run/spool
+UNIT
+systemctl daemon-reload
+systemctl start watched.path || fail "watched.path did not start for a directory"
+touch /run/spool/.other
+sleep 1
+property watched.service ActiveState inactive
+touch /run/spool/job
+until_ is watched.service active
+systemctl stop watched.path watched.service
