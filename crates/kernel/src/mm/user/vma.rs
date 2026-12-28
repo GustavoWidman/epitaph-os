@@ -4,8 +4,8 @@
 use alloc::sync::Arc;
 use core::{ops::BitOr, ptr};
 
-use abi::ProtFlags;
-use vfs::ahead::Nearby;
+use abi::{Errno, ProtFlags};
+use vfs::{ahead::Nearby, MountFlags};
 
 use super::{layout::STACK_GUARD, Access, MemoryObject};
 use crate::{
@@ -214,6 +214,29 @@ impl Vma {
             Backing::Anonymous => true,
             Backing::Object { object, .. } => object.writable(),
         }
+    }
+
+    /// Whether `mprotect` may give it `protection`. A shared one of pages it
+    /// may not store to never becomes writable, and one of a file on a mount
+    /// that runs no programs never executable.
+    pub(super) fn may_have(&self, protection: Protection) -> Result<(), Errno> {
+        let stores = protection.contains(Protection::WRITE) && self.sharing == Sharing::Shared;
+        let runs = protection.contains(Protection::EXEC);
+        if stores && !self.writable() || runs && self.is_of_noexec_file() {
+            return Err(Errno::EACCES);
+        }
+        match self.traits.contains(Traits::SEALED) {
+            true => Err(Errno::EPERM),
+            false => Ok(()),
+        }
+    }
+
+    fn is_of_noexec_file(&self) -> bool {
+        let Backing::Object { object, .. } = &self.backing else {
+            return false;
+        };
+        let file = object.file();
+        file.is_some_and(|file| file.mount_flags().contains(MountFlags::NOEXEC))
     }
 
     /// Whether `next`, which starts where this one ends, goes on with it:

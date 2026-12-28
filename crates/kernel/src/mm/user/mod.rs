@@ -22,7 +22,7 @@ use core::{
 };
 
 use abi::Errno;
-use vfs::{ahead::Nearby, MountFlags};
+use vfs::ahead::Nearby;
 
 pub use self::{
     advice::Advice,
@@ -508,8 +508,9 @@ impl AddressSpace {
         }
     }
 
-    /// Changes the protection of `start..start + len`, which mappings must
-    /// cover without a hole.
+    /// Changes the protection of `start..start + len`, up to the first hole
+    /// or the first mapping that may not have `protection`, which is an error.
+    /// If there may be no more mappings, nothing changes.
     pub fn protect(
         &mut self,
         start: VirtAddr,
@@ -522,18 +523,9 @@ impl AddressSpace {
         }
         let start = start.as_u64();
         let end = start.checked_add(len).ok_or(Errno::ENOMEM)?;
-        if end > USER_END {
-            return Err(Errno::ENOMEM);
-        }
-        if !self.covers(start, end) {
-            return Err(Errno::ENOMEM);
-        }
-        self.check_unsealed(start, end)?;
-        if protection.contains(Protection::WRITE) && self.has_unwritable_shared(start, end) {
-            return Err(Errno::EACCES);
-        }
-        if protection.contains(Protection::EXEC) && self.has_noexec_file(start, end) {
-            return Err(Errno::EACCES);
+        let (end, outcome) = self.reach(start..end, |vma| vma.may_have(protection));
+        if end == start {
+            return outcome;
         }
         if self.vmas.len() + 2 > MAP_COUNT.load(Ordering::Relaxed) {
             let is_cut = |&at: &u64| {
@@ -580,25 +572,32 @@ impl AddressSpace {
         drop(batch);
         self.counts.ask(asked);
         self.join(start, end);
-        Ok(())
+        outcome
     }
 
-    /// Whether a mapping in `start..end` is of a file on a mount that runs
-    /// no programs.
-    fn has_noexec_file(&self, start: u64, end: u64) -> bool {
-        self.overlapping(start, end).any(|vma| match &vma.backing {
-            Backing::Object { object, .. } => object
-                .file()
-                .is_some_and(|file| file.mount_flags().contains(MountFlags::NOEXEC)),
-            Backing::Anonymous => false,
-        })
-    }
-
-    /// Whether a shared mapping in `start..end` maps pages it may not store
-    /// to, so that no change of protection can make it writable.
-    fn has_unwritable_shared(&self, start: u64, end: u64) -> bool {
-        self.overlapping(start, end)
-            .any(|vma| vma.sharing == Sharing::Shared && !vma.writable())
+    /// How far mappings that `may` lets pass cover `range` from its start
+    /// without a hole. Before its end, with the error of what is there.
+    pub fn reach(
+        &self,
+        range: Range<u64>,
+        may: impl Fn(&Vma) -> Result<(), Errno>,
+    ) -> (u64, Result<(), Errno>) {
+        let mut at = range.start;
+        let first = self.vma_at(VirtAddr::new(at));
+        let first = first.map_or(at, |vma| vma.start.as_u64());
+        for (&start, vma) in self.vmas.range(first..range.end) {
+            if start > at {
+                break;
+            }
+            if let Err(error) = may(vma) {
+                return (at, Err(error));
+            }
+            at = vma.end.as_u64().min(range.end);
+        }
+        match at < range.end {
+            true => (at, Err(Errno::ENOMEM)),
+            false => (at, Ok(())),
+        }
     }
 
     /// `EPERM` if `mseal` sealed a mapping in `start..end`.

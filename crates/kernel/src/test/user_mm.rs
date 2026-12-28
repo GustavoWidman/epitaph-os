@@ -696,7 +696,7 @@ fn asked(space: &mut AddressSpace) -> TestResult {
         let (len, end) = ((pages * PAGE) as usize, start.as_u64() + pages * PAGE);
         let protection = [Protection::NONE, Protection::READ, RW, RW][below(4) as usize];
         let kind = below(9) as usize;
-        // Many of them find nothing mapped, or half of it, and change nothing.
+        // Many of them find nothing mapped, or half of it, and fail.
         let is_done = match kind {
             0 | 1 => {
                 let sharing = [Sharing::Private, Sharing::Shared][(below(4) == 0) as usize];
