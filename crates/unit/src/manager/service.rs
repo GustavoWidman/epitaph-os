@@ -895,15 +895,10 @@ impl<F: Files> Manager<F> {
         let state = self.service_state_mut(unit);
         state.stopped_on_purpose = true;
         match state.phase {
+            // How the last run ended is told already.
             Phase::AutoRestart => {
-                let outcome = state.outcome;
                 state.restart_due = restarting && state.restart_queued;
-                let phase = if outcome == Outcome::Success || restarting {
-                    Phase::Dead
-                } else {
-                    Phase::Failed
-                };
-                self.set_phase(unit, phase, INFINITY);
+                self.set_phase(unit, Phase::Dead, INFINITY);
             }
             Phase::Condition
             | Phase::StartPre
