@@ -15,6 +15,14 @@ pub enum Generated {
     Link { path: String, target: String },
 }
 
+impl Generated {
+    fn path(&self) -> &str {
+        match self {
+            Generated::File { path, .. } | Generated::Link { path, .. } => path,
+        }
+    }
+}
+
 /// Where the generators of the system are, the first winning.
 pub const DIRECTORIES: [&str; 4] = [
     "/run/systemd/system-generators",
@@ -98,7 +106,11 @@ pub fn is_hidden_or_backup(name: &str) -> bool {
 /// Filesystems nobody writes to, which need no check.
 const READ_ONLY: [&str; 5] = ["DM_verity_hash", "cramfs", "erofs", "iso9660", "squashfs"];
 
-/// The mount and swap units of an fstab, and any malformed lines.
+/// systemd's program that makes a filesystem or swap area on a device that has
+/// nothing on it, and leaves any other device alone.
+const MAKEFS: &str = "/run/current-system/systemd/lib/systemd/systemd-makefs";
+
+/// The mount and swap units of an fstab, and what is wrong with its lines.
 /// `has_program` finds a program such as `fsck.ext4`: a filesystem whose
 /// line has a pass number is mounted after its check if there is one.
 pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>, Vec<String>) {
@@ -140,7 +152,7 @@ pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>,
         // The system does not run without these.
         let waits = unit_kind == Kind::Mount && !matches!(path.as_str(), "/" | "/usr");
         let automount = waits && options.split(',').any(automounts);
-        generated.extend(entry(&Entry {
+        let entry = Entry {
             name: &name,
             what: &what,
             place: &path,
@@ -148,7 +160,8 @@ pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>,
             options,
             automount,
             check: check.as_deref(),
-        }));
+        };
+        generated.extend(units_of(&entry, &mut problems));
     }
     (generated, problems)
 }
@@ -197,7 +210,49 @@ struct Entry<'a> {
     check: Option<&'a str>,
 }
 
-fn entry(entry: &Entry<'_>) -> Vec<Generated> {
+impl Entry<'_> {
+    /// The unit that makes the filesystem or swap area before its use, or why
+    /// there can be none.
+    fn maker(&self) -> Result<Generated, &'static str> {
+        let device = Name::from_path(self.what, Kind::Device)
+            .filter(|_| self.what.starts_with("/dev/"))
+            .ok_or("it is on no device")?;
+        let device = device.stem();
+        let (path, before) = match self.name.kind() {
+            Kind::Swap => (format!("systemd-mkswap@{device}.service"), String::new()),
+            _ if self.kind == "auto" => return Err("its type is not given"),
+            _ => (
+                format!("systemd-makefs@{device}.service"),
+                format!(" systemd-fsck@{device}.service"),
+            ),
+        };
+        let text = format!(
+            "[Unit]\n\
+             Description=Make {} on %f\n\
+             SourcePath=/etc/fstab\n\
+             DefaultDependencies=no\n\
+             BindsTo=%i.device\n\
+             After=%i.device\n\
+             Before={}{before} shutdown.target\n\
+             Conflicts=shutdown.target\n\
+             \n\
+             [Service]\n\
+             Type=oneshot\n\
+             RemainAfterExit=yes\n\
+             ExecStart={MAKEFS} {} %f\n\
+             TimeoutSec=infinity\n",
+            match self.name.kind() {
+                Kind::Swap => "Swap",
+                _ => "File System",
+            },
+            self.name,
+            self.kind.replace('%', "%%"),
+        );
+        Ok(Generated::File { path, text })
+    }
+}
+
+fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
     let &Entry {
         name,
         what,
@@ -245,9 +300,17 @@ fn entry(entry: &Entry<'_>) -> Vec<Generated> {
                 }
                 continue;
             }
-            "x-systemd.makefs" if swap && what.starts_with("/dev/") => {
-                let helper = format!("systemd-mkswap@{}.service", name.stem());
-                unit.push_str(&format!("Requires={helper}\nAfter={helper}\n"));
+            // The root is mounted, so there is something on its device.
+            "x-systemd.makefs" if place == "/" => continue,
+            "x-systemd.makefs" => {
+                match entry.maker() {
+                    Ok(maker) => {
+                        let helper = maker.path();
+                        unit.push_str(&format!("Requires={helper}\nAfter={helper}\n"));
+                        generated.push(maker);
+                    }
+                    Err(problem) => problems.push(format!("cannot format {place}: {problem}")),
+                }
                 continue;
             }
             "x-systemd.mount-timeout" if !swap => {

@@ -808,6 +808,58 @@ fn fstab_sets_the_timeouts_of_a_mount() {
 }
 
 #[test]
+fn fstab_has_filesystems_made() {
+    let text = "LABEL=my\\040data /data ext4 x-systemd.makefs,noatime 0 2\n\
+                /dev/vda1 / ext4 x-systemd.makefs\n\
+                /srv/image /image ext4 x-systemd.makefs\n\
+                /dev/vdb1 /any auto x-systemd.makefs\n";
+    let (generated, problems) = generate::fstab(text, &|_| true);
+    assert_eq!(
+        problems,
+        [
+            "cannot format /image: it is on no device",
+            "cannot format /any: its type is not given",
+        ]
+    );
+    let tree = Tree::default();
+    // Where NixOS says which programs make them.
+    tree.unit(
+        "systemd-makefs@.service.d/overrides.conf",
+        "[Service]\nEnvironment=PATH=/store/e2fsprogs/bin",
+    );
+    for it in &generated {
+        if let Generated::File { path, text } = it {
+            tree.file(&format!("/run/systemd/generator/{path}"), text);
+        }
+    }
+    let device = r"dev-disk-by\x2dlabel-my\x20data";
+    let [maker, check] = ["makefs", "fsck"].map(|it| format!("systemd-{it}@{device}.service"));
+    let mount = tree.load("data.mount");
+    assert_eq!(names(&mount, Dep::Requires), [&*maker, &check]);
+    assert_eq!(names(&mount, Dep::After), [&*maker, &check]);
+
+    let unit = tree.load(&maker);
+    assert_eq!(unit.load, Load::Loaded);
+    assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+    assert_eq!(names(&unit, Dep::BindsTo), [format!("{device}.device")]);
+    let first = ["data.mount", &check, "shutdown.target"];
+    assert_eq!(names(&unit, Dep::Before), first);
+    let service = service(&unit);
+    assert_eq!(service.kind, Type::Oneshot);
+    let program = "/run/current-system/systemd/lib/systemd/systemd-makefs";
+    let command = [program, "ext4", "/dev/disk/by-label/my data"];
+    assert_eq!(service.start[0].arguments, command);
+    let path = ("PATH".to_string(), "/store/e2fsprogs/bin".to_string());
+    assert!(service.exec.environment.contains(&path));
+
+    let makers = generated.iter().filter(|it| match it {
+        Generated::File { path, .. } => path.starts_with("systemd-makefs@"),
+        Generated::Link { .. } => false,
+    });
+    assert_eq!(makers.count(), 1);
+}
+
+#[test]
 fn an_automount_of_fstab_comes_before_its_mount() {
     let text = "/dev/vdb1 /back\\040up ext4 noauto,x-systemd.automount\n\
                 host:/x /net nfs x-systemd.automount,x-systemd.idle-timeout=60\n\
