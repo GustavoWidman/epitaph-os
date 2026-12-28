@@ -5,7 +5,7 @@ use crate::config::exec::{DirectoryKind, Exec};
 use crate::config::sandbox::PrivateTmp;
 use crate::config::service::Type;
 use crate::config::socket::Listen;
-use crate::config::{Body, Dep, Unit};
+use crate::config::{Body, Dep, Mount, Unit};
 use crate::name::{ancestors, escape, Kind, Name};
 use crate::value::boolean;
 
@@ -65,6 +65,22 @@ fn is_bound(options: &str) -> bool {
             .or(value.is_empty().then_some("yes"))
     });
     value.and_then(boolean).unwrap_or(false)
+}
+
+/// Whether a mount shows what is at another path.
+pub(crate) fn is_bind(kind: &str, options: &str) -> bool {
+    let binds = |it| matches!(it, "bind" | "rbind");
+    binds(kind) || options.split(',').any(binds)
+}
+
+/// Whether a mount waits for the device that it names. The kernel has mounted
+/// the root itself, by a path that may be of no device.
+fn has_device(mount: &Mount) -> bool {
+    let what = mount.what.as_str();
+    what.starts_with("/dev/")
+        && !matches!(what, "/dev/root" | "/dev/nfs")
+        && mount.place != "/"
+        && !is_bind(&mount.kind, &mount.options)
 }
 
 impl Unit {
@@ -144,7 +160,7 @@ impl Unit {
                 if mount.place != "/" {
                     paths.push(parent(&mount.place));
                 }
-                if mount.what.starts_with("/dev/") {
+                if has_device(&mount) {
                     if let Some(device) = Name::from_path(&mount.what, Kind::Device) {
                         let kind = match is_bound(&mount.options) {
                             true => Dep::BindsTo,
@@ -153,7 +169,7 @@ impl Unit {
                         self.add_dep(kind, device.clone());
                         self.add_dep(Dep::After, device);
                     }
-                } else if mount.what.starts_with('/') {
+                } else if mount.what.starts_with('/') && mount.place != "/" {
                     paths.push(mount.what.clone());
                 }
                 if defaults && !matches!(mount.place.as_str(), "/" | "/usr") {
