@@ -139,10 +139,12 @@ impl Debug for X86_64 {
     }
 
     fn recorded(record: &Record, thread: i32) -> Result<Registers<X86_64>, &'static str> {
-        let mut all = record.x86_registers.iter();
-        let left = all.find(|registers| registers.thread == thread);
+        // They are in the order of the threads.
+        let all = &record.x86_registers;
+        let left = all.binary_search_by_key(&thread, |registers| registers.thread);
+        let left = left.map(|at| &all[at]);
         gone_on(
-            left.ok_or("the registers of another architecture")?,
+            left.map_err(|_| "the registers of another architecture")?,
             Area::new(),
         )
     }

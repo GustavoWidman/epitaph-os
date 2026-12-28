@@ -44,9 +44,10 @@ impl Resumed {
 
     /// The file with this number, whether or not it has a name.
     pub fn inode(&self, number: u64) -> Option<Arc<dyn Inode>> {
-        let mut unnamed = self.unnamed.iter();
-        if let Some(node) = unnamed.find(|node| u64::from(node.ino) == number) {
-            return Some(node.clone());
+        // They are in the order of their numbers, as they are in a record.
+        let unnamed = &self.unnamed;
+        if let Ok(at) = unnamed.binary_search_by_key(&number, |node| node.ino.into()) {
+            return Some(unnamed[at].clone());
         }
         let node = Node::get(self.fs.shared.filesystem(), number.try_into().ok()?);
         let node = node.ok()?;
