@@ -1686,9 +1686,12 @@ pub fn sleep(end: End, restart: Restart) -> Result<(), Errno> {
     }
 }
 
-/// Whether `sp` is on the alternate signal stack `stack`.
+/// Whether `sp` is on the alternate signal stack `stack`, whose top another
+/// handler must leave alone then. While one with `SS_AUTODISARM` is set no
+/// handler runs on it, wherever `sp` is.
 pub fn on_stack(stack: &SigaltStack, sp: u64) -> bool {
-    stack.ss_flags & SS_DISABLE == 0 && sp > stack.ss_sp && sp - stack.ss_sp <= stack.ss_size
+    let holds = stack.ss_flags & (SS_DISABLE | SS_AUTODISARM) == 0;
+    holds && sp > stack.ss_sp && sp - stack.ss_sp <= stack.ss_size
 }
 
 /// The `ss_flags` the alternate stack setting reports at `sp`.
@@ -1696,7 +1699,7 @@ pub fn stack_flags(stack: &SigaltStack, sp: u64) -> i32 {
     if stack.ss_flags & SS_DISABLE != 0 {
         SS_DISABLE
     } else if on_stack(stack, sp) {
-        SS_ONSTACK | (stack.ss_flags & SS_AUTODISARM)
+        SS_ONSTACK
     } else {
         stack.ss_flags & SS_AUTODISARM
     }
@@ -2064,7 +2067,7 @@ fn begin_handler(thread: &Thread, delivery: &SignalDelivery) {
         if flags & SigactionFlags::SA_NODEFER.0 == 0 {
             signals.mask |= bit(signal);
         }
-        if delivery.stack_top.is_some() && altstack.ss_flags & SS_AUTODISARM != 0 {
+        if altstack.ss_flags & SS_AUTODISARM != 0 {
             signals.altstack = super::NO_ALTSTACK;
         }
     });
