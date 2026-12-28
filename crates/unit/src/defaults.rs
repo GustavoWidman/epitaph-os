@@ -162,6 +162,8 @@ impl Unit {
                     }
                 } else {
                     paths.push(swap.what);
+                    // The kernel writes to the file.
+                    self.add_dep(Dep::After, Name::new("systemd-remount-fs.service"));
                 }
                 if defaults {
                     self.add_mount_order("swap", &swap.options);
