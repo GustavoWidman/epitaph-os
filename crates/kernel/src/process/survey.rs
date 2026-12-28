@@ -45,7 +45,10 @@ use crate::{
     inotify::Inotify,
     ipc::{self, mqueue::Queue},
     kexec::memory::{gather, list_of},
-    mm::user::{Backing, Sharing, Vma, VmaName},
+    mm::{
+        swap,
+        user::{Backing, Sharing, Vma, VmaName},
+    },
     namespace::{Namespace, Namespaces, LINKS},
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
     pidfd::PidFd,
@@ -157,6 +160,11 @@ pub fn report() -> Result<String, Errno> {
     block::made_disks()
         .iter()
         .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
+    // The next kernel would have none of them, and no program would hear of it.
+    swap::for_each_area_in_place(|area| {
+        let what = if area.is_file { "file" } else { "area" };
+        lines.add(format_args!("{} has a swap {what} that is on", area.disk()));
+    });
     Ok(all)
 }
 
