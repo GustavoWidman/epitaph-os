@@ -50,7 +50,7 @@ fn boot(barriers: Barriers, table: &str, emergency: bool, more: &[(&str, &str)])
         );
     }
     let generator = "/run/systemd/generator";
-    for made in fstab(table, &|_| false).0 {
+    for made in fstab(table, &|_| false, &|_| None).0 {
         match made {
             Generated::File { path, text } => tree.file(&format!("{generator}/{path}"), &text),
             Generated::Link { path, target } => {

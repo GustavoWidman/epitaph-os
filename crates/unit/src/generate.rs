@@ -2,11 +2,11 @@
 //! and the kernel's console, as `systemd-fstab-generator` and
 //! `systemd-getty-generator` make them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::defaults::is_network;
-use crate::name::{escape, normalize_path, Kind, Name};
+use crate::name::{ancestors, escape, normalize_path, Kind, Name};
 
 /// A file or link to make in `/run/systemd/generator`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,9 +117,19 @@ const GROWS_ROOT: &str = "systemd-growfs-root.service";
 /// The mount and swap units of an fstab, and what is wrong with its lines.
 /// `has_program` finds a program such as `fsck.ext4`: a filesystem whose
 /// line has a pass number is mounted after its check if there is one.
-pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>, Vec<String>) {
+/// `link` says where a path leads that is a symbolic link: the kernel lists a
+/// mount where the links on the way to it end, and its unit has that name.
+pub fn fstab(
+    text: &str,
+    has_program: &dyn Fn(&str) -> bool,
+    link: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<Generated>, Vec<String>) {
     let mut generated = Vec::new();
     let mut problems = Vec::new();
+    let places: BTreeSet<String> = text
+        .lines()
+        .filter_map(|line| normalize_path(&unescape(line.split_whitespace().nth(1)?)))
+        .collect();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -136,8 +146,15 @@ pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>,
         } else {
             (place, Kind::Mount)
         };
+        let path_of = |path: &str| {
+            let path = normalize_path(path)?;
+            Some(match unit_kind {
+                Kind::Mount => follow(&path, &places, link),
+                _ => path,
+            })
+        };
         let Some((name, path)) =
-            normalize_path(path).and_then(|path| Some((Name::from_path(&path, unit_kind)?, path)))
+            path_of(path).and_then(|path| Some((Name::from_path(&path, unit_kind)?, path)))
         else {
             problems.push(format!("not a {} path: {path}", unit_kind.suffix()));
             continue;
@@ -168,6 +185,51 @@ pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>,
         generated.extend(units_of(&entry, &mut problems));
     }
     (generated, problems)
+}
+
+/// Where a normalized path leads. What is below another mount of the fstab
+/// is not looked at, as it may not be there yet or on a server that is gone.
+fn follow(path: &str, places: &BTreeSet<String>, link: &dyn Fn(&str) -> Option<String>) -> String {
+    /// As many as the kernel follows.
+    const MOST: usize = 40;
+    let split = |path: &str| -> Vec<String> {
+        let names = path.rsplit('/').filter(|name| !matches!(*name, "" | "."));
+        names.map(String::from).collect()
+    };
+    let is_below = |path: &str| {
+        let mut above = ancestors(path).skip(1);
+        above.any(|path| places.contains(path))
+    };
+    let mut done = String::new();
+    let mut rest = split(path);
+    let mut links = 0;
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            done.truncate(done.rfind('/').unwrap_or(0));
+            continue;
+        }
+        let next = format!("{done}/{name}");
+        let target = match is_below(&done) {
+            true => None,
+            false => link(&next),
+        };
+        let Some(target) = target else {
+            done = next;
+            continue;
+        };
+        links += 1;
+        if links > MOST {
+            return path.to_string();
+        }
+        if target.starts_with('/') {
+            done.clear();
+        }
+        rest.extend(split(&target));
+    }
+    match done.is_empty() {
+        true => "/".to_string(),
+        false => done,
+    }
 }
 
 /// The dependencies on the check of the filesystem on `what`, under the
