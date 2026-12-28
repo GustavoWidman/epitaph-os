@@ -1333,16 +1333,22 @@ impl Connection {
     /// not agree would go on for ever, so those get one only now and then.
     fn object(&mut self, now: Instant, segment: &Segment) {
         self.note_old(segment);
-        if segment.payload.is_empty() {
-            let last = self.objected_at.replace(now);
-            if last.is_some_and(|at| now.since(at) < OBJECTION_INTERVAL) {
-                self.objected_at = last;
-                return;
-            }
-            self.ack_now = true;
-        } else {
+        if !segment.payload.is_empty() {
             self.answer_needless();
+        } else if self.may_object(now) {
+            self.ack_now = true;
         }
+    }
+
+    /// Whether another segment without data that is out of place gets an
+    /// answer.
+    fn may_object(&mut self, now: Instant) -> bool {
+        let is_soon = |at: Instant| now.since(at) < OBJECTION_INTERVAL;
+        if self.objected_at.is_some_and(is_soon) {
+            return false;
+        }
+        self.objected_at = Some(now);
+        true
     }
 
     /// Keeps in mind which data of `segment` was acknowledged before.
@@ -1397,6 +1403,18 @@ impl Connection {
             }
             return Events::NONE;
         }
+        if self.state == State::SynReceived
+            && flags.has(Flags::SYN)
+            && !flags.has(Flags::ACK)
+            && !flags.has(Flags::RST)
+            && segment.seq() == self.irs
+        {
+            // The SYN again: the SYN-ACK was lost.
+            if self.may_object(now) {
+                self.snd_nxt = self.iss;
+            }
+            return Events::NONE;
+        }
         if !self.acceptable(segment) {
             if !flags.has(Flags::RST) {
                 self.object(now, segment);
@@ -1426,11 +1444,6 @@ impl Connection {
             return self.finish(error);
         }
         if flags.has(Flags::SYN) {
-            if self.state == State::SynReceived && segment.seq() == self.irs {
-                // The SYN again: the SYN-ACK was lost.
-                self.snd_nxt = self.iss;
-                return Events::NONE;
-            }
             // RFC 5961 section 4.
             self.object(now, segment);
             return Events::NONE;
@@ -2776,6 +2789,33 @@ mod tests {
 
     fn stamp(segment: &mut Segment, value: u32) {
         segment.header.options.timestamp.as_mut().unwrap().0 = value;
+    }
+
+    #[test]
+    fn a_syn_that_comes_again_has_its_answer_again() {
+        let local = "192.0.2.1:1234".parse().unwrap();
+        let remote = "192.0.2.2:5678".parse().unwrap();
+        let config = Config::default();
+        let mut wire = Vec::new();
+        let mut tx = Connection::connect(config, local, remote, Seq(1), 0, Instant(0));
+        tx.output(Instant(0), &mut wire);
+        let syn = segment(wire.pop().unwrap());
+        let mut rx = Connection::accept(config, remote, local, &syn, Seq(10), 0, Instant(0));
+        rx.output(Instant(0), &mut wire);
+        let lost = segment(wire.pop().unwrap());
+        rx.input(millis(300), &syn, &mut wire);
+        let again = segment(wire.pop().unwrap());
+        assert!(again.has(Flags::SYN) && again.has(Flags::ACK));
+        assert_eq!((again.seq(), again.ack()), (lost.seq(), lost.ack()));
+        // Not each of many, as the sender need not be who it says.
+        rx.input(millis(301), &syn, &mut wire);
+        assert!(wire.is_empty());
+        tx.input(millis(302), &again, &mut wire);
+        rx.input(millis(303), &segment(wire.pop().unwrap()), &mut wire);
+        assert_eq!(
+            (tx.state, rx.state),
+            (State::Established, State::Established)
+        );
     }
 
     #[test]
