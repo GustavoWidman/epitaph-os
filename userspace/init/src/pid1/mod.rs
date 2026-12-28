@@ -52,6 +52,7 @@ use std::time::SystemTime;
 use unit::command_line::default_unit;
 use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
+use unit::ctrl_alt_del::{self, CtrlAltDel};
 use unit::dynamic::DynamicUsers;
 use unit::journal::{Identity, Journal, Process, SourceTime};
 use unit::journalctl::{refusal, Reading};
@@ -257,6 +258,7 @@ struct Init {
     first_boot: bool,
     command_line: String,
     trial_check: Option<TrialCheck>,
+    ctrl_alt_del: CtrlAltDel,
     turns: Turns,
     epoll: Epoll,
     sources: HashMap<u64, Source>,
@@ -481,6 +483,8 @@ impl Init {
         manager.configure_log(&settings, &command_line);
         *manager.watchdog() = Watchdog::new(&command_line);
         problems.extend(manager.watchdog().configure(&settings));
+        let mut ctrl_alt_del = CtrlAltDel::default();
+        problems.extend(ctrl_alt_del.configure(&settings));
         manager.set_inherited_limits(inherited_limits);
         manager.set_boot(Boot {
             initrd: initrd_began(),
@@ -500,6 +504,7 @@ impl Init {
             inherited_limits,
             first_boot,
             trial_check: TrialCheck::of(&command_line),
+            ctrl_alt_del,
             turns: Turns::default(),
             command_line,
             epoll: Epoll::new()?,
@@ -1323,7 +1328,14 @@ impl Init {
                 return;
             }
             // From the kernel for the keys, and from who runs a container.
-            libc::SIGINT => ("ctrl-alt-del.target", JobMode::ReplaceIrreversibly),
+            libc::SIGINT => {
+                if let Some(action) = self.ctrl_alt_del.press(sys::clock().monotonic) {
+                    self.say(None, 4, "Ctrl-Alt-Del again and again, ending the system");
+                    self.perform(Action::System(action), None);
+                    return;
+                }
+                (ctrl_alt_del::TARGET, JobMode::ReplaceIrreversibly)
+            }
             libc::SIGTERM => return,
             signal if signal == libc::SIGPWR => ("sigpwr.target", JobMode::Replace),
             signal if signal == libc::SIGRTMIN() + 3 => {

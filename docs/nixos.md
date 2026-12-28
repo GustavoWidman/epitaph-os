@@ -149,7 +149,7 @@ systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 
 ### Ctrl-Alt-Del
 
-PID 1 has the kernel send it `SIGINT` for the keys and starts `ctrl-alt-del.target`, which NixOS makes a link to the unit of `systemd.ctrlAltDelUnit`, `reboot.target` by default. So the units stop and the filesystems are unmounted before the machine restarts. Once the units have stopped, or if PID 1 fails, the kernel restarts the machine for the keys at once.
+PID 1 has the kernel send it `SIGINT` for the keys and starts `ctrl-alt-del.target`, which NixOS makes a link to the unit of `systemd.ctrlAltDelUnit`, `reboot.target` by default. So the units stop and the filesystems are unmounted before the machine restarts. Once the units have stopped, or if PID 1 fails, the kernel restarts the machine for the keys at once. Whoever presses them more than seven times within two seconds gets `CtrlAltDelBurstAction=` of `system.conf`: `reboot-force` unless it says otherwise, which waits for no unit.
 
 ### A new kernel without the firmware
 

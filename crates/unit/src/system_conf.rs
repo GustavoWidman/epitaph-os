@@ -170,10 +170,9 @@ const WITHOUT_EFFECT: [&str; 21] = [
 ];
 
 /// Settings of systemd that are not done.
-const NOT_DONE: [&str; 21] = [
+const NOT_DONE: [&str; 20] = [
     "CPUAffinity",
     "CapabilityBoundingSet",
-    "CtrlAltDelBurstAction",
     "DefaultCPUPressureThresholdSec",
     "DefaultCPUPressureWatch",
     "DefaultIOPressureThresholdSec",
@@ -195,7 +194,8 @@ const NOT_DONE: [&str; 21] = [
 ];
 
 /// Settings that are done elsewhere.
-const ELSEWHERE: [&str; 8] = [
+const ELSEWHERE: [&str; 9] = [
+    "CtrlAltDelBurstAction",
     "DefaultEnvironment",
     "LogLevel",
     "ManagerEnvironment",

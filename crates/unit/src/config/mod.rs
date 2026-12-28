@@ -312,7 +312,7 @@ impl EmergencyAction {
         }
     }
 
-    fn parse(value: &str) -> Option<EmergencyAction> {
+    pub(crate) fn parse(value: &str) -> Option<EmergencyAction> {
         Some(match value {
             "" | "none" => EmergencyAction::None,
             "poweroff" | "exit" => EmergencyAction::Poweroff,

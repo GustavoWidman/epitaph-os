@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod codec;
 pub mod command_line;
 pub mod config;
+pub mod ctrl_alt_del;
 pub mod defaults;
 pub mod devices;
 pub mod dynamic;
