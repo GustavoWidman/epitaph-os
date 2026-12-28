@@ -91,16 +91,17 @@ property waited.service ActiveState inactive
 # unit names. Those that are there keep theirs.
 units=/run/systemd/system
 printf '[Service]\nExecStart=/bin/true\n' > $units/each@.service
-printf '[Socket]\nListenStream=/run/kept/door\nService=waited.service\n' > $units/kept.socket
-printf '[Socket]\nListenFIFO=/run/pipe/door\nService=waited.service\n' > $units/pipe.socket
-printf '[Socket]\nListenStream=/run/each/door\nAccept=yes\n' > $units/each.socket
-printf '[Socket]\nListenStream=/run/new/in/door\nDirectoryMode=0770\nService=waited.service\n' \
+printf '[Socket]\nListenStream=/run/doors/kept/door\nService=waited.service\n' > $units/kept.socket
+printf '[Socket]\nListenFIFO=/run/doors/pipe/door\nService=waited.service\n' > $units/pipe.socket
+printf '[Socket]\nListenStream=/run/doors/each/door\nAccept=yes\n' > $units/each.socket
+printf '[Socket]\nListenStream=/run/doors/new/in/door\nDirectoryMode=0770\nService=waited.service\n' \
     > $units/new.socket
-mkdir -m 700 /run/kept
-mkdir -m 750 /run/pipe /run/each
+mkdir -m 755 /run/doors
+mkdir -m 700 /run/doors/kept
+mkdir -m 750 /run/doors/pipe /run/doors/each
 systemctl daemon-reload
 systemctl start kept.socket pipe.socket each.socket new.socket || fail "a socket did not start"
-modes=$(stat -c %a /run/kept /run/pipe /run/each /run/new /run/new/in | xargs)
+modes=$(stat -c %a /run/doors/kept /run/doors/pipe /run/doors/each /run/doors/new /run/doors/new/in | xargs)
 same "the modes of the directories" "$modes" "700 750 750 770 770"
 systemctl stop kept.socket pipe.socket each.socket new.socket
 
