@@ -27,8 +27,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
-use crate::superblock;
-use crate::{BlockDevice, BlockSource, Error, Filesystem};
+use crate::superblock::{self, Superblock};
+use crate::{BlockDevice, BlockSource, Error, Filesystem, Options};
 
 const MAGIC: u32 = 0xC03B_3998;
 const DESCRIPTOR: u32 = 1;
@@ -595,7 +595,20 @@ impl<S: BlockSource> Filesystem<S> {
                 copies.insert(copy.target, copy);
             }
         }
-        copies.retain(|&target, _| target < self.sb.blocks_count);
+        // While it is mounted Linux makes a filesystem larger in steps: the
+        // bitmaps and descriptors of the new groups, then the superblock. The
+        // one in place is as old as the rest of what the log changes.
+        let home = superblock::OFFSET >> self.sb.block_shift;
+        let blocks_count = match copies.get(&home) {
+            Some(copy) => {
+                let block = self.replayed(journal, copy)?;
+                let at = (superblock::OFFSET - (home << self.sb.block_shift)) as usize;
+                let bytes = &block[at..at + superblock::LEN];
+                Superblock::parse(bytes, Options { read_only: true })?.blocks_count
+            }
+            None => self.sb.blocks_count,
+        };
+        copies.retain(|&target, _| target < blocks_count);
         // A copy is read again once others are in their places.
         let into_log = |&(_, physical, len): &(u32, u64, u32)| {
             let blocks = physical..physical + u64::from(len);
