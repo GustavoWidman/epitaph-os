@@ -23,7 +23,7 @@ use crate::{
         memory::{list_of, make_room, push},
         programs::refused,
     },
-    namespace::{CgroupNs, Namespace, Namespaces, PidNs, UtsNs},
+    namespace::{CgroupNs, Namespace, Namespaces, Net, NetNs, PidNs, UtsNs},
     pidfd::Target,
     process::{Group, Mm, Pid, Thread},
     procfs::ProcFs,
@@ -47,6 +47,9 @@ pub struct Views {
     first_ipc: Option<Arc<ipc::Namespace>>,
     /// But for the first one. Their numbers come after those of the groups.
     ipcs: Shared<ipc::Namespace>,
+    /// But for the initial one, the oldest first. Their numbers come after
+    /// those of System V.
+    nets: Vec<NetNs>,
     /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
@@ -138,6 +141,15 @@ impl Views {
         }
         let first_ipc = found.iter().find(|ipc| ipc.origin.is_initial()).cloned();
         let ipcs = Shared::of(found.into_iter().filter(|ipc| !ipc.origin.is_initial()))?;
+        let of_kept = kept.iter().filter_map(|own| match own {
+            Namespace::Net(own) => Some(own),
+            _ => None,
+        });
+        let of_threads = all.list().iter().map(|own| &own.net);
+        let mut nets = Vec::new();
+        for own in of_threads.chain(of_kept) {
+            add_net(&mut nets, own)?;
+        }
         Ok(Self {
             all,
             first_names,
@@ -147,6 +159,7 @@ impl Views {
             groups,
             first_ipc,
             ipcs,
+            nets,
             kept,
         })
     }
@@ -226,6 +239,26 @@ impl Views {
         self.before_groups() + self.groups.len() as u32
     }
 
+    /// The last number that is not of the network.
+    fn before_nets(&self) -> u32 {
+        self.before_ipcs() + self.ipcs.len() as u32
+    }
+
+    /// The network namespaces in the order of their numbers, but for the
+    /// initial one.
+    pub fn nets(&self) -> impl Iterator<Item = (u32, &NetNs)> {
+        (self.before_nets() + 1..).zip(&self.nets)
+    }
+
+    /// The number of `own`, which something that goes on has a hold of.
+    pub fn number_of_net(&self, own: &Net) -> Result<u32, Errno> {
+        if own.is_initial() {
+            return Ok(INITIAL);
+        }
+        let place = place_of_net(&self.nets, own).map_err(|_| Errno::EAGAIN)?;
+        Ok(self.before_nets() + place as u32 + 1)
+    }
+
     /// Whether nobody but the namespaces here names others from one of `all`
     /// groups. The next kernel would forget one that is removed.
     pub fn check_groups(&self, all: &[parts::Group]) -> Result<(), Errno> {
@@ -297,6 +330,7 @@ impl Views {
             Namespace::Pid(own) => self.number_of_pids(own),
             Namespace::Cgroup(own) => self.number_of_groups(own),
             Namespace::Ipc(own) => self.number_of_ipc(own),
+            Namespace::Net(own) => self.number_of_net(own),
             other if other.is_initial() => Ok(INITIAL),
             other => Err(refused(&format_args!(
                 "a file of a new {} namespace",
@@ -315,7 +349,7 @@ impl Views {
         for own in &self.kept {
             self.number_in_file(own, users)?;
         }
-        let mut namespaces = list_of(self.before_ipcs() as usize + self.ipcs.len())?;
+        let mut namespaces = list_of(self.before_nets() as usize + self.nets.len())?;
         for (number, uts) in self.names.all() {
             let origin = &uts.origin;
             let namespace = parts::Namespace {
@@ -373,6 +407,17 @@ impl Views {
             };
             push(&mut namespaces, namespace)?;
         }
+        for (number, net) in self.nets() {
+            let origin = &net.origin;
+            let namespace = parts::Namespace {
+                number,
+                inode: origin.inode,
+                owner: users.number_of(&origin.owner)?,
+                maker: origin.maker(),
+                kind: Kind::Net,
+            };
+            push(&mut namespaces, namespace)?;
+        }
         let mut views = list_of(self.all.len())?;
         for (number, own) in self.all.all() {
             // Without `..`, as whoever adds a field has to see to it here.
@@ -414,6 +459,23 @@ fn add_pids(all: &mut Vec<PidNs>, own: &PidNs) -> Result<(), Errno> {
         let Err(place) = place_of(all, own) else {
             break;
         };
+        make_room(all, 1)?;
+        all.insert(place, own.clone());
+    }
+    Ok(())
+}
+
+/// Where `own` is among `all`, or where it would be.
+fn place_of_net(all: &[NetNs], own: &Net) -> Result<usize, usize> {
+    all.binary_search_by_key(&own.origin.inode, |net| net.origin.inode)
+}
+
+/// Adds `own` to `all`, unless it is there or the initial one.
+fn add_net(all: &mut Vec<NetNs>, own: &NetNs) -> Result<(), Errno> {
+    if own.is_initial() {
+        return Ok(());
+    }
+    if let Err(place) = place_of_net(all, own) {
         make_room(all, 1)?;
         all.insert(place, own.clone());
     }

@@ -567,14 +567,14 @@ fn pid_namespaces_are_not_too_deep() {
             }
             let all = (0..count).map(|at| {
                 let mut own = Namespace {
-                    number: 7 + at,
+                    number: 8 + at,
                     inode: u64::from(1 + at),
                     ..model.clone()
                 };
                 if let Kind::Numbers(numbers) = &mut own.kind {
                     numbers.parent = match at {
                         0 => INITIAL,
-                        at => 6 + at,
+                        at => 7 + at,
                     };
                 }
                 own
@@ -3096,7 +3096,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 35] = [
+    let cases: [(&str, Damage); 38] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -3195,6 +3195,17 @@ fn user_namespaces_fit_together() {
                 file: 13,
             })
         }),
+        ("fits", |record| {
+            let own = of_namespace(record, 0);
+            (own.kind, own.namespace) = (CLONE_NEWNET, 7)
+        }),
+        ("file: no such namespace", |record| {
+            let own = of_namespace(record, 0);
+            (own.kind, own.namespace) = (CLONE_NEWNET, 6)
+        }),
+        ("file: no such namespace", |record| {
+            of_namespace(record, 0).namespace = 7
+        }),
         ("mount: a namespace that keeps an older one", |record| {
             record.mounts[6].tree = Some(2);
             record.mounts[6].place = Some(Place { mount: 5, file: 11 })
@@ -3213,6 +3224,8 @@ fn user_namespaces_fit_together() {
     nest(&mut record, 33);
     assert_eq!(sample::check(&record), Ok(()));
 }
+
+const CLONE_NEWNET: u64 = 0x4000_0000;
 
 /// The one that a file leads to, by its `place` among those that lead to one.
 fn of_namespace(record: &mut Record, place: usize) -> &mut NamespaceFile {
