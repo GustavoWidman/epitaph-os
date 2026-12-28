@@ -1,6 +1,8 @@
 //! The dependencies a unit has without naming them: those of its type, and
 //! those `DefaultDependencies=yes` adds.
 
+use std::path::Path;
+
 use crate::config::exec::{DirectoryKind, Exec};
 use crate::config::sandbox::PrivateTmp;
 use crate::config::service::Type;
@@ -71,6 +73,15 @@ fn is_bound(options: &str) -> bool {
 pub(crate) fn is_bind(kind: &str, options: &str) -> bool {
     let binds = |it| matches!(it, "bind" | "rbind");
     binds(kind) || options.split(',').any(binds)
+}
+
+/// Whether a mount stays for as long as the system runs, which needs it or has
+/// it from the kernel. The initrd has made those with `x-initrd.mount`.
+pub(crate) fn is_extrinsic(place: &str, options: &str) -> bool {
+    let api = ["/run/initramfs", "/run/nextroot", "/proc", "/sys", "/dev"];
+    matches!(place, "/" | "/usr" | "/etc")
+        || api.iter().any(|base| Path::new(place).starts_with(base))
+        || options.split(',').any(|it| it == "x-initrd.mount")
 }
 
 /// Whether a mount waits for the device that it names. The kernel has mounted
@@ -172,7 +183,7 @@ impl Unit {
                 } else if mount.what.starts_with('/') && mount.place != "/" {
                     paths.push(mount.what.clone());
                 }
-                if defaults && !matches!(mount.place.as_str(), "/" | "/usr") {
+                if defaults && !is_extrinsic(&mount.place, &mount.options) {
                     self.add_mount_order(&mount.kind, &mount.options);
                 }
             }

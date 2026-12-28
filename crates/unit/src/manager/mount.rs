@@ -3,6 +3,7 @@
 
 use std::collections::{hash_map::Entry, BTreeSet, HashMap};
 use std::hash::Hash;
+use std::path::Path;
 use std::rc::Rc;
 
 use super::service::Outcome;
@@ -398,13 +399,9 @@ impl<F: Files> Manager<F> {
             mount.options = mounted.options.clone();
         }
         // The mounts below every unit's files stay to the end.
-        let stays = ["/", "/nix", "/usr", "/proc", "/sys", "/dev", "/run"]
-            .iter()
-            .any(|base| {
-                mounted.place == *base
-                    || *base != "/" && mounted.place.starts_with(&format!("{base}/"))
-            });
-        entry.unit.default_dependencies = !stays;
+        let place = Path::new(&mounted.place);
+        let stays = ["/nix", "/usr", "/run"];
+        entry.unit.default_dependencies = !stays.iter().any(|base| place.starts_with(base));
         entry.unit.ignore_on_isolate = true;
         entry.unit.add_defaults(self.barriers, &|_| false);
         self.unit_changed(unit);

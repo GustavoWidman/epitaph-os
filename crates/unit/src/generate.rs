@@ -445,6 +445,11 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
                 kept.push(option);
                 continue;
             }
+            // Says that the mount stays until the end.
+            "x-initrd.mount" if !swap => {
+                kept.push(option);
+                continue;
+            }
             // Other `x-` options are for programs that read fstab.
             _ if key.starts_with("x-") || key == "comment" => continue,
             _ => {
