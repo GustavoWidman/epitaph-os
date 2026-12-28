@@ -1649,6 +1649,9 @@ impl Connection {
 
     fn new_ack(&mut self, now: Instant, ack: Seq, out: &mut impl Output) -> Events {
         let acked = ack.since(self.snd_una);
+        // A window that is hardly used says nothing of what the path takes, RFC
+        // 7661.
+        let is_used = 2 * self.snd_max.since(self.snd_una) > self.cwnd;
         let data_acked = ack.min(self.snd_end).since(self.snd_una);
         self.send.consume(data_acked);
         self.snd_una = ack;
@@ -1673,7 +1676,9 @@ impl Connection {
             self.dupacks = 0;
             // An acknowledgment of a super-segment is one of each of its
             // segments: double every round trip, then one segment more.
-            if self.cwnd < self.ssthresh {
+            if !is_used {
+                // The program sends less than it may.
+            } else if self.cwnd < self.ssthresh {
                 self.cwnd += acked;
             } else {
                 self.cwnd += (self.mss * acked / self.cwnd).clamp(1, self.mss);
@@ -2855,6 +2860,29 @@ mod tests {
         rx.input(Instant(0), &reset(&tx, sent[3].seq()), &mut wire);
         assert_eq!((rx.state, rx.error), (State::Closed, Some(Error::Reset)));
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn a_window_that_is_not_used_does_not_grow() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let first = tx.cwnd;
+        for turn in 0..1000 {
+            let now = millis(20 * turn);
+            tx.write(&[42; 1000], false);
+            let mut wire = Vec::new();
+            tx.output(now, &mut wire);
+            let sent: Vec<_> = wire.into_iter().map(segment).collect();
+            assert!(deliver(&mut tx, &mut rx, now, &sent).is_empty());
+            assert_eq!((tx.snd_una, tx.cwnd), (tx.snd_max, first));
+        }
+        // What fills it doubles it.
+        tx.write(&[42; 100_000], false);
+        let mut wire = Vec::new();
+        tx.output(millis(30_000), &mut wire);
+        let sent: Vec<_> = wire.into_iter().map(segment).collect();
+        assert_eq!(sent.len(), 10);
+        deliver(&mut tx, &mut rx, millis(30_020), &sent);
+        assert_eq!(tx.cwnd, 2 * first);
     }
 
     #[test]
