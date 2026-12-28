@@ -1978,6 +1978,19 @@ fn a_service_that_asks_for_more_time_gets_it_from_its_watchdog_too() {
 }
 
 #[test]
+fn a_stop_does_not_wait_for_a_service_that_aborts() {
+    let mut world = started("ExecStart=/stubborn\nWatchdogSec=1\nWatchdogSignal=SIGHUP");
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "deactivating (stop-watchdog)");
+    world.stop("a.service");
+    assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+    assert_eq!(world.signals.last().unwrap().1, SIGTERM);
+    world.exit("a.service", killed(SIGTERM));
+    assert_eq!(world.result("a.service"), "watchdog");
+    world.assert_idle();
+}
+
+#[test]
 fn a_watchdog_does_not_put_off_the_end_of_a_service() {
     for message in ["WATCHDOG=trigger", "WATCHDOG=1", "WATCHDOG_USEC=1000000"] {
         let mut world = started(
