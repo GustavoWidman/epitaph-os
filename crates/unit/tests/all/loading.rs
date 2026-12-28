@@ -1000,6 +1000,30 @@ fn fstab_has_filesystems_grown() {
 }
 
 #[test]
+fn a_disk_of_the_network_comes_after_it() {
+    let text = "/dev/disk/by-path/iscsi /data ext4 _netdev,noatime\nhost:/a /a nfs _netdev\n";
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
+    assert!(problems.is_empty(), "{problems:?}");
+    let tree = Tree::default();
+    for it in &generated {
+        if let Generated::File { path, text } = it {
+            tree.file(&format!("/run/systemd/generator/{path}"), text);
+        }
+    }
+    let device = tree.load(r"dev-disk-by\x2dpath-iscsi.device");
+    assert_eq!(names(&device, Dep::Wants), ["network-online.target"]);
+    let after = names(&device, Dep::After);
+    assert_eq!(after, ["network-online.target", "network.target"]);
+    let data = tree.load("data.mount");
+    assert!(matches!(&data.body, Body::Mount(mount) if mount.options == "_netdev,noatime"));
+    let drop_ins = generated.iter().filter(|it| match it {
+        Generated::File { path, .. } => path.contains("netdev"),
+        Generated::Link { .. } => false,
+    });
+    assert_eq!(drop_ins.count(), 1);
+}
+
+#[test]
 fn an_nfs_mount_in_the_background_holds_nothing_up() {
     let text = "host:/a /a nfs bg,retry=5\n\
                 host:/b /b nfs4 bg,fg\n\

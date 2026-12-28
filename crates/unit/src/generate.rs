@@ -359,6 +359,19 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
                 continue;
             }
             "defaults" | "" => continue,
+            // A disk that the network brings is waited for once it is up.
+            "_netdev" if !swap && what.starts_with("/dev/") => {
+                kept.push(option);
+                if let Some(device) = Name::from_path(what, Kind::Device) {
+                    generated.push(Generated::File {
+                        path: format!("{device}.d/50-netdev-dependencies.conf"),
+                        text: "[Unit]\nAfter=network-online.target network.target\n\
+                               Wants=network-online.target\n"
+                            .to_string(),
+                    });
+                }
+                continue;
+            }
             "nofail" => {
                 required = false;
                 kept.push(option);
