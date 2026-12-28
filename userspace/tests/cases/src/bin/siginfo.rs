@@ -63,6 +63,7 @@ fn main() {
     };
     let mut expected = action();
     assert_eq!(expected[1] as i32 & flags, flags);
+    flags_that_are_known();
     expected[0] = 0;
     cases::trace::raise(sys::SIGUSR1);
     assert_eq!(action(), expected);
@@ -75,6 +76,20 @@ fn main() {
     }
     check("SIGCHLD", sys::SIGCHLD, sys::CLD_EXITED, child, Some(7));
     sys::wait(child);
+}
+
+/// A program finds out which flags there are by which of them stay.
+fn flags_that_are_known() {
+    const SA_UNSUPPORTED: u64 = 0x400;
+    const SA_EXPOSE_TAGBITS: u64 = 0x800;
+    const SIGUSR2: u64 = 12;
+    let mut words = [0, SA_UNSUPPORTED | SA_EXPOSE_TAGBITS | 1 << 40, 0, 0];
+    let place = words.as_mut_ptr() as u64;
+    for args in [[SIGUSR2, place, 0, 8], [SIGUSR2, 0, place, 8]] {
+        let result = cases::raw::call(cases::raw::Sys::rt_sigaction, args);
+        cases::identity::must(result, "rt_sigaction");
+    }
+    assert_eq!(words[1], SA_EXPOSE_TAGBITS, "the flags that are kept");
 }
 
 fn check(what: &str, signal: c_int, code: c_int, pid: c_int, status: Option<c_int>) {

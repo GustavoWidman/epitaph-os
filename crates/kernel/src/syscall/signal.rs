@@ -3,7 +3,7 @@
 
 use alloc::sync::Arc;
 
-use abi::{Errno, KernelSigaction, Personality, SigaltStack, Siginfo, Signal};
+use abi::{Errno, KernelSigaction, Personality, SigactionFlags, SigaltStack, Siginfo, Signal};
 
 use super::{time::deadline_after, time::read_duration, Result};
 use crate::{
@@ -42,6 +42,18 @@ pub(super) fn signal_number(number: u32) -> Result<Option<Signal>> {
     }
 }
 
+/// The `sa_flags` that a signal's action keeps. A program finds out which of
+/// them there are, such as `SA_EXPOSE_TAGBITS`, by what it reads back.
+const KNOWN_FLAGS: u64 = SigactionFlags::SA_NOCLDSTOP.0
+    | SigactionFlags::SA_NOCLDWAIT.0
+    | SigactionFlags::SA_SIGINFO.0
+    | SigactionFlags::SA_EXPOSE_TAGBITS.0
+    | SigactionFlags::SA_RESTORER.0
+    | SigactionFlags::SA_ONSTACK.0
+    | SigactionFlags::SA_RESTART.0
+    | SigactionFlags::SA_NODEFER.0
+    | SigactionFlags::SA_RESETHAND.0;
+
 pub fn rt_sigaction(number: u32, act: u64, old: u64, set_size: u64) -> Result {
     check_set_size(set_size)?;
     let Some(signal) = signal_number(number)? else {
@@ -58,6 +70,7 @@ pub fn rt_sigaction(number: u32, act: u64, old: u64, set_size: u64) -> Result {
         address => {
             let mut action: KernelSigaction = uaccess::read(address)?;
             action.sa_mask &= !UNBLOCKABLE;
+            action.sa_flags &= KNOWN_FLAGS;
             Some(action)
         }
     };
