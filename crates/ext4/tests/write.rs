@@ -608,6 +608,10 @@ fn fallocate_punch_and_unwritten_extents() {
     assert!(unwritten && blocks.physical.is_some());
     assert_eq!(rig.fs.map(&inode, 0).unwrap().physical, None);
     assert_eq!(rig.fs.allocation(&inode, 1024).unwrap().0.physical, None);
+    // Room is a change of the file, even where it has some.
+    let later = rig.now();
+    let inode = rig.fs.fallocate(ino, 0, MIB, true, later).unwrap();
+    assert_eq!((inode.mtime, inode.ctime), (later, later));
     rig.fs.fallocate(ino, 4 * MIB, MIB, false, now).unwrap();
     rig.model
         .nodes

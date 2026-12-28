@@ -1009,6 +1009,7 @@ impl<S: BlockSource> Filesystem<S> {
         if !keep_size {
             inode.size = inode.size.max(offset + len);
         }
+        inode.mtime = now;
         inode.ctime = now;
         self.write_inode(&inode)?;
         Ok(inode)
