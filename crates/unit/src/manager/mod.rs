@@ -1751,8 +1751,11 @@ impl<F: Files> Manager<F> {
                         let of = socket::commands_of;
                         state.runs.keep(|phase| of(old, phase) == of(new, phase));
                     }
-                    (State::Timer(_), Body::Timer(old), Body::Timer(new)) if old != new => {
-                        waits.push(unit);
+                    (State::Timer(state), Body::Timer(old), Body::Timer(new)) => {
+                        state.loaded_anew();
+                        if old != new {
+                            waits.push(unit);
+                        }
                     }
                     (State::Path(_), Body::Path(old), Body::Path(new)) if old != new => {
                         waits.push(unit);

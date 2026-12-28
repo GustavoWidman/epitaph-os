@@ -51,6 +51,9 @@ pub(super) struct TimerState {
     /// Calendar search starts at activation until a stamp or an elapse.
     pub last_trigger: Option<Usec>,
     pub last_monotonic: Usec,
+    /// The settings that count from one moment and have elapsed. They do so
+    /// once until the unit is loaded anew, however often the timer starts.
+    spent: Vec<(Base, Usec)>,
     /// The unit has not begun to start since then.
     unanswered: bool,
     waiting_for_stamp: bool,
@@ -82,6 +85,13 @@ impl TimerState {
     pub fn fail(&mut self) {
         self.up = false;
         self.failed = true;
+    }
+
+    /// Its files have been read again.
+    pub fn loaded_anew(&mut self) {
+        if !self.up || self.elapsed {
+            self.spent.clear();
+        }
     }
 
     pub fn calendar_base(&self) -> Usec {
@@ -162,20 +172,25 @@ impl<F: Files> Manager<F> {
     pub(super) fn timer_start(&mut self, unit: UnitId) {
         let clock = self.clock;
         let persistent = self.timer(unit).persistent && !self.timer(unit).calendar.is_empty();
-        *self.timer_state(unit) = TimerState {
+        let state = self.timer_state(unit);
+        let mut spent = std::mem::take(&mut state.spent);
+        spent.retain(|(base, _)| *base != Base::Active);
+        *state = TimerState {
             up: true,
             started: clock,
             since: clock.realtime,
             waiting_for_stamp: persistent,
+            spent,
             ..TimerState::default()
         };
         if persistent {
             let name = self.name(unit);
             self.actions.push(Action::ReadStamp { unit, name });
         } else {
-            self.set_timer(unit);
+            self.wait(unit);
         }
         self.changed(unit, Active::Inactive, true);
+        self.stop_if_over(unit);
     }
 
     /// The time a persistent timer last elapsed, from an earlier boot too.
@@ -193,7 +208,8 @@ impl<F: Files> Manager<F> {
                     self.actions.push(Action::WriteStamp { name });
                 }
             }
-            self.set_timer(unit);
+            self.wait(unit);
+            self.stop_if_over(unit);
         }
     }
 
@@ -322,13 +338,45 @@ impl<F: Files> Manager<F> {
     pub(super) fn wait_anew(&mut self, unit: UnitId) {
         match &mut self.units[unit].state {
             State::Timer(state) if state.up && !state.running && !state.waiting_for_stamp => {
-                self.set_timer(unit);
+                self.wait(unit);
             }
             State::Path(state) if state.up && !state.running => {
                 let paths = self.path(unit).watches.clone();
                 self.actions.push(Action::WatchPaths { unit, paths });
             }
             _ => {}
+        }
+    }
+
+    /// Has a timer wait for what comes next. Once it has elapsed, a setting
+    /// that counts from one moment and lies in the past is over.
+    fn wait(&mut self, unit: UnitId) {
+        let now = self.clock.monotonic;
+        let State::Timer(state) = &self.units[unit].state else {
+            return;
+        };
+        if state.last_trigger.is_some() {
+            let is_over = |setting: &&(Base, Usec)| {
+                let &(base, span) = *setting;
+                let at = self.monotonic_elapse(state, None, base, span);
+                !base.repeats()
+                    && !state.spent.contains(setting)
+                    && at.is_some_and(|at| at <= state.last_monotonic || at < now)
+            };
+            let over = self.timer(unit).monotonic.iter().filter(is_over);
+            let over: Vec<_> = over.copied().collect();
+            self.timer_state(unit).spent.extend(over);
+        }
+        self.set_timer(unit);
+    }
+
+    /// Stops a timer that waits for nothing more, if it is not to remain.
+    fn stop_if_over(&mut self, unit: UnitId) {
+        let timer = self.timer(unit);
+        let repeats = timer.monotonic.iter().any(|(base, _)| base.repeats());
+        let remains = timer.remain_after_elapse || repeats;
+        if self.timer_state(unit).elapsed && !remains {
+            self.timer_stop(unit);
         }
     }
 
@@ -344,13 +392,8 @@ impl<F: Files> Manager<F> {
             .monotonic
             .iter()
             .filter(|(base, _)| !(up && *base == Base::UnitActive))
-            .filter_map(|(base, span)| {
-                let at = self.monotonic_elapse(state, triggered, *base, *span)?;
-                // What elapsed before has been dealt with, unless the timer has
-                // just begun and the time passed before it did.
-                let dealt_with = state.last_monotonic > 0 && at <= state.last_monotonic;
-                (base.repeats() || !dealt_with).then_some(at)
-            })
+            .filter(|setting| !state.spent.contains(setting))
+            .filter_map(|(base, span)| self.monotonic_elapse(state, triggered, *base, *span))
             .min();
         let after = state.calendar_base() / SEC;
         let realtime = timer
@@ -452,12 +495,8 @@ impl<F: Files> Manager<F> {
             return;
         }
         if down {
-            self.set_timer(unit);
-            let state = self.timer_state(unit);
-            let over = state.elapsed && state.last_monotonic > 0;
-            if over && !self.timer(unit).remain_after_elapse {
-                self.timer_stop(unit);
-            }
+            self.wait(unit);
+            self.stop_if_over(unit);
         }
     }
 

@@ -656,6 +656,65 @@ fn monotonic_timers_elapse_once_or_repeat() {
 }
 
 #[test]
+fn a_timer_that_starts_again_does_not_repeat_what_elapses_once() {
+    let oneshot = "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true";
+    let timer = |settings: &str| {
+        let text = format!("[Unit]\nDefaultDependencies=no\n[Timer]\n{settings}\n");
+        let mut world = World::new(&[("a.timer", &text), ("a.service", oneshot)]);
+        world.start("a.timer");
+        world.pass(20.0);
+        world
+    };
+    let again = |world: &mut World| {
+        world.stop("a.timer");
+        world.start("a.timer");
+        world.pass(0.0);
+    };
+    let mut world = timer("OnBootSec=12");
+    assert_eq!(world.started.len(), 1);
+    again(&mut world);
+    assert_eq!(world.started.len(), 1);
+    assert_eq!(world.state("a.timer"), "active (elapsed)");
+    // It counts anew once the files have been read again while it was down.
+    world.stop("a.timer");
+    world.event(Event::DaemonReload);
+    world.start("a.timer");
+    world.pass(0.0);
+    assert_eq!(world.started.len(), 2);
+
+    // The time since the start of the timer is another one with each start.
+    let mut world = timer("OnActiveSec=5");
+    again(&mut world);
+    assert_eq!(world.state("a.timer"), "active (waiting)");
+    world.pass(5.0);
+    assert_eq!(world.started.len(), 2);
+
+    let mut world = timer("OnBootSec=12\nRemainAfterElapse=no");
+    assert_eq!(world.started.len(), 1);
+    again(&mut world);
+    assert_eq!(world.started.len(), 1);
+    assert_eq!(world.state("a.timer"), "inactive (dead)");
+}
+
+#[test]
+fn a_time_that_passes_while_the_unit_of_a_timer_runs_is_over() {
+    let mut world = World::new(&[
+        (
+            "a.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=5\nOnActiveSec=30",
+        ),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.timer");
+    world.pass(60.0);
+    assert_eq!(world.started.len(), 1);
+    world.exit("a.service", Exit::SUCCESS);
+    world.pass(0.0);
+    assert_eq!(world.started.len(), 1);
+    assert_eq!(world.state("a.timer"), "active (elapsed)");
+}
+
+#[test]
 fn calendar_timers_elapse_at_their_time() {
     // The world begins on a Friday at 08:00:00.
     let text = "[Unit]\nDefaultDependencies=no\n[Timer]\nOnCalendar=*-*-* 08:01:00\n\
