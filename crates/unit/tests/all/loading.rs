@@ -752,7 +752,13 @@ fn fstab_becomes_mounts() {
     assert!(find("data.mount").is_some_and(|text| text.contains("Requires=a.service")));
     assert!(find("local-fs.target.requires/data.mount").is_none());
     assert!(find("remote-fs.target.requires/net.mount").is_some());
-    assert_eq!(problems, ["too few fields: broken"]);
+    assert_eq!(
+        problems,
+        [
+            "x-systemd.device-timeout=5 of /srv/my files has no effect",
+            "too few fields: broken",
+        ]
+    );
     assert!(find("swapfile.swap").is_some_and(|text| text.contains("What=/swapfile")));
     assert_eq!(
         find("swap.target.requires/swapfile.swap"),
@@ -782,7 +788,8 @@ fn fstab_sets_the_timeouts_of_a_mount() {
                 tmpfs /memory tmpfs x-systemd.device-timeout=5s,x-systemd.mount-timeout=infinity\n\
                 /dev/vdb2 /plain ext4 defaults\n";
     let (generated, problems) = generate::fstab(text, &|_| false);
-    assert!(problems.is_empty(), "{problems:?}");
+    let vain = "x-systemd.device-timeout=5s of /memory has no effect";
+    assert_eq!(problems, [vain]);
     let tree = Tree::default();
     for it in &generated {
         if let Generated::File { path, text } = it {
@@ -922,6 +929,30 @@ fn an_entry_of_fstab_says_what_starts_it() {
     let usr = tree.load("usr.mount");
     assert_eq!(names(&usr, Dep::Before), ["local-fs.target"]);
     assert!(matches!(&usr.body, Body::Mount(mount) if mount.options.is_empty()));
+}
+
+#[test]
+fn what_an_entry_of_fstab_asks_for_in_vain_is_named() {
+    let text = "/dev/vdb1 /data ext4 x-systemd.pcrfs,x-systemd.after=net,x-systemd.wants=\n\
+                /dev/vdb2 /plain ext4 x-gvfs-show,x-initrd.mount,comment=mine\n\
+                /dev/vdb3 none swap x-systemd.device-bound,x-systemd.device-timeout=5\n\
+                /srv/image /image ext4 x-systemd.device-timeout=5,x-systemd.validatefs\n";
+    let (generated, problems) = generate::fstab(text, &|_| false);
+    assert_eq!(
+        problems,
+        [
+            "x-systemd.pcrfs of /data has no effect",
+            "x-systemd.wants= of /data names no unit",
+            "x-systemd.device-bound of /dev/vdb3 has no effect",
+            "x-systemd.device-timeout=5 of /image has no effect",
+            "x-systemd.validatefs of /image has no effect",
+        ]
+    );
+    let data = generated.iter().find_map(|it| match it {
+        Generated::File { path, text } if path == "data.mount" => Some(text),
+        _ => None,
+    });
+    assert!(data.is_some_and(|text| text.contains("After=net.mount\n")));
 }
 
 #[test]

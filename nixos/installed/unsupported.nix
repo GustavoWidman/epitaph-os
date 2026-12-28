@@ -24,6 +24,15 @@ let
     [ "/dev/mapper/" "/dev/dm-" "/dev/md" "/dev/disk/by-id/dm-" "/dev/disk/by-id/md-" ];
   at = fs: ''fileSystems."${fs.mountPoint}"'';
 
+  # The options for systemd that its service manager carries out.
+  carried = map (name: "x-systemd.${name}") [
+    "after" "automount" "before" "device-timeout" "growfs" "idle-timeout" "makefs"
+    "mount-timeout" "required-by" "requires" "requires-mounts-for" "wanted-by" "wants"
+    "wants-mounts-for"
+  ];
+  isLeft = option: lib.hasPrefix "x-systemd." option
+    && !lib.elem (lib.head (lib.splitString "=" option)) carried;
+
   # NixOS makes a file of that size, under a loop disk for the encryption.
   loops = lib.filter (it: it.size != null && it.randomEncryption.enable) config.swapDevices;
 
@@ -49,7 +58,12 @@ in
       "Epitaph takes no swap on a loop disk, which the encrypted swap file ${it.device} needs. Leave out its randomEncryption, or give a partition without size.");
 
   warnings =
-    lib.optional hasZfs
+    lib.concatMap (fs: map
+      (option: "The option ${option} of ${at fs} has no effect on Epitaph.")
+      (lib.filter isLeft fs.options)) filesystems
+    ++ map (fs: "Epitaph does not grow a file system while it is mounted: autoResize of ${at fs} has no effect on it.")
+      (lib.filter (fs: has fs "x-systemd.growfs") filesystems)
+    ++ lib.optional hasZfs
       "Epitaph has no ZFS: the datasets of the pools are not mounted on it."
     ++ lib.optional (config.environment.etc ? crypttab)
       "Epitaph does not read /etc/crypttab: its volumes stay closed."

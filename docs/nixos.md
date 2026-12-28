@@ -123,7 +123,7 @@ A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless
 
 `autoResize = true`, which is `x-systemd.growfs`, has `systemd-growfs@.service` grow the file system to the size of its device after the mount, and `systemd-growfs-root.service` that of the root. On Epitaph's kernel an ext4 does not grow while it is mounted: the unit succeeds if the file system fills its device, and otherwise fails and names the bytes that are left. Run `resize2fs` on the device while it is not mounted, or start Linux once.
 
-The log of the boot names each entry of `/etc/fstab` with an option that has no effect.
+The log of the boot names each option of `/etc/fstab` that has no effect, and so do the warnings of a build with `boot.epitaph.enable`. Of those for systemd these are left: `x-systemd.graceful-option`, `x-systemd.pcrfs`, `x-systemd.rw-only` and `x-systemd.validatefs`.
 
 ### Default boot ordering
 

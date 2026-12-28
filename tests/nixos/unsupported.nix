@@ -19,6 +19,13 @@ let
     esp = [ (on "/boot" (disk part "vfat" { })) ];
     bound = [ (on "/srv" (disk "/data" "none" { options = [ "bind" ]; })) ];
     memory = [ (on "/scratch" (disk "tmpfs" "tmpfs" { })) ];
+    grown = [ (on "/home" (disk part "ext4" { autoResize = true; })) ''!autoResize of fileSystems."/home"'' ];
+    made = [ (on "/home" (disk part "ext4" { autoFormat = true; options = [ "x-systemd.device-timeout=5" ]; })) ];
+    measured = [
+      (on "/home" (disk part "ext4" { options = [ "x-systemd.pcrfs" "x-systemd.graceful-option=discard" ]; }))
+      ''!x-systemd.pcrfs of fileSystems."/home"''
+      ''!x-systemd.graceful-option=discard of fileSystems."/home"''
+    ];
     xfs = [ (on "/home" (disk part "xfs" { })) ''"/home", as it has no xfs'' ];
     xfs-nofail = [ (on "/home" (disk part "xfs" { options = [ "nofail" ]; })) ];
     xfs-noauto = [ (on "/home" (disk part "xfs" { options = [ "noauto" ]; })) ];
