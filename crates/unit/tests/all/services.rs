@@ -726,6 +726,42 @@ fn a_reload_of_its_own_accord_reaches_other_units() {
     }
 }
 
+/// What a service says while commands run holds once they are done.
+#[test]
+fn a_service_may_say_what_it_does_while_commands_run() {
+    let post = "Type=notify\nExecStart=/daemon\nExecStartPost=/sleep 5";
+    let reload = "Type=notify\nExecStart=/daemon\nExecReload=/sleep 5";
+    for settings in [post, reload] {
+        for (said, state) in [
+            (vec!["STOPPING=1"], "deactivating (stop-sigterm)"),
+            (vec!["RELOADING=1"], "reloading (reload-notify)"),
+            (vec!["RELOADING=1", "READY=1"], "active (running)"),
+            (
+                vec!["RELOADING=1", "STOPPING=1"],
+                "deactivating (stop-sigterm)",
+            ),
+        ] {
+            let mut world = started(settings);
+            world.notify("a.service", "READY=1");
+            if settings == reload {
+                world.request(Request::Reload, "a.service", JobMode::Replace);
+            }
+            let before = world.state("a.service");
+            for message in &said {
+                world.notify("a.service", message);
+                assert_eq!(world.state("a.service"), before, "{said:?}");
+            }
+            world.pass(5.0);
+            assert_eq!(world.state("a.service"), state, "{settings}: {said:?}");
+            assert!(world.signals.is_empty());
+            world.notify("a.service", "READY=1");
+            world.exit("a.service", Exit::SUCCESS);
+            assert_eq!(world.result("a.service"), "success");
+            world.assert_idle();
+        }
+    }
+}
+
 #[test]
 fn a_reload_has_one_timeout_for_both_of_its_steps() {
     let mut world = started("Type=notify-reload\nExecStart=/daemon\nTimeoutStartSec=10");

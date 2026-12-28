@@ -112,6 +112,7 @@ enum Said {
     Nothing,
     Ready,
     Reloading,
+    Stopping,
 }
 
 #[derive(Debug, Default)]
@@ -156,7 +157,6 @@ pub(super) struct ServiceState {
     restart_due: bool,
     /// The job for that restart is there.
     restart_queued: bool,
-    ready: bool,
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
     pub connection: Option<u64>,
@@ -796,6 +796,11 @@ impl<F: Files> Manager<F> {
             if self.service_state(unit).watched.is_none() {
                 self.arm_watchdog(unit);
             }
+            match self.service_state(unit).said {
+                Said::Reloading => return self.reloads_by_itself(unit),
+                Said::Stopping => return self.stops_by_itself(unit),
+                Said::Nothing | Said::Ready => {}
+            }
             self.set_phase(unit, Phase::Running, INFINITY);
             // The name may have gone away during ExecStartPost or ExecReload.
             if kind == Type::Dbus && !self.service_state(unit).bus_owned {
@@ -822,7 +827,28 @@ impl<F: Files> Manager<F> {
             || state.main_exit.is_none() && self.service(unit).kind == Type::Forking
     }
 
+    /// The service said `STOPPING=1`, so it needs no signal to end.
+    fn stops_by_itself(&mut self, unit: UnitId) {
+        let timeout = self.service(unit).stop_timeout;
+        self.set_phase(unit, Phase::StopSigterm, timeout);
+    }
+
     // Reloading.
+
+    /// The service said `RELOADING=1` though nobody asked for it.
+    fn reloads_by_itself(&mut self, unit: UnitId) {
+        let timeout = self.service(unit).start_timeout();
+        self.set_phase(unit, Phase::ReloadNotify, timeout);
+        self.reload_others(unit);
+    }
+
+    fn reload_others(&mut self, unit: UnitId) {
+        for other in self.related(unit, &[Dep::PropagatesReloadTo]) {
+            if self.active(other).is_up() {
+                self.enqueue(other, Request::Reload, JobMode::Fail);
+            }
+        }
+    }
 
     pub(super) fn reload(&mut self, unit: UnitId) -> Result<(), JobResult> {
         let state = match &self.units[unit].state {
@@ -1042,7 +1068,6 @@ impl<F: Files> Manager<F> {
         state.restart_due = restart;
         state.main = None;
         state.control = None;
-        state.ready = false;
         state.status = None;
         state.complaints = 0;
         let failed = !matches!(state.outcome, Outcome::Success | Outcome::Condition);
@@ -1647,59 +1672,38 @@ impl<F: Files> Manager<F> {
         if watched && (message.watchdog || message.watchdog_usec.is_some()) {
             self.arm_watchdog(unit);
         }
-        let stops = matches!(
-            self.service_state(unit).phase,
-            Phase::Running | Phase::ReloadSignal | Phase::ReloadNotify
-        );
-        if message.stopping && stops {
-            let timeout = self.service(unit).stop_timeout;
-            self.set_phase(unit, Phase::StopSigterm, timeout);
-        }
+        let said = match message {
+            Notification { stopping: true, .. } => Said::Stopping,
+            Notification { ready: true, .. } => Said::Ready,
+            Notification {
+                reloading: true, ..
+            } => Said::Reloading,
+            _ => Said::Nothing,
+        };
         let state = self.service_state_mut(unit);
-        let phase = state.phase;
+        if said != Said::Nothing {
+            state.said = said;
+        }
         // A reload that began before the signal says nothing of what the
         // signal asks for.
         let is_answer = message.monotonic.is_some_and(|at| at >= state.reload_asked);
-        if message.ready {
-            state.ready = true;
-            state.said = Said::Ready;
-            match phase {
-                Phase::Start if notifies => {
-                    self.start_commands(unit, Phase::StartPost);
-                    return;
-                }
-                Phase::ReloadNotify => {
-                    self.enter_running(unit, Outcome::Success);
-                    return;
-                }
-                // It says at once that the reload began and ended.
-                Phase::ReloadSignal if message.reloading && is_answer => {
-                    self.enter_running(unit, Outcome::Success);
-                    return;
-                }
-                _ => {}
+        match (said, state.phase) {
+            (Said::Stopping, Phase::Running | Phase::ReloadSignal | Phase::ReloadNotify) => {
+                self.stops_by_itself(unit);
             }
-        } else if message.reloading {
-            state.said = Said::Reloading;
-        }
-        if message.reloading {
-            let timeout = self.service(unit).start_timeout();
-            match phase {
-                Phase::ReloadSignal if is_answer => self.await_ready(unit),
-                // A reload of its own accord.
-                Phase::Running => {
-                    if !message.ready {
-                        self.set_phase(unit, Phase::ReloadNotify, timeout);
-                    }
-                    for other in self.related(unit, &[Dep::PropagatesReloadTo]) {
-                        if self.active(other).is_up() {
-                            self.enqueue(other, Request::Reload, JobMode::Fail);
-                        }
-                    }
-                }
-                _ => {}
+            (Said::Ready, Phase::Start) if notifies => self.start_commands(unit, Phase::StartPost),
+            (Said::Ready, Phase::ReloadNotify) => self.enter_running(unit, Outcome::Success),
+            // It says at once that the reload began and ended.
+            (Said::Ready, Phase::ReloadSignal) if message.reloading && is_answer => {
+                self.enter_running(unit, Outcome::Success);
             }
+            (Said::Ready, Phase::Running) if message.reloading => self.reload_others(unit),
+            (Said::Reloading, Phase::ReloadSignal) if is_answer => self.await_ready(unit),
+            (Said::Reloading, Phase::Running) => self.reloads_by_itself(unit),
+            // What counts once the commands of its phase are done.
+            _ => {}
         }
+        let watched = self.service_state(unit).phase.has_main_program();
         if message.watchdog_trigger && watched {
             self.watchdog_failed(unit);
         }
@@ -1762,6 +1766,8 @@ impl<F: Files> Manager<F> {
                 self.log_unit(unit, 4, text);
                 let state = self.service_state_mut(unit);
                 state.reload_failed = true;
+                // Nobody waits for the end of this reload any more.
+                state.said = Said::Nothing;
                 if let Some(pid) = state.control.take() {
                     self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
                 }
