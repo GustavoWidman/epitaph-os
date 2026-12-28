@@ -125,6 +125,8 @@ pub struct Socket {
     pub symlinks: Vec<String>,
     pub fd_name: Option<String>,
     pub trigger_limit: TriggerLimit,
+    /// How often it is looked at before it rests for the interval's rest.
+    pub poll_limit: TriggerLimit,
     pub start_pre: Vec<Command>,
     pub start_post: Vec<Command>,
     pub stop_pre: Vec<Command>,
@@ -168,6 +170,7 @@ impl Default for Socket {
             symlinks: Vec::new(),
             fd_name: None,
             trigger_limit: TriggerLimit::new(20),
+            poll_limit: TriggerLimit::new(15),
             start_pre: Vec::new(),
             start_post: Vec::new(),
             stop_pre: Vec::new(),
@@ -283,6 +286,10 @@ impl Socket {
             "TriggerLimitBurst" => {
                 self.trigger_limit.burst = Some(number(value, 0, i32::MAX)? as usize);
             }
+            "PollLimitIntervalSec" => self.poll_limit.interval = span(value)?,
+            "PollLimitBurst" => {
+                self.poll_limit.burst = Some(number(value, 0, i32::MAX)? as usize);
+            }
             "ExecStartPre" => return commands(&mut self.start_pre, value, scope),
             "ExecStartPost" => return commands(&mut self.start_post, value, scope),
             "ExecStopPre" => return commands(&mut self.stop_pre, value, scope),
@@ -306,8 +313,6 @@ impl Socket {
             | "PassPIDFD"
             | "PassSecurity"
             | "PipeSize"
-            | "PollLimitBurst"
-            | "PollLimitIntervalSec"
             | "Priority"
             | "SELinuxContextFromNet"
             | "SmackLabel"
@@ -338,6 +343,11 @@ impl Socket {
         }
         if self.max_connections == 0 {
             return Some("MaxConnections= allows none".to_string());
+        }
+        if self.accept {
+            // Each connection counts.
+            self.trigger_limit.default_burst = 200;
+            self.poll_limit.default_burst = 150;
         }
         if self.accept && self.defer != Defer::No {
             return Some("Accept=yes with DeferTrigger=".to_string());

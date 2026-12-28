@@ -61,6 +61,8 @@ pub(super) struct SocketState {
     peers: HashMap<UnitId, Peer>,
     /// When it last started its service, against `TriggerLimitBurst=`.
     triggers: VecDeque<Usec>,
+    /// When there was something on the sockets, against `PollLimitBurst=`.
+    polls: VecDeque<Usec>,
 }
 
 /// The commands of a phase.
@@ -162,18 +164,19 @@ impl<F: Files> Manager<F> {
         );
         let state = self.socket_state(unit);
         let watched = state.phase == Phase::Listening;
-        state.phase = phase;
-        state.deadline = (timed && timeout != INFINITY).then(|| now.saturating_add(timeout));
         let watch = phase == Phase::Listening;
+        state.phase = phase;
+        // One that rests goes on resting when a connection ends.
+        if !(watch && watched) {
+            state.deadline = (timed && timeout != INFINITY).then(|| now.saturating_add(timeout));
+        }
         if watch != watched {
-            let name = self.name(unit);
             let socket = self.socket(unit);
             if watch && socket.flush_pending && !socket.accept {
-                self.actions
-                    .push(Action::FlushSocket { name: name.clone() });
+                let name = self.name(unit);
+                self.actions.push(Action::FlushSocket { name });
             }
-            let on = watch;
-            self.actions.push(Action::WatchSocket { unit, name, on });
+            self.watch_socket(unit, watch);
         }
         self.changed(unit, before, true);
     }
@@ -432,6 +435,11 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn socket_timeout(&mut self, unit: UnitId) {
+        if self.socket_state(unit).phase == Phase::Listening {
+            self.socket_state(unit).deadline = None;
+            self.watch_socket(unit, true);
+            return;
+        }
         let text = match self.socket_state(unit).phase {
             Phase::Cleaning => "Cleaning timed out. killing.",
             Phase::StartPre | Phase::Opening | Phase::StartPost => {
@@ -489,6 +497,9 @@ impl<F: Files> Manager<F> {
             // What waits would keep the sockets ready until they close.
             let name = self.name(unit);
             self.actions.push(Action::FlushSocket { name });
+            return;
+        }
+        if !self.count_poll(unit) {
             return;
         }
         if !self.count_trigger(unit) {
@@ -565,12 +576,28 @@ impl<F: Files> Manager<F> {
     fn count_trigger(&mut self, unit: UnitId) -> bool {
         let now = self.clock.monotonic;
         let socket = self.socket(unit);
-        let mut limit = socket.trigger_limit;
-        if socket.accept {
-            // A connection each takes longer to run into the limit.
-            limit.default_burst = 200;
-        }
+        let limit = socket.trigger_limit;
         limit.count(&mut self.socket_state(unit).triggers, now)
+    }
+
+    /// Whether what is on the sockets may be dealt with at once. If there was
+    /// something too often, nobody looks at them until the interval ends.
+    fn count_poll(&mut self, unit: UnitId) -> bool {
+        let now = self.clock.monotonic;
+        let limit = self.socket(unit).poll_limit;
+        let state = self.socket_state(unit);
+        let is_within = limit.count(&mut state.polls, now);
+        if !is_within {
+            let begin = state.polls.front().copied().unwrap_or(now);
+            state.deadline = Some(begin.saturating_add(limit.interval).saturating_add(1));
+            self.watch_socket(unit, false);
+        }
+        is_within
+    }
+
+    fn watch_socket(&mut self, unit: UnitId, on: bool) {
+        let name = self.name(unit);
+        self.actions.push(Action::WatchSocket { unit, name, on });
     }
 
     /// Which limit a connection from `peer` is beyond.
