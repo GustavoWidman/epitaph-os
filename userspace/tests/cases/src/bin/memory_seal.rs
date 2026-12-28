@@ -1,4 +1,5 @@
-//! `mseal`, after which nobody changes a mapping, and protection with keys.
+//! `mseal`, after which nobody changes a mapping, protection with keys, and
+//! protections there are not.
 
 use std::ffi::c_int;
 
@@ -102,7 +103,21 @@ fn keys() {
     check("not given", call(Sys::pkey_free, [9]), Err(EINVAL));
 }
 
+fn unknown() {
+    const PROT_SEM: c_int = 8;
+    let memory = Region::anonymous(1, MAP_PRIVATE);
+    let protect = |len: usize, prot: c_int| {
+        let args = [memory.at as u64, len as u64, prot as u64];
+        call(Sys::mprotect, args)
+    };
+    check("for atomics", protect(PAGE, PROT_RW | PROT_SEM), Ok(0));
+    check("no such bit", protect(PAGE, PROT_READ | 0x40), Err(EINVAL));
+    check("as it was", fault(|| memory.set(0, 1)), None);
+    check("of nothing", protect(0, 0x40), Ok(0));
+}
+
 fn main() {
     sealing();
     keys();
+    unknown();
 }
