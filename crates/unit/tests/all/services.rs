@@ -1109,6 +1109,20 @@ fn commands_see_what_became_of_the_service() {
 }
 
 #[test]
+fn commands_are_told_of_the_pid_file() {
+    let mut world = world("Type=forking\nPIDFile=a.pid\nExecStart=/fork\nExecStop=/daemon stop");
+    write_pid_file(&mut world, 101);
+    world.start("a.service");
+    world.stop("a.service");
+    let stop = world
+        .processes
+        .iter()
+        .find(|it| it.command == "/daemon stop");
+    let expected = ("PIDFILE".to_string(), "/run/a.pid".to_string());
+    assert!(stop.expect("it runs").environment.contains(&expected));
+}
+
+#[test]
 fn a_unit_started_by_a_service_is_told_how_it_ended() {
     const MONITOR: [&str; 5] = [
         "MONITOR_SERVICE_RESULT",
