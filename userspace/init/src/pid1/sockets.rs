@@ -14,7 +14,6 @@ use std::path::Path;
 
 use unit::config::socket::{Address, Listen, Socket};
 
-use super::directories::make_directories;
 use crate::held::{self, Held, Trust};
 use crate::sys::{self, c_string, check, set_option};
 use crate::users;
@@ -24,8 +23,14 @@ pub struct Listener {
     pub name: String,
 }
 
-/// Opens everything a socket unit listens on, with its names.
-pub fn listen(unit: &str, socket: &Socket, group: Option<&str>) -> io::Result<Vec<Listener>> {
+/// Opens everything a socket unit listens on, with its names. What is wrong
+/// with its links keeps nothing from it and goes to `problems`.
+pub fn listen(
+    unit: &str,
+    socket: &Socket,
+    group: Option<&str>,
+    problems: &mut Vec<String>,
+) -> io::Result<Vec<Listener>> {
     let name = socket.fd_name.as_deref().unwrap_or(unit);
     let mut open = Vec::new();
     for listen in &socket.listen {
@@ -39,14 +44,34 @@ pub fn listen(unit: &str, socket: &Socket, group: Option<&str>) -> io::Result<Ve
     }
     if let Some(path) = socket.listen.iter().find_map(Listen::path) {
         for link in &socket.symlinks {
-            let _ = fs::remove_file(link);
-            if let Some(parent) = Path::new(link).parent().and_then(Path::to_str) {
-                make_directories(parent)?;
+            if let Some(parent) = Path::new(link).parent() {
+                // The link says it if this fails.
+                let _ = make_parents(parent, socket.directory_mode);
             }
-            symlink(path, link)?;
+            if let Err(error) = make_link(path, link, socket.remove_on_stop) {
+                problems.push(format!("cannot make the link {link}: {error}"));
+            }
         }
     }
     Ok(open)
+}
+
+/// Links to a socket. Another file in the place of the link stays, unless the
+/// unit removes its files anyway.
+fn make_link(path: &str, link: &str, replace: bool) -> io::Result<()> {
+    match symlink(path, link) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::read_link(link).is_ok_and(|found| found == Path::new(path)) {
+                return Ok(());
+            }
+            if !replace {
+                return Err(error);
+            }
+            fs::remove_file(link)?;
+            symlink(path, link)
+        }
+        made => made,
+    }
 }
 
 /// Drops what waits at a listening socket, a FIFO or a device. Somebody may

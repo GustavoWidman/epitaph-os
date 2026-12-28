@@ -169,7 +169,12 @@ impl Init {
                 socket,
                 joins,
             } => {
-                let result = match self.listen(unit, &name, &socket, &joins) {
+                let mut problems = Vec::new();
+                let listening = self.listen(unit, &name, &socket, &joins, &mut problems);
+                for problem in problems {
+                    self.say(Some(&name), 4, problem);
+                }
+                let result = match listening {
                     Ok(open) => {
                         for (listener, listen) in open.iter().zip(&socket.listen) {
                             let fd = &listener.fd;
@@ -610,6 +615,7 @@ impl Init {
         name: &Name,
         socket: &Socket,
         joins: &[Name],
+        problems: &mut Vec<String>,
     ) -> io::Result<Vec<sockets::Listener>> {
         if socket
             .listen
@@ -625,9 +631,9 @@ impl Init {
         let path = socket.exec.sandbox.network_namespace.as_ref();
         match shared::namespace(path, own)? {
             Some(network) => ns::within(&network, libc::CLONE_NEWNET, "net", || {
-                sockets::listen(name.as_str(), socket, group)
+                sockets::listen(name.as_str(), socket, group, problems)
             })?,
-            None => sockets::listen(name.as_str(), socket, group),
+            None => sockets::listen(name.as_str(), socket, group, problems),
         }
     }
 
