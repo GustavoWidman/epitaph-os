@@ -740,6 +740,26 @@ fn a_service_may_stop_in_the_middle_of_a_reload() {
 }
 
 #[test]
+fn a_service_that_ends_in_a_reload_runs_its_stop_commands() {
+    for told in ["", "RELOADING=1\nMONOTONIC_USEC=10000000"] {
+        for exit in [Exit::SUCCESS, Exit::Status(1)] {
+            let mut world = started("Type=notify-reload\nExecStart=/daemon\nExecStop=/true");
+            world.notify("a.service", "READY=1");
+            world.request(Request::Reload, "a.service", JobMode::Replace);
+            world.notify("a.service", told);
+            world.exit("a.service", exit);
+            assert_eq!(world.started.last().unwrap(), "a.service: /true");
+            let result = match exit {
+                Exit::SUCCESS => "success",
+                _ => "exit-code",
+            };
+            assert_eq!(world.result("a.service"), result);
+            world.assert_idle();
+        }
+    }
+}
+
+#[test]
 fn a_stop_during_a_reload_does_not_run_the_stop_commands() {
     let rest = "ExecStart=/daemon\nExecStop=/true stop\nExecStopPost=/true post";
     for (settings, state) in [

@@ -1342,9 +1342,9 @@ impl<F: Files> Manager<F> {
             Phase::StartPost | Phase::Reload => {
                 // The control process has the last word.
             }
-            Phase::Running | Phase::ReloadSignal | Phase::ReloadNotify => {
-                self.enter_running(unit, outcome);
-            }
+            Phase::Running => self.enter_running(unit, outcome),
+            // Nobody is left to say that the reload is over.
+            Phase::ReloadSignal | Phase::ReloadNotify => self.enter_stop(unit, outcome),
             Phase::Stop => {}
             Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill
                 if self.service_state(unit).control.is_none() =>
