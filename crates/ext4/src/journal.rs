@@ -453,7 +453,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut last_time = 0;
         // A log has at most `capacity` blocks; a longer walk is a loop.
         let mut budget = journal.capacity() as u64 + 1;
-        while budget > 0 {
+        'log: while budget > 0 {
             budget -= 1;
             let raw = self.journal_block(journal, block)?;
             if be32(&raw, 0) != MAGIC || be32(&raw, 8) != sequence {
@@ -471,6 +471,10 @@ impl<S: BlockSource> Filesystem<S> {
                     let mut at = HEADER;
                     let mut data = journal.next(block);
                     while at + tag_bytes <= end {
+                        if budget == 0 {
+                            break 'log;
+                        }
+                        budget -= 1;
                         let tag = &raw[at..at + tag_bytes];
                         let (low, flags, high, checksum) = if v3 {
                             (

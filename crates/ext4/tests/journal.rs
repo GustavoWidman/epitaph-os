@@ -468,6 +468,41 @@ fn with_log<'a>(
     debugfs_script(image, &script, &files)
 }
 
+/// Descriptors that go round the log, each naming hundreds of blocks and none
+/// of them followed by a commit block, end it as soon as they name more blocks
+/// than it has.
+#[test]
+fn descriptors_that_go_round_end_the_log() {
+    const TAGS: usize = 507;
+    let args = ["-b", "4096", "-J", "size=4", "-O"];
+    let features = "none,has_journal,ext_attr,filetype,extent,sparse_super";
+    let mut image = rw::mkfs(16 * MIB, &[&args[..], &[features]].concat());
+    let log = rw::journal_blocks(&image);
+    assert_eq!(log.len(), 1024);
+    let word = |value: u32| value.to_be_bytes();
+    let mut descriptor = [word(0xC03B_3998), word(1), word(1)].concat();
+    for tag in 0..TAGS {
+        // The first is followed by a UUID.
+        let same_uuid = if tag == 0 { 0 } else { 2 };
+        descriptor.extend([word(3000 + tag as u32), word(same_uuid)].concat());
+        if tag == 0 {
+            descriptor.extend([0; 16]);
+        }
+    }
+    for &n in &log[1..] {
+        image[n as usize * BS..][..descriptor.len()].copy_from_slice(&descriptor);
+    }
+    let sb = log[0] as usize * BS;
+    image[sb + 0x18..][..8].copy_from_slice(&[word(1), word(1)].concat());
+
+    let dev = Reads::new(image);
+    let fs = Filesystem::open(dev.clone(), Options { read_only: true }).unwrap();
+    dev.blocks.borrow_mut().clear();
+    assert_eq!(fs.damaged_journal_block(), Ok(None));
+    let read = dev.blocks.borrow().len();
+    assert!(read < 10, "{read} blocks of the log were read");
+}
+
 /// A log may be a gigabyte long, more than a machine has memory for. Its blocks
 /// go to their places a few at a time.
 #[test]
