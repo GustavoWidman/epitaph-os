@@ -39,7 +39,7 @@ use crate::{
     fs::rest::{self, Rest},
     inet, kprintln, log,
     namespace::{self, Net, NetNs},
-    netdev::{config, quiet::Quiet, tun},
+    netdev::{config, made, quiet::Quiet, tun},
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
@@ -395,21 +395,27 @@ fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> 
         let paths = config::record::routes::recorded(net, number)?;
         let devices = tun::record::recorded(net, number)?;
         programs = programs.with_interfaces(interfaces, devices, paths)?;
+        programs = programs.with_made(made::recorded(net, number, &nets)?)?;
         programs = programs.with_filter(inet::netfilter::record::recorded(net, number)?)?;
     }
     programs.with_payers()?.with_log()
 }
 
+/// The number in the record of `net`, unless it does not go on. `nets` are all
+/// with their numbers, the initial one first and the others by their inodes.
+pub fn number_of(net: &Net, nets: &[(u32, NetNs)]) -> Option<u32> {
+    let inode = |net: &Net| (!net.is_initial()).then_some(net.origin.inode);
+    let at = nets.binary_search_by_key(&inode(net), |(_, net)| inode(net));
+    at.ok().map(|at| nets[at].0)
+}
+
 /// What `net`, which has this `number`, has besides what is with its
-/// interfaces. `nets` are all with their numbers, the initial one first and the
-/// others by their inodes.
+/// interfaces. `nets` are as in [`number_of`].
 fn net_namespace(net: &Net, number: u32, nets: &[(u32, NetNs)]) -> Result<NetNamespace, Errno> {
     let known = net.try_numbered()?;
     let mut others = list_of(known.len())?;
     for (name, other) in known {
-        let inode = |net: &NetNs| (!net.is_initial()).then_some(net.origin.inode);
-        let at = nets.binary_search_by_key(&inode(&other), |(_, net)| inode(net));
-        let (net, _) = nets[at.map_err(|_| Errno::EAGAIN)?];
+        let net = number_of(&other, nets).ok_or(Errno::EAGAIN)?;
         others.push(KnownNet { number: name, net });
     }
     Ok(NetNamespace {

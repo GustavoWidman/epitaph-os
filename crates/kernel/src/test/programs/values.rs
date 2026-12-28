@@ -4,12 +4,12 @@ use alloc::vec;
 
 use handover::{
     parts::{
-        Attribute, CallFilter, CallsOf, Credentials, Descriptors, File, FilterInstruction, Gone,
-        Group, GroupFile, GroupInode, Holder, Interests, Interface, KernelFilesystem, Kind,
-        Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode,
-        Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
-        SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket,
-        UnixSocket, WaitNow, Was, INITIAL,
+        Attribute, BridgePort, CallFilter, CallsOf, Credentials, Descriptors, File,
+        FilterInstruction, Gone, Group, GroupFile, GroupInode, Holder, Interests, Interface,
+        KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem,
+        MemoryInodes, MemoryNode, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
+        SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd, To,
+        TunDevice, UdpSocket, UnixSocket, WaitNow, Was, INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -190,9 +190,13 @@ const VALUES: &[Value] = &[
     (Interface::NAME, |record| record.interfaces[0].mtu = 67),
     (Interface::NAME, |record| record.interfaces[0].mtu = 65537),
     // Of the TAP device, whose packets have a header more than those of `lo`.
-    (Interface::NAME, |record| {
-        let last = record.interfaces.last_mut().expect("one of a program");
-        last.mtu = 65522
+    (Interface::NAME, |record| named(record, "tap").mtu = 65522),
+    // Of a `dummy`.
+    (Interface::NAME, |record| named(record, "made").mtu = 65536),
+    (BridgePort::NAME, |record| {
+        let mut port = super::made::port(1, 1);
+        port.state = 5;
+        record.bridge_ports.push(port)
     }),
     (TunDevice::NAME, |record| {
         let mut devices = tuns::devices();
@@ -232,6 +236,11 @@ fn nameless() -> Attribute {
     }
 }
 
+fn named<'a>(record: &'a mut Record, name: &str) -> &'a mut Interface {
+    let mut all = record.interfaces.iter_mut();
+    all.find(|own| own.name == text(name)).expect("it is there")
+}
+
 fn set_options(record: &mut Record, kind: &str, options: &str) {
     let filesystem = &mut record.kernel_filesystems[0];
     (filesystem.kind, filesystem.options) = (text(kind), text(options));
@@ -254,6 +263,13 @@ pub fn leaves_no_value_that_nobody_has() -> TestResult {
         name: text("tap"),
         card: None,
         mtu: 65521,
+        ..record.interfaces[0].clone()
+    });
+    record.interfaces.push(Interface {
+        number: record.tun_devices[1].interface + 1,
+        name: text("made"),
+        card: None,
+        mtu: 65535,
         ..record.interfaces[0].clone()
     });
     check_values(&record).map_err(|error| {

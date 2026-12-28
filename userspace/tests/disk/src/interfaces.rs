@@ -13,7 +13,7 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::{IFF_RUNNING, IFF_UP};
 use cases::netlink::{IFLA_ADDRESS, IFLA_IFNAME, IFLA_MTU, RTM_NEWLINK};
-use cases::networks::{eventually, link_body, Machine};
+use cases::networks::{eventually, link_body, Machine, IFLA_LINK};
 use cases::raw::EBUSY;
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::{self, Said};
@@ -33,6 +33,10 @@ const IFF_LOWER_UP: u32 = 0x10000;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_GROUP: u16 = 27;
+const BR_PRIORITY: u16 = 6;
+const VLAN_ID: u16 = 1;
+const MACVLAN_MODE: u16 = 1;
+const MODE_BRIDGE: u32 = 4;
 /// What of an interface is another time by time: its counters, whether it has
 /// found its link, and what each family says, which is under `/proc` too.
 const CHANGES: [u16; 8] = [7, 16, 23, 26, 33, 35, 47, 48];
@@ -165,6 +169,7 @@ fn set_up(machine: &Machine, cards: &[String]) {
     rename(fourth, third);
     rename("other", fourth);
     paths::set_up(machine, "lan0", fourth);
+    make(machine, second, fourth);
 
     change("lo", IFLA_MTU, &60000u32.to_ne_bytes());
     change("lo", IFLA_IFALIAS, b"home");
@@ -202,17 +207,48 @@ fn change(machine: &Machine, number: u32, third: &str, nexthop: Option<u32>) -> 
     paths::change(machine, number, "lan0", nexthop)
 }
 
-/// With an interface that is no card they cannot go on.
+/// With an interface of a kind that does not go on they cannot.
 fn refuse() {
     let of_machine = |ask: fn(&Machine) -> i32| on_machine(ask);
-    expect(
-        of_machine(|machine| machine.add("dummy", "dummy0", &[], &[])),
-        0,
-        "a dummy",
-    );
-    expect(next::reboot(), Err(EBUSY), "leaving with a dummy");
-    let gone = of_machine(|machine| machine.remove("dummy0"));
-    expect(gone, 0, "the dummy goes");
+    let made = of_machine(|machine| machine.add("wireguard", "wg0", &[], &[]));
+    expect(made, 0, "a WireGuard interface");
+    expect(next::reboot(), Err(EBUSY), "leaving with WireGuard");
+    let gone = of_machine(|machine| machine.remove("wg0"));
+    expect(gone, 0, "it goes");
+}
+
+/// Makes interfaces of others: a bridge with the card `port` and a dummy, and
+/// on the card `lower` a macvlan and a VLAN, which has another VLAN on it.
+fn make(machine: &Machine, port: &str, lower: &str) {
+    let add = |kind: &str, name: &str, data: &[(u16, &[u8])], on: Option<&str>| {
+        let on = on.map(|on| machine.index(on).to_ne_bytes());
+        let on = on.as_ref().map(|on| (IFLA_LINK, &on[..]));
+        let more: Vec<_> = on.into_iter().collect();
+        expect(machine.add(kind, name, data, &more), 0, name);
+        machine.set(&format!("ipv6/conf/{name}/disable_ipv6"), 1);
+    };
+    add("bridge", "br0", &[(BR_PRIORITY, &7u16.to_ne_bytes())], None);
+    add("dummy", "dummy0", &[], None);
+    let id = |id: u16| id.to_ne_bytes();
+    add("vlan", "vlan30", &[(VLAN_ID, &id(30))], Some(lower));
+    add("vlan", "inner", &[(VLAN_ID, &id(31))], Some("vlan30"));
+    let mode = [(MACVLAN_MODE, &MODE_BRIDGE.to_ne_bytes()[..])];
+    add("macvlan", "macvlan0", &mode, Some(lower));
+    for (name, address) in [
+        ("br0", "10.31.0.1/24"),
+        ("dummy0", "10.32.0.1/32"),
+        ("inner", "10.33.0.1/24"),
+    ] {
+        machine.address(name, address);
+    }
+    let alias = machine.change("dummy0", &[(IFLA_IFALIAS, b"of nobody")]);
+    expect(alias, 0, "an alias");
+    expect(machine.enslave(port, "br0"), 0, "a port");
+    expect(machine.enslave("dummy0", "br0"), 0, "another port");
+    // The macvlan stays down.
+    for name in ["br0", "dummy0", "vlan30", "inner"] {
+        machine.raise(name);
+    }
 }
 
 fn go_on() -> ! {

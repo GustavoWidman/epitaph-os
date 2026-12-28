@@ -83,8 +83,9 @@ static FOLLOWED: [IrqSpinLock<Followed>; MAX_CPUS] = [const {
 pub struct Wanted<'a> {
     /// Its name; with a `%d` in it, for the first number that is free.
     pub name: &'a [u8],
-    /// Names that the number must not make.
-    pub not: &'a [Name],
+    /// Indices and names that it must not get if it may have any, in the order
+    /// of the indices.
+    pub not: &'a [(u32, Name)],
     /// Its index, if it must have that one.
     pub index: Option<u32>,
     pub mac: Mac,
@@ -135,7 +136,7 @@ fn attach_as(
     if !(port.min_mtu()..=port.max_mtu).contains(&wanted.mtu) {
         return Err(Errno::EINVAL);
     }
-    let index = draft.take_index(wanted.index)?;
+    let index = draft.take_index(wanted.index, wanted.not)?;
     let place = Place {
         net: net.clone(),
         index,
@@ -180,10 +181,12 @@ pub fn add_ethernet(
             ),
         }
     }
+    let to_come = known::to_come();
+    let index = |_: &_| free_from_the_end(&Net::INITIAL, &to_come);
     let wanted = Wanted {
         name: b"eth%d",
-        not: &known::names(),
-        index: elsewhere.as_ref().map(|_| free_from_the_end(&Net::INITIAL)),
+        not: &to_come,
+        index: elsewhere.as_ref().map(index),
         mac,
         mtu,
         ..Wanted::default()
@@ -196,12 +199,18 @@ pub fn add_ethernet(
     added
 }
 
-/// The last number that no interface of `net` has. Whoever takes one that is
-/// free gets there last.
-fn free_from_the_end(net: &Net) -> u32 {
+/// Whether one of `not`, which come in the order of their indices, has `index`.
+pub(super) fn has_index(not: &[(u32, Name)], index: u32) -> bool {
+    not.binary_search_by_key(&index, |&(other, _)| other)
+        .is_ok()
+}
+
+/// The last number that no interface of `net` has and none that is `to_come`.
+/// Whoever takes one that is free gets there last.
+fn free_from_the_end(net: &Net, to_come: &[(u32, Name)]) -> u32 {
     let config = net.config();
     let mut all = (1..=i32::MAX as u32).rev();
-    let free = all.find(|&index| config.link(index).is_none());
+    let free = all.find(|&index| config.link(index).is_none() && !has_index(to_come, index));
     free.expect("there are not that many interfaces")
 }
 
@@ -278,6 +287,41 @@ pub fn add_tuns_again<'a>(
             })
         })?;
     }
+}
+
+/// Makes the bridge at `index` of `net`, which is new, have those of `ports` as
+/// its ports whose interfaces are there, and know `stations`.
+pub fn join_again<'a>(
+    net: &Net,
+    index: u32,
+    left: &parts::Bridge,
+    ports: impl Iterator<Item = &'a parts::BridgePort>,
+    stations: impl Iterator<Item = &'a parts::BridgeStation>,
+) -> Result<(), Errno> {
+    let _moving = moving();
+    let config = net.config();
+    let master = &config.link(index).ok_or(Errno::ENODEV)?.interface;
+    let bridge = above::bridge_of(master).ok_or(Errno::EOPNOTSUPP)?;
+    let ports = ports.filter_map(|left| {
+        let link = config.link(left.interface)?;
+        Some((left, link.interface.port.clone()))
+    });
+    let ports: Vec<_> = ports.collect();
+    bridge.enter(left, &ports, stations)?;
+    net.change(|draft| {
+        for (left, port) in &ports {
+            port.change_above(|above| above.bridge = Some((master.port.clone(), left.number)));
+            draft.ask(left.interface, Membership::Promiscuous, true)?;
+            draft.set_master(left.interface, index)?;
+        }
+        Ok(())
+    })
+}
+
+/// How many interfaces are on the longest way down from `interface`, itself
+/// included. What stands where must not change meanwhile.
+pub(super) fn height(interface: &Interface) -> usize {
+    above::under(&interface.port).longest()
 }
 
 /// Adds the two ends of a `veth`, each with the namespace it goes to: the
@@ -496,7 +540,23 @@ pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
     }
 }
 
+/// Has those that depend on `interface` see that it is up or down as under the
+/// last kernel. Those that stand on it stay as they are.
+pub fn went_on(interface: &Interface, is_up: bool) {
+    if let What::Bridge(bridge) = interface.what() {
+        bridge.went_on();
+    }
+    have_noticed(interface, Some(is_up));
+    above::follow(&interface.port, None);
+}
+
 fn have_followed(interface: &Interface, turned: Option<bool>) {
+    have_noticed(interface, turned);
+    above::follow(&interface.port, turned);
+}
+
+/// [`have_followed`] for what is not above `interface`.
+fn have_noticed(interface: &Interface, turned: Option<bool>) {
     if turned.is_some() {
         veth::changed(&interface.port);
         if let Some(device) = interface.device() {
@@ -510,7 +570,6 @@ fn have_followed(interface: &Interface, turned: Option<bool>) {
         What::Wireguard(device) => device.changed(interface, turned),
         _ => {}
     }
-    above::follow(&interface.port, turned);
 }
 
 /// Takes `interface` out of its namespace.

@@ -1,7 +1,7 @@
 //! Memory for the parts of the next kernel. They are in one piece only as the
 //! next kernel sees them.
 
-use alloc::{collections::TryReserveError, vec::Vec};
+use alloc::{boxed::Box, collections::TryReserveError, vec::Vec};
 use core::{mem, ops::Range, slice};
 
 use abi::Errno;
@@ -66,6 +66,18 @@ pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {
     make_room(list, 1)?;
     list.push(item);
     Ok(())
+}
+
+/// `value` on the heap.
+pub fn boxed<T>(value: T) -> Result<Box<T>, Errno> {
+    let mut one = Vec::new();
+    // With more room it would have to move.
+    ask(|| one.try_reserve_exact(1))?;
+    one.push(value);
+    let one: Box<[T]> = one.into_boxed_slice();
+    // SAFETY: a slice of one has the layout of that one, and nobody else has
+    // it.
+    Ok(unsafe { Box::from_raw(Box::into_raw(one).cast()) })
 }
 
 /// Adds `more` to the end of `list`.

@@ -8,6 +8,7 @@ mod datagrams;
 mod files;
 mod filter;
 mod ipc;
+mod made;
 mod many;
 mod network;
 mod opened;
@@ -199,6 +200,18 @@ pub(super) const TESTS: &[Test] = &[
         tuns::a_tun_device_is_known_again,
     ),
     ("many_devices_go_on", many::many_devices_go_on),
+    (
+        "made_interfaces_are_known_again",
+        made::made_interfaces_are_known_again,
+    ),
+    (
+        "a_bridge_forgets_a_port_that_is_gone",
+        made::a_bridge_forgets_a_port_that_is_gone,
+    ),
+    (
+        "a_bridge_waits_for_the_links_of_its_ports",
+        made::a_bridge_waits_for_the_links_of_its_ports,
+    ),
     (
         "paths_are_the_same_again",
         network::paths_are_the_same_again,

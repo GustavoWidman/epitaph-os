@@ -124,7 +124,7 @@ impl Outcome {
     }
 }
 
-fn setup(layout: &Layout, up: bool) -> Setup {
+pub(super) fn setup(layout: &Layout, up: bool) -> Setup {
     let time = |kind| Duration::from_millis(layout.get(kind) * 10);
     Setup {
         id: Id(layout.id()),
@@ -142,18 +142,17 @@ impl Speaker {
     /// The speaker for a bridge, if it needs one.
     pub fn new(layout: &Layout) -> Option<Box<Speaker>> {
         let setup = setup(layout, false);
-        if !setup.speaks {
-            return None;
-        }
+        setup.speaks.then(|| Speaker::again(Tree::new(setup)))
+    }
+
+    /// The speaker for a bridge that knows `tree` already.
+    pub fn again(tree: Tree) -> Box<Speaker> {
         let mut calls = CALLS.bridges.lock();
         calls.speakers += 1;
         let room = calls.speakers;
         calls.waiting.reserve(room);
         drop(calls);
-        Some(Box::new(Speaker {
-            tree: Tree::new(setup),
-            timer: None,
-        }))
+        Box::new(Speaker { tree, timer: None })
     }
 
     /// Does what is due.
@@ -215,7 +214,7 @@ impl Expiry for Due {
 
 impl Bridge {
     /// Has the thread look at the tree.
-    fn call(self: Arc<Self>) {
+    pub(super) fn call(self: Arc<Self>) {
         if !self.called.swap(true, Ordering::AcqRel) {
             CALLS.bridges.lock().waiting.push_back(self);
             CALLS.come.wake_one();

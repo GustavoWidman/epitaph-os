@@ -27,7 +27,7 @@ use net::{
 };
 
 use super::{
-    super::{dad::Dad, temporary::Temporary, Address, Change, Config, Draft, Effect, Name},
+    super::{dad::Dad, temporary::Temporary, Address, Change, Config, Draft, Effect, Link, Name},
     LOOPBACK,
 };
 use crate::{
@@ -37,7 +37,7 @@ use crate::{
     },
     kexec::memory::{bytes_of, gather, join, list_from, list_of, make_room, push},
     namespace::Net,
-    netdev::{flags, neighbor},
+    netdev::{flags, links, neighbor},
 };
 
 /// The checks of a record let those kinds of a route through that a kernel
@@ -200,10 +200,16 @@ impl Config {
 pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), Errno> {
     net.change(|draft| {
         draft.take_paths_again(record, number)?;
-        for left in of_net(&record.interfaces, number) {
-            // One that was down may be gone, which somebody else tells of.
-            if draft.config().link(left.number).is_some() {
-                draft.raise_again(left)?;
+        // One that was down may be gone, which somebody else tells of.
+        let links = draft.config().links.iter();
+        let height = |link: &Link| (links::height(&link.interface), link.index());
+        let mut there: Vec<_> = links.map(height).collect();
+        // One finds those below it as they stay.
+        there.sort_unstable();
+        let all = of_net(&record.interfaces, number);
+        for (_, index) in there {
+            if let Ok(at) = all.binary_search_by_key(&index, |left| left.number) {
+                draft.raise_again(&all[at])?;
             }
         }
         Ok::<_, Errno>(())
@@ -313,7 +319,7 @@ impl Draft {
         // Which tells the card what to receive as well.
         self.tell(Change::Link(index));
         self.effects
-            .push_back(Effect::Follow(interface.clone(), Some(is_up)));
+            .push_back(Effect::GoOn(interface.clone(), is_up));
         // What routers said meanwhile is lost.
         if asks_routers {
             self.effects.push_back(Effect::SolicitRouters(interface));

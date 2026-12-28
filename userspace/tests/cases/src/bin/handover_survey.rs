@@ -945,7 +945,7 @@ fn look_at_network() {
     if before.contains(&made) {
         fail(format!("{made}, before anybody made it"));
     }
-    if machine.add("dummy", NAME, &[], &[]) != 0 {
+    if machine.add("wireguard", NAME, &[], &[]) != 0 {
         fail("no interface");
     }
     look("an interface", &[&made]);
@@ -970,7 +970,7 @@ fn look_at_network() {
     look("nothing", &[]);
 }
 
-/// A tunnel goes on with the file that has it open, but not in a bridge.
+/// A tunnel goes on with the file that has it open, also in a bridge.
 fn look_at_tunnels() {
     const NAME: &str = "handover1";
     const BRIDGE: &str = "handover2";
@@ -993,9 +993,7 @@ fn look_at_tunnels() {
     if (made, machine.enslave(NAME, BRIDGE)) != (0, 0) {
         fail("no bridge");
     }
-    let is_in = format!("the network interface {NAME} is in a bridge");
-    let is_none = format!("the network interface {BRIDGE} is no card");
-    look("a tunnel in a bridge", &[is_in, is_none]);
+    look("a tunnel in a bridge", &[]);
     if machine.remove(BRIDGE) != 0 {
         fail("the bridge does not go");
     }

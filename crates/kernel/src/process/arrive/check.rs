@@ -11,8 +11,8 @@
 
 use handover::{
     parts::{
-        self, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile, Interests,
-        Interface, KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem,
+        self, BridgePort, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile,
+        Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem,
         MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
         SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket,
         UnixSocket,
@@ -29,7 +29,7 @@ use crate::{
     inet::{errors::record::error_again, filter, Common},
     ipc,
     namespace::uts,
-    netdev::{known, netlink, socket::Settings, tun},
+    netdev::{bridge, known, netlink, socket::Settings, tun},
     pidfd, pipe,
     process::seccomp,
     sched::reschedule_if_needed,
@@ -87,7 +87,12 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.interfaces, Interface::NAME, |left| {
         known::check(record, left)
     })?;
-    each(&record.tun_devices, TunDevice::NAME, tun::record::check)
+    each(&record.tun_devices, TunDevice::NAME, tun::record::check)?;
+    each(
+        &record.bridge_ports,
+        BridgePort::NAME,
+        bridge::record::check,
+    )
 }
 
 /// The same for the files that the record has all of.

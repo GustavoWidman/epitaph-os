@@ -19,6 +19,7 @@
 //! changes a configuration with any of the others: [`Bridge::finish`] does
 //! that once they are free.
 
+pub mod record;
 mod tree;
 
 use alloc::{
@@ -269,6 +270,9 @@ pub struct Member {
     works: bool,
     /// An administrator chose the path cost: it follows the speed no more.
     chosen_cost: bool,
+    /// It had a link under the last kernel, and counts as if it had it still
+    /// until its card has found that.
+    awaited: bool,
 }
 
 /// The path cost of a port, by the speed of its link.
@@ -300,6 +304,19 @@ impl Member {
     /// The identifier of port `number` in the spanning tree.
     pub fn id(&self, number: u16) -> u16 {
         (self.get(ifla_brport::PRIORITY) as u16) << 10 | number
+    }
+
+    /// How the spanning tree is to have it as port `number`.
+    fn wanted(&self, number: u16, works: bool, before: Option<State>) -> Wanted {
+        Wanted {
+            number,
+            works,
+            before,
+            cost: self.get(ifla_brport::COST) as u32,
+            id: self.id(number),
+            guard: self.get(ifla_brport::GUARD) != 0,
+            root_block: self.get(ifla_brport::PROTECT) != 0,
+        }
     }
 }
 
@@ -512,6 +529,9 @@ pub struct Bridge {
     /// the timer of the next.
     learned: AtomicUsize,
     sweeping: IrqSpinLock<Option<TimerKey>>,
+    /// It is as the last kernel left it, and follows nothing until its ports
+    /// are up again.
+    waits: AtomicBool,
 }
 
 impl Bridge {
@@ -577,6 +597,7 @@ impl Bridge {
             mtu: MAX_MTU,
             works: false,
             chosen_cost: false,
+            awaited: false,
         };
         next.members.insert(at, member);
         published.publish(next);
@@ -602,6 +623,9 @@ impl Bridge {
     /// the bridge's interface, and the stations that are this machine, in
     /// line with how the ports and that interface are.
     pub fn refresh(&self) {
+        if self.waits.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(own) = self.own() else {
             return;
         };
@@ -660,21 +684,17 @@ impl Bridge {
             let mut wanted = Vec::with_capacity(next.members.len());
             for (port, member) in next.switch.ports.iter().zip(&mut next.members) {
                 let held = member.port.link();
-                let there = held.as_ref().is_some_and(Link::is_up) && member.port.carrier();
-                if there && !member.chosen_cost {
+                let has_link = member.port.carrier();
+                member.awaited &= !has_link;
+                let is_up = held.as_ref().is_some_and(Link::is_up);
+                let there = is_up && (has_link || member.awaited);
+                if there && has_link && !member.chosen_cost {
                     member.put(ifla_brport::COST, cost_of(&member.port));
                 }
                 let works = link.is_up() && there;
                 let worked = core::mem::replace(&mut member.works, works);
-                wanted.push(Wanted {
-                    number: port.number,
-                    works,
-                    before: worked.then_some(port.state),
-                    cost: member.get(ifla_brport::COST) as u32,
-                    id: member.id(port.number),
-                    guard: member.get(ifla_brport::GUARD) != 0,
-                    root_block: member.get(ifla_brport::PROTECT) != 0,
-                });
+                let before = worked.then_some(port.state);
+                wanted.push(member.wanted(port.number, works, before));
                 if let Some(held) = held {
                     member.mac = held.interface.mac;
                     member.mtu = held.mtu;
@@ -1229,6 +1249,7 @@ pub fn port(chosen: bool) -> Arc<Port> {
         known: AtomicUsize::new(0),
         learned: AtomicUsize::new(0),
         sweeping: IrqSpinLock::new(None),
+        waits: AtomicBool::new(false),
     });
     bridge.layout.lock().publish(Layout::new());
     let port = Port::new(Kind::Ethernet, MAX_MTU, Some(bridge.clone()));
