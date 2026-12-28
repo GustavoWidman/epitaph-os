@@ -9,7 +9,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use abi::{Errno, Personality};
-use bpf::{Instruction, Program, SeccompData};
+use bpf::{Instruction, Program, Refused, SeccompData};
 
 pub use self::listener::{Answer, Listener, Notifier};
 use super::{current, trace::LIMITED, Pid, Thread};
@@ -124,14 +124,18 @@ impl Drop for Filter {
 
 impl Filter {
     /// A filter that a call of `personality` installs. `EINVAL` if the
-    /// instructions are no program for system calls.
+    /// instructions are no program for system calls, and `ENOMEM` if there is
+    /// no memory for it.
     pub fn new(
         listing: Vec<Instruction>,
         logs: bool,
         notifier: Option<Arc<Notifier>>,
         personality: Personality,
     ) -> Result<Filter, Errno> {
-        let program = Program::for_seccomp(&listing).map_err(|_| Errno::EINVAL)?;
+        let program = Program::for_seccomp(&listing).map_err(|why| match why {
+            Refused::NoRoom => Errno::ENOMEM,
+            _ => Errno::EINVAL,
+        })?;
         Ok(Filter {
             program,
             listing,

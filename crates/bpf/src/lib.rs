@@ -22,7 +22,7 @@ pub mod map;
 pub mod skb;
 pub mod socket;
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 /// The most instructions one program has, `BPF_MAXINSNS`.
 pub const MAX_INSTRUCTIONS: usize = 4096;
@@ -78,6 +78,8 @@ pub enum Refused {
     Load(usize),
     /// The last instruction is not a return.
     NoReturn,
+    /// There is no memory for the program.
+    NoRoom,
 }
 
 /// How much a load takes.
@@ -299,11 +301,10 @@ impl Program {
         if raw.is_empty() || raw.len() > MAX_INSTRUCTIONS {
             return Err(Refused::Length);
         }
-        let ops = raw
-            .iter()
-            .enumerate()
-            .map(|(at, instruction)| decode(*instruction, at))
-            .collect::<Result<Vec<Op>, Refused>>()?;
+        let mut ops = room(raw.len())?;
+        for (at, instruction) in raw.iter().enumerate() {
+            ops.push(decode(*instruction, at)?);
+        }
         check_jumps(&ops)?;
         check_memory(&ops)?;
         match ops.last() {
@@ -589,6 +590,14 @@ fn targets(op: Op, at: usize) -> impl Iterator<Item = usize> {
         .map(move |skip| (at + 1).saturating_add(skip as usize))
 }
 
+/// An empty list with room for `count`.
+fn room<T>(count: usize) -> Result<Vec<T>, Refused> {
+    let mut list = Vec::new();
+    let reserved = list.try_reserve_exact(count);
+    reserved.map_err(|_| Refused::NoRoom)?;
+    Ok(list)
+}
+
 fn check_jumps(ops: &[Op]) -> Result<(), Refused> {
     for (at, &op) in ops.iter().enumerate() {
         let jumps = matches!(op, Op::Jump(_) | Op::Branch(..));
@@ -602,7 +611,8 @@ fn check_jumps(ops: &[Op]) -> Result<(), Refused> {
 /// Checks that every way to a read of scratch memory stores to it first.
 fn check_memory(ops: &[Op]) -> Result<(), Refused> {
     // What has been stored on every way to each instruction, a bit a word.
-    let mut stored = vec![u16::MAX; ops.len()];
+    let mut stored = room(ops.len())?;
+    stored.resize(ops.len(), u16::MAX);
     stored[0] = 0;
     for (at, &op) in ops.iter().enumerate() {
         let mut now = stored[at];

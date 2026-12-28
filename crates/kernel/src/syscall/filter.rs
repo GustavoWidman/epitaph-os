@@ -4,7 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
-use bpf::{Instruction, Program, MAX_INSTRUCTIONS};
+use bpf::{Instruction, Program, Refused, MAX_INSTRUCTIONS};
 
 use super::{
     inet::{int, read_int},
@@ -72,7 +72,10 @@ pub fn set_option(
                 false => Ok(()),
             })?;
             let instructions = listing.instructions()?;
-            let program = Program::for_packets(&instructions).map_err(|_| Errno::EINVAL)?;
+            let program = Program::for_packets(&instructions).map_err(|why| match why {
+                Refused::NoRoom => Errno::ENOMEM,
+                _ => Errno::EINVAL,
+            })?;
             let program = Arc::new(program);
             change(&mut |filter| filter.set(Some(program.clone())))?;
         }
