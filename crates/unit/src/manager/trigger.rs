@@ -5,7 +5,7 @@ use std::hash::Hasher;
 
 use siphasher::sip::SipHasher24;
 
-use super::{Action, Active, Clock, Manager, Request, State, UnitId};
+use super::{Action, Active, Clock, JobKind, Manager, Request, State, UnitId};
 use crate::calendar::Calendar;
 use crate::config::trigger::{Base, PathWatch, Timer, Watch};
 use crate::config::{Body, Dep, JobMode};
@@ -381,15 +381,27 @@ impl<F: Files> Manager<F> {
         state.running = up;
     }
 
+    /// Whether a timer or path is about to be stopped. It starts nothing then,
+    /// as that could undo the stop of its unit, which comes first.
+    fn is_to_stop(&self, unit: UnitId) -> bool {
+        self.units[unit]
+            .job
+            .is_some_and(|job| self.jobs[&job].kind == JobKind::Stop)
+    }
+
     pub(super) fn timer_elapsed(&mut self, unit: UnitId) {
         let clock = self.clock;
         let persistent = self.timer(unit).persistent;
+        let is_to_stop = self.is_to_stop(unit);
         let state = self.timer_state(unit);
+        state.monotonic = None;
+        state.realtime = None;
+        if is_to_stop {
+            return;
+        }
         state.last_trigger = Some(clock.realtime);
         state.last_monotonic = clock.monotonic;
         state.unanswered = true;
-        state.monotonic = None;
-        state.realtime = None;
         state.running = true;
         if persistent {
             let name = self.name(unit);
@@ -488,6 +500,9 @@ impl<F: Files> Manager<F> {
     }
 
     fn trigger_path(&mut self, unit: UnitId) {
+        if self.is_to_stop(unit) {
+            return;
+        }
         let Some(&triggered) = self.related(unit, &[Dep::Triggers]).first() else {
             return;
         };

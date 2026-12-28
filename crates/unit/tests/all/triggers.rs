@@ -734,6 +734,41 @@ fn a_path_starts_its_unit() {
 }
 
 #[test]
+fn a_timer_or_path_that_waits_to_be_stopped_starts_nothing() {
+    let mut world = World::new(&[
+        (
+            "a.timer",
+            "[Unit]\nDefaultDependencies=no\nBefore=a.service\n[Timer]\nOnActiveSec=5\n",
+        ),
+        (
+            "a.path",
+            "[Unit]\nDefaultDependencies=no\nBefore=a.service\n[Path]\nPathChanged=/run/x\n",
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nExecStop=/sleep 9\n",
+        ),
+    ]);
+    world.start("a.service");
+    world.start("a.timer");
+    world.start("a.path");
+    for name in ["a.service", "a.timer", "a.path"] {
+        world.request(Request::Stop, name, JobMode::Replace);
+    }
+    assert_eq!(world.state("a.service"), "deactivating (stop)");
+    world.event(Event::PathChanged {
+        unit: world.id("a.path"),
+        holds: false,
+        changed: true,
+    });
+    world.pass(9.0);
+    for name in ["a.service", "a.timer", "a.path"] {
+        assert_eq!(world.state(name), "inactive (dead)");
+    }
+    assert_eq!(world.started, ["a.service: /daemon", "a.service: /sleep 9"]);
+}
+
+#[test]
 fn a_reload_changes_what_a_path_and_a_timer_wait_for() {
     let path = |file: &str| format!("[Unit]\nDefaultDependencies=no\n[Path]\nPathExists={file}");
     let timer = |at: &str| {
