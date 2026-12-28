@@ -207,6 +207,32 @@ fn a_socket_triggered_too_often_stops() {
 }
 
 #[test]
+fn the_trigger_limit_counts_anew_in_each_interval() {
+    let limits = "TriggerLimitIntervalSec=10\nTriggerLimitBurst=3";
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket(&format!("ListenStream=/run/a\n{limits}")),
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\nStartLimitBurst=0\n[Service]\nExecStart=/true\n",
+        ),
+    ]);
+    world.start("a.socket");
+    // The interval runs from the first trigger to second 10.
+    for seconds in [0.0, 8.0, 1.0, 1.1, 1.0, 1.0] {
+        world.pass(seconds);
+        world.connect("a.socket");
+        assert_eq!(world.state("a.socket"), "active (listening)");
+    }
+    assert_eq!(world.started.len(), 6);
+    world.pass(1.0);
+    world.connect("a.socket");
+    assert_eq!(world.result("a.socket"), "trigger-limit-hit");
+}
+
+#[test]
 fn stopping_a_socket_closes_it_and_leaves_its_service() {
     let mut world = World::new(&[
         (
