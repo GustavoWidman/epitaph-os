@@ -1820,6 +1820,25 @@ fn a_service_changes_or_trips_its_watchdog() {
 }
 
 #[test]
+fn a_service_that_asks_for_more_time_gets_it_from_its_watchdog_too() {
+    // Asked for in the first half of its time, and in the second.
+    for before in [0.5, 1.5] {
+        let mut world = started("ExecStart=/daemon\nWatchdogSec=2");
+        world.pass(before);
+        world.notify("a.service", "EXTEND_TIMEOUT_USEC=5000000");
+        world.pass(4.9);
+        assert_eq!(world.state("a.service"), "active (running)");
+        world.pass(0.1);
+        assert_eq!(world.result("a.service"), "watchdog");
+    }
+    // It does not lose any that it has.
+    let mut world = started("ExecStart=/daemon\nWatchdogSec=9");
+    world.notify("a.service", "EXTEND_TIMEOUT_USEC=1000000");
+    world.pass(8.9);
+    assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
 fn a_watchdog_does_not_put_off_the_end_of_a_service() {
     for message in ["WATCHDOG=trigger", "WATCHDOG=1", "WATCHDOG_USEC=1000000"] {
         let mut world = started(
