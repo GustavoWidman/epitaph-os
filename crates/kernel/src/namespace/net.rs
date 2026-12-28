@@ -27,10 +27,11 @@ use spin::Once;
 use super::Origin;
 use crate::{
     inet::{self, netfilter::Netfilter},
+    kexec::memory::list_of,
     mm::PAGE_SIZE,
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current, work},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
     unix,
 };
 
@@ -254,6 +255,29 @@ impl Deref for Net {
     }
 }
 
+/// All but the initial one by their inodes, so the oldest first, each until its
+/// interfaces are gone.
+static LATER: Mutex<BTreeMap<u64, Weak<Stack>>> = Mutex::new(BTreeMap::new());
+
+/// All network namespaces that something holds, the initial one first and then
+/// the oldest.
+pub fn all() -> Result<Vec<NetNs>, Errno> {
+    let later = LATER.lock();
+    let mut all = list_of(later.len() + 1)?;
+    all.push(NetNs::INITIAL);
+    let held = |stack: &Weak<Stack>| Net(Some(stack.upgrade()?)).try_hold();
+    all.extend(later.values().filter_map(held));
+    Ok(all)
+}
+
+/// Whether one that nobody holds any more still has interfaces, of which a card
+/// goes back to the initial one.
+pub fn is_any_ending() -> bool {
+    let is_held = |stack: Arc<Stack>| stack.holds.load(Ordering::Acquire) > 0;
+    let later = LATER.lock();
+    !later.values().filter_map(Weak::upgrade).all(is_held)
+}
+
 /// A hold that keeps a network namespace going.
 pub struct NetNs(Net);
 
@@ -266,8 +290,7 @@ impl NetNs {
 
     /// A new one for a thread with `cred`, with `lo` alone, down.
     pub fn new(cred: &Cred) -> Result<NetNs, Errno> {
-        let stack = Stack::shared(Origin::new(NsKind::Net, cred)?);
-        let net = NetNs(Net(Some(stack)));
+        let net = NetNs::with(Origin::new(NsKind::Net, cred)?);
         netdev::add_loopback(&net);
         Ok(net)
     }
@@ -275,8 +298,14 @@ impl NetNs {
     /// The one that the last kernel `left`, which belongs to `owner` and has
     /// nothing yet, not even `lo`.
     pub fn arrived(left: &parts::Namespace, owner: UserNs) -> NetNs {
-        let origin = Origin::arrived(NsKind::Net, left, owner);
-        NetNs(Net(Some(Stack::shared(origin))))
+        NetNs::with(Origin::arrived(NsKind::Net, left, owner))
+    }
+
+    fn with(origin: Origin) -> NetNs {
+        let inode = origin.inode;
+        let stack = Stack::shared(origin);
+        LATER.lock().insert(inode, Arc::downgrade(&stack));
+        NetNs(Net(Some(stack)))
     }
 }
 
@@ -318,6 +347,7 @@ impl work::Work for Stack {
         }
         inet::end(&net);
         netdev::end(&net);
+        LATER.lock().remove(&self.origin.inode);
     }
 
     fn place(&self) -> Pin<&work::Place> {

@@ -595,11 +595,11 @@ pub fn go_on(sockets: &Numbered, quiet: Instant) {
     Net::INITIAL.inet.connections.go_on(&Net::INITIAL);
 }
 
-/// Has the connections of this kernel go on after its network was quiet since
+/// Has the connections in `net` go on after the network was quiet since
 /// `quiet`, as no other kernel started. Without room for a list of them the
 /// next timeout of each sees to it.
-pub fn go_on_here(quiet: Instant) {
-    for socket in Net::INITIAL.inet.connections.open().unwrap_or_default() {
+pub fn go_on_here(net: &Net, quiet: Instant) {
+    for socket in net.inet.connections.open().unwrap_or_default() {
         socket.go_on(quiet);
         reschedule_if_needed();
     }

@@ -12,6 +12,7 @@
 //! and tells whoever listens. If that is this one after all, its
 //! connections ask at once for what may be lost.
 
+use alloc::{sync::Weak, vec::Vec};
 use core::{
     sync::atomic::{fence, Ordering},
     time::Duration,
@@ -20,7 +21,8 @@ use core::{
 use super::Link;
 use crate::{
     inet::{netfilter, tcp},
-    namespace::Net,
+    kexec::memory::list_of,
+    namespace::{net, NetNs},
     percpu, sched,
     time::{self, Instant},
 };
@@ -32,36 +34,60 @@ const FEWER: Duration = Duration::from_millis(100);
 /// How long somebody may work with a configuration in which links are open. A
 /// packet takes microseconds, and the thread that has it may wait for its turn.
 const WORK: Duration = Duration::from_millis(100);
+/// How long a namespace may take to end that nobody holds any more.
+const END: Duration = Duration::from_secs(2);
 /// Why the network does not come to rest if they never do.
 pub const LOOP: &str = "packets keep going round in this machine";
+const NO_MEMORY: &str = "there is no memory for a list of the network namespaces";
 /// How long to sleep between two looks.
 const PAUSE: Duration = Duration::from_micros(20);
 
 /// No packet comes in, or goes out for a socket, until it is dropped.
 pub struct Quiet {
     since: Instant,
+    /// All that somebody holds, which stay for as long.
+    nets: Vec<NetNs>,
 }
 
 impl Quiet {
-    /// Has the first namespace come to rest, whose programs all stand still.
+    /// Has all namespaces come to rest, whose programs all stand still.
     /// Says why if it does not.
     pub fn begin() -> Result<Self, &'static str> {
+        // The cards of one that ends come to the first one.
+        if !comes_true(END, || !net::is_any_ending()) {
+            return Err("a network namespace does not end");
+        }
         // Whatever fails from here on opens all links again.
-        let mut quiet = Self { since: time::now() };
+        let mut quiet = Self {
+            since: time::now(),
+            nets: net::all().map_err(|_| NO_MEMORY)?,
+        };
         // The first links that close change the configuration after this.
-        Net::INITIAL.hold_expiry();
-        close(Link::is_of_card)?;
+        quiet.nets.iter().for_each(|net| net.hold_expiry());
+        quiet.close(Link::is_of_card)?;
         all_arrive()?;
         // By `lo` packets came until now.
         quiet.since = time::now();
-        close(|_| true)?;
+        quiet.close(|_| true)?;
         // What they did comes before what follows, as they let go with
         // `Release`.
         fence(Ordering::Acquire);
         // They may have left something to do at a connection.
         all_arrive()?;
-        netfilter::rest(&Net::INITIAL);
+        quiet.nets.iter().for_each(|net| netfilter::rest(net));
         Ok(quiet)
+    }
+
+    /// Closes the links of each namespace that `which` picks, and waits for
+    /// those who may still have something come in by one.
+    fn close(&self, which: impl Fn(&Link) -> bool) -> Result<(), &'static str> {
+        let mut earlier: Vec<Weak<()>> = list_of(self.nets.len()).map_err(|_| NO_MEMORY)?;
+        earlier.extend(self.nets.iter().map(|net| net.close(&which)));
+        let are_done = || earlier.iter().all(|all| all.strong_count() == 0);
+        match comes_true(WORK, are_done) {
+            true => Ok(()),
+            false => Err("something does not end its work with the network"),
+        }
     }
 
     pub fn since(&self) -> Instant {
@@ -71,22 +97,14 @@ impl Quiet {
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        Net::INITIAL.open();
-        Net::INITIAL.release_expiry();
-        netfilter::go_on(&Net::INITIAL);
-        // What they sent meanwhile is lost. Their timers alone would wait twice
-        // as long after each start that is given up.
-        tcp::record::go_on_here(net::Instant(self.since.as_nanos()));
-    }
-}
-
-/// Closes the links that `which` picks, and waits for those who may still have
-/// something come in by one.
-fn close(which: impl Fn(&Link) -> bool) -> Result<(), &'static str> {
-    let earlier = Net::INITIAL.close(which);
-    match comes_true(WORK, || earlier.strong_count() == 0) {
-        true => Ok(()),
-        false => Err("something does not end its work with the network"),
+        for net in &self.nets {
+            net.open();
+            net.release_expiry();
+            netfilter::go_on(net);
+            // What they sent meanwhile is lost. Their timers alone would wait
+            // twice as long after each start that is given up.
+            tcp::record::go_on_here(net, ::net::Instant(self.since.as_nanos()));
+        }
     }
 }
 
