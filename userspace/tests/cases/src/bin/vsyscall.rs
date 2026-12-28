@@ -31,8 +31,8 @@ mod x86_64 {
     use std::ffi::{c_int, c_void};
     use std::fs;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use cases::cputime::clock;
     use cases::filter::*;
     use cases::identity::{expect, must};
     use cases::raw::{call, Sys, EFAULT, EIO, ENOSYS};
@@ -44,6 +44,9 @@ mod x86_64 {
     const TIME: u64 = PAGE + 0x400;
     const GETCPU: u64 = PAGE + 0x800;
     const TIME_NUMBER: u32 = 201;
+
+    const REALTIME: c_int = 0;
+    const REALTIME_COARSE: c_int = 5;
 
     const SIGKILL: c_int = 9;
     const SIGSEGV: c_int = 11;
@@ -82,13 +85,10 @@ mod x86_64 {
         result
     }
 
-    fn seconds() -> u64 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        must(now, "the time").as_secs()
-    }
-
     pub fn calls() {
-        let before = seconds();
+        // `time` gives the seconds of the last tick, so it may be behind the
+        // exact clock.
+        let before = clock(REALTIME_COARSE).as_secs();
         let mut stored = 0u64;
         let at = &raw mut stored as u64;
         let (alone, both) = (enter(TIME, 0, 0), enter(TIME, at, 0));
@@ -101,7 +101,7 @@ mod x86_64 {
             "gettimeofday",
         );
         expect(enter(GETTIMEOFDAY, 0, 0), 0, "gettimeofday of nothing");
-        let after = seconds();
+        let after = clock(REALTIME).as_secs();
         let (stored, time, zone) = std::hint::black_box((stored, time, zone));
         expect(both, stored, "what time returns and stores");
         for (what, got) in [
