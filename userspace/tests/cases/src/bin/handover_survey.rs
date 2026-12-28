@@ -196,9 +196,9 @@ fn look_at_mounts() {
         }
     };
 
-    let other = "a sysfs of another network namespace";
+    let gone = "a sysfs of a network namespace that is gone";
     with_mount("sysfs", CLONE_NEWNET, |place| {
-        sees(place, "sysfs", Some(other))
+        sees(place, "sysfs", Some(gone))
     });
     with_mount("proc", CLONE_NEWPID, |place| sees(place, "proc", None));
     with_mount("sysfs", 0, |place| sees(place, "sysfs", None));

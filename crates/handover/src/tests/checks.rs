@@ -411,7 +411,7 @@ fn numbers(record: &mut Record, number: u32) -> &mut Numbers {
 #[test]
 fn everybody_has_a_number_in_each_pid_namespace() {
     const NOBODY: &str = "namespace: a number of nobody";
-    let cases: [(&str, Damage); 37] = [
+    let cases: [(&str, Damage); 40] = [
         ("namespace: one before its parent", |record| {
             numbers(record, 3).parent = 3
         }),
@@ -519,6 +519,15 @@ fn everybody_has_a_number_in_each_pid_namespace() {
             record.kernel_filesystems[0].shows = Shows::Groups(7)
         }),
         (ODD, |record| {
+            record.kernel_filesystems[0].shows = Shows::Interfaces(7)
+        }),
+        (ODD, |record| {
+            of_interfaces(record).shows = Shows::Interfaces(INITIAL)
+        }),
+        ("kernel filesystem: no such namespace", |record| {
+            of_interfaces(record).shows = Shows::Interfaces(6)
+        }),
+        (ODD, |record| {
             record.kernel_filesystems[1].shows = Shows::Processes(3)
         }),
         (ODD, |record| {
@@ -529,6 +538,11 @@ fn everybody_has_a_number_in_each_pid_namespace() {
         }),
     ];
     const ODD: &str = "kernel filesystem: one that shows what others of its kind do not";
+    fn of_interfaces(record: &mut Record) -> &mut KernelFilesystem {
+        let all = &mut record.kernel_filesystems;
+        let own = all.iter_mut().find(|own| own.kind.0 == DEVICES);
+        own.expect("one with interfaces")
+    }
     fn of_groups(record: &mut Record) -> &mut KernelFilesystem {
         let mut all = record.kernel_filesystems.iter_mut();
         all.find(|own| own.kind.0 == CONTROL_GROUPS).unwrap()
@@ -3485,10 +3499,10 @@ fn add_overlay(record: &mut Record, filesystem: u32) {
 
 #[test]
 fn two_overlays_may_be_on_top_of_each_other() {
-    assert_eq!(after(|record| add_overlay(record, 14)), "fits");
+    assert_eq!(after(|record| add_overlay(record, 15)), "fits");
     let three = after(|record| {
-        add_overlay(record, 14);
         add_overlay(record, 15);
+        add_overlay(record, 16);
     });
     assert_eq!(three, "overlay: too many overlays on top of each other");
 }

@@ -13,8 +13,8 @@ use crate::{
     order::sort_by_key,
     parts::{
         Group, KernelFilesystem, Kind, Made, Mount, MountedFilesystem, NamedFile, NamespaceFile,
-        NextNumbers, Place, Shows, VariableFile, CONTROL_GROUPS, INITIAL, NAMESPACES, PROCESSES,
-        VARIABLES,
+        NextNumbers, Place, Shows, VariableFile, CONTROL_GROUPS, DEVICES, INITIAL, NAMESPACES,
+        PROCESSES, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -71,6 +71,9 @@ fn check_shown(record: &Record, at: &KernelFilesystem) -> Checked {
         Shows::Processes(number) if at.kind.0 == PROCESSES && number != INITIAL => {
             let is_right = |own: &Kind| matches!(own, Kind::Numbers(_));
             namespaces::is_of_kind(record, number, is_right)
+        }
+        Shows::Interfaces(number) if at.kind.0 == DEVICES && number != INITIAL => {
+            namespaces::is_of_kind(record, number, |own| *own == Kind::Net)
         }
         Shows::Groups(group) if at.kind.0 == CONTROL_GROUPS && group != Group::ROOT => {
             groups::is_there(record, group)

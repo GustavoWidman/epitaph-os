@@ -9,6 +9,8 @@ pub const VARIABLES: &[u8] = b"efivarfs";
 pub const CONTROL_GROUPS: &[u8] = b"cgroup2";
 /// That of one that has the processes.
 pub const PROCESSES: &[u8] = b"proc";
+/// The kind of the filesystem that has the devices and interfaces.
+pub const DEVICES: &[u8] = b"sysfs";
 /// The kind of filesystem that has the files of namespaces.
 pub const NAMESPACES: &[u8] = b"nsfs";
 
@@ -156,6 +158,8 @@ choices! {
         2 => Processes(u32),
         /// A `cgroup2`: the control groups from this one down.
         3 => Groups(u64),
+        /// A `sysfs`: the interfaces of this network namespace.
+        4 => Interfaces(u32),
     }
 }
 

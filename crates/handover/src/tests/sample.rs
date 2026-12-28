@@ -2879,6 +2879,13 @@ fn machine_and_program() -> Record {
                 options: bytes(b""),
                 shows: Shows::All,
             },
+            KernelFilesystem {
+                number: 14,
+                kind: bytes(DEVICES),
+                device: 0x1f,
+                options: bytes(b""),
+                shows: Shows::Interfaces(7),
+            },
         ],
         variable_files: vec![VariableFile {
             filesystem: 7,

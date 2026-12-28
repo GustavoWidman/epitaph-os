@@ -28,6 +28,7 @@ use crate::{
     process::{Group, Mm, Pid, Thread},
     procfs::ProcFs,
     sched::reschedule_if_needed,
+    sysfs::SysFs,
 };
 
 pub struct Views {
@@ -50,7 +51,8 @@ pub struct Views {
     /// But for the initial one, the oldest first. Their numbers come after
     /// those of System V.
     nets: Vec<NetNs>,
-    /// Those whose files are open or mounted, and those that a `proc` shows.
+    /// Those whose files are open or mounted, and those that a `proc` or a
+    /// `sysfs` shows.
     kept: Vec<Namespace>,
 }
 
@@ -496,11 +498,16 @@ fn kept_by(file: &OpenFile) -> Option<Namespace> {
     }
 }
 
-/// The namespace whose file is at `path`, or whose processes are there.
+/// The namespace whose file is at `path`, or whose processes or interfaces are
+/// there.
 fn kept_at(path: &Path) -> Option<Namespace> {
     let of_file = nsfs::at(path).cloned();
     of_file.or_else(|| {
         let shown: &dyn Any = &**path.filesystem();
+        if let Some(sys) = shown.downcast_ref::<SysFs>() {
+            let net = sys.net().try_hold()?;
+            return (!net.is_initial()).then_some(Namespace::Net(net));
+        }
         let shown = shown.downcast_ref::<ProcFs>()?.namespace();
         (!shown.is_initial()).then(|| Namespace::Pid(shown.clone()))
     })

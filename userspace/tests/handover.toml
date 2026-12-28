@@ -82,6 +82,7 @@ refused = [
     "a mount of type nsfs, is the file of a namespace that the next kernel cannot have",
     "a mount of type overlay, is an overlay that somebody within a Landlock domain mounted",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
+    "a mount of type sysfs, is a sysfs of a network namespace that is gone",
     "a mount of type sysfs, is a sysfs of another network namespace",
 
     # More of it than a record takes.
