@@ -223,8 +223,10 @@ struct Next {
 }
 
 impl Next {
+    /// Never inlined, as whoever makes programs next needs the stack.
+    #[inline(never)]
     fn of(record: &Record) -> Result<Self, handover::Error> {
-        let mut record = record.clone();
+        let mut record = copy_of(record);
         // Here the files of the last kernel have their pages still.
         let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
         let in_memory = memory::arrive(&mut record, &mut own)?;
@@ -242,8 +244,9 @@ impl Next {
 }
 
 /// The part of `record` that programs have, without the pages of files.
-fn of_programs(record: &Record) -> Record {
-    let mut record = record.clone();
+#[inline(never)]
+fn of_programs(record: &Record) -> Box<Record> {
+    let mut record = copy_of(record);
     let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
     // Those that it takes are given back at once.
     let taken = memory::arrive(&mut record, &mut own);

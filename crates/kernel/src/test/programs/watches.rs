@@ -10,7 +10,7 @@ use handover::{
 use vfs::{FdTable, OpenFile, Vfs};
 
 use super::{
-    page,
+    copy_of, page,
     process::{arrive_all, first, leaves, left, Damage},
     room, Next, Program,
 };
@@ -148,7 +148,7 @@ fn takes_no_other(record: &Record) -> TestResult {
     let (mut arrived, mut next) = arrive_all(record).map_err(|_| "it cannot be made")?;
     let published = arrived.publish(record, &mut next.files);
     let result = wrong.iter().try_for_each(|(what, change)| {
-        let mut record = record.clone();
+        let mut record = copy_of(record);
         change(&mut record);
         let is_refused = arrived.open(&record, &mut next.files).is_err();
         if !is_refused {

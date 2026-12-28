@@ -10,7 +10,7 @@ use landlock::{Domain, Fs, Handled, Net, Object, Ruleset, Scope};
 use vfs::{Caller, FdTable, FsContext, OpenFile, Vfs};
 
 use super::{
-    page,
+    copy_of, page,
     process::{arrive_all, first, leaves, left, Damage, Order},
     room, Next, Program,
 };
@@ -208,7 +208,7 @@ fn takes_no_other(record: &Record) -> TestResult {
         }),
     ];
     wrong.iter().try_for_each(|(what, change)| {
-        let mut record = record.clone();
+        let mut record = copy_of(record);
         change(&mut record);
         let is_refused = arrive_all(&record).is_err();
         if !is_refused {
