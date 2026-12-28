@@ -1024,6 +1024,30 @@ fn a_disk_of_the_network_comes_after_it() {
 }
 
 #[test]
+fn a_mount_waits_for_no_device_that_is_none() {
+    let tree = Tree::default();
+    let devices = |text: &str, name: &str| {
+        let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
+        assert!(problems.is_empty(), "{problems:?}");
+        for it in &generated {
+            if let Generated::File { path, text } = it {
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
+            }
+        }
+        let mut unit = tree.load(name);
+        unit.add_defaults(Barriers::Systemd, &|_| false);
+        let names = names(&unit, Dep::Requires).into_iter();
+        let devices = names.filter(|name| name.ends_with(".device"));
+        devices.map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(devices("/dev/a /a ext4\n", "a.mount"), ["dev-a.device"]);
+    assert!(devices("/dev/null /b none bind,ro\n", "b.mount").is_empty());
+    assert!(devices("/dev/shm/c /c rbind\n", "c.mount").is_empty());
+    assert!(devices("/dev/root /d ext4\n", "d.mount").is_empty());
+    assert!(devices("/dev/a / ext4\n", "-.mount").is_empty());
+}
+
+#[test]
 fn an_nfs_mount_in_the_background_holds_nothing_up() {
     let text = "host:/a /a nfs bg,retry=5\n\
                 host:/b /b nfs4 bg,fg\n\

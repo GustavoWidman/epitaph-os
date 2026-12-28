@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::defaults::is_network;
+use crate::defaults::{is_bind, is_network};
 use crate::name::{ancestors, escape, normalize_path, Kind, Name};
 
 /// A file or link to make in `/run/systemd/generator`.
@@ -247,7 +247,6 @@ fn check(
     options: &str,
     has_program: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let bound = options.split(',').any(|it| it == "bind" || it == "rbind");
     let on_device = what.starts_with("/dev/") || what.starts_with("/sys/");
     let program = match kind {
         "auto" => "fsck".to_string(),
@@ -255,7 +254,7 @@ fn check(
     };
     if place == "/"
         || kind == "swap"
-        || bound
+        || is_bind(kind, options)
         || !on_device
         || is_network(kind, "")
         || READ_ONLY.contains(&kind)
