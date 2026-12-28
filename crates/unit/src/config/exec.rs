@@ -729,7 +729,41 @@ fn coredump_filter(value: &str) -> Option<u64> {
     })
 }
 
+/// The shells of users who may not log in.
+const NO_SHELL: [&str; 8] = [
+    "/bin/nologin",
+    "/sbin/nologin",
+    "/usr/bin/nologin",
+    "/usr/sbin/nologin",
+    "/bin/false",
+    "/usr/bin/false",
+    "/bin/true",
+    "/usr/bin/true",
+];
+
 impl Exec {
+    /// The variables that tell a process who it is. `USER` is always there.
+    /// The others are for a service that names its user, without a home or a
+    /// shell that are of no use.
+    pub fn login_environment(
+        &self,
+        user: &str,
+        home: &str,
+        shell: &str,
+    ) -> Vec<(&'static str, String)> {
+        let mut variables = vec![("USER", user.to_string())];
+        if self.user.is_some() || self.dynamic_user || self.pam_name.is_some() {
+            variables.push(("LOGNAME", user.to_string()));
+            if !home.trim_matches('/').is_empty() {
+                variables.push(("HOME", home.to_string()));
+            }
+            if !shell.is_empty() && !NO_SHELL.contains(&shell) {
+                variables.push(("SHELL", shell.to_string()));
+            }
+        }
+        variables
+    }
+
     /// Settles the standard streams that no setting named: output goes to the
     /// journal, unless the input is something that it can go to as well.
     pub(super) fn settle_streams(&mut self) {

@@ -208,6 +208,26 @@ fn protecting_the_kernel_takes_capabilities() {
 }
 
 #[test]
+fn a_process_is_told_who_it_is() {
+    let told = |settings: &str, user: &str, home: &str, shell: &str| {
+        let variables = exec(settings).login_environment(user, home, shell);
+        let texts = variables
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"));
+        texts.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(told("", "root", "/root", "/bin/sh"), "USER=root");
+    assert_eq!(
+        told("User=user", "user", "/home/user", "/bin/sh"),
+        "USER=user LOGNAME=user HOME=/home/user SHELL=/bin/sh"
+    );
+    assert_eq!(
+        told("DynamicUser=yes", "a", "/", "/sbin/nologin"),
+        "USER=a LOGNAME=a"
+    );
+}
+
+#[test]
 fn a_dynamic_user_is_confined() {
     let exec = exec("DynamicUser=yes\nStateDirectory=x\nRuntimeDirectory=x\nProtectSystem=no");
     let sandbox = &exec.sandbox;

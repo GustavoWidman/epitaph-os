@@ -490,17 +490,12 @@ fn command_line(
     if let Some(socket) = start.notify_path() {
         environment.insert("NOTIFY_SOCKET".to_string(), socket.to_string());
     }
-    if exec.user.is_some() || exec.dynamic_user || exec.pam_name.is_some() {
-        if let Some(user) = &identity.user {
-            for (name, value) in [
-                ("USER", &user.name),
-                ("LOGNAME", &user.name),
-                ("HOME", &user.home),
-                ("SHELL", &user.shell),
-            ] {
-                environment.insert(name.to_string(), value.clone());
-            }
-        }
+    let who = match &identity.user {
+        Some(user) => exec.login_environment(&user.name, &user.home, &user.shell),
+        None => exec.login_environment("root", "/root", "/bin/sh"),
+    };
+    for (name, value) in who {
+        environment.insert(name.to_string(), value);
     }
     environment.extend(spawn.environment.iter().cloned());
     let pid = std::process::id().to_string();

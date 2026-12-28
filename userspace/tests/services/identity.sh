@@ -20,6 +20,10 @@ field oom 100
 field pwd /tmp
 field words "two words"
 field unit identity.service
+same "who a service of root is" "$(as_service '' 'echo $USER ${LOGNAME-none} ${HOME-none} ${SHELL-none}')" \
+    "root none none none"
+same "who a service of a user is" "$(as_service User=user 'echo $USER $LOGNAME $HOME')" \
+    "user user $(sed -n 's/^user:.*:\(.*\):.*/\1/p' /etc/passwd)"
 grep -q -i '^mount .*domain' $seen || fail "$(grep '^mount' $seen)"
 same "the mode of its file" "$(stat -c '%a %u' $seen)" "600 1000"
 same "the mode of its directory" "$(stat -c '%a %u' /run/identity)" "755 1000"
