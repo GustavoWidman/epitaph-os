@@ -2646,6 +2646,12 @@ impl Net {
         self.config().is_local(address)
     }
 
+    /// Whether `address` is that of everybody on a network of this machine.
+    pub fn is_broadcast(&self, address: IpAddr) -> bool {
+        address == IpAddr::V4(Ipv4Addr::BROADCAST)
+            || self.config().routes.local(address, None) == Some(RouteKind::Broadcast)
+    }
+
     /// The interface that a datagram to `dst` came to, for the sockets it is
     /// for. What this machine sends to an address of its own comes over `lo`,
     /// but counts as come to the interface that has the address.

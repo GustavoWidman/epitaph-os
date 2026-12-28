@@ -2,7 +2,8 @@
 //! size up to the largest, truncation reported by `MSG_TRUNC`, `MSG_PEEK`,
 //! the sender's address, `sendmmsg` and `recvmmsg`, the port-unreachable
 //! error a connected socket reports, `EINVAL` for an iovec whose length is
-//! negative as an `ssize_t`, and a connect to everybody.
+//! negative as an `ssize_t`, and sockets that send to everybody or are bound to
+//! the address of everybody.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -117,6 +118,7 @@ fn main() {
         negative_length(&b);
     }
     everybody_as_peer();
+    bound_to_everybody();
 }
 
 /// Everybody is a peer only for a socket that may send to all.
@@ -132,6 +134,32 @@ fn everybody_as_peer() {
         socket.connect((EVERYBODY, 9)),
         "an allowed connect to everybody",
     );
+}
+
+/// A socket bound to the address of everybody hears what is sent to it, and
+/// sends from an address of the machine.
+fn bound_to_everybody() {
+    let everybody = must(UdpSocket::bind((EVERYBODY, 0)), "bind to everybody");
+    let one = must(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)), "bind");
+    must(one.set_broadcast(true), "SO_BROADCAST");
+    let receive = |socket: &UdpSocket| {
+        let patience = Some(Duration::from_secs(1));
+        must(socket.set_read_timeout(patience), "timeout");
+        must(socket.recv_from(&mut [0; 8]), "a datagram").1
+    };
+    must(
+        one.send_to(b"all", addr_of(&everybody)),
+        "a send to everybody",
+    );
+    assert_eq!(receive(&everybody), addr_of(&one));
+
+    let mut from = addr_of(&everybody);
+    from.set_ip(Ipv4Addr::LOCALHOST.into());
+    must(everybody.send_to(b"one", addr_of(&one)), "a send to one");
+    assert_eq!(receive(&one), from);
+    must(everybody.connect(addr_of(&one)), "a connect to one");
+    must(everybody.send(b"one"), "a send to the peer");
+    assert_eq!(receive(&one), from);
 }
 
 fn addr_of(socket: &UdpSocket) -> SocketAddr {
