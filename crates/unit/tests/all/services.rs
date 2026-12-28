@@ -1407,6 +1407,59 @@ fn a_start_that_a_condition_skips_does_not_count_against_the_limit() {
     assert_eq!(world.result("a.service"), "start-limit-hit");
 }
 
+#[test]
+fn a_service_restarts_whatever_its_conditions_say_by_then() {
+    for mode in ["normal", "direct"] {
+        let unit = format!(
+            "[Unit]\nDefaultDependencies=no\nConditionPathExists=!/made-by-the-service\n\
+             [Service]\nExecStart=/daemon\nRestart=on-failure\nRestartMode={mode}\n"
+        );
+        let mut world = World::new(&[("a.service", &unit)]);
+        world.start("a.service");
+        world.holds = false;
+        world.exit("a.service", Exit::Status(1));
+        world.pass(1.0);
+        assert_eq!(world.state("a.service"), "active (running)", "{mode}");
+        // Somebody who does not wait for it asks for the same.
+        world.exit("a.service", Exit::Status(1));
+        world.start("a.service");
+        assert_eq!(world.state("a.service"), "active (running)", "{mode}");
+        // One that begins anew is asked for them again.
+        world.stop("a.service");
+        world.start("a.service");
+        assert_eq!(starts(&world, "a.service"), 3, "{mode}");
+        assert_eq!(world.state("a.service"), "inactive (dead)", "{mode}");
+    }
+}
+
+#[test]
+fn a_stop_ends_a_restart_that_waits_for_another_unit() {
+    let mut world = World::new(&[
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\nAfter=b.service\nConditionPathExists=/x\n\
+             [Service]\nExecStart=/daemon\nRestart=on-failure\n",
+        ),
+        (
+            "b.service",
+            &service("Type=oneshot\nExecStart=/sleep 5\nRemainAfterExit=yes"),
+        ),
+    ]);
+    world.start("a.service");
+    world.start("b.service");
+    world.exit("a.service", Exit::Status(1));
+    world.pass(1.0);
+    assert_eq!(starts(&world, "a.service"), 1);
+    world.stop("a.service");
+    world.holds = false;
+    world.pass(5.0);
+    world.start("a.service");
+    assert_eq!(starts(&world, "a.service"), 1, "its conditions count again");
+    world.holds = true;
+    world.start("a.service");
+    assert_eq!(world.property("a.service", "NRestarts"), "0");
+}
+
 /// `a.service`, which restarts as `settings` say until three starts are its
 /// limit, with units that are told how it ends.
 fn told(settings: &str) -> World {

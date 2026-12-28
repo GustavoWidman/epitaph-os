@@ -262,6 +262,16 @@ impl ServiceState {
         self.restart_due && self.restart_queued
     }
 
+    /// Whether a start is the next run of one that began already.
+    pub fn starts_again(&self) -> bool {
+        self.awaits_restart() || self.is_between_runs()
+    }
+
+    /// Somebody stopped it before the job that starts it again got to it.
+    pub fn give_up_restart(&mut self) {
+        self.restart_due = false;
+    }
+
     pub fn awaits_restart(&self) -> bool {
         self.phase == Phase::AutoRestart
     }

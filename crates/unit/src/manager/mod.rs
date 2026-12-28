@@ -2155,6 +2155,13 @@ impl<F: Files> Manager<F> {
         if let Some(progress) = self.start_under_way(unit) {
             return progress;
         }
+        // Its conditions are about the first run, and may well speak against the
+        // next, as one that asks for a file not to be there yet.
+        if let State::Service(service) = &self.units[unit].state {
+            if service.starts_again() {
+                return self.start_body(unit);
+            }
+        }
         let Unit {
             conditions,
             asserts,
@@ -2348,6 +2355,9 @@ impl<F: Files> Manager<F> {
     /// Begins to stop a unit whose job may run.
     fn stop(&mut self, unit: UnitId) -> Result<(), JobResult> {
         if self.active(unit).is_down() {
+            if let State::Service(service) = &mut self.units[unit].state {
+                service.give_up_restart();
+            }
             return Err(JobResult::Done);
         }
         match &self.units[unit].state {
