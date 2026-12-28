@@ -1,16 +1,13 @@
 //! `FITRIM`: telling the disk which blocks are free.
 
-use core::{sync::atomic::Ordering, time::Duration};
+use core::sync::atomic::Ordering;
 
 use abi::Errno;
 use ext4::{Filesystem, Trimming};
 use vfs::{Result, TrimRange};
 
-use super::{report, spare_blocks, Shared, Source};
+use super::{report, spare_blocks, Shared, Source, GIVE_WAY};
 use crate::{process, sched};
-
-/// How long a trim leaves the way free for a commit that waits.
-const GIVE_WAY: Duration = Duration::from_millis(1);
 
 impl Shared {
     pub(super) fn may_trim(&self) -> Result<()> {

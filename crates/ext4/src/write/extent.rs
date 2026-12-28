@@ -21,7 +21,7 @@ use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem};
 
 /// The longest unwritten extent; an initialized one may be one longer.
 const UNWRITTEN_MAX_LEN: u64 = INIT_MAX_LEN as u64 - 1;
-const ROOT_MAX: usize = 4;
+pub(super) const ROOT_MAX: usize = 4;
 const MAX_DEPTH: u16 = 5;
 
 /// One extent: logical blocks `logical..logical + len` at `physical`.
@@ -57,7 +57,7 @@ impl Extent {
 
 /// Checks the header of the tree in `root`, an inode's `i_block`, and returns
 /// how many entries it has and the levels below it.
-fn check_root(root: &[u8]) -> Result<(usize, u16), Error> {
+pub(super) fn check_root(root: &[u8]) -> Result<(usize, u16), Error> {
     let (entries, max) = (le16(root, 2) as usize, le16(root, 4) as usize);
     let depth = le16(root, 6);
     if le16(root, 0) != EXTENT_MAGIC || max > ROOT_MAX || entries > max || depth > MAX_DEPTH {
@@ -180,7 +180,7 @@ pub(crate) fn marked(
     })
 }
 
-fn leaf_entry(extent: &Extent) -> [u8; EXTENT_LEN] {
+pub(super) fn leaf_entry(extent: &Extent) -> [u8; EXTENT_LEN] {
     let mut entry = [0u8; EXTENT_LEN];
     set32(&mut entry, 0, extent.logical as u32);
     let len = if extent.unwritten {
@@ -210,7 +210,7 @@ fn header(node: &mut [u8], entries: usize, max: usize, depth: u16) {
     set32(node, 8, 0);
 }
 
-fn parse_leaf(e: &[u8]) -> Extent {
+pub(super) fn parse_leaf(e: &[u8]) -> Extent {
     let raw_len = le16(e, 4) as u64;
     let (len, unwritten) = if raw_len > INIT_MAX_LEN as u64 {
         (raw_len - INIT_MAX_LEN as u64, true)
@@ -225,19 +225,19 @@ fn parse_leaf(e: &[u8]) -> Extent {
     }
 }
 
-fn index_child(e: &[u8]) -> u64 {
+pub(super) fn index_child(e: &[u8]) -> u64 {
     le32(e, 4) as u64 | (le16(e, 8) as u64) << 32
 }
 
 impl<S: BlockSource> Filesystem<S> {
     /// Entries a tree block holds.
-    fn node_max(&self) -> usize {
+    pub(super) fn node_max(&self) -> usize {
         (self.sb.block_size as usize - EXTENT_LEN) / EXTENT_LEN
     }
 
     /// Checks a tree block's header, its checksum and the order of its
     /// entries.
-    fn check_node(
+    pub(super) fn check_node(
         &self,
         inode: &Inode,
         bytes: &crate::Bytes<'_, S::Bytes>,
@@ -532,7 +532,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.put_leaf(inode, path_block, node).map(|()| true)
     }
 
-    fn put_leaf(
+    pub(super) fn put_leaf(
         &mut self,
         inode: &mut Inode,
         block: Option<u64>,
@@ -609,7 +609,19 @@ impl<S: BlockSource> Filesystem<S> {
         end: u64,
         close: bool,
     ) -> Result<(), Error> {
-        let (extents, nodes) = self.load_extents(inode)?;
+        let map = self.load_extents(inode)?;
+        self.cut_loaded(inode, map, start..end, close)
+    }
+
+    /// [`Filesystem::cut_extents`] of an inode whose map, as
+    /// [`Filesystem::load_extents`] gives it, is at hand.
+    pub(super) fn cut_loaded(
+        &mut self,
+        inode: &mut Inode,
+        (extents, nodes): (Vec<Extent>, Vec<u64>),
+        Range { start, end }: Range<u64>,
+        close: bool,
+    ) -> Result<(), Error> {
         // A block map may have indirect blocks that map nothing.
         let bare = extents.is_empty() && !nodes.is_empty();
         let changes = |e: &Extent| e.end() > start && (close || e.logical < end);
