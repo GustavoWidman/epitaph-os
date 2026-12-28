@@ -508,6 +508,11 @@ impl<F: Files> Manager<F> {
 
     /// Runs the commands of `phase`, or goes on to the next if it has none.
     fn start_commands(&mut self, unit: UnitId, phase: Phase) {
+        if phase == Phase::StartPost {
+            // The service has come up. The time it took for that is no matter
+            // of its watchdog.
+            self.arm_watchdog(unit);
+        }
         let service = self.service(unit);
         let timeout = service.start_timeout();
         let commands = match phase {
@@ -696,10 +701,8 @@ impl<F: Files> Manager<F> {
         if role == Role::Control {
             return;
         }
-        match kind {
-            Type::Simple | Type::Idle => self.start_commands(unit, Phase::StartPost),
-            Type::Notify | Type::NotifyReload => self.arm_watchdog(unit),
-            _ => {}
+        if matches!(kind, Type::Simple | Type::Idle) {
+            self.start_commands(unit, Phase::StartPost);
         }
     }
 
@@ -754,7 +757,7 @@ impl<F: Files> Manager<F> {
         let running = state.phase == Phase::Running && state.watched.is_none();
         if self.is_frozen(unit) {
             self.service_state_mut(unit).watched = None;
-        } else if running && self.service(unit).kind != Type::Forking {
+        } else if running {
             self.arm_watchdog(unit);
         }
     }
@@ -775,7 +778,7 @@ impl<F: Files> Manager<F> {
                 let at = now.saturating_add(runtime_max);
                 self.service_state_mut(unit).runtime_deadline = Some(at);
             }
-            if self.service_state(unit).watched.is_none() && kind != Type::Forking {
+            if self.service_state(unit).watched.is_none() {
                 self.arm_watchdog(unit);
             }
             self.set_phase(unit, Phase::Running, INFINITY);

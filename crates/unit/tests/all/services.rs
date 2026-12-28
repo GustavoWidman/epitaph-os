@@ -1315,11 +1315,7 @@ fn restart_table() {
                 0 => world.exit("a.service", Exit::SUCCESS),
                 1 => world.exit("a.service", Exit::Status(1)),
                 2 => world.exit("a.service", killed(SIGKILL)),
-                3 => {
-                    // The watchdog is off until it is up.
-                    world.notify("a.service", "WATCHDOG_USEC=900000000");
-                    world.pass(5.0);
-                }
+                // Without `READY=1` its time to start is over.
                 _ => world.pass(5.0),
             }
             let restarts = world.state("a.service") == "activating (auto-restart)";
@@ -1742,6 +1738,36 @@ fn a_watchdog_has_to_be_fed() {
     world.pass(10.0);
     assert_eq!(world.result("a.service"), "watchdog");
     assert_eq!(world.signals[0], ("a.service".to_string(), SIGABRT));
+}
+
+#[test]
+fn a_watchdog_waits_until_the_service_is_up() {
+    let settings = "ExecStart=/fork\nWatchdogSec=2\nTimeoutStartSec=60";
+    let is_watched = |world: &mut World, settings: &str| {
+        assert_eq!(world.state("a.service"), "active (running)", "{settings}");
+        world.pass(1.9);
+        assert_eq!(world.state("a.service"), "active (running)", "{settings}");
+        world.pass(0.1);
+        assert_eq!(world.result("a.service"), "watchdog", "{settings}");
+    };
+    for kind in ["notify", "notify-reload"] {
+        let settings = format!("Type={kind}\n{settings}").replace("/fork", "/daemon");
+        let mut world = started(&settings);
+        world.pass(30.0);
+        assert_eq!(world.state("a.service"), "activating (start)", "{settings}");
+        world.notify("a.service", "READY=1");
+        is_watched(&mut world, &settings);
+    }
+    // The process that forks one ends at once, and a file says later which.
+    let settings = format!("Type=forking\nPIDFile=/run/a.pid\n{settings}");
+    let mut world = started(&settings);
+    world.pass(30.0);
+    assert!(world.state("a.service").starts_with("activating"));
+    write_pid_file(&mut world, 101);
+    while world.state("a.service").starts_with("activating") {
+        world.pass(0.05);
+    }
+    is_watched(&mut world, &settings);
 }
 
 #[test]
