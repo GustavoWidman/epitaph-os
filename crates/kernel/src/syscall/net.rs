@@ -1477,7 +1477,13 @@ pub fn recvmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32, timeout: u64
         signal::keep(|left| left.began = Some(began));
     }
     match failed {
-        Some(err) if received == 0 => Err(err),
-        _ => Ok(received),
+        Some(err) if received == 0 => return Err(err),
+        Some(Errno::EAGAIN | Errno::EINTR) | None => {}
+        Some(err) => match &socket {
+            AnySocket::Inet(crate::inet::Socket::Udp(socket)) => socket.put_back_error(err),
+            AnySocket::Inet(crate::inet::Socket::Raw(socket)) => socket.put_back_error(err),
+            _ => {}
+        },
     }
+    Ok(received)
 }

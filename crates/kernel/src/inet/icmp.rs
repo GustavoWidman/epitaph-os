@@ -1351,6 +1351,12 @@ impl RawSocket {
     pub fn take_error(&self) -> Option<Errno> {
         self.state.lock().errors.pending.take()
     }
+
+    /// Has the next call tell of `error`, as the one that took it tells of
+    /// what came before.
+    pub fn put_back_error(&self, error: Errno) {
+        self.state.lock().errors.pending.get_or_insert(error);
+    }
 }
 
 impl FileOps for RawSocket {
