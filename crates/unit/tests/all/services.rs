@@ -2,7 +2,8 @@
 //! every step.
 
 use crate::common::world::World;
-use unit::config::JobMode;
+use crate::common::Tree;
+use unit::config::{Body, JobMode};
 use unit::manager::{Event, JobResult, Notification, Request};
 use unit::name::Name;
 use unit::value::{Exit, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
@@ -64,6 +65,24 @@ fn exec_waits_for_the_program_to_run() {
     let world = started("Type=exec\nExecStart=/daemon");
     assert_eq!(world.last_result(), Some(JobResult::Done));
     assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn a_service_with_credentials_waits_for_its_program_unless_told_otherwise() {
+    for (settings, kind) in [
+        ("", "simple"),
+        ("LoadCredential=key:/k", "exec"),
+        ("SetCredential=key:x", "exec"),
+        ("Type=simple\nSetCredential=key:x", "simple"),
+        ("BusName=org.example.A\nLoadCredential=key:/k", "dbus"),
+    ] {
+        let text = service(&format!("ExecStart=/daemon\n{settings}"));
+        let unit = Tree::units(&[("a.service", &text)]).load("a.service");
+        let Body::Service(service) = &unit.body else {
+            panic!("no service");
+        };
+        assert_eq!(service.kind.as_str(), kind, "{settings}");
+    }
 }
 
 #[test]
