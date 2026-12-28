@@ -603,18 +603,16 @@ fn notify_reload_goes_through_a_signal_and_two_messages() {
     assert_eq!(world.last_result(), Some(JobResult::Done));
 }
 
-/// What a reload runs, which signal it sends and what it waits for go by what
-/// the service says while the command runs.
+/// What a reload waits for goes by what the service said last while the
+/// commands ran.
 #[test]
-fn notify_reload_runs_its_commands_first() {
+fn notify_reload_sends_its_signal_and_runs_its_commands() {
     const BEGUN: &str = "RELOADING=1\nMONOTONIC_USEC=10000000";
-    const SIGNALLED: &str = "reloading (reload-signal)";
     const AWAITED: &str = "reloading (reload-notify)";
     const OVER: &str = "active (running)";
     for (said, state) in [
-        (vec![], SIGNALLED),
-        // That is not about a reload.
-        (vec!["READY=1", "STATUS=fine"], SIGNALLED),
+        (vec![], OVER),
+        (vec!["READY=1", "STATUS=fine"], OVER),
         (vec![BEGUN], AWAITED),
         (vec![BEGUN, "READY=1"], OVER),
         (vec!["RELOADING=1\nREADY=1\nMONOTONIC_USEC=10000000"], OVER),
@@ -625,19 +623,15 @@ fn notify_reload_runs_its_commands_first() {
         world.notify("a.service", "READY=1");
         world.request(Request::Reload, "a.service", JobMode::Replace);
         assert_eq!(world.state("a.service"), "reloading (reload)");
+        assert_eq!(world.signals, [("a.service".to_string(), SIGHUP)]);
         for message in &said {
             world.notify("a.service", message);
             assert_eq!(world.state("a.service"), "reloading (reload)");
         }
-        assert!(world.signals.is_empty());
         world.pass(5.0);
         assert_eq!(world.started.last().unwrap(), "a.service: /true second");
         assert_eq!(world.state("a.service"), state, "{said:?}");
-        let signals = usize::from(state == SIGNALLED);
-        assert_eq!(world.signals.len(), signals, "{said:?}");
-        if state == SIGNALLED {
-            world.notify("a.service", BEGUN);
-        }
+        assert_eq!(world.signals.len(), 1, "{said:?}");
         world.notify("a.service", "READY=1");
         assert_eq!(world.state("a.service"), OVER);
         assert_eq!(world.last_result(), Some(JobResult::Done));
@@ -655,9 +649,12 @@ fn a_reload_fails_with_its_command_whatever_the_service_said() {
         let running = world.running("a.service");
         let command = running.iter().map(|it| it.pid).find(|pid| *pid != main);
         world.exit_pid(command.unwrap(), Exit::Status(1));
+        if said == "RELOADING=1" {
+            assert_eq!(world.state("a.service"), "reloading (reload-notify)");
+            world.notify("a.service", "READY=1");
+        }
         assert_eq!(world.state("a.service"), "active (running)", "{said}");
         assert_eq!(world.last_result(), Some(JobResult::Failed), "{said}");
-        assert!(world.signals.is_empty());
         assert_eq!(world.main_pid("a.service"), main);
     }
 }
