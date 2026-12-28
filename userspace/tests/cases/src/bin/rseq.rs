@@ -1,10 +1,10 @@
 // standalone: Defines global assembly and executes itself.
 //! Restartable sequences. The structure a thread registers names its CPU
 //! wherever it runs, and a section of code that the thread is interrupted in,
-//! by a signal, by another thread or by a move, starts over: counters of each
-//! CPU that threads add to without a lock or an atomic instruction come out
-//! exact. A forked child keeps the registration, a thread or a program does
-//! not.
+//! by a signal, by another thread, by a move or by a `membarrier`, starts over:
+//! counters of each CPU that threads add to without a lock or an atomic
+//! instruction come out exact. A forked child keeps the registration, a thread
+//! or a program does not.
 
 use std::ffi::{c_int, c_void};
 use std::ptr::null_mut;
@@ -324,6 +324,46 @@ fn starts_over_after_a_move(cpus: &[usize]) {
     );
 }
 
+/// A thread on another CPU has it leave a section that has no end.
+fn starts_over_after_a_barrier(cpus: &[usize]) {
+    const LEAVE_SECTION: u64 = 1 << 7;
+    const REGISTER: u64 = 1 << 8;
+    const FLAG_CPU: u64 = 1;
+    /// More than other threads interrupt by chance in the time.
+    const TIMES: u32 = 50;
+    const LIMIT: Duration = Duration::from_secs(5);
+    let [on, from, ..] = *cpus else {
+        return;
+    };
+    let barrier = |args: [u64; 3]| must(call(Sys::membarrier, args), "membarrier");
+    barrier([REGISTER, 0, 0]);
+    cpu::pin(from);
+    for args in [[LEAVE_SECTION, FLAG_CPU, on as u64], [LEAVE_SECTION, 0, 0]] {
+        let left = AtomicU32::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                cpu::pin(on);
+                let area = Area::default();
+                must(area.register(), "rseq of a thread");
+                let (section, counters) = (section(rseq_add_abort), counters());
+                while left.load(SeqCst) < TIMES {
+                    let ended = area.add(&section, &counters, u64::MAX);
+                    expect(ended, false, "the end of a section without one");
+                    left.fetch_add(1, SeqCst);
+                }
+                must(area.unregister(), "ending the registration of a thread");
+            });
+            let start = Instant::now();
+            while left.load(SeqCst) < TIMES {
+                expect(start.elapsed() < LIMIT, true, "a barrier ends a section");
+                barrier(args);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+    must(cpu::set_affinity(&cpu::mask_of(cpus)), "the affinity");
+}
+
 /// Two threads for each CPU add to its counter with a plain load and store,
 /// for as long as it takes one to be interrupted between them.
 fn counts_exactly(cpus: &[usize]) {
@@ -418,6 +458,7 @@ fn main() {
     starts_over_after_a_signal(&cpus);
     starts_over_after_a_switch(&cpus);
     starts_over_after_a_move(&cpus);
+    starts_over_after_a_barrier(&cpus);
     counts_exactly(&cpus);
     must(area.register(), "rseq");
     names_the_cpu(&area);

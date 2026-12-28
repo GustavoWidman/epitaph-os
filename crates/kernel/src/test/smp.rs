@@ -37,7 +37,7 @@ use crate::{
         self, frame,
         paging::{self, PageFlags},
         stack::{INTERRUPT_STACK_PAGES, TASK_STACK_PAGES},
-        tlb,
+        tlb::{self, Also},
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
@@ -2191,7 +2191,12 @@ fn barrier_waits() -> TestResult {
     const BUSY: Duration = Duration::from_millis(2);
     let space = AddressSpace::new().map_err(|_| "no address space")?;
     let root = space.root().clone();
-    for (inside, code) in [(true, false), (true, true), (false, false)] {
+    let kinds = [
+        (true, Also::Nothing),
+        (true, Also::SeeCode),
+        (false, Also::Nothing),
+    ];
+    for (inside, also) in kinds {
         // This thread may have moved when it last waited.
         let me = percpu::this().id;
         let others: Vec<usize> = percpu::online().iter().filter(|&cpu| cpu != me).collect();
@@ -2227,7 +2232,7 @@ fn barrier_waits() -> TestResult {
             })?;
         }
         let ready = spin_until(|| masked.load(Ordering::Acquire) == others.len());
-        tlb::barrier(tlb::Scope::User(&root), code);
+        tlb::barrier(tlb::Scope::User(&root), also);
         let seen = left.load(Ordering::Acquire);
         returned.store(true, Ordering::Release);
         join.wait(others.len())?;

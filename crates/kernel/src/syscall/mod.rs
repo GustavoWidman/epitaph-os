@@ -435,7 +435,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::pkey_alloc => mm::pkey_alloc(a0, a1),
         Sysno::pkey_free => Err(Errno::EINVAL),
         Sysno::mseal => mm::mseal(a0, a1, a2),
-        Sysno::membarrier => barrier::membarrier(a0 as u32, a1 as u32),
+        Sysno::membarrier => barrier::membarrier(a0 as u32, a1 as u32, a2 as i32),
         Sysno::get_mempolicy => numa::get_mempolicy(a0, a1, a2, a3, a4 as u32),
         Sysno::set_mempolicy => numa::set_mempolicy(a0 as u32, a1, a2),
         Sysno::mbind => numa::mbind(a0, a1, a2 as u32, a3, a4, a5 as u32),

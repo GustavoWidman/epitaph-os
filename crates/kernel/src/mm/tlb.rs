@@ -43,7 +43,8 @@ use super::{frame, paging::kernel_root, PhysAddr, VirtAddr};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Entries, Paging, Reach},
     fatal,
-    percpu::{self, MAX_CPUS},
+    percpu::{self, CpuSet, MAX_CPUS},
+    process::rseq,
     smp,
     sync::IrqSpinLock,
     trial,
@@ -333,9 +334,18 @@ enum Action {
     /// freed.
     Leave,
     /// Order the memory accesses of the CPU around this.
-    Order,
-    /// [`Action::Order`], and see code that changed.
-    OrderCode,
+    Order(Also),
+}
+
+/// What a CPU does for a [`barrier`] besides ordering its memory accesses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Also {
+    Nothing,
+    /// See code that changed before.
+    SeeCode,
+    /// Have its thread leave the restartable section of code that it is in.
+    /// The barrier is for these CPUs alone.
+    LeaveSection(CpuSet),
 }
 
 /// Leaves no user address mapped on this CPU.
@@ -373,14 +383,14 @@ pub fn rest() {
 
 /// The other CPUs that a change to a user root has to ask.
 #[cfg(feature = "ktest")]
-pub(crate) fn asked(root: &Root) -> percpu::CpuSet {
-    percpu::CpuSet(targets(Scope::User(root), Action::Order))
+pub(crate) fn asked(root: &Root) -> CpuSet {
+    CpuSet(targets(Scope::User(root), Action::Order(Also::Nothing)))
 }
 
 /// The CPUs that would come back to a user root without a flush.
 #[cfg(feature = "ktest")]
-pub(crate) fn keeping(root: &Root) -> percpu::CpuSet {
-    percpu::CpuSet(root.current.load(Ordering::SeqCst))
+pub(crate) fn keeping(root: &Root) -> CpuSet {
+    CpuSet(root.current.load(Ordering::SeqCst))
 }
 
 /// Changed translations of one scope, flushed together, and the frames to
@@ -479,14 +489,16 @@ fn targets(scope: Scope, action: Action) -> u64 {
         return others;
     };
     let translating = || {
-        percpu::CpuSet(others)
+        CpuSet(others)
             .iter()
             .filter(|&cpu| percpu::get(cpu).is_some_and(|cpu| cpu.tlb.may_walk(root)))
             .fold(0, |cpus, cpu| cpus | 1 << cpu)
     };
     let active = translating();
-    if matches!(action, Action::Order | Action::OrderCode) {
-        return active;
+    match action {
+        Action::Order(Also::LeaveSection(cpus)) => return active & cpus.0,
+        Action::Order(_) => return active,
+        Action::Flush | Action::Leave => {}
     }
     let stale = root.current.load(Ordering::SeqCst) & others & !active;
     if stale == 0 {
@@ -499,17 +511,13 @@ fn targets(scope: Scope, action: Action) -> u64 {
 }
 
 /// Orders the memory accesses of every CPU that runs in `scope` around this
-/// call, as if each had executed a full barrier in the middle of it, and
-/// with `code` makes each see code that changed before.
+/// call, as if each had executed a full barrier in the middle of it, and has
+/// each do what `also` says.
 ///
 /// A CPU that enters the scope later orders its accesses as it does.
-pub fn barrier(scope: Scope, code: bool) {
-    let action = match code {
-        true => Action::OrderCode,
-        false => Action::Order,
-    };
+pub fn barrier(scope: Scope, also: Also) {
     let interrupts = CurrentArch::cpu().disable_interrupts();
-    shoot(scope, Pages::NONE, action);
+    shoot(scope, Pages::NONE, Action::Order(also));
     fence(Ordering::SeqCst);
     CurrentArch::cpu().restore_interrupts(interrupts);
 }
@@ -550,7 +558,7 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
         .remaining
         .store(targets.count_ones() as usize, Ordering::Relaxed);
     let pointer = (&raw const request).cast::<Request<'static>>().cast_mut();
-    for cpu in percpu::CpuSet(targets).iter().filter_map(percpu::get) {
+    for cpu in CpuSet(targets).iter().filter_map(percpu::get) {
         cpu.tlb.slots[me].store(pointer, Ordering::Relaxed);
         cpu.tlb.pending.fetch_or(1 << me, Ordering::Release);
         smp::kick_now(cpu);
@@ -584,10 +592,12 @@ pub fn poll() {
 
 /// Carries out `request` on this CPU.
 fn handle(request: &Request) {
-    if matches!(request.action, Action::Order | Action::OrderCode) {
+    if let Action::Order(also) = request.action {
         fence(Ordering::SeqCst);
-        if request.action == Action::OrderCode {
-            CurrentArch::cpu().synchronize_code();
+        match also {
+            Also::Nothing => {}
+            Also::SeeCode => CurrentArch::cpu().synchronize_code(),
+            Also::LeaveSection(_) => rseq::interrupt(),
         }
         return;
     }

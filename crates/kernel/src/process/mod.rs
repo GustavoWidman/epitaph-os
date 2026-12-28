@@ -105,7 +105,7 @@ use crate::{
     ipc::sem::{self, Undo},
     mm::{
         asked,
-        tlb::{self, Root, Scope},
+        tlb::{self, Also, Root, Scope},
         user::{
             self, Access, AddressSpace, Advice, Fault, Faulted, Missing, Outcome, Remains, Resident,
         },
@@ -1257,9 +1257,9 @@ impl Mm {
     }
 
     /// Orders the memory accesses of every thread that shares this address
-    /// space around the call, and with `code` has each see changed code.
-    pub fn barrier(&self, code: bool) {
-        tlb::barrier(Scope::User(&self.root), code);
+    /// space around the call, and has the CPU of each do what `also` says.
+    pub fn barrier(&self, also: Also) {
+        tlb::barrier(Scope::User(&self.root), also);
     }
 
     /// Runs `f` on the address space. `f` must not block. What `f` took out
