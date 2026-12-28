@@ -1,7 +1,8 @@
 //! Fragmentation, and reassembly, which is bounded so that a hostile sender
 //! cannot grow it without limit: a cap on datagrams in progress and on the
 //! bytes they hold, a timeout, and overlapping fragments dropping their
-//! datagram, as Linux does.
+//! datagram, as Linux does. An exact copy of a fragment, which the network can
+//! make, is none of those: RFC 8200 section 4.5.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -429,12 +430,18 @@ impl Reassembler {
             return Err(Malformed::BadField);
         }
         let datagram = &mut self.datagrams[index];
+        let is_copy = |(start, piece): &(usize, Bytes)| {
+            *start == offset && piece.as_slice() == data.as_slice()
+        };
+        if (more || datagram.total == Some(end)) && datagram.pieces.iter().any(is_copy) {
+            return Ok(None);
+        }
         let overlap = datagram
             .pieces
             .iter()
             .find(|(start, piece)| offset < start + piece.len() && *start < end);
         if let Some((start, piece)) = overlap {
-            // A fragment entirely contained in one we have is a duplicate.
+            // One entirely contained in another is no overlap to Linux.
             if offset < *start || end > *start + piece.len() {
                 self.overlaps += 1;
             }
@@ -908,6 +915,27 @@ mod tests {
         assert_eq!(reassembler.overlaps, 1);
         assert_eq!(reassembler.in_progress(), 0);
         assert_eq!(reassembler.held(), 0);
+    }
+
+    #[test]
+    fn a_copy_of_a_fragment_changes_nothing() {
+        let whole = data(2000);
+        let first = fragment(4, 0, &whole[..1000], true);
+        let last = fragment(4, 1000, &whole[1000..], false);
+        for order in [[&first, &first, &last], [&last, &last, &first]] {
+            let mut reassembler = Reassembler::new();
+            let mut insert = |piece| reassembler.insert(Instant(0), piece, 1).unwrap();
+            assert!(insert(order[0]).is_none() && insert(order[1]).is_none());
+            let datagram = ip::parse(insert(order[2]).unwrap().packet).unwrap();
+            assert_eq!(datagram.upper_payload().to_vec(), whole);
+            assert_eq!((reassembler.held(), reassembler.in_progress()), (0, 0));
+        }
+        // Other bytes in the same place are of another datagram.
+        let mut reassembler = Reassembler::new();
+        let other = fragment(4, 0, &whole[8..1008], true);
+        assert!(reassembler.insert(Instant(0), &first, 1).is_ok());
+        assert!(reassembler.insert(Instant(0), &other, 1).is_err());
+        assert_eq!(reassembler.in_progress(), 0);
     }
 
     #[test]
