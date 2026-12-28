@@ -305,7 +305,8 @@ impl Init {
         let environments = setup::environments(&settings);
         self.environment = environments.services;
         let watchdog = self.manager.watchdog().configure(&settings);
-        for problem in unsupported.into_iter().chain(watchdog) {
+        let keys = self.ctrl_alt_del.configure(&settings);
+        for problem in unsupported.into_iter().chain(watchdog).chain(keys) {
             self.say(None, 4, problem);
         }
         let writer = self.log.writer.as_ref().is_some_and(|w| w.enabled);
