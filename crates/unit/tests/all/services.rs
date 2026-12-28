@@ -596,11 +596,30 @@ fn notify_reload_goes_through_a_signal_and_two_messages() {
     world.request(Request::Reload, "a.service", JobMode::Replace);
     assert_eq!(world.state("a.service"), "reloading (reload-signal)");
     assert_eq!(world.signals, [("a.service".to_string(), SIGHUP)]);
-    world.notify("a.service", "RELOADING=1\nMONOTONIC_USEC=1");
+    world.notify("a.service", "RELOADING=1\nMONOTONIC_USEC=10000000");
     assert_eq!(world.state("a.service"), "reloading (reload-notify)");
     world.notify("a.service", "READY=1");
     assert_eq!(world.state("a.service"), "active (running)");
     assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn a_reload_from_before_the_signal_is_no_answer_to_it() {
+    let mut world = started("Type=notify-reload\nExecStart=/daemon");
+    world.notify("a.service", "READY=1");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    for early in [
+        "RELOADING=1",
+        "RELOADING=1\nMONOTONIC_USEC=9999999",
+        "READY=1",
+        "RELOADING=1\nREADY=1\nMONOTONIC_USEC=9999999",
+    ] {
+        world.notify("a.service", early);
+        assert_eq!(world.state("a.service"), "reloading (reload-signal)");
+    }
+    world.notify("a.service", "RELOADING=1\nMONOTONIC_USEC=10000001");
+    world.notify("a.service", "READY=1");
+    assert_eq!(world.state("a.service"), "active (running)");
 }
 
 /// What a reload waits for goes by what the service said last while the
