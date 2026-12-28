@@ -27,6 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
+use crate::superblock;
 use crate::{BlockDevice, BlockSource, Error, Filesystem};
 
 const MAGIC: u32 = 0xC03B_3998;
@@ -320,15 +321,18 @@ struct Replay {
     transactions: usize,
     /// The sequence after the last of them.
     next: u32,
-    /// The contents of each block they changed and did not revoke.
-    blocks: BTreeMap<u64, Vec<u8>>,
+    /// The last copy of each block that they changed and did not revoke.
+    copies: BTreeMap<u64, Copy>,
 }
+
+/// How many blocks a replay has in memory at once.
+const REPLAYED_AT_ONCE: usize = 256;
 
 impl<S: BlockSource> Filesystem<S> {
     /// Opens the journal of inode `s_journal_inum`, its superblock
     /// checked. `None` for a filesystem without one.
     pub(crate) fn open_journal(&self) -> Result<Option<Journal>, Error> {
-        if self.sb.compat & crate::superblock::COMPAT_HAS_JOURNAL == 0 {
+        if self.sb.compat & superblock::COMPAT_HAS_JOURNAL == 0 {
             return Ok(None);
         }
         if self.sb.journal_inum == 0 {
@@ -449,10 +453,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut last_time = 0;
         // A log has at most `capacity` blocks; a longer walk is a loop.
         let mut budget = journal.capacity() as u64 + 1;
-        loop {
-            if budget == 0 {
-                break;
-            }
+        while budget > 0 {
             budget -= 1;
             let raw = self.journal_block(journal, block)?;
             if be32(&raw, 0) != MAGIC || be32(&raw, 8) != sequence {
@@ -563,19 +564,22 @@ impl<S: BlockSource> Filesystem<S> {
         Ok((found, revoked))
     }
 
-    /// Reads what the committed transactions of `journal` write to their
-    /// places, without the revoked copies.
+    /// Finds what the committed transactions of `journal` write to their
+    /// places, without the revoked copies, and checks all of it.
     fn read_log(&self, journal: &Journal) -> Result<Replay, Refusal> {
         let (found, revoked) = self.scan(journal)?;
-        let mut blocks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-        for transaction in &found {
-            for copy in &transaction.copies {
+        let transactions = found.len();
+        let last = found.last().map(|last| last.sequence);
+        let next = last.map_or(journal.sequence, |last| last.wrapping_add(1));
+        let mut copies = BTreeMap::new();
+        for transaction in found {
+            for copy in transaction.copies {
                 if let Some(&revoked_in) = revoked.get(&copy.target) {
                     if revoked_in.wrapping_sub(transaction.sequence) as i32 >= 0 {
                         continue;
                     }
                 }
-                let mut bytes = self.journal_block(journal, copy.log_block)?;
+                let bytes = self.journal_block(journal, copy.log_block)?;
                 if let Some((expected, full)) = copy.checksum {
                     let seq = transaction.sequence.to_be_bytes();
                     let crc = crc32c(crc32c(journal.csum_seed, &seq), &bytes);
@@ -584,22 +588,32 @@ impl<S: BlockSource> Filesystem<S> {
                         return Err(Refusal::Damaged(copy.log_block));
                     }
                 }
-                if copy.target >= self.sb.blocks_count {
-                    continue;
-                }
-                if copy.escaped {
-                    put32(&mut bytes, 0, MAGIC);
-                }
-                blocks.insert(copy.target, bytes);
+                copies.insert(copy.target, copy);
             }
         }
+        copies.retain(|&target, _| target < self.sb.blocks_count);
+        // A copy is read again once others are in their places.
+        let into_log = |&(_, physical, len): &(u32, u64, u32)| {
+            let blocks = physical..physical + u64::from(len);
+            copies.range(blocks).next().is_some()
+        };
+        if journal.runs.iter().any(into_log) {
+            return Err(Error::Corrupt("journal block").into());
+        }
         Ok(Replay {
-            transactions: found.len(),
-            next: found
-                .last()
-                .map_or(journal.sequence, |last| last.sequence.wrapping_add(1)),
-            blocks,
+            transactions,
+            next,
+            copies,
         })
+    }
+
+    /// The block that `copy` has the contents of.
+    fn replayed(&self, journal: &Journal, copy: &Copy) -> Result<Vec<u8>, Error> {
+        let mut bytes = self.journal_block(journal, copy.log_block)?;
+        if copy.escaped {
+            put32(&mut bytes, 0, MAGIC);
+        }
+        Ok(bytes)
     }
 
     /// The block of the journal whose wrong checksum has
@@ -627,14 +641,22 @@ impl<S: BlockDevice> Filesystem<S> {
         let Replay {
             transactions,
             next,
-            blocks,
+            copies,
         } = self.read_log(journal).map_err(Refusal::error)?;
-        let bs = self.sb.block_size as u64;
-        let list: Vec<(u64, &[u8])> = blocks
-            .iter()
-            .map(|(&block, bytes)| (block * bs, &bytes[..]))
-            .collect();
-        if !list.is_empty() {
+        let mut copies = copies.iter();
+        loop {
+            let blocks = copies
+                .by_ref()
+                .take(REPLAYED_AT_ONCE)
+                .map(|(&target, copy)| Ok((target, self.replayed(journal, copy)?)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            if blocks.is_empty() {
+                break;
+            }
+            let list: Vec<(u64, &[u8])> = blocks
+                .iter()
+                .map(|(target, bytes)| (target << self.sb.block_shift, &bytes[..]))
+                .collect();
             self.source.write(&list)?;
         }
         self.source.flush()?;
