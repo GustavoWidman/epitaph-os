@@ -11,7 +11,7 @@ pub mod net;
 mod origin;
 mod pid;
 mod time;
-mod uts;
+pub mod uts;
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};

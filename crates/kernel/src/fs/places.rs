@@ -570,8 +570,7 @@ impl Arrived {
             let owner = || self.users.get(left.owner);
             let made = match &left.kind {
                 Kind::Names(names) => {
-                    let own = UtsNs::arrived(left, names, owner()?);
-                    let own = own.map_err(|_| Why::Value("a name that is too long"))?;
+                    let own = UtsNs::arrived(left, names, owner()?)?;
                     push(&mut self.names, (left.number, own))
                 }
                 // Those of mounts are made with these.

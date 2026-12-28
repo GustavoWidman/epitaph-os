@@ -37,7 +37,7 @@ impl Views {
     ) -> Result<Self, Error> {
         let first = among.first().clone().with(mounts);
         let named = first.uts.go_on_as(&record.machine);
-        named.map_err(|_| of("machine")(TOO_LONG))?;
+        named.map_err(of("machine"))?;
         let make = |left: &parts::Namespace| made(left, among);
         let namespaces = Numbered::of(&record.namespaces, |left| left.number, make);
         let namespaces = namespaces.map_err(of(parts::Namespace::NAME))?;
@@ -129,8 +129,6 @@ impl Views {
         self.all.get(number)
     }
 }
-
-const TOO_LONG: Why = Why::Value("a name that is too long");
 
 /// It came with the files, as a mount may show the one of a namespace.
 fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
