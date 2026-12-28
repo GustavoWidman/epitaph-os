@@ -320,6 +320,17 @@ impl Machine {
         expect(code, 0, "a queueing discipline");
     }
 
+    /// Takes the queueing discipline of interface `name` away, as
+    /// `tc qdisc del dev name root` does.
+    pub fn drop_queue(&self, name: &str) {
+        const RTM_DELQDISC: u16 = 37;
+        let index = self.index(name) as u32;
+        let words = [AF_UNSPEC as u32, index, 0, TC_H_ROOT, 0];
+        let body: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let code = self.ask(RTM_DELQDISC, 0, &body, &[]);
+        expect(code, 0, "no queueing discipline");
+    }
+
     /// Has interface `name` send `rate` bytes a second, with up to `limit`
     /// bytes that wait for it.
     pub fn slow_down(&self, name: &str, rate: u32, limit: u32) {
@@ -336,18 +347,32 @@ impl Machine {
         self.queue_with(name, "tbf", &options);
     }
 
+    /// What is said of each queueing discipline of interface `name`.
+    fn queues(&self, name: &str) -> Vec<Message> {
+        const RTM_GETQDISC: u16 = 38;
+        let index = self.index(name).to_ne_bytes();
+        let request = Request::new(RTM_GETQDISC, NLM_F_DUMP, 35, &[0; 20]);
+        let mut queues = dump(&self.netlink, request, RTM_NEWQDISC, 35);
+        queues.retain(|queue| queue.body[4..8] == index);
+        queues
+    }
+
+    /// The kinds of the queueing disciplines of interface `name`.
+    pub fn kinds_of_queues(&self, name: &str) -> Vec<String> {
+        let kind = |queue: &Message| {
+            let kind = queue.attr(20, TCA_KIND).expect("a kind");
+            String::from_utf8_lossy(&kind[..kind.len() - 1]).into()
+        };
+        self.queues(name).iter().map(kind).collect()
+    }
+
     /// The bytes that wait to leave interface `name`, and how many packets
     /// its queueing discipline dropped.
     pub fn backlog(&self, name: &str) -> (u32, u32) {
-        const RTM_GETQDISC: u16 = 38;
         const TCA_STATS2: u16 = 7;
         const TCA_STATS_QUEUE: u16 = 3;
-        let index = self.index(name).to_ne_bytes();
-        let request = Request::new(RTM_GETQDISC, NLM_F_DUMP, 35, &[0; 20]);
-        let queues = dump(&self.netlink, request, RTM_NEWQDISC, 35);
-        let is_root = |queue: &&Message| {
-            queue.body[4..8] == index && queue.body[12..16] == TC_H_ROOT.to_ne_bytes()
-        };
+        let queues = self.queues(name);
+        let is_root = |queue: &&Message| queue.body[12..16] == TC_H_ROOT.to_ne_bytes();
         let root = queues.iter().find(is_root).expect("a queueing discipline");
         let body = root.attr(20, TCA_STATS2).expect("statistics");
         let statistics = Message {

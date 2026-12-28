@@ -84,6 +84,8 @@ pub use address::group_changed;
 pub use bridge::station_changed;
 pub use netfilter::{filter_event, filter_log, listening};
 use request::{Answer, Asker, Dump, Refused};
+#[cfg(feature = "ktest")]
+pub use traffic::set_root;
 
 /// Whose privileges a request has: the caller's, and of one that names no
 /// address also those the socket was opened with, as a program may be

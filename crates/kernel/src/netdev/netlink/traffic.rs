@@ -64,6 +64,13 @@ pub(super) fn request(net: &Net, request: &Message, reply: Header) -> Result<Ans
     let interface = &link.interface;
     let op = request.header.kind;
     if matches!(op, kind::GET_CLASS | kind::GET_QDISC) {
+        if interface.awaits_queues(link.is_up()) {
+            return match (op, body.parent) {
+                // Linux has nothing to show either, and no error for it.
+                (kind::GET_QDISC, ROOT) => Ok(Answer::Done),
+                _ => Err(Errno::ENOENT.into()),
+            };
+        }
         let classes = op == kind::GET_CLASS;
         let mut records = Vec::new();
         snapshot(link, classes, &mut records);
@@ -86,6 +93,16 @@ pub(super) fn request(net: &Net, request: &Message, reply: Header) -> Result<Ans
     }
     let mut index = 0;
     let mut body = body;
+    // Before the lock, as this takes memory, and gone after it.
+    let mut queues = match interface.multiqueue() && body.parent == ROOT {
+        true => interface.make_queues(link.queue_len)?,
+        false => Vec::new(),
+    };
+    let mut attached = interface.traffic.attached.lock();
+    let awaits = !*attached && interface.is_card() && !link.is_up();
+    if awaits && (op == kind::DEL_QDISC || body.parent != ROOT) {
+        return Err(Errno::ENOENT.into());
+    }
     if interface.multiqueue() {
         let handle = interface.traffic.mq.load(Ordering::Relaxed);
         if body.parent == ROOT {
@@ -104,12 +121,8 @@ pub(super) fn request(net: &Net, request: &Message, reply: Header) -> Result<Ans
                 body.handle
             };
             interface.traffic.mq.store(handle, Ordering::Relaxed);
-            for index in 0..interface.tx_queues() {
-                interface.discipline(index, |d| {
-                    d.cancel();
-                    d.queue = qdisc::default_queue(link.queue_len);
-                });
-            }
+            interface.put_queues(&mut queues);
+            *attached = op != kind::DEL_QDISC || link.is_up();
             return Ok(Answer::Done);
         }
         if body.parent & MAJOR != handle {
@@ -133,7 +146,35 @@ pub(super) fn request(net: &Net, request: &Message, reply: Header) -> Result<Ans
         }
     });
     result?;
+    // One that is down gets the next when it comes up.
+    let is_gone = op == kind::DEL_QDISC && !interface.multiqueue() && body.parent == ROOT;
+    *attached = !is_gone || link.is_up();
     Ok(Answer::Done)
+}
+
+/// Has `net` give interface `index` a queue of `kind`, or take it away for
+/// `None`, as `tc` asks for it. Whether it does.
+#[cfg(feature = "ktest")]
+pub fn set_root(net: &Net, index: u32, kind: Option<&str>) -> bool {
+    let header = Header {
+        kind: kind.map_or(kind::DEL_QDISC, |_| kind::NEW_QDISC),
+        flags: flags::CREATE,
+        ..Header::default()
+    };
+    let body = TrafficBody {
+        index: index as i32,
+        parent: ROOT,
+        ..TrafficBody::default()
+    };
+    let mut writer = Writer::new(usize::MAX);
+    writer.message(header, &body, |out| {
+        if let Some(kind) = kind {
+            out.string(KIND, kind.as_bytes());
+        }
+    });
+    let bytes = writer.into_bytes();
+    let mut asked = net::netlink::messages(&bytes);
+    asked.all(|message| request(net, &message, header).is_ok())
 }
 
 fn child_index(root: &Queue<Pending>, body: TrafficBody) -> Result<Option<usize>> {
@@ -312,6 +353,9 @@ impl Record {
 
 fn snapshot(link: &Link, classes: bool, items: &mut Vec<Record>) {
     let interface = &link.interface;
+    if interface.awaits_queues(link.is_up()) {
+        return;
+    }
     let mut body = TrafficBody {
         index: link.index() as i32,
         parent: ROOT,

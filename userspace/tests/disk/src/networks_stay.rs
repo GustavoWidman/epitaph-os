@@ -48,6 +48,11 @@ const KEEPALIVE: &str = "ipv4/tcp_keepalive_time";
 const PORTS: &str = "ipv4/ip_local_port_range";
 const TTL: &str = "/proc/sys/net/ipv4/ip_default_ttl";
 
+/// What a card gets for its queue as it comes up, which is not the one that a
+/// kernel starts with.
+const QUEUE: &str = "pfifo";
+const QUEUES: &str = "core/default_qdisc";
+
 const RTM_NEWNSID: u16 = 88;
 const RTM_GETNSID: u16 = 90;
 const NETNSA_NSID: u16 = 1;
@@ -338,6 +343,7 @@ fn with_cards() -> Machine {
         found.retain(|name| name != "lo");
         found.len() >= CARDS
     });
+    first.set(QUEUES, QUEUE);
     let machine = Machine::new();
     let fd = machine.fd().to_ne_bytes();
     let there = ["inside0", "inside1"];
@@ -352,6 +358,13 @@ fn with_cards() -> Machine {
     eventually("the links of the cards", || {
         there.iter().all(|name| machine.runs(name))
     });
+    for name in there {
+        // One with several rings has a queue for each, below `mq`.
+        let mut queues = machine.kinds_of_queues(name);
+        queues.retain(|kind| kind != "mq");
+        let is_set = !queues.is_empty() && queues.iter().all(|kind| kind == QUEUE);
+        expect(is_set, true, "cards with the queues of the setting");
+    }
     paths::set_up(&machine, there[0], there[1]);
     machine
 }
@@ -393,7 +406,8 @@ fn describe(whose: &str, machine: &Machine, all: &mut BTreeMap<String, String>) 
             let path = format!("/proc/sys/net/ipv6/conf/{name}/mtu");
             must(fs::read_to_string(&path), &path)
         });
-        let link = format!("number {number}, MTU {}", mtu.trim());
+        let queues = machine.kinds_of_queues(&name);
+        let link = format!("number {number}, MTU {}, queues {queues:?}", mtu.trim());
         all.insert(format!("{whose}: {name}"), link);
     }
     for name in [KEEPALIVE, PORTS, "core/optmem_max", "ipv4/ip_forward"] {

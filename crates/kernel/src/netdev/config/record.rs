@@ -124,6 +124,9 @@ impl Link {
                 marks = marks.with(mark);
             }
         }
+        if interface.awaits_queues(self.is_up()) {
+            marks = marks.with(InterfaceMarks::AWAITS_QUEUES);
+        }
         let (of_port, carrier_changes, counts) = interface.port.recorded();
         let is_card = interface.kind != Kind::Loopback && matches!(interface.what(), What::Card);
         let card = is_card.then(|| card_of(&interface.port)).transpose()?;
@@ -276,7 +279,8 @@ impl Port {
     /// What the port itself has of `left`.
     fn recorded(&self) -> (InterfaceMarks, [u32; 2], InterfaceCounts) {
         let Self {
-            // A queue of tc stands in the way of the next kernel.
+            // The next kernel makes the queues, and one of tc, or one that it
+            // would not make, stands in its way.
             traffic: _,
             // The device says these.
             kind: _,

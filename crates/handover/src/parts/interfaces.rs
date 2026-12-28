@@ -94,5 +94,9 @@ bits! {
         MULTICAST = 1 << 4,
         /// The segments that the card receives are merged.
         MERGES = 1 << 5,
+        /// A card that is down and has no queues for what it sends, as it was
+        /// never up, or as somebody took them away since. It gets some as it
+        /// comes up.
+        AWAITS_QUEUES = 1 << 6,
     }
 }

@@ -2969,6 +2969,17 @@ fn each_interface_is_another_one() {
         with(|card| card.name = Bytes(b"lan\0".to_vec())),
         "interface: a name with a zero in it"
     );
+    let both = |card: &mut Interface| {
+        card.marks = InterfaceMarks::UP.with(InterfaceMarks::AWAITS_QUEUES);
+    };
+    let is_down = with(|card| card.marks = InterfaceMarks::AWAITS_QUEUES);
+    assert_eq!(is_down, "fits");
+    let is_odd = "interface: no queues, though it is up or no card";
+    assert_eq!(with(both), is_odd);
+    assert_eq!(
+        of_both(|all| all[0].marks = InterfaceMarks::AWAITS_QUEUES),
+        is_odd
+    );
     let again = |all: &mut Vec<Interface>| {
         let mut other = all[1].clone();
         (other.number, other.name) = (6, Bytes(b"lan1".to_vec()));

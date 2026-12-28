@@ -13,9 +13,11 @@ use crate::{
     sync::IrqSpinLock,
     time,
 };
+use abi::Errno;
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::{
     mem,
@@ -236,6 +238,10 @@ impl Expiry for Wake {
 #[derive(Default)]
 pub struct Traffic {
     pub mq: AtomicU32,
+    /// Whether the queues of a card are there. As on Linux, `default_qdisc`
+    /// makes them when the card first comes up, unless somebody chose some
+    /// before that. Whoever changes them holds this.
+    pub(super) attached: IrqSpinLock<bool>,
     active: AtomicBool,
     state: IrqSpinLock<Option<Box<Discipline>>>,
 }
@@ -266,11 +272,54 @@ impl Interface {
             self.net.inet.shaped.store(active, Ordering::Release);
         }
     }
-    pub fn qdisc_name(&self) -> &'static str {
+    pub(in crate::netdev) fn is_card(&self) -> bool {
+        self.device().is_some_and(|d| d.hardware().is_some())
+    }
+    /// Whether this is a card whose queues are made when it comes up.
+    pub fn awaits_queues(&self, is_up: bool) -> bool {
+        !is_up && self.is_card() && !*self.traffic.attached.lock()
+    }
+    /// Gives a card that comes up its queues, for `length` packets where that
+    /// limits them, if it has none yet.
+    pub fn attach_queues(&self, length: u32) -> Result<(), Errno> {
+        if !self.is_card() || *self.traffic.attached.lock() {
+            return Ok(());
+        }
+        let mut queues = self.make_queues(length)?;
+        let mut attached = self.traffic.attached.lock();
+        if !mem::replace(&mut *attached, true) {
+            self.put_queues(&mut queues);
+        }
+        Ok(())
+    }
+    /// The queue that `default_qdisc` names for each ring of a card. The
+    /// caller holds none of the locks of its queues.
+    pub(super) fn make_queues(&self, length: u32) -> Result<Vec<Queue<Pending>>, Errno> {
+        let count = self.tx_queues();
+        let mut queues = Vec::new();
+        let room = queues.try_reserve_exact(count);
+        room.map_err(|_| Errno::ENOMEM)?;
+        queues.extend((0..count).map(|_| default_queue(length.max(1))));
+        Ok(queues)
+    }
+    /// Gives each ring of a card one of `queues`, which has those that were
+    /// there after this.
+    pub(super) fn put_queues(&self, queues: &mut [Queue<Pending>]) {
+        for (index, queue) in queues.iter_mut().enumerate() {
+            self.discipline(index, |d| {
+                d.cancel();
+                mem::swap(&mut d.queue, queue);
+            });
+        }
+    }
+    pub fn qdisc_name(&self, is_up: bool) -> &'static str {
+        if self.awaits_queues(is_up) {
+            return "noop";
+        }
         if self.multiqueue() {
             return "mq";
         }
-        if !self.traffic.active() && self.device().is_none_or(|d| d.hardware().is_none()) {
+        if !self.traffic.active() && !self.is_card() {
             return "noqueue";
         }
         let mut name = "noqueue";

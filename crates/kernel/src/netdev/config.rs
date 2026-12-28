@@ -1392,6 +1392,9 @@ impl Draft {
         }
         let up = after & flags::UP != 0;
         if (before & flags::UP != 0) != up {
+            if up {
+                link.interface.attach_queues(link.queue_len)?;
+            }
             if matches!(link.interface.what(), What::Wireguard(_)) {
                 if up {
                     self.prepare_tunnel(index)?;
