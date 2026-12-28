@@ -18,6 +18,7 @@ const SO_PRIORITY: i32 = 12;
 const SO_RCVLOWAT: i32 = 18;
 const SO_BINDTODEVICE: i32 = 25;
 const SO_BINDTOIFINDEX: i32 = 62;
+const IP_TOS: i32 = 1;
 const TCP_LINGER2: i32 = 8;
 const TCP_WINDOW_CLAMP: i32 = 10;
 const TCP_FASTOPEN: i32 = 23;
@@ -209,6 +210,9 @@ fn tcp(fd: &impl AsRawFd, state: State) {
         ],
     );
     lengths(fd, IPPROTO_TCP, TCP_LINGER2, 4);
+    // How a stream marks congestion is its own.
+    let rows = [(0x12, 0, 0x10), (0xff, 0, 0xfc), (0, 0, 0)];
+    check(fd, IPPROTO_IP, IP_TOS, 0, &rows);
 }
 
 fn main() {
