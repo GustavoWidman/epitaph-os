@@ -1067,7 +1067,7 @@ fn generate(
     if UNBLOCKABLE & bit(signal) != 0 && process.spared() && !passes {
         return Ok(Fate::Lost);
     }
-    let mut continued = false;
+    let mut continued = None;
     if signal == Signal::SIGCONT {
         // Before it counts, so that a thread that takes a stop signal after
         // all sees an old count.
@@ -1105,7 +1105,12 @@ fn generate(
             if let Life::Stopped(_) = state.life {
                 state.life = Life::Running;
                 state.notice = Some(Notice::Continued);
-                continued = true;
+                // Of a stop that did not get to its end the parent hears only
+                // now, without the signal, as on Linux.
+                continued = match core::mem::take(&mut state.to_stop) {
+                    0 => Some((CLD_CONTINUED, Signal::SIGCONT)),
+                    _ => Some((CLD_STOPPED, Signal(0))),
+                };
             }
         }
         state.tracer.is_some()
@@ -1113,9 +1118,9 @@ fn generate(
     if STOP_SIGNALS & bit(signal) != 0 {
         discard(process, bit(Signal::SIGCONT));
     } else if signal == Signal::SIGCONT {
-        if continued {
+        if let Some((code, status)) = continued {
             process.resumed.wake_all();
-            notify_parent_of_stop(process, CLD_CONTINUED, Signal::SIGCONT);
+            notify_parent_of_stop(process, code, status);
         }
         process.with_threads(|threads| threads.iter().for_each(trace::expect_trap));
     }
@@ -2233,7 +2238,8 @@ pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
 }
 
 /// Stops the process with `signal`, unless a `SIGCONT` came after the first
-/// `continues`. The caller then stands still like its other threads. One
+/// `continues`. The caller then stands still like its other threads, and the
+/// last of them to do so tells the parent: see [`stand_still`]. One
 /// that runs for its tracer though the process is stopped may stop it again,
 /// of which only tracers hear. One that makes way for a new program stops
 /// nothing, as its tracer had no time to keep the signal from it.
@@ -2242,26 +2248,70 @@ fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
     if thread.exit_requested.load(Ordering::Acquire) {
         return;
     }
-    let first = {
+    let stops = process.with_threads(|threads| {
         let mut state = process.state.lock();
         if process.continues.load(Ordering::Acquire) != continues {
-            return;
+            return false;
         }
-        let first = match state.life {
-            Life::Running => true,
-            Life::Stopped(_) => false,
-            Life::Exiting(_) | Life::Zombie(_) => return,
-        };
-        if first {
-            state.life = Life::Stopped(signal);
-            state.notice = Some(Notice::Stopped(signal));
+        match state.life {
+            Life::Running => {
+                state.life = Life::Stopped(signal);
+                state.to_stop = threads
+                    .iter()
+                    .filter_map(|task| task.user())
+                    .filter(|thread| {
+                        // Every mark is set anew: one may be left of a stop
+                        // that a `SIGCONT` cut short.
+                        let comes = !thread.is_leaving.load(Ordering::Relaxed);
+                        thread.owes_stop.store(comes, Ordering::Relaxed);
+                        comes
+                    })
+                    .count();
+            }
+            Life::Stopped(_) => {}
+            Life::Exiting(_) | Life::Zombie(_) => return false,
         }
         state.last_stop = signal;
         state.stops += 1;
-        first
+        true
+    });
+    if stops {
+        wake_others(process, caller);
+    }
+}
+
+/// The calling `thread` runs no more of its program for as long as its process
+/// is stopped. If it is the last of whom that was still to come, the parent
+/// hears of the stop: whoever waits for that may count on nothing happening in
+/// the process any more.
+pub(super) fn stand_still(thread: &Thread) {
+    // Whoever sets this under the lock wakes the thread after that.
+    if !thread.owes_stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let process = thread.process();
+    let whole = {
+        let mut state = process.state.lock();
+        // A stop that is over does not count the thread any more.
+        let counts = thread.owes_stop.swap(false, Ordering::Relaxed) && state.to_stop > 0;
+        counts.then(|| state.come_to_stop(1)).flatten()
     };
-    wake_others(process, caller);
-    if first {
+    if let Some(signal) = whole {
+        notify_parent_of_stop(process, CLD_STOPPED, signal);
+    }
+}
+
+/// Every thread of `process` rests, so all that were still to come to a stop
+/// stand still.
+pub(super) fn finish_stop(process: &Process) {
+    let whole = {
+        let mut state = process.state.lock();
+        match state.to_stop {
+            0 => None,
+            all => state.come_to_stop(all),
+        }
+    };
+    if let Some(signal) = whole {
         notify_parent_of_stop(process, CLD_STOPPED, signal);
     }
 }
@@ -2270,10 +2320,14 @@ fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
 /// that it does not.
 fn wait_while_stopped(thread: &Thread, then: GoesOn) {
     let process = thread.process();
+    stand_still(thread);
     let resumed = || {
         let stopped = matches!(process.life(), Life::Stopped(_));
         let is_held = process.membership().is_held();
-        (!stopped || is_held || trace::trap_is_due(thread)).then_some(())
+        // It may have gone on and stopped again meanwhile.
+        let is_awaited = thread.owes_stop.load(Ordering::Relaxed);
+        let goes_on = is_held || is_awaited || is_to_end(thread) || trace::trap_is_due(thread);
+        (!stopped || goes_on).then_some(())
     };
     rest::wait_apart(thread, then, || process.resumed.wait_until(resumed));
 }

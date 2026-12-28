@@ -88,6 +88,9 @@ fn stand(
         trace.standing.store(true, Ordering::Release);
         tracer
     };
+    if let Stop::Trap(_) | Stop::Group(_) = stop {
+        signal::stand_still(thread);
+    }
     let (code, status) = match stop {
         Stop::Group(_) | Stop::Trap(_) => (CLD_STOPPED, stopped.map_or(0, |signal| signal.0)),
         _ => (CLD_TRAPPED, stop.code() & 0x7f),

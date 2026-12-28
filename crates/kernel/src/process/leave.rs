@@ -27,7 +27,7 @@ use super::{
     cred::LAST_SESSION,
     following, pid,
     rest::{Freeze, GoesOn},
-    seccomp,
+    seccomp, signal,
     timers::record::Sent,
     trace, translator, Mm, Pid, Process, SignalHandlers, Thread, NEXT_SERIAL,
 };
@@ -125,6 +125,7 @@ impl Everybody {
         let mut last = 0;
         while let Some(process) = following(last) {
             last = process.pid();
+            signal::finish_stop(&process);
             process.with_threads(|threads| {
                 threads.iter().try_for_each(|task| {
                     let tid = task.user().map_or(0, Thread::tid);

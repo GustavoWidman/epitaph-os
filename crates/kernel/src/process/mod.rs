@@ -487,6 +487,9 @@ struct State {
     /// How often signals stopped the process, and the last one that did.
     stops: u64,
     last_stop: Signal,
+    /// How many threads have yet to stand still for the stop. Only then does
+    /// the parent hear of it.
+    to_stop: usize,
     /// The process whose thread traces this one's first thread, which
     /// stands for the process.
     tracer: Option<Weak<Process>>,
@@ -503,6 +506,21 @@ struct State {
     dump_writer: Option<Pid>,
     /// The process dumps core.
     dump: Option<Box<coredump::Dump>>,
+}
+
+impl State {
+    /// So many of the threads that were to stop stand still. The signal of the
+    /// stop if they were the last, for the parent, whose waits find it.
+    fn come_to_stop(&mut self, threads: usize) -> Option<Signal> {
+        self.to_stop -= threads;
+        match self.life {
+            Life::Stopped(signal) if self.to_stop == 0 => {
+                self.notice = Some(Notice::Stopped(signal));
+                Some(signal)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Whether the process is neither stopped nor on its way out.
@@ -747,6 +765,7 @@ impl Process {
                 notice: None,
                 alone: false,
                 stops: 0,
+                to_stop: 0,
                 last_stop: Signal::SIGSTOP,
                 tracer: None,
                 lingering: Row::new(),
@@ -951,6 +970,13 @@ impl Process {
         let state = self.state.lock();
         let stopped = matches!(state.life, Life::Stopped(_)).then_some(state.last_stop);
         (stopped, state.stops)
+    }
+
+    /// Whether the process is stopped, and `task`, one of its threads, stands
+    /// still for that.
+    pub(crate) fn has_stopped(&self, task: &Task) -> bool {
+        let comes = |thread: &Thread| thread.owes_stop.load(Ordering::Relaxed);
+        matches!(self.life(), Life::Stopped(_)) && !task.user().is_some_and(comes)
     }
 
     /// Whether `thread`, one of the process's, must not run in user mode for
@@ -1757,6 +1783,8 @@ pub struct Thread {
     pub rings: uring::Attached,
     /// It has begun to end, and needs the process's workers no more.
     is_leaving: AtomicBool,
+    /// It counts in [`State::to_stop`], under whose lock this changes.
+    owes_stop: AtomicBool,
     pub translation: translation::Translation,
     /// How to restart the system call a signal interrupts.
     restart: IrqSpinLock<Option<Restart>>,
@@ -1861,6 +1889,7 @@ impl Thread {
             work: work::Queue::new(),
             rings: uring::Attached::new(),
             is_leaving: AtomicBool::new(false),
+            owes_stop: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
             may_restart: AtomicBool::new(false),
             makes_again: AtomicBool::new(false),
