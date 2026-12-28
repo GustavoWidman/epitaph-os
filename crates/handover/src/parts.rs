@@ -153,7 +153,7 @@ sections! {
     121 Ruleset "Landlock ruleset" version 1,
     122 Rules "Landlock rules" version 1,
     123 Layer "Landlock layer" version 1,
-    21 UnixSocket "UNIX socket" version 3,
+    21 UnixSocket "UNIX socket" version 4,
     8 Credentials "credentials" version 3,
     87 NetlinkSocket "netlink socket" version 1,
     81 PacketFilter "packet filter" version 1,
@@ -706,6 +706,9 @@ fields! {
         pub waiting: u64,
         /// The last [`Layer`] of who made it, or 0.
         pub domain: u32,
+        /// The network namespace that it was made in, where others find it by
+        /// an abstract name.
+        pub net: u32,
     }
 
     pub struct Attribute {

@@ -2,11 +2,12 @@
 
 use alloc::vec::Vec;
 
-use super::{each, exists, find, list_of, rising, Checked, NO_FILE};
+use super::{each, exists, find, list_of, namespaces, rising, Checked, NO_FILE};
 use crate::{
     order::sort_by_key,
     parts::{
-        File, Listening, Message, Messages, Role, SocketKind, To, UnixAddress, UnixSocket, Waiting,
+        File, Kind, Listening, Message, Messages, Role, SocketKind, To, UnixAddress, UnixSocket,
+        Waiting,
     },
     section::Section,
     Error, Record, Why,
@@ -57,6 +58,7 @@ impl Record {
             (true, ..) => return Err("one that is found by no name"),
             (false, _, Some(_)) => return Err("the file of one that nobody finds"),
         }
+        namespaces::is_of_kind(self, socket.net, |own| *own == Kind::Net)?;
         let is_for_datagrams = socket.kind == SocketKind::Datagram;
         match &socket.role {
             Role::Unconnected => Ok(()),

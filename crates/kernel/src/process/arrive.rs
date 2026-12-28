@@ -353,7 +353,7 @@ pub fn all(
     .map_err(of("process"))?;
     let targets = Targets::of(record, &processes, |number| among.pids(number));
     let targets = targets.map_err(of("pidfd"))?;
-    let behind = files::Behind::of(record, &targets, &credentials, &domains)?;
+    let behind = files::Behind::of(record, &targets, &credentials, &domains, &views)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,

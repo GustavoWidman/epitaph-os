@@ -12,7 +12,7 @@ use handover::{
     parts::{
         Attribute, Descriptor, File, Holder, KeptOptions, Listening, Message, Messages, Nameless,
         Peer, Role, Sender, SocketKind, StampOptions, To, UnixAddress, UnixOptions, UnixSocket,
-        Waiting,
+        Waiting, INITIAL,
     },
     Bytes, Record,
 };
@@ -22,7 +22,7 @@ use super::{machine, process::Order};
 use crate::{
     eventfd::EventFd,
     fs::nameless,
-    namespace::PidNs,
+    namespace::{NetNs, PidNs},
     pidfd::record::Targets,
     test::{check, TestResult},
     unix::{
@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// The numbers of those that a file leads to.
-const OPEN: [u32; 5] = [1, 2, 3, 5, 6];
+const OPEN: [u32; 6] = [1, 2, 3, 5, 6, 8];
 
 fn bytes(text: &[u8]) -> Bytes {
     Bytes(text.to_vec())
@@ -90,6 +90,7 @@ fn sockets(first_inode: u64, sender: Sender) -> Vec<UnixSocket> {
         options: options(),
         waiting: 0,
         domain: 0,
+        net: INITIAL,
     };
     let name = || UnixAddress::Abstract(bytes(b"\0of the kernel's test"));
     let attribute = |name: &[u8], value: &[u8]| Attribute {
@@ -110,9 +111,12 @@ fn sockets(first_inode: u64, sender: Sender) -> Vec<UnixSocket> {
             peer: None,
             ..socket(2, SocketKind::Stream, Role::Connected(1))
         },
+        // In another network namespace than the last one, which has the same
+        // name.
         UnixSocket {
             address: name(),
             is_found: true,
+            net: 5,
             ..socket(
                 3,
                 SocketKind::Packets,
@@ -137,6 +141,18 @@ fn sockets(first_inode: u64, sender: Sender) -> Vec<UnixSocket> {
             is_read_shut: true,
             is_write_shut: true,
             ..socket(7, SocketKind::Datagram, Role::Unconnected)
+        },
+        UnixSocket {
+            address: name(),
+            is_found: true,
+            ..socket(
+                8,
+                SocketKind::Packets,
+                Role::Listening(Listening {
+                    backlog: 1,
+                    pending: Vec::new(),
+                }),
+            )
         },
     ]
 }
@@ -217,7 +233,7 @@ pub fn add(record: &mut Record, [peer, sender]: [u64; 2]) {
     // The end that has the message is among them.
     record.messages = messages(vec![last + 1, 1], of(sender));
     record.unix_sockets = sockets(record.machine.next_inode, of(peer));
-    record.machine.next_inode += 8;
+    record.machine.next_inode += 9;
     let waiting = |socket, data: &[u8]| Waiting {
         holder: Holder::unix(socket),
         part: 0,
@@ -297,7 +313,9 @@ pub fn sockets_are_gone_to_once() -> TestResult {
     let mut left = sockets(nameless::next(), nobody);
     left.truncate(2);
     left.iter_mut().for_each(|one| one.peer = None);
-    let ends = left.iter().map(|one| Socket::arrived(one, None));
+    let ends = left
+        .iter()
+        .map(|one| Socket::arrived(one, None, NetNs::INITIAL));
     let ends = ends.collect::<Result<Vec<_>, _>>();
     let ends = ends.map_err(|_| "a socket cannot be made")?;
     let targets =

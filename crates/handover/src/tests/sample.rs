@@ -2112,6 +2112,7 @@ fn unix_sockets() -> Vec<UnixSocket> {
         options: unix_options(),
         waiting: 0,
         domain: 0,
+        net: INITIAL,
     };
     let service = || UnixAddress::Abstract(bytes(b"service"));
     vec![
@@ -2135,11 +2136,13 @@ fn unix_sockets() -> Vec<UnixSocket> {
         UnixSocket {
             address: service(),
             is_unaccepted: true,
+            net: 7,
             ..socket(3, SocketKind::Packets, Role::Connected(5))
         },
         UnixSocket {
             address: service(),
             is_found: true,
+            net: 7,
             ..socket(
                 4,
                 SocketKind::Packets,

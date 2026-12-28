@@ -14,7 +14,7 @@ use super::{of, Made, Numbered, UserNamespaces};
 use crate::{
     fs::places,
     ipc,
-    namespace::{CgroupNs, Namespace, Namespaces},
+    namespace::{CgroupNs, Namespace, Namespaces, NetNs},
 };
 
 pub struct Views {
@@ -111,6 +111,17 @@ impl Views {
         match self.each.get(number)? {
             Namespace::Ipc(own) => Ok(own),
             _ => Err(Why::Value("objects of no IPC namespace")),
+        }
+    }
+
+    /// The network namespace with this number, for whatever has a hold of it.
+    pub fn net(&self, number: u32) -> Made<NetNs> {
+        if number == INITIAL {
+            return Ok(NetNs::INITIAL);
+        }
+        match self.each.get(number)? {
+            Namespace::Net(own) => Ok(own),
+            _ => Err(Why::Value("no such network namespace")),
         }
     }
 
