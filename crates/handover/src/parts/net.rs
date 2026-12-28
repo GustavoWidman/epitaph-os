@@ -1,9 +1,32 @@
 //! In which network namespace something is.
 
+use alloc::vec::Vec;
+
 use super::{
     Interface, InterfaceAddress, Interfaces, Neighbor, Nexthop, PacketFilter, Route, RouteRule,
-    Routing, TimedRoute, TrackedConnections, TunDevice,
+    Routing, Setting, TimedRoute, TrackedConnections, TunDevice,
 };
+use crate::wire::fields;
+
+fields! {
+    /// What belongs to a network namespace as a whole. One that has neither has
+    /// no section.
+    pub struct NetNamespace {
+        pub net: u32,
+        /// By what numbers messages in it name others, in the order of these.
+        pub others: Vec<KnownNet>,
+        /// The files that have another value in it than the kernel gave them,
+        /// all below `net`. Those of the first namespace are sections of their
+        /// own.
+        pub settings: Vec<Setting>,
+    }
+
+    /// A network namespace that has a number in another one, or in itself.
+    pub struct KnownNet {
+        pub number: u32,
+        pub net: u32,
+    }
+}
 
 /// Something whose sections are in the order of their network namespaces.
 pub trait InNet {
@@ -22,8 +45,8 @@ macro_rules! in_nets {
 }
 
 in_nets! {
-    Interfaces Interface TunDevice InterfaceAddress Routing Nexthop Route RouteRule Neighbor
-    PacketFilter TrackedConnections
+    NetNamespace Interfaces Interface TunDevice InterfaceAddress Routing Nexthop
+    Route RouteRule Neighbor PacketFilter TrackedConnections
 }
 
 impl InNet for TimedRoute {

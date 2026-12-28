@@ -62,6 +62,15 @@ pub struct Surroundings<'a> {
 
 type Checked = Result<(), &'static str>;
 
+fn check_paths(settings: &[Setting]) -> Checked {
+    let is_named = |setting: &Setting| !setting.path.0.is_empty();
+    let rise = |one: &Setting, next: &Setting| one.path.0 < next.path.0;
+    match settings.iter().all(is_named) && settings.is_sorted_by(rise) {
+        true => Ok(()),
+        false => Err("paths out of order"),
+    }
+}
+
 impl Record {
     pub fn check(&self, around: Surroundings<'_>) -> Result<(), Error> {
         self.check_numbers()?;
@@ -70,6 +79,7 @@ impl Record {
         interfaces::check(self)?;
         routes::check(self)?;
         namespaces::check(self)?;
+        nets::check(self)?;
         self.check_filesystems()?;
         landlock::check(self)?;
         each(&self.credentials, |own| {
@@ -336,12 +346,7 @@ impl Record {
     }
 
     fn check_settings(&self) -> Result<(), Error> {
-        let is_named = |setting: &Setting| !setting.path.0.is_empty();
-        let rise = |one: &Setting, next: &Setting| one.path.0 < next.path.0;
-        match self.settings.iter().all(is_named) && self.settings.is_sorted_by(rise) {
-            true => Ok(()),
-            false => Err(Why::Value("paths out of order").of(Setting::NAME)),
-        }
+        check_paths(&self.settings).map_err(|why| Why::Value(why).of(Setting::NAME))
     }
 
     fn check_space(&self, space: &Space, user_end: u64) -> Checked {
