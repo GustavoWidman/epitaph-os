@@ -1039,7 +1039,7 @@ impl Connection {
                     return self.finish(Some(Error::TimedOut));
                 }
                 out.count(Counter::WindowProbe);
-                self.send_probe(out);
+                self.send_probe(now, out);
                 self.persist_probes = self.persist_probes.saturating_add(1);
                 self.unanswered_probes = self.unanswered_probes.saturating_add(1);
                 self.persist_at = Some(now + self.probe_interval());
@@ -1059,7 +1059,7 @@ impl Connection {
                 return events;
             }
             out.count(Counter::KeepAlive);
-            self.send_probe(out);
+            self.send_probe(now, out);
             self.keepalive_probes = self.keepalive_probes.saturating_add(1);
             self.keepalive_at = Some(now + self.config.keep_interval);
         }
@@ -1189,9 +1189,13 @@ impl Connection {
 
     /// A segment that only asks for an acknowledgment: one byte before
     /// the window, which the peer answers with its current window. Zero
-    /// window probes and keepalives both use it, as Linux does.
-    fn send_probe(&mut self, out: &mut impl Output) {
-        let header = self.header(self.snd_una - 1, Flags::ACK, 0);
+    /// window probes and keepalives both use it, as Linux does. It has the
+    /// options of any other segment, as a peer that agreed to timestamps may
+    /// drop one without, RFC 7323 section 3.2.
+    fn send_probe(&mut self, now: Instant, out: &mut impl Output) {
+        let window = self.rcv_adv.since(self.rcv_nxt) >> self.rcv_wscale;
+        let mut header = self.header(self.snd_una - 1, Flags::ACK, window.min(65535) as u16);
+        header.options = self.ack_options(now);
         self.stats.segs_out += Wrapping(1);
         out.send(build(&self.route(), &header, Payload::new()));
     }
@@ -1766,7 +1770,7 @@ impl Connection {
             self.ask(now, out);
         } else if self.persist_at.is_some() {
             // The peer says only once that its window opened.
-            self.send_probe(out);
+            self.send_probe(now, out);
             self.persist_at = Some(now + self.probe_interval());
         }
         self.output(now, out);
@@ -3545,6 +3549,31 @@ mod tests {
 
     fn millis(count: u64) -> Instant {
         Instant(count * 1_000_000)
+    }
+
+    #[test]
+    fn what_asks_a_silent_peer_has_a_timestamp_and_the_window() {
+        let config = Config {
+            keepalive: true,
+            ..Config::default()
+        };
+        let (mut idle, _) = connected(config);
+        let (mut shut, _) = connected(Config::default());
+        shut.snd_wnd = 0;
+        shut.write(&[42; 10], false);
+        shut.output(Instant(0), &mut Vec::new());
+        for tx in [&mut idle, &mut shut] {
+            let (now, sent) = expire(tx);
+            let [probe] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert_eq!((probe.seq(), probe.len()), (tx.snd_una - 1, 0));
+            let stamp = (tx.ts_value(now), tx.peer_clock.recent());
+            assert_eq!(probe.header.options.timestamp, Some(stamp));
+            let window = usize::from(probe.header.window) << tx.rcv_wscale;
+            assert_eq!(window, tx.rcv_adv.since(tx.rcv_nxt));
+            assert!(window > 0);
+        }
     }
 
     #[test]
