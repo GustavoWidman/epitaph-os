@@ -303,7 +303,7 @@ impl Draft {
     /// Has the link of `left` be up or not, with the addresses and routes that
     /// are there: it gets no others for that. A card that was up once has its
     /// queues while it is down.
-    fn raise_again(&mut self, left: &Left) -> Result<(), Errno> {
+    pub fn raise_again(&mut self, left: &Left) -> Result<(), Errno> {
         let index = left.number;
         let is_up = left.marks.contains(InterfaceMarks::UP);
         let link = self.link_mut(index)?;

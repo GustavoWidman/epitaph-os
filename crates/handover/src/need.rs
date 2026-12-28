@@ -1033,7 +1033,7 @@ mod tests {
             count(|costs| costs.tun_device = 1),
             record.tun_devices.len() as u64
         );
-        assert_eq!(count(|costs| costs.made_interface = 1), 4);
+        assert_eq!(count(|costs| costs.made_interface = 1), 6);
         assert_eq!(count(|costs| costs.bridge = 1), 1);
         assert_eq!(count(|costs| costs.bridge_port = 1), 2);
         assert_eq!(count(|costs| costs.bridge_station = 1), 3);

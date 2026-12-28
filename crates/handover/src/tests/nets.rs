@@ -10,7 +10,7 @@ use super::sample;
 use crate::{parts::*, wire::Bytes, Record};
 
 /// The number of the second one.
-const OTHER: u32 = 7;
+pub const OTHER: u32 = 7;
 
 /// What is wrong with it.
 type Damage = fn(&mut Record);
@@ -74,6 +74,7 @@ pub fn add(record: &mut Record) {
         net: OTHER,
         ..record.rules[0].clone()
     });
+    super::made::add_elsewhere(record);
 }
 
 fn after(change: impl FnOnce(&mut Record)) -> String {
@@ -310,14 +311,17 @@ fn a_handshake_is_in_the_namespace_of_its_listener() {
 fn interfaces_and_paths_are_of_a_namespace() {
     look(&[
         ("interface: no such network namespace", |record| {
-            record.interfaces.last_mut().unwrap().net = 6;
+            let own = record.interfaces.iter_mut().filter(|at| at.net == OTHER);
+            own.for_each(|at| at.net = 6);
             record.all_interfaces[1].net = 6
         }),
         ("interface: namespaces out of order", |record| {
             record.interfaces.rotate_right(1)
         }),
         ("interfaces: no lo", |record| {
-            record.interfaces.pop();
+            record
+                .interfaces
+                .retain(|at| (at.net, at.number) != (OTHER, 1))
         }),
         ("route: no such nexthop", |record| {
             record.routes.last_mut().unwrap().way = RouteWay::Nexthop(11)
@@ -341,7 +345,7 @@ fn interfaces_and_paths_are_of_a_namespace() {
         ("interface: two at one place", |record| {
             let card = record.interfaces[1].card.clone();
             let other = Interface {
-                number: 2,
+                number: 3,
                 name: Bytes(b"lan0".as_slice().into()),
                 card,
                 ..record.interfaces.last().unwrap().clone()
@@ -358,8 +362,8 @@ fn what_is_of_a_namespace_is_found() {
         let own = of_net(&record.interfaces, net).iter();
         own.map(|at| at.number).collect::<vec::Vec<_>>()
     };
-    assert_eq!(numbers(INITIAL), [1, 3, 4, 5, 6, 7, 8, 9]);
-    assert_eq!(numbers(OTHER), [1]);
+    assert_eq!(numbers(INITIAL), [1, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(numbers(OTHER), [1, 2]);
     assert_eq!(numbers(6), []);
     assert_eq!(numbers(8), []);
 }

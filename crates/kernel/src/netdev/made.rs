@@ -1,7 +1,8 @@
 //! Interfaces that somebody made of others or of nothing, in the record of the
-//! programs that the next kernel goes on with: bridges, VLANs, `macvlan` and
-//! `dummy`. Each stands on the one that it stood on, which has to be there
-//! first: so they come once all cards have.
+//! programs that the next kernel goes on with: bridges, VLANs, `macvlan`,
+//! `veth` and `dummy`. Each stands on the one that it stood on, which has to be
+//! there first: so they come once all cards have. The two ends of a `veth` come
+//! together.
 //!
 //! The patterns here name every field and have no `..`: whoever adds one has
 //! to see to it here.
@@ -24,7 +25,7 @@ use super::{
     config::Link,
     dummy, known,
     links::{self, Wanted},
-    macvlan, vlan, Port, What,
+    macvlan, veth, vlan, Port, What,
 };
 use crate::{
     fs::places,
@@ -67,7 +68,7 @@ pub fn recorded(net: &Net, number: u32, nets: &[(u32, NetNs)]) -> Result<Made, E
             What::Dummy => MadeOf::Nothing,
             What::Vlan(vlan) => MadeOf::Vlan(vlan.recorded(nets)?),
             What::Macvlan(own) => MadeOf::Macvlan(Macvlan {
-                lower: place_of(&own.lower, nets)?,
+                lower: place_of(&own.lower, nets, LOWER)?,
                 mode: own.mode(),
             }),
             What::Bridge(bridge) => {
@@ -76,9 +77,11 @@ pub fn recorded(net: &Net, number: u32, nets: &[(u32, NetNs)]) -> Result<Made, E
                 join(&mut made.stations, bridge.recorded_stations(number, index)?)?;
                 MadeOf::Bridge(own)
             }
-            What::Card | What::Tun(_) | What::Veth | What::Tunnel(_) | What::Wireguard(_) => {
-                continue;
+            What::Veth => {
+                let other = link.interface.port.peer().ok_or(Errno::ENODEV)?;
+                MadeOf::Veth(place_of(&other, nets, OTHER_END)?)
             }
+            What::Card | What::Tun(_) | What::Tunnel(_) | What::Wireguard(_) => continue,
         };
         let interface = MadeInterface {
             net: number,
@@ -92,12 +95,15 @@ pub fn recorded(net: &Net, number: u32, nets: &[(u32, NetNs)]) -> Result<Made, E
     Ok(made)
 }
 
-/// Where the interface of `port` is.
-fn place_of(port: &Port, nets: &[(u32, NetNs)]) -> Result<InterfacePlace, Errno> {
+/// Why an interface keeps the next kernel from taking over whose lower one or
+/// other end is nowhere in the record.
+const LOWER: &str = "an interface on one in a network namespace that does not go on";
+const OTHER_END: &str = "a veth with an end in a network namespace that does not go on";
+
+/// Where the interface of `port` is; `why` says what it is if that is nowhere.
+fn place_of(port: &Port, nets: &[(u32, NetNs)], why: &str) -> Result<InterfacePlace, Errno> {
     let place = port.place().ok_or(Errno::ENODEV)?;
-    let net = number_of(&place.net, nets).ok_or_else(|| {
-        refused(&"an interface on one in a network namespace that does not go on")
-    })?;
+    let net = number_of(&place.net, nets).ok_or_else(|| refused(&why))?;
     Ok(InterfacePlace {
         net,
         interface: place.index,
@@ -107,7 +113,7 @@ fn place_of(port: &Port, nets: &[(u32, NetNs)]) -> Result<InterfacePlace, Errno>
 impl vlan::Vlan {
     fn recorded(&self, nets: &[(u32, NetNs)]) -> Result<Vlan, Errno> {
         Ok(Vlan {
-            lower: place_of(&self.lower, nets)?,
+            lower: place_of(&self.lower, nets, LOWER)?,
             protocol: self.protocol,
             id: self.id,
             flags: self.flags(),
@@ -186,10 +192,15 @@ fn add_again(record: &Record, nets: &places::Arrived, left: &MadeInterface) -> R
     let MadeInterface {
         net,
         interface,
-        address,
-        has_carrier,
+        // Of these `put_again` takes care.
+        address: _,
+        has_carrier: _,
         is,
     } = left;
+    let place = InterfacePlace {
+        net: *net,
+        interface: *interface,
+    };
     let find = |lower: &InterfacePlace| -> Result<Option<Arc<Port>>, Why> {
         let net = nets.net(lower.net)?;
         let config = net.config();
@@ -216,7 +227,42 @@ fn add_again(record: &Record, nets: &places::Arrived, left: &MadeInterface) -> R
             Some(lower) => macvlan::port(&lower, *mode),
             None => return Ok(false),
         },
+        MadeOf::Veth(other) => {
+            if find(&place)?.is_some() {
+                // It came with the other end.
+                return Ok(true);
+            }
+            let (port, peer) = veth::pair();
+            let at = |one: &MadeInterface| (one.net, one.interface);
+            let other = (record.made_interfaces)
+                .binary_search_by_key(&(other.net, other.interface), at)
+                .map_err(|_| Why::Value("a veth without its other end"))?;
+            put_again(record, nets, &record.made_interfaces[other], &peer)?;
+            port
+        }
     };
+    put_again(record, nets, left, &port)?;
+    if let (MadeOf::Bridge(left), What::Bridge(bridge)) = (is, port.what()) {
+        // The one that it has was not set, but taken.
+        bridge.chosen_mtu.store(left.has_own_mtu, Ordering::Relaxed);
+    }
+    Ok(true)
+}
+
+/// Has the new `port` be the interface of `left`, with what any interface has.
+fn put_again(
+    record: &Record,
+    nets: &places::Arrived,
+    left: &MadeInterface,
+    port: &Arc<Port>,
+) -> Result<(), Why> {
+    let MadeInterface {
+        net,
+        interface,
+        address,
+        has_carrier,
+        is: _,
+    } = left;
     let own = own(record, left)?;
     let wanted = Wanted {
         name: &own.name.0,
@@ -226,16 +272,12 @@ fn add_again(record: &Record, nets: &places::Arrived, left: &MadeInterface) -> R
         ..Wanted::default()
     };
     let net = nets.net(*net)?;
-    let added = links::add(&net, &port, &wanted, None);
+    let added = links::add(&net, port, &wanted, None);
     let taken = added.and_then(|_| net.change(|draft| draft.take_link_again(*interface, own)));
     taken.map_err(|_| Why::Value("an interface that does not go on"))?;
     port.begin_with_carrier(*has_carrier);
     port.go_on_from(own);
-    if let (MadeOf::Bridge(left), What::Bridge(bridge)) = (is, port.what()) {
-        // The one that it has was not set, but taken.
-        bridge.chosen_mtu.store(left.has_own_mtu, Ordering::Relaxed);
-    }
-    Ok(true)
+    Ok(())
 }
 
 impl Port {
@@ -258,8 +300,9 @@ impl Link {
             | What::Dummy
             | What::Vlan(_)
             | What::Macvlan(_)
-            | What::Bridge(_) => true,
-            What::Veth | What::Tunnel(_) | What::Wireguard(_) => false,
+            | What::Bridge(_)
+            | What::Veth => true,
+            What::Tunnel(_) | What::Wireguard(_) => false,
         }
     }
 }

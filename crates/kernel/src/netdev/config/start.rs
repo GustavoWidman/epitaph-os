@@ -109,8 +109,9 @@ impl Config {
                 | What::Dummy
                 | What::Bridge(_)
                 | What::Vlan(_)
-                | What::Macvlan(_) => {}
-                What::Veth | What::Tunnel(_) | What::Wireguard(_) => {
+                | What::Macvlan(_)
+                | What::Veth => {}
+                What::Tunnel(_) | What::Wireguard(_) => {
                     lines.push(format!("the network interface {name} is no card"));
                 }
             }
