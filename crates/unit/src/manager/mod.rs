@@ -2328,7 +2328,8 @@ impl<F: Files> Manager<F> {
         self.units[unit].invocation = format!("{high:016x}{low:016x}");
     }
 
-    /// Counts a start against the limit and says whether it is within it.
+    /// Counts a start against the limit and says whether it is within it. The
+    /// first start begins an interval, and the first one after that the next.
     fn count_start(&mut self, unit: UnitId) -> bool {
         let now = self.clock.monotonic;
         let entry = &mut self.units[unit];
@@ -2337,12 +2338,9 @@ impl<F: Files> Manager<F> {
         if interval == 0 || burst == 0 {
             return true;
         }
-        while let Some(&first) = entry.starts.front() {
-            if interval != INFINITY && now.saturating_sub(first) >= interval {
-                entry.starts.pop_front();
-            } else {
-                break;
-            }
+        let first = entry.starts.front().copied().unwrap_or(now);
+        if now.saturating_sub(first) > interval {
+            entry.starts.clear();
         }
         if entry.starts.len() >= burst {
             return false;
