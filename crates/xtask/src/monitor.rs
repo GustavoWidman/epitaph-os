@@ -53,8 +53,22 @@ impl Drop for Monitor {
 pub(crate) struct Commands(BufReader<UnixStream>);
 
 impl Commands {
-    /// Runs `command`, past what QEMU says on its own.
+    /// Runs `command`.
     pub(crate) fn run(&mut self, command: &str) -> Result<(), String> {
+        self.answer(command).map(drop)
+    }
+
+    /// What the monitor for people says of all registers of all CPUs.
+    pub(crate) fn registers(&mut self) -> Result<String, String> {
+        let answer = self.answer(
+            r#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers -a"}}"#,
+        )?;
+        let text = answer.trim().trim_start_matches(r#"{"return": ""#);
+        Ok(text.trim_end_matches(r#""}"#).replace(r"\r\n", "\n"))
+    }
+
+    /// The line that answers `command`, past what QEMU says on its own.
+    fn answer(&mut self, command: &str) -> Result<String, String> {
         let fail = |err| format!("QEMU does not answer {command}: {err}");
         writeln!(self.0.get_mut(), "{command}").map_err(fail)?;
         loop {
@@ -63,7 +77,7 @@ impl Commands {
                 return Err(format!("QEMU ended before it answered {command}"));
             }
             if line.starts_with(r#"{"return""#) {
-                return Ok(());
+                return Ok(line);
             }
             if line.starts_with(r#"{"error""#) {
                 return Err(format!("QEMU refused {command}: {}", line.trim()));

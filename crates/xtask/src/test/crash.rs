@@ -370,6 +370,11 @@ impl Console {
         true
     }
 
+    /// How many bytes came so far.
+    pub(super) fn heard(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = String::from_utf8_lossy(&self.bytes).replace(['\r', '\x1e'], "");
         text.push_str(&self.stderr);

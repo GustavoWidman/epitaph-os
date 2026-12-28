@@ -25,10 +25,14 @@ use crate::commands::{
 };
 use crate::disk;
 use crate::installed::{disk_path, removable, systemd_boot_path};
+use crate::monitor::Monitor;
 use crate::net::{free_port, Card};
 use crate::utils::copy_file;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the console may say nothing until QEMU is asked where the CPUs are.
+/// That also wakes one that QEMU 11.1 left asleep under KVM.
+const QUIET: Duration = Duration::from_secs(15);
 const MEMORY: &str = "2G";
 /// What the firmware and the boot loader take before a kernel starts, and
 /// what the machine takes to reset.
@@ -392,16 +396,29 @@ fn until_reset(
         hostfwd: Some((port, 22)),
         ..Card::default()
     };
-    command.args(card.args()).args(RNG_ARGS);
+    let monitor = Monitor::new();
+    command
+        .args(card.args())
+        .args(RNG_ARGS)
+        .args(monitor.args()?);
     let mut session = Session::launch(command, Kernel::Epitaph, &HEADLESS)?;
     let probe = Probe::start(port);
     let mut console = Console::default();
     let start = Instant::now();
+    let mut heard = (console.heard(), start);
+    let mut registers = None;
     let stopped = loop {
         if super::soak::interrupted() {
             break Err("interrupted".to_string());
         }
         let open = console.poll(&session.rx);
+        if console.heard() != heard.0 {
+            heard = (console.heard(), Instant::now());
+        } else if heard.1.elapsed() > scaled(QUIET) {
+            let answer = monitor.connect().and_then(|mut qmp| qmp.registers());
+            registers = Some(answer.unwrap_or_else(|err| err));
+            heard.1 = Instant::now();
+        }
         if done_after.is_none() && console.has(done) {
             done_after = Some(start.elapsed());
         }
@@ -427,6 +444,9 @@ fn until_reset(
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
     output.push_str(&console.text());
+    if let (Err(_), Some(registers)) = (&stopped, registers) {
+        let _ = writeln!(output, "== the CPUs when it last was silent:\n{registers}");
+    }
     let answers = probe.stop();
     stopped.map(|()| Ran {
         console,
