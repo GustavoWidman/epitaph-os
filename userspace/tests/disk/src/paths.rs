@@ -16,6 +16,7 @@ use cases::networks::{
     RTA_PRIORITY,
 };
 
+const IFLA_CARRIER: u16 = 33;
 const RTM_NEWRULE: u16 = 32;
 const RTM_GETRULE: u16 = 34;
 const RTM_NEWNEXTHOP: u16 = 104;
@@ -232,6 +233,11 @@ fn neighbor(machine: &Machine, name: &str, address: &str, state: u16, mac: Optio
 /// second may go down and come up again.
 pub fn set_up(machine: &Machine, name: &str, other: &str) {
     let (first, second) = (machine.index(name), machine.index(other));
+    // No nexthop leads out of a card that has not found its link yet.
+    for card in [name, other] {
+        let has_link = || machine.link(card).attr(16, IFLA_CARRIER) == Some(vec![1]);
+        eventually("the link of a card", has_link);
+    }
 
     address(machine, name, "10.1.0.1/24", 0, &[]);
     address(machine, name, "10.1.0.2/24", 0, &[]);
