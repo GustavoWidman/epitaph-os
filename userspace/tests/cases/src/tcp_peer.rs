@@ -14,6 +14,7 @@ use crate::tunnel::{checksum, Tunnel, IFF_NO_PI, IFF_TUN};
 pub const FIN: u8 = 1;
 pub const SYN: u8 = 2;
 pub const RST: u8 = 4;
+pub const PSH: u8 = 8;
 pub const ACK: u8 = 16;
 
 pub const FIN_WAIT_2: u8 = 5;
@@ -81,6 +82,29 @@ impl Peer<'_> {
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend(segment);
         must(self.scene.tunnel.write(&packet), "a packet");
+    }
+
+    /// A router says that the segment `heard` did not get there, with the `code`
+    /// that has the reason, and for one that was too big how much fits.
+    pub fn refused(&self, heard: Heard, code: u8, fits: u16) {
+        let mut quoted = vec![0x45, 0, 0, 60, 0, 0, 0x40, 0, 64, 6, 0, 0];
+        quoted.extend([HERE.octets(), PEER.octets()].concat());
+        quoted.extend(heard.ports.0.to_be_bytes());
+        quoted.extend(heard.ports.1.to_be_bytes());
+        quoted.extend(heard.seq.to_be_bytes());
+        let mut message = vec![3, code, 0, 0, 0, 0];
+        message.extend(fits.to_be_bytes());
+        message.extend(quoted);
+        let sum = checksum(&message);
+        message[2..4].copy_from_slice(&sum.to_be_bytes());
+
+        let length = 20 + message.len() as u8;
+        let mut packet = vec![0x45, 0, 0, length, 0, 0, 0, 0, 64, 1, 0, 0];
+        packet.extend([PEER.octets(), HERE.octets()].concat());
+        let sum = checksum(&packet);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet.extend(message);
+        must(self.scene.tunnel.write(&packet), "a message of a router");
     }
 
     /// The next segment to this peer within `wait`.
