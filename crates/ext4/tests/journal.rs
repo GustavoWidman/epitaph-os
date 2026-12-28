@@ -468,6 +468,50 @@ fn with_log<'a>(
     debugfs_script(image, &script, &files)
 }
 
+/// Linux makes a filesystem larger while it is mounted by way of the log, so
+/// after a power cut the log has blocks of groups that the superblock in place
+/// does not have yet.
+#[test]
+fn replays_a_filesystem_that_grew() {
+    const BS: usize = 1024;
+    let features = "none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,\
+                    sparse_super";
+    let args = ["-b", "1024", "-g", "8192", "-O", features];
+    let mut small = rw::mkfs(16 * MIB, &args);
+    let grown = rw::grow(&small, 48 * MIB);
+    small.resize(grown.len(), 0);
+
+    let log = rw::journal_blocks(&grown);
+    assert_eq!(log, rw::journal_blocks(&small));
+    let changed: Vec<usize> = (0..grown.len() / BS)
+        .filter(|&n| grown[n * BS..][..BS] != small[n * BS..][..BS])
+        .collect();
+    assert!(changed.iter().all(|&n| !log.contains(&(n as u64))));
+    let past = changed.iter().filter(|&&n| n > (16 * MIB) as usize / BS);
+    assert!(past.count() > 0);
+    // Not all at once: the superblock is in the last transaction.
+    let mut order = changed.clone();
+    order.rotate_left(1);
+    let logged = with_log(&grown, "", &order, |n| &grown[n * BS..][..BS]);
+    let mut image = small;
+    for n in log {
+        let at = n as usize * BS;
+        image[at..at + BS].copy_from_slice(&logged[at..at + BS]);
+    }
+    common::patch_superblock(&mut image, |sb| {
+        common::set32(sb, 0x60, common::le32(sb, 0x60) | 4)
+    });
+
+    let here = replay_here(&image);
+    for n in changed.into_iter().filter(|&n| n != 1) {
+        let is_there = here[n * BS..][..BS] == grown[n * BS..][..BS];
+        assert!(is_there, "block {n} is not what the log has");
+    }
+    assert_clean(&here);
+    let fs = Filesystem::open(Mem::new(here), Options { read_only: true }).unwrap();
+    assert_eq!(fs.stats().blocks, 48 * MIB / BS as u64);
+}
+
 /// Descriptors that go round the log, each naming hundreds of blocks and none
 /// of them followed by a commit block, end it as soon as they name more blocks
 /// than it has.

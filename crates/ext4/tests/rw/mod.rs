@@ -198,6 +198,21 @@ pub fn mkfs(size: u64, args: &[&str]) -> Vec<u8> {
     std::fs::read(&file.0).expect("read the image")
 }
 
+/// `image` with a filesystem that resize2fs made `size` bytes long.
+pub fn grow(image: &[u8], size: u64) -> Vec<u8> {
+    let file = TempFile::new("grow");
+    std::fs::write(&file.0, image).expect("write the image");
+    let out = Command::new("resize2fs")
+        .arg(&file.0)
+        .arg(format!("{}k", size / 1024))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("resize2fs runs (it ships in the dev shell)");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "resize2fs: {text}");
+    std::fs::read(&file.0).expect("read the image")
+}
+
 /// The features mke2fs gives an ext4 filesystem today, written out so the
 /// tests do not depend on the host's mke2fs.conf.
 pub const EXT4: &str = "has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,\
