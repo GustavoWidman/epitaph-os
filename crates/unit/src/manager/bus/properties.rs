@@ -1012,8 +1012,8 @@ const SERVICE: Table<Service, ServiceState> = &[
     row("RuntimeMaxUSec", "t", |it, _| U64(it.runtime_max)),
     row("WatchdogUSec", "t", |it, _| U64(it.watchdog)),
     row("RemainAfterExit", "b", |it, _| Bool(it.remain_after_exit)),
-    row("NotifyAccess", "s", |it, _| {
-        string(it.notify_access().as_str())
+    live("NotifyAccess", "s", |it, state| {
+        string(state.notify_access(it).as_str())
     }),
     row("FileDescriptorStorePreserve", "s", |it, _| {
         string(it.fd_store_preserve.as_str())

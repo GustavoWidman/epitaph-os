@@ -160,6 +160,8 @@ pub(super) struct ServiceState {
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
     pub connection: Option<u64>,
+    /// What `NOTIFYACCESS=` of this run made of `NotifyAccess=`.
+    notify_access: Option<NotifyAccess>,
     /// How many notifications of this run the log has complaints about.
     complaints: u8,
 }
@@ -199,6 +201,12 @@ pub(super) fn commands_of(service: &Service, phase: Phase) -> &[Command] {
 }
 
 impl ServiceState {
+    /// Who may speak for the service, which can change that itself.
+    pub fn notify_access(&self, service: &Service) -> NotifyAccess {
+        self.notify_access
+            .unwrap_or_else(|| service.notify_access())
+    }
+
     pub fn active(&self) -> Active {
         match self.phase {
             Phase::Dead => Active::Inactive,
@@ -607,7 +615,7 @@ impl<F: Files> Manager<F> {
         let service = self.service(unit);
         let exec = Rc::new(service.exec.clone());
         let report_exec = role == Role::Main && service.kind == Type::Exec;
-        let notify = service.notify_access() != NotifyAccess::None;
+        let notify = self.service_state(unit).notify_access(service) != NotifyAccess::None;
         let mut environment = match self.service_state(unit).phase {
             Phase::StartPre | Phase::Start => self.monitored(unit),
             _ => Vec::new(),
@@ -1070,6 +1078,7 @@ impl<F: Files> Manager<F> {
         state.control = None;
         state.status = None;
         state.complaints = 0;
+        state.notify_access = None;
         let failed = !matches!(state.outcome, Outcome::Success | Outcome::Condition);
         let connection = state.connection.take();
         let phase = if failed { Phase::Failed } else { Phase::Dead };
@@ -1343,7 +1352,8 @@ impl<F: Files> Manager<F> {
             Phase::Start if kind == Type::Dbus => self.enter_running(unit, outcome),
             Phase::Start if matches!(kind, Type::Notify | Type::NotifyReload) => {
                 let service = self.service(unit);
-                let others_speak = service.notify_access() != NotifyAccess::Main;
+                let access = self.service_state(unit).notify_access(service);
+                let others_speak = access != NotifyAccess::Main;
                 if outcome == Outcome::Success && service.remain_after_exit && others_speak {
                     return;
                 }
@@ -1596,7 +1606,7 @@ impl<F: Files> Manager<F> {
         let State::Service(state) = &self.units[unit].state else {
             return false;
         };
-        match self.service(unit).notify_access() {
+        match state.notify_access(self.service(unit)) {
             NotifyAccess::None => false,
             NotifyAccess::Main => state.main == Some(pid),
             NotifyAccess::Exec => state.main == Some(pid) || state.control == Some(pid),
@@ -1702,6 +1712,9 @@ impl<F: Files> Manager<F> {
             (Said::Reloading, Phase::Running) => self.reloads_by_itself(unit),
             // What counts once the commands of its phase are done.
             _ => {}
+        }
+        if let Some(access) = message.notify_access {
+            self.service_state_mut(unit).notify_access = Some(access);
         }
         let watched = self.service_state(unit).phase.has_main_program();
         if message.watchdog_trigger && watched {

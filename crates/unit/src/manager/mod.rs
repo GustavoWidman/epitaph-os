@@ -38,6 +38,7 @@ use abi::Errno;
 use crate::config::exec::LIMITS;
 use crate::config::exec::{priority, Command, DirectoryKind, Exec, Preserve};
 use crate::config::resources::{Resources, Startup};
+use crate::config::service::NotifyAccess;
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
 use crate::config::{
@@ -455,6 +456,8 @@ pub struct Notification {
     pub extend_timeout: Option<Usec>,
     pub errno: Option<i32>,
     pub monotonic: Option<Usec>,
+    /// Who may speak for the service from then on.
+    pub notify_access: Option<NotifyAccess>,
     /// What it asks for the descriptors that the manager keeps.
     pub store: Option<Store>,
     /// The descriptors that came with it, by a number of the supervisor's.
@@ -494,6 +497,10 @@ impl Notification {
                 "EXTEND_TIMEOUT_USEC" => message.extend_timeout = value.parse().ok(),
                 "ERRNO" => message.errno = value.parse().ok(),
                 "MONOTONIC_USEC" => message.monotonic = value.parse().ok(),
+                "NOTIFYACCESS" => match NotifyAccess::parse(value) {
+                    Some(access) => message.notify_access = Some(access),
+                    None => message.problem = Some(format!("{key}={value} names no access")),
+                },
                 "FDSTORE" => keep |= value == "1",
                 "FDSTOREREMOVE" => remove |= value == "1",
                 "FDNAME" if is_descriptor_name(value) => label = Some(value),
