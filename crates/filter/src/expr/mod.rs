@@ -23,6 +23,7 @@ mod lookup;
 mod meta;
 mod misc;
 mod payload;
+mod queue;
 pub mod route;
 pub mod state;
 pub mod target;
@@ -230,6 +231,7 @@ pub fn parse(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expression>> {
         b"hash" => Arc::new(misc::Hash::parse(body, build)?),
         b"numgen" => Arc::new(misc::Numgen::parse(body, build)?),
         b"log" => Arc::new(misc::Log::parse(body)?),
+        b"queue" => Arc::new(queue::Queue::parse(body, build)?),
         b"notrack" => Arc::new(connection::Notrack),
         b"ct" => Arc::new(connection::Ct::parse(body, build)?),
         b"masq" => Arc::new(target::Masquerade::parse(body, build)?),

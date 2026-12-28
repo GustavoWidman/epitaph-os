@@ -460,6 +460,20 @@ impl World {
         iif: Option<&Link>,
         oif: Option<&Link>,
     ) -> Outcome {
+        self.in_hook(hook, datagram, meta, (iif, oif), |context| {
+            self.ruleset.hooks.run(context)
+        })
+    }
+
+    /// Does something with a packet that is in a hook.
+    pub fn in_hook<T>(
+        &self,
+        hook: Hook,
+        datagram: &mut Datagram,
+        meta: &mut Meta,
+        (iif, oif): (Option<&Link>, Option<&Link>),
+        work: impl FnOnce(&mut Context) -> T,
+    ) -> T {
         let ethertype = match datagram.src.is_ipv4() {
             true => 0x800,
             false => 0x86dd,
@@ -485,7 +499,7 @@ impl World {
             nfproto: 0,
             reject: None,
         };
-        self.ruleset.hooks.run(&mut context)
+        work(&mut context)
     }
 
     /// Takes a packet from one interface to another.

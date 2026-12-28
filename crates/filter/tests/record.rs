@@ -218,6 +218,15 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
                 out.bytes(1, &limit(1_000_000));
             });
         }),
+        one("queue", &|out| {
+            out.be16(1, 5);
+            out.be16(2, 4);
+            out.be16(3, 1);
+        }),
+        one("queue", &|out| {
+            out.be32(4, 1);
+            out.be16(3, 0);
+        }),
         ("match", extension("match", "comment", 0, &[b'a'; 256])),
         (
             "match",
@@ -257,6 +266,16 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
                 let mut info = [0; 8];
                 info[0] = 7;
                 info[4..].fill(0xff);
+                info
+            }),
+        ),
+        (
+            "target",
+            extension("target", "NFQUEUE", 3, &{
+                let mut info = [0; 8];
+                info[..2].copy_from_slice(&7_u16.to_ne_bytes());
+                info[2..4].copy_from_slice(&2_u16.to_ne_bytes());
+                info[4..6].copy_from_slice(&3_u16.to_ne_bytes());
                 info
             }),
         ),
