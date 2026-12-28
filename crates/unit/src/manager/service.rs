@@ -908,7 +908,8 @@ impl<F: Files> Manager<F> {
             | Phase::StartPost
             | Phase::Reload
             | Phase::ReloadSignal
-            | Phase::ReloadNotify => {
+            | Phase::ReloadNotify
+            | Phase::StopWatchdog => {
                 self.enter_signal(unit, Phase::StopSigterm, Outcome::Success);
             }
             Phase::Running | Phase::Exited => self.enter_stop(unit, Outcome::Success),
