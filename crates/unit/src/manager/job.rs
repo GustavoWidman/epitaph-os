@@ -146,6 +146,9 @@ pub(super) struct Job {
     pub clients: Vec<u64>,
     /// Clients that received this job's ID, separate from local waiters.
     pub requesters: Vec<u64>,
+    /// What a service that it starts is told of the timer or path that asked
+    /// for it.
+    pub trigger: Option<Vec<(String, String)>>,
 }
 
 impl<F: Files> Manager<F> {
@@ -410,6 +413,7 @@ impl<F: Files> Manager<F> {
                 deadline,
                 clients: Vec::new(),
                 requesters: Vec::new(),
+                trigger: None,
             },
         );
         if kind != JobKind::Nothing {

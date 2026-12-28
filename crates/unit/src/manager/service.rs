@@ -160,6 +160,8 @@ pub(super) struct ServiceState {
     pub status: Option<String>,
     /// The connection an `Accept=yes` instance serves.
     pub connection: Option<u64>,
+    /// What its processes are told of the timer or path that it runs for.
+    trigger: Vec<(String, String)>,
     /// What `NOTIFYACCESS=` of this run made of `NotifyAccess=`.
     notify_access: Option<NotifyAccess>,
     /// How many notifications of this run the log has complaints about.
@@ -506,6 +508,8 @@ impl<F: Files> Manager<F> {
 
     pub(super) fn service_start(&mut self, unit: UnitId) {
         let watchdog = self.service(unit).watchdog;
+        let job = self.units[unit].job.and_then(|job| self.jobs.get(&job));
+        let trigger = job.and_then(|job| job.trigger.clone());
         let state = self.service_state_mut(unit);
         let restarts = match state.phase {
             _ if state.restart_queued && state.restart_due => state.restarts,
@@ -514,6 +518,9 @@ impl<F: Files> Manager<F> {
             _ => 0,
         };
         let connection = state.connection.take();
+        // A service that is restarted still runs for what started it.
+        let earlier = std::mem::take(&mut state.trigger);
+        let trigger = trigger.unwrap_or(if restarts > 0 { earlier } else { Vec::new() });
         *state = ServiceState {
             phase: state.phase,
             streams: std::mem::take(&mut state.streams),
@@ -521,6 +528,7 @@ impl<F: Files> Manager<F> {
             restarts,
             connection,
             watchdog,
+            trigger,
             ..ServiceState::default()
         };
         self.start_commands(unit, Phase::Condition);
@@ -621,6 +629,7 @@ impl<F: Files> Manager<F> {
             _ => Vec::new(),
         };
         let state = self.service_state(unit);
+        environment.extend_from_slice(&state.trigger);
         let mut set = |name: &str, value: String| environment.push((name.to_string(), value));
         if let Some(pid) = state.main {
             set("MAINPID", pid.to_string());

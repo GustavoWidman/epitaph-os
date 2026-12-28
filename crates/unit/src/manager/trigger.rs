@@ -387,6 +387,31 @@ impl<F: Files> Manager<F> {
             .is_some_and(|job| self.jobs[&job].kind == JobKind::Stop)
     }
 
+    /// Starts `triggered` for `unit`. A service is told of it and of `details`
+    /// in its environment. Of several units that start it the first counts.
+    fn trigger<const N: usize>(
+        &mut self,
+        unit: UnitId,
+        triggered: UnitId,
+        details: [(&str, String); N],
+    ) -> bool {
+        if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
+            return false;
+        }
+        let name = self.name_of(unit).to_string();
+        let job = self.units[triggered].job;
+        if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
+            job.trigger.get_or_insert_with(|| {
+                [("TRIGGER_UNIT", name)]
+                    .into_iter()
+                    .chain(details)
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect()
+            });
+        }
+        true
+    }
+
     pub(super) fn timer_elapsed(&mut self, unit: UnitId) {
         let clock = self.clock;
         let persistent = self.timer(unit).persistent;
@@ -408,7 +433,11 @@ impl<F: Files> Manager<F> {
         let Some(&triggered) = self.related(unit, &[Dep::Triggers]).first() else {
             return;
         };
-        if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
+        let of_timer = [
+            ("TRIGGER_TIMER_REALTIME_USEC", clock.realtime.to_string()),
+            ("TRIGGER_TIMER_MONOTONIC_USEC", clock.monotonic.to_string()),
+        ];
+        if !self.trigger(unit, triggered, of_timer) {
             let state = self.timer_state(unit);
             state.fail();
             self.changed(unit, Active::Active, true);
@@ -474,13 +503,8 @@ impl<F: Files> Manager<F> {
         self.changed(unit, Active::Active, true);
     }
 
-    pub(super) fn path_changed(&mut self, unit: UnitId, holds: bool, changed: bool) {
-        let edge = changed
-            && self
-                .path(unit)
-                .watches
-                .iter()
-                .any(|(watch, _)| matches!(watch, Watch::Changed | Watch::Modified));
+    /// `path` is one that the unit starts another for.
+    pub(super) fn path_changed(&mut self, unit: UnitId, path: Option<String>) {
         let state = self.path_state(unit);
         if std::mem::take(&mut state.starting) {
             state.up = true;
@@ -493,8 +517,8 @@ impl<F: Files> Manager<F> {
         let triggered = self.related(unit, &[Dep::Triggers]).first().copied();
         if triggered.is_some_and(|unit| !self.has_ended(unit)) {
             self.path_rests(unit);
-        } else if holds || edge {
-            self.trigger_path(unit);
+        } else if let Some(path) = path {
+            self.trigger_path(unit, path);
         }
     }
 
@@ -510,7 +534,7 @@ impl<F: Files> Manager<F> {
         self.actions.push(Action::UnwatchPaths { unit });
     }
 
-    fn trigger_path(&mut self, unit: UnitId) {
+    fn trigger_path(&mut self, unit: UnitId, path: String) {
         if self.is_to_stop(unit) {
             return;
         }
@@ -525,7 +549,8 @@ impl<F: Files> Manager<F> {
             return;
         }
         self.path_rests(unit);
-        if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
+        let of_path = [("TRIGGER_PATH", path)];
+        if !self.trigger(unit, triggered, of_path) {
             self.path_failed(unit, "resources");
         }
     }

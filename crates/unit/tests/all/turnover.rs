@@ -174,8 +174,8 @@ fn a_late_answer_for_a_unit_that_is_gone_does_nothing() {
             "a.path" => vec![
                 Event::PathChanged {
                     unit,
-                    holds: true,
-                    changed: true,
+                    holds: Some("/x".to_string()),
+                    changed: Some("/x".to_string()),
                 },
                 Event::Unwatched { unit, problem },
             ],

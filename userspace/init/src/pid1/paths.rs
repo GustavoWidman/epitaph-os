@@ -31,7 +31,7 @@ pub struct Paths {
     paths: Vec<(Watch, String)>,
     /// The watches that are on a path itself, and what is there.
     targets: Vec<(i32, usize)>,
-    present: Vec<bool>,
+    present: Vec<Option<String>>,
 }
 
 impl Paths {
@@ -87,35 +87,33 @@ impl Paths {
         }
     }
 
-    fn look(&self) -> Vec<bool> {
+    fn look(&self) -> Vec<Option<String>> {
         self.paths
             .iter()
             .map(|(watch, path)| match watch {
-                Watch::ExistsGlob => !sys::glob(path).is_empty(),
-                Watch::DirectoryNotEmpty => has_files(path),
-                _ => Path::new(path).exists(),
+                Watch::ExistsGlob => sys::glob(path).into_iter().next(),
+                Watch::DirectoryNotEmpty => has_files(path).then(|| path.clone()),
+                _ => Path::new(path).exists().then(|| path.clone()),
             })
             .collect()
     }
 
-    /// Whether a path is there as the unit asks.
-    pub fn holds(&self) -> bool {
+    /// The first path that is there as the unit asks.
+    pub fn holds(&self) -> Option<String> {
         let waits = |watch: &Watch| !matches!(watch, Watch::Changed | Watch::Modified);
-        self.paths
-            .iter()
-            .zip(&self.present)
-            .any(|((watch, _), present)| waits(watch) && *present)
+        let mut paths = self.paths.iter().zip(&self.present);
+        paths.find_map(|((watch, _), present)| present.clone().filter(|_| waits(watch)))
     }
 
-    /// Takes in what happened. Returns whether a path changed that the unit
-    /// watches for changes.
-    pub fn read(&mut self) -> bool {
+    /// Takes in what happened. Returns the first path that changed of those
+    /// that the unit watches for changes.
+    pub fn read(&mut self) -> Option<String> {
         self.read_with(|_| {})
     }
 
     /// Report the names changed inside a watched directory. None indicates
     /// that the directory itself changed or the queue lost events.
-    pub fn read_with(&mut self, mut changed: impl FnMut(Option<&str>)) -> bool {
+    pub fn read_with(&mut self, mut changed: impl FnMut(Option<&str>)) -> Option<String> {
         #[repr(C, align(8))]
         struct Buffer([u8; 4096]);
         let mut buffer = Buffer([0; 4096]);
@@ -167,11 +165,12 @@ impl Paths {
         if before != self.present {
             changed(None);
         }
-        overflow
-            || self.paths.iter().enumerate().any(|(index, (watch, _))| {
-                matches!(watch, Watch::Changed | Watch::Modified)
-                    && (hit.contains(&index) || before[index] != self.present[index])
-            })
+        let mut paths = self.paths.iter().enumerate();
+        let (_, (_, path)) = paths.find(|(index, (watch, _))| {
+            matches!(watch, Watch::Changed | Watch::Modified)
+                && (overflow || hit.contains(index) || before[*index] != self.present[*index])
+        })?;
+        Some(path.clone())
     }
 }
 
@@ -216,10 +215,30 @@ mod tests {
             assert!(!has_files(path), "{name}");
         }
         let mut watched = Paths::new(vec![(Watch::DirectoryNotEmpty, path.to_string())]).unwrap();
-        assert!(!watched.holds());
+        assert_eq!(watched.holds(), None);
         fs::write(root.join("job"), "").unwrap();
         watched.read();
-        assert!(watched.holds());
+        assert_eq!(watched.holds().as_deref(), Some(path));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_unit_learns_which_path_it_waited_for() {
+        let root = std::env::temp_dir().join(format!("which-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let at = |name: &str| root.join(name).to_str().unwrap().to_string();
+        let mut watched = Paths::new(vec![
+            (Watch::Exists, at("a")),
+            (Watch::ExistsGlob, at("*.job")),
+            (Watch::Changed, at("b")),
+            (Watch::Modified, at("c")),
+        ])
+        .unwrap();
+        assert_eq!((watched.read(), watched.holds()), (None, None));
+        fs::write(at("2.job"), "").unwrap();
+        assert_eq!((watched.read(), watched.holds()), (None, Some(at("2.job"))));
+        fs::write(at("c"), "").unwrap();
+        assert_eq!(watched.read(), Some(at("c")));
         fs::remove_dir_all(root).unwrap();
     }
 }
