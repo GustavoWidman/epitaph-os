@@ -4,7 +4,8 @@
 //! The kernel keeps a connection of it until the other end hears that it is
 //! closed, with the programs of its control group, which are in the way as
 //! well. Before that, one attempt after another fails, and each time all units
-//! have to be there after it.
+//! have to be there after it. A swap unit stops before all others and is back
+//! after them.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -24,7 +25,7 @@ use cases::identity::{expect, must};
 use cases::net::{set_int, SOL_SOCKET};
 use cases::packet::{attach, insn, RET_K, SO_DETACH_FILTER};
 use cases::pty;
-use cases::raw::{call, Sys};
+use cases::raw::{at, call, text, Sys};
 use cases::sys;
 use cases::trace::{ptrace, SEIZE};
 use cases::unix::send_files;
@@ -56,8 +57,17 @@ const SURVEY: &str = "/sys/kernel/epitaph_handover";
 const HOLD: &str = "/run/hold";
 /// There once that has begun.
 const HELD: &str = "/run/held";
-/// Stands before `systemctl` for that.
+/// There until a swap area cannot be switched off.
+const STUCK: &str = "/run/stuck";
+/// The file of the swap unit, and the link that this names.
+const AREA: [&str; 2] = ["/swapfile", "/area"];
+/// A swap file that no unit has.
+const OTHER_AREA: &str = "/other-swapfile";
+/// Stands before `systemctl` for what the files above tell.
 const SYSTEMCTL: &str = "#!/bin/sh
+if [ \"$*\" = 'stop -- area.swap' ] && rm /run/stuck 2>/dev/null; then
+    exit 1
+fi
 if [ \"$1\" = daemon-reload ] && rm /run/hold 2>/dev/null; then
     touch /run/held
     exec sleep 1000
@@ -76,7 +86,7 @@ const LIST: &str = "/run/epitaph/next-kernel";
 const SIGKILL: u64 = 9;
 
 /// The units of this test, with what each has beside its name.
-const OWN: [(&str, &str); 15] = [
+const OWN: [(&str, &str); 16] = [
     ("stays.service", "[Service]\nExecStart=/libexec/units_stay stay\n"),
     // It takes longer to start than a stop may take by default.
     (
@@ -137,6 +147,7 @@ const OWN: [(&str, &str); 15] = [
         "short.service",
         "[Service]\nType=oneshot\nExecStart=/libexec/units_stay job short\n",
     ),
+    ("area.swap", "[Swap]\nWhat=/area\n"),
     // It stops if the machine restarts in order, and says so on the console.
     (
         "order.service",
@@ -155,7 +166,7 @@ const STAY: [&str; 5] = [
 ];
 /// Those that are active the whole time, but for what a start of the next
 /// kernel stops meanwhile.
-const ACTIVE: [&str; 8] = [
+const ACTIVE: [&str; 9] = [
     STAY[0],
     STAY[1],
     STAY[2],
@@ -164,6 +175,7 @@ const ACTIVE: [&str; 8] = [
     "traced.service",
     "along.service",
     "with.target",
+    "area.swap",
 ];
 
 fn main() -> ! {
@@ -219,6 +231,9 @@ fn become_manager() -> ! {
     for (name, text) in units.chain(OWN).chain(others) {
         must(fs::write(Path::new(DIRECTORY).join(name), text), "a unit");
     }
+    make_area(AREA[0]);
+    make_area(OTHER_AREA);
+    must(symlink(AREA[0], AREA[1]), AREA[1]);
     let limits = "[Manager]\nDefaultTimeoutStopSec=2s\n";
     must(
         fs::write("/etc/systemd/system.conf", limits),
@@ -239,6 +254,30 @@ fn become_manager() -> ! {
     must(fs::set_permissions(wrapper, mode), wrapper);
     let why = Command::new(MANAGER).arg0("/init").exec();
     fail(format!("the manager does not start: {why}"));
+}
+
+/// Makes a swap file at `path`, as `mkswap` does.
+fn make_area(path: &str) {
+    const PAGE: usize = 4096;
+    const PAGES: usize = 256;
+    let mut file = vec![0; PAGES * PAGE];
+    // The version and the last page.
+    file[1024..1028].copy_from_slice(&1_u32.to_ne_bytes());
+    file[1028..1032].copy_from_slice(&(PAGES as u32 - 1).to_ne_bytes());
+    file[PAGE - 10..PAGE].copy_from_slice(b"SWAPSPACE2");
+    must(fs::write(path, file), path);
+    let mode = Permissions::from_mode(0o600);
+    must(fs::set_permissions(path, mode), path);
+    let file = must(File::open(path), path);
+    must(file.sync_all(), path);
+}
+
+/// The files of the swap areas that are on.
+fn areas() -> Vec<String> {
+    let table = must(fs::read_to_string("/proc/swaps"), "/proc/swaps");
+    let paths = table.lines().skip(1);
+    let paths = paths.filter_map(|line| line.split_whitespace().next());
+    paths.map(str::to_owned).collect()
 }
 
 fn stay() -> ! {
@@ -327,7 +366,8 @@ fn test() -> ! {
     must(fs::write(WORK, ""), WORK);
     install(&next, 1);
     systemctl(&["start", "with.target"]);
-    systemctl(&[&["start"], &STAY[..], &["along.service"]].concat());
+    let others = ["along.service", "area.swap"];
+    systemctl(&[&["start"], &STAY[..], &others].concat());
     let first = Seen::now();
     first.is_whole();
     let has_stored = first.0["keeps.service"].contains("NFileDescriptorStore=1\n");
@@ -335,6 +375,7 @@ fn test() -> ! {
     let (looked, why, can_start) = look();
     for line in [
         "Stops and starts again: traced.service",
+        "Stops and starts again: area.swap",
         "Does so along with them: along.service",
         "Does so along with them: with.target",
         "Goes on: stays.service",
@@ -349,6 +390,7 @@ fn test() -> ! {
 
     let shell = Shell::in_session();
     is_refused(&shell, &next, &first);
+    swap_stays_on(&shell, &first);
     never_ends(&first);
     is_killed_early(&first);
 
@@ -409,6 +451,7 @@ fn test() -> ! {
             let is_new = seen.0[*name] != last.0[*name];
             expect(is_new, true, &format!("whether {name} started again"));
         }
+        expect(areas(), vec![AREA[0].to_owned()], "the swap areas");
         let runs = must(fs::read_to_string(RUNS), RUNS);
         let ends = runs.lines().filter(|line| *line == "ends").count() as u32;
         let once = runs.lines().filter(|line| *line == "once").count();
@@ -614,6 +657,8 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     let kernel = format!("{BOOT}/kernel");
     must(fs::rename(&kernel, "/kernel"), "taking the kernel away");
     systemctl(&["start", "--no-block", "job.service"]);
+    let other = text(OTHER_AREA);
+    must(call(Sys::swapon, [at(&other), 0]), "swapon");
     let own = must(std::env::current_exe(), "the path of this program");
     let mut joined = Command::new(own);
     let mut joined = must(joined.arg("join").process_group(0).spawn(), "a program");
@@ -624,6 +669,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
         "next.conf starts /system-of-the-entry, and the units that run are of /system-of-the-units",
         "Cannot open /boot/kernel",
         "it is traced",
+        " has a swap file that is on",
     ];
     // The tracers are there only after a while, that of the session and that of
     // the job, which is a copy of the manager before.
@@ -656,6 +702,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     let group = -(joined.id() as i64);
     must(call(Sys::kill, [group as u64, SIGKILL]), "kill");
     must(joined.wait(), "wait");
+    must(call(Sys::swapoff, [at(&other)]), "swapoff");
     must(fs::remove_file(SYSTEM), SYSTEM);
     must(fs::rename("/kernel", &kernel), "bringing it back");
 
@@ -687,6 +734,23 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     );
     install(next, 1);
     say("nothing stopped where something was in the way");
+}
+
+/// A swap area may have more in it than there is memory for. Nothing else stops
+/// before that one is off.
+fn swap_stays_on(shell: &Shell, before: &Seen) {
+    must(fs::write(STUCK, ""), STUCK);
+    let whys = ["these swap areas are not off", "  area.swap\n"];
+    let told = fails(shell, "swap that stays on", &whys);
+    let is_first = told.contains("Stopping area.swap:") && !told.contains("traced.service");
+    expect(
+        is_first,
+        true,
+        &format!("whether nothing else stops: {told}"),
+    );
+    expect(&Seen::now(), before, "the units after swap that stays on");
+    expect(areas(), vec![AREA[0].to_owned()], "the swap areas");
+    say("nothing stopped where swap stayed on");
 }
 
 /// A start fails, and says each of `whys`.

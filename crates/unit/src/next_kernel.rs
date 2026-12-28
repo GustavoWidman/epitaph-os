@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use crate::mount_table::unescape;
+
 /// What the kernel says stands in the way, from `/sys/kernel/epitaph_handover`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Survey {
@@ -11,6 +13,8 @@ pub struct Survey {
     processes: BTreeMap<u32, Vec<String>>,
     /// Those about connections that all programs closed.
     passing: Vec<String>,
+    /// Those about swap areas, in the order of `/proc/swaps`.
+    swaps: Vec<String>,
     /// Those about the machine, its filesystems and its disks.
     others: Vec<String>,
 }
@@ -18,7 +22,7 @@ pub struct Survey {
 /// What stands in the way, by what can be done about it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Blocked {
-    /// The units whose processes do, with the lines about each.
+    /// The units whose processes or swap areas do, with the lines about each.
     pub units: BTreeMap<String, Vec<String>>,
     /// The lines about connections that all programs closed. Each ends by
     /// itself.
@@ -32,6 +36,8 @@ const MANAGER: u32 = 1;
 /// In the lines of descriptors that lead to a network namespace, or to a socket
 /// in one. Only a kernel under which those cannot go on has such lines.
 const TO_NETWORK: [&str; 2] = [" leads to net:[", " of another network namespace"];
+/// At the end of the line of a swap area on a disk, and of one in a file.
+const SWAP: [&str; 2] = [" has a swap area that is on", " has a swap file that is on"];
 /// In the line of a connection that all programs closed, and in the one for so
 /// many that come and go that the kernel cannot count them.
 const PASSING: [&str; 2] = [
@@ -51,6 +57,7 @@ impl Survey {
                 // The kernel has the first process stand for these.
                 _ if PASSING.iter().any(|it| line.contains(it)) => &mut survey.passing,
                 Some(pid) => survey.processes.entry(pid).or_default(),
+                None if SWAP.iter().any(|it| line.ends_with(it)) => &mut survey.swaps,
                 None => &mut survey.others,
             };
             lines.push(line.to_owned());
@@ -59,8 +66,14 @@ impl Survey {
     }
 
     /// Who of `units` has to stop, where `group` is the text of a process's
-    /// `/proc/<pid>/cgroup`. A process that is gone stands in nobody's way.
-    pub fn blocked(mut self, units: &Units, group: impl Fn(u32) -> Option<String>) -> Blocked {
+    /// `/proc/<pid>/cgroup`, and `swaps` has the [unit](Units::of_swaps) of each
+    /// swap area. A process that is gone stands in nobody's way.
+    pub fn blocked(
+        mut self,
+        units: &Units,
+        swaps: &[Option<String>],
+        group: impl Fn(u32) -> Option<String>,
+    ) -> Blocked {
         let mut blocked = Blocked {
             units: BTreeMap::new(),
             passing: self.passing,
@@ -78,6 +91,16 @@ impl Survey {
                 None => &mut blocked.for_good,
             };
             lines_of.extend(lines);
+        }
+        // While one is switched on or off, nobody knows which line is whose.
+        let is_known = self.swaps.len() == swaps.len();
+        for (at, line) in self.swaps.into_iter().enumerate() {
+            let unit = swaps.get(at).filter(|_| is_known).cloned().flatten();
+            let lines_of = match unit {
+                Some(unit) => blocked.units.entry(unit).or_default(),
+                None => &mut blocked.for_good,
+            };
+            lines_of.push(line);
         }
         blocked
     }
@@ -147,6 +170,12 @@ fn has_processes(unit: &str) -> bool {
     unit.ends_with(".service") || unit.ends_with(".scope")
 }
 
+/// Whether a unit of this name switches a swap area on and off. A stop of one
+/// fails if there is no memory for what is in the area.
+pub fn is_swap(unit: &str) -> bool {
+    unit.ends_with(".swap")
+}
+
 /// What `systemctl show` says of each unit, by its `Id=`.
 #[derive(Debug, Default)]
 pub struct Units(BTreeMap<String, BTreeMap<String, String>>);
@@ -166,7 +195,7 @@ const LEFT: &str = "ActiveExitTimestampMonotonic";
 const CAME: &str = "ActiveEnterTimestampMonotonic";
 
 /// The properties that [`Units`] looks at.
-pub const PROPERTIES: [&str; 16] = [
+pub const PROPERTIES: [&str; 18] = [
     "Id",
     "ActiveState",
     LEFT,
@@ -174,6 +203,8 @@ pub const PROPERTIES: [&str; 16] = [
     "CanStart",
     "CanStop",
     "Transient",
+    "FragmentPath",
+    "What",
     "Type",
     "PrivateNetwork",
     "FileDescriptorStorePreserve",
@@ -247,6 +278,31 @@ impl Units {
     pub fn running(&self) -> impl Iterator<Item = &str> {
         let all = self.0.keys().map(String::as_str);
         all.filter(|unit| has_processes(unit) && !self.is_down(unit))
+    }
+
+    /// The unit of each swap area in `table`, which is `/proc/swaps`, where
+    /// `target` gives the path that another one leads to. The manager makes a unit
+    /// also for an area that somebody else switched on. That one has no file, so
+    /// nothing switches the area on again, and it does not count.
+    pub fn of_swaps(
+        &self,
+        table: &str,
+        target: impl Fn(&str) -> Option<String>,
+    ) -> Vec<Option<String>> {
+        let own = self.0.keys().filter(|unit| {
+            is_swap(unit) && !self.is_down(unit) && !self.says(unit, "FragmentPath").is_empty()
+        });
+        let own: Vec<_> = own
+            .map(|unit| (unit, target(self.says(unit, "What"))))
+            .collect();
+        let areas = table.lines().skip(1);
+        let areas = areas.filter_map(|line| line.split_whitespace().next());
+        let unit_of = |area: &str| {
+            let area = unescape(area);
+            let leads = |(_, what): &&(&String, Option<String>)| what.as_ref() == Some(&area);
+            own.iter().find(leads).map(|(unit, _)| (*unit).clone())
+        };
+        areas.map(unit_of).collect()
     }
 
     /// Those that have a network of their own, or something stored in one.
@@ -388,7 +444,7 @@ files: vda: srv/db lost data, which no fsync has told of yet
     #[test]
     fn a_line_belongs_to_the_unit_of_its_process() {
         let none = Units::default();
-        let blocked = Survey::parse(SURVEY).blocked(&none, group);
+        let blocked = Survey::parse(SURVEY).blocked(&none, &[], group);
         let line = |at: usize| SURVEY.lines().nth(at).unwrap().to_owned();
         let of = |unit: &str| blocked.units[unit].clone();
         assert_eq!(blocked.units.len(), 2);
@@ -396,15 +452,15 @@ files: vda: srv/db lost data, which no fsync has told of yet
         assert_eq!(of("user@1000.service"), [line(3)]);
         assert_eq!(blocked.for_good, [line(6), line(0), line(4)]);
         assert!(!blocked.is_empty());
-        assert!(Survey::parse("\n").blocked(&none, group).is_empty());
+        assert!(Survey::parse("\n").blocked(&none, &[], group).is_empty());
         let closed = "1 systemd: there is a connection one from 10.0.0.1:80 to 10.0.0.2:9, \
                       of no program, keeps to the BPF programs of a control group that is gone";
-        let blocked = Survey::parse(closed).blocked(&none, group);
+        let blocked = Survey::parse(closed).blocked(&none, &[], group);
         assert_eq!(blocked.passing, [closed]);
         assert!(blocked.for_good.is_empty() && !blocked.is_empty());
         // Whoever has ended meanwhile is no reason to stop anything.
         let gone = Survey::parse("70 gone: it uses io_uring\n");
-        assert!(gone.blocked(&none, group).is_empty());
+        assert!(gone.blocked(&none, &[], group).is_empty());
     }
 
     #[test]
@@ -559,7 +615,7 @@ files: vda: srv/db lost data, which no fsync has told of yet
         ];
         let blocked = |lines: &[&str], blocks: &[String]| {
             let survey = Survey::parse(&lines.join("\n"));
-            let blocked = survey.blocked(&units(blocks), group);
+            let blocked = survey.blocked(&units(blocks), &[], group);
             (blocked.units, blocked.for_good)
         };
         let of = |all: &[&str], lines: &[&str]| -> BTreeMap<_, _> {
@@ -578,6 +634,58 @@ files: vda: srv/db lost data, which no fsync has told of yet
         let nobody = [&all[2..3], &all[4..]].concat();
         assert_eq!(blocked(&[net], &nobody), (of(&[], &[]), names(&[net])));
         assert_eq!(blocked(&[own], &all), (of(&[], &[]), names(&[own])));
+    }
+
+    #[test]
+    fn a_swap_area_is_in_the_way_of_its_unit() {
+        const LINES: [&str; 4] = [
+            "disks: vda2 has a swap area that is on",
+            "disks: vda1 has a swap file that is on",
+            "disks: vdb has a swap area that is on",
+            "disks: loop0 is made of a file or of other disks",
+        ];
+        const TABLE: &str = "\
+Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/vda2                               partition\t1024\t\t0\t\t-2
+/srv/a\\040file                          file\t\t1024\t\t0\t\t-3
+/dev/vdb                                partition\t1024\t\t0\t\t-4
+";
+        let own = |id: &str, state: &str, what: &str| {
+            block(id, state, &format!("FragmentPath=/etc/{id}\nWhat={what}"))
+        };
+        let label = "dev-disk-by\\x2dlabel-swap.swap";
+        let units = units(&[
+            own(label, "active", "/dev/disk/by-label/swap"),
+            own("srv-a\\x20file.swap", "active", "/srv/a file"),
+            // It leads to nothing any more, or nobody has started it.
+            own("gone.swap", "active", "/gone"),
+            own("dev-vdb.swap", "inactive", "/dev/vdb"),
+            // The manager has these from the table alone.
+            block("dev-vda2.swap", "active", "FragmentPath=\nWhat=/dev/vda2"),
+            block("dev-dm.swap", "active", "FragmentPath=\nWhat=/dev/vdb"),
+        ]);
+        let target = |path: &str| match path {
+            "/dev/disk/by-label/swap" => Some("/dev/vda2".to_owned()),
+            "/gone" => None,
+            path => Some(path.to_owned()),
+        };
+        let swaps = units.of_swaps(TABLE, target);
+        let named = [Some(label), Some("srv-a\\x20file.swap"), None];
+        assert_eq!(swaps, named.map(|unit| unit.map(str::to_owned)));
+        let blocked = |swaps: &[_]| Survey::parse(&LINES.join("\n")).blocked(&units, swaps, group);
+        let with_all = blocked(&swaps);
+        assert_eq!(with_all.for_good, [LINES[3], LINES[2]]);
+        let of = |unit: &str, line: &str| (unit.to_owned(), names(&[line]));
+        let both = [
+            of(named[0].unwrap(), LINES[0]),
+            of(named[1].unwrap(), LINES[1]),
+        ];
+        assert_eq!(with_all.units, both.into_iter().collect());
+        assert!(units.plan(with_all.units.keys(), OWN).is_ok());
+        // One went between the two looks.
+        let with_less = blocked(&swaps[1..]);
+        assert!(with_less.units.is_empty() && with_less.for_good.len() == 4);
+        assert!(units.of_swaps("", target).is_empty());
     }
 
     #[test]
