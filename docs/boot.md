@@ -400,13 +400,13 @@ These begin anew, and nothing says so:
 # epitaph-next-kernel start    # does it
 ```
 
-`/sys/kernel/epitaph_handover` has a line for all that stands in the way of a start. The tool gives each line to the unit of its process. PID 1 holds the network of a unit with `PrivateNetwork=`, so a line about that is the unit's. What stops along with such a unit by its dependencies is named as well. Before anything stops, `start` refuses for all of these reasons at once, and the look tells the same ones:
+`/sys/kernel/epitaph_handover` has a line for all that stands in the way of a start. The tool gives each line to the unit of its process. A kernel under which a network namespace cannot go on says of PID 1 that it holds those of units with `PrivateNetwork=`, so a line about that is the unit's. What stops along with such a unit by its dependencies is named as well. Before anything stops, `start` refuses for all of these reasons at once, and the look tells the same ones:
 
 - Nobody has confirmed yet that the running kernel works. Wait for the confirmation, or give it.
 - The boot entry starts another system (`epitaph.system=`) than the one whose units run, `/run/current-system`. The boot of the next kernel would be confirmed for units that never ran. Switch to that system first.
 - The entry or a file of it cannot be read.
 - Something in the way belongs to no unit, or to one that a start does not bring back: a session, the manager of a user with all that runs in it, a transient unit, one that may not be stopped or started by hand. End that program or that session.
-- A unit has descriptors in the manager's store that stay there after a stop (`FileDescriptorStorePreserve=yes`), and a network of its own. Stop it and run `systemctl clean --what=fdstore` on it, which throws away what is in there, and start it again afterwards.
+- A network namespace cannot go on under the running kernel, and a unit with one of its own has descriptors in the manager's store that stay there after a stop (`FileDescriptorStorePreserve=yes`). Stop it and run `systemctl clean --what=fdstore` on it, which throws away what is in there, and start it again afterwards.
 - A job is in the middle of its work, for longer than the 10 seconds that `start` waits for it.
 
 A restart of the machine with `systemctl reboot` needs none of this. Only `start` finds out whether the kernel in the file takes the programs, and says what the kernel's log has on it.
