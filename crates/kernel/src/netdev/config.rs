@@ -980,6 +980,9 @@ enum Effect {
     /// An interface went down, or resolves its neighbors in another way:
     /// forget them.
     ForgetNeighbors(u32),
+    /// An interface went down or away: no packet that waits for a program goes
+    /// on by it.
+    DropWaiting(u32),
     /// An interface came up or went down, or has another address or MTU:
     /// those joined with it follow.
     Follow(Arc<Interface>, Option<bool>),
@@ -1075,6 +1078,7 @@ impl Draft {
             let closed = self.steps.iter_mut().find(|step| step.is_of_link(index));
             let closed = closed.expect("a link that goes down changes");
             *closed = Step::Tell(Box::new(Change::Closed(last.clone())));
+            self.effects.push_back(Effect::DropWaiting(index));
         }
         let steps = mem::take(&mut self.steps).into_iter();
         self.steps = steps.filter(|step| !step.is_of_link(index)).collect();
@@ -1928,6 +1932,7 @@ impl Draft {
         };
         self.drop_v6_addresses(index, keep > 0);
         self.effects.push_back(Effect::ForgetNeighbors(index));
+        self.effects.push_back(Effect::DropWaiting(index));
     }
 
     /// Sets link `index`'s MTU as an administrator does, within what its
@@ -2749,6 +2754,7 @@ impl Net {
                 }
                 Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
+                Effect::DropWaiting(index) => self.netfilter.queues.drop_of(index),
                 Effect::Follow(interface, up) => super::links::changed(interface, up),
                 Effect::ReceiveMode(interface) => set_receive_mode(&interface),
             }

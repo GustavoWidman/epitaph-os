@@ -69,7 +69,10 @@ use crate::{
 
 pub mod bridge;
 pub mod frame;
+pub mod queue;
 pub mod record;
+
+pub use queue::{proc_queues, LetGo, Next};
 
 /// Set by the first rule of any namespace that looks at the supplementary
 /// groups of socket owners, and never cleared.
@@ -125,6 +128,8 @@ pub struct Netfilter {
     pub bridge: bridge::Settings,
     /// NFLOG subscriptions indexed by the 16-bit group number.
     pub logs: filter::nflog::Groups<netlink::NetlinkSocket>,
+    /// The packets that wait for what programs say of them.
+    pub queues: filter::queue::Queues<netlink::NetlinkSocket, Next>,
     pub space: Space,
     pub ipsets: filter::ipset::Sets,
     /// The lists of the match `recent`.
@@ -190,12 +195,18 @@ impl Netfilter {
         if hooks.accounts() {
             self.space.settings.set(Setting::Accounting, 1);
         }
+        let loses = old.hooks.loses(hooks);
         self.published.lock().publish(Arc::new(ruleset));
         self.active.store(active, Ordering::Release);
         if active != 0 {
             self.sweep(net);
         }
         gone(old);
+        // As on Linux, nothing waits any longer once a chain is gone, wherever
+        // it waited. Nobody is on the way to a queue from there any more.
+        if loses {
+            self.queues.drop_all();
+        }
     }
 
     /// Starts the timer that takes away what timed out.
@@ -220,6 +231,7 @@ impl Netfilter {
             self.published.lock().publish(Arc::new(Ruleset::new()));
             gone(last);
         }
+        self.queues.close(None);
         self.ipsets.clear();
         self.space.listen(0);
         self.space.forget(now(), |_| true);
@@ -402,6 +414,7 @@ pub fn set_setting(net: &Net, setting: Setting, value: i32) -> Result<(), Errno>
 
 /// Says how the filter's locks work here, once the CPUs are up.
 pub fn init() {
+    queue::init();
     lock::set_host(lock::Host {
         mask: || CurrentArch::cpu().disable_interrupts(),
         restore: |enabled| CurrentArch::cpu().restore_interrupts(enabled),
@@ -686,6 +699,15 @@ pub enum Passage {
     /// On, by another route than it had.
     Elsewhere,
     Stopped,
+    /// A program decides about it, or was to: whoever sent it has done so.
+    Taken,
+}
+
+impl Passage {
+    #[inline]
+    pub fn goes_on(self) -> bool {
+        matches!(self, Passage::On | Passage::Elsewhere)
+    }
 }
 
 impl Queue<'_> {
@@ -716,17 +738,23 @@ impl Queue<'_> {
         rules.is_some_and(|rules| rules.hooks.tracks())
     }
 
-    /// Takes `datagram` through a hook, and answers its sender if a rule
-    /// rejects it.
+    /// Takes `datagram` through a hook, from its start or from where a program
+    /// `let_go` of it, and answers its sender if a rule rejects it. When it has
+    /// to wait, `next` says what comes behind the hook.
     pub fn pass(
         &mut self,
         config: &Config,
         crossing: Crossing,
         datagram: &mut Datagram,
         meta: &mut Meta,
+        let_go: Option<LetGo>,
+        next: &dyn Fn() -> Next,
     ) -> Passage {
         let Some(rules) = self.take_rules() else {
-            return Passage::On;
+            return match let_go {
+                None => Passage::On,
+                Some(_) => Passage::Stopped,
+            };
         };
         let mut bytes = [0; 14 + TAG];
         let ethernet = crossing.ethernet.map(|header| {
@@ -762,12 +790,22 @@ impl Queue<'_> {
             nfproto: 0,
             reject: None,
         };
-        let outcome = rules.hooks.run(&mut context);
+        let mut outcome = match let_go {
+            None => rules.hooks.run(&mut context),
+            Some(let_go) => let_go.go_on(&rules.hooks, &mut context),
+        };
+        if let Outcome::Queue(_) = outcome {
+            let settled = self.settle(&rules.hooks, &mut context, outcome, next);
+            let Some(settled) = settled else {
+                self.rules = Some(rules);
+                return Passage::Taken;
+            };
+            outcome = settled;
+        }
         self.rules = Some(rules);
         match outcome {
             Outcome::Accept => Passage::On,
             Outcome::Reroute => Passage::Elsewhere,
-            // Nobody can listen.
             Outcome::Drop | Outcome::Queue(_) => Passage::Stopped,
             Outcome::Reject(reject) => {
                 let index = crossing.iif.map_or(0, Link::index);

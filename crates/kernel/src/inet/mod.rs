@@ -51,7 +51,10 @@ use core::{
 };
 
 pub use ::filter::context::Meta;
-use ::filter::context::{Hook, Origin, Socket as Seen, Whole};
+use ::filter::{
+    context::{Hook, Origin, Socket as Seen, Whole},
+    queue::{Decision, Waiting},
+};
 use abi::Errno;
 use bpf::socket::Kind as Event;
 use net::{
@@ -72,7 +75,7 @@ use net::{
 use spin::Once;
 use vfs::{FileOps, OpenFile, OwnedInode};
 
-use netfilter::{Crossing, Passage};
+use netfilter::{queue::comes_to, Crossing, LetGo, Next, Passage};
 
 use self::{
     buffers::{RECEIVE_BUFFER, SEND_BUFFER},
@@ -1282,6 +1285,8 @@ enum Entry {
     Send(Packet, Sender),
     /// The packets of a connection whose turn it is are delivered.
     Pass(tcp::Turn),
+    /// A packet goes on that waited for what a program says of it.
+    GoOn(Box<Waiting<Next>>, Decision),
 }
 
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
@@ -1361,6 +1366,13 @@ impl<'a> Queue<'a> {
                 Some(Entry::Send(packet, sender)) => (packet, sender),
                 Some(Entry::Pass(turn)) => {
                     turn.pass(&mut self);
+                    continue;
+                }
+                Some(Entry::GoOn(waiting, decision)) => {
+                    let config = config.get_or_insert_with(|| self.net.config());
+                    irq::with_room(|| {
+                        netfilter::queue::go_on(config, *waiting, decision, &mut self);
+                    });
                     continue;
                 }
                 None => break,
@@ -1612,48 +1624,61 @@ fn path_out(config: &Config, flow: &Flow, sender: &Sender, out: &Queue) -> Optio
     Some(path)
 }
 
-/// [`output`] through the hooks, for a packet that has a route. One that
-/// rules change may take another.
+/// [`output`] through the hooks, for a packet that has a route.
 fn output_filtered(
     config: &Config,
     packet: Packet,
     sender: Sender,
-    mut path: config::Path,
+    path: config::Path,
     meta: &mut Meta,
     out: &mut Queue,
 ) -> bool {
-    let Ok(mut datagram) = ip::parse(packet) else {
-        return true;
-    };
+    match ip::parse(packet) {
+        Ok(datagram) => send_filtered(config, datagram, sender, path, meta, None, out),
+        Err(_) => true,
+    }
+}
+
+/// Takes a packet of this machine through the hooks, or through what is left
+/// of them once a program `let_go` of it, and out. One that rules change may
+/// take another route.
+fn send_filtered(
+    config: &Config,
+    mut datagram: Datagram,
+    sender: Sender,
+    mut path: config::Path,
+    meta: &mut Meta,
+    mut let_go: Option<LetGo>,
+    out: &mut Queue,
+) -> bool {
     let v6 = datagram.dst.is_ipv6();
-    let mut crossing = Crossing {
-        hook: Hook::Output,
-        iif: None,
-        oif: config.link(path.oif),
-        ethernet: None,
-        origin: sender.origin,
-        groups: sender.groups.as_deref().unwrap_or_default(),
-        sender: sender.socket,
-    };
-    if out.is_filtered(Hook::Output, v6) {
-        match out.pass(config, crossing, &mut datagram, meta) {
-            Passage::On => {}
+    for hook in [Hook::Output, Hook::Postrouting] {
+        if !comes_to(hook, &let_go) || let_go.is_none() && !out.is_filtered(hook, v6) {
+            continue;
+        }
+        let crossing = Crossing {
+            hook,
+            iif: None,
+            oif: config.link(path.oif),
+            ethernet: None,
+            origin: sender.origin,
+            groups: sender.groups.as_deref().unwrap_or_default(),
+            sender: sender.socket,
+        };
+        let next = || Next::Send(Box::new((sender.clone(), path)));
+        let let_go = let_go.take();
+        match out.pass(config, crossing, &mut datagram, meta, let_go, &next) {
             Passage::Stopped => return false,
-            Passage::Elsewhere => {
+            Passage::Taken => return true,
+            Passage::Elsewhere if hook == Hook::Output => {
                 let flow = out.flow_again(&datagram, meta, &sender);
                 let Some(other) = path_out(config, &flow, &sender, out) else {
                     out.net.inet.stats.count(v6, Stat::OutNoRoutes);
                     return false;
                 };
                 path = other;
-                crossing.oif = config.link(path.oif);
             }
-        }
-    }
-    if out.is_filtered(Hook::Postrouting, v6) {
-        crossing.hook = Hook::Postrouting;
-        if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
-            return false;
+            Passage::On | Passage::Elsewhere => {}
         }
     }
     if !sender.lets_out(&datagram.packet, path.oif) {
@@ -1988,11 +2013,7 @@ fn input(
 ) {
     // It arrived. A socket or a reassembly may keep it for any time.
     packet.charge = None;
-    let Entrance {
-        link, host, kind, ..
-    } = entrance;
-    let index = link.index();
-    let dropped = || link.interface.count(Count::ReceiveDropped);
+    let dropped = || entrance.link.interface.count(Count::ReceiveDropped);
     let stats = &out.net.inet.stats;
     let first = packet.front().first().copied().unwrap_or_default();
     let v6 = first >> 4 == 6;
@@ -2025,18 +2046,64 @@ fn input(
         Stat::InCEPkts,
     ];
     stats.count(v6, ecn[usize::from(datagram.tos & 3)]);
-    let mut kind = kind;
     // The bridge's prerouting hook has already run the IP chains.
     if meta.bridge_input == 0 && out.is_filtered(Hook::Prerouting, v6) {
         let dst = datagram.dst;
-        match arrive(config, datagram, &entrance, meta, out) {
-            Some(passed) => datagram = passed,
+        return arrive(config, datagram, dst, entrance, meta, None, out);
+    }
+    find_way(config, datagram, entrance, meta, out);
+}
+
+/// Takes a packet, which was to go to `dst`, through the first hook, or through
+/// what is left of that once a program `let_go` of it. One whose connection
+/// matters has to be whole for that, so that a fragment waits for the others.
+fn arrive(
+    config: &Config,
+    mut datagram: Datagram,
+    dst: IpAddr,
+    mut entrance: Entrance,
+    meta: &mut Meta,
+    let_go: Option<LetGo>,
+    out: &mut Queue,
+) {
+    if let_go.is_none() && datagram.fragment && out.is_tracked() {
+        match reassemble(datagram, entrance.link, out) {
+            Some(whole) => datagram = whole,
             None => return,
         }
-        if datagram.dst != dst {
-            kind = None;
-        }
     }
+    let crossing = Crossing::arriving(Hook::Prerouting, entrance.link, entrance.ethernet);
+    let next = || Next::Arrive {
+        host: entrance.host,
+        kind: entrance.kind,
+        dst,
+    };
+    let passage = out.pass(config, crossing, &mut datagram, meta, let_go, &next);
+    if !passage.goes_on() {
+        return;
+    }
+    if datagram.dst != dst {
+        entrance.kind = None;
+    }
+    find_way(config, datagram, entrance, meta, out);
+}
+
+/// Finds out where a packet goes that arrived.
+#[inline]
+fn find_way(
+    config: &Config,
+    mut datagram: Datagram,
+    entrance: Entrance,
+    meta: &mut Meta,
+    out: &mut Queue,
+) {
+    let Entrance {
+        link, host, kind, ..
+    } = entrance;
+    let index = link.index();
+    let dropped = || link.interface.count(Count::ReceiveDropped);
+    let stats = &out.net.inet.stats;
+    let v6 = datagram.dst.is_ipv6();
     if index != LOOPBACK && forward::is_martian(config, link, &datagram) {
         return dropped();
     }
@@ -2100,42 +2167,42 @@ fn input(
             None => return,
         }
     }
-    if out.is_filtered(Hook::Input, v6) {
+    let group = kind == RouteKind::Broadcast;
+    take_in(config, datagram, &entrance, group, meta, None, out);
+}
+
+/// Hands a packet for this machine, or for a `group` that it is in, to its
+/// sockets once it is through the last hook, or through what is left of that
+/// after a program `let_go` of it.
+#[inline]
+fn take_in(
+    config: &Config,
+    mut datagram: Datagram,
+    entrance: &Entrance,
+    group: bool,
+    meta: &mut Meta,
+    let_go: Option<LetGo>,
+    out: &mut Queue,
+) {
+    let link = entrance.link;
+    if let_go.is_some() || out.is_filtered(Hook::Input, datagram.dst.is_ipv6()) {
         let crossing = Crossing::arriving(Hook::Input, link, entrance.ethernet);
-        if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
+        let next = || Next::TakeIn { group };
+        let passage = out.pass(config, crossing, &mut datagram, meta, let_go, &next);
+        if !passage.goes_on() {
             return;
         }
     }
     // What this machine tells its own address on a link is of that link. The
     // filters of the sockets go on seeing `lo`.
-    let came_by = index;
-    let index = match index {
+    let came_by = link.index();
+    let index = match came_by {
         LOOPBACK if scope_of(datagram.dst) == scope::LINK => config
             .link_with(datagram.dst, meta.device)
             .unwrap_or(LOOPBACK),
         index => index,
     };
-    let group = kind == RouteKind::Broadcast;
     dispatch(&datagram, index, came_by, group, meta, out);
-}
-
-/// Takes a packet through the first hook. One whose connection matters has to
-/// be whole for that, so that a fragment waits for the others.
-fn arrive(
-    config: &Config,
-    mut datagram: Datagram,
-    entrance: &Entrance,
-    meta: &mut Meta,
-    out: &mut Queue,
-) -> Option<Datagram> {
-    if datagram.fragment && out.is_tracked() {
-        datagram = reassemble(datagram, entrance.link, out)?;
-    }
-    let crossing = Crossing::arriving(Hook::Prerouting, entrance.link, entrance.ethernet);
-    match out.pass(config, crossing, &mut datagram, meta) {
-        Passage::Stopped => None,
-        Passage::On | Passage::Elsewhere => Some(datagram),
-    }
 }
 
 /// The datagram that a fragment which came over `link` is the last missing

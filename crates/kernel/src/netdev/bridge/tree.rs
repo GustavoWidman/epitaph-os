@@ -320,7 +320,7 @@ impl Bridge {
             let payload = message.emit();
             let header = Header::new(GROUP_ADDRESS, layout.members[to].mac, payload.len() as u16);
             let packet = Packet::from_wire(Bytes::from_vec(payload));
-            self.send(&layout, None, to, Frame::new(header, packet));
+            self.send(&layout, None, to, Frame::new(header, packet), None);
             rest();
         }
     }

@@ -1,7 +1,11 @@
 //! The IP hooks inside the bridge hooks. A packet keeps its original
 //! Ethernet header and does not lose a hop merely by crossing a bridge.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::boxed::Box;
+use core::{
+    net::IpAddr,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use filter::context::{Hook, Meta, Origin};
 use net::{
     ip,
@@ -9,7 +13,10 @@ use net::{
     wire::ethernet::{ethertype, Header},
 };
 
-use super::{Crossing, Passage, Queue};
+use super::{
+    frame::{Again, Held},
+    Crossing, LetGo, Next, Passage, Queue,
+};
 use crate::netdev::{bridge::Layout, neighbor, Config, Frame, Link};
 
 /// Send bridged IPv4 through IP hooks.
@@ -100,41 +107,85 @@ fn logical<'a>(config: &'a Config, own: &Link, header: &Header) -> Option<&'a Li
     above.vlan(tag.protocol, tag.vid())?.link_in(config)
 }
 
-/// Runs the corresponding IP hook with the bridge as the logical device.
+/// What there is of a packet besides itself while a bridge has it out of its
+/// frame, for a hook of IP.
+#[derive(Clone, Copy)]
+pub struct Inner {
+    /// The header of the PPPoE session that it is in.
+    session: [u8; PPP_HEADER],
+    /// Where it was to go before.
+    dst: IpAddr,
+}
+
+/// A packet out of its frame, and how it goes on if it waited.
+type Taken = (ip::Datagram, Inner, Option<LetGo>);
+
+/// Runs the corresponding IP hook with the bridge as the logical device, or
+/// what is left of it for a packet that waited there and goes on `again`.
 pub(super) fn pass(
     config: &Config,
     own: &Link,
-    input: Option<&Link>,
-    output: Option<&Link>,
+    (input, output): (Option<&Link>, Option<&Link>),
     frame: &mut Frame,
     hook: Hook,
-) -> bool {
+    held: &Held,
+    again: Option<Again>,
+) -> Passage {
     let net = &own.interface.net;
     let mut out = Queue::new(net);
+    let taken = match again {
+        None => take_out(config, own, (input, output), frame, hook, &mut out),
+        Some(Again { held, let_go }) => {
+            let datagram = ip::parse_unsummed(take(&mut frame.packet)).ok();
+            let taken = datagram.zip(held.inner);
+            let taken = taken.map(|(datagram, inner)| (datagram, inner, Some(let_go)));
+            taken.ok_or(Passage::Stopped)
+        }
+    };
+    let passage = match taken {
+        Ok(taken) => cross(config, own, frame, hook, taken, held, &mut out),
+        Err(passage) => passage,
+    };
+    out.flush();
+    passage
+}
+
+fn take(packet: &mut net::Packet) -> net::Packet {
+    core::mem::replace(packet, net::Packet::from_pieces(net::Payload::new()))
+}
+
+/// Takes the packet out of a frame that comes to a hook of IP, or says at once
+/// what becomes of it.
+fn take_out(
+    config: &Config,
+    own: &Link,
+    (input, output): (Option<&Link>, Option<&Link>),
+    frame: &mut Frame,
+    hook: Hook,
+    out: &mut Queue,
+) -> Result<Taken, Passage> {
+    let net = &own.interface.net;
     let Some(proto) = protocol(frame) else {
-        return false;
+        return Err(Passage::Stopped);
     };
     let filtered = out.is_filtered(hook, proto == ethertype::IPV6);
     if hook != Hook::Prerouting && !filtered {
         if let Some(meta) = &mut frame.filter {
             meta.physical_out = output.map_or(0, Link::index);
         }
-        return true;
+        return Err(Passage::On);
     }
-    let mut packet = core::mem::replace(
-        &mut frame.packet,
-        net::Packet::from_pieces(net::Payload::new()),
-    );
-    let mut ppp = [0; PPP_HEADER];
+    let mut packet = take(&mut frame.packet);
+    let mut session = [0; PPP_HEADER];
     if frame.header.ethertype == SESSION {
-        ppp.copy_from_slice(&packet.front()[..PPP_HEADER]);
+        session.copy_from_slice(&packet.front()[..PPP_HEADER]);
         packet.advance(PPP_HEADER);
     }
     let Ok(mut datagram) = ip::parse(packet) else {
-        return false;
+        return Err(Passage::Stopped);
     };
     if datagram.dst.is_ipv6() != (proto == ethertype::IPV6) {
-        return false;
+        return Err(Passage::Stopped);
     }
     let meta = frame.filter.get_or_insert_default();
     if hook == Hook::Prerouting {
@@ -150,8 +201,8 @@ pub(super) fn pass(
         meta.physical_in = input.map_or(0, Link::index);
         meta.physical_out = 0;
         if datagram.fragment && out.is_tracked() {
-            let Some(whole) = super::super::reassemble(datagram, own, &mut out) else {
-                return false;
+            let Some(whole) = super::super::reassemble(datagram, own, out) else {
+                return Err(Passage::Stopped);
             };
             datagram = whole;
             meta.longest = datagram.longest;
@@ -162,10 +213,25 @@ pub(super) fn pass(
     if !filtered {
         frame.packet = datagram.packet;
         if frame.header.ethertype == SESSION {
-            frame.packet.prepend(&ppp);
+            frame.packet.prepend(&session);
         }
-        return true;
+        return Err(Passage::On);
     }
+    let dst = datagram.dst;
+    Ok((datagram, Inner { session, dst }, None))
+}
+
+/// Takes a packet through a hook of IP and puts it in its frame again.
+fn cross(
+    config: &Config,
+    own: &Link,
+    frame: &mut Frame,
+    hook: Hook,
+    (mut datagram, inner, let_go): Taken,
+    held: &Held,
+    out: &mut Queue,
+) -> Passage {
+    let meta = frame.filter.get_or_insert_default();
     let logical = config.link(meta.bridge_input).unwrap_or(own);
     let crossing = Crossing {
         hook,
@@ -176,15 +242,23 @@ pub(super) fn pass(
         groups: &[],
         sender: None,
     };
-    let dst = datagram.dst;
-    let verdict = out.pass(config, crossing, &mut datagram, meta);
-    out.flush();
-    if verdict == Passage::Stopped {
-        return false;
+    let next = || {
+        Next::Bridge(Box::new(Held {
+            inner: Some(inner),
+            ..held.clone()
+        }))
+    };
+    let passage = out.pass(config, crossing, &mut datagram, meta, let_go, &next);
+    if !passage.goes_on() {
+        return passage;
     }
+    let Inner {
+        session: mut ppp,
+        dst,
+    } = inner;
     if frame.header.ethertype == SESSION {
         let Ok(length) = u16::try_from(datagram.packet.len() + 2) else {
-            return false;
+            return Passage::Stopped;
         };
         ppp[4..6].copy_from_slice(&length.to_be_bytes());
     }
@@ -200,13 +274,13 @@ pub(super) fn pass(
             &ppp,
         )
     {
-        return false;
+        return Passage::Stopped;
     }
     if frame.header.ethertype == SESSION {
         datagram.packet.prepend(&ppp);
     }
     frame.packet = datagram.packet;
-    true
+    Passage::On
 }
 
 /// A destination on the same bridge needs only another destination MAC.
@@ -237,7 +311,7 @@ fn translated(
     if header.ethertype == SESSION {
         packet.prepend(ppp);
     }
-    let mut waiting = alloc::boxed::Box::new(meta.clone());
+    let mut waiting = Box::new(meta.clone());
     waiting.resume_bridge = true;
     let pending = Frame {
         header: *header,
