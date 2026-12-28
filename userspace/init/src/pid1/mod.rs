@@ -327,6 +327,8 @@ pub fn resume_pam(arguments: &[String]) -> ! {
 /// Runs the system until it is switched off.
 pub fn run() -> ! {
     std::panic::set_hook(Box::new(|info| {
+        // Nobody hears of Ctrl-Alt-Del any more, so it is the kernel's.
+        let _ = sys::hear_ctrl_alt_del(false);
         // The kernel panics when this process ends, so it stays.
         let text = format!("<0>the service manager failed: {info}\n");
         let _ = fs::write("/dev/kmsg", &text);
@@ -637,6 +639,12 @@ impl Init {
             libc::SIGRTMIN() + 6,
         ];
         self.add(Source::Signals(sys::signal_descriptor(&signals)?))?;
+        if let Err(error) = sys::hear_ctrl_alt_del(true) {
+            // In a container the keyboard is another's.
+            if !matches!(error.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) {
+                self.say(None, 4, format!("cannot hear of Ctrl-Alt-Del: {error}"));
+            }
+        }
         self.add(Source::Complaints(complaints))?;
         let notify = sockets::unix(NOTIFY, libc::SOCK_DGRAM)?;
         fs::set_permissions(NOTIFY, PermissionsExt::from_mode(0o777))?;
@@ -1314,8 +1322,8 @@ impl Init {
                 self.reload();
                 return;
             }
-            // What containers and Ctrl-Alt-Del ask for, as systemd has it.
-            libc::SIGINT => ("reboot.target", JobMode::ReplaceIrreversibly),
+            // From the kernel for the keys, and from who runs a container.
+            libc::SIGINT => ("ctrl-alt-del.target", JobMode::ReplaceIrreversibly),
             libc::SIGTERM => return,
             signal if signal == libc::SIGPWR => ("sigpwr.target", JobMode::Replace),
             signal if signal == libc::SIGRTMIN() + 3 => {

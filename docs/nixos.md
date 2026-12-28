@@ -147,6 +147,10 @@ A service that needs a device node can require and order itself after the corres
 systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
 ```
 
+### Ctrl-Alt-Del
+
+PID 1 has the kernel send it `SIGINT` for the keys and starts `ctrl-alt-del.target`, which NixOS makes a link to the unit of `systemd.ctrlAltDelUnit`, `reboot.target` by default. So the units stop and the filesystems are unmounted before the machine restarts. Once the units have stopped, or if PID 1 fails, the kernel restarts the machine for the keys at once.
+
 ### A new kernel without the firmware
 
 While a kernel is loaded with `kexec_file_load`, `systemctl reboot` and `reboot` stop the units as always and then start that kernel instead of the firmware. `systemctl kexec` does the same. If no kernel is loaded, it first loads the one that systemd-boot would start by itself, with the initramfs and the command line of its entry. `systemctl reboot --force` always goes through the firmware. A unit's `SuccessAction=`, `FailureAction=` and similar take `kexec` and `kexec-force`, and PID 1 takes `SIGRTMIN+6` for `kexec.target`. If the kernel is gone by the time the units have stopped, the machine restarts through the firmware. [boot.md](boot.md#starting-another-kernel) says what kernels can be loaded and what happens to the machine.
