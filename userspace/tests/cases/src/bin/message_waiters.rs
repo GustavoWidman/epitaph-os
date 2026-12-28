@@ -2,11 +2,11 @@
 //! that wants it, and nobody else wakes, unless it is too long for them.
 
 use cases::identity::{expect, must};
-use cases::ipc::{catch, expect_success, interrupt, until_asleep, Waiting};
+use cases::ipc::{catch, expect_success, interrupt, until, until_asleep, Waiting};
 use cases::ipc::{IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT};
 use cases::raw::{call, Sys, E2BIG, EIDRM, EINTR};
 use cases::supervise::put_down;
-use cases::sys;
+use cases::{sys, trace};
 
 const WAITERS: usize = 8;
 const ROUNDS: usize = 300;
@@ -213,6 +213,28 @@ fn signals() {
     expect(queue.status()[BYTES], 0, "the bytes that are left");
 }
 
+/// One that is stopped waits on once it goes on.
+fn stopped() {
+    const SIGCONT: u64 = 18;
+    const SIGSTOP: u64 = 19;
+    let stop = |pid: sys::Pid| {
+        must(call(Sys::kill, [pid as u64, SIGSTOP]), "kill");
+        until("a stop", || trace::state_of(pid) == 'T');
+        must(call(Sys::kill, [pid as u64, SIGCONT]), "kill");
+        until("the wait again", || trace::state_of(pid) != 'T');
+        pid
+    };
+    let queue = Queue::small();
+    let receiver = stop(queue.receiver(1, LONG, Ok((1, LONG))));
+    must(queue.send(1, LONG), "msgsnd");
+    expect_success(receiver, "a receiver that was stopped");
+    must(queue.send(2, LONG), "msgsnd");
+    must(queue.send(2, LONG), "msgsnd");
+    let sender = stop(queue.sender(3, LONG, Ok(0)));
+    must(queue.receive(2, LONG), "msgrcv");
+    expect_success(sender, "a sender that was stopped");
+}
+
 fn main() {
     receivers();
     in_order();
@@ -220,4 +242,5 @@ fn main() {
     senders();
     removed();
     signals();
+    stopped();
 }

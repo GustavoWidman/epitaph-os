@@ -270,7 +270,7 @@ impl Queues {
                     let sent = self.with(id, WRITE, &mut allowed, |state| Ok(send(state)));
                     sent.transpose()
                 };
-                let sent = signal::wait(&me.woken, None, Restart::Never, look);
+                let sent = signal::wait(&me.woken, None, Restart::NoHandler, look);
                 let mut state = allowed.queue.state.lock();
                 state.senders.retain(|sender| !Arc::ptr_eq(sender, &me));
                 drop(state);
@@ -325,7 +325,7 @@ impl Queues {
             wake(senders);
             return Ok(message);
         }
-        receiver.message.wait(None, || {
+        receiver.message.wait(Restart::NoHandler, || {
             let cancelled = allowed
                 .queue
                 .with(|state| Ok(state.queue.cancel(&receiver)));
