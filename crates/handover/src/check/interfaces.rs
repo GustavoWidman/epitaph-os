@@ -2,7 +2,7 @@
 
 use super::{each, find, list_of, nets::each_net, rising, sort_by_key, Checked};
 use crate::{
-    parts::{of_net, Interface, InterfaceSettings, Interfaces},
+    parts::{of_net, Interface, InterfaceMarks, InterfaceSettings, Interfaces},
     section::Section,
     Error, Record, Why,
 };
@@ -40,6 +40,12 @@ fn check_one(record: &Record, interface: &Interface) -> Checked {
     let is_no_card = number == LOOPBACK || of_program.is_some();
     if interface.card.is_none() != is_no_card {
         return Err("neither lo nor a card nor one of a program");
+    }
+    let marks = interface.marks;
+    if marks.contains(InterfaceMarks::AWAITS_QUEUES)
+        && (is_no_card || marks.contains(InterfaceMarks::UP))
+    {
+        return Err("no queues, though it is up or no card");
     }
     check_name(&interface.name.0)?;
     // There are few cards.

@@ -7,9 +7,10 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use handover::{
     parts::{
-        of_net, InterfaceAddress, InterfaceMarks, Neighbor, NeighborIs, Nexthop as LeftNexthop,
-        NexthopMember, NexthopWay, Route as LeftRoute, RouteHop, RoutePrefix, RouteRule, RouteWay,
-        Routing, RuleAction, RuleMarks, TemporaryAddress, TimedRoute,
+        of_net, Interface as Left, InterfaceAddress, InterfaceMarks, Neighbor, NeighborIs,
+        Nexthop as LeftNexthop, NexthopMember, NexthopWay, Route as LeftRoute, RouteHop,
+        RoutePrefix, RouteRule, RouteWay, Routing, RuleAction, RuleMarks, TemporaryAddress,
+        TimedRoute,
     },
     Bytes, Record,
 };
@@ -202,7 +203,7 @@ pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), Errno> {
         for left in of_net(&record.interfaces, number) {
             // One that was down may be gone, which somebody else tells of.
             if draft.config().link(left.number).is_some() {
-                draft.raise_again(left.number, left.marks.contains(InterfaceMarks::UP))?;
+                draft.raise_again(left)?;
             }
         }
         Ok::<_, Errno>(())
@@ -294,15 +295,21 @@ impl Draft {
         Ok(())
     }
 
-    /// Has link `index` be up or not, with the addresses and routes that are
-    /// there: it gets no others for that.
-    fn raise_again(&mut self, index: u32, is_up: bool) -> Result<(), Errno> {
+    /// Has the link of `left` be up or not, with the addresses and routes that
+    /// are there: it gets no others for that. A card that was up once has its
+    /// queues while it is down.
+    fn raise_again(&mut self, left: &Left) -> Result<(), Errno> {
+        let index = left.number;
+        let is_up = left.marks.contains(InterfaceMarks::UP);
         let link = self.link_mut(index)?;
         link.flags = match is_up {
             true => link.flags | flags::UP,
             false => link.flags & !flags::UP,
         };
         let interface = link.interface.clone();
+        if !left.marks.contains(InterfaceMarks::AWAITS_QUEUES) {
+            interface.attach_queues(link.queue_len)?;
+        }
         let asks_routers = is_up && index != LOOPBACK && !link.conf6.disabled();
         // Which tells the card what to receive as well.
         self.tell(Change::Link(index));

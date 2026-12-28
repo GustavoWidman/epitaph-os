@@ -4,6 +4,7 @@
 
 use alloc::{
     boxed::Box,
+    format,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
@@ -37,6 +38,7 @@ use net::{
     },
     Bytes, Packet, Payload,
 };
+use queue::Kind as QueueKind;
 use spin::Once;
 
 use super::{
@@ -47,6 +49,7 @@ use super::{
 };
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
+    device,
     inet::{
         self,
         tcp::{Count, Data, SendFlags, TcpSocket},
@@ -62,9 +65,10 @@ use crate::{
     netdev::{
         self,
         above::bridge_of,
-        backlog, bridge, config,
+        backlog, bridge,
+        config::{self, start},
         doorbell::{self, Bell},
-        ethernet as link, flags, links, macvlan, neighbor,
+        ethernet as link, flags, links, macvlan, neighbor, netlink,
         qdisc::{self, Outgoing, Pending},
         quiet::{self, Quiet},
         transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, Stats,
@@ -127,6 +131,7 @@ pub(super) const TESTS: &[Test] = &[
     ("acknowledgments_that_wait", acknowledgments_that_wait),
     ("reset_leaves_last", reset_leaves_last),
     ("connection_keeps_its_queue", connection_keeps_its_queue),
+    ("card_comes_up_with_queues", card_comes_up_with_queues),
     ("full_pair_stays_full", full_pair_stays_full),
     ("quiet_lets_nothing_pass", quiet_lets_nothing_pass),
     ("quiet_waits_for_work", quiet_waits_for_work),
@@ -2486,6 +2491,8 @@ impl transmit::Ring for Lane {
 struct Lanes {
     lanes: [IrqSpinLock<transmit::Transmit<Lane>>; 2],
     bell: Once<Bell>,
+    /// The device of the machine that it is, for a card with disciplines.
+    on: Option<Arc<device::Device>>,
 }
 
 impl transmit::Card for Lanes {
@@ -2526,10 +2533,24 @@ impl Device for Lanes {
     }
 
     fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+
+    fn hardware(&self) -> Option<&Arc<device::Device>> {
+        self.on.as_ref()
+    }
+
+    fn discipline(&self, index: usize, visit: &mut dyn FnMut(&mut qdisc::Discipline)) {
+        if let Some(lane) = self.lanes.get(index) {
+            visit(&mut lane.lock().discipline);
+        }
+    }
 }
 
 impl Lanes {
     fn new() -> Arc<Lanes> {
+        Self::on(None)
+    }
+
+    fn on(on: Option<Arc<device::Device>>) -> Arc<Lanes> {
         let lane = || Lane {
             sent: Vec::new(),
             bytes: 0,
@@ -2539,6 +2560,7 @@ impl Lanes {
         let lanes = Arc::new(Lanes {
             lanes: [(); 2].map(|()| IrqSpinLock::new(transmit::Transmit::new(lane()))),
             bell: Once::new(),
+            on,
         });
         if let Some(bell) = Bell::of(lanes.clone()) {
             lanes.bell.call_once(|| bell);
@@ -2603,4 +2625,84 @@ fn connection_keeps_its_queue() -> TestResult {
         let sent = at.peer.seen(1).0;
         check(sent == 1, "the queue is still that of another CPU")
     })
+}
+
+/// `default_qdisc` says what the queues of a card are as it first comes up,
+/// and not later. Those that somebody chose before that stay.
+fn card_comes_up_with_queues() -> TestResult {
+    let on = device::add(
+        None,
+        "simulated-card",
+        device::What::Platform { modalias: "" },
+    );
+    let card = netdev::add_ethernet(Lanes::on(Some(on.clone())), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let before = *qdisc::DEFAULT.lock();
+    let result = queues_of_a_card(&card);
+    *qdisc::DEFAULT.lock() = before;
+    links::unplug(&card.port);
+    device::remove(&on);
+    result
+}
+
+fn queues_of_a_card(card: &Interface) -> TestResult {
+    let net = &Net::INITIAL;
+    let is_next = |kind| *qdisc::DEFAULT.lock() = kind;
+    let raise = |is_up: bool| {
+        let wanted = if is_up { flags::UP } else { 0 };
+        let changed = net.change(|draft| draft.set_flags(card.index, wanted));
+        changed.map_err(|_: Errno| "the card does not go up or down")
+    };
+    let has = |root: &str, leaf: &str, why| {
+        let config = net.config();
+        let link = config.link(card.index).ok_or("the card is gone")?;
+        let mut is_right = card.qdisc_name(link.is_up()) == root;
+        for index in 0..card.tx_queues() {
+            card.discipline(index, |it| is_right &= it.queue.kind.name() == leaf);
+        }
+        check(is_right, why)
+    };
+    let is_refused = || {
+        let name = card.name;
+        let why = format!("the network interface {name} has other queues than it would get now");
+        start::changes(net).contains(&why)
+    };
+    let name = card.qdisc_name(false);
+    check(name == "noop", "a card has queues before it comes up")?;
+    let is_gone = netlink::set_root(net, card.index, None);
+    check(!is_gone, "queues that are not there go")?;
+
+    is_next(QueueKind::Fq(Default::default()));
+    raise(true)?;
+    has("mq", "fq", "a card comes up without the default queues")?;
+    check(!is_refused(), "the next kernel would give it other queues")?;
+    is_next(QueueKind::Pfifo);
+    check(is_refused(), "nobody says that the queues would change")?;
+    raise(false)?;
+    check(
+        is_refused(),
+        "nobody says that the queues of a card that is down would change",
+    )?;
+    raise(true)?;
+    has("mq", "fq", "a card that comes up again has other queues")?;
+
+    let is_gone = netlink::set_root(net, card.index, None);
+    check(is_gone, "the queues of a card do not go")?;
+    has("mq", "pfifo", "a card that is up has no new queues")?;
+    raise(false)?;
+    let is_gone = netlink::set_root(net, card.index, None);
+    check(is_gone, "the queues of a card that is down do not go")?;
+    has("noop", "pfifo", "a card that is down has new queues")?;
+    is_next(QueueKind::Bfifo);
+    check(!is_refused(), "a card without queues is in the way")?;
+    is_next(QueueKind::Pfifo);
+
+    let is_there = netlink::set_root(net, card.index, Some("mq"));
+    check(is_there, "a card that is down takes no queues")?;
+    is_next(QueueKind::Bfifo);
+    raise(true)?;
+    has(
+        "mq",
+        "pfifo",
+        "a card comes up without the queues it was given",
+    )
 }

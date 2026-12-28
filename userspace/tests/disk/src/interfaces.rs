@@ -60,6 +60,8 @@ fn look() -> Said {
             let link = machine.link(&name);
             let word = |at: usize| u32::from_ne_bytes(link.body[at..at + 4].try_into().unwrap());
             let flags = word(8) & !(IFF_RUNNING | IFF_LOWER_UP);
+            let queues = machine.kinds_of_queues(&name);
+            said.insert(format!("{name}: queues"), format!("{queues:?}"));
             said.insert(format!("{name}: number"), word(4).to_string());
             said.insert(format!("{name}: flags"), format!("{flags:#x}"));
             for (kind, value) in link.attrs(16) {
@@ -187,6 +189,13 @@ fn change(machine: &Machine, number: u32, third: &str, nexthop: Option<u32>) -> 
     }
     let flags = machine.flags(third) & IFF_UP;
     expect(flags == 0, is_lowered, "whether a card is down");
+    // It keeps its queues while it is down, unless somebody takes them away.
+    let has_queues = || !machine.kinds_of_queues(third).is_empty();
+    expect(has_queues(), true, "a card that was up has queues");
+    if number.is_multiple_of(4) {
+        machine.drop_queue(third);
+        expect(has_queues(), false, "queues that were taken away");
+    }
     machine.set("ipv4/conf/all/rp_filter", number % 3);
     // What nobody set of an interface follows this.
     machine.set("ipv4/conf/default/arp_ignore", number % 3);

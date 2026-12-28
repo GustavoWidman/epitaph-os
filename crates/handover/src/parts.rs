@@ -127,7 +127,7 @@ sections! {
     64 Network "network" version 2,
     94 NetNamespace "network namespace" version 1,
     71 Interfaces "interfaces" version 2,
-    65 Interface "interface" version 2,
+    65 Interface "interface" version 3 with the bytes of 2,
     90 TunDevice "tun device" version 2,
     66 InterfaceAddress "interface address" version 2,
     75 Routing "routing" version 2,

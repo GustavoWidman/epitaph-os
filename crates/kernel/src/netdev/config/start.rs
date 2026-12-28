@@ -7,8 +7,8 @@
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use super::{Config, Interface, What};
-use crate::namespace::Net;
+use super::{Config, Interface, Link, What};
+use crate::{namespace::Net, netdev::qdisc};
 
 /// What somebody set up in `net`, a line for each thing.
 pub fn changes(net: &Net) -> Vec<String> {
@@ -22,6 +22,10 @@ pub fn changes(net: &Net) -> Vec<String> {
         let name = interface.name;
         if has_discipline(interface) {
             lines.push(format!("the network interface {name} has a queue of tc"));
+        } else if has_other_queues(link) {
+            lines.push(format!(
+                "the network interface {name} has other queues than it would get now"
+            ));
         }
         if has_limit(interface) {
             lines.push(format!(
@@ -42,6 +46,23 @@ fn has_discipline(interface: &Interface) -> bool {
         interface.discipline(index, |it| is_set |= it.queue.handle != 0);
     }
     is_set
+}
+
+/// Whether the queues of `link`, a card that has some, are others than the next
+/// kernel would give it.
+fn has_other_queues(link: &Link) -> bool {
+    let interface = &link.interface;
+    let mut is_other = false;
+    if interface.is_card() && !interface.awaits_queues(link.is_up()) {
+        let next = qdisc::default_queue(link.queue_len.max(1));
+        for index in 0..interface.tx_queues() {
+            interface.discipline(index, |it| {
+                let next = (next.kind.name(), next.limit);
+                is_other |= (it.queue.kind.name(), it.queue.limit) != next;
+            });
+        }
+    }
+    is_other
 }
 
 /// Whether somebody set how many bytes the queues of `interface` may have on

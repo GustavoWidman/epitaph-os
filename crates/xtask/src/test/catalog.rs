@@ -763,7 +763,7 @@ impl Image {
             // usb-net has no cable switch. Its QMP test removes the adapter.
             (Self::UsbNet, "link") => false,
             // Only the card of the net boot has others beside it.
-            (Self::E1000e | Self::Igb | Self::UsbNet, "vectors") => false,
+            (Self::E1000e | Self::Igb | Self::UsbNet, "vectors" | "default_qdisc") => false,
             _ => true,
         }
     }
@@ -2149,6 +2149,7 @@ mod network_tests {
         for image in ["net", "e1000e", "igb", "usbnet"] {
             assert!(runs(&format!("{image}::dhcp")), "{image}");
             assert_eq!(runs(&format!("{image}::vectors")), image == "net");
+            assert_eq!(runs(&format!("{image}::default_qdisc")), image == "net");
             assert_eq!(runs(&format!("{image}::link")), image != "usbnet");
         }
     }

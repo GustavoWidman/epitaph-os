@@ -228,7 +228,7 @@ fn describe(
         out.u32(ifla::TSO_MAX_SEGS, MOST_SEGMENTS);
         out.u32(ifla::NUM_RX_QUEUES, interface.tx_queues() as u32);
         out.u8(ifla::CARRIER, interface.carrier().into());
-        out.string(ifla::QDISC, interface.qdisc_name().as_bytes());
+        out.string(ifla::QDISC, interface.qdisc_name(link.is_up()).as_bytes());
         if link.master != 0 {
             out.u32(ifla::MASTER, link.master);
         }
