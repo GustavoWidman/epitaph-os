@@ -173,6 +173,11 @@ pub fn fstab(
         // The system does not run without these.
         let waits = unit_kind == Kind::Mount && !matches!(path.as_str(), "/" | "/usr");
         let automount = waits && options.split(',').any(automounts);
+        // `mount.nfs` would go on trying in a process that nobody waits for.
+        let last = options.split(',').rfind(|it| matches!(*it, "bg" | "fg"));
+        let tries = matches!(kind.as_str(), "nfs" | "nfs4") && last == Some("bg") && !automount;
+        let patient = format!("x-systemd.mount-timeout=infinity,retry=10000,nofail,{options},fg");
+        let options = if tries { &patient } else { options };
         let entry = Entry {
             name: &name,
             what: &what,

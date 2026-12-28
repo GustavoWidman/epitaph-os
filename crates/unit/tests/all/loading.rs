@@ -1000,6 +1000,38 @@ fn fstab_has_filesystems_grown() {
 }
 
 #[test]
+fn an_nfs_mount_in_the_background_holds_nothing_up() {
+    let text = "host:/a /a nfs bg,retry=5\n\
+                host:/b /b nfs4 bg,fg\n\
+                host:/c /c nfs bg,x-systemd.automount\n";
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
+    assert!(problems.is_empty(), "{problems:?}");
+    let tree = Tree::default();
+    let mut links = Vec::new();
+    for it in &generated {
+        match it {
+            Generated::Link { path, .. } => links.push(path.as_str()),
+            Generated::File { path, text } => {
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
+            }
+        }
+    }
+    let wanted = [
+        "remote-fs.target.wants/a.mount",
+        "remote-fs.target.requires/b.mount",
+        "remote-fs.target.requires/c.automount",
+    ];
+    assert_eq!(links, wanted);
+    let mount = |name: &str| match tree.load(name).body {
+        Body::Mount(mount) => (mount.options, mount.timeout),
+        body => panic!("{body:?}"),
+    };
+    let tries = "retry=10000,nofail,bg,retry=5,fg".to_string();
+    assert_eq!(mount("a.mount"), (tries, Some(INFINITY)));
+    assert_eq!(mount("b.mount"), ("bg,fg".to_string(), None));
+}
+
+#[test]
 fn a_mount_of_fstab_is_where_the_links_to_it_end() {
     let link = |path: &str| {
         let target = match path {
