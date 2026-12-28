@@ -14,8 +14,14 @@ use crate::namespaces::must;
 use crate::net::{set_int, SOL_SOCKET, SO_RCVBUF};
 
 const LAST: u32 = 1 << 31;
-const PUTFH: u32 = 22;
+const ACCESS: u32 = 3;
 const GETATTR: u32 = 9;
+const LOOKUP: u32 = 15;
+const OPEN: u32 = 18;
+const PUTFH: u32 = 22;
+const READ: u32 = 25;
+/// No operation has this number.
+const NONE: u32 = 9999;
 /// How long anything here may take.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How many records of a flood go out at a time.
@@ -28,6 +34,23 @@ pub enum Flood {
     Calls,
     /// It answers what nobody asked.
     Answers,
+}
+
+/// A request that something is to happen to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// It asks for the attributes of a file before anything else.
+    Attributes,
+    Open,
+}
+
+/// What the server fails to do, as the last thing of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spoiled {
+    /// To say what the caller may do with a file that it looked up.
+    Rights,
+    /// To read a file that it opened.
+    Reading,
 }
 
 /// The way to the client, for whole records.
@@ -59,10 +82,12 @@ struct State {
     client: Option<Arc<Client>>,
     connections: usize,
     is_deaf: bool,
-    /// The answer to the next question for attributes is to be held back.
-    holds: bool,
-    /// The number of that question once it came.
+    /// The answer to the next request of this kind is to be held back.
+    holds: Option<Kind>,
+    /// The number of that request once it came.
     held: Option<[u8; 4]>,
+    /// The next request with this is to fail there.
+    spoils: Option<Spoiled>,
 }
 
 #[derive(Default)]
@@ -121,15 +146,33 @@ impl Between {
         self.shared.state().connections
     }
 
-    /// Holds the answer to the next question for the attributes of a file back.
-    pub fn hold(&self) {
-        self.shared.change(|state| state.holds = true);
+    /// Holds the answer to the next request of this kind back.
+    pub fn hold(&self, kind: Kind) {
+        self.shared.change(|state| state.holds = Some(kind));
     }
 
-    /// Waits until such a question went to the server.
+    /// Waits until such a request went to the server.
     pub fn wait_held(&self) {
         let is_held = |state: &State| state.held.is_some();
-        self.shared.wait("a question for attributes", is_held);
+        self.shared.wait("a request to hold", is_held);
+    }
+
+    /// Has the server fail the last part of the next request that ends so.
+    pub fn spoil(&self, what: Spoiled) {
+        self.shared.change(|state| state.spoils = Some(what));
+    }
+
+    /// Whether there was one since. If not, none is spoiled any more.
+    pub fn has_spoiled(&self) -> bool {
+        self.shared.state().spoils.take().is_none()
+    }
+
+    /// Ends the connection, with whatever is held back.
+    pub fn cut(&self) {
+        let client = self.shared.state().client.take();
+        let client = client.unwrap_or_else(|| fail("no connection to cut"));
+        let ended = client.stream.lock().unwrap().shutdown(Shutdown::Both);
+        must(ended, "the end of a connection");
     }
 
     pub fn release(&self) {
@@ -181,18 +224,46 @@ fn read(from: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(message)
 }
 
-/// Whether a request asks for the attributes of a file and nothing else.
-fn is_look(request: &[u8]) -> bool {
-    look(request).unwrap_or(false)
+fn word(rest: &mut &[u8]) -> Option<u32> {
+    let (word, after) = rest.split_first_chunk()?;
+    *rest = after;
+    Some(u32::from_be_bytes(*word))
 }
 
-fn look(request: &[u8]) -> Option<bool> {
+fn is_kind(request: &[u8], kind: Kind) -> bool {
+    let first = match kind {
+        Kind::Attributes => GETATTR,
+        Kind::Open => OPEN,
+    };
+    let done = about_file(request).and_then(|mut rest| word(&mut rest));
+    done == Some(first)
+}
+
+/// Where the last operation of a request begins, if that is what `spoiled` says.
+fn last_of(request: &[u8], spoiled: Spoiled) -> Option<usize> {
+    let (len, operation) = match spoiled {
+        Spoiled::Rights => (8, ACCESS),
+        Spoiled::Reading => (32, READ),
+    };
+    let at = request.len().checked_sub(len)?;
+    let is_last = word(&mut &request[at..]) == Some(operation);
+    let mut rest = about_file(request)?;
+    let is_meant = match (spoiled, word(&mut rest)?) {
+        (Spoiled::Reading, OPEN) => true,
+        // Behind which attributes.
+        (Spoiled::Rights, GETATTR) => {
+            let words = word(&mut rest)?;
+            (0..words).try_for_each(|_| word(&mut rest).map(drop))?;
+            word(&mut rest)? == LOOKUP
+        }
+        _ => false,
+    };
+    (is_last && is_meant).then_some(at)
+}
+
+/// What a request does with the one file that it is about.
+fn about_file(request: &[u8]) -> Option<&[u8]> {
     let mut rest = request;
-    fn word(rest: &mut &[u8]) -> Option<u32> {
-        let (word, after) = rest.split_first_chunk()?;
-        *rest = after;
-        Some(u32::from_be_bytes(*word))
-    }
     fn skip(rest: &mut &[u8], count: usize) -> Option<()> {
         *rest = rest.get(count.next_multiple_of(4)..)?;
         Some(())
@@ -206,18 +277,15 @@ fn look(request: &[u8]) -> Option<bool> {
     }
     let tag = word(&mut rest)?;
     skip(&mut rest, tag as usize)?;
-    // The version, then SEQUENCE.
-    word(&mut rest)?;
-    if word(&mut rest)? != 3 {
-        return Some(false);
-    }
+    // The version, how many operations there are, and SEQUENCE.
+    skip(&mut rest, 8)?;
     skip(&mut rest, 36)?;
     if word(&mut rest)? != PUTFH {
-        return Some(false);
+        return None;
     }
     let handle = word(&mut rest)?;
     skip(&mut rest, handle as usize)?;
-    Some(word(&mut rest)? == GETATTR)
+    Some(rest)
 }
 
 /// Passes on what `client` and `server` say until one of them ends that.
@@ -239,13 +307,18 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
     });
     let own = shared.clone();
     thread::spawn(move || {
-        while let Ok(request) = read(&mut client) {
+        while let Ok(mut request) = read(&mut client) {
             let mut state = own.state();
             while state.is_deaf {
                 state = own.news.wait(state).unwrap();
             }
-            if state.holds && is_look(&request) {
-                state.holds = false;
+            let spoils = state.spoils.and_then(|what| last_of(&request, what));
+            if let Some(at) = spoils {
+                state.spoils = None;
+                request[at..at + 4].copy_from_slice(&NONE.to_be_bytes());
+            }
+            if state.holds.is_some_and(|kind| is_kind(&request, kind)) {
+                state.holds = None;
                 state.held = request.first_chunk().copied();
                 own.news.notify_all();
             }
