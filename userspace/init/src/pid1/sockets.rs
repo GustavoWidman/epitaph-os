@@ -7,7 +7,9 @@ use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{chown, symlink, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{
+    chown, symlink, DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::Path;
 
 use unit::config::socket::{Address, Listen, Socket};
@@ -68,18 +70,8 @@ pub fn flush(fd: &OwnedFd) {
 }
 
 fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
-    if let Some(path) = listen.path() {
-        if let Some(parent) = Path::new(path).parent() {
-            fs::DirBuilder::new().recursive(true).create(parent)?;
-            if fs::metadata(parent)?.permissions().mode() & 0o7777 != socket.directory_mode {
-                // Only a directory that was made for the socket.
-                let empty = fs::read_dir(parent)?.next().is_none();
-                if empty && parent != Path::new("/run") {
-                    let mode = Permissions::from_mode(socket.directory_mode);
-                    fs::set_permissions(parent, mode)?;
-                }
-            }
-        }
+    if let Some(parent) = listen.path().and_then(|path| Path::new(path).parent()) {
+        make_parents(parent, socket.directory_mode)?;
     }
     let fd = match listen {
         Listen::Stream(address) => bind(address, libc::SOCK_STREAM, socket)?,
@@ -115,6 +107,20 @@ fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
         chown(path, user.map(|user| user.uid), group)?;
     }
     Ok(fd)
+}
+
+/// Makes the directories that are missing on the way to a socket. One that is
+/// there keeps its mode, which whoever made it has chosen.
+fn make_parents(path: &Path, mode: u32) -> io::Result<()> {
+    // SAFETY: no pointers. The mode is exact.
+    let umask = unsafe { libc::umask(0) };
+    let made = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path);
+    // SAFETY: no pointers.
+    unsafe { libc::umask(umask) };
+    made
 }
 
 fn fifo(path: &str) -> io::Result<OwnedFd> {
