@@ -110,6 +110,10 @@ const READ_ONLY: [&str; 5] = ["DM_verity_hash", "cramfs", "erofs", "iso9660", "s
 /// nothing on it, and leaves any other device alone.
 const MAKEFS: &str = "/run/current-system/systemd/lib/systemd/systemd-makefs";
 
+/// The units that grow a mounted filesystem to the size of its device.
+const GROWS: &str = "systemd-growfs@.service";
+const GROWS_ROOT: &str = "systemd-growfs-root.service";
+
 /// The mount and swap units of an fstab, and what is wrong with its lines.
 /// `has_program` finds a program such as `fsck.ext4`: a filesystem whose
 /// line has a pass number is mounted after its check if there is one.
@@ -352,6 +356,10 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
             unit.push_str(&format!("After={other}\n"));
         }
     }
+    let grows = options.split(',').any(|it| it == "x-systemd.growfs");
+    if grows && swap {
+        problems.push(format!("cannot grow {place}: it is a swap area"));
+    }
     let target = if network {
         "remote-fs.target"
     } else if swap {
@@ -386,6 +394,21 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
         path: name.to_string(),
         text: unit,
     });
+    if grows && !swap {
+        let (helper, file) = match place {
+            "/" => (GROWS_ROOT.to_string(), GROWS_ROOT),
+            _ => (format!("systemd-growfs@{}.service", name.stem()), GROWS),
+        };
+        // What needs the filesystems needs their room as well.
+        generated.push(Generated::File {
+            path: format!("{target}.d/50-order-{helper}.conf"),
+            text: format!("[Unit]\nAfter={helper}\n"),
+        });
+        generated.push(Generated::Link {
+            path: format!("{name}.wants/{helper}"),
+            target: format!("/etc/systemd/system/{file}"),
+        });
+    }
     let first = if automount {
         let waits = name.with_kind(Kind::Automount);
         let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n\n[Automount]\n");

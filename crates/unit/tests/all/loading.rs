@@ -884,6 +884,45 @@ fn fstab_has_filesystems_made() {
 }
 
 #[test]
+fn fstab_has_filesystems_grown() {
+    let text = "/dev/vda1 / ext4 x-systemd.growfs\n\
+                /dev/vdb1 /my\\040data ext4 x-systemd.growfs,noauto\n\
+                /dev/vdb2 none swap x-systemd.growfs\n";
+    let (generated, problems) = generate::fstab(text, &|_| true);
+    assert_eq!(problems, ["cannot grow /dev/vdb2: it is a swap area"]);
+    let tree = Tree::default();
+    for it in &generated {
+        match it {
+            Generated::File { path, text } => {
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
+            }
+            Generated::Link { path, target } => {
+                tree.link(&format!("/run/systemd/generator/{path}"), target);
+            }
+        }
+    }
+    tree.unit("local-fs.target", "[Unit]\nDefaultDependencies=no");
+    tree.unit(
+        "systemd-growfs-root.service",
+        "[Service]\nExecStart=/grow /",
+    );
+    let template = "[Unit]\nAfter=%i.mount\n[Service]\nExecStart=/grow %f";
+    tree.unit("systemd-growfs@.service", template);
+    let root = "systemd-growfs-root.service";
+    let data = r"systemd-growfs@my\x20data.service";
+    assert_eq!(names(&tree.load("-.mount"), Dep::Wants), [root]);
+    assert_eq!(names(&tree.load(r"my\x20data.mount"), Dep::Wants), [data]);
+    assert_eq!(
+        names(&tree.load("local-fs.target"), Dep::After),
+        [root, data]
+    );
+    assert_eq!(
+        service(&tree.load(data)).start[0].arguments,
+        ["/grow", "/my data"]
+    );
+}
+
+#[test]
 fn an_automount_of_fstab_comes_before_its_mount() {
     let text = "/dev/vdb1 /back\\040up ext4 noauto,x-systemd.automount\n\
                 host:/x /net nfs x-systemd.automount,x-systemd.idle-timeout=60\n\

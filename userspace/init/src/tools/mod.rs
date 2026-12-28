@@ -1,5 +1,6 @@
 //! The command-line tools, by the names systemd gives them, and one of our own.
 
+mod growfs;
 pub(crate) mod kexec;
 mod next_kernel;
 mod notify;
@@ -23,6 +24,7 @@ pub fn find(name: &str) -> Option<Tool> {
         "systemctl" | "journalctl" => ask,
         "poweroff" | "reboot" | "halt" => power,
         "epitaph-next-kernel" => next_kernel::run,
+        "systemd-growfs" => growfs::run,
         "systemd-notify" => notify::run,
         "systemd-tmpfiles" => tmpfiles::run,
         _ => return None,
