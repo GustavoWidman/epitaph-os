@@ -2,7 +2,10 @@
 //! their addresses and the routes by them. The first process sets something of
 //! each card, and looks under each kernel whether the kernel says the same of
 //! all of them. It changes something under each as well, so that what goes on
-//! is not only what the first one had.
+//! is not only what the first one had. A bridge and others that are made of
+//! interfaces carry frames as well, also after a start that is given up.
+
+mod bridges;
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -13,13 +16,16 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::{IFF_RUNNING, IFF_UP};
 use cases::netlink::{IFLA_ADDRESS, IFLA_IFNAME, IFLA_MTU, RTM_NEWLINK};
-use cases::networks::{eventually, link_body, Machine, IFLA_LINK};
-use cases::raw::EBUSY;
+use cases::networks::{eventually, link_body, Machine, IFLA_LINK, IFLA_LINKINFO};
+use cases::raw::{EBUSY, ECANCELED};
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::{self, Said};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
+/// The kernel that gives up its first start, once it has written down all. Only
+/// the builds of the odd numbers do that.
+const REFUSING: u32 = 3;
 /// How many cards the machine has.
 const CARDS: usize = 4;
 
@@ -69,9 +75,14 @@ fn look() -> Said {
             said.insert(format!("{name}: number"), word(4).to_string());
             said.insert(format!("{name}: flags"), format!("{flags:#x}"));
             for (kind, value) in link.attrs(16) {
-                if !CHANGES.contains(&kind) {
-                    said.insert(format!("{name}: {kind}"), format!("{value:?}"));
+                if CHANGES.contains(&kind) {
+                    continue;
                 }
+                let value = match kind {
+                    IFLA_LINKINFO => bridges::without_timers(value),
+                    _ => format!("{value:?}"),
+                };
+                said.insert(format!("{name}: {kind}"), value);
             }
         }
         for family in ["ipv4", "ipv6"] {
@@ -261,8 +272,12 @@ fn go_on() -> ! {
         cards.len() >= CARDS
     });
     let mut nexthop = None;
+    let made = with_proc(bridges::Made::new);
     for number in 1..=KERNELS {
-        next.load(number);
+        match number {
+            REFUSING => next.load_with(number, "epitaph.handover=refuses:1"),
+            _ => next.load(number),
+        }
         if number == 1 {
             refuse();
             on_machine(|machine| set_up(machine, &cards));
@@ -271,12 +286,20 @@ fn go_on() -> ! {
         nexthop = Some(on_machine(|machine| {
             change(machine, number, &cards[3], nexthop)
         }));
+        if number == REFUSING + 1 {
+            let given_up = next::reboot();
+            expect(given_up, Err(ECANCELED), "a start that is given up");
+            with_proc(|| made.look());
+        }
         let before = look();
         expect(next::reboot(), Ok(0), "starting the next kernel");
+        // First, as it has to pass at once.
+        with_proc(|| made.look());
         compare(&before, &look());
         next::look_at_count(number);
         say(&format!("the interfaces go on under kernel {number}"));
     }
+    with_proc(|| made.end());
     say(&format!("the interfaces went on under {KERNELS} kernels"));
     loop {
         thread::park();
