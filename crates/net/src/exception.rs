@@ -2,7 +2,7 @@
 //! takes, and a better first router, as Linux keeps it in its next hop
 //! exceptions.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::{net::IpAddr, time::Duration};
 
 use crate::Instant;
@@ -12,8 +12,8 @@ pub const LASTS: Duration = Duration::from_secs(600);
 /// The least IPv4 MTU an error is believed with, `min_pmtu`.
 pub const MIN_V4_MTU: usize = 552;
 
-/// The most destinations kept. One more than that is not learned of until
-/// others have ended.
+/// The most destinations kept. One more takes the place of the one that was
+/// learned of the longest ago.
 const CAPACITY: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,12 +27,15 @@ pub struct Exception {
 #[derive(Default)]
 pub struct Exceptions {
     known: BTreeMap<IpAddr, Exception>,
+    /// When each ends, the first one first.
+    ends: BTreeSet<(Instant, IpAddr)>,
 }
 
 impl Exceptions {
     pub const fn new() -> Exceptions {
         Exceptions {
             known: BTreeMap::new(),
+            ends: BTreeSet::new(),
         }
     }
 
@@ -61,18 +64,23 @@ impl Exceptions {
         });
         change(&mut known);
         known.until = until;
-        if self.known.len() >= CAPACITY && !self.known.contains_key(&dst) {
-            self.known.retain(|_, known| known.until > now);
-            if self.known.len() >= CAPACITY {
-                return;
-            }
+        if let Some(old) = self.known.insert(dst, known) {
+            self.ends.remove(&(old.until, dst));
         }
-        self.known.insert(dst, known);
+        self.ends.insert((until, dst));
+        while let Some(&(end, first)) = self.ends.first() {
+            if end > now && self.known.len() <= CAPACITY {
+                break;
+            }
+            self.ends.pop_first();
+            self.known.remove(&first);
+        }
     }
 
     /// Forgets all, as when the routes change.
     pub fn clear(&mut self) {
         self.known.clear();
+        self.ends.clear();
     }
 }
 
@@ -105,5 +113,23 @@ mod tests {
         let later = Instant(1) + LASTS;
         exceptions.learn(later, address(20_000), |known| known.mtu = 1300);
         assert_eq!(exceptions.len(), 1);
+    }
+
+    #[test]
+    fn a_new_one_takes_the_place_of_the_oldest() {
+        let mut exceptions = Exceptions::new();
+        let address = |n: u64| IpAddr::V4(Ipv4Addr::from(n as u32));
+        let count = CAPACITY as u64;
+        for n in 0..count {
+            exceptions.learn(Instant(n), address(n), |known| known.mtu = 1300);
+        }
+        // The first one is told of again, so the second is the oldest.
+        let now = Instant(count);
+        exceptions.learn(now, address(0), |known| known.mtu = 1400);
+        exceptions.learn(now, address(count), |known| known.mtu = 1500);
+        assert_eq!(exceptions.len(), CAPACITY);
+        let mtu = |n| exceptions.get(now, address(n)).map(|known| known.mtu);
+        assert_eq!(mtu(count), Some(1500));
+        assert_eq!((mtu(0), mtu(1), mtu(2)), (Some(1400), None, Some(1300)));
     }
 }
