@@ -233,6 +233,11 @@ impl cgroup::cpu::Task for Task {
     fn gives_way(&self) -> bool {
         self.rank() == Rank::IDLE
     }
+
+    #[inline]
+    fn cpus(&self) -> u64 {
+        self.affinity().0
+    }
 }
 
 impl Task {

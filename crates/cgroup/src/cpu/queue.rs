@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use paged::{Pieces, Row};
 
 use super::{
-    timeline::{behind, distance, foremost, resume, Standing, Waiting},
+    timeline::{behind, distance, foremost, resume, Standing, Waiting, Waits},
     TASK_SHARES,
 };
 use crate::Id;
@@ -47,6 +47,11 @@ pub trait Task {
     /// Whether it runs only when its group has nothing else to run. It
     /// stays so while it is in a queue, and is never busy then.
     fn gives_way(&self) -> bool;
+
+    /// The CPUs it may run on, a bit for each, and all bits for one that may
+    /// run on every CPU. When that changes while it is in a queue,
+    /// [`RunQueue::rebind`] follows under the same lock.
+    fn cpus(&self) -> u64;
 }
 
 /// How many nanoseconds a task that gives way waits at most. Its turn then
@@ -177,6 +182,44 @@ const LOAD_UNIT: u64 = 1 << 10;
 /// interrupts masked. With more on a CPU, the next look goes on with others.
 const GROUPS_AT_ONCE: usize = 64;
 
+/// How many tasks one look for a task to move goes over at most, of the whole
+/// queue or of each group. The next look goes on behind them.
+pub const LOOKS_AT: usize = 32;
+
+/// How far the looks of [`RunQueue::steal`] have come. They go over the tasks
+/// of the top and of every group, by their place in [`RunQueue::groups`], and
+/// then over those that give way.
+struct Round {
+    idlers: bool,
+    at: At,
+    /// How many of the idlers there are left.
+    left: usize,
+}
+
+impl Round {
+    /// Goes on over `idlers`, as [`Waiting::look`] does.
+    fn look<T: Task>(
+        &mut self,
+        idlers: &Row<Arc<T>>,
+        looks: &mut usize,
+        seen: &mut u64,
+        fits: impl Fn(&T) -> bool,
+    ) -> Option<usize> {
+        // The first ones may have gone, which has the others move up.
+        self.left = self.left.min(idlers.len());
+        while self.left > 0 && *looks > 0 {
+            *looks -= 1;
+            self.left -= 1;
+            let task = idlers.get(self.left)?;
+            if fits(task) {
+                return Some(self.left);
+            }
+            *seen |= task.cpus();
+        }
+        None
+    }
+}
+
 /// The number of the next timeline that a group gets. Those before it are for
 /// the tops of the queues.
 static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1 << 32);
@@ -196,6 +239,16 @@ pub struct RunQueue<G, T> {
     /// for a task to move.
     counted: usize,
     looked: usize,
+    /// How many waiting tasks may run on every CPU.
+    anywhere: usize,
+    /// Where the others that wait may run. It may have CPUs that none of them
+    /// may run on, but lacks none that one may.
+    reach: u64,
+    /// The looks for a task to steal, if they have begun and not come round.
+    round: Option<Round>,
+    /// Where the tasks may run that those have gone over, and all that came
+    /// since they began.
+    seen: u64,
 }
 
 impl<G: Group, T: Task> RunQueue<G, T> {
@@ -209,6 +262,10 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             busy: Pieces::new(),
             counted: 0,
             looked: 0,
+            anywhere: 0,
+            reach: 0,
+            round: None,
+            seen: 0,
         }
     }
 
@@ -220,6 +277,50 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// How many tasks wait.
     pub fn len(&self) -> usize {
         self.top.waiting as usize
+    }
+
+    /// The CPUs that may find a task here to [steal](RunQueue::steal), a bit
+    /// for each. No other does.
+    pub fn reach(&self) -> u64 {
+        match self.anywhere {
+            0 => self.reach,
+            _ => u64::MAX,
+        }
+    }
+
+    /// Counts `task`, which waits from now on.
+    fn count_in(&mut self, task: &T) {
+        let cpus = task.cpus();
+        let waits = match cpus {
+            u64::MAX => {
+                self.anywhere += 1;
+                Waits::Anywhere
+            }
+            _ => {
+                self.reach |= cpus;
+                self.seen |= cpus;
+                Waits::Bound
+            }
+        };
+        task.standing().set_waits(waits);
+    }
+
+    /// Counts `task` no more, which waited.
+    fn count_out(&mut self, task: &T) {
+        let standing = task.standing();
+        if standing.waits() == Waits::Anywhere {
+            self.anywhere -= 1;
+        }
+        standing.set_waits(Waits::No);
+    }
+
+    /// The CPUs of `task` have changed, which may wait here and waits in no
+    /// other queue.
+    pub fn rebind(&mut self, task: &T) {
+        if task.standing().waits() != Waits::No {
+            self.count_out(task);
+            self.count_in(task);
+        }
     }
 
     fn node(&self, at: At) -> &Node<G, T> {
@@ -395,6 +496,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// Makes `task` of `group` wait, behind those at its position.
     pub fn push(&mut self, group: Option<&Arc<G>>, task: Arc<T>) {
         let mut at = self.place(group);
+        self.count_in(&task);
         let node = self.node_mut(at);
         match task.gives_way() {
             false => node.tasks.push(task),
@@ -414,8 +516,13 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         }
     }
 
-    /// One task of the group at `at` waits no more.
-    fn unqueue(&mut self, mut at: At) {
+    /// `task` of the group at `at` waits no more.
+    fn unqueue(&mut self, mut at: At, task: &T) {
+        self.count_out(task);
+        if self.top.waiting == 1 {
+            self.reach = 0;
+            self.round = None;
+        }
         loop {
             let node = self.node_mut(at);
             node.waiting -= 1;
@@ -455,7 +562,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             let Some((position, below)) = first else {
                 let task = node.idlers.pop_front()?;
                 node.passed_over = None;
-                self.unqueue(at);
+                self.unqueue(at, &task);
                 return Some(task);
             };
             node.floor = foremost(node.floor, position);
@@ -463,9 +570,9 @@ impl<G: Group, T: Task> RunQueue<G, T> {
                 at = below;
                 continue;
             }
-            let task = node.tasks.pop();
-            self.unqueue(at);
-            return task;
+            let task = node.tasks.pop()?;
+            self.unqueue(at, &task);
+            return Some(task);
         }
     }
 
@@ -559,7 +666,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             node.passed_over = None;
         }
         let group = node.group.clone();
-        self.unqueue(at);
+        self.unqueue(at, &task);
         self.leave(group.as_ref(), &task);
         task
     }
@@ -579,19 +686,91 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         Some(self.taken(at, task))
     }
 
-    /// The top and every group.
-    fn all(&self) -> impl Iterator<Item = At> + '_ {
-        let places = self.places.values().map(|&at| Some(at));
-        core::iter::once(None).chain(places)
-    }
-
     /// Takes a waiting task that `fits`, for another CPU that has none, and
     /// one that gives way only if there is no other. It leaves the queue.
+    ///
+    /// This looks at a few tasks, as the caller has the lock of the queue. If
+    /// none fits, the next call goes on behind them, for as long as
+    /// [`RunQueue::reach`] has the CPU. That a few of many tasks may run there
+    /// is known once the looks have come round.
     pub fn steal(&mut self, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
-        let waits = |at: &At| self.node(*at).tasks.iter().any(|(_, task)| fits(task));
-        let idles = |at: &At| self.node(*at).idlers.iter().any(|task| fits(task));
-        let found = self.all().find(waits).or_else(|| self.all().find(idles))?;
-        self.take_from(found, fits)
+        let mut looks = LOOKS_AT;
+        let goes_on = self.round.is_some();
+        let mut round = match self.round.take() {
+            Some(round) => round,
+            None => {
+                self.seen = 0;
+                self.top.tasks.look_anew();
+                Round {
+                    idlers: false,
+                    at: None,
+                    left: 0,
+                }
+            }
+        };
+        let mut seen = self.seen;
+        let found = loop {
+            let node = match round.at {
+                Some(at) => self.groups[at].as_mut(),
+                None => Some(&mut self.top),
+            };
+            let (found, is_through) = match node {
+                Some(node) if round.idlers => {
+                    let found = round.look(&node.idlers, &mut looks, &mut seen, &fits);
+                    (found, round.left == 0)
+                }
+                Some(node) => {
+                    let found = node.tasks.look(&mut looks, &mut seen, &fits);
+                    (found, node.tasks.is_looked_through())
+                }
+                None => (None, true),
+            };
+            if found.is_some() || !is_through {
+                break found;
+            }
+            if !self.go_on(&mut round) {
+                self.reach = seen;
+                return None;
+            }
+        };
+        self.seen = seen;
+        let Some(place) = found else {
+            self.round = Some(round);
+            return None;
+        };
+        let node = self.node_mut(round.at);
+        let task = match round.idlers {
+            true => node.idlers.remove(place)?,
+            false => node.tasks.take(place),
+        };
+        let at = round.at;
+        // The next look after one that soon found a task starts with the last
+        // ones again, which run latest.
+        self.round = goes_on.then_some(round);
+        Some(self.taken(at, task))
+    }
+
+    /// Has `round` go on with the next group, if there is one.
+    fn go_on(&mut self, round: &mut Round) -> bool {
+        let next = round.at.map_or(0, |at| at + 1);
+        round.at = match next < self.groups.len() {
+            true => Some(next),
+            false if round.idlers => return false,
+            false => {
+                round.idlers = true;
+                None
+            }
+        };
+        let node = match round.at {
+            Some(at) => self.groups[at].as_mut(),
+            None => Some(&mut self.top),
+        };
+        match node {
+            Some(node) if round.idlers => round.left = node.idlers.len(),
+            Some(node) => node.tasks.look_anew(),
+            None => {}
+        }
+        true
     }
 
     /// A waiting task that `is`, which stays in the queue.
@@ -666,22 +845,27 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// Takes the heaviest busy task that waits, `fits` and weighs less than
-    /// `load`, of the first few in each group and not the next one if there is
+    /// `load`, of a few in each group and not the next one if there is
     /// another. It leaves the queue. With many groups it looks at some of them,
-    /// and at others the next time.
+    /// and at others the next time, as with many tasks in one.
     pub fn take_lighter(&mut self, load: u64, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
-        const LOOKS_AT: usize = 32;
-        let groups = self.busy.len().min(GROUPS_AT_ONCE);
+        let len = self.busy.len();
+        let groups = len.min(GROUPS_AT_ONCE);
         let first = self.looked;
-        self.looked = first.wrapping_add(groups);
-        let some = (0..groups).map(|n| first.wrapping_add(n) % self.busy.len());
-        let some = some.map(|place| Some(self.busy[place]));
+        self.looked = first.wrapping_add(groups.max(1));
+        // Each time that the groups have had their turn, it is that of the next
+        // tasks in each.
+        let some = (0..groups).map(|n| {
+            let turn = first.wrapping_add(n);
+            (Some(self.busy[turn % len]), turn / len)
+        });
+        let top = (None, first / len.max(1));
         let mut found: Option<((u64, Option<Id>), At, usize)> = None;
-        for at in core::iter::once(None).chain(some) {
+        for (at, look) in core::iter::once(top).chain(some) {
             let id = self.node(at).group.as_ref().map(|group| group.id());
             // Most weigh the same.
             let mut last = None;
-            for (place, task) in self.node(at).tasks.iter().take(LOOKS_AT) {
+            for (place, task) in self.node(at).tasks.some(look) {
                 let shares = task.shares();
                 if !task.is_busy() || !fits(task) {
                     continue;

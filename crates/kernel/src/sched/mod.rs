@@ -55,7 +55,7 @@ pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
 
 use ::{
-    cgroup::cpu::RunQueue,
+    cgroup::cpu::{RunQueue, LOOKS_AT},
     sched::{sleepers::Sleepers, Policy, Rank, Stolen},
 };
 
@@ -172,18 +172,36 @@ impl CpuSched {
     }
 
     /// Lets others see how many ordinary tasks wait on `cpu`, whose state
-    /// this is.
+    /// this is, and where else one of them may run.
+    ///
+    /// What a CPU sees of that without the lock may be old, but one that goes
+    /// idle does not miss a task for good. It puts itself on the list of idle
+    /// CPUs, passes the lock of every CPU ([`IrqSpinLock::pass`]) and looks
+    /// again before it halts. Who queued a task or changed the CPUs of one
+    /// that waits stores this with the lock held, lets go of it, and then
+    /// looks at the list. So either it finds the CPU there and wakes it,
+    /// or it looked before the CPU was there: then it had the lock when the CPU
+    /// passed it, or let go of it earlier, and the CPU sees what it stored.
     #[inline]
     fn show(&self, cpu: &PerCpu) {
         let waiting = self.queue.len() as u32;
         if cpu.waiting.load(Ordering::Relaxed) != waiting {
             cpu.waiting.store(waiting, Ordering::Relaxed);
         }
+        let reach = self.queue.reach();
+        // Nobody asks for it if none waits.
+        if waiting != 0 && cpu.reach.load(Ordering::Relaxed) != reach {
+            cpu.reach.store(reach, Ordering::Relaxed);
+        }
     }
 
-    /// Whether exactly one task waits, which is an ordinary one.
-    fn waits_for_one(&self) -> bool {
-        self.queue.len() == 1 && self.realtime.is_empty()
+    /// The CPUs that may take a task which waits here if they are idle.
+    #[inline]
+    fn reach(&self) -> CpuSet {
+        match self.realtime.is_empty() {
+            true => CpuSet(self.queue.reach()),
+            false => CpuSet::ALL,
+        }
     }
 
     fn is_idle(&self, task: *const Task) -> bool {
@@ -983,7 +1001,7 @@ pub fn set_affinity(task: &Task, cpus: CpuSet) -> bool {
     if some.is_empty() {
         return false;
     }
-    if task.store_cpus(cpus, granted) {
+    if change_cpus(task, cpus, granted) {
         relocate(task);
     }
     true
@@ -998,8 +1016,28 @@ pub fn grant(task: &Task, cpus: CpuSet) {
     }
     let _kicks = smp::hold_kicks();
     let _waking = task.wake_lock.lock();
-    if task.store_cpus(task.wish(), cpus) {
+    if change_cpus(task, task.wish(), cpus) {
         relocate(task);
+    }
+}
+
+/// Stores the CPUs of `task`, whose `wake_lock` the caller has, and reports
+/// whether they are others than before. That is under the lock of the queue
+/// that `task` may wait in, so that the queue always knows where it may go.
+fn change_cpus(task: &Task, wish: CpuSet, granted: CpuSet) -> bool {
+    loop {
+        let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+        let mut sched = cpu.sched.lock();
+        // Another CPU may have taken it.
+        if task.cpu() != cpu.id {
+            continue;
+        }
+        let changes = task.store_cpus(wish, granted);
+        if changes {
+            sched.queue.rebind(task);
+            sched.show(cpu);
+        }
+        return changes;
     }
 }
 
@@ -1127,9 +1165,7 @@ fn switch(yields: bool) {
     profile::follow(next_idle);
     let timer = sched.arm();
     sched.show(cpu);
-    let waiting = sched.waits();
-    // The current task is all that waits here from now on.
-    let alone = prev_state == State::Running && stays && !prev_idle && sched.waits_for_one();
+    let reach = sched.reach();
 
     let goes_on = Arc::ptr_eq(&prev, &next);
     if !goes_on {
@@ -1169,13 +1205,10 @@ fn switch(yields: bool) {
     sched.previous = Some(prev.clone());
     drop(sched);
     timer.set();
-    if waiting {
-        // Two that share a CPU no other may take them from wake none for it.
-        // `set_affinity` counts on the look at the CPUs after the lock.
-        kick_idle_cpu(match alone {
-            true => prev.affinity(),
-            false => CpuSet::ALL,
-        });
+    if !reach.is_empty() {
+        // Threads that no idle CPU may take wake none. `set_affinity` counts on
+        // the look at the idle ones after the lock.
+        kick_idle_cpu(reach);
     }
     if spreads {
         policy::spread(cpu);
@@ -1304,15 +1337,25 @@ fn others(cpu: &PerCpu) -> impl Iterator<Item = &'static PerCpu> {
 /// CPU's queue. A task stays that waits for an idle CPU on the watch, which
 /// is about to run it. One that halted takes longer to wake up than this CPU
 /// does to run the task.
+///
+/// Many may wait there that may not run here. The lock is let go of after a few
+/// of them each time, so that the CPU it is of does not wait for long.
 fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
+    let fits = |task: &Task| task.affinity().contains(cpu.id);
     for other in others(cpu) {
         let own = u32::from(other.idle.watches());
-        if other.waiting.load(Ordering::Relaxed) <= own {
-            continue;
-        }
-        let mut sched = other.sched.lock();
-        let fits = |task: &Task| task.affinity().contains(cpu.id);
-        if let Some(task) = sched.queue.steal(fits) {
+        let waiting = other.waiting.load(Ordering::Relaxed);
+        // As many as go over all once, from wherever the last look ended.
+        for _ in 0..=waiting.div_ceil(LOOKS_AT as u32) {
+            let reach = CpuSet(other.reach.load(Ordering::Relaxed));
+            if other.waiting.load(Ordering::Relaxed) <= own || !reach.contains(cpu.id) {
+                break;
+            }
+            let mut sched = other.sched.lock();
+            let Some(task) = sched.queue.steal(fits) else {
+                sched.show(other);
+                continue;
+            };
             pressure::dequeued(other.id, &task, time::now());
             let starving = sched.give_back(&task);
             task.set_cpu(cpu.id);
