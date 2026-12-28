@@ -1,11 +1,12 @@
 //! What a child of `clone3` does about signals: what its parent does, or
 //! with `CLONE_CLEAR_SIGHAND` the default wherever the parent has a handler.
+//! And the sizes of its arguments that `clone3` refuses.
 
 use std::ffi::c_int;
 use std::fs;
 
 use cases::identity::expect;
-use cases::raw::EINVAL;
+use cases::raw::{call, Sys, E2BIG, EINVAL};
 use cases::supervise::{clone3, CloneArgs};
 use cases::sys;
 
@@ -40,7 +41,18 @@ fn in_child(flags: u64) -> Result<Option<c_int>, i32> {
     clone3(&args, handling).map(|child| sys::exit_code(sys::wait(child)))
 }
 
+fn sizes() {
+    // No flags and no exit signal, were they taken.
+    let args = [0u64; 1024];
+    let refused = |size: u64| call(Sys::clone3, [args.as_ptr() as u64, size]);
+    expect(refused(0), Err(EINVAL), "no arguments");
+    expect(refused(63), Err(EINVAL), "fewer than ever");
+    expect(refused(4097), Err(E2BIG), "more than a page");
+    expect(refused(u64::MAX), Err(E2BIG), "more than there is");
+}
+
 fn main() {
+    sizes();
     sys::set_handler(sys::SIGUSR1, handler as *const () as usize, 0);
     sys::set_handler(sys::SIGUSR2, sys::SIG_IGN, 0);
     let both = Some(CAUGHT | IGNORED);

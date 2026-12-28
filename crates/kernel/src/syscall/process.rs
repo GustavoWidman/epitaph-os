@@ -189,8 +189,10 @@ const MAX_PID_NS_LEVEL: u64 = 32;
 const CLONE_ARGS_SIZE_MAX: u64 = 4096;
 
 pub fn clone3(frame: &mut TrapFrame, address: u64, size: u64) -> Result {
-    if !(CLONE_ARGS_SIZE_VER0..=CLONE_ARGS_SIZE_MAX).contains(&size) {
-        return Err(Errno::EINVAL);
+    match size {
+        ..CLONE_ARGS_SIZE_VER0 => return Err(Errno::EINVAL),
+        CLONE_ARGS_SIZE_VER0..=CLONE_ARGS_SIZE_MAX => {}
+        _ => return Err(Errno::E2BIG),
     }
     const KNOWN: usize = size_of::<UserCloneArgs>();
     let args: UserCloneArgs = uaccess::read_sized(address, size as usize)?;
