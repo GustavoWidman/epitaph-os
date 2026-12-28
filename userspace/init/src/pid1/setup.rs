@@ -485,7 +485,20 @@ pub fn generate(writer: bool, environment: &Environment, directories: &Directori
         path.split(':')
             .any(|directory| Path::new(directory).join(name).is_file())
     };
-    let (mut units, mut problems) = generate::fstab(&fstab, &has_program);
+    let (mut units, problems) = generate::fstab(&fstab, &has_program);
+    let absent = units.iter().filter_map(|unit| {
+        let Generated::Link { path, target } = unit else {
+            return None;
+        };
+        let file = target.strip_prefix("/etc/systemd/system/")?;
+        let is_there = installed(&unit_paths, file).is_some();
+        (!is_there).then(|| format!("cannot start {path}: there is no {file}"))
+    });
+    let mut problems: Vec<String> = problems
+        .into_iter()
+        .chain(absent)
+        .map(|problem| format!("/etc/fstab: {problem}"))
+        .collect();
     let getty = built_in(generate::GETTY_GENERATOR);
     if getty {
         units.extend(generate::getty(&consoles));

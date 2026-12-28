@@ -1247,6 +1247,8 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::fstab_checks` checks that `/boot` was checked before its mount at boot. It then sets the dirty flag of the FAT volume, starts the check again and finds the flag cleared.
 
+`nixos::fstab_options` adds entries for loop disks to `/etc/fstab`. One with `x-systemd.makefs` has its empty disk formatted once and keeps its files at the next mount. One with `x-systemd.growfs` fills its disk on Linux, and on Epitaph the unit that should grow it fails and the journal says why. An entry whose option cannot be carried out is named in the journal.
+
 `nixos::run` uses nixpkgs' `systemd-run` to check the exit status of short and longer commands, collection after failure, input and output through pipes, a scope and the environment inherited from `systemctl set-environment`.
 
 `nixos::transient_properties` uses the same client to pass an absolute credential source, a name from `/run/credstore` and an inline value to a service. The service reads all three from `$CREDENTIALS_DIRECTORY`. The test also checks a glob import under systemd and its rejection under Epitaph, then checks an environment file, the mode of a file created in a runtime directory and the process's open file limit.

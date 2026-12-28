@@ -117,6 +117,14 @@ At boot and on `daemon-reload` the manager reads the swap entries in `/etc/fstab
 
 A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless `noCheck` is set, is checked before it is mounted, the ESP too. As with systemd's generator, its mount unit requires `systemd-fsck@.service` for the device and starts after it. `x-systemd.device-timeout=` bounds the wait for its device, 90 seconds without it, and `x-systemd.mount-timeout=` the mount itself. Entries for the root, network and read-only file systems, bind mounts and image files get no check, nor do types without a `fsck.<type>` in the `PATH` of `ManagerEnvironment=`. A check that leaves errors fails its unit and the mount. See `systemctl status 'systemd-fsck@*'` for the results.
 
+### Formatting and growing file systems
+
+`autoFormat = true` of a file system, which is `x-systemd.makefs` in `/etc/fstab`, has `systemd-makefs@.service` make it before the first mount. It runs systemd's `systemd-makefs`, which looks at the device first and leaves it alone if anything is on it. The same option on a swap area runs `mkswap`.
+
+`autoResize = true`, which is `x-systemd.growfs`, has `systemd-growfs@.service` grow the file system to the size of its device after the mount, and `systemd-growfs-root.service` that of the root. On Epitaph's kernel an ext4 does not grow while it is mounted: the unit succeeds if the file system fills its device, and otherwise fails and names the bytes that are left. Run `resize2fs` on the device while it is not mounted, or start Linux once.
+
+The log of the boot names each entry of `/etc/fstab` with an option that has no effect.
+
 ### Default boot ordering
 
 `boot.epitaph.barriers` says what units with default dependencies wait for at boot. The default is `"systemd"`, and `"narrow"` lets more of them start early. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`. A switch has PID 1 start itself again only if its program or `system.conf` is another one, as with systemd.
