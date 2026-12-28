@@ -312,7 +312,7 @@ fn apply(entry: &Entry) -> io::Result<State> {
         What::Proc { .. } | What::PrivateSysfs | What::ControlGroups => {
             let (kind, flags, options) = entry.what.filesystem().expect("it is one");
             let _ = make_directory(&target);
-            replace(&target, kind, flags, options)?;
+            replace(&entry.path, kind, flags, options)?;
         }
     }
     Ok(State::Mounted)
@@ -345,10 +345,11 @@ fn bind(source: &str, target: &str, recursive: bool) -> io::Result<()> {
     sys::mount(source, target, "", flags, "")
 }
 
-/// Mounts a new instance of one of the kernel's filesystems at `target`, with
-/// what is mounted below the one that is there. That one stays if the process
-/// may not mount another.
-fn replace(target: &str, kind: &str, flags: u64, options: &str) -> io::Result<()> {
+/// Mounts a new instance of one of the kernel's filesystems at the service's
+/// `path`, with what the machine has mounted below its own there. The one that
+/// is there stays if the process may not mount another.
+fn replace(path: &str, kind: &str, flags: u64, options: &str) -> io::Result<()> {
+    let target = &staged(path);
     let made = ns::filesystem(kind, flags, options).or_else(|error| match error.raw_os_error() {
         // A kernel without those options.
         Some(libc::EINVAL) if !options.is_empty() => ns::filesystem(kind, flags, ""),
@@ -366,7 +367,7 @@ fn replace(target: &str, kind: &str, flags: u64, options: &str) -> io::Result<()
         let place = mount_table::unescape(place);
         let is_below = |above: &str| below(&place, above).is_some_and(|rest| !rest.is_empty());
         // Those further down come with the one above them.
-        if is_below(target) && !kept.iter().any(|(above, _)| is_below(above)) {
+        if is_below(path) && !kept.iter().any(|(above, _)| is_below(above)) {
             if let Ok(copy) = ns::copy(&place) {
                 kept.push((place, copy));
             }
@@ -376,7 +377,7 @@ fn replace(target: &str, kind: &str, flags: u64, options: &str) -> io::Result<()
     ns::attach(&made, target)?;
     for (place, copy) in kept {
         // Not every instance has the directory.
-        let _ = ns::attach(&copy, &place);
+        let _ = ns::attach(&copy, &staged(&place));
     }
     Ok(())
 }
