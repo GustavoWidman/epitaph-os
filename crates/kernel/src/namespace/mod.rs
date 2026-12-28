@@ -7,7 +7,7 @@
 //! capability over its owner.
 
 mod cgroup;
-mod net;
+pub mod net;
 mod origin;
 mod pid;
 mod time;
