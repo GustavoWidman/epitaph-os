@@ -980,11 +980,14 @@ impl Connection {
         .find_map(|(timer, tries, at)| Some((timer, tries.into(), at?.since(now))))
     }
 
+    /// How long to wait for an acknowledgment. As on Linux the least time is
+    /// what is added to the round trip: one that hardly varies says nothing of
+    /// an answer that the peer delays.
     fn rto(&self) -> Duration {
         let base = match self.srtt {
             Some(srtt) => {
                 let spread = 4 * Duration::from_micros(self.rttvar.into());
-                (srtt + spread.max(Duration::from_millis(1))).max(MIN_RTO)
+                srtt + spread.max(MIN_RTO)
             }
             None => INITIAL_RTO,
         };
@@ -3577,6 +3580,19 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_may_be_late_on_a_long_way_that_never_varies() {
+        let (mut tx, mut rx) = connected(Config::default());
+        (tx.sack, rx.sack) = (false, false);
+        tx.srtt = Some(Duration::from_millis(300));
+        tx.rttvar = 0;
+        let sent = stream(&mut tx, 1);
+        // The peer may hold its answer back for 200 ms.
+        assert_eq!(tx.deadline(), Some(millis(500)));
+        deliver(&mut tx, &mut rx, millis(499), &sent);
+        assert_eq!((tx.snd_una, tx.stats.total_retrans.0), (tx.snd_max, 0));
+    }
+
+    #[test]
     fn a_probe_makes_good_a_loss_at_the_end() {
         let (mut tx, mut rx) = far_apart(Config::default());
         let sent = stream(&mut tx, 4);
@@ -3926,7 +3942,8 @@ mod tests {
                 orphan_retries,
                 ..Config::default()
             });
-            tx.sample_rtt(start, Duration::from_millis(1));
+            // So that the first timeout is the shortest there is.
+            tx.sample_rtt(start, Duration::ZERO);
             tx.close(start, &mut Vec::new());
             let (time, _) = time_alone(tx, start);
             assert_eq!(time.as_secs(), seconds, "{orphan_retries}: {time:?}");
