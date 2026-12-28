@@ -1623,6 +1623,9 @@ impl<F: Files> Manager<F> {
             {
                 *deadline = (*deadline).max(now.saturating_add(extra));
             }
+            if let Some(watched) = &mut state.watched {
+                watched.end = watched.end.max(now.saturating_add(extra));
+            }
         }
         if let Some(watchdog) = message.watchdog_usec {
             state.watchdog = watchdog;
