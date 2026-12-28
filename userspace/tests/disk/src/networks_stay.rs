@@ -4,7 +4,9 @@
 //! others. The first process keeps the namespace of a service with a listener
 //! in it, one that nothing but a socket keeps, and one with cards, and looks
 //! whether the kernel says the same of all of them before it starts the next
-//! one.
+//! one. A container has a connection through two more.
+
+mod masqueraded;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -26,6 +28,8 @@ use cases::tunnel::{carries, datagram, Tunnel, IFF_NO_PI, IFF_TUN};
 use disk::next::{self, say, Next};
 use disk::paths;
 use disk::stay::{self, mount, Child, NODEV, NOEXEC, NOSUID};
+
+use masqueraded::Masqueraded;
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -76,9 +80,16 @@ fn main() -> ! {
     let lone = Lone::new();
     let cards = with_cards();
     give(&cards, &kept.machine, KNOWN);
-    let described = |kept: &Kept, children: &[Child]| {
+    let mut out = Masqueraded::new();
+    let described = |kept: &Kept, out: &Masqueraded, children: &[Child]| {
         let mut all = BTreeMap::new();
-        for (name, machine) in [("cards", &cards), ("service", &kept.machine)] {
+        let machines = [
+            ("cards", &cards),
+            ("service", &kept.machine),
+            ("host", &out.host),
+            ("container", &out.container),
+        ];
+        for (name, machine) in machines {
             describe(name, machine, &mut all);
         }
         for child in children {
@@ -95,12 +106,13 @@ fn main() -> ! {
         let changed = cards.change("inside0", &[(IFLA_MTU, &mtu.to_ne_bytes())]);
         expect(changed, 0, "another MTU");
         cards.set(KEEPALIVE, 200 + number);
-        let before = described(&kept, &children);
+        let before = described(&kept, &out, &children);
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
-        compare(&before, &described(&kept, &children));
+        compare(&before, &described(&kept, &out, &children));
         children.iter().for_each(Child::look);
         kept.look();
+        out.look();
         lone.look();
         expect(number_of(&cards, &kept.machine), KNOWN, "a known number");
         if number == ENDS {
