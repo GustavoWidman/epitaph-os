@@ -808,6 +808,30 @@ fn fstab_sets_the_timeouts_of_a_mount() {
 }
 
 #[test]
+fn a_mount_finds_its_device_by_a_tag() {
+    let text = "LABEL=a\\040b/c /data ext4\nPARTLABEL=\"Größe\" /size ext4\n";
+    let (generated, problems) = generate::fstab(text, &|_| true);
+    assert!(problems.is_empty(), "{problems:?}");
+    let tree = Tree::units(&[("own.mount", "[Mount]\nWhat=UUID=0a-1\nWhere=/own")]);
+    for it in &generated {
+        if let Generated::File { path, text } = it {
+            tree.file(&format!("/run/systemd/generator/{path}"), text);
+        }
+    }
+    for (name, link) in [
+        ("data.mount", r"by-label/a\x20b\x2fc"),
+        ("size.mount", "by-partlabel/Größe"),
+        ("own.mount", "by-uuid/0a-1"),
+    ] {
+        let unit = tree.load(name);
+        let Body::Mount(mount) = &unit.body else {
+            panic!("{unit:?}");
+        };
+        assert_eq!(mount.what, format!("/dev/disk/{link}"));
+    }
+}
+
+#[test]
 fn fstab_has_filesystems_made() {
     let text = "LABEL=my\\040data /data ext4 x-systemd.makefs,noatime 0 2\n\
                 /dev/vda1 / ext4 x-systemd.makefs\n\
@@ -832,7 +856,7 @@ fn fstab_has_filesystems_made() {
             tree.file(&format!("/run/systemd/generator/{path}"), text);
         }
     }
-    let device = r"dev-disk-by\x2dlabel-my\x20data";
+    let device = r"dev-disk-by\x2dlabel-my\x5cx20data";
     let [maker, check] = ["makefs", "fsck"].map(|it| format!("systemd-{it}@{device}.service"));
     let mount = tree.load("data.mount");
     assert_eq!(names(&mount, Dep::Requires), [&*maker, &check]);
@@ -847,7 +871,7 @@ fn fstab_has_filesystems_made() {
     let service = service(&unit);
     assert_eq!(service.kind, Type::Oneshot);
     let program = "/run/current-system/systemd/lib/systemd/systemd-makefs";
-    let command = [program, "ext4", "/dev/disk/by-label/my data"];
+    let command = [program, "ext4", r"/dev/disk/by-label/my\x20data"];
     assert_eq!(service.start[0].arguments, command);
     let path = ("PATH".to_string(), "/store/e2fsprogs/bin".to_string());
     assert!(service.exec.environment.contains(&path));

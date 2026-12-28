@@ -1150,7 +1150,7 @@ impl Unit {
 impl Mount {
     fn set(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
         match key {
-            "What" => self.what = scope.expand(value)?,
+            "What" => self.what = crate::generate::source(&scope.expand(value)?),
             "Where" => {
                 let path = scope.expand(value)?;
                 self.place = normalize_path(&path).ok_or("not an absolute path")?;

@@ -421,10 +421,24 @@ pub(crate) fn source(what: &str) -> String {
         ("ID=", "by-id"),
     ] {
         if let Some(value) = what.strip_prefix(tag) {
-            return format!("/dev/disk/{dir}/{}", value.trim_matches('"'));
+            return format!("/dev/disk/{dir}/{}", link_name(value.trim_matches('"')));
         }
     }
     what.to_string()
+}
+
+/// How udev writes a label in the name of a link: as `\x` and two digits what
+/// is not a letter, a digit or one of a few other characters.
+fn link_name(label: &str) -> String {
+    let mut name = String::new();
+    for c in label.chars() {
+        if c.is_ascii() && !c.is_ascii_alphanumeric() && !"#+-.:=@_".contains(c) {
+            name.push_str(&format!("\\x{:02x}", u32::from(c)));
+        } else {
+            name.push(c);
+        }
+    }
+    name
 }
 
 /// The `\040` escapes of fstab.
