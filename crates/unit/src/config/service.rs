@@ -466,6 +466,7 @@ impl Service {
                 self.kind = Type::Oneshot;
             }
         }
+        self.restart_delay = self.restart_delay.min(self.restart_max_delay);
         if self.kind == Type::Dbus && self.bus_name.is_none() {
             return Some("Type=dbus needs BusName=".to_string());
         }
@@ -550,14 +551,14 @@ impl Service {
     /// The delay before restart number `restarts`, from 0.
     pub fn delay(&self, restarts: u32) -> Usec {
         let (from, to) = (self.restart_delay, self.restart_max_delay);
-        if self.restart_steps == 0 || to == INFINITY || from >= to || restarts == 0 {
+        if self.restart_steps == 0 || to == INFINITY || from >= to || restarts == 0 || from == 0 {
             return from;
         }
         if restarts >= self.restart_steps {
             return to;
         }
         // The delays form a geometric progression.
-        let (low, high) = (from.max(1) as f64, to as f64);
+        let (low, high) = (from as f64, to as f64);
         let part = f64::from(restarts) / f64::from(self.restart_steps);
         (low * (high / low).powf(part)) as Usec
     }
