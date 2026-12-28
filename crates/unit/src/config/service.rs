@@ -459,6 +459,9 @@ impl Service {
         if !self.kind_given {
             if self.bus_name.is_some() {
                 self.kind = Type::Dbus;
+            } else if !self.exec.credentials.is_empty() {
+                // A credential that is not there then fails the start.
+                self.kind = Type::Exec;
             } else if self.start.is_empty() {
                 self.kind = Type::Oneshot;
             }
