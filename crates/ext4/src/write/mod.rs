@@ -447,6 +447,7 @@ impl<S: BlockDevice> Filesystem<S> {
         let mut fs = Self::recover(source)?;
         fs.begin(now)?;
         fs.write_in_place()?;
+        fs.clear_journal_error()?;
         fs.release_orphans()?;
         fs.release_orphan_file()?;
         fs.commit()?;
@@ -510,6 +511,14 @@ impl<S: BlockDevice> Filesystem<S> {
             self.cut_orphans(last)?;
         }
         self.state()?.was_whole = self.is_whole()?;
+        if self
+            .state()?
+            .journal
+            .as_ref()
+            .is_some_and(Journal::has_error)
+        {
+            self.mark_errors()?;
+        }
         let has_journal = self.state()?.journal.is_some();
         let sb = self.sb_mut()?;
         say_in_use(sb, has_journal);
@@ -517,6 +526,18 @@ impl<S: BlockDevice> Filesystem<S> {
         let count = le16(sb, 0x34).wrapping_add(1);
         set16(sb, 0x34, count);
         self.finish_transaction()
+    }
+
+    /// Takes the error out of the journal, whose log is empty, now that the
+    /// superblock of the filesystem on the disk has it.
+    fn clear_journal_error(&mut self) -> Result<(), Error> {
+        let Some(mut journal) = self.state()?.journal.take_if(|journal| journal.has_error()) else {
+            return Ok(());
+        };
+        journal.clear_error();
+        let cleared = self.write_journal_superblock(&mut journal, 0);
+        self.state()?.journal = Some(journal);
+        cleared
     }
 
     /// Whether the superblock says that the filesystem was unmounted.

@@ -52,6 +52,8 @@ const FLAG_LAST_TAG: u32 = 0x8;
 
 /// `s_checksum_type` of version 2 and 3 checksums.
 const CRC32C: u8 = 4;
+/// Where the superblock keeps the error for which Linux stopped, `s_errno`.
+const ERROR_AT: usize = 0x20;
 /// Where the superblock keeps its checksum, and how many bytes it covers.
 const SB_CHECKSUM_AT: usize = 0xFC;
 pub(crate) const SB_LEN: usize = 1024;
@@ -124,6 +126,16 @@ impl Journal {
     /// Where the log starts, 0 when it holds nothing to replay.
     pub(crate) fn start(&self) -> u32 {
         self.start
+    }
+
+    /// Whether Linux left an error in the journal, for the superblock of the
+    /// filesystem to have.
+    pub(crate) fn has_error(&self) -> bool {
+        be32(&self.superblock, ERROR_AT) != 0
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        put32(&mut self.superblock, ERROR_AT, 0);
     }
 
     fn csum_v2v3(&self) -> bool {
