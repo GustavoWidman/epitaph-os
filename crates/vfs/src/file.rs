@@ -1264,6 +1264,39 @@ impl OpenFile {
         Ok(moved)
     }
 
+    /// [`OpenFile::at_offset`] for a write as `flags` say, which is durable
+    /// before this returns if they ask for that. A write that cannot be made
+    /// durable fails, and the next one starts where it did, unless somebody
+    /// else has moved the offset since.
+    #[inline(always)] // As `write_from`.
+    fn write_at_offset(
+        &self,
+        flags: OpenFlags,
+        inode: &Arc<dyn Inode>,
+        transfer: impl FnOnce(u64) -> Result<(usize, u64)>,
+    ) -> Result<usize> {
+        let mut over = 0..0;
+        let written = self.at_offset(|offset| {
+            let (written, end) = transfer(offset)?;
+            over = offset..end;
+            Ok((written, end))
+        })?;
+        self.sync_written(flags, inode)
+            .inspect_err(|_| self.go_back(over))?;
+        Ok(written)
+    }
+
+    /// Takes back that a write went over the bytes `over`.
+    #[cold]
+    fn go_back(&self, over: Range<u64>) {
+        // Whoever is killed writes no more.
+        if let Ok(offset) = self.offset.hold() {
+            if offset.get() == over.end {
+                offset.set(over.start);
+            }
+        }
+    }
+
     /// See [`Inode::flow`].
     fn flow(&self) -> Flow {
         self.view
@@ -1455,15 +1488,13 @@ impl OpenFile {
             Io::Inode(access) | Io::Ops(access, _) if !access.writable() => Err(Errno::EBADF),
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let written = self.at_offset(|offset| {
+                self.write_at_offset(flags, inode, |offset| {
                     let at = write_at(flags, offset);
                     match self.direct_at(inode, at, buf.len())? {
                         true => inode.write_direct(at, buf),
                         false => inode.write_at(at, buf),
                     }
-                })?;
-                self.sync_written(flags, inode)?;
-                Ok(written)
+                })
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
                 let offset = self.offset.hold()?.get();
@@ -1551,11 +1582,9 @@ impl OpenFile {
         }
         Some((|| {
             let inode = self.data_inode()?;
-            let written = self.at_offset(|offset| {
+            self.write_at_offset(flags, inode, |offset| {
                 self.fill(inode, write_at(flags, offset), len, is_direct, fill)
-            })?;
-            self.sync_written(flags, inode)?;
-            Ok(written)
+            })
         })())
     }
 
