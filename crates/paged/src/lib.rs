@@ -12,7 +12,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    mem,
+    iter, mem,
     ops::{Index, IndexMut},
 };
 
@@ -262,6 +262,18 @@ impl<T> Row<T> {
         self.first.front()
     }
 
+    /// The member that has `at` others before it.
+    pub fn get(&self, mut at: usize) -> Option<&T> {
+        let rest = self.rest.iter().flat_map(|rest| rest.iter());
+        for piece in iter::once(&self.first).chain(rest) {
+            if let Some(one) = piece.get(at) {
+                return Some(one);
+            }
+            at -= piece.len();
+        }
+        None
+    }
+
     pub fn push_back(&mut self, one: T) {
         let last = match &mut self.rest {
             Some(rest) => rest.back_mut().expect("the rest has a piece"),
@@ -499,6 +511,9 @@ mod tests {
             .rev()
             .map(|one| one[0])
             .eq(like.iter().rev().copied()));
+        for at in 0..=like.len() {
+            assert_eq!(row.get(at).map(|one| one[0]), like.get(at).copied());
+        }
         // From both ends in turn, until they meet.
         let (mut ours, mut theirs) = (row.iter(), like.iter());
         for _ in 0..=like.len() / 2 {
