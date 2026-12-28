@@ -30,7 +30,7 @@ pub struct Blocked {
 /// The process of the service manager.
 const MANAGER: u32 = 1;
 /// In the lines of descriptors that lead to a network namespace, or to a socket
-/// in one.
+/// in one. Only a kernel under which those cannot go on has such lines.
 const TO_NETWORK: [&str; 2] = [" leads to net:[", " of another network namespace"];
 /// In the line of a connection that all programs closed, and in the one for so
 /// many that come and go that the kernel cannot count them.
@@ -86,7 +86,7 @@ impl Survey {
 impl Blocked {
     /// The manager keeps the network of each unit that has one of its own. Its
     /// `lines` do not say which one they are about, so all such units get
-    /// those.
+    /// those. A stop does not help if the manager keeps more for the unit.
     fn add_managers(&mut self, lines: Vec<String>, units: &Units) {
         let is_about = |line: &String| TO_NETWORK.iter().any(|it| line.contains(it));
         let (networks, own): (Vec<_>, _) = lines.into_iter().partition(is_about);
@@ -94,10 +94,16 @@ impl Blocked {
         if networks.is_empty() {
             return;
         }
+        let mut is_known = false;
         for unit in units.with_networks() {
-            self.units.insert(unit.to_owned(), networks.clone());
+            is_known = true;
+            if units.keeps(unit) {
+                self.for_good.push(format!("{unit}: {KEPT}"));
+            } else {
+                self.units.insert(unit.to_owned(), networks.clone());
+            }
         }
-        if self.units.is_empty() {
+        if !is_known {
             self.for_good.extend(networks);
         }
     }
@@ -199,6 +205,8 @@ pub struct Lost {
     pub for_good: Vec<String>,
 }
 
+const KEPT: &str = "the manager keeps descriptors for it in a network of its own, also after a \
+     stop: stop it and empty its store with `systemctl clean --what=fdstore` first";
 const AT_WORK: &str = "it is in the middle of its work";
 
 impl Units {
@@ -339,12 +347,6 @@ impl Units {
         }
         if self.says(unit, "CanStart") != "yes" {
             return Some("it may not be started by hand");
-        }
-        if self.keeps(unit) && self.says(unit, "PrivateNetwork") == "yes" {
-            return Some(
-                "the manager keeps descriptors for it in a network of its own, also after a stop: \
-                 stop it and empty its store with `systemctl clean --what=fdstore` first",
-            );
         }
         let is_job = self.says(unit, "Type") == "oneshot";
         (is_job && self.state(unit) == "activating").then_some(AT_WORK)
@@ -506,11 +508,6 @@ files: vda: srv/db lost data, which no fsync has told of yet
             block("kept.service", "active", "CanStop=no"),
             block("dbus.service", "active", "CanStart=no"),
             block(OWN, "activating", "Type=oneshot"),
-            block(
-                "dumps.service",
-                "active",
-                "PrivateNetwork=yes\nFileDescriptorStorePreserve=yes\nNFileDescriptorStore=1",
-            ),
         ];
         let known = units(&all);
         let may = |unit| known.plan(&names(&[unit]), OWN);
@@ -574,8 +571,9 @@ files: vda: srv/db lost data, which no fsync has told of yet
         let up = [&all[..3], &all[4..]].concat();
         assert_eq!(blocked(&[own, net, socket], &up), (both, names(&[own])));
         // What it has stored is there after a stop.
-        let dumps = of(&["dumps.service"], &[socket]);
-        assert_eq!(blocked(&[socket], &all[2..]), (dumps, names(&[])));
+        let (none, why) = blocked(&[socket], &all[2..]);
+        assert!(none.is_empty() && why.len() == 1);
+        assert!(why[0].starts_with("dumps.service: the manager keeps"));
         // Nobody has it, so no stop of a unit ends it.
         let nobody = [&all[2..3], &all[4..]].concat();
         assert_eq!(blocked(&[net], &nobody), (of(&[], &[]), names(&[net])));
