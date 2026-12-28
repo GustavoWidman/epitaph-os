@@ -14,7 +14,7 @@ use handover::{
 use vfs::{Dev, FdTable, OpenFile, Vfs, Whence};
 
 use super::{
-    leaves_alone, page,
+    copy_of, leaves_alone, page,
     process::{arrive_all, first, leaves, left, owners, Damage},
     room, Program,
 };
@@ -406,7 +406,7 @@ pub fn takes_no_file_that_it_cannot_open() -> TestResult {
     let (mut arrived, mut next) = arrive_all(record).map_err(|_| "it cannot be made")?;
     let published = arrived.publish(record, &mut next.files);
     let result = wrong.iter().try_for_each(|(what, change)| {
-        let mut record = record.clone();
+        let mut record = copy_of(record);
         change(&mut record);
         let is_refused = arrived.open(&record, &mut next.files).is_err();
         if !is_refused {
