@@ -1,6 +1,7 @@
-//! What a way of packets to netlink sockets needs, such as
-//! [`crate::nflog`]: how a socket gets a number, how much of each packet it
-//! wants, and the attributes that say where a packet is and what is in it.
+//! What the two ways of packets to netlink sockets share, that of
+//! [`crate::nflog`] and that of [`crate::queue`]: how a socket gets a number,
+//! how much of each packet it wants, and the attributes that say where a
+//! packet is and what is in it.
 
 use abi::Errno;
 use net::netlink::AttributeWriter;
@@ -26,7 +27,7 @@ pub enum Step {
 }
 
 impl Step {
-    /// What `command` does, `NFULNL_CFG_CMD_*`, to a
+    /// What `command` does, `NFULNL_CFG_CMD_*` or `NFQNL_CFG_CMD_*`, to a
     /// number which the socket that asks has, or another one, or nobody.
     pub fn of(command: Option<u8>, is_own: Option<bool>) -> Result<Step> {
         const BIND: u8 = 1;
@@ -46,7 +47,7 @@ impl Step {
     }
 }
 
-/// How much a socket gets of each packet, `NFULNL_COPY_*`.
+/// How much a socket gets of each packet, `NFULNL_COPY_*` or `NFQNL_COPY_*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Copies {
     Nothing,
@@ -57,7 +58,8 @@ pub enum Copies {
 }
 
 impl Copies {
-    /// Reads `struct nfulnl_msg_config_mode`; none if there is no such mode.
+    /// Reads `struct nfulnl_msg_config_mode` or `struct
+    /// nfqnl_msg_config_params`; none if there is no such mode.
     pub fn parse(bytes: &[u8]) -> Result<Option<Copies>> {
         let (Some(range), Some(mode)) = (bytes.first_chunk(), bytes.get(4)) else {
             return Err(Errno::ERANGE.into());
@@ -71,6 +73,14 @@ impl Copies {
             })),
             _ => None,
         })
+    }
+
+    pub fn mode(self) -> u8 {
+        match self {
+            Copies::Nothing => 0,
+            Copies::Meta => 1,
+            Copies::Packet(_) => 2,
+        }
     }
 
     /// How many bytes of a packet at most.

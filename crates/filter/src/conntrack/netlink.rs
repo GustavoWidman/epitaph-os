@@ -327,6 +327,39 @@ pub(super) fn event(space: &Space, conn: &Conn, event: Event, now: Instant) -> V
     writer.into_bytes()
 }
 
+/// Writes what a program gets to know of the connection of a packet that it
+/// decides about.
+pub(crate) fn describe(out: &mut AttributeWriter, space: &Space, conn: &Conn, now: Instant) {
+    let shown = Shown::of(space, now, false);
+    write_tuples(out, conn);
+    out.be32(attribute::ID, conn.id);
+    out.be32(attribute::STATUS, conn.status());
+    out.be32(attribute::TIMEOUT, seconds(conn.left(now)));
+    write_state(out, conn, false);
+    if shown.counters {
+        write_counters(out, conn, false);
+    }
+    if shown.timestamp {
+        write_timestamp(out, conn);
+    }
+    let mark = conn.mark.load(Relaxed);
+    if mark != 0 {
+        out.be32(attribute::MARK, mark);
+    }
+}
+
+/// Gives the connection of such a packet what the program says of it.
+pub(crate) fn revise(conn: &Conn, attrs: &Attrs, now: Instant) -> Result<()> {
+    change_timeout(conn, attrs, now)?;
+    if let Some(wanted) = attrs.be32(attribute::STATUS)? {
+        if conn.status() & !wanted & (status::SEEN_REPLY | status::ASSURED) != 0 {
+            return Err(Errno::EBUSY.into());
+        }
+        conn.mark_status(wanted & !status::KEPT);
+    }
+    change_mark(conn, attrs)
+}
+
 /// Which connections a request is about.
 #[derive(Clone, Copy)]
 struct Filter {
@@ -636,6 +669,23 @@ fn read_range(attrs: &Attrs, v6: bool) -> Result<Range> {
     Ok(range)
 }
 
+fn change_timeout(conn: &Conn, attrs: &Attrs, now: Instant) -> Result<()> {
+    if let Some(seconds) = attrs.be32(attribute::TIMEOUT)? {
+        let seconds = seconds.min(i32::MAX as u32);
+        conn.set_expires(now + Duration::from_secs(seconds.into()));
+    }
+    Ok(())
+}
+
+fn change_mark(conn: &Conn, attrs: &Attrs) -> Result<()> {
+    if let Some(mark) = attrs.be32(attribute::MARK)? {
+        let mask = attrs.be32(attribute::MARK_MASK)?.unwrap_or(u32::MAX);
+        let old = conn.mark.load(Relaxed);
+        conn.mark.store(old & !mask ^ mark, Relaxed);
+    }
+    Ok(())
+}
+
 /// Gives a connection what a request says of it.
 fn update(conn: &Conn, attrs: &Attrs, now: Instant) -> Result<()> {
     if let Some(wanted) = attrs.be32(attribute::STATUS)? {
@@ -648,15 +698,8 @@ fn update(conn: &Conn, attrs: &Attrs, now: Instant) -> Result<()> {
         }
         conn.mark_status(wanted & !status::KEPT);
     }
-    if let Some(seconds) = attrs.be32(attribute::TIMEOUT)? {
-        let seconds = seconds.min(i32::MAX as u32);
-        conn.set_expires(now + Duration::from_secs(seconds.into()));
-    }
-    if let Some(mark) = attrs.be32(attribute::MARK)? {
-        let mask = attrs.be32(attribute::MARK_MASK)?.unwrap_or(u32::MAX);
-        let old = conn.mark.load(Relaxed);
-        conn.mark.store(old & !mask ^ mark, Relaxed);
-    }
+    change_timeout(conn, attrs, now)?;
+    change_mark(conn, attrs)?;
     let tcp = attrs
         .nested(attribute::PROTOCOL)
         .and_then(|protocol| protocol.nested(TCP));

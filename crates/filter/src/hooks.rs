@@ -34,6 +34,33 @@ enum Step {
     Confirm,
 }
 
+/// Which step of a hook a packet is at. It names the same one for as long as
+/// that is there, whatever comes and goes around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    Reassemble,
+    Track,
+    /// The chain with this serial.
+    Chain(u64),
+    Nat,
+    Confirm,
+}
+
+impl Step {
+    fn at(&self) -> At {
+        match self {
+            Step::Reassemble => At::Reassemble,
+            Step::Track => At::Track,
+            Step::Chain { table, chain, .. } => {
+                let base = table.chain(*chain).and_then(|chain| chain.base.as_ref());
+                At::Chain(base.map_or(0, |base| base.serial))
+            }
+            Step::Nat(_) => At::Nat,
+            Step::Confirm => At::Confirm,
+        }
+    }
+}
+
 /// The families of packets that have hooks of their own.
 const FAMILIES: usize = 5;
 const BRIDGE: usize = 2;
@@ -170,6 +197,23 @@ pub enum Outcome {
     Drop,
     /// It goes no further, and its sender is told.
     Reject(Reject),
+    /// A program decides about it.
+    Queue(Queued),
+}
+
+/// Where a packet waits for the verdict of a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Queued {
+    pub number: u16,
+    /// It goes on when nobody listens.
+    pub bypass: bool,
+    /// The step that it was at.
+    pub at: At,
+    /// At a bridge, whether it was behind the hook of IP, or none if it goes
+    /// through both sides at once.
+    pub behind_ip: Option<bool>,
+    /// Its route may be another one for what came before.
+    pub reroute: bool,
 }
 
 /// The steps of one rule: expressions that can be one are.
@@ -387,17 +431,57 @@ impl Hooks {
         let hook = context.hook as usize;
         let (steps, split) = (&self.steps[BRIDGE][hook], self.bridge_split[hook]);
         match after {
-            true => Self::walk(steps.from(split), context),
-            false => Self::walk(steps.iter().take(split), context),
+            true => Self::walk(steps.from(split), context, Some(after), false),
+            false => Self::walk(steps.iter().take(split), context, Some(after), false),
         }
     }
 
     fn evaluate(&self, of: usize, context: &mut Context) -> Outcome {
-        Self::walk(self.steps[of][context.hook as usize].iter(), context)
+        let steps = &self.steps[of][context.hook as usize];
+        Self::walk(steps.iter(), context, None, false)
     }
 
-    fn walk<'a>(steps: impl Iterator<Item = &'a Step>, context: &mut Context) -> Outcome {
-        let mut reroute = false;
+    /// Takes a packet of `family` on that a program let go: through the step
+    /// that it waited at once more if it is to do that `again`, and then
+    /// through those behind it. A packet is dropped whose step is gone.
+    pub fn resume(&self, family: u8, context: &mut Context, from: Queued, again: bool) -> Outcome {
+        let of = match family {
+            family::IPV4 => V4,
+            family::IPV6 => V6,
+            family::BRIDGE => BRIDGE,
+            _ => return Outcome::Drop,
+        };
+        let hook = context.hook as usize;
+        let steps = &self.steps[of][hook];
+        let Some(place) = steps.iter().position(|step| step.at() == from.at) else {
+            return Outcome::Drop;
+        };
+        let end = match from.behind_ip {
+            Some(false) => self.bridge_split[hook],
+            _ => steps.len(),
+        };
+        let start = place + usize::from(!again);
+        let rest = steps.from(start).take(end.saturating_sub(start));
+        Self::walk(rest, context, from.behind_ip, from.reroute)
+    }
+
+    /// Whether packets go through something here that `new` has not got.
+    pub fn loses(&self, new: &Hooks) -> bool {
+        let mut hooks = self.steps.iter().flatten().zip(new.steps.iter().flatten());
+        hooks.any(|(old, new)| {
+            // What stays keeps its order.
+            let mut rest = new.iter();
+            !old.iter()
+                .all(|step| rest.any(|other| other.at() == step.at()))
+        })
+    }
+
+    fn walk<'a>(
+        steps: impl Iterator<Item = &'a Step>,
+        context: &mut Context,
+        behind_ip: Option<bool>,
+        mut reroute: bool,
+    ) -> Outcome {
         for step in steps {
             let verdict = match step {
                 Step::Reassemble => {
@@ -453,11 +537,23 @@ impl Hooks {
                     false => Verdict::Drop,
                 },
             };
-            if verdict != Verdict::Accept {
-                return match context.reject.take() {
-                    Some(reject) => Outcome::Reject(reject),
-                    None => Outcome::Drop,
-                };
+            match verdict {
+                Verdict::Accept => {}
+                Verdict::Queue { number, bypass } => {
+                    return Outcome::Queue(Queued {
+                        number,
+                        bypass,
+                        at: step.at(),
+                        behind_ip,
+                        reroute,
+                    });
+                }
+                _ => {
+                    return match context.reject.take() {
+                        Some(reject) => Outcome::Reject(reject),
+                        None => Outcome::Drop,
+                    };
+                }
             }
         }
         match reroute {
@@ -547,8 +643,7 @@ fn run_base(table: &Table, place: u32, context: &mut Context) -> Verdict {
     }
     context.nfproto = table.family;
     match run(table, place, context) {
-        Verdict::Accept => Verdict::Accept,
-        Verdict::Drop => Verdict::Drop,
+        verdict @ (Verdict::Accept | Verdict::Drop | Verdict::Queue { .. }) => verdict,
         _ => {
             if let Some(counter) = &base.counter {
                 counter.count(context);
@@ -639,7 +734,7 @@ fn run(table: &Table, place: u32, context: &mut Context) -> Verdict {
                 at = next;
                 continue;
             }
-            Verdict::Accept | Verdict::Drop => return verdict,
+            Verdict::Accept | Verdict::Drop | Verdict::Queue { .. } => return verdict,
             Verdict::Return => {
                 at = code.len();
                 continue;

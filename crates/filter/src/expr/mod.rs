@@ -32,6 +32,7 @@ pub use connection::Notrack;
 pub use exthdr::Exthdr;
 pub use lookup::{stateful, Lookup, VERDICT};
 pub use meta::{packet_type, Key as MetaKey};
+pub use misc::{jenkins, scale};
 pub use payload::{Base, Payload};
 pub use state::Counter;
 
