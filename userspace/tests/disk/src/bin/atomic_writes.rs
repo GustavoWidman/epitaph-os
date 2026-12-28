@@ -10,6 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::aio::{self, Context, Iocb};
 use cases::identity::{expect, must};
@@ -74,6 +75,9 @@ fn beside_who_moves_the_position(file: &File, unit: usize) {
     const ROUNDS: usize = 20_000;
     /// Enough of them went through.
     const WRITTEN: usize = 1500;
+    /// How long the other thread may take to move the position back once. All
+    /// rounds are over in less time than a host may keep its CPU from it.
+    const PATIENCE: Duration = Duration::from_secs(10);
     let seek = |offset: u64| {
         let args = [file.as_raw_fd() as u64, offset, 0];
         must(call(Sys::lseek, args), "lseek");
@@ -90,8 +94,10 @@ fn beside_who_moves_the_position(file: &File, unit: usize) {
         });
         let mut data = Aligned::new(unit);
         let mut back = Aligned::new(unit);
-        for round in 0..ROUNDS {
-            if written == WRITTEN {
+        let begin = Instant::now();
+        for round in 0.. {
+            let is_enough = round >= ROUNDS && (written > 0 || begin.elapsed() > PATIENCE);
+            if written == WRITTEN || is_enough {
                 break;
             }
             // No other of the last writes has this byte.
