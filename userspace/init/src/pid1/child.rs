@@ -8,11 +8,13 @@ use crate::interpreter;
 use service_script as script;
 
 use std::borrow::Cow;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, IsTerminal, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{
+    chown, fchown, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +32,7 @@ use super::pam;
 use super::privileges::{self, Confinement, Identity};
 use super::programs::Programs;
 use super::{shared, stage};
+use crate::held::Held;
 use crate::namespaces as ns;
 use crate::sys::{self, c_string, check};
 
@@ -592,6 +595,10 @@ fn command_line(
         if let Err(error) = super::utmp::init(id, line) {
             eprintln!("{unit}: settings not applied: UtmpIdentifier ({error})");
         }
+    }
+
+    if let Some(uid) = identity.uid() {
+        give_terminal(uid).step(STDIN, || "give it its terminal".to_string())?;
     }
 
     let takes_user = command.privileges == Privileges::Unit;
@@ -1173,6 +1180,32 @@ fn take_terminal(terminal: &OwnedFd, exec: &Exec) {
         }
         libc::ioctl(fd, libc::TIOCSCTTY, 1);
     }
+}
+
+/// Who may write to a terminal besides its user: the programs of its group.
+const TERMINAL_MODE: u32 = 0o620;
+
+/// Gives the terminal that is standard input to the user of the service, who
+/// could not open it by its name otherwise.
+fn give_terminal(uid: u32) -> io::Result<()> {
+    let input = io::stdin();
+    if !input.is_terminal() {
+        return Ok(());
+    }
+    // SAFETY: no pointers.
+    check(unsafe { libc::fchmod(input.as_raw_fd(), TERMINAL_MODE as _) })?;
+    fchown(input, Some(uid), None)
+}
+
+/// Gives the terminal at `path` back to root once its service has ended.
+pub(super) fn take_terminal_back(path: &str) -> io::Result<()> {
+    let terminal = Held::open(fs::canonicalize(path)?)?;
+    let found = terminal.metadata()?;
+    if !found.file_type().is_char_device() || found.uid() == 0 {
+        return Ok(());
+    }
+    fs::set_permissions(terminal.path(), Permissions::from_mode(TERMINAL_MODE))?;
+    terminal.chown(Some(0), None)
 }
 
 // Scheduling and limits.

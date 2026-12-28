@@ -423,6 +423,10 @@ pub enum Action {
     RemovePidFile {
         path: String,
     },
+    /// Gives the terminal of a service that has ended back to root.
+    TakeTerminal {
+        path: String,
+    },
     /// Closes the descriptors a service stored.
     ForgetDescriptors {
         name: Name,

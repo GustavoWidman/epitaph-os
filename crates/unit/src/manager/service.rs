@@ -1109,6 +1109,10 @@ impl<F: Files> Manager<F> {
         if let Some(path) = self.service(unit).pid_file.clone() {
             self.actions.push(Action::RemovePidFile { path });
         }
+        if exec.has_terminal() {
+            let path = exec.tty_path.clone();
+            self.actions.push(Action::TakeTerminal { path });
+        }
         self.release(unit, &exec, restarts);
         if !keeps_descriptors {
             let name = self.name(unit);

@@ -62,6 +62,8 @@ pub struct World {
     /// The path units whose paths are watched.
     path_watches: BTreeSet<UnitId>,
     pub pid_files: BTreeMap<String, Pid>,
+    /// The terminals that services gave back.
+    pub terminals: Vec<String>,
     pub bus_names: BTreeMap<UnitId, String>,
     pub mounts: Vec<String>,
     /// The kernel's table of them as the manager last heard of it.
@@ -145,6 +147,7 @@ impl World {
             device_watches: BTreeMap::new(),
             path_watches: BTreeSet::new(),
             pid_files: BTreeMap::new(),
+            terminals: Vec::new(),
             bus_names: BTreeMap::new(),
             mounts: Vec::new(),
             table: Table::default(),
@@ -449,6 +452,7 @@ impl World {
                 return Some(Event::MainGuessed { unit, pid });
             }
             Action::RemovePidFile { path } => drop(self.pid_files.remove(&path)),
+            Action::TakeTerminal { path } => self.terminals.push(path),
             Action::Log(said) => {
                 let line = said.text.clone();
                 let unit = said.unit.as_ref().map(|unit| unit.as_str().into());
