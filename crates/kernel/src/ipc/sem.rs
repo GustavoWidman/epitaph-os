@@ -20,7 +20,7 @@ use cred::UserNs;
 use super::{now, Limit, Namespace};
 use crate::{
     mm::asked,
-    process::{self, current, Pid},
+    process::{self, current, Pid, Restart},
     sched,
     sync::{IrqSpinLock, IrqSpinLockGuard},
     time::Instant,
@@ -392,7 +392,7 @@ impl Wait {
     /// Waits until `deadline` for the operations of the calling thread to be
     /// done (`EAGAIN`), or until a signal comes.
     pub fn go_on(self, deadline: Option<Instant>) -> Result<(), Errno> {
-        let why = match self.waiter.wait_within(deadline) {
+        let why = match self.waiter.wait_within(deadline, Restart::Never) {
             Ok(outcome) => return outcome,
             Err(why) => why,
         };

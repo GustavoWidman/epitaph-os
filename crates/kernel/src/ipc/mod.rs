@@ -116,21 +116,26 @@ impl<T> Waiter<T> {
         self.done.wake_all();
     }
 
-    /// Waits for the outcome until `deadline` (`EAGAIN`), or until a signal
-    /// comes. `cancel` then takes the waiter from the object, and returns
-    /// false if somebody has done so to finish it, which counts.
-    fn wait(&self, deadline: Option<Instant>, cancel: impl FnOnce() -> bool) -> Result<T, Errno> {
-        match self.wait_within(deadline) {
+    /// Waits for the outcome until a signal comes, which restarts the call as
+    /// `restart` says. `cancel` then takes the waiter from the object, and
+    /// returns false if somebody has done so to finish it, which counts.
+    fn wait(&self, restart: Restart, cancel: impl FnOnce() -> bool) -> Result<T, Errno> {
+        match self.wait_within(None, restart) {
             Ok(outcome) => outcome,
             Err(why) => self.give_up(why, cancel()),
         }
     }
 
-    /// The outcome, or why the calling thread is to give up or to rest.
-    fn wait_within(&self, deadline: Option<Instant>) -> Result<Result<T, Errno>, Errno> {
+    /// The outcome, or why the calling thread is to give up or to rest:
+    /// `deadline` passed (`EAGAIN`), or a signal came.
+    fn wait_within(
+        &self,
+        deadline: Option<Instant>,
+        restart: Restart,
+    ) -> Result<Result<T, Errno>, Errno> {
         let outcome = || self.outcome.lock().take();
         let slack = slack::own();
-        let done = signal::wait_within(&self.done, deadline, slack, Restart::Never, outcome)?;
+        let done = signal::wait_within(&self.done, deadline, slack, restart, outcome)?;
         done.ok_or(Errno::EAGAIN)
     }
 
