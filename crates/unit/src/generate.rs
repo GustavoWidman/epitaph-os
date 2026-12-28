@@ -362,7 +362,11 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
                 problems.push(format!("{option} of {place} has no effect"));
                 continue;
             }
-            // `x-` options are for programs; mount(2) never sees them.
+            _ if key.starts_with("x-mount.") => {
+                kept.push(option);
+                continue;
+            }
+            // Other `x-` options are for programs that read fstab.
             _ if key.starts_with("x-") || key == "comment" => continue,
             _ => {
                 kept.push(option);
