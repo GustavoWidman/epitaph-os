@@ -749,7 +749,12 @@ impl Connection {
     /// keepalive that went unanswered.
     pub fn abort(&mut self, out: &mut impl Output) -> Events {
         if !matches!(self.state, State::SynSent | State::Closed | State::TimeWait) {
-            let header = self.header(self.snd_nxt, Flags::RST | Flags::ACK, 0);
+            // The peer ignores one past its window.
+            let seq = match self.state {
+                State::SynReceived => self.snd_nxt,
+                _ => self.after_all(),
+            };
+            let header = self.header(seq, Flags::RST | Flags::ACK, 0);
             out.send(build(&self.route(), &header, Payload::new()));
         }
         self.finish(None)
@@ -2850,6 +2855,26 @@ mod tests {
         rx.input(Instant(0), &reset(&tx, sent[3].seq()), &mut wire);
         assert_eq!((rx.state, rx.error), (State::Closed, Some(Error::Reset)));
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn a_reset_is_within_the_window_of_the_peer() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 4);
+        rx.input(Instant(0), &sent[0], &mut Vec::new());
+        // The rest is lost, and the peer took back the room it had shown.
+        tx.snd_una = rx.rcv_nxt;
+        tx.snd_wnd = 100;
+        rx.rcv_adv = rx.rcv_nxt + 100;
+        let mut wire = Vec::new();
+        tx.abort(&mut wire);
+        let answers = {
+            let mut answers = Vec::new();
+            rx.input(Instant(0), &segment(wire.pop().unwrap()), &mut answers);
+            answers
+        };
+        // It asks, and the answer to that ends it.
+        assert_eq!((rx.state, answers.len()), (State::Established, 1));
     }
 
     #[test]
