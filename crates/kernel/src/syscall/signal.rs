@@ -232,7 +232,13 @@ fn recipient(number: Pid) -> Result<Arc<Process>> {
 }
 
 pub fn kill(pid: Pid, number: u32) -> Result {
-    let signal = signal_number(number)?;
+    let Ok(signal) = signal_number(number) else {
+        // Whether there is anybody to signal comes first.
+        return match kill(pid, 0) {
+            Err(Errno::ESRCH) => Err(Errno::ESRCH),
+            _ => Err(Errno::EINVAL),
+        };
+    };
     let info: Option<Message> = signal.map(|signal| sent_by_caller(signal, SI_USER).into());
     let check_only = Signal(0);
     match pid {
@@ -275,8 +281,8 @@ pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, 
 }
 
 fn send_to_thread(tgid: Option<Pid>, tid: Pid, number: u32, info: Option<Message>) -> Result {
-    let signal = signal_number(number)?;
     let (_, task) = find_thread(tgid, tid)?;
+    let signal = signal_number(number)?;
     let thread = task.user().expect("a signal goes to a user thread");
     if !signal::may_signal_thread(thread, signal.unwrap_or(Signal(0))) {
         return Err(Errno::EPERM);
@@ -310,9 +316,9 @@ fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Message> {
 }
 
 pub fn rt_sigqueueinfo(tgid: Pid, number: u32, info: u64) -> Result {
-    let signal = signal_number(number)?;
     let info = queued_info(tgid, number, info)?;
     let target = recipient(tgid)?;
+    let signal = signal_number(number)?;
     if !signal::may_signal(&target, signal.unwrap_or(Signal(0))) {
         return Err(Errno::EPERM);
     }
