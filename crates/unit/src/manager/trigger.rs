@@ -109,9 +109,8 @@ pub(super) struct PathState {
     starting: bool,
     /// Why it is down, if it failed.
     pub failed: Option<&'static str>,
+    /// Its unit runs. Nobody watches the paths until it ends.
     running: bool,
-    /// The condition held while the unit ran, so it starts again after.
-    pending: bool,
     /// The starts that count against `TriggerLimitBurst=`.
     triggers: VecDeque<Usec>,
 }
@@ -325,8 +324,7 @@ impl<F: Files> Manager<F> {
             State::Timer(state) if state.up && !state.running && !state.waiting_for_stamp => {
                 self.set_timer(unit);
             }
-            State::Path(state) if state.up => {
-                state.pending = false;
+            State::Path(state) if state.up && !state.running => {
                 let paths = self.path(unit).watches.clone();
                 self.actions.push(Action::WatchPaths { unit, paths });
             }
@@ -489,14 +487,27 @@ impl<F: Files> Manager<F> {
             self.changed(unit, Active::Inactive, true);
         }
         let state = self.path_state(unit);
-        if !state.up {
+        if !state.up || state.running {
             return;
         }
-        if state.running {
-            state.pending = holds || edge;
+        let triggered = self.related(unit, &[Dep::Triggers]).first().copied();
+        if triggered.is_some_and(|unit| !self.has_ended(unit)) {
+            self.path_rests(unit);
         } else if holds || edge {
             self.trigger_path(unit);
         }
+    }
+
+    /// Whether a unit no longer does what a path started it for.
+    fn has_ended(&self, unit: UnitId) -> bool {
+        let state = self.active(unit);
+        state.is_down() || state == Active::Deactivating
+    }
+
+    /// Watches nothing while the unit runs, which may change the paths itself.
+    fn path_rests(&mut self, unit: UnitId) {
+        self.path_state(unit).running = true;
+        self.actions.push(Action::UnwatchPaths { unit });
     }
 
     fn trigger_path(&mut self, unit: UnitId) {
@@ -508,13 +519,13 @@ impl<F: Files> Manager<F> {
         };
         let now = self.clock.monotonic;
         let limit = self.path(unit).trigger_limit;
-        let state = self.path_state(unit);
-        state.running = true;
-        state.pending = false;
-        if !limit.count(&mut state.triggers, now) {
+        if !limit.count(&mut self.path_state(unit).triggers, now) {
             self.log_unit(unit, 4, "Trigger limit hit, refusing further activation.");
             self.path_failed(unit, "trigger-limit-hit");
-        } else if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
+            return;
+        }
+        self.path_rests(unit);
+        if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
             self.path_failed(unit, "resources");
         }
     }
@@ -535,13 +546,12 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn path_unit_changed(&mut self, unit: UnitId, triggered: UnitId) {
-        let down = self.active(triggered).is_down();
-        let gave_up = self.units[triggered].limited;
-        let state = self.path_state(unit);
-        if !state.up {
+        let has_ended = self.has_ended(triggered);
+        let gave_up = self.active(triggered).is_down() && self.units[triggered].limited;
+        if !self.path_state(unit).up {
             return;
         }
-        if down && gave_up {
+        if gave_up {
             self.log_unit(
                 unit,
                 3,
@@ -551,20 +561,18 @@ impl<F: Files> Manager<F> {
             return;
         }
         // Its job says when it ends whether the unit came up.
-        if down && self.units[triggered].job.is_some() {
+        if has_ended && self.units[triggered].job.is_some() {
             return;
         }
         let state = self.path_state(unit);
-        if !down {
-            state.running = true;
-        } else if state.running {
+        if has_ended && state.running {
             state.running = false;
-            // Look again: what it was started for may still be there.
+            // The answer tells whether a path is there that it waits for. What
+            // changed meanwhile starts nothing.
             let paths = self.path(unit).watches.clone();
             self.actions.push(Action::WatchPaths { unit, paths });
-            if std::mem::take(&mut self.path_state(unit).pending) {
-                self.trigger_path(unit);
-            }
+        } else if !has_ended && !state.running {
+            self.path_rests(unit);
         }
     }
 }
