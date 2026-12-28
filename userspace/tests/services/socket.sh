@@ -104,6 +104,13 @@ modes=$(stat -c %a /run/kept /run/pipe /run/each /run/new /run/new/in | xargs)
 same "the modes of the directories" "$modes" "700 750 750 770 770"
 systemctl stop kept.socket pipe.socket each.socket new.socket
 
+# What is only for TCP is no reason to refuse a unit that has UDP as well.
+printf '[Socket]\nListenStream=127.0.0.1:7011\nListenDatagram=127.0.0.1:7011\n%s\n%s\n' \
+    NoDelay=yes Service=waited.service > $units/both.socket
+systemctl daemon-reload
+systemctl start both.socket || fail "both.socket did not start"
+systemctl stop both.socket
+
 # The mode and the owner are those of the socket's or the FIFO's own file. A link
 # in its place is not followed.
 for kind in ListenStream ListenDatagram ListenFIFO; do
