@@ -57,6 +57,7 @@ use crate::{
         nsfs,
         text::{Place, Text},
     },
+    inet::netfilter,
     namespace::{Name, Namespaces, Net, PidNs, UtsNs},
     process::{self, current, Pid, Process},
 };
@@ -149,6 +150,8 @@ enum Dir {
     NetStat(Pid),
     /// The lists of the match `recent`.
     Recent(Pid),
+    /// `/proc/net/netfilter`
+    NetFilter(Pid),
     /// `/proc/sys/net/ipv4/conf` and the one of IPv6, and what is in it.
     Confs(conf::Family),
     Conf(conf::Family, Whose),
@@ -235,6 +238,8 @@ enum File {
     ConntrackStat(Pid),
     /// The list with this number.
     Recent(Pid, u64),
+    /// `/proc/net/netfilter/nfnetlink_queue`
+    PacketQueues(Pid),
     FdInfo(Pid, i32),
     /// The setting at this place among those of its family.
     Conf(conf::Family, Whose, usize),
@@ -467,12 +472,14 @@ impl Node {
                 | Dir::Namespaces(pid)
                 | Dir::Net(pid)
                 | Dir::NetStat(pid)
-                | Dir::Recent(pid),
+                | Dir::Recent(pid)
+                | Dir::NetFilter(pid),
             )
             | Node::File(
                 File::Net(pid, _)
                 | File::ConntrackStat(pid)
                 | File::Recent(pid, _)
+                | File::PacketQueues(pid)
                 | File::Pid(pid, _)
                 | File::FdInfo(pid, _),
             )
@@ -519,6 +526,8 @@ impl Node {
             Node::Dir(Dir::NetStat(pid)) => pid_ino(pid, 8),
             Node::File(File::ConntrackStat(pid)) => pid_ino(pid, 9),
             Node::Dir(Dir::Recent(pid)) => pid_ino(pid, 10),
+            Node::Dir(Dir::NetFilter(pid)) => pid_ino(pid, 11),
+            Node::File(File::PacketQueues(pid)) => pid_ino(pid, 12),
             // Above those of any process.
             Node::File(File::Recent(_, number)) => 1 << 63 | number,
             Node::File(File::Net(pid, index)) => pid_ino(pid, 0xc0 + index as u64),
@@ -622,7 +631,11 @@ impl Node {
     fn is_long(self) -> bool {
         use pid::File::{Mountinfo, Mounts, Mountstats};
         match self {
-            Node::File(File::Table { .. } | File::Pid(_, Mounts | Mountinfo | Mountstats)) => true,
+            Node::File(
+                File::Table { .. }
+                | File::PacketQueues(_)
+                | File::Pid(_, Mounts | Mountinfo | Mountstats),
+            ) => true,
             Node::File(File::Net(_, index)) => {
                 matches!(system::NET[index].1, NetText::Long(_))
             }
@@ -635,6 +648,7 @@ impl Node {
         match self {
             Node::File(File::Table { write, .. }) => write(piece),
             Node::File(File::Pid(pid, file)) => pid::write_mounts(pid, file, piece)?,
+            Node::File(File::PacketQueues(pid)) => netfilter::proc_queues(&*pid::net(pid)?, piece),
             Node::File(File::Net(pid, index)) => {
                 if let NetText::Long(write) = system::NET[index].1 {
                     write(&*pid::net(pid)?, &opener.cred.user_ns, piece);
@@ -731,6 +745,7 @@ impl Inode for ProcInode {
             Node::File(File::Pressure { .. }) => (0o666, 1),
             Node::File(_) if node.is_secret() => (0o600, 1),
             Node::File(File::Own { .. }) => (0o400, 1),
+            Node::File(File::PacketQueues(_)) => (0o440, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
             Node::File(_) => (0o444, 1),
@@ -954,6 +969,11 @@ impl Inode for ProcInode {
                 let number = pid::net(pid)?.netfilter.recent.number(name);
                 Node::File(File::Recent(pid, number.ok_or(Errno::ENOENT)?))
             }
+            Node::Dir(Dir::Net(pid)) if name == b"netfilter" => Node::Dir(Dir::NetFilter(pid)),
+            Node::Dir(Dir::NetFilter(pid)) if name == b"nfnetlink_queue" => {
+                Node::File(File::PacketQueues(pid))
+            }
+            Node::Dir(Dir::NetFilter(_)) => return Err(Errno::ENOENT),
             Node::Dir(Dir::NetStat(pid)) => {
                 if name != b"nf_conntrack" {
                     return Err(Errno::ENOENT);
@@ -1046,7 +1066,12 @@ impl Inode for ProcInode {
                     entries.push((name.to_vec(), Node::File(File::Recent(pid, number))));
                 }
             }
+            Node::Dir(Dir::NetFilter(pid)) => {
+                let file = Node::File(File::PacketQueues(pid));
+                entries.push((b"nfnetlink_queue".to_vec(), file));
+            }
             Node::Dir(Dir::Net(pid)) => {
+                entries.push((b"netfilter".to_vec(), Node::Dir(Dir::NetFilter(pid))));
                 entries.push((b"stat".to_vec(), Node::Dir(Dir::NetStat(pid))));
                 entries.push((b"xt_recent".to_vec(), Node::Dir(Dir::Recent(pid))));
                 for (index, (name, _)) in system::NET.iter().enumerate() {
