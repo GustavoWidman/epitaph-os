@@ -3495,6 +3495,12 @@ pub fn input(datagram: &Datagram, index: u32, came_by: u32, out: &mut Queue) {
         let reached = Some(arrived.reached());
         let listener = ports.lookup(local.port(), local.ip(), remote, reached, listening);
         if let Some(listener) = listener {
+            // No host sends from such an address, which programs take for one
+            // of IPv4.
+            if matches!(remote.ip(), IpAddr::V6(from) if from.to_ipv4_mapped().is_some()) {
+                stats.count(true, Stat::InHeaderErrors);
+                return;
+            }
             if begin.is_some() {
                 connections.end(ports, key);
             }
