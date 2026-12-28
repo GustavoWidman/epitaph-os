@@ -1,6 +1,8 @@
 mod common;
 
+use std::alloc;
 use std::collections::BTreeMap;
+use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -585,7 +587,13 @@ fn without_memory_for_more_places_nothing_changes() {
     thread_local! {
         static ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
-    vfs::set_room(|_| ROOM.get());
+    // SAFETY: the memory is the global allocator's.
+    unsafe {
+        asked::set_source(|layout| {
+            let start = ROOM.get().then(|| alloc::alloc(layout));
+            start.and_then(NonNull::new)
+        })
+    }
     let world = world();
     let table = FdTable::new(1 << 20);
     let file = world.file(world.open("/f", RDONLY, 0).unwrap());

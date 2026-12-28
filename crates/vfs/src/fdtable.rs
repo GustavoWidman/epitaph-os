@@ -270,10 +270,7 @@ impl FdTable {
                 .call_once(|| Box::new([const { Once::new() }; RUNS]));
             runs[run].try_call_once(|| {
                 let count = FIRST << run;
-                let mut places = Vec::new();
-                crate::room_for(count * size_of::<Place>())?;
-                let room = places.try_reserve_exact(count);
-                room.map_err(|_| Errno::ENOMEM)?;
+                let mut places = crate::room(count)?;
                 places.resize_with(count, Place::default);
                 Ok(places.into_boxed_slice())
             })?;

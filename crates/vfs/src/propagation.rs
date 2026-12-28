@@ -10,6 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use asked::{grow, push};
 use lock::Mutex;
 
 use crate::dentry::Dentry;
@@ -386,23 +387,6 @@ impl Stock {
 
 const _: () = assert!(4 * size_of::<Mount>() <= Stock::EACH);
 
-/// Makes room for one more at the end of `list`, or fails with `ENOMEM`.
-fn grow<T>(list: &mut Vec<T>) -> Result<()> {
-    if list.len() == list.capacity() {
-        let mut longer = crate::room((2 * list.len()).max(4))?;
-        longer.append(list);
-        *list = longer;
-    }
-    Ok(())
-}
-
-/// Adds `value` at the end of `list`, or fails with `ENOMEM`.
-pub(crate) fn push<T>(list: &mut Vec<T>, value: T) -> Result<()> {
-    grow(list)?;
-    list.push(value);
-    Ok(())
-}
-
 /// A copy of a tree for another mount that hears of it, with the place it
 /// goes to.
 pub(crate) struct Echo {
@@ -512,7 +496,7 @@ impl Spread<'_> {
             return Ok(None);
         }
         (self.may)(&mount)?;
-        grow(&mut self.all)?;
+        grow(&mut self.all, 1)?;
         let tree = copy_tree(source, &source.root, how, Unbindable::Skip, self.stock)?.new;
         let root = tree[0].clone();
         let at = Path {
@@ -587,8 +571,8 @@ fn copy_above(
                 continue;
             }
             stock.take()?;
-            grow(&mut copies.old)?;
-            grow(&mut copies.new)?;
+            grow(&mut copies.old, 1)?;
+            grow(&mut copies.new, 1)?;
             let child_copy = child.copy(&child.root, how);
             child_copy.put(Path {
                 mount: Hold::from(&below),

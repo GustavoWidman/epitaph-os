@@ -304,6 +304,10 @@ impl Host for Making<'_> {
         }
     }
 
+    fn lacks_room(&self) {
+        self.host.lacks_room();
+    }
+
     fn now(&self) -> Instant {
         self.host.now()
     }

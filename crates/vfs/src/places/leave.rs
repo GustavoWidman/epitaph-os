@@ -492,7 +492,7 @@ fn room<T>(count: usize) -> Result<Vec<T>, Why> {
 }
 
 fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Why> {
-    propagation::push(list, item).map_err(no_memory)
+    asked::push(list, item).map_err(no_memory)
 }
 
 fn bytes_of(bytes: &[u8]) -> Result<Bytes, Why> {

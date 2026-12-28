@@ -100,6 +100,7 @@ pub use self::vfs::{
 pub use self::watchers::{WatchPlace, Watchers, Watching};
 pub use self::write_errors::{Told, WriteErrors};
 pub use self::xattr::Xattrs;
+pub use asked::room;
 
 pub type Result<T> = core::result::Result<T, Errno>;
 
@@ -127,20 +128,13 @@ pub fn set_room(room: fn(usize) -> bool) {
     ROOM.call_once(|| room);
 }
 
-/// `ENOMEM` if there is no room for `bytes` more.
+/// `ENOMEM` if there is no room for `bytes` more in small pieces. A list in one
+/// piece is one of [`room`].
 pub fn room_for(bytes: usize) -> Result<()> {
     match ROOM.get() {
         Some(room) if !room(bytes) => Err(Errno::ENOMEM),
         _ => Ok(()),
     }
-}
-
-/// An empty list with room for `count` values. `ENOMEM` if there is none.
-pub fn room<T>(count: usize) -> Result<alloc::vec::Vec<T>> {
-    room_for(count.saturating_mul(size_of::<T>()))?;
-    let mut list = alloc::vec::Vec::new();
-    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
-    Ok(list)
 }
 
 /// Something goes whose end may wait.
