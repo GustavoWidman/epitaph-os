@@ -3,11 +3,12 @@
 //! `SO_ERROR`, the names both ends see, `accept4` flags and its `EAGAIN`,
 //! `EISCONN` for a second connect, a blocking write to a socket that is still
 //! connecting, a connect that goes on with the handshake of another one or
-//! after a signal, and one that goes elsewhere after a refusal.
+//! after a signal, one that goes elsewhere after a refusal, and a socket whose
+//! handshake is given up and that connects again.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
 use cases::ipc::{catch, expect_success, interrupt};
@@ -16,6 +17,8 @@ use cases::raw::EALREADY;
 use cases::{fail, sys};
 
 const ECONNABORTED: i32 = 103;
+const ECONNRESET: i32 = 104;
+const SHUT_RDWR: i32 = 2;
 
 fn main() {
     let (unbound, closed) = closed_port();
@@ -30,6 +33,7 @@ fn main() {
     connect_while_connecting();
     write_while_connecting();
     connect_elsewhere_after_refusal();
+    give_up_connecting();
     drop(unbound);
 }
 
@@ -254,6 +258,37 @@ fn connect_elsewhere_after_refusal() {
     if from.ip() != mapped.ip() {
         fail(format!("the connection goes from {from}"));
     }
+}
+
+fn shut(socket: &impl AsRawFd, how: i32) -> std::io::Result<()> {
+    // SAFETY: a plain call.
+    match unsafe { raw::shutdown(socket.as_raw_fd(), how) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// `shutdown` ends a handshake, which a connect that waits for it hears of.
+fn give_up_connecting() {
+    for how in [SHUT_RD, SHUT_WR, SHUT_RDWR] {
+        let (_listener, addr, _fitting, connecting) = stuck();
+        must(shut(&connecting, how), "shutdown of a connecting socket");
+        let error = must(get_int(&connecting, SOL_SOCKET, SO_ERROR), "SO_ERROR");
+        if error != ECONNRESET {
+            fail(format!("SO_ERROR after shutdown is {error}"));
+        }
+        must_fail(connect(&connecting, addr), EINPROGRESS, "a connect anew");
+    }
+    let (_listener, addr, _fitting, connecting) = stuck();
+    let connecting = TcpStream::from(connecting);
+    must(connecting.set_nonblocking(false), "a blocking socket");
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| connect(&connecting, addr));
+        std::thread::sleep(Duration::from_millis(100));
+        must(shut(&connecting, SHUT_RDWR), "shutdown");
+        let result = waiter.join().unwrap();
+        must_fail(result, ECONNRESET, "a connect that is given up");
+    });
 }
 
 /// A write waits for the end of the handshake, or for a signal.

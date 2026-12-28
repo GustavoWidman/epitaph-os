@@ -1893,12 +1893,20 @@ impl TcpSocket {
         let mut out = Queue::new(&self.net);
         let mut children = VecDeque::new();
         let mut migration = None;
+        let mut after = After::default();
         let result = {
             let mut state = self.look();
             let state = &mut *state;
             let sender = state.sender();
             match &mut state.phase {
                 Phase::Idle => Err(Errno::ENOTCONN),
+                Phase::Connected(connection) if connection.state() == TcpState::SynSent => {
+                    // Whichever half it is, and the socket may connect anew.
+                    let events = connection.give_up();
+                    state.is_connecting = false;
+                    after = self.after(state, events);
+                    Ok(())
+                }
                 Phase::Listening(_) => {
                     if how != SHUT_WR {
                         migration = self
@@ -1926,7 +1934,7 @@ impl TcpSocket {
                     Ok(())
                 }
                 Phase::Connected(connection) => {
-                    if matches!(connection.state(), TcpState::SynSent | TcpState::Closed) {
+                    if connection.state() == TcpState::Closed {
                         Err(Errno::ENOTCONN)
                     } else {
                         if how != SHUT_RD {
@@ -1944,6 +1952,7 @@ impl TcpSocket {
             }
         };
         out.flush();
+        self.finish(after);
         for child in children {
             self.migrate_or_abort(migration, child);
         }
