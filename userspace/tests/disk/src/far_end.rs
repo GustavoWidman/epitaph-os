@@ -6,7 +6,9 @@
 //! closed as a kernel starts the next, and a listener that takes connections
 //! by that card alone. The other machine looks whether a kernel resets one. It
 //! takes a silence for that between two kernels, so a sixth program never stops
-//! speaking.
+//! speaking. A macvlan or a VLAN on the card has a hardware address of its
+//! own, and the other machine sends to that: a card drops such frames unless
+//! somebody asks it for them.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6};
@@ -17,7 +19,9 @@ use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::networks::Machine;
+use cases::net::AF_INET;
+use cases::netlink::{IFLA_ADDRESS, NLM_F_CREATE, RTM_NEWNEIGH};
+use cases::networks::{Machine, IFLA_LINK};
 use cases::raw::{call, Sys};
 use cases::sys;
 use disk::ends;
@@ -45,6 +49,37 @@ const CALLED: u16 = 8000;
 const SPOKEN_TO: u16 = 11;
 /// How often it hears that, which it waits for three times as long.
 const OFTEN: Duration = Duration::from_millis(50);
+
+/// A station beside the card, with an address that it chose.
+struct Station {
+    kind: &'static str,
+    name: &'static str,
+    mac: [u8; 6],
+    /// The network that it is in.
+    net: u8,
+    /// `IFLA_MACVLAN_MODE` or `IFLA_VLAN_ID`, which have the same number.
+    data: &'static [u8],
+}
+
+const STATIONS: [Station; 2] = [
+    Station {
+        kind: "macvlan",
+        name: "macvlan0",
+        mac: [2, 0, 0, 0, 0x30, 1],
+        net: 1,
+        // `MACVLAN_MODE_BRIDGE`
+        data: &[4, 0, 0, 0],
+    },
+    Station {
+        kind: "vlan",
+        name: "vlan0",
+        mac: [2, 0, 0, 0, 0x30, 2],
+        net: 2,
+        data: &[20, 0],
+    },
+];
+/// The hardware address of the other machine.
+const FAR_MAC: [u8; 6] = [0x52, 0x55, 0, 0, 0, 2];
 
 fn main() {
     match std::env::args().next().as_deref() {
@@ -102,6 +137,66 @@ impl Far {
         expect(is_it, true, "whether the other machine connects");
         stream
     }
+}
+
+/// The addresses of a station and of the other machine in the network `net`.
+fn ends(net: u8) -> [Ipv4Addr; 2] {
+    [1, 2].map(|end| Ipv4Addr::new(10, 9, net, end))
+}
+
+/// Makes a station that knows the other machine already, and a socket of it
+/// that speaks to that one. While `/proc` is mounted.
+fn made(station: &Station) -> UdpSocket {
+    const NDA_DST: u16 = 1;
+    const NDA_LLADDR: u16 = 2;
+    const NUD_PERMANENT: u16 = 0x80;
+    let machine = Machine::of(1);
+    let Station {
+        kind,
+        name,
+        mac,
+        net,
+        data,
+    } = station;
+    let card = machine.index(CARD).to_ne_bytes();
+    let more = [(IFLA_LINK, &card[..]), (IFLA_ADDRESS, mac)];
+    let made = machine.add(kind, name, &[(1, data)], &more);
+    expect(made, 0, name);
+    machine.set(&format!("ipv6/conf/{name}/disable_ipv6"), 1);
+    let [near, far] = ends(*net);
+    machine.address(name, &format!("{near}/24"));
+    machine.raise(name);
+    let mut body = [0; 12];
+    body[0] = AF_INET as u8;
+    body[4..8].copy_from_slice(&machine.index(name).to_ne_bytes());
+    body[8..10].copy_from_slice(&NUD_PERMANENT.to_ne_bytes());
+    let who = [(NDA_DST, &far.octets()[..]), (NDA_LLADDR, &FAR_MAC)];
+    let known = machine.ask(RTM_NEWNEIGH, NLM_F_CREATE, &body, &who);
+    expect(known, 0, "a neighbor");
+    let socket = must(UdpSocket::bind((near, 0)), "bind of a station");
+    must(socket.connect((far, ECHO)), "connect of a station");
+    let patience = Some(Duration::from_millis(200));
+    must(socket.set_read_timeout(patience), "SO_RCVTIMEO");
+    socket
+}
+
+/// The number that a station sends comes back to its own hardware address. A
+/// card may lose a datagram beside all the connections, so it says it a few
+/// times.
+fn is_reached(station: &UdpSocket, name: &str, number: u32) {
+    let sent = number.to_ne_bytes();
+    for _ in 0..20 {
+        must(station.send(&sent), name);
+        let mut came = [0; 8];
+        match station.recv(&mut came) {
+            Ok(count) if came[..count] == sent => return,
+            // One that was said again under the last kernel.
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            Err(err) => fail(format!("{name}: {err}")),
+        }
+    }
+    fail(format!("{name}: {number} does not come back"));
 }
 
 /// What is known of `streams`.
@@ -216,8 +311,15 @@ fn go_on() -> ! {
     let quiet = [0, 1, 2].map(|which| far.connect(which, ECHO));
     for number in 1..=KERNELS {
         next.load(number);
+        // One at a time, as a card that is asked for one address may take all.
+        let station = &STATIONS[number as usize % STATIONS.len()];
+        let socket = with_proc(|| made(station));
+        is_reached(&socket, station.name, 0);
         let moment = Moment::new(&far, &mut rng);
         expect(next::reboot(), Ok(0), "starting the next kernel");
+        is_reached(&socket, station.name, number);
+        let gone = with_proc(|| Machine::of(1).remove(station.name));
+        expect(gone, 0, station.name);
         for worker in &mut workers {
             worker.look_or(|| state(&kept));
         }
