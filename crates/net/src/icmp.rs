@@ -242,6 +242,13 @@ const REDIRECT_PAUSE: Duration = Duration::from_millis(20);
 const REDIRECTS: u32 = 9;
 const REDIRECT_SILENCE: Duration = Duration::from_millis(20 << 10);
 
+/// Whose rate holds an error back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldBack {
+    ForAll,
+    ForPeer,
+}
+
 /// Holds back errors to one peer, and to all of them.
 #[derive(Default)]
 pub struct Limiter {
@@ -249,6 +256,9 @@ pub struct Limiter {
     credit: u64,
     counted: Option<Instant>,
 }
+
+/// What one error takes of the credit for all of them.
+const SECOND: u64 = 1_000_000_000;
 
 /// The nanoseconds since `counted`, which becomes `now`: without end the
 /// first time.
@@ -286,9 +296,27 @@ impl Limiter {
         true
     }
 
+    /// Counts an error that goes to `peer`, by its hash and the time between
+    /// two of its errors, or to one that has no rate of its own. What the peer
+    /// does not get takes nothing from the others.
+    pub fn admit(
+        &mut self,
+        now: Instant,
+        rates: &Rates,
+        peer: Option<(u32, Duration)>,
+    ) -> Result<(), HeldBack> {
+        if !self.allow_any(now, rates) {
+            return Err(HeldBack::ForAll);
+        }
+        if peer.is_some_and(|(hash, every)| !self.allow(now, hash, every)) {
+            self.credit += SECOND;
+            return Err(HeldBack::ForPeer);
+        }
+        Ok(())
+    }
+
     /// Whether an error may go to anybody.
-    pub fn allow_any(&mut self, now: Instant, rates: &Rates) -> bool {
-        const SECOND: u64 = 1_000_000_000;
+    fn allow_any(&mut self, now: Instant, rates: &Rates) -> bool {
         let rate = u64::from(rates.per_second.max(0) as u32);
         let burst = u64::from(rates.burst.max(0) as u32);
         let earned = earned(&mut self.counted, now);
@@ -487,6 +515,23 @@ mod tests {
         };
         assert_eq!(sent(&mut limiter, start), 50);
         assert_eq!(sent(&mut limiter, start + Duration::from_millis(10)), 10);
+    }
+
+    #[test]
+    fn a_peer_that_asks_too_much_leaves_the_others_theirs() {
+        let mut limiter = Limiter::new();
+        let rates = Rates::default();
+        let second = Duration::from_secs(1);
+        let start = Instant(1);
+        let mut sent = |peer, times| {
+            let admit = |_: &i32| limiter.admit(start, &rates, Some((peer, second))).is_ok();
+            (0..times).filter(admit).count()
+        };
+        assert_eq!(sent(1, 1000), 6);
+        assert_eq!(sent(2, 1), 1);
+        // Seven are gone of the fifty that all get at once.
+        assert_eq!((3..100).map(|peer| sent(peer, 1)).sum::<usize>(), 43);
+        assert_eq!(limiter.admit(start, &rates, None), Err(HeldBack::ForAll));
     }
 
     #[test]

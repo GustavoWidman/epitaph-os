@@ -25,7 +25,7 @@ use net::{
     checksum::Sum,
     conf::V4,
     exception, gso,
-    icmp::{Error, Quoted},
+    icmp::{Error, HeldBack, Quoted},
     ip::{self, Datagram, Route},
     route::{scope, Flow, Kind as RouteKind},
     wire::{
@@ -137,14 +137,13 @@ fn complaint_of(
         let rate = if src.is_ipv6() { rates.v6 } else { rates.v4 };
         let mut limiter = net.inet.limiter.lock();
         let redirect = matches!(error, Error::Redirect(_));
-        let stats = &net.inet.stats;
-        if !limiter.allow_any(super::now(), &rates) {
-            stats.count(src.is_ipv6(), Stat::IcmpOutLimitedGlobally);
-            return None;
-        }
-        let hash = super::peer_hash(src);
-        if !redirect && !limiter.allow(super::now(), hash, settings::spacing(rate)) {
-            stats.count(src.is_ipv6(), Stat::IcmpOutLimitedByHost);
+        let peer = (!redirect).then(|| (super::peer_hash(src), settings::spacing(rate)));
+        if let Err(held_back) = limiter.admit(super::now(), &rates, peer) {
+            let stat = match held_back {
+                HeldBack::ForAll => Stat::IcmpOutLimitedGlobally,
+                HeldBack::ForPeer => Stat::IcmpOutLimitedByHost,
+            };
+            net.inet.stats.count(src.is_ipv6(), stat);
             return None;
         }
     }
