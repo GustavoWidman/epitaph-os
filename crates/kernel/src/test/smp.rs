@@ -101,6 +101,7 @@ pub(super) const TESTS: &[Test] = &[
     ("head_without_memory", head_without_memory),
     ("futexes_without_memory", futexes_without_memory),
     ("work_without_memory", work_without_memory),
+    ("work_without_end_is_held", work_without_end_is_held),
     ("echoes_without_memory", echoes_without_memory),
     ("echoes_of_one_head", echoes_of_one_head),
     ("bells_without_memory", bells_without_memory),
@@ -836,6 +837,58 @@ fn leave_work() -> TestResult {
         }),
         "the kernel did not do all work in order",
     )
+}
+
+/// The kernel's thread stops for whoever asks also while there is always more
+/// for it to do, and goes on after that.
+fn work_without_end_is_held() -> TestResult {
+    struct Again {
+        runs: AtomicUsize,
+        is_over: AtomicBool,
+        place: work::Place,
+    }
+
+    impl Work for Again {
+        fn run(self: Arc<Self>, _: By) {
+            self.runs.fetch_add(1, Ordering::AcqRel);
+            if !self.is_over.load(Ordering::Acquire) {
+                work::orphan(self);
+            }
+        }
+
+        fn place(&self) -> Pin<&work::Place> {
+            // SAFETY: it is made in an `Arc`, which it never leaves.
+            unsafe { Pin::new_unchecked(&self.place) }
+        }
+    }
+
+    work::start_orphans();
+    let again = Arc::new(Again {
+        runs: AtomicUsize::new(0),
+        is_over: AtomicBool::new(false),
+        place: work::Place::new(),
+    });
+    let runs = || again.runs.load(Ordering::Acquire);
+    let runs_after = |before| {
+        comes_within(PATIENCE, || {
+            sched::yield_now();
+            runs() > before
+        })
+    };
+    work::orphan(again.clone());
+    let begins = runs_after(0);
+    let held = work::hold_orphans(time::now() + PATIENCE);
+    let is_held = held.is_some();
+    let before = runs();
+    sched::sleep(Duration::from_millis(2));
+    let stands = runs() == before;
+    drop(held);
+    let goes_on = runs_after(before);
+    again.is_over.store(true, Ordering::Release);
+    check(begins, "the work does not begin")?;
+    check(is_held, "the work does not stop")?;
+    check(stands, "work was done while it was held")?;
+    check(goes_on, "the work does not go on")
 }
 
 /// Hears of a head, and answers by announcing others.

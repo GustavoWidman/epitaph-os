@@ -450,23 +450,38 @@ struct LeftToKernel {
     work: Works,
     /// The thread is at a piece.
     is_busy: bool,
-    /// It is not to begin another one.
-    is_held: bool,
+    /// How many more it may begin while somebody has it stop.
+    allowed: Option<usize>,
 }
 
 static ORPHANS: Orphans = Orphans {
     left: IrqSpinLock::new(LeftToKernel {
         work: Works::new(),
         is_busy: false,
-        is_held: false,
+        allowed: None,
     }),
     come: WaitQueue::new(),
     done: WaitQueue::new(),
 };
 
 impl LeftToKernel {
+    /// Holds what comes after the first call, once all that came before that
+    /// is done. Interrupts may leave more all the time.
+    fn hold(&mut self) -> Option<Held> {
+        let allowed = *self.allowed.get_or_insert(self.work.len());
+        // Not made if it is not returned, as its end takes the lock.
+        (!self.is_busy && allowed == 0).then(|| Held(()))
+    }
+
     fn next(&mut self) -> Option<Arc<dyn Work>> {
-        let work = (!self.is_held).then(|| self.work.next()).flatten();
+        let work = match &mut self.allowed {
+            Some(0) => None,
+            Some(allowed) => {
+                *allowed -= 1;
+                self.work.next()
+            }
+            None => self.work.next(),
+        };
         self.is_busy = work.is_some();
         work
     }
@@ -475,21 +490,27 @@ impl LeftToKernel {
 /// Nobody does the work of threads that have ended until this is dropped.
 pub struct Held(());
 
-/// Has the kernel thread stop between two pieces of work, or gives up at
-/// `deadline`. One at a time may ask.
+/// Has the kernel thread stop once all is done that is left for it by now, or
+/// gives up at `deadline`. Whoever waits for some of that, as for the end of a
+/// namespace, finds it done. One at a time may ask.
 pub fn hold_orphans(deadline: Instant) -> Option<Held> {
-    ORPHANS.left.lock().is_held = true;
-    let held = Held(());
-    let is_idle = || (!ORPHANS.left.lock().is_busy).then_some(());
-    let idle = ORPHANS.done.wait_until_deadline(Some(deadline), is_idle);
-    idle.map(|()| held)
+    let hold = || ORPHANS.left.lock().hold();
+    let held = ORPHANS.done.wait_until_deadline(Some(deadline), hold);
+    if held.is_none() {
+        let_go();
+    }
+    held
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        ORPHANS.left.lock().is_held = false;
-        ORPHANS.come.wake_one();
+        let_go();
     }
+}
+
+fn let_go() {
+    ORPHANS.left.lock().allowed = None;
+    ORPHANS.come.wake_one();
 }
 
 /// Leaves `work` for a kernel thread. May be called from an interrupt.
