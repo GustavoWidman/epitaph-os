@@ -55,6 +55,17 @@ impl Extent {
     }
 }
 
+/// Checks the header of the tree in `root`, an inode's `i_block`, and returns
+/// how many entries it has and the levels below it.
+fn check_root(root: &[u8]) -> Result<(usize, u16), Error> {
+    let (entries, max) = (le16(root, 2) as usize, le16(root, 4) as usize);
+    let depth = le16(root, 6);
+    if le16(root, 0) != EXTENT_MAGIC || max > ROOT_MAX || entries > max || depth > MAX_DEPTH {
+        return Err(Error::Corrupt("extent header"));
+    }
+    Ok((entries, depth))
+}
+
 /// What a walk of an extent tree or a block map has found.
 struct Walk {
     extents: Vec<Extent>,
@@ -258,14 +269,7 @@ impl<S: BlockSource> Filesystem<S> {
             return self.load_block_map(inode);
         }
         let root = &inode.block;
-        if le16(root, 0) != EXTENT_MAGIC {
-            return Err(Error::Corrupt("extent header"));
-        }
-        let entries = le16(root, 2) as usize;
-        let depth = le16(root, 6);
-        if entries > ROOT_MAX || depth > MAX_DEPTH {
-            return Err(Error::Corrupt("extent header"));
-        }
+        let (entries, depth) = check_root(root)?;
         let mut walk = Walk::new(self.sb.blocks_count);
         let all = (0, LOGICAL_LIMIT);
         self.collect(inode, &root[..], entries, depth, all, &mut walk)?;
@@ -486,7 +490,7 @@ impl<S: BlockSource> Filesystem<S> {
         if !inode.has_extents() {
             return Ok(false);
         }
-        let depth = le16(&inode.block, 6);
+        let (_, depth) = check_root(&inode.block)?;
         let mut path_block = None;
         let mut node = inode.block.to_vec();
         for level in (0..depth).rev() {
