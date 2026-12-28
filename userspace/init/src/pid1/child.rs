@@ -500,6 +500,10 @@ fn command_line(
     environment.extend(spawn.environment.iter().cloned());
     let pid = std::process::id().to_string();
     environment.insert("SYSTEMD_EXEC_PID".to_string(), pid.clone());
+    // Some libraries send no signs of life without it.
+    if environment.contains_key("WATCHDOG_USEC") {
+        environment.insert("WATCHDOG_PID".to_string(), pid.clone());
+    }
 
     if let Some(connection) = &handed.connection {
         remote(connection, &mut environment);
