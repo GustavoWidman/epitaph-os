@@ -202,6 +202,7 @@ impl<S: BlockSource> Filesystem<S> {
         match self.find_run(goal, joins, fit as u32)? {
             Some(Found { group, run }) => {
                 let g = self.ready_block_bitmap(group)?;
+                let g = g.ok_or(Error::Corrupt("block bitmap"))?;
                 let len = want.min(run.len() as u64);
                 let start = self.group_first_block(group) + run.start as u64;
                 self.take_blocks(group, g, start, len)
@@ -278,6 +279,10 @@ impl<S: BlockSource> Filesystem<S> {
         }
         if !search.spend(BITMAP_WORK) {
             return Ok(Look::Spent);
+        }
+        if !self.trusts_blocks(group, &g)? {
+            self.state()?.longest.lower(group, 0);
+            return Ok(Look::TooShort);
         }
         let bitmap = self.available(group, &g)?;
         let blocks = self.group_blocks(group) as usize;

@@ -1370,6 +1370,12 @@ impl<S: BlockSource> Filesystem<S> {
             inode.dtime = 0;
             self.write_inode(&inode)?;
         }
+        self.mark_errors()
+    }
+
+    /// Has the superblock say that the filesystem has errors, so that the next
+    /// `e2fsck` looks at all of it.
+    pub(super) fn mark_errors(&mut self) -> Result<(), Error> {
         let sb = self.sb_mut()?;
         let state = le16(sb, 0x3A) | ERROR_FS;
         set16(sb, 0x3A, state);
@@ -1480,11 +1486,7 @@ impl<S: BlockDevice> Filesystem<S> {
                 match self.possible_orphan(orphan)? {
                     Some(inode) if inode.links == 0 => self.release(orphan, now)?,
                     Some(_) if orphan != ino => self.cut_to_size(orphan)?,
-                    _ => {
-                        let sb = self.sb_mut()?;
-                        let state = le16(sb, 0x3A) | ERROR_FS;
-                        set16(sb, 0x3A, state);
-                    }
+                    _ => self.mark_errors()?,
                 }
                 let has_csum = self.sb.csum_seed.is_some();
                 let block = self.block_mut(physical)?;

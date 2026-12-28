@@ -860,8 +860,19 @@ impl Shared {
     /// [`Shared::commit_through`].
     fn commit_running(&self) -> Result<bool, Errno> {
         self.checkpoint_if_needed()?;
-        let commit = self.fs.write().prepare_commit().map_err(report)?;
-        let Some(commit) = commit else {
+        let (commit, damage) = {
+            let mut fs = self.fs.write();
+            (fs.prepare_commit(), fs.take_damage())
+        };
+        if let Some((group, err)) = damage {
+            log!(
+                Error,
+                "Epitaph ext4: {}: {err} in block group {group}, from which nothing more is \
+                 allocated; run e2fsck on the filesystem",
+                self.device.name
+            );
+        }
+        let Some(commit) = commit.map_err(report)? else {
             return Ok(false);
         };
         self.room.wake_all();
