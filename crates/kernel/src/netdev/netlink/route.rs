@@ -11,7 +11,8 @@ use net::{
     },
     nexthop::Leads,
     route::{
-        protocol, rtax, scope, table, Flow, Hop, Insert, Kind, Metrics, Prefix, Route, Selector,
+        protocol, rtax, scope, table, Flow, Hop, Insert, Kind, Metrics, Preference, Prefix, Route,
+        Selector,
     },
     Instant,
 };
@@ -145,7 +146,7 @@ pub(super) fn message(writer: &mut Writer, header: Header, config: &Config, rout
         }
         if v6 {
             cacheinfo(out, ends, failure(route.kind));
-            out.u8(rta::PREF, 0);
+            out.u8(rta::PREF, route.preference().value());
         }
     })
 }
@@ -276,6 +277,7 @@ struct Request {
     prefsrc: Option<IpAddr>,
     metric: u32,
     metrics: Metrics,
+    preference: Preference,
     /// The seconds until the route ends.
     expires: Option<u32>,
 }
@@ -429,6 +431,7 @@ impl Request {
             prefsrc: prefsrc.filter(|source| !source.is_unspecified()),
             metric: attributes.u32(rta::PRIORITY)?.unwrap_or(0),
             metrics: parse_metrics(&attributes)?,
+            preference: Preference::from_value(attributes.u8(rta::PREF)?.unwrap_or(0)),
             expires: attributes.u32(rta::EXPIRES)?.filter(|&after| after != 0),
         })
     }
@@ -459,6 +462,7 @@ impl Request {
             if route.protocol == 0 {
                 route.protocol = protocol::BOOT;
             }
+            route.set_preference(self.preference);
         } else {
             let least = match kind {
                 Kind::Local => scope::HOST,

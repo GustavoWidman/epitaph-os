@@ -24,7 +24,9 @@ use net::{
     conf::{Whose, V4, V6},
     gso, ip,
     netlink::ifla_br,
-    route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
+    route::{
+        protocol, table, Flow, Insert, Kind as RouteKind, Preference, Prefix, Route, Selector,
+    },
     vnet,
     wire::{
         arp,
@@ -444,6 +446,7 @@ fn advert_frame(router: u16, prefix: Ipv6Addr, valid: u32, autonomous: bool) -> 
         hop_limit: 64,
         managed: false,
         other: false,
+        preference: Preference::default(),
         lifetime: 1800,
         reachable_time: 0,
         retrans_timer: 0,

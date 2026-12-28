@@ -3047,6 +3047,10 @@ fn routes_lead_somewhere() {
     assert_eq!(with(|route| route.kind = 0), no_kind);
     assert_eq!(with(|route| route.kind = 10), no_kind);
     assert_eq!(
+        with(|route| route.preference = 2),
+        "route: a preference that no router has"
+    );
+    assert_eq!(
         with(|route| route.source = Some(Host::V6([0; 16]))),
         "route: addresses of two families"
     );

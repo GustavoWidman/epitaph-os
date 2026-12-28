@@ -9,6 +9,7 @@ use super::{be16, be32, ethernet::Mac, Malformed, Result};
 use crate::{
     bytes::{Bytes, Packet, Payload},
     ip::{self, Route},
+    route::Preference,
 };
 
 pub const ROUTER_SOLICITATION: u8 = 133;
@@ -71,6 +72,7 @@ pub struct RouterAdvert {
     pub managed: bool,
     /// Other configuration comes from DHCPv6.
     pub other: bool,
+    pub preference: Preference,
     /// How long the router is a default router, in seconds; zero is not.
     pub lifetime: u16,
     /// Milliseconds; zero leaves them as they are.
@@ -222,6 +224,7 @@ impl Message {
                     hop_limit: bytes[4],
                     managed: bytes[5] & 0x80 != 0,
                     other: bytes[5] & 0x40 != 0,
+                    preference: Preference::from_value(bytes[5] >> 3 & 0x3),
                     lifetime: be16(bytes, 6),
                     reachable_time: be32(bytes, 8),
                     retrans_timer: be32(bytes, 12),
@@ -278,7 +281,9 @@ impl Message {
                 link_option(&mut out, SOURCE_LINK_ADDRESS, *source);
             }
             Message::RouterAdvertisement(advert) => {
-                let flags = (u8::from(advert.managed) << 7) | (u8::from(advert.other) << 6);
+                let flags = (u8::from(advert.managed) << 7)
+                    | (u8::from(advert.other) << 6)
+                    | (advert.preference.value() << 3);
                 out.extend_from_slice(&[ROUTER_ADVERTISEMENT, 0, 0, 0, advert.hop_limit, flags]);
                 out.extend_from_slice(&advert.lifetime.to_be_bytes());
                 out.extend_from_slice(&advert.reachable_time.to_be_bytes());
@@ -502,6 +507,7 @@ mod tests {
             hop_limit: 64,
             managed: false,
             other: true,
+            preference: Preference::Low,
             lifetime: 1800,
             reachable_time: 0,
             retrans_timer: 0,
@@ -530,6 +536,16 @@ mod tests {
             receive(ra.packet(addr("fe80::2"), ALL_NODES)),
             Ok(ra.clone())
         );
+        // The value of a preference that means nothing is as if there was none.
+        let mut odd = ra.emit();
+        odd[5] = 0x10;
+        assert!(matches!(
+            Message::parse(&odd, addr("fe80::2"), ALL_NODES, 255),
+            Ok(Message::RouterAdvertisement(RouterAdvert {
+                preference: Preference::Medium,
+                ..
+            }))
+        ));
         // A router advertisement from a global address is refused.
         assert_eq!(
             receive(ra.packet(addr("fec0::2"), ALL_NODES)),

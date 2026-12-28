@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use net::bytes::Packet;
 use net::ip;
 use net::neighbor::{Cache, Config, Key, Resolve, Update};
+use net::route::Preference;
 use net::wire::{
     arp,
     ethernet::{self, ethertype, Mac},
@@ -120,6 +121,7 @@ fn samples() -> Vec<Vec<u8>> {
         hop_limit: 64,
         managed: false,
         other: false,
+        preference: Preference::default(),
         lifetime: 1800,
         reachable_time: 0,
         retrans_timer: 0,

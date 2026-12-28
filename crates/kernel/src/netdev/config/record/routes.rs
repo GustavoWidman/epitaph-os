@@ -18,7 +18,8 @@ use net::{
     nexthop::{Member, Nexthop, Nexthops, Way},
     pieces::Pieces,
     route::{
-        Action, Hop, Interface as Named, Kind as RouteKind, Prefix, Route, Rule, Rules, Tables,
+        Action, Hop, Interface as Named, Kind as RouteKind, Preference, Prefix, Route, Rule, Rules,
+        Tables,
     },
     wire::ethernet::Mac,
     Instant,
@@ -492,6 +493,7 @@ fn route_left(route: &Route, net: u32) -> Result<LeftRoute, Errno> {
         metric: *metric,
         protocol: *protocol,
         scope: *scope,
+        preference: route.preference().value(),
         metrics: metrics
             .iter()
             .any(|&metric| metric != 0)
@@ -511,6 +513,7 @@ fn route_again(left: &LeftRoute, nexthops: &Nexthops) -> Result<Route, Errno> {
         metric,
         protocol,
         scope,
+        preference,
         metrics,
     } = left;
     let kind = RouteKind::from_rtm(*kind).ok_or(Errno::EINVAL)?;
@@ -535,6 +538,7 @@ fn route_again(left: &LeftRoute, nexthops: &Nexthops) -> Result<Route, Errno> {
             route.follow(*id, leads, LOOPBACK);
         }
     }
+    route.set_preference(Preference::from_value(*preference));
     if let Some(metrics) = metrics {
         route.set_metrics(*metrics);
     }

@@ -2278,13 +2278,16 @@ impl Draft {
             self.dirty = current.conf6 != link.conf6 || self.dirty;
         }
         let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
-        let default = Route {
+        let mut default = Route {
             gateway: Some(IpAddr::V6(router)),
             oif: index,
             metric: V6_ROUTER_METRIC,
             protocol: protocol::RA,
             ..Route::new(table::MAIN, any, RouteKind::Unicast)
         };
+        if on(V6::AcceptRaRtrPref) {
+            default.set_preference(advert.preference);
+        }
         if on(V6::AcceptRaDefrtr) {
             self.set_timed_route(default, u32::from(advert.lifetime), now);
         }
@@ -2380,8 +2383,9 @@ impl Draft {
         self.dirty = true;
     }
 
-    /// Puts an advertised `route` in the table for `seconds` from `now`, for
-    /// good when they are all ones; none removes it.
+    /// Puts an advertised `route` in the table, or in its place among the others
+    /// if it is there, for `seconds` from `now`, for good when they are all ones;
+    /// none removes it.
     fn set_timed_route(&mut self, route: Route, seconds: u32, now: net::Instant) {
         let selector = like(&route);
         self.forget_ends(route.table, route.dst, |timed| selector.matches(timed));
@@ -2399,6 +2403,8 @@ impl Draft {
                 return;
             }
             self.add_kernel_route(route.clone());
+        } else if let Some(route) = self.config.routes.prefer(&selector, route.preference()) {
+            self.tell(Change::NewRoute(route));
         }
         self.note_end(route, seconds, now);
         self.dirty = true;

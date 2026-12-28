@@ -98,6 +98,9 @@ fn check_route(record: &Record, route: &Route) -> Checked {
     if !(1..=Route::LAST_KIND).contains(&route.kind) {
         return Err("of no kind that there is");
     }
+    if !Route::PREFERENCES.contains(&route.preference) {
+        return Err("a preference that no router has");
+    }
     let is_other = |source: &Host| is_v6(source) != is_v6(&route.to.host);
     if route.source.as_ref().is_some_and(is_other) {
         return Err(TWO_FAMILIES);

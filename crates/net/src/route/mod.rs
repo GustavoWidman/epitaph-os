@@ -184,6 +184,35 @@ pub struct Hop {
     pub weight: u16,
 }
 
+/// How a router ranks among others, `ICMPV6_ROUTER_PREF_*` (RFC 4191 section
+/// 2.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Preference {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Preference {
+    /// The rank that `value` says. The one that is reserved is medium.
+    pub fn from_value(value: u8) -> Preference {
+        match value {
+            1 => Preference::High,
+            3 => Preference::Low,
+            _ => Preference::Medium,
+        }
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Preference::Medium => 0,
+            Preference::High => 1,
+            Preference::Low => 3,
+        }
+    }
+}
+
 /// The most hops that IPv6 routes join to and that a group of nexthops has,
 /// so that a message that lists them has a length its attributes can hold.
 pub const MOST_HOPS: usize = 1024;
@@ -210,6 +239,8 @@ pub struct Extra {
     pub nexthop: u32,
     /// That nexthop drops what it gets.
     pub blackhole: bool,
+    /// The rank of an IPv6 route among those of its metric.
+    pub preference: Preference,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +334,15 @@ impl Route {
         self.extra.as_ref().is_some_and(|extra| extra.blackhole)
     }
 
+    pub fn preference(&self) -> Preference {
+        let extra = self.extra.as_ref();
+        extra.map_or(Preference::default(), |extra| extra.preference)
+    }
+
+    pub fn set_preference(&mut self, preference: Preference) {
+        self.change_extra(|extra| extra.preference = preference);
+    }
+
     /// Has the route go by nexthop object `id`, which leads to `leads`. One
     /// that drops packets shows as on interface `loopback`.
     pub fn follow(&mut self, id: u32, leads: &Leads, loopback: u32) {
@@ -339,6 +379,14 @@ impl Route {
     /// replace swaps it.
     fn order(&self) -> (Reverse<u8>, u32) {
         (Reverse(self.tos), self.metric)
+    }
+
+    /// Puts the route behind those of `list` that lookups try before it: of
+    /// the same metric, the ones of routers that rank as high, or higher.
+    fn put_in(self, list: &mut Pieces<Route>) {
+        let rank = |route: &Route| (route.order(), Reverse(route.preference()));
+        let own = rank(&self);
+        list.insert_new(|held| rank(held) <= own, |_| false, self);
     }
 
     /// Whether IPv6 takes the hop of `other` as one more of this route.
@@ -846,7 +894,14 @@ impl Tables {
                     return Err(Error::Exists);
                 }
                 let inserted = route.clone();
-                self.change(id, dst, |list| list[start + at] = route);
+                self.change(id, dst, |list| {
+                    if list[start + at].preference() == route.preference() {
+                        list[start + at] = route;
+                    } else {
+                        list.remove(start + at);
+                        route.put_in(list);
+                    }
+                });
                 return Ok(Some(inserted));
             }
             let known = |hop: Hop| {
@@ -878,10 +933,29 @@ impl Tables {
         if !flags.create {
             return Err(Error::NotFound);
         }
-        let at = if flags.append || v6 { end } else { start };
         let inserted = route.clone();
-        self.change(id, dst, |list| list.insert(at, route));
+        self.change(id, dst, |list| match flags.append || v6 {
+            true => route.put_in(list),
+            false => list.insert(start, route),
+        });
         Ok(Some(inserted))
+    }
+
+    /// Gives the first route `selector` matches `preference`. Returns the route
+    /// if it had another.
+    pub fn prefer(&mut self, selector: &Selector, preference: Preference) -> Option<Route> {
+        let list = self.at(selector.table, selector.dst);
+        let at = list.iter().position(|route| selector.matches(route))?;
+        let mut route = list[at].clone();
+        if route.preference() == preference {
+            return None;
+        }
+        route.set_preference(preference);
+        self.change(selector.table, selector.dst, |list| {
+            list.remove(at);
+            route.clone().put_in(list);
+        });
+        Some(route)
     }
 
     /// Whether no route is about to go or to change.
@@ -1648,6 +1722,48 @@ mod tests {
         assert_eq!(all(&tables), [c.clone(), direct]);
         tables.insert(other.clone(), Insert::REPLACE).unwrap();
         assert_eq!(all(&tables), [c, other]);
+    }
+
+    #[test]
+    fn ipv6_routers_go_by_their_preference() {
+        use Preference::*;
+        let mut tables = Tables::new();
+        let any = prefix(v6("::"), 0);
+        let by = |oif: u32, metric, preference| {
+            let mut route = unicast(any, Some(v6("fe80::1")), oif, metric);
+            route.protocol = protocol::RA;
+            route.set_preference(preference);
+            route
+        };
+        let oifs = |tables: &Tables| -> Vec<u32> { all(tables).iter().map(|r| r.oif).collect() };
+        for (oif, metric, preference) in [
+            (2, 1024, Medium),
+            (3, 1024, Low),
+            (4, 1024, High),
+            (5, 1024, Medium),
+            (6, 512, Low),
+        ] {
+            let route = by(oif, metric, preference);
+            tables.insert(route, Insert::APPEND).unwrap();
+        }
+        assert_eq!(oifs(&tables), [6, 4, 2, 5, 3]);
+        assert_eq!(look(&tables, v6("2001:db8::1"), 0).unwrap().oif, 6);
+
+        let like = |oif| {
+            let mut selector = Selector::new(table::MAIN, any);
+            selector.oif = Some(oif);
+            selector
+        };
+        assert_eq!(tables.prefer(&like(3), Low), None);
+        assert_eq!(tables.prefer(&like(3), High), Some(by(3, 1024, High)));
+        assert_eq!(tables.prefer(&like(4), Medium), Some(by(4, 1024, Medium)));
+        assert_eq!(oifs(&tables), [6, 3, 2, 5, 4]);
+        assert_eq!(tables.prefer(&like(7), High), None);
+
+        // The first of its metric gives its place to another.
+        let other = by(7, 1024, Low);
+        tables.insert(other, Insert::REPLACE).unwrap();
+        assert_eq!(oifs(&tables), [6, 2, 5, 4, 7]);
     }
 
     #[test]
