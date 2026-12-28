@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use super::{check_synchrony, each, rising, Checked, NO_OBJECT};
+use super::{check_synchrony, each, mounts::filesystem_of, rising, Checked, NO_OBJECT};
 use crate::{
     order::sort_by_key,
     parts::{
@@ -42,6 +42,38 @@ pub fn check(record: &Record) -> Result<(), Error> {
     tree.check_links().map_err(|why| inodes(Why::Value(why)))?;
     tree.check_attributes()
         .map_err(|why| Why::Value(why).of(MemoryAttributes::NAME))
+}
+
+/// Whether each file in memory that something names or watches is there, once
+/// the rest has passed its checks. What a disk has is known to whoever mounts
+/// it.
+pub fn check_who_is_named(record: &Record) -> Result<(), Error> {
+    each(&record.named_files, |file| match file.inode {
+        Some(inode) => may_have(record, filesystem_of(record, file.mounted)?, inode),
+        None => Ok(()),
+    })?;
+    each(&record.watches, |own| {
+        let mut watches = own.watches.iter();
+        watches.try_for_each(|watch| may_have(record, watch.filesystem, watch.inode))
+    })
+}
+
+fn may_have(record: &Record, filesystem: u32, inode: u64) -> Checked {
+    if super::find(&record.memory_filesystems, |at| at.number, filesystem).is_none() {
+        return Ok(());
+    }
+    let sections = &record.memory_inodes;
+    let next = sections.partition_point(|section| {
+        let first = section.inodes.first().map_or(0, |first| first.inode);
+        (section.filesystem, first) <= (filesystem, inode)
+    });
+    let section = next.checked_sub(1).map(|at| &sections[at]);
+    let section = section.filter(|section| section.filesystem == filesystem);
+    let own = section.and_then(|section| {
+        let inodes = &section.inodes;
+        inodes.binary_search_by_key(&inode, |own| own.inode).ok()
+    });
+    own.map(drop).ok_or("no such inode")
 }
 
 struct Tree<'a> {

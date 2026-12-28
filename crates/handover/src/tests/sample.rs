@@ -1828,7 +1828,7 @@ fn named_files() -> Vec<NamedFile> {
         file(8, 4, 0, b"", Some(1)),
         file(9, 4, 8, b"memfd:x/y", Some(5)),
         file(10, 3, 4, b"99", None),
-        file(11, 2, 2, b"initctl", Some(9)),
+        file(11, 2, 2, b"initctl", Some(4)),
         file(12, 3, 4, b"ttyS7", None),
         file(13, 5, 0, b"mnt:[4026532042]", Some(0xf000_00ca)),
         file(14, 9, 0, b"", Some(OVERLAY_ROOT)),
