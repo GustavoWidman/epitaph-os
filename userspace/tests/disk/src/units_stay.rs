@@ -607,15 +607,17 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
         "it is traced",
         "keeps.service: the manager keeps descriptors for it in a network of its own",
     ];
-    // The tracers are there only after a while.
+    // The tracers are there only after a while, that of the session and that of
+    // the job, which is a copy of the manager before.
     let start = Instant::now();
     let looked = loop {
         let looked = look().1;
         let missing = whys.iter().find(|why| !looked.contains(**why));
-        let Some(missing) = missing else {
+        if missing.is_none() && looked.matches("it is traced").count() == 2 {
             break looked;
-        };
+        }
         if start.elapsed() > Duration::from_secs(20) {
+            let missing = missing.unwrap_or(&"both tracers");
             fail(format!("a look does not find {missing:?}: {looked}"));
         }
         sleep(Duration::from_millis(50));
