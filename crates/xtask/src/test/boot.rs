@@ -17,9 +17,9 @@ use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
     CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
-    MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORK_TEST, NO_SCREEN,
-    OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
-    SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
+    NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
+    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
     UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
 };
@@ -261,6 +261,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (VOLUME_TEST, run_volume),
         (GROUPS_TEST, run_groups),
         (PIDS_TEST, run_pids),
+        (NETWORKS_TEST, run_networks),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
         (FILTER_TEST, run_filter),
@@ -466,6 +467,13 @@ fn run_groups(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
 fn run_pids(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: processes kept their numbers under 6 kernels";
     let options = "init=/libexec/pids_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has programs go on in network namespaces.
+fn run_networks(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: programs kept their networks under 6 kernels";
+    let options = "init=/libexec/networks_stay panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
