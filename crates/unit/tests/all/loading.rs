@@ -933,7 +933,7 @@ fn an_entry_of_fstab_says_what_starts_it() {
 
 #[test]
 fn what_an_entry_of_fstab_asks_for_in_vain_is_named() {
-    let text = "/dev/vdb1 /data ext4 x-systemd.pcrfs,x-systemd.after=net,x-systemd.wants=\n\
+    let text = "/dev/vdb1 /data ext4 x-systemd.pcrfs,x-systemd.device-bound,x-systemd.after=net,x-systemd.wants=\n\
                 /dev/vdb2 /plain ext4 x-gvfs-show,x-initrd.mount,comment=mine\n\
                 /dev/vdb3 none swap x-systemd.device-bound,x-systemd.device-timeout=5\n\
                 /srv/image /image ext4 x-systemd.device-timeout=5,x-systemd.validatefs\n";
@@ -952,7 +952,9 @@ fn what_an_entry_of_fstab_asks_for_in_vain_is_named() {
         Generated::File { path, text } if path == "data.mount" => Some(text),
         _ => None,
     });
-    assert!(data.is_some_and(|text| text.contains("After=net.mount\n")));
+    let data = data.expect("it is there");
+    assert!(data.contains("After=net.mount\n"), "{data}");
+    assert!(data.contains("Options=x-systemd.device-bound\n"), "{data}");
 }
 
 #[test]

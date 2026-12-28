@@ -7,6 +7,7 @@ use crate::config::service::Type;
 use crate::config::socket::Listen;
 use crate::config::{Body, Dep, Unit};
 use crate::name::{ancestors, escape, Kind, Name};
+use crate::value::boolean;
 
 const SYSINIT: &str = "sysinit.target";
 const SHUTDOWN: &str = "shutdown.target";
@@ -53,6 +54,17 @@ const NETWORK_FILESYSTEMS: [&str; 17] = [
 pub(crate) fn is_network(kind: &str, options: &str) -> bool {
     let kind = kind.strip_prefix("fuse.").unwrap_or(kind);
     NETWORK_FILESYSTEMS.contains(&kind) || options.split(',').any(|option| option == "_netdev")
+}
+
+/// Whether a mount goes when its device does.
+fn is_bound(options: &str) -> bool {
+    let value = options.split(',').rev().find_map(|option| {
+        let value = option.strip_prefix("x-systemd.device-bound")?;
+        value
+            .strip_prefix('=')
+            .or(value.is_empty().then_some("yes"))
+    });
+    value.and_then(boolean).unwrap_or(false)
 }
 
 impl Unit {
@@ -134,7 +146,11 @@ impl Unit {
                 }
                 if mount.what.starts_with("/dev/") {
                     if let Some(device) = Name::from_path(&mount.what, Kind::Device) {
-                        self.add_dep(Dep::Requires, device.clone());
+                        let kind = match is_bound(&mount.options) {
+                            true => Dep::BindsTo,
+                            false => Dep::Requires,
+                        };
+                        self.add_dep(kind, device.clone());
                         self.add_dep(Dep::After, device);
                     }
                 } else if mount.what.starts_with('/') {

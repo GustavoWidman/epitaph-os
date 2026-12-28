@@ -210,3 +210,24 @@ fn a_disk_in_use_for_swap_stays_until_swapoff() {
         assert_eq!(world.state("with.service"), "inactive (dead)");
     }
 }
+
+#[test]
+fn a_mount_goes_with_its_device_if_it_is_to() {
+    for (option, goes) in [
+        ("noatime", false),
+        ("x-systemd.device-bound=no", false),
+        ("noatime,x-systemd.device-bound", true),
+        ("x-systemd.device-bound=no,x-systemd.device-bound=yes", true),
+    ] {
+        let mount = format!("[Mount]\nWhat=/dev/mapper/a\nWhere=/srv\nOptions={option}");
+        let mut world = World::new(&[("srv.mount", &mount)]);
+        world.event(ready());
+        world.start("srv.mount");
+        world.set_mounted(&[("253:0", "/dev/dm-0", "/srv")]);
+        assert_eq!(world.state("srv.mount"), "active (mounted)");
+        world.pulled.push(DISK);
+        world.event(udev(&[]));
+        world.pass(0.1);
+        assert_eq!(world.mounts.is_empty(), goes, "{option}");
+    }
+}
