@@ -55,6 +55,7 @@ use crate::{
     sync::IrqSpinLock,
     syscall::{bpf, keys},
     sysrq,
+    terminal::vt::keyboard,
     time::{self, user_hz_ticks},
     trial, unix, uring,
 };
@@ -911,6 +912,16 @@ static SYS_KERNEL: Table = Table {
                 || line(coredump::USES_PID.load(Ordering::Relaxed).into()),
                 |text| {
                     coredump::USES_PID.store(number(text)? != 0, Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+        ),
+        (
+            "ctrl-alt-del",
+            Entry::Control(
+                || format!("{}\n", keyboard::REBOOT.load(Ordering::Relaxed)),
+                |text| {
+                    keyboard::REBOOT.store(policy_value(text)?, Ordering::Release);
                     Ok(())
                 },
             ),

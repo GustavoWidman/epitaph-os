@@ -48,7 +48,12 @@ pub fn start_again() -> ! {
 
 /// `reboot` into the kernel that is loaded.
 pub fn reboot() -> Result<u64, i32> {
-    call(Sys::reboot, [0xfee1_dead, 672_274_793, CMD_KEXEC])
+    ask(CMD_KEXEC)
+}
+
+/// `reboot` with the command `what`.
+pub fn ask(what: u64) -> Result<u64, i32> {
+    call(Sys::reboot, [0xfee1_dead, 672_274_793, what])
 }
 
 /// Has the kernels of another test leave no program.

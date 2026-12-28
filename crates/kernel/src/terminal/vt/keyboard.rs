@@ -2,10 +2,10 @@
 //! installs apply to the whole keyboard.
 use super::command::*;
 use super::Terminal;
-use crate::{input, sync::Mutex, uaccess};
+use crate::{input, procfs::settings, sync::Mutex, uaccess};
 use abi::Errno;
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 use keymap::{Action, Mode, Modifiers, Tables, K_SAK, META_BIT, META_ESCAPE};
 use vfs::Result;
 
@@ -14,7 +14,9 @@ fn layout() -> &'static Mutex<Tables> {
     TABLES.call_once(|| Mutex::new(Tables::us()))
 }
 static MODIFIERS: Mutex<Modifiers> = Mutex::new(Modifiers::new());
-static REBOOT: AtomicBool = AtomicBool::new(true);
+/// Whether Ctrl+Alt+Delete restarts the machine at once, unless it is 0: init
+/// gets a `SIGINT` then. `/proc/sys/kernel/ctrl-alt-del` shows it.
+pub(crate) static REBOOT: AtomicI32 = AtomicI32::new(1);
 static REPEAT: Mutex<[u32; 2]> = Mutex::new([250, 33]);
 
 fn accents(cmd: u32, arg: u64) -> Result<()> {
@@ -158,7 +160,8 @@ pub(super) fn ioctl(tty: &Terminal, cmd: u32, arg: u64) -> Result<()> {
 
 /// The initial PID namespace's reboot policy.
 pub(crate) fn set_reboot(reboot: bool) {
-    REBOOT.store(reboot, Ordering::Release);
+    settings::keep("kernel/ctrl-alt-del");
+    REBOOT.store(reboot.into(), Ordering::Release);
 }
 
 /// Physical modifiers held, including across a switch.
@@ -229,7 +232,7 @@ pub(crate) fn key(code: u8, value: i32) {
         Action::SysRq(key) => crate::sysrq::run_typed(key),
         Action::Reboot => {
             use crate::process::{self, signal};
-            if REBOOT.load(Ordering::Acquire) {
+            if REBOOT.load(Ordering::Acquire) != 0 {
                 crate::power::reset()
             }
             if let Some(init) = process::find(1) {
