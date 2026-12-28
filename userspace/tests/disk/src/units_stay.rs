@@ -764,7 +764,9 @@ fn never_ends(before: &Seen) {
     until("it has started", || is_active("again.service"));
     let done = run(NEXT, &["start"]);
     let told = String::from_utf8_lossy(&done.stdout).into_owned();
-    let is_told = told.contains("these started again");
+    // Where it comes only after the last look, the kernel is the one to find it.
+    let is_told = told.contains("these started again")
+        || told.contains("the next kernel does not start") && told.contains("it is traced");
     let status = done.status.code();
     expect((is_told, status), (true, Some(1)), &told);
     is_over();
@@ -772,7 +774,7 @@ fn never_ends(before: &Seen) {
     seen.is_whole();
     seen.goes_on_from(before);
     systemctl(&["stop", "holder.target", "again.service"]);
-    say("the units are there after a change that never got to the kernel");
+    say("the units are there after a change that never ended");
 }
 
 /// What it says, what is wrong, and whether another kernel can start.
