@@ -1878,6 +1878,17 @@ fn success_exit_status_adds_to_the_clean_ones() {
 }
 
 #[test]
+fn a_core_dump_is_never_a_clean_end() {
+    for core in [false, true] {
+        let mut world = started("ExecStart=/daemon\nSuccessExitStatus=SIGABRT");
+        let signal = SIGABRT;
+        world.exit("a.service", Exit::Signal { signal, core });
+        let result = if core { "core-dump" } else { "success" };
+        assert_eq!(world.result("a.service"), result);
+    }
+}
+
+#[test]
 fn a_restart_takes_dependents_along() {
     let mut world = World::new(&[
         ("a.service", &service("ExecStart=/daemon a")),
