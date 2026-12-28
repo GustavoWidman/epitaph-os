@@ -1079,6 +1079,13 @@ fn a_mount_that_the_system_needs_stays_until_the_end() {
 }
 
 #[test]
+fn an_autofs_in_fstab_is_not_the_managers() {
+    let text = "/etc/auto.misc /misc autofs defaults\n";
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
+    assert!(generated.is_empty() && problems.is_empty());
+}
+
+#[test]
 fn an_nfs_mount_in_the_background_holds_nothing_up() {
     let text = "host:/a /a nfs bg,retry=5\n\
                 host:/b /b nfs4 bg,fg\n\

@@ -140,6 +140,10 @@ pub fn fstab(
             problems.push(format!("too few fields: {line}"));
             continue;
         };
+        // Not to be mounted: these are of the program `automount`.
+        if kind == "autofs" {
+            continue;
+        }
         let what = source(what);
         let (path, unit_kind) = if kind == "swap" {
             (&what, Kind::Swap)
