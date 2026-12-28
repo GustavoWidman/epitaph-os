@@ -127,5 +127,6 @@ fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
         Kind::Numbers(_) => Namespace::Pid(among.pids(left.number)?),
         Kind::Groups(_) => Namespace::Cgroup(among.groups(left.number)?),
         Kind::Ipc => Namespace::Ipc(among.ipc(left.number)?),
+        Kind::Net => Namespace::Net(among.net(left.number)?),
     })
 }

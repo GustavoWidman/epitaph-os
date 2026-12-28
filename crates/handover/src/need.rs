@@ -89,6 +89,8 @@ pub struct Costs {
     pub extent: u64,
     /// A namespace of another kind.
     pub namespace: u64,
+    /// What one of the network has more than that.
+    pub net: u64,
     /// The number that somebody has in a PID namespace.
     pub number: u64,
     /// A layer of a Landlock domain, a ruleset without its rules, and one of
@@ -409,8 +411,9 @@ impl Record {
         });
         let numbers = self.namespaces.iter().map(|own| match &own.kind {
             Kind::Numbers(numbers) => numbers.all.len(),
-            Kind::Names(_) | Kind::Mounts | Kind::Groups(_) | Kind::Ipc => 0,
+            Kind::Names(_) | Kind::Mounts | Kind::Groups(_) | Kind::Ipc | Kind::Net => 0,
         });
+        let nets = self.namespaces.iter().filter(|own| own.kind == Kind::Net);
         let typed = self.terminals.iter().map(|own| match &own.input {
             Typed::Lines(own) => {
                 let lines = own.lines.iter().map(|line| line.0.len());
@@ -460,6 +463,7 @@ impl Record {
             + of_filters.sum::<u64>()
             + of_limits.sum::<u64>()
             + namespaces.sum::<u64>()
+            + nets.count() as u64 * costs.net
             + self.namespaces.len() as u64 * costs.namespace
             + numbers.sum::<usize>() as u64 * costs.number
             + self.views.len() as u64 * costs.view
@@ -647,6 +651,7 @@ impl Costs {
             user_namespace: 0,
             extent: 0,
             namespace: 0,
+            net: 0,
             number: 0,
             landlock_layer: 0,
             ruleset: 0,
@@ -798,7 +803,8 @@ mod tests {
         assert_eq!(lines, 2 * 2);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
-        assert_eq!(count(|costs| costs.namespace = 1), 6);
+        assert_eq!(count(|costs| costs.namespace = 1), 7);
+        assert_eq!(count(|costs| costs.net = 1), 1);
         assert_eq!(count(|costs| costs.number = 1), 3);
         assert_eq!(count(|costs| costs.ipc = 1), 2);
         // Two segments, three sets, what somebody takes back in two, and who

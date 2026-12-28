@@ -35,6 +35,7 @@ use crate::{
     inet::netfilter,
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
+    namespace::NetNs,
     netdev::config::record::routes::Paths,
     percpu,
     process::Mm,
@@ -119,6 +120,7 @@ const COSTS: Costs = Costs {
     // They are in one block, which may be twice as long.
     extent: 24,
     namespace: 512,
+    net: NetNs::BYTES as u64,
     // It is in two trees, whose nodes may be half empty.
     number: 96,
     // With the list of those around it.

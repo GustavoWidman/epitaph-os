@@ -13,18 +13,21 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    mem,
     ops::Deref,
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use abi::Errno;
-use cred::{Capability, Cred, NsKind};
+use cred::{Capability, Cred, NsKind, UserNs};
+use handover::parts;
 use spin::Once;
 
 use super::Origin;
 use crate::{
     inet::{self, netfilter::Netfilter},
+    mm::PAGE_SIZE,
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current, work},
     sync::IrqSpinLock,
@@ -251,6 +254,9 @@ pub struct NetNs(Net);
 
 impl NetNs {
     pub const INITIAL: NetNs = NetNs(Net::INITIAL);
+    /// What one without interfaces and sockets takes at most, in a block that
+    /// may be twice as long, and with the empty configuration that it points to.
+    pub const BYTES: usize = 2 * mem::size_of::<Stack>() + PAGE_SIZE;
 
     /// A new one for a thread with `cred`, with `lo` alone, down.
     pub fn new(cred: &Cred) -> Result<NetNs, Errno> {
@@ -258,6 +264,13 @@ impl NetNs {
         let net = NetNs(Net(Some(stack)));
         netdev::add_loopback(&net);
         Ok(net)
+    }
+
+    /// The one that the last kernel `left`, which belongs to `owner` and has
+    /// nothing yet, not even `lo`.
+    pub fn arrived(left: &parts::Namespace, owner: UserNs) -> NetNs {
+        let origin = Origin::arrived(NsKind::Net, left, owner);
+        NetNs(Net(Some(Stack::shared(origin))))
     }
 }
 

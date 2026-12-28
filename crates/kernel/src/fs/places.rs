@@ -55,7 +55,7 @@ use crate::{
     },
     log,
     mm::asked,
-    namespace::{CgroupNs, First, Namespace, Net, PidNs, UtsNs},
+    namespace::{CgroupNs, First, Namespace, Net, NetNs, PidNs, UtsNs},
     process::arrive,
     procfs::ProcFs,
     sysfs::SysFs,
@@ -463,6 +463,8 @@ pub struct Arrived {
     groups: Vec<(u32, Arc<CgroupNs>)>,
     /// The same of System V, without their objects.
     ipcs: Vec<(u32, Arc<ipc::Namespace>)>,
+    /// The same of the network, without anything in them.
+    nets: Vec<(u32, NetNs)>,
     /// Those whose files mounts show, by their inodes, until the mounts are
     /// there.
     shown: BTreeMap<u64, Shown>,
@@ -535,6 +537,16 @@ impl Arrived {
         Ok(self.ipcs[at].1.clone())
     }
 
+    /// The network namespace with this number in the record.
+    pub fn net(&self, number: u32) -> Result<NetNs, Why> {
+        if number == INITIAL {
+            return Ok(NetNs::INITIAL);
+        }
+        let at = self.nets.binary_search_by_key(&number, |(own, _)| *own);
+        let at = at.map_err(|_| Why::Value("no such network namespace"))?;
+        Ok(self.nets[at].1.clone())
+    }
+
     /// Makes the namespaces in `record` that are not of mounts.
     fn make_namespaces(&mut self, record: &Record) -> Result<(), Why> {
         for left in &record.namespaces {
@@ -563,6 +575,10 @@ impl Arrived {
                     let own = ipc::Namespace::arrived(left, owner()?);
                     push(&mut self.ipcs, (left.number, own))
                 }
+                Kind::Net => {
+                    let own = NetNs::arrived(left, owner()?);
+                    push(&mut self.nets, (left.number, own))
+                }
             };
             made.map_err(|_| Why::NoMemory)?;
         }
@@ -588,6 +604,7 @@ impl Arrived {
                 Kind::Numbers(_) => Shown::Other(Namespace::Pid(self.pids(left.number)?)),
                 Kind::Groups(_) => Shown::Other(Namespace::Cgroup(self.groups(left.number)?)),
                 Kind::Ipc => Shown::Other(Namespace::Ipc(self.ipc(left.number)?)),
+                Kind::Net => Shown::Other(Namespace::Net(self.net(left.number)?)),
             };
             shown.insert(left.inode, own);
         }

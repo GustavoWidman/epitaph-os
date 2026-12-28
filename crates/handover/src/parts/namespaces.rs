@@ -131,5 +131,7 @@ choices! {
         4 => Groups(u64),
         /// One of `CLONE_NEWIPC`, which has an [`super::Ipc`].
         5 => Ipc,
+        /// One of `CLONE_NEWNET`.
+        6 => Net,
     }
 }

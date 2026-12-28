@@ -2603,6 +2603,13 @@ fn machine_and_program() -> Record {
                 maker: 1001,
                 kind: Kind::Ipc,
             },
+            Namespace {
+                number: 7,
+                inode: 0xf000_00b1,
+                owner: 1,
+                maker: 1000,
+                kind: Kind::Net,
+            },
         ],
         views: vec![
             View {

@@ -31,7 +31,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
         is_given(record, own.inode)?;
         match &own.kind {
             // The checks of IPC look for the tables.
-            Kind::Names(_) | Kind::Mounts | Kind::Ipc => Ok(()),
+            Kind::Names(_) | Kind::Mounts | Kind::Ipc | Kind::Net => Ok(()),
             Kind::Numbers(numbers) => check_numbers(record, own, numbers),
             Kind::Groups(group) => groups::is_there(record, *group),
         }
@@ -63,6 +63,7 @@ pub enum Of {
     Numbers,
     Groups,
     Ipc,
+    Net,
     /// Of these the next kernel has only its own.
     Others(u64),
 }
@@ -77,6 +78,7 @@ impl Of {
             Of::Numbers => CLONE_NEWPID,
             Of::Groups => CLONE_NEWCGROUP,
             Of::Ipc => CLONE_NEWIPC,
+            Of::Net => CLONE_NEWNET,
             Of::Others(flag) => flag,
         }
     }
@@ -85,7 +87,7 @@ impl Of {
 /// The inodes of those that every machine starts with.
 const FIRST: [(u64, Of); 8] = [
     (0xefff_fff8, Of::Mounts),
-    (0xefff_fff9, Of::Others(CLONE_NEWNET)),
+    (0xefff_fff9, Of::Net),
     (0xefff_fffa, Of::Others(CLONE_NEWTIME)),
     (0xefff_fffb, Of::Groups),
     (0xefff_fffc, Of::Numbers),
@@ -131,6 +133,7 @@ pub fn by_inode(record: &Record) -> Result<ByInode, Why> {
             Kind::Numbers(_) => Of::Numbers,
             Kind::Groups(_) => Of::Groups,
             Kind::Ipc => Of::Ipc,
+            Kind::Net => Of::Net,
         };
         (own.inode, of, own.number)
     }));
@@ -164,7 +167,8 @@ pub fn is_there(record: &Record, kind: u64, number: u32) -> Checked {
         CLONE_NEWPID => is_of_kind(record, number, |own| matches!(own, Kind::Numbers(_))),
         CLONE_NEWCGROUP => is_of_kind(record, number, |own| matches!(own, Kind::Groups(_))),
         CLONE_NEWIPC => is_of_kind(record, number, |own| *own == Kind::Ipc),
-        CLONE_NEWNET | CLONE_NEWTIME => is_of_kind(record, number, |_| false),
+        CLONE_NEWNET => is_of_kind(record, number, |own| *own == Kind::Net),
+        CLONE_NEWTIME => is_of_kind(record, number, |_| false),
         _ => Err("no such kind of namespaces"),
     }
 }
