@@ -551,6 +551,10 @@ impl Wakes {
 /// If it has not cut in again soon after the last time by then, it goes on
 /// until it does, but wakes up `most` times at the most: on a slow machine
 /// little happens soon.
+///
+/// The one that computes wakes it. The timer interrupts of an emulated CPU may
+/// all come later than [`sched::GUARD`], and a thread that wakes up by then does
+/// not have to cut in.
 pub(super) fn wake_beside_a_busy_thread(
     most: usize,
     mut act: impl FnMut() -> Result<bool, &'static str> + Send + 'static,
@@ -560,8 +564,17 @@ pub(super) fn wake_beside_a_busy_thread(
     let (join, over) = (Join::new(), Arc::new(AtomicBool::new(false)));
     let (ends, found) = (over.clone(), Arc::new(Once::new()));
     let tells = found.clone();
+    // Until when the thread rests, in nanoseconds, or 0.
+    let rest = Arc::new((AtomicU64::new(0), WaitQueue::new()));
+    let rests = rest.clone();
     let busy = join.spawn_on(here, move || {
+        let (until, queue) = &*rests;
         while !ends.load(Ordering::Acquire) {
+            let end = until.load(Ordering::Acquire);
+            if end != 0 && end <= time::now().as_nanos() {
+                until.store(0, Ordering::Release);
+                queue.wake_one();
+            }
             sched::reschedule_if_needed();
         }
         Ok(())
@@ -575,7 +588,9 @@ pub(super) fn wake_beside_a_busy_thread(
             let gave = act()?;
             let (before, last) = (busy.time().ran, me.last_cut_in());
             let held_before = me.times_held_back();
-            sched::sleep(REST);
+            let (until, queue) = &*rest;
+            until.store((time::now() + REST).as_nanos(), Ordering::Release);
+            queue.wait_until(|| (until.load(Ordering::Acquire) == 0).then_some(()));
             // By the clock it would count what the host takes from the CPU.
             let ran = Duration::from_nanos(busy.time().ran - before);
             let since = Duration::from_nanos(me.last_cut_in() - last);
