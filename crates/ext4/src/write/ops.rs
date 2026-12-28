@@ -1396,15 +1396,30 @@ impl<S: BlockDevice> Filesystem<S> {
                 break;
             }
             let inode = self.load(ino)?;
-            if inode.links == 0 {
-                self.release(ino, now)?;
+            let freed = if inode.links == 0 {
+                self.release(ino, now)
             } else {
                 self.unorphan(&inode)?;
-                self.cut_to_size(ino)?;
+                self.cut_to_size(ino)
+            };
+            if self.state()?.orphans.head == ino {
+                freed?;
+            } else {
+                self.pass_damage(freed)?;
             }
             self.commit_if_full()?;
         }
         Ok(())
+    }
+
+    /// Goes on after an orphan that is off the list, whatever came of it. One
+    /// with damage keeps the blocks that could not be freed, for `e2fsck` to
+    /// find: as on Linux, a mount does not fail for a file that nobody has.
+    fn pass_damage(&mut self, freed: Result<(), Error>) -> Result<(), Error> {
+        match freed {
+            Err(Error::Corrupt(_) | Error::Checksum(_)) => self.mark_errors(),
+            freed => freed,
+        }
     }
 
     /// Frees the blocks of inode `ino` past its size, which a truncate that
@@ -1412,9 +1427,13 @@ impl<S: BlockDevice> Filesystem<S> {
     fn cut_to_size(&mut self, ino: u32) -> Result<(), Error> {
         let mut inode = self.load_to_change(ino)?;
         let size = inode.size;
-        self.truncate_inode(&mut inode, 0, size)?;
+        let cut = self.truncate_inode(&mut inode, 0, size);
+        if cut.is_err() {
+            inode = self.load(ino)?;
+        }
         inode.dtime = 0;
-        self.write_inode(&inode)
+        self.write_inode(&inode)?;
+        cut
     }
 
     fn commit_if_full(&mut self) -> Result<(), Error> {
@@ -1482,8 +1501,14 @@ impl<S: BlockDevice> Filesystem<S> {
             };
             for (slot, orphan) in found {
                 match self.possible_orphan(orphan)? {
-                    Some(inode) if inode.links == 0 => self.release(orphan, now)?,
-                    Some(_) if orphan != ino => self.cut_to_size(orphan)?,
+                    Some(inode) if inode.links == 0 => {
+                        let freed = self.release(orphan, now);
+                        self.pass_damage(freed)?;
+                    }
+                    Some(_) if orphan != ino => {
+                        let cut = self.cut_to_size(orphan);
+                        self.pass_damage(cut)?;
+                    }
                     _ => self.mark_errors()?,
                 }
                 let has_csum = self.sb.csum_seed.is_some();

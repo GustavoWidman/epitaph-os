@@ -174,3 +174,37 @@ fn an_orphan_list_ends_at_what_cannot_be_on_it() {
         assert_cut(edited(&image, &request), 2, &format!("{bad} as the last"));
     }
 }
+
+/// An orphan whose blocks cannot be freed keeps them. The filesystem mounts,
+/// as it may have the system on it, and the others on the list are freed.
+#[test]
+fn an_orphan_that_cannot_be_freed_is_left_for_e2fsck() {
+    let mut fs = Filesystem::mount(Mem::new(ext4_image(16 * MIB, &[])), at(1)).unwrap();
+    let mut orphans = Vec::new();
+    for name in [b"one", b"two", b"six"] {
+        let node = rw::Rig::new_node(NodeKind::Regular);
+        let ino = fs.create(ROOT, name, node, at(2)).unwrap().inode.ino;
+        fs.fallocate(ino, 0, 20_000, false, at(2)).unwrap();
+        fs.unlink(ROOT, name, at(3)).unwrap();
+        fs.orphan(ino).unwrap();
+        orphans.push(ino);
+    }
+    fs.unmount().unwrap();
+    let free_inodes = fs.stats().free_inodes;
+    let image = fs.source().bytes();
+    // The extent starts past the end of the filesystem.
+    let damaged = edited(&image, &format!("sif <{}> block[5] 99999999", orphans[1]));
+
+    let mut fs = Filesystem::mount(Mem::new(damaged), at(10)).expect("mount");
+    assert_eq!(fs.stats().free_inodes, free_inodes + 2);
+    assert_eq!(fs.orphans(), []);
+    let node = rw::Rig::new_node(NodeKind::Regular);
+    let new = fs.create(ROOT, b"new", node, at(11)).unwrap().inode.ino;
+    assert_ne!(new, orphans[1]);
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+    assert_eq!(image[1024 + 0x3A] & 2, 2);
+    assert_eq!(image[1024 + 0xE8..1024 + 0xEC], [0; 4]);
+    // The next one has nothing left to stumble over.
+    Filesystem::mount(Mem::new(image), at(12)).expect("mount");
+}
