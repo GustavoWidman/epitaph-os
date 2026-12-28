@@ -89,13 +89,18 @@ fn swap_target_pulls_in_the_automatic_entries() {
     assert!(unit
         .deps(Dep::Conflicts)
         .contains(&Name::new("umount.target")));
+    let unit_after = unit.deps(Dep::After).to_vec();
     let Body::Swap(swap) = unit.body else {
         panic!()
     };
     assert_eq!(swap.what, "/dev/disk/by-label/fast");
     assert_eq!(swap.options, "pri=13,discard=pages");
     assert_eq!(swap.flags(), 0x5800d);
-    let file = tree.load("var-file.swap");
+    let mut file = tree.load("var-file.swap");
+    file.add_defaults(unit::defaults::Barriers::Systemd, &|_| false);
+    let remount = Name::new("systemd-remount-fs.service");
+    assert!(file.deps(Dep::After).contains(&remount));
+    assert!(!unit_after.contains(&remount));
     assert!(file
         .deps(Dep::Requires)
         .contains(&Name::new("make.service")));
