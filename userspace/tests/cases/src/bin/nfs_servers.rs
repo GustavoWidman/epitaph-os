@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use cases::namespaces::{must, umount, MS_RDONLY};
 use cases::nfs_beside::{serve, serves, try_mount_of, Beside, AT, SERVER};
-use cases::nfs_between::{Between, Flood};
+use cases::nfs_between::{Between, Flood, Kind};
 
 /// How long the server may go on after its client has left or had enough.
 const MOST: Duration = Duration::from_secs(20);
@@ -44,7 +44,7 @@ fn late(beside: &mut Beside, between: &Between) {
     assert_eq!(length("late"), 4);
     // For so long nobody asks again.
     thread::sleep(Duration::from_millis(3500));
-    between.hold();
+    between.hold(Kind::Attributes);
     let first = thread::spawn(|| length("late"));
     between.wait_held();
     // The server has answered before the file changes.
