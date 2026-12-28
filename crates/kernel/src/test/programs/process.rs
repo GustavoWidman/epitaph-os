@@ -1338,7 +1338,7 @@ fn add_family(record: &mut Record) -> TestResult {
 /// to some of them, and one to a tree that nobody sees otherwise.
 fn add_namespaces(record: &mut Record) {
     let first = record.machine.next_namespace;
-    record.machine.next_namespace += 6;
+    record.machine.next_namespace += 7;
     let extent = Extent {
         inside: 0,
         outside: 100_000,
@@ -1383,6 +1383,7 @@ fn add_namespaces(record: &mut Record) {
         (2, 3, Kind::Mounts),
         (2, 4, Kind::Mounts),
         (2, 5, Kind::Ipc),
+        (2, 6, Kind::Net),
     ];
     let namespaces = (1..)
         .zip(kinds)
@@ -1401,6 +1402,7 @@ fn add_namespaces(record: &mut Record) {
         processes: INITIAL,
         groups: INITIAL,
         ipc: 4,
+        net: 5,
     });
     ipc::add(record, 4, 20001);
     add_tree(record, 2);
@@ -1412,6 +1414,7 @@ fn add_namespaces(record: &mut Record) {
         (CloneFlags::CLONE_NEWNS, 3),
         (CloneFlags::CLONE_NEWIPC, 4),
         (CloneFlags::CLONE_NEWIPC, INITIAL),
+        (CloneFlags::CLONE_NEWNET, 5),
         (CloneFlags::CLONE_NEWNET, INITIAL),
     ];
     for (kind, namespace) in files {

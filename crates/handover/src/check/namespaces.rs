@@ -154,7 +154,8 @@ fn check_view(record: &Record, own: &View) -> Checked {
     is_there(record, CLONE_NEWNS, own.mounts)?;
     is_there(record, CLONE_NEWPID, own.processes)?;
     is_there(record, CLONE_NEWCGROUP, own.groups)?;
-    is_there(record, CLONE_NEWIPC, own.ipc)
+    is_there(record, CLONE_NEWIPC, own.ipc)?;
+    is_there(record, CLONE_NEWNET, own.net)
 }
 
 /// Whether `number` stands for a namespace of the kind that this `CLONE_NEW*`

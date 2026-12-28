@@ -108,7 +108,7 @@ sections! {
     102 GroupPrograms "BPF programs of a control group" version 1,
     104 UserNamespace "user namespace" version 1,
     116 Namespace "namespace" version 5,
-    117 View "view" version 4,
+    117 View "view" version 5,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 2,

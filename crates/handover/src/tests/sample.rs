@@ -2619,6 +2619,7 @@ fn machine_and_program() -> Record {
                 processes: 3,
                 groups: INITIAL,
                 ipc: 6,
+                net: INITIAL,
             },
             View {
                 number: 2,
@@ -2627,6 +2628,7 @@ fn machine_and_program() -> Record {
                 processes: 4,
                 groups: 5,
                 ipc: INITIAL,
+                net: 7,
             },
         ],
         network: Some(Network {

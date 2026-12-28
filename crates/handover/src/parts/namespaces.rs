@@ -67,6 +67,7 @@ fields! {
         pub processes: u32,
         pub groups: u32,
         pub ipc: u32,
+        pub net: u32,
     }
 
     /// A file of `/proc/<pid>/ns`, which keeps its namespace.

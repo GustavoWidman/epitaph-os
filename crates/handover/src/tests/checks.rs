@@ -3096,7 +3096,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 38] = [
+    let cases: [(&str, Damage); 41] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -3160,6 +3160,9 @@ fn user_namespaces_fit_together() {
             record.views[0].mounts = 1
         }),
         ("view: no such namespace", |record| record.views[1].ipc = 2),
+        ("view: no such namespace", |record| record.views[1].net = 6),
+        ("view: no such namespace", |record| record.views[1].net = 8),
+        ("fits", |record| record.views[1].net = INITIAL),
         ("view: numbers out of order", |record| {
             record.views[1].number = 1
         }),
