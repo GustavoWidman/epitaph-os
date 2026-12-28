@@ -7,7 +7,20 @@ name: reference
 on:
   push:
     branches: [main]
-    paths: [flake.lock, flake.nix, crates/xtask/**, nixos/installed/package.nix, userspace/**]
+    paths:
+      - flake.lock
+      - flake.nix
+      - crates/xtask/**
+      - nixos/installed/package.nix
+      - userspace/**
+      # What the service manager is built from, which these tests run on Linux.
+      - crates/activation/**
+      - crates/autofs/**
+      - crates/bpf/**
+      - crates/dbus/**
+      - crates/service-script/**
+      - crates/swap/**
+      - crates/unit/**
   workflow_dispatch:
 
 concurrency:
