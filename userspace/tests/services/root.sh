@@ -22,6 +22,15 @@ in_root "ReadOnlyPaths=+/etc $root/usr /srv" 'writes / /etc /usr' "/"
 in_root "PrivateTmp=yes
 PrivateDevices=yes" 'writes /tmp; [ -e /dev/kmsg ] || ls /dev/null' "/tmp /dev/null"
 in_root "MountAPIVFS=no" 'cat /etc/where; ls /proc' "inside"
+
+# A /sys of its own shows what the machine has mounted below its /sys, also
+# where nothing was at that place before.
+groups='grep -c " /sys/fs/cgroup cgroup2 " /proc/mounts; cat /sys/fs/cgroup/cgroup.controllers > /dev/null'
+in_root "PrivateNetwork=yes" "$groups" 1
+same "what is below /sys on an empty root" "$(as_service 'PrivateNetwork=yes
+TemporaryFileSystem=/
+MountAPIVFS=yes
+BindReadOnlyPaths=/bin /usr /run/script' "$groups")" 1
 in_root "StateDirectory=rooted" 'writes /var/lib/rooted' /var/lib/rooted
 [ -d /var/lib/rooted ] || fail "its state is not the machine's"
 [ ! -e $root/run/script ] || [ ! -s $root/run/script ] || fail "a bind is seen outside"
