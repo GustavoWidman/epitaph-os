@@ -341,7 +341,7 @@ pub fn truncate(path: u64, size: i64) -> Result {
         location.truncate(caller.cred, size)?;
         Ok(location)
     })?;
-    unmap_truncated(&location);
+    unmap_truncated(&location, size as u64);
     Ok(0)
 }
 
@@ -355,17 +355,28 @@ pub(crate) fn truncate_file(file: &OpenFile, size: i64) -> Result {
     }
     super::rw::writing(file, || file.truncate(size))?;
     if let Some(location) = file.path() {
-        unmap_truncated(location);
+        unmap_truncated(location, size as u64);
     }
     Ok(0)
 }
 
-/// Takes the pages a truncate cut from the file at `location` out of every
-/// address space that maps them, so a later touch raises `SIGBUS`.
-pub(super) fn unmap_truncated(location: &Path) {
-    let pages = location.metadata().size.div_ceil(PAGE_SIZE as u64);
+/// Takes the pages that a truncate to `size` cut from the file at `location`
+/// out of every address space that maps them, so a later touch raises
+/// `SIGBUS`, or finds what the file has there if somebody made it longer
+/// since. A private copy of a page that the file has by now stays, as it may
+/// be younger than the cut.
+pub(super) fn unmap_truncated(location: &Path, size: u64) {
+    let pages = |bytes: u64| bytes.div_ceil(PAGE_SIZE as u64);
+    let (cut, end) = (pages(size), pages(location.metadata().size));
     let inode = vfs::holder_of(location.inode());
-    process::for_each_mm(|mm| mm.with(|space| space.file_truncated(&inode, pages)));
+    process::for_each_mm(|mm| {
+        mm.with(|space| {
+            space.file_truncated(&inode, end);
+            if cut < end {
+                space.file_punched(&inode, cut..end);
+            }
+        })
+    });
 }
 
 /// `fsync`, and `fdatasync` with `datasync`: makes the file's data, and

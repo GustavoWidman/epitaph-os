@@ -132,7 +132,7 @@ impl How {
         }?;
         if self.flags.contains(OpenFlags::O_TRUNC) {
             if let Some(location) = file.path() {
-                super::attr::unmap_truncated(location);
+                super::attr::unmap_truncated(location, 0);
             }
         }
         Ok(file)
