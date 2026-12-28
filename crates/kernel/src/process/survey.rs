@@ -403,6 +403,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         resting: _,
         work: _,
         is_leaving: _,
+        owes_stop: _,
         may_restart: _,
         makes_again: _,
         stake: _,

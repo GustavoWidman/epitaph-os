@@ -481,7 +481,12 @@ pub fn task_flags(path: &str) -> u32 {
 
 /// The letter that `/proc/<pid>/stat` shows for the state of `pid`.
 pub fn state_of(pid: Pid) -> char {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    state_in(&format!("/proc/{pid}/stat"))
+}
+
+/// The letter for the state of a task in its stat file.
+pub fn state_in(path: &str) -> char {
+    let stat = std::fs::read_to_string(path).unwrap_or_default();
     let state = stat
         .rsplit_once(") ")
         .and_then(|(_, rest)| rest.chars().next());

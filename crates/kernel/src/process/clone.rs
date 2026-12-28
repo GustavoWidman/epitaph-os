@@ -329,7 +329,9 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     if event.is_some() || args.has(CloneFlags::CLONE_PTRACE) {
         trace::inherit(thread, &task, ends_with_tracer);
     }
-    if matches!(process.life(), Life::Exiting(_)) || process.membership().freezing() {
+    // Whoever stopped the process may have gone over its threads before.
+    let runs = matches!(process.life(), Life::Running);
+    if !runs || process.membership().freezing() {
         task.user().expect("a user task").notify();
     }
     // The caller may not be in user mode again before the child is done, or its

@@ -161,6 +161,8 @@ fn end_helpers() {
         let mut threads = threads.iter().filter_map(|task| task.user());
         threads.all(|thread| thread.is_leaving.load(Ordering::Relaxed))
     });
+    // Which counts it no more.
+    signal::stand_still(current.thread());
     process.abandon_jobs(current.task());
     if let (Some(workers), true) = (process.workers.get(), is_last) {
         workers.close();

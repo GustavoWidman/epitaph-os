@@ -220,6 +220,8 @@ fn now(state: &State) -> Result<Now, Errno> {
         randomized,
         // Whoever ends like that is gone, and the freeze waited for it.
         alone: _,
+        // Everybody stands still, as `signal::finish_stop` said.
+        to_stop: _,
         // The survey found none.
         tracer: _,
         lingering: _,

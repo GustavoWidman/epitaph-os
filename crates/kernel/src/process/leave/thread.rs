@@ -79,6 +79,7 @@ pub fn recorded(
         resting: _,
         work: _,
         is_leaving: _,
+        owes_stop: _,
         // It rests with that, and `Leaving` says so.
         restart: _,
         may_restart: _,

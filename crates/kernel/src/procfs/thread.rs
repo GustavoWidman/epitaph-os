@@ -140,7 +140,7 @@ pub(crate) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'sta
     {
         return ('t', "t (tracing stop)");
     }
-    if let crate::process::Life::Stopped(_) = process.life() {
+    if process.has_stopped(task) {
         return ('T', "T (stopped)");
     }
     match task.state() {
