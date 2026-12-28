@@ -297,9 +297,42 @@ fn robust() {
     });
 }
 
+/// One that is woken for a lock and ends before it takes it passes the wake
+/// on, whether the owner before let go of the lock or died.
+fn passed_on() {
+    let [memory] = shared();
+    let lock = word(memory);
+    for left in [0, WAITERS | OWNER_DIED] {
+        lock.store(left, SeqCst);
+        let waiter = sys::spawn(|| {
+            expect(wait(lock, left.into(), ANY, U32), Ok(0), "the wait");
+            0
+        });
+        until_asleep(waiter);
+        let woken = sys::spawn(|| {
+            let head: &'static mut Head = Box::leak(Box::new(Head {
+                list: 0,
+                offset: 0,
+                pending: at(lock),
+            }));
+            let start = head as *const Head as u64;
+            // No lock but the one that it was about to take.
+            head.list = start;
+            must(call(Sys::set_robust_list, [start, HEAD]), "set_robust_list");
+            0
+        });
+        expect_success(woken, "one that ends before it takes the lock");
+        let what = format!("those who still wait for a lock of {left:#x}");
+        expect(wake(lock, ANY, 1, U32), Ok(0), &what);
+        expect(lock.load(SeqCst), left, "the lock that nobody took");
+        expect_success(waiter, "the next one");
+    }
+}
+
 fn main() {
     isolated(one_word);
     isolated(many_words);
     isolated(moves);
     isolated(robust);
+    isolated(passed_on);
 }
