@@ -1765,6 +1765,23 @@ fn stored_descriptors_last_through_restarts() {
 }
 
 #[test]
+fn stored_descriptors_may_go_with_each_run() {
+    for (preserve, forgotten) in [("no", [1, 2, 3]), ("restart", [0, 0, 1]), ("yes", [0; 3])] {
+        let mut world = started(&format!(
+            "ExecStart=/daemon\nRestart=on-failure\nFileDescriptorStoreMax=1\n\
+             FileDescriptorStorePreserve={preserve}"
+        ));
+        world.request(Request::Restart, "a.service", JobMode::Replace);
+        assert_eq!(world.forgotten.len(), forgotten[0], "{preserve}");
+        world.exit("a.service", killed(SIGKILL));
+        world.pass(1.0);
+        assert_eq!(world.forgotten.len(), forgotten[1], "{preserve}");
+        world.stop("a.service");
+        assert_eq!(world.forgotten.len(), forgotten[2], "{preserve}");
+    }
+}
+
+#[test]
 fn restart_prevent_and_force_statuses() {
     let settings = "ExecStart=/daemon\nRestart=on-failure\nRestartPreventExitStatus=7 SIGUSR1\n\
                     RestartForceExitStatus=0";

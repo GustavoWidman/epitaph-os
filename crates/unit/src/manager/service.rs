@@ -1059,14 +1059,19 @@ impl<F: Files> Manager<F> {
         self.log_end(unit, outcome.as_str());
         let service = self.service(unit);
         let exec = service.exec.clone();
-        let keeps_descriptors =
-            service.fd_store_preserve == Preserve::Yes || service.fd_store_max == 0;
+        let restarts = restart || self.is_restarting(unit);
+        let keeps_descriptors = service.fd_store_max == 0
+            || match service.fd_store_preserve {
+                Preserve::No => false,
+                Preserve::Yes => true,
+                Preserve::Restart => restarts,
+            };
         // Whoever reads it next must not take it for that of another run.
         if let Some(path) = self.service(unit).pid_file.clone() {
             self.actions.push(Action::RemovePidFile { path });
         }
-        self.release(unit, &exec, restart || self.is_restarting(unit));
-        if !restart && !self.is_restarting(unit) && !keeps_descriptors {
+        self.release(unit, &exec, restarts);
+        if !keeps_descriptors {
             let name = self.name(unit);
             self.actions.push(Action::ForgetDescriptors { name });
         }
