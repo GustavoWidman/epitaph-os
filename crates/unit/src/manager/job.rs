@@ -309,7 +309,13 @@ impl<F: Files> Manager<F> {
                     JobKind::Start
                 }
             }
-            Request::ReloadOrTryRestart if self.can_reload(unit) => JobKind::Reload,
+            Request::ReloadOrTryRestart if self.can_reload(unit) => {
+                if active.is_up() {
+                    JobKind::Reload
+                } else {
+                    JobKind::Nothing
+                }
+            }
             Request::ReloadOrRestart | Request::ReloadOrTryRestart => JobKind::Restart,
         }
     }

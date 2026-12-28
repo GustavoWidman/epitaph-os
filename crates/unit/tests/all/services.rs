@@ -2078,3 +2078,15 @@ fn a_reload_or_try_restart_leaves_a_unit_that_is_down() {
         world.assert_idle();
     }
 }
+
+#[test]
+fn a_reload_or_try_restart_leaves_a_unit_that_waits_to_start_again() {
+    let mut world = started("ExecStart=/daemon\nExecReload=/true\nRestart=always\nRestartSec=5");
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    world.request(Request::ReloadOrTryRestart, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+}
