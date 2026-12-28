@@ -542,7 +542,10 @@ impl State {
 
     /// What rules see of the socket.
     fn seen(&self) -> Seen {
-        let seen = self.options.common.seen(self.local.map(|local| local.ip()));
+        let seen = self
+            .options
+            .common
+            .seen(self.address().map(|local| local.ip()));
         let is_whole = !matches!(&self.phase, Phase::Connected(connection)
             if matches!(connection.state(), TcpState::SynReceived | TcpState::TimeWait));
         Seen {
@@ -1197,11 +1200,10 @@ impl TcpSocket {
             }
             Err(err) => return Err(err),
         }
-        state.local = Some(
-            state
-                .local
-                .map_or(local, |bound| SocketAddr::new(bound.ip(), port)),
-        );
+        // The address stays open unless the program bound one: if this fails,
+        // the next `connect` may go another way.
+        let bound = state.local.map_or(self.family.any(), |bound| bound.ip());
+        state.local = Some(SocketAddr::new(bound, port));
         state.hashed = Some(key);
         match choice {
             Choice::Automatic => state.port = Some(self.counted(state)),
