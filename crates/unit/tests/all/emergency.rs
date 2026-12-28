@@ -10,6 +10,13 @@ const EARLY: &str = "OnFailure=emergency.target\nOnFailureJobMode=replace-irreve
 
 /// A boot of `fstab` with two services, one of which waits for the network.
 fn boot(barriers: Barriers, table: &str, emergency: bool, more: &[(&str, &str)]) -> World {
+    let mut world = machine(barriers, table, emergency, more);
+    world.start("multi-user.target");
+    world
+}
+
+/// The machine that [`boot`] starts.
+fn machine(barriers: Barriers, table: &str, emergency: bool, more: &[(&str, &str)]) -> World {
     let tree = Tree::default();
     let target = |settings: &str| format!("[Unit]\n{settings}");
     let local = format!("After=local-fs-pre.target\nConflicts=shutdown.target\n{EARLY}");
@@ -81,7 +88,6 @@ fn boot(barriers: Barriers, table: &str, emergency: bool, more: &[(&str, &str)])
     }
     let mut world = World::on(tree);
     world.manager.set_barriers(barriers);
-    world.start("multi-user.target");
     world
 }
 
@@ -162,4 +168,25 @@ fn emergency_mode_stops_what_started_before_the_end_of_the_early_boot() {
     assert_eq!(world.state("early.service"), "active (running)");
     assert_eq!(world.state("emergency.service"), "active (running)");
     world.assert_idle();
+}
+
+#[test]
+fn the_root_grows_at_boot_although_it_is_mounted() {
+    let grow = (
+        "systemd-growfs-root.service",
+        "[Unit]\nDefaultDependencies=no\nConflicts=shutdown.target\n\
+         Before=shutdown.target local-fs.target\n\
+         [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/grow /\n",
+    );
+    let table = "/dev/vda1 / ext4 x-systemd.growfs 0 1\n";
+    for barriers in [Barriers::Systemd, Barriers::Narrow] {
+        let mut world = machine(barriers, table, false, &[grow]);
+        world.set_mounted(&[("254:1", "/dev/vda1", "/")]);
+        assert_eq!(world.state("-.mount"), "active (mounted)");
+        world.start("multi-user.target");
+        assert_eq!(world.state(grow.0), "activating (start)", "{barriers:?}");
+        assert_eq!(world.state("local-fs.target"), "inactive (dead)");
+        world.exit(grow.0, Exit::SUCCESS);
+        assert_eq!(world.state("multi-user.target"), "active (active)");
+    }
 }
