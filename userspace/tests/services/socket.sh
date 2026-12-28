@@ -111,6 +111,20 @@ systemctl daemon-reload
 systemctl start both.socket || fail "both.socket did not start"
 systemctl stop both.socket
 
+# A link to a socket takes no other file's place, unless the unit removes its
+# files when it stops.
+for removes in no yes; do
+    printf '[Socket]\nListenStream=/run/linked\nSymlinks=/run/links/new /run/taken\n%s\n%s\n' \
+        RemoveOnStop=$removes Service=waited.service > $units/linked.socket
+    echo mine > /run/taken
+    systemctl daemon-reload
+    systemctl start linked.socket || fail "linked.socket did not start"
+    same "the link" "$(readlink /run/links/new)" /run/linked
+    same "the other link ($removes)" "$(readlink /run/taken)" \
+        "$([ $removes = no ] || echo /run/linked)"
+    systemctl stop linked.socket
+done
+
 # The mode and the owner are those of the socket's or the FIFO's own file. A link
 # in its place is not followed.
 for kind in ListenStream ListenDatagram ListenFIFO; do
