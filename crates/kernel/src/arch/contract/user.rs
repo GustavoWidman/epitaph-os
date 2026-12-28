@@ -161,7 +161,8 @@ pub trait User {
 
     /// Builds the process personality's signal frame for `delivery` on the
     /// user stack, saving `frame` and the running task's FPU and SIMD
-    /// registers, and points `frame` at the handler.
+    /// registers, and points `frame` at the handler. Fails with `EINVAL` if
+    /// the CPU cannot go to the address of the handler.
     fn push_signal_frame(
         frame: &mut Self::TrapFrame,
         delivery: &SignalDelivery,
