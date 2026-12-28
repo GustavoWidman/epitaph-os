@@ -123,6 +123,8 @@ pub(super) struct ServiceState {
     pub clean_outcome: Outcome,
     reload_failed: bool,
     said: Said,
+    /// When the manager last asked for a reload.
+    reload_asked: Usec,
     pub main: Option<Pid>,
     /// The main process that ended, until there is another.
     pub last_main: Option<Pid>,
@@ -845,7 +847,9 @@ impl<F: Files> Manager<F> {
         if let Some(pid) = hears {
             self.signal(unit, Whom::Process(pid), signal, Vec::new());
         }
-        self.service_state_mut(unit).command = 0;
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        (state.command, state.reload_asked) = (0, now);
         match command {
             Some(command) => {
                 self.set_phase(unit, Phase::Reload, timeout);
@@ -1653,6 +1657,9 @@ impl<F: Files> Manager<F> {
         }
         let state = self.service_state_mut(unit);
         let phase = state.phase;
+        // A reload that began before the signal says nothing of what the
+        // signal asks for.
+        let is_answer = message.monotonic.is_some_and(|at| at >= state.reload_asked);
         if message.ready {
             state.ready = true;
             state.said = Said::Ready;
@@ -1666,7 +1673,7 @@ impl<F: Files> Manager<F> {
                     return;
                 }
                 // It says at once that the reload began and ended.
-                Phase::ReloadSignal if message.reloading => {
+                Phase::ReloadSignal if message.reloading && is_answer => {
                     self.enter_running(unit, Outcome::Success);
                     return;
                 }
@@ -1678,7 +1685,7 @@ impl<F: Files> Manager<F> {
         if message.reloading {
             let timeout = self.service(unit).start_timeout();
             match phase {
-                Phase::ReloadSignal => self.await_ready(unit),
+                Phase::ReloadSignal if is_answer => self.await_ready(unit),
                 // A reload of its own accord.
                 Phase::Running => {
                     if !message.ready {
