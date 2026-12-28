@@ -182,6 +182,12 @@ impl ReceiveQueue {
         !self.ahead.is_empty()
     }
 
+    /// The end of all that waits past a gap.
+    pub fn ahead_end(&self) -> Option<Seq> {
+        let (start, piece) = self.ahead.back()?;
+        Some(*start + piece.len())
+    }
+
     /// The first part of `start..end` that waits past a gap already.
     pub fn held_part(&self, start: Seq, end: Seq) -> Option<(Seq, Seq)> {
         let first = self

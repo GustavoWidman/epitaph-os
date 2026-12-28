@@ -1328,6 +1328,19 @@ impl Connection {
         }
     }
 
+    /// Whether a reset at `seq` is one of the peer, which knows where it is: at
+    /// the next byte, or behind the last that came past a gap. Some systems do
+    /// not count their FIN. `tcp_validate_incoming` of Linux.
+    fn is_reset_at(&self, seq: Seq) -> bool {
+        let is_closed = matches!(
+            self.state,
+            State::CloseWait | State::LastAck | State::Closing
+        );
+        seq == self.rcv_nxt
+            || is_closed && seq + 1 == self.rcv_nxt
+            || self.sack && self.receive.ahead_end() == Some(seq)
+    }
+
     /// Answers `segment`, which is not as it should be, with what would be.
     /// One without data may be such an answer itself, and two ends that do
     /// not agree would go on for ever, so those get one only now and then.
@@ -1415,10 +1428,23 @@ impl Connection {
             }
             return Events::NONE;
         }
-        if !self.acceptable(segment) {
-            if !flags.has(Flags::RST) {
+        if flags.has(Flags::RST) {
+            if self.is_reset_at(segment.seq()) {
+                let error = match self.state {
+                    State::SynReceived | State::Closing | State::LastAck | State::TimeWait => None,
+                    State::CloseWait => Some(Error::Broken),
+                    _ => Some(Error::Reset),
+                };
+                return self.finish(error);
+            }
+            if self.acceptable(segment) {
+                // RFC 5961 section 3: a challenge acknowledgment.
                 self.object(now, segment);
             }
+            return Events::NONE;
+        }
+        if !self.acceptable(segment) {
+            self.object(now, segment);
             return Events::NONE;
         }
         self.last_heard = now;
@@ -1429,19 +1455,6 @@ impl Connection {
             if segment.seq() <= self.rcv_acked {
                 self.peer_clock.advance(value, now);
             }
-        }
-        if flags.has(Flags::RST) {
-            if segment.seq() != self.rcv_nxt {
-                // RFC 5961 section 3: a challenge acknowledgment.
-                self.object(now, segment);
-                return Events::NONE;
-            }
-            let error = match self.state {
-                State::SynReceived | State::Closing | State::LastAck | State::TimeWait => None,
-                State::CloseWait => Some(Error::Broken),
-                _ => Some(Error::Reset),
-            };
-            return self.finish(error);
         }
         if flags.has(Flags::SYN) {
             // RFC 5961 section 4.
@@ -2789,6 +2802,52 @@ mod tests {
 
     fn stamp(segment: &mut Segment, value: u32) {
         segment.header.options.timestamp.as_mut().unwrap().0 = value;
+    }
+
+    fn reset(from: &Connection, seq: Seq) -> Segment {
+        let header = tcp::Header {
+            seq: seq.0,
+            flags: Flags::RST,
+            ..tcp::Header::default()
+        };
+        segment(build(&from.route(), &header, Payload::new()))
+    }
+
+    #[test]
+    fn a_reset_may_leave_out_the_fin_before_it() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let mut wire = Vec::new();
+        let early = reset(&tx, tx.snd_max - 1);
+        rx.input(Instant(0), &early, &mut wire);
+        assert_eq!(rx.state, State::Established);
+        tx.shutdown();
+        tx.output(Instant(0), &mut wire);
+        rx.input(Instant(0), &segment(wire.pop().unwrap()), &mut wire);
+        assert_eq!(rx.state, State::CloseWait);
+        wire.clear();
+        rx.input(Instant(0), &reset(&tx, tx.snd_max - 2), &mut wire);
+        assert_eq!((rx.state, wire.len()), (State::CloseWait, 0));
+        rx.input(Instant(0), &reset(&tx, tx.snd_max - 1), &mut wire);
+        assert_eq!((rx.state, rx.error), (State::Closed, Some(Error::Broken)));
+    }
+
+    #[test]
+    fn a_reset_counts_behind_what_came_past_a_gap() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 4);
+        let mut wire = Vec::new();
+        rx.input(Instant(0), &sent[1], &mut wire);
+        rx.input(Instant(0), &sent[2], &mut wire);
+        wire.clear();
+        rx.input(Instant(0), &reset(&tx, sent[2].seq()), &mut wire);
+        let challenge = segment(wire.pop().unwrap());
+        assert_eq!(
+            (rx.state, challenge.ack()),
+            (State::Established, tx.snd_una)
+        );
+        rx.input(Instant(0), &reset(&tx, sent[3].seq()), &mut wire);
+        assert_eq!((rx.state, rx.error), (State::Closed, Some(Error::Reset)));
+        assert!(wire.is_empty());
     }
 
     #[test]
