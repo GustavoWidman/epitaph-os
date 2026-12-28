@@ -484,6 +484,9 @@ impl UdpSocket {
         let mut local = state.local.expect("bound");
         let flow = state.options.flow(ip::UDP, local, remote);
         let path = state.options.path(&self.net, flow)?;
+        if path.broadcast && !state.options.broadcast {
+            return Err(Errno::EACCES);
+        }
         let source = match local.ip() {
             ip if ip.is_unspecified() || ip.is_ipv4() != remote.is_ipv4() => Some(path.source()?),
             _ => None,

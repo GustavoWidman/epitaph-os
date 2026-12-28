@@ -1,8 +1,8 @@
 //! UDP datagrams over 127.0.0.1, then over ::1: boundaries kept for every
 //! size up to the largest, truncation reported by `MSG_TRUNC`, `MSG_PEEK`,
 //! the sender's address, `sendmmsg` and `recvmmsg`, the port-unreachable
-//! error a connected socket reports, and `EINVAL` for an iovec whose length
-//! is negative as an `ssize_t`.
+//! error a connected socket reports, `EINVAL` for an iovec whose length is
+//! negative as an `ssize_t`, and a connect to everybody.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -11,7 +11,11 @@ use std::time::Duration;
 use cases::ev::EINVAL;
 use cases::fail;
 use cases::net::*;
+use cases::raw::EACCES;
 use cases::sys::errno;
+
+/// The broadcast address of the loopback network.
+const EVERYBODY: Ipv4Addr = Ipv4Addr::new(127, 255, 255, 255);
 
 /// From 1 byte to the largest payload of a UDP datagram over IPv4.
 const SIZES: [usize; 4] = [1, 100, 1472, 65507];
@@ -112,6 +116,22 @@ fn main() {
         refused(any);
         negative_length(&b);
     }
+    everybody_as_peer();
+}
+
+/// Everybody is a peer only for a socket that may send to all.
+fn everybody_as_peer() {
+    let socket = must(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)), "bind");
+    must_fail(
+        socket.connect((EVERYBODY, 9)),
+        EACCES,
+        "a connect to everybody",
+    );
+    must(socket.set_broadcast(true), "SO_BROADCAST");
+    must(
+        socket.connect((EVERYBODY, 9)),
+        "an allowed connect to everybody",
+    );
 }
 
 fn addr_of(socket: &UdpSocket) -> SocketAddr {
