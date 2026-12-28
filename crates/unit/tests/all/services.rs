@@ -4,7 +4,7 @@
 use crate::common::world::World;
 use crate::common::Tree;
 use unit::config::{Body, JobMode};
-use unit::manager::{Event, JobResult, Notification, Request};
+use unit::manager::{Action, Event, JobResult, Notification, Request};
 use unit::name::Name;
 use unit::value::{Exit, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
 
@@ -1245,6 +1245,38 @@ fn kill_signal_and_its_siblings() {
     world.pass(10.0);
     assert!(world.signals.iter().all(|(_, signal)| *signal != SIGKILL));
     assert_eq!(world.running("a.service").len(), 1);
+}
+
+#[test]
+fn only_a_plain_stop_hangs_up() {
+    let signals = |settings: &str, request: Option<Request>| {
+        let mut world = started(&format!("ExecStart=/stubborn\nSendSIGHUP=yes\n{settings}"));
+        let event = match request {
+            Some(request) => Event::Request {
+                client: None,
+                request,
+                units: vec![Name::new("a.service")],
+                mode: JobMode::Replace,
+            },
+            None => Event::Notified {
+                unit: world.id("a.service"),
+                pid: world.main_pid("a.service"),
+                message: Notification::parse("WATCHDOG=trigger"),
+            },
+        };
+        let mut signals = Vec::new();
+        world.observe(event, |_, action| {
+            if let Action::Signal { signal, then, .. } = action {
+                signals.push((*signal, then.contains(&SIGHUP)));
+            }
+        });
+        signals[0]
+    };
+    let stop = Some(Request::Stop);
+    assert_eq!(signals("", stop), (SIGTERM, true));
+    assert_eq!(signals("KillSignal=SIGHUP", stop), (SIGHUP, false));
+    assert_eq!(signals("", Some(Request::Restart)), (SIGTERM, false));
+    assert_eq!(signals("WatchdogSec=9", None), (SIGABRT, false));
 }
 
 /// The job of a start that took too long goes on until the unit is down. As in
