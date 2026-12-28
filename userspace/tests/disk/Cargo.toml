@@ -110,6 +110,10 @@ name = "groups_stay"
 path = "src/groups_stay.rs"
 
 [[bin]]
+name = "networks_stay"
+path = "src/networks_stay.rs"
+
+[[bin]]
 name = "pids_stay"
 path = "src/pids_stay.rs"
 

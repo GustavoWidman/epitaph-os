@@ -220,10 +220,10 @@ jobs:
             scale: 4
             suffix: " (kexec)"
             filters: >-
-              boot::kexec --skip kexec::network --skip kexec::far_end
-              --skip kexec::filter --skip kexec::confined --skip kexec::namespaces
-              --skip kexec::overlays --skip kexec::pids --skip kexec::container
-              --skip kexec::units
+              boot::kexec --skip kexec::network --skip kexec::networks
+              --skip kexec::far_end --skip kexec::filter --skip kexec::confined
+              --skip kexec::namespaces --skip kexec::overlays --skip kexec::pids
+              --skip kexec::container --skip kexec::units
             key: "-kexec"
           - arch: aarch64
             root: disk
@@ -231,8 +231,9 @@ jobs:
             scale: 4
             suffix: " (kexec, network)"
             filters: >-
-              kexec::network kexec::far_end kexec::filter kexec::confined
-              kexec::namespaces kexec::overlays kexec::pids kexec::container
+              kexec::network kexec::networks kexec::far_end kexec::filter
+              kexec::confined kexec::namespaces kexec::overlays kexec::pids
+              kexec::container
             key: "-kexec-network"
           - arch: aarch64
             root: disk
