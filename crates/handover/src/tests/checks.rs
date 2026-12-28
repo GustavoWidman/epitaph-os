@@ -1840,6 +1840,26 @@ fn locks_of_two_owners_exclude_each_other() {
     }
 }
 
+/// Whether a disk has a file is known to who mounts that.
+#[test]
+fn whatever_is_named_in_memory_is_there() {
+    let watch = |at: usize| after(|record| record.watches[at].watches[0].inode = 1 << 40);
+    assert_eq!(watch(0), "fits");
+    assert_eq!(watch(1), "watches: no such inode");
+    let named = |filesystem| {
+        after(|record| {
+            let mounted = record.mounted_filesystems.iter();
+            let own = mounted.filter(|own| own.filesystem == filesystem);
+            let own: Vec<u32> = own.map(|own| own.number).collect();
+            let mut files = record.named_files.iter_mut();
+            let file = files.find(|file| own.contains(&file.mounted) && file.directory != 0);
+            file.expect("a file").inode = Some(1 << 40);
+        })
+    };
+    assert_eq!(named(1), "fits");
+    assert_eq!(named(2), "named file: no such inode");
+}
+
 #[test]
 fn an_instance_watches_a_file_once() {
     let again = |record: &mut Record| {

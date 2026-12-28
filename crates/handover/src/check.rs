@@ -265,7 +265,8 @@ impl Record {
             }
         })?;
         tmpfs::check(self)?;
-        mounts::check(self)
+        mounts::check(self)?;
+        tmpfs::check_who_is_named(self)
     }
 
     /// Whatever a program has a file for says where that is.
