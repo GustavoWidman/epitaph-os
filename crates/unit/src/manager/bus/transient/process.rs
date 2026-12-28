@@ -38,7 +38,9 @@ pub(super) fn process_setting<'a>(
             option(key, value, &["continue", "stop", "kill"])?
         }
         _ if kind == Kind::Scope => return Err(read_only(key)),
-        "RemainAfterExit" | "RootDirectoryStartOnly" if kind == Kind::Service => yes_no(value)?,
+        "RemainAfterExit" | "GuessMainPID" | "RootDirectoryStartOnly" if kind == Kind::Service => {
+            yes_no(value)?
+        }
         "RestartSteps" | "FileDescriptorStoreMax" if kind == Kind::Service => {
             return unsigned(key, value)
         }

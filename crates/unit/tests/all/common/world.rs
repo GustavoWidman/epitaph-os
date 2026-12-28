@@ -33,7 +33,7 @@ pub struct Process {
 /// - `/true` and `/false` end at once, with status 0 and 1;
 /// - `/exit N` ends at once with that status, `/sleep N` after N seconds;
 /// - `/daemon` runs until a signal ends it, `/stubborn` until `SIGKILL`;
-/// - `/fork` leaves a `/daemon` behind and ends;
+/// - `/fork` leaves a `/daemon` behind and ends, `/fork N` leaves N;
 /// - `/absent` cannot be started.
 pub struct World {
     pub tree: Tree,
@@ -437,6 +437,17 @@ impl World {
                     pid: self.pid_files.get(&path).copied(),
                 })
             }
+            Action::GuessMain { unit } => {
+                let pids: Vec<Pid> = (self.processes.iter())
+                    .filter(|it| it.unit == unit)
+                    .map(|it| it.pid)
+                    .collect();
+                let pid = match pids[..] {
+                    [pid] => Some(pid),
+                    _ => None,
+                };
+                return Some(Event::MainGuessed { unit, pid });
+            }
             Action::RemovePidFile { path } => drop(self.pid_files.remove(&path)),
             Action::Log(said) => {
                 let line = said.text.clone();
@@ -572,15 +583,19 @@ impl World {
             "/sleep" => Some((now + number as u64 * SEC, Exit::SUCCESS)),
             _ => None,
         };
-        if program == "/fork" {
-            let daemon = Process {
-                pid: self.next_pid,
-                command: "/daemon".to_string(),
-                ends: None,
-                ..process.clone()
-            };
+        let left = if program == "/fork" { number.max(1) } else { 0 };
+        let daemon = Process {
+            command: "/daemon".to_string(),
+            ends: None,
+            ..process.clone()
+        };
+        for _ in 0..left {
+            let pid = self.next_pid;
             self.next_pid += 1;
-            self.processes.push(daemon);
+            self.processes.push(Process {
+                pid,
+                ..daemon.clone()
+            });
         }
     }
 

@@ -63,7 +63,9 @@ impl Init {
     pub(super) fn inform(&mut self, event: Event) -> Vec<Action> {
         let named = match &event {
             Event::Notified { unit, message, .. } => message.main_pid.map(|pid| (*unit, pid)),
-            Event::PidFile { unit, pid } => pid.map(|pid| (*unit, pid)),
+            Event::PidFile { unit, pid } | Event::MainGuessed { unit, pid } => {
+                pid.map(|pid| (*unit, pid))
+            }
             Event::BusNamePid { unit, pid } => Some((*unit, *pid)),
             _ => None,
         };
@@ -74,6 +76,16 @@ impl Init {
             }
         }
         actions
+    }
+
+    /// The process of the unit that is a child of PID 1, as a daemon is whose
+    /// parent has ended. Nobody can tell which it is if there are several.
+    pub(super) fn only_child(&self, unit: UnitId) -> Option<Pid> {
+        let name = self.manager.known_name(unit)?;
+        let is_child = |pid: &Pid| sys::pidfd_open(*pid).is_ok_and(|it| sys::is_child(&it));
+        let mut children = self.cgroups.own_processes(name).into_iter();
+        let child = children.find(is_child)?;
+        (!children.any(|pid| is_child(&pid))).then_some(child)
     }
 
     fn follow(&mut self, unit: UnitId, pid: Pid) {

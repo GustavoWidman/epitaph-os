@@ -341,6 +341,12 @@ impl Cgroups {
         text.is_some_and(|text| text.lines().any(|line| line == "populated 0"))
     }
 
+    /// Without those in groups that the unit has made.
+    pub fn own_processes(&self, unit: &Name) -> Vec<Pid> {
+        let group = self.units.get(unit);
+        group.map_or(Vec::new(), |group| listed(&group.path))
+    }
+
     pub fn processes(&self, unit: &Name) -> Vec<Pid> {
         let mut pids = Vec::new();
         if let Some(group) = self.units.get(unit) {
@@ -541,9 +547,13 @@ fn directories(path: &str) -> impl Iterator<Item = String> {
         .map(|entry| entry.path().to_string_lossy().into_owned())
 }
 
-fn collect(path: &str, pids: &mut Vec<Pid>) {
+fn listed(path: &str) -> Vec<Pid> {
     let text = fs::read_to_string(format!("{path}/cgroup.procs")).unwrap_or_default();
-    pids.extend(text.lines().filter_map(|line| line.parse::<Pid>().ok()));
+    text.lines().filter_map(|line| line.parse().ok()).collect()
+}
+
+fn collect(path: &str, pids: &mut Vec<Pid>) {
+    pids.extend(listed(path));
     for below in directories(path) {
         collect(&below, pids);
     }

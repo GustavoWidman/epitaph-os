@@ -286,6 +286,42 @@ fn forking_without_a_pid_file_lives_as_long_as_its_processes() {
 }
 
 #[test]
+fn the_only_process_that_a_forking_service_leaves_is_the_main_one() {
+    let forking = "Type=forking\nExecStart=/fork\nRestart=on-failure\nRestartSec=1";
+    let mut world = started(forking);
+    let daemon = world.running("a.service")[0].pid;
+    assert_eq!(world.main_pid("a.service"), daemon);
+    world.exit("a.service", Exit::Status(3));
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    assert_eq!(world.result("a.service"), "exit-code");
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_ne!(world.main_pid("a.service"), daemon);
+
+    let mut world = started(&format!("{forking}\nGuessMainPID=no"));
+    assert_eq!(world.property("a.service", "MainPID"), "0");
+    assert_eq!(world.state("a.service"), "active (running)");
+    let daemon = world.running("a.service")[0].pid;
+    world.exit_pid(daemon, Exit::Status(3));
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn nobody_guesses_which_of_several_processes_is_the_main_one() {
+    let mut world = started("Type=forking\nExecStart=/fork 2\nExecReload=/true");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.property("a.service", "MainPID"), "0");
+    let [first, second] = world.running("a.service")[..] else {
+        panic!("{:?}", world.started)
+    };
+    let (first, second) = (first.pid, second.pid);
+    world.exit_pid(first, Exit::SUCCESS);
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.main_pid("a.service"), second);
+}
+
+#[test]
 fn forking_fails_with_its_first_process() {
     let world = started("Type=forking\nExecStart=/false");
     assert_eq!(world.last_result(), Some(JobResult::Failed));
@@ -390,7 +426,7 @@ fn a_bus_name_does_not_replace_notify_readiness_or_a_known_main_pid() {
 
 #[test]
 fn a_bus_owner_supplies_a_missing_main_pid() {
-    let mut world = started("Type=forking\nBusName=org.example.Daemon\nExecStart=/fork");
+    let mut world = started("Type=forking\nBusName=org.example.Daemon\nExecStart=/fork 2");
     let daemon = world.running("a.service")[0].pid;
     assert_eq!(world.property("a.service", "MainPID"), "0");
     world.bus_owner(BUS_NAME, Some(daemon), true);

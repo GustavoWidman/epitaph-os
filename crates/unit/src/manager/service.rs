@@ -1449,7 +1449,7 @@ impl<F: Files> Manager<F> {
             }
             Phase::Start if good => self.daemon_forked(unit),
             Phase::Start => self.enter_signal(unit, Phase::StopSigterm, outcome),
-            Phase::StartPost | Phase::Reload if good && self.read_pid_file(unit) => {}
+            Phase::StartPost | Phase::Reload if good && self.seek_main(unit) => {}
             Phase::StartPost if good => self.enter_running(unit, Outcome::Success),
             Phase::StartPost => self.enter_signal(unit, Phase::StopSigterm, outcome),
             Phase::Reload if good => self.reload_commanded(unit),
@@ -1475,8 +1475,43 @@ impl<F: Files> Manager<F> {
     /// The first process of a `forking` service ended, which says the daemon
     /// it left behind is up.
     fn daemon_forked(&mut self, unit: UnitId) {
-        if !self.read_pid_file(unit) {
+        if !self.seek_main(unit) {
             self.start_commands(unit, Phase::StartPost);
+        }
+    }
+
+    /// Asks for the main process that a command left. Returns whether there
+    /// will be an answer.
+    fn seek_main(&mut self, unit: UnitId) -> bool {
+        self.read_pid_file(unit) || self.guess_main(unit)
+    }
+
+    fn guess_main(&mut self, unit: UnitId) -> bool {
+        let state = self.service_state(unit);
+        let known = state.main.is_some() || state.main_exit.is_some();
+        let guesses = !known && self.service(unit).guess_main_pid;
+        if guesses {
+            self.actions.push(Action::GuessMain { unit });
+        }
+        guesses
+    }
+
+    pub(super) fn service_main_guessed(&mut self, unit: UnitId, pid: Option<Pid>) {
+        let State::Service(state) = &self.units[unit].state else {
+            return;
+        };
+        let phase = state.phase;
+        let waits = matches!(phase, Phase::Start | Phase::StartPost | Phase::Reload);
+        if state.control.is_some() || state.main.is_some() || !waits {
+            return;
+        }
+        if let Some(pid) = pid {
+            self.lead(unit, pid);
+        }
+        match phase {
+            Phase::Start => self.start_commands(unit, Phase::StartPost),
+            Phase::StartPost => self.enter_running(unit, Outcome::Success),
+            _ => self.reload_commanded(unit),
         }
     }
 
@@ -1520,6 +1555,7 @@ impl<F: Files> Manager<F> {
                 self.start_commands(unit, Phase::StartPost);
             }
             Phase::Start | Phase::StartPost if !known => self.await_pid_file(unit),
+            Phase::Reload if self.guess_main(unit) => {}
             Phase::Reload => self.reload_commanded(unit),
             _ => self.enter_running(unit, Outcome::Success),
         }
