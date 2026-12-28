@@ -314,5 +314,12 @@ fn makefs_uses_the_escaped_device_as_the_helper_instance() {
     let swap = tree.load(r"dev-disk-by\x2dlabel-fast.swap");
     let helper = Name::new(r"systemd-mkswap@dev-disk-by\x2dlabel-fast.service");
     assert_eq!(swap.deps(Dep::Requires), std::slice::from_ref(&helper));
-    assert_eq!(swap.deps(Dep::After), &[helper]);
+    assert_eq!(swap.deps(Dep::After), std::slice::from_ref(&helper));
+    let maker = tree.load(helper.as_str());
+    let Body::Service(service) = &maker.body else {
+        panic!("{maker:?}");
+    };
+    let command = &service.start[0].arguments[1..];
+    assert_eq!(command, ["swap", "/dev/disk/by-label/fast"]);
+    assert!(maker.deps(Dep::Before).contains(&swap.name));
 }
