@@ -12,7 +12,7 @@ use unit::config::{Body, Condition, Dep, Load, NoticeKind, Tested, Unit};
 use unit::defaults::Barriers;
 use unit::generate::{self, Generated};
 use unit::load::{search_path, Files, Loader, SEARCH_PATH};
-use unit::name::Name;
+use unit::name::{Kind, Name};
 use unit::value::{INFINITY, MINUTE, SEC};
 
 const SYSTEM: &str = "/etc/systemd/system";
@@ -1045,6 +1045,31 @@ fn a_mount_waits_for_no_device_that_is_none() {
     assert!(devices("/dev/shm/c /c rbind\n", "c.mount").is_empty());
     assert!(devices("/dev/root /d ext4\n", "d.mount").is_empty());
     assert!(devices("/dev/a / ext4\n", "-.mount").is_empty());
+}
+
+#[test]
+fn a_mount_that_the_system_needs_stays_until_the_end() {
+    let goes = |place: &str, options: &str| {
+        let text = format!("tmpfs {place} tmpfs {options}\n");
+        let (generated, problems) = generate::fstab(&text, &|_| false, &|_| None);
+        assert!(problems.is_empty(), "{problems:?}");
+        let tree = Tree::default();
+        for it in &generated {
+            if let Generated::File { path, text } = it {
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
+            }
+        }
+        let name = Name::from_path(place, Kind::Mount).expect("a path");
+        let mut unit = tree.load(name.as_str());
+        unit.add_defaults(Barriers::Systemd, &|_| false);
+        names(&unit, Dep::Conflicts) == ["umount.target"]
+    };
+    assert!(goes("/persist", "mode=755"));
+    assert!(!goes("/persist", "x-initrd.mount,mode=755"));
+    assert!(goes("/etc/nixos", "mode=755"));
+    for place in ["/", "/usr", "/etc", "/dev/shm", "/proc/x", "/run/nextroot"] {
+        assert!(!goes(place, "mode=755"), "{place}");
+    }
 }
 
 #[test]
