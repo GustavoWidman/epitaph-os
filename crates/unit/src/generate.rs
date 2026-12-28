@@ -272,10 +272,17 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
     let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n");
     let (mut timeout, mut idle_timeout) = (None, None);
     let (mut automatic, mut required) = (true, true);
+    // What starts it in place of the target of its kind.
+    let mut starters: Vec<(&str, &str)> = Vec::new();
+    // The system does not run without these.
+    let mandatory = !swap && matches!(place, "/" | "/usr");
     let network = is_network(kind, options);
     for option in options.split(',') {
         let (key, value) = option.split_once('=').unwrap_or((option, ""));
         let dependency = match key {
+            "noauto" | "nofail" | "x-systemd.wanted-by" | "x-systemd.required-by" if mandatory => {
+                continue;
+            }
             "noauto" => {
                 automatic = false;
                 continue;
@@ -329,8 +336,20 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
             "x-systemd.wants" => "Wants",
             "x-systemd.after" => "After",
             "x-systemd.before" => "Before",
-            "x-systemd.requires-mounts-for" => {
-                unit.push_str(&format!("RequiresMountsFor={value}\n"));
+            "x-systemd.requires-mounts-for" | "x-systemd.wants-mounts-for" => {
+                let setting = match key {
+                    "x-systemd.requires-mounts-for" => "RequiresMountsFor",
+                    _ => "WantsMountsFor",
+                };
+                unit.push_str(&format!("{setting}={}\n", value.replace('%', "%%")));
+                continue;
+            }
+            "x-systemd.wanted-by" | "x-systemd.required-by" if !swap => {
+                match Name::parse(value) {
+                    Some(_) if key == "x-systemd.wanted-by" => starters.push(("wants", value)),
+                    Some(_) => starters.push(("requires", value)),
+                    None => problems.push(format!("{option} of {place} names no unit")),
+                }
                 continue;
             }
             // `x-` options are for programs; mount(2) never sees them.
@@ -370,8 +389,12 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
     if swap {
         unit.push_str(&format!("\n[Swap]\nWhat={}\n", place.replace('%', "%%")));
     } else {
-        // Nothing waits for a mount that may fail.
-        if required && place != "/" {
+        if !starters.is_empty() {
+            unit.push_str(
+                "DefaultDependencies=no\nConflicts=umount.target\nBefore=umount.target\n",
+            );
+        } else if required && place != "/" {
+            // Nothing waits for a mount that may fail.
             unit.push_str(&format!("Before={target}\n"));
         }
         unit.push_str(check.unwrap_or_default());
@@ -400,10 +423,12 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
             _ => (format!("systemd-growfs@{}.service", name.stem()), GROWS),
         };
         // What needs the filesystems needs their room as well.
-        generated.push(Generated::File {
-            path: format!("{target}.d/50-order-{helper}.conf"),
-            text: format!("[Unit]\nAfter={helper}\n"),
-        });
+        if starters.is_empty() {
+            generated.push(Generated::File {
+                path: format!("{target}.d/50-order-{helper}.conf"),
+                text: format!("[Unit]\nAfter={helper}\n"),
+            });
+        }
         generated.push(Generated::Link {
             path: format!("{name}.wants/{helper}"),
             target: format!("/etc/systemd/system/{file}"),
@@ -424,13 +449,13 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
     } else {
         name.clone()
     };
-    if automatic || automount {
-        let relation = if required { "requires" } else { "wants" };
-        generated.push(Generated::Link {
-            path: format!("{target}.{relation}/{first}"),
-            target: format!("../{first}"),
-        });
+    if starters.is_empty() && (automatic || automount) {
+        starters.push((if required { "requires" } else { "wants" }, target));
     }
+    generated.extend(starters.iter().map(|(relation, starter)| Generated::Link {
+        path: format!("{starter}.{relation}/{first}"),
+        target: format!("../{first}"),
+    }));
     generated
 }
 
