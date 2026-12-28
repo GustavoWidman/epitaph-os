@@ -705,14 +705,15 @@ fn a_path_starts_its_unit() {
     let mut world = World::new(&units);
     world.start("a.path");
     assert_eq!(world.state("a.path"), "active (waiting)");
-    let event = |world: &World, name: &str, holds| Event::PathChanged {
+    let there = || Some("/run/x".to_string());
+    let event = |world: &World, name: &str, holds, changed| Event::PathChanged {
         unit: world.id(name),
         holds,
-        changed: true,
+        changed,
     };
-    world.event(event(&world, "a.path", false));
+    world.event(event(&world, "a.path", None, None));
     assert!(world.started.is_empty());
-    world.event(event(&world, "a.path", true));
+    world.event(event(&world, "a.path", there(), None));
     assert_eq!(world.state("a.service"), "active (running)");
     assert_eq!(world.state("a.path"), "active (running)");
     // As long as the path is there, its unit is started again.
@@ -723,17 +724,68 @@ fn a_path_starts_its_unit() {
     let mut world = World::new(&units);
     world.start("b.path");
     assert!(world.is_watched("b.path"));
-    world.event(event(&world, "b.path", false));
+    world.event(event(&world, "b.path", None, there()));
     assert_eq!(world.state("b.service"), "active (running)");
     // Nobody watches while the unit runs, which may change the path itself.
     assert!(!world.is_watched("b.path"));
-    world.event(event(&world, "b.path", false));
+    world.event(event(&world, "b.path", None, there()));
     world.exit("b.service", Exit::SUCCESS);
     assert_eq!(world.state("b.path"), "active (waiting)");
     assert!(world.is_watched("b.path"));
     assert_eq!(world.started.len(), 1);
-    world.event(event(&world, "b.path", false));
+    world.event(event(&world, "b.path", None, there()));
     assert_eq!(world.started.len(), 2);
+}
+
+/// The process that runs `command`, and what it is told of its trigger.
+#[track_caller]
+fn told(world: &World, command: &str) -> Vec<(String, String)> {
+    let mut runs = world.processes.iter().rev();
+    let run = runs.find(|it| it.command == command).expect("it runs");
+    let trigger = |(name, _): &&(String, String)| name.starts_with("TRIGGER_");
+    run.environment.iter().filter(trigger).cloned().collect()
+}
+
+#[test]
+fn a_service_is_told_which_path_or_timer_started_it() {
+    let service = format!("{DAEMON}ExecStartPre=/sleep 1\nRestart=on-failure\nRestartSec=1\n");
+    let mut world = triggered(&service, &[]);
+    let path = [("TRIGGER_UNIT", "a.path"), ("TRIGGER_PATH", "/x")];
+    let path = path.map(|(name, value)| (name.to_string(), value.to_string()));
+    world.event(Event::PathChanged {
+        unit: world.id("a.path"),
+        holds: None,
+        changed: Some("/x".to_string()),
+    });
+    assert_eq!(told(&world, "/sleep 1"), path);
+    world.pass(1.0);
+    assert_eq!(told(&world, "/daemon"), path);
+    // It is restarted for the same reason.
+    world.exit("a.service", Exit::Status(1));
+    world.pass(2.0);
+    assert_eq!(told(&world, "/daemon"), path);
+    world.exit("a.service", Exit::SUCCESS);
+
+    world.start("a.service");
+    world.pass(1.0);
+    assert_eq!(told(&world, "/daemon"), []);
+    world.exit("a.service", Exit::SUCCESS);
+
+    let begun = world.clock.monotonic;
+    while world.state("a.service") != "active (running)" {
+        world.pass(1.0);
+    }
+    let told = told(&world, "/daemon");
+    let names: Vec<&str> = told.iter().map(|(name, _)| &**name).collect();
+    let expected = [
+        "TRIGGER_UNIT",
+        "TRIGGER_TIMER_REALTIME_USEC",
+        "TRIGGER_TIMER_MONOTONIC_USEC",
+    ];
+    assert_eq!(names, expected);
+    assert_eq!(told[0].1, "a.timer");
+    let at: u64 = told[2].1.parse().expect("a time");
+    assert!((begun..=world.clock.monotonic).contains(&at));
 }
 
 #[test]
@@ -763,8 +815,8 @@ fn a_path_watches_nothing_while_its_unit_runs() {
     let unit = world.id("a.path");
     world.event(Event::PathChanged {
         unit,
-        holds: false,
-        changed: true,
+        holds: None,
+        changed: Some("/run/x".to_string()),
     });
     world.pass(6.0);
     assert_eq!(world.state("a.service"), "active (running)");
@@ -797,8 +849,8 @@ fn a_timer_or_path_that_waits_to_be_stopped_starts_nothing() {
     assert_eq!(world.state("a.service"), "deactivating (stop)");
     world.event(Event::PathChanged {
         unit: world.id("a.path"),
-        holds: false,
-        changed: true,
+        holds: None,
+        changed: Some("/run/x".to_string()),
     });
     world.pass(9.0);
     for name in ["a.service", "a.timer", "a.path"] {
@@ -1040,7 +1092,7 @@ fn triggered(service: &str, others: &[(&str, &str)]) -> World {
 fn they_wait_again(mut world: World, end: impl Fn(&mut World), mend: impl Fn(&mut World)) {
     let path = world.id("a.path");
     let touch = |world: &mut World| {
-        let (holds, changed) = (false, true);
+        let (holds, changed) = (None, Some("/x".to_string()));
         world.event(Event::PathChanged {
             unit: path,
             holds,

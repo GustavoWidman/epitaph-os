@@ -722,10 +722,10 @@ pub enum Event {
     },
     PathChanged {
         unit: UnitId,
-        /// Whether a path is there, or not empty, as the unit asks.
-        holds: bool,
-        /// Whether a path changed, rather than the watch having begun.
-        changed: bool,
+        /// The first path that is there, or not empty, as the unit asks.
+        holds: Option<String>,
+        /// The first path that changed of those watched for changes.
+        changed: Option<String>,
     },
     Unwatched {
         unit: UnitId,
@@ -1433,10 +1433,12 @@ impl<F: Files> Manager<F> {
                 holds,
                 changed,
             } => match self.units[unit].state {
-                State::Device { watching: true, .. } if holds => self.device_appeared(unit),
+                State::Device { watching: true, .. } if holds.is_some() => {
+                    self.device_appeared(unit)
+                }
                 // A job may have ended or udev taken over since the event was queued.
                 State::Device { .. } => {}
-                _ => self.path_changed(unit, holds, changed),
+                _ => self.path_changed(unit, changed.or(holds)),
             },
             Event::Unwatched { unit, problem } => match self.units[unit].state {
                 State::Device { .. } => {

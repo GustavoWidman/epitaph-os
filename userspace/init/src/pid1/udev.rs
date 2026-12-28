@@ -76,8 +76,7 @@ impl Database {
                     }
                 }
             })
-            .then(|| self.read(keys))
-            .flatten()
+            .and_then(|_| self.read(keys))
     }
 
     /// Reads these records, or all. Gives no event if the devices are the same

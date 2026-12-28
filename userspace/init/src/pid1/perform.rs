@@ -274,7 +274,7 @@ impl Init {
                 return Some(Event::PathChanged {
                     unit,
                     holds,
-                    changed: false,
+                    changed: None,
                 });
             }
             Action::UnwatchPaths { unit } => {

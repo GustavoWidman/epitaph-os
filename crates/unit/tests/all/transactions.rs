@@ -1057,8 +1057,8 @@ fn udev_takes_over_an_outstanding_node_watch() {
     assert!(world.device_watches.is_empty());
     world.event(Event::PathChanged {
         unit,
-        holds: true,
-        changed: false,
+        holds: Some("/x".to_string()),
+        changed: None,
     });
     assert_eq!(world.state("dev-late.device"), "inactive (dead)");
     world.event(report(true));
@@ -1102,8 +1102,8 @@ fn canceling_a_device_job_discards_queued_path_events() {
     assert!(world.device_watches.is_empty());
     world.event(Event::PathChanged {
         unit,
-        holds: true,
-        changed: false,
+        holds: Some("/x".to_string()),
+        changed: None,
     });
     assert_eq!(world.state("dev-late.device"), "inactive (dead)");
 }

@@ -50,7 +50,7 @@ UNIT
 cat > /run/systemd/system/self.service <<'UNIT'
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'echo run >> /run/self; echo run >> /run/runs'
+ExecStart=/bin/sh -c 'echo run >> /run/self; echo run $TRIGGER_UNIT $TRIGGER_PATH >> /run/runs'
 UNIT
 systemctl daemon-reload
 systemctl start self.path || fail "self.path did not start"
@@ -66,3 +66,5 @@ property self.path ActiveState active
 echo change > /run/self
 until_ has_run 2
 systemctl stop self.path
+# It is told what it runs for.
+same "what started self.service" "$(sort -u /run/runs)" "run self.path /run/self"

@@ -382,20 +382,20 @@ impl World {
                 if self.manager.name_of(unit).kind() == unit::name::Kind::Device =>
             {
                 let path = paths[0].1.clone();
-                let holds = self.devices.contains(&path);
+                let holds = self.devices.contains(&path).then(|| path.clone());
                 self.device_watches.insert(unit, path);
                 return Some(Event::PathChanged {
                     unit,
                     holds,
-                    changed: false,
+                    changed: None,
                 });
             }
-            Action::WatchPaths { unit, .. } => {
+            Action::WatchPaths { unit, paths } => {
                 self.path_watches.insert(unit);
                 return Some(Event::PathChanged {
                     unit,
-                    holds: self.path_holds,
-                    changed: false,
+                    holds: self.path_holds.then(|| paths[0].1.clone()),
+                    changed: None,
                 });
             }
             Action::FindDevice { unit, path } => {
@@ -666,8 +666,8 @@ impl World {
             if self.devices.contains(&path) {
                 self.event(Event::PathChanged {
                     unit,
-                    holds: true,
-                    changed: false,
+                    holds: Some(path),
+                    changed: None,
                 });
             }
         }
