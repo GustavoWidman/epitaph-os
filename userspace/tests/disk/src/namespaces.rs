@@ -1,14 +1,18 @@
-//! Has programs go on in namespaces of their own under one kernel after another:
-//! as somebody else in a user namespace, in one within another, under names of
-//! the machine that nobody else sees, and among mounts of their own. Each looks
-//! itself whether it may do what it could before and nothing else. The first
-//! process looks whether the kernel says the same of all of them, and starts the
-//! next one.
+//! Has programs go on in namespaces of their own under one kernel after
+//! another: as somebody else in a user namespace, in one within another, under
+//! names of the machine that nobody else sees, among mounts and in networks of
+//! their own. Each looks itself whether it may do what it could before and
+//! nothing else. The first process looks whether the kernel says the same of
+//! all of them, and starts the next one.
 
 use std::ffi::{CStr, OsString};
 use std::fs::{self, File};
+use std::io;
+use std::iter;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{chown, FileExt, MetadataExt};
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -16,8 +20,8 @@ use std::thread;
 use cases::identity::{expect, isolated, must, PR_GET_DUMPABLE, PR_SET_DUMPABLE};
 use cases::keys::{add, ctl, data, join, one, two, GET_KEYRING_ID, LINK, SESSION, SETPERM, USER};
 use cases::namespaces::{
-    get, listns, mount_at, mounts_of, namespace, pivot_root, put, turns, unshare, CLONE_NEWNS,
-    CLONE_NEWUSER, CLONE_NEWUTS, MS_PRIVATE, MS_REC,
+    get, listns, mount_at, mounts_of, namespace, pivot_root, put, turns, unshare, CLONE_NEWNET,
+    CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, MS_PRIVATE, MS_REC,
 };
 use cases::net::SOCK_STREAM;
 use cases::pty;
@@ -46,6 +50,8 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 const SHARED_PLACE: &str = "/shared";
 /// How an id without a name shows.
 const NOBODY: u32 = 65534;
+/// The abstract name of a socket in each network.
+const NAME_OF_ALL: &str = "in each network";
 /// For `setresuid`: the id that there is.
 const KEEP: u64 = u32::MAX as u64;
 
@@ -126,6 +132,7 @@ fn children() -> Vec<Child> {
         Child::new("whose threads see different mounts", parted),
         Child::new("that keeps what nobody is in", keeps),
         Child::new("with mounts that show namespaces", shows),
+        Child::new("with networks of its own", networks),
     ]
 }
 
@@ -798,6 +805,82 @@ fn shows() -> impl FnMut() {
         visit([&files[0], &files[1], &files[2]], WITHIN, round);
         round += 1;
     }
+}
+
+/// Is in a network namespace of its own, and has another that nobody is in: a
+/// descriptor, a mount and a socket keep that. In both and in that of the
+/// machine a socket has the same abstract name, by which each is found where it
+/// was made. Two mounts of sysfs show the interfaces of its own.
+fn networks() -> impl FnMut() {
+    const SHOWN: &str = "/tmp/network";
+    const DEVICES: [&str; 2] = ["/tmp/devices", "/tmp/devices-again"];
+    let machine = File::open("/proc/self/ns/net").map(OwnedFd::from);
+    let machine = must(machine, "that of the machine");
+    must(unshare(CLONE_NEWNS), "mounts of its own");
+    mount("none", "/", "", MS_PRIVATE | MS_REC, "");
+    let made = || {
+        must(unshare(CLONE_NEWNET), "a network");
+        let own = File::open("/proc/self/ns/net").map(OwnedFd::from);
+        (must(own, "its file"), must(bind(), "its socket"))
+    };
+    let of_machine = must(bind(), "a socket of the machine");
+    let (kept, of_kept) = made();
+    must(File::create(SHOWN), SHOWN);
+    mount("/proc/self/ns/net", SHOWN, "", BIND, "");
+    let (own, of_own) = made();
+    for place in DEVICES {
+        make(place);
+        mount("devices", place, "sysfs", 0, "");
+    }
+    let all = [(machine, of_machine), (kept, of_kept), (own, of_own)];
+    for (_, socket) in &all {
+        must(socket.set_nonblocking(true), "a socket that never waits");
+    }
+    let describe = move || {
+        let link = namespace("self", "net");
+        let shown = must(fs::metadata(SHOWN), SHOWN);
+        let devices = DEVICES.map(|place| {
+            let at = format!("{place}/class/net");
+            (must(fs::metadata(place), place).dev(), stay::names(&at))
+        });
+        (link, shown.ino(), devices)
+    };
+    let mut first = None;
+    move || {
+        let seen = describe();
+        expect(
+            &seen,
+            first.get_or_insert_with(|| seen.clone()),
+            "its networks",
+        );
+        for (place, (file, _)) in all.iter().enumerate() {
+            // By the file in one's hand, and by the one that a mount shows.
+            let shown = (place == 1).then(|| OwnedFd::from(must(File::open(SHOWN), SHOWN)));
+            for file in iter::once(file).chain(&shown) {
+                isolated(|| {
+                    let enter = [file.as_raw_fd() as u64, CLONE_NEWNET];
+                    must(call(Sys::setns, enter), "setns");
+                    let why = bind().map(drop).map_err(|err| err.raw_os_error());
+                    expect(why, Err(Some(EADDRINUSE)), "a name that is taken");
+                    let name = SocketAddr::from_abstract_name(NAME_OF_ALL);
+                    let socket = must(UnixDatagram::unbound(), "a socket");
+                    let sent = socket.send_to_addr(&[place as u8], &must(name, "a name"));
+                    must(sent, "a datagram");
+                });
+                for (at, (_, socket)) in all.iter().enumerate() {
+                    let mut heard = [9];
+                    let got = socket.recv(&mut heard).is_ok().then_some(heard[0]);
+                    let wanted = (at == place).then_some(place as u8);
+                    expect(got, wanted, "who hears of it");
+                }
+            }
+        }
+    }
+}
+
+/// A socket with the name that one has in each network.
+fn bind() -> io::Result<UnixDatagram> {
+    UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(NAME_OF_ALL)?)
 }
 
 /// What the kernel says of the namespace that `file` keeps, and of the file.
