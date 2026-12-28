@@ -59,6 +59,7 @@ fn swap_target_pulls_in_the_automatic_entries() {
          /var/file none swap nofail,discard,x-systemd.requires=make.service\n\
          /spare none swap noauto,discard=once\n",
         &|_| true,
+        &|_| None,
     );
     assert!(problems.is_empty(), "{problems:?}");
     let tree = Tree::units(&[("swap.target", "[Unit]\nDefaultDependencies=no")]);
@@ -303,7 +304,9 @@ fn a_mapped_disk_needs_no_udev() {
 
 #[test]
 fn makefs_uses_the_escaped_device_as_the_helper_instance() {
-    let (files, problems) = fstab("LABEL=fast none swap x-systemd.makefs", &|_| true);
+    let (files, problems) = fstab("LABEL=fast none swap x-systemd.makefs", &|_| true, &|_| {
+        None
+    });
     assert!(problems.is_empty());
     let tree = Tree::default();
     for file in files {

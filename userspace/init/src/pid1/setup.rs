@@ -485,7 +485,11 @@ pub fn generate(writer: bool, environment: &Environment, directories: &Directori
         path.split(':')
             .any(|directory| Path::new(directory).join(name).is_file())
     };
-    let (mut units, problems) = generate::fstab(&fstab, &has_program);
+    let link = |path: &str| {
+        let target = fs::read_link(path).ok()?;
+        Some(target.to_string_lossy().into_owned())
+    };
+    let (mut units, problems) = generate::fstab(&fstab, &has_program, &link);
     let absent = units.iter().filter_map(|unit| {
         let Generated::Link { path, target } = unit else {
             return None;

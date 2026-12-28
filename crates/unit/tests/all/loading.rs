@@ -736,7 +736,7 @@ fn fstab_becomes_mounts() {
                 tmpfs /srv/my\\040files tmpfs nofail,x-systemd.device-timeout=5,size=1m\n\
                 /dev/vdb1 /data ext4 noauto,x-systemd.requires=a.service\n\
                 host:/x /net nfs defaults\n/swapfile none swap sw\nbroken\n";
-    let (generated, problems) = generate::fstab(text, &|_| true);
+    let (generated, problems) = generate::fstab(text, &|_| true, &|_| None);
     let find = |wanted: &str| {
         generated.iter().find_map(|it| match it {
             Generated::File { path, text } if path == wanted => Some(text.as_str()),
@@ -787,7 +787,7 @@ fn fstab_sets_the_timeouts_of_a_mount() {
     let text = "/dev/vdb1 /data ext4 x-systemd.device-timeout=5s,x-systemd.mount-timeout=2min\n\
                 tmpfs /memory tmpfs x-systemd.device-timeout=5s,x-systemd.mount-timeout=infinity\n\
                 /dev/vdb2 /plain ext4 defaults\n";
-    let (generated, problems) = generate::fstab(text, &|_| false);
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
     let vain = "x-systemd.device-timeout=5s of /memory has no effect";
     assert_eq!(problems, [vain]);
     let tree = Tree::default();
@@ -817,7 +817,7 @@ fn fstab_sets_the_timeouts_of_a_mount() {
 #[test]
 fn a_mount_finds_its_device_by_a_tag() {
     let text = "LABEL=a\\040b/c /data ext4\nPARTLABEL=\"Größe\" /size ext4\n";
-    let (generated, problems) = generate::fstab(text, &|_| true);
+    let (generated, problems) = generate::fstab(text, &|_| true, &|_| None);
     assert!(problems.is_empty(), "{problems:?}");
     let tree = Tree::units(&[("own.mount", "[Mount]\nWhat=UUID=0a-1\nWhere=/own")]);
     for it in &generated {
@@ -844,7 +844,7 @@ fn fstab_has_filesystems_made() {
                 /dev/vda1 / ext4 x-systemd.makefs\n\
                 /srv/image /image ext4 x-systemd.makefs\n\
                 /dev/vdb1 /any auto x-systemd.makefs\n";
-    let (generated, problems) = generate::fstab(text, &|_| true);
+    let (generated, problems) = generate::fstab(text, &|_| true, &|_| None);
     assert_eq!(
         problems,
         [
@@ -896,7 +896,7 @@ fn an_entry_of_fstab_says_what_starts_it() {
                 x-systemd.required-by=copy.service,x-systemd.wants-mounts-for=/srv,x-systemd.growfs\n\
                 /dev/vdb2 /usr ext4 noauto,nofail,x-systemd.wanted-by=backup.service\n\
                 /dev/vdb3 /typo ext4 noauto,x-systemd.wanted-by=backup\n";
-    let (generated, problems) = generate::fstab(text, &|_| false);
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
     assert_eq!(
         problems,
         ["x-systemd.wanted-by=backup of /typo names no unit"]
@@ -937,7 +937,7 @@ fn what_an_entry_of_fstab_asks_for_in_vain_is_named() {
                 /dev/vdb2 /plain ext4 x-gvfs-show,x-initrd.mount,comment=mine\n\
                 /dev/vdb3 none swap x-systemd.device-bound,x-systemd.device-timeout=5\n\
                 /srv/image /image ext4 x-systemd.device-timeout=5,x-systemd.validatefs\n";
-    let (generated, problems) = generate::fstab(text, &|_| false);
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
     assert_eq!(
         problems,
         [
@@ -965,7 +965,7 @@ fn fstab_has_filesystems_grown() {
     let text = "/dev/vda1 / ext4 x-systemd.growfs\n\
                 /dev/vdb1 /my\\040data ext4 x-systemd.growfs,noauto\n\
                 /dev/vdb2 none swap x-systemd.growfs\n";
-    let (generated, problems) = generate::fstab(text, &|_| true);
+    let (generated, problems) = generate::fstab(text, &|_| true, &|_| None);
     assert_eq!(problems, ["cannot grow /dev/vdb2: it is a swap area"]);
     let tree = Tree::default();
     for it in &generated {
@@ -1000,12 +1000,53 @@ fn fstab_has_filesystems_grown() {
 }
 
 #[test]
+fn a_mount_of_fstab_is_where_the_links_to_it_end() {
+    let link = |path: &str| {
+        let target = match path {
+            "/var/run" => "/run",
+            "/srv/www" => "../data/./sites",
+            "/data/sites" => "web",
+            "/loop" => "/loop/more",
+            _ if path.starts_with("/net/") => panic!("it is on another file system"),
+            _ => return None,
+        };
+        Some(target.to_string())
+    };
+    let text = "tmpfs /var/run/app tmpfs\n\
+                tmpfs /srv/www/a tmpfs\n\
+                tmpfs /loop/x tmpfs\n\
+                host:/x /net nfs\n\
+                host:/y /net/share/deep nfs\n\
+                tmpfs /plain tmpfs\n";
+    let (generated, problems) = generate::fstab(text, &|_| false, &link);
+    assert!(problems.is_empty(), "{problems:?}");
+    let mounts = generated.iter().filter_map(|it| match it {
+        Generated::File { path, text } => {
+            let place = text.lines().find_map(|line| line.strip_prefix("Where="));
+            Some((path.as_str(), place.expect("it has one")))
+        }
+        Generated::Link { .. } => None,
+    });
+    assert_eq!(
+        mounts.collect::<Vec<_>>(),
+        [
+            ("run-app.mount", "/run/app"),
+            ("data-web-a.mount", "/data/web/a"),
+            ("loop-x.mount", "/loop/x"),
+            ("net.mount", "/net"),
+            ("net-share-deep.mount", "/net/share/deep"),
+            ("plain.mount", "/plain"),
+        ]
+    );
+}
+
+#[test]
 fn an_automount_of_fstab_comes_before_its_mount() {
     let text = "/dev/vdb1 /back\\040up ext4 noauto,x-systemd.automount\n\
                 host:/x /net nfs x-systemd.automount,x-systemd.idle-timeout=60\n\
                 /dev/vdb2 /old ext4 comment=systemd.automount,nofail\n\
                 /dev/vdb3 /usr ext4 x-systemd.automount\n";
-    let (generated, problems) = generate::fstab(text, &|_| false);
+    let (generated, problems) = generate::fstab(text, &|_| false, &|_| None);
     assert!(problems.is_empty(), "{problems:?}");
     let tree = Tree::default();
     let mut links = Vec::new();
@@ -1060,7 +1101,7 @@ fn fstab_checks_filesystems_with_a_pass_number() {
                 tmpfs /memory tmpfs defaults 0 2\n\
                 /dev/vdb8 /bad ext4 defaults 0 two\n";
     let has = |program: &str| program != "fsck.xfs";
-    let (generated, problems) = generate::fstab(text, &has);
+    let (generated, problems) = generate::fstab(text, &has, &|_| None);
     assert_eq!(
         problems,
         ["not a pass number: /dev/vdb8 /bad ext4 defaults 0 two"]
@@ -1374,6 +1415,7 @@ fn fstab_dependencies_distinguish_devices_from_mounts() {
     let (files, problems) = generate::fstab(
         "tmpfs /data tmpfs x-systemd.requires=/dev/disk/by-label/x,x-systemd.wants=/sys/devices/a-b,x-systemd.after=/var/my-data",
         &|_| true,
+        &|_| None,
     );
     assert!(problems.is_empty());
     let tree = Tree::default();
