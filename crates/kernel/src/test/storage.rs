@@ -20,13 +20,15 @@ use core::{
 use abi::{Errno, FallocFlags};
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
 use vfs::{
-    ahead::Nearby, tmpfs::Tmpfs, Dev, FileOps, FileSystem, FileType, Host, Inode, Page, PAGE_SIZE,
+    ahead::Nearby, tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileOps, FileSystem, FileType,
+    FsContext, Host, Inode, Page, Vfs, PAGE_SIZE,
 };
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
 use super::{check, mm::in_single_frames, sched::Join, Test, TestResult};
 use crate::{
     block::{
+        self,
         cache::{page_address, store, Cache},
         loop_device::carry_out,
         pages::{Look, Lookup, Pages},
@@ -34,12 +36,13 @@ use crate::{
         SECTOR_SIZE,
     },
     cgroup::memory::{self, Choice},
-    device,
+    dev, device,
     dma::Shared,
     fs::{self, ext4 as ext4fs},
     mm::{self, frame, PhysAddr},
     pci::Function,
     percpu::{self, CpuSet},
+    process::survey,
     sched,
     sync::IrqSpinLock,
     time,
@@ -51,6 +54,7 @@ pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("unplugged_virtio", unplugged_virtio),
     ("disk_links", disk_links),
+    ("a_swap_area_is_in_the_way", a_swap_area_is_in_the_way),
     ("nodes_made_by_a_driver", nodes_made_by_a_driver),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
@@ -465,6 +469,45 @@ pub(super) fn ram_device_with(
         stats: Default::default(),
     });
     (device, ram)
+}
+
+/// The next kernel under running programs has no swap area, so one that is on
+/// keeps it from starting, also if no page is there.
+fn a_swap_area_is_in_the_way() -> TestResult {
+    const LINE: &str = "disks: spare has a swap area that is on\n";
+    let mut image = swap::Header::write(4, &[], [0xab; 16], b"swap");
+    image.resize(4 * PAGE_SIZE, 0);
+    let (mut device, _) = ram_device(image, 8);
+    let own = Arc::get_mut(&mut device).ok_or("somebody else has the device")?;
+    (own.name, own.dev) = ("spare".into(), Dev::new(259, 77));
+    let root = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
+    fs::add_block_in(&root.root(), &device);
+    let vfs = Vfs::new(root, Arc::new(dev::Devices));
+    let (context, files) = (FsContext::new(vfs.root()), FdTable::new(0));
+    let caller = Caller {
+        fs: &context,
+        files: &files,
+        cred: &Arc::new(Cred::root()),
+    };
+    let node = || vfs.lookup_plain(&caller, b"/spare");
+    let is_told = || {
+        let all = survey::report().map_err(|_| "nobody can look")?;
+        Ok::<_, &str>(all.contains(LINE))
+    };
+
+    let entry = block::publish(None, device);
+    let looked = (|| {
+        check(!is_told()?, "an area that is off is in the way")?;
+        let on = node().and_then(|node| mm::swap::swapon(node, 0));
+        on.map_err(|_| "swapon failed")?;
+        let told = is_told();
+        let off = node().and_then(mm::swap::swapoff);
+        off.map_err(|_| "swapoff failed")?;
+        check(told?, "an area that is on is not in the way")?;
+        check(!is_told()?, "an area that was on is in the way")
+    })();
+    block::withdraw(&entry);
+    looked
 }
 
 /// A driver can fail a read before submit returns, for example if the

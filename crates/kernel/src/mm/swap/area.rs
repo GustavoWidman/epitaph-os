@@ -117,6 +117,11 @@ impl Area {
         (u64::from(slots.good()), u64::from(slots.used()))
     }
 
+    /// The name of the disk or partition that has it, or that its file is on.
+    pub fn disk(&self) -> &str {
+        &self.device.name
+    }
+
     /// The sector of the device where `slot` is.
     fn sector(&self, slot: u32) -> u64 {
         let run = self.runs.partition_point(|&(page, _)| page <= slot) - 1;
@@ -358,7 +363,11 @@ const UNREACHED_ROUNDS: u32 = 10_000;
 fn empty(area: &Area) -> Result<(), Errno> {
     let mut idle = 0u32;
     loop {
-        if process::signal::is_ending(process::current().process()) {
+        let task = sched::current();
+        if task
+            .user()
+            .is_some_and(|thread| process::signal::is_ending(thread.process()))
+        {
             return Err(Errno::EINTR);
         }
         read_all(area)?;
