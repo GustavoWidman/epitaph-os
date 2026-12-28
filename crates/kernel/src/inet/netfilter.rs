@@ -523,8 +523,12 @@ impl context::Host for Machine<'_> {
         if asked::has_room(bytes) {
             return Ok(());
         }
-        self.is_short.set(true);
+        self.lacks_room();
         Err(Errno::ENOMEM)
+    }
+
+    fn lacks_room(&self) {
+        self.is_short.set(true);
     }
 
     fn clock(&self) -> u64 {

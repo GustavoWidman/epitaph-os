@@ -164,6 +164,14 @@ name = "arm-host"
 version = "0.0.0"
 
 [[package]]
+name = "asked"
+version = "0.0.0"
+dependencies = [
+ "abi",
+ "spin",
+]
+
+[[package]]
 name = "ata"
 version = "0.0.0"
 
@@ -258,6 +266,9 @@ version = "0.0.0"
 [[package]]
 name = "buffer"
 version = "0.0.0"
+dependencies = [
+ "asked",
+]
 
 [[package]]
 name = "bumpalo"
@@ -697,6 +708,7 @@ name = "filter"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "asked",
  "lock",
  "net",
  "spin",
@@ -1199,6 +1211,7 @@ version = "0.281.0"
 dependencies = [
  "abi",
  "aes",
+ "asked",
  "ata",
  "autofs",
  "backtrace",
@@ -2478,6 +2491,7 @@ name = "vfs"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "asked",
  "buffer",
  "cpio",
  "cred",

@@ -39,7 +39,6 @@ use crate::{
     expr::Expression,
     recent::Key,
     record::{because, Result},
-    room::{filled, list_of},
     ruleset::Ruleset,
 };
 
@@ -452,7 +451,7 @@ pub fn write(
             // More may come with one hash than were asked for.
             let mut out = Put(pieces.room(2 * SOME)?);
             // Whoever starts another kernel has little stack left for it.
-            let mut some: Vec<&Conn> = list_of(2 * SOME)?;
+            let mut some: Vec<&Conn> = asked::room(2 * SOME)?;
             let mut left = SOME;
             let part = part.lock();
             is_last = part.page(&mut from, &mut left, |_, entry| {
@@ -469,7 +468,7 @@ pub fn write(
         }
     }
     let (mut place, mut counted) = (0, 0);
-    let mut some = filled(Counted::NONE, SOME)?;
+    let mut some = asked::filled(Counted::NONE, SOME)?;
     ruleset.counting(&mut |expression| {
         counted += write_counted(expression.counts(), place, &mut some, &mut pieces)?;
         place += 1;

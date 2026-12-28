@@ -33,7 +33,6 @@ use crate::{
     data::{Data, Value},
     expr::{need, Expression},
     lock::Lock,
-    room,
     ruleset::{Blob, Name},
     wire::Result,
 };
@@ -436,34 +435,16 @@ impl Set {
         .filter(|found| !found.is_expired(now))
     }
 
-    /// How much memory [`Set::seal`] takes at most.
-    pub(crate) fn seals_with(&self) -> usize {
-        match &self.elements {
-            Elements::Fixed(fixed) if self.stale => {
-                // Up to four places for each element in a table of hashes.
-                let lookup = match () {
-                    () if self.is(flag::INTERVAL) && self.fields.len() > 1 => {
-                        // A set of bits for each end of an interval.
-                        2 * (size_of::<Value>() + CHUNK / 8) * self.fields.len()
-                    }
-                    () if self.key_length <= 8 => 4 * size_of::<(u64, u32)>(),
-                    () => size_of::<Value>() + 4 * size_of::<u32>(),
-                };
-                fixed.len() * (size_of::<Arc<Element>>() + lookup)
-            }
-            _ => 0,
-        }
-    }
-
     /// Builds the index that packets look in, if it is an old one.
     pub fn seal(&mut self, secret: Secret) -> Result<()> {
         if let Elements::Fixed(fixed) = &mut self.elements {
-            if core::mem::take(&mut self.stale) {
+            if self.stale {
                 if fixed.near.is_some() {
                     Arc::make_mut(fixed).near = None;
                 }
                 let fixed = fixed.clone();
                 self.index = Arc::new(Index::build(self, &fixed.tree, secret)?);
+                self.stale = false;
             }
         }
         Ok(())
@@ -1237,9 +1218,19 @@ fn short(value: &Value) -> u64 {
     u64::from_be_bytes(bytes)
 }
 
+/// The `count` values that `values` gives, for good.
+fn row<T>(count: usize, values: impl Iterator<Item = T>) -> Result<Box<[T]>> {
+    Ok(asked::boxed(asked::list(count, values)?)?)
+}
+
+/// `count` times `value`, for good.
+fn row_of<T: Clone>(value: T, count: usize) -> Result<Box<[T]>> {
+    Ok(asked::boxed(asked::filled(value, count)?)?)
+}
+
 impl Index {
     fn build(set: &Set, tree: &Sorted, secret: Secret) -> Result<Index> {
-        let elements = room::collect(tree.len(), tree.values().cloned())?;
+        let elements = row(tree.len(), tree.values().cloned())?;
         let is_short = set.key_length <= 8;
         let lookup = match () {
             () if elements.is_empty() => Lookup::Empty,
@@ -1251,18 +1242,17 @@ impl Index {
                     true => 0,
                     false => index as u32 + 1,
                 };
-                let numbers =
-                    room::collect(elements.len(), elements.iter().enumerate().map(number))?;
+                let numbers = row(elements.len(), elements.iter().enumerate().map(number))?;
                 match is_short {
                     true => Lookup::ShortIntervals(
-                        room::collect(
+                        row(
                             elements.len(),
                             elements.iter().map(|element| short(&element.key)),
                         )?,
                         numbers,
                     ),
                     false => Lookup::LongIntervals(
-                        room::collect(elements.len(), elements.iter().map(|element| element.key))?,
+                        row(elements.len(), elements.iter().map(|element| element.key))?,
                         numbers,
                     ),
                 }
@@ -1270,7 +1260,7 @@ impl Index {
             () if is_short => {
                 let hash = Multiply(secret.0[0], secret.0[1]);
                 let size = (elements.len() * 2).next_power_of_two();
-                let mut places = room::filled((0, 0), size)?;
+                let mut places = row_of((0, 0), size)?;
                 for (index, element) in elements.iter().enumerate() {
                     let key = short(&element.key);
                     let mut at = hash.of(key) & (size - 1);
@@ -1283,7 +1273,7 @@ impl Index {
             }
             () => {
                 let size = (elements.len() * 2).next_power_of_two();
-                let mut places = room::filled(0, size)?;
+                let mut places = row_of(0, size)?;
                 for (index, element) in elements.iter().enumerate() {
                     let hash = secret.hash_bytes(element.key.as_slice());
                     let mut at = hash as usize & (size - 1);
@@ -1385,7 +1375,7 @@ impl Boxes {
                 words,
                 fields: of_fields,
             };
-            room::push(&mut chunks, chunk)?;
+            asked::push(&mut chunks, chunk)?;
         }
         Ok(Boxes { chunks, fields })
     }
@@ -1428,24 +1418,21 @@ fn successor(mut value: Value) -> Option<Value> {
 
 impl Field {
     fn build(field: (usize, usize), elements: &[Arc<Element>], words: usize) -> Result<Field> {
-        let ranges = room::collect(
+        let ranges = asked::list(
             elements.len(),
             elements.iter().map(|element| {
                 let last = part(&element.end.unwrap_or(element.key), field);
                 (part(&element.key, field), successor(last))
             }),
         )?;
-        let mut starts = Vec::new();
-        starts
-            .try_reserve_exact(2 * ranges.len())
-            .map_err(|_| Errno::ENOMEM)?;
+        let mut starts = asked::room(2 * ranges.len())?;
         for &(first, after) in &ranges {
             starts.push(first);
             starts.extend(after);
         }
         starts.sort_unstable();
         starts.dedup();
-        let mut bits = room::filled(0, starts.len() * words)?;
+        let mut bits = row_of(0, starts.len() * words)?;
         for (index, (first, after)) in ranges.iter().enumerate() {
             let from = starts.partition_point(|start| start < first);
             let to = after.map_or(starts.len(), |after| {

@@ -16,7 +16,7 @@ use handover::{
 };
 
 use super::{with, Event, Identity, Instance, Mark, Queue, State, COOKIE, KEPT};
-use crate::{pause, propagation, FileSystem, Inode, NAME_MAX};
+use crate::{pause, FileSystem, Inode, NAME_MAX};
 
 /// A file with the filesystem that it is in.
 pub type Watched = (Arc<dyn FileSystem>, Arc<dyn Inode>);
@@ -305,5 +305,5 @@ fn copy_of(bytes: &[u8]) -> Result<Vec<u8>, Why> {
 }
 
 fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Why> {
-    propagation::push(list, item).map_err(|_| Why::NoMemory)
+    asked::push(list, item).map_err(|_| Why::NoMemory)
 }

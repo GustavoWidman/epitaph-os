@@ -10,7 +10,6 @@ use crate::{
     context::{family, Context, Hook, Query, Reject},
     data::{Registers, Verdict},
     expr::{need, Kind, Op},
-    room,
     ruleset::{Rule, Ruleset, Table},
 };
 
@@ -172,7 +171,7 @@ pub fn compile(rules: &Pieces<Arc<Rule>>) -> Result<Vec<Op>, Errno> {
     let mut ops: Vec<Op> = Vec::new();
     for rule in rules.iter() {
         let start = ops.len();
-        room::push(&mut ops, Op::Rule(0))?;
+        asked::push(&mut ops, Op::Rule(0))?;
         for expression in &rule.expressions {
             let op = expression.op();
             let op = op.unwrap_or_else(|| Op::Call(expression.clone()));
@@ -191,7 +190,7 @@ pub fn compile(rules: &Pieces<Arc<Rule>>) -> Result<Vec<Op>, Errno> {
                 ops[end] = Op::PayloadCompare(payload, compare);
                 continue;
             }
-            room::push(&mut ops, op)?;
+            asked::push(&mut ops, op)?;
         }
         let end = ops.len() as u32;
         ops[start] = Op::Rule(end);

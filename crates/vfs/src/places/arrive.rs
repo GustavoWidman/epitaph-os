@@ -105,7 +105,7 @@ impl Arrived {
         for left in &record.namespaces {
             if left.kind == Kind::Mounts {
                 let own = first.next_arrived(left.inode, users.get(left.owner)?, left.maker);
-                propagation::push(&mut others, (left.number, own)).map_err(no_memory)?;
+                asked::push(&mut others, (left.number, own)).map_err(no_memory)?;
             }
         }
         let mut names = Names {
@@ -134,14 +134,14 @@ impl Arrived {
             let is_on_one = |place: &Place| out.binary_search(&place.mount).is_ok();
             mounts.push((part.number, mount.clone()));
             if is_gone || part.place.as_ref().is_some_and(is_on_one) {
-                propagation::push(&mut out, part.number).map_err(no_memory)?;
+                asked::push(&mut out, part.number).map_err(no_memory)?;
                 let tree = part.tree.and_then(|tree| trees.get(&tree));
                 let place = place
                     .filter(|_| is_gone)
                     .zip(tree.and_then(|tree| tree.first()));
                 if let Some((place, bottom)) = place {
                     let name = place.name_from(&root_of(bottom));
-                    propagation::push(&mut let_go, name).map_err(no_memory)?;
+                    asked::push(&mut let_go, name).map_err(no_memory)?;
                 }
                 continue;
             }
@@ -153,7 +153,7 @@ impl Arrived {
             }
             relate(&mount, part, &mut groups);
             if let Some(tree) = part.tree {
-                propagation::push(trees.entry(tree).or_default(), mount).map_err(no_memory)?;
+                asked::push(trees.entry(tree).or_default(), mount).map_err(no_memory)?;
             }
         }
         let namespaces = names
@@ -297,7 +297,7 @@ impl Names {
                 break;
             }
             next = part.directory;
-            propagation::push(&mut line, place).map_err(no_memory)?;
+            asked::push(&mut line, place).map_err(no_memory)?;
         }
         while let Some(place) = line.pop() {
             let made = self.make(place, above, mounts, files)?;

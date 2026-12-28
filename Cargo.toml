@@ -4,6 +4,7 @@ members = [
   "crates/aes",
   "crates/abi",
   "crates/activation",
+  "crates/asked",
   "crates/ata",
   "crates/autofs",
   "crates/backtrace",
@@ -87,6 +88,7 @@ version = "0.281.0"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
+asked = { path = "crates/asked" }
 backtrace = { path = "crates/backtrace" }
 bpf = { path = "crates/bpf" }
 buffer = { path = "crates/buffer" }

@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::alloc;
 use std::cell::Cell;
 use std::hint;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
@@ -707,10 +709,18 @@ thread_local! {
 /// What `call` returns, with memory only for the first `steps` times that it
 /// asks for some, and how often it asked.
 fn with_memory<T>(steps: usize, call: impl FnOnce() -> T) -> (T, usize) {
-    vfs::set_room(|_| {
+    fn has_some() -> bool {
         let left = LEFT.get().checked_sub(1);
         left.inspect(|&left| LEFT.set(left)).is_some()
-    });
+    }
+    vfs::set_room(|_| has_some());
+    // SAFETY: the memory is the global allocator's.
+    unsafe {
+        asked::set_source(|layout| {
+            let start = has_some().then(|| alloc::alloc(layout));
+            start.and_then(NonNull::new)
+        })
+    }
     LEFT.set(steps);
     let result = call();
     (result, steps - LEFT.replace(usize::MAX))

@@ -203,6 +203,7 @@ pub fn init(boot_info: &BootInfo) -> Result<u64, InitError> {
     BOOT_INFO.store(ptr::from_ref(boot_info).cast_mut(), Ordering::Relaxed);
     paging::init();
     user::init();
+    asked::init();
     if let Some(left) = left {
         left.take_over().map_err(InitError::Left)?;
     }

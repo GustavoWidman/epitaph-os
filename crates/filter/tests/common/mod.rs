@@ -32,6 +32,18 @@ pub const ASKER: Asker = Asker {
 
 pub const LIMITS: Limits = Limits { memory: 16 << 20 };
 
+thread_local! {
+    /// How many requests for memory go well before one that does not.
+    pub static UNTIL_REFUSED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Whether there is nothing for this request, of those that the thread makes.
+pub fn is_refused() -> bool {
+    let left = UNTIL_REFUSED.get();
+    UNTIL_REFUSED.set(left.and_then(|left| left.checked_sub(1)));
+    left == Some(0)
+}
+
 /// An interface.
 pub struct Link(pub u32, pub &'static str);
 
@@ -89,6 +101,8 @@ pub struct Machine {
     pub steps: Cell<usize>,
     /// How many bytes there are for something in one go.
     pub room: Cell<usize>,
+    /// There was no memory for something.
+    pub is_short: Cell<bool>,
 }
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -110,6 +124,7 @@ impl Machine {
             is_abroad: Cell::default(),
             steps: Cell::new(usize::MAX),
             room: Cell::new(usize::MAX),
+            is_short: Cell::default(),
         }
     }
 
@@ -157,10 +172,15 @@ impl Host for Machine {
     }
 
     fn room(&self, bytes: usize) -> Result<(), abi::Errno> {
-        match bytes <= self.room.get() {
-            true => Ok(()),
-            false => Err(abi::Errno::ENOMEM),
+        if bytes <= self.room.get() && !is_refused() {
+            return Ok(());
         }
+        self.lacks_room();
+        Err(abi::Errno::ENOMEM)
+    }
+
+    fn lacks_room(&self) {
+        self.is_short.set(true);
     }
 
     fn recent(&self) -> Option<&filter::recent::Lists> {

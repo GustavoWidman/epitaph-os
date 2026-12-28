@@ -32,6 +32,7 @@ handover = []
 [dependencies]
 abi.workspace = true
 aes = { path = "../aes" }
+asked.workspace = true
 ata = { path = "../ata" }
 autofs = { path = "../autofs" }
 backtrace.workspace = true

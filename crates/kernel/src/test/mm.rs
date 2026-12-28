@@ -381,8 +381,10 @@ fn scattered_buffers() -> TestResult {
 /// of a page.
 fn asked_memory() -> TestResult {
     const LEN: usize = 3 * PAGE_SIZE - 100;
-    let (refused, has_room, page, own) = short_of_memory(|| {
+    let mut grown: Vec<u8> = asked::filled(7, 2 * PAGE_SIZE).map_err(|_| "no memory for a list")?;
+    let (refused, grew, has_room, page, own) = short_of_memory(|| {
         let refused = asked::room::<u8>(LEN).err();
+        let grew = ::asked::push(&mut grown, 7);
         // Pages in the cache of this CPU, more than the buffer has.
         let cached: [_; 16] = core::array::from_fn(|_| frame::alloc_frame(Purpose::Kernel));
         for frame in cached.into_iter().flatten() {
@@ -391,11 +393,15 @@ fn asked_memory() -> TestResult {
         let has_room = asked::has_room(LEN);
         let page = asked::filled(7u8, PAGE_SIZE).map(|page| page.len());
         let own = Vec::<u8>::new().try_reserve_exact(LEN);
-        (refused, has_room, page, own)
+        (refused, grew, has_room, page, own)
     })?;
     check(
         refused == Some(Errno::ENOMEM),
         "the last pages went to a program",
+    )?;
+    check(
+        grew == Err(Errno::ENOMEM) && grown.len() == 2 * PAGE_SIZE,
+        "a list of a program's grew into the last pages",
     )?;
     check(!has_room, "pages of a CPU's cache passed for room")?;
     check(page == Ok(PAGE_SIZE), "a page at a program's size")?;

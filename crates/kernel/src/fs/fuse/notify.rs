@@ -24,7 +24,7 @@ use crate::{
     block::pages::Lookup,
     cgroup::memory,
     fs::served::{wait_for, Served, PAGE},
-    mm::{asked, contents},
+    mm::contents,
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -32,13 +32,12 @@ type Result<T> = core::result::Result<T, Errno>;
 /// How many numbers of nodes are read at a time.
 const BATCH: usize = 512;
 
-/// The next `len` bytes that the server writes, in memory of [`asked`].
+/// The next `len` bytes that the server writes, in memory that a program may have.
 pub fn gathered(len: usize, gather: Gather<'_>) -> Result<Bytes> {
     if len == 0 {
         return Ok(Bytes::default());
     }
-    let buffer = asked::has_room(len).then(|| Buffer::try_new(len));
-    let mut buffer = buffer.flatten().ok_or(Errno::ENOMEM)?;
+    let mut buffer = Buffer::asked(len).ok_or(Errno::ENOMEM)?;
     match gather(&mut buffer, len) == len {
         true => Ok(buffer.freeze()),
         false => Err(Errno::EFAULT),

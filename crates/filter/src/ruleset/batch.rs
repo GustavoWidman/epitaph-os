@@ -25,7 +25,7 @@ use super::{
 use crate::{
     context::{family, Hook, Host},
     data::{Chains, Value, MOST_DATA},
-    expr::{self, Build, Counter, Expression, Kind, Op, Place, Use},
+    expr::{self, Build, Counter, Expression, Kind, Place, Use},
     hooks::Hooks,
     ipset::Allowance,
     set::{flag, Element, Elements, Expiry, Fixed, Leaving, Set, Shape, View},
@@ -33,12 +33,11 @@ use crate::{
 };
 
 /// About how many bytes it takes to copy the name of something in a table, to
-/// have a chain in a hook of each family, to change an element of a live set,
-/// and to have a step of a rule, with a list of them that grows.
+/// have a chain in a hook of each family, and to change an element of a live
+/// set.
 const NAMED: usize = 128;
 const HOOKED: usize = 512;
 const CHANGED: usize = 128;
-const COMPILED: usize = 2 * size_of::<Op>();
 /// What it takes for a rule to tell of new ones next to it, or for a message to
 /// be in the list.
 const TOLD: usize = 64;
@@ -1892,18 +1891,22 @@ impl<'a> Batch<'a> {
             return Ok(());
         }
         let host = self.host;
+        let lacks = |refused: Refused| {
+            if refused.errno == Errno::ENOMEM {
+                host.lacks_room();
+            }
+            refused
+        };
         let table = self.table_mut(place);
         for set in sets {
             if let Some(set) = table.sets.get_mut(set) {
-                host.room(set.seals_with())?;
-                set.seal(secret)?;
+                set.seal(secret).map_err(lacks)?;
             }
         }
         for chain in chains {
             if let Some(chain) = table.chains.get_mut(chain) {
-                let steps = chain.rules.iter().map(|rule| 1 + rule.expressions.len());
-                host.room(steps.sum::<usize>() * COMPILED)?;
-                chain.code = Arc::new(crate::hooks::compile(&chain.rules)?);
+                let code = crate::hooks::compile(&chain.rules);
+                chain.code = Arc::new(code.map_err(|errno| lacks(errno.into()))?);
                 chain.stale = false;
             }
         }

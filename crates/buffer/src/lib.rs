@@ -398,6 +398,12 @@ impl Buffer {
         Self::of(capacity, alloc_if_spare)
     }
 
+    /// Room for `capacity` bytes, which a program has the kernel take, or
+    /// `None` if there is none that a program may have.
+    pub fn asked(capacity: usize) -> Option<Buffer> {
+        Self::of(capacity, asked::alloc)
+    }
+
     fn of(capacity: usize, alloc: Alloc) -> Option<Buffer> {
         let bytes = Bytes {
             buffer: match capacity {
