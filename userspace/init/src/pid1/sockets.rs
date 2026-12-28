@@ -1,20 +1,21 @@
 //! The sockets, FIFOs and special files of socket units.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
-    chown, symlink, DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt,
+    symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::Path;
 
 use unit::config::socket::{Address, Listen, Socket};
 
 use super::directories::make_directories;
+use crate::held::{self, Held, Trust};
 use crate::sys::{self, c_string, check, set_option};
 use crate::users;
 
@@ -88,7 +89,12 @@ fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
         }
         Listen::Netlink { family, groups } => netlink(family, *groups, socket)?,
     };
-    if let Some(path) = listen.path() {
+    let file = match (listen, listen.path()) {
+        (Listen::Fifo(_), _) => Some(Held::from(File::from(fd.try_clone()?))),
+        (_, Some(path)) => Some(bound(path)?),
+        _ => None,
+    };
+    if let Some(file) = file {
         let missing = |what: &str, name: &str| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -103,10 +109,26 @@ fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
             Some(name) => Some(users::group(name).ok_or_else(|| missing("group", name))?),
             None => user.as_ref().map(|user| user.gid),
         };
-        fs::set_permissions(path, Permissions::from_mode(socket.mode))?;
-        chown(path, user.map(|user| user.uid), group)?;
+        fs::set_permissions(file.path(), Permissions::from_mode(socket.mode))?;
+        file.chown(user.map(|user| user.uid), group)?;
     }
     Ok(fd)
+}
+
+/// Holds the file of the socket that PID 1 has bound to `path`.
+fn bound(path: &str) -> io::Result<Held> {
+    let path = Path::new(path);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let directory = held::reach(parent, None, Trust::Anyone)?;
+    let file = Held::open(directory.path().join(name))?;
+    let found = file.metadata()?;
+    if !found.file_type().is_socket() || found.uid() != 0 {
+        let text = "another file is in the place of the socket";
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
+    }
+    Ok(file)
 }
 
 /// Makes the directories that are missing on the way to a socket. One that is
@@ -134,12 +156,16 @@ fn fifo(path: &str) -> io::Result<OwnedFd> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.file_type().is_fifo() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a FIFO"));
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path);
+    match file {
+        Ok(file) if file.metadata()?.file_type().is_fifo() => Ok(file.into()),
+        Err(error) if error.raw_os_error() != Some(libc::ELOOP) => Err(error),
+        _ => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another file is in the place of the FIFO",
+        )),
     }
-    Ok(file.into())
 }
 
 /// The families `ListenNetlink=` names.
@@ -302,7 +328,13 @@ pub fn unix(path: &str, kind: i32) -> io::Result<OwnedFd> {
 }
 
 fn bind_unix(path: &str, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
-    let fd = unix(path, kind)?;
+    // Nobody else connects before the file has the mode of the unit.
+    // SAFETY: no pointers.
+    let umask = unsafe { libc::umask(0o177) };
+    let fd = unix(path, kind);
+    // SAFETY: no pointers.
+    unsafe { libc::umask(umask) };
+    let fd = fd?;
     if socket.pass_credentials {
         set_option(&fd, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
     }

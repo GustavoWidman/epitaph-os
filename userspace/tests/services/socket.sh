@@ -104,6 +104,24 @@ modes=$(stat -c %a /run/kept /run/pipe /run/each /run/new /run/new/in | xargs)
 same "the modes of the directories" "$modes" "700 750 750 770 770"
 systemctl stop kept.socket pipe.socket each.socket new.socket
 
+# The mode and the owner are those of the socket's or the FIFO's own file. A link
+# in its place is not followed.
+for kind in ListenStream ListenDatagram ListenFIFO; do
+    printf '[Socket]\n%s=/run/owned/door\nSocketMode=0620\nSocketUser=user\n%s\n' \
+        $kind Service=waited.service > $units/owned.socket
+    systemctl daemon-reload
+    systemctl start owned.socket || fail "owned.socket did not start with $kind"
+    same "the file of $kind" "$(stat -c '%a %U' /run/owned/door)" "620 user"
+    systemctl stop owned.socket
+    rm -f /run/owned/door
+    mkfifo -m 600 /run/other
+    ln -s /run/other /run/owned/door
+    systemctl start owned.socket 2> /dev/null && fail "$kind follows a link"
+    same "the file that $kind left alone" "$(stat -c '%a %U' /run/other)" "600 root"
+    systemctl reset-failed owned.socket
+    rm /run/owned/door /run/other
+done
+
 # Its condition does not hold.
 systemctl start local.socket || fail "an unmet condition is an error"
 property local.socket ActiveState inactive
