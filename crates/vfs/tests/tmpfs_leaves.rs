@@ -2,16 +2,20 @@
 //! the same to every program.
 
 mod record;
+#[path = "../../asked/tests/scarce/mod.rs"]
+mod scarce;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use abi::{FallocFlags, Seals, Timespec};
-use handover::parts::{Contents, MemoryFilesystem, Object};
-use handover::{Bytes, Record};
+use handover::parts::{
+    Contents, MemoryAttributes, MemoryFile, MemoryFilesystem, MemoryInode, MemoryNode, Object,
+};
+use handover::{Bytes, Record, Why};
 use record::empty_record;
-use vfs::tmpfs::{Arrived, Huge, Keeper, Tmpfs, Tree, HUGE_PAGE_SIZE};
+use vfs::tmpfs::{self, Arrived, Huge, Keeper, Tmpfs, Tree, HUGE_PAGE_SIZE};
 use vfs::{
     flags, Acl, AclKind, Acls, Cred, Dev, Errno, FileSystem, FileType, Host, Inode, Metadata,
     NewNode, NodeKind, Page, RenameMode, Result, SetAttr, WriteAt, PAGE_SIZE,
@@ -244,6 +248,10 @@ fn list(directory: &Node, cookie: u64) -> Vec<(Vec<u8>, u64)> {
 }
 
 fn list_of_access() -> Arc<Acl> {
+    Arc::new(Acl::from_xattr(&value_of_list()).unwrap().unwrap())
+}
+
+fn value_of_list() -> Vec<u8> {
     let entries: [(u16, u16, u32); 5] = [
         (1, 6, u32::MAX),
         (2, 7, 1234),
@@ -257,7 +265,7 @@ fn list_of_access() -> Arc<Acl> {
         value.extend(perm.to_le_bytes());
         value.extend(id.to_le_bytes());
     }
-    Arc::new(Acl::from_xattr(&value).unwrap().unwrap())
+    value
 }
 
 #[test]
@@ -579,7 +587,82 @@ fn what_is_no_tmpfs_is_refused() {
     let mut left = leave(&mounted(""), &[]);
     left.filesystem.kind = Bytes(b"another".to_vec());
     let next = Arrived::build(&left.filesystem, &left.tree, host(1000));
-    assert_eq!(next.err(), Some("no such kind of filesystem"));
+    let why = Some(Why::Value("no such kind of filesystem"));
+    assert_eq!(next.err(), why);
+    assert_eq!(tmpfs::check(&left.filesystem).err(), why);
+}
+
+/// What of a file no kernel has is refused by the one that leaves it as well as
+/// by the one that it is for.
+#[test]
+fn what_no_file_has_is_refused() {
+    let fs = mounted("");
+    let own = file(&fs.root(), b"file");
+    own.setxattr(b"user.one", &[1; 60_000], 0).unwrap();
+    own.setxattr(b"user.two", &[2; 60_000], 0).unwrap();
+    let ino = own.metadata().ino;
+    let left = leave(&fs, &[]);
+    let refused = |change: &dyn Fn(&mut MemoryInode, &mut MemoryAttributes)| {
+        let mut tree = Tree {
+            inodes: left.tree.inodes.clone(),
+            names: left.tree.names.clone(),
+            attributes: left.tree.attributes.clone(),
+        };
+        let mut inodes = tree.inodes.iter_mut().flat_map(|some| &mut some.inodes);
+        let inode = inodes.find(|inode| inode.inode == ino).unwrap();
+        change(inode, &mut tree.attributes[0]);
+        let mut inodes = tree.inodes.iter().flat_map(|some| &some.inodes);
+        let checked = inodes.try_for_each(tmpfs::check_inode);
+        let checked = checked.and_then(|()| tmpfs::check_attributes(&tree.attributes));
+        let built = Arrived::build(&left.filesystem, &tree, host(1000));
+        assert_eq!(built.err(), checked.err());
+        checked.err()
+    };
+    assert_eq!(refused(&|_, _| {}), None);
+    let Some(Why::Value(_)) = refused(&|inode, _| {
+        inode.node = MemoryNode::File(MemoryFile {
+            len: 1 << 63,
+            seals: 0,
+            object: 0,
+        })
+    }) else {
+        panic!("a file that is too long");
+    };
+    let none = Some(Why::Value("an access list that is none"));
+    for value in [&[2, 0, 0][..], &[2, 0, 0, 0], &[3, 0, 0, 0, 1, 0, 6, 0]] {
+        let list = Bytes(value.to_vec());
+        assert_eq!(refused(&|inode, _| inode.access = list.clone()), none);
+        assert_eq!(
+            refused(&|inode, _| inode.default_access = list.clone()),
+            none
+        );
+    }
+    let none = Some(Why::Value("an attribute that no file has"));
+    let name = |all: &mut MemoryAttributes| all.attributes[1].name = Bytes(b"what.two".to_vec());
+    assert_eq!(refused(&|_, all| name(all)), none);
+    let more = |all: &mut MemoryAttributes| all.attributes[1].value = Bytes(vec![0; 80_000]);
+    assert_eq!(refused(&|_, all| more(all)), none);
+}
+
+/// All programs rest while a kernel looks at what it leaves, and no memory for
+/// that is no reason to stop.
+#[test]
+fn no_memory_for_a_look_is_no_end() {
+    let fs = mounted("");
+    file(&fs.root(), b"file");
+    let mut left = leave(&fs, &[]);
+    let mut inodes = left
+        .tree
+        .inodes
+        .iter_mut()
+        .flat_map(|some| &mut some.inodes);
+    let inode = inodes.next().unwrap();
+    inode.access = Bytes(value_of_list());
+    inode.default_access = Bytes(value_of_list());
+    let look = || tmpfs::check_inode(inode);
+    let requests = scarce::each_request_fails(look, |why| *why == Err(Why::NoMemory));
+    // The entries and the users of each list.
+    assert_eq!(requests, 4);
 }
 
 /// Names and attributes of more than one section, of two filesystems at once.

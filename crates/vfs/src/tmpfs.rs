@@ -26,7 +26,7 @@ use cred::{Cred, FILE_CAPS_XATTR};
 use lock::{Mutex, MutexGuard};
 
 pub use self::{
-    arrive::Arrived,
+    arrive::{check, check_attributes, check_inode, Arrived},
     leave::{Keeper, Tree},
     options::ramfs_mode,
 };

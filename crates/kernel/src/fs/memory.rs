@@ -229,7 +229,7 @@ fn build(
     record: &Record,
     own: Own<'_>,
 ) -> Result<tmpfs::Arrived, Why> {
-    let arrived = tmpfs::Arrived::build(filesystem, tree, Arc::new(Kernel)).map_err(Why::Value)?;
+    let arrived = tmpfs::Arrived::build(filesystem, tree, Arc::new(Kernel))?;
     let sections = tree.inodes_of(filesystem.number).iter();
     for inode in sections.flat_map(|section| &section.inodes) {
         let Some(object) = object_of(&inode.node) else {

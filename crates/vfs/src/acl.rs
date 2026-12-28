@@ -14,7 +14,6 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::iter;
 
 use abi::WatchMask;
 use cred::{Cred, IdKind};
@@ -170,8 +169,9 @@ fn named_kind(tag: u16) -> Option<IdKind> {
 impl AclEntries {
     /// Reads the value of an attribute, with the ids translated by `name`.
     /// `None` for one without entries, which stands for no list. `EINVAL`
-    /// for what is not a row of entries, or has an id without a name, and
-    /// `EOPNOTSUPP` for another version of the layout.
+    /// for what is not a row of entries, or has an id without a name,
+    /// `EOPNOTSUPP` for another version of the layout, and `ENOMEM` if there is
+    /// no memory for them.
     pub fn read(
         value: &[u8],
         name: impl Fn(IdKind, u32) -> Option<u32>,
@@ -206,18 +206,29 @@ impl AclEntries {
             let perm = u16::from_le_bytes([p0, p1]);
             Ok(Entry { tag, perm, id })
         };
-        let entries: Result<_> = entries.iter().map(read).collect();
-        Ok(Some(AclEntries(entries?)))
+        let mut all = crate::room(entries.len())?;
+        for entry in entries {
+            all.push(read(entry)?);
+        }
+        Ok(Some(AclEntries(all)))
     }
 
     /// The list the entries make, with the ids translated by `name`.
     /// `EINVAL` if one is missing, out of order, or has unknown permissions
-    /// or an id without a name.
+    /// or an id without a name, and `ENOMEM` if there is no memory for it.
     pub fn into_acl(self, name: impl Fn(IdKind, u32) -> Option<u32>) -> Result<Acl> {
-        self.list(name).ok_or(Errno::EINVAL)
+        let named = |tag: u16| self.0.iter().filter(|entry| entry.tag == tag).count();
+        let lists = [crate::room(named(USER))?, crate::room(named(GROUP))?];
+        self.list(name, lists).ok_or(Errno::EINVAL)
     }
 
-    fn list(self, name: impl Fn(IdKind, u32) -> Option<u32>) -> Option<Acl> {
+    /// The list, whose users and groups go to these lists, which have room for
+    /// them.
+    fn list(
+        self,
+        name: impl Fn(IdKind, u32) -> Option<u32>,
+        [mut users, mut groups]: [Vec<Named>; 2],
+    ) -> Option<Acl> {
         if self.0.iter().any(|entry| entry.perm & !7 != 0) {
             return None;
         }
@@ -235,11 +246,13 @@ impl AclEntries {
             Some(Named { id, access })
         };
         let owner = next(USER_OBJ)?.access;
-        let users = iter::from_fn(|| next(USER)).map(|user| renamed(IdKind::User, user));
-        let users = users.collect::<Option<Vec<_>>>()?;
+        while let Some(user) = next(USER) {
+            users.push(renamed(IdKind::User, user)?);
+        }
         let group = next(GROUP_OBJ)?.access;
-        let groups = iter::from_fn(|| next(GROUP)).map(|group| renamed(IdKind::Group, group));
-        let groups = groups.collect::<Option<Vec<_>>>()?;
+        while let Some(group) = next(GROUP) {
+            groups.push(renamed(IdKind::Group, group)?);
+        }
         let mask = next(MASK).map(|mask| mask.access);
         let other = next(OTHER)?.access;
         let complete = mask.is_some() || users.is_empty() && groups.is_empty();
