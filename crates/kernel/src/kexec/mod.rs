@@ -23,7 +23,7 @@ use ::cred::Capability;
 use abi::Errno;
 use handover::{
     note::has_setting,
-    parts::{Kind, Network, Setting, TcpConnection, INITIAL},
+    parts::{Kind, KnownNet, NetNamespace, Network, Setting, TcpConnection, INITIAL},
     Record,
 };
 
@@ -35,7 +35,7 @@ use crate::{
     console, device, fatal, fs,
     fs::rest::{self, Rest},
     inet, kprintln, log,
-    namespace::{self, NetNs},
+    namespace::{self, Net, NetNs},
     netdev::{config, quiet::Quiet, tun},
     percpu::{self, CpuSet},
     power,
@@ -351,14 +351,40 @@ fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> 
         programs.record().tcp_closed.len()
     );
     let mut programs = programs.with_network(network);
-    for (number, net) in numbered(programs.record())? {
-        let interfaces = config::record::recorded(&net, number)?;
-        let paths = config::record::routes::recorded(&net, number)?;
-        let devices = tun::record::recorded(&net, number)?;
+    let nets = numbered(programs.record())?;
+    for (number, net) in &nets {
+        let number = *number;
+        programs = programs.with_net(net_namespace(net, number, &nets)?)?;
+        let interfaces = config::record::recorded(net, number)?;
+        let paths = config::record::routes::recorded(net, number)?;
+        let devices = tun::record::recorded(net, number)?;
         programs = programs.with_interfaces(interfaces, devices, paths)?;
-        programs = programs.with_filter(inet::netfilter::record::recorded(&net, number)?)?;
+        programs = programs.with_filter(inet::netfilter::record::recorded(net, number)?)?;
     }
     programs.with_payers()?.with_log()
+}
+
+/// What `net`, which has this `number`, has besides what is with its
+/// interfaces. `nets` are all with their numbers, the initial one first and the
+/// others by their inodes.
+fn net_namespace(net: &Net, number: u32, nets: &[(u32, NetNs)]) -> Result<NetNamespace, Errno> {
+    let known = net.try_numbered()?;
+    let mut others = list_of(known.len())?;
+    for (name, other) in known {
+        let inode = |net: &NetNs| (!net.is_initial()).then_some(net.origin.inode);
+        let at = nets.binary_search_by_key(&inode(&other), |(_, net)| inode(net));
+        let (net, _) = nets[at.map_err(|_| Errno::EAGAIN)?];
+        others.push(KnownNet { number: name, net });
+    }
+    Ok(NetNamespace {
+        net: number,
+        others,
+        // The caller has those of the first one.
+        settings: match net.is_initial() {
+            true => Vec::new(),
+            false => settings::changed(net)?,
+        },
+    })
 }
 
 /// All network namespaces with their numbers in `record`, in the order of
@@ -399,11 +425,17 @@ fn quiet_network() -> Result<Quiet, Errno> {
 /// `in_the_way` of the next kernel, which takes `settings`.
 fn look_around(settings: &[u8], in_the_way: &mut String) -> Result<Vec<Setting>, Errno> {
     *in_the_way = process::survey::report()?;
-    let changed = settings::changed()?;
+    let changed = settings::changed(&Net::INITIAL)?;
     let is_unknown = |setting: &&Setting| !has_setting(settings, &setting.path.0);
-    for setting in changed.iter().filter(is_unknown) {
-        let path = setting.path.0.escape_ascii();
-        *in_the_way += &format!("the next kernel has no /proc/sys/{path}\n");
+    let mut look = |changed: &[Setting]| {
+        for setting in changed.iter().filter(is_unknown) {
+            let path = setting.path.0.escape_ascii();
+            *in_the_way += &format!("the next kernel has no /proc/sys/{path}\n");
+        }
+    };
+    look(&changed);
+    for net in &namespace::net::all()?[1..] {
+        look(&settings::changed(net)?);
     }
     match in_the_way.is_empty() {
         true => Ok(changed),

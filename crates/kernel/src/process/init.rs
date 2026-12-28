@@ -33,7 +33,7 @@ use crate::{
         stack::{KernelStack, LARGE_STACK_PAGES},
         PAGE_SIZE,
     },
-    namespace::{Identity, Namespaces},
+    namespace::{Identity, Namespaces, NetNs},
     netdev::known,
     percpu::CpuSet,
     procfs::settings,
@@ -178,10 +178,18 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     // Until then the numbers of the programs count as free.
     set_next();
     let first = entered.threads.first().and_then(|task| task.user());
-    if let Some(first) = first.filter(|_| !record.settings.is_empty()) {
-        let settings = record.settings.clone();
+    let mut settings = vec![(NetNs::INITIAL, record.settings.clone())];
+    for own in &record.net_namespaces {
+        // They were there for its interfaces.
+        settings.extend(files.net(own.net).map(|net| (net, own.settings.clone())));
+    }
+    settings.retain(|(_, own)| !own.is_empty());
+    if let Some(first) = first.filter(|_| !settings.is_empty()) {
         let fs = Arc::new(FsContext::new(vfs.root()));
-        let set = move || settings::go_on(&settings);
+        let set = move || {
+            let settings = settings.iter();
+            settings.for_each(|(net, own)| settings::go_on(net, own))
+        };
         let number = pid::allocate();
         let is_set = number.and_then(|number| run_apart(number, fs, first.namespaces(), set));
         if let Err(why) = is_set {

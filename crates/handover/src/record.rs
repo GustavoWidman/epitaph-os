@@ -10,14 +10,14 @@ use crate::{
         Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem,
         Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
         MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
-        MountedFilesystem, NamedFile, Namespace, Neighbor, NetlinkSocket, Network, NextNumbers,
-        Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers,
-        Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket,
-        Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Segment, SemaphoreSet,
-        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter, Space, TcpClosed,
-        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
-        TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
-        Waiting, Watches, X86Registers, READS,
+        MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace, NetlinkSocket, Network,
+        NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
+        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
+        QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
+        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter,
+        Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
+        TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
+        VariableFile, View, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -46,8 +46,9 @@ pub struct Record {
     pub views: Vec<View>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
-    /// All that are in network namespaces are in the order of these. There is one
-    /// of these for each namespace that has interfaces.
+    /// All that are in network namespaces are in the order of these.
+    pub net_namespaces: Vec<NetNamespace>,
+    /// There is one for each namespace that has interfaces.
     pub all_interfaces: Vec<Interfaces>,
     /// Those of a namespace in the order of their numbers, `lo` first.
     pub interfaces: Vec<Interface>,
@@ -196,6 +197,7 @@ impl Record {
             namespaces: Vec::new(),
             views: Vec::new(),
             network: None,
+            net_namespaces: Vec::new(),
             all_interfaces: Vec::new(),
             interfaces: Vec::new(),
             tun_devices: Vec::new(),
@@ -335,6 +337,7 @@ impl Record {
         all(taker, &self.queue_directories)?;
         all(taker, &self.posix_queues)?;
         all(taker, self.network.as_slice())?;
+        all(taker, &self.net_namespaces)?;
         all(taker, &self.all_interfaces)?;
         all(taker, &self.interfaces)?;
         all(taker, &self.tun_devices)?;
@@ -544,6 +547,7 @@ pub(crate) struct Parts {
     namespaces: Vec<Namespace>,
     views: Vec<View>,
     networks: Vec<Network>,
+    net_namespaces: Vec<NetNamespace>,
     all_interfaces: Vec<Interfaces>,
     interfaces: Vec<Interface>,
     tun_devices: Vec<TunDevice>,
@@ -654,6 +658,7 @@ impl Parts {
             Namespace::KIND => push(&mut self.namespaces, found),
             View::KIND => push(&mut self.views, found),
             Network::KIND => push(&mut self.networks, found),
+            NetNamespace::KIND => push(&mut self.net_namespaces, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
             Interface::KIND => push(&mut self.interfaces, found),
             TunDevice::KIND => push(&mut self.tun_devices, found),
@@ -781,6 +786,7 @@ impl Parts {
             namespaces: self.namespaces,
             views: self.views,
             network,
+            net_namespaces: self.net_namespaces,
             all_interfaces: self.all_interfaces,
             routing: self.routing,
             interfaces: self.interfaces,

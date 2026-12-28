@@ -27,10 +27,11 @@ use spin::Once;
 use super::Origin;
 use crate::{
     inet::{self, netfilter::Netfilter},
-    kexec::memory::list_of,
+    kexec::memory::{gather, list_of},
     mm::PAGE_SIZE,
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current, work},
+    procfs::settings,
     sync::{IrqSpinLock, Mutex},
     unix,
 };
@@ -55,6 +56,8 @@ pub struct Stack {
     pub inet: inet::Tables,
     pub netfilter: Netfilter,
     pub unix: unix::Sockets,
+    /// What the files of its settings held before somebody changed them.
+    pub settings: settings::Before,
     /// Where it is while a thread is to take it down.
     work_place: work::Place,
 }
@@ -72,6 +75,7 @@ impl Stack {
             inet: inet::Tables::default(),
             netfilter: Netfilter::default(),
             unix: unix::Sockets::default(),
+            settings: settings::Before::default(),
             work_place: work::Place::new(),
         }
     }
@@ -185,6 +189,24 @@ impl Net {
     pub fn numbered(&self) -> Vec<(u32, NetNs)> {
         let held = |(number, other): (u32, Other)| Some((number, other.hold()?));
         self.others().into_iter().filter_map(held).collect()
+    }
+
+    /// The same for a record.
+    pub fn try_numbered(&self) -> Result<Vec<(u32, NetNs)>, Errno> {
+        let mut others = Vec::new();
+        gather(&mut others, |give| {
+            let numbers = self.numbers.lock();
+            numbers
+                .iter()
+                .for_each(|(&n, other)| give(&(n, other.clone())));
+        })?;
+        let mut held = list_of(others.len())?;
+        held.extend(
+            others
+                .into_iter()
+                .filter_map(|(n, other)| Some((n, other.hold()?))),
+        );
+        Ok(held)
     }
 
     /// Whether the calling thread has `capability` over it.

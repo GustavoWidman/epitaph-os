@@ -17,7 +17,9 @@ use core::{mem, time::Duration};
 
 use abi::Errno;
 use handover::{
-    parts::{of_net, Card, Interface as Left, InterfaceMarks, Interfaces, TunDevice, INITIAL},
+    parts::{
+        of_net, Card, Interface as Left, InterfaceMarks, Interfaces, KnownNet, TunDevice, INITIAL,
+    },
     Record,
 };
 use net::wire::ethernet::Mac;
@@ -87,6 +89,14 @@ pub fn go_on(record: &Record, nets: &places::Arrived) -> Result<(), String> {
         made.map_err(|why| format!("{why:?}"))?;
         // Before a card is there.
         netfilter::record::go_on(record, &net, all.net)?;
+    }
+    for own in &record.net_namespaces {
+        let net = nets.net(own.net).map_err(|why| format!("{why}"))?;
+        for KnownNet { number, net: other } in &own.others {
+            let other = nets.net(*other).map_err(|why| format!("{why}"))?;
+            let given = net.give_number(&other, Some(*number));
+            given.map_err(|_| "a number for two namespaces")?;
+        }
     }
     for (left, card) in take_elsewhere() {
         let net = nets.net(left.net).map_err(|why| format!("{why}"))?;

@@ -19,6 +19,26 @@ type Damage = fn(&mut Record);
 /// route, a rule and a nexthop, which have the numbers of others in the first
 /// one.
 pub fn add(record: &mut Record) {
+    let known = |number, net| KnownNet { number, net };
+    let setting = |path: &[u8], value: &[u8]| Setting {
+        path: Bytes(path.into()),
+        value: Bytes(value.into()),
+    };
+    record.net_namespaces = vec![
+        NetNamespace {
+            net: INITIAL,
+            others: vec![known(3, OTHER)],
+            settings: vec![],
+        },
+        NetNamespace {
+            net: OTHER,
+            others: vec![known(0, INITIAL), known(1, OTHER)],
+            settings: vec![
+                setting(b"net/core/somaxconn", b"128\n"),
+                setting(b"net/ipv4/ip_default_ttl", b"40\n"),
+            ],
+        },
+    ];
     record.all_interfaces.push(Interfaces {
         net: OTHER,
         last_number: 1,
@@ -147,6 +167,53 @@ fn add_twins(record: &mut Record, net: u32) {
     let connections = record.tracked_connections[0].clone();
     let twin = TrackedConnections { net, ..connections };
     record.tracked_connections.push(twin);
+}
+
+#[test]
+fn a_namespace_knows_others_and_has_its_own_settings() {
+    look(&[
+        ("network namespace: no such network namespace", |record| {
+            record.net_namespaces[0].others[0].net = OTHER + 1
+        }),
+        ("network namespace: numbers out of order", |record| {
+            record.net_namespaces[1].others[1].number = 0
+        }),
+        (
+            "network namespace: a namespace with two numbers",
+            |record| record.net_namespaces[1].others[1].net = INITIAL,
+        ),
+        ("network namespace: a namespace with nothing", |record| {
+            record.net_namespaces[0].others.clear()
+        }),
+        ("network namespace: paths out of order", |record| {
+            record.net_namespaces[1].settings.reverse()
+        }),
+        ("network namespace: a setting of no namespace", |record| {
+            let settings = record.net_namespaces[1].settings.clone();
+            record.net_namespaces[0].settings = settings
+        }),
+        ("network namespace: a setting of no namespace", |record| {
+            record.net_namespaces[1].settings[1].path = Bytes(b"vm/swappiness".into())
+        }),
+        ("network namespace: two of one namespace", |record| {
+            record.net_namespaces[0].net = OTHER
+        }),
+        ("network namespace: namespaces out of order", |record| {
+            record.net_namespaces.reverse()
+        }),
+        (
+            "namespace: a network namespace without interfaces",
+            |record| {
+                let is_other = |own: &&Namespace| own.number == OTHER;
+                let other = record.namespaces.iter().find(is_other).unwrap().clone();
+                record.namespaces.push(Namespace {
+                    number: OTHER + 1,
+                    inode: other.inode - 100,
+                    ..other
+                });
+            },
+        ),
+    ]);
 }
 
 #[test]

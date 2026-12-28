@@ -19,7 +19,10 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks, TunDevice, INSTRUCTION_BYTES},
+    parts::{
+        Interface, Interfaces, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
+        INSTRUCTION_BYTES,
+    },
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
 };
@@ -121,6 +124,9 @@ const COSTS: Costs = Costs {
     extent: 24,
     namespace: 512,
     net: NetNs::BYTES as u64,
+    // Each is in a tree whose nodes may be half empty, and what a file held
+    // first is kept.
+    net_part: 192,
     // It is in two trees, whose nodes may be half empty.
     number: 96,
     // With the list of those around it.
@@ -213,9 +219,11 @@ pub fn pages_to_read(record: &Record, len: u64) -> u64 {
 /// been read.
 pub fn pages_to_make(record: &Record) -> u64 {
     // A process of the kernel's own sets them.
-    let settings = match record.settings.is_empty() {
-        true => 0,
-        false => COSTS.thread + COSTS.process,
+    let mut of_nets = record.net_namespaces.iter();
+    let has_some = !record.settings.is_empty() || of_nets.any(|own| !own.settings.is_empty());
+    let settings = match has_some {
+        false => 0,
+        true => COSTS.thread + COSTS.process,
     };
     (record.bytes_to_go_on(&costs()) + settings).div_ceil(PAGE)
 }
@@ -279,6 +287,15 @@ impl Holding {
     pub fn with_network(mut self, network: Network) -> Self {
         self.record.network = Some(network);
         self
+    }
+
+    /// Adds what a namespace has as a whole, if that is anything, after those
+    /// with lower numbers.
+    pub fn with_net(mut self, own: NetNamespace) -> Result<Self, Errno> {
+        if !own.others.is_empty() || !own.settings.is_empty() {
+            push(&mut self.record.net_namespaces, own)?;
+        }
+        Ok(self)
     }
 
     /// Adds the interfaces of a namespace and the paths by them, after those of

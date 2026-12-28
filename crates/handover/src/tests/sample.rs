@@ -2646,6 +2646,7 @@ fn machine_and_program() -> Record {
             key_of_tables: [0x9abc, 0xdef0],
             quiet_since: 6_895_000_000,
         }),
+        net_namespaces: vec![],
         all_interfaces: vec![Interfaces {
             net: INITIAL,
             last_number: 5,

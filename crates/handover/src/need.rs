@@ -91,6 +91,9 @@ pub struct Costs {
     pub namespace: u64,
     /// What one of the network has more than that.
     pub net: u64,
+    /// A number for one of the network, or a setting that somebody changed
+    /// there, without its bytes.
+    pub net_part: u64,
     /// The number that somebody has in a PID namespace.
     pub number: u64,
     /// A layer of a Landlock domain, a ruleset without its rules, and one of
@@ -414,6 +417,12 @@ impl Record {
             Kind::Names(_) | Kind::Mounts | Kind::Groups(_) | Kind::Ipc | Kind::Net => 0,
         });
         let nets = self.namespaces.iter().filter(|own| own.kind == Kind::Net);
+        let of_nets = self.net_namespaces.iter().map(|own| {
+            let bytes = own.settings.iter();
+            let bytes = bytes.map(|own| own.path.0.len() + own.value.0.len());
+            let parts = own.others.len() + own.settings.len();
+            parts as u64 * costs.net_part + bytes.sum::<usize>() as u64 * costs.byte
+        });
         let typed = self.terminals.iter().map(|own| match &own.input {
             Typed::Lines(own) => {
                 let lines = own.lines.iter().map(|line| line.0.len());
@@ -464,6 +473,7 @@ impl Record {
             + of_limits.sum::<u64>()
             + namespaces.sum::<u64>()
             + nets.count() as u64 * costs.net
+            + of_nets.sum::<u64>()
             + self.namespaces.len() as u64 * costs.namespace
             + numbers.sum::<usize>() as u64 * costs.number
             + self.views.len() as u64 * costs.view
@@ -652,6 +662,7 @@ impl Costs {
             extent: 0,
             namespace: 0,
             net: 0,
+            net_part: 0,
             number: 0,
             landlock_layer: 0,
             ruleset: 0,
@@ -805,6 +816,7 @@ mod tests {
         assert_eq!(count(|costs| costs.extent = 1), 4);
         assert_eq!(count(|costs| costs.namespace = 1), 7);
         assert_eq!(count(|costs| costs.net = 1), 1);
+        assert_eq!(count(|costs| costs.net_part = 1), 3 + 2);
         assert_eq!(count(|costs| costs.number = 1), 3);
         assert_eq!(count(|costs| costs.ipc = 1), 2);
         // Two segments, three sets, what somebody takes back in two, and who
@@ -848,9 +860,9 @@ mod tests {
         let of_attribute = "user.what".len() + "for".len();
         assert_eq!(
             count(|costs| costs.byte = 1),
-            // The last are those of UDP, of a raw socket, of frames, of netlink and
-            // of a TUN device.
-            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14 + 8 + 33
+            // The last are those of UDP, of a raw socket, of frames, of
+            // netlink, of a TUN device and of the settings of a namespace.
+            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14 + 8 + 33 + 48
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
         let groups = record.control_groups.len() as u64;
