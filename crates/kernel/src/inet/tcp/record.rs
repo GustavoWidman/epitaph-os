@@ -26,8 +26,8 @@ use net::{
 pub(super) use self::connection::{clock, clock_again};
 use self::connection::{Around, Queues};
 use super::{
-    now, orphans::Orphan, table::Key, Choice, Connection, Listen, Locked, Options, Parent, Phase,
-    State, TcpSocket,
+    now, orphans::Orphan, table::Key, Choice, Connection, Connections, Listen, Locked, Options,
+    Parent, Phase, State, TcpSocket,
 };
 use crate::{
     cgroup::PacketFilters,
@@ -409,6 +409,10 @@ fn leave(mut parts: Vec<Parts>, around: Around, record: &mut Record) -> Result<(
 pub fn check(record: &Record) -> Result<(), Errno> {
     for left in &record.tcp_connections {
         made_again(left, record).map(drop).map_err(errno_of)?;
+        reschedule_if_needed();
+    }
+    for left in &record.tcp_closed {
+        Connections::check_closed(left).map_err(errno_of)?;
         reschedule_if_needed();
     }
     Ok(())

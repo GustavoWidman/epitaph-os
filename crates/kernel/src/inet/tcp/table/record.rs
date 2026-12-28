@@ -77,6 +77,11 @@ impl Connections {
         Ok(all)
     }
 
+    /// Fails unless [`Connections::close_again`] can make `left`.
+    pub fn check_closed(left: &TcpClosed) -> Result<(), Why> {
+        Closed::arrived(left).map(drop)
+    }
+
     /// Puts the closed connection `left` in the table. No timer ends it before
     /// [`Connections::go_on`].
     pub fn close_again(&self, net: &Net, left: &TcpClosed) -> Result<(), Why> {

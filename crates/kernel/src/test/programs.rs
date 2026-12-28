@@ -159,6 +159,10 @@ pub(super) const TESTS: &[Test] = &[
     ),
     ("closed_ones_go_on", network::closed_ones_go_on),
     (
+        "a_wrong_closed_one_is_found",
+        network::a_wrong_closed_one_is_found,
+    ),
+    (
         "readers_of_the_log_come_back",
         reading::readers_of_the_log_come_back,
     ),
