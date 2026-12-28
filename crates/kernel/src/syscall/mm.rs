@@ -459,7 +459,7 @@ const MS_SYNC: u32 = 4;
 
 /// `msync`: what a shared mapping stores is in the file at once, so all
 /// that is left is to make the file's data durable when `MS_SYNC` asks for
-/// it.
+/// it. `ENOMEM` for a range that has no end in whole pages.
 pub fn msync(address: u64, len: u64, flags: u32) -> Result {
     if !address.is_multiple_of(PAGE_SIZE as u64)
         || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
@@ -467,8 +467,9 @@ pub fn msync(address: u64, len: u64, flags: u32) -> Result {
     {
         return Err(Errno::EINVAL);
     }
-    let end = address
-        .checked_add(len.next_multiple_of(PAGE_SIZE as u64))
+    let end = len
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .and_then(|len| address.checked_add(len))
         .ok_or(Errno::ENOMEM)?;
     let mm = current().thread().mm();
     let mut files: Vec<Arc<OpenFile>> = Vec::new();
