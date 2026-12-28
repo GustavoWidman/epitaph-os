@@ -57,6 +57,11 @@ pub struct Config {
     /// run of Linux's periodic collection, at most half its base
     /// reachable time.
     pub failed_time: Duration,
+    /// How often a failed router is asked again while packets go by another in
+    /// its place, `router_probe_interval`.
+    pub ask_again: Duration,
+    /// How long a failed router stays after a packet last went by another.
+    pub passed_over_time: Duration,
     /// The most packets and bytes held for one neighbor while it
     /// resolves, Linux's `unres_qlen` and `unres_qlen_bytes`. The oldest go
     /// first; the newest packet is always held.
@@ -78,6 +83,8 @@ impl Default for Config {
             delay: Duration::from_secs(5),
             stale_time: Duration::from_secs(60),
             failed_time: Duration::from_secs(15),
+            ask_again: Duration::from_secs(60),
+            passed_over_time: Duration::from_secs(3600),
             queue_packets: 101,
             queue_bytes: 212_992,
             held_bytes: usize::MAX,
@@ -228,7 +235,12 @@ enum Phase<P> {
         mac: Mac,
         probes: u32,
     },
-    Failed,
+    Failed {
+        /// When it was asked last, or gave no answer.
+        since: Instant,
+        /// A packet went by another in its place since then.
+        wanted: bool,
+    },
     /// An administrator's, which no message changes.
     Fixed(Mac, State),
 }
@@ -241,7 +253,7 @@ impl<P> Phase<P> {
             Phase::Stale(_) => State::Stale,
             Phase::Delay(_) => State::Delay,
             Phase::Probe { .. } => State::Probe,
-            Phase::Failed => State::Failed,
+            Phase::Failed { .. } => State::Failed,
             Phase::Fixed(_, state) => *state,
         }
     }
@@ -253,7 +265,7 @@ impl<P> Phase<P> {
             | Phase::Delay(mac)
             | Phase::Fixed(mac, _)
             | Phase::Probe { mac, .. } => Some(mac),
-            Phase::Incomplete { .. } | Phase::Failed => None,
+            Phase::Incomplete { .. } | Phase::Failed { .. } => None,
         }
     }
 
@@ -416,13 +428,32 @@ impl<P> Cache<P> {
                 }
                 Resolve::Held { dropped }
             }
-            Phase::Failed => {
+            Phase::Failed { .. } => {
                 let (phase, dropped) = self.held.begin(packet, bytes, config.held_bytes);
                 entry.phase = phase;
                 arm(&mut self.timers, key, entry, now + config.retrans_time);
                 Resolve::Solicit { dropped }
             }
         }
+    }
+
+    /// Whether the router `key` gave no answer, so that a packet goes by another
+    /// that leads there too. It is asked again then, though not often, and stays
+    /// what it is until it answers.
+    pub fn has_failed(&mut self, now: Instant, key: Key) -> bool {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        let Phase::Failed { since, wanted } = &mut entry.phase else {
+            return false;
+        };
+        entry.used = now;
+        if !*wanted {
+            *wanted = true;
+            let at = now.max(*since + self.config.ask_again);
+            arm(&mut self.timers, key, entry, at);
+        }
+        true
     }
 
     /// Takes what an ARP or NDP message says about `key`: its MAC, if the
@@ -532,7 +563,11 @@ impl<P> Cache<P> {
                 }
                 Phase::Incomplete { .. } | Phase::Probe { .. } => {
                     self.held.let_go(&entry.phase);
-                    let held = match core::mem::replace(&mut entry.phase, Phase::Failed) {
+                    let failed = Phase::Failed {
+                        since: now,
+                        wanted: false,
+                    };
+                    let held = match core::mem::replace(&mut entry.phase, failed) {
                         Phase::Incomplete { queue, .. } => {
                             queue.into_iter().map(|(packet, _)| packet).collect()
                         }
@@ -558,7 +593,12 @@ impl<P> Cache<P> {
                     actions.push(Action::Solicit { key, to: Some(mac) });
                     Some(now + config.retrans_time)
                 }
-                Phase::Stale(_) | Phase::Failed | Phase::Fixed(..) => None,
+                Phase::Failed { since, wanted } if *wanted => {
+                    (*since, *wanted) = (now, false);
+                    actions.push(Action::Solicit { key, to: None });
+                    Some(now + config.passed_over_time)
+                }
+                Phase::Stale(_) | Phase::Failed { .. } | Phase::Fixed(..) => None,
             };
             match next {
                 Some(at) => arm(&mut self.timers, key, entry, at),
@@ -591,7 +631,13 @@ impl<P> Cache<P> {
             State::Stale => (Phase::Stale(mac), now + config.stale_time),
             State::Delay => (Phase::Delay(mac), now + config.delay),
             State::Probe => (Phase::Probe { mac, probes: 0 }, now + config.retrans_time),
-            State::Incomplete | State::Failed => (Phase::Failed, now + config.failed_time),
+            State::Incomplete | State::Failed => {
+                let failed = Phase::Failed {
+                    since: now,
+                    wanted: false,
+                };
+                (failed, now + config.failed_time)
+            }
             State::NoArp | State::Permanent => (Phase::Fixed(mac, state), NEVER),
         };
         let resolved = phase.mac().is_some();
@@ -659,7 +705,7 @@ impl<P> Cache<P> {
             .entries
             .iter()
             .filter_map(|(&key, entry)| match entry.phase {
-                Phase::Failed => Some((false, entry.used, key)),
+                Phase::Failed { .. } => Some((false, entry.used, key)),
                 Phase::Stale(_) => Some((true, entry.used, key)),
                 _ => None,
             })
@@ -783,6 +829,38 @@ mod tests {
         assert_eq!(cache.poll(at(22.0)), vec![]);
         assert_eq!(state(&cache, gw), None);
         assert_eq!(cache.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_failed_router_is_asked_again_while_others_take_its_packets() {
+        let mut cache: Cache<u32> = Cache::new(Config::default());
+        let router = key(2);
+        assert!(!cache.has_failed(at(0.0), router));
+        cache.resolve(at(0.0), router, 1, 100);
+        assert!(!cache.has_failed(at(0.0), router));
+        for second in 1..=3 {
+            cache.poll(at(second.into()));
+        }
+        let solicit = || {
+            vec![Action::Solicit {
+                key: router,
+                to: None,
+            }]
+        };
+        for second in 4..63 {
+            assert!(cache.has_failed(at(second.into()), router));
+            assert_eq!(cache.poll(at(second.into())), vec![]);
+        }
+        assert_eq!(cache.poll(at(63.0)), solicit());
+        // It stays for a while without a packet, and is asked for the next one.
+        assert_eq!(cache.poll(at(3600.0)), vec![]);
+        assert!(cache.has_failed(at(3600.0), router));
+        assert_eq!(cache.next_deadline(), Some(at(3600.0)));
+        assert_eq!(cache.poll(at(3600.0)), solicit());
+        let answer = Update::advertisement(true, true, true);
+        cache.update(at(3601.0), router, Some(GATEWAY), answer);
+        assert!(!cache.has_failed(at(3601.0), router));
+        assert_eq!(state(&cache, router), Some(State::Reachable));
     }
 
     #[test]

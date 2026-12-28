@@ -399,15 +399,15 @@ impl Route {
         })
     }
 
-    /// The hop for `flow`, among those whose interface is `usable` when
-    /// there are several.
-    fn choose(&self, flow: &Flow, usable: impl Fn(u32) -> bool) -> Option<Hop> {
+    /// The hop for `flow`, among those that are `usable` when there are
+    /// several.
+    fn choose(&self, flow: &Flow, usable: impl Fn(&Hop) -> bool) -> Option<Hop> {
         let bound = |oif: u32| flow.oif == 0 || oif == 0 || oif == flow.oif;
         let several = self.several();
         if several.is_empty() {
             return bound(self.oif).then(|| self.first_hop());
         }
-        let fit = |hop: &&Hop| bound(hop.oif) && usable(hop.oif);
+        let fit = |hop: &&Hop| bound(hop.oif) && usable(hop);
         let total: u64 = several
             .iter()
             .filter(fit)
@@ -1049,7 +1049,7 @@ impl Tables {
         &'a self,
         route: &'a Route,
         flow: &Flow,
-        usable: impl Fn(u32) -> bool,
+        usable: impl Fn(&Hop) -> bool,
     ) -> Option<Found<'a>> {
         if let Some(leaving) = &self.leaving {
             return leaving.way(route, flow, usable);
@@ -1070,34 +1070,54 @@ impl Tables {
     /// route with several hops, those count whose interface is `usable`.
     #[inline]
     pub fn lookup(&self, flow: &Flow, usable: impl Fn(u32) -> bool) -> Result<Found<'_>, NoRoute> {
-        self.lookup_among(flow, |_| true, usable)
+        self.lookup_past(flow, usable, |_| false)
     }
 
-    /// `lookup` that passes over the routes that do not `count`.
+    /// [`Tables::lookup`] that takes a hop which `is_dead` only if its table
+    /// has no other route for the flow, not even one of a higher metric or to
+    /// more destinations.
+    #[inline]
+    pub fn lookup_past(
+        &self,
+        flow: &Flow,
+        usable: impl Fn(u32) -> bool,
+        is_dead: impl Fn(&Hop) -> bool,
+    ) -> Result<Found<'_>, NoRoute> {
+        self.lookup_among(flow, |_| true, usable, is_dead)
+    }
+
+    /// `lookup_past` that passes over the routes that do not `count`.
     #[inline]
     fn lookup_among(
         &self,
         flow: &Flow,
         count: impl Fn(&Route) -> bool,
         usable: impl Fn(u32) -> bool,
+        is_dead: impl Fn(&Hop) -> bool,
     ) -> Result<Found<'_>, NoRoute> {
         let v6 = flow.dst.is_ipv6();
         let bits = bits(flow.dst);
+        let counts = |route: &Route| (route.tos == 0 || route.tos == flow.tos) && count(route);
         let found = self.rules(v6).find(flow, |id, suppress| {
-            self.table(id)?
-                .family(v6)
-                .find(bits, |list| {
-                    list.iter().find_map(|route| {
-                        if route.tos != 0 && route.tos != flow.tos || !count(route) {
-                            return None;
-                        }
-                        self.way(route, flow, &usable)
+            let routes = self.table(id)?.family(v6);
+            let mut found = routes.find(bits, |list| {
+                let mut routes = list.iter().filter(|route| counts(route));
+                routes.find_map(|route| self.way(route, flow, |hop| usable(hop.oif)))
+            })?;
+            if is_dead(&found.hop) {
+                let lives = |hop: &Hop| !is_dead(hop);
+                let other = routes.find(bits, |list| {
+                    let mut routes = list.iter().filter(|route| counts(route));
+                    routes.find_map(|route| {
+                        let way = self.way(route, flow, |hop| usable(hop.oif) && lives(hop));
+                        way.filter(|found| lives(&found.hop))
                     })
-                })
-                .filter(|found| {
-                    let length = u32::from(found.route.dst.len);
-                    found.route.kind != Kind::Throw && suppress.is_none_or(|most| length > most)
-                })
+                });
+                found = other.unwrap_or(found);
+            }
+            let length = u32::from(found.route.dst.len);
+            let counts = suppress.is_none_or(|most| length > most);
+            (counts && found.route.kind != Kind::Throw).then_some(found)
         })?;
         if found.is_blackhole() {
             return Err(NoRoute::Blackhole);
@@ -1158,7 +1178,7 @@ impl Tables {
             })
         });
         own.filter(direct).or_else(|| {
-            let found = self.lookup_among(&flow, near, |_| true).ok();
+            let found = self.lookup_among(&flow, near, |_| true, |_| false).ok();
             found.filter(direct)
         })
     }
@@ -1764,6 +1784,42 @@ mod tests {
         let other = by(7, 1024, Low);
         tables.insert(other, Insert::REPLACE).unwrap();
         assert_eq!(oifs(&tables), [6, 2, 5, 4, 7]);
+    }
+
+    #[test]
+    fn a_dead_router_comes_last() {
+        let mut tables = Tables::new();
+        let (any, far) = (prefix(v6("::"), 0), prefix(v6("2001:db8::"), 32));
+        let to = v6("2001:db8::1");
+        let mut own = unicast(far, Some(v6("fe80::5")), 5, 1);
+        own.table = 7;
+        let mut several = unicast(far, Some(v6("fe80::1")), 1, 1024);
+        several.set_hops(&[1, 2].map(|n| hop(v6(&alloc::format!("fe80::{n}")), n, 1)));
+        for route in [
+            several,
+            unicast(far, Some(v6("fe80::3")), 3, 2048),
+            unicast(any, Some(v6("fe80::4")), 4, 1024),
+            own,
+        ] {
+            tables.insert(route, Insert::ADD).unwrap();
+        }
+        let by = |tables: &Tables, hash, dead: &[u32]| {
+            let flow = Flow {
+                hash,
+                ..Flow::to(to)
+            };
+            let found = tables.lookup_past(&flow, |_| true, |hop| dead.contains(&hop.oif));
+            found.unwrap().hop.oif
+        };
+        assert_eq!([0, u32::MAX].map(|hash| by(&tables, hash, &[])), [1, 2]);
+        assert_eq!([0, u32::MAX].map(|hash| by(&tables, hash, &[1])), [2, 2]);
+        assert_eq!(by(&tables, 0, &[1, 2]), 3);
+        assert_eq!(by(&tables, 0, &[1, 2, 3]), 4);
+        assert_eq!(by(&tables, 0, &[1, 2, 3, 4]), 1);
+        // A table that leads there by a dead router alone is still the one.
+        let rule = Rule::new(1, Action::Lookup(7));
+        tables.rules_mut(true).add(rule);
+        assert_eq!(by(&tables, 0, &[5]), 5);
     }
 
     #[test]

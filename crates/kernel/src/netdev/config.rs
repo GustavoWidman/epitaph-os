@@ -38,8 +38,8 @@ use net::{
     nexthop::{self, Leads, Nexthop, Nexthops},
     pieces::{Edit, Pieces},
     route::{
-        self, protocol, rtax, scope, table, Budget, Flow, Found, Insert, Kind as RouteKind, News,
-        NoRoute, Prefix, Route, Rule, Selector, Sweep,
+        self, protocol, rtax, scope, table, Budget, Flow, Found, Hop, Insert, Kind as RouteKind,
+        News, NoRoute, Prefix, Route, Rule, Selector, Sweep,
     },
     slaac,
     source::{Candidate, Preferences},
@@ -50,7 +50,7 @@ use net::{
 };
 
 use super::{
-    flags,
+    flags, neighbor,
     tunnel::{Flavor, Tunnel},
     wireguard::{self, Wireguard},
     Interface, Kind, Name, Port, What, LOOPBACK,
@@ -724,10 +724,20 @@ impl Config {
         Some(if named { device } else { first })
     }
 
-    /// The route `flow` takes. Of several hops, one whose link is up.
+    /// The route `flow` takes. Of several hops, one whose link is up. A machine
+    /// that is no IPv6 router itself goes by one that gave no answer only if
+    /// there is no other, as Linux does.
     pub fn find(&self, flow: &Flow) -> Result<Found<'_>, NoRoute> {
-        self.routes
-            .lookup(flow, |oif| self.link(oif).is_some_and(Link::is_open))
+        let is_host = self.conf6.all.get(V6::Forwarding) == 0;
+        let is_dead = |hop: &Hop| {
+            let router = hop.gateway.filter(|by| by.is_ipv6() && flow.dst.is_ipv6());
+            router.filter(|_| is_host).is_some_and(|router| {
+                let link = self.link(hop.oif);
+                link.is_some_and(|link| neighbor::has_failed(&link.interface, router))
+            })
+        };
+        let is_open = |oif| self.link(oif).is_some_and(Link::is_open);
+        self.routes.lookup_past(flow, is_open, is_dead)
     }
 
     /// Where the packets of `flow` go. The limited broadcast address goes

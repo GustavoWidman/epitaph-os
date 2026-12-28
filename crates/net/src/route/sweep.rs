@@ -179,7 +179,7 @@ impl Leaving {
         &'a self,
         route: &'a Route,
         flow: &Flow,
-        usable: impl Fn(u32) -> bool,
+        usable: impl Fn(&Hop) -> bool,
     ) -> Option<Found<'a>> {
         let (hop, source) = match self.fate(route) {
             Fate::Stays => (route.choose(flow, usable)?, route.prefsrc),
