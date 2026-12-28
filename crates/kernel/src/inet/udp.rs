@@ -687,6 +687,7 @@ impl UdpSocket {
                     None => path.source()?,
                 },
                 ip if ip.is_unspecified() || ip.is_multicast() => path.source()?,
+                ip if path.source != Some(ip) && self.net.is_broadcast(ip) => path.source()?,
                 ip if ip.is_ipv4() == dst.is_ipv4() => ip,
                 _ => return Err(Errno::ENETUNREACH),
             };

@@ -426,9 +426,12 @@ fn check_bind(socket: &Socket, address: SocketAddr, any_port: bool) -> Result<()
             return Err(Errno::EADDRNOTAVAIL);
         }
     }
-    if !common(socket).bindable(socket.net(), address.ip())
-        && (!address.ip().is_multicast() || matches!(socket, Socket::Tcp(_)))
-    {
+    let is_of_many = |ip: IpAddr| match socket {
+        Socket::Tcp(_) => false,
+        Socket::Udp(_) => ip.is_multicast() || socket.net().is_broadcast(ip),
+        Socket::Raw(_) => ip.is_multicast(),
+    };
+    if !common(socket).bindable(socket.net(), address.ip()) && !is_of_many(address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
     }
     let port = !any_port && !matches!(socket, Socket::Raw(_));
