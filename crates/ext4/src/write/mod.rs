@@ -225,6 +225,9 @@ pub(crate) struct State {
     /// The superblock on disk says the filesystem was unmounted cleanly,
     /// so the next commit marks it in use first.
     clean: bool,
+    /// It said so when the filesystem was mounted. Without a journal only
+    /// `e2fsck` can say it again of one that crashed.
+    was_whole: bool,
     /// See [`Filesystem::fail_allocation`].
     #[cfg(feature = "craft")]
     allocations_left: Option<u32>,
@@ -405,6 +408,24 @@ impl<S: BlockSource> Filesystem<S> {
     }
 }
 
+/// `s_state`, and its bits for a filesystem that was unmounted and for one
+/// that has errors.
+const STATE_AT: usize = 0x3A;
+const VALID_FS: u16 = 1;
+const ERROR_FS: u16 = 2;
+
+/// Has the superblock `sb` say that somebody uses the filesystem. After a
+/// crash that asks for the journal, or without one for `e2fsck`.
+fn say_in_use(sb: &mut [u8], has_journal: bool) {
+    if has_journal {
+        let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
+        set32(sb, 0x60, incompat);
+    } else {
+        let state = le16(sb, STATE_AT) & !VALID_FS;
+        set16(sb, STATE_AT, state);
+    }
+}
+
 /// Quota files the writer would have to keep in step with every
 /// allocation.
 const RO_COMPAT_QUOTA: u32 = 0x100;
@@ -488,19 +509,21 @@ impl<S: BlockDevice> Filesystem<S> {
         if let Some(last) = cut_after {
             self.cut_orphans(last)?;
         }
-        let has_journal = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.journal.is_some());
+        self.state()?.was_whole = self.is_whole()?;
+        let has_journal = self.state()?.journal.is_some();
         let sb = self.sb_mut()?;
-        if has_journal {
-            let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
-            set32(sb, 0x60, incompat);
-        }
+        say_in_use(sb, has_journal);
         set32(sb, 0x2C, now.sec as u32);
         let count = le16(sb, 0x34).wrapping_add(1);
         set16(sb, 0x34, count);
         self.finish_transaction()
+    }
+
+    /// Whether the superblock says that the filesystem was unmounted.
+    fn is_whole(&self) -> Result<bool, Error> {
+        let block = superblock::OFFSET >> self.sb.block_shift;
+        let at = (superblock::OFFSET - (block << self.sb.block_shift)) as usize;
+        Ok(le16(&self.read_block(block)?, at + STATE_AT) & VALID_FS != 0)
     }
 
     /// Sets up the running transaction. Nothing is written.
@@ -522,6 +545,7 @@ impl<S: BlockDevice> Filesystem<S> {
             dir_rotor: 0,
             failed: false,
             clean: false,
+            was_whole: false,
             #[cfg(feature = "craft")]
             allocations_left: None,
         }));

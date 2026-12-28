@@ -61,7 +61,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let is_done =
             state.txn.blocks.is_empty() && state.committed.is_empty() && state.in_flight.is_none();
-        if !is_done || state.journal.is_some() && !state.clean {
+        if !is_done || !state.clean {
             return Err(Error::Invalid);
         }
         let (rest, orphan) = self.rest_on_disk()?;
@@ -155,8 +155,10 @@ impl<S: BlockDevice> Filesystem<S> {
             fs.set_journal_features(journal)?;
         }
         fs.start(journal, orphans, now);
+        let was_whole = fs.is_whole()?;
         if let Some(state) = &mut fs.state {
             state.clean = true;
+            state.was_whole = was_whole;
         }
         Ok(fs)
     }
