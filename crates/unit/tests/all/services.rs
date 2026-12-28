@@ -1666,7 +1666,7 @@ fn a_direct_restart_can_be_stopped() {
     let mut world = fails_once("direct");
     world.stop("a.service");
     world.pass(5.0);
-    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
     assert_eq!(world.state("b.service"), "inactive (dead)");
     world.assert_idle();
 
@@ -1677,6 +1677,22 @@ fn a_direct_restart_can_be_stopped() {
     world.stop("a.service");
     world.pass(5.0);
     assert_eq!(world.state("a.service"), "inactive (dead)");
+    world.assert_idle();
+}
+
+/// The service has not failed for good when somebody stops it between two
+/// runs. Its result still says how the last one ended.
+#[test]
+fn a_stop_between_two_runs_leaves_the_service_inactive() {
+    let mut world = started("ExecStart=/daemon\nRestart=always\nRestartSec=5");
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    world.stop("a.service");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.result("a.service"), "exit-code");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.pass(10.0);
+    assert_eq!(world.started.len(), 1);
     world.assert_idle();
 }
 
