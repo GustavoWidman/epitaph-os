@@ -1763,16 +1763,24 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         }
         Ok(Some((info, action))) => {
             finish_restart(frame, restart, Some(action.sa_flags));
-            if run_handler(frame, thread, info, action).is_err() {
-                let info = self::info(Signal::SIGSEGV, SI_KERNEL);
-                let core = coredump::dump(current.task(), frame, &info);
-                return Outcome::ExitGroup(super::ExitStatus::Killed {
-                    signal: Signal::SIGSEGV,
-                    core,
-                });
+            let Err(error) = run_handler(frame, thread, info, action) else {
+                trace::enter_handler(current.task(), frame);
+                return Outcome::Continue;
+            };
+            let fault = self::info(Signal::SIGSEGV, SI_KERNEL);
+            // With a handler that the CPU cannot go to, the program would just
+            // go on after one for SIGSEGV.
+            if signal_of(&info) != Signal::SIGSEGV && error != Errno::EINVAL {
+                // That handler may have a stack with room.
+                force(fault);
+                return Outcome::Continue;
             }
-            trace::enter_handler(current.task(), frame);
-            Outcome::Continue
+            report_no_handler(frame, thread.process());
+            let core = coredump::dump(current.task(), frame, &fault);
+            Outcome::ExitGroup(super::ExitStatus::Killed {
+                signal: Signal::SIGSEGV,
+                core,
+            })
         }
     }
 }
@@ -2021,12 +2029,8 @@ fn prepare_handler(
     info: Siginfo,
     action: KernelSigaction,
 ) -> Option<SignalDelivery> {
-    let (mask, altstack) = thread.with_signals(|signals| {
-        (
-            signals.saved_mask.take().unwrap_or(signals.mask),
-            signals.altstack,
-        )
-    });
+    let (mask, altstack) = thread
+        .with_signals(|signals| (signals.saved_mask.unwrap_or(signals.mask), signals.altstack));
     let use_altstack = action.sa_flags & SigactionFlags::SA_ONSTACK.0 != 0
         && altstack.ss_flags & SS_DISABLE == 0
         && !on_stack(&altstack, sp);
@@ -2062,7 +2066,9 @@ fn begin_handler(thread: &Thread, delivery: &SignalDelivery) {
     let signal = signal_of(info);
     let flags = action.sa_flags;
     change_mask(thread, |signals| {
-        // The mask of a call that let the signal through still holds.
+        // The mask of a call that let the signal through still holds. The one
+        // to go back to is in the frame.
+        signals.saved_mask = None;
         signals.mask |= action.sa_mask;
         if flags & SigactionFlags::SA_NODEFER.0 == 0 {
             signals.mask |= bit(signal);
@@ -2088,29 +2094,30 @@ fn begin_handler(thread: &Thread, delivery: &SignalDelivery) {
 }
 
 /// Builds the signal frame for `action` and enters the handler with the
-/// handler's mask. Fails if the frame does not fit, which ends the process
-/// with `SIGSEGV`.
+/// handler's mask. Fails if the frame does not fit or, with `EINVAL`, if the
+/// CPU cannot go to the handler, and then changes nothing.
 fn run_handler(
     frame: &mut TrapFrame,
     thread: &Thread,
     info: Siginfo,
     action: KernelSigaction,
-) -> Result<(), ()> {
+) -> Result<(), Errno> {
     // The handler returns to where the section starts over.
     thread.rseq.leave_section(frame);
-    let delivery = prepare_handler(thread, frame.sp(), info, action).ok_or(())?;
-    if CurrentArch::push_signal_frame(frame, &delivery).is_err() {
-        if may_report() {
-            kprintln!(
-                "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
-                thread.process().pid(),
-                frame.pc()
-            );
-        }
-        return Err(());
-    }
+    let delivery = prepare_handler(thread, frame.sp(), info, action).ok_or(Errno::EFAULT)?;
+    CurrentArch::push_signal_frame(frame, &delivery)?;
     begin_handler(thread, &delivery);
     Ok(())
+}
+
+fn report_no_handler(frame: &TrapFrame, process: &Process) {
+    if may_report() {
+        kprintln!(
+            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no way into a signal handler",
+            process.pid(),
+            frame.pc()
+        );
+    }
 }
 
 /// What becomes of a system call that a signal interrupted.

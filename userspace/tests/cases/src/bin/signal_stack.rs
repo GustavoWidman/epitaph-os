@@ -1,19 +1,22 @@
 //! `sigaltstack` with one place for the new stack and the old one, one that
-//! is set only until a handler starts, and a stack that would reach past the
-//! last address: `sigaltstack` takes it, and the signal that should run on it
-//! ends the process.
+//! is set only until a handler starts, and a stack that has no room:
+//! `sigaltstack` takes it, and the signal that should run on it becomes a
+//! `SIGSEGV`, which ends the process or has a handler on another stack.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 use cases::identity::{expect, isolated, must};
-use cases::raw::{call, Sys, EPERM};
-use cases::{sys, trace};
+use cases::raw::{call, Sys, EINTR, EPERM};
+use cases::signals::{block, pending};
+use cases::sys::{self, SigInfo};
+use cases::trace;
 
 const SA_ONSTACK: c_int = 0x0800_0000;
 const SS_ONSTACK: u64 = 1;
 const SS_DISABLE: u64 = 2;
 const SS_AUTODISARM: u64 = 1 << 31;
+const SI_KERNEL: c_int = 0x80;
 
 extern "C" fn handle(_: c_int) {
     // SAFETY: ends the process.
@@ -55,9 +58,15 @@ fn set_while_on_it() {
 }
 
 static FLAGS: AtomicI32 = AtomicI32::new(-1);
+static CODE: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn note_flags(_: c_int) {
     FLAGS.store(setting()[1] as i32, SeqCst);
+}
+
+extern "C" fn note_code(_: c_int, info: *mut SigInfo, _: *mut c_void) {
+    // SAFETY: the kernel passes a siginfo_t to an SA_SIGINFO handler.
+    CODE.store(unsafe { (*info).code }, SeqCst);
 }
 
 /// Every handler takes the stack away while it runs, also one that has no use
@@ -77,6 +86,28 @@ fn until_a_handler() {
     }
 }
 
+/// The signal whose frame finds no room does not have its handler, and that
+/// of `SIGSEGV` goes back to where the program was, with its mask.
+fn without_room() {
+    const NOWHERE: u64 = 1 << 20;
+    let mut stack = [NOWHERE, 0, 64 << 10];
+    swap(&mut stack, true);
+    sys::set_handler(sys::SIGUSR1, handle as *const () as usize, SA_ONSTACK);
+    let segv = note_code as *const () as usize;
+    sys::set_handler(sys::SIGSEGV, segv, sys::SA_SIGINFO);
+    trace::raise(sys::SIGUSR1);
+    expect(CODE.swap(-1, SeqCst), SI_KERNEL, "the code of the SIGSEGV");
+
+    block(&[sys::SIGUSR1]);
+    trace::raise(sys::SIGUSR1);
+    let none = 0u64;
+    let args = [&raw const none as u64, 8];
+    expect(call(Sys::rt_sigsuspend, args), Err(EINTR), "rt_sigsuspend");
+    expect(CODE.load(SeqCst), SI_KERNEL, "the code of the next one");
+    trace::raise(sys::SIGUSR1);
+    expect(pending(sys::SIGUSR1), true, "the mask after the call");
+}
+
 fn main() {
     // The C library or Rust may have set one.
     let mut before = [0; 3];
@@ -90,6 +121,7 @@ fn main() {
 
     isolated(set_while_on_it);
     isolated(until_a_handler);
+    isolated(without_room);
 
     let pid = sys::spawn(|| {
         sys::set_handler(sys::SIGUSR1, handle as *const () as usize, SA_ONSTACK);

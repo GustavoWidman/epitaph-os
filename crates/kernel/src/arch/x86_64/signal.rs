@@ -78,7 +78,7 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
     if action.sa_flags & SigactionFlags::SA_RESTORER.0 == 0 {
         return Err(Errno::EFAULT);
     }
-    check_user_pc(action.sa_handler)?;
+    check_user_pc(action.sa_handler).map_err(|_| Errno::EINVAL)?;
     let top = delivery
         .stack_top
         .unwrap_or(frame.rsp.wrapping_sub(RED_ZONE));
