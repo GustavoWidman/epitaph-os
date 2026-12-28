@@ -5,13 +5,14 @@
 //! tmpfs and through an overlay.
 
 use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::time::{Duration, SystemTime};
 
 use cases::fail;
 use cases::namespaces::umount;
 use cases::overlays::{expect, must, set_attribute, Layers};
-use cases::raw::{at, call, text, Sys};
+use cases::raw::{at, call, text, Sys, EOPNOTSUPP};
 
 const ROUNDS: u32 = 50;
 const HOME: &str = "/times-in-steps";
@@ -110,6 +111,35 @@ fn changes_show(dir: &str) {
     must(fs::remove_dir(&sub), "rmdir");
 }
 
+/// Room, zeros and a hole each show in both times of a file in `dir`, on a
+/// filesystem whose files have blocks: room in a tmpfs shows in neither.
+fn room_shows(dir: &str) {
+    const KEEP_SIZE: u64 = 1;
+    const PUNCH_HOLE: u64 = 2;
+    const ZERO_RANGE: u64 = 0x10;
+    let path = format!("{dir}/room");
+    let file = must(File::create(&path), "create");
+    must(file.write_all_at(&[1; 8192], 0), "write");
+    let space = |mode| call(Sys::fallocate, [file.as_raw_fd() as u64, mode, 0, 8192]);
+    // Cairn has no blocks without data, so it makes holes alone.
+    let has_room = space(0) != Err(EOPNOTSUPP);
+    for _ in 0..ROUNDS {
+        for (what, mode) in [
+            ("room", 0),
+            ("room that is there", KEEP_SIZE),
+            ("zeros", ZERO_RANGE),
+            ("a hole", PUNCH_HOLE | KEEP_SIZE),
+        ] {
+            if has_room || mode & PUNCH_HOLE != 0 {
+                shows(what, &[(&path, Sets::Both)], || {
+                    must(space(mode), what);
+                });
+            }
+        }
+    }
+    must(fs::remove_file(&path), "unlink");
+}
+
 /// What a program sets is what it reads, and the next write takes it away.
 fn set_times_stay(dir: &str) {
     let path = format!("{dir}/set");
@@ -200,6 +230,7 @@ fn main() {
         set_times_stay(dir);
         in_steps(dir);
     }
+    room_shows(&disk);
     for (first, second) in [
         (&disk, &disk),
         (&disk, &memory),

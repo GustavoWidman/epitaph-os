@@ -5759,11 +5759,7 @@ impl Inode for Node {
                 };
                 match raw {
                     Ok(raw) => {
-                        let what = match change {
-                            Change::Fill => Stamps::Changed,
-                            Change::Zero | Change::Punch => Stamps::Both,
-                        };
-                        self.stamped(fs, raw, true, what);
+                        self.stamped(fs, raw, true, Stamps::Both);
                         // The holes have their blocks, those of pages that
                         // waited for some too: nobody is to see them taken
                         // and promised at once.
