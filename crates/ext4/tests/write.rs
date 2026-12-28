@@ -1155,3 +1155,27 @@ fn the_inode_does_not_know_the_blocks_of_a_file_in_many_pieces() {
     }
     assert_eq!(in_place(&rig, ino, 0, 1), None);
 }
+
+/// A directory has up to 65000 links, as on Linux. With `dir_nlink` it then
+/// goes to 1, for "many", and stays there.
+#[test]
+fn a_directory_has_as_many_links_as_on_linux() {
+    let without = rw::EXT4.replace("dir_nlink,", "");
+    for (features, last) in [(rw::EXT4, 1), (&without, 65_000)] {
+        let features = format!("none,{features}");
+        let image = rw::mkfs(16 << 20, &["-b", "4096", "-I", "256", "-O", &features]);
+        let image = rw::debugfs_script(&image, "sif / links_count 64999\n", &[]);
+        let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(1)).unwrap();
+        let mut make = |name: &[u8]| {
+            let node = rw::Rig::new_node(NodeKind::Directory);
+            fs.create(2, name, node, rw::at(2))
+                .map(|made| made.dir.links)
+        };
+        assert_eq!(make(b"one"), Ok(65_000));
+        let more = make(b"two");
+        match last {
+            1 => assert_eq!((more, make(b"three")), (Ok(1), Ok(1))),
+            _ => assert_eq!(more, Err(Error::TooManyLinks)),
+        }
+    }
+}

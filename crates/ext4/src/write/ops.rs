@@ -72,7 +72,7 @@ impl<S: BlockSource> Filesystem<S> {
         if dir.links == 1 && self.sb.ro_compat & RO_COMPAT_DIR_NLINK != 0 {
             return Ok(());
         }
-        if dir.links >= LINK_MAX - 1 {
+        if dir.links >= LINK_MAX {
             if self.sb.ro_compat & RO_COMPAT_DIR_NLINK == 0 {
                 return Err(Error::TooManyLinks);
             }
