@@ -24,6 +24,7 @@ use crate::{
     data::{Registers, Verdict},
     expr::{need, target, Build, Expression, Keeps, Notrack, Place},
     log,
+    queue::Balance,
     ruleset::Table,
     wire::{Attrs, Result},
 };
@@ -75,6 +76,7 @@ pub static KNOWN: &[Known] = &[
         .of(families::IPV6)
         .table("nat")
         .hooks(NETMAP_HOOKS),
+    known("NFQUEUE", &[(0, 2), (1, 4), (2, 6), (3, 6)]),
     known("NOTRACK", &[(0, 0)]).of(families::IP).table("raw"),
     known("REDIRECT", &[(0, V4_RANGE)])
         .of(families::IPV4)
@@ -123,6 +125,15 @@ impl Target {
             "MASQUERADE" | "REDIRECT" => ranges && flags & flag::ADDRESSES == 0,
             "NETMAP" => ranges && flags & flag::ADDRESSES != 0,
             "DSCP" if fields.u8(0) > MOST_DSCP => return Err(Errno::EDOM.into()),
+            "NFQUEUE" => {
+                queues(&info, build)?;
+                let known_flags = match info.revision {
+                    0 | 1 => u16::MAX,
+                    2 => QUEUE_BYPASS,
+                    _ => QUEUE_BYPASS | QUEUE_FANOUT,
+                };
+                fields.u16(4) & !known_flags == 0
+            }
             "NFLOG" => fields.u16(8) & !1 == 0 && info.bytes[75] == 0,
             "LOG" => fields.u8(0) < 8 && info.bytes[31] == 0,
             "CT" => {
@@ -246,6 +257,20 @@ impl Target {
     }
 }
 
+/// `NFQ_FLAG_*`
+const QUEUE_BYPASS: u16 = 1;
+const QUEUE_FANOUT: u16 = 2;
+
+/// The queues that `NFQUEUE` names: the first struct of it has only one.
+fn queues(info: &Info, build: &Build) -> Result<Balance> {
+    let fields = info.fields();
+    let count = match info.revision {
+        0 => 1,
+        _ => fields.u16(2),
+    };
+    Balance::new(fields.u16(0), count, build)
+}
+
 /// `XT_CT_NOTRACK`
 const NOTRACK: u16 = 1;
 
@@ -316,8 +341,8 @@ impl Expression for Target {
     fn keeps(&self) -> Keeps {
         match self.info.known.name {
             "CHECKSUM" | "CONNMARK" | "CT" | "DNAT" | "DSCP" | "LOG" | "MARK" | "MASQUERADE"
-            | "NETMAP" | "NFLOG" | "NOTRACK" | "REDIRECT" | "REJECT" | "SNAT" | "TCPMSS"
-            | "TOS" => Keeps::Nothing,
+            | "NETMAP" | "NFLOG" | "NFQUEUE" | "NOTRACK" | "REDIRECT" | "REJECT" | "SNAT"
+            | "TCPMSS" | "TOS" => Keeps::Nothing,
             _ => Keeps::Unknown,
         }
     }
@@ -367,6 +392,19 @@ impl Expression for Target {
                     .unwrap_or_default();
                 let length = (fields.u16(8) & 1 != 0).then(|| fields.u32(0));
                 context.host.nflog(context, fields.u16(4), prefix, length);
+            }
+            "NFQUEUE" => {
+                let (count, flags) = match self.info.revision {
+                    0 => (1, 0),
+                    1 => (fields.u16(2), 0),
+                    _ => (fields.u16(2), fields.u16(4)),
+                };
+                let first = fields.u16(0);
+                let queues = Balance { first, count };
+                return Verdict::Queue {
+                    number: queues.choose(context, flags & QUEUE_FANOUT != 0),
+                    bypass: flags & QUEUE_BYPASS != 0,
+                };
             }
             "LOG" => {
                 let prefix = &self.info.bytes[2..32];

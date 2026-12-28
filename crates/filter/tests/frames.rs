@@ -581,3 +581,16 @@ fn arp_packets_take_a_mark() {
     let outcome = frame(&world, family::ARP, Hook::Output, &Link(2, "in"));
     assert_eq!(outcome, Outcome::Drop);
 }
+
+#[test]
+fn a_program_decides_about_no_frame_of_a_device() {
+    let mut world = World::new();
+    let mut batch = device(family::NETDEV, 0, 0, &[(1, "port")]);
+    batch.rule(
+        "ports",
+        &[common::expression("queue", |out| out.be16(1, 5))],
+    );
+    let acks = world.run(&batch.end());
+    let refused = acks.iter().find_map(|ack| ack.error);
+    assert_eq!(refused, Some(Errno::EOPNOTSUPP));
+}
