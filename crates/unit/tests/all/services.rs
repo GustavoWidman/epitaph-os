@@ -851,6 +851,22 @@ fn a_service_may_say_who_speaks_for_it() {
 }
 
 #[test]
+fn a_service_may_have_its_restarts_forgotten() {
+    let mut world = started("Type=notify\nExecStart=/daemon\nRestart=always");
+    for _ in 0..2 {
+        world.notify("a.service", "READY=1");
+        world.exit("a.service", Exit::SUCCESS);
+        world.pass(1.0);
+    }
+    // One that is not up yet may not.
+    world.notify("a.service", "RESTART_RESET=1");
+    assert_eq!(world.property("a.service", "NRestarts"), "2");
+    world.notify("a.service", "READY=1\nRESTART_RESET=1");
+    assert_eq!(world.property("a.service", "NRestarts"), "0");
+    assert!(world.logged("resetting restart counter from 2"));
+}
+
+#[test]
 fn another_process_may_say_that_the_service_is_ready() {
     let settings = "Type=notify\nRemainAfterExit=yes\nExecStart=/fork";
     let mut world = started(&format!("{settings}\nNotifyAccess=all"));

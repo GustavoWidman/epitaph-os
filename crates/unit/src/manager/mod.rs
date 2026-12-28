@@ -456,6 +456,8 @@ pub struct Notification {
     pub extend_timeout: Option<Usec>,
     pub errno: Option<i32>,
     pub monotonic: Option<Usec>,
+    /// `RESTART_RESET=1`: the restarts so far count no more.
+    pub restart_reset: bool,
     /// Who may speak for the service from then on.
     pub notify_access: Option<NotifyAccess>,
     /// What it asks for the descriptors that the manager keeps.
@@ -497,6 +499,7 @@ impl Notification {
                 "EXTEND_TIMEOUT_USEC" => message.extend_timeout = value.parse().ok(),
                 "ERRNO" => message.errno = value.parse().ok(),
                 "MONOTONIC_USEC" => message.monotonic = value.parse().ok(),
+                "RESTART_RESET" => message.restart_reset |= value == "1",
                 "NOTIFYACCESS" => match NotifyAccess::parse(value) {
                     Some(access) => message.notify_access = Some(access),
                     None => message.problem = Some(format!("{key}={value} names no access")),
