@@ -481,16 +481,19 @@ impl AddressSpace {
     }
 
     /// Removes every mapping in `start..start + len`, splitting the ones
-    /// that straddle its ends.
+    /// that straddle its ends. There need not be any, not even where nothing
+    /// can be mapped.
     pub fn unmap(&mut self, start: VirtAddr, len: usize) -> Result<(), Errno> {
         let len = page_ceil(len as u64).ok_or(Errno::EINVAL)?;
         if len == 0 {
             return Err(Errno::EINVAL);
         }
-        let start = checked_range(start, len).map_err(|_| Errno::EINVAL)?;
-        self.check_unsealed(start, start + len)?;
-        self.check_cut(start, start + len)?;
-        self.remove_range(start, start + len);
+        let end = start.as_u64().checked_add(len);
+        let end = end.filter(|&end| end <= USER_END && start.is_page_aligned());
+        let (start, end) = (start.as_u64(), end.ok_or(Errno::EINVAL)?);
+        self.check_unsealed(start, end)?;
+        self.check_cut(start, end)?;
+        self.remove_range(start, end);
         Ok(())
     }
 

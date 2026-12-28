@@ -1,6 +1,7 @@
 //! What `mremap` does beyond growing one mapping: it moves several at once,
 //! shows shared memory twice, and leaves an empty mapping behind. And
-//! `remap_file_pages`, mappings of `/dev/zero`, and calls that fail.
+//! `remap_file_pages`, mappings of `/dev/zero`, `munmap` of nothing, and calls
+//! that fail.
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -184,6 +185,16 @@ fn refused() {
     expect(wake, Err(EFAULT), "waking a futex nobody can read");
 }
 
+/// `munmap` takes any whole pages, also where nothing can be.
+fn nothing_there() {
+    let unmap = |at: u64, len: u64| call(Sys::munmap, [at, len]);
+    expect(unmap(0, PAGE as u64), Ok(0), "the first page");
+    expect(unmap(0, 1 << 16), Ok(0), "all that is never mapped");
+    expect(unmap(0, 0), Err(EINVAL), "nothing at all");
+    expect(unmap(1, PAGE as u64), Err(EINVAL), "half of two pages");
+    expect(unmap(0, 1 << 63), Err(EINVAL), "more than there can be");
+}
+
 fn main() {
     several();
     twice();
@@ -191,4 +202,5 @@ fn main() {
     other_part();
     zero();
     refused();
+    nothing_there();
 }
