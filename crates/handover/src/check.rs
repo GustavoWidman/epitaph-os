@@ -34,6 +34,7 @@ mod log;
 mod mounts;
 mod namespaces;
 mod netfilter;
+mod nets;
 mod overlay;
 mod raw;
 mod requests;
@@ -87,6 +88,7 @@ impl Record {
         groups::check(self)?;
         bpf::check(self)?;
         each(&self.tcp_sockets, |socket| {
+            nets::exists(self, socket.net)?;
             groups::is_there_or_forgotten(self, socket.control_group)?;
             check_socket(socket)
         })?;
@@ -520,7 +522,7 @@ impl Record {
             let PortShare::Own(hold) = socket.hold.as_ref()? else {
                 return None;
             };
-            Some((socket.local.as_ref()?.port, hold.place))
+            Some((socket.net, socket.local.as_ref()?.port, hold.place))
         }));
         sort_by_key(&mut places, |place| *place);
         match places.is_sorted_by(|one, next| one < next) {
@@ -532,16 +534,18 @@ impl Record {
     /// Whoever has a connection says so, and is there.
     fn check_connections(&self) -> Result<(), Error> {
         let is_connected = |socket: &&TcpSocket| matches!(socket.life, TcpLife::Connected);
-        let connected = self.tcp_sockets.iter().filter(is_connected);
+        let mut connected = self.tcp_sockets.iter().filter(is_connected);
         let own = self.tcp_connections.iter().map(|at| at.socket);
-        if !connected.map(|socket| socket.number).eq(own) {
+        if !connected.clone().map(|socket| socket.number).eq(own) {
             let why = Why::Value("not one for each socket that has one");
             return Err(why.of(TcpConnection::NAME));
         }
         each(&self.tcp_connections, |connection| {
+            let net = connected.next().map(|socket| socket.net);
             match &connection.stage {
                 TcpStage::Begins(handshake) => {
                     let listener = find(&self.tcp_sockets, |at| at.number, handshake.listener);
+                    let listener = listener.filter(|listener| Some(listener.net) == net);
                     match listener.map(|listener| &listener.life) {
                         Some(TcpLife::Listens(_)) => Ok(()),
                         _ => Err("one that nobody listens for"),
@@ -550,6 +554,7 @@ impl Record {
                 TcpStage::Open | TcpStage::Waits | TcpStage::Orphan => Ok(()),
             }
         })?;
+        each(&self.tcp_closed, |closed| nets::exists(self, closed.net))?;
         self.check_queues()?;
         self.check_places_of_connections()
     }
@@ -558,19 +563,30 @@ impl Record {
     fn check_queues(&self) -> Result<(), Error> {
         let wrong = |why: Why| why.of(TcpSocket::NAME);
         let queues = self.tcp_sockets.iter().filter_map(|at| match &at.life {
-            TcpLife::Listens(listener) => Some(&listener.queue),
+            TcpLife::Listens(listener) => Some((at.net, &listener.queue)),
             TcpLife::New | TcpLife::Connected => None,
         });
-        let count = queues.clone().map(Vec::len).sum();
+        let count = queues.clone().map(|(_, queue)| queue.len()).sum();
         let mut queued = list_of(count).map_err(wrong)?;
-        queued.extend(queues.flatten().copied());
-        sort_by_key(&mut queued, |number| *number);
-        let waits = |at: &&TcpConnection| at.stage == TcpStage::Waits;
-        let waiting = self.tcp_connections.iter().filter(waits);
-        match waiting.map(|at| at.socket).eq(queued) {
+        let queues = queues.map(|(net, queue)| queue.iter().map(move |&number| (number, net)));
+        queued.extend(queues.flatten());
+        sort_by_key(&mut queued, |place| *place);
+        let waiting = self
+            .connected()
+            .filter(|(_, at)| at.stage == TcpStage::Waits);
+        match waiting.map(|(net, at)| (at.socket, net)).eq(queued) {
             true => Ok(()),
             false => Err(wrong(Why::Value("a queue of others than those that wait"))),
         }
+    }
+
+    /// The connections with the network namespaces of their sockets, once each
+    /// is known to have one.
+    fn connected(&self) -> impl Iterator<Item = (u32, &TcpConnection)> {
+        let sockets = self.tcp_sockets.iter();
+        let connected = sockets.filter(|socket| matches!(socket.life, TcpLife::Connected));
+        let nets = connected.map(|socket| socket.net);
+        nets.zip(&self.tcp_connections)
     }
 
     /// A segment finds one connection only.
@@ -578,9 +594,10 @@ impl Record {
         let wrong = |why: Why| why.of(TcpConnection::NAME);
         let count = self.tcp_connections.len() + self.tcp_closed.len();
         let mut places = list_of(count).map_err(wrong)?;
-        let open = self.tcp_connections.iter();
-        places.extend(open.filter_map(|at| at.found_at.as_ref()).map(order_of));
-        places.extend(self.tcp_closed.iter().map(|at| order_of(&at.found_at)));
+        let open = self.connected();
+        places.extend(open.filter_map(|(net, at)| Some((net, order_of(at.found_at.as_ref()?)))));
+        let closed = self.tcp_closed.iter();
+        places.extend(closed.map(|at| (at.net, order_of(&at.found_at))));
         sort_by_key(&mut places, |place| *place);
         match places.is_sorted_by(|one, next| one < next) {
             true => Ok(()),

@@ -5,6 +5,7 @@ mod examples;
 mod filters;
 mod links;
 mod netfilter;
+mod nets;
 mod note;
 mod order;
 mod pages;

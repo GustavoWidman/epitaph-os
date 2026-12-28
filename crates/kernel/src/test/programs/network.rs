@@ -12,11 +12,11 @@ use core::{
 use abi::Errno;
 use handover::{
     parts::{
-        Address as Place, Host, Neighbor, NeighborIs, RouteHop, RoutePrefix, RouteWay, Routing,
-        TcpAgreed, TcpAnswers, TcpChoices, TcpClock, TcpClosed, TcpConnection, TcpCounts, TcpEnds,
-        TcpError, TcpFlight, TcpMarks, TcpNewest, TcpPace, TcpPiece, TcpProbe, TcpReceiving,
-        TcpRepeat, TcpSample, TcpSending, TcpSent, TcpSettings, TcpStage, TcpState, TcpStretch,
-        TcpTimers, TcpUndo,
+        self, Address as Place, Host, Neighbor, NeighborIs, RouteHop, RoutePrefix, RouteWay,
+        Routing, TcpAgreed, TcpAnswers, TcpChoices, TcpClock, TcpClosed, TcpConnection, TcpCounts,
+        TcpEnds, TcpError, TcpFlight, TcpMarks, TcpNewest, TcpPace, TcpPiece, TcpProbe,
+        TcpReceiving, TcpRepeat, TcpSample, TcpSending, TcpSent, TcpSettings, TcpStage, TcpState,
+        TcpStretch, TcpTimers, TcpUndo, INITIAL,
     },
     section::Sink,
     Record, Why,
@@ -64,16 +64,20 @@ use crate::{
 };
 
 pub fn what_somebody_set_up_is_named() -> TestResult {
-    check_lines("nobody set up", &start::changes(), &[])?;
+    check_lines("nobody set up", &start::changes(&Net::INITIAL), &[])?;
     let lo = Net::INITIAL.config();
     let lo = &lo.links[0].interface;
     let set_handle = |handle| lo.discipline(0, |it| it.queue.handle = handle);
     set_handle(1 << 16);
-    let lines = start::changes();
+    let lines = start::changes(&Net::INITIAL);
     set_handle(0);
     let queue = "the network interface lo has a queue of tc";
     check_lines("tc", &lines, &[queue])?;
-    check_lines("nobody set up any more", &start::changes(), &[])
+    check_lines(
+        "nobody set up any more",
+        &start::changes(&Net::INITIAL),
+        &[],
+    )
 }
 
 /// Addresses, routes, rules, nexthops and proxies of every sort get to their
@@ -85,7 +89,7 @@ pub fn paths_are_the_same_again() -> TestResult {
     let index = card.index;
     let far = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
     neighbor::set(&card, far, OTHER_MAC, State::Permanent);
-    let paths = with_each_refused(8, routes::recorded);
+    let paths = with_each_refused(8, || routes::recorded(net, INITIAL));
     let mut result = Err("the network does not change");
     let _ = net.change(|draft| {
         result = match set_paths(draft, index) {
@@ -97,6 +101,7 @@ pub fn paths_are_the_same_again() -> TestResult {
     links::unplug(&card.port);
     result?;
     let set = Neighbor {
+        net: INITIAL,
         interface: index,
         host: Host::V4([198, 51, 100, 88]),
         is: NeighborIs::Permanent(OTHER_MAC.0),
@@ -120,16 +125,18 @@ fn have_paths_go_and_come_back(draft: &mut Draft) -> TestResult {
     };
     // Of all lists, of the names of addresses and rules, of the hops of the
     // routes and of the members of a group.
-    let left = with_each_refused(20, || draft.config().recorded_paths())?;
+    let left = with_each_refused(20, || draft.config().recorded_paths(INITIAL))?;
     let before = routes(draft);
     let record = |paths: Paths| {
         let mut record = super::machine();
-        paths.add_to(&mut record);
-        record
+        paths.add_to(&mut record).map(|()| record)
     };
     let nothing = Paths {
         addresses: Vec::new(),
-        routing: Routing { last_nexthop: 0 },
+        routing: Routing {
+            net: INITIAL,
+            last_nexthop: 0,
+        },
         nexthops: Vec::new(),
         routes: Vec::new(),
         timed_routes: Vec::new(),
@@ -140,9 +147,10 @@ fn have_paths_go_and_come_back(draft: &mut Draft) -> TestResult {
         (&nothing, "something stays of the network"),
         (&left, "the network is not as it was"),
     ] {
-        let taken = draft.take_paths_again(&record(paths.clone()));
+        let record = record(paths.clone()).map_err(|_| "no memory for a record")?;
+        let taken = draft.take_paths_again(&record, INITIAL);
         taken.map_err(|_| "a record of addresses and routes is refused")?;
-        let found = draft.config().recorded_paths();
+        let found = draft.config().recorded_paths(INITIAL);
         let found = found.map_err(|_| "no memory for a record")?;
         if found != *paths {
             log!(Error, "ktest: {found:?} and not {paths:?}");
@@ -178,7 +186,7 @@ pub fn many_routes_are_counted() -> TestResult {
     let read = read.map_err(|_| "the record cannot be read")?;
     let mut result = Err("the network does not change");
     let _ = Net::INITIAL.change(|draft| {
-        result = match draft.take_paths_again(&read) {
+        result = match draft.take_paths_again(&read, INITIAL) {
             Ok(()) => Ok(before.saturating_sub(mm::stats().free_bytes)),
             Err(_) => Err("a record of many routes is refused"),
         };
@@ -211,6 +219,7 @@ fn route_somewhere(number: u32) -> handover::parts::Route {
     });
     let to = number.wrapping_mul(0x9e37_79b1) & !0xff;
     handover::parts::Route {
+        net: INITIAL,
         table: table::MAIN,
         to: RoutePrefix {
             host: Host::V4(to.to_be_bytes()),
@@ -414,7 +423,7 @@ pub fn a_card_is_known_again() -> TestResult {
     first.count(Count::SendDropped);
     let of_card = || -> Result<_, &'static str> {
         // The list, two names, the alias and the groups.
-        let (all, mut each) = with_each_refused(5, record::recorded)?;
+        let (all, mut each) = with_each_refused(5, || record::recorded(net, INITIAL))?;
         each.retain(|left| left.number == index);
         Ok((all, each))
     };
@@ -428,7 +437,8 @@ pub fn a_card_is_known_again() -> TestResult {
     check(goes(&first), "a card does not go")?;
     drop(first);
 
-    known::expect(&all, &left, &[]).map_err(|_| "cannot wait for a card")?;
+    known::expect(&left);
+    known::take_again(net, &all, &left, &[]).map_err(|_| "cannot wait for a card")?;
     let other = netdev::add_ethernet(Arc::new(At), MAC, ETHERNET_MTU, ETHERNET_MTU);
     let again = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
     let found = of_card();
@@ -443,7 +453,35 @@ pub fn a_card_is_known_again() -> TestResult {
         places.0 != index && places.1 != name && (places.2, places.3) == (index, name),
         "another card is taken for it",
     )?;
-    check(gone == [true; 2], "the cards do not go")
+    check(gone == [true; 2], "the cards do not go")?;
+    let of_another = [parts::Interface {
+        net: 1,
+        ..left[0].clone()
+    }];
+    goes_elsewhere(&of_another)
+}
+
+/// A card of another network namespace waits for that with a number that nobody
+/// else gets, and is a new one once those that were there have gone to theirs.
+fn goes_elsewhere(left: &[parts::Interface]) -> TestResult {
+    let find = || netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    known::expect(left);
+    let first = find();
+    let waits = known::take_elsewhere();
+    links::unplug(&first.port);
+    known::expect(left);
+    let none = known::take_elsewhere();
+    let late = find();
+    let stays = known::take_elsewhere();
+    links::unplug(&late.port);
+    check(
+        waits.len() == 1 && first.index > i32::MAX as u32 / 2,
+        "a card does not wait for its namespace",
+    )?;
+    check(
+        none.is_empty() && stays.is_empty() && late.index < i32::MAX as u32 / 2,
+        "a late card waits for its namespace",
+    )
 }
 
 /// What `record` returns once it has all the memory that it asks for. Before
@@ -613,7 +651,7 @@ pub fn closed_ones_go_on() -> TestResult {
         let put = connections.close_again(&Net::INITIAL, closed);
         put.map_err(|_| "a closed connection does not come back")?;
     }
-    let left = connections.recorded_closed();
+    let left = connections.recorded_closed(INITIAL);
     let left = left.map_err(|_| "cannot record the closed connections")?;
     let mut ports: Vec<u16> = left.iter().map(|it| it.found_at.local.port).collect();
     ports.sort_unstable();
@@ -644,6 +682,7 @@ fn closed_one(port: u16, device: u32, scope: u32) -> TcpClosed {
     };
     let at = now().nanos();
     TcpClosed {
+        net: INITIAL,
         found_at: TcpEnds {
             local: end(port, 0),
             remote: end(5, scope),

@@ -1,7 +1,7 @@
 //! Whether the packet filter in a record fits to the sockets there. What it says
 //! is checked by who makes it.
 
-use super::{each, Checked};
+use super::{each, nets::each_net, Checked};
 use crate::{
     parts::{NetlinkSocket, PacketFilter},
     section::Section,
@@ -9,16 +9,17 @@ use crate::{
 };
 
 pub(super) fn check(record: &Record) -> Result<(), Error> {
-    let all = &record.packet_filter;
-    if all.iter().skip(1).any(|part| !part.owners.is_empty()) {
-        return Err(Why::Value("owners that are not in the first").of(PacketFilter::NAME));
-    }
-    each(all, |part| check_part(record, part))?;
-    each(&record.tracked_connections, |part| {
-        match part.connections.0.is_empty() {
+    each_net(record, &record.packet_filter, |own| {
+        if own.iter().skip(1).any(|part| !part.owners.is_empty()) {
+            return Err(Why::Value("owners that are not in the first").of(PacketFilter::NAME));
+        }
+        each(own, |part| check_part(record, part))
+    })?;
+    each_net(record, &record.tracked_connections, |own| {
+        each(own, |part| match part.connections.0.is_empty() {
             true => Err("a part that says nothing"),
             false => Ok(()),
-        }
+        })
     })
 }
 
@@ -33,7 +34,8 @@ fn check_part(record: &Record, part: &PacketFilter) -> Checked {
     }
     part.owners.iter().try_for_each(|&port| {
         let mut sockets = record.netlink_sockets.iter();
-        let is_it = |at: &NetlinkSocket| (at.protocol, at.port) == (NETFILTER, port);
+        let wanted = (part.net, NETFILTER, port);
+        let is_it = |at: &NetlinkSocket| (at.net, at.protocol, at.port) == wanted;
         match port != 0 && sockets.any(is_it) {
             true => Ok(()),
             false => Err("a table of a socket that is not there"),

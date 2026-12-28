@@ -6,6 +6,7 @@ use abi::{Errno, OpenFlags};
 use handover::{
     parts::{
         Frames, Holder, InterfaceMarks, TunDevice, TunMarks, TunPlace, TunQueue, WaitingFrame,
+        INITIAL,
     },
     waiting::Writer,
     Bytes as Name, Record, Why,
@@ -22,7 +23,7 @@ use vfs::OpenFile;
 use super::{machine, network::with_each_refused};
 use crate::{
     log,
-    namespace::Net,
+    namespace::{Net, NetNs},
     netdev::{
         config::record,
         known, links,
@@ -44,6 +45,7 @@ const SEGMENT: u16 = 1400;
 
 fn devices() -> Vec<TunDevice> {
     let tap = TunDevice {
+        net: INITIAL,
         interface: TAP,
         address: MAC,
         marks: (TunMarks::TAP.with(TunMarks::NO_PI))
@@ -59,6 +61,7 @@ fn devices() -> Vec<TunDevice> {
         has_carrier: true,
     };
     let tun = TunDevice {
+        net: INITIAL,
         interface: TUN,
         address: [0; 6],
         marks: TunMarks::PERSIST,
@@ -80,8 +83,10 @@ fn queues() -> Vec<TunQueue> {
     let places = [Some(Some(1)), Some(None), Some(Some(0)), None];
     let queues = (1..).zip(places).map(|(number, place)| TunQueue {
         number,
+        net: INITIAL,
         wanted: 10 * number,
         device: place.map(|place| TunPlace {
+            net: INITIAL,
             interface: TAP,
             place,
         }),
@@ -161,7 +166,8 @@ fn add_frames(record: &mut Record) -> TestResult {
 /// is at its place, and a program reads the packets that waited.
 pub fn a_tun_device_is_known_again() -> TestResult {
     let mut record = machine();
-    let (all, interfaces) = record::recorded().map_err(|_| "no interfaces")?;
+    let (all, interfaces) =
+        record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
     let lo = interfaces.first().ok_or("no lo")?;
     record.tun_devices = devices();
     record.tun_queues = queues();
@@ -178,7 +184,8 @@ pub fn a_tun_device_is_known_again() -> TestResult {
         record.interfaces.push(own);
     }
     add_frames(&mut record)?;
-    let made = known::expect(&all, &record.interfaces, &record.tun_devices);
+    let net = &Net::INITIAL;
+    let made = known::take_again(net, &all, &record.interfaces, &record.tun_devices);
     let result = made
         .map_err(|_| "no such devices")
         .and_then(|()| go_on(&record));
@@ -195,12 +202,14 @@ pub fn a_tun_device_is_known_again() -> TestResult {
 fn go_on(record: &Record) -> TestResult {
     let mut files = Vec::new();
     for left in &record.tun_queues {
-        let file = TunFile::arrived(left, record);
+        let file = TunFile::arrived(left, NetNs::INITIAL, record);
         files.push((left.number, file.map_err(|_| "a queue does not arrive")?));
     }
-    tun::record::enter(record, &files).map_err(|_| "the queues have no device")?;
-    let devices = with_each_refused(1, tun::record::recorded)?;
-    let (_, mut interfaces) = record::recorded().map_err(|_| "no interfaces")?;
+    let entered = tun::record::enter(record, &files, |_| Ok(NetNs::INITIAL));
+    entered.map_err(|_| "the queues have no device")?;
+    let devices = with_each_refused(1, || tun::record::recorded(&Net::INITIAL, INITIAL))?;
+    let (_, mut interfaces) =
+        record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
     interfaces.retain(|one| [TAP, TUN].contains(&one.number));
     if interfaces != record.interfaces {
         log!(
@@ -214,7 +223,7 @@ fn go_on(record: &Record) -> TestResult {
     let recorded = || -> Result<_, Errno> {
         let mut again = machine();
         for (number, file) in &files {
-            file.record(*number, &mut again)?;
+            file.record(*number, |_| Ok(INITIAL), &mut again)?;
         }
         Ok(again)
     };
@@ -246,7 +255,7 @@ fn refuses_others(record: &Record) -> TestResult {
     let mut record = record.clone();
     // Datagrams of UDP over IPv4, which it is not.
     record.frames[0].frames[1].offloads[1] = vnet::GSO_UDP_L4;
-    let arrived = TunFile::arrived(&record.tun_queues[0], &record);
+    let arrived = TunFile::arrived(&record.tun_queues[0], NetNs::INITIAL, &record);
     let wanted = Why::Value("a packet that is none");
     check(
         arrived.is_err_and(|why| why == wanted),

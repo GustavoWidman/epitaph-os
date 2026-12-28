@@ -26,7 +26,7 @@ use handover::{
 
 use super::{
     kept::{frames_of, Kept},
-    memory::{list_of, Memory, Supply},
+    memory::{join, list_of, push, Memory, Supply},
 };
 #[cfg(feature = "handover")]
 use crate::cmdline;
@@ -281,25 +281,27 @@ impl Holding {
         self
     }
 
-    /// Adds its interfaces and the paths by them.
+    /// Adds the interfaces of a namespace and the paths by them, after those of
+    /// the namespaces with lower numbers.
     pub fn with_interfaces(
         mut self,
         (all, each): (Interfaces, Vec<Interface>),
         devices: Vec<TunDevice>,
         paths: Paths,
-    ) -> Self {
-        paths.add_to(&mut self.record);
-        self.record.all_interfaces = Some(all);
-        self.record.interfaces = each;
-        self.record.tun_devices = devices;
-        self
+    ) -> Result<Self, Errno> {
+        paths.add_to(&mut self.record)?;
+        push(&mut self.record.all_interfaces, all)?;
+        join(&mut self.record.interfaces, each)?;
+        join(&mut self.record.tun_devices, devices)?;
+        Ok(self)
     }
 
-    /// Adds the packet filter and the connections that it knows of.
-    pub fn with_filter(mut self, left: netfilter::record::Left) -> Self {
-        self.record.packet_filter = left.filter;
-        self.record.tracked_connections = left.connections;
-        self
+    /// Adds the packet filter of a namespace and the connections that it knows
+    /// of, after those of the namespaces with lower numbers.
+    pub fn with_filter(mut self, left: netfilter::record::Left) -> Result<Self, Errno> {
+        join(&mut self.record.packet_filter, left.filter)?;
+        join(&mut self.record.tracked_connections, left.connections)?;
+        Ok(self)
     }
 
     /// Adds what the log has by now.

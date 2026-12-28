@@ -23,7 +23,8 @@ use ::cred::Capability;
 use abi::Errno;
 use handover::{
     note::has_setting,
-    parts::{Network, Setting, TcpConnection},
+    parts::{Kind, Network, Setting, TcpConnection, INITIAL},
+    Record,
 };
 
 #[cfg(feature = "handover")]
@@ -34,6 +35,7 @@ use crate::{
     console, device, fatal, fs,
     fs::rest::{self, Rest},
     inet, kprintln, log,
+    namespace::{self, NetNs},
     netdev::{config, quiet::Quiet, tun},
     percpu::{self, CpuSet},
     power,
@@ -47,7 +49,8 @@ use crate::{
 };
 use load::Next;
 pub use load::Roots;
-use programs::Holding;
+use memory::list_of;
+use programs::{refused, Holding};
 
 const UNLOAD: u64 = 1 << 0;
 const ON_CRASH: u64 = 1 << 1;
@@ -347,13 +350,37 @@ fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> 
         bytes.map(u64::from).sum::<u64>(),
         programs.record().tcp_closed.len()
     );
-    let interfaces = config::record::recorded()?;
-    let paths = config::record::routes::recorded()?;
-    let devices = tun::record::recorded()?;
-    let programs = programs.with_network(network);
-    let programs = programs.with_interfaces(interfaces, devices, paths);
-    let programs = programs.with_filter(inet::netfilter::record::recorded()?);
+    let mut programs = programs.with_network(network);
+    for (number, net) in numbered(programs.record())? {
+        let interfaces = config::record::recorded(&net, number)?;
+        let paths = config::record::routes::recorded(&net, number)?;
+        let devices = tun::record::recorded(&net, number)?;
+        programs = programs.with_interfaces(interfaces, devices, paths)?;
+        programs = programs.with_filter(inet::netfilter::record::recorded(&net, number)?)?;
+    }
     programs.with_payers()?.with_log()
+}
+
+/// All network namespaces with their numbers in `record`, in the order of
+/// these.
+fn numbered(record: &Record) -> Result<Vec<(u32, NetNs)>, Errno> {
+    let mut left = record.namespaces.iter();
+    let mut left = left.by_ref().filter(|own| own.kind == Kind::Net);
+    let all = namespace::net::all()?;
+    let mut numbered = list_of(all.len())?;
+    for net in all {
+        // Both are in the order of their inodes.
+        let number = match net.is_initial() {
+            true => Some(INITIAL),
+            false => left
+                .next()
+                .filter(|own| own.inode == net.origin.inode)
+                .map(|own| own.number),
+        };
+        let number = number.ok_or_else(|| refused(&"a network namespace without a number"))?;
+        numbered.push((number, net));
+    }
+    Ok(numbered)
 }
 
 /// Fails with `EBUSY` if the network does not come to rest.

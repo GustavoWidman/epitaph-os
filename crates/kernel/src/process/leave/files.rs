@@ -2,13 +2,14 @@
 //! terminals, pipes and the like behind those.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::iter;
 
 use abi::Errno;
 use cred::Cred;
 use handover::{
     parts::{
         self, Descriptor, Fifo, GroupOpening, Interests, Line, Master, NamespaceFile, Node,
-        QueueFile, To, TunOpening, Unread,
+        QueueFile, To, TunOpening, Unread, INITIAL,
     },
     Record, Why,
 };
@@ -36,14 +37,14 @@ use crate::{
     inotify::Inotify,
     ipc::mqueue::{self, Queue},
     kexec::{
-        memory::{bytes_of, list_of, make_room, push},
+        memory::{bytes_of, join, list_of, make_room, push},
         programs::refused,
     },
     locks,
     log::kmsg::Kmsg,
     mm::user,
-    namespace::Net,
-    netdev::{netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
+    namespace::{self, NetNs},
+    netdev::{netlink::NetlinkSocket, packet::PacketSocket, socket::LinkSocket, tun::TunFile},
     pidfd::{self, PidFd, Target},
     pipe::{
         self,
@@ -215,39 +216,45 @@ impl Behind {
         for (number, timerfd) in self.timerfds.all() {
             push(&mut record.timerfds, timerfd.recorded(number))?;
         }
-        if self.tcp_sockets.len() != 0 {
-            let places = Net::INITIAL.inet.tcp.places()?;
-            for (number, socket) in self.tcp_sockets.all() {
-                socket.record(number, &places, &self.tcp_sockets, record)?;
-                reschedule_if_needed();
-            }
+        let mut places_at = PlacesAt(Vec::new());
+        for (number, socket) in self.tcp_sockets.all() {
+            let net = views.number_of_net(&socket.net)?;
+            let places = places_at.get(net, || socket.net.inet.tcp.places())?;
+            socket.record(number, net, places, &self.tcp_sockets, record)?;
+            reschedule_if_needed();
         }
-        record.tcp_closed = Net::INITIAL.inet.connections.recorded_closed()?;
-        if self.udp_sockets.len() != 0 {
-            let places = Net::INITIAL.inet.udp.places()?;
-            for (number, socket) in self.udp_sockets.all() {
-                socket.record(number, &places, record)?;
-                reschedule_if_needed();
-            }
+        let first = (INITIAL, &NetNs::INITIAL);
+        for (number, net) in iter::once(first).chain(views.nets()) {
+            let closed = net.inet.connections.recorded_closed(number)?;
+            join(&mut record.tcp_closed, closed)?;
         }
-        if self.raw_sockets.len() != 0 {
-            let places = Net::INITIAL.inet.raw.places()?;
-            for (number, socket) in self.raw_sockets.all() {
-                socket.record(number, &places, record)?;
-                reschedule_if_needed();
-            }
+        let mut places_at = PlacesAt(Vec::new());
+        for (number, socket) in self.udp_sockets.all() {
+            let net = views.number_of_net(&socket.net)?;
+            let places = places_at.get(net, || socket.net.inet.udp.places())?;
+            socket.record(number, net, places, record)?;
+            reschedule_if_needed();
+        }
+        let mut places_at = PlacesAt(Vec::new());
+        for (number, socket) in self.raw_sockets.all() {
+            let net = views.number_of_net(&socket.net)?;
+            let places = places_at.get(net, || socket.net.inet.raw.places())?;
+            socket.record(number, net, places, record)?;
+            reschedule_if_needed();
         }
         for (number, socket) in self.packet_sockets.all() {
-            socket.record(number, record)?;
+            let net = views.number_of_net(socket.net())?;
+            socket.record(number, net, record)?;
             reschedule_if_needed();
         }
         for (number, socket) in self.netlink_sockets.all() {
+            let net = views.number_of_net(socket.net())?;
             let opener = credentials.number_of(socket.opener())?;
-            socket.record(number, opener, record)?;
+            socket.record(number, net, opener, record)?;
             reschedule_if_needed();
         }
         for (number, tun) in self.tuns.all() {
-            tun.record(number, record)?;
+            tun.record(number, |net| views.number_of_net(net), record)?;
             reschedule_if_needed();
         }
         for (number, epoll) in self.epolls.all() {
@@ -261,6 +268,25 @@ impl Behind {
         )?;
         record.sort_waiting();
         Ok(())
+    }
+}
+
+/// The places of all sockets at the ports of each network namespace that has
+/// some, by the numbers of these.
+struct PlacesAt<T>(Vec<(u32, T)>);
+
+impl<T> PlacesAt<T> {
+    /// Those in the namespace `net`, which `find` finds the first time.
+    fn get(&mut self, net: u32, find: impl FnOnce() -> Result<T, Errno>) -> Result<&T, Errno> {
+        let at = match self.0.binary_search_by_key(&net, |(own, _)| *own) {
+            Ok(at) => at,
+            Err(at) => {
+                make_room(&mut self.0, 1)?;
+                self.0.insert(at, (net, find()?));
+                at
+            }
+        };
+        Ok(&self.0[at].1)
     }
 }
 
@@ -300,7 +326,10 @@ fn add_interests(
 /// The sockets of TCP that go on: those `of_files`, all that have a connection,
 /// and those in the queues of one that listens, whose connection may be over.
 fn sockets(of_files: impl Iterator<Item = Arc<TcpSocket>>) -> Result<Shared<TcpSocket>, Errno> {
-    let open = Net::INITIAL.inet.connections.open()?;
+    let mut open = Vec::new();
+    for net in namespace::net::all()? {
+        join(&mut open, net.inet.connections.open()?)?;
+    }
     let all = Shared::of(of_files.chain(open))?;
     let mut queued = Vec::new();
     for (_, socket) in all.all() {

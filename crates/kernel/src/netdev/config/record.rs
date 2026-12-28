@@ -75,15 +75,16 @@ fn secret_again(left: Option<[u8; 16]>) -> Option<Secret> {
     left.map(|bytes| Secret(Ipv6Addr::from(bytes)))
 }
 
-/// What the first namespace has of interfaces that go on.
-pub fn recorded() -> Result<(Interfaces, Vec<Left>), Errno> {
-    Net::INITIAL.config().recorded()
+/// What `net`, which has this `number`, has of interfaces that go on.
+pub fn recorded(net: &Net, number: u32) -> Result<(Interfaces, Vec<Left>), Errno> {
+    net.config().recorded(number)
 }
 
 impl Config {
     /// [`recorded`] of what is in the configuration.
-    pub(crate) fn recorded(&self) -> Result<(Interfaces, Vec<Left>), Errno> {
+    pub(crate) fn recorded(&self, net: u32) -> Result<(Interfaces, Vec<Left>), Errno> {
         let all = Interfaces {
+            net,
             last_number: self.last_index,
             all: settings(&self.conf4.all, &self.conf6.all),
             new: settings(&self.conf4.default, &self.conf6.default),
@@ -91,12 +92,12 @@ impl Config {
         };
         let goes_on = |link: &&Link| matches!(link.interface.what(), What::Card | What::Tun(_));
         let links = self.links.iter().filter(goes_on);
-        Ok((all, list_from(links, Link::recorded)?))
+        Ok((all, list_from(links, |link| link.recorded(net))?))
     }
 }
 
 impl Link {
-    fn recorded(&self) -> Result<Left, Errno> {
+    fn recorded(&self, net: u32) -> Result<Left, Errno> {
         let Self {
             interface,
             flags: own_flags,
@@ -127,6 +128,7 @@ impl Link {
         let is_card = interface.kind != Kind::Loopback && matches!(interface.what(), What::Card);
         let card = is_card.then(|| card_of(&interface.port)).transpose()?;
         Ok(Left {
+            net,
             number: interface.index,
             name: bytes_of(interface.name.as_bytes())?,
             card,
@@ -190,6 +192,7 @@ impl Draft {
     /// from here on.
     pub fn take_all_again(&mut self, left: &Interfaces) {
         let Interfaces {
+            net: _,
             last_number,
             all,
             new,
@@ -215,6 +218,7 @@ impl Draft {
     pub fn take_link_again(&mut self, index: u32, left: &Left) -> Result<(), Errno> {
         let Left {
             // It has these from the start.
+            net: _,
             number: _,
             name: _,
             card: _,

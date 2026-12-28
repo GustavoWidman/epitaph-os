@@ -68,6 +68,17 @@ pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Adds `more` to the end of `list`.
+pub fn join<T>(list: &mut Vec<T>, more: Vec<T>) -> Result<(), Errno> {
+    if list.is_empty() {
+        *list = more;
+        return Ok(());
+    }
+    make_room(list, more.len())?;
+    list.extend(more);
+    Ok(())
+}
+
 /// Has `all` be what `give` hands out, which takes the lock of that itself.
 /// Asks for memory between two such calls, as others wait for the lock.
 pub fn gather<T: Clone>(

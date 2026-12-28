@@ -7,6 +7,8 @@ fields! {
     /// An interface whose wire is a program, which has what all
     /// [interfaces](super::Interface) have as well.
     pub struct TunDevice {
+        /// The number of its network namespace.
+        pub net: u32,
         /// The number of the interface.
         pub interface: u32,
         /// The hardware address, which is zeroes without `IFF_TAP`.
@@ -32,6 +34,9 @@ fields! {
     /// What an opening of `/dev/net/tun` reads and writes the packets of.
     pub struct TunQueue {
         pub number: u32,
+        /// The number of the network namespace that it was opened in, where the
+        /// devices are that it makes.
+        pub net: u32,
         /// `TUNSETIFINDEX`: the number for the interface that it makes, or 0 for
         /// any.
         pub wanted: u32,
@@ -44,6 +49,8 @@ fields! {
     }
 
     pub struct TunPlace {
+        /// The number of the network namespace that the device is in.
+        pub net: u32,
         /// The number of the interface.
         pub interface: u32,
         /// Its place among those that take packets, or none while it rests.

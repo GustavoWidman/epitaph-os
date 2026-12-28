@@ -1,11 +1,12 @@
 //! Whether what sockets for datagrams have in common fits together, and whether
 //! the datagrams in a record are those of its sockets.
 
-use super::{each, exists, files::ERRORS, groups, list_of, Checked};
+use super::{each, exists, files::ERRORS, groups, list_of, nets, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
-        Datagrams, File, Holder, Host, JoinedGroup, RawSocket, SentDatagram, To, UdpSocket, Waiting,
+        of_net, Datagrams, File, Holder, Host, JoinedGroup, RawSocket, SentDatagram, To, UdpSocket,
+        Waiting,
     },
     section::Section,
     Error, Record, Why,
@@ -24,14 +25,13 @@ pub(super) fn check_what_all_have(record: &Record, error: u32, control_group: u6
     groups::is_there_or_forgotten(record, control_group)
 }
 
-/// The multicast groups of a socket.
-pub(super) fn check_groups(record: &Record, all: &[JoinedGroup]) -> Checked {
-    if record.all_interfaces.is_some() {
-        let interfaces = &record.interfaces;
-        let why = "a group on no interface";
-        let is_there = |number| exists(interfaces, |at| at.number, number, why);
-        all.iter()
-            .try_for_each(|joined| is_there(joined.interface))?;
+/// The multicast groups of a socket in the network namespace `net`.
+pub(super) fn check_groups(record: &Record, net: u32, all: &[JoinedGroup]) -> Checked {
+    if !of_net(&record.all_interfaces, net).is_empty() {
+        let is_there = |joined: &JoinedGroup| nets::interface(record, net, joined.interface);
+        if !all.iter().all(|joined| is_there(joined).is_some()) {
+            return Err("a group on no interface");
+        }
     }
     let place = |joined: &JoinedGroup| match joined.group {
         Host::V4(host) => (false, u32::from_be_bytes(host).into(), joined.interface),

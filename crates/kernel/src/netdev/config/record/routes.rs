@@ -7,7 +7,7 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use handover::{
     parts::{
-        InterfaceAddress, InterfaceMarks, Neighbor, NeighborIs, Nexthop as LeftNexthop,
+        of_net, InterfaceAddress, InterfaceMarks, Neighbor, NeighborIs, Nexthop as LeftNexthop,
         NexthopMember, NexthopWay, Route as LeftRoute, RouteHop, RoutePrefix, RouteRule, RouteWay,
         Routing, RuleAction, RuleMarks, TemporaryAddress, TimedRoute,
     },
@@ -33,7 +33,7 @@ use crate::{
         self,
         record::{host, host_again},
     },
-    kexec::memory::{bytes_of, gather, list_from, list_of, make_room},
+    kexec::memory::{bytes_of, gather, join, list_from, list_of, make_room, push},
     namespace::Net,
     netdev::{flags, neighbor},
 };
@@ -49,7 +49,7 @@ const _: () = {
     }
 };
 
-/// All that the record has of them, in its order.
+/// All that the record has of them in a namespace, in its order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     pub addresses: Vec<InterfaceAddress>,
@@ -62,7 +62,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn add_to(self, record: &mut Record) {
+    pub fn add_to(self, record: &mut Record) -> Result<(), Errno> {
         let Self {
             addresses,
             routing,
@@ -72,19 +72,18 @@ impl Paths {
             rules,
             neighbors,
         } = self;
-        record.addresses = addresses;
-        record.routing = Some(routing);
-        record.nexthops = nexthops;
-        record.routes = routes;
-        record.timed_routes = timed_routes;
-        record.rules = rules;
-        record.neighbors = neighbors;
+        push(&mut record.routing, routing)?;
+        join(&mut record.addresses, addresses)?;
+        join(&mut record.nexthops, nexthops)?;
+        join(&mut record.routes, routes)?;
+        join(&mut record.timed_routes, timed_routes)?;
+        join(&mut record.rules, rules)?;
+        join(&mut record.neighbors, neighbors)
     }
 }
 
-/// What the first namespace has of them.
-pub fn recorded() -> Result<Paths, Errno> {
-    let net = &Net::INITIAL;
+/// What `net`, which has this `number`, has of them.
+pub fn recorded(net: &Net, number: u32) -> Result<Paths, Errno> {
     let config = loop {
         net.finish_sweeps();
         let config = net.config();
@@ -95,24 +94,26 @@ pub fn recorded() -> Result<Paths, Errno> {
             break config;
         }
     };
-    let mut paths = config.recorded_paths()?;
+    let mut paths = config.recorded_paths(number)?;
     let mut entries = Vec::new();
     gather(&mut entries, |take| {
         neighbor::each(net, |entry| {
-            if neighbor_left(entry).is_some() {
+            if neighbor_left(entry, number).is_some() {
                 take(entry);
             }
         });
     })?;
     entries.sort_unstable_by_key(|entry| entry.key);
     make_room(&mut paths.neighbors, entries.len())?;
-    let set = entries.iter().filter_map(neighbor_left);
+    let set = entries
+        .iter()
+        .filter_map(|entry| neighbor_left(entry, number));
     paths.neighbors.extend(set);
     Ok(paths)
 }
 
 /// The neighbor, if somebody set it.
-fn neighbor_left(entry: &Entry) -> Option<Neighbor> {
+fn neighbor_left(entry: &Entry, net: u32) -> Option<Neighbor> {
     let mac = entry.mac?.0;
     let is = match entry.state {
         State::Permanent => NeighborIs::Permanent(mac),
@@ -125,6 +126,7 @@ fn neighbor_left(entry: &Entry) -> Option<Neighbor> {
         | State::Failed => return None,
     };
     Some(Neighbor {
+        net,
         interface: entry.key.ifindex,
         host: host(entry.key.addr),
         is,
@@ -153,7 +155,7 @@ fn list_from_walk<T, L>(
 
 impl Config {
     /// [`recorded`] of what is in the configuration.
-    pub(crate) fn recorded_paths(&self) -> Result<Paths, Errno> {
+    pub(crate) fn recorded_paths(&self, net: u32) -> Result<Paths, Errno> {
         let routes = |take: &mut dyn FnMut(&Route) -> bool| {
             self.routes.walk(take);
         };
@@ -165,21 +167,23 @@ impl Config {
             rules.map(move |rule| (v6, rule))
         });
         Ok(Paths {
-            addresses: list_from(self.addresses.iter(), address_left)?,
+            addresses: list_from(self.addresses.iter(), |address| address_left(address, net))?,
             routing: Routing {
+                net,
                 last_nexthop: self.nexthops.last_id(),
             },
-            nexthops: list_from_walk(nexthops, nexthop_left)?,
-            routes: list_from_walk(routes, route_left)?,
+            nexthops: list_from_walk(nexthops, |nexthop| nexthop_left(nexthop, net))?,
+            routes: list_from_walk(routes, |route| route_left(route, net))?,
             timed_routes: list_from(self.timed_routes.iter(), |(route, until)| {
                 Ok(TimedRoute {
-                    route: route_left(route)?,
+                    route: route_left(route, net)?,
                     until: until.map(Instant::nanos),
                 })
             })?,
-            rules: list_from(rules, |(v6, rule)| rule_left(v6, rule))?,
+            rules: list_from(rules, |(v6, rule)| rule_left(v6, rule, net))?,
             neighbors: list_from(self.proxies.iter(), |&(interface, addr)| {
                 Ok(Neighbor {
+                    net,
                     interface,
                     host: host(addr),
                     is: NeighborIs::AnsweredFor,
@@ -189,13 +193,12 @@ impl Config {
     }
 }
 
-/// Has the first namespace send packets as the last kernel did, by the
-/// interfaces that are there, and brings up those that were.
-pub fn go_on(record: &Record) -> Result<(), Errno> {
-    let net = &Net::INITIAL;
+/// Has `net` send packets as the one with this `number` did under the last
+/// kernel, by the interfaces that are there, and brings up those that were.
+pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), Errno> {
     net.change(|draft| {
-        draft.take_paths_again(record)?;
-        for left in &record.interfaces {
+        draft.take_paths_again(record, number)?;
+        for left in of_net(&record.interfaces, number) {
             // One that was down may be gone, which somebody else tells of.
             if draft.config().link(left.number).is_some() {
                 draft.raise_again(left.number, left.marks.contains(InterfaceMarks::UP))?;
@@ -205,7 +208,7 @@ pub fn go_on(record: &Record) -> Result<(), Errno> {
     })?;
     // What was learned of destinations is by other routes.
     inet::routes_changed(net);
-    for left in &record.neighbors {
+    for left in of_net(&record.neighbors, number) {
         let (mac, state) = match left.is {
             NeighborIs::Permanent(mac) => (mac, State::Permanent),
             NeighborIs::NoArp(mac) => (mac, State::NoArp),
@@ -221,14 +224,17 @@ pub fn go_on(record: &Record) -> Result<(), Errno> {
 
 impl Draft {
     /// Has the addresses, routes, rules, nexthops and proxies be those of
-    /// `record`, and no others, but for what is of an interface that is gone.
-    pub(crate) fn take_paths_again(&mut self, record: &Record) -> Result<(), Errno> {
+    /// namespace `net` in `record`, and no others, but for what is of an
+    /// interface that is gone.
+    pub(crate) fn take_paths_again(&mut self, record: &Record, net: u32) -> Result<(), Errno> {
         let config = &mut self.config;
         let links = &config.links;
         let is_there = |index: u32| links.iter().any(|link| link.index() == index);
 
-        let nexthops: Result<Vec<_>, _> = record.nexthops.iter().map(nexthop_again).collect();
-        let last = record.routing.as_ref().map_or(0, |all| all.last_nexthop);
+        let nexthops = of_net(&record.nexthops, net).iter().map(nexthop_again);
+        let nexthops: Result<Vec<_>, _> = nexthops.collect();
+        let last = of_net(&record.routing, net).first();
+        let last = last.map_or(0, |all| all.last_nexthop);
         let nexthops = Nexthops::from_list(&nexthops?, last).map_err(|_| Errno::EINVAL)?;
         let route_again = |left: &LeftRoute| route_again(left, &nexthops);
         // One with several ways stays for the others.
@@ -238,7 +244,7 @@ impl Draft {
         };
 
         let mut routes = Tables::new();
-        for left in &record.routes {
+        for left in of_net(&record.routes, net) {
             let route = route_again(left)?;
             if leads(&route) {
                 routes.put_back(route);
@@ -246,13 +252,14 @@ impl Draft {
         }
         for v6 in [false, true] {
             let of_family = |rule: &&RouteRule| rule.marks.contains(RuleMarks::V6) == v6;
-            let rules = record.rules.iter().filter(of_family).map(rule_again);
+            let rules = of_net(&record.rules, net).iter();
+            let rules = rules.filter(of_family).map(rule_again);
             let rules: Vec<Rule> = rules.collect::<Result<_, _>>()?;
             *routes.rules_mut(v6) = Rules::from_list(v6, rules.into_iter());
         }
 
         let mut timed = Pieces::new();
-        for left in &record.timed_routes {
+        for left in of_net(&record.timed_routes, net) {
             let route = route_again(&left.route)?;
             if leads(&route) {
                 timed.push((route, left.until.map(Instant)));
@@ -260,7 +267,7 @@ impl Draft {
         }
 
         let mut addresses = Pieces::new();
-        for left in &record.addresses {
+        for left in of_net(&record.addresses, net) {
             let Some(link) = links.iter().find(|link| link.index() == left.interface) else {
                 continue;
             };
@@ -271,7 +278,7 @@ impl Draft {
             }
             addresses.push(address);
         }
-        let proxies = record.neighbors.iter().filter(|left| {
+        let proxies = of_net(&record.neighbors, net).iter().filter(|left| {
             let is_proxy = matches!(left.is, NeighborIs::AnsweredFor);
             is_proxy && is_there(left.interface)
         });
@@ -308,7 +315,7 @@ impl Draft {
     }
 }
 
-fn address_left(address: &Address) -> Result<InterfaceAddress, Errno> {
+fn address_left(address: &Address, net: u32) -> Result<InterfaceAddress, Errno> {
     let Address {
         ifindex,
         addr,
@@ -327,6 +334,7 @@ fn address_left(address: &Address) -> Result<InterfaceAddress, Errno> {
         attempt,
     } = address;
     Ok(InterfaceAddress {
+        net,
         interface: *ifindex,
         host: host(*addr),
         prefix_len: *prefix_len,
@@ -348,6 +356,7 @@ fn address_left(address: &Address) -> Result<InterfaceAddress, Errno> {
 /// All but the question whether another machine has it.
 fn address_again(left: &InterfaceAddress) -> Result<Address, Errno> {
     let InterfaceAddress {
+        net: _,
         interface,
         host,
         prefix_len,
@@ -452,7 +461,7 @@ fn hop_again(left: &RouteHop) -> Hop {
     }
 }
 
-fn route_left(route: &Route) -> Result<LeftRoute, Errno> {
+fn route_left(route: &Route, net: u32) -> Result<LeftRoute, Errno> {
     let Route {
         table,
         dst,
@@ -470,6 +479,7 @@ fn route_left(route: &Route) -> Result<LeftRoute, Errno> {
     } = route;
     let metrics = route.metrics();
     Ok(LeftRoute {
+        net,
         table: *table,
         to: prefix_left(*dst),
         kind: kind.rtm(),
@@ -491,6 +501,7 @@ fn route_left(route: &Route) -> Result<LeftRoute, Errno> {
 
 fn route_again(left: &LeftRoute, nexthops: &Nexthops) -> Result<Route, Errno> {
     let LeftRoute {
+        net: _,
         table,
         to,
         kind,
@@ -530,7 +541,7 @@ fn route_again(left: &LeftRoute, nexthops: &Nexthops) -> Result<Route, Errno> {
     Ok(route)
 }
 
-fn nexthop_left(nexthop: &Nexthop) -> Result<LeftNexthop, Errno> {
+fn nexthop_left(nexthop: &Nexthop, net: u32) -> Result<LeftNexthop, Errno> {
     let Nexthop {
         id,
         v6,
@@ -544,6 +555,7 @@ fn nexthop_left(nexthop: &Nexthop) -> Result<LeftNexthop, Errno> {
         })
     };
     Ok(LeftNexthop {
+        net,
         number: *id,
         is_v6: *v6,
         protocol: *protocol,
@@ -557,6 +569,7 @@ fn nexthop_left(nexthop: &Nexthop) -> Result<LeftNexthop, Errno> {
 
 fn nexthop_again(left: &LeftNexthop) -> Result<Nexthop, Errno> {
     let LeftNexthop {
+        net: _,
         number,
         is_v6,
         protocol,
@@ -581,7 +594,7 @@ fn nexthop_again(left: &LeftNexthop) -> Result<Nexthop, Errno> {
     })
 }
 
-fn rule_left(v6: bool, rule: &Rule) -> Result<RouteRule, Errno> {
+fn rule_left(v6: bool, rule: &Rule, net: u32) -> Result<RouteRule, Errno> {
     let Rule {
         priority,
         src,
@@ -615,6 +628,7 @@ fn rule_left(v6: bool, rule: &Rule) -> Result<RouteRule, Errno> {
         marks = marks.with(RuleMarks::IS_INVERTED);
     }
     Ok(RouteRule {
+        net,
         priority: *priority,
         from: src.map(prefix_left),
         to: dst.map(prefix_left),
@@ -644,6 +658,7 @@ fn rule_left(v6: bool, rule: &Rule) -> Result<RouteRule, Errno> {
 /// The rule, whose interfaces nobody has looked for.
 fn rule_again(left: &RouteRule) -> Result<Rule, Errno> {
     let RouteRule {
+        net: _,
         priority,
         from,
         to,

@@ -145,6 +145,9 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     if let Err(why) = known::wait_for_all() {
         crate::fail(format_args!("cannot go on with the network: {why}"));
     }
+    if let Err(why) = known::go_on(&record, &files) {
+        crate::fail(format_args!("cannot go on with a network namespace: {why}"));
+    }
     let start = time::now();
     #[cfg(feature = "handover")]
     let (entered, taken) = mm::taken::by(|| make(&record, &mut paying, &mut files, vfs));
@@ -190,7 +193,7 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     }
     // That one took one too, which is free again.
     set_next();
-    entered.set_timers(&record);
+    entered.set_timers(&record, &files);
     let quiet_since = record.network.as_ref().map(|left| left.quiet_since);
     let quiet_since = quiet_since.map(time::Instant::from_nanos);
     // Among the files is a mount of each disk, which would keep that busy for a

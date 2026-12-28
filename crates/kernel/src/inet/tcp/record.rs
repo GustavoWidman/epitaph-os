@@ -51,11 +51,11 @@ use crate::{
 /// with it is looked for again.
 const NO_GENERATION: u64 = 0;
 
-/// Lines for the connections that no program has and that the record has no
-/// place for.
-pub fn in_the_way() -> Result<Vec<String>, Errno> {
+/// Lines for the connections in `net` that no program has and that the record
+/// has no place for.
+pub fn in_the_way(net: &Net) -> Result<Vec<String>, Errno> {
     let mut lines = Vec::new();
-    for socket in Net::INITIAL.inet.connections.open()? {
+    for socket in net.inet.connections.open()? {
         if !socket.state.lock().released {
             continue;
         }
@@ -79,6 +79,8 @@ pub trait Numbers {
 /// What the record has of a socket and takes memory or other locks to find.
 struct Before<'a> {
     number: u32,
+    /// The number of its namespace.
+    net: u32,
     file: handover::parts::Nameless,
     group: Arc<PacketFilters>,
     /// Its place at its port, if it has that alone.
@@ -90,9 +92,6 @@ struct Before<'a> {
 impl TcpSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if !self.net.is_initial() {
-            return Some("is of another network namespace");
-        }
         if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
             return Some("has attributes that a program set");
         }
@@ -120,11 +119,12 @@ impl TcpSocket {
     }
 
     /// Adds the socket to `record`, with its connection and the bytes of that.
-    /// Its place at its port is among `places`, and those that it names have a
-    /// number among `numbers`.
+    /// It is in the namespace with the number `net`. Its place at its port is
+    /// among `places`, and those that it names have a number among `numbers`.
     pub fn record(
         &self,
         number: u32,
+        net: u32,
         places: &Places<Self>,
         numbers: &impl Numbers,
         record: &mut Record,
@@ -139,6 +139,7 @@ impl TcpSocket {
         }
         let before = Before {
             number,
+            net,
             file: file(&self.inode),
             group: self.group(),
             place: places.of(self),
@@ -164,6 +165,7 @@ impl TcpSocket {
     ) -> Result<Around, Errno> {
         let Before {
             number,
+            net,
             file,
             group,
             place,
@@ -179,7 +181,7 @@ impl TcpSocket {
             order: _,
             // Nobody waits.
             head: _,
-            // It is the first one.
+            // `before` has its number.
             net: _,
             me: _,
             // Those of one that it has would stand in the way.
@@ -269,6 +271,7 @@ impl TcpSocket {
         let groups = groups.clone();
         let mut socket = handover::parts::TcpSocket {
             number,
+            net,
             file,
             is_v6: *family == Family::V6,
             options: options.common.recorded(),
@@ -307,11 +310,17 @@ impl TcpSocket {
         }
     }
 
-    /// The socket `left`, whose connection is `connection` if it has one, with
-    /// the bytes in `record`. Nothing finds it yet, which [`enter`] sees to.
-    pub fn arrived(left: &handover::parts::TcpSocket, record: &Record) -> Result<Arc<Self>, Why> {
+    /// The socket `left` in `net`, whose connection is `connection` if it has
+    /// one, with the bytes in `record`. Nothing finds it yet, which [`enter`]
+    /// sees to.
+    pub fn arrived(
+        left: &handover::parts::TcpSocket,
+        net: NetNs,
+        record: &Record,
+    ) -> Result<Arc<Self>, Why> {
         let handover::parts::TcpSocket {
             number,
+            net: _,
             file,
             is_v6,
             options,
@@ -330,7 +339,6 @@ impl TcpSocket {
         };
         let options = Options::arrived(own_options, Common::arrived(options)?);
         let groups = (!groups.is_empty()).then(|| Arc::from(&groups[..]));
-        let net = NetNs::INITIAL;
         let inode = inode_again(file, family.protocol_name())?;
         let filter = Filter::arrived(&Socket::tcp(*number), record)?;
         let group = PacketFilters::of_group(*control_group);
@@ -539,20 +547,26 @@ type Numbered = [(u32, Arc<TcpSocket>)];
 /// Has everybody find the sockets that `record` has, which are `sockets`: at
 /// their ports, by the addresses of their connections, and in the queues of
 /// those that listen.
-pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
+pub fn enter(
+    record: &Record,
+    sockets: &Numbered,
+    net_of: impl Fn(u32) -> Result<NetNs, Why>,
+) -> Result<(), Why> {
     let get = |number: u32| {
         let at = sockets.binary_search_by_key(&number, |(number, _)| *number);
         let at = at.map_err(|_| Why::Value("no such socket"))?;
         Ok(&sockets[at].1)
     };
     take_ports(record, sockets)?;
-    let net = &Net::INITIAL;
-    let connections = &net.inet.connections;
     for left in &record.tcp_connections {
         let socket = get(left.socket)?;
+        let net = &socket.net;
         if let Some(found_at) = &left.found_at {
             let key = key_again(found_at);
-            let added = connections.add(net, key, socket.clone(), Choice::Automatic);
+            let added = net
+                .inet
+                .connections
+                .add(net, key, socket.clone(), Choice::Automatic);
             added.map_err(|_| Why::Value("two with the same addresses"))?;
             socket.state.lock().hashed = Some(key);
         }
@@ -574,7 +588,8 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
         }
     }
     for left in &record.tcp_closed {
-        connections.close_again(net, left)?;
+        let net = net_of(left.net)?;
+        net.inet.connections.close_again(&net, left)?;
         reschedule_if_needed();
     }
     for left in &record.tcp_connections {
@@ -586,13 +601,13 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
 }
 
 /// Has the connections in `record`, which are those of `sockets`, go on after
-/// the network was quiet since `quiet`.
+/// the network was quiet since `quiet`. The closed ones of each namespace do so
+/// with [`Connections::go_on`](super::table::Connections::go_on).
 pub fn go_on(sockets: &Numbered, quiet: Instant) {
     for (_, socket) in sockets {
         socket.go_on(quiet);
         reschedule_if_needed();
     }
-    Net::INITIAL.inet.connections.go_on(&Net::INITIAL);
 }
 
 /// Has the connections in `net` go on after the network was quiet since
@@ -670,7 +685,6 @@ impl TcpSocket {
 /// Puts the `sockets` of `record` at their ports, each at the place that it had
 /// there, as that says who of several gets a connection.
 fn take_ports(record: &Record, sockets: &Numbered) -> Result<(), Why> {
-    let ports = &Net::INITIAL.inet.tcp;
     let mut own = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
     for (left, (_, socket)) in record.tcp_sockets.iter().zip(sockets) {
         let (Some(hold), Some(local)) = (&left.hold, &left.local) else {
@@ -699,14 +713,20 @@ fn take_ports(record: &Record, sockets: &Numbered) -> Result<(), Why> {
             }
             PortShare::Counted(rights) => {
                 let (rights, user) = rights_again(rights, socket.family);
-                ports.count(local.port, rights.hold(addr, Some(user)));
+                socket
+                    .net
+                    .inet
+                    .tcp
+                    .count(local.port, rights.hold(addr, Some(user)));
                 socket.state.lock().port = Some(Held::Counted(rights, user));
             }
         }
     }
+    // Those of one namespace need not be together, as each has ports of its
+    // own.
     handover::sort_by_key(&mut own, |(port, place, ..)| (*port, *place));
     for (port, _, holder, socket) in own {
-        let added = ports.add_as_before(port, holder);
+        let added = socket.net.inet.tcp.add_as_before(port, holder);
         added.map_err(|_| Why::NoMemory)?;
         socket.state.lock().port = Some(Held::Own);
     }

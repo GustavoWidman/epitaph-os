@@ -901,7 +901,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.packet_sockets.clear();
             record.tun_queues.clear();
             record.tun_devices.clear();
-            record.interfaces.truncate(2);
+            record.interfaces.retain(|at| at.number < 4);
             record.frames.clear();
             record.netlink_sockets.clear();
             record.notices.clear();
@@ -2865,7 +2865,7 @@ fn each_interface_is_another_one() {
     let again = |all: &mut Vec<Interface>| {
         let mut other = all[1].clone();
         (other.number, other.name) = (6, Bytes(b"lan1".to_vec()));
-        all.push(other);
+        all.insert(of_net(all, INITIAL).len(), other);
     };
     assert_eq!(of_both(again), "interface: two at one place");
     assert_eq!(of_both(|all| drop(all.remove(0))), "interfaces: no lo");
@@ -2879,24 +2879,19 @@ fn interfaces_have_the_settings_that_there_are() {
     let past = after(|record| record.interfaces[0].settings.chosen4 = 1 << 19);
     assert_eq!(past, alloc::format!("interface: {wanted}"));
     let of_all = |record: &mut Record| {
-        record
-            .all_interfaces
-            .as_mut()
-            .map(|all| all.new.chosen6 = 1 << 28)
+        record.all_interfaces[0].new.chosen6 = 1 << 28;
     };
-    let past = after(|record| {
-        of_all(record);
-    });
+    let past = after(of_all);
     assert_eq!(past, alloc::format!("interfaces: {wanted}"));
 }
 
 #[test]
 fn interfaces_have_what_all_have() {
     let mut record = sample::x86();
-    record.routing = None;
+    record.routing.clear();
     let read = parse(&bytes_of(&record).0).map_err(|error| error.to_string());
     assert_eq!(read, Err("routing: not there once".to_string()));
-    record.all_interfaces = None;
+    record.all_interfaces.clear();
     let read = parse(&bytes_of(&record).0).map_err(|error| error.to_string());
     assert_eq!(read, Err("interfaces: not there once".to_string()));
     record.interfaces.clear();

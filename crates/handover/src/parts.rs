@@ -12,6 +12,7 @@
 mod filters;
 mod interfaces;
 mod links;
+mod net;
 mod netfilter;
 mod raw;
 mod routes;
@@ -24,6 +25,7 @@ use alloc::vec::Vec;
 pub use filters::*;
 pub use interfaces::*;
 pub use links::*;
+pub use net::*;
 pub use netfilter::*;
 pub use raw::*;
 pub use routes::*;
@@ -123,16 +125,16 @@ sections! {
     120 QueueDirectory "directory of message queues" version 1,
     118 PosixQueue "POSIX message queue" version 1,
     64 Network "network" version 2,
-    71 Interfaces "interfaces" version 1,
-    65 Interface "interface" version 1,
-    90 TunDevice "tun device" version 1,
-    66 InterfaceAddress "interface address" version 1,
-    75 Routing "routing" version 1,
-    70 Nexthop "nexthop" version 1,
-    67 Route "route" version 1,
-    76 TimedRoute "timed route" version 1,
-    68 RouteRule "rule for routes" version 1,
-    69 Neighbor "neighbor" version 1,
+    71 Interfaces "interfaces" version 2,
+    65 Interface "interface" version 2,
+    90 TunDevice "tun device" version 2,
+    66 InterfaceAddress "interface address" version 2,
+    75 Routing "routing" version 2,
+    70 Nexthop "nexthop" version 2,
+    67 Route "route" version 2,
+    76 TimedRoute "timed route" version 2,
+    68 RouteRule "rule for routes" version 2,
+    69 Neighbor "neighbor" version 2,
     3 Object "object" version 4,
     4 Space "address space" version 5,
     5 Runs "pages" version 2,
@@ -142,22 +144,22 @@ sections! {
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
-    72 TcpSocket "tcp socket" version 3,
+    72 TcpSocket "tcp socket" version 4,
     73 TcpConnection "tcp connection" version 1,
-    74 TcpClosed "closed tcp connection" version 1,
-    77 UdpSocket "udp socket" version 1,
-    85 RawSocket "raw socket" version 1,
-    86 PacketSocket "packet socket" version 1,
-    91 TunQueue "tun queue" version 1,
+    74 TcpClosed "closed tcp connection" version 2,
+    77 UdpSocket "udp socket" version 2,
+    85 RawSocket "raw socket" version 2,
+    86 PacketSocket "packet socket" version 2,
+    91 TunQueue "tun queue" version 2,
     20 Epoll "epoll" version 1,
     121 Ruleset "Landlock ruleset" version 1,
     122 Rules "Landlock rules" version 1,
     123 Layer "Landlock layer" version 1,
     21 UnixSocket "UNIX socket" version 4,
     8 Credentials "credentials" version 3,
-    87 NetlinkSocket "netlink socket" version 1,
-    81 PacketFilter "packet filter" version 1,
-    82 TrackedConnections "tracked connections" version 1,
+    87 NetlinkSocket "netlink socket" version 2,
+    81 PacketFilter "packet filter" version 2,
+    82 TrackedConnections "tracked connections" version 2,
     7 File "file" version 21,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
@@ -514,6 +516,8 @@ fields! {
     /// says why they are there.
     pub struct TcpSocket {
         pub number: u32,
+        /// The number of its network namespace.
+        pub net: u32,
         pub file: Nameless,
         /// Of IPv6, which may take connections over IPv4 too.
         pub is_v6: bool,

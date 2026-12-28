@@ -5,11 +5,11 @@ use super::{
     datagrams::one_file_each,
     each, exists,
     files::{has_credentials, ERRORS},
-    list_of, rising, Checked,
+    list_of, nets, rising, Checked,
 };
 use crate::{
     order::sort_by_key,
-    parts::{Frames, NetlinkSocket, Notices, PacketSocket, To, TunQueue, Waiting},
+    parts::{of_net, Frames, NetlinkSocket, Notices, PacketSocket, To, TunQueue, Waiting},
     section::Section,
     Error, Record, Why,
 };
@@ -40,6 +40,7 @@ pub(super) fn check(record: &Record) -> Result<(), Error> {
 /// The interface that a socket is bound to may be gone, and nobody asks one that
 /// is gone for anything.
 fn check_packet_socket(record: &Record, socket: &PacketSocket) -> Checked {
+    nets::exists(record, socket.net)?;
     if socket.error > ERRORS {
         return Err("no such error");
     }
@@ -52,11 +53,14 @@ fn check_packet_socket(record: &Record, socket: &PacketSocket) -> Checked {
     if socket.members.iter().any(|member| member.times == 0) {
         return Err("something that nobody asked for");
     }
-    if record.all_interfaces.is_none() || !socket.is_running || socket.interface == 0 {
+    let has_none = of_net(&record.all_interfaces, socket.net).is_empty();
+    if has_none || !socket.is_running || socket.interface == 0 {
         return Ok(());
     }
-    let why = "up on no interface";
-    exists(&record.interfaces, |at| at.number, socket.interface, why)
+    match nets::interface(record, socket.net, socket.interface) {
+        Some(_) => Ok(()),
+        None => Err("up on no interface"),
+    }
 }
 
 fn check_frames(record: &Record) -> Result<(), Error> {
@@ -98,6 +102,7 @@ fn check_frames(record: &Record) -> Result<(), Error> {
 fn check_netlink_socket(record: &Record, socket: &NetlinkSocket) -> Checked {
     /// The last that a socket can be in.
     const GROUPS: u32 = 64;
+    nets::exists(record, socket.net)?;
     if socket.error > ERRORS {
         return Err("no such error");
     }
@@ -110,11 +115,12 @@ fn check_netlink_socket(record: &Record, socket: &NetlinkSocket) -> Checked {
     has_credentials(record, socket.opener)
 }
 
-/// No two that talk to the same part of the kernel have one port.
+/// No two of a namespace that talk to the same part of the kernel have one
+/// port.
 fn check_ports(all: &[NetlinkSocket]) -> Result<(), Error> {
     let mut ports = list_of(all.len()).map_err(|why| why.of(NetlinkSocket::NAME))?;
     let bound = all.iter().filter(|socket| socket.port != 0);
-    ports.extend(bound.map(|socket| (socket.protocol, socket.port)));
+    ports.extend(bound.map(|socket| (socket.net, socket.protocol, socket.port)));
     sort_by_key(&mut ports, |port| *port);
     match ports.is_sorted_by(|one, next| one < next) {
         true => Ok(()),

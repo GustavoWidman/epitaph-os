@@ -19,6 +19,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    iter,
     ops::Range,
     sync::atomic::{AtomicU16, Ordering},
 };
@@ -26,7 +27,10 @@ use core::{
 use abi::Errno;
 use cred::{record::Arrived as UserNamespaces, Cred};
 use handover::{
-    parts::{self, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
+    parts::{
+        self, of_net, CallFilter, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells,
+        INITIAL,
+    },
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -57,7 +61,7 @@ use crate::{
         user::arrive::{self, Copied, Own, Shows},
         VirtAddr, PAGE_SIZE,
     },
-    namespace::{self, Net},
+    namespace,
     netdev::{config::record::routes, netlink, packet},
     percpu::{self, CpuSet},
     pidfd::record::Targets,
@@ -200,7 +204,8 @@ impl Entered {
     /// processes and those behind their files as `record` has them, and then the
     /// connections. An alarm that runs out wakes a thread for its signal, so
     /// nothing that has to come before the programs may be left to do.
-    pub fn set_timers(&self, record: &Record) {
+    /// The network namespaces are among `files`.
+    pub fn set_timers(&self, record: &Record, files: &places::Arrived) {
         // The timers may be what they wait for.
         self.polls.iter().for_each(Poll::go_on);
         let all = || self.processes.iter().zip(&record.processes);
@@ -221,15 +226,29 @@ impl Entered {
         packet::record::go_on(&self.waiting.packet_sockets.0);
         // The sockets have to be there, as whoever sends to one that is not
         // gets told that there is none.
-        if record.routing.is_some() {
-            Net::INITIAL.hold_expiry();
-            if let Err(why) = routes::go_on(record) {
+        let nets = || {
+            let all = record.routing.iter().map(|left| left.net);
+            let all = iter::once(INITIAL).chain(all.filter(|&number| number != INITIAL));
+            all.map(|number| match files.net(number) {
+                Ok(net) => (number, net),
+                Err(why) => crate::fail(format_args!("cannot go on with the network: {why}")),
+            })
+        };
+        for (number, net) in nets() {
+            if of_net(&record.routing, number).is_empty() {
+                continue;
+            }
+            net.hold_expiry();
+            if let Err(why) = routes::go_on(record, &net, number) {
                 crate::fail(format_args!("cannot go on with the network: {why:?}"));
             }
         }
         if let Some(network) = &record.network {
             let quiet = net::Instant(network.quiet_since);
             tcp::record::go_on(&self.waiting.tcp_sockets.0, quiet);
+            for (_, net) in nets() {
+                net.inet.connections.go_on(&net);
+            }
         }
         udp::record::go_on(record, &self.waiting.udp_sockets.0);
         icmp::record::go_on(record, &self.waiting.raw_sockets.0);
@@ -238,8 +257,10 @@ impl Entered {
         if let Err(why) = netlink::record::go_on(record, of_netlink) {
             crate::fail(format_args!("cannot go on with netlink: {why:?}"));
         }
-        Net::INITIAL.release_expiry();
-        netfilter::go_on(&Net::INITIAL);
+        for (_, net) in nets() {
+            net.release_expiry();
+            netfilter::go_on(&net);
+        }
     }
 }
 

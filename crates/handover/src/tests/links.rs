@@ -36,6 +36,7 @@ fn socket(record: &Record) -> PacketSocket {
     let kept = &record.unix_sockets[0].options;
     PacketSocket {
         number: 1,
+        net: INITIAL,
         file: Nameless {
             inode: 86,
             user: 0,
@@ -100,6 +101,7 @@ pub fn add_netlink(record: &mut Record) {
     let options = socket(record).options;
     record.netlink_sockets = vec![NetlinkSocket {
         number: 1,
+        net: INITIAL,
         file: Nameless {
             inode: 87,
             user: 0,

@@ -5,11 +5,13 @@ use alloc::vec::Vec;
 use crate::wire::{fields, Bytes};
 
 fields! {
-    /// A part of the filter of the network. The parts follow each other, and all
-    /// of them together say what it is.
+    /// A part of the filter of a network namespace. The parts of one follow
+    /// each other, and all of them together say what it is.
     pub struct PacketFilter {
+        /// The number of its network namespace.
+        pub net: u32,
         /// The ports of the netlink sockets that tables belong to, which go with
-        /// those. Only the first part has any.
+        /// those. Only the first part of a filter has any.
         pub owners: Vec<u32>,
         /// How many bytes of memory it takes to make this part.
         pub memory: u64,
@@ -19,9 +21,12 @@ fields! {
 }
 
 fields! {
-    /// A part of the connections that the filter knows of. The parts follow each
-    /// other, and all of them together say which there are.
+    /// A part of the connections that the filter of a network namespace knows
+    /// of. The parts of one follow each other, and all of them together say
+    /// which there are.
     pub struct TrackedConnections {
+        /// The number of its network namespace.
+        pub net: u32,
         /// How many bytes of memory it takes to make this part.
         pub memory: u64,
         /// What only the filter itself reads.

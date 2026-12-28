@@ -299,6 +299,8 @@ fields! {
     /// A connection that has no socket any more and only answers what comes
     /// late.
     pub struct TcpClosed {
+        /// The number of its network namespace.
+        pub net: u32,
         /// Where segments find it.
         pub found_at: TcpEnds,
         pub is_v6: bool,

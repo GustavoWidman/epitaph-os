@@ -38,12 +38,13 @@ impl Connections {
         })
     }
 
-    /// The closed connections as a record has them.
-    pub fn recorded_closed(&self) -> Result<Vec<TcpClosed>, Errno> {
+    /// The closed connections as a record has them, in which their namespace
+    /// has the number `net`.
+    pub fn recorded_closed(&self, net: u32) -> Result<Vec<TcpClosed>, Errno> {
         let at = now();
         self.of_each(|key, held| match held {
             Held::Open(_) => None,
-            Held::Closed(closed) => Some(closed.recorded(key, at)),
+            Held::Closed(closed) => Some(closed.recorded(key, at, net)),
         })
     }
 
@@ -123,7 +124,7 @@ impl Connections {
 impl Closed {
     /// It as it is at `at`. The patterns have no `..`, as whoever adds a field
     /// has to see to it here.
-    fn recorded(&self, (local, remote): Key, at: Instant) -> TcpClosed {
+    fn recorded(&self, (local, remote): Key, at: Instant, net: u32) -> TcpClosed {
         let Self {
             waiting,
             family,
@@ -150,6 +151,7 @@ impl Closed {
             objected_at,
         } = waiting.parts(at);
         TcpClosed {
+            net,
             found_at: TcpEnds {
                 local: address(local),
                 remote: address(remote),
@@ -180,6 +182,7 @@ impl Closed {
     fn arrived(left: &TcpClosed) -> Result<Self, Why> {
         let TcpClosed {
             // Its place in the table.
+            net: _,
             found_at: _,
             is_v6,
             at,

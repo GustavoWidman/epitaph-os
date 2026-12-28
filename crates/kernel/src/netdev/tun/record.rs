@@ -70,19 +70,19 @@ const FORMAT: Format = Format {
     header: vnet::LEN,
 };
 
-/// What the first namespace has of TUN devices.
-pub fn recorded() -> Result<Vec<TunDevice>, Errno> {
+/// What `net`, which has this `number`, has of TUN devices.
+pub fn recorded(net: &Net, number: u32) -> Result<Vec<TunDevice>, Errno> {
     let mut all = Vec::new();
-    for link in Net::INITIAL.config().links.iter() {
+    for link in net.config().links.iter() {
         if let What::Tun(tun) = link.interface.what() {
-            push(&mut all, tun.recorded(link))?;
+            push(&mut all, tun.recorded(link, number))?;
         }
     }
     Ok(all)
 }
 
 impl Tun {
-    fn recorded(&self, link: &Link) -> TunDevice {
+    fn recorded(&self, link: &Link, net: u32) -> TunDevice {
         let Self {
             tap: _,
             port: _,
@@ -101,6 +101,7 @@ impl Tun {
             steering: _,
         } = self;
         TunDevice {
+            net,
             interface: link.index(),
             address: link.interface.mac.0,
             marks: TunMarks(self.flags() & !flags::TUN),
@@ -123,6 +124,7 @@ pub fn arrived<'a>(
     own: &'a parts::Interface,
 ) -> Result<(Arc<Port>, Wanted<'a>), Errno> {
     let TunDevice {
+        net: _,
         interface,
         address,
         marks: TunMarks(marks),
@@ -163,24 +165,15 @@ pub fn arrived<'a>(
 }
 
 impl TunFile {
-    /// What the record has no place for.
-    pub fn why_not_kept(&self) -> Option<&'static str> {
-        let place = self.port().ok().and_then(|port| port.place());
-        let is_here = place.is_none_or(|place| place.net.is_initial());
-        (!is_here || !self.net.is_initial()).then_some("of another network namespace")
-    }
-
-    /// Adds the queue to `record`, with its packets.
-    pub fn record(&self, number: u32, record: &mut Record) -> Result<(), Errno> {
-        if let Some(why) = self.why_not_kept() {
-            return Err(refused(&format_args!("a TUN device {why}")));
-        }
-        let Self {
-            // It is the first one.
-            net: _,
-            queue,
-            index,
-        } = self;
+    /// Adds the queue to `record`, with its packets. `number_of` gives the
+    /// numbers of namespaces.
+    pub fn record(
+        &self,
+        number: u32,
+        number_of: impl Fn(&Net) -> Result<u32, Errno>,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
+        let Self { net, queue, index } = self;
         let Queue {
             inbox,
             // Nobody waits.
@@ -203,23 +196,29 @@ impl TunFile {
             queue.push(frame, usize::MAX);
         }
         let interface = port.and_then(|port| port.place());
-        let queue = TunQueue {
-            number,
-            wanted: index.load(Ordering::Relaxed),
-            device: interface.map(|at| TunPlace {
+        let device = interface.map(|at| {
+            Ok(TunPlace {
+                net: number_of(&at.net)?,
                 interface: at.index,
                 place,
-            }),
+            })
+        });
+        let queue = TunQueue {
+            number,
+            net: number_of(net)?,
+            wanted: index.load(Ordering::Relaxed),
+            device: device.transpose()?,
             waiting: waiting?,
         };
         push(&mut record.tun_queues, queue)
     }
 
-    /// The opening that `left` is of, with its packets out of `record`. It has no
-    /// device before [`enter`].
-    pub fn arrived(left: &TunQueue, record: &Record) -> Result<Arc<Self>, Why> {
+    /// The opening that `left` is of, in `net`, with its packets out of
+    /// `record`. It has no device before [`enter`].
+    pub fn arrived(left: &TunQueue, net: NetNs, record: &Record) -> Result<Arc<Self>, Why> {
         let TunQueue {
             number,
+            net: _,
             wanted,
             // It gets there in `enter`.
             device: _,
@@ -232,7 +231,7 @@ impl TunFile {
             frames: frames_again(&Holder::tun(*number), record)?,
         };
         Ok(Arc::new(Self {
-            net: NetNs::INITIAL,
+            net,
             queue: Arc::new(Queue {
                 inbox: IrqSpinLock::new(inbox),
                 head: Head::new(),
@@ -336,17 +335,21 @@ fn frame_again(left: &WaitingFrame, bytes: &mut Reader<'_>) -> Result<Frame, Why
 
 /// Has the devices of `record` have those of `files` as their queues which were
 /// that, each at its place.
-pub fn enter(record: &Record, files: &[(u32, Arc<TunFile>)]) -> Result<(), Why> {
+pub fn enter(
+    record: &Record,
+    files: &[(u32, Arc<TunFile>)],
+    net_of: impl Fn(u32) -> Result<NetNs, Why>,
+) -> Result<(), Why> {
     let _joining = JOINING.lock();
-    let config = Net::INITIAL.config();
     for device in &record.tun_devices {
+        let config = net_of(device.net)?.config();
         let link = config.link(device.interface);
         let link = link.ok_or(Why::Value("a device that is not there"))?;
         let port = &link.interface.port;
         let mut own = Vec::new();
         for (left, (_, file)) in record.tun_queues.iter().zip(files) {
-            let at = left.device.as_ref();
-            if let Some(at) = at.filter(|at| at.interface == device.interface) {
+            let is_it = |at: &&TunPlace| (at.net, at.interface) == (device.net, device.interface);
+            if let Some(at) = left.device.as_ref().filter(is_it) {
                 push(&mut own, (at.place, &file.queue)).map_err(|_| Why::NoMemory)?;
             }
         }
