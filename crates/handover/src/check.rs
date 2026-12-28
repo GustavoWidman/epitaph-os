@@ -119,6 +119,7 @@ impl Record {
         namespaces::check_members(self)?;
         seccomp::check(self)?;
         each(&self.threads, |thread| self.check_thread(thread))?;
+        self.check_children()?;
         keys::check(self)?;
         ipc::check(self)?;
         self.check_timers()?;
@@ -728,13 +729,25 @@ impl Record {
             return Ok(());
         };
         exists(&self.threads, |at| at.tid, child, NO_THREAD)?;
-        let mut waiting = self.threads.iter();
-        if waiting.any(|at| at.tid != thread.tid && at.goes_on == thread.goes_on) {
-            return Err("two that wait for one child");
-        }
         match child == thread.tid {
             true => Err("one that waits for itself"),
             false => Ok(()),
+        }
+    }
+
+    /// A child lets one other go on.
+    fn check_children(&self) -> Result<(), Error> {
+        let wrong = |why: Why| why.of(Thread::NAME);
+        let child_of = |thread: &Thread| match thread.goes_on {
+            GoesOn::BehindChild(child) => Some(child),
+            GoesOn::InUserMode | GoesOn::InCall(_) => None,
+        };
+        let mut children = list_of(self.threads.len()).map_err(wrong)?;
+        children.extend(self.threads.iter().filter_map(child_of));
+        sort_by_key(&mut children, |child| *child);
+        match children.is_sorted_by(|one, next| one < next) {
+            true => Ok(()),
+            false => Err(wrong(Why::Value("two that wait for one child"))),
         }
     }
 
