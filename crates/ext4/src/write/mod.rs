@@ -42,7 +42,7 @@ use alloc::sync::Arc;
 
 use crate::crc::crc32c;
 use crate::inode::Inode;
-use crate::journal::{Block, Journal};
+use crate::journal::{copy_of, Block, Journal};
 use crate::superblock::{self, Group, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
 use crate::{Time, Xattr};
@@ -304,6 +304,25 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(&mut Arc::make_mut(bytes)[..])
     }
 
+    /// Brings block `block` into the transaction as it is, so that
+    /// [`Filesystem::block_mut`] with it needs neither memory nor the source.
+    pub(crate) fn own_block(&mut self, block: u64) -> Result<(), Error> {
+        let len = self.sb.block_size as usize;
+        let state = self.state.as_mut().ok_or(Error::Invalid)?;
+        if state.txn.blocks.contains_key(&block) {
+            return Ok(());
+        }
+        let bytes = match state.committed.get(&block) {
+            Some(committed) => copy_of(committed)?,
+            None => {
+                let at = block << self.sb.block_shift;
+                copy_of(&crate::read_exact(&self.source, at, len)?)?
+            }
+        };
+        state.txn.blocks.insert(block, Arc::new(bytes));
+        Ok(())
+    }
+
     /// Block `block` in the transaction, zeroed, for a block that held
     /// nothing worth reading.
     pub(crate) fn block_new(&mut self, block: u64) -> Result<&mut [u8], Error> {
@@ -345,48 +364,75 @@ impl<S: BlockSource> Filesystem<S> {
             .map_or(4096, |journal| journal.capacity() as usize / 4)
     }
 
+    /// The superblock's block, and where in it the superblock begins.
+    fn superblock_place(&self) -> (u64, usize) {
+        let block = superblock::OFFSET >> self.sb.block_shift;
+        let at = superblock::OFFSET - (block << self.sb.block_shift);
+        (block, at as usize)
+    }
+
+    /// Whether the running transaction can do without the superblock. It
+    /// records whole seconds, so successive commits can share its last logged
+    /// copy when the counts also stayed put. One that the transaction itself
+    /// touched always needs a new checksum, also for changes of the orphan
+    /// list and the recovery flag.
+    fn has_logged_superblock(&self) -> bool {
+        let Some(state) = &self.state else {
+            return false;
+        };
+        let (block, at) = self.superblock_place();
+        !state.txn.blocks.contains_key(&block)
+            && state.committed.get(&block).is_some_and(|bytes| {
+                let sb = &bytes[at..];
+                le32(sb, 0x30) == state.now.sec as u32
+                    && le32(sb, 0x0C) == self.free_blocks as u32
+                    && (!self.sb.is_64bit || le32(sb, 0x158) == (self.free_blocks >> 32) as u32)
+                    && le32(sb, 0x10) == self.free_inodes
+            })
+    }
+
+    /// Brings the superblock into the transaction if that has to have it, so
+    /// that [`Filesystem::finish_transaction`] needs no memory.
+    fn ready_superblock(&mut self) -> Result<(), Error> {
+        match self.has_logged_superblock() {
+            true => Ok(()),
+            false => self.own_block(self.superblock_place().0),
+        }
+    }
+
     /// Brings directory leaf, bitmap and descriptor checksums and the
     /// superblock's counts and checksum up to date before any block leaves
-    /// the running transaction, with or without a journal.
+    /// the running transaction, with or without a journal. The blocks are the
+    /// transaction's own, but for the superblock, for which there is
+    /// [`Filesystem::ready_superblock`]. After a failure the whole may be done
+    /// again.
     fn finish_transaction(&mut self) -> Result<(), Error> {
         let state = self.state()?;
-        for (block, seed) in core::mem::take(&mut state.txn.leaves) {
-            let bytes = state
-                .txn
-                .blocks
-                .get_mut(&block)
-                .expect("dirty directory leaf");
+        for (block, &seed) in &state.txn.leaves {
+            let bytes = state.txn.blocks.get_mut(block);
+            let bytes = bytes.expect("dirty directory leaf");
             let bytes = Arc::make_mut(bytes);
             let at = bytes.len() - crate::dir::TAIL_LEN;
             let sum = crate::dir::leaf_checksum(seed, &bytes[..at]);
             set32(bytes, at + 8, sum);
         }
-        let groups = core::mem::take(&mut state.dirty_groups);
         let now = state.now;
-        for group in groups.into_keys() {
-            self.update_bitmap_checksums(group)?;
+        let groups = core::mem::take(&mut state.dirty_groups);
+        let summed = groups
+            .keys()
+            .try_for_each(|&group| self.update_bitmap_checksums(group));
+        let state = self.state()?;
+        if let Err(err) = summed {
+            state.dirty_groups = groups;
+            return Err(err);
+        }
+        state.txn.leaves.clear();
+        if self.has_logged_superblock() {
+            return Ok(());
         }
         let (free_blocks, free_inodes) = (self.free_blocks, self.free_inodes);
         let is_64bit = self.sb.is_64bit;
         let csum = self.sb.csum_seed.is_some();
-        // The superblock records whole seconds. Successive commits can
-        // share its last logged copy when the counters also stayed put.
-        // Always finish a block the transaction itself touched, including
-        // orphan list and recovery flag changes that need a new checksum.
-        let block = superblock::OFFSET >> self.sb.block_shift;
-        let at = (superblock::OFFSET - (block << self.sb.block_shift)) as usize;
-        let state = self.state()?;
-        if !state.txn.blocks.contains_key(&block)
-            && state.committed.get(&block).is_some_and(|bytes| {
-                let sb = &bytes[at..];
-                le32(sb, 0x30) == now.sec as u32
-                    && le32(sb, 0x0C) == free_blocks as u32
-                    && (!is_64bit || le32(sb, 0x158) == (free_blocks >> 32) as u32)
-                    && le32(sb, 0x10) == free_inodes
-            })
-        {
-            return Ok(());
-        }
         let sb = self.sb_mut()?;
         set32(sb, 0x0C, free_blocks as u32);
         if is_64bit {

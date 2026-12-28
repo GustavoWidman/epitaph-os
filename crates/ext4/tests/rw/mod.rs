@@ -86,10 +86,12 @@ impl BlockSource for Mem {
         self.cold.borrow_mut().remove(&(offset / 4096));
         let image = self.image.borrow();
         let start = offset as usize;
-        image
-            .get(start..start + len)
-            .map(<[u8]>::to_vec)
-            .ok_or(Error::Io)
+        let found = image.get(start..start + len).ok_or(Error::Io)?;
+        let mut bytes = Vec::new();
+        let room = bytes.try_reserve_exact(len);
+        room.map_err(|_| Error::NoMemory)?;
+        bytes.extend_from_slice(found);
+        Ok(bytes)
     }
 
     fn is_at_hand(&self, offset: u64) -> bool {
@@ -97,8 +99,29 @@ impl BlockSource for Mem {
     }
 }
 
+thread_local! {
+    /// Whether a device writes, whose memory is not the filesystem's.
+    pub static WRITES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks [`WRITES`] until it is dropped.
+struct Writing(bool);
+
+impl Writing {
+    fn begin() -> Self {
+        Self(WRITES.replace(true))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITES.set(self.0);
+    }
+}
+
 impl BlockDevice for Mem {
     fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        let _writing = Writing::begin();
         for (offset, bytes) in blocks {
             if self.failing() {
                 return Err(Error::Io);
@@ -116,6 +139,7 @@ impl BlockDevice for Mem {
     }
 
     fn flush(&self) -> Result<(), Error> {
+        let _writing = Writing::begin();
         if self.failing() {
             return Err(Error::Io);
         }
@@ -126,6 +150,7 @@ impl BlockDevice for Mem {
     /// Leaves junk in the blocks, as a disk may, so that one that is still
     /// in use, or that a crash brings back, shows.
     fn discard(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
+        let _writing = Writing::begin();
         for &(start, len) in runs {
             let junk = vec![0xDD; len as usize];
             self.write(&[(start, &junk)])?;
@@ -321,7 +346,7 @@ pub enum Node {
 }
 
 /// What a filesystem should hold: inodes by number, with the root at 2.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub nodes: BTreeMap<u32, Node>,
 }
