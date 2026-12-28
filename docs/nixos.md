@@ -170,7 +170,7 @@ It does not know of a choice in an EFI variable, such as that of `bootctl set-on
 
 ### A new kernel under the running services
 
-`epitaph-next-kernel start`, as root, starts the kernel of the same entry while the services go on. They keep their processes, files and connections, and see a pause. A unit with something that no kernel takes over stops for that and starts again, and what it holds only in its memory is lost. `epitaph-next-kernel` alone shows which units those are, and what stands in the way. [boot.md](boot.md#the-next-kernel-under-the-units-of-a-service-manager) has all of it: what is refused, what happens if it fails, and what the units see.
+`epitaph-next-kernel start`, as root, starts the kernel of the same entry while the services go on. They keep their processes, files and connections, and see a pause. A unit with something that no kernel takes over stops for that and starts again, and what it holds only in its memory is lost. The areas of `swapDevices` are off meanwhile, so what is in them has to fit into memory. `epitaph-next-kernel` alone shows which units those are, and what stands in the way. [boot.md](boot.md#the-next-kernel-under-the-units-of-a-service-manager) has all of it: what is refused, what happens if it fails, and what the units see.
 
 The kernel has to be that of the generation whose services run. After `nixos-rebuild switch` it is, and after `nixos-rebuild boot` it is not, which takes a restart. The service manager stays the program that the machine booted with, and so does `/run/booted-system`. So a tool that compares that with `/run/current-system`, such as `system.autoUpgrade` with `allowReboot`, goes on saying that a restart is due.
 

@@ -16,12 +16,16 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use unit::next_kernel::{in_turn, reasons, unit_of, Blocked, Plan, Survey, Units, PROPERTIES};
+use unit::next_kernel::{
+    in_turn, is_swap, reasons, unit_of, Blocked, Plan, Survey, Units, PROPERTIES,
+};
 
 use super::kexec::{self, Next, Programs};
 
 const SURVEY: &str = "/sys/kernel/epitaph_handover";
 const TRIAL: &str = "/proc/sys/kernel/epitaph_trial";
+/// The swap areas that are on.
+const SWAPS: &str = "/proc/swaps";
 /// The generation of NixOS whose units run.
 const SYSTEM: &str = "/run/current-system";
 /// The units that this has stopped, there from before the first one stops until
@@ -129,7 +133,10 @@ impl Found {
         let survey = survey()?;
         let units = units()?;
         let group = |pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-        let mut blocked = survey.blocked(&units, group);
+        let table = fs::read_to_string(SWAPS).unwrap_or_default();
+        let target = |path: &str| Some(fs::canonicalize(path).ok()?.to_str()?.to_owned());
+        let swaps = units.of_swaps(&table, target);
+        let mut blocked = survey.blocked(&units, &swaps, group);
         problems.append(&mut blocked.for_good);
         let mut at_work = Vec::new();
         let plan = units.plan(blocked.units.keys(), SERVICE);
@@ -403,18 +410,35 @@ impl Stopped {
                     Err(error) => problem = error,
                 }
             } else {
-                for (unit, lines) in &found.blocked.units {
-                    say(&format!("Stopping {unit}:"));
-                    lines.iter().for_each(|line| say(&format!("  {line}")));
-                }
-                self.units.append(&mut found.plan.start);
-                self.note()?;
-                systemctl(&["stop"], &found.plan.stop)?;
+                let stop = found.plan.stop.iter().cloned();
+                let (swaps, others): (Vec<_>, Vec<_>) = stop.partition(|unit| is_swap(unit));
+                // While all else runs, as this may take long and fail.
+                self.stop(&found, &swaps).map_err(|problem| {
+                    let why = "these swap areas are not off, and the journal of the units says \
+                               why, such as that there is no memory for what is in one";
+                    format!("{}\n{problem}", told(why, &swaps))
+                })?;
+                self.stop(&found, &others)?;
                 problem = told("these started again", &found.plan.stop);
             }
             found = Found::now()?;
         }
         Err(problem)
+    }
+
+    /// Stops these of the units that `found` plans to stop, and what goes along
+    /// with them.
+    fn stop(&mut self, found: &Found, units: &[String]) -> Result<(), String> {
+        for unit in units {
+            say(&format!("Stopping {unit}:"));
+            let lines = &found.blocked.units[unit];
+            lines.iter().for_each(|line| say(&format!("  {line}")));
+        }
+        // What all of them can, a part of them can as well.
+        let plan = found.units.plan(units, SERVICE).unwrap_or_default();
+        self.units.extend(plan.start);
+        self.note()?;
+        systemctl(&["stop"], units)
     }
 }
 
