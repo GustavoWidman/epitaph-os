@@ -1,4 +1,5 @@
 use alloc::{string::ToString, vec, vec::Vec};
+use std::time::{Duration, Instant};
 
 use super::{parse, read, sample, written as bytes_of, Whole};
 use crate::{parts::*, Bytes, Record};
@@ -610,8 +611,8 @@ fn without_numbers(record: &mut Record) {
     }
 }
 
-/// The first process and two more, whose parents these are.
-fn family(record: &mut Record, parents: [i32; 3]) {
+/// The first process and more, whose parents these are.
+fn family(record: &mut Record, parents: impl IntoIterator<Item = i32>) {
     let (process, thread) = (record.processes[0].clone(), record.threads[0].clone());
     let registers = record.x86_registers[0].clone();
     record.processes.clear();
@@ -660,6 +661,20 @@ fn parents_make_no_circle() {
     assert_eq!(family([1, 1, 1]), circle);
     assert_eq!(family([0, 3, 2]), circle);
     assert_eq!(family([0, 1, 3]), circle);
+}
+
+/// Way less than it takes if the steps come to the square of the processes, and
+/// way more than a slow machine needs for one step of each.
+const NOT_LONG: Duration = Duration::from_secs(10);
+const MANY: i32 = 40_000;
+
+#[test]
+fn a_long_line_of_processes_is_gone_up_once() {
+    let mut record = sample::x86();
+    family(&mut record, 0..MANY);
+    let start = Instant::now();
+    assert_eq!(sample::check(&record), Ok(()));
+    assert!(start.elapsed() < NOT_LONG, "{:?}", start.elapsed());
 }
 
 #[test]
