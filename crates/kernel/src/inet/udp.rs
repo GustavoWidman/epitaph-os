@@ -1085,6 +1085,12 @@ impl UdpSocket {
         self.state.lock().errors.pending.take()
     }
 
+    /// Has the next call tell of `error`, as the one that took it tells of
+    /// what came before.
+    pub fn put_back_error(&self, error: Errno) {
+        self.state.lock().errors.pending.get_or_insert(error);
+    }
+
     fn poll_events(&self) -> PollEvents {
         let state = self.state.lock();
         let mut ready = PollEvents(0);

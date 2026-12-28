@@ -1,9 +1,9 @@
 //! UDP datagrams over 127.0.0.1, then over ::1: boundaries kept for every
 //! size up to the largest, truncation reported by `MSG_TRUNC`, `MSG_PEEK`,
 //! the sender's address, `sendmmsg` and `recvmmsg`, the port-unreachable
-//! error a connected socket reports, `EINVAL` for an iovec whose length is
-//! negative as an `ssize_t`, and sockets that send to everybody or are bound to
-//! the address of everybody.
+//! error a connected socket reports, also behind a datagram of a `recvmmsg`,
+//! `EINVAL` for an iovec whose length is negative as an `ssize_t`, and sockets
+//! that send to everybody or are bound to the address of everybody.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -117,8 +117,42 @@ fn main() {
         refused(any);
         negative_length(&b);
     }
+    refused_within_a_batch();
     everybody_as_peer();
     bound_to_everybody();
+}
+
+/// An error that ends a `recvmmsg` behind the first datagram is for the next
+/// call to tell.
+fn refused_within_a_batch() {
+    let [a, b] = [(); 2].map(|()| must(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)), "bind"));
+    must(a.connect(addr_of(&b)), "connect");
+    must(b.send_to(b"one", addr_of(&a)), "send");
+    must(a.set_read_timeout(Some(Duration::from_secs(2))), "timeout");
+    let receive = || {
+        let mut bufs = [[0u8; 8]; 2];
+        let mut iovs = bufs.each_mut().map(|buf| Iovec {
+            base: buf.as_mut_ptr().cast(),
+            len: buf.len(),
+        });
+        let mut messages = iovs.each_mut().map(|iov| MMsgHdr {
+            hdr: MsgHdr::new(iov, None),
+            len: 0,
+        });
+        // SAFETY: each header points at a live iovec.
+        unsafe {
+            let (fd, forever) = (a.as_raw_fd(), std::ptr::null_mut());
+            raw::recvmmsg(fd, messages.as_mut_ptr(), 2, 0, forever)
+        }
+    };
+    std::thread::scope(|scope| {
+        let received = scope.spawn(receive);
+        std::thread::sleep(Duration::from_millis(100));
+        drop(b);
+        must(a.send(b"two"), "a send to nobody");
+        assert_eq!(received.join().unwrap(), 1);
+    });
+    must_fail(a.recv(&mut [0; 8]), ECONNREFUSED, "a receive after that");
 }
 
 /// Everybody is a peer only for a socket that may send to all.
