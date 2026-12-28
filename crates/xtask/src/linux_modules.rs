@@ -91,9 +91,10 @@ const DISK: [&str; 54] = [
 ];
 /// What the user and disk boots load for nftables and the tracking of
 /// connections.
-pub(crate) const FILTER: [&str; 16] = [
+pub(crate) const FILTER: [&str; 18] = [
     "nf_conntrack_netlink",
     "nf_log_syslog",
+    "nfnetlink_queue",
     "nft_chain_nat",
     "nft_connlimit",
     "nft_ct",
@@ -104,13 +105,14 @@ pub(crate) const FILTER: [&str; 16] = [
     "nft_masq",
     "nft_nat",
     "nft_numgen",
+    "nft_queue",
     "nft_quota",
     "nft_redir",
     "nft_reject_inet",
     "nft_socket",
 ];
 /// What the disk boots load on top for the matches and targets of iptables.
-const XTABLES: [&str; 73] = [
+const XTABLES: [&str; 74] = [
     "arpt_mangle",
     "ebt_802_3",
     "ebt_among",
@@ -130,6 +132,7 @@ const XTABLES: [&str; 73] = [
     "ebt_vlan",
     "nfnetlink_log",
     "xt_NFLOG",
+    "xt_NFQUEUE",
     "br_netfilter",
     "nf_conntrack_bridge",
     "nft_meta_bridge",
@@ -189,7 +192,7 @@ const XTABLES: [&str; 73] = [
 /// they make, mounts of autofs, overlay, FUSE and configfs, some extensions of
 /// iptables, what lists sockets, the virtio console, a network card, and both
 /// ends of NFS.
-pub(crate) const USER: [&str; 49] = [
+pub(crate) const USER: [&str; 50] = [
     "autofs4",
     "virtio_pci",
     "virtio_console",
@@ -211,6 +214,7 @@ pub(crate) const USER: [&str; 49] = [
     "nft_compat",
     "ipt_rpfilter",
     "ip6t_rpfilter",
+    "xt_NFQUEUE",
     "xt_TCPMSS",
     "xt_addrtype",
     "xt_comment",

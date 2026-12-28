@@ -61,6 +61,12 @@ table inet filter {
 		iifname "to-left" ether saddr != 00:00:00:00:00:00 ip daddr 10.83.2.0/24 counter name "crossed" accept
 	}
 
+	chain decided {
+		udp dport 53 queue to 7
+		udp dport 54 queue flags bypass,fanout to 0-3
+		queue flags bypass to numgen inc mod 4
+	}
+
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		dnat ip to tcp dport map @ports
