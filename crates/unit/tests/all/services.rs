@@ -268,6 +268,22 @@ fn a_reload_reads_the_pid_file_again() {
 }
 
 #[test]
+fn a_service_gives_its_terminal_back() {
+    let mut world = started("ExecStart=/daemon\nTTYPath=/dev/tty7");
+    assert!(world.terminals.is_empty());
+    world.stop("a.service");
+    assert_eq!(world.terminals, ["/dev/tty7"]);
+
+    let mut world = started("ExecStart=/daemon\nStandardInput=tty");
+    world.stop("a.service");
+    assert_eq!(world.terminals, ["/dev/console"]);
+
+    let mut world = started("ExecStart=/daemon");
+    world.stop("a.service");
+    assert!(world.terminals.is_empty());
+}
+
+#[test]
 fn the_pid_file_goes_with_the_service() {
     let mut world = world("Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork");
     write_pid_file(&mut world, 101);

@@ -341,6 +341,15 @@ impl Init {
             }
             // Most daemons do so themselves.
             Action::RemovePidFile { path } => drop(fs::remove_file(path)),
+            Action::TakeTerminal { path } => {
+                // One on a cable may be gone.
+                let taken = child::take_terminal_back(&path);
+                if let Err(error) = taken {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        self.say(None, 4, format!("cannot take {path} back: {error}"));
+                    }
+                }
+            }
             Action::ForgetDescriptors { name } => drop(self.stored.remove(&name)),
             Action::Log(line) => self.log.write(&self.manager, line),
             Action::Refused {

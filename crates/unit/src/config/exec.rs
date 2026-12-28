@@ -742,6 +742,14 @@ const NO_SHELL: [&str; 8] = [
 ];
 
 impl Exec {
+    /// Whether the terminal of `TTYPath=` is the unit's to use.
+    pub fn has_terminal(&self) -> bool {
+        self.tty_path_set
+            || self.tty_reset
+            || self.tty_hangup
+            || [&self.stdin, &self.stdout, &self.stderr].contains(&&Stream::Tty)
+    }
+
     /// The variables that tell a process who it is. `USER` is always there.
     /// The others are for a service that names its user, without a home or a
     /// shell that are of no use.
