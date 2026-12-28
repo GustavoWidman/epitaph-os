@@ -268,7 +268,18 @@ pub enum Verdict {
     Jump(u32),
     Goto(u32),
     Return,
+    /// As the program says that listens at a [queue](crate::queue). Without
+    /// one the packet is dropped, or goes on behind the chain if `bypass`.
+    Queue {
+        number: u16,
+        bypass: bool,
+    },
 }
+
+/// `NF_QUEUE`, which has the number of the queue in its upper half.
+const QUEUE: i32 = 3;
+/// `NF_VERDICT_FLAG_QUEUE_BYPASS`
+const BYPASS: i32 = 0x8000;
 
 impl Verdict {
     /// Its number: `NF_*` or `NFT_*`.
@@ -281,6 +292,9 @@ impl Verdict {
             Verdict::Jump(_) => -3,
             Verdict::Goto(_) => -4,
             Verdict::Return => -5,
+            Verdict::Queue { number, bypass } => {
+                i32::from(number) << 16 | if bypass { BYPASS } else { 0 } | QUEUE
+            }
         }
     }
 
@@ -336,6 +350,11 @@ impl Data {
             -3 => Verdict::Jump(chain()?),
             -4 => Verdict::Goto(chain()?),
             -5 => Verdict::Return,
+            // Only the expression `queue` names another one.
+            QUEUE => Verdict::Queue {
+                number: 0,
+                bypass: false,
+            },
             _ => return Err(Errno::EINVAL.into()),
         }))
     }

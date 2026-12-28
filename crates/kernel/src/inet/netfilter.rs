@@ -767,7 +767,8 @@ impl Queue<'_> {
         match outcome {
             Outcome::Accept => Passage::On,
             Outcome::Reroute => Passage::Elsewhere,
-            Outcome::Drop => Passage::Stopped,
+            // Nobody can listen.
+            Outcome::Drop | Outcome::Queue(_) => Passage::Stopped,
             Outcome::Reject(reject) => {
                 let index = crossing.iif.map_or(0, Link::index);
                 self.reject(datagram, reject, index, meta);

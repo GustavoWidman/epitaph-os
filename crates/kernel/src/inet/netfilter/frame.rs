@@ -223,7 +223,8 @@ impl Path<'_> {
             None => rules.hooks.frame(self.family, &mut context),
         };
         match outcome {
-            Outcome::Drop => return false,
+            // Nobody can listen.
+            Outcome::Drop | Outcome::Queue(_) => return false,
             Outcome::Reject(reject) => {
                 if let Some(input) = self.input {
                     answer(input, frame.header, &datagram, reject);

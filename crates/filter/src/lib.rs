@@ -33,6 +33,7 @@ pub mod lock;
 pub mod log;
 mod meter;
 pub mod nflog;
+pub mod queue;
 pub mod recent;
 pub mod record;
 pub mod ruleset;
