@@ -884,6 +884,47 @@ fn fstab_has_filesystems_made() {
 }
 
 #[test]
+fn an_entry_of_fstab_says_what_starts_it() {
+    let text = "/dev/vdb1 /back ext4 x-systemd.wanted-by=backup.service,\
+                x-systemd.required-by=copy.service,x-systemd.wants-mounts-for=/srv,x-systemd.growfs\n\
+                /dev/vdb2 /usr ext4 noauto,nofail,x-systemd.wanted-by=backup.service\n\
+                /dev/vdb3 /typo ext4 noauto,x-systemd.wanted-by=backup\n";
+    let (generated, problems) = generate::fstab(text, &|_| false);
+    assert_eq!(
+        problems,
+        ["x-systemd.wanted-by=backup of /typo names no unit"]
+    );
+    let tree = Tree::default();
+    let mut links = Vec::new();
+    for it in &generated {
+        match it {
+            Generated::Link { path, .. } => links.push(path.as_str()),
+            Generated::File { path, text } => {
+                assert!(!path.starts_with("local-fs.target"), "{path}");
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
+            }
+        }
+    }
+    assert_eq!(
+        links,
+        [
+            "back.mount.wants/systemd-growfs@back.service",
+            "backup.service.wants/back.mount",
+            "copy.service.requires/back.mount",
+            "local-fs.target.requires/usr.mount",
+        ]
+    );
+    let back = tree.load("back.mount");
+    assert!(!back.default_dependencies);
+    assert_eq!(names(&back, Dep::Before), ["umount.target"]);
+    assert_eq!(names(&back, Dep::Conflicts), ["umount.target"]);
+    assert_eq!(back.wants_mounts_for, ["/srv"]);
+    let usr = tree.load("usr.mount");
+    assert_eq!(names(&usr, Dep::Before), ["local-fs.target"]);
+    assert!(matches!(&usr.body, Body::Mount(mount) if mount.options.is_empty()));
+}
+
+#[test]
 fn fstab_has_filesystems_grown() {
     let text = "/dev/vda1 / ext4 x-systemd.growfs\n\
                 /dev/vdb1 /my\\040data ext4 x-systemd.growfs,noauto\n\
