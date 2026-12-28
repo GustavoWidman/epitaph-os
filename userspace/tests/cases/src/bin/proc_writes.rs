@@ -217,6 +217,7 @@ fn main() {
     for (name, value, wrong) in [
         ("/proc/sys/kernel/sysrq", "176\n", "-"),
         ("/proc/sys/kernel/kptr_restrict", "2\n", "3"),
+        ("/proc/sys/kernel/ctrl-alt-del", "0\n", "-"),
     ] {
         let before = must(fs::read_to_string(name), name);
         must(fs::write(name, value), name);

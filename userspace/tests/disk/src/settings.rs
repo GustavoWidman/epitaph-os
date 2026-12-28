@@ -21,6 +21,11 @@ const VALUES: [(&str, &str); 7] = [
     ("vm/dirty_bytes", "8388608"),
 ];
 
+/// 0 once somebody called `reboot` with [`CAD_OFF`], as systemd does: then
+/// Ctrl+Alt+Delete is for the first process and does not reset the machine.
+const CTRL_ALT_DEL: &str = "kernel/ctrl-alt-del";
+const CAD_OFF: u64 = 0;
+
 /// Seconds that run down, more than any test takes.
 const WATCHDOG: &str = "kernel/epitaph_watchdog";
 const LONG: u64 = 100_000;
@@ -44,6 +49,8 @@ pub fn change() {
             write(path, value);
         }
         write(WATCHDOG, &LONG.to_string());
+        expect(read(CTRL_ALT_DEL), "1".to_string(), CTRL_ALT_DEL);
+        must(next::ask(CAD_OFF), "leaving Ctrl+Alt+Delete to a program");
     });
 }
 
@@ -53,6 +60,7 @@ pub fn check() {
             expect(read(path), value.to_string(), path);
         }
         expect(read("vm/dirty_ratio"), "0".to_string(), "vm/dirty_ratio");
+        expect(read(CTRL_ALT_DEL), "0".to_string(), CTRL_ALT_DEL);
         let left = must(read(WATCHDOG).parse::<u64>(), WATCHDOG);
         if !(LONG / 2..=LONG).contains(&left) {
             fail(format!("the watchdog has {left} s"));
