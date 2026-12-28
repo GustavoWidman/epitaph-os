@@ -7,7 +7,7 @@ use std::thread;
 
 use cases::identity::{become_user, expect, isolated, must};
 use cases::ipc::{catch, expect_success, interrupt, until, until_asleep};
-use cases::raw::{call, Sys, EAGAIN, EFAULT, EINTR, EINVAL, EPERM, ESRCH, ETIMEDOUT};
+use cases::raw::{call, Sys, EAGAIN, EFAULT, EINTR, EINVAL, ENOSYS, EPERM, ESRCH, ETIMEDOUT};
 use cases::supervise::shared;
 use cases::sys;
 
@@ -16,6 +16,11 @@ const PRIVATE: u32 = 128;
 const ANY: u64 = u32::MAX as u64;
 const REALTIME: u64 = 0;
 const MONOTONIC: u64 = 1;
+
+/// What the older `futex` takes.
+const WAIT: u64 = 0;
+const WAIT_BITSET: u64 = 9;
+const ON_REALTIME: u64 = 256;
 
 const WAITERS: u32 = 0x8000_0000;
 const OWNER_DIED: u32 = 0x4000_0000;
@@ -101,6 +106,15 @@ fn one_word() {
     expect(timed(MONOTONIC), Err(ETIMEDOUT), "a time that passed");
     expect(timed(REALTIME), Err(ETIMEDOUT), "one of the wall clock");
     expect(timed(2), Err(EINVAL), "another clock");
+    let old = |op: u64| {
+        let timeout = past.as_ptr() as u64;
+        call(Sys::futex, [at(futex), op, 0, timeout, 0, ANY])
+    };
+    expect(old(WAIT), Err(ETIMEDOUT), "a wait for a while");
+    let clock = "a while has no clock";
+    expect(old(WAIT | ON_REALTIME), Err(ENOSYS), clock);
+    let wall = "one until a time of the wall clock";
+    expect(old(WAIT_BITSET | ON_REALTIME), Err(ETIMEDOUT), wall);
 
     let waiter = sys::spawn(|| {
         expect(wait(futex, 0, 0b01, U32), Ok(0), "a wait that is woken");
