@@ -8,7 +8,7 @@ use vfs::{Access, Caller, FdTable, OpenFile, Running, S_ISGID, S_ISUID};
 
 use super::{
     coredump::Dumpable,
-    current, persona,
+    current, exit, persona,
     signal::{self, SI_KERNEL, SI_USER},
     table,
     trace::{self, Seal},
@@ -114,7 +114,9 @@ pub fn execve(
         false => UserNs::INITIAL,
     };
     let mm = Mm::new(image.address_space, owner);
+    // The first program that the kernel starts has none before it.
     if let Some(old) = thread.live_mm() {
+        exit::clear_child_word(thread, &old);
         mm.core.inherit(&old.core);
     }
     // The old memory may be another process's too, for which nothing
@@ -157,7 +159,6 @@ pub fn execve(
         handlers.reset_caught();
     }
     thread.with_signals(|signals| signals.altstack = super::NO_ALTSTACK);
-    thread.set_clear_child_tid(0);
     thread.rseq.forget();
     thread.finish_vfork();
     thread.set_comm(&comm);

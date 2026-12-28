@@ -15,9 +15,15 @@ use super::{
     alarm::Setting,
     coredump, current, release,
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
-    trace, work, ExitStatus, Family, Life, Pid, Process, State,
+    trace, work, ExitStatus, Family, Life, Mm, Pid, Process, State, Thread,
 };
-use crate::{fatal, futex, log, mm::user, sched, terminal::job, uring};
+use crate::{
+    fatal, futex, log,
+    mm::{user, VirtAddr},
+    sched,
+    terminal::job,
+    uring,
+};
 
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
@@ -42,6 +48,23 @@ pub fn exit_group(status: ExitStatus) -> ! {
     exit_thread(status)
 }
 
+/// Clears the word that `CLONE_CHILD_CLEARTID` or `set_tid_address` named for
+/// `thread`, which leaves `mm`, and wakes one that waits for that. Where no
+/// other thread runs in `mm` there is nobody to tell, and the word stays, as
+/// on Linux: it may be in memory that another process shares.
+pub(super) fn clear_child_word(thread: &Thread, mm: &Arc<Mm>) {
+    let address = thread.clear_child_tid.swap(0, Ordering::Relaxed);
+    if address == 0 || mm.threads.load(Ordering::Acquire) < 2 {
+        return;
+    }
+    // The word may be in swap, or in a file page to read. In musl it is a lock
+    // that this lets go of, which another thread takes at once.
+    let word = VirtAddr::new(address);
+    if mm.with_faults(|space| space.store_word(word, 0)).is_ok() {
+        futex::wake_address(mm, address, 1);
+    }
+}
+
 /// `exit`: ends the calling thread. The last thread to go ends the
 /// process, with the group's exit status if it has one and `status`
 /// otherwise, leaving a zombie for the parent.
@@ -63,15 +86,8 @@ pub fn exit_thread(status: ExitStatus) -> ! {
                 futex::leave_robust(mm, thread.shown_tid() as u32, robust_list);
             }
         });
-        let clear_child_tid = thread.clear_child_tid.swap(0, Ordering::Relaxed);
-        if let (Some(mm), true) = (&mm, clear_child_tid != 0) {
-            // The word may be in swap, or in a file page to read. In musl it is
-            // a lock that this lets go of, which another thread takes at once.
-            let word = crate::mm::VirtAddr::new(clear_child_tid);
-            let cleared = mm.with_faults(|space| space.store_word(word, 0));
-            if cleared.is_ok() {
-                futex::wake_address(mm, clear_child_tid, 1);
-            }
+        if let Some(mm) = &mm {
+            clear_child_word(thread, mm);
         }
         thread.seccomp.end();
         thread.finish_vfork();
