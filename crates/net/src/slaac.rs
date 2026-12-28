@@ -98,6 +98,35 @@ pub fn renew_valid(
     advertised.map(|at| at.max(floor))
 }
 
+/// How long after the `sent`th router solicitation the next one goes, which is
+/// `last` after the one before it. An interface asks until a router answers,
+/// ever less often (RFC 7559): the first may all be lost, as on the port of a
+/// switch that looks for loops for half a minute before it forwards. A `limit`
+/// that is not negative ends it.
+pub fn next_solicitation(
+    sent: u32,
+    limit: i32,
+    last: Option<Duration>,
+    random: u32,
+) -> Option<Duration> {
+    const FIRST: u64 = 4_000;
+    const MOST: u64 = 3_600_000;
+    if u32::try_from(limit).is_ok_and(|limit| sent >= limit) {
+        return None;
+    }
+    // Up to `by` milliseconds before or after `middle`, so that machines that
+    // start together do not go on asking together.
+    let around = |middle: u64, by: u64| middle - by + ((u64::from(random) * 2 * by) >> 32);
+    let wait = match last.map(|last| last.as_millis() as u64) {
+        None => around(FIRST, FIRST / 10),
+        Some(last) => match around(2 * last, last / 10) {
+            wait if wait > MOST => around(MOST, MOST / 10),
+            wait => wait,
+        },
+    };
+    Some(Duration::from_millis(wait))
+}
+
 /// Absolute deadlines for an RFC 8981 address. A new advertisement can
 /// extend its life only within the limits measured from creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +241,27 @@ mod tests {
 
     fn addr(text: &str) -> Ipv6Addr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_router_is_asked_for_until_one_answers() {
+        for (random, first, second, most) in [
+            (0, 3_600, 6_840, 3_240),
+            (1 << 31, 4_000, 8_000, 3_600),
+            (u32::MAX, 4_399, 9_236, 3_959),
+        ] {
+            let mut waits = [Duration::ZERO; 100];
+            let mut last = None;
+            for (sent, wait) in (1..).zip(&mut waits) {
+                last = next_solicitation(sent, -1, last, random);
+                *wait = last.expect("no end");
+            }
+            assert_eq!(waits[0].as_millis(), first);
+            assert_eq!(waits[1].as_millis(), second);
+            assert_eq!(waits[99].as_secs(), most);
+        }
+        let limited = |sent| next_solicitation(sent, 3, None, 0).is_some();
+        assert_eq!([1, 2, 3, 4].map(limited), [true, true, false, false]);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! frame. What the card cannot do for a packet, its checksum or cutting a
 //! TCP super-segment, is done here.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::Ordering,
@@ -25,7 +25,7 @@ use net::{
     merge::Merger,
     neighbor::Update,
     route::{scope, Flow, Found, Kind as RouteKind},
-    vnet,
+    slaac, vnet,
     wire::{
         arp,
         ethernet::{ethertype, Header, Mac},
@@ -53,11 +53,6 @@ use crate::{
     sched::timer::{self, Expiry, TimerKey},
     smp,
 };
-
-/// Router solicitations an interface sends when it comes up, and how far
-/// apart, RFC 4861's `MAX_RTR_SOLICITATIONS` and `RTR_SOLICITATION_INTERVAL`.
-const ROUTER_SOLICITATIONS: u32 = 3;
-const SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 
 /// A frame `port`'s card received, without its frame check sequence, and
 /// what the card says of its checksum. Its first piece has all headers.
@@ -518,22 +513,23 @@ pub(super) fn probe(net: &Net, index: u32, target: Ipv6Addr, nonce: Option<ndp::
     );
 }
 
-/// Sends `interface` a router solicitation, and arms the next one until a
-/// router answers or three went unanswered.
+/// Sends a router solicitation from `interface`, and arms the next one until a
+/// router answers or `router_solicitations` went unanswered.
 pub fn solicit_routers(interface: Arc<Interface>) {
+    solicit_routers_again(interface, None);
+}
+
+/// [`solicit_routers`], `last` after the solicitation before it.
+fn solicit_routers_again(interface: Arc<Interface>, last: Option<Duration>) {
     if interface.kind != Kind::Ethernet || interface.advertised.load(Ordering::Relaxed) {
         return;
     }
     let config = interface.net.config();
-    let listens = |link: &Link| {
-        link.is_up()
-            && link.conf6.hears_routers()
-            && link.conf6.get(V6::RouterSolicitations) != 0
-            && !link.conf6.disabled()
-    };
-    if !config.link(interface.index).is_some_and(listens) {
+    let listens =
+        |link: &&Link| link.is_up() && link.conf6.hears_routers() && !link.conf6.disabled();
+    let Some(link) = config.link(interface.index).filter(listens) else {
         return;
-    }
+    };
     let link_local = config
         .addresses_of(interface.index)
         .find(|a| scope_of(a.addr) == scope::LINK && a.flags & TENTATIVE == 0);
@@ -544,8 +540,9 @@ pub fn solicit_routers(interface: Arc<Interface>) {
     else {
         return;
     };
+    let limit = link.conf6.get(V6::RouterSolicitations);
     let sent = interface.solicitations.fetch_add(1, Ordering::Relaxed) + 1;
-    if sent > ROUTER_SOLICITATIONS {
+    if u32::try_from(limit).is_ok_and(|limit| sent > limit) {
         return;
     }
     let solicitation = Message::RouterSolicitation {
@@ -554,18 +551,34 @@ pub fn solicit_routers(interface: Arc<Interface>) {
     let packet = solicitation.packet(src, ndp::ALL_ROUTERS);
     inet::count_output(&interface.net, &packet);
     send(&interface, Mac::ipv6_multicast(ndp::ALL_ROUTERS), packet);
-    if sent < ROUTER_SOLICITATIONS {
-        let at = crate::time::now() + SOLICITATION_INTERVAL;
-        timer::arm(at, Arc::new(Resolicit(interface)));
+    let mut random = [0; 4];
+    crate::random::fill(&mut random);
+    let random = u32::from_ne_bytes(random);
+    if let Some(wait) = slaac::next_solicitation(sent, limit, last, random) {
+        let next = Resolicit {
+            interface: Arc::downgrade(&interface),
+            sent,
+            wait,
+        };
+        timer::arm(crate::time::now() + wait, Arc::new(next));
     }
 }
 
-/// The timer of the next router solicitation.
-struct Resolicit(Arc<Interface>);
+/// The timer of the router solicitation `wait` after the `sent`th. An interface
+/// that is gone needs none, and one that came up again has a timer of its own.
+struct Resolicit {
+    interface: Weak<Interface>,
+    sent: u32,
+    wait: Duration,
+}
 
 impl Expiry for Resolicit {
     fn expire(self: Arc<Self>, _key: TimerKey) {
-        solicit_routers(self.0.clone());
+        let interface = self.interface.upgrade();
+        let is_latest = |it: &Arc<Interface>| it.solicitations.load(Ordering::Relaxed) == self.sent;
+        if let Some(interface) = interface.filter(is_latest) {
+            solicit_routers_again(interface, Some(self.wait));
+        }
     }
 }
 
