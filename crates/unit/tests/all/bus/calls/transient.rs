@@ -492,6 +492,13 @@ fn timer_path_and_mount_properties() {
         durations(name, "TriggerLimitInterval");
         check(name, "TriggerLimitBurst", U32(10), "TriggerLimitBurst=10");
     }
+    durations("test.socket", "PollLimitInterval");
+    check(
+        "test.socket",
+        "PollLimitBurst",
+        U32(10),
+        "PollLimitBurst=10",
+    );
     for name in ["test.mount", "test.socket", "test.path"] {
         check(name, "DirectoryMode", U32(0o755), "DirectoryMode=0755")
     }

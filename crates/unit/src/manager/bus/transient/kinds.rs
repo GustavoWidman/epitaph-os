@@ -11,6 +11,7 @@ pub(super) fn setting(
     let line = match (kind, key) {
         (Kind::Timer, "AccuracyUSec" | "RandomizedDelayUSec")
         | (Kind::Path | Kind::Socket, "TriggerLimitIntervalUSec")
+        | (Kind::Socket, "PollLimitIntervalUSec")
         | (Kind::Socket | Kind::Mount, "TimeoutUSec")
         | (Kind::Socket, "DeferTriggerMaxUSec") => duration(key, value)?,
         (Kind::Timer, "AccuracySec") => duration("AccuracyUSec", value)?,
@@ -24,6 +25,7 @@ pub(super) fn setting(
         (Kind::Path | Kind::Socket | Kind::Mount, "DirectoryMode")
         | (Kind::Socket, "SocketMode") => mode(key, value)?,
         (Kind::Path | Kind::Socket, "TriggerLimitBurst")
+        | (Kind::Socket, "PollLimitBurst")
         | (Kind::Socket, "Backlog" | "MaxConnections" | "MaxConnectionsPerSource") => {
             unsigned(key, value)?
         }

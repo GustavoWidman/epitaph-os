@@ -233,6 +233,53 @@ fn the_trigger_limit_counts_anew_in_each_interval() {
 }
 
 #[test]
+fn a_socket_with_too_many_connections_at_once_rests() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a\nAccept=yes")),
+        (
+            "a@.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/true\n",
+        ),
+    ]);
+    world.start("a.socket");
+    for _ in 0..300 {
+        world.connect("a.socket");
+    }
+    assert_eq!(world.started.len(), 150);
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    world.pass(1.0);
+    world.connect("a.socket");
+    assert_eq!(world.started.len(), 150);
+    world.pass(1.1);
+    world.connect("a.socket");
+    assert_eq!(world.started.len(), 151);
+
+    let limits = "PollLimitIntervalSec=10\nPollLimitBurst=2";
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket(&format!("ListenStream=/run/a\n{limits}")),
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/true\n",
+        ),
+    ]);
+    world.start("a.socket");
+    for _ in 0..30 {
+        world.connect("a.socket");
+    }
+    assert_eq!(world.started.len(), 2);
+    world.pass(10.1);
+    for _ in 0..30 {
+        world.connect("a.socket");
+    }
+    assert_eq!(world.started.len(), 4);
+    world.stop("a.socket");
+    assert_eq!(world.state("a.socket"), "inactive (dead)");
+}
+
+#[test]
 fn stopping_a_socket_closes_it_and_leaves_its_service() {
     let mut world = World::new(&[
         (
