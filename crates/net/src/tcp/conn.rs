@@ -1264,11 +1264,33 @@ impl Connection {
 
     /// Processes one segment for this connection.
     pub fn input(&mut self, now: Instant, segment: &Segment, out: &mut impl Output) -> Events {
+        self.take(now, segment, true, out)
+    }
+
+    /// [`Connection::input`] when the program reads nothing more. If it sends
+    /// nothing more either, data that still comes resets the connection, as on
+    /// Linux: the peer would wait for ever for room.
+    pub fn input_unread(
+        &mut self,
+        now: Instant,
+        segment: &Segment,
+        out: &mut impl Output,
+    ) -> Events {
+        self.take(now, segment, false, out)
+    }
+
+    fn take(
+        &mut self,
+        now: Instant,
+        segment: &Segment,
+        is_read: bool,
+        out: &mut impl Output,
+    ) -> Events {
         self.stats.segs_in += Wrapping(segment.count());
         let events = match self.state {
             State::Closed => Events::NONE,
             State::SynSent => self.input_syn_sent(now, segment, out),
-            _ => self.input_synchronized(now, segment, out),
+            _ => self.input_synchronized(now, segment, is_read, out),
         };
         if self.state != State::Closed {
             self.output(now, out);
@@ -1434,6 +1456,7 @@ impl Connection {
         &mut self,
         now: Instant,
         segment: &Segment,
+        is_read: bool,
         out: &mut impl Output,
     ) -> Events {
         let flags = segment.header.flags;
@@ -1538,7 +1561,7 @@ impl Connection {
                 events |= Events::URGENT_POINTER;
             }
         }
-        events |= self.process_data(now, segment, out);
+        events |= self.process_data(now, segment, is_read, out);
         if !pending && self.urgent_pending() {
             events |= Events::URGENT;
         }
@@ -1985,7 +2008,13 @@ impl Connection {
 
     /// The text of a segment and its FIN, RFC 9293 section 3.10.7.4 steps
     /// seven and eight.
-    fn process_data(&mut self, now: Instant, segment: &Segment, out: &mut impl Output) -> Events {
+    fn process_data(
+        &mut self,
+        now: Instant,
+        segment: &Segment,
+        is_read: bool,
+        out: &mut impl Output,
+    ) -> Events {
         let receiving = matches!(
             self.state,
             State::Established | State::FinWait1 | State::FinWait2
@@ -2006,6 +2035,11 @@ impl Connection {
             }
             payload = payload.split_off_front(skip);
             seq = self.rcv_nxt;
+        }
+        if self.fin_wanted && !is_read && !payload.is_empty() {
+            let events = self.abort(out);
+            self.error = Some(Error::Reset);
+            return events | Events::ERROR;
         }
         let room = self
             .rcv_adv
@@ -3830,6 +3864,41 @@ mod tests {
             }
             converse(&mut rx, &mut tx, Instant(0), wire);
             assert_eq!((tx.state, tx.unacked_since), (State::Established, None));
+        }
+    }
+
+    #[test]
+    fn data_for_a_program_that_shut_both_ways_resets_the_connection() {
+        for sends in [true, false] {
+            let (mut tx, mut rx) = connected(Config::default());
+            let mut wire = Vec::new();
+            if !sends {
+                rx.shutdown();
+                rx.output(LATER, &mut wire);
+                assert_eq!(rx.state, State::FinWait1);
+            }
+            for packet in wire.split_off(0) {
+                tx.input(LATER, &segment(packet), &mut wire);
+            }
+            for packet in wire.split_off(0) {
+                rx.input_unread(LATER, &segment(packet), &mut wire);
+            }
+            let is_open = |rx: &Connection| rx.state.synchronized() && wire.is_empty();
+            assert!(is_open(&rx), "{:?}", rx.state);
+            // With no room left as well.
+            rx.config.receive_buffer = 0;
+            let data = stream_at(&mut tx, LATER, 1);
+            let events = rx.input_unread(LATER, &data[0], &mut wire);
+            if sends {
+                assert!(rx.state.synchronized());
+                continue;
+            }
+            assert!(events.has(Events::ERROR) && events.has(Events::CLOSED));
+            assert_eq!((rx.state, rx.error()), (State::Closed, Some(Error::Reset)));
+            let reset = segment(wire.pop().unwrap());
+            assert!(reset.has(Flags::RST) && wire.is_empty());
+            tx.input(LATER, &reset, &mut wire);
+            assert_eq!((tx.state, tx.error()), (State::Closed, Some(Error::Broken)));
         }
     }
 

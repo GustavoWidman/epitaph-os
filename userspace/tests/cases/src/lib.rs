@@ -631,6 +631,7 @@ pub mod net {
 
     pub const SHUT_RD: c_int = 0;
     pub const SHUT_WR: c_int = 1;
+    pub const SHUT_RDWR: c_int = 2;
 
     pub const POLLIN: i16 = 0x1;
     pub const POLLOUT: i16 = 0x4;

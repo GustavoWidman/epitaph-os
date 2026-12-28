@@ -484,12 +484,20 @@ impl State {
     /// Whether the other end of a pair may not give its bytes directly. In the
     /// handshake it may not, as a full accept queue can still refuse them. Nor
     /// while a deferred listener waits for the first of them, which it hears of
-    /// only by a segment.
+    /// only by a segment, or when they would reset the connection.
     fn wants_segments(&self) -> bool {
         let is_open = matches!(&self.phase, Phase::Connected(connection)
             if connection.state() != TcpState::SynReceived);
         let is_deferred = self.parent.is_some() && self.options.defer_accept != 0;
-        self.filter.is_set() || !is_open || is_deferred
+        self.filter.is_set() || !is_open || is_deferred || self.is_shut()
+    }
+
+    /// Whether the program shut both ways, so that data that comes resets the
+    /// connection.
+    fn is_shut(&self) -> bool {
+        let is_unsent = matches!(&self.phase, Phase::Connected(connection)
+            if !connection.can_send());
+        self.read_shut && is_unsent
     }
 
     /// Whether the connection would go to an accept queue that is full.
@@ -1914,16 +1922,14 @@ impl TcpSocket {
             }
             return Ok(Take::Data(count));
         }
-        if connection.read_closed() || read_shut {
+        if connection.read_closed() {
             return Ok(Take::End);
         }
         if let Some(error) = connection.take_error() {
             return Err(errno(error));
         }
-        match connection.state() {
-            TcpState::Closed => Ok(Take::End),
-            _ => Ok(Take::Empty),
-        }
+        let is_over = read_shut || connection.state() == TcpState::Closed;
+        Ok(if is_over { Take::End } else { Take::Empty })
     }
 
     pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
@@ -1986,6 +1992,7 @@ impl TcpSocket {
                         if how != SHUT_WR {
                             state.read_shut = true;
                         }
+                        state.tell_pair();
                         self.arm(state);
                         Ok(())
                     }
@@ -2846,11 +2853,16 @@ impl TcpSocket {
                 // What is dropped comes again, with the data that it had.
                 self.refuse(&mut state, out)
             } else {
+                let read_shut = state.read_shut;
                 let Some((connection, waiting)) = state.connected() else {
                     return false;
                 };
-                let events =
-                    connection.input(now(), segment, &mut self.ordered(waiting, out, sender));
+                let mut out = self.ordered(waiting, out, sender);
+                let events = match read_shut {
+                    true => connection.input_unread(now(), segment, &mut out),
+                    false => connection.input(now(), segment, &mut out),
+                };
+                drop(out);
                 self.arm(&mut state);
                 self.after(&mut state, events)
             }
