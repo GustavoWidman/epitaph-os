@@ -4,7 +4,7 @@
 //! `EISCONN` for a second connect, a blocking write to a socket that is still
 //! connecting, a connect that goes on with the handshake of another one or
 //! after a signal, one that goes elsewhere after a refusal, and a socket whose
-//! handshake is given up and that connects again.
+//! connection or handshake is given up and that connects again.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -34,6 +34,7 @@ fn main() {
     write_while_connecting();
     connect_elsewhere_after_refusal();
     give_up_connecting();
+    disconnect();
     drop(unbound);
 }
 
@@ -289,6 +290,30 @@ fn give_up_connecting() {
         let result = waiter.join().unwrap();
         must_fail(result, ECONNRESET, "a connect that is given up");
     });
+}
+
+/// `connect` to no address resets a connection, and the socket can have
+/// another one.
+fn disconnect() {
+    let (listener, addr) = listener(0);
+    let client = must(socket(AF_INET, SOCK_STREAM), "socket");
+    let nowhere = [0u8; 16];
+    // SAFETY: `nowhere` is an address of `AF_UNSPEC`.
+    let disconnect = || unsafe { raw::connect(client.as_raw_fd(), nowhere.as_ptr().cast(), 16) };
+    for _ in 0..2 {
+        must(connect(&client, addr), "connect");
+        let (server, _) = must(accept(&listener, 0), "accept");
+        if disconnect() != 0 {
+            fail(std::io::Error::last_os_error());
+        }
+        let mut server = TcpStream::from(server);
+        let result = server.read(&mut [0]);
+        must_fail(result.map(drop), ECONNRESET, "a read from who left");
+        let name = must(local_addr(&client), "getsockname");
+        if !name.ip().is_unspecified() || peer_addr(&client).is_ok() {
+            fail(format!("the socket without a connection is {name}"));
+        }
+    }
 }
 
 /// A write waits for the end of the handshake, or for a signal.

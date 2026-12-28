@@ -754,8 +754,7 @@ pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
     };
     match (socket, address) {
         (Socket::Tcp(socket), Some(address)) => socket.connect(address, file.nonblocking())?,
-        // A stream socket that is not connected stays so.
-        (Socket::Tcp(_), None) => {}
+        (Socket::Tcp(socket), None) => socket.disconnect()?,
         (Socket::Udp(socket), address) => socket.connect(address)?,
         (Socket::Raw(socket), address) => socket.connect(address)?,
     }
