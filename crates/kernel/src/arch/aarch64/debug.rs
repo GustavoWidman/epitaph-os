@@ -173,9 +173,11 @@ impl Debug for Aarch64 {
     }
 
     fn recorded(record: &Record, thread: i32) -> Result<Registers<Aarch64>, &'static str> {
-        let mut all = record.aarch64_registers.iter();
-        let left = all.find(|registers| registers.thread == thread);
-        gone_on(left.ok_or("the registers of another architecture")?)
+        // They are in the order of the threads.
+        let all = &record.aarch64_registers;
+        let left = all.binary_search_by_key(&thread, |registers| registers.thread);
+        let left = left.map(|at| &all[at]);
+        gone_on(left.map_err(|_| "the registers of another architecture")?)
     }
 
     fn write_set(
