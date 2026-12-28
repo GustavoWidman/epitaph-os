@@ -1060,7 +1060,7 @@ impl Connection {
         }
         if due(self.keepalive_at) {
             self.keepalive_at = None;
-            if u32::from(self.keepalive_probes) >= self.config.keep_count {
+            if self.is_given_up_idle(now) {
                 let mut events = self.abort(out);
                 self.error = Some(Error::TimedOut);
                 events |= Events::ERROR;
@@ -1144,6 +1144,16 @@ impl Connection {
         let doubled = MIN_RTO * ((2 << tries.min(DOUBLINGS)) - 2);
         let patience = doubled + MAX_RTO * tries.saturating_sub(DOUBLINGS);
         now.since(self.repeats_since) >= patience
+    }
+
+    /// Whether the peer left enough questions of the keepalive without an answer.
+    /// `TCP_USER_TIMEOUT` says how long that may take in place of how many.
+    fn is_given_up_idle(&self, now: Instant) -> bool {
+        let patience = self.config.user_timeout;
+        match patience.is_zero() {
+            true => u32::from(self.keepalive_probes) >= self.config.keep_count,
+            false => self.keepalive_probes > 0 && self.last_heard + patience <= now,
+        }
     }
 
     fn retransmit_timeout(&mut self, now: Instant, out: &mut impl Output) -> Events {
@@ -3595,6 +3605,16 @@ mod tests {
             ..Config::default()
         };
         connected(config).0
+    }
+
+    #[test]
+    fn the_user_timeout_says_how_long_the_keepalive_asks() {
+        for (timeout, seconds) in [(1, 15), (12, 15), (15, 15), (16, 20), (60, 60)] {
+            let tx = kept_alive(Duration::from_secs(timeout));
+            let (time, error) = time_alone(tx, Instant(0));
+            assert_eq!(time.as_secs(), seconds, "{timeout}");
+            assert_eq!(error, Some(Error::TimedOut));
+        }
     }
 
     #[test]
