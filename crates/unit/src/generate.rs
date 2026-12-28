@@ -352,6 +352,11 @@ fn units_of(entry: &Entry<'_>, problems: &mut Vec<String>) -> Vec<Generated> {
                 }
                 continue;
             }
+            // The manager looks for it in the options of a mount unit.
+            "x-systemd.device-bound" if !swap => {
+                kept.push(option);
+                continue;
+            }
             "x-systemd.automount" | "x-systemd.growfs" => continue,
             _ if key.starts_with("x-systemd.") => {
                 problems.push(format!("{option} of {place} has no effect"));

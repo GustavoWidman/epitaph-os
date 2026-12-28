@@ -26,7 +26,7 @@ let
 
   # The options for systemd that its service manager carries out.
   carried = map (name: "x-systemd.${name}") [
-    "after" "automount" "before" "device-timeout" "growfs" "idle-timeout" "makefs"
+    "after" "automount" "before" "device-bound" "device-timeout" "growfs" "idle-timeout" "makefs"
     "mount-timeout" "required-by" "requires" "requires-mounts-for" "wanted-by" "wants"
     "wants-mounts-for"
   ];
