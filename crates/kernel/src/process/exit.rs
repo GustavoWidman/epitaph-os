@@ -482,7 +482,9 @@ fn tell(
     if let Some(exit_signal) = exit_signal {
         if !(exit_signal == Signal::SIGCHLD && ignores) {
             let ids = (process.pid, process.cred().uid);
-            let _ = signal::send_process(parent, end_info(ids, exit_signal, status));
+            let mut info = end_info(ids, exit_signal, status);
+            signal::add_time(&mut info, process.cpu_time());
+            let _ = signal::send_process(parent, info);
         }
     }
     process.has_told();

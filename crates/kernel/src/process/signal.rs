@@ -39,7 +39,7 @@ use crate::{
     kexec::memory::list_of,
     kprintln, log,
     mm::VirtAddr,
-    sched::{self, Task, WaitQueue},
+    sched::{self, Split, Task, WaitQueue},
     sync::{Show, SignedLock, SpinLock},
     syscall,
     time::{
@@ -1327,6 +1327,12 @@ pub fn discard(process: &Process, signals: u64) {
     }
 }
 
+/// Notes in `info`, of a `SIGCHLD`, the CPU `time` that the child used.
+pub(super) fn add_time(info: &mut Siginfo, time: Split) {
+    info._sifields[2] = time::user_hz_ticks(time.user);
+    info._sifields[3] = time::user_hz_ticks(time.system);
+}
+
 /// Tells the parent that `child` stopped or continued: a `SIGCHLD` unless
 /// the parent asked for none with `SA_NOCLDSTOP`, and a wakeup for
 /// `wait4`.
@@ -1338,27 +1344,36 @@ fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
         // that makes it.
         let traces = (tracer.as_ref()).is_some_and(|tracer| Arc::ptr_eq(tracer, &parent));
         if !traces || code == CLD_CONTINUED {
-            tell_of_change(&parent, ids, code, signal.0);
+            tell_of_change(&parent, ids, code, signal.0, || child.cpu_time());
         }
         if traces {
             return;
         }
     }
     if let Some(tracer) = tracer.filter(|_| code == CLD_CONTINUED) {
-        tell_of_change(&tracer, ids, code, signal.0);
+        tell_of_change(&tracer, ids, code, signal.0, || child.cpu_time());
     }
 }
 
 /// Tells `tracer`, the process of the calling `thread`'s tracer, that it
 /// stands still.
 pub(super) fn tell_of_stop(tracer: &Arc<Process>, thread: &Thread, code: i32, status: u32) {
-    tell_of_change(tracer, (thread.tid(), thread.cred().uid), code, status);
+    let ids = (thread.tid(), thread.cred().uid);
+    let time = || sched::with_current(|task| thread.cpu_time(task));
+    tell_of_change(tracer, ids, code, status, time);
 }
 
-fn tell_of_change(watcher: &Arc<Process>, (pid, uid): (Pid, u32), code: i32, status: u32) {
+fn tell_of_change(
+    watcher: &Arc<Process>,
+    (pid, uid): (Pid, u32),
+    code: i32,
+    status: u32,
+    time: impl FnOnce() -> Split,
+) {
     let action = watcher.signal_handlers().action(Signal::SIGCHLD);
     if action.sa_flags & SigactionFlags::SA_NOCLDSTOP.0 == 0 && action.sa_handler != SIG_IGN {
-        let info = info_child(Signal::SIGCHLD, code, pid, uid, status as i32);
+        let mut info = info_child(Signal::SIGCHLD, code, pid, uid, status as i32);
+        add_time(&mut info, time());
         let _ = send_process(watcher, info);
     }
     watcher.tell_of_child();
