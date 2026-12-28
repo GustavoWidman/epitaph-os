@@ -2212,7 +2212,7 @@ impl TcpSocket {
     /// Takes the pending error, for `SO_ERROR`.
     pub fn take_error(&self) -> Option<Errno> {
         match &mut self.state.lock().phase {
-            Phase::Connected(connection) => connection.take_error().map(errno),
+            Phase::Connected(connection) => connection.take_any_error().map(errno),
             _ => None,
         }
     }

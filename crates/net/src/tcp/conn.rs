@@ -116,6 +116,7 @@ pub struct Connection {
     state: State,
     /// The last one before `CLOSED`.
     ended: State,
+    /// Why it failed, or while it goes on what a router last said of its way.
     error: Option<Error>,
 
     iss: Seq,
@@ -408,11 +409,19 @@ impl Connection {
         self.ended
     }
 
+    /// Why the connection failed.
     pub fn error(&self) -> Option<Error> {
-        self.error
+        self.error.filter(|_| self.state == State::Closed)
     }
 
     pub fn take_error(&mut self) -> Option<Error> {
+        self.error()?;
+        self.error.take()
+    }
+
+    /// Takes why the connection failed, or what a router last said if it goes
+    /// on, which is what `SO_ERROR` tells.
+    pub fn take_any_error(&mut self) -> Option<Error> {
         self.error.take()
     }
 
@@ -446,13 +455,22 @@ impl Connection {
         true
     }
 
-    /// Hears that the SYN at `seq` did not get there: a connection that is
-    /// being made ends with `error`, as on Linux.
+    /// Hears that the segment at `seq` did not get there. A connection that is
+    /// being made ends with `error`, as on Linux. Any other goes on, as the way
+    /// may come back, and `error` is why it ends if the peer never answers.
     pub fn unreachable(&mut self, seq: Seq, error: Error) -> Events {
-        if self.state != State::SynSent || seq != self.iss {
-            return Events::NONE;
+        if self.state == State::SynSent && seq == self.iss {
+            return self.finish(Some(error));
         }
-        self.finish(Some(error))
+        if self.state.synchronized() && self.snd_una <= seq && seq <= self.snd_max {
+            self.error = Some(error);
+        }
+        Events::NONE
+    }
+
+    /// Why the connection ends when the peer does not answer.
+    fn silence(&self) -> Error {
+        self.error.unwrap_or(Error::TimedOut)
     }
 
     /// Takes the peer's SYN options.
@@ -769,6 +787,7 @@ impl Connection {
     fn finish(&mut self, error: Option<Error>) -> Events {
         if self.state != State::Closed {
             self.ended = self.state;
+            self.error = None;
         }
         self.state = State::Closed;
         if error.is_some() {
@@ -1025,7 +1044,7 @@ impl Connection {
     pub fn on_timer(&mut self, now: Instant, out: &mut impl Output) -> Events {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
         if due(self.user_deadline()) {
-            return self.finish(Some(Error::TimedOut));
+            return self.finish(Some(self.silence()));
         }
         if due(self.close_at) {
             return self.finish(None);
@@ -1050,7 +1069,7 @@ impl Connection {
             self.persist_at = None;
             if self.snd_wnd == 0 && self.snd_end > self.snd_nxt {
                 if self.is_shut_out() {
-                    return self.finish(Some(Error::TimedOut));
+                    return self.finish(Some(self.silence()));
                 }
                 out.count(Counter::WindowProbe);
                 self.send_probe(now, out);
@@ -1072,8 +1091,9 @@ impl Connection {
         if due(self.keepalive_at) {
             self.keepalive_at = None;
             if self.is_given_up_idle(now) {
+                let error = self.silence();
                 let mut events = self.abort(out);
-                self.error = Some(Error::TimedOut);
+                self.error = Some(error);
                 events |= Events::ERROR;
                 return events;
             }
@@ -1191,7 +1211,7 @@ impl Connection {
             u32::from(self.retries) > limit
         };
         if gives_up {
-            return self.finish(Some(Error::TimedOut));
+            return self.finish(Some(self.silence()));
         }
         self.backoff = self.backoff.saturating_add(1);
         if self.state.synchronized() {
@@ -1545,6 +1565,7 @@ impl Connection {
         }
         self.stats.last_ack_received = now;
         self.unanswered_probes = 0;
+        self.error = None;
         if self.sack {
             self.take_sack(now, segment);
         }
@@ -3810,6 +3831,58 @@ mod tests {
             converse(&mut rx, &mut tx, Instant(0), wire);
             assert_eq!((tx.state, tx.unacked_since), (State::Established, None));
         }
+    }
+
+    #[test]
+    fn what_a_router_said_is_why_a_silent_connection_ends() {
+        let start = Instant(0);
+        let sending = || {
+            let (mut tx, rx) = connected(Config::default());
+            let wire = stream(&mut tx, 2);
+            (tx, rx, wire)
+        };
+        let ends_with = |tx: Connection| time_alone(tx, start).1;
+
+        let (mut tx, ..) = sending();
+        let (una, max) = (tx.snd_una, tx.snd_max);
+        assert_eq!(tx.unreachable(una, Error::NoRoute), Events::NONE);
+        assert_eq!(tx.unreachable(una, Error::NoHost), Events::NONE);
+        // Neither of these can be about something that is on its way.
+        tx.unreachable(una - 1, Error::NoRoute);
+        tx.unreachable(max + 1, Error::NoRoute);
+        assert_eq!((tx.state, tx.error()), (State::Established, None));
+        assert_eq!(tx.take_error(), None);
+        assert_eq!(ends_with(tx), Some(Error::NoHost));
+
+        // `SO_ERROR` tells it once.
+        let (mut tx, ..) = sending();
+        tx.unreachable(tx.snd_una, Error::NoHost);
+        assert_eq!(tx.take_any_error(), Some(Error::NoHost));
+        assert_eq!(tx.take_any_error(), None);
+        assert_eq!(ends_with(tx), Some(Error::TimedOut));
+
+        // An answer says that the way is there.
+        let (mut tx, mut rx, wire) = sending();
+        tx.unreachable(tx.snd_una, Error::NoHost);
+        let mut answers = Vec::new();
+        for segment in wire {
+            rx.input(start, &segment, &mut answers);
+        }
+        for answer in answers {
+            tx.input(start, &segment(answer), &mut Vec::new());
+        }
+        stream(&mut tx, 1);
+        assert_eq!(ends_with(tx), Some(Error::TimedOut));
+
+        let mut tx = kept_alive(Duration::ZERO);
+        tx.unreachable(tx.snd_una, Error::NoHost);
+        assert_eq!(ends_with(tx), Some(Error::NoHost));
+
+        // It is no reason for an end of another kind.
+        let (mut tx, ..) = sending();
+        tx.unreachable(tx.snd_una, Error::NoHost);
+        tx.abort(&mut Vec::new());
+        assert_eq!((tx.state, tx.error()), (State::Closed, None));
     }
 
     #[test]
