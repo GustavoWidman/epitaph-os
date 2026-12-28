@@ -114,6 +114,7 @@ impl Record {
         netfilter::check(self)?;
         filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
+        self.check_parents()?;
         self.check_who_has_threads()?;
         namespaces::check_members(self)?;
         seccomp::check(self)?;
@@ -657,7 +658,7 @@ impl Record {
         if signals.iter().any(|&signal| signal > SIGNALS) {
             return Err("no such signal");
         }
-        self.check_parents(process)
+        Ok(())
     }
 
     /// All processes have threads, but for those that ended.
@@ -680,24 +681,34 @@ impl Record {
         Ok(())
     }
 
-    /// The way up from `process` ends.
-    fn check_parents(&self, process: &Process) -> Checked {
-        let mut parent = process.parent;
-        for _ in &self.processes {
-            if parent == 0 {
-                return Ok(());
+    /// The way up from every process ends. Each step of one is taken once,
+    /// however many processes are below it.
+    fn check_parents(&self) -> Result<(), Error> {
+        let wrong = |why: Why| why.of(Process::NAME);
+        let count = self.processes.len();
+        let mut ends = list_of(count).map_err(wrong)?;
+        ends.resize(count, false);
+        // The processes on the way that are not known to end yet.
+        let mut way = list_of(count).map_err(wrong)?;
+        for mut at in 0..count {
+            while !ends[at] {
+                if way.len() == count {
+                    return Err(wrong(Why::Value("a process above itself")));
+                }
+                way.push(at);
+                let parent = self.processes[at].parent;
+                if parent == 0 {
+                    break;
+                }
+                let above = (self.processes).binary_search_by_key(&parent, |process| process.pid);
+                at = above.map_err(|_| wrong(Why::Value(NO_PROCESS)))?;
+                if matches!(self.processes[at].life, Life::Ended(_)) {
+                    return Err(wrong(Why::Value("a parent that ended")));
+                }
             }
-            let above = find(&self.processes, |at| at.pid, parent);
-            let above = above.ok_or(NO_PROCESS)?;
-            if matches!(above.life, Life::Ended(_)) {
-                return Err("a parent that ended");
-            }
-            parent = above.parent;
+            way.drain(..).for_each(|at| ends[at] = true);
         }
-        match parent {
-            0 => Ok(()),
-            _ => Err("a process above itself"),
-        }
+        Ok(())
     }
 
     fn check_thread(&self, thread: &Thread) -> Checked {
