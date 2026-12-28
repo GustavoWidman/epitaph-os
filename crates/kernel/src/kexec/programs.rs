@@ -39,7 +39,7 @@ use crate::{
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     namespace::NetNs,
-    netdev::config::record::routes::Paths,
+    netdev::{config::record::routes::Paths, made::Made},
     percpu,
     process::{arrive, Mm},
     sched::reschedule_if_needed,
@@ -323,6 +323,12 @@ impl Holding {
         push(&mut self.record.all_interfaces, all)?;
         join(&mut self.record.interfaces, each)?;
         join(&mut self.record.tun_devices, devices)?;
+        Ok(self)
+    }
+
+    /// Adds those that somebody made of others or of nothing.
+    pub fn with_made(mut self, made: Made) -> Result<Self, Errno> {
+        made.add_to(&mut self.record)?;
         Ok(self)
     }
 

@@ -24,7 +24,7 @@ use handover::{
 };
 use net::wire::ethernet::Mac;
 
-use super::{config, links, tun, Interface, Name, LOOPBACK, LOOPBACK_MTU};
+use super::{bridge, config, links, tun, Interface, Name, LOOPBACK, LOOPBACK_MTU};
 use crate::{
     fs::places, inet::netfilter, log, namespace::Net, sched::WaitQueue, sync::Mutex, time,
 };
@@ -34,6 +34,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 static KNOWN: Mutex<Known> = Mutex::new(Known {
     missing: Vec::new(),
+    taken: Vec::new(),
     elsewhere: Vec::new(),
 });
 /// Another card is there.
@@ -42,6 +43,9 @@ static FOUND: WaitQueue = WaitQueue::new();
 struct Known {
     /// Those that no driver has found.
     missing: Vec<Left>,
+    /// The numbers and names of others that are to come in the initial
+    /// namespace.
+    taken: Vec<(u32, Name)>,
     /// Those that are there, but in another network namespace than they were.
     elsewhere: Vec<(Left, Arc<Interface>)>,
 }
@@ -49,7 +53,17 @@ struct Known {
 /// Has the cards among `left` be known once their drivers find them.
 pub fn expect(left: &[Left]) {
     let cards = left.iter().filter(|left| left.card.is_some());
-    KNOWN.lock().missing.extend(cards.cloned());
+    let mut known = KNOWN.lock();
+    known.missing.extend(cards.cloned());
+    let others = left.iter().filter(|left| left.card.is_none());
+    let others = others.filter(|left| left.net == INITIAL);
+    known.taken = others.flat_map(place_and_name).collect();
+}
+
+/// All interfaces but the cards that are missing are there: a new one may have
+/// any other number and name.
+pub fn all_are_made() {
+    KNOWN.lock().taken = Vec::new();
 }
 
 /// Whether this kernel takes what the interface `left` of `record` has. How
@@ -59,7 +73,10 @@ pub fn check(record: &Record, left: &Left) -> Result<(), Why> {
     let most = match tuns.binary_search_by_key(&left.number, |tun| tun.interface) {
         _ if left.card.is_some() => usize::MAX,
         Ok(at) => tun::record::most_mtu(&tuns[at]),
-        Err(_) => LOOPBACK_MTU,
+        Err(_) if left.number == LOOPBACK => LOOPBACK_MTU,
+        // Somebody made it. One that stands on another has no larger MTU than
+        // that.
+        Err(_) => bridge::MAX_MTU,
     };
     config::record::check(left, most)
 }
@@ -77,7 +94,8 @@ pub fn take_again(
         at.ok().map(|at| &tuns[at])
     };
     let own = left.iter().filter(|left| left.card.is_none());
-    for left in own.clone().filter(|left| device(left).is_none()) {
+    // Each other one that is no device stands on what is not there yet.
+    for left in own.clone().filter(|left| left.number == LOOPBACK) {
         let config = net.config();
         let lo = &config.link(LOOPBACK).ok_or(Errno::ENODEV)?.interface;
         lo.port.go_on_from(left);
@@ -139,12 +157,19 @@ pub(super) fn of(card: &Card) -> Option<Left> {
         .cloned()
 }
 
-/// Those names that a new card must not get in the initial namespace.
-pub(super) fn names() -> Vec<Name> {
+fn place_and_name(left: &Left) -> Option<(u32, Name)> {
+    Some((left.number, Name::new(&left.name.0)?))
+}
+
+/// The numbers and names that a new card must not get in the initial namespace,
+/// in the order of the numbers.
+pub(super) fn to_come() -> Vec<(u32, Name)> {
     let known = KNOWN.lock();
     let missing = known.missing.iter().filter(|left| left.net == INITIAL);
-    let names = missing.map(|left| Name::new(&left.name.0));
-    names.flatten().collect()
+    let missing = missing.flat_map(place_and_name);
+    let mut all: Vec<_> = missing.chain(known.taken.iter().copied()).collect();
+    all.sort_unstable_by_key(|&(number, _)| number);
+    all
 }
 
 /// The interface is there again as `left` has it, but down.

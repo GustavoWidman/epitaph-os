@@ -36,6 +36,7 @@ pub mod ioctl;
 pub mod known;
 pub mod links;
 pub mod macvlan;
+pub mod made;
 pub mod neighbor;
 pub mod netlink;
 pub mod packet;
@@ -147,7 +148,7 @@ impl Kind {
 }
 
 /// An interface name: at most 15 bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Name([u8; NAME_SIZE]);
 
 impl Name {

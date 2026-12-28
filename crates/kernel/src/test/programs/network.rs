@@ -405,7 +405,8 @@ fn set_paths(draft: &mut Draft, index: u32) -> Result<(), Errno> {
 }
 
 /// All that somebody set of a card is there when another kernel finds it, and
-/// a card that nobody had gets another name and number.
+/// a card that nobody had gets another name and number, which no interface has
+/// that is still to be made.
 pub fn a_card_is_known_again() -> TestResult {
     let net = &Net::INITIAL;
     let first = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
@@ -446,10 +447,17 @@ pub fn a_card_is_known_again() -> TestResult {
     check(goes(&first), "a card does not go")?;
     drop(first);
 
-    known::expect(&left);
+    // One that somebody made with the number that would come next.
+    let mut expected = left.clone();
+    let mut made = left[0].clone();
+    (made.number, made.card) = (index + 1, None);
+    made.name = handover::Bytes(b"made".as_slice().into());
+    expected.push(made);
+    known::expect(&expected);
     known::take_again(net, &all, &left, &[]).map_err(|_| "cannot wait for a card")?;
     let other = netdev::add_ethernet(Arc::new(At), MAC, ETHERNET_MTU, ETHERNET_MTU);
     let again = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    known::all_are_made();
     let found = of_card();
     let places = (other.index, other.name, again.index, again.name);
     let gone = [&other, &again].map(|card| goes(card));
@@ -459,7 +467,9 @@ pub fn a_card_is_known_again() -> TestResult {
     }
     check(found == left, "the card is not as it was")?;
     check(
-        places.0 != index && places.1 != name && (places.2, places.3) == (index, name),
+        ![index, index + 1].contains(&places.0)
+            && places.1 != name
+            && (places.2, places.3) == (index, name),
         "another card is taken for it",
     )?;
     check(gone == [true; 2], "the cards do not go")?;

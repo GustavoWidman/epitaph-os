@@ -656,7 +656,7 @@ impl Config {
     }
 
     /// The same, where a number that makes one of the names `not` is not free.
-    pub fn free_name_besides(&self, wanted: &[u8], not: &[Name]) -> Result<Name, Errno> {
+    pub fn free_name_besides(&self, wanted: &[u8], not: &[(u32, Name)]) -> Result<Name, Errno> {
         if is_odd(wanted) {
             return Err(Errno::EINVAL);
         }
@@ -676,11 +676,15 @@ impl Config {
             let number = alloc::format!("{number}");
             Name::new(&[front, number.as_bytes(), back].concat())
         };
+        let mut to_come: Vec<_> = not.iter().map(|&(_, name)| name).collect();
+        to_come.sort_unstable();
         let free = (0..=self.links.len() + not.len())
             .map(numbered)
             .find(|name| {
-                let taken =
-                    |name: &Name| not.contains(name) || self.link_named(name.as_bytes()).is_some();
+                let taken = |name: &Name| {
+                    let is_to_come = to_come.binary_search(name).is_ok();
+                    is_to_come || self.link_named(name.as_bytes()).is_some()
+                };
                 !name.as_ref().is_some_and(taken)
             });
         free.flatten().ok_or(Errno::EINVAL)
@@ -986,6 +990,8 @@ enum Effect {
     /// An interface came up or went down, or has another address or MTU:
     /// those joined with it follow.
     Follow(Arc<Interface>, Option<bool>),
+    /// An interface is up or down again as under the last kernel.
+    GoOn(Arc<Interface>, bool),
     /// Who asks for which frames changed: tell the card.
     ReceiveMode(Arc<Interface>),
 }
@@ -1044,8 +1050,9 @@ impl Draft {
     }
 
     /// The index of one more link: `wanted`, or `EBUSY` if it is taken, or
-    /// the next free one after those given before.
-    pub fn take_index(&mut self, wanted: Option<u32>) -> Result<u32, Errno> {
+    /// the next free one after those given before, which none of `not` has.
+    /// Those come in the order of their indices.
+    pub fn take_index(&mut self, wanted: Option<u32>, not: &[(u32, Name)]) -> Result<u32, Errno> {
         let taken = |index: u32| self.config.link(index).is_some();
         if let Some(index) = wanted {
             return if taken(index) {
@@ -1057,7 +1064,8 @@ impl Draft {
         const MOST: u32 = i32::MAX as u32;
         let last = self.config.last_index;
         let mut next = (last + 1..=MOST).chain(1..=last);
-        let index = next.find(|&index| !taken(index)).ok_or(Errno::ENOSPC)?;
+        let index = next.find(|&index| !taken(index) && !super::links::has_index(not, index));
+        let index = index.ok_or(Errno::ENOSPC)?;
         self.config.last_index = index;
         Ok(index)
     }
@@ -2772,6 +2780,7 @@ impl Net {
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
                 Effect::DropWaiting(index) => self.netfilter.queues.drop_of(index),
                 Effect::Follow(interface, up) => super::links::changed(interface, up),
+                Effect::GoOn(interface, up) => super::links::went_on(&interface, up),
                 Effect::ReceiveMode(interface) => set_receive_mode(&interface),
             }
         }

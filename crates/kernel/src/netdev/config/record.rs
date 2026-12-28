@@ -91,8 +91,7 @@ impl Config {
             new: settings(&self.conf4.default, &self.conf6.default),
             secret: self.default_secret.map(|secret| secret.0.octets()),
         };
-        let goes_on = |link: &&Link| matches!(link.interface.what(), What::Card | What::Tun(_));
-        let links = self.links.iter().filter(goes_on);
+        let links = self.links.iter().filter(|link| link.goes_on());
         Ok((all, list_from(links, |link| link.recorded(net))?))
     }
 }
@@ -109,7 +108,7 @@ impl Link {
             multicast: _,
             unicast: _,
             global_multicast,
-            // Of a bridge, which does not go on either.
+            // The bridge has it.
             master: _,
             group,
             alias,
@@ -262,7 +261,7 @@ impl Port {
             place: _,
             carrier_up,
             carrier_down,
-            // Interfaces that do not go on.
+            // They name it.
             above: _,
             topped: _,
             counters: _,
