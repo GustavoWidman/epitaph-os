@@ -1275,19 +1275,14 @@ impl<F: Files> Manager<F> {
         // The programs of a oneshot service, and all control processes, are
         // meant to end by themselves.
         let long_running = command.is_none() && service.kind != Type::Oneshot;
-        if phase == Phase::Condition {
-            return match exit {
-                Exit::Status(0) => Outcome::Success,
-                Exit::Status(1..=254) => Outcome::Condition,
-                Exit::Status(_) => Outcome::ExitCode,
-                Exit::Signal { .. } => Outcome::Signal,
-            };
-        }
         let ignored = command.is_some_and(|command| command.ignore_failure);
         if ignored || exit.is_clean(&service.success, long_running) {
             return Outcome::Success;
         }
-        Outcome::of(exit)
+        match exit {
+            Exit::Status(1..=254) if phase == Phase::Condition => Outcome::Condition,
+            exit => Outcome::of(exit),
+        }
     }
 
     pub(super) fn main_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {

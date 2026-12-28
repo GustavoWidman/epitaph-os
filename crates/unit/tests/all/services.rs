@@ -1037,6 +1037,23 @@ fn exec_condition_skips_without_failing() {
 }
 
 #[test]
+fn exec_condition_may_ignore_a_status_or_take_it_for_success() {
+    for (settings, state) in [
+        ("ExecCondition=/exit 3", "inactive (dead)"),
+        ("ExecCondition=-/exit 3", "active (running)"),
+        ("ExecCondition=-/exit 255", "active (running)"),
+        (
+            "ExecCondition=/exit 3\nSuccessExitStatus=3",
+            "active (running)",
+        ),
+        ("ExecCondition=/exit 255", "failed (failed)"),
+    ] {
+        let world = started(&format!("ExecStart=/daemon\n{settings}"));
+        assert_eq!(world.state("a.service"), state, "{settings}");
+    }
+}
+
+#[test]
 fn a_failed_reload_leaves_the_service_up() {
     let mut world = started("ExecStart=/daemon\nExecReload=/false");
     world.request(Request::Reload, "a.service", JobMode::Replace);
