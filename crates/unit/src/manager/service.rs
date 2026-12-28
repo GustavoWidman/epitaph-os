@@ -965,6 +965,11 @@ impl<F: Files> Manager<F> {
         };
         let restarting = self.is_restarting(unit);
         let hard = matches!(phase, Phase::StopSigkill | Phase::FinalSigkill);
+        // It is for shells, which `SIGTERM` does not end. A daemon would take
+        // it for a reload just when it is to end for another reason.
+        let hangs_up = kill.send_sighup
+            && kill.signal != SIGHUP
+            && (phase == Phase::FinalSigterm || phase == Phase::StopSigterm && !restarting);
         let signal = match phase {
             Phase::StopSigkill | Phase::FinalSigkill => kill.final_signal,
             Phase::StopWatchdog => kill.watchdog_signal,
@@ -987,7 +992,7 @@ impl<F: Files> Manager<F> {
             Some(whom) => {
                 let mut then = Vec::new();
                 if !hard {
-                    if kill.send_sighup {
+                    if hangs_up {
                         then.push(SIGHUP);
                     }
                     then.push(SIGCONT);
