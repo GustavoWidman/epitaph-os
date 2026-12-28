@@ -116,6 +116,18 @@ same "the working directory of a service" "$said" /run/near
 mounted /run/near || fail "a service in it does not mount it"
 systemctl stop run-near.automount
 
+# A service that may only read there sees the mount with that flag, not one
+# that comes without it when the service goes there.
+made barred '' ''
+said=$(as_service 'ReadOnlyPaths=/run/barred' 'writes /run/barred; echo ran')
+same "a service that may only read below the automount" "$said" ran
+mounted /run/barred || fail "it is not mounted for its flags"
+systemctl stop run-barred.automount
+made refused '' Options=size=nonsense
+said=$(as_service 'ReadOnlyPaths=/run/refused' 'echo ran')
+same "a service whose place cannot be mounted" "$said" "status 226"
+systemctl stop run-refused.automount
+
 # Somebody else unmounts it.
 made lost '' ''
 umount /run/lost
@@ -125,5 +137,6 @@ systemctl reset-failed run-lost.automount
 property run-lost.automount ActiveState inactive
 rm -r /run/source /run/systemd/system/run-program.*
 rm /run/systemd/system/run-many.* /run/systemd/system/run-poor.* \
-    /run/systemd/system/run-near.* /run/systemd/system/run-lost.*
+    /run/systemd/system/run-near.* /run/systemd/system/run-lost.* \
+    /run/systemd/system/run-barred.* /run/systemd/system/run-refused.*
 systemctl daemon-reload

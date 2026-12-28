@@ -135,6 +135,25 @@ pub fn copy(path: &str) -> io::Result<OwnedFd> {
     })
 }
 
+/// Goes to `path` as a program does, so that an automount there mounts what it
+/// stands for. Where that call is not to be had nothing is mounted.
+pub fn visit(path: &str) -> io::Result<()> {
+    let path = c_string(path);
+    // SAFETY: `path` outlives the call.
+    let found = descriptor(unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::O_CLOEXEC | libc::AT_SYMLINK_NOFOLLOW,
+        )
+    });
+    match found.map_err(|error| (error.raw_os_error(), error)) {
+        Err((Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP), _)) | Ok(_) => Ok(()),
+        Err((_, error)) => Err(error),
+    }
+}
+
 /// Puts a mount that is nowhere yet at `path`.
 pub fn attach(mount: &OwnedFd, path: &str) -> io::Result<()> {
     const FROM_DESCRIPTOR: u32 = 4;
