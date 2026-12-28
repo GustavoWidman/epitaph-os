@@ -10,7 +10,7 @@ use landlock::{Domain, Fs, Handled, Net, Object, Ruleset, Scope};
 use vfs::{Caller, FdTable, FsContext, OpenFile, Vfs};
 
 use super::{
-    copy_of, page,
+    check_found, copy_of, page,
     process::{arrive_all, first, leaves, left, Damage, Order},
     room, Next, Program,
 };
@@ -207,6 +207,7 @@ fn takes_no_other(record: &Record) -> TestResult {
             confined.expect("who opened a file").domain = 9;
         }),
     ];
+    check_found(record, &wrong)?;
     wrong.iter().try_for_each(|(what, change)| {
         let mut record = copy_of(record);
         change(&mut record);

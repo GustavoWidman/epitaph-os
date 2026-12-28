@@ -479,20 +479,18 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
     })
 }
 
-/// Checks a single option as fsconfig receives it.
-pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
+/// Checks a single option as fsconfig receives it from `cred`.
+pub fn check_option(kind: &[u8], text: &[u8], cred: &Cred) -> vfs::Result<()> {
     match kind {
-        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
-            pseudo::check(kind, text, &process::cred())
-        }
+        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => pseudo::check(kind, text, cred),
         b"autofs" => ::autofs::options::check(text),
         b"cairn" => cairn::check_options(text),
         b"ext4" => ext4::MountOptions::parse(text).map(drop),
         b"vfat" => vfat::Options::parse(text).map(drop),
-        b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, &process::cred(), &Kernel),
-        b"efivarfs" => efivars::check_options(text, &process::cred()),
-        b"proc" => procfs::check_options(text),
-        b"devpts" => devpts::DevPts::check_options(text),
+        b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, cred, &Kernel),
+        b"efivarfs" => efivars::check_options(text, cred),
+        b"proc" => procfs::check_options(text, cred),
+        b"devpts" => devpts::DevPts::check_options(text, cred),
         b"cgroup2" => cgroup::files::parse(text).map(drop),
         b"ramfs" => vfs::tmpfs::ramfs_mode(text).map(drop),
         b"fuse" | b"fuseblk" => fuse::check_options(text, kind == b"fuseblk"),

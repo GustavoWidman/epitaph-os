@@ -33,9 +33,11 @@ use handover::{
         INITIAL, LONGEST_PAYLOAD,
     },
     waiting::Writer,
-    Record,
+    Record, Surroundings,
 };
 use vfs::{OpenFile, Path, Vfs};
+
+use self::process::Damage;
 
 use super::{
     check, file_map,
@@ -53,6 +55,7 @@ use crate::{
         memory::{buffer_of, scarce, Memory, Supply},
         programs::{pages_to_make, Holding, Programs, Room},
     },
+    log,
     mm::{
         self,
         frame::{self, FrameState},
@@ -450,6 +453,31 @@ fn pages_in(record: &Record) -> Vec<(Owner, u64, u64, bool)> {
 #[inline(never)]
 fn copy_of(record: &Record) -> Box<Record> {
     Box::new(record.clone())
+}
+
+/// Fails unless the kernel that leaves `record` takes it, and finds what is wrong
+/// with it after each change of `wrong`: the next one has no way back.
+fn check_found(record: &Record, wrong: &[Damage]) -> TestResult {
+    let check_of = |record: &Record| {
+        let around = Surroundings {
+            user_end: USER_END,
+            take: &mut |_| true,
+        };
+        record.check(around).and_then(|()| check_values(record))
+    };
+    check_of(record).map_err(|error| {
+        log!(Error, "ktest: {error}");
+        "it leaves no good one"
+    })?;
+    wrong.iter().try_for_each(|(what, change)| {
+        let mut record = copy_of(record);
+        change(&mut record);
+        let is_found = check_of(&record).is_err();
+        if !is_found {
+            log!(Error, "ktest: leaves {what}");
+        }
+        check(is_found, "it leaves what the next kernel refuses")
+    })
 }
 
 /// `record` with its objects in the order in which the mappings name them

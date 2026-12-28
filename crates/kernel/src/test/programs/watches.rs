@@ -10,7 +10,7 @@ use handover::{
 use vfs::{FdTable, OpenFile, Vfs};
 
 use super::{
-    copy_of, page,
+    check_found, copy_of, page,
     process::{arrive_all, first, leaves, left, Damage},
     room, Next, Program,
 };
@@ -145,6 +145,7 @@ fn takes_no_other(record: &Record) -> TestResult {
             record.heard[0].file = other.expect("it has two").number;
         }),
     ];
+    check_found(record, &wrong)?;
     let (mut arrived, mut next) = arrive_all(record).map_err(|_| "it cannot be made")?;
     let published = arrived.publish(record, &mut next.files);
     let result = wrong.iter().try_for_each(|(what, change)| {

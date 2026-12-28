@@ -131,6 +131,14 @@ impl Pipe {
         Ok(left)
     }
 
+    /// The size of the pipe `left`.
+    pub fn size_again(left: &parts::Pipe) -> Result<usize, Why> {
+        match left.size {
+            size if size > LARGEST_SIZE as u64 => Err(Why::Value("a size that no pipe has")),
+            size => Ok(size as usize),
+        }
+    }
+
     /// The pipe `left`, whose bytes are in `record`. No end of it is open.
     pub fn arrived(left: &parts::Pipe, record: &Record) -> Result<Arc<Self>, Why> {
         // Without `..`, as whoever adds a field has to see to it here.
@@ -138,7 +146,8 @@ impl Pipe {
             number,
             file,
             counts_for,
-            size,
+            // It is read below.
+            size: _,
             waiting,
             readers_ever,
             writers_ever,
@@ -149,10 +158,7 @@ impl Pipe {
             group,
             mode,
         } = *file;
-        if *size > LARGEST_SIZE as u64 {
-            return Err(Why::Value("a size that no pipe has"));
-        }
-        let (size, len) = (*size as usize, *waiting as usize);
+        let (size, len) = (Self::size_again(left)?, *waiting as usize);
         let mut pages = Vec::new();
         add_pages(&mut pages, len.div_ceil(PAGE_SIZE)).map_err(|_| Why::NoMemory)?;
         let mut bytes = record.waiting_in(&Holder::pipe(*number));
