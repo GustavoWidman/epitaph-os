@@ -459,6 +459,20 @@ fn set_common(socket: &Socket, change: impl FnOnce(&mut Common)) {
     }
 }
 
+/// Has `socket` send with the type of service, or the traffic class, `class`.
+/// How a stream marks congestion is its own.
+fn set_class(socket: &Socket, class: u8) {
+    const ECN: u8 = 3;
+    let kept = if matches!(socket, Socket::Tcp(_)) {
+        ECN
+    } else {
+        0
+    };
+    set_common(socket, |options| {
+        options.tos = class & !kept | options.tos & kept;
+    });
+}
+
 fn v6only(socket: &Socket) -> bool {
     common(socket).v6only
 }
@@ -1519,10 +1533,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     set_common(&socket, |options| options.port_range = range);
                 }
                 IP_UNICAST_IF => unicast_if(&socket, value, length, false)?,
-                IP_TOS => {
-                    let tos = number()? as u8;
-                    set_common(&socket, |options| options.tos = tos);
-                }
+                IP_TOS => set_class(&socket, number()? as u8),
                 IP_TTL => {
                     let ttl = match number()? {
                         -1 => inet::DEFAULT_TTL,
@@ -1646,20 +1657,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     set_common(&socket, |options| options.unicast_hops = hops);
                 }
                 IPV6_TCLASS => {
-                    const ECN: u8 = 3;
                     let class = match number()? {
                         -1 => 0,
                         class => u8::try_from(class).map_err(|_| Errno::EINVAL)?,
                     };
-                    // How a stream marks congestion is its own.
-                    let kept = if matches!(socket, Socket::Tcp(_)) {
-                        ECN
-                    } else {
-                        0
-                    };
-                    set_common(&socket, |options| {
-                        options.tos = class & !kept | options.tos & kept;
-                    });
+                    set_class(&socket, class);
                 }
                 IPV6_MULTICAST_HOPS => {
                     if matches!(socket, Socket::Tcp(_)) {
