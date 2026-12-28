@@ -265,6 +265,10 @@ fn apply(entry: &Entry) -> io::Result<State> {
         }
         What::ReadOnly | What::ReadWrite | What::NoExec | What::Exec | What::Writable => {
             found?;
+            // What an automount mounts later would have none of these flags.
+            if matches!(entry.what, What::ReadOnly | What::NoExec | What::Exec) {
+                ns::visit(&target)?;
+            }
             if !ns::is_mount(&target) {
                 sys::mount(&target, &target, "", MS_BIND | MS_REC, "")?;
             }
