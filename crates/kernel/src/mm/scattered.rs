@@ -38,10 +38,11 @@ pub(super) fn contains(address: u64) -> bool {
 }
 
 /// A buffer of `pages` pages, at most [`MAX_PAGES`], unless only those are
-/// left that are not for `purpose`. Reclaims for a frame, so the caller must
-/// not hold the heap.
+/// left that are not for `purpose`. One that does not fit takes no page. Where
+/// others take the pages it was to have, it gives back those it got. Reclaims,
+/// so the caller must not hold the heap.
 pub(super) fn alloc(pages: usize, purpose: Purpose) -> Option<VirtAddr> {
-    if kernel_root().as_u64() == 0 {
+    if kernel_root().as_u64() == 0 || !frame::has_frames(pages, purpose) {
         return None;
     }
     let start = VirtAddr::new(SCATTERED_START + take_slots(slots_of(pages))? as u64 * SLOT);

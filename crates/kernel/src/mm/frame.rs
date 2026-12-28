@@ -620,6 +620,41 @@ pub(super) fn after_reclaiming<T>(
     alloc(Purpose::Urgent).or_else(|| tries(Purpose::Urgent, &|| true))
 }
 
+/// Whether a buffer of `pages` single frames for `purpose` has them, once
+/// reclaims have made room if need be, or for the kernel with its last pages.
+/// It holds none of them yet: others may take some before the buffer does.
+pub(super) fn has_frames(pages: usize, purpose: Purpose) -> bool {
+    let takes_turns = matches!(purpose, Purpose::Kernel | Purpose::Spare);
+    let is_worth_it = || !takes_turns || may_wait() && !reclaims_rest();
+    comes_to(pages, purpose, is_worth_it)
+        || purpose == Purpose::Kernel && comes_to(pages, Purpose::Urgent, || true)
+}
+
+/// Whether there are `pages` pages for `purpose`, with reclaims for as long as
+/// they bring it closer to that.
+fn comes_to(pages: usize, purpose: Purpose, is_worth_it: impl Fn() -> bool) -> bool {
+    let lacks = || {
+        let cached = cache::with_frames(|frames| frames.len()).unwrap_or(0);
+        let lists = FRAMES.lock();
+        (lists.kept_from(purpose) + pages).saturating_sub(lists.free_pages + cached)
+    };
+    let mut least = lacks();
+    let mut tries = RECLAIM_TRIES;
+    while least > 0 {
+        if tries == 0 || !is_worth_it() || !reclaim_for(0) {
+            return false;
+        }
+        let left = lacks();
+        tries = if left < least {
+            RECLAIM_TRIES
+        } else {
+            tries - 1
+        };
+        least = least.min(left);
+    }
+    true
+}
+
 /// Whether this CPU came by with little from a reclaim a moment ago.
 fn reclaims_rest() -> bool {
     percpu::ready() && time::now().as_nanos() < percpu::this().next_reclaim.load(Ordering::Relaxed)
@@ -637,7 +672,7 @@ fn may_wait() -> bool {
     enabled
 }
 
-/// How many reclaims an allocation waits for before it fails.
+/// How many reclaims that do not help an allocation waits for before it fails.
 pub(super) const RECLAIM_TRIES: usize = 4;
 
 /// Like [`alloc_frames`] without reclaiming, for the heap, which holds its
