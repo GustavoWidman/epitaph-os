@@ -35,6 +35,7 @@ mod mounts;
 mod namespaces;
 mod netfilter;
 mod nets;
+mod once;
 mod overlay;
 mod raw;
 mod requests;
@@ -118,6 +119,7 @@ impl Record {
         overlay::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
+        once::check(self)?;
         udp::check(self)?;
         raw::check(self)?;
         datagrams::check(self)?;

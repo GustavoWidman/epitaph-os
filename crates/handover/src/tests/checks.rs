@@ -1810,6 +1810,81 @@ fn locks_are_in_order() {
     }
 }
 
+/// The file has shared locks up to byte 9 and others up to 99.
+#[test]
+fn locks_of_two_owners_exclude_each_other() {
+    const WRONG: &str = "locks: two that exclude each other";
+    let cases = [
+        (5, 6, false, "fits"),
+        (5, 6, true, WRONG),
+        (9, 9, true, WRONG),
+        (9, 10, false, WRONG),
+        (99, 200, false, WRONG),
+        (100, 4095, true, "fits"),
+        (100, 4096, false, WRONG),
+    ];
+    for (first, last, is_exclusive, wanted) in cases {
+        let own = Locks {
+            file: 20,
+            descriptors: 0,
+            is_whole: false,
+            locks: vec![Lock {
+                first,
+                last,
+                is_exclusive,
+                process: -1,
+            }],
+        };
+        let change = |record: &mut Record| record.locks.insert(0, own);
+        assert_eq!(after(change), wanted, "{first} to {last}");
+    }
+}
+
+#[test]
+fn an_instance_watches_a_file_once() {
+    let again = |record: &mut Record| {
+        let [first, second] = &mut record.watches[..] else {
+            panic!("two parts");
+        };
+        let (first, second) = (&first.watches[0], &mut second.watches[0]);
+        (second.filesystem, second.inode) = (first.filesystem, first.inode);
+    };
+    assert_eq!(after(again), "watches: two on one file");
+}
+
+#[test]
+fn a_name_leads_to_one_socket() {
+    fn named(number: usize, change: impl FnOnce(&mut UnixSocket)) -> String {
+        after(|record| {
+            let listening = &record.unix_sockets[3];
+            let (address, net) = (listening.address.clone(), listening.net);
+            let own = &mut record.unix_sockets[number];
+            (own.address, own.is_found, own.net) = (address, true, net);
+            change(own);
+        })
+    }
+    assert_eq!(named(4, |_| {}), "UNIX socket: two with one name");
+    assert_eq!(named(4, |own| own.net = INITIAL), "fits");
+    assert_eq!(
+        named(4, |own| own.address = abstract_name(b"other")),
+        "fits"
+    );
+    assert_eq!(named(6, |_| {}), "fits", "each kind has its own");
+    let one_file = after(|record| {
+        let (address, bound) = {
+            let own = &record.unix_sockets[5];
+            (own.address.clone(), own.bound.clone())
+        };
+        let own = &mut record.unix_sockets[6];
+        (own.address, own.bound, own.is_found) = (address, bound, true);
+    });
+    assert_eq!(one_file, "UNIX socket: two at one file");
+}
+
+fn abstract_name(name: &[u8]) -> UnixAddress {
+    UnixAddress::Abstract(Bytes(name.to_vec()))
+}
+
 /// As in a record of version 1, which did not say who took it.
 #[test]
 fn a_whole_lock_may_be_of_somebody_unknown() {
