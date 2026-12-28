@@ -675,6 +675,7 @@ fn files() -> Vec<File> {
             is_from_below: false,
             errors: [0, 0],
         },
+        net: 7,
         end: 0x78,
         is_over: false,
         has_news: true,

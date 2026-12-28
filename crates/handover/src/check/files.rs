@@ -5,8 +5,8 @@
 use super::{
     each, exists, find, list_of,
     mounts::{inode_at, is_file_of, keeps_numbers},
-    namespaces, sort_by_key, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE, NO_OBJECT, NO_PROCESS,
-    NO_TERMINAL, NO_THREAD, SIGNALS,
+    namespaces, nets, sort_by_key, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE, NO_OBJECT,
+    NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
 };
 use crate::{
     parts::{
@@ -167,6 +167,7 @@ fn check_file(record: &Record, file: &File) -> Checked {
             if written.node.opener == 0 {
                 return Err(NO_CREDENTIALS);
             }
+            nets::exists(record, written.net)?;
             check_node(record, &written.node)
         }
         To::Namespace(own) => {

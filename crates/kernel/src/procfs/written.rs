@@ -44,8 +44,8 @@ pub fn inode(inode: &Arc<dyn Inode>) -> Option<&ProcInode> {
 impl Written for Opened {
     fn why_not_left(&self) -> Option<&'static str> {
         let net = self.opener.net.as_ref();
-        let is_other = net.is_some_and(|net| *net != Net::INITIAL);
-        is_other.then_some("of another network namespace")
+        let is_gone = net.is_some_and(|net| net.try_hold().is_none());
+        is_gone.then_some("of a network namespace that is gone")
     }
 
     fn is_in_pieces(&self) -> bool {
@@ -63,6 +63,7 @@ impl Written for Opened {
         };
         Ok(Left {
             reading: reading?,
+            net: self.opener.net.as_ref().and_then(Net::try_hold),
             has_news: (node.changes()).is_some_and(|now| self.seen.load(Ordering::Relaxed) != now),
             ..Left::default()
         })
@@ -169,6 +170,7 @@ impl ProcInode {
             opener,
             namespaces,
             groups: _,
+            net,
             takes_none: _,
         } = arriving;
         let text = Text::arrived(opener, left, unread);
@@ -190,7 +192,7 @@ impl ProcInode {
                     seen: node.seen(namespaces, left.has_news).into(),
                     opener: Opener {
                         cred: opener.clone(),
-                        net: node.is_of_net().then_some(Net::INITIAL),
+                        net: node.is_of_net().then(|| Net::clone(&net)),
                     },
                 })),
             };
