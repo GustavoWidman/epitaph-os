@@ -109,8 +109,18 @@ impl<T> Place<T> {
         Place(Box::new(Node { hash, value, next }))
     }
 
+    /// Has its value found by another hash, for one that is known only once the
+    /// place is made.
+    pub fn rehash(&mut self, hash: u64) {
+        self.0.hash = hash;
+    }
+
     pub fn value(&self) -> &T {
         &self.0.value
+    }
+
+    pub fn value_mut(&mut self) -> &mut T {
+        &mut self.0.value
     }
 
     pub fn into_value(self) -> T {
