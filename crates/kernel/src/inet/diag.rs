@@ -9,7 +9,7 @@ use net::{
 
 use super::{
     icmp::RAW_PROTOCOL,
-    ports::SHARDS,
+    ports::{LISTS, SHARDS},
     proc::{bound_tcp_sockets, tcp_sockets, SocketLine, TCP_SECTIONS},
     scoped,
     tcp::{Line, Row},
@@ -96,7 +96,7 @@ impl Sockets {
             }
             Of::Udp(walk) => {
                 let list = |shard, from| inet.udp.sockets_from(shard, from, MOST);
-                walk.on(SHARDS, list, |socket| visit(socket.shown()))
+                walk.on(LISTS, list, |socket| visit(socket.shown()))
             }
             Of::Raw(walk) => {
                 let list = |_, from| inet.raw.sockets_from(from, MOST);

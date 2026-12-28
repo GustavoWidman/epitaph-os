@@ -2,7 +2,9 @@
 //! picking ephemeral ports, and for finding the socket a packet is for.
 //!
 //! A table is split into shards by port, each under its own lock, so
-//! binding or looking up one port never waits for another.
+//! binding or looking up one port never waits for another. Datagram sockets with
+//! a peer are in shards by the port and the peer in place of that, as a server
+//! can have one for each of its clients.
 
 use alloc::{
     boxed::Box,
@@ -12,9 +14,9 @@ use alloc::{
 };
 use core::{
     marker::PhantomData,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
-    sync::atomic::{AtomicU16, AtomicU32, Ordering},
+    sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
@@ -22,13 +24,25 @@ pub use net::ports::held::Hold;
 use net::ports::{
     bind, connect, datagram,
     held::{self as holders, Holders},
+    peers::Peers,
     Order, UsedUp,
 };
+use spin::Once;
 
 use super::{flow_hash, now, sent_hash, Family, Sent, Table};
-use crate::{kexec::memory::list_of, mm::asked, sched, sync::IrqSpinLock};
+use crate::{
+    kexec::memory::list_of,
+    mm::asked,
+    sched,
+    sync::{get_or_make, IrqSpinLock},
+};
 
 pub const SHARDS: usize = 64;
+const PEER_SHARDS: usize = 256;
+/// How many lists of sockets there are with those by peer.
+pub const LISTS: usize = SHARDS + PEER_SHARDS;
+/// How many counts the ports share that tell whether one has sockets with a peer.
+const COUNTS: usize = 1024;
 
 /// The ephemeral range, Linux's `ip_local_port_range`: low in the high
 /// half, high in the low half.
@@ -198,8 +212,61 @@ impl<S> Places<S> {
 
 type Shard<S> = IrqSpinLock<BTreeMap<u16, Holders<Weak<S>>>>;
 
+/// The sockets with a peer.
+struct Connected<S> {
+    shards: Box<[IrqSpinLock<Peers<Weak<S>>>]>,
+    /// How many of them the ports with each remainder have, so that a datagram
+    /// for a port without any does not look here.
+    counts: Box<[AtomicUsize]>,
+}
+
+impl<S> Default for Connected<S> {
+    fn default() -> Connected<S> {
+        Connected {
+            shards: (0..PEER_SHARDS).map(|_| IrqSpinLock::default()).collect(),
+            counts: (0..COUNTS).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+}
+
+impl<S> Connected<S> {
+    fn count(&self, port: u16) -> &AtomicUsize {
+        &self.counts[usize::from(port) % COUNTS]
+    }
+
+    fn shard(&self, hash: u64) -> &IrqSpinLock<Peers<Weak<S>>> {
+        &self.shards[hash as usize % PEER_SHARDS]
+    }
+
+    fn add(&self, port: u16, peer: SocketAddr, holder: Holder<S>) -> Result<(), Errno> {
+        let hash = peer_hash(port, peer);
+        let room = |list: &mut Vec<_>| asked::grow(list, 1);
+        self.shard(hash).lock().add(hash, (port, holder), room)?;
+        self.count(port).fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn remove(&self, port: u16, peer: SocketAddr, socket: *const S) -> Option<Holder<S>> {
+        let hash = peer_hash(port, peer);
+        let gone = self.shard(hash).lock().remove(hash, is(socket))?;
+        self.count(port).fetch_sub(1, Ordering::Relaxed);
+        Some(gone)
+    }
+}
+
+/// Where a socket on `port` with the peer `peer` is.
+fn peer_hash(port: u16, peer: SocketAddr) -> u64 {
+    let any = match peer {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    flow_hash(SocketAddr::new(any, port), peer, Table::Datagrams)
+}
+
 pub struct Ports<S> {
     shards: Box<[Shard<S>]>,
+    /// Once a socket has a peer.
+    connected: Once<Connected<S>>,
     used_up: UsedUp,
 }
 
@@ -207,6 +274,7 @@ impl<S> Default for Ports<S> {
     fn default() -> Ports<S> {
         Ports {
             shards: (0..SHARDS).map(|_| IrqSpinLock::default()).collect(),
+            connected: Once::new(),
             used_up: UsedUp::default(),
         }
     }
@@ -377,7 +445,10 @@ impl<S> Ports<S> {
             let counts = shard.values().map(|holders| holders.sockets().len());
             counts.sum::<usize>()
         };
-        let mut all = list_of(self.shards.iter().map(each).sum())?;
+        let connected = self.connected.get().into_iter().flat_map(|c| &c.shards);
+        let connected = connected.map(|shard| shard.lock().iter().count());
+        let own = self.shards.iter().map(each);
+        let mut all = list_of(own.chain(connected).sum())?;
         for shard in &self.shards {
             for (&port, holders) in shard.lock().iter() {
                 for (number, holder) in (0..).zip(holders.sockets()) {
@@ -388,10 +459,28 @@ impl<S> Ports<S> {
                         number,
                         port,
                         hold: holder.hold,
-                        is_connected: holder.remote.is_some(),
+                        is_connected: false,
                     };
                     all.push((Weak::as_ptr(&holder.socket).addr(), place));
                 }
+            }
+            sched::reschedule_if_needed();
+        }
+        // They are behind the others of their port, in the order of their list.
+        let mut number = 1 << 31;
+        for shard in self.connected.get().into_iter().flat_map(|c| &c.shards) {
+            for (port, holder) in shard.lock().iter() {
+                if all.len() == all.capacity() {
+                    return Err(Errno::EAGAIN);
+                }
+                let place = Place {
+                    number,
+                    port: *port,
+                    hold: holder.hold,
+                    is_connected: true,
+                };
+                all.push((Weak::as_ptr(&holder.socket).addr(), place));
+                number += 1;
             }
             sched::reschedule_if_needed();
         }
@@ -402,6 +491,12 @@ impl<S> Ports<S> {
     /// Has the socket of `holder` have `port` behind those that came before, as
     /// it did under the last kernel. Nobody asks whether it may.
     pub fn add_as_before(&self, port: u16, holder: Holder<S>) -> Result<(), Errno> {
+        if let Some(peer) = holder.remote {
+            let hold = holder.hold;
+            self.connected().add(port, peer, holder)?;
+            self.count(port, hold);
+            return Ok(());
+        }
         self.change(port, |holders| {
             asked::grow(holders.list(), 1)?;
             holders.add(holder);
@@ -474,6 +569,76 @@ impl<S> Ports<S> {
         }
     }
 
+    fn connected(&self) -> &Connected<S> {
+        get_or_make(&self.connected, Connected::default)
+    }
+
+    /// Gives `socket` on `port` the peer `new` in place of `old`, either of which
+    /// can be nobody, and has `change` change its hold. A datagram for it finds
+    /// it at any time. `ENOMEM` if there is no memory for that, and it is as it
+    /// was.
+    pub fn reconnect(
+        &self,
+        port: u16,
+        socket: *const S,
+        (old, new): (Option<SocketAddr>, Option<SocketAddr>),
+        change: impl FnOnce(&mut Hold),
+    ) -> Result<(), Errno> {
+        if (old, new) == (None, None) {
+            return self.update(port, socket, |held| change(&mut held.hold));
+        }
+        let held = match old {
+            Some(peer) => {
+                let hash = peer_hash(port, peer);
+                let shard = self.connected().shard(hash).lock();
+                shard.get(hash, is(socket)).cloned()
+            }
+            None => self.change(port, |holders| {
+                let mut sockets = holders.sockets().iter();
+                sockets.find(|held| is(socket)(&held.socket)).cloned()
+            }),
+        };
+        let Some(mut holder) = held else {
+            return Ok(());
+        };
+        let before = holder.hold;
+        change(&mut holder.hold);
+        let hold = holder.hold;
+        holder.remote = new;
+        let mut holder = Some(holder);
+        if let Some(peer) = new {
+            let holder = holder.take().expect("a holder");
+            self.connected().add(port, peer, holder)?;
+        }
+        let gone = self.change(port, |holders| {
+            if let Some(holder) = holder {
+                asked::grow(holders.list(), 1)?;
+                holders.add(holder);
+            } else {
+                holders.count(hold);
+            }
+            Ok(match old {
+                Some(_) => {
+                    holders.discount(&before);
+                    None
+                }
+                None => holders.remove(is(socket)),
+            })
+        })?;
+        drop(gone);
+        if let Some(peer) = old {
+            drop(self.connected().remove(port, peer, socket));
+        }
+        Ok(())
+    }
+
+    /// `socket`, whose peer is `peer`, has `port` no more.
+    pub fn remove_connected(&self, port: u16, socket: *const S, peer: SocketAddr) {
+        if let Some(gone) = self.connected().remove(port, peer, socket) {
+            self.discount(port, &gone.hold);
+        }
+    }
+
     /// The socket on `port` that takes traffic from `src` to `dst` that came in
     /// by the interface `index` best, among those that are `eligible`. Sockets
     /// that share the port through `SO_REUSEPORT` take turns by a hash of the
@@ -486,12 +651,27 @@ impl<S> Ports<S> {
         index: Option<u32>,
         eligible: impl Fn(&Hold) -> bool,
     ) -> Option<Arc<S>> {
+        if let Some(connected) = self.with_peers(port) {
+            let hash = peer_hash(port, src);
+            let shard = connected.shard(hash).lock();
+            let found = shard.find(hash, (port, dst, src), index, &eligible);
+            if let Some(found) = found.and_then(Weak::upgrade) {
+                return Some(found);
+            }
+        }
         let shard = self.shard(port).lock();
         let turn = || flow_hash(SocketAddr::new(dst, port), src, Table::Groups);
         shard
             .get(&port)?
             .find(dst, src, index, turn, eligible)?
             .upgrade()
+    }
+
+    /// The sockets with a peer, if there may be some on `port`.
+    #[inline]
+    fn with_peers(&self, port: u16) -> Option<&Connected<S>> {
+        let connected = self.connected.get()?;
+        (connected.count(port).load(Ordering::Relaxed) != 0).then_some(connected)
     }
 
     /// Picks a live listener in `group`, other than `exclude`, by a hash of the
@@ -536,16 +716,31 @@ impl<S> Ports<S> {
     /// Broadcast and multicast go to every match. Release the shard
     /// before visiting any socket, as a bind takes these in reverse order.
     pub fn recipients(&self, port: u16, dst: IpAddr, src: SocketAddr, index: u32) -> Vec<Arc<S>> {
+        let mut all = Vec::new();
+        if let Some(connected) = self.with_peers(port) {
+            let hash = peer_hash(port, src);
+            let shard = connected.shard(hash).lock();
+            let connected = shard.recipients(hash, (port, dst, src), index);
+            all.extend(connected.filter_map(Weak::upgrade));
+        }
         let shard = self.shard(port).lock();
-        let recipients = shard.get(&port).into_iter();
-        recipients
-            .flat_map(|holders| holders.recipients(dst, src, index))
-            .filter_map(Weak::upgrade)
-            .collect()
+        let others = shard.get(&port).into_iter();
+        let others = others.flat_map(|holders| holders.recipients(dst, src, index));
+        all.extend(others.filter_map(Weak::upgrade));
+        all
     }
 
-    /// The sockets in `shard` from place `from` on, at most `most`.
+    /// The sockets in list `shard` of [`LISTS`] from place `from` on, at most
+    /// `most`.
     pub fn sockets_from(&self, shard: usize, from: usize, most: usize) -> Vec<Option<Arc<S>>> {
+        if let Some(shard) = shard.checked_sub(SHARDS) {
+            let Some(connected) = self.connected.get() else {
+                return Vec::new();
+            };
+            let shard = connected.shards[shard].lock();
+            let some = shard.iter().skip(from).take(most);
+            return some.map(|(_, held)| held.socket.upgrade()).collect();
+        }
         let shard = self.shards[shard].lock();
         let held = shard.values().flat_map(Holders::sockets);
         let some = held.skip(from).take(most);

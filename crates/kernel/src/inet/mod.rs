@@ -1117,6 +1117,8 @@ pub enum Table {
     Peers,
     /// What routers said of a destination.
     Exceptions,
+    /// The datagram socket on a port that is connected to a peer.
+    Datagrams,
 }
 
 /// A keyed hash of a connection's addresses, for this machine alone.
