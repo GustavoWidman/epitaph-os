@@ -46,7 +46,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -57,7 +57,7 @@ use bpf::socket::Kind as Event;
 use net::{
     bytes::Checksum,
     charge::{self, SendMemory},
-    exception::Exceptions,
+    exception::{self, Exception, Exceptions},
     frag::{self, Reassembler},
     hash::{Ends, Secret},
     icmp::{Error, Limiter},
@@ -809,37 +809,104 @@ impl Tables {
     }
 }
 
-/// What routers said of single destinations, and how many those are, so that
-/// a packet looks only when there are some.
+/// What routers said of single destinations. Every packet that leaves asks for
+/// its own, and nearly all of them see without a lock that there is nothing.
 #[derive(Default)]
 struct Learned {
-    exceptions: IrqSpinLock<Exceptions>,
+    /// Once a router said something.
+    parts: Once<Box<[Part]>>,
+    /// Of how many destinations something is known.
     count: AtomicUsize,
 }
 
+#[derive(Default)]
+struct Part {
+    exceptions: IrqSpinLock<Exceptions>,
+    marks: Marks,
+}
+
+/// The [marks](exception::Marks) of a part, which whoever has its lock writes.
+/// The lock is on another cache line.
+#[derive(Default)]
+#[repr(align(64))]
+struct Marks([AtomicU64; 8]);
+
 impl Learned {
-    fn get(&self, dst: IpAddr) -> Option<net::exception::Exception> {
+    #[inline]
+    fn place(dst: IpAddr) -> exception::Place {
+        let dst = SocketAddr::new(dst, 0);
+        exception::Place::of(flow_hash(dst, dst, Table::Exceptions))
+    }
+
+    #[inline]
+    fn get(&self, dst: IpAddr) -> Option<Exception> {
         if self.count.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        self.exceptions.lock().get(now(), dst)
+        let place = Self::place(dst);
+        let part = &self.parts.get()?[place.part];
+        let marks = part.marks.0[place.word].load(Ordering::Relaxed);
+        (marks & place.bit != 0).then(|| self.look_up(part, dst))?
     }
 
-    fn learn(&self, dst: IpAddr, change: impl FnOnce(&mut net::exception::Exception)) {
-        let mut exceptions = self.exceptions.lock();
-        exceptions.learn(now(), dst, change);
-        self.count.store(exceptions.len(), Ordering::Relaxed);
+    #[inline(never)]
+    fn look_up(&self, part: &Part, dst: IpAddr) -> Option<Exception> {
+        let now = now();
+        let mut exceptions = part.exceptions.lock();
+        let known = exceptions.get(now, dst);
+        if exceptions.have_ended(now) {
+            self.change(part, &mut exceptions, |exceptions| exceptions.trim(now));
+        }
+        known
+    }
+
+    fn learn(&self, dst: IpAddr, change: impl FnOnce(&mut Exception)) {
+        let make = || (0..exception::PARTS).map(|_| Part::default()).collect();
+        let part = &get_or_make(&self.parts, make)[Self::place(dst).part];
+        let mut exceptions = part.exceptions.lock();
+        self.change(part, &mut exceptions, |exceptions| {
+            exceptions.learn(now(), dst, change);
+        });
+    }
+
+    fn clear(&self) {
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        for part in self.parts.get().into_iter().flatten() {
+            let mut exceptions = part.exceptions.lock();
+            if !exceptions.is_empty() {
+                self.change(part, &mut exceptions, Exceptions::clear);
+            }
+        }
+    }
+
+    /// Has the marks and the count follow what `change` does to the
+    /// `exceptions` of `part`.
+    fn change(
+        &self,
+        part: &Part,
+        exceptions: &mut Exceptions,
+        change: impl FnOnce(&mut Exceptions),
+    ) {
+        let before = exceptions.len();
+        change(exceptions);
+        for (word, marks) in part.marks.0.iter().zip(exceptions.marks(Self::place)) {
+            if word.load(Ordering::Relaxed) != marks {
+                word.store(marks, Ordering::Relaxed);
+            }
+        }
+        let more = exceptions.len().wrapping_sub(before);
+        if more != 0 {
+            // What are fewer wrap around.
+            self.count.fetch_add(more, Ordering::Relaxed);
+        }
     }
 }
 
 /// Forgets what routers said, as it may not hold after the routes changed.
 pub fn routes_changed(net: &Net) {
-    let learned = &net.inet.learned;
-    if learned.count.load(Ordering::Relaxed) != 0 {
-        let mut exceptions = learned.exceptions.lock();
-        exceptions.clear();
-        learned.count.store(0, Ordering::Relaxed);
-    }
+    net.inet.learned.clear();
 }
 
 /// Resets what closed sockets left in `net`, whose last hold went, a piece at
@@ -1048,6 +1115,8 @@ pub enum Table {
     Groups,
     /// What the limiter knows of a peer.
     Peers,
+    /// What routers said of a destination.
+    Exceptions,
 }
 
 /// A keyed hash of a connection's addresses, for this machine alone.

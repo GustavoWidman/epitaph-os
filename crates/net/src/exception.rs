@@ -12,9 +12,38 @@ pub const LASTS: Duration = Duration::from_secs(600);
 /// The least IPv4 MTU an error is believed with, `min_pmtu`.
 pub const MIN_V4_MTU: usize = 552;
 
-/// The most destinations kept. One more takes the place of the one that was
-/// learned of the longest ago.
-const CAPACITY: usize = 4096;
+/// How many parts the destinations of a machine are in, by their [`Place`], so
+/// that each can have a lock of its own.
+pub const PARTS: usize = 64;
+/// The most destinations kept in a part. One more takes the place of the one
+/// that was learned of the longest ago.
+const CAPACITY: usize = 4096 / PARTS;
+
+/// A bit for each group of destinations of a part, set if something is known of
+/// one of them.
+pub type Marks = [u64; 8];
+
+/// Where a destination is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub part: usize,
+    /// The word in the [`Marks`] of the part that has its bit.
+    pub word: usize,
+    pub bit: u64,
+}
+
+impl Place {
+    /// The place of the destination with `hash`, which has a
+    /// [secret key](crate::hash::Secret).
+    #[inline]
+    pub fn of(hash: u64) -> Place {
+        Place {
+            part: hash as usize % PARTS,
+            word: (hash >> 6) as usize % Marks::default().len(),
+            bit: 1 << (hash >> 9 & 63),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exception {
@@ -24,6 +53,7 @@ pub struct Exception {
     pub until: Instant,
 }
 
+/// What is known of the destinations of one part.
 #[derive(Default)]
 pub struct Exceptions {
     known: BTreeMap<IpAddr, Exception>,
@@ -68,6 +98,16 @@ impl Exceptions {
             self.ends.remove(&(old.until, dst));
         }
         self.ends.insert((until, dst));
+        self.trim(now);
+    }
+
+    /// Whether some of them have ended, which [`Exceptions::trim`] forgets.
+    pub fn have_ended(&self, now: Instant) -> bool {
+        self.ends.first().is_some_and(|&(end, _)| end <= now)
+    }
+
+    /// Forgets what has ended, and the oldest that are too many.
+    pub fn trim(&mut self, now: Instant) {
         while let Some(&(end, first)) = self.ends.first() {
             if end > now && self.known.len() <= CAPACITY {
                 break;
@@ -75,6 +115,17 @@ impl Exceptions {
             self.ends.pop_first();
             self.known.remove(&first);
         }
+    }
+
+    /// The marks of all destinations that something is kept of, each of which
+    /// is at its `place`.
+    pub fn marks(&self, place: impl Fn(IpAddr) -> Place) -> Marks {
+        let mut marks = Marks::default();
+        for &dst in self.known.keys() {
+            let place = place(dst);
+            marks[place.word] |= place.bit;
+        }
+        marks
     }
 
     /// Forgets all, as when the routes change.
@@ -87,7 +138,8 @@ impl Exceptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::net::Ipv4Addr;
+    use crate::hash::{Ends, Secret};
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     #[test]
     fn what_is_learned_ends() {
@@ -100,6 +152,49 @@ mod tests {
         let known = exceptions.get(now, dst).unwrap();
         assert_eq!((known.mtu, known.gateway), (1400, gateway));
         assert_eq!(exceptions.get(now + LASTS, dst), None);
+    }
+
+    #[test]
+    fn each_destination_has_its_mark() {
+        let place = |dst| {
+            let dst = SocketAddr::new(dst, 0);
+            Place::of(Secret([1, 2]).hash(Ends::new(dst, dst, 0).words()))
+        };
+        let has = |marks: &Marks, dst| {
+            let place = place(dst);
+            marks[place.word] & place.bit != 0
+        };
+        let v4 = |n: u32| IpAddr::V4(Ipv4Addr::from(0xc000_0200 + n));
+        let v6 = |n: u32| IpAddr::V6(Ipv6Addr::from((0x2001_0db8 << 96) + (u128::from(n) << 64)));
+        let mut exceptions = Exceptions::new();
+        for n in 0..20 {
+            exceptions.learn(Instant(1), v4(n), |known| known.mtu = 1400);
+            exceptions.learn(Instant(1), v6(n), |known| known.mtu = 1400);
+        }
+        let marks = exceptions.marks(place);
+        assert!((0..20).all(|n| has(&marks, v4(n)) && has(&marks, v6(n))));
+        assert!(!exceptions.have_ended(Instant(1)));
+        assert!(exceptions.have_ended(Instant(1) + LASTS));
+        exceptions.trim(Instant(1) + LASTS);
+        assert_eq!(exceptions.marks(place), Marks::default());
+
+        // Neighbors are in different parts, and few share a mark.
+        for make in [&v4 as &dyn Fn(u32) -> IpAddr, &v6] {
+            let places = (0..4096).map(|n| place(make(n)));
+            let mut parts = [0; PARTS];
+            let mut marks = [Marks::default(); PARTS];
+            for place in places {
+                assert!(place.bit != 0);
+                parts[place.part] += 1;
+                marks[place.part][place.word] |= place.bit;
+            }
+            assert!(
+                parts.iter().all(|count| (32..128).contains(count)),
+                "{parts:?}"
+            );
+            let set: u32 = marks.iter().flatten().map(|word| word.count_ones()).sum();
+            assert!(set > 3500, "{set}");
+        }
     }
 
     #[test]
