@@ -443,6 +443,11 @@ fn defaults_follow_the_type() {
     let service = accepted("RestartSec=1\nRestartSteps=4\nRestartMaxDelaySec=16");
     let delays: Vec<u64> = (0..6).map(|n| service.delay(n) / SEC).collect();
     assert_eq!(delays, [1, 2, 4, 8, 16, 16]);
+    // No wait does not grow, and none is longer than the longest.
+    let service = accepted("RestartSec=0\nRestartSteps=4\nRestartMaxDelaySec=16");
+    assert_eq!([0, 2, 9].map(|n| service.delay(n)), [0; 3]);
+    let service = accepted("RestartSec=20\nRestartMaxDelaySec=16");
+    assert_eq!([0, 9].map(|n| service.delay(n) / SEC), [16; 2]);
 }
 
 #[test]
