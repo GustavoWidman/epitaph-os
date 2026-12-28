@@ -2,11 +2,11 @@
 //! blocking and non-blocking, a non-blocking connect completed through `poll` and
 //! `SO_ERROR`, the names both ends see, `accept4` flags and its `EAGAIN`,
 //! `EISCONN` for a second connect, a blocking write to a socket that is still
-//! connecting, and a connect that goes on with the handshake of another one or
-//! after a signal.
+//! connecting, a connect that goes on with the handshake of another one or
+//! after a signal, and one that goes elsewhere after a refusal.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ fn main() {
     connect_after_refusal(closed);
     connect_while_connecting();
     write_while_connecting();
+    connect_elsewhere_after_refusal();
     drop(unbound);
 }
 
@@ -235,6 +236,24 @@ fn stuck() -> (OwnedFd, SocketAddr, Vec<OwnedFd>, OwnedFd) {
         }
     };
     (listener, addr, fitting, connecting)
+}
+
+/// The address that a connection went from is not that of the socket: after a
+/// refusal the next connect may go another way.
+fn connect_elsewhere_after_refusal() {
+    let unbound = must(socket(AF_INET6, SOCK_STREAM), "socket");
+    let closed = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    must(bind(&unbound, closed), "bind");
+    let closed = must(local_addr(&unbound), "getsockname");
+    let (_listener, addr) = listener(0);
+    let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), addr.port()));
+    let client = must(socket(AF_INET6, SOCK_STREAM), "socket");
+    must_fail(connect(&client, closed), ECONNREFUSED, "a refused connect");
+    must(connect(&client, mapped), "a connect to an IPv4 address");
+    let from = must(local_addr(&client), "getsockname");
+    if from.ip() != mapped.ip() {
+        fail(format!("the connection goes from {from}"));
+    }
 }
 
 /// A write waits for the end of the handshake, or for a signal.
