@@ -492,16 +492,22 @@ fn messages(mut log: File) -> String {
 /// `what` runs.
 fn pause_during<T>(what: impl FnOnce() -> T) -> (T, Duration) {
     let is_over = AtomicBool::new(false);
+    // The pause may come before the watcher runs for the first time, or right
+    // before it sees that all is over.
+    let begin = Instant::now();
     thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
-            while !is_over.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(1));
+            let (mut last, mut longest) = (begin, Duration::ZERO);
+            loop {
+                let is_last = is_over.load(Ordering::Relaxed);
                 let now = Instant::now();
                 longest = longest.max(now - last);
                 last = now;
+                if is_last {
+                    return longest;
+                }
+                thread::sleep(Duration::from_millis(1));
             }
-            longest
         });
         let done = what();
         is_over.store(true, Ordering::Relaxed);
