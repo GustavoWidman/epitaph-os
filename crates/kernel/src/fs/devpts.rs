@@ -115,8 +115,8 @@ pub struct DevPts {
 }
 
 impl DevPts {
-    pub fn check_options(text: &[u8]) -> Result<()> {
-        Options::parse(text, &process::cred()).map(drop)
+    pub fn check_options(text: &[u8], cred: &Cred) -> Result<()> {
+        Options::parse(text, cred).map(drop)
     }
 
     /// A new instance, for `mount` with `options`.

@@ -3,7 +3,11 @@
 use alloc::vec;
 
 use handover::{
-    parts::{CallFilter, CallsOf, Credentials, Gone, Process, Space, Thread},
+    parts::{
+        Attribute, CallFilter, CallsOf, Credentials, Descriptors, File, Gone, Group, GroupFile,
+        GroupInode, Interests, KernelFilesystem, MemoryAttribute, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNode, Pipe, Process, Space, Thread, TimerFd, To,
+    },
     section::Section,
     Bytes, Record,
 };
@@ -17,6 +21,9 @@ use crate::{
     log,
     test::{check, TestResult},
 };
+
+/// The number of no error.
+const NO_ERROR: u32 = 4000;
 
 /// A part of a record, and a value for it that no kernel has.
 type Value = (&'static str, fn(&mut Record));
@@ -45,7 +52,98 @@ const VALUES: &[Value] = &[
             program: Bytes(vec![0; 8]),
         })
     }),
+    (Descriptors::NAME, |record| {
+        record.descriptors[0].descriptors[0].number = 1 << 31
+    }),
+    // Neither to read nor to write.
+    (File::NAME, |record| record.files[0].flags |= 3),
+    (File::NAME, |record| {
+        let mut nodes = record
+            .files
+            .iter_mut()
+            .filter_map(|file| match &mut file.to {
+                To::Line(line) => Some(&mut line.node),
+                _ => None,
+            });
+        nodes.next().expect("a terminal").errors[1] = NO_ERROR
+    }),
+    (Pipe::NAME, |record| record.pipes[0].size = 1 << 27),
+    (TimerFd::NAME, |record| record.timerfds[0].clock = 3),
+    (Interests::NAME, |record| {
+        record.interests[0].interests[0].descriptor = 1 << 31
+    }),
+    (MemoryFilesystem::NAME, |record| {
+        record.memory_filesystems[0].kind = text("tmpfs2")
+    }),
+    (MemoryInodes::NAME, |record| {
+        let inodes = record.memory_inodes.iter_mut();
+        let mut files =
+            inodes
+                .flat_map(|some| &mut some.inodes)
+                .filter_map(|inode| match &mut inode.node {
+                    MemoryNode::File(file) => Some(file),
+                    _ => None,
+                });
+        files.next().expect("a file").len = 1 << 63
+    }),
+    (MemoryAttributes::NAME, |record| {
+        record.memory_attributes.push(MemoryAttributes {
+            filesystem: 1,
+            attributes: vec![MemoryAttribute {
+                inode: 1,
+                name: text("name"),
+                value: text(""),
+            }],
+        })
+    }),
+    (KernelFilesystem::NAME, |record| {
+        record.kernel_filesystems[0].kind = text("procfs")
+    }),
+    (KernelFilesystem::NAME, |record| {
+        set_options(record, "proc", "hidepid=9")
+    }),
+    (KernelFilesystem::NAME, |record| {
+        set_options(record, "devpts", "ptmxmode=rw")
+    }),
+    (KernelFilesystem::NAME, |record| {
+        set_options(record, "cgroup2", "nsdelegate,slow")
+    }),
+    (KernelFilesystem::NAME, |record| {
+        set_options(record, "autofs", "fd=no")
+    }),
+    (Group::NAME, |record| {
+        let directory = &mut record.control_groups[0].directory;
+        directory.attributes.push(nameless())
+    }),
+    (GroupFile::NAME, |record| {
+        let own = record.control_groups[0].directory.own.clone();
+        record.group_files.push(GroupFile {
+            group: 1,
+            name: text("cgroup.procs"),
+            inode: GroupInode {
+                own,
+                attributes: vec![nameless()],
+            },
+        })
+    }),
 ];
+
+fn text(text: &str) -> Bytes {
+    Bytes(text.as_bytes().to_vec())
+}
+
+/// An attribute whose name has no namespace.
+fn nameless() -> Attribute {
+    Attribute {
+        name: text("name"),
+        value: text(""),
+    }
+}
+
+fn set_options(record: &mut Record, kind: &str, options: &str) {
+    let filesystem = &mut record.kernel_filesystems[0];
+    (filesystem.kind, filesystem.options) = (text(kind), text(options));
+}
 
 /// The next kernel has no way back when it finds one of these, so the last one has
 /// to find it.

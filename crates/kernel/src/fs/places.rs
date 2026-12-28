@@ -13,7 +13,7 @@ use alloc::{
 use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
-use cred::record;
+use cred::{record, Cred};
 use handover::{
     parts::{
         self, Devpts, KernelFilesystem, Kind, NamedFile, Place, Shows, CONTROL_GROUPS, INITIAL,
@@ -824,6 +824,29 @@ impl Files for Arrived {
     }
 }
 
+const NO_KIND: Why = Why::Value("no such kind of filesystem");
+const NO_OPTIONS: Why = Why::Value("options that are not known");
+
+/// Whether this kernel has filesystems like `left` and knows its options.
+pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
+    let options = &left.options.0[..];
+    let known = match str::from_utf8(&left.kind.0).unwrap_or_default() {
+        NOTHING | "sysfs" | "fusectl" | "nsfs" | mqueue::NAME => Ok(()),
+        // Its layers have a part of their own.
+        kind if kind.as_bytes() == OVERLAY => Ok(()),
+        "autofs" => ::autofs::options::Shown::parse(options).map(drop),
+        kind @ ("proc"
+        | "devpts"
+        | cgroup::files::NAME
+        | "configfs"
+        | "debugfs"
+        | "tracefs"
+        | "efivarfs") => super::check_option(kind.as_bytes(), options, &Cred::root()),
+        _ => return Err(NO_KIND),
+    };
+    known.map_err(|_| NO_OPTIONS)
+}
+
 /// The filesystem `part` of `record` as the last kernel had it. Its terminals and
 /// message queues are there with it, as something may be mounted on one, and join
 /// those that have `arrived`.
@@ -888,9 +911,9 @@ fn make(
             push(&mut arrived.directories, (*number, namespace)).map_err(|_| Why::NoMemory)?;
             Ok(made as _)
         }
-        _ => return Err(Why::Value("no such kind of filesystem")),
+        _ => return Err(NO_KIND),
     };
-    let made = made.map_err(|_| Why::Value("options that are not known"))?;
+    let made = made.map_err(|_| NO_OPTIONS)?;
     match made.dev() == dev {
         true => Ok(made),
         false => {

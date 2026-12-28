@@ -96,6 +96,27 @@ impl State {
     }
 }
 
+const NO_CLOCK: Why = Why::Value("no such clock");
+
+/// What `clock_id` goes by.
+fn clock_of(clock_id: i32) -> Option<Clock> {
+    match clock_id {
+        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Some(Clock::Realtime),
+        CLOCK_MONOTONIC => Some(Clock::Monotonic),
+        CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Some(Clock::Boottime),
+        _ => None,
+    }
+}
+
+/// How often the timer `left` runs out.
+fn interval_of(left: &parts::TimerFd) -> Result<Duration, Why> {
+    let [secs, nanos] = left.interval;
+    let nanos = u32::try_from(nanos).ok();
+    let nanos = nanos.filter(|&nanos| nanos < 1_000_000_000);
+    let nanos = nanos.ok_or(Why::Value("a period with no such nanoseconds"))?;
+    Ok(Duration::new(secs, nanos))
+}
+
 impl TimerFd {
     /// One that is off, on the clock `CLOCK_*`. `None` if there are none on
     /// that.
@@ -104,12 +125,7 @@ impl TimerFd {
     }
 
     fn with(clock_id: i32, state: State) -> Option<Arc<TimerFd>> {
-        let clock = match clock_id {
-            CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Clock::Realtime,
-            CLOCK_MONOTONIC => Clock::Monotonic,
-            CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Clock::Boottime,
-            _ => return None,
-        };
+        let clock = clock_of(clock_id)?;
         Some(Arc::new_cyclic(|me| TimerFd {
             me: me.clone(),
             clock,
@@ -155,6 +171,12 @@ impl TimerFd {
         }
     }
 
+    /// Whether there is a timer like `left`. This takes no memory.
+    pub fn check(left: &parts::TimerFd) -> Result<(), Why> {
+        interval_of(left)?;
+        clock_of(left.clock).map(drop).ok_or(NO_CLOCK)
+    }
+
     /// The timer `left`, which does not run before [`TimerFd::go_on`].
     pub fn arrived(left: &parts::TimerFd) -> Result<Arc<TimerFd>, Why> {
         let parts::TimerFd {
@@ -163,26 +185,23 @@ impl TimerFd {
             ref countdown,
             is_walled,
             expirations,
-            interval: [secs, nanos],
+            // It is read below.
+            interval: _,
             flags,
             cancels,
             is_canceled,
         } = *left;
-        let nanos = u32::try_from(nanos)
-            .ok()
-            .filter(|&nanos| nanos < 1_000_000_000);
-        let nanos = nanos.ok_or(Why::Value("a period with no such nanoseconds"))?;
         let state = State {
             timer: countdown::arrived(countdown),
             walled: is_walled,
             armed: None,
             expirations,
-            interval: Duration::new(secs, nanos),
+            interval: interval_of(left)?,
             flags,
             cancels,
             canceled: is_canceled,
         };
-        let timer = Self::with(clock, state).ok_or(Why::Value("no such clock"))?;
+        let timer = Self::with(clock, state).ok_or(NO_CLOCK)?;
         if is_walled {
             wall::watch(&timer);
         }

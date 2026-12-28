@@ -13,7 +13,7 @@ use handover::{
     section::Section,
     Error, Record, Why,
 };
-use vfs::{Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
+use vfs::{AccessMode, Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 
 use super::{confine::Domains, of, views::Views, wrong, Made, Numbered};
 use crate::{
@@ -321,7 +321,7 @@ impl Needs<'_> {
                     let head = file.poll_head();
                     head.ok_or(wrong("a file that nobody can wait for"))?
                 };
-                epoll.go_on_with(left, &file, head).map_err(wrong)?;
+                epoll.go_on_with(left, &file, head)?;
                 reschedule_if_needed();
             }
         }
@@ -341,34 +341,10 @@ impl Needs<'_> {
     fn tell_of_losses(&self, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
         let nodes = || {
             let all = files.0.iter().zip(&self.record.files);
-            all.filter_map(|((_, file), left)| match &left.to {
-                To::Node(node) => Some((file, node)),
-                To::Written(written) => Some((file, &written.node)),
-                To::Pipe(_)
-                | To::EventFd(_)
-                | To::TimerFd(_)
-                | To::Signals(_)
-                | To::Epoll(_)
-                | To::PidFd(_)
-                | To::TcpSocket(_)
-                | To::UdpSocket(_)
-                | To::RawSocket(_)
-                | To::PacketSocket(_)
-                | To::NetlinkSocket(_)
-                | To::Unix(_)
-                | To::Watcher(_)
-                | To::BpfProgram(_)
-                | To::BpfMap(_)
-                | To::Namespace(_) => None,
-                To::Line(line) => Some((file, &line.node)),
-                To::Master(master) => Some((file, &master.node)),
-                To::Queue(own) => Some((file, &own.node)),
-                To::Fifo(fifo) => Some((file, &fifo.node)),
-                To::Tun(opening) => Some((file, &opening.node)),
-            })
+            all.filter_map(|((_, file), left)| Some((file, node_of(&left.to)?)))
         };
         for (file, node) in nodes() {
-            file.lose(node).map_err(|_| wrong("no such error"))?;
+            file.lose(node).map_err(|_| wrong(NO_ERROR))?;
         }
         nodes().for_each(|(file, node)| file.hear(node));
         Ok(())
@@ -596,6 +572,7 @@ fn opened(file: Result<OpenFile, Errno>) -> Made<Arc<OpenFile>> {
 }
 
 const NOT_OPEN: &str = "one that does not open";
+const NO_ERROR: &str = "no such error";
 
 fn without_place(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Made<Arc<OpenFile>> {
     OpenFile::anonymous(ops, flags).map_err(|_| wrong(NOT_OPEN))
@@ -607,6 +584,58 @@ fn watcher(files: &Numbered<Arc<OpenFile>>, file: u32) -> Made<Arc<Inotify>> {
     watcher.ok_or(wrong("a file that watches nothing"))
 }
 
+fn fd(number: u32) -> Made<i32> {
+    i32::try_from(number).map_err(|_| wrong("no such descriptor"))
+}
+
+/// Whether a table can have these descriptors. This takes no memory.
+pub fn check_table(left: &parts::Descriptors) -> Made<()> {
+    let mut all = left.descriptors.iter();
+    all.try_for_each(|descriptor| fd(descriptor.number).map(drop))
+}
+
+/// Whether the file `left` opens, as far as it is up to its flags and to what it
+/// has yet to tell of. This takes no memory.
+pub fn check_file(left: &parts::File) -> Made<()> {
+    let flags = flags_of(left);
+    if !flags.contains(OpenFlags::O_PATH) {
+        AccessMode::from_flags(flags).map_err(|_| wrong(NOT_OPEN))?;
+    }
+    match node_of(&left.to) {
+        Some(node) => OpenFile::check_losses(node).map_err(|_| wrong(NO_ERROR)),
+        None => Ok(()),
+    }
+}
+
+/// What the record says of the place of a file, if it has one.
+fn node_of(to: &To) -> Option<&Node> {
+    match to {
+        To::Node(node) => Some(node),
+        To::Written(written) => Some(&written.node),
+        To::Line(line) => Some(&line.node),
+        To::Master(master) => Some(&master.node),
+        To::Queue(own) => Some(&own.node),
+        To::Fifo(fifo) => Some(&fifo.node),
+        To::Tun(opening) => Some(&opening.node),
+        To::Pipe(_)
+        | To::EventFd(_)
+        | To::TimerFd(_)
+        | To::Signals(_)
+        | To::Epoll(_)
+        | To::PidFd(_)
+        | To::TcpSocket(_)
+        | To::UdpSocket(_)
+        | To::RawSocket(_)
+        | To::PacketSocket(_)
+        | To::NetlinkSocket(_)
+        | To::Unix(_)
+        | To::Watcher(_)
+        | To::BpfProgram(_)
+        | To::BpfMap(_)
+        | To::Namespace(_) => None,
+    }
+}
+
 /// Puts those of `files` into `table` that `left` names.
 fn fill(table: &FdTable, left: &parts::Descriptors, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
     for descriptor in &left.descriptors {
@@ -616,9 +645,8 @@ fn fill(table: &FdTable, left: &parts::Descriptors, files: &Numbered<Arc<OpenFil
             is_closed_by_exec,
             file,
         } = *descriptor;
-        let number = i32::try_from(number).map_err(|_| wrong("no such descriptor"))?;
         table
-            .insert_at(number, files.get(file)?, is_closed_by_exec)
+            .insert_at(fd(number)?, files.get(file)?, is_closed_by_exec)
             .map_err(|_| wrong("no place for a descriptor"))?;
     }
     Ok(())

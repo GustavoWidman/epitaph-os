@@ -14,7 +14,7 @@ use handover::{
 use vfs::{Dev, FdTable, OpenFile, Vfs, Whence};
 
 use super::{
-    copy_of, leaves_alone, page,
+    check_found, copy_of, leaves_alone, page,
     process::{arrive_all, first, leaves, left, owners, Damage},
     room, Program,
 };
@@ -402,6 +402,7 @@ pub fn takes_no_file_that_it_cannot_open() -> TestResult {
     lone.end();
     let holding = holding.map_err(|_| "the process cannot be kept")?;
     let record = holding.record();
+    check_found(record, &wrong)?;
     let before = owners(record);
     let (mut arrived, mut next) = arrive_all(record).map_err(|_| "it cannot be made")?;
     let published = arrived.publish(record, &mut next.files);

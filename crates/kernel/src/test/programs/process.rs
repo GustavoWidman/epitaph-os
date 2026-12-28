@@ -26,8 +26,8 @@ use handover::{
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
-    by_use, confined, copy_of, datagrams, each_request_fails, ipc, leaves_alone, machine, name_at,
-    of_programs, packets, page, pages_in, room, sockets, Before, Next, Program,
+    by_use, check_found, confined, copy_of, datagrams, each_request_fails, ipc, leaves_alone,
+    machine, name_at, of_programs, packets, page, pages_in, room, sockets, Before, Next, Program,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
@@ -1622,9 +1622,10 @@ pub(super) fn leaves(lone: &Lone, record: &Record, vfs: &Vfs) -> TestResult {
 /// What is wrong with a record, and how it gets there.
 pub(super) type Damage = (&'static str, fn(&mut Record));
 
-/// Each of these is refused, and nothing of it stays.
+/// Each of these is refused, by the kernel that leaves it as well, and nothing of
+/// it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 24] = [
+    let wrong: [Damage; 22] = [
         ("an end by no signal", |record| {
             record.processes[0].life = Life::Ended(0x7e)
         }),
@@ -1711,6 +1712,9 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
                 }),
             });
         }),
+    ];
+    // Whoever leaves these has taken them from what it runs with.
+    let its_own: [Damage; 2] = [
         ("a line that is not there", |record| {
             record.terminals[0].device ^= 1 << 8
         }),
@@ -1723,7 +1727,9 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
     // A socket whose file nobody opens is closed by nobody.
     let holding = left_with(&program, files_but_sockets(&program)?)?;
     let before = owners(holding.record());
-    let result = wrong.iter().try_for_each(|(what, change)| {
+    check_found(holding.record(), &wrong)?;
+    let mut wrong = wrong.iter().chain(&its_own);
+    let result = wrong.try_for_each(|(what, change)| {
         let mut record = copy_of(holding.record());
         change(&mut record);
         let is_refused = arrive_all(&record).is_err();

@@ -775,7 +775,7 @@ impl Setup {
                     option.push(b'=');
                     option.extend_from_slice(value);
                 }
-                fs::check_option(kind, &option)?;
+                fs::check_option(kind, &option, &process::cred())?;
                 if taken.options.len() + 1 + option.len() > PAGE_SIZE {
                     return Err(Errno::EINVAL);
                 }

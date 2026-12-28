@@ -74,8 +74,8 @@ impl Options {
     }
 }
 
-pub fn check_options(text: &[u8]) -> Result<()> {
-    DEFAULT.with(text, &process::cred()).map(drop)
+pub fn check_options(text: &[u8], cred: &Cred) -> Result<()> {
+    DEFAULT.with(text, cred).map(drop)
 }
 
 pub struct View {

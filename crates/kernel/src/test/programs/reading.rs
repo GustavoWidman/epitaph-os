@@ -8,7 +8,7 @@ use handover::Record;
 use vfs::{Dev, FdTable, Vfs, Whence};
 
 use super::{
-    copy_of, page,
+    check_found, copy_of, page,
     process::{arrive_all, first, leaves, left, Damage},
     room, Next, Program,
 };
@@ -147,6 +147,8 @@ fn takes_no_other(record: &Record) -> TestResult {
             record.log_readers[0].file = other.expect("one is a place alone");
         }),
     ];
+    // Which files read the log is for whoever opens them to see.
+    check_found(record, &wrong[..1])?;
     let (mut arrived, mut next) = arrive_all(record).map_err(|_| "it cannot be made")?;
     let published = arrived.publish(record, &mut next.files);
     let result = wrong.iter().try_for_each(|(what, change)| {

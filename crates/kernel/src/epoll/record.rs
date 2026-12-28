@@ -8,7 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Bound;
 
 use abi::{EpollEvent, Errno};
-use handover::{parts, sort_by_key};
+use handover::{parts, sort_by_key, Why};
 use vfs::{OpenFile, PollEvents, PollHead};
 
 use super::{Epoll, Gate, Interest, Key, Look, State};
@@ -129,9 +129,10 @@ impl Epoll {
         left: &parts::Interest,
         file: &Arc<OpenFile>,
         head: Arc<dyn PollHead>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Why> {
         let parts::Interest {
-            descriptor,
+            // It is read below.
+            descriptor: _,
             file: _,
             events,
             data,
@@ -139,7 +140,7 @@ impl Epoll {
             signals_of: _,
         } = *left;
         let key = Key {
-            fd: i32::try_from(descriptor).map_err(|_| "no such descriptor")?,
+            fd: descriptor(left)?,
             file: Arc::as_ptr(file) as usize,
         };
         let _ = self.gate.user.add(u64::MAX);
@@ -151,6 +152,11 @@ impl Epoll {
         }
         Ok(())
     }
+}
+
+/// The descriptor that a program gave with `left`.
+pub fn descriptor(left: &parts::Interest) -> Result<i32, Why> {
+    i32::try_from(left.descriptor).map_err(|_| Why::Value("no such descriptor"))
 }
 
 /// `all` with the number of each one's file, in the order that they have in a

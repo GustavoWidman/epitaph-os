@@ -501,6 +501,16 @@ fn recorded_xattrs(xattrs: &IrqSpinLock<Xattrs>) -> core::result::Result<Vec<Att
     }
 }
 
+/// Whether `left` is what a directory or a file of a group can have. This takes
+/// no memory.
+pub fn check(left: &GroupInode) -> core::result::Result<(), Why> {
+    let all = left.attributes.iter();
+    let all = all.map(|Attribute { name, value }| (&name.0[..], &value.0[..]));
+    Xattrs::check(all).map_err(|_| NO_ATTRIBUTE)
+}
+
+const NO_ATTRIBUTE: Why = Why::Value("an attribute that no file has");
+
 fn go_on_as(
     own: &Attributes,
     xattrs: &IrqSpinLock<Xattrs>,
@@ -515,7 +525,7 @@ fn go_on_as(
     let mut new = Xattrs::new();
     for Attribute { name, value } in attributes {
         let set = new.set(&name.0, &value.0, 0);
-        set.map_err(|_| Why::Value("an attribute that no file has"))?;
+        set.map_err(|_| NO_ATTRIBUTE)?;
     }
     *xattrs.lock() = new;
     Ok(())
