@@ -9,6 +9,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
+use cases::raw::ENOMEM;
 use cases::{fail, sys};
 
 const PAGE: usize = 4096;
@@ -89,6 +90,12 @@ fn main() {
     // SAFETY: `shared` is a whole mapping of two pages.
     if unsafe { msync(shared.as_mut_ptr().cast(), 2 * PAGE, MS_SYNC) } != 0 {
         fail(format!("msync failed: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: as above. The kernel only looks at the range.
+    let synced = unsafe { msync(shared.as_mut_ptr().cast(), usize::MAX, MS_SYNC) };
+    let error = io::Error::last_os_error().raw_os_error();
+    if (synced, error) != (-1, Some(ENOMEM)) {
+        fail(format!("msync of a length that wraps: {synced}, {error:?}"));
     }
 
     private[PAGE..PAGE + 7].copy_from_slice(b"private");
