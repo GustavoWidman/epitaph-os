@@ -135,11 +135,6 @@ impl Net {
         self.0.is_none()
     }
 
-    /// Whether the next kernel has what is in it.
-    pub fn goes_on(&self) -> bool {
-        self.is_initial()
-    }
-
     /// The calling thread's.
     pub fn current() -> NetNs {
         current().thread().namespaces().net.clone()

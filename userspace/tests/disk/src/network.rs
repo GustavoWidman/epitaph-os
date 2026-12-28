@@ -656,9 +656,6 @@ fn refuse() {
     let listing = netlink_sockets::with_a_part();
     expect(next::reboot(), Err(EBUSY), "a part of a list");
     drop(listing);
-    let tunnel = with_proc(tunnels::of_another_namespace);
-    expect(next::reboot(), Err(EBUSY), "a tunnel of another namespace");
-    drop(tunnel);
     let _begun = datagrams::with_a_part();
     expect(next::reboot(), Err(EBUSY), "a part of a datagram");
 }

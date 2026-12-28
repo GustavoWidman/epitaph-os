@@ -44,6 +44,8 @@ const RUNS: &str = "/run/runs";
 const WORK: &str = "/run/work";
 /// Has the port of the test once it takes connections.
 const PORT: &str = "/run/port";
+/// There once the job that ends by itself has its tracer.
+const AT_WORK: &str = "/run/at-work";
 const NEXT: &str = "epitaph-next-kernel";
 /// What the last change said.
 const TOLD: &str = "/run/epitaph/next-kernel.log";
@@ -119,21 +121,21 @@ const OWN: [(&str, &str); 15] = [
         "[Unit]\nConditionKernelCommandLine=kexec.number=%i\n\
          [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=true\n",
     ),
-    // The manager has its network for as long as it runs.
+    // The manager keeps its network for as long as it runs.
     (
         "apart.service",
         "[Service]\nPrivateNetwork=yes\nExecStart=/libexec/units_stay stay\n",
     ),
-    // The manager keeps a socket for it, also after a stop.
+    // The manager keeps a socket in its network for it too.
     (
         "keeps.service",
         "[Service]\nType=notify\nPrivateNetwork=yes\nFileDescriptorStoreMax=1\n\
-         FileDescriptorStorePreserve=yes\nExecStart=/libexec/units_stay store\n",
+         ExecStart=/libexec/units_stay store\n",
     ),
-    // The manager has its network, and it ends by itself.
+    // It has a tracer, and ends by itself.
     (
         "short.service",
-        "[Service]\nType=oneshot\nPrivateNetwork=yes\nExecStart=sleep 3\n",
+        "[Service]\nType=oneshot\nExecStart=/libexec/units_stay job short\n",
     ),
     // It stops if the machine restarts in order, and says so on the console.
     (
@@ -144,17 +146,24 @@ const OWN: [(&str, &str); 15] = [
     ),
 ];
 /// Those that go on under each kernel.
-const STAY: [&str; 3] = ["stays.service", "beats.service", "order.service"];
+const STAY: [&str; 5] = [
+    "stays.service",
+    "beats.service",
+    "order.service",
+    "apart.service",
+    "keeps.service",
+];
 /// Those that are active the whole time, but for what a start of the next
 /// kernel stops meanwhile.
-const ACTIVE: [&str; 7] = [
+const ACTIVE: [&str; 8] = [
     STAY[0],
     STAY[1],
     STAY[2],
+    STAY[3],
+    STAY[4],
     "traced.service",
     "along.service",
     "with.target",
-    "apart.service",
 ];
 
 fn main() -> ! {
@@ -183,7 +192,12 @@ fn main() -> ! {
         Some("trace") => trace(words.next().is_some()),
         Some("job") => {
             trace_a_child();
-            stay()
+            if words.next().is_none() {
+                stay();
+            }
+            must(fs::write(AT_WORK, ""), AT_WORK);
+            sleep(Duration::from_secs(3));
+            std::process::exit(0)
         }
         Some("test") => test(),
         Some(word) => fail(format!("no such word: {word}")),
@@ -313,16 +327,19 @@ fn test() -> ! {
     must(fs::write(WORK, ""), WORK);
     install(&next, 1);
     systemctl(&["start", "with.target"]);
-    systemctl(&[&["start"], &STAY[..], &["along.service", "apart.service"]].concat());
+    systemctl(&[&["start"], &STAY[..], &["along.service"]].concat());
     let first = Seen::now();
     first.is_whole();
+    let has_stored = first.0["keeps.service"].contains("NFileDescriptorStore=1\n");
+    expect(has_stored, true, "whether the manager keeps a socket");
     let (looked, why, can_start) = look();
     for line in [
         "Stops and starts again: traced.service",
-        "Stops and starts again: apart.service",
         "Does so along with them: along.service",
         "Does so along with them: with.target",
         "Goes on: stays.service",
+        "Goes on: apart.service",
+        "Goes on: keeps.service",
         "Goes on: test.service",
     ] {
         let has = looked.lines().any(|own| own == line);
@@ -367,7 +384,9 @@ fn test() -> ! {
                 if number == KERNELS {
                     is_out_of_tries(&shell);
                 }
+                let _ = fs::remove_file(AT_WORK);
                 systemctl(&["start", "--no-block", "short.service"]);
+                until("a job is at work", || Path::new(AT_WORK).exists());
                 let told = starts(&shell);
                 let most = Duration::from_micros(pause.load(Ordering::Relaxed));
                 is_pause(&told, most);
@@ -564,7 +583,8 @@ impl Seen {
 }
 
 fn seen(name: &str) -> String {
-    let properties = "ActiveState,MainPID,InvocationID,ActiveEnterTimestampMonotonic";
+    let properties = "ActiveState,MainPID,InvocationID,ActiveEnterTimestampMonotonic,\
+                      NFileDescriptorStore";
     systemctl(&["show", "--property", properties, name])
 }
 
@@ -593,7 +613,6 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     must(symlink("/system-of-the-units", SYSTEM), SYSTEM);
     let kernel = format!("{BOOT}/kernel");
     must(fs::rename(&kernel, "/kernel"), "taking the kernel away");
-    systemctl(&["start", "keeps.service"]);
     systemctl(&["start", "--no-block", "job.service"]);
     let own = must(std::env::current_exe(), "the path of this program");
     let mut joined = Command::new(own);
@@ -605,7 +624,6 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
         "next.conf starts /system-of-the-entry, and the units that run are of /system-of-the-units",
         "Cannot open /boot/kernel",
         "it is traced",
-        "keeps.service: the manager keeps descriptors for it in a network of its own",
     ];
     // The tracers are there only after a while, that of the session and that of
     // the job, which is a copy of the manager before.
@@ -638,21 +656,6 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     let group = -(joined.id() as i64);
     must(call(Sys::kill, [group as u64, SIGKILL]), "kill");
     must(joined.wait(), "wait");
-    systemctl(&["stop", "keeps.service"]);
-    let looked = look().1;
-    let is_told = looked.contains("keeps.service: the manager keeps descriptors");
-    expect(
-        is_told,
-        true,
-        &format!("whether its socket is in the way after a stop: {looked}"),
-    );
-    let file = Path::new(DIRECTORY).join("keeps.service");
-    let kept = must(fs::read_to_string(&file), "a unit");
-    let not_kept = kept.replace("Preserve=yes", "Preserve=no");
-    must(fs::write(&file, not_kept), "a unit");
-    systemctl(&["daemon-reload"]);
-    systemctl(&["start", "keeps.service"]);
-    systemctl(&["stop", "keeps.service"]);
     must(fs::remove_file(SYSTEM), SYSTEM);
     must(fs::rename("/kernel", &kernel), "bringing it back");
 

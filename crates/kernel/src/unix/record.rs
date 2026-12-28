@@ -137,11 +137,6 @@ pub fn senders<'a>(sockets: impl Iterator<Item = &'a Arc<Socket>>) -> Result<Vec
 }
 
 impl Socket {
-    /// Why the next kernel cannot have the socket, if it cannot.
-    pub fn why_not(&self) -> Option<&'static str> {
-        (!self.net.goes_on()).then_some("a socket of another network namespace")
-    }
-
     pub fn domain(&self) -> Option<&Domain> {
         self.domain.as_ref()
     }
