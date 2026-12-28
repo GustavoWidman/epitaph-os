@@ -1475,7 +1475,10 @@ impl Connection {
         out: &mut impl Output,
     ) -> Option<Events> {
         let ack = segment.ack();
-        if ack > self.snd_max {
+        // What a segment that is on its way still may acknowledge, RFC 5961
+        // section 5.
+        let window = u64::from(self.max_snd_wnd).min(self.stats.bytes_acked);
+        if ack > self.snd_max || ack < self.snd_una - window as usize {
             self.object(now, segment);
             return None;
         }
@@ -2779,6 +2782,31 @@ mod tests {
         shut.header.window = 0;
         tx.input(Instant(0), &shut, &mut Vec::new());
         assert_eq!(tx.snd_wnd, 0);
+    }
+
+    #[test]
+    fn data_with_an_acknowledgment_from_long_ago_is_not_taken() {
+        let (mut tx, mut rx) = connected(Config::default());
+        // `rx` sent more than a window before, which `tx` acknowledged.
+        rx.max_snd_wnd = 65_535;
+        let sent = stream(&mut tx, 3);
+        rx.stats.bytes_acked = 1 << 20;
+        let (mut late, mut old) = (sent[0].clone(), sent[1].clone());
+        late.header.ack = (sent[0].ack() - 65_535).0;
+        old.header.ack = (sent[1].ack() - 65_536).0;
+        rx.input(Instant(0), &late, &mut Vec::new());
+        assert_eq!(rx.readable(), tx.mss());
+        let mut answers = Vec::new();
+        rx.input(Instant(0), &old, &mut answers);
+        assert_eq!(rx.readable(), tx.mss());
+        assert_eq!(segment(answers.pop().unwrap()).ack(), sent[1].seq());
+        // Nothing before the first byte was ever sent.
+        rx.stats.bytes_acked = 0;
+        old.header.ack = (sent[1].ack() - 1).0;
+        rx.input(Instant(0), &old, &mut answers);
+        assert_eq!(rx.readable(), tx.mss());
+        rx.input(Instant(0), &sent[1], &mut answers);
+        assert_eq!(rx.readable(), 2 * tx.mss());
     }
 
     #[test]
