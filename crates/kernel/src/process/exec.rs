@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// How many `#!` interpreters one `execve` follows, as Linux allows.
-const MAX_INTERPRETERS: usize = 4;
+const MAX_INTERPRETERS: usize = 5;
 
 /// Replaces the calling process's image with the program `named`, and
 /// points `frame` at its entry. Resolves `#!` scripts. A set-user-ID or

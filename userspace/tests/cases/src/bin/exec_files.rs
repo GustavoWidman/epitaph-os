@@ -1,11 +1,12 @@
-//! What `execve` makes of the files it reads: an interpreter of a program
-//! that is none, and a segment that has no bytes in the file.
+//! What `execve` makes of the files it reads: how far it follows `#!` lines,
+//! an interpreter of a program that is none, and a segment that has no bytes in
+//! the file.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys, EIO, ELIBBAD};
+use cases::raw::{at, call, text, Sys, EIO, ELIBBAD, ELOOP};
 use cases::{fail, sys};
 
 const DIR: &str = "/tmp/exec-files";
@@ -147,10 +148,20 @@ fn interpreters() {
     );
 }
 
+fn scripts() {
+    let mut interpreter = format!("{DIR}/program");
+    for depth in 1..=6 {
+        interpreter = write(&depth.to_string(), format!("#!{interpreter}\n"));
+        let wanted = if depth < 6 { Ok(0) } else { Err(ELOOP) };
+        expect(run(&interpreter), wanted, &format!("{depth} scripts"));
+    }
+}
+
 fn main() {
     let _ = fs::remove_dir_all(DIR);
     must(fs::create_dir(DIR), "mkdir");
     segments();
     interpreters();
+    scripts();
     let _ = fs::remove_dir_all(DIR);
 }
