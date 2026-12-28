@@ -18,15 +18,32 @@ use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::Files;
 use unit::specifier::Host;
 use unit::system_conf::{self, SystemConf};
+use unit::value::SEC;
 use unit::virtualization::Signs;
 use unit::words::{self, Environment};
-use unit::zone::Zones;
+use unit::zone::{self, Zones};
 
 use super::directories::make_directories;
 use super::paths::is_mount_point;
 use crate::sys;
 
 pub const LOCAL_ZONE: &str = "/etc/localtime";
+
+/// Has the clock show UTC, which the kernel read from a hardware clock that
+/// may show local time. The first time zone that the kernel hears of moves the
+/// clock, so a clock that is right gets that of UTC before anybody else sets
+/// one.
+pub fn settle_clock() -> io::Result<()> {
+    let adjtime = fs::read_to_string("/etc/adjtime").unwrap_or_default();
+    if !zone::is_hardware_clock_local(&adjtime) {
+        // A container may not do that, and need not.
+        let _ = sys::set_kernel_zone(0);
+        return Ok(());
+    }
+    let zones = Zones::new(zone_file);
+    let now = (sys::clock().realtime / SEC) as i64;
+    sys::set_kernel_zone(zones.local().minutes_west(now))
+}
 
 /// Linux takes the datagram queue length at socket creation. The byte
 /// buffer alone does not let a burst of small notifications or journal

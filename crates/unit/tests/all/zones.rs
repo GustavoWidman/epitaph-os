@@ -11,7 +11,7 @@ use unit::load::Loader;
 use unit::manager::{Event, Manager};
 use unit::specifier::Host;
 use unit::value::SEC;
-use unit::zone::{days, Reading, Zone, Zones};
+use unit::zone::{days, is_hardware_clock_local, Reading, Zone, Zones};
 
 const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
 
@@ -372,6 +372,27 @@ fn only_known_zones_end_a_calendar() {
     ] {
         assert_eq!(Calendar::parse(text, &zones).is_some(), is_known, "{text}");
     }
+}
+
+#[test]
+fn a_hardware_clock_in_local_time_is_minutes_west_of_utc() {
+    for (adjtime, is_local) in [
+        ("0.0 0 0\n0\nLOCAL\n", true),
+        ("0.0 0 0\n0\nLOCAL", true),
+        ("0.0 0 0\n0\nUTC\n", false),
+        ("0.0 0 0\n0\n", false),
+        ("LOCAL\n", false),
+        ("", false),
+    ] {
+        assert_eq!(is_hardware_clock_local(adjtime), is_local, "{adjtime:?}");
+    }
+    let berlin = Zone::from_rule(BERLIN).unwrap();
+    // January and July of 2026.
+    assert_eq!(berlin.minutes_west(1_767_225_600), -60);
+    assert_eq!(berlin.minutes_west(1_782_864_000), -120);
+    let half = Zone::from_rule("NST3:30").unwrap();
+    assert_eq!(half.minutes_west(0), 210);
+    assert_eq!(Zone::utc().minutes_west(0), 0);
 }
 
 #[test]

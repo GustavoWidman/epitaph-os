@@ -161,6 +161,11 @@ impl Zone {
         }
     }
 
+    /// How far the clocks are behind UTC, as the kernel takes a time zone.
+    pub fn minutes_west(&self, instant: i64) -> i32 {
+        -(self.at(instant).offset / 60) as i32
+    }
+
     pub fn reading(&self, instant: i64) -> Reading {
         Reading::new(instant + self.at(instant).offset)
     }
@@ -573,6 +578,12 @@ impl Zones {
             .then_some(())?;
         Zone::parse(&(self.read)(Some(name))?)
     }
+}
+
+/// Whether the hardware clock shows local time, by the text of `/etc/adjtime`.
+/// It shows UTC if nobody says so there.
+pub fn is_hardware_clock_local(adjtime: &str) -> bool {
+    adjtime.lines().nth(2) == Some("LOCAL")
 }
 
 /// The date of a day counted from the epoch.

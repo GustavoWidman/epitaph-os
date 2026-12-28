@@ -11,6 +11,7 @@
 //!   execution domain, `clock` sets the clock to what it is, `module` loads
 //!   none, `log` reads the kernel's log, `hostname` sets the host's name to
 //!   `probe`, and `setuid:<path>` gives a file that bit.
+//! - `zone:<minutes>` tells the kernel a time zone that far west of UTC.
 //! - `pressure` programs the CPU trigger and waits for contention.
 //!   `io-pressure` and `memory-pressure` try programming the other two.
 //! - `bind:tcp:<address>` and `bind:udp:<address>` bind a socket.
@@ -68,6 +69,7 @@ extern "C" {
 mod numbers {
     pub const CLONE: i64 = 56;
     pub const INIT_MODULE: i64 = 175;
+    pub const SETTIMEOFDAY: i64 = 164;
     pub const SCHED_SETSCHEDULER: i64 = 144;
     pub const SCHED_GETSCHEDULER: i64 = 145;
     pub const SCHED_GETPARAM: i64 = 143;
@@ -76,6 +78,7 @@ mod numbers {
 mod numbers {
     pub const CLONE: i64 = 220;
     pub const INIT_MODULE: i64 = 105;
+    pub const SETTIMEOFDAY: i64 = 170;
     pub const SCHED_SETSCHEDULER: i64 = 119;
     pub const SCHED_GETSCHEDULER: i64 = 120;
     pub const SCHED_GETPARAM: i64 = 121;
@@ -201,6 +204,7 @@ fn attempt(what: &str) -> io::Result<i64> {
     let (what, value) = what.split_once(':').unwrap_or((what, ""));
     let decimal = value.parse::<c_int>().unwrap_or(-1);
     let bits = u64::from_str_radix(value, 16).unwrap_or(0);
+    let zone = [decimal, 0];
     // SAFETY: the pointers are to what outlives each call.
     unsafe {
         check(match what {
@@ -224,6 +228,7 @@ fn attempt(what: &str) -> io::Result<i64> {
                 clock_gettime(0, &mut now);
                 clock_settime(0, &now).into()
             }
+            "zone" => syscall(numbers::SETTIMEOFDAY, 0u64, &raw const zone),
             "module" => syscall(numbers::INIT_MODULE, 0u64, 0u64, 0u64),
             "log" => {
                 let mut text = [0; 256];
