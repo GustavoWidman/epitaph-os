@@ -23,3 +23,7 @@ StateDirectory=dynamic' 'cat /var/lib/dynamic/file; writes /var/lib/dynamic')" "
 [ ! -L /var/lib/dynamic ] || fail "the state is still the dynamic user's"
 same "what it finds in the end" "$(as_service "$unit" 'cat /var/lib/dynamic/file; writes /var/lib/dynamic')" \
     "kept more /var/lib/dynamic"
+
+# Its user has no home and no shell to speak of.
+same "who it is" "$(as_service "$unit" 'echo $USER $LOGNAME ${HOME-none} ${SHELL-none}')" \
+    "try try none none"
