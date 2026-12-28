@@ -7,8 +7,8 @@ use core::ops::Range;
 use crate::{
     parts::{
         AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Keymap, Kind,
-        MemoryNode, NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, VirtualConsole,
-        WaitNow, INSTRUCTION_BYTES,
+        MadeInterface, MadeOf, MemoryNode, NexthopWay, Object, Owner, RouteWay, Run, RunMarks,
+        Typed, VirtualConsole, WaitNow, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Bytes, Record, PAGE_SIZE,
@@ -152,6 +152,12 @@ pub struct Costs {
     pub payer: u64,
     /// An interface that is a TUN device, without its queues.
     pub tun_device: u64,
+    /// One that somebody made of others or of nothing, what it takes besides if
+    /// it is a bridge, a port of one, and a station that one knows.
+    pub made_interface: u64,
+    pub bridge: u64,
+    pub bridge_port: u64,
+    pub bridge_station: u64,
     /// An address of an interface.
     pub address: u64,
     /// A route, and each way that it has.
@@ -258,7 +264,15 @@ impl Record {
             NexthopWay::Group(members) => members.len(),
             NexthopWay::Hop(_) | NexthopWay::Nowhere => 0,
         });
+        let is_bridge = |one: &&MadeInterface| matches!(one.is, MadeOf::Bridge(_));
+        let bridges = self.made_interfaces.iter().filter(is_bridge).count();
+        let stations = self.bridge_stations.iter();
+        let stations = stations.map(|some| some.stations.len() as u64);
         self.tun_devices.len() as u64 * costs.tun_device
+            + self.made_interfaces.len() as u64 * costs.made_interface
+            + bridges as u64 * costs.bridge
+            + self.bridge_ports.len() as u64 * costs.bridge_port
+            + stations.sum::<u64>() * costs.bridge_station
             + self.addresses.len() as u64 * costs.address
             + routes().count() as u64 * costs.route
             + hops.sum::<usize>() as u64 * costs.hop
@@ -696,6 +710,10 @@ impl Costs {
             control_group: 0,
             payer: 0,
             tun_device: 0,
+            made_interface: 0,
+            bridge: 0,
+            bridge_port: 0,
+            bridge_station: 0,
             address: 0,
             route: 0,
             hop: 0,
@@ -1015,6 +1033,10 @@ mod tests {
             count(|costs| costs.tun_device = 1),
             record.tun_devices.len() as u64
         );
+        assert_eq!(count(|costs| costs.made_interface = 1), 4);
+        assert_eq!(count(|costs| costs.bridge = 1), 1);
+        assert_eq!(count(|costs| costs.bridge_port = 1), 2);
+        assert_eq!(count(|costs| costs.bridge_station = 1), 3);
         assert_eq!(
             count(|costs| costs.address = 1),
             record.addresses.len() as u64

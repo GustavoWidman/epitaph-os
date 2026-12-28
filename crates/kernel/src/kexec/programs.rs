@@ -177,6 +177,12 @@ const COSTS: Costs = Costs {
     address: 1024,
     // Most of it is what each of up to 64 CPUs counts, and where flows go.
     tun_device: 16 << 10,
+    made_interface: 16 << 10,
+    // The places for its stations, and its settings for each CPU.
+    bridge: 4096 + BRIDGE_ON_CPU,
+    bridge_port: 1024 + BRIDGE_PORT_ON_CPU,
+    // A node of the tree may be half empty.
+    bridge_station: 128,
     route: 1024,
     hop: 48,
     nexthop: 512,
@@ -199,11 +205,18 @@ const COSTS: Costs = Costs {
 /// and what it counts of its memory.
 const GROUP_ON_CPU: u64 = 1024;
 
+/// What each CPU has of a bridge and of one of its ports, which may be there
+/// twice while one takes the place of another.
+const BRIDGE_ON_CPU: u64 = 4096;
+const BRIDGE_PORT_ON_CPU: u64 = 3072;
+
 /// What it takes for each thing here.
 fn costs() -> Costs {
     let others = percpu::all().count() as u64 - 1;
     Costs {
         control_group: COSTS.control_group + others * GROUP_ON_CPU,
+        bridge: COSTS.bridge + others * BRIDGE_ON_CPU,
+        bridge_port: COSTS.bridge_port + others * BRIDGE_PORT_ON_CPU,
         ..COSTS
     }
 }
@@ -211,7 +224,7 @@ fn costs() -> Costs {
 /// How many pages a kernel takes to read `record`, which is `len` bytes long, and
 /// to have in its tables where packets go and which do.
 pub fn pages_to_read(record: &Record, len: u64) -> u64 {
-    let of_network = record.bytes_for_paths(&COSTS) + record.bytes_for_packets();
+    let of_network = record.bytes_for_paths(&costs()) + record.bytes_for_packets();
     (READING * len + of_network).div_ceil(PAGE)
 }
 

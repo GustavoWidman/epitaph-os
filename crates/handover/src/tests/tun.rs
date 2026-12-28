@@ -138,25 +138,19 @@ fn a_device_is_an_interface() {
     look(&[
         ("tun device: no such interface", |record| {
             let other = TunDevice {
-                interface: 6,
+                interface: 20,
                 ..record.tun_devices[1].clone()
             };
             record.tun_devices.push(other)
         }),
-        (
-            "interface: neither lo nor a card nor one of a program",
-            |record| {
-                record.tun_devices.pop();
-            },
-        ),
-        (
-            "interface: neither lo nor a card nor one of a program",
-            |record| {
-                let mut card = record.interfaces[1].card.clone().unwrap();
-                card.place = crate::Bytes(b"elsewhere".as_slice().into());
-                record.interfaces[2].card = Some(card)
-            },
-        ),
+        ("interface: not of one kind", |record| {
+            record.tun_devices.pop();
+        }),
+        ("interface: not of one kind", |record| {
+            let mut card = record.interfaces[1].card.clone().unwrap();
+            card.place = crate::Bytes(b"elsewhere".as_slice().into());
+            record.interfaces[2].card = Some(card)
+        }),
         ("tun device: numbers out of order", |record| {
             record.tun_devices.push(record.tun_devices[1].clone())
         }),
@@ -174,13 +168,15 @@ fn a_device_is_an_interface() {
 
 /// So many that a look at every other one for each takes minutes.
 const MANY: u32 = 200_000;
+/// The number of the first of them, after those of the sample.
+const FIRST: u32 = 100;
 
 #[test]
 fn many_devices_have_a_name_each() {
     let with = |name_of: fn(u32) -> String| {
         let mut record = sample::x86();
         let (interface, device) = (&record.interfaces[2], &record.tun_devices[1]);
-        let numbers = TUN + 1..TUN + MANY;
+        let numbers = FIRST..FIRST + MANY;
         let interfaces: Vec<_> = (numbers.clone())
             .map(|number| Interface {
                 number,
@@ -205,7 +201,7 @@ fn many_devices_have_a_name_each() {
     let (result, took) = with(|number| format!("tun{number}"));
     assert_eq!(result, Ok(()));
     assert!(took < Duration::from_secs(10), "{took:?}");
-    let (result, _) = with(|number| format!("tun{}", number.min(TUN + MANY - 2)));
+    let (result, _) = with(|number| format!("tun{}", number.min(FIRST + MANY - 2)));
     assert_eq!(result, Err("interface: two of one name".to_string()));
 }
 

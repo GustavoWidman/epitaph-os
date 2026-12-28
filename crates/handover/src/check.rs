@@ -33,6 +33,7 @@ mod keys;
 mod landlock;
 mod links;
 mod log;
+mod made;
 mod mounts;
 mod namespaces;
 mod netfilter;

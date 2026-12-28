@@ -1,6 +1,11 @@
 //! Whether each interface is another one, and has settings that there are.
 
-use super::{each, find, list_of, nets::each_net, rising, sort_by_key, Checked};
+use super::{
+    each, find,
+    made::{self, are_different},
+    nets::each_net,
+    rising, Checked,
+};
 use crate::{
     parts::{of_net, Interface, InterfaceMarks, InterfaceSettings, Interfaces},
     section::Section,
@@ -14,8 +19,11 @@ const LONGEST_NAME: usize = 15;
 
 pub fn check(record: &Record) -> Result<(), Error> {
     each_net(record, &record.interfaces, |all| {
-        rising(all, |at| at.number)?;
-        each(all, |interface| check_one(record, interface))?;
+        rising(all, |at| at.number)
+    })?;
+    made::check(record)?;
+    each(&record.interfaces, |one| check_one(record, one))?;
+    each_net(record, &record.interfaces, |all| {
         check_names(all).map_err(|why| why.of(Interface::NAME))
     })?;
     each_net(record, &record.all_interfaces, |own| {
@@ -37,9 +45,11 @@ fn check_one(record: &Record, interface: &Interface) -> Checked {
     let number = interface.number;
     let devices = of_net(&record.tun_devices, interface.net);
     let of_program = find(devices, |at| at.interface, number);
-    let is_no_card = number == LOOPBACK || of_program.is_some();
+    let made = of_net(&record.made_interfaces, interface.net);
+    let made = find(made, |at| at.interface, number);
+    let is_no_card = number == LOOPBACK || of_program.is_some() || made.is_some();
     if interface.card.is_none() != is_no_card {
-        return Err("neither lo nor a card nor one of a program");
+        return Err("not of one kind");
     }
     let marks = interface.marks;
     if marks.contains(InterfaceMarks::AWAITS_QUEUES)
@@ -68,13 +78,7 @@ pub(super) fn check_name(name: &[u8]) -> Checked {
 /// Whether each interface of a namespace, which are `all`, has a name of its
 /// own. Programs may have made many.
 fn check_names(all: &[Interface]) -> Result<(), Why> {
-    let mut names = list_of(all.len())?;
-    names.extend(all.iter().map(|own| &own.name.0[..]));
-    sort_by_key(&mut names, |name| *name);
-    match names.is_sorted_by(|one, next| one < next) {
-        true => Ok(()),
-        false => Err(Why::Value("two of one name")),
-    }
+    are_different(all.iter().map(|own| &own.name.0[..]), "two of one name")
 }
 
 fn check_settings(settings: &InterfaceSettings) -> Checked {
