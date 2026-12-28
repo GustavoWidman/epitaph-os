@@ -536,6 +536,7 @@ impl Needs<'_> {
             opener: &opener,
             namespaces: &self.views.first,
             groups: self.views.groups(groups)?,
+            net: self.views.net(left.net)?,
             takes_none: opening.is_some_and(|own| own.takes_none),
         };
         let ops = written::go_on(path.inode(), arriving)?;

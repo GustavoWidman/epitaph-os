@@ -15,7 +15,7 @@ use vfs::{places::Gone, FileOps, Inode, OpenFile, PollEvents};
 use super::text::{Reading, Text};
 use crate::{
     cgroup,
-    namespace::{CgroupNs, Namespaces},
+    namespace::{CgroupNs, Namespaces, NetNs},
     procfs, psi, sysfs,
 };
 
@@ -38,6 +38,8 @@ pub trait Written: FileOps {
 #[derive(Default)]
 pub struct Left {
     pub reading: Reading,
+    /// The network namespace whose setting it is.
+    pub net: Option<NetNs>,
     /// It says something else than it did, and `poll` has not told yet.
     pub has_news: bool,
     pub memory: Option<OfMemory>,
@@ -76,6 +78,8 @@ pub struct Arriving<'a> {
     pub namespaces: &'a Arc<Namespaces>,
     /// The control group namespace of who opened it.
     pub groups: Arc<CgroupNs>,
+    /// The network namespace whose setting it is, if it is one.
+    pub net: NetNs,
     /// [`OfGroup::takes_none`].
     pub takes_none: bool,
 }
@@ -139,6 +143,7 @@ impl GoneFile {
             opener,
             namespaces: _,
             groups: _,
+            net: _,
             takes_none: _,
         } = arriving;
         Self {
@@ -157,6 +162,7 @@ impl Written for GoneFile {
     fn leave(&self) -> Result<Left, Errno> {
         Ok(Left {
             reading: self.text.leave()?,
+            net: None,
             has_news: false,
             memory: self.of_memory.clone(),
             of_group: None,

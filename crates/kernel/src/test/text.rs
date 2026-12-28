@@ -77,6 +77,7 @@ fn arrived(user: &Cred, reading: Reading) -> Text {
             is_from_below: false,
             errors: [0; 2],
         },
+        net: 0,
         end: reading.end,
         is_over: reading.is_over,
         has_news: false,

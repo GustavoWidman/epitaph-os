@@ -926,6 +926,7 @@ impl Node {
             opener,
             namespaces: _,
             groups,
+            net: _,
             takes_none,
         } = arriving;
         let text = Text::arrived(opener, left, unread);
@@ -973,6 +974,7 @@ impl Written for Opened {
         };
         Ok(Left {
             reading: self.text.leave()?,
+            net: None,
             has_news: self.seen.load(Ordering::Relaxed) != changes,
             memory: None,
             of_group: (of_group.opener.is_some() || of_group.peak.is_some()).then_some(of_group),

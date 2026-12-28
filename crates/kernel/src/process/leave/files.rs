@@ -555,8 +555,12 @@ fn leave_written(
         };
         push(&mut record.group_openings, opening)?;
     }
+    let net = left
+        .net
+        .map_or(Ok(INITIAL), |net| views.number_of_net(&net))?;
     Ok(parts::Written {
         node,
+        net,
         end: left.reading.end,
         is_over: left.reading.is_over,
         has_news: left.has_news,

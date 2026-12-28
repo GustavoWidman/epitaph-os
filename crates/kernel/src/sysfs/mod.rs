@@ -393,6 +393,7 @@ impl Node {
             opener,
             namespaces: _,
             groups: _,
+            net: _,
             takes_none: _,
         } = arriving;
         Arc::new(Opened {

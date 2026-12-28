@@ -50,6 +50,11 @@ fields! {
     /// `/proc`.
     pub struct Written {
         pub node: Node,
+        /// The network namespace whose setting it holds. [`INITIAL`] also if it
+        /// holds none of a network.
+        ///
+        /// [`INITIAL`]: super::INITIAL
+        pub net: u32,
         /// Where the last read ended. One that goes on there gets the rest of
         /// the same text, which is in [`Unread`].
         pub end: u64,
