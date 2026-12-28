@@ -18,9 +18,11 @@ use core::{
 use abi::{Errno, OpenFlags, Statx, Timespec};
 use cred::Cred;
 use nfs::{
+    answer::{Answer, Answers},
     attr::{Attribute, Attributes, Bitmap, Kind, Owner, Time},
     handle::Handle,
     ops::{access, Listing, Operation, Verifier},
+    status::{Failure, Status},
 };
 use vfs::{
     ahead::Nearby, flags::STATX_BTIME, Access, Arrival, By, Cached, Dev, DirEntry, FileType,
@@ -51,6 +53,13 @@ const LISTED: Bitmap = Bitmap::of(&[
     Attribute::FILEID,
     Attribute::MOUNTED_ON_FILEID,
 ]);
+/// The rights that a server is asked about.
+const ASKED: u32 = access::READ
+    | access::LOOKUP
+    | access::MODIFY
+    | access::EXTEND
+    | access::DELETE
+    | access::EXECUTE;
 /// How long one reply with the names of a directory may be.
 const LIST_SIZE: u32 = 1 << 17;
 /// How many such replies a directory keeps for those who go on with its names.
@@ -177,6 +186,16 @@ fn file_type(kind: Kind) -> FileType {
         Kind::Link => FileType::Symlink,
         Kind::Socket => FileType::Socket,
         Kind::Fifo => FileType::Fifo,
+    }
+}
+
+/// What the server grants for the file that it found before. `None` if it does
+/// not say, which whoever has to know asks for alone.
+fn read_granted(answers: &mut Answers<'_>) -> Answer<Option<u32>> {
+    match answers.access() {
+        Ok(access) => Ok(Some(access.granted)),
+        Err(Failure::Status(_)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -356,28 +375,41 @@ impl Node {
         // The change comes first: what is found is at least as new.
         let change = Bitmap::of(&[Attribute::CHANGE]);
         let asked = self.export.next_ask();
+        let cred = process::cred();
         let answer = self.export.ask(
-            &process::cred(),
+            &cred,
             |compound| {
                 compound.put(&self.handle);
                 compound.attributes(change);
                 compound.look_up(name);
                 compound.handle();
                 compound.attributes(Attributes::ALL);
+                compound.access(ASKED);
             },
             |answers| {
                 answers.done(Operation::PUTFH)?;
                 let change = answers.attributes()?.change;
                 let found = match answers.done(Operation::LOOKUP) {
-                    Err(nfs::status::Failure::Status(nfs::status::Status::NOENT)) => None,
-                    outcome => outcome.and_then(|()| read_found(answers).map(Some))?,
+                    Err(Failure::Status(Status::NOENT)) => None,
+                    outcome => {
+                        outcome?;
+                        Some((read_found(answers)?, read_granted(answers)?))
+                    }
                 };
                 Ok((change, found))
             },
         );
         let (change, found) = self.heard(answer)?;
-        let node = found.map(|found| self.export.node(&found, asked));
-        let node = node.transpose()?;
+        let node = match found {
+            None => None,
+            Some((found, granted)) => {
+                let node = self.export.node(&found, asked)?;
+                if let Some(granted) = granted {
+                    node.keep_rights(&cred, granted, &found.1);
+                }
+                Some(node)
+            }
+        };
         let child = Child {
             node: node.clone(),
             change,
@@ -387,42 +419,50 @@ impl Node {
         node.ok_or(Errno::ENOENT)
     }
 
+    /// What is remembered of the rights of `cred`, if the file has not changed
+    /// since.
+    fn granted(&self, cred: &Cred) -> Option<u32> {
+        if !self.is_fresh() {
+            return None;
+        }
+        let state = self.state.lock();
+        let known = state.rights.as_ref().filter(|rights| {
+            (rights.uid, rights.gid) == (cred.fsuid, cred.fsgid)
+                && rights.groups == cred.groups
+                && rights.changed == state.attributes.changed
+                && now() < rights.until
+        });
+        known.map(|rights| rights.granted)
+    }
+
     /// What `cred` may do with the file, in the bits of [`access`].
     fn rights(&self, cred: &Cred) -> Result<u32> {
-        self.freshen()?;
-        {
-            let state = self.state.lock();
-            let known = state.rights.as_ref().filter(|rights| {
-                (rights.uid, rights.gid) == (cred.fsuid, cred.fsgid)
-                    && rights.groups == cred.groups
-                    && rights.changed == state.attributes.changed
-                    && now() < rights.until
-            });
-            if let Some(rights) = known {
-                return Ok(rights.granted);
-            }
+        if let Some(granted) = self.granted(cred) {
+            return Ok(granted);
         }
-        let all = access::READ
-            | access::LOOKUP
-            | access::MODIFY
-            | access::EXTEND
-            | access::DELETE
-            | access::EXECUTE;
         let asked = self.export.next_ask();
         let answer = self.export.ask(
             cred,
             |compound| {
                 compound.put(&self.handle);
-                compound.access(all);
                 compound.attributes(Attributes::ALL);
+                compound.access(ASKED);
             },
             |answers| {
                 answers.done(Operation::PUTFH)?;
-                Ok((answers.access()?.granted, answers.attributes()?))
+                Ok((answers.attributes()?, answers.access()?.granted))
             },
         );
-        let (granted, attributes) = self.heard(answer)?;
+        let (attributes, granted) = self.heard(answer)?;
         self.take(&attributes, asked);
+        self.keep_rights(cred, granted, &attributes);
+        Ok(granted)
+    }
+
+    /// Notes what the server grants `cred`, which it said behind `attributes`.
+    /// If somebody changes the file in between the rights are the newer ones,
+    /// and the next attributes show that.
+    fn keep_rights(&self, cred: &Cred, granted: u32, attributes: &Attributes) {
         let mut state = self.state.lock();
         let rights = Rights {
             uid: cred.fsuid,
@@ -435,7 +475,6 @@ impl Node {
         let old = state.rights.replace(rights);
         drop(state);
         drop(old);
-        Ok(granted)
     }
 
     fn may_use(&self, cred: &Cred, wanted: Access) -> Result<()> {
