@@ -1,6 +1,7 @@
 //! TCP half-close: a client that shuts down its writing side still reads the
 //! server's reply, a read after `SHUT_RD` returns 0, a send after `SHUT_WR`
-//! fails with `EPIPE`, and an unconnected socket cannot shut down.
+//! fails with `EPIPE`, data that comes after both resets the connection, and an
+//! unconnected socket cannot shut down.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -9,10 +10,13 @@ use std::thread;
 use cases::fail;
 use cases::net::*;
 
+const ECONNRESET: i32 = 104;
+
 fn main() {
     half_close();
     read_after_shut_rd();
     send_after_shut_wr();
+    data_after_both();
     unconnected();
 }
 
@@ -79,6 +83,35 @@ fn send_after_shut_wr() {
         EPIPE,
         "send with MSG_NOSIGNAL after SHUT_WR",
     );
+}
+
+/// Nobody will read what the peer still sends, which hears of it, and so does
+/// the program that shut the socket. One that only shut its reading side goes on
+/// to send.
+fn data_after_both() {
+    let (mut client, mut server) = pair();
+    must(shutdown(&server, SHUT_RD), "shutdown(SHUT_RD)");
+    must(client.write_all(b"unread"), "client: write to one way");
+    must(server.write_all(b"reply"), "server: write after SHUT_RD");
+    let mut reply = [0; 5];
+    must(client.read_exact(&mut reply), "client: read the reply");
+
+    let (mut client, mut server) = pair();
+    must(shutdown(&server, SHUT_RDWR), "shutdown(SHUT_RDWR)");
+    let mut buf = [0; 8];
+    for socket in [&mut client, &mut server] {
+        let read = must(socket.read(&mut buf), "read after SHUT_RDWR");
+        if read != 0 {
+            fail(format!("{read} bytes after SHUT_RDWR"));
+        }
+    }
+    must(client.write_all(b"more"), "client: write to neither way");
+    let events = must(poll_one(&server, 0, 5000), "poll the server");
+    if events & POLLERR == 0 {
+        fail(format!("data after SHUT_RDWR gave the events {events:#x}"));
+    }
+    must_fail(server.read(&mut buf), ECONNRESET, "server: read");
+    must_fail(send(&client, b"x", MSG_NOSIGNAL), EPIPE, "client: send");
 }
 
 fn unconnected() {
