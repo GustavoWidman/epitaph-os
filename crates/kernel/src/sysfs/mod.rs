@@ -49,6 +49,11 @@ impl SysFs {
             true => SYS_DEV,
             false => crate::fs::next_dev(),
         };
+        SysFs::arrived(net, dev)
+    }
+
+    /// The one of `net` that had the device number `dev` under the last kernel.
+    pub fn arrived(net: &Net, dev: Dev) -> Arc<SysFs> {
         let net = net.clone();
         let root = Arc::new(Node {
             tree: Arc::new(Tree { net, dev }),
@@ -59,9 +64,9 @@ impl SysFs {
         Arc::new(SysFs { root })
     }
 
-    /// Whether it has the interfaces of the first namespace.
-    pub fn is_of_host(&self) -> bool {
-        self.root.tree.net == Net::INITIAL
+    /// The namespace whose interfaces it has, which it does not keep.
+    pub fn net(&self) -> &Net {
+        &self.root.tree.net
     }
 }
 

@@ -112,7 +112,10 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         return Ok(Way::Disk);
     }
     let why_not = if let Some(sys) = any.downcast_ref::<SysFs>() {
-        (!sys.is_of_host()).then_some("a sysfs of another network namespace")
+        match sys.net().try_hold() {
+            None => Some("a sysfs of a network namespace that is gone"),
+            Some(net) => (!net.goes_on()).then_some("a sysfs of another network namespace"),
+        }
     } else if let Some(autofs) = any.downcast_ref::<Autofs>() {
         autofs.why_not_left()
     } else if let Some(queues) = any.downcast_ref::<Queues>() {
@@ -146,6 +149,9 @@ pub struct Filesystems {
     terminals: Vec<Devpts>,
     /// Those of `made` that show the processes of a nested namespace.
     processes: Vec<(u32, PidNs)>,
+    /// Those of `made` that show the interfaces of another namespace than the
+    /// first.
+    interfaces: Vec<(u32, Net)>,
     /// Those of `made` that have layers.
     overlays: Vec<(u32, Arc<Overlay>)>,
     /// The numbers rise, those of disks come first.
@@ -194,6 +200,7 @@ impl Filesystems {
             made_at: ByDevice::default(),
             terminals: Vec::new(),
             processes: Vec::new(),
+            interfaces: Vec::new(),
             overlays: Vec::new(),
             last: parts.last().map_or(0, |last| last.number),
         };
@@ -295,6 +302,11 @@ impl Filesystems {
                 push(&mut self.processes, (self.last, proc.namespace().clone()))?;
             }
         }
+        if let Some(sys) = any.downcast_ref::<SysFs>() {
+            if !sys.net().is_initial() {
+                push(&mut self.interfaces, (self.last, sys.net().clone()))?;
+            }
+        }
         Ok(self.last)
     }
 
@@ -310,16 +322,23 @@ impl Filesystems {
     ) -> Result<(), Errno> {
         record.kernel_filesystems = self.made;
         record.devpts = self.terminals;
-        for (number, own) in &self.processes {
+        let mut show = |number: u32, inode: u64, shows: fn(u32) -> Shows| {
             let mut all = record.namespaces.iter();
-            let namespace = all.find(|left| left.inode == own.inode());
-            let namespace = namespace.ok_or_else(|| {
+            let namespace = all.find(|left| left.inode == inode)?.number;
+            let all = &mut record.kernel_filesystems;
+            let at = all.binary_search_by_key(&number, |at| at.number);
+            all[at.ok()?].shows = shows(namespace);
+            Some(())
+        };
+        for (number, own) in &self.processes {
+            show(*number, own.inode(), Shows::Processes).ok_or_else(|| {
                 refused(&"a procfs of a PID namespace that nothing else leads to")
             })?;
-            let all = &mut record.kernel_filesystems;
-            if let Ok(at) = all.binary_search_by_key(number, |at| at.number) {
-                all[at].shows = Shows::Processes(namespace.number);
-            }
+        }
+        for (number, own) in &self.interfaces {
+            show(*number, own.origin.inode, Shows::Interfaces).ok_or_else(|| {
+                refused(&"a sysfs of a network namespace that nothing else leads to")
+            })?;
         }
         let variables = record.kernel_filesystems.iter();
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
@@ -635,11 +654,7 @@ impl Arrived {
             why,
         })?;
         for part in kinds.iter().filter(|part| part.kind.0 != OVERLAY) {
-            let shown = match part.shows {
-                Shows::All | Shows::Groups(_) => Ok(PidNs::INITIAL),
-                Shows::Processes(number) => self.pids(number),
-            };
-            let made = shown.and_then(|shown| make(part, record, shown, self));
+            let made = make(part, record, self);
             let made = made.map_err(|why| Error {
                 part: "kernel filesystem",
                 why,
@@ -813,12 +828,10 @@ impl Files for Arrived {
 
 /// The filesystem `part` of `record` as the last kernel had it. Its terminals and
 /// message queues are there with it, as something may be mounted on one, and join
-/// those that have `arrived`. If it is a procfs, it shows the processes of
-/// `shown`.
+/// those that have `arrived`.
 fn make(
     part: &KernelFilesystem,
     record: &Record,
-    shown: PidNs,
     arrived: &mut Arrived,
 ) -> Result<Arc<dyn FileSystem>, Why> {
     let KernelFilesystem {
@@ -832,8 +845,17 @@ fn make(
     let kind = str::from_utf8(&kind.0).unwrap_or_default();
     let made: Result<Arc<dyn FileSystem>, Errno> = match kind {
         NOTHING => Ok(nothing()),
-        "proc" => ProcFs::arrived(shown, options, dev).map(|made| made as _),
-        "sysfs" => Ok(SysFs::new(&Net::INITIAL)),
+        "proc" => {
+            let shown = match shows {
+                Shows::Processes(number) => arrived.pids(*number)?,
+                _ => PidNs::INITIAL,
+            };
+            ProcFs::arrived(shown, options, dev).map(|made| made as _)
+        }
+        "sysfs" => match shows {
+            Shows::Interfaces(number) => Ok(SysFs::arrived(&*arrived.net(*number)?, dev)),
+            _ => Ok(SysFs::new(&Net::INITIAL)),
+        },
         "devpts" => {
             let mut all = record.devpts.iter();
             let left = all.find(|own| own.filesystem == *number);
