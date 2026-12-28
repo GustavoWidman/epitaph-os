@@ -115,6 +115,13 @@ impl NotifyAccess {
             NotifyAccess::All => "all",
         }
     }
+
+    pub(crate) fn parse(value: &str) -> Option<NotifyAccess> {
+        use NotifyAccess::{All, Exec, Main, None as Nobody};
+        [Nobody, Main, Exec, All]
+            .into_iter()
+            .find(|access| access.as_str() == value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -405,13 +412,8 @@ impl Service {
                 };
             }
             "NotifyAccess" => {
-                self.notify_access = Some(match value {
-                    "none" => NotifyAccess::None,
-                    "main" => NotifyAccess::Main,
-                    "exec" => NotifyAccess::Exec,
-                    "all" => NotifyAccess::All,
-                    _ => return Err("not a notify access".to_string()),
-                });
+                let access = NotifyAccess::parse(value).ok_or("not a notify access")?;
+                self.notify_access = Some(access);
             }
             "ReloadSignal" => {
                 self.reload_signal = value::signal(value).ok_or("not a signal")?;

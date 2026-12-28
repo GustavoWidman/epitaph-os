@@ -832,6 +832,25 @@ fn a_stop_during_a_reload_does_not_run_the_stop_commands() {
 }
 
 #[test]
+fn a_service_may_say_who_speaks_for_it() {
+    let mut world = started("Type=notify\nExecStart=/daemon\nRestart=always");
+    let main = world.main_pid("a.service");
+    world.notify_from("a.service", main + 100, "STATUS=not mine");
+    assert_eq!(world.property("a.service", "StatusText"), "");
+    world.notify("a.service", "READY=1\nNOTIFYACCESS=all");
+    assert_eq!(world.property("a.service", "NotifyAccess"), "all");
+    world.notify_from("a.service", main + 100, "STATUS=mine");
+    assert_eq!(world.property("a.service", "StatusText"), "mine");
+    world.notify("a.service", "NOTIFYACCESS=everybody");
+    assert_eq!(world.property("a.service", "NotifyAccess"), "all");
+    assert!(world.logged("NOTIFYACCESS=everybody names no access"));
+    // The next run begins with the setting.
+    world.exit("a.service", Exit::SUCCESS);
+    world.pass(1.0);
+    assert_eq!(world.property("a.service", "NotifyAccess"), "main");
+}
+
+#[test]
 fn another_process_may_say_that_the_service_is_ready() {
     let settings = "Type=notify\nRemainAfterExit=yes\nExecStart=/fork";
     let mut world = started(&format!("{settings}\nNotifyAccess=all"));
