@@ -46,6 +46,7 @@ macro_rules! parts {
                     $($name,)*
                     // Whoever has data for one says so before.
                     is_short: _,
+                    peer_mss: _,
                     ref send,
                     ref receive,
                     ref flight,
@@ -74,6 +75,7 @@ macro_rules! parts {
                 let connection = Connection {
                     $($name,)*
                     is_short: false,
+                    peer_mss: 0,
                     send: SendQueue::from_vec(send)?,
                     receive: ReceiveQueue::from_parts(receive, next)?,
                     flight: Flight::from_parts(flight, at)?,
