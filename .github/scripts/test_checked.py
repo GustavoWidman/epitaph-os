@@ -116,7 +116,7 @@ class Checked(unittest.TestCase):
             ("a fork that is gone", {"head_repository": None}, "success"),
             ("another tree", {"head_commit": {"tree_id": OTHER}}, "success"),
             ("no commit", {"head_commit": None}, "success"),
-            ("another workflow", {"path": ".github/workflows/measure.yml"}, "success"),
+            ("another workflow", {"path": ".github/workflows/proof.yml"}, "success"),
             ("a smaller run", {}, "skipped"),
             ("a run from before there were levels", {}, "missing"),
             ("a failure", {"conclusion": "failure"}, "failure"),

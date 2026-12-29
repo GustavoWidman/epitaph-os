@@ -1668,7 +1668,7 @@ Nothing runs on `main` after a merge but a release. `.github/workflows/nightly.y
 
 `.github/scripts/nightly.py` compares with the last commit for which a part passed, so one that failed comes again the next night. A run that somebody starts by hand has all parts. In its summary is how far `crates/xtask/src/test/seconds.txt` is off from what the tests took, also if some of them failed.
 
-GitHub runs 40 jobs of the repository at a time. To measure something on its runners, copy `.github/measure.yml` to `.github/workflows/measure.yml` on a branch `measure/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most.
+GitHub runs 40 jobs of the repository at a time. To prove or measure something on its runners, copy `.github/proof.yml` to `.github/workflows/proof.yml` on a branch `proof/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most. Once the results are written down, delete the runs and the branch: GitHub lists a workflow under its name for as long as one of its runs is there.
 
 `.github/workflows/release.yml` runs after each merge and makes a release if the version in `Cargo.toml` has none. Its jobs follow each other, and one that fails leaves the release before it in place:
 
