@@ -15,7 +15,7 @@ Epitaph runs the binaries that nixpkgs builds for Linux, for `x86_64` and `aarch
 
 ## Files and disks
 
-- **Filesystems** are tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs, vfat, ext4 and, read-only, NFS 4.1 and 4.2. An overlay has no page cache of its own: it maps the pages of the layer a file is in, and what it writes down about its layers is what Linux writes down.
+- **Filesystems** are tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs, vfat, ext4 and NFS 4.1 and 4.2. An overlay has no page cache of its own: it maps the pages of the layer a file is in, and what it writes down about its layers is what Linux writes down.
 - **ext4** is read-write, with a jbd2 journal that replays what Linux leaves behind. `read`, `mmap` and `execve` share one page cache, so a program that starts or maps a library gets cache pages and no copies. Blocks are picked only when a flusher or an `fsync` writes the data back, and `O_DIRECT` skips the cache.
 - **[Cairn](cairn.md)** is a copy-on-write filesystem of Epitaph's own that keeps a checksum of every block. A system can have its root on it, but the module for NixOS machines wants ext4.
 - **Swap** goes to partitions, disks and files.
