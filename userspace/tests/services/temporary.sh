@@ -42,3 +42,9 @@ same "a disconnected one" "$(as_service 'PrivateTmp=disconnected' \
     'ls -A /tmp /var/tmp; stat -c %a /tmp; writes /tmp /var/tmp; grep -c " /var/tmp " /proc/mounts')" \
     "/tmp: /var/tmp: 1777 /tmp /var/tmp 1"
 are_gone || fail "a disconnected /tmp left a directory"
+same "one without a mount for /var" "$(as_service 'PrivateTmp=disconnected
+[Unit]
+DefaultDependencies=no' 'grep -c " /tmp " /proc/mounts; grep -c " /var/tmp " /proc/mounts; echo $TMPDIR')" \
+    "1 0 /tmp"
+same "one with both" "$(as_service 'PrivateTmp=disconnected' 'echo "of its own: $TMPDIR"')" \
+    "of its own:"

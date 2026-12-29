@@ -493,6 +493,11 @@ fn command_line(
     if let Some(socket) = start.notify_path() {
         environment.insert("NOTIFY_SOCKET".to_string(), socket.to_string());
     }
+    let sandbox = &exec.sandbox;
+    if confined && sandbox.private_tmp != sandbox.private_var_tmp {
+        // It is up before /var may be there, so only /tmp is its own.
+        environment.insert("TMPDIR".to_string(), "/tmp".to_string());
+    }
     let who = match &identity.user {
         Some(user) => exec.login_environment(&user.name, &user.home, &user.shell),
         None => exec.login_environment("root", "/root", "/bin/sh"),
