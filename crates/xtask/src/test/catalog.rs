@@ -1124,7 +1124,8 @@ pub(super) const NAMESPACES_TEST: &str = "kexec::namespaces";
 pub(super) const OVERLAYS_TEST: &str = "kexec::overlays";
 pub(super) const CONTAINER_TEST: &str = "kexec::container";
 pub(super) const UNITS_TEST: &str = "kexec::units";
-/// All of them.
+/// The tests of the kexec boot that need another machine than the one the others
+/// look at, so each has a boot of its own.
 pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
     PROGRAM_TEST,
@@ -1512,7 +1513,7 @@ pub(crate) struct Variant {
     pub(crate) memory: Option<&'static str>,
     /// See [`Machine::memory_is_ready`].
     pub(crate) memory_is_ready: bool,
-    /// The one of [`OWN_BOOT`] that the machine is for.
+    /// The one of [`OWN_BOOT`] or [`KEXEC_APART`] that the machine is for.
     pub(crate) alone: Option<&'static str>,
     /// Whether all programs come to rest over and over, which takes a kernel
     /// that lets them.
@@ -1630,6 +1631,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => match self.variant.alone {
                 Some(NO_SCREEN) => "boot::headless".to_string(),
+                Some(test) if KEXEC_APART.contains(&test) => "boot::kexec".to_string(),
                 // Two systems have a test of the same name.
                 Some(test) if MAIL_RESETS.contains(&test) => {
                     format!("boot::{}", test.replace("::", "-"))
@@ -1666,8 +1668,13 @@ impl Boot<'_> {
     /// What its files are named after. A script with options of its own
     /// runs beside the ordinary boot of its image.
     pub(crate) fn id(&self) -> String {
-        let alone = self.scripts.iter().find(|script| script.is_alone());
-        let name = alone.map_or_else(|| self.name(), |script| script.name.clone());
+        let script = self.scripts.iter().find(|script| script.is_alone());
+        let name = match (script, self.variant.alone) {
+            (Some(script), _) => script.name.clone(),
+            // Its name says no more than the image.
+            (_, Some(test)) if KEXEC_APART.contains(&test) => test.to_string(),
+            _ => self.name(),
+        };
         format!(
             "{}-{}-smp{}-{}",
             self.kernel.as_str(),
@@ -1952,10 +1959,16 @@ pub(crate) fn boots<'a>(
                     variant,
                 };
                 let own: Vec<&'static str> = OWN_BOOT
-                    .into_iter()
+                    .iter()
+                    .chain(KEXEC_APART)
+                    .copied()
                     .filter(|own| expected.extract_if(.., |name| name == own).count() > 0)
                     .collect();
-                let without: Vec<String> = own.iter().map(|name| name.to_string()).collect();
+                // The guest has no test of the names in `KEXEC_APART`.
+                let without: Vec<String> = match image {
+                    Image::Kexec => Vec::new(),
+                    _ => own.iter().map(|name| name.to_string()).collect(),
+                };
                 for &cpus in image.cpu_counts(kernel) {
                     let usual = Variant::default();
                     let mut ordinary = boot(cpus, scripts.clone(), expected.clone(), usual);
