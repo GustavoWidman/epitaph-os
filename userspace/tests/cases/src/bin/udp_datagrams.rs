@@ -2,8 +2,9 @@
 //! size up to the largest, truncation reported by `MSG_TRUNC`, `MSG_PEEK`,
 //! the sender's address, `sendmmsg` and `recvmmsg`, the port-unreachable
 //! error a connected socket reports, also behind a datagram of a `recvmmsg`,
-//! `EINVAL` for an iovec whose length is negative as an `ssize_t`, and sockets
-//! that send to everybody or are bound to the address of everybody.
+//! `EINVAL` for an iovec whose length is negative as an `ssize_t`, sockets
+//! that send to everybody or are bound to the address of everybody, and those
+//! that read no more.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use cases::ev::EINVAL;
 use cases::fail;
+use cases::identity::expect;
 use cases::net::*;
 use cases::raw::EACCES;
 use cases::sys::errno;
@@ -120,6 +122,23 @@ fn main() {
     refused_within_a_batch();
     everybody_as_peer();
     bound_to_everybody();
+    read_no_more();
+}
+
+/// A socket that reads no more has nothing for who does not wait, and an end
+/// for who does.
+fn read_no_more() {
+    let [a, b] = [(); 2].map(|()| must(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)), "bind"));
+    must(a.connect(addr_of(&b)), "connect");
+    must(b.connect(addr_of(&a)), "connect");
+    must(b.send(b"one"), "send");
+    must(shutdown(&a, SHUT_RD), "SHUT_RD");
+    let mut data = [0; 8];
+    must(a.set_nonblocking(true), "O_NONBLOCK");
+    expect(must(a.recv(&mut data), "recv"), 3, "what came before");
+    must_fail(a.recv(&mut data), EAGAIN, "a receive that does not wait");
+    must(a.set_nonblocking(false), "O_NONBLOCK");
+    expect(must(a.recv(&mut data), "recv"), 0, "the end");
 }
 
 /// An error that ends a `recvmmsg` behind the first datagram is for the next
