@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 51] = [
+    let of_a_program: [fn(&mut Record); 52] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -244,6 +244,7 @@ fn files_go_on_without_a_program() {
         |record| record.notices = sample::x86().notices,
         |record| record.datagrams = sample::x86().datagrams,
         |record| record.sent_datagrams = sample::x86().sent_datagrams,
+        |record| record.view_times = sample::x86().view_times,
         |record| record.bpf_numbers = sample::x86().bpf_numbers,
         |record| record.bpf_maps = sample::x86().bpf_maps,
         |record| record.bpf_programs = sample::x86().bpf_programs,
@@ -585,14 +586,14 @@ fn pid_namespaces_are_not_too_deep() {
             }
             let all = (0..count).map(|at| {
                 let mut own = Namespace {
-                    number: 8 + at,
+                    number: 9 + at,
                     inode: u64::from(1 + at),
                     ..model.clone()
                 };
                 if let Kind::Numbers(numbers) = &mut own.kind {
                     numbers.parent = match at {
                         0 => INITIAL,
-                        at => 7 + at,
+                        at => 8 + at,
                     };
                 }
                 own
@@ -3414,7 +3415,7 @@ fn user_namespaces_fit_together() {
         }),
         ("view: no such namespace", |record| record.views[1].ipc = 2),
         ("view: no such namespace", |record| record.views[1].net = 6),
-        ("view: no such namespace", |record| record.views[1].net = 8),
+        ("view: no such namespace", |record| record.views[1].net = 9),
         ("fits", |record| record.views[1].net = INITIAL),
         ("view: numbers out of order", |record| {
             record.views[1].number = 1

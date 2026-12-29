@@ -164,6 +164,7 @@ impl Record {
             && self.limits.is_empty()
             && self.namespaces.is_empty()
             && self.views.is_empty()
+            && self.view_times.is_empty()
             && self.ipc.is_empty()
             && self.segments.is_empty()
             && self.semaphore_sets.is_empty()

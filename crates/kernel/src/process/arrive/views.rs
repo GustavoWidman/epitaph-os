@@ -67,6 +67,15 @@ impl Views {
                     _ => return Err(Why::Value("a namespace that no thread has")),
                 }
             }
+            let times = &record.view_times;
+            if let Ok(at) = times.binary_search_by_key(&left.number, |own| own.view) {
+                let time = |number| match number {
+                    INITIAL => Ok(first.time.clone()),
+                    _ => among.time(number),
+                };
+                view.time = time(times[at].time)?;
+                view.time_for_children = time(times[at].for_children)?;
+            }
             Ok(Arc::new(view))
         };
         let all = Numbered::of(&record.views, |left| left.number, make).map_err(of(View::NAME))?;
@@ -139,5 +148,6 @@ fn made(left: &parts::Namespace, among: &places::Arrived) -> Made<Namespace> {
         Kind::Groups(_) => Namespace::Cgroup(among.groups(left.number)?),
         Kind::Ipc => Namespace::Ipc(among.ipc(left.number)?),
         Kind::Net => Namespace::Net(among.net(left.number)?),
+        Kind::Time(_) => Namespace::Time(among.time(left.number)?),
     })
 }

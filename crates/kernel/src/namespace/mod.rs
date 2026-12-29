@@ -367,20 +367,6 @@ impl Namespace {
         self.inode() < FIRST_NEW
     }
 
-    /// Whether the record of the programs has a place for it.
-    pub fn goes_on(&self) -> bool {
-        match self {
-            Namespace::User(_)
-            | Namespace::Uts(_)
-            | Namespace::Mount(_)
-            | Namespace::Pid(_)
-            | Namespace::Cgroup(_)
-            | Namespace::Ipc(_)
-            | Namespace::Net(_) => true,
-            Namespace::Time(_) => self.is_initial(),
-        }
-    }
-
     pub fn inode(&self) -> u64 {
         match self {
             Namespace::User(ns) => ns.inode(),

@@ -2671,7 +2671,23 @@ fn machine_and_program() -> Record {
                 maker: 1000,
                 kind: Kind::Net,
             },
+            Namespace {
+                number: 8,
+                inode: 0xf000_00b2,
+                owner: 1,
+                maker: 1001,
+                kind: Kind::Time(Offsets {
+                    monotonic: 86_400_000_000_000,
+                    boottime: -1,
+                    is_entered: true,
+                }),
+            },
         ],
+        view_times: vec![ViewTime {
+            view: 2,
+            time: 8,
+            for_children: INITIAL,
+        }],
         views: vec![
             View {
                 number: 1,

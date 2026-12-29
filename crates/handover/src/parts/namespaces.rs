@@ -70,6 +70,24 @@ fields! {
         pub net: u32,
     }
 
+    /// The time namespaces of a [`View`], if one of them is not the initial one.
+    pub struct ViewTime {
+        pub view: u32,
+        pub time: u32,
+        /// The one that its children go into, and it with the next program that
+        /// it runs.
+        pub for_children: u32,
+    }
+
+    /// What a time namespace adds to the clocks that count from the boot, in
+    /// nanoseconds.
+    pub struct Offsets {
+        pub monotonic: i64,
+        pub boottime: i64,
+        /// Somebody has been in it, so they stay as they are.
+        pub is_entered: bool,
+    }
+
     /// A file of `/proc/<pid>/ns`, which keeps its namespace.
     pub struct NamespaceFile {
         /// The `CLONE_NEW*` that asks for one of its kind.
@@ -134,5 +152,7 @@ choices! {
         5 => Ipc,
         /// One of `CLONE_NEWNET`.
         6 => Net,
+        /// One of `CLONE_NEWTIME`.
+        7 => Time(Offsets),
     }
 }

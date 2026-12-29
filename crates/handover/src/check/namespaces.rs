@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use super::{each, find, groups, list_of, rising, Checked, SIGNALS};
 use crate::{
     parts::{
-        Extent, Kind, Life, Namespace, Numbers, Process, Thread, UserNamespace, View, Was, DEEPEST,
-        DEEPEST_NUMBERS, FIRST_NUMBER, INITIAL, MOST_EXTENTS, MOST_NUMBERS,
+        Extent, Kind, Life, Namespace, Numbers, Offsets, Process, Thread, UserNamespace, View,
+        ViewTime, Was, DEEPEST, DEEPEST_NUMBERS, FIRST_NUMBER, INITIAL, MOST_EXTENTS, MOST_NUMBERS,
     },
     section::Section,
     sort_by_key, Error, Record, Why,
@@ -34,10 +34,13 @@ pub fn check(record: &Record) -> Result<(), Error> {
             Kind::Names(_) | Kind::Mounts | Kind::Ipc | Kind::Net => Ok(()),
             Kind::Numbers(numbers) => check_numbers(record, own, numbers),
             Kind::Groups(group) => groups::is_there(record, *group),
+            Kind::Time(offsets) => check_offsets(offsets),
         }
     })?;
     rising(&record.views, |own| own.number)?;
     each(&record.views, |own| check_view(record, own))?;
+    rising(&record.view_times, |own| own.view)?;
+    each(&record.view_times, |own| check_view_time(record, own))?;
     check_once(record).map_err(|why| why.of(Namespace::NAME))
 }
 
@@ -64,8 +67,7 @@ pub enum Of {
     Groups,
     Ipc,
     Net,
-    /// Of these the next kernel has only its own.
-    Others(u64),
+    Time,
 }
 
 impl Of {
@@ -79,7 +81,7 @@ impl Of {
             Of::Groups => CLONE_NEWCGROUP,
             Of::Ipc => CLONE_NEWIPC,
             Of::Net => CLONE_NEWNET,
-            Of::Others(flag) => flag,
+            Of::Time => CLONE_NEWTIME,
         }
     }
 }
@@ -88,7 +90,7 @@ impl Of {
 const FIRST: [(u64, Of); 8] = [
     (0xefff_fff8, Of::Mounts),
     (0xefff_fff9, Of::Net),
-    (0xefff_fffa, Of::Others(CLONE_NEWTIME)),
+    (0xefff_fffa, Of::Time),
     (0xefff_fffb, Of::Groups),
     (0xefff_fffc, Of::Numbers),
     (0xefff_fffd, Of::Users),
@@ -134,6 +136,7 @@ pub fn by_inode(record: &Record) -> Result<ByInode, Why> {
             Kind::Groups(_) => Of::Groups,
             Kind::Ipc => Of::Ipc,
             Kind::Net => Of::Net,
+            Kind::Time(_) => Of::Time,
         };
         (own.inode, of, own.number)
     }));
@@ -158,6 +161,26 @@ fn check_view(record: &Record, own: &View) -> Checked {
     is_there(record, CLONE_NEWNET, own.net)
 }
 
+fn check_view_time(record: &Record, own: &ViewTime) -> Checked {
+    find(&record.views, |view| view.number, own.view).ok_or("no such view")?;
+    is_there(record, CLONE_NEWTIME, own.time)?;
+    is_there(record, CLONE_NEWTIME, own.for_children)?;
+    let inside = find(&record.namespaces, |at| at.number, own.time);
+    let may_jump = |own: &Namespace| matches!(&own.kind, Kind::Time(own) if !own.is_entered);
+    match inside.is_some_and(may_jump) {
+        true => Err("somebody whose clocks may jump"),
+        false => Ok(()),
+    }
+}
+
+/// Whether both can be taken away as well as added.
+fn check_offsets(own: &Offsets) -> Checked {
+    match [own.monotonic, own.boottime].contains(&i64::MIN) {
+        true => Err("an offset that no clock has"),
+        false => Ok(()),
+    }
+}
+
 /// Whether `number` stands for a namespace of the kind that this `CLONE_NEW*`
 /// asks for.
 pub fn is_there(record: &Record, kind: u64, number: u32) -> Checked {
@@ -169,7 +192,7 @@ pub fn is_there(record: &Record, kind: u64, number: u32) -> Checked {
         CLONE_NEWCGROUP => is_of_kind(record, number, |own| matches!(own, Kind::Groups(_))),
         CLONE_NEWIPC => is_of_kind(record, number, |own| *own == Kind::Ipc),
         CLONE_NEWNET => is_of_kind(record, number, |own| *own == Kind::Net),
-        CLONE_NEWTIME => is_of_kind(record, number, |_| false),
+        CLONE_NEWTIME => is_of_kind(record, number, |own| matches!(own, Kind::Time(_))),
         _ => Err("no such kind of namespaces"),
     }
 }

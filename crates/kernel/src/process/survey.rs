@@ -49,7 +49,7 @@ use crate::{
         swap,
         user::{Backing, Sharing, Vma, VmaName},
     },
-    namespace::{self, Namespace, Namespaces, Net, LINKS},
+    namespace::{self, Namespace, Namespaces, Net},
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
     pidfd::PidFd,
     pipe,
@@ -139,7 +139,7 @@ pub fn report() -> Result<String, Errno> {
             look_at_files(thread, &mut seen, &mut lines);
             look_at_memory(thread, &mut seen, &mut lines)?;
             if let Some(namespaces) = thread.live_namespaces() {
-                look_at_places(&process, thread, &namespaces, &mut lines);
+                look_at_places(thread, &namespaces, &mut lines);
                 look_at_mounts(&namespaces.mounts, &mut seen, &mut lines);
                 look_at_ipc(&namespaces.ipc, &mut seen, &mut lines);
                 if !mem::replace(&mut has_machine, true) {
@@ -416,21 +416,8 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
     );
 }
 
-/// Where the thread is and what it sees the system through.
-fn look_at_places(
-    process: &Process,
-    thread: &Thread,
-    namespaces: &Namespaces,
-    lines: &mut Lines<'_>,
-) {
-    let cred = thread.cred();
-    for (index, name) in LINKS.iter().enumerate() {
-        let own = namespaces.link(index, process, &cred);
-        lines.add_if(
-            !own.goes_on(),
-            &format!("its {name} namespace is a new one"),
-        );
-    }
+/// Where the thread is.
+fn look_at_places(thread: &Thread, namespaces: &Namespaces, lines: &mut Lines<'_>) {
     let top = namespaces.mounts.root();
     if let Some(fs) = thread.live_fs() {
         // The record has the third, the umask.
@@ -693,10 +680,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         let name = file.path().map(|path| path.name_from(top));
         shown(&name.unwrap_or_else(|| file.anonymous_name()))
     };
-    if let Some(own) = file.ops_as::<NsFile>() {
-        if !own.namespace().goes_on() {
-            return Some(format!("leads to {}", name()));
-        }
+    if file.ops_as::<NsFile>().is_some() {
         let path = file.path()?;
         let is_shown = nsfs::mount_id() != Some(path.mount_id());
         let why = is_shown.then(|| fs::places::in_the_way(path)).flatten()?;

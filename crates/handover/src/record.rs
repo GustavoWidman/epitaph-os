@@ -19,8 +19,8 @@ use crate::{
         SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, TcpClosed,
         TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
         TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
-        WireguardPrefixes, X86Registers, READS,
+        VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice,
+        WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -50,6 +50,8 @@ pub struct Record {
     pub user_namespaces: Vec<UserNamespace>,
     pub namespaces: Vec<Namespace>,
     pub views: Vec<View>,
+    /// Those of views in the order of their numbers.
+    pub view_times: Vec<ViewTime>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
     /// All that are in network namespaces are in the order of these.
@@ -223,6 +225,7 @@ impl Record {
             user_namespaces: Vec::new(),
             namespaces: Vec::new(),
             views: Vec::new(),
+            view_times: Vec::new(),
             network: None,
             net_namespaces: Vec::new(),
             all_interfaces: Vec::new(),
@@ -365,6 +368,7 @@ impl Record {
         all(taker, &self.user_namespaces)?;
         all(taker, &self.namespaces)?;
         all(taker, &self.views)?;
+        all(taker, &self.view_times)?;
         all(taker, &self.disk_settings)?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
@@ -603,6 +607,7 @@ pub(crate) struct Parts {
     user_namespaces: Vec<UserNamespace>,
     namespaces: Vec<Namespace>,
     views: Vec<View>,
+    view_times: Vec<ViewTime>,
     networks: Vec<Network>,
     net_namespaces: Vec<NetNamespace>,
     all_interfaces: Vec<Interfaces>,
@@ -729,6 +734,7 @@ impl Parts {
             UserNamespace::KIND => push(&mut self.user_namespaces, found),
             Namespace::KIND => push(&mut self.namespaces, found),
             View::KIND => push(&mut self.views, found),
+            ViewTime::KIND => push(&mut self.view_times, found),
             Network::KIND => push(&mut self.networks, found),
             NetNamespace::KIND => push(&mut self.net_namespaces, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
@@ -873,6 +879,7 @@ impl Parts {
             user_namespaces: self.user_namespaces,
             namespaces: self.namespaces,
             views: self.views,
+            view_times: self.view_times,
             network,
             net_namespaces: self.net_namespaces,
             all_interfaces: self.all_interfaces,
