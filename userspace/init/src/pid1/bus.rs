@@ -404,6 +404,11 @@ impl Init {
                 descriptors,
             });
         }
+        self.write_bus(token);
+    }
+
+    /// Sends what waits for a peer, as far as it takes that.
+    fn write_bus(&mut self, token: u64) {
         // A reply or a signal may already have overflowed the peer's queue.
         let Some(Source::BusPeer(peer)) = self.sources.get_mut(&token) else {
             return;
@@ -636,7 +641,12 @@ impl Init {
                 serial,
                 destination,
             }) if owner == client => {
+                let is_job = matches!(result, Ok(Some(_)));
                 self.send_reply(token, destination, bus::reply(serial, result));
+                // The job only runs after this, and starts processes.
+                if is_job {
+                    self.write_bus(token);
+                }
             }
             Some(Pending::Activation(name)) if token == client => {
                 if let Err(error) = result {
