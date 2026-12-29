@@ -1,0 +1,101 @@
+"""Check how the results of runs become the table of seconds."""
+
+import json
+import pathlib
+import tempfile
+import unittest
+
+import seconds
+
+
+def result(name, took, arch="x86_64", cpus=4, kernel="epitaph", outcome="pass"):
+    return {
+        "name": name,
+        "kernel": kernel,
+        "arch": arch,
+        "cpus": cpus,
+        "outcome": outcome,
+        "duration_ms": None if took is None else round(took * 1000),
+    }
+
+
+class Table(unittest.TestCase):
+    def test_a_long_test_has_a_row_and_the_short_ones_share_that_of_the_boot(self):
+        rows = seconds.table(
+            [[
+                result("boot::user", 20),
+                result("user::long", 5),
+                result("user::long", 7),
+                result("user::long", 90),
+                result("user::long", 0.1, arch="aarch64", cpus=1),
+                result("user::a", 0.6),
+                result("user::b", 0.8),
+                result("user::b", 1, kernel="linux"),
+                result("user::failed", 60, outcome="fail"),
+                result("user::skipped", None, outcome="skip"),
+            ]]
+        )
+        self.assertEqual(
+            rows,
+            {
+                "user::long": [7, None, None, 0, None, None],
+                # 1.4 for the short ones, and 20 less 8.4 for all else.
+                "boot::user": [13, None, None, None, 1, None],
+            },
+        )
+
+    def test_the_tests_of_the_kernel_are_always_together(self):
+        rows = seconds.table(
+            [[result("boot::ktest", 44), result("ktest::mm::a", 30), result("ktest::mm::b", 12)]]
+        )
+        self.assertEqual(rows, {"boot::ktest": [44] + [None] * 5})
+
+    def test_a_test_with_a_boot_of_its_own_is_no_part_of_the_others(self):
+        rows = seconds.table(
+            [[result("boot::user", 5), result("user::a", 1), result("boot::nfs_away", 49),
+              result("user::nfs_away", 48)]]
+        )
+        self.assertEqual({name: row[0] for name, row in rows.items()},
+                         {"boot::user": 5, "user::nfs_away": 48})
+
+    def test_a_boot_without_tests_of_its_name_has_its_own_time(self):
+        rows = seconds.table([[result("boot::nixos-installed-hang", 200), result("kexec::pids", 9)]])
+        self.assertEqual({name: row[0] for name, row in rows.items()},
+                         {"boot::nixos-installed-hang": 200, "kexec::pids": 9})
+
+    def test_what_the_runs_did_not_have_stays(self):
+        old = {
+            "user::gone": [9] + [None] * 5,
+            "user::other": [None, None, 8] + [None] * 3,
+            "swap::touch": [3] + [None] * 5,
+            "boot::swap": [4] + [None] * 5,
+        }
+        found = [result("boot::user", 9), result("user::new", 6)]
+        names = {(it["name"], seconds.column(it)) for it in found}
+        rows = seconds.merged(old, seconds.table([found]), names)
+        self.assertEqual({name: row[:3] for name, row in rows.items()}, {
+            "boot::swap": [4, None, None],
+            "boot::user": [3, None, None],
+            "swap::touch": [3, None, None],
+            "user::new": [6, None, None],
+            "user::other": [None, None, 8],
+        })
+
+    def test_a_table_is_read_as_it_was_written(self):
+        rows = {"boot::user": [1, 2, 3, 4, 5, None], "user::a": [None, None, 7, None, None, 8]}
+        self.assertEqual(seconds.read(seconds.write(rows)), rows)
+        table = seconds.read(seconds.TABLE.read_text())
+        self.assertEqual(seconds.write(table), seconds.TABLE.read_text())
+
+    def test_a_directory_has_the_results_of_many_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for job in ("one", "two"):
+                path = pathlib.Path(directory, job, "build")
+                path.mkdir(parents=True)
+                (path / "test-results.json").write_text(json.dumps([result(f"user::{job}", 3)]))
+            found = seconds.results([directory])
+            self.assertEqual([it[0]["name"] for it in found], ["user::one", "user::two"])
+
+
+if __name__ == "__main__":
+    unittest.main()

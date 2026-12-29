@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""seconds.py [-] RUN|PATH...: writes how long each test takes, from the results
+of runs of `check`, to crates/xtask/src/test/seconds.txt, or with `-` to the
+standard output.
+
+A number is a run of GitHub, whose results `gh` fetches. Anything else is a
+file that `cargo xtask test --json` wrote, or a directory with such files. A
+suite that these runs did not have on some machine keeps its numbers there."""
+
+import json
+import pathlib
+import statistics
+import subprocess
+import sys
+import tempfile
+
+TABLE = pathlib.Path(__file__).parents[2] / "crates/xtask/src/test/seconds.txt"
+COLUMNS = [
+    "x86_64",
+    "x86_64-1cpu",
+    "aarch64",
+    "aarch64-1cpu",
+    "linux-x86_64",
+    "linux-aarch64",
+]
+# A test that takes less has no row of its own, and neither has one of a suite
+# whose tests only the guest knows, as all of them are always together.
+LONG = 2
+TOGETHER = ("ktest",)
+HEAD = """\
+# How many seconds each test takes on a runner of GitHub, beside the machines of
+# the other tests. `--shard` and the plan of a run divide the tests by it. The
+# row of a boot, as `boot::user`, is for its start and its end, and for those of
+# its tests together that take less than two seconds. A test that is not here
+# counts as one of those, so nobody has to add it.
+# `.github/scripts/seconds.py RUN` writes this file from the results of a run.
+"""
+
+
+def column(result):
+    linux = "linux-" if result["kernel"] == "linux" else ""
+    return f"{linux}{result['arch']}{'-1cpu' if result['cpus'] == 1 else ''}"
+
+
+def seconds_of(files):
+    """The usual seconds by the test and the column. What failed ended early or
+    late. A boot has those that it takes beside its tests, as far as the results
+    of one file tell them."""
+    found = {}
+    for results in files:
+        took = {}
+        for result in results:
+            if result["duration_ms"] is not None and result["outcome"] in ("pass", "xfail"):
+                key = (result["name"], column(result))
+                took.setdefault(key, []).append(result["duration_ms"] / 1000)
+        names = {name for name, _ in took}
+        for (name, where), all_of_it in took.items():
+            suite, _, test = name.partition("::")
+            tests = [
+                statistics.median(seconds)
+                for (other, its), seconds in took.items()
+                if its == where
+                and other.startswith(f"{test}::")
+                # That one has a boot of its own.
+                and f"boot::{other.split('::', 1)[1]}" not in names
+            ]
+            if suite == "boot" and tests:
+                all_of_it = [max(0, statistics.median(all_of_it) - sum(tests))]
+            found.setdefault((name, where), []).extend(all_of_it)
+    return {key: statistics.median(seconds) for key, seconds in found.items()}
+
+
+def table(files):
+    """The rows, each a list with a number or None for each column."""
+    seconds = seconds_of(files)
+    names = {name for name, _ in seconds}
+    suites = {name.split("::")[0] for name in names} - {"boot"}
+    tests = {name.split("::", 1)[1] for name in names if not name.startswith("boot::")}
+    rows = {}
+    for name in names:
+        suite, _, rest = name.partition("::")
+        # A boot that is for a test alone says nothing that the test does not.
+        if suite != "boot" or rest not in suites and rest not in tests:
+            rows[name] = [seconds.get((name, it)) for it in COLUMNS]
+    longs = {
+        name: row
+        for name, row in rows.items()
+        if max(s or 0 for s in row) >= LONG and name.split("::")[0] not in TOGETHER
+    }
+    for suite in suites:
+        short = [row for name, row in rows.items() if name.split("::")[0] == suite and name not in longs]
+        sums = [[row[at] for row in short if row[at] is not None] for at in range(len(COLUMNS))]
+        start = [seconds.get((f"boot::{suite}", it), 0) for it in COLUMNS]
+        if f"boot::{suite}" in names and (any(sums) or any(start)):
+            longs[f"boot::{suite}"] = [
+                sum(them) + first if them or first else None for them, first in zip(sums, start)
+            ]
+    return {
+        name: [None if s is None else round(s) for s in row]
+        for name, row in longs.items()
+    }
+
+
+def read(text):
+    rows = {}
+    head = None
+    for line in text.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        name, *words = line.split()
+        if head is None:
+            head = words
+            continue
+        row = dict(zip(head, words))
+        rows[name] = [int(row[it]) if row.get(it, "-") != "-" else None for it in COLUMNS]
+    return rows
+
+
+def merged(old, new, names):
+    """The new rows, with the numbers of the old ones where the runs had no test
+    of a suite on a machine at all, as one of a few suites has not."""
+    had = {(name.split("::")[0], it) for name, it in names}
+    rows = {}
+    for name in sorted(old.keys() | new.keys()):
+        suite, _, rest = name.partition("::")
+        suite = rest if suite == "boot" else suite
+        row = [
+            fresh if (suite, it) in had or fresh is not None else before
+            for it, fresh, before in zip(
+                COLUMNS, new.get(name, [None] * 6), old.get(name, [None] * 6)
+            )
+        ]
+        if any(row):
+            rows[name] = row
+    return rows
+
+
+def write(rows):
+    width = max(map(len, rows))
+    lines = [f"{'test':{width}} {' '.join(COLUMNS)}"]
+    for name, row in sorted(rows.items()):
+        cells = (f"{'-' if s is None else s:>{len(it)}}" for it, s in zip(COLUMNS, row))
+        lines.append(f"{name:{width}} {' '.join(cells)}")
+    return HEAD + "\n".join(lines) + "\n"
+
+
+def results(sources):
+    """The results of each file."""
+    for source in sources:
+        if source.isdecimal():
+            with tempfile.TemporaryDirectory() as into:
+                command = ["gh", "run", "download", source, "--dir", into]
+                subprocess.run([*command, "--pattern", "test-logs-*"], check=True)
+                yield from results([into])
+            continue
+        path = pathlib.Path(source)
+        for file in sorted(path.rglob("test-results.json")) if path.is_dir() else [path]:
+            yield json.loads(file.read_text())
+
+
+def main(sources):
+    shows = sources[:1] == ["-"]
+    found = list(results(sources[shows:]))
+    names = {(result["name"], column(result)) for results in found for result in results}
+    if not names:
+        raise SystemExit(__doc__)
+    old = read(TABLE.read_text()) if TABLE.exists() else {}
+    text = write(merged(old, table(found), names))
+    if shows:
+        print(text, end="")
+    else:
+        TABLE.write_text(text)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
