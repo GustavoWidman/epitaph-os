@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use crate::fail;
 use crate::locks::{record, F_OFD_SETLK, F_RDLCK, F_WRLCK};
 use crate::namespaces::{must, MS_RDONLY};
 use crate::networks::Machine;
+use crate::nfs_between::Slow;
 use crate::nfsd::{Nfsd, FILES};
 use crate::raw::{call, Sys};
 use crate::sys;
@@ -29,6 +31,12 @@ pub const BELOW: &str = "below";
 pub const AT: &str = "/tmp/nfs";
 /// Where the server's machine hears what it is to do.
 const PORT: u16 = 4000;
+/// Where the server can be had with answers that take a while.
+pub const SLOW_PORT: u16 = 4001;
+static SLOW: Slow = Slow {
+    answers: AtomicU64::new(0),
+    commits: AtomicU64::new(0),
+};
 const CARD: &str = "eth0";
 /// How long the other machine may take to answer the first time.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -57,6 +65,11 @@ pub fn serve() {
     must(fs::write(leases, "0"), leases);
     let mut server = Nfsd::serving(CLIENT);
     server.export_below(BELOW);
+    // What takes a while comes from here.
+    Machine::of(unsafe { sys::getpid() }).raise("lo");
+    server.serve_also(SERVER);
+    let slow = must(TcpListener::bind((SERVER, SLOW_PORT)), "the slow port");
+    thread::spawn(move || SLOW.pass_on(&slow, &format!("{SERVER}:2049")));
     let listener = must(TcpListener::bind((SERVER, PORT)), "a port for orders");
     must(
         fs::write("/dev/console", "nfs_beside: serves\n"),
@@ -132,6 +145,16 @@ fn obey(server: &Nfsd, order: &str) -> String {
                 let (same, is, wanted) = (same.count(), is.len(), wanted.len());
                 return format!("{is} bytes for {wanted}, of which the first {same} are right");
             }
+        }
+        // How many milliseconds an answer takes at [`SLOW_PORT`], and one to a
+        // COMMIT.
+        slow if slow.starts_with("slow ") => {
+            let times = slow[5..].split_once(' ');
+            let times =
+                times.and_then(|(all, commits)| Some((all.parse().ok()?, commits.parse().ok()?)));
+            let (all, commits) = times.unwrap_or_else(|| fail(slow));
+            SLOW.answers.store(all, Ordering::Relaxed);
+            SLOW.commits.store(commits, Ordering::Relaxed);
         }
         // The cable is as good as cut for so many seconds, and nobody at the
         // other end is told.

@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -227,6 +227,58 @@ impl Between {
         }
         self.shared.change(|state| state.is_deaf = false);
         start.elapsed()
+    }
+}
+
+/// How long a server takes that is far away or has slow disks, in milliseconds:
+/// for every answer, and for that to a COMMIT.
+#[derive(Default)]
+pub struct Slow {
+    pub answers: AtomicU64,
+    pub commits: AtomicU64,
+}
+
+impl Slow {
+    /// Takes connections for the server at `address`, which hears each request
+    /// that much later.
+    pub fn pass_on(&self, listener: &TcpListener, address: &str) {
+        thread::scope(|scope| {
+            for client in listener.incoming() {
+                let client = must(client, "a client");
+                // There may be none for now.
+                let Ok(server) = TcpStream::connect(address) else {
+                    continue;
+                };
+                must(server.set_nodelay(true), "TCP_NODELAY");
+                must(client.set_nodelay(true), "TCP_NODELAY");
+                let mut answers = must(server.try_clone(), "the server");
+                let mut to_client = must(client.try_clone(), "the client");
+                scope.spawn(move || {
+                    let _ = io::copy(&mut answers, &mut to_client);
+                    let _ = to_client.shutdown(Shutdown::Both);
+                });
+                scope.spawn(move || self.requests(client, &Mutex::new(server)));
+            }
+        });
+    }
+
+    /// They may overtake each other, which a session allows for.
+    fn requests(&self, mut client: TcpStream, server: &Mutex<TcpStream>) {
+        thread::scope(|scope| {
+            while let Ok(request) = read(&mut client) {
+                let commits = about_file(&request).and_then(|mut rest| word(&mut rest));
+                let time = match commits {
+                    Some(COMMIT) => &self.commits,
+                    _ => &self.answers,
+                };
+                let time = Duration::from_millis(time.load(Ordering::Relaxed));
+                scope.spawn(move || {
+                    thread::sleep(time);
+                    let _ = server.lock().unwrap().write_all(&record(&request));
+                });
+            }
+        });
+        let _ = server.lock().unwrap().shutdown(Shutdown::Both);
     }
 }
 

@@ -56,8 +56,8 @@ struct Known {
 
 pub struct Nfsd {
     known: Arc<Mutex<Known>>,
-    /// The address of the one machine that it serves.
-    client: &'static str,
+    /// The addresses of the machines that it serves.
+    clients: Vec<&'static str>,
     /// What it exports. The place of each is its number.
     exports: Vec<String>,
 }
@@ -98,7 +98,7 @@ impl Nfsd {
         }
         let server = Nfsd {
             known,
-            client,
+            clients: vec![client],
             exports: vec![FILES.into()],
         };
         server.start();
@@ -107,15 +107,18 @@ impl Nfsd {
 
     pub fn start(&self) {
         // It forgets these with each stop.
-        tell(
-            "auth.unix.ip",
-            &format!("nfsd {} {NEVER} test", self.client),
-        );
+        self.clients.iter().for_each(|client| allow(client));
         for (number, path) in self.exports.iter().enumerate() {
             export(number, path);
         }
         control("portlist", "tcp 2049");
         control("threads", "8");
+    }
+
+    /// Serves the machine with the address `client` as well.
+    pub fn serve_also(&mut self, client: &'static str) {
+        allow(client);
+        self.clients.push(client);
     }
 
     /// Serves another filesystem as well, at the directory `name` of the first.
@@ -191,6 +194,10 @@ impl Nfsd {
 fn tell(what: &str, line: &str) {
     let path = format!("/proc/self/net/rpc/{what}/channel");
     must(write(&path, line), &path);
+}
+
+fn allow(client: &str) {
+    tell("auth.unix.ip", &format!("nfsd {client} {NEVER} test"));
 }
 
 fn export(number: usize, path: &str) {
