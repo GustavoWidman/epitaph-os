@@ -5,7 +5,8 @@ to the standard output. `compare` prints how far the table is off instead.
 
 A number is a run of GitHub, whose results `gh` fetches. Anything else is a
 file that `cargo xtask test --json` wrote, or a directory with such files. A
-suite that these runs did not have on some machine keeps its numbers there."""
+suite that these runs did not have on some machine keeps its numbers there, and
+so does a test that failed."""
 
 import json
 import pathlib
@@ -45,23 +46,28 @@ def column(result):
     return f"{linux}{result['arch']}{'-1cpu' if result['cpus'] == 1 else ''}"
 
 
+def has_failed(result):
+    return result["outcome"] not in ("pass", "xfail", "skip")
+
+
 def seconds_of(files):
     """The usual seconds by the test and the column. What failed ended early or
     late. A boot has those that it takes beside its tests, as far as the results
     of one file tell them."""
     found = {}
     for results in files:
-        took = {}
+        took, failed = {}, {}
         for result in results:
-            if result["duration_ms"] is not None and result["outcome"] in ("pass", "xfail"):
+            if result["duration_ms"] is not None and result["outcome"] != "skip":
                 key = (result["name"], column(result))
-                took.setdefault(key, []).append(result["duration_ms"] / 1000)
-        names = {name for name, _ in took}
+                into = failed if has_failed(result) else took
+                into.setdefault(key, []).append(result["duration_ms"] / 1000)
+        names = {name for name, _ in [*took, *failed]}
         for (name, where), all_of_it in took.items():
             suite, _, test = name.partition("::")
             tests = [
                 statistics.median(seconds)
-                for (other, its), seconds in took.items()
+                for (other, its), seconds in {**failed, **took}.items()
                 if its == where
                 and other.startswith(f"{test}::")
                 # That one has a boot of its own.
@@ -119,16 +125,19 @@ def read(text):
     return rows
 
 
-def merged(old, new, names):
+def merged(old, new, names, failed=()):
     """The new rows, with the numbers of the old ones where the runs had no test
-    of a suite on a machine at all, as one of a few suites has not."""
+    of a suite on a machine at all, as one of a few suites has not, and for the
+    tests that `failed`."""
     had = {(name.split("::")[0], it) for name, it in names}
     rows = {}
     for name in sorted(old.keys() | new.keys()):
         suite, _, rest = name.partition("::")
         suite = rest if suite == "boot" else suite
         row = [
-            fresh if (suite, it) in had or fresh is not None else before
+            before
+            if fresh is None and ((suite, it) not in had or (name, it) in failed)
+            else fresh
             for it, fresh, before in zip(
                 COLUMNS, new.get(name, [None] * 6), old.get(name, [None] * 6)
             )
@@ -188,11 +197,13 @@ def results(sources):
 def main(sources):
     action = sources[0] if sources[:1] in (["-"], ["compare"]) else None
     found = list(results(sources[action is not None :]))
-    names = {(result["name"], column(result)) for results in found for result in results}
+    every = [result for results in found for result in results]
+    names = {(result["name"], column(result)) for result in every}
+    failed = {(result["name"], column(result)) for result in every if has_failed(result)}
     if not names:
         raise SystemExit(__doc__)
     old = read(TABLE.read_text()) if TABLE.exists() else {}
-    new = merged(old, table(found), names)
+    new = merged(old, table(found), names, failed)
     if action == "compare":
         print(compared(old, new), end="")
     elif action:

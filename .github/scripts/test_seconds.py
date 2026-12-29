@@ -4,6 +4,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+import unittest.mock
 
 import seconds
 
@@ -23,7 +24,7 @@ class Table(unittest.TestCase):
     def test_a_long_test_has_a_row_and_the_short_ones_share_that_of_the_boot(self):
         rows = seconds.table(
             [[
-                result("boot::user", 20),
+                result("boot::user", 80),
                 result("user::long", 5),
                 result("user::long", 7),
                 result("user::long", 90),
@@ -39,7 +40,8 @@ class Table(unittest.TestCase):
             rows,
             {
                 "user::long": [7, None, None, 0, None, None],
-                # 1.4 for the short ones, and 20 less 8.4 for all else.
+                # 1.4 for the short ones, and for all else 80 less 8.4 and less the
+                # 60 of the one that failed.
                 "boot::user": [13, None, None, None, 1, None],
             },
         )
@@ -79,6 +81,36 @@ class Table(unittest.TestCase):
             "swap::touch": [3, None, None],
             "user::new": [6, None, None],
             "user::other": [None, None, 8],
+        })
+
+    def test_what_failed_keeps_its_number(self):
+        old = {
+            "boot::services": [None, None, 90] + [None] * 3,
+            "services::timer": [None, None, 7] + [None] * 3,
+            "services::gone": [None, None, 5] + [None] * 3,
+            "user::hangs": [4] + [None] * 5,
+        }
+        found = [
+            result("boot::services", 240, arch="aarch64", outcome="fail"),
+            result("services::swap", 80, arch="aarch64"),
+            result("services::timer", None, arch="aarch64", outcome="fail"),
+            result("boot::user", 65),
+            result("user::hangs", 60, outcome="fail"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "results.json")
+            path.write_text(json.dumps(found))
+            table = pathlib.Path(directory, "seconds.txt")
+            table.write_text(seconds.write(old))
+            with unittest.mock.patch.object(seconds, "TABLE", table):
+                seconds.main([str(path)])
+            rows = seconds.read(table.read_text())
+        self.assertEqual({name: row[:3] for name, row in rows.items()}, {
+            "boot::services": [None, None, 90],
+            "boot::user": [5, None, None],
+            "services::swap": [None, None, 80],
+            "services::timer": [None, None, 7],
+            "user::hangs": [4, None, None],
         })
 
     def test_a_table_that_is_far_off_shows(self):
