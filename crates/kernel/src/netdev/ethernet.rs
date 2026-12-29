@@ -164,7 +164,7 @@ fn input(config: &config::Config, link: &Link, mut frame: Frame, ours: bool) {
     if above.is_none() {
         frame.packet.charge = None;
     }
-    packet::tap(interface, header, &frame.packet, direction);
+    packet::tap(interface, header, &frame.packet, frame.mark(), direction);
     if !filter::incoming(link, &mut frame, direction) {
         return;
     }

@@ -31,6 +31,7 @@ const NLM_F_APPEND: u16 = 0x800;
 
 pub const INET: u8 = 1;
 pub const ARP: u8 = 3;
+pub const NETDEV: u8 = 5;
 pub const BRIDGE: u8 = 7;
 /// `nf_inet_hooks`
 pub const PREROUTING: u32 = 0;
@@ -38,6 +39,9 @@ pub const INPUT: u32 = 1;
 pub const FORWARD: u32 = 2;
 pub const OUTPUT: u32 = 3;
 pub const POSTROUTING: u32 = 4;
+/// `nf_dev_hooks`
+pub const INGRESS: u32 = 0;
+pub const EGRESS: u32 = 1;
 /// `NF_IP_PRI_NAT_DST` and `NF_IP_PRI_NAT_SRC`
 pub const DESTINATION: i32 = -100;
 pub const SOURCE: i32 = 100;
@@ -136,9 +140,26 @@ impl Batch {
 
     /// A chain of packets in a hook: its type, hook and priority, and what
     /// becomes of those no rule decides about.
-    pub fn base(self, name: &str, (kind, hook, priority): (&str, u32, i32), policy: i32) -> Batch {
+    pub fn base(self, name: &str, hook: (&str, u32, i32), policy: i32) -> Batch {
+        self.base_with(name, hook, &[], policy)
+    }
+
+    /// The same of `NETDEV` for the frames of one interface.
+    pub fn base_on(self, name: &str, hook: u32, interface: &str) -> Batch {
+        let more = [(3, &text(interface)[..])];
+        self.base_with(name, ("filter", hook, 0), &more, ACCEPT)
+    }
+
+    fn base_with(
+        self,
+        name: &str,
+        (kind, hook, priority): (&str, u32, i32),
+        more: &[(u16, &[u8])],
+        policy: i32,
+    ) -> Batch {
         let table = self.table.clone();
-        let hook = nest(&[(1, &hook.to_be_bytes()), (2, &priority.to_be_bytes())]);
+        let (hook, priority) = (hook.to_be_bytes(), priority.to_be_bytes());
+        let hook = nest(&[&[(1, &hook[..]), (2, &priority)], more].concat());
         let attributes = [
             (1, &table[..]),
             (3, &text(name)[..]),

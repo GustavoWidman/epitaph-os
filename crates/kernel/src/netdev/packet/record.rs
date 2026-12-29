@@ -250,6 +250,10 @@ impl Frame {
             checksum,
             network_offset,
             tag,
+            // The options that tell these stand in the way.
+            mark: _,
+            priority: _,
+            lost: _,
         } = self;
         WaitingFrame {
             len: data.len() as u32,
@@ -285,6 +289,9 @@ impl Frame {
             checksum: *checksums,
             network_offset: *packet_at,
             tag: tag.map(|[control, protocol]| Tag { protocol, control }),
+            mark: 0,
+            priority: 0,
+            lost: 0,
         })
     }
 }

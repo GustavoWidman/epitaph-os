@@ -1956,7 +1956,7 @@ fn loopback_input(
         let kind = netdev::ethernet::ethertype_of(&packet);
         let header = Header::new(Mac::ZERO, Mac::ZERO, kind);
         let tap = |packet: &Packet, direction| {
-            netdev::packet::tap(&lo.interface, &header, packet, direction);
+            netdev::packet::tap(&lo.interface, &header, packet, meta.mark, direction);
         };
         tap(&packet, Direction::Outgoing);
         // It arrived, before anybody can read that it did.
