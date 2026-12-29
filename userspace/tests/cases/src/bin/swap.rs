@@ -98,7 +98,13 @@ const FAULTY_DISK: &str = "/dev/vdc";
 const FAILED_WRITES: Range<u64> = 1..257;
 const FAILED_READS: Range<u64> = 257..513;
 /// The steps of each thread of `swap::stress` by default.
-const STRESS_STEPS: usize = 10000;
+fn stress_steps() -> usize {
+    if cases::emulated() {
+        2500
+    } else {
+        10_000
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -151,7 +157,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "failing" => failing(disk),
         "claim" => claim(disk),
         "racing_off" => racing_off(disk),
-        "stress" => stress(disk, seed, steps.unwrap_or(STRESS_STEPS)),
+        "stress" => stress(disk, seed, steps.unwrap_or_else(stress_steps)),
         // What `reach` runs in a program of its own.
         "hold-args" => hold_args(),
         "tools" => tools(disk),
@@ -496,8 +502,23 @@ impl Area {
     /// Makes the whole of `path` a swap area and turns it on with `flags`,
     /// after turning off what a case that failed left on.
     fn on(path: &str, flags: u32) -> Area {
+        Area::with(path, pages_in(path), flags)
+    }
+
+    /// One for a case that needs swap to be full: the whole of `path`, or as
+    /// much as the machine has memory where emulated CPUs would take most of
+    /// a minute to fill all of it.
+    fn to_fill(path: &str) -> Area {
+        let pages = match cases::emulated() {
+            true => pages_of(memory()) as u64,
+            false => u64::MAX,
+        };
+        Area::with(path, pages.min(pages_in(path)), 0)
+    }
+
+    fn with(path: &str, pages: u64, flags: u32) -> Area {
         let _ = swapoff(path);
-        mkswap(path, pages_in(path), &[]);
+        mkswap(path, pages, &[]);
         swapon(path, flags)
             .unwrap_or_else(|errno| fail(format!("swapon {path} failed with {errno}")));
         Area { path: path.into() }
@@ -1255,7 +1276,7 @@ fn crowded_group(disk: &str) {
 fn streamed(disk: &str) {
     const FILE: &str = "/streamed";
     const LONG: Duration = Duration::from_secs(8);
-    let area = Area::on(disk, 0);
+    let area = Area::to_fill(disk);
     must_lock();
     let shared = Region::anonymous(1, memory::MAP_SHARED);
     // SAFETY: the page is there until the case ends, and only used as this.
@@ -1330,7 +1351,7 @@ fn crowded_files(disk: &str) {
     const FILE: &str = "/crowded-files";
     const LONG: Duration = Duration::from_secs(8);
     const READERS: usize = 4;
-    let area = Area::on(disk, 0);
+    let area = Area::to_fill(disk);
     must_lock();
     let shared = Region::anonymous(1, memory::MAP_SHARED);
     // SAFETY: the page is there until the case ends, and only used as this.
@@ -1425,10 +1446,7 @@ fn low(disk: &str) {
     /// it at it all the time, Linux would find every page in use, and so
     /// nothing to take but what `memory.low` keeps.
     const PERIOD: Duration = Duration::from_millis(500);
-    let _ = swapoff(disk);
-    mkswap(disk, (AREA / PAGE) as u64, &[]);
-    swapon(disk, 0).unwrap_or_else(|errno| fail(format!("swapon failed with {errno}")));
-    let area = Area { path: disk.into() };
+    let area = Area::with(disk, (AREA / PAGE) as u64, 0);
     must(fs::create_dir(SYS), SYS);
     must(mount("sysfs", SYS, "sysfs", 0), "a mount of sysfs");
     let generations = fs::read_to_string(GENERATIONS).ok();
@@ -1522,7 +1540,7 @@ fn beside_idle(disk: &str) {
         fill(&more, 0..pages, 9);
         std::mem::forget(more);
     };
-    let area = Area::on(disk, 0);
+    let area = Area::to_fill(disk);
     must_lock();
     let shared = Region::anonymous(1, memory::MAP_SHARED);
     // SAFETY: the page is there until the case ends, and only used as this.
