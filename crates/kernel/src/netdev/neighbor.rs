@@ -188,9 +188,11 @@ struct Pending {
 }
 
 impl Pending {
-    fn release(self, interface: &Interface, mac: Mac) -> Option<(Mac, Packet)> {
+    /// Sends it to the neighbor, which has `mac`; `None` if it cannot.
+    fn go_on(self, interface: &Interface, mac: Mac) -> Option<()> {
         let Some((mut header, meta)) = self.bridge else {
-            return Some((mac, self.packet));
+            super::ethernet::send(interface, mac, self.packet);
+            return Some(());
         };
         let config = interface.net.config();
         let input = config.link(meta.physical_in)?;
@@ -212,7 +214,7 @@ impl Pending {
                 filter: Some(meta),
             },
         );
-        None
+        Some(())
     }
 }
 
@@ -229,15 +231,11 @@ pub fn resolve_bridge(interface: &Interface, addr: IpAddr, frame: super::Frame) 
 /// the neighbor's MAC when that is known, else holds it while the neighbor
 /// resolves.
 pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(Mac, Packet)> {
-    resolve_pending(
-        interface,
-        addr,
-        Pending {
-            packet,
-            bridge: None,
-        },
-    )
-    .map(|(mac, pending)| (mac, pending.packet))
+    let pending = Pending {
+        packet,
+        bridge: None,
+    };
+    resolve_pending(interface, addr, pending).map(|(mac, pending)| (mac, pending.packet))
 }
 
 fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Option<(Mac, Pending)> {
@@ -343,30 +341,24 @@ fn look_for_failed(interface: &Interface, neighbors: &Neighbors, addr: IpAddr) -
 }
 
 /// Takes what an ARP or Neighbor Discovery message says about neighbor
-/// `addr` on `interface`, and returns the packets that waited for its MAC.
-pub fn update(
-    interface: &Interface,
-    addr: IpAddr,
-    mac: Option<Mac>,
-    update: Update,
-) -> Vec<(Mac, Packet)> {
+/// `addr` on `interface`, and sends the packets that waited for its MAC.
+pub fn update(interface: &Interface, addr: IpAddr, mac: Option<Mac>, update: Update) {
     let key = Key {
         ifindex: interface.index,
         addr,
     };
     let index = shard_of(key);
     let neighbors = interface.net.neighbors();
-    let released = {
+    let waiting = {
         let mut shard = neighbors.shards[index].lock();
-        let released = shard.cache.update(inet::now(), key, mac, update);
+        let waiting = shard.cache.update(inet::now(), key, mac, update);
         rearm(&interface.net, index, &mut shard);
-        released
+        waiting
     };
     neighbors.changed();
-    released
-        .into_iter()
-        .filter_map(|(mac, pending)| pending.release(interface, mac))
-        .collect()
+    for (mac, pending) in waiting {
+        pending.go_on(interface, mac);
+    }
 }
 
 /// The MAC of neighbor `addr` on interface `index` of `net`, if it is known.
@@ -442,9 +434,7 @@ pub fn set(interface: &Interface, addr: IpAddr, mac: Mac, state: State) {
     };
     neighbors.changed();
     for (mac, pending) in waiting {
-        if let Some((mac, packet)) = pending.release(interface, mac) {
-            super::ethernet::send(interface, mac, packet);
-        }
+        pending.go_on(interface, mac);
     }
 }
 

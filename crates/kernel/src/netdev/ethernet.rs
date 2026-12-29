@@ -414,10 +414,7 @@ fn arp_input(link: &Link, config: &config::Config, body: &[u8]) {
             _ => Update::GRATUITOUS,
         };
         let sender = IpAddr::V4(message.sender_ip);
-        let released = neighbor::update(interface, sender, Some(message.sender_mac), update);
-        for (mac, packet) in released {
-            send(interface, mac, packet);
-        }
+        neighbor::update(interface, sender, Some(message.sender_mac), update);
     }
     if message.operation != arp::Operation::Request {
         return;
@@ -593,11 +590,6 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
         interface.count(Count::ReceiveError);
         return;
     };
-    let release = |released: alloc::vec::Vec<(Mac, Packet)>| {
-        for (mac, packet) in released {
-            send(interface, mac, packet);
-        }
-    };
     match message {
         Message::NeighborSolicitation { target, source } => {
             let address = config.address(index, target.into());
@@ -620,12 +612,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 return;
             }
             if let (false, Some(mac)) = (src.is_unspecified(), source) {
-                release(neighbor::update(
-                    interface,
-                    IpAddr::V6(src),
-                    Some(mac),
-                    Update::SOLICITATION,
-                ));
+                neighbor::update(interface, IpAddr::V6(src), Some(mac), Update::SOLICITATION);
             }
             // An anycast or proxy target cannot be the source of its reply.
             let destination = if src.is_unspecified() {
@@ -687,7 +674,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             let is_default = link.conf6.hears_routers() && config.is_default_router(index, target);
             let target = IpAddr::V6(target);
             let update = Update::advertisement(flags.solicited, flags.override_, flags.router);
-            release(neighbor::update(interface, target, target_mac, update));
+            neighbor::update(interface, target, target_mac, update);
             if is_default && !flags.router && neighbor::is_host(interface, target) {
                 let _ = net.change(|draft| {
                     draft.forget_router(index, target);
@@ -707,12 +694,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                     create: true,
                     router: Some(true),
                 };
-                release(neighbor::update(
-                    interface,
-                    IpAddr::V6(src),
-                    Some(mac),
-                    update,
-                ));
+                neighbor::update(interface, IpAddr::V6(src), Some(mac), update);
             }
             let now = inet::now();
             let _ = net.change(|draft| {
