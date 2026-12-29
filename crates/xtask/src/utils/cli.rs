@@ -66,7 +66,11 @@ impl Cli {
             } => test::products(options, boots_on, &directory),
             CommandLine::Bench(options) => test::bench(options),
             CommandLine::Lint { quick } => commands::lint(quick),
-            CommandLine::Host { part, names } => commands::host(part, &names),
+            CommandLine::Host {
+                part,
+                names,
+                no_run,
+            } => commands::host(part, &names, no_run),
             CommandLine::GenAbi => gen_abi::gen_abi(),
             CommandLine::Numbers => numbers::numbers(),
         }
@@ -137,6 +141,9 @@ enum CommandLine {
         part: Option<commands::HostPart>,
         /// Run the tests of these crates and these scripts in Python alone.
         names: Vec<String>,
+        /// Build the tests and run none.
+        #[arg(long)]
+        no_run: bool,
     },
     #[command(
         name = "gen-abi",
