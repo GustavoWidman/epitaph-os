@@ -730,6 +730,7 @@ constants! {
     LOCK_EX = 2;
     LOCK_NB = 4;
     LOCK_UN = 8;
+    LOCK_MAND = 32;
 }
 
 constants! {

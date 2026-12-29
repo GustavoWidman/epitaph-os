@@ -234,9 +234,13 @@ impl<O: Copy + Ord> Locks<O> {
 
     /// Which kind of lock `owner` has on the first byte that it has any of.
     pub fn kind_of(&self, owner: O) -> Option<LockKind> {
+        self.held_in(owner, Span::FILE).map(|held| held.kind)
+    }
+
+    /// The first lock of `owner` that has bytes of `span`.
+    pub fn held_in(&self, owner: O, span: Span) -> Option<Lock<O>> {
         let held = self.owners.get(&owner)?;
-        held.conflict(LockKind::Exclusive, Span::FILE)
-            .map(|held| held.kind)
+        held.conflict(LockKind::Exclusive, span)
     }
 
     /// The first lock that `wanted` cannot be held together with.

@@ -4,8 +4,8 @@ use alloc::sync::Arc;
 
 use abi::{
     resolve::{self, RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT},
-    AtFlags, Dirent64, Errno, FcntlCmd, Flock, Ioctl, MemfdFlags, OpenFlags, OpenHow, Personality,
-    Seals, Stat, AT_FDCWD,
+    AtFlags, Dirent64, Errno, FcntlCmd, Flock, FlockOp, Ioctl, MemfdFlags, OpenFlags, OpenHow,
+    Personality, Seals, Stat, AT_FDCWD,
 };
 use cred::Capability;
 use landlock::Fs;
@@ -557,6 +557,10 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
 }
 
 pub fn flock(fd: i32, operation: u32) -> Result {
+    // Linux takes no notice of these since they never kept anybody out.
+    if operation & FlockOp::LOCK_MAND.0 != 0 {
+        return Ok(0);
+    }
     locks::flock(&*file(fd)?, operation)
 }
 
