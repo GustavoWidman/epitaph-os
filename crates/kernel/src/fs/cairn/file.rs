@@ -504,6 +504,21 @@ impl Node {
         process::for_each_mm(|mm| mm.with(|space| space.write_protect_file(&inode, indexes)));
     }
 
+    /// Unmaps the pages of `range`, which have left the cache, if a program may
+    /// store to them. The caller holds `io`: whoever changes the file next and
+    /// then stores to it finds a page that the file has.
+    fn unmap_stores(&self, range: Range<u64>) {
+        if self.writable_maps.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Some(me) = self.me.upgrade() {
+            let inode: Arc<dyn Inode> = me;
+            process::for_each_mm(|mm| {
+                mm.with(|space| space.file_punched(&inode, range.clone()));
+            });
+        }
+    }
+
     /// Drops up to `want` clean pages no one holds or maps. Takes no lock it
     /// would wait for.
     pub(super) fn reclaim(&self, choice: &Choice, want: usize) -> usize {
@@ -993,6 +1008,7 @@ impl Node {
         if size < old {
             let cut = end / PAGE..u64::MAX;
             self.pages.remove(cut.clone());
+            self.unmap_stores(cut.clone());
             self.forget_dirty(cut);
         }
         Ok(())
@@ -1103,6 +1119,7 @@ impl Node {
         let whole = first / PAGE..last.max(first) / PAGE;
         drop(volume);
         self.pages.remove(whole.clone());
+        self.unmap_stores(whole.clone());
         self.forget_dirty(whole);
         self.modified();
         self.listed();
