@@ -3,7 +3,7 @@
 //! and each a page long, as through one.
 
 use alloc::{format, sync::Arc, vec::Vec};
-use core::{hint::black_box, ptr};
+use core::{hint::black_box, ops::Range, ptr};
 
 use abi::{OpenFlags, Timespec, AT_FDCWD};
 use vfs::{tmpfs::Tmpfs, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, Host, Vfs};
@@ -40,28 +40,62 @@ impl Host for Zero {
     }
 }
 
-/// The bytes of the stack below this frame that `f` used, at most, on a
-/// thread of the size every task has: the part of it that `f` found
-/// painted and left otherwise.
-#[inline(never)]
-pub(super) fn stack_used<R>(f: impl FnOnce() -> R) -> (usize, R) {
+/// Paints the stack of a thread of the size every task has, but for
+/// [`MARGIN`] below `here` in the caller's frame, and says which part that is.
+#[inline(always)]
+fn paint(here: &u8) -> Range<usize> {
     let top = sched::current().kernel_stack_top();
     let bottom = top - TASK_STACK_PAGES * PAGE_SIZE;
-    let here = 0u8;
-    let end = (ptr::from_ref(&here).addr() - MARGIN) & !7;
+    let end = (ptr::from_ref(here).addr() - MARGIN) & !7;
     for word in (bottom..end).step_by(8) {
         // SAFETY: the word is on this task's stack, below the frames of
         // this function and its callers, where nothing lives: a call from
         // here writes it before it reads it.
         unsafe { ptr::write_volatile(word as *mut u64, PAINT) };
     }
+    bottom..end
+}
+
+/// The bytes of the stack below this frame that `f` used, at most, on a
+/// thread of the size every task has: the part of it that `f` found
+/// painted and left otherwise.
+#[inline(never)]
+pub(super) fn stack_used<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    let here = 0u8;
+    let painted = paint(&here);
+    let end = painted.end;
     let result = black_box(f());
-    let lowest = (bottom..end).step_by(8).find(|&word| {
-        // SAFETY: as above; the word is read as a whole.
+    let lowest = painted.step_by(8).find(|&word| {
+        // SAFETY: as in `paint`; the word is read as a whole.
         let found = unsafe { ptr::read_volatile(word as *const u64) };
         found != PAINT
     });
     (end + MARGIN - lowest.unwrap_or(end), result)
+}
+
+/// Calls `f` from below the part of the stack that [`paint`] leaves out.
+#[inline(never)]
+fn from_below<R>(f: impl FnOnce() -> R) -> R {
+    let above = black_box([0u8; MARGIN]);
+    let result = f();
+    black_box(&above);
+    result
+}
+
+/// What `f` leaves on the stack in its frames and those below, and the paint
+/// around it, from the lowest word up, on a thread of the size every task
+/// has.
+#[inline(never)]
+pub(super) fn stack_left<R>(f: impl FnOnce() -> R) -> (Vec<u64>, R) {
+    let mut left = Vec::with_capacity(TASK_STACK_PAGES * PAGE_SIZE / 8);
+    let here = 0u8;
+    let painted = paint(&here);
+    let result = black_box(from_below(f));
+    left.extend(painted.step_by(8).map(|word| {
+        // SAFETY: as in `paint`; the word is read as a whole.
+        unsafe { ptr::read_volatile(word as *const u64) }
+    }));
+    (left, result)
 }
 
 /// A frame of a known size, written whole.

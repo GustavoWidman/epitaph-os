@@ -6,6 +6,8 @@
 //! "A depth-16 circuit for the AES S-box" and the one before it with 115
 //! gates.
 
+use alloc::boxed::Box;
+
 use crate::{secret::wipe_values, BLOCK, ROUNDS};
 
 /// How many blocks one call works on.
@@ -17,8 +19,9 @@ type Planes = [u64; 8];
 
 /// The round keys of an AES key of 128 or 256 bits.
 pub struct Keys {
-    /// Each in all four blocks.
-    planes: [Planes; ROUNDS + 1],
+    /// Each in all four blocks. They stay where they are made when the keys
+    /// move.
+    planes: Box<[Planes; ROUNDS + 1]>,
     rounds: usize,
 }
 
@@ -225,7 +228,7 @@ impl Keys {
             w[i] = w[i - words] ^ word;
         }
         let mut keys = Keys {
-            planes: [[0; 8]; ROUNDS + 1],
+            planes: Box::new([[0; 8]; ROUNDS + 1]),
             rounds,
         };
         for (planes, words) in keys.planes.iter_mut().zip(w.as_chunks::<4>().0) {
@@ -245,14 +248,14 @@ impl Keys {
     }
 
     /// The key of round `round`.
-    pub(crate) fn round(&self, round: usize) -> [u8; BLOCK] {
+    pub fn round(&self, round: usize) -> [u8; BLOCK] {
         let bytes = unslice(&self.planes[round]);
         core::array::from_fn(|i| bytes[i])
     }
 
     /// The same as the instructions that decrypt take it: with the columns
     /// unmixed.
-    pub(crate) fn unmixed(&self, round: usize) -> [u8; BLOCK] {
+    pub fn unmixed(&self, round: usize) -> [u8; BLOCK] {
         let mut planes = self.planes[round];
         unmix_columns(&mut planes);
         let bytes = unslice(&planes);
