@@ -155,6 +155,7 @@ numbers! {
     migrate_pages 256 238
     mincore 27 232
     mlock 149 228
+    mlock2 325 284
     mlockall 151 230
     mkdirat 258 34
     mknodat 259 33

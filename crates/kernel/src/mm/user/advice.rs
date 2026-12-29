@@ -120,7 +120,8 @@ impl AddressSpace {
                 {
                     return Err(Errno::EINVAL);
                 }
-                self.change_traits(range, add, remove);
+                let changed = self.change_traits(range, add, remove);
+                changed.map_err(|_| Errno::EAGAIN)?;
             }
             Advice::Unguard => self.unguard(range),
             Advice::Cold | Advice::PageOut if locked => return Err(Errno::EINVAL),
@@ -203,18 +204,28 @@ impl AddressSpace {
     }
 
     /// Gives the mappings in `range` the traits `add` and takes `remove`
-    /// from them. Droppable memory cannot be locked, and stays as it is.
-    pub fn change_traits(&mut self, range: Range<u64>, add: Traits, remove: Traits) {
+    /// from them. If there may be no more mappings, nothing changes.
+    pub fn change_traits(
+        &mut self,
+        range: Range<u64>,
+        add: Traits,
+        remove: Traits,
+    ) -> Result<(), Errno> {
+        self.check_cuts(range.clone(), |vma| {
+            vma.traits_with(add, remove) != vma.traits
+        })?;
+        self.give_traits(range, add, remove);
+        Ok(())
+    }
+
+    /// The same for a mapping that was just made, for which there was room.
+    pub fn give_traits(&mut self, range: Range<u64>, add: Traits, remove: Traits) {
         self.split_at(range.start);
         self.split_at(range.end);
         let mut asked = 0;
         for (_, vma) in self.vmas.range_mut(range.clone()) {
-            let add = match vma.traits.contains(Traits::DROPPABLE) {
-                true => add.changed(Traits::NONE, Traits::LOCK),
-                false => add,
-            };
             asked -= vma.asked() as i64;
-            vma.traits = vma.traits.changed(add, remove);
+            vma.traits = vma.traits_with(add, remove);
             asked += vma.asked() as i64;
         }
         self.counts.ask(asked);

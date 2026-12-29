@@ -212,6 +212,16 @@ impl Vma {
         }
     }
 
+    /// Its traits with `add` and without `remove`. Droppable memory cannot be
+    /// locked, and stays as it is.
+    pub(super) fn traits_with(&self, add: Traits, remove: Traits) -> Traits {
+        let add = match self.traits.contains(Traits::DROPPABLE) {
+            true => add.changed(Traits::NONE, Traits::LOCK),
+            false => add,
+        };
+        self.traits.changed(add, remove)
+    }
+
     /// Whether stores through a shared mapping may reach what backs it.
     pub fn writable(&self) -> bool {
         match &self.backing {

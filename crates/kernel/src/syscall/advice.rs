@@ -276,7 +276,7 @@ pub fn munlock(address: u64, len: u64) -> Result {
 /// which is an error.
 fn change_lock(space: &mut AddressSpace, range: Range<u64>, traits: Traits) -> Result<()> {
     let (end, outcome) = space.reach(range.clone(), |_| Ok(()));
-    space.change_traits(range.start..end, traits, Traits::LOCK);
+    space.change_traits(range.start..end, traits, Traits::LOCK)?;
     outcome
 }
 
@@ -311,7 +311,7 @@ pub fn mlockall(flags: u32) -> Result {
         if flags & MCL_CURRENT == 0 {
             return Ok(Vec::new());
         }
-        space.change_traits(0..USER_END, traits, Traits::LOCK);
+        space.change_traits(0..USER_END, traits, Traits::LOCK)?;
         Ok(mapped)
     })?;
     for range in mapped {
@@ -325,8 +325,8 @@ pub fn munlockall() -> Result {
     let mm = current().thread().mm();
     mm.with(|space| {
         space.set_future_traits(Traits::NONE);
-        space.change_traits(0..USER_END, Traits::NONE, Traits::LOCK);
-    });
+        space.change_traits(0..USER_END, Traits::NONE, Traits::LOCK)
+    })?;
     Ok(0)
 }
 

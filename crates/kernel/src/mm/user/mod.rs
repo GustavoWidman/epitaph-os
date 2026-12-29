@@ -481,7 +481,7 @@ impl AddressSpace {
         )?;
         // The object ends with its pages, so a stack does not grow from it.
         let traits = traits.changed(Traits::PINNED, Traits::GROWS_DOWN);
-        self.change_traits(start..start + len, traits, self.future);
+        self.give_traits(start..start + len, traits, self.future);
         Ok(pages)
     }
 
@@ -513,6 +513,26 @@ impl AddressSpace {
         }
     }
 
+    /// `ENOMEM` if there would be too many mappings once those that `range`
+    /// has a part of are cut at its ends. Only what `changes` counts, as the
+    /// others go on in one piece.
+    fn check_cuts(&self, range: Range<u64>, changes: impl Fn(&Vma) -> bool) -> Result<(), Errno> {
+        let most = MAP_COUNT.load(Ordering::Relaxed);
+        if self.vmas.len() + 2 <= most {
+            return Ok(());
+        }
+        let is_cut = |at: u64| {
+            let vma = self.vma_at(VirtAddr::new(at));
+            vma.is_some_and(|vma| vma.start.as_u64() < at && changes(vma))
+        };
+        let cuts = [range.start, range.end].map(is_cut);
+        let cuts = cuts.into_iter().filter(|&is_cut| is_cut).count();
+        match cuts > 0 && self.vmas.len() + cuts > most {
+            true => Err(Errno::ENOMEM),
+            false => Ok(()),
+        }
+    }
+
     /// Changes the protection of `start..start + len`, up to the first hole
     /// or the first mapping that may not have `protection`, which is an error.
     /// If there may be no more mappings, nothing changes.
@@ -532,16 +552,7 @@ impl AddressSpace {
         if end == start {
             return outcome;
         }
-        if self.vmas.len() + 2 > MAP_COUNT.load(Ordering::Relaxed) {
-            let is_cut = |&at: &u64| {
-                let vma = self.vma_at(VirtAddr::new(at));
-                vma.is_some_and(|vma| vma.start.as_u64() < at && vma.protection != protection)
-            };
-            let cuts = [start, end].iter().filter(|at| is_cut(at)).count();
-            if cuts > 0 && self.vmas.len() + cuts > MAP_COUNT.load(Ordering::Relaxed) {
-                return Err(Errno::ENOMEM);
-            }
-        }
+        self.check_cuts(start..end, |vma| vma.protection != protection)?;
 
         self.split_at(start);
         self.split_at(end);
@@ -629,8 +640,9 @@ impl AddressSpace {
     }
 
     /// Moves the program break to `requested` and returns the break, which
-    /// stays where it was if the request is below the heap start or would
-    /// run into another mapping, or if no `exec` has placed the heap.
+    /// stays where it was if the request is below the heap start, would run
+    /// into another mapping or make one too many, or if no `exec` has placed
+    /// the heap.
     pub fn set_brk(&mut self, requested: VirtAddr) -> VirtAddr {
         let requested = requested.as_u64();
         if self.brk_start == 0 || requested < self.brk_start {
@@ -641,7 +653,9 @@ impl AddressSpace {
         };
         let old_end = page_ceil(self.brk).expect("break below the user end");
         if new_end < old_end {
-            if self.check_unsealed(new_end, old_end).is_err() {
+            let free = self.check_unsealed(new_end, old_end);
+            let free = free.and_then(|()| self.check_cut(new_end, old_end));
+            if free.is_err() {
                 return self.brk();
             }
             self.remove_range(new_end, old_end);
@@ -1106,7 +1120,7 @@ impl AddressSpace {
             backing,
             name,
         )?;
-        self.change_traits(start.as_u64()..end, traits, Traits::NONE);
+        self.give_traits(start.as_u64()..end, traits, Traits::NONE);
         Ok(())
     }
 
