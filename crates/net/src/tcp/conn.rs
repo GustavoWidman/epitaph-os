@@ -38,6 +38,9 @@ pub(super) const OBJECTION_INTERVAL: Duration = Duration::from_millis(500);
 /// Linux's `tcp_retries2` and `tcp_synack_retries`.
 const MAX_RETRIES: u32 = 15;
 const SYNACK_RETRIES: u32 = 5;
+/// So many timeouts of a SYN come before the first that is longer,
+/// `tcp_syn_linear_timeouts` of Linux.
+const STEADY_SYNS: u32 = 4;
 /// How often a connection that no program has any more tries again if
 /// [`Config::orphan_retries`] leaves it open.
 const ORPHAN_RETRIES: u32 = 8;
@@ -1169,12 +1172,8 @@ impl Connection {
     /// as its tries take from the shortest timeout on. A slow path has fewer
     /// in that time, `retransmits_timed_out` of Linux.
     fn is_given_up(&self, now: Instant) -> bool {
-        /// How often the shortest timeout doubles before it is the longest.
-        const DOUBLINGS: u32 = (MAX_RTO.as_millis() / MIN_RTO.as_millis()).ilog2();
         let tries = self.orphan_tries(self.rto());
-        let doubled = MIN_RTO * ((2 << tries.min(DOUBLINGS)) - 2);
-        let patience = doubled + MAX_RTO * tries.saturating_sub(DOUBLINGS);
-        now.since(self.repeats_since) >= patience
+        now.since(self.repeats_since) >= patience(MIN_RTO, tries)
     }
 
     /// Whether the peer left enough questions of the keepalive without an answer.
@@ -1195,8 +1194,9 @@ impl Connection {
             self.repeats_since = now;
         }
         self.retries = self.retries.saturating_add(1);
+        let is_syn = self.state == State::SynSent;
         let limit = match self.state {
-            State::SynSent => self.config.syn_retries,
+            State::SynSent => self.config.syn_retries.saturating_add(STEADY_SYNS),
             State::SynReceived => SYNACK_RETRIES,
             _ => MAX_RETRIES,
         };
@@ -1208,12 +1208,20 @@ impl Connection {
         } else if self.orphaned {
             self.retries > 1 && self.is_given_up(now)
         } else {
-            u32::from(self.retries) > limit
+            // The setting says how often a SYN goes out again if each waits
+            // twice as long as the last, and with that for how long.
+            let waited = self.unacked_since.map(|since| now.since(since));
+            let is_late =
+                |waited| waited >= INITIAL_RTO + patience(INITIAL_RTO, self.config.syn_retries);
+            u32::from(self.retries) > limit || is_syn && waited.is_some_and(is_late)
         };
         if gives_up {
             return self.finish(Some(self.silence()));
         }
-        self.backoff = self.backoff.saturating_add(1);
+        // What is lost of a handshake is mostly lost by chance.
+        if !is_syn || u32::from(self.retries) > STEADY_SYNS {
+            self.backoff = self.backoff.saturating_add(1);
+        }
         if self.state.synchronized() {
             self.recover();
             self.loss = true;
@@ -1347,9 +1355,10 @@ impl Connection {
             self.snd_wl1 = segment.seq();
             self.rto_at = None;
             self.unacked_since = None;
+            let is_first = self.retries == 0;
             self.retries = 0;
             if let Some((_, at)) = self.rtt_sample.take() {
-                if self.backoff == 0 {
+                if is_first {
                     self.sample_rtt(now, now.since(at));
                 }
             }
@@ -2635,6 +2644,14 @@ impl Connection {
     }
 }
 
+/// How long `tries` take that each wait twice as long as the one before, up to
+/// the longest timeout, if the first waits twice `least`.
+fn patience(least: Duration, tries: u32) -> Duration {
+    let doublings = (MAX_RTO.as_millis() / least.as_millis()).ilog2();
+    let doubled = least * ((2 << tries.min(doublings)) - 2);
+    doubled + MAX_RTO * tries.saturating_sub(doublings)
+}
+
 /// The MSS offered over a link of `mtu` bytes: what an IP datagram holds
 /// after the IP and TCP headers.
 fn advertised_mss(remote: SocketAddr, mtu: usize) -> usize {
@@ -3829,6 +3846,58 @@ mod tests {
             let (time, error) = time_alone(tx, Instant(0));
             assert_eq!(time.as_secs(), seconds, "{timeout}");
             assert_eq!(error, Some(Error::TimedOut));
+        }
+    }
+
+    #[test]
+    fn a_syn_without_an_answer_goes_out_each_second_at_first() {
+        let all: &[u64] = &[0, 1, 2, 3, 4, 5, 7, 11, 19, 35, 67, 131];
+        let ends = [(1, 3), (2, 7), (3, 19), (4, 35), (5, 67), (6, 131)];
+        for (syn_retries, end) in ends {
+            let config = Config {
+                syn_retries,
+                ..Config::default()
+            };
+            let (local, remote) = ("192.0.2.1:1234", "192.0.2.2:5678");
+            let (local, remote) = (local.parse().unwrap(), remote.parse().unwrap());
+            let start = Instant(0);
+            let mut tx = Connection::connect(config, local, remote, Seq(1), 0, start);
+            let mut wire = Vec::new();
+            let mut times = Vec::new();
+            tx.output(start, &mut wire);
+            let mut now = start;
+            while tx.state != State::Closed {
+                times.extend(wire.drain(..).map(|_| now.since(start).as_secs()));
+                now = tx.deadline().expect("a timer while it is open");
+                tx.on_timer(now, &mut wire);
+            }
+            times.push(now.since(start).as_secs());
+            let last = all.iter().position(|&at| at == end).unwrap();
+            assert_eq!(times, all[..=last], "{syn_retries}");
+            assert_eq!(tx.error(), Some(Error::TimedOut));
+        }
+    }
+
+    #[test]
+    fn the_answer_to_a_syn_that_was_repeated_times_nothing() {
+        for repeats in 0..3 {
+            let (local, remote) = ("192.0.2.1:1234", "192.0.2.2:5678");
+            let (local, remote) = (local.parse().unwrap(), remote.parse().unwrap());
+            let (config, start) = (Config::default(), Instant(0));
+            let mut tx = Connection::connect(config, local, remote, Seq(1), 0, start);
+            let (mut now, mut wire) = (start, Vec::new());
+            tx.output(now, &mut wire);
+            for _ in 0..repeats {
+                now = tx.deadline().unwrap();
+                tx.on_timer(now, &mut wire);
+            }
+            let syn = segment(wire.pop().unwrap());
+            let mut rx = Connection::accept(config, remote, local, &syn, Seq(10), 0, now);
+            let mut answer = Vec::new();
+            rx.output(now, &mut answer);
+            tx.input(now, &segment(answer.pop().unwrap()), &mut Vec::new());
+            assert_eq!(tx.state, State::Established);
+            assert_eq!(tx.srtt.is_some(), repeats == 0, "{repeats}");
         }
     }
 
