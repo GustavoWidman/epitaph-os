@@ -1,8 +1,9 @@
 //! Swap areas: a partition or a file that `swapon` gave pages to, and
 //! `swapoff` takes back.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
+    slice,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering},
     time::Duration,
 };
@@ -263,6 +264,39 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
     );
     super::writer::start();
     Ok(())
+}
+
+/// What the header in `first` is known by.
+fn sum_of(first: &[u8]) -> u32 {
+    !checksum::crc32c(!0, first)
+}
+
+/// What the header at `sector` of `device` is known by, read from the disk
+/// itself.
+fn header_on(device: &BlockDevice, sector: u64) -> Result<u32, Errno> {
+    let frame = frame::alloc_frame(Purpose::Kernel).ok_or(Errno::ENOMEM)?;
+    let mut batch = Batch::new(device);
+    let segment = Segment {
+        phys: frame.as_u64(),
+        len: SLOT_BYTES,
+    };
+    let read = batch.read(sector, segment);
+    let read = read.and_then(|()| batch.submit().wait());
+    // SAFETY: the frame is this function's alone, and the read of it is over.
+    let first = unsafe { slice::from_raw_parts(frame.to_virt().as_ptr::<u8>(), PAGE_SIZE) };
+    let sum = sum_of(first);
+    frame::put_frames(frame);
+    read.map(|()| sum)
+}
+
+/// Fails, with the reason, unless `device` starts with a header that is known
+/// by `header`.
+pub fn is_left_on(device: &BlockDevice, header: u32) -> Result<(), String> {
+    match header_on(device, 0) {
+        Ok(own) if own == header => Ok(()),
+        Ok(_) => Err("the disk has no such swap area".into()),
+        Err(why) => Err(format!("the disk cannot be read: {why:?}")),
+    }
 }
 
 /// `EPERM` for a device that takes no writes, and `EINVAL` for one whose
