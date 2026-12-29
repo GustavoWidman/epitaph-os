@@ -64,6 +64,7 @@ mod namespaces;
 mod overlay;
 mod requests;
 mod seccomp;
+mod swap;
 mod terminals;
 mod tmpfs;
 
@@ -80,6 +81,7 @@ pub use namespaces::*;
 pub use overlay::*;
 pub use requests::*;
 pub use seccomp::*;
+pub use swap::*;
 pub use terminals::*;
 pub use tmpfs::*;
 
@@ -133,6 +135,7 @@ sections! {
     38 MountedFilesystem "mounted filesystem" version 3,
     39 NamedFile "named file" version 3,
     40 Mount "mount" version 4,
+    138 SwapArea "swap area" version 1,
     41 NextNumbers "next numbers" version 2,
     112 Ipc "IPC tables" version 1,
     113 Segment "shared memory segment" version 1,
@@ -165,6 +168,7 @@ sections! {
     4 Space "address space" version 6 with the bytes of 5,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
+    139 SwappedPages "pages in swap" version 1,
     6 Terminal "terminal" version 2,
     22 PseudoTerminal "pseudo-terminal" version 1,
     17 Pipe "pipe" version 1,

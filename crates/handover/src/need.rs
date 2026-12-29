@@ -150,6 +150,10 @@ pub struct Costs {
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
     pub payer: u64,
+    /// A swap area, each of its slots and each piece of its file.
+    pub swap_area: u64,
+    pub swap_slot: u64,
+    pub swap_piece: u64,
     /// An interface that is a TUN device, without its queues.
     pub tun_device: u64,
     /// One that somebody made of others or of nothing, what it takes besides if
@@ -428,7 +432,21 @@ impl Record {
         let tables = self.spaces.iter().map(|space| {
             let own = Owner::Space(space.number);
             let runs = self.runs.iter().filter(move |runs| runs.owner == own);
-            tables(runs.flat_map(|runs| &runs.runs))
+            let runs = runs.flat_map(|runs| &runs.runs);
+            let of_frames = tables(runs.map(|run| (run.page, run.count)));
+            // Many a table has pages of both kinds, and counts twice.
+            match self.swapped_of(space.number) {
+                [] => of_frames,
+                swapped => {
+                    let runs = swapped.iter().flat_map(|part| &part.runs);
+                    of_frames + tables(runs.map(|run| (run.page, run.count)))
+                }
+            }
+        });
+        let areas = self.swap_areas.iter().map(|area| {
+            costs.swap_area
+                + u64::from(area.slots) * costs.swap_slot
+                + u64::from(area.pieces) * costs.swap_piece
         });
         let shared = shared.saturating_sub(self.pages_of_files());
         let is_file = |object: &&Object| matches!(object.contents, Contents::File(_));
@@ -545,6 +563,7 @@ impl Record {
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
             + payers as u64 * costs.payer
+            + areas.sum::<u64>()
             + self.group_openings.len() as u64 * costs.object
             + requests.sum::<usize>() as u64 * costs.object
             + descriptors.sum::<u64>() * costs.descriptor
@@ -662,14 +681,15 @@ fn listed(owner: &Owner, run: &Run) -> bool {
     matches!(owner, Owner::Object(_)) || run.marks.contains(RunMarks::COPIED)
 }
 
-/// How many page tables lead to `runs`, which are in order.
-fn tables<'a>(runs: impl Iterator<Item = &'a Run>) -> u64 {
+/// How many page tables lead to `runs` of a page and of how many follow it,
+/// which are in order.
+fn tables(runs: impl Iterator<Item = (u64, u32)>) -> u64 {
     let mut next = [0; LEVELS.len()];
     let mut count = 1;
-    for run in runs {
-        let last = run.page + u64::from(run.count).saturating_sub(1);
+    for (page, pages) in runs {
+        let last = page + u64::from(pages).saturating_sub(1);
         for (next, bits) in next.iter_mut().zip(LEVELS) {
-            let Range { start, end } = (run.page >> bits).max(*next)..(last >> bits) + 1;
+            let Range { start, end } = (page >> bits).max(*next)..(last >> bits) + 1;
             count += end.saturating_sub(start);
             *next = end.max(*next);
         }
@@ -749,6 +769,9 @@ impl Costs {
             layer_file: 0,
             control_group: 0,
             payer: 0,
+            swap_area: 0,
+            swap_slot: 0,
+            swap_piece: 0,
             tun_device: 0,
             made_interface: 0,
             bridge: 0,
@@ -784,13 +807,7 @@ mod tests {
     use crate::parts::Runs;
 
     fn count(runs: &[(u64, u32)]) -> u64 {
-        let runs = runs.iter().map(|&(page, count)| Run {
-            page,
-            frame: 0,
-            count,
-            marks: RunMarks::default(),
-        });
-        tables(runs.collect::<Vec<_>>().iter())
+        tables(runs.iter().copied())
     }
 
     #[test]
@@ -951,6 +968,9 @@ mod tests {
         let groups = record.control_groups.len() as u64;
         assert_eq!(count(|costs| costs.control_group = 1), groups);
         assert_eq!(count(|costs| costs.payer = 1), 3);
+        assert_eq!(count(|costs| costs.swap_area = 1), 2);
+        assert_eq!(count(|costs| costs.swap_slot = 1), 128);
+        assert_eq!(count(|costs| costs.swap_piece = 1), 4);
         assert_eq!(count(|costs| costs.instruction = 1), 2);
         assert_eq!(count(|costs| costs.interest = 1), 5);
         assert_eq!(

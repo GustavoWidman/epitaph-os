@@ -16,11 +16,11 @@ use crate::{
         Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue,
         Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket, Requests, Route,
         RouteRule, Routing, Rules, Ruleset, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo,
-        SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, TcpClosed,
-        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
-        TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice,
-        WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, SwapArea,
+        SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
+        TrackedConnections, TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
+        UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
+        WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -86,6 +86,8 @@ pub struct Record {
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
     pub payers: Vec<Payers>,
+    /// By the numbers of their address spaces.
+    pub swapped_pages: Vec<SwappedPages>,
     pub terminals: Vec<Terminal>,
     pub pseudo_terminals: Vec<PseudoTerminal>,
     pub pipes: Vec<Pipe>,
@@ -170,6 +172,8 @@ pub struct Record {
     pub mounted_filesystems: Vec<MountedFilesystem>,
     pub named_files: Vec<NamedFile>,
     pub mounts: Vec<Mount>,
+    /// In the order in which pages go to them.
+    pub swap_areas: Vec<SwapArea>,
     /// There if there are mounts.
     pub next_numbers: Option<NextNumbers>,
     /// By their namespaces.
@@ -204,6 +208,14 @@ impl Record {
         let from_there = self.runs[first..].iter();
         let of_owner = from_there.take_while(move |runs| runs.owner == owner);
         of_owner.map(|runs| &runs.runs[..])
+    }
+
+    /// The pages of the address space `number` that are in swap.
+    pub fn swapped_of(&self, number: u32) -> &[SwappedPages] {
+        let all = &self.swapped_pages;
+        let first = all.partition_point(|part| part.space < number);
+        let end = all.partition_point(|part| part.space <= number);
+        &all[first..end.max(first)]
     }
 
     /// A record without programs and without files.
@@ -251,6 +263,7 @@ impl Record {
             spaces: Vec::new(),
             runs: Vec::new(),
             payers: Vec::new(),
+            swapped_pages: Vec::new(),
             terminals: Vec::new(),
             pseudo_terminals: Vec::new(),
             pipes: Vec::new(),
@@ -321,6 +334,7 @@ impl Record {
             mounted_filesystems: Vec::new(),
             named_files: Vec::new(),
             mounts: Vec::new(),
+            swap_areas: Vec::new(),
             next_numbers: None,
             ipc: Vec::new(),
             segments: Vec::new(),
@@ -376,6 +390,7 @@ impl Record {
         all(taker, &self.mounted_filesystems)?;
         all(taker, &self.named_files)?;
         all(taker, &self.mounts)?;
+        all(taker, &self.swap_areas)?;
         all(taker, self.next_numbers.as_slice())?;
         all(taker, &self.ipc)?;
         all(taker, &self.segments)?;
@@ -408,6 +423,7 @@ impl Record {
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
         all(taker, &self.payers)?;
+        all(taker, &self.swapped_pages)?;
         all(taker, &self.terminals)?;
         all(taker, &self.pseudo_terminals)?;
         all(taker, &self.pipes)?;
@@ -633,6 +649,7 @@ pub(crate) struct Parts {
     spaces: Vec<Space>,
     runs: Vec<Runs>,
     payers: Vec<Payers>,
+    swapped_pages: Vec<SwappedPages>,
     terminals: Vec<Terminal>,
     pseudo_terminals: Vec<PseudoTerminal>,
     pipes: Vec<Pipe>,
@@ -703,6 +720,7 @@ pub(crate) struct Parts {
     mounted_filesystems: Vec<MountedFilesystem>,
     named_files: Vec<NamedFile>,
     mounts: Vec<Mount>,
+    swap_areas: Vec<SwapArea>,
     next_numbers: Vec<NextNumbers>,
     ipc: Vec<Ipc>,
     segments: Vec<Segment>,
@@ -760,6 +778,7 @@ impl Parts {
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
             Payers::KIND => push(&mut self.payers, found),
+            SwappedPages::KIND => push(&mut self.swapped_pages, found),
             Terminal::KIND => push(&mut self.terminals, found),
             PseudoTerminal::KIND => push(&mut self.pseudo_terminals, found),
             Pipe::KIND => push(&mut self.pipes, found),
@@ -830,6 +849,7 @@ impl Parts {
             MountedFilesystem::KIND => push(&mut self.mounted_filesystems, found),
             NamedFile::KIND => push(&mut self.named_files, found),
             Mount::KIND => push(&mut self.mounts, found),
+            SwapArea::KIND => push(&mut self.swap_areas, found),
             NextNumbers::KIND => push(&mut self.next_numbers, found),
             Ipc::KIND => push(&mut self.ipc, found),
             Segment::KIND => push(&mut self.segments, found),
@@ -905,6 +925,7 @@ impl Parts {
             spaces: self.spaces,
             runs: self.runs,
             payers: self.payers,
+            swapped_pages: self.swapped_pages,
             terminals: self.terminals,
             pseudo_terminals: self.pseudo_terminals,
             pipes: self.pipes,
@@ -976,6 +997,7 @@ impl Parts {
             named_files: self.named_files,
             next_numbers,
             mounts: self.mounts,
+            swap_areas: self.swap_areas,
             ipc: self.ipc,
             segments: self.segments,
             semaphore_sets: self.semaphore_sets,
