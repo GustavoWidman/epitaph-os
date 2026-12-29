@@ -1,7 +1,7 @@
 //! The drivers of virtio-scsi, SATA, ATAPI and NVMe disks, on a disk of each that xtask
 //! gives the machine: 16 MiB that read as zeros.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -15,7 +15,7 @@ use crate::{
         self, nvme, virtio_scsi, watchdog, Batch, BlockDevice, Op, Request, Segment, SECTOR_SIZE,
     },
     device::{self, poll},
-    kprintln,
+    kprintln, log,
     mm::{self, frame, PAGE_SIZE},
     sched,
     sync::IrqSpinLock,
@@ -39,6 +39,7 @@ pub(super) const TESTS: &[Test] = &[
         an_unplugged_controller_is_given_up,
     ),
     ("dead_disks_hold_nothing_up", dead_disks_hold_nothing_up),
+    ("who_holds_a_stop_up_is_named", who_holds_a_stop_up_is_named),
     // The last one, as the first NVMe disk is gone after it.
     (
         "a_read_is_lost_while_a_disk_is_found",
@@ -273,6 +274,82 @@ fn dead_disks_hold_nothing_up() -> TestResult {
         counts == [(1, 0), (1, 0), (1, 0), (1, 1), (1, 1)],
         "who was flushed and shut down",
     )
+}
+
+/// The log says which device took long to stop, which did not and for which no
+/// time was left, with what the disks on it had to do.
+fn who_holds_a_stop_up_is_named() -> TestResult {
+    const LIMIT: Duration = Duration::from_millis(200);
+    let driver = Arc::new(Stubborn {
+        keeps_requests: true,
+        ..Stubborn::default()
+    });
+    let (disk, _) = ram_device_with(Vec::new(), PAGE_SIZE as u64, |disk| {
+        disk.driver = block::Backend::Hardware(driver.clone());
+    });
+    // The flush stays under way.
+    block::flush_within(Duration::from_millis(10), vec![disk.clone()]);
+    let let_go = Arc::new(AtomicBool::new(false));
+    let step = |who: &str, is_done: fn(Duration, bool) -> bool| {
+        let let_go = let_go.clone();
+        device::Step {
+            who: who.into(),
+            disks: vec![disk.clone()],
+            work: Box::new(move || {
+                let start = time::now();
+                let took = || time::now().saturating_duration_since(start);
+                while !is_done(took(), let_go.load(Ordering::Relaxed)) {
+                    sched::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            }),
+        }
+    };
+    let mut cursor = log::end();
+    let slow = step("ktest slow", |took, _| took >= LIMIT);
+    let slow = device::in_turn([slow].into_iter(), time::now() + 50 * LIMIT);
+    let steps = [
+        step("ktest quick", |_, _| true),
+        step("ktest stuck", |_, is_let_go| is_let_go),
+        step("ktest next", |_, _| true),
+    ];
+    let stuck = device::in_turn(steps.into_iter(), time::now() + LIMIT);
+    // Frees what waits, before anything can fail.
+    let_go.store(true, Ordering::Relaxed);
+    for request in core::mem::take(&mut *driver.kept.lock()) {
+        request.done.complete(true);
+    }
+    check(
+        slow.is_ok(),
+        "a slow device counts as one that does not stop",
+    )?;
+    check(stuck.is_err(), "a device that does not stop goes unnoticed")?;
+    let mut said = Vec::new();
+    let mut text = [0; 256];
+    while let Some(len) = log::next(&mut cursor, &mut text) {
+        let line = String::from_utf8_lossy(&text[..len]).into_owned();
+        if line.starts_with("Epitaph ktest ") {
+            said.push(line);
+        }
+    }
+    let under_way = format!(", requests of {} under way: 1", disk.name);
+    let [slow, stuck, next] = &said[..] else {
+        kprintln!("the log has {said:?}");
+        return Err("the log does not have three devices");
+    };
+    let took = slow.strip_prefix("Epitaph ktest slow: took ");
+    let took = took.and_then(|rest| rest.strip_suffix(&*under_way)?.strip_suffix(" ms to stop"));
+    let took = took
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis);
+    check(
+        took.is_some_and(|took| took >= LIMIT),
+        "how long the slow one took",
+    )?;
+    let wanted = format!("Epitaph ktest stuck: it does not stop in time{under_way}");
+    check(*stuck == wanted, "which one is stuck")?;
+    let wanted = "Epitaph ktest next: no time is left to stop it";
+    check(next == wanted, "for which there is no time")
 }
 
 /// The controller loses the first read of a new disk, for its partitions. Its

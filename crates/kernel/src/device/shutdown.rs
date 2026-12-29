@@ -18,6 +18,7 @@ use super::{
 use crate::{
     block::{self, BlockDevice, Flushed, Shutdown},
     cmdline, log,
+    log::{say, Level},
     pci::Function,
     sched::{self, WaitQueue},
     sync::IrqSpinLock,
@@ -32,6 +33,9 @@ const FLUSH_LIMIT: Duration = Duration::from_secs(30);
 /// for each SATA disk of a controller, which has 32 ports at most. With the
 /// flushes a restart takes 91 seconds at the longest and a power off 190.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
+/// A step that takes longer is in the log, with what its disks had to do: few
+/// such ones use up the limit of all.
+const LONG: Duration = Duration::from_millis(100);
 
 type Outcome = Result<(), &'static str>;
 
@@ -79,9 +83,11 @@ fn stop_limit(disks: &[Arc<BlockDevice>], how: Shutdown) -> Duration {
     })
 }
 
-/// A part of the way to rest, and whose it is for the log.
+/// A part of the way to rest. Whose it is and which disks are on that is for
+/// the log.
 pub(crate) struct Step {
     pub(crate) who: String,
+    pub(crate) disks: Vec<Arc<BlockDevice>>,
     pub(crate) work: Box<dyn FnOnce() -> Outcome + Send>,
 }
 
@@ -98,6 +104,7 @@ pub(crate) fn disk_steps(
         };
         Some(Step {
             who: format!("disk {}", disk.name),
+            disks: alloc::vec![disk.clone()],
             work: Box::new(work),
         })
     })
@@ -128,9 +135,23 @@ fn device_steps(
         let (stop, function) = (driver.stop, function.clone());
         Some(Step {
             who: format!("{} {}", driver.name, function.address),
+            disks: disks_on(&function, devices),
             work: Box::new(move || stop_function(stop, &function, how)),
         })
     })
+}
+
+/// The whole disks of `devices` that `function` serves.
+fn disks_on(function: &Function, devices: &[Arc<Device>]) -> Vec<Arc<BlockDevice>> {
+    let on_it = |device: &&Arc<Device>| {
+        function_of(device).is_some_and(|its| its.address == function.address)
+    };
+    let of_function = devices.iter().filter(on_it);
+    let disks = of_function.filter_map(|device| match &device.what {
+        What::Block(disk) if disk.partition.is_none() => Some(disk.clone()),
+        _ => None,
+    });
+    disks.collect()
 }
 
 fn stop_function(
@@ -165,13 +186,14 @@ fn keep_from_memory(devices: &[Arc<Device>]) -> Outcome {
 }
 
 /// Takes one of `steps` after the other. None starts after `deadline`.
-fn in_turn(steps: impl Iterator<Item = Step>, deadline: Instant) -> Outcome {
+pub(crate) fn in_turn(steps: impl Iterator<Item = Step>, deadline: Instant) -> Outcome {
     let mut result = Ok(());
     for step in steps {
-        result = result.and(start(step).wait_until(deadline));
         if time::now() >= deadline {
+            log!(Error, "Epitaph {}: no time is left to stop it", step.who);
             return Err("the devices do not stop in time");
         }
+        result = result.and(start(step).wait_until(deadline));
     }
     result
 }
@@ -186,41 +208,72 @@ pub(crate) fn at_once(steps: impl Iterator<Item = Step>, deadline: Instant) -> O
 /// A step that a thread takes, which nobody can stop if the device holds it.
 struct Started {
     who: String,
+    /// What its disks had to do as it began.
+    under_way: String,
     end: Arc<End>,
 }
 
 struct End {
-    outcome: IrqSpinLock<Option<Outcome>>,
+    /// With how long it took.
+    outcome: IrqSpinLock<Option<(Outcome, Duration)>>,
     waiter: WaitQueue,
 }
 
 fn start(step: Step) -> Started {
-    let Step { who, work } = step;
+    let Step { who, disks, work } = step;
+    let requests = disks.iter().filter_map(|disk| {
+        let count: u64 = disk.stats().inflight().iter().sum();
+        (count > 0).then(|| format!(", requests of {} under way: {count}", disk.name))
+    });
+    let under_way = requests.collect();
     let end = Arc::new(End {
         outcome: IrqSpinLock::new(None),
         waiter: WaitQueue::new(),
     });
     let its_end = end.clone();
+    let begun = time::now();
     let thread = sched::spawn("shutdown", move || {
         let outcome = work();
-        *its_end.outcome.lock() = Some(outcome);
+        let took = time::now().saturating_duration_since(begun);
+        *its_end.outcome.lock() = Some((outcome, took));
         its_end.waiter.wake_all();
     });
     if thread.is_err() {
-        *end.outcome.lock() = Some(Err("no memory for a thread to stop it"));
+        let outcome = Err("no memory for a thread to stop it");
+        *end.outcome.lock() = Some((outcome, Duration::ZERO));
     }
-    Started { who, end }
+    Started {
+        who,
+        under_way,
+        end,
+    }
 }
 
 impl Started {
     fn wait_until(self, deadline: Instant) -> Outcome {
+        let (who, under_way) = (&self.who, &self.under_way);
         let outcome = || *self.end.outcome.lock();
         let ended = self.end.waiter.wait_until_deadline(Some(deadline), outcome);
-        ended
-            .unwrap_or(Err("it does not stop in time"))
-            .map_err(|why| {
-                log!(Error, "Epitaph {}: {why}", self.who);
-                "a device does not stop"
-            })
+        let Some((outcome, took)) = ended else {
+            log!(Error, "Epitaph {who}: it does not stop in time{under_way}");
+            return Err("a device does not stop");
+        };
+        if took >= LONG {
+            let took = took.as_millis();
+            // Where little of the log is shown, what kept the others from
+            // stopping still is.
+            let level = match time::now() < deadline {
+                true => Level::Info,
+                false => Level::Error,
+            };
+            say(
+                level,
+                format_args!("Epitaph {who}: took {took} ms to stop{under_way}"),
+            );
+        }
+        outcome.map_err(|why| {
+            log!(Error, "Epitaph {who}: {why}");
+            "a device does not stop"
+        })
     }
 }

@@ -26,7 +26,7 @@ pub use probe::unstopped;
 pub use probe::{found, probe};
 pub use shutdown::shut_down;
 #[cfg(feature = "ktest")]
-pub(crate) use shutdown::{at_once, disk_steps};
+pub(crate) use shutdown::{at_once, disk_steps, in_turn, Step};
 
 /// Every device, each after the one it is on. Who reads them keeps them as
 /// they were, and a change makes others.
