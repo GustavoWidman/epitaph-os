@@ -11,7 +11,7 @@ inputs:
   kernel:
     description: >-
       The architecture of the kernels of which to keep what the compiler knows,
-      if any
+      if any, with `-kexec` for the second one
     default: ""
   shell:
     description: The dev shell of the flake to keep, if any
@@ -27,7 +27,7 @@ runs:
     - if: inputs.kernel != '' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: target/*/quick/incremental
+        path: target/${{ endsWith(inputs.kernel, '-kexec') && 'other/' || '' }}*/quick/incremental
         key: kernel-${{ inputs.kernel }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
     - if: inputs.kernel != '' && github.ref == 'refs/heads/main'
       shell: bash
