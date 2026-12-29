@@ -3,6 +3,9 @@
 //! fills a row slice at a time, including across delayed right-margin wraps.
 
 mod csi;
+mod record;
+
+pub use record::Copy;
 
 use crate::{
     grid::{Charset, Page},

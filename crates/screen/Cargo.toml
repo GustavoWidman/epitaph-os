@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+handover = { path = "../handover" }
 unicode-width = { version = "0.2", default-features = false }
 
 [[bench]]
