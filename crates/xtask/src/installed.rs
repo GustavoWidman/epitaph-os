@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
-use crate::commands::{package, Flavor, Part};
+use crate::commands::{package, Compilers, Part};
 use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
 use crate::image::surtr_path;
 use crate::initramfs::build_disk_initramfs;
@@ -53,7 +53,8 @@ pub(crate) fn removable(target: Target) -> String {
     format!("/EFI/BOOT/{}", target.boot_binary_name())
 }
 
-pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
+pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
+    let target = compilers.target;
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|err| format!("failed to make {}: {err}", dir.display()))?;
@@ -62,8 +63,8 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     match env::var_os("EPITAPH_PACKAGE") {
         Some(given) => copy(Path::new(&given), &programs)?,
         None => side_by_side(vec![
-            Box::new(|| package(target, &[Part::Kernel, Part::Loader], flavor, &programs)),
-            Box::new(|| package(target, &[Part::Init], flavor, &programs)),
+            Box::new(|| package(compilers, &[Part::Kernel, Part::Loader], &programs)),
+            Box::new(|| package(compilers, &[Part::Init], &programs)),
         ])?,
     }
     let mut modules = linux_modules::disk(target);

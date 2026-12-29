@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::test;
 
-use crate::commands::{self, Flavor};
+use crate::commands::{self, Compilers, Flavor};
 use crate::gen_abi;
 use crate::numbers;
 use crate::platform::Target;
@@ -56,7 +56,7 @@ impl Cli {
                 target,
                 directory,
                 part,
-            } => commands::package(target, &part, Flavor::Release, &directory),
+            } => commands::package(&Compilers::new(target, Flavor::Release), &part, &directory),
             CommandLine::Run(options) => commands::run_qemu(&options),
             CommandLine::Test(options) => test::run(options),
             CommandLine::Products {

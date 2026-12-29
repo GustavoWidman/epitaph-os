@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::commands::build::{build_service_manager, build_translator, helpers, Flavor};
+use crate::commands::build::{build_service_manager, build_translator, helpers, Compilers};
 use crate::disk::{add_swap, write_disk, Size, MIB};
 use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
@@ -117,18 +117,18 @@ pub(crate) fn profiles(target: Target, systems: &[System]) -> Result<Vec<PathBuf
     nix_store::build_all(&names)
 }
 
-/// Builds the disk of `target` that `system` boots from, whose store path is
-/// `profile`: each `(name,
-/// file)` of `programs` is at `/usr/lib/epitaph/<name>` and each of `tests`
-/// likewise at `/tests/<name>`.
+/// Builds the disk that `system` boots from, whose store path is `profile`: each
+/// `(name, file)` of `programs` is at `/usr/lib/epitaph/<name>` and each of
+/// `tests` likewise at `/tests/<name>`.
 pub(crate) fn build_test_disk(
-    target: Target,
+    compilers: &Compilers,
     system: System,
     profile: PathBuf,
     deadline: Duration,
     programs: &[(String, PathBuf)],
     tests: &[TestFile],
 ) -> Result<(), String> {
+    let target = compilers.target;
     let mut tree = Tree::new();
     if matches!(system, System::Epitaph | System::Systemd) {
         tree.insert("home".into(), Node::directory(0o755));
@@ -165,7 +165,7 @@ pub(crate) fn build_test_disk(
     };
     add_tests(&mut tree, suite.suite(), deadline, tests)?;
     let image = disk_path(target, system);
-    build_disk(target, &image, profile, programs, tree, None)?;
+    build_disk(compilers, &image, profile, programs, tree, None)?;
     match system {
         // The server only has the file that its configuration names.
         System::Server | System::ServerEpitaph => Ok(()),
@@ -225,20 +225,19 @@ pub(crate) fn prebuilt(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn build_machine(
-    target: Target,
-    flavor: Flavor,
+    compilers: &Compilers,
     profile: PathBuf,
     image: &Path,
     disk_size: Option<u64>,
 ) -> Result<(), String> {
-    let init = build_service_manager(target, flavor, &[])?;
+    let init = build_service_manager(compilers, &[])?;
     let mut programs = helpers(&init);
     programs.push(("init".into(), init));
-    build_disk(target, image, profile, &programs, Tree::new(), disk_size)
+    build_disk(compilers, image, profile, &programs, Tree::new(), disk_size)
 }
 
 fn build_disk(
-    target: Target,
+    compilers: &Compilers,
     image: &Path,
     profile: PathBuf,
     programs: &[(String, PathBuf)],
@@ -260,7 +259,7 @@ fn build_disk(
         tree.insert(format!("{PROGRAMS}/{name}"), Node::file(0o755, read(file)?));
     }
     if profile.join("epitaph-translator").is_file() {
-        let translator = build_translator(target)?;
+        let translator = build_translator(compilers)?;
         tree.insert(
             format!("{PROGRAMS}/translator"),
             Node::file(0o755, read(&translator)?),

@@ -75,6 +75,64 @@ impl Flavor {
     }
 }
 
+/// What cargo makes for an image, beside the kernels, the loader and the programs
+/// of the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Made {
+    /// The service manager with its helpers.
+    Manager,
+    /// The same with what the tests want of it.
+    TestedManager,
+    Translator,
+    /// What the translator runs in the tests.
+    Guests,
+    /// A program of this name that helps to test the translator.
+    Example(&'static str),
+}
+
+/// The compilers, for somebody who may have only some of what they make. The
+/// boots of a run share it, so what is made for one is there for another that
+/// asks for it as well. An image has compilers for its own boots alone, and so
+/// fails with all of them as it would without the others.
+#[derive(Clone)]
+pub(crate) struct Compilers {
+    pub(crate) target: Target,
+    pub(crate) flavor: Flavor,
+    /// All of it if it is `None`.
+    only: Option<Vec<Made>>,
+}
+
+impl Compilers {
+    pub(crate) fn new(target: Target, flavor: Flavor) -> Self {
+        Self {
+            target,
+            flavor,
+            only: None,
+        }
+    }
+
+    pub(crate) fn only(target: Target, flavor: Flavor, made: Vec<Made>) -> Self {
+        Self {
+            only: Some(made),
+            ..Self::new(target, flavor)
+        }
+    }
+
+    pub(crate) fn may_make(&self, made: Made) -> bool {
+        self.only.as_ref().is_none_or(|only| only.contains(&made))
+    }
+
+    pub(crate) fn permit(&self, made: Made) -> Result<(), String> {
+        match self.may_make(made) {
+            true => Ok(()),
+            false => Err(format!(
+                "an image takes {made:?}, which `cargo xtask products` would not make for its \
+                 boots alone: `Needs::made` has to name it"
+            )),
+        }
+    }
+}
+
 /// Builds the kernel. The next one of the flavor may replace the file that this
 /// returns.
 pub(crate) fn build_kernel(target: Target, flavor: Flavor) -> Result<PathBuf, String> {
@@ -139,10 +197,14 @@ const SERVICE_MANAGER: [&str; 3] = ["init", "agenix-decrypt", "home-activate"];
 /// the manager itself is `init/<feature>`. Returns the file of the manager;
 /// [`helpers`] names the others.
 pub(crate) fn build_service_manager(
-    target: Target,
-    flavor: Flavor,
+    compilers: &Compilers,
     features: &[&str],
 ) -> Result<PathBuf, String> {
+    compilers.permit(match features {
+        [] => Made::Manager,
+        _ => Made::TestedManager,
+    })?;
+    let (target, flavor) = (compilers.target, compilers.flavor);
     let mut command = Command::new("cargo");
     command
         .current_dir(service_manager_dir())
@@ -185,7 +247,9 @@ pub(crate) fn helpers(init: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-pub(crate) fn build_translator(target: Target) -> Result<PathBuf, String> {
+pub(crate) fn build_translator(compilers: &Compilers) -> Result<PathBuf, String> {
+    compilers.permit(Made::Translator)?;
+    let target = compilers.target;
     let file = translator_file(target, "target");
     let made = file.parent().expect("it is in a directory").to_path_buf();
     let part = Part::new(target, "translator", made, &["translator"]);

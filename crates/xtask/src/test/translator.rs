@@ -2,7 +2,7 @@
 //! each program by execve, with a translator installed for the foreign set.
 use super::Kernel;
 use crate::{
-    commands::build::{build_translator, translator_with},
+    commands::build::{build_translator, translator_with, Compilers, Made},
     initramfs::TestFile,
     nix_store::{fetch_only, Store},
     platform::Target,
@@ -11,12 +11,12 @@ use crate::{
 };
 use std::{fs, path::PathBuf, process::Command};
 
-pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
+pub(super) fn programs(compilers: &Compilers, files: &mut Vec<TestFile>) -> Result<(), String> {
     files.push(TestFile::Tool(
         "translator".into(),
-        build_translator(target)?,
+        build_translator(compilers)?,
     ));
-    let guests = guests(target)?;
+    let guests = guests(compilers)?;
     for file in guest_names() {
         files.push(TestFile::Tool(file.clone(), guests.join(file)));
     }
@@ -63,7 +63,9 @@ fn guest_names() -> Vec<String> {
 
 /// Builds the programs that the translator runs in the tests and returns
 /// their directory.
-pub(super) fn guests(target: Target) -> Result<PathBuf, String> {
+pub(super) fn guests(compilers: &Compilers) -> Result<PathBuf, String> {
+    compilers.permit(Made::Guests)?;
+    let target = compilers.target;
     let made = build_dir(target).join("test/guests");
     let names = guest_names();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -73,7 +75,9 @@ pub(super) fn guests(target: Target) -> Result<PathBuf, String> {
         .make(|| run_command(&mut build, "build translation inputs"))
 }
 
-pub(super) fn example(target: Target, name: &str) -> Result<PathBuf, String> {
+pub(super) fn example(compilers: &Compilers, name: &'static str) -> Result<PathBuf, String> {
+    compilers.permit(Made::Example(name))?;
+    let target = compilers.target;
     let dir = workspace_root().join("userspace/translator");
     let mut build = Command::new("cargo");
     build.current_dir(&dir).args([
@@ -94,8 +98,9 @@ pub(super) fn example(target: Target, name: &str) -> Result<PathBuf, String> {
     Ok(built.join(name))
 }
 
-pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
-    let program = example(target, "vectors")?;
+pub(super) fn vectors(compilers: &Compilers, files: &mut Vec<TestFile>) -> Result<(), String> {
+    let target = compilers.target;
+    let program = example(compilers, "vectors")?;
     let count = std::env::var("EPITAPH_TRANSLATE_CASES")
         .unwrap_or_else(|_| "512".into())
         .parse::<usize>()
@@ -123,7 +128,7 @@ pub(super) fn commands(target: Target) -> Result<Store, String> {
 
 /// What the image of `user::translator_bench` has for either kernel.
 pub(super) struct Bench {
-    target: Target,
+    compilers: Compilers,
     files: Vec<(String, PathBuf)>,
     /// The packages of both architectures, which are not in the profile.
     packages: Vec<PathBuf>,
@@ -131,7 +136,8 @@ pub(super) struct Bench {
 
 /// Builds what `EPITAPH_TRANSLATE_WORK` names, or else all workloads, for the
 /// translators that `EPITAPH_TRANSLATE_TOOLS` names, or else the usual ones.
-pub(super) fn benchmark(target: Target) -> Result<Bench, String> {
+pub(super) fn benchmark(compilers: Compilers) -> Result<Bench, String> {
+    let target = compilers.target;
     const ALL: &str = "sqlite zstd sha256sum bzip2 dense gzip links vm mandelbrot strings lua json aes-ctr sha256";
     let dir = build_dir(target).join("test/guests");
     let work = std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_else(|_| ALL.into());
@@ -158,7 +164,7 @@ pub(super) fn benchmark(target: Target) -> Result<Bench, String> {
     let mut files = vec![
         ("workloads".to_string(), config),
         ("tools".to_string(), tools),
-        ("timing".to_string(), example(target, "timing")?),
+        ("timing".to_string(), example(&compilers, "timing")?),
     ];
     if !programs {
         run_command(
@@ -201,7 +207,7 @@ pub(super) fn benchmark(target: Target) -> Result<Bench, String> {
         );
     }
     Ok(Bench {
-        target,
+        compilers,
         files,
         packages,
     })
@@ -216,19 +222,20 @@ impl Bench {
             programs: Vec::new(),
             closure: Vec::new(),
         };
-        match (kernel, self.target) {
+        let target = self.compilers.target;
+        match (kernel, target) {
             (Kernel::Epitaph, target) => {
                 if target == Target::Aarch64 {
                     let options = ["--features", "ordered"];
                     let ordered = translator_with(target, "target/ordered", &options)?;
                     files.push(("translator-ordered".into(), ordered));
                 }
-                files.push(("translator".into(), build_translator(target)?));
+                files.push(("translator".into(), build_translator(&self.compilers)?));
             }
             (Kernel::Linux, Target::Aarch64) => {
-                store = fetch_only(self.target, &["box64", "fex-headless", "qemu-user"])?;
+                store = fetch_only(target, &["box64", "fex-headless", "qemu-user"])?;
             }
-            (Kernel::Linux, Target::X86_64) => store = fetch_only(self.target, &["qemu-user"])?,
+            (Kernel::Linux, Target::X86_64) => store = fetch_only(target, &["qemu-user"])?,
         }
         // Without a path, nix looks for the flake's own package.
         if !self.packages.is_empty() {

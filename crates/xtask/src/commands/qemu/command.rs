@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::Args;
 
 use super::disk::{drive_args, DiskDevice, Drive, RNG_ARGS};
-use crate::commands::build::build_service_manager;
+use crate::commands::build::{build_service_manager, Compilers};
 use crate::commands::image::{image, image_with};
 use crate::commands::Flavor;
 use crate::disk::{build_packages_disk, ROOT_LABEL};
@@ -230,18 +230,19 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     }
     let root = if has_root {
         let initramfs = build_disk_initramfs(target, "run", &[])?;
+        let compilers = Compilers::new(target, Flavor::Release);
         let root = if has_nixos {
             let image = build_dir(target).join("run-nixos.img");
             let profile = match &options.nixos_system {
                 Some(path) => nixos::prebuilt(path)?,
                 None => nixos::build_profile(target, &options.nixos, card.is_some())?,
             };
-            nixos::build_machine(target, Flavor::Release, profile, &image, options.disk_size)?;
+            nixos::build_machine(&compilers, profile, &image, options.disk_size)?;
             image
         } else {
             let store = fetch_packages(target, &packages)?;
             let host_key = options.ssh.then(ssh::host_key).transpose()?;
-            let manager = build_service_manager(target, Flavor::Release, &[])?;
+            let manager = build_service_manager(&compilers, &[])?;
             build_packages_disk(
                 target,
                 &manager,

@@ -2,7 +2,7 @@
 //! with the formatters, so the only disk in its statistics is the test disk.
 
 use super::build::build_programs;
-use crate::commands::build::Flavor;
+use crate::commands::build::{Compilers, Flavor};
 use crate::commands::{drive_args, linux_command, DiskDevice, Drive, Machine, HEADLESS};
 use crate::initramfs::{add_modules, test_root, TestFile};
 use crate::platform::{Accel, Target};
@@ -18,8 +18,7 @@ use std::time::Duration;
 
 fn image(target: Target, dir: &Path) -> Result<(), String> {
     let bins = build_programs(
-        target,
-        Flavor::Release,
+        &Compilers::new(target, Flavor::Release),
         &["runner", "cairn-loads"],
         false,
         false,
