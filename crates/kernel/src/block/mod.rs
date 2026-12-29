@@ -235,12 +235,18 @@ pub struct Media {
 
 impl Media {
     fn empty() -> Self {
+        Self::again(0)
+    }
+
+    /// That of a disk which the last kernel had with the number `sequence`,
+    /// before anything is in it.
+    fn again(sequence: u64) -> Self {
         Self {
             sectors: AtomicU64::new(0),
             block: AtomicU32::new(SECTOR_SIZE as u32),
             physical: AtomicU32::new(0),
             read_only: AtomicBool::new(false),
-            sequence: AtomicU64::new(0),
+            sequence: AtomicU64::new(sequence),
             discard_granularity: AtomicU32::new(0),
         }
     }
@@ -249,10 +255,7 @@ impl Media {
         self.block.store(block, Ordering::Release);
         self.read_only.store(read_only, Ordering::Release);
         self.sectors.store(sectors, Ordering::Release);
-        self.sequence.store(
-            SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
-            Ordering::Release,
-        );
+        self.sequence.store(next_sequence(), Ordering::Release);
     }
 }
 
@@ -1196,6 +1199,20 @@ pub(crate) fn next_host() -> u32 {
 /// The sequence number last given to a disk.
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// One that no disk ever had.
+fn next_sequence() -> u64 {
+    SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Has no disk from here on get a number that one in `record` keeps.
+#[cfg(not(feature = "ktest"))]
+pub(crate) fn number_past(record: &handover::Record) {
+    let loops = record.loop_disks.iter().map(|disk| disk.sequence);
+    let mapped = record.mapped_disks.iter().map(|disk| disk.sequence);
+    let last = loops.chain(mapped).max().unwrap_or(0);
+    SEQUENCE.fetch_max(last, Ordering::Relaxed);
+}
+
 /// Makes `disk`, which is on the device `on`, and the partitions of its GPT
 /// available as block devices, named as Linux names disks of its `kind`, in
 /// the order they arrive, unless the last kernel had it.
@@ -1224,7 +1241,7 @@ fn introduce(found: known::Found, mut named: known::Named) {
     disk.name = name;
     disk.index = index;
     disk.origin = Some(Origin { kind, is_probed });
-    disk.sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+    disk.sequence = next_sequence();
     let whole = whole_disk(disk, numbers.of(0));
     whole.protect(named.is_protected);
     let disk = &whole.disk;

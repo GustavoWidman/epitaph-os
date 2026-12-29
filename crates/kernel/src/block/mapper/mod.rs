@@ -17,6 +17,7 @@ mod control;
 mod crypt;
 mod log_writes;
 mod pool;
+pub(crate) mod record;
 mod table;
 pub mod workers;
 
@@ -185,6 +186,10 @@ impl Mapped {
     fn new(minor: u32) -> Arc<Mapped> {
         let media = Media::empty();
         media.replace(0, SECTOR_SIZE as u32, false);
+        Mapped::with(minor, media)
+    }
+
+    fn with(minor: u32, media: Media) -> Arc<Mapped> {
         Arc::new(Mapped {
             minor,
             media,
@@ -614,6 +619,11 @@ impl Mapped {
     /// Removes every disk, those that are open with their last close.
     pub fn test_remove_all() {
         control::remove_all(true);
+    }
+
+    /// The number of its last event.
+    pub fn test_events(&self) -> u32 {
+        self.events.load(Ordering::Acquire)
     }
 
     /// The table as programs see it.

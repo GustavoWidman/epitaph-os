@@ -55,7 +55,7 @@ use super::{
 };
 use crate::{
     dev,
-    fs::{memory, places},
+    fs::{memory, places, resume::OnDisks},
     ipc::record::Segments,
     kexec::{
         kept::Kept,
@@ -292,7 +292,7 @@ impl Next {
         let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
         let in_memory = memory::arrive(&mut record, &mut own)?;
         let users = UserNamespaces::of(&record.user_namespaces).expect("user namespaces");
-        let mut files = places::Arrived::new(Vec::new(), in_memory, users);
+        let mut files = places::Arrived::new(OnDisks::default(), in_memory, users);
         files.mount(&mut record)?;
         let mounts = files.namespace().expect("it was just made").clone();
         let vfs = Vfs::arrived(mounts, Arc::new(dev::Devices));

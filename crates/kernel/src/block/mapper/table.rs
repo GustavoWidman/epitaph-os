@@ -31,10 +31,10 @@ static HELD: Mutex<BTreeMap<Dev, Held>> = Mutex::new(BTreeMap::new());
 pub(super) struct Lower(Arc<BlockDevice>);
 
 impl Lower {
-    /// The device called `name`, a path or `<major>:<minor>`. `EBUSY` if
-    /// anyone but another table has it for itself.
-    fn open(name: &str) -> Result<Lower, Errno> {
-        let device = block::device(number(name)?).ok_or(Errno::ENODEV)?;
+    /// The device numbered `dev`. `EBUSY` if anyone but another table has it
+    /// for itself.
+    fn open(dev: Dev) -> Result<Lower, Errno> {
+        let device = block::device(dev).ok_or(Errno::ENODEV)?;
         let mut held = HELD.lock();
         if let Some(held) = held.get_mut(&device.dev) {
             // One that was unplugged keeps its number until it is closed.
@@ -63,7 +63,8 @@ impl Drop for Lower {
     }
 }
 
-/// The number that a table gives for a device.
+/// The number that a table gives for a device, as a path or
+/// `<major>:<minor>`.
 fn number(name: &str) -> Result<Dev, Errno> {
     if let Some((major, minor)) = name.split_once(':') {
         if let (Ok(major), Ok(minor)) = (major.parse(), minor.parse()) {
@@ -85,10 +86,16 @@ pub(super) struct Part {
 }
 
 impl Part {
-    /// `sectors` of them. `EINVAL` if the device has fewer, or `start` is
-    /// inside one of its blocks.
+    /// `sectors` of the device that a table calls `name`, as [`Part::on`] has
+    /// them.
     pub(super) fn open(name: &str, start: u64, sectors: u64) -> Result<Part, Errno> {
-        let device = Lower::open(name)?;
+        Part::on(number(name)?, start, sectors)
+    }
+
+    /// `sectors` of the device numbered `dev`. `EINVAL` if it has fewer, or
+    /// `start` is inside one of its blocks.
+    pub(super) fn on(dev: Dev, start: u64, sectors: u64) -> Result<Part, Errno> {
+        let device = Lower::open(dev)?;
         let end = start.checked_add(sectors).ok_or(Errno::EINVAL)?;
         let block = u64::from(device.0.disk.logical()) / SECTOR;
         if end > device.0.sectors() || !start.is_multiple_of(block) {
@@ -161,10 +168,10 @@ impl Part {
 
 /// A part whose requests go wrong at times.
 pub(super) struct Flakey {
-    part: Part,
-    faults: Faults,
+    pub(super) part: Part,
+    pub(super) faults: Faults,
     /// When the table was made.
-    since: time::Instant,
+    pub(super) since: time::Instant,
 }
 
 impl Flakey {
@@ -299,6 +306,30 @@ pub(super) struct Table {
     pub(super) discard_granularity: u32,
 }
 
+/// What the targets of a table are on.
+pub(super) struct Devices {
+    /// Each device once.
+    all: Vec<Arc<BlockDevice>>,
+    /// Those that have the disk's sectors.
+    parts: Vec<Arc<BlockDevice>>,
+}
+
+impl Devices {
+    pub(super) fn of(layout: &Layout<Target>) -> Self {
+        let targets = || layout.iter().map(|(_, target)| target);
+        let add = |mut devices: Vec<Arc<BlockDevice>>, part: &Part| {
+            if !devices.iter().any(|device| device.dev == part.device().dev) {
+                devices.push(part.device().clone());
+            }
+            devices
+        };
+        let parts = targets().filter_map(Target::part).fold(Vec::new(), add);
+        let logs = targets().filter_map(Target::log);
+        let all = logs.fold(parts.clone(), add);
+        Self { all, parts }
+    }
+}
+
 impl Table {
     /// The table of `lines`. Opens its devices: `EACCES` for one that cannot
     /// be written to, unless the table is `read_only`.
@@ -316,19 +347,22 @@ impl Table {
         if layout.is_empty() {
             return Err(Errno::EINVAL);
         }
-        let targets = || layout.iter().map(|(_, target)| target);
-        let add = |mut lowers: Vec<Arc<BlockDevice>>, part: &Part| {
-            if !lowers.iter().any(|lower| lower.dev == part.device().dev) {
-                lowers.push(part.device().clone());
-            }
-            lowers
-        };
-        let parts = targets().filter_map(Target::part).fold(Vec::new(), add);
-        let logs = targets().filter_map(Target::log);
-        let lowers = logs.fold(parts.clone(), add);
-        if !read_only && lowers.iter().any(|lower| lower.read_only()) {
+        let devices = Devices::of(&layout);
+        if !read_only && devices.all.iter().any(|lower| lower.read_only()) {
             return Err(Errno::EACCES);
         }
+        Table::of(layout, devices, read_only)
+    }
+
+    /// The table of the targets in `layout`, which are on `devices`. `EINVAL`
+    /// for one that starts or ends inside a block of its device.
+    pub(super) fn of(
+        layout: Layout<Target>,
+        devices: Devices,
+        read_only: bool,
+    ) -> Result<Table, Errno> {
+        let targets = || layout.iter().map(|(_, target)| target);
+        let Devices { all, parts } = devices;
         let logical = targets().map(Target::logical).fold(SECTOR as u32, u32::max);
         let physical = parts
             .iter()
@@ -357,7 +391,7 @@ impl Table {
         };
         Ok(Table {
             features,
-            lowers,
+            lowers: all,
             parts,
             layout,
             read_only,
