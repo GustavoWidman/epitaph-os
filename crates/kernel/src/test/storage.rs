@@ -2735,7 +2735,7 @@ fn ext4_corrupt_metadata() -> TestResult {
     )
 }
 
-struct Clock;
+pub(super) struct Clock;
 
 impl Host for Clock {
     fn now(&self) -> abi::Timespec {
