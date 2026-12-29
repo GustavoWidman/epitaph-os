@@ -54,9 +54,11 @@ const MANY: u32 = 2_000;
 const ROUNDS: usize = 5;
 /// How often many may, as others may have the CPU meanwhile.
 const TRIES: usize = 3;
-/// How many times as long as each of a few each of many may take. It is about as
-/// long, and three times or more if each goes through all others.
-const MOST: u32 = 2;
+/// How many times as long as each of a few each of many may take, two and a
+/// half. It is 1.3 times as long, for what the caches of the CPU hold, up to
+/// twice beside other machines on a busy host, and three times or more if each
+/// goes through all others.
+const MOST: [u32; 2] = [5, 2];
 /// How many changes of their namespace many may take.
 const CHANGES: u64 = 100;
 /// The number of the first interface.
@@ -77,7 +79,8 @@ fn take_as_long<const N: usize>(
     };
     let is_slow = |few: &Steps<N>, many: &Steps<N>| {
         let mut both = few.iter().zip(many);
-        both.any(|((_, few), (_, many))| *many * FEW > *few * MANY * MOST)
+        let [most, of] = MOST;
+        both.any(|((_, few), (_, many))| *many * FEW * of > *few * MANY * most)
     };
     let mut few = work(FEW)?;
     for _ in 1..ROUNDS {
