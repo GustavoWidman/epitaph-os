@@ -1411,8 +1411,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Inode `ino` if a crash may have left it to be freed or cut: not a
-    /// reserved one, one that is free or damaged, or one that has links and no
-    /// size.
+    /// reserved one, one that is free or damaged, one that has links and no
+    /// size, or one of a group whose inode bitmap the disk fails to read.
     fn possible_orphan(&self, ino: u32) -> Result<Option<Inode>, Error> {
         let sb = &self.sb;
         if !(sb.first_ino..=sb.inodes_count).contains(&ino) {
@@ -1426,7 +1426,10 @@ impl<S: BlockSource> Filesystem<S> {
             return Ok(None);
         }
         let group = self.group(group)?;
-        let bitmap = self.read_block(group.inode_bitmap)?;
+        let bitmap = match self.read_block(group.inode_bitmap) {
+            Err(Error::Io) => return Ok(None),
+            read => read?,
+        };
         if bitmap[index as usize / 8] & 1 << (index % 8) == 0 {
             return Ok(None);
         }

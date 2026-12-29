@@ -1,6 +1,7 @@
 //! Changes that fail partway: with each allocation and each read of an
 //! operation failing in turn, the filesystem must be as it was before the
-//! operation, and take it once nothing fails.
+//! operation, and take it once nothing fails. Only a bitmap that did not read
+//! is not tried again before the next mount.
 
 mod common;
 mod rw;
@@ -303,6 +304,11 @@ impl Checked {
     }
 }
 
+/// The part of what [`describe`] says that is not about what is free.
+fn tree(seen: &str) -> &str {
+    seen.split_once('\n').expect("a line of what is free").1
+}
+
 type Operation<'a> = &'a dyn Fn(&mut Fs, &Names) -> Result<(), Error>;
 
 /// What to do with the filesystem that a failure left, and the result.
@@ -354,6 +360,10 @@ impl Check {
             operation,
             &mut |mut fs, names, fault, result| {
                 let what = format!("{name}, {:?}, {fault:?}", self.layout);
+                self.failures += 1;
+                if left_out(&mut fs, result, [&before, &after], &what) {
+                    return;
+                }
                 if result != Err(fault.error()) {
                     // A failure that the operation can do without.
                     assert_eq!(result, Ok(()), "{what}");
@@ -366,7 +376,6 @@ impl Check {
                     same(&describe(&fs), &after, &what);
                 }
                 self.checked.finish(fs, &what);
-                self.failures += 1;
             },
         );
     }
@@ -386,6 +395,10 @@ impl Check {
             operation,
             &mut |mut fs, names, fault, result| {
                 let what = format!("{name}, {:?}, {fault:?}", self.layout);
+                self.failures += 1;
+                if left_out(&mut fs, result, [&after, &after], &what) {
+                    return;
+                }
                 fs.commit().unwrap();
                 let next = remount(&fs);
                 same(&describe(&next), &remounted, &what);
@@ -395,7 +408,6 @@ impl Check {
                 }
                 same(&describe(&fs), &after, &what);
                 self.checked.finish(fs, &what);
-                self.failures += 1;
             },
         );
     }
@@ -453,6 +465,30 @@ fn each_fault(
             check(fs, &names, fault, result);
         }
     }
+}
+
+/// Whether `fs` did not get to read a bitmap of its only group, which it then
+/// leaves out: `result` is that of a full disk, or none if nothing was to be
+/// taken. The tree must be the first of `trees` or the second, and stay so
+/// when e2fsck gets back what is still in use.
+fn left_out(fs: &mut Fs, result: Result<(), Error>, trees: [&str; 2], what: &str) -> bool {
+    let Some(damage) = fs.take_damage() else {
+        return false;
+    };
+    assert_eq!(damage, (0, Error::Io), "{what}");
+    let wanted = match result {
+        Ok(()) => trees[1],
+        Err(err) => {
+            assert_eq!(err, Error::NoSpace, "{what}");
+            trees[0]
+        }
+    };
+    same(tree(&describe(fs)), tree(wanted), what);
+    fs.unmount().unwrap();
+    let image = rw::repaired(&fs.source().bytes());
+    let fs = Filesystem::mount(Mem::new(image), at(20)).unwrap();
+    same(tree(&describe(&fs)), tree(wanted), what);
+    true
 }
 
 fn remount(fs: &Fs) -> Fs {
