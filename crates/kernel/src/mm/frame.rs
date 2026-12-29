@@ -519,6 +519,12 @@ pub fn kept_from_programs() -> usize {
     FRAMES.lock().kept_from(Purpose::Program)
 }
 
+/// How many free pages the machine keeps from files and the stacks of threads.
+#[cfg(feature = "handover")]
+pub(super) fn kept_from_files() -> usize {
+    FRAMES.lock().kept_from(Purpose::Contents)
+}
+
 /// How many more pages would have to be free for the machine not to be
 /// short of memory.
 pub fn shortage() -> usize {

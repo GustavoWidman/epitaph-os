@@ -108,7 +108,13 @@ fn main() -> ! {
     }
     tailnet.is_whole();
     for number in 1..=KERNELS {
-        next.load(number);
+        // Neither the last kernel nor the one before it has more memory to go on
+        // with than was counted.
+        let options = match number {
+            0..5 => "",
+            _ => "epitaph.handover=tight",
+        };
+        next.load_with(number, options);
         for way in &mut ways {
             way.sends(MESSAGE / 2);
         }
