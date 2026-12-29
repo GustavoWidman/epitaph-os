@@ -25,6 +25,8 @@ const FILES_AT_ONCE: usize = 64;
 /// What a mount knows of pages that its server does not have.
 pub struct Unsaved<F: Served> {
     pub(super) pages: AtomicUsize,
+    /// How many times a page changed since writers last had all of them sent.
+    pub(super) fresh: AtomicUsize,
     /// The files that have some, by address, and those that had some while a
     /// [`Unsaved::sync`] is under way.
     pub(super) files: SpinLock<BTreeMap<usize, Entry<F>>>,
@@ -51,6 +53,7 @@ impl<F: Served> Unsaved<F> {
     pub fn new(wake: fn()) -> Unsaved<F> {
         Unsaved {
             pages: AtomicUsize::new(0),
+            fresh: AtomicUsize::new(0),
             files: SpinLock::new(BTreeMap::new()),
             syncs: AtomicUsize::new(0),
             room: Head::new(),
@@ -142,21 +145,27 @@ impl<F: Served> Unsaved<F> {
     }
 
     /// Has somebody who changes pages wait while the server owes too many.
-    /// `write_back` starts to write back whatever changed. The caller holds
-    /// nothing that the server could need.
+    /// `write_back` starts to write back whatever changed, which happens before
+    /// that, a batch at a time. The caller holds nothing that the server could
+    /// need.
     pub fn wait_for_room(&self, write_back: impl Fn()) -> Result<()> {
         let most = caches::dirty_thresholds().most as u64;
         let most = spans::allowance(most, memory::least_limit()) as usize;
         let owed = || self.pages.load(Ordering::Relaxed);
-        if owed() > most / 2 {
+        let send = || {
+            self.fresh.store(0, Ordering::Relaxed);
             write_back();
+        };
+        let batch = spans::batch(most as u64) as usize;
+        if owed() > most / 2 && self.fresh.load(Ordering::Relaxed) >= batch {
+            send();
         }
         wait_for_changes(&self.room, || {
             if owed() <= most {
                 return Some(());
             }
             // Others may have changed more since.
-            write_back();
+            send();
             None
         })
     }
