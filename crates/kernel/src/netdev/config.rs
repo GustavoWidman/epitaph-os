@@ -1020,15 +1020,16 @@ impl Draft {
     }
 
     fn link_mut(&mut self, index: u32) -> Result<&mut Link, Errno> {
-        let at = self.config.place_of(index).ok_or(Errno::ENODEV)?;
-        Ok(&mut self.config.links[at])
+        let link = self.config.links.seek_mut(|link| link.index() < index);
+        link.filter(|link| link.index() == index)
+            .ok_or(Errno::ENODEV)
     }
 
     pub fn add_link(&mut self, mut link: Link) {
         link.take_settings(&self.config);
         let index = link.index();
-        let links = &mut self.config.links;
-        links.insert(links.partition_point(|link| link.index() < index), link);
+        let is_before = |link: &Link| link.index() < index;
+        self.config.links.insert_new(is_before, |_| false, link);
         self.resolve_rules();
         self.tell(Change::Appeared(index));
         self.tell(Change::Link(index));
@@ -1819,7 +1820,8 @@ impl Draft {
 
     /// Notes that link `index` changed, once however much of it did.
     fn change_link(&mut self, index: u32) {
-        if !self.steps.iter().any(|step| step.is_of_link(index)) {
+        // The last one was most often of the same link.
+        if !self.steps.iter().rev().any(|step| step.is_of_link(index)) {
             self.tell(Change::Link(index));
         }
     }

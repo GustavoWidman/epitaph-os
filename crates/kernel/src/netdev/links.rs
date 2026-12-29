@@ -5,7 +5,7 @@ use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
 use core::{mem, sync::atomic::Ordering};
 
 use abi::Errno;
-use handover::parts::INITIAL;
+use handover::parts::{self, INITIAL};
 use net::wire::ethernet::Mac;
 
 use super::{
@@ -50,6 +50,14 @@ static ADDRESSING: Mutex<()> = Mutex::new(());
 /// How many interfaces of a pile go in one part. A change of a configuration
 /// has interrupts masked, and copies what is left of the configuration.
 pub const TOGETHER: usize = 64;
+
+/// How many of `count` interfaces or sockets to have go on in one change of a
+/// namespace as a kernel arrives. A change goes through all that the namespace
+/// has, so there are few of them, however many go on.
+pub fn arrive_together(count: usize) -> usize {
+    const CHANGES: usize = 32;
+    count.div_ceil(CHANGES).max(TOGETHER)
+}
 
 /// How many parts of a pile go before [`MOVING`] is held for the rest, so that
 /// one who puts more on it all the time does not keep it for ever.
@@ -108,27 +116,39 @@ fn attach(
     wanted: &Wanted,
     origin: Option<Origin>,
 ) -> Result<Arc<Interface>, Errno> {
-    if !(port.min_mtu()..=port.max_mtu).contains(&wanted.mtu) {
-        return Err(Errno::EINVAL);
-    }
     net.change_from(origin, |draft| {
         let name = draft.config();
         let name = name.free_name_besides(wanted.name, wanted.not)?;
-        let index = draft.take_index(wanted.index)?;
-        let place = Place {
-            net: net.clone(),
-            index,
-        };
-        port.place.lock().publish(place);
-        let port = port.clone();
-        let interface = Arc::new(Interface::new(net.clone(), index, name, wanted.mac, port));
-        let mut link = Link::new(interface.clone(), wanted.mtu);
-        link.group = wanted.group;
-        link.alias = wanted.alias.into();
-        link.queue_len = wanted.queue_len;
-        draft.add_link(link);
-        Ok(interface)
+        attach_as(name, net, draft, port, wanted)
     })
+}
+
+/// Puts `port` into `net`, which `draft` is a change of, down and with a `name`
+/// that is free there.
+fn attach_as(
+    name: Name,
+    net: &Net,
+    draft: &mut Draft,
+    port: &Arc<Port>,
+    wanted: &Wanted,
+) -> Result<Arc<Interface>, Errno> {
+    if !(port.min_mtu()..=port.max_mtu).contains(&wanted.mtu) {
+        return Err(Errno::EINVAL);
+    }
+    let index = draft.take_index(wanted.index)?;
+    let place = Place {
+        net: net.clone(),
+        index,
+    };
+    port.place.lock().publish(place);
+    let port = port.clone();
+    let interface = Arc::new(Interface::new(net.clone(), index, name, wanted.mac, port));
+    let mut link = Link::new(interface.clone(), wanted.mtu);
+    link.group = wanted.group;
+    link.alias = wanted.alias.into();
+    link.queue_len = wanted.queue_len;
+    draft.add_link(link);
+    Ok(interface)
 }
 
 /// Adds an Ethernet interface for `device`, named `eth0`, `eth1` and on in
@@ -190,7 +210,7 @@ fn free_from_the_end(net: &Net) -> u32 {
 pub(super) fn move_again(
     interface: &Interface,
     net: &Net,
-    left: &handover::parts::Interface,
+    left: &parts::Interface,
 ) -> Result<(), Errno> {
     let _moving = moving();
     let link = detach(interface, None)?;
@@ -202,7 +222,7 @@ pub(super) fn move_again(
 fn add_again(
     net: &Net,
     port: &Arc<Port>,
-    left: &handover::parts::Interface,
+    left: &parts::Interface,
     mac: Mac,
     mtu: usize,
 ) -> Result<Arc<Interface>, Errno> {
@@ -229,18 +249,35 @@ fn add_again(
     Ok(interface)
 }
 
-/// Adds the TUN device of `left`, an interface without a card, to `net` as it
-/// was under the last kernel, but down and without queues.
-pub fn add_tun_again(
+/// Adds the TUN devices of `left`, interfaces without a card, to `net` as they
+/// were under the last kernel, but down and without queues. No other interface
+/// of `net` has the name of one, as [`Record::check`] says of all in a record.
+///
+/// [`Record::check`]: handover::Record::check
+pub fn add_tuns_again<'a>(
     net: &Net,
-    left: &handover::parts::Interface,
-    device: &handover::parts::TunDevice,
+    mut left: impl Iterator<Item = (&'a parts::Interface, &'a parts::TunDevice)> + Clone,
 ) -> Result<(), Errno> {
-    let (port, wanted) = tun::record::arrived(device, left)?;
-    let _moving = moving();
-    let index = attach(net, &port, &wanted, None)?.index;
-    port.go_on_from(left);
-    net.change(|draft| draft.take_link_again(index, left))
+    let together = arrive_together(left.clone().count());
+    loop {
+        let some = left.by_ref().take(together).map(|(left, device)| {
+            let (port, wanted) = tun::record::arrived(device, left)?;
+            port.go_on_from(left);
+            Ok((left, port, wanted))
+        });
+        let some = some.collect::<Result<Vec<_>, Errno>>()?;
+        if some.is_empty() {
+            return Ok(());
+        }
+        let _moving = moving();
+        net.change(|draft| {
+            some.iter().try_for_each(|(left, port, wanted)| {
+                let name = Name::new(wanted.name).ok_or(Errno::EINVAL)?;
+                let index = attach_as(name, net, draft, port, wanted)?.index;
+                draft.take_link_again(index, left)
+            })
+        })?;
+    }
 }
 
 /// Adds the two ends of a `veth`, each with the namespace it goes to: the

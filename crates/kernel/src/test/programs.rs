@@ -7,6 +7,7 @@ mod datagrams;
 mod files;
 mod filter;
 mod ipc;
+mod many;
 mod network;
 mod opened;
 mod packets;
@@ -191,6 +192,7 @@ pub(super) const TESTS: &[Test] = &[
         "a_tun_device_is_known_again",
         tuns::a_tun_device_is_known_again,
     ),
+    ("many_devices_go_on", many::many_devices_go_on),
     (
         "paths_are_the_same_again",
         network::paths_are_the_same_again,
