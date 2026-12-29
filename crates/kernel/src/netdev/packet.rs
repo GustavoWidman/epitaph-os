@@ -397,6 +397,8 @@ struct State {
     /// `PACKET_STATISTICS`: the frames queued and dropped since last read.
     queued: u32,
     dropped: u32,
+    /// The frames dropped since the socket is there.
+    lost: u32,
     auxdata: bool,
     /// `PACKET_VERSION`, the layout of the statistics.
     version: i32,
@@ -456,7 +458,7 @@ pub fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(Shown) -> bool) ->
             ino: hook.socket.inode.ino,
             queued: state.bytes,
             buffers: (state.settings.receive_buffer, state.settings.send_buffer),
-            drops: state.dropped,
+            drops: state.lost,
         };
         drop(state);
         if !visit(shown) {
@@ -585,6 +587,7 @@ impl PacketSocket {
             let mut state = self.state.lock();
             if state.bytes >= state.settings.receive_buffer {
                 state.dropped = state.dropped.saturating_add(1);
+                state.lost = state.lost.wrapping_add(1);
                 return;
             }
             (state.settings.stamps.now(), state.vnet > 0)
@@ -751,6 +754,14 @@ impl LinkSocket for PacketSocket {
 
     fn take_error(&self) -> Option<Errno> {
         self.state.lock().error.take()
+    }
+
+    fn memory(&self) -> [u32; 9] {
+        let sent = self.buffer.taken();
+        let state = self.state.lock();
+        let settings = &state.settings;
+        let buffers = (settings.receive_buffer, settings.send_buffer);
+        socket::memory(state.bytes, buffers, sent, state.lost)
     }
 
     fn filter(&self) -> Filter {

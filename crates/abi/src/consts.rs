@@ -926,17 +926,27 @@ constants! {
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
     SO_RXQ_OVFL = 40;
+    SO_WIFI_STATUS = 41;
     SO_PEEK_OFF = 42;
     SO_SELECT_ERR_QUEUE = 45;
+    SO_BUSY_POLL = 46;
     SO_MAX_PACING_RATE = 47;
+    SO_BPF_EXTENSIONS = 48;
+    SO_INCOMING_CPU = 49;
+    SO_CNX_ADVICE = 53;
+    SO_MEMINFO = 55;
     SO_INCOMING_NAPI_ID = 56;
     SO_COOKIE = 57;
     SO_PEERGROUPS = 59;
+    SO_ZEROCOPY = 60;
     SO_TXTIME = 61;
     /// With times of 64 bits on every architecture.
     SO_RCVTIMEO_NEW = 66;
     SO_SNDTIMEO_NEW = 67;
+    SO_PREFER_BUSY_POLL = 69;
+    SO_BUSY_POLL_BUDGET = 70;
     SO_NETNS_COOKIE = 71;
+    SO_BUF_LOCK = 72;
     SO_RESERVE_MEM = 73;
     SO_TXREHASH = 74;
     SO_RCVMARK = 75;

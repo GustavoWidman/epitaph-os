@@ -383,6 +383,9 @@ impl AnySocket {
             }
             SocketOption::SO_REUSEPORT if int()? != 0 => return Err(Errno::EOPNOTSUPP),
             SocketOption::SO_REUSEPORT => {}
+            SocketOption::SO_DEBUG if int()? != 0 && !process::capable(Capability::NetAdmin) => {
+                return Err(Errno::EACCES)
+            }
             SocketOption::SO_PRIORITY => {
                 let priority = inet::set_priority(self.net(), value, length)?;
                 self.keep(|kept| kept.priority = priority);

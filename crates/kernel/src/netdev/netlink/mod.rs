@@ -830,6 +830,13 @@ impl LinkSocket for NetlinkSocket {
         self.state.lock().error.take()
     }
 
+    fn memory(&self) -> [u32; 9] {
+        let state = self.state.lock();
+        let settings = &state.settings;
+        let buffers = (settings.receive_buffer, settings.send_buffer);
+        socket::memory(state.bytes, buffers, 0, 0)
+    }
+
     fn filter(&self) -> Filter {
         self.state.lock().filter.clone()
     }

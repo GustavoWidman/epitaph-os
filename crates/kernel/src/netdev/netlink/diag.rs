@@ -23,7 +23,7 @@ use crate::{
     inet::diag::{self as sockets, Shown, Sockets},
     mm::asked,
     namespace::Net,
-    netdev::packet,
+    netdev::{packet, socket::memory},
     process, unix,
 };
 
@@ -70,23 +70,6 @@ pub(super) fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Ans
 /// is its cookie too.
 fn number(inode: u64) -> u32 {
     inode as u32
-}
-
-/// `SK_MEMINFO_*` of a socket: what waits to be read, both buffers, what
-/// waits to be sent and what was dropped.
-fn memory(received: usize, buffers: (usize, usize), sent: usize, drops: u32) -> [u32; 9] {
-    let (receive, send) = buffers;
-    [
-        received as u32,
-        receive as u32,
-        sent as u32,
-        send as u32,
-        0,
-        sent as u32,
-        0,
-        0,
-        drops,
-    ]
 }
 
 fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<Answer> {
