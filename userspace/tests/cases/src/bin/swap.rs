@@ -1977,7 +1977,14 @@ fn advice(disk: &str) {
     };
     check("pages present after a read", present, 1024);
 
-    // Pages dropped while on swap read as zeros, and free their slots.
+    // Pages dropped while on swap read as zeros, and free their slots. Linux
+    // leaves a page that is still in memory as it is with MADV_FREE, until it
+    // needs the memory.
+    let kept: Vec<usize> = (2048..3072)
+        .zip(pagemap(&region, 2048..3072))
+        .filter(|(_, entry)| entry & SWAPPED == 0 && !is_epitaph())
+        .map(|(page, _)| page)
+        .collect();
     check(
         "MADV_DONTNEED",
         region.advise(1024..2048, MADV_DONTNEED),
@@ -1995,7 +2002,9 @@ fn advice(disk: &str) {
             "Swap went from {swap} to {left} kB for 8 MiB dropped"
         ));
     }
-    expect(&region, 1024..3072, None, "pages dropped on swap");
+    for page in (1024..3072).filter(|page| !kept.contains(page)) {
+        expect(&region, page..page + 1, None, "a page dropped on swap");
+    }
 
     // Cold and willing pages stay what they were.
     check("MADV_COLD", region.advise(3072..3584, MADV_COLD), Ok(()));
@@ -2686,7 +2695,10 @@ fn priority(disk: &str) {
             fail(format!("a page went to slot {slot} of area {area}"));
         }
     }
-    if swaps()[1].used == 0 || swaps()[0].used != 0 {
+    // Each CPU of Linux goes on in the 2 MiB of the area it took slots of last,
+    // whatever its priority.
+    let most = if is_epitaph() { 0 } else { 2048 };
+    if swaps()[1].used == 0 || swaps()[0].used > most {
         fail(format!(
             "the area of lower priority took pages first: {:?}",
             swaps()
