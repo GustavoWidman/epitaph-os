@@ -24,11 +24,10 @@ use super::{
     bridge,
     config::Link,
     dummy, known,
-    links::{self, Wanted},
+    links::{self, Joined, Upper, Wanted},
     macvlan, veth, vlan, Port, What,
 };
 use crate::{
-    fs::places,
     kexec::{
         memory::{join, push},
         number_of,
@@ -122,20 +121,31 @@ impl vlan::Vlan {
     }
 }
 
+/// The network namespace with a number in the record.
+type NetOf<'a> = &'a dyn Fn(u32) -> Result<NetNs, Why>;
+
 /// Has the interfaces of `record` that somebody made stand again on those that
 /// they stood on, as they were, but down. What stands on a card that is gone is
 /// gone as well.
-pub fn go_on(record: &Record, nets: &places::Arrived) -> Result<(), Why> {
-    let mut waiting: Vec<_> = record.made_interfaces.iter().collect();
+pub fn go_on(record: &Record, net_of: impl Fn(u32) -> Result<NetNs, Why>) -> Result<(), Why> {
+    let nets = &net_of as NetOf;
+    add_all(record, nets, &ends_of(record)?)?;
+    let is_end = |left: &&MadeInterface| matches!(left.is, MadeOf::Veth(_));
+    let mut waiting: Vec<_> = (record.made_interfaces.iter())
+        .filter(|left| !is_end(left))
+        .collect();
     let mut before = usize::MAX;
-    // Each turn has those come that stand on what came in the one before.
+    // Each turn has those come that stand on what came in the ones before.
     while waiting.len() < before {
         before = waiting.len();
+        let mut coming = Vec::new();
         for left in mem::take(&mut waiting) {
-            if !add_again(record, nets, left)? {
-                waiting.push(left);
+            match port_again(nets, left)? {
+                Some(port) => coming.push((left, port)),
+                None => waiting.push(left),
             }
         }
+        add_all(record, nets, &coming)?;
     }
     for left in waiting {
         let name = &own(record, left)?.name.0;
@@ -145,29 +155,39 @@ pub fn go_on(record: &Record, nets: &places::Arrived) -> Result<(), Why> {
             name.escape_ascii()
         );
     }
-    for left in &record.made_interfaces {
-        if let MadeOf::Bridge(bridge) = &left.is {
-            join_again(record, &*nets.net(left.net)?, left, bridge)?;
+    let all = &record.made_interfaces;
+    for some in all.chunk_by(|one, next| one.net == next.net) {
+        let net = nets(some[0].net)?;
+        let mut joined = Vec::new();
+        for left in some {
+            if let MadeOf::Bridge(bridge) = &left.is {
+                enter_again(record, &net, left, bridge, &mut joined)?;
+            }
         }
+        let joined = links::join_again(&net, &joined);
+        joined.map_err(|_| Why::Value("a port of a bridge that does not go on"))?;
     }
     known::all_are_made();
     Ok(())
 }
 
-/// Has the bridge of `left` in `net` have its ports and stations.
-fn join_again(
+/// Has the bridge of `left` in `net` have its ports and stations. The ports go
+/// to `joined`.
+fn enter_again(
     record: &Record,
     net: &Net,
     left: &MadeInterface,
     bridge: &Bridge,
+    joined: &mut Vec<Joined>,
 ) -> Result<(), Why> {
     let ports = of_net(&record.bridge_ports, left.net);
     let ports = of_bridge(ports, left.interface, |port| port.bridge);
     let stations = of_net(&record.bridge_stations, left.net);
     let stations = of_bridge(stations, left.interface, |some| some.bridge);
     let stations = stations.iter().flat_map(|some| &some.stations);
-    let joined = links::join_again(net, left.interface, bridge, ports.iter(), stations);
-    joined.map_err(|_| Why::Value("a bridge that does not go on"))
+    let ports = ports.iter();
+    let entered = links::enter_again(net, left.interface, bridge, ports, stations, joined);
+    entered.map_err(|_| Why::Value("a bridge that does not go on"))
 }
 
 /// Those of `all` that belong to `bridge`. They come in the order of their
@@ -186,97 +206,100 @@ fn own<'a>(record: &'a Record, left: &MadeInterface) -> Result<&'a Left, Why> {
     Ok(&all[at])
 }
 
-/// Adds the interface of `left`; false if the one that it stands on is not
-/// there.
-fn add_again(record: &Record, nets: &places::Arrived, left: &MadeInterface) -> Result<bool, Why> {
-    let MadeInterface {
-        net,
-        interface,
-        // Of these `put_again` takes care.
-        address: _,
-        has_carrier: _,
-        is,
-    } = left;
-    let place = InterfacePlace {
-        net: *net,
-        interface: *interface,
-    };
+/// A new interface with its port.
+type Coming<'a> = (&'a MadeInterface, Arc<Port>);
+
+/// Both ends of each `veth` of `record`, in the order of the interfaces.
+fn ends_of(record: &Record) -> Result<Vec<Coming<'_>>, Why> {
+    let all = &record.made_interfaces;
+    let at = |one: &MadeInterface| (one.net, one.interface);
+    let mut ends = Vec::new();
+    for left in all {
+        let MadeOf::Veth(other) = &left.is else {
+            continue;
+        };
+        let other = (other.net, other.interface);
+        if other < at(left) {
+            // It comes with that one.
+            continue;
+        }
+        let other = all.binary_search_by_key(&other, at);
+        let other = other.map_err(|_| Why::Value("a veth without its other end"))?;
+        let (port, peer) = veth::pair();
+        ends.extend([(left, port), (&all[other], peer)]);
+    }
+    ends.sort_by_key(|(left, _)| at(left));
+    Ok(ends)
+}
+
+/// The port of `left`, which is no `veth`, or none if the one that it stands on
+/// is not there.
+fn port_again(nets: NetOf, left: &MadeInterface) -> Result<Option<Arc<Port>>, Why> {
     let find = |lower: &InterfacePlace| -> Result<Option<Arc<Port>>, Why> {
-        let net = nets.net(lower.net)?;
+        let net = nets(lower.net)?;
         let config = net.config();
         let link = config.link(lower.interface);
         Ok(link.map(|link| link.interface.port.clone()))
     };
-    let port = match is {
-        MadeOf::Nothing => dummy::port(),
-        MadeOf::Bridge(left) => bridge::record::arrived(left),
-        MadeOf::Vlan(left) => {
-            let Vlan {
-                lower,
-                protocol,
-                id,
-                flags,
-                has_own_address,
-            } = left;
-            let Some(lower) = find(lower)? else {
-                return Ok(false);
-            };
-            vlan::port(&lower, *protocol, *id, *flags, *has_own_address)
+    Ok(match &left.is {
+        MadeOf::Nothing => Some(dummy::port()),
+        MadeOf::Bridge(left) => Some(bridge::record::arrived(left)),
+        MadeOf::Vlan(Vlan {
+            lower,
+            protocol,
+            id,
+            flags,
+            has_own_address,
+        }) => {
+            find(lower)?.map(|lower| vlan::port(&lower, *protocol, *id, *flags, *has_own_address))
         }
-        MadeOf::Macvlan(Macvlan { lower, mode }) => match find(lower)? {
-            Some(lower) => macvlan::port(&lower, *mode),
-            None => return Ok(false),
-        },
-        MadeOf::Veth(other) => {
-            if find(&place)?.is_some() {
-                // It came with the other end.
-                return Ok(true);
-            }
-            let (port, peer) = veth::pair();
-            let at = |one: &MadeInterface| (one.net, one.interface);
-            let other = (record.made_interfaces)
-                .binary_search_by_key(&(other.net, other.interface), at)
-                .map_err(|_| Why::Value("a veth without its other end"))?;
-            put_again(record, nets, &record.made_interfaces[other], &peer)?;
-            port
+        MadeOf::Macvlan(Macvlan { lower, mode }) => {
+            find(lower)?.map(|lower| macvlan::port(&lower, *mode))
         }
-    };
-    put_again(record, nets, left, &port)?;
-    if let (MadeOf::Bridge(left), What::Bridge(bridge)) = (is, port.what()) {
-        // The one that it has was not set, but taken.
-        bridge.chosen_mtu.store(left.has_own_mtu, Ordering::Relaxed);
-    }
-    Ok(true)
+        MadeOf::Veth(_) => return Err(Why::Value("an end of a veth without the other")),
+    })
 }
 
-/// Has the new `port` be the interface of `left`, with what any interface has.
-fn put_again(
-    record: &Record,
-    nets: &places::Arrived,
-    left: &MadeInterface,
-    port: &Arc<Port>,
-) -> Result<(), Why> {
-    let MadeInterface {
-        net,
-        interface,
-        address,
-        has_carrier,
-        is: _,
-    } = left;
-    let own = own(record, left)?;
-    let wanted = Wanted {
-        name: &own.name.0,
-        index: Some(*interface),
-        mac: Mac(*address),
-        mtu: own.mtu as usize,
-        ..Wanted::default()
-    };
-    let net = nets.net(*net)?;
-    let added = links::add(&net, port, &wanted, None);
-    let taken = added.and_then(|_| net.change(|draft| draft.take_link_again(*interface, own)));
-    taken.map_err(|_| Why::Value("an interface that does not go on"))?;
-    port.begin_with_carrier(*has_carrier);
-    port.go_on_from(own);
+/// Has `all`, which come in the order of the record, be where they were, with
+/// what any interface has, and on those that they stood on.
+fn add_all(record: &Record, nets: NetOf, all: &[Coming]) -> Result<(), Why> {
+    let wrong = |_| Why::Value("an interface that does not go on");
+    for some in all.chunk_by(|(one, _), (next, _)| one.net == next.net) {
+        let arrivals = some.iter().map(|(left, port)| {
+            let own = own(record, left)?;
+            let wanted = Wanted {
+                name: &own.name.0,
+                index: Some(left.interface),
+                mac: Mac(left.address),
+                mtu: own.mtu as usize,
+                ..Wanted::default()
+            };
+            Ok((own, port.clone(), wanted))
+        });
+        let arrivals = arrivals.collect::<Result<Vec<_>, Why>>()?;
+        links::add_made_again(&*nets(some[0].0.net)?, &arrivals).map_err(wrong)?;
+        for ((left, port), (own, ..)) in some.iter().zip(&arrivals) {
+            port.begin_with_carrier(left.has_carrier);
+            port.go_on_from(own);
+            if let (MadeOf::Bridge(left), What::Bridge(bridge)) = (&left.is, port.what()) {
+                // The one that it has was not set, but taken.
+                bridge.chosen_mtu.store(left.has_own_mtu, Ordering::Relaxed);
+            }
+        }
+    }
+    let uppers = all.iter().filter_map(|(left, port)| {
+        let InterfacePlace { net, interface } = *left.is.lower()?;
+        Some(Upper {
+            net,
+            lower: interface,
+            port: port.clone(),
+        })
+    });
+    let mut uppers: Vec<_> = uppers.collect();
+    uppers.sort_by_key(|upper| (upper.net, upper.lower));
+    for some in uppers.chunk_by(|one, next| one.net == next.net) {
+        links::stand_again(&*nets(some[0].net)?, some).map_err(wrong)?;
+    }
     Ok(())
 }
 

@@ -15,7 +15,6 @@ use net::bridge::State;
 
 use super::{machine, network::with_each_refused};
 use crate::{
-    fs::places,
     inet, log,
     namespace::{Net, NetNs},
     netdev::{
@@ -63,6 +62,13 @@ fn vlans() -> PortVlans {
         untagged: 7,
         ranges: vec![range(7, 7, true), range(100, 4094, false)],
     }
+}
+
+pub fn bridge_without_tree() -> Bridge {
+    let mut bridge = bridge();
+    bridge.tree = None;
+    bridge.settings[5] = 0;
+    bridge
 }
 
 fn bridge() -> Bridge {
@@ -201,7 +207,7 @@ pub fn made_interfaces_are_known_again() -> TestResult {
     let mut record = machine();
     let (_, interfaces) = record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
     add(&mut record, interfaces.first().ok_or("no lo")?);
-    let made = made::go_on(&record, &places::Arrived::default());
+    let made = made::go_on(&record, |_| Ok(NetNs::INITIAL));
     let result = made
         .map_err(|_| "no such interfaces")
         .and_then(|()| are_the_same(&record));
@@ -224,7 +230,7 @@ pub fn a_bridge_forgets_a_port_that_is_gone() -> TestResult {
         let tree = bridge.tree.as_mut().expect("it has one");
         tree.root_port = 5;
     }
-    let made = made::go_on(&record, &places::Arrived::default());
+    let made = made::go_on(&record, |_| Ok(NetNs::INITIAL));
     let result = made
         .map_err(|_| "no such interfaces")
         .and_then(|()| has_forgotten(&here));
@@ -296,7 +302,7 @@ pub fn a_veth_keeps_its_link() -> TestResult {
     let mut record = machine();
     let (_, interfaces) = record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
     add(&mut record, interfaces.first().ok_or("no lo")?);
-    let made = made::go_on(&record, &places::Arrived::default());
+    let made = made::go_on(&record, |_| Ok(NetNs::INITIAL));
     let result = made
         .map_err(|_| "no such interfaces")
         .and_then(|()| raise_ends(&record));
@@ -343,7 +349,7 @@ pub fn a_bridge_waits_for_the_links_of_its_ports() -> TestResult {
     record.bridge_ports.retain(|port| port.interface == PORT);
     record.bridge_ports[0].tree = None;
     record.bridge_stations[0].stations = vec![station(2, 9, StationIs::Learned)];
-    let made = made::go_on(&record, &places::Arrived::default());
+    let made = made::go_on(&record, |_| Ok(NetNs::INITIAL));
     let result = made
         .map_err(|_| "no such interfaces")
         .and_then(|()| wait_for_link());

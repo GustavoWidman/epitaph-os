@@ -178,6 +178,15 @@ pub fn follow(port: &Port, turned: Option<bool>) {
             continue;
         };
         let (index, net) = (held.index(), held.interface.net.clone());
+        let has_other_mac = match upper.what() {
+            What::Vlan(vlan) => vlan.follows_mac() && held.interface.mac != link.interface.mac,
+            _ => false,
+        };
+        // A change goes through all that the namespace has, and there may be
+        // many on one.
+        if turned.is_none() && held.mtu <= link.mtu && !has_other_mac {
+            continue;
+        }
         let _ = net.change(|draft| {
             if held.mtu > link.mtu {
                 draft.take_mtu(index, link.mtu)?;

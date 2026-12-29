@@ -16,14 +16,15 @@ use abi::{
 use cred::Cred;
 use handover::{
     parts::{
-        Host, Interface, InterfaceAddress, InterfaceMarks, PacketMember, PacketSocket, Route,
-        RouteHop, RoutePrefix, RouteRule, RouteWay, RuleAction, RuleMarks, TunDevice, INITIAL,
+        BridgePort, Host, Interface, InterfaceAddress, InterfaceMarks, InterfacePlace, Macvlan,
+        MadeInterface, MadeOf, PacketMember, PacketSocket, Route, RouteHop, RoutePrefix, RouteRule,
+        RouteWay, RuleAction, RuleMarks, TunDevice, Vlan, INITIAL,
     },
     Bytes as Name, Record, Why,
 };
 use net::route::{protocol, scope, table, Kind};
 
-use super::{machine, tuns};
+use super::{machine, made as samples, tuns};
 use crate::{
     fs::nameless,
     log,
@@ -33,7 +34,7 @@ use crate::{
             address_flags,
             record::{self, routes},
         },
-        known,
+        known, made,
         netlink::{self, NetlinkSocket, Protocol},
         packet,
         socket::LinkSocket,
@@ -304,5 +305,136 @@ pub fn many_devices_go_on() -> TestResult {
         check(has_groups, "a packet socket gets no group")?;
         check(!has_lost, "netlink tells of other devices")?;
         Ok([("paths", paths), ("netlink", heard)])
+    })
+}
+
+/// The most ports of a bridge here, and VLANs of an interface.
+const PORTS: u32 = 1000;
+/// Interfaces that somebody made, the last of `count`, after what they need.
+type Kinds = fn(u32) -> Vec<MadeOf>;
+
+fn on(interface: u32) -> InterfacePlace {
+    InterfacePlace {
+        net: INITIAL,
+        interface: FIRST + interface,
+    }
+}
+
+/// Each on the first one.
+fn macvlans(count: u32) -> Vec<MadeOf> {
+    let one = |_| {
+        MadeOf::Macvlan(Macvlan {
+            lower: on(0),
+            mode: 4,
+        })
+    };
+    [MadeOf::Nothing]
+        .into_iter()
+        .chain((1..count).map(one))
+        .collect()
+}
+
+/// Some on each of the first ones.
+fn vlans(count: u32) -> Vec<MadeOf> {
+    let below = count.div_ceil(PORTS);
+    let one = |at: u32| match at < below {
+        true => MadeOf::Nothing,
+        false => MadeOf::Vlan(Vlan {
+            lower: on(at % below),
+            protocol: 0x8100,
+            id: (at / below) as u16,
+            flags: 1,
+            has_own_address: true,
+        }),
+    };
+    (0..count).map(one).collect()
+}
+
+/// Pairs, of which one end may be a port.
+fn veths(count: u32) -> Vec<MadeOf> {
+    (0..count).map(|at| MadeOf::Veth(on(at ^ 1))).collect()
+}
+
+fn made_of(kinds: Vec<MadeOf>, ports: bool) -> Result<Record, &'static str> {
+    let mut record = *machine();
+    let (all, interfaces) =
+        record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
+    let lo = interfaces.first().ok_or("no lo")?;
+    record.all_interfaces.push(all);
+    record.interfaces.push(lo.clone());
+    let count = kinds.len() as u32;
+    let bridges = match ports {
+        true => (count / 2).div_ceil(PORTS),
+        false => 0,
+    };
+    let kinds = kinds.into_iter();
+    let bridge = |_| MadeOf::Bridge(samples::bridge_without_tree().into());
+    for (number, is) in (FIRST..).zip(kinds.chain((0..bridges).map(bridge))) {
+        record.interfaces.push(Interface {
+            number,
+            name: Name(format!("made{number}").into()),
+            marks: InterfaceMarks::UP,
+            mtu: 1400,
+            ..lo.clone()
+        });
+        record.made_interfaces.push(MadeInterface {
+            net: INITIAL,
+            interface: number,
+            address: [2, 0, 0, 0, (number >> 8) as u8, number as u8],
+            has_carrier: true,
+            is,
+        });
+    }
+    for bridge in 0..bridges {
+        let its = (bridge * PORTS..count / 2).take(PORTS as usize);
+        record
+            .bridge_ports
+            .extend(its.zip(1..).map(|(at, number)| BridgePort {
+                bridge: FIRST + count + bridge,
+                tree: None,
+                ..samples::port(number, FIRST + 2 * at)
+            }));
+    }
+    Ok(record)
+}
+
+pub fn many_made_interfaces_go_on() -> TestResult {
+    work::start_orphans();
+    take_as_long(|count| {
+        let time = |kinds: Kinds, with_bridges| {
+            let record = made_of(kinds(count), with_bridges)?;
+            let net = NetNs::new(&Cred::root()).map_err(|_| "no new namespace")?;
+            let mut made = Duration::ZERO;
+            in_few_changes(&net, || {
+                made = time_of(|| {
+                    let made = made::go_on(&record, |_| Ok(net.clone()));
+                    made.map_err(|_| "no such interfaces")
+                })?;
+                Ok(())
+            })?;
+            in_few_changes(&net, || {
+                let raised = routes::go_on(&record, &net, INITIAL);
+                raised.map_err(|_| "they do not come up")
+            })?;
+            let config = net.config();
+            let there = config.links.len();
+            let ports = config.links.iter().filter(|link| link.master != 0).count();
+            clear(&net)?;
+            drop((net, config));
+            wait_for_work()?;
+            check(
+                there == record.interfaces.len(),
+                "an interface is not there",
+            )?;
+            check(ports == record.bridge_ports.len(), "a port is not there")?;
+            Ok::<_, &str>(made)
+        };
+        let dummies: Kinds = |count| (0..count).map(|_| MadeOf::Nothing).collect();
+        Ok([
+            ("dummies", time(dummies, false)?),
+            ("macvlans", time(macvlans, false)?),
+            ("VLANs", time(vlans, false)?),
+            ("ports of bridges", time(veths, true)?),
+        ])
     })
 }
