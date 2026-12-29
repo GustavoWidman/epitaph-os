@@ -128,11 +128,24 @@ pub struct Keyboard {
     pub keypad: bool,
     /// Application cursor mode.
     pub cursor: bool,
-    locks: u8,
-    sticky: u8,
-    compose: bool,
-    accent: Option<u32>,
-    number: Option<u32>,
+    /// What keys did that the next ones build on.
+    pub typing: Typing,
+}
+
+/// The part of a character that was typed so far, and the modifiers that hold
+/// without a key held down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Typing {
+    /// Modifiers that hold until their key is pressed once more.
+    pub locks: u8,
+    /// Those that hold for the next key.
+    pub sticky: u8,
+    /// The next character is an accent.
+    pub composes: bool,
+    /// The accent that the next character gets.
+    pub accent: Option<u32>,
+    /// The number of a character, as far as its digits were typed.
+    pub number: Option<u32>,
 }
 
 impl Default for Keyboard {
@@ -144,11 +157,7 @@ impl Default for Keyboard {
             lamps: None,
             keypad: false,
             cursor: false,
-            locks: 0,
-            sticky: 0,
-            compose: false,
-            accent: None,
-            number: None,
+            typing: Typing::default(),
         }
     }
 }
@@ -170,12 +179,12 @@ impl Keyboard {
                 bytes.push(scalar as u8)
             }
         };
-        if self.compose {
-            self.compose = false;
-            self.accent = Some(ch);
+        if self.typing.composes {
+            self.typing.composes = false;
+            self.typing.accent = Some(ch);
             return Action::None;
         }
-        if let Some(mark) = self.accent.take() {
+        if let Some(mark) = self.typing.accent.take() {
             if let Some(entry) = tables
                 .accents
                 .iter()
@@ -205,7 +214,7 @@ impl Keyboard {
             SCROLL_BACK => return Action::Scroll(-1),
             BOOT => return Action::Reboot,
             CAPS_ON => self.flags |= 4,
-            COMPOSE => self.compose = true,
+            COMPOSE => self.typing.composes = true,
             PREVIOUS => return Action::Adjacent(-1),
             NEXT => return Action::Adjacent(1),
             _ => {}
@@ -255,7 +264,7 @@ impl Keyboard {
             SPECIAL => return self.special(symbol, repeat),
             PAD => return self.pad(key, tables),
             DEAD => {
-                self.accent = "\x60'^~\",¯˘˙˚˝ˇ˛ͅ゛゜̵̛̣̦̉̓̔̏̑¤µ"
+                self.typing.accent = "\x60'^~\",¯˘˙˚˝ˇ˛ͅ゛゜̵̛̣̦̉̓̔̏̑¤µ"
                     .chars()
                     .nth(key as usize)
                     .map(u32::from)
@@ -266,16 +275,17 @@ impl Keyboard {
             META => return Action::Input(vec![key | 128]),
             ASCII => {
                 let (base, digit) = if key < 10 { (10, key) } else { (16, key - 10) };
-                self.number = Some(
-                    self.number
+                self.typing.number = Some(
+                    self.typing
+                        .number
                         .unwrap_or(0)
                         .wrapping_mul(base)
                         .wrapping_add(digit.into()),
                 );
             }
-            LOCK if key < 8 && !repeat => self.locks ^= 1 << key,
-            STICKY if key < 8 && !repeat => self.sticky ^= 1 << key,
-            DEAD_CHAR => self.accent = Some(key.into()),
+            LOCK if key < 8 && !repeat => self.typing.locks ^= 1 << key,
+            STICKY if key < 8 && !repeat => self.typing.sticky ^= 1 << key,
+            DEAD_CHAR => self.typing.accent = Some(key.into()),
             UNICODE_MIN.. => return self.character(tables, (symbol ^ 0xf000).into()),
             _ => {}
         }
@@ -343,19 +353,19 @@ impl Modifiers {
         }
         if release {
             if before != self.mask() {
-                if let Some(ch) = kb.number.take() {
+                if let Some(ch) = kb.typing.number.take() {
                     return kb.character(tables, ch);
                 }
             }
             return Action::None;
         }
-        let table = (before | kb.sticky) ^ kb.locks;
+        let table = (before | kb.typing.sticky) ^ kb.typing.locks;
         let mut symbol = tables.get([table, code]);
         if symbol & TYPE == LETTER && kb.flags & 4 != 0 {
             symbol = tables.get([table ^ SHIFT_MASK, code]);
         }
         if symbol & TYPE != STICKY {
-            kb.sticky = 0;
+            kb.typing.sticky = 0;
         }
         kb.symbol(tables, symbol, value == 2)
     }
