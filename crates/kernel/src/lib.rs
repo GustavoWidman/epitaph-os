@@ -313,7 +313,11 @@ fn expect_what_was_left(record: &Record) {
         fail(format_args!("cannot go on with the disks: {why}"));
     }
     block::settings::expect(&record.disk_settings);
-    terminal::vt::record::expect(record);
+    if let Err(why) = terminal::vt::record::expect(record) {
+        fail(format_args!(
+            "cannot go on with the virtual consoles: {why}"
+        ));
+    }
     // The others are there later.
     netdev::known::expect(&record.interfaces);
     let (net, number) = (&namespace::Net::INITIAL, INITIAL);

@@ -24,13 +24,14 @@ use vfs::{
 };
 
 use crate::{
-    device::{all, Device},
+    device::{all, Device, What},
     fs::{
         text::Text,
         written::{Arriving, Left, Written},
     },
     namespace::Net,
     netdev::Link,
+    terminal::vt::Foreground,
 };
 use file::Files;
 
@@ -375,7 +376,8 @@ struct Opened {
 
 /// What `file` is an opening of, if it is a file here.
 pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
-    file.ops_as::<Opened>().map(|it| it as _)
+    let front = file.ops_as::<Foreground>().map(|it| it as _);
+    front.or_else(|| file.ops_as::<Opened>().map(|it| it as _))
 }
 
 /// The file at `inode`, if it is one here.
@@ -387,6 +389,9 @@ pub fn node(inode: &Arc<dyn Inode>) -> Option<&Node> {
 impl Node {
     /// An opening of the file as it was under the last kernel.
     pub fn go_on(&self, arriving: Arriving<'_>) -> Arc<dyn FileOps> {
+        if self.names_front() {
+            return Arc::new(Foreground::go_on(arriving));
+        }
         let Arriving {
             left,
             unread,
@@ -400,6 +405,16 @@ impl Node {
             node: self.clone(),
             text: Text::arrived(opener, left, unread),
         })
+    }
+}
+
+impl Node {
+    /// Whether it is `active` of tty0, which has the console in front.
+    fn names_front(&self) -> bool {
+        let Thing::Device(device) = &self.thing else {
+            return false;
+        };
+        self.path == "active" && matches!(device.what, What::Virtual(0))
     }
 }
 
@@ -451,10 +466,8 @@ impl Inode for Node {
         if !matches!(self.content, Content::File { perm, .. } if perm & 0o444 != 0) {
             return Ok(None);
         }
-        if self.path == "active"
-            && matches!(&self.thing, Thing::Device(device) if matches!(device.what, crate::device::What::Virtual(0)))
-        {
-            return Ok(Some(Arc::new(crate::terminal::vt::Foreground::open(cred))));
+        if self.names_front() {
+            return Ok(Some(Arc::new(Foreground::open(cred))));
         }
         Ok(Some(Arc::new(Opened {
             node: self.clone(),

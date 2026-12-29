@@ -56,7 +56,7 @@ use crate::{
     sigio,
     signalfd::SignalFd,
     syscall::bpf,
-    terminal::{job, pty::MasterFile, Terminal, TerminalFile},
+    terminal::{job, pty::MasterFile, vt::record as consoles, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix::{
         self,
@@ -188,9 +188,10 @@ impl Behind {
             ..
         } = *numbers;
         for (number, terminal) in self.terminals.all() {
-            let recorded = terminal.recorded(number);
-            let recorded = recorded.ok_or_else(|| refused(&"a virtual terminal"))??;
-            push(&mut record.terminals, recorded)?;
+            push(&mut record.terminals, terminal.recorded(number)?)?;
+            if terminal.is_virtual() {
+                consoles::leave_screen(terminal, number, record)?;
+            }
             let Some(own) = terminal.number() else {
                 continue;
             };

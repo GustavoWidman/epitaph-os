@@ -71,7 +71,7 @@ use crate::{
     sched::{self, Task},
     syscall,
     syscall::aio::Poll,
-    terminal::job,
+    terminal::{job, vt::record as consoles},
     vdso,
 };
 
@@ -272,6 +272,7 @@ impl Entered {
             net.release_expiry();
             netfilter::go_on(&net);
         }
+        consoles::go_on(record);
     }
 }
 

@@ -400,6 +400,22 @@ impl Client {
     }
 }
 
+/// Hands out the number of each key that the consoles know to be down.
+pub(crate) fn each_held(take: &mut dyn FnMut(&u8)) {
+    for entry in device::all().iter() {
+        let What::Input(input) = &entry.what else {
+            continue;
+        };
+        let state = input.state.lock();
+        if state.grab.as_ref().is_some_and(|by| by.strong_count() != 0) {
+            continue;
+        }
+        let codes = state.keys.values().flatten();
+        let codes = codes.filter_map(|&code| u8::try_from(code).ok());
+        codes.for_each(|code| take(&code));
+    }
+}
+
 fn release_keys(held: impl Iterator<Item = u16>) {
     for code in held.filter(|&code| code < 256) {
         console_key(code, 0);

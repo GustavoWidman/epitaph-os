@@ -74,6 +74,17 @@ impl Face {
     }
 }
 
+/// A size as a terminal has it, whose pixels are only there with a screen.
+pub(super) fn window(columns: usize, rows: usize, face: &Face) -> Winsize {
+    let pixels = |count: usize, each| display::get().map_or(0, |_| (count * each) as u16);
+    Winsize {
+        ws_row: rows as u16,
+        ws_col: columns as u16,
+        ws_xpixel: pixels(columns, face.width),
+        ws_ypixel: pixels(rows, face.height),
+    }
+}
+
 /// The most cells of a console.
 const CELLS: usize = 65536;
 
@@ -97,13 +108,7 @@ pub(super) fn resize(tty: &Terminal, rows: u16, cols: u16, face: Option<Arc<Face
         if cols == 0 || rows == 0 || cols > most_cols || rows > most_rows || rows * cols > CELLS {
             return Err(Errno::EINVAL);
         }
-        let pixels = |count: usize, each| display.map_or(0, |_| (count * each) as u16);
-        let size = Winsize {
-            ws_row: rows as u16,
-            ws_col: cols as u16,
-            ws_xpixel: pixels(cols, font.width),
-            ws_ypixel: pixels(rows, font.height),
-        };
+        let size = window(cols, rows, font);
         if let Some(face) = face {
             screen.face = face
         }

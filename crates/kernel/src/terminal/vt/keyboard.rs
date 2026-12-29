@@ -234,6 +234,17 @@ pub(super) fn modifiers() -> u8 {
     MODIFIERS.lock().mask()
 }
 
+/// Whether the program on console `number` reads the numbers of keys, and so
+/// hears of each that somebody lets go.
+pub(super) fn reads_numbers(number: u32) -> bool {
+    let terminal = super::TERMINALS.lock().get(number as usize).cloned();
+    terminal.flatten().is_some_and(|terminal| {
+        let state = terminal.state.lock();
+        let mode = state.screen.as_ref().map(|own| own.keyboard.mode);
+        matches!(mode, Some(Mode::Raw | Mode::MediumRaw))
+    })
+}
+
 /// Update every attached keyboard on a console switch.
 pub(super) fn update_leds(tty: &Terminal) {
     let leds = tty.state.lock().screen.as_ref().unwrap().keyboard.leds();

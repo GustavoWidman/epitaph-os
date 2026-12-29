@@ -139,6 +139,7 @@ pub(super) const TESTS: &[Test] = &[
         consoles::no_memory_leaves_consoles_alone,
     ),
     ("consoles_come_back", consoles::consoles_come_back),
+    ("screens_come_back", consoles::screens_come_back),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),
