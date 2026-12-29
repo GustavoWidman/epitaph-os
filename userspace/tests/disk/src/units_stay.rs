@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, park, sleep};
 use std::time::{Duration, Instant};
 
-use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::{set_int, SOL_SOCKET};
 use cases::packet::{attach, insn, RET_K, SO_DETACH_FILTER};
@@ -29,6 +28,7 @@ use cases::raw::{at, call, text, Sys};
 use cases::sys;
 use cases::trace::{ptrace, SEIZE};
 use cases::unix::send_files;
+use cases::{emulated, fail};
 use disk::next::{say, Next, BOOT};
 use disk::stay::make;
 
@@ -80,8 +80,6 @@ const SESSION: &str = "/sys/fs/cgroup/user.slice/user-0.slice/session-1.scope";
 const SYSTEM: &str = "/run/current-system";
 /// There once the machine is to restart by itself.
 const LAST: &str = "/run/last";
-/// How many seconds the last kernel gives for somebody to confirm it.
-const TRIAL: u32 = 45;
 const LIST: &str = "/run/epitaph/next-kernel";
 const SIGKILL: u64 = 9;
 
@@ -179,6 +177,22 @@ const ACTIVE: [&str; 9] = [
     "area.swap",
 ];
 
+/// How many seconds the last kernel gives for somebody to confirm it. The
+/// manager restarts the machine once a third of them is left, and the test looks
+/// at that kernel before.
+fn trial() -> u32 {
+    if emulated() {
+        36
+    } else {
+        24
+    }
+}
+
+/// How long a unit may take to stop, unless it says so itself.
+fn stop_limit() -> Duration {
+    Duration::from_secs(if emulated() { 2 } else { 1 })
+}
+
 fn main() -> ! {
     let mut words = std::env::args().skip(1);
     match words.next().as_deref() {
@@ -209,7 +223,8 @@ fn main() -> ! {
                 stay();
             }
             must(fs::write(AT_WORK, ""), AT_WORK);
-            sleep(Duration::from_secs(3));
+            // The look of a change has to come meanwhile.
+            sleep(stop_limit() + Duration::from_secs(1));
             std::process::exit(0)
         }
         Some("test") => test(),
@@ -239,7 +254,8 @@ fn become_manager() -> ! {
     make_area(AREA[0]);
     make_area(OTHER_AREA);
     must(symlink(AREA[0], AREA[1]), AREA[1]);
-    let limits = "[Manager]\nDefaultTimeoutStopSec=2s\n";
+    let limit = stop_limit().as_secs();
+    let limits = format!("[Manager]\nDefaultTimeoutStopSec={limit}s\n");
     must(
         fs::write("/etc/systemd/system.conf", limits),
         "the settings",
@@ -304,7 +320,7 @@ fn trace_a_child() {
 fn trace(is_ready: bool) -> ! {
     trace_a_child();
     if !is_ready && Path::new(LIST).exists() {
-        sleep(Duration::from_secs(4));
+        sleep(2 * stop_limit());
     }
     let port = fs::read_to_string(PORT).ok().filter(|_| !is_ready);
     let _connection = port.map(|port| {
@@ -469,7 +485,7 @@ fn test() -> ! {
     say(&format!("units went on under {KERNELS} kernels"));
 
     // Nobody confirms this one, so the machine restarts by itself.
-    next.install_with(KERNELS + 1, &format!("epitaph.trial={TRIAL}"));
+    next.install_with(KERNELS + 1, &format!("epitaph.trial={}", trial()));
     starts(&shell);
     let (_, why, can_start) = look();
     let is_told = why.contains("nobody has confirmed that the running kernel works");
