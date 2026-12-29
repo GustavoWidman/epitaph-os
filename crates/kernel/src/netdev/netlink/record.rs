@@ -24,9 +24,11 @@ use handover::{
     waiting::{Reader, Writer},
     Record, Why,
 };
-use net::Bytes;
 
-use super::{netfilter, uevent, Dumping, NetlinkSocket, Protocol, Queued, State};
+use super::{
+    data::{Counted, Data},
+    netfilter, uevent, Dumping, NetlinkSocket, Protocol, Queued, State,
+};
 use crate::{
     inet::{
         errors::record::{error_again, number_of},
@@ -205,8 +207,8 @@ impl NetlinkSocket {
             waiting: _,
         } = left;
         let holder = Holder::netlink(*number);
-        let queue = messages_again(&holder, record, targets)?;
         let protocol = protocol_again(*protocol)?;
+        let queue = messages_again(&holder, protocol, record, targets)?;
         let peer = peer.as_ref().map(|NetlinkPeer { port, group }| {
             let group = Some(*group).filter(|&group| group != 0);
             (*port, group)
@@ -262,7 +264,7 @@ fn record_messages(
 ) -> Result<u64, Errno> {
     let mut writer = Writer::new(&mut record.waiting, holder.clone());
     for (at, Queued { data, group, from }) in messages.iter().enumerate() {
-        writer.add(data).map_err(|_| Errno::ENOMEM)?;
+        writer.add(data.as_slice()).map_err(|_| Errno::ENOMEM)?;
         if at.is_multiple_of(Notices::MOST) {
             let some = Notices {
                 socket: holder.clone(),
@@ -286,6 +288,7 @@ fn record_messages(
 
 fn messages_again(
     holder: &Holder,
+    protocol: Protocol,
     record: &Record,
     targets: &Targets,
 ) -> Result<VecDeque<Queued>, Why> {
@@ -295,7 +298,7 @@ fn messages_again(
         let room = queue.try_reserve(some.notices.len());
         room.map_err(|_| Why::NoMemory)?;
         for left in &some.notices {
-            queue.push_back(Queued::arrived(left, &mut bytes, targets)?);
+            queue.push_back(Queued::arrived(left, protocol, &mut bytes, targets)?);
             reschedule_if_needed();
         }
     }
@@ -305,6 +308,7 @@ fn messages_again(
 impl Queued {
     fn arrived(
         left: &NetlinkMessage,
+        protocol: Protocol,
         bytes: &mut Reader<'_>,
         targets: &Targets,
     ) -> Result<Self, Why> {
@@ -314,11 +318,12 @@ impl Queued {
             port,
             sender,
         } = left;
+        let counted = Counted::new(protocol);
         let mut data = list_of(*len as usize).map_err(|_| Why::NoMemory)?;
         bytes.each(*len as usize, |piece| data.extend_from_slice(piece))?;
         let sender = sender.as_ref().map(|left| Sender::arrived(left, targets));
         Ok(Self {
-            data: Bytes::from_vec(data),
+            data: Data::new(data, counted),
             group: *group,
             from: sender.transpose()?.map(|sender| (*port, sender)),
         })

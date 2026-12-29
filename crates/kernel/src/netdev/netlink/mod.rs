@@ -25,6 +25,7 @@
 
 mod address;
 mod bridge;
+mod data;
 mod diag;
 mod generic;
 mod info;
@@ -42,11 +43,15 @@ mod traffic;
 mod tunnel;
 pub mod uevent;
 
+pub use data::forget_answers;
+#[cfg(feature = "ktest")]
+pub use data::test_go_on;
 pub use tunnel::{change_tunnel, tunnel_settings};
 
 use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
+use ::random::Secret;
 use abi::{
     socket::{
         AF_NETLINK, AF_UNSPEC, MSG_DONTWAIT, MSG_OOB, MSG_PEEK, SCM_CREDENTIALS, SOCK_DGRAM,
@@ -61,6 +66,7 @@ use net::{
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
+use self::data::{Counted, Data};
 use super::{
     config::{Change, Config, Origin},
     ioctl,
@@ -184,7 +190,7 @@ const NETLINK_GET_STRICT_CHK: u32 = 12;
 /// A message waiting to be read.
 #[derive(Clone)]
 struct Queued {
-    data: Bytes,
+    data: Data,
     /// The group it was sent to, zero for an answer.
     group: u32,
     /// The program that sent it and its port, `None` for the kernel's own.
@@ -195,8 +201,17 @@ impl Queued {
     /// One of the kernel's, to `group`.
     fn new(data: Vec<u8>, group: u32) -> Queued {
         Queued {
-            data: Bytes::from_vec(data),
+            data: Data::plain(Bytes::from_vec(data)),
             group,
+            from: None,
+        }
+    }
+
+    /// An answer, which has secrets if it is `counted`.
+    fn answer(data: Vec<u8>, counted: Option<Counted>) -> Queued {
+        Queued {
+            data: Data::new(data, counted),
+            group: 0,
             from: None,
         }
     }
@@ -687,6 +702,7 @@ impl NetlinkSocket {
             };
             (dump, state.room.max(SMALL_CHUNK))
         };
+        let counted = Counted::new(self.protocol);
         let room = || asked::room(most).or_else(|_| asked::room(SMALL_CHUNK));
         let part = patiently(room).map(|room| {
             let (mut data, ended) = dump.fill(&self.net, room);
@@ -694,8 +710,11 @@ impl NetlinkSocket {
             // unless there is no memory to move it to.
             if data.len() <= data.capacity() / 2 {
                 if let Ok(mut short) = asked::room(data.len()) {
-                    short.append(&mut data);
-                    data = short;
+                    short.extend_from_slice(&data);
+                    let old = core::mem::replace(&mut data, short);
+                    if counted.is_some() {
+                        drop(Secret::new(old));
+                    }
                 }
             }
             (data, ended)
@@ -704,7 +723,7 @@ impl NetlinkSocket {
         {
             let mut state = self.state.lock();
             match part {
-                Ok((data, _)) => state.enqueue(Queued::new(data, 0)),
+                Ok((data, _)) => state.enqueue(Queued::answer(data, counted)),
                 Err(_) => state.error = Some(Errno::ENOBUFS),
             }
             state.dump = Dumping::Nothing;
@@ -713,6 +732,17 @@ impl NetlinkSocket {
             }
         }
         self.head.notify(READABLE);
+    }
+
+    /// Has the socket tell of a WireGuard `interface`, as a program asks for.
+    #[cfg(feature = "ktest")]
+    pub fn test_tell(&self, interface: Arc<super::Interface>) -> Result<(), Errno> {
+        let device = super::wireguard::of(&interface.port).ok_or(Errno::EOPNOTSUPP)?;
+        let changes = device.hold()?.changes();
+        let dump = generic::dump_wireguard(Default::default(), interface, changes);
+        self.state.lock().dump = Dumping::Waits(dump);
+        self.continue_dump();
+        Ok(())
     }
 
     fn answer(&self, data: Vec<u8>) {
@@ -874,7 +904,7 @@ impl LinkSocket for NetlinkSocket {
         let to_kernel = peer == 0 && self.protocol != Protocol::User;
         if group.is_some() || !to_kernel {
             let message = Queued {
-                data: Bytes::copy_from(&data),
+                data: Data::plain(Bytes::copy_from(&data)),
                 group: group.unwrap_or(0),
                 from: Some((port, Sender::sending())),
             };

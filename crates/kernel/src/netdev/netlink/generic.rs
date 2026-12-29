@@ -5,6 +5,9 @@ mod ethtool;
 mod fou;
 mod wireguard;
 
+#[cfg(feature = "ktest")]
+pub(super) use wireguard::dump_of as dump_wireguard;
+
 use abi::{Errno, Pod, Taskstats};
 use cred::Capability;
 use net::netlink::{

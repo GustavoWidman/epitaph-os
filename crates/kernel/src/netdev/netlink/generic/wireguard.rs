@@ -143,19 +143,23 @@ pub(super) fn request(net: &Net, asker: &Asker, message: &Message) -> Result<Ans
         seq: message.header.seq,
         port: asker.port,
     };
+    let changes = device.hold()?.changes();
+    Ok(Answer::Dump(dump_of(header, interface, changes)))
+}
+
+/// All there is to tell of `interface`, whose settings had been changed so
+/// often.
+pub(in super::super) fn dump_of(header: Header, interface: Arc<Interface>, changes: u32) -> Dump {
     let mut place = Some(Place {
-        changes: device.hold()?.changes(),
+        changes,
         ..Place::default()
     });
-    Ok(Answer::Dump(Dump::streaming(
-        header,
-        move |_, writer, header| {
-            if let Some(from) = place {
-                place = tell(writer, header, &interface, from);
-            }
-            place.is_none()
-        },
-    )))
+    Dump::streaming(header, move |_, writer, header| {
+        if let Some(from) = place {
+            place = tell(writer, header, &interface, from);
+        }
+        place.is_none()
+    })
 }
 
 /// The interface that a request is about, which it names in one way.
