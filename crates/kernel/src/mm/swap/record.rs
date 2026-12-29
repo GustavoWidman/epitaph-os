@@ -26,7 +26,7 @@ use vfs::{Dev, Path};
 
 use super::{area::Opened, for_each_area, frame_of, writer, Area};
 use crate::{
-    block::{self, known, Backend},
+    block::{self, known, mapper},
     cgroup::memory,
     fs::places::{self, Places},
     kexec::{
@@ -67,9 +67,14 @@ pub(super) fn is_held() -> bool {
 
 /// Why the next kernel cannot go on with `area`, if it cannot.
 pub fn in_the_way(area: &Area) -> Option<&'static str> {
-    let is_made = !matches!(area.device().disk.driver, Backend::Hardware(_));
-    // The disk is not there under the next kernel.
-    let of_disk = is_made.then_some("is on a disk that is made of others");
+    let disk = &area.device().disk;
+    let of_disk = if disk.is_on_a_loop() {
+        Some("is on a disk that is made of a file")
+    } else if mapper::record::suspended_in(disk).is_some() {
+        Some("is on a disk that is suspended")
+    } else {
+        mapper::record::stays_behind(disk).then_some("is on a disk that does not go on")
+    };
     let of_place = || places::in_the_way(&area.path).map(|_| "has a name that does not go on");
     let of_swapoff = || (!area.is_taking()).then_some("goes off");
     of_disk.or_else(of_swapoff).or_else(of_place)

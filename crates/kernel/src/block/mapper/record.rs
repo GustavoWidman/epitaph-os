@@ -117,6 +117,17 @@ pub(crate) fn suspended_in(disk: &Arc<Disk>) -> Option<String> {
     found
 }
 
+/// Whether `disk` is or is on one that the next kernel cannot go on with.
+pub(crate) fn stays_behind(disk: &Arc<Disk>) -> bool {
+    let mut stays = false;
+    let _ = disk.visit(&mut |disk| {
+        let mapped = disk.mapped();
+        stays |= mapped.is_some_and(|mapped| mapped.in_the_way().is_some());
+        Ok(())
+    });
+    stays
+}
+
 /// Waits until no disk has a request on its way, and nobody sends one meanwhile.
 /// `asks` hears the name of each disk before that is waited for. `EBUSY` if some
 /// wait for a resume, which nobody does.
