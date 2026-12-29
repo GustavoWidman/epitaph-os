@@ -44,6 +44,7 @@ pub(super) const TESTS: &[Test] = &[
     ("read_write", read_write),
     ("unlinked_while_open", unlinked_while_open),
     ("gone_beside_a_writeback", gone_beside_a_writeback),
+    ("reclaimed_while_they_go", reclaimed_while_they_go),
     ("synced_beside_removals", synced_beside_removals),
     ("large_files_go", large_files_go),
     ("ends_a_truncation", ends_a_truncation),
@@ -685,6 +686,36 @@ fn gone_beside_a_writeback() -> TestResult {
     }
     // A few nodes more or less, but not the blocks of ten files.
     check(least + 40 > before, "files that are gone keep their blocks")
+}
+
+/// A reclaim finds the pages of a file that is on its way out, whether a
+/// commit frees it or the unlink itself.
+fn reclaimed_while_they_go() -> TestResult {
+    const PAGES: usize = 8;
+    let (fs, _disk) = mount(empty()?)?;
+    let root = fs.root();
+    let data = pattern(3, PAGES * PAGE_SIZE);
+    fs.reclaim_between();
+
+    let held = file(&root, b"held", &data)?;
+    root.unlink(b"held").map_err(|_| "unlink failed")?;
+    drop(held);
+    fs.dropped_between();
+    // Nobody writes back what it has first.
+    fs.take_checkpoint().map_err(|_| "a checkpoint failed")?;
+    check(
+        fs.dropped_between() == PAGES,
+        "a reclaim missed pages of a file that a commit frees",
+    )?;
+
+    drop(file(&root, b"closed", &data)?);
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.dropped_between();
+    root.unlink(b"closed").map_err(|_| "unlink failed")?;
+    check(
+        fs.dropped_between() == PAGES,
+        "a reclaim missed pages of a file that an unlink frees",
+    )
 }
 
 /// A `sync` finds nothing wrong with a file that goes while it is on its way

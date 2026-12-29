@@ -297,6 +297,11 @@ impl Node {
         self.reclaim_of(&Choice::all(), usize::MAX) + forget(self.names.lock())
     }
 
+    /// Drops every page, of a file that nothing holds any more.
+    pub(super) fn forget_pages(&self) {
+        self.pages.forget_all();
+    }
+
     /// Forgets the names, unless somebody has their lock.
     pub(super) fn try_forget_names(&self) -> usize {
         self.names.try_lock().map_or(0, forget)
