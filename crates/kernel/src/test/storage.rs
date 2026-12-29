@@ -476,6 +476,12 @@ pub(super) fn ram_device_with(
     (device, ram)
 }
 
+/// One whose root is empty, for a [`Spare`].
+pub(super) fn vfs_in_memory() -> Vfs {
+    let root = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
+    Vfs::new(root, Arc::new(dev::Devices))
+}
+
 /// A disk in memory whose swap area has [`Spare::SLOTS`] slots, of which one is
 /// the header's.
 pub(super) struct Spare {
@@ -540,8 +546,7 @@ type Disks = (Arc<BlockDevice>, Arc<RamDisk>);
 /// An area that is on is in nobody's way while its disk has the header that
 /// `swapon` found there, and no other disk has the same.
 fn a_swap_area_goes_on() -> TestResult {
-    let root = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
-    let vfs = Vfs::new(root, Arc::new(dev::Devices));
+    let vfs = vfs_in_memory();
     let spare = Spare::new(&vfs)?;
     let rests = || crate::fs::rest::begin().map(drop);
     let looks = || {

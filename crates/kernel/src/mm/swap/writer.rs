@@ -15,18 +15,21 @@ use order::store_first;
 
 use super::{area, drop_clean, frame_of, record::is_held, write_out, Pushed, TABLE};
 use crate::{
+    arch::{CurrentArch, Platform},
     cgroup::memory::{self, Account, Choice, Looks},
     log,
     mm::frame,
+    percpu,
     process::{self, signal::caller_is_killed, Mm},
     sched::{self, WaitQueue},
     sync::Mutex,
-    time,
 };
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Someone short of memory asked the writer to run.
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// Free memory runs low, and [`deliver`] is to tell the writer.
+static RUNS_LOW: AtomicBool = AtomicBool::new(false);
 static WAKE: WaitQueue = WaitQueue::new();
 /// One reclaim at a time looks through the address spaces.
 static SCANNING: Mutex<()> = Mutex::new(());
@@ -39,9 +42,13 @@ static SHRINK_FROM: [AtomicU32; MOST_AREAS] = [const { AtomicU32::new(0) }; MOST
 /// reclaim that finds nothing says nothing of the rest of the machine.
 static HOPELESS: AtomicBool = AtomicBool::new(false);
 
-/// How often the writer looks at the free memory while it has nothing to
-/// do.
-const LOOK: Duration = Duration::from_millis(10);
+/// How often the writer looked whether there is something to do.
+#[cfg(feature = "ktest")]
+pub(crate) static LOOKS: AtomicU64 = AtomicU64::new(0);
+/// How often [`deliver`] told it that free memory runs low.
+#[cfg(feature = "ktest")]
+pub(crate) static TOLD: AtomicU64 = AtomicU64::new(0);
+
 /// How long the writer waits after it found nothing that could go.
 const HOPELESS_WAIT: Duration = Duration::from_millis(100);
 /// The pages of addresses a scan goes through with an address space's lock
@@ -153,6 +160,25 @@ pub fn wake_writer() {
     WAKE.wake_all();
 }
 
+/// Has the writer look at the free memory, which runs low. Whoever took the
+/// frame may hold locks that a wakeup takes, so the calling CPU interrupts
+/// itself: it serves that once it lets interrupts in, which it does not while it
+/// holds one of those.
+pub(in crate::mm) fn runs_low() {
+    if !RUNS_LOW.swap(true, Ordering::AcqRel) {
+        CurrentArch::send_kick(percpu::this().hardware_id);
+    }
+}
+
+/// The interrupt of [`runs_low`].
+pub(crate) fn deliver() {
+    if RUNS_LOW.load(Ordering::Relaxed) && RUNS_LOW.swap(false, Ordering::AcqRel) {
+        WAKE.wake_all();
+        #[cfg(feature = "ktest")]
+        TOLD.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Forgets that nothing could go, as an area takes pages that did not. Waits
 /// for a reclaim that runs, which may not have seen it.
 pub(super) fn start_over() {
@@ -228,18 +254,15 @@ fn has_areas() -> bool {
 fn run() {
     let mut is_stuck = false;
     loop {
-        // Without an area it has nothing to look at, and lets the CPU rest.
-        WAKE.wait_until(|| has_areas().then_some(()));
-        let wanted = || {
-            let short = frame::missing(2) > 0;
-            (has_areas() && (short || ASKED.load(Ordering::Acquire))).then_some(())
-        };
-        if WAKE
-            .wait_until_deadline(Some(time::now() + LOOK), wanted)
-            .is_none()
-        {
-            continue;
-        }
+        // Without an area it has nothing to look at. With one, whoever takes
+        // the frame with which memory runs low wakes it, so that it lets the CPU
+        // rest until then.
+        WAKE.wait_until(|| {
+            #[cfg(feature = "ktest")]
+            LOOKS.fetch_add(1, Ordering::Relaxed);
+            let is_wanted = has_areas() && (frame::watch() || ASKED.load(Ordering::Acquire));
+            is_wanted.then_some(())
+        });
         if (is_stuck || HOPELESS.load(Ordering::Relaxed)) && !ASKED.load(Ordering::Acquire) {
             // Nothing could go the last time: look again a while later.
             sched::sleep(HOPELESS_WAIT);

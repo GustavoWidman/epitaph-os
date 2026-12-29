@@ -1000,13 +1000,14 @@ pub(crate) fn on_timer_interrupt(user: bool) {
     }
 }
 
-/// The reschedule IPI: serves TLB shootdowns, rearms the timer for a queue
-/// that may have filled, and moves the current task on if it may no longer
-/// run here.
+/// The reschedule IPI: serves TLB shootdowns and what this CPU left until it
+/// holds no lock, rearms the timer for a queue that may have filled, and moves
+/// the current task on if it may no longer run here.
 pub(crate) fn on_kick() {
     percpu::this().idle.tell();
     tlb::poll();
     crate::mm::drain_if_asked();
+    crate::mm::swap::deliver();
     crate::log::deliver();
     crate::console::port::deliver();
     rearm();
