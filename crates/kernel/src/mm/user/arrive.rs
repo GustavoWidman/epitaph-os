@@ -391,6 +391,7 @@ impl AddressSpace {
             future,
             // `Mm` has them.
             dumpable: _,
+            exec_gain: _,
             dump_filter: _,
             barriers: _,
             user_namespace: _,

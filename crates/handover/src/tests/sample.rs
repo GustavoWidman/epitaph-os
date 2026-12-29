@@ -344,6 +344,7 @@ fn space() -> Space {
         most_pages: [0x300, 0x20],
         future: Marks::LOCKED,
         dumpable: 1,
+        exec_gain: 3,
         dump_filter: 0x33,
         barriers: 0x54,
         user_namespace: 1,

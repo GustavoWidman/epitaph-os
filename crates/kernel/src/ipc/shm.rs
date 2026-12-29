@@ -376,7 +376,9 @@ pub fn attach(id: i32, how: Attach) -> Result<VirtAddr, Errno> {
     }
     let size = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
     let name = VmaName::Segment(attachment);
-    current.thread().mm().with(|space| {
+    let mm = current.thread().mm();
+    mm.may_gain(protection, protection)?;
+    mm.with(|space| {
         let sharing = Sharing::Shared;
         space.map(how.placement, size, protection, sharing, backing, name)
     })

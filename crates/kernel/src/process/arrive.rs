@@ -491,6 +491,8 @@ fn memory(
         let made = arrive::space(record, space, shown, &mut find, own).map_err(why)?;
         let mm = Mm::new(made, users.get(space.user_namespace)?);
         mm.core.inherit(&choice(space)?);
+        let gain = mm.exec_gain.refuse(space.exec_gain.into());
+        gain.map_err(|_| wrong("no such choice of what may run in it"))?;
         mm.barriers().store(space.barriers, Ordering::Relaxed);
         aio::record::arrive(record, space.number, &mm, &objects, &mut contexts)?;
         Ok(mm)
@@ -502,7 +504,7 @@ fn memory(
 
 /// Who may see the memory of `space`, and what of it goes into a core dump.
 fn choice(space: &parts::Space) -> Made<coredump::Choice> {
-    let choice = coredump::Choice::arrived(space.dumpable, space.dump_filter);
+    let choice = coredump::Choice::arrived(space.dumpable.into(), space.dump_filter);
     choice.ok_or(wrong("no such choice of who may see it"))
 }
 

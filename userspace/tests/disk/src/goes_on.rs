@@ -45,6 +45,9 @@ const BETWEEN_ALARMS: u64 = 20_000;
 /// Seconds of CPU time that nobody here uses.
 const LONG: u64 = 1000;
 
+const PR_SET_MDWE: u64 = 65;
+const PR_GET_MDWE: u64 = 66;
+
 fn main() {
     match std::env::args().next().as_deref() {
         Some(INIT) => go_on(),
@@ -270,6 +273,7 @@ impl State {
         must(pty::set(0, TIOCSCTTY, 0), "TIOCSCTTY");
         pty::set_size(1, 33, 101);
         must(call(Sys::umask, [0o27]), "umask");
+        must(call(Sys::prctl, [PR_SET_MDWE, 1, 0, 0, 0]), "PR_SET_MDWE");
         let name = b"goes on";
         must(
             call(Sys::sethostname, [name.as_ptr() as u64, name.len() as u64]),
@@ -341,6 +345,8 @@ impl State {
         expect(pty::termios(0), termios, "the terminal's settings");
         expect(pty::size(1), (33, 101), "the size of the terminal");
         expect(pty::get(0, TIOCGSID), Ok(1), "the terminal's session");
+        let refused = call(Sys::prctl, [PR_GET_MDWE, 0, 0, 0, 0]);
+        expect(refused, Ok(1), "that no memory gains execution");
         check_signals(number, alarms);
         self.check_memory(number);
         self.check_children();

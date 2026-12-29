@@ -22,6 +22,7 @@ pub mod coredump;
 pub mod cputime;
 mod cred;
 pub(crate) mod exec;
+mod exec_gain;
 mod exit;
 pub(crate) mod group;
 pub(crate) mod init;
@@ -75,6 +76,7 @@ pub use self::cred::{
     acting_as, capable, change_cred, confine, cred, in_name_of, require, user_ns, with_cred,
 };
 pub use self::exec::{execve, set_translator, shares_fs, translator, Named};
+use self::exec_gain::ExecGain;
 pub use self::exit::{exit_group, exit_thread};
 pub use self::group::Group;
 pub use self::init::start_init;
@@ -1208,6 +1210,8 @@ pub struct Mm {
     /// Whether it is dumped, who gets to see it and what of it a core dump
     /// has.
     pub core: coredump::Choice,
+    /// Whether its program gave up that memory gains execution.
+    pub exec_gain: ExecGain,
     /// The AIO contexts whose rings are mapped in it.
     pub aio: aio::Contexts,
 }
@@ -1223,6 +1227,7 @@ impl Mm {
             barriers: AtomicU32::new(0),
             owner: owner.into(),
             core: coredump::Choice::default(),
+            exec_gain: ExecGain::default(),
             aio: aio::Contexts::new(),
         });
         register(&mm);
@@ -1236,6 +1241,7 @@ impl Mm {
         let owner = self.owner.clone();
         let child = self.with(|space| space.fork().map(|space| Mm::new(space, owner)))?;
         child.core.inherit(&self.core);
+        child.exec_gain.inherit(&self.exec_gain);
         let barriers = self.barriers.load(Ordering::Relaxed);
         child.barriers.store(barriers, Ordering::Relaxed);
         Ok(child)
