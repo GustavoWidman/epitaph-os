@@ -15,6 +15,7 @@ impl Target {
             .join(self.kernel_target())
             .join(match flavor {
                 Flavor::Debug | Flavor::CheckHeap => "debug",
+                Flavor::Quick => "quick",
                 Flavor::Release | Flavor::Profile => "release",
             })
             .join("kernel")

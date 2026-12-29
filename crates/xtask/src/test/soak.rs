@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn dedup_boots_loses_no_test() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let suites = Suites::load().unwrap();
         let targets = [(Target::X86_64, Accel::Tcg), (Target::Aarch64, Accel::Tcg)];
         let kernels = [Kernel::Epitaph, Kernel::Linux];

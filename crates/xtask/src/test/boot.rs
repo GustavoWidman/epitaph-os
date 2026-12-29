@@ -2206,7 +2206,7 @@ mod tests {
     /// How long a script of two steps took, met 100 and 103 seconds after the
     /// start of its boot.
     fn time_of(script: &str) -> Option<Duration> {
-        let script = parse("x", script).unwrap();
+        let script = parse("x", script, true).unwrap();
         let scripts = [&script];
         let start = Instant::now();
         let mut driver = Driver::new(&scripts, start);

@@ -14,6 +14,9 @@ pub(crate) fn build(target: Target) -> Result<(), String> {
 pub(crate) enum Flavor {
     /// With debug assertions and overflow checks.
     Debug,
+    /// As `Debug`, but without line tables. The service manager that goes with
+    /// it is not optimized as a whole.
+    Quick,
     /// As `Debug`, with a heap that checks itself.
     CheckHeap,
     Release,
@@ -26,15 +29,28 @@ impl Flavor {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Debug => "debug",
+            Self::Quick => "quick",
             Self::CheckHeap => "check-heap",
             Self::Release => "release",
             Self::Profile => "profile",
         }
     }
 
+    /// Whether a backtrace says where in the source each of its calls is.
+    pub(crate) fn has_line_tables(self) -> bool {
+        match self {
+            Self::Debug | Self::CheckHeap | Self::Profile => true,
+            Self::Quick | Self::Release => false,
+        }
+    }
+
     pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::Debug => "a debug build",
+            Self::Quick => {
+                "a quick build: kernels without line tables, and a service manager that is \
+                 not optimized as a whole"
+            }
             Self::CheckHeap => "a debug build with a heap that checks itself",
             Self::Release => "a release build",
             Self::Profile => "a release build with a profiler",
@@ -45,7 +61,7 @@ impl Flavor {
     /// rebuild every crate.
     pub(crate) fn target_dir(self) -> &'static str {
         match self {
-            Self::Debug | Self::CheckHeap | Self::Release => "target",
+            Self::Debug | Self::Quick | Self::CheckHeap | Self::Release => "target",
             Self::Profile => "target/profile",
         }
     }
@@ -53,6 +69,7 @@ impl Flavor {
     /// The profile of the service manager that goes with the kernel.
     fn service_manager(self) -> &'static str {
         match self {
+            Self::Quick => "quick",
             Self::Debug | Self::CheckHeap | Self::Release | Self::Profile => "release",
         }
     }
@@ -80,6 +97,9 @@ pub(crate) fn build_kernel(
     let mut features = features.to_vec();
     match flavor {
         Flavor::Debug => {}
+        Flavor::Quick => {
+            command.args(["--profile", "quick"]);
+        }
         Flavor::CheckHeap => features.push("check-heap"),
         Flavor::Release | Flavor::Profile => {
             command.arg("--release");

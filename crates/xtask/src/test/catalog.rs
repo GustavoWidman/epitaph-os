@@ -10,7 +10,7 @@ use super::disks::Disks;
 use super::expect::{self, Script};
 use super::host_console::LAST_WORDS_TEST;
 use super::installed::Life;
-use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
+use crate::commands::{scaled, DiskDevice, Flavor, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
 use crate::net::Cable;
 use crate::nixos::{self, System};
@@ -1916,14 +1916,16 @@ fn suite(programs: Option<(&Path, bool)>, scripts: &Path) -> Result<Vec<UserTest
     Ok(tests)
 }
 
-pub(crate) fn scripts() -> Result<Vec<Script>, String> {
+/// The console scripts, for kernels that are built as `flavor`.
+pub(crate) fn scripts(flavor: Flavor) -> Result<Vec<Script>, String> {
     let dir = workspace_root().join("tests").join("console");
     files(&dir, "expect")?
         .into_iter()
         .map(|(stem, path)| {
             let text = fs::read_to_string(&path)
                 .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-            expect::parse(&stem, &text).map_err(|err| format!("{}: {err}", path.display()))
+            expect::parse(&stem, &text, flavor.has_line_tables())
+                .map_err(|err| format!("{}: {err}", path.display()))
         })
         .collect()
 }

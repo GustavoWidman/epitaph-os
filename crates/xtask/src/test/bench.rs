@@ -155,7 +155,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         return super::cairn::run(target, accel, options.cpus, options.rounds.unwrap_or(3));
     }
     let rounds = options.rounds.unwrap_or(5);
-    let scripts = catalog::scripts()?;
+    let scripts = catalog::scripts(Flavor::Release)?;
     let mut suites = catalog::Suites::for_filters(&mut options.filters)?;
     let journal = options.filters.iter().any(|f| f.ends_with("journal_bench"));
     let fences = options.filters == ["nixos::journal_fences"];

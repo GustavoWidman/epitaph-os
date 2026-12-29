@@ -6,6 +6,7 @@ use std::process::Command;
 
 use super::catalog::{self, Boot, BootKind, Kernel, Suites};
 use super::{matches, select};
+use crate::commands::Flavor;
 use crate::platform::{Accel, Target};
 use crate::utils::workspace_root;
 
@@ -33,7 +34,7 @@ fn filters() -> Vec<(String, bool, String)> {
 #[test]
 fn the_plan_names_what_the_catalog_has() {
     let filters = filters();
-    let scripts = catalog::scripts().unwrap();
+    let scripts = catalog::scripts(Flavor::Debug).unwrap();
     let suites = Suites::load().unwrap();
     let mut wrong = Vec::new();
     for (run, target, kernel) in [

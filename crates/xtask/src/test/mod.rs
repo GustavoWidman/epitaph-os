@@ -114,6 +114,10 @@ pub(crate) struct Options {
     /// Boot optimized kernels, as for timing.
     #[arg(long)]
     release: bool,
+    /// Boot kernels without line tables and a service manager that is not
+    /// optimized as a whole, which compile faster.
+    #[arg(long, conflicts_with_all = ["release", "profile", "check_heap"])]
+    quick: bool,
     /// Boot optimized Epitaph kernels that sample themselves, one machine at
     /// a time unless `--jobs` says otherwise, and report where each test's
     /// time went.
@@ -270,6 +274,7 @@ fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
         (true, _) => Flavor::Profile,
         (false, true) => Flavor::Release,
         (false, false) if options.check_heap => Flavor::CheckHeap,
+        (false, false) if options.quick => Flavor::Quick,
         (false, false) => Flavor::Debug,
     };
     if products || options.products.is_some() {
@@ -282,7 +287,7 @@ fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
         _ if options.profile => vec![Kernel::Epitaph],
         choice => choice.kernels(),
     };
-    let scripts = catalog::scripts()?;
+    let scripts = catalog::scripts(flavor)?;
     let mut suites = catalog::Suites::for_filters(&mut options.filters)?;
     let journal_profile = options.profile && options.filters == ["nixos::journal_bench"];
     if journal_profile {
@@ -1000,7 +1005,7 @@ mod tests {
 
     #[test]
     fn a_script_that_failed_is_told_of_though_nobody_named_it() {
-        let script = expect::parse("types", "boot disk\nexpect ready\n").unwrap();
+        let script = expect::parse("types", "boot disk\nexpect ready\n", true).unwrap();
         let mut boot = disk_boot(catalog::Image::Disk, &["disk::reads"]);
         boot.scripts = vec![&script];
         let filters = ["disk::reads".to_string()];
@@ -1028,7 +1033,7 @@ mod tests {
 
     #[test]
     fn a_boot_for_one_test_runs_it_alone() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let suites = catalog::Suites::load().unwrap();
         for filters in [vec![], vec!["user"], vec!["user::headless_vt", "user::vt"]] {
             let filters: Vec<String> = filters.into_iter().map(str::to_string).collect();
@@ -1141,7 +1146,7 @@ mod tests {
 
     #[test]
     fn a_skip_leaves_out_the_boot_that_is_for_the_test_alone() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let suites = catalog::Suites::load().unwrap();
         let ids = |filters: &[&str], skip: &[&str]| -> Vec<String> {
             let filters: Vec<_> = filters.iter().map(|it| it.to_string()).collect();
@@ -1176,7 +1181,7 @@ mod tests {
 
     #[test]
     fn a_kernel_test_runs_only_in_the_ordinary_boots() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let select = |filter: &str| {
             let all = catalog::boots(
                 &[(Target::Aarch64, Accel::Tcg)],
