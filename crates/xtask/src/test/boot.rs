@@ -60,6 +60,9 @@ use crate::utils::{copy_file, path_as_str, workspace_root};
 /// list its tasks.
 const GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(20);
+/// How much later than the machine printed it xtask may see a line, for lack of
+/// a CPU. Between two lines it then sees less time than passed.
+const SEEN_LATE: Duration = Duration::from_millis(250);
 const TAIL_LINES: usize = 15;
 /// What the stack that a CPU of Epitaph serves interrupts on, of 64 KiB, has
 /// left at the end of a boot.
@@ -2089,7 +2092,7 @@ impl<'a> Driver<'a> {
                     let unread = &text[self.consumed.min(text.len())..];
                     let waited = now.duration_since(self.step_since);
                     match pattern.find_end(unread) {
-                        Some(_) if waited < *least => {
+                        Some(_) if waited + SEEN_LATE < *least => {
                             self.failure = Some(format!(
                                 "line {line}: /{}/ came after {:.1} s, less than {} s",
                                 pattern.as_str(),
