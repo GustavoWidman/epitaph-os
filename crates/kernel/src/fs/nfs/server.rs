@@ -7,7 +7,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::{LinkedList, VecDeque},
+    collections::{BTreeMap, LinkedList, VecDeque},
     sync::Arc,
     vec::Vec,
 };
@@ -25,6 +25,7 @@ use nfs::{
     callback,
     client::{Ask, Begun, Client, Do, Introduction, Opening, Received, LAST_TRY},
     handle::StateId,
+    locks::{LockId, LockRoom, Locking, Word},
     opens::{OpenId, Room},
     ops::{Channel, ClientOwner, Request},
     options::Silence,
@@ -35,6 +36,7 @@ use nfs::{
 };
 use vfs::{FileOps, Page, PollEvents, PollHead, WatchPlace, Watcher, PAGE_SIZE};
 
+use super::lock::Held;
 use crate::{
     fs::served::{turns::wait_killably, WRITABLE},
     inet::{
@@ -104,6 +106,33 @@ pub struct Patience {
     pub error: Errno,
     /// They want no second attempt if there is no way to the server.
     pub is_first: bool,
+}
+
+/// What a request leaves at the server that has to go if nobody waits for its
+/// answer.
+#[derive(Clone, Copy)]
+pub enum Leaves {
+    Nothing,
+    Open(Opening),
+    /// Who asks says what becomes of it, with [`Client::finish_lock`], whatever
+    /// the end is.
+    Lock(Locking),
+}
+
+impl Leaves {
+    pub fn opening(self) -> Option<Opening> {
+        match self {
+            Leaves::Open(opening) => Some(opening),
+            _ => None,
+        }
+    }
+
+    fn locking(self) -> Option<Locking> {
+        match self {
+            Leaves::Lock(locking) => Some(locking),
+            _ => None,
+        }
+    }
 }
 
 /// What became of a request.
@@ -213,6 +242,9 @@ pub struct Server {
     out: Mutex<Out>,
     state: SpinLock<State>,
     bell: Arc<Bell>,
+    /// Whose locks the server knows by a name, by that.
+    locks: SpinLock<BTreeMap<u64, Arc<Held>>>,
+    next_name: AtomicU64,
     /// The thread ends then, whatever the server says.
     ends_at: AtomicU64,
 }
@@ -271,6 +303,8 @@ impl Server {
                 waits: WaitQueue::new(),
                 has_rung: AtomicBool::new(false),
             }),
+            locks: SpinLock::new(BTreeMap::new()),
+            next_name: AtomicU64::new(0),
             ends_at: AtomicU64::new(u64::MAX),
         });
         let own = server.clone();
@@ -315,7 +349,7 @@ impl Server {
     pub fn ask(
         &self,
         patience: &Patience,
-        opening: Option<Opening>,
+        leaves: Leaves,
         body: Option<&Arc<Body>>,
         make: &dyn Fn() -> nfs::Result<Request>,
     ) -> Result<(Record, Option<OpenId>)> {
@@ -326,7 +360,7 @@ impl Server {
                 news: SpinLock::new(News::NoneYet),
             });
             let whom = Whom::Caller(waiting.clone());
-            self.submit(Order::new(request, opening, body.cloned(), patience, whom)?);
+            self.submit(Order::new(request, leaves, body.cloned(), patience, whom)?);
             // It may be anywhere in a call, even in another socket that copies
             // from a mapped file of the server.
             if sched::has_room(SENDING) {
@@ -343,7 +377,7 @@ impl Server {
                 Ok(End::Late) => return Err(patience.error),
                 Err(error) => {
                     self.give_up(&waiting);
-                    if let (Some(end), Some(opening)) = (waiting.leave(), opening) {
+                    if let (Some(end), Some(opening)) = (waiting.leave(), leaves.opening()) {
                         self.undo(end, opening.access);
                     }
                     return Err(error);
@@ -367,7 +401,7 @@ impl Server {
         match copy_of(&request) {
             Ok(copy) => {
                 let whom = Whom::Then(then);
-                let mut order = Order::with(copy, request, None, body, patience, whom);
+                let mut order = Order::with(copy, request, Leaves::Nothing, body, patience, whom);
                 order.not_before = not_before;
                 self.submit(order);
                 self.bell.ring();
@@ -554,6 +588,55 @@ impl Server {
         self.bell.ring();
     }
 
+    /// A name for an owner of locks that nobody had before.
+    pub fn new_name(&self) -> u64 {
+        self.next_name.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A place for what `make` stands for: all that one owner locks of the file
+    /// that is `open`.
+    pub fn add_locks(&self, open: OpenId, make: impl Fn(LockId) -> Held) -> Result<Arc<Held>> {
+        let name = self.new_name();
+        loop {
+            let wanted = {
+                let mut state = self.state.lock();
+                if state.is_over {
+                    return Err(Errno::EIO);
+                }
+                match state.client.add_locks(open, name) {
+                    Some(id) => {
+                        drop(state);
+                        let held = Arc::new(make(id));
+                        self.locks.lock().insert(name, held.clone());
+                        return Ok(held);
+                    }
+                    None => state.client.lock_room_wanted(),
+                }
+            };
+            // Neither made nor freed under the lock.
+            let room = LockRoom::new(wanted).map_err(|_| Errno::ENOMEM)?;
+            let old = self.state.lock().client.grow_locks(room);
+            drop(old);
+        }
+    }
+
+    /// What names the open, the owner and his locks in a request that asks for
+    /// one more. `None` while they are in doubt, or if they are lost.
+    pub fn lock_state(&self, id: LockId) -> Option<(StateId, u64, Option<StateId>)> {
+        self.state.lock().client.lock_state(id)
+    }
+
+    /// Has `change` tell the client something about `held`.
+    pub fn change_locks(&self, held: &Held, change: impl FnOnce(&mut Client, LockId)) {
+        {
+            let mut state = self.state.lock();
+            change(&mut state.client, held.id);
+            // Under the lock, so that the word of the end comes after this.
+            held.owes(state.client.owes_locks(held.id));
+        }
+        self.bell.ring();
+    }
+
     /// Nobody wants what the request came to.
     fn undo(&self, end: End, access: u32) {
         if let End::Answer(_, Some(open)) = end {
@@ -693,8 +776,21 @@ impl Server {
                         whom.tell(End::Late);
                     }
                 }
-                // Nobody asks it for locks.
-                Do::Locks { .. } => {}
+                Do::Locks { id, name, word } => {
+                    let held = match word {
+                        Word::Gone => self.locks.lock().remove(&name),
+                        _ => self.locks.lock().get(&name).cloned(),
+                    };
+                    // Before the client lets others go on who have to know.
+                    match &held {
+                        Some(held) => held.hear(word, &mut state.client),
+                        None => Held::hear_for_nobody(word, &mut state.client, id),
+                    }
+                    drop((state, out));
+                    if let Some(held) = held {
+                        held.follow(word);
+                    }
+                }
                 Do::Finished => return true,
             }
         }
@@ -926,6 +1022,11 @@ impl Server {
             self.tell(call, End::io());
         }
         self.end_orders(End::io, |_| true);
+        let locks = mem::take(&mut *self.locks.lock());
+        for held in locks.into_values() {
+            held.owes(false);
+            held.follow(Word::Gone);
+        }
     }
 
     /// The caller holds none of the locks here.
@@ -968,29 +1069,30 @@ fn copy_of(request: &Request) -> Result<Vec<u8>> {
 impl Order {
     fn new(
         request: Request,
-        opening: Option<Opening>,
+        leaves: Leaves,
         body: Option<Arc<Body>>,
         patience: &Patience,
         whom: Whom,
     ) -> Result<Order> {
         let copy = copy_of(&request)?;
-        Ok(Order::with(copy, request, opening, body, patience, whom))
+        Ok(Order::with(copy, request, leaves, body, patience, whom))
     }
 
     fn with(
         copy: Vec<u8>,
         request: Request,
-        opening: Option<Opening>,
+        leaves: Leaves,
         body: Option<Arc<Body>>,
         patience: &Patience,
         whom: Whom,
     ) -> Order {
+        let opening = leaves.opening();
         Order {
             ask: Ask {
                 changes_state: request.changes_state(),
                 limit: patience.limit,
                 opening,
-                locking: None,
+                locking: leaves.locking(),
             },
             call: Call {
                 request,

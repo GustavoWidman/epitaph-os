@@ -94,6 +94,41 @@ pub enum ListAttributes {
     Always,
 }
 
+/// Which locks of files the server hears nothing of, and so nobody on another
+/// machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalLock {
+    #[default]
+    None,
+    /// Those of `flock`.
+    Whole,
+    /// Those of `fcntl`.
+    Ranges,
+    All,
+}
+
+impl LocalLock {
+    /// Whether that is so for locks of `flock`, if they are of the `whole` file,
+    /// or for those of `fcntl`.
+    pub fn has(self, whole: bool) -> bool {
+        match self {
+            LocalLock::None => false,
+            LocalLock::Whole => whole,
+            LocalLock::Ranges => !whole,
+            LocalLock::All => true,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            LocalLock::None => "none",
+            LocalLock::Whole => "flock",
+            LocalLock::Ranges => "posix",
+            LocalLock::All => "all",
+        }
+    }
+}
+
 /// In whose name requests are made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Security {
@@ -144,6 +179,7 @@ pub struct Options {
     pub reserved_port: bool,
     /// Shares what is cached with other mounts of the same files.
     pub shares_cache: bool,
+    pub local_lock: LocalLock,
 }
 
 impl Default for Options {
@@ -171,6 +207,7 @@ impl Default for Options {
             security: Security::Sys,
             reserved_port: true,
             shares_cache: true,
+            local_lock: LocalLock::None,
         }
     }
 }
@@ -312,11 +349,15 @@ impl Parser {
                     _ => return Err(Why::BadValue),
                 }
             }
-            // Only version 3 has a choice.
-            "local_lock" => match value {
-                "none" | "flock" | "posix" | "all" => {}
-                _ => return Err(Why::BadValue),
-            },
+            "local_lock" => {
+                options.local_lock = match value {
+                    "none" => LocalLock::None,
+                    "flock" => LocalLock::Whole,
+                    "posix" => LocalLock::Ranges,
+                    "all" => LocalLock::All,
+                    _ => return Err(Why::BadValue),
+                }
+            }
             "write" => match value {
                 "lazy" => {}
                 "eager" | "wait" => return Err(Why::Unsupported),
@@ -572,8 +613,8 @@ impl Options {
             NameCache::Positive => ",lookupcache=pos",
             NameCache::None => ",lookupcache=none",
         };
-        // Others who use the files hear nothing of the locks here.
-        text += ",local_lock=all";
+        text += ",local_lock=";
+        text += self.local_lock.name();
         if let Some(address) = self.address {
             text += &format!(",addr={address}");
             if let Some(scope) = &self.scope {

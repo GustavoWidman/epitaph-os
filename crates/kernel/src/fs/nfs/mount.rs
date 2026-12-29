@@ -31,7 +31,7 @@ use vfs::{Dev, NameLock, WriteErrors};
 
 use super::{
     node::Node,
-    server::{Body, End, Patience, Server, Then, MOST_DATA},
+    server::{Body, End, Leaves, Patience, Server, Then, MOST_DATA},
     worker,
 };
 use crate::{
@@ -263,13 +263,10 @@ impl Export {
         mut read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
     ) -> Result<core::result::Result<(T, Option<OpenId>), Status>> {
         let mut pause = PAUSES.0;
+        let leaves = opening.map_or(Leaves::Nothing, Leaves::Open);
         loop {
-            let (record, open) = self.server.ask(&self.patience, opening, body, &|| {
-                let mut compound = Compound::new(credential(cred), self.server.place.minor);
-                add(&mut compound);
-                compound.finish()
-            })?;
-            let failure = match read_answers(&record, &mut read) {
+            let (answer, open) = self.ask_once(cred, leaves, body, &add, &mut read)?;
+            let failure = match answer {
                 Ok(value) => return Ok(Ok((value, open))),
                 Err(failure) => failure,
             };
@@ -284,6 +281,24 @@ impl Export {
             sleep(pause)?;
             pause = (pause * 2).min(PAUSES.1);
         }
+    }
+
+    /// Has the server carry out what `add` puts into a request, and reads the
+    /// answers whatever they are, also "not now".
+    pub fn ask_once<T>(
+        &self,
+        cred: &Cred,
+        leaves: Leaves,
+        body: Option<&Arc<Body>>,
+        add: impl Fn(&mut Compound),
+        read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
+    ) -> Result<(Answer<T>, Option<OpenId>)> {
+        let (record, open) = self.server.ask(&self.patience, leaves, body, &|| {
+            let mut compound = Compound::new(credential(cred), self.server.place.minor);
+            add(&mut compound);
+            compound.finish()
+        })?;
+        Ok((read_answers(&record, read), open))
     }
 
     /// Has the server carry out what `add` puts into a request, and `then`

@@ -10,6 +10,7 @@ use core::{
     any::Any,
     ops::{ControlFlow, Range},
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use abi::{Errno, OpenFlags, Statx};
@@ -25,8 +26,8 @@ use nfs::{
 };
 use vfs::{
     ahead::Nearby, notify::Identity, Access, Arrival, By, Cached, Created, Dev, DirectIo,
-    FileUsage, Inode, Metadata, NewNode, Page, Refresh, SetAttr, Shown, Tag, Told, Watcher,
-    WriteAt, WriteErrors, PAGE_SIZE,
+    FileUsage, Inode, KnownLocks, Lock, LockRequest, Metadata, NewNode, Page, Refresh, SetAttr,
+    Shown, Tag, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 use super::{
@@ -724,6 +725,27 @@ impl Inode for View {
 
     fn cached(&self, range: Range<u64>) -> Result<Cached> {
         self.node.cached(range)
+    }
+
+    fn shares_locks(&self, whole: bool) -> bool {
+        !self.export().options.local_lock.has(whole)
+    }
+
+    fn share_lock(
+        &self,
+        lock: &LockRequest,
+        waits: Option<&mut Duration>,
+        known: &dyn KnownLocks,
+    ) -> Result<()> {
+        self.change_lock(lock, waits, known)
+    }
+
+    fn leave_locks(&self, all: &LockRequest, known: Option<&dyn KnownLocks>) {
+        self.node.leave_locks(all, known);
+    }
+
+    fn lock_conflict(&self, wanted: &LockRequest) -> Result<Option<Lock<i32>>> {
+        self.ask_conflict(wanted)
     }
 }
 

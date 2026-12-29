@@ -5,14 +5,16 @@
 //! The machine of the server runs the same test, with `serves` on the kernel's
 //! command line.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fail;
+use crate::locks::{record, F_OFD_SETLK, F_RDLCK, F_WRLCK};
 use crate::namespaces::{must, MS_RDONLY};
 use crate::networks::Machine;
 use crate::nfsd::{Nfsd, FILES};
@@ -30,6 +32,9 @@ const PORT: u16 = 4000;
 const CARD: &str = "eth0";
 /// How long the other machine may take to answer the first time.
 const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The files that the server's machine has locks on.
+static LOCKED: Mutex<Vec<File>> = Mutex::new(Vec::new());
 
 /// Whether this is the machine of the server, which `xtask` says.
 pub fn serves() -> bool {
@@ -140,6 +145,14 @@ fn obey(server: &Nfsd, order: &str) -> String {
                 here.raise(CARD);
             });
         }
+        lock if lock.starts_with("lock ") => {
+            let (file, error) = take(&lock[5..]);
+            LOCKED.lock().unwrap().push(file);
+            return error.to_string();
+        }
+        // The same, for a moment.
+        lock if lock.starts_with("try ") => return take(&lock[4..]).1.to_string(),
+        "let go" => LOCKED.lock().unwrap().clear(),
         "clients" => return server.clients().to_string(),
         "opened" => {
             let opened = server.opened().into_iter();
@@ -159,6 +172,22 @@ fn obey(server: &Nfsd, order: &str) -> String {
         }
     }
     String::new()
+}
+
+/// Takes a lock as a program of the server's own does, such as `ex 0 10 name`
+/// for the first ten bytes. The other word for a kind is `sh`.
+fn take(order: &str) -> (File, i32) {
+    let words: Vec<&str> = order.split(' ').collect();
+    let [kind, start, len, name] = words[..] else {
+        fail(order)
+    };
+    let path = format!("{FILES}/{name}");
+    let file = File::options().read(true).write(true).open(&path);
+    let file = must(file, &path);
+    let kind = if kind == "ex" { F_WRLCK } else { F_RDLCK };
+    let range = [start, len].map(|number| number.parse().unwrap_or_else(|_| fail(order)));
+    let error = record(&file, F_OFD_SETLK, kind, range.into());
+    (file, error)
 }
 
 fn say(stream: &mut TcpStream, text: &str) -> io::Result<()> {
