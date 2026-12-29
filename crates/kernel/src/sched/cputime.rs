@@ -16,7 +16,7 @@
 
 use core::{
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -24,7 +24,8 @@ use ::sched::Rank;
 
 use super::{
     stolen_time::{self, Moment},
-    CpuSched, Switches, Task,
+    task::Starved,
+    CpuSched, Switches, Task, STARVES,
 };
 use crate::{
     percpu::{self, PerCpu},
@@ -203,6 +204,10 @@ pub(super) struct Shared {
     passed: Sum,
 }
 
+fn micros(nanos: u64) -> u32 {
+    (nanos / 1000) as u32
+}
+
 /// The waits of a task in run queues, as Linux's `sched_info` counts them
 /// for `/proc/<pid>/schedstat`: when the task joined a queue, how long it
 /// waited in all, and how many times it came to run after a wait. Written
@@ -210,6 +215,9 @@ pub(super) struct Shared {
 pub(super) struct Queued {
     /// When the task joined a queue, or zero while it does not wait.
     since: AtomicU64,
+    /// The microseconds that were stolen by then from the CPU whose queue has
+    /// it, less full turns of the counter.
+    stolen: AtomicU32,
     delay: AtomicU64,
     runs: AtomicU64,
 }
@@ -218,17 +226,43 @@ impl Queued {
     pub(super) const fn new() -> Queued {
         Queued {
             since: AtomicU64::new(0),
+            stolen: AtomicU32::new(0),
             delay: AtomicU64::new(0),
             runs: AtomicU64::new(0),
         }
     }
 
-    /// The task waits from `now`, unless it waits already: a move to
+    /// The task waits from `moment` on, unless it waits already: a move to
     /// another CPU's queue does not start its wait again.
-    pub(super) fn wait(&self, now: Instant) {
+    pub(super) fn wait(&self, moment: Moment) {
         if self.since.load(Ordering::Relaxed) == 0 {
-            self.since.store(now.as_nanos().max(1), Ordering::Relaxed);
+            let now = moment.now.as_nanos();
+            self.since.store(now.max(1), Ordering::Relaxed);
+            self.stolen.store(micros(moment.stolen), Ordering::Relaxed);
         }
+    }
+
+    /// The task belongs to the CPU `to` and no longer to `from`, and goes on
+    /// waiting there if it waits.
+    pub(super) fn moves(&self, from: usize, to: usize) {
+        if self.since.load(Ordering::Relaxed) != 0 && stolen_time::is_told() {
+            let of = |cpu| micros(stolen_time::total(cpu));
+            let stolen = self.stolen.load(Ordering::Relaxed);
+            let stolen = of(to).wrapping_sub(of(from).wrapping_sub(stolen));
+            self.stolen.store(stolen, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the wait that ends at `moment`, of `waited` nanoseconds, was a
+    /// long one also without what was stolen meanwhile.
+    fn starved(&self, waited: u64, moment: Moment) -> bool {
+        let least = STARVES.as_nanos() as u64;
+        if waited < least {
+            return false;
+        }
+        let before = self.stolen.load(Ordering::Relaxed);
+        let stolen = micros(moment.stolen).wrapping_sub(before);
+        waited.saturating_sub(u64::from(stolen) * 1000) >= least
     }
 
     /// The task comes to run at `now`, and how long it waited if it did.
@@ -390,11 +424,19 @@ impl CpuSched {
         self.disk_waits -= 1;
     }
 
-    /// `next` comes to run on this CPU at `now`, ending its wait.
-    pub(super) fn arrive(&mut self, next: &Task, now: Instant) {
-        if let Some(waited) = next.queued.ends(now) {
-            self.waited += waited;
-            self.arrivals += 1;
+    /// `next` comes to run on this CPU at `moment`, ending its wait.
+    pub(super) fn arrive(&mut self, next: &Task, moment: Moment) {
+        let Some(waited) = next.queued.ends(moment.now) else {
+            return;
+        };
+        self.waited += waited;
+        self.arrivals += 1;
+        if next.queued.starved(waited, moment) && next.rank() == Rank::ORDINARY {
+            let counts = next.counts_as_busy();
+            next.starved.store(Starved::NOW, Ordering::Relaxed);
+            if !counts {
+                self.turn_busy(next);
+            }
         }
     }
 
@@ -417,8 +459,12 @@ impl CpuSched {
         }
         current.time.ticked(user);
         self.tick_group(current, user);
-        if current.rank() == Rank::ORDINARY && !current.busy.swap(true, Ordering::Relaxed) {
-            self.turn_busy(current);
+        if current.rank() == Rank::ORDINARY && !current.busy.load(Ordering::Relaxed) {
+            let counts = current.counts_as_busy();
+            current.busy.store(true, Ordering::Relaxed);
+            if !counts {
+                self.turn_busy(current);
+            }
         }
         self.ticks = self.ticks.wrapping_add(1);
         self.tick = Some(moment.now + TICK);

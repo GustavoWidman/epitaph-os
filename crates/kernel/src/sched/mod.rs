@@ -92,6 +92,13 @@ pub(crate) const GUARD: Duration = Duration::from_micros(500);
 /// a busier one.
 const BALANCE_TICKS: u32 = 4;
 
+/// An ordinary task that waits for this long at a time, not counting what the
+/// host takes, has less of a CPU than it could use, although it may sleep in
+/// between. So others take it as they do those that never sleep. It is more
+/// than two slices: a CPU with room for what it has to do keeps nobody waiting
+/// behind two others that use up theirs.
+pub(crate) const STARVES: Duration = Duration::from_millis(10);
+
 /// The CPUs whose current task is their idle task, less those that were sent
 /// a task since.
 static IDLE: AtomicU64 = AtomicU64::new(0);
@@ -700,7 +707,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let now = moment.now;
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
-    task.queued.wait(now);
+    task.queued.wait(moment);
     let was_empty = !sched.waits();
     let (rank, running) = (task.rank(), cpu.rank());
     match (running == Rank::NOTHING, was_empty) {
@@ -1243,10 +1250,10 @@ fn switch(yields: bool) {
         pressure::switched(cpu.id, from, left, to, now);
         if prev_state == State::Running && !prev_idle {
             // Runnable still: it waits from now, here or on another CPU.
-            prev.queued.wait(now);
+            prev.queued.wait(moment);
         }
         if !next_idle {
-            sched.arrive(&next, now);
+            sched.arrive(&next, moment);
         }
         sched.switches += 1;
     }
