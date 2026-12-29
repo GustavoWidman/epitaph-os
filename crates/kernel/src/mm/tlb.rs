@@ -28,6 +28,10 @@
 //! CPUs that translate through a user root get a request for it. On the
 //! others its entries stop being current.
 //!
+//! A CPU that the host of a virtual machine has off its own answers only once
+//! it is back. If the host offers to flush such a CPU before it runs on, that
+//! takes the place of the request: see [`running`].
+//!
 //! On `aarch64` the TLB maintenance instructions can broadcast to every CPU,
 //! so only leaving a root that is about to be freed needs a request. They
 //! stay on this CPU when no other has current entries.
@@ -45,6 +49,7 @@ use crate::{
     fatal,
     percpu::{self, CpuSet, MAX_CPUS},
     process::rseq,
+    sched::stolen_time,
     smp,
     sync::IrqSpinLock,
     trial,
@@ -510,6 +515,27 @@ fn targets(scope: Scope, action: Action) -> u64 {
     active | translating()
 }
 
+/// Those of `cpus` that have to be asked to flush what they hold of a user
+/// root. For the others, which the host has off its own CPUs, it drops all
+/// that their TLBs hold before they run on. What such a CPU did before counts
+/// as done: the host says that it is off after its last store, between two
+/// instructions.
+///
+/// It may be off anywhere in the kernel, with its interrupts masked as well.
+/// So a flush says nothing about where the other CPUs are, on any
+/// architecture: who walks the tables of a user root holds the lock of the
+/// address space.
+///
+/// After that the TLB has nothing under the root's tag that is not true, so
+/// [`Root::current`] may say so.
+#[inline(never)]
+fn running(cpus: u64) -> u64 {
+    CpuSet(cpus)
+        .iter()
+        .filter(|&cpu| !stolen_time::flush_on_return(cpu))
+        .fold(0, |cpus, cpu| cpus | 1 << cpu)
+}
+
 /// Orders the memory accesses of every CPU that runs in `scope` around this
 /// call, as if each had executed a full barrier in the middle of it, and has
 /// each do what `also` says.
@@ -547,9 +573,15 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
     if !percpu::ready() {
         return;
     }
-    let targets = targets(scope, action);
+    let mut targets = targets(scope, action);
     if targets == 0 {
         return;
+    }
+    if action == Action::Flush && matches!(scope, Scope::User(_)) {
+        targets = running(targets);
+        if targets == 0 {
+            return;
+        }
     }
     // Until the request is out of the slots again.
     let interrupts = CurrentArch::cpu().disable_interrupts();

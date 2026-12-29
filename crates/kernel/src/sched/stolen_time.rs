@@ -27,9 +27,17 @@ pub struct Area {
     version: AtomicU32,
     flags: AtomicU32,
     /// Not zero from when the CPU left the host's until it is back, also for a
-    /// CPU that halted.
+    /// CPU that halted: [`OFF`], and what others ask of the host meanwhile.
     is_off: AtomicU8,
 }
+
+/// The CPU left the host's (`KVM_VCPU_PREEMPTED`).
+#[cfg(target_arch = "x86_64")]
+const OFF: u8 = 1 << 0;
+/// The host is to drop all that the CPU's TLB holds before it is back
+/// (`KVM_VCPU_FLUSH_TLB`).
+#[cfg(target_arch = "x86_64")]
+const FLUSH: u8 = 1 << 1;
 
 /// What the host keeps up to date for a CPU, by Arm DEN0057. The machine only
 /// reads it.
@@ -49,6 +57,9 @@ pub struct Area {
 /// That of each CPU, from when it came up. The boot CPU is the first.
 static AREAS: [AtomicPtr<Area>; MAX_CPUS] = [const { AtomicPtr::new(null_mut()) }; MAX_CPUS];
 
+/// The CPUs whose TLB the host flushes if their area asks for it.
+static FLUSHED: AtomicU64 = AtomicU64::new(0);
+
 /// The host keeps `area` up to date for `cpu`.
 ///
 /// # Safety
@@ -56,6 +67,16 @@ static AREAS: [AtomicPtr<Area>; MAX_CPUS] = [const { AtomicPtr::new(null_mut()) 
 /// It stays there, and is for nothing else.
 pub unsafe fn tell(cpu: usize, area: NonNull<Area>) {
     AREAS[cpu].store(area.as_ptr(), Ordering::Release);
+}
+
+/// Whether the host looks from here on at what the area of `cpu` asks of it.
+/// Nobody may ask it before that, nor once it has stopped.
+#[cfg(any(target_arch = "x86_64", feature = "ktest"))]
+pub fn tell_flushes(cpu: usize, does: bool) {
+    match does {
+        true => FLUSHED.fetch_or(1 << cpu, Ordering::Release),
+        false => FLUSHED.fetch_and(!(1 << cpu), Ordering::Release),
+    };
 }
 
 #[inline(always)]
@@ -77,12 +98,30 @@ impl Area {
         #[cfg(not(feature = "ktest"))]
         false
     }
+
+    /// No host does so.
+    fn flush_on_return(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 impl Area {
     fn is_off(&self) -> bool {
         self.is_off.load(Ordering::Relaxed) != 0
+    }
+
+    /// The host takes the byte in one step with leaving a zero, and flushes
+    /// between that and the CPU's next instruction. So it has to be written
+    /// even if it asks for a flush already: only then is it sure that the host
+    /// has yet to take it, and that the flush comes after what this CPU wrote.
+    fn flush_on_return(&self) -> bool {
+        let state = self.is_off.load(Ordering::Relaxed);
+        state & OFF != 0
+            && self
+                .is_off
+                .compare_exchange(state, state | FLUSH, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
     }
 
     fn read(&self) -> u64 {
@@ -136,6 +175,13 @@ pub(super) fn is_off(cpu: usize) -> bool {
     area(cpu).is_some_and(Area::is_off)
 }
 
+/// Has the host drop all that the TLB of `cpu` holds before the CPU runs on,
+/// and reports whether it will: only while it has the CPU off its own, and not
+/// every host does.
+pub(crate) fn flush_on_return(cpu: usize) -> bool {
+    FLUSHED.load(Ordering::Acquire) & 1 << cpu != 0 && area(cpu).is_some_and(Area::flush_on_return)
+}
+
 /// The nanoseconds stolen from `cpu` since it came up.
 pub(super) fn total(cpu: usize) -> u64 {
     area(cpu).map_or(0, Area::read)
@@ -145,6 +191,8 @@ pub(super) fn total(cpu: usize) -> u64 {
 #[cfg(feature = "ktest")]
 pub(crate) mod plant {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::{CurrentArch, Entries, Paging, Reach};
     use crate::percpu;
 
     // SAFETY: zeros are fit for all that it has.
@@ -161,7 +209,11 @@ pub(crate) mod plant {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            set.is_ok() || set == Err(planted)
+            let is_planted = set.is_ok() || set == Err(planted);
+            if is_planted {
+                tell_flushes(cpu, true);
+            }
+            is_planted
         };
         let mut all = true;
         for cpu in (0..MAX_CPUS).rev() {
@@ -177,10 +229,29 @@ pub(crate) mod plant {
         area.stolen.fetch_add(nanos, Ordering::AcqRel);
     }
 
-    /// Whether the host has this CPU off its own, until it says otherwise.
-    pub fn off(is_off: bool) {
+    /// Whether the host has this CPU off its own, until it says otherwise. A
+    /// CPU that is back flushes its TLB if another asked the host for it, and
+    /// reports whether one did.
+    pub fn off(is_off: bool) -> bool {
         let area = area(percpu::this().id).expect("there are areas");
-        area.is_off.store(is_off.into(), Ordering::Release);
+        let _state = area.is_off.swap(is_off.into(), Ordering::SeqCst);
+        #[cfg(target_arch = "x86_64")]
+        if _state & FLUSH != 0 {
+            CurrentArch::flush_all(Entries::Kernel, Reach::ThisCpu);
+            return true;
+        }
+        false
+    }
+
+    /// Whether a flush of the TLB of `cpu` can be left to the host.
+    #[cfg(target_arch = "x86_64")]
+    pub fn flushes(cpu: usize) -> bool {
+        FLUSHED.load(Ordering::Acquire) & 1 << cpu != 0
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn total(cpu: usize) -> u64 {
+        super::total(cpu)
     }
 
     pub fn is_off(cpu: usize) -> bool {
