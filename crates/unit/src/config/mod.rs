@@ -459,6 +459,7 @@ pub struct Unit {
     pub ignore_on_isolate: bool,
     pub survive_final_kill: bool,
     pub on_failure_job_mode: JobMode,
+    pub on_success_job_mode: JobMode,
     pub job_timeout: Usec,
     /// Without one, `job_timeout` counts for the time a job runs too.
     pub job_running_timeout: Option<Usec>,
@@ -573,6 +574,7 @@ impl Unit {
             ),
             survive_final_kill: false,
             on_failure_job_mode: JobMode::Replace,
+            on_success_job_mode: JobMode::Fail,
             job_timeout: if name.kind() == Kind::Device {
                 90 * SEC
             } else {
@@ -929,6 +931,9 @@ impl Unit {
             "OnFailureJobMode" => {
                 self.on_failure_job_mode = JobMode::parse(value).ok_or("not a job mode")?;
             }
+            "OnSuccessJobMode" => {
+                self.on_success_job_mode = JobMode::parse(value).ok_or("not a job mode")?;
+            }
             "JobTimeoutSec" => self.job_timeout = timeout(value)?,
             "JobRunningTimeoutSec" => self.job_running_timeout = Some(timeout(value)?),
             "JobTimeoutAction" => self.job_timeout_action = action(value)?,
@@ -958,7 +963,6 @@ impl Unit {
             "DebugInvocation"
             | "FailureActionExitStatus"
             | "JobTimeoutRebootArgument"
-            | "OnSuccessJobMode"
             | "RebootArgument"
             | "SuccessActionExitStatus" => return Ok(Outcome::NotApplied),
             _ => return Ok(Outcome::Unknown),

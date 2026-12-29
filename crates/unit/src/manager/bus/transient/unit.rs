@@ -19,7 +19,7 @@ pub(super) fn setting(key: &str, value: &Value) -> Result<Option<String>, Failur
             duration(key, value)?
         }
         "StartLimitBurst" => unsigned(key, value)?,
-        "OnFailureJobMode" => {
+        "OnFailureJobMode" | "OnSuccessJobMode" => {
             let s = string(value)?;
             crate::config::JobMode::parse(s)
                 .ok_or_else(|| bad(format!("Invalid {key} setting: {s}")))?;
