@@ -20,6 +20,7 @@ mod reading;
 mod requests;
 mod settings;
 mod sockets;
+mod swapped;
 mod terminals;
 mod tunnels;
 mod tuns;
@@ -110,6 +111,7 @@ pub(super) const TESTS: &[Test] = &[
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),
     ("shared_memory_comes_back", shared_memory_comes_back),
+    ("pages_in_swap_come_back", swapped::pages_in_swap_come_back),
     (
         "what_waits_takes_the_last_memory",
         what_waits_takes_the_last_memory,

@@ -8,11 +8,12 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
+use ::swap::Entry;
 use abi::{Errno, OpenFlags, ProtFlags};
 use cgroup::memory::Kind;
 use handover::{
     copied_frames,
-    parts::{Contents, Mapping, Marks, Name, Owner, Place, Run, RunMarks, Space},
+    parts::{Contents, Mapping, Marks, Name, Owner, Place, Run, RunMarks, Space, SwappedRun},
     Record,
 };
 use vfs::{OpenFile, Path, Serial};
@@ -328,6 +329,10 @@ pub fn space(
     for run in record.runs_of(Owner::Space(space.number)).flatten() {
         made.map_run(run, own)?;
     }
+    let swapped = record.swapped_of(space.number).iter();
+    for run in swapped.flat_map(|part| &part.runs) {
+        made.place_swapped(run)?;
+    }
     Ok(made)
 }
 
@@ -494,6 +499,24 @@ impl AddressSpace {
             come.count(frame);
         }
         self.counts.bring(come);
+        Ok(())
+    }
+
+    /// Has the pages of `run`, which one mapping covers, be in swap. Their
+    /// slots count these entries already.
+    fn place_swapped(&mut self, run: &SwappedRun) -> Result<(), Errno> {
+        let mut table: Option<LeafTable> = None;
+        for within in 0..run.count {
+            let virt = VirtAddr::new((run.page + u64::from(within)) * PAGE);
+            if !table.as_ref().is_some_and(|table| table.covers(virt)) {
+                let made = LeafTable::make(&self.root, virt);
+                table = Some(made.map_err(|_| Errno::ENOMEM)?);
+                reschedule_if_needed();
+            }
+            let entry = Entry::new(run.area as usize, run.slot + within);
+            let table = table.as_mut().expect("made above");
+            table.place_swapped(virt, entry);
+        }
         Ok(())
     }
 }

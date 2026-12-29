@@ -89,7 +89,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    fn number(&self) -> u32 {
+    pub fn number(&self) -> u32 {
         self.number.load(Ordering::Relaxed)
     }
 }
@@ -776,7 +776,7 @@ pub(super) fn expect_no_more(account: &Account, pages: u64) {
 
 /// The group that pays for the pages of account `number`, which has one: the
 /// nearest that is there still and is counted, or 0.
-pub(super) fn group_of(number: u32) -> Id {
+pub fn group_of(number: u32) -> Id {
     let pays = |account: &&Account| {
         let dir = with_tree(|tree| tree.find(account.owner.group));
         let own = dir.and_then(|dir| dir.memory());
@@ -784,6 +784,11 @@ pub(super) fn group_of(number: u32) -> Id {
     };
     let mut upward = held(number).upward();
     upward.find(pays).map_or(0, |account| account.owner.group)
+}
+
+/// What the pages of `group` itself are charged to, as [`group_of`] gave it.
+pub fn account_of(group: Id) -> Option<Arc<Account>> {
+    with_tree(|tree| tree.find(group))?.memory()
 }
 
 /// Whether the account of the page at `frame` is `account` or below it,

@@ -60,6 +60,7 @@ use crate::{
     ipc::{self, sem::Undo},
     kexec::memory::list_of,
     mm::{
+        swap,
         user::arrive::{self, Copied, Own, Shows},
         VirtAddr, PAGE_SIZE,
     },
@@ -353,6 +354,7 @@ pub fn all(
     let ipc = ipc::record::Arrived::of(record, |number| views.ipc(number), |at| among.path(at));
     let ipc = ipc.map_err(of("objects of System V"))?;
     let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
+    swap::record::arrive(record, |place| among.path(place)).map_err(of("swap area"))?;
     let mut making = Making::default();
     let memory = memory(record, &mapped, &ipc, &users, among, own, &mut making);
     let (spaces, objects, contexts) = memory.map_err(of("address space"))?;

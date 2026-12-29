@@ -9,6 +9,7 @@ use core::{
 };
 
 use abi::Errno;
+use handover::Why;
 use swap::{Header, Slots, AREAS as MOST_AREAS, PAGE as HEADER_BYTES};
 use vfs::{FileType, Path, Swapping};
 
@@ -39,6 +40,10 @@ pub struct Area {
     /// The page that starts each run of the area's pages on the device, by
     /// page, and the run's first sector.
     runs: Vec<(u32, u64)>,
+    /// The slots that `mkswap` found bad, in rising order.
+    bad: Vec<u32>,
+    /// The CRC-32C of the first page, as `swapon` found it.
+    pub(super) header: u32,
     pub(super) slots: IrqSpinLock<Slots>,
     /// Whether pages may go there: not while `swapoff` empties it.
     taking: AtomicBool,
@@ -123,6 +128,30 @@ impl Area {
         &self.device.name
     }
 
+    pub fn device(&self) -> &Arc<BlockDevice> {
+        &self.device
+    }
+
+    /// In how many pieces it is on the device.
+    pub(super) fn pieces(&self) -> u32 {
+        self.runs.len() as u32
+    }
+
+    /// What the header on the disk is known by right now.
+    pub(super) fn header_again(&self) -> Result<u32, Errno> {
+        header_on(&self.device, self.sector(0))
+    }
+
+    /// Calls `f` on each slot that could not be written, in rising order.
+    pub(super) fn each_lost(&self, mut f: impl FnMut(u32)) {
+        let len = self.slots.lock().len();
+        for first in (0..len).step_by(LOOK_AT as usize) {
+            let slots = self.slots.lock();
+            let range = first..first.saturating_add(LOOK_AT);
+            slots.lost(range, &self.bad).for_each(&mut f);
+        }
+    }
+
     /// The sector of the device where `slot` is.
     fn sector(&self, slot: u32) -> u64 {
         let run = self.runs.partition_point(|&(page, _)| page <= slot) - 1;
@@ -168,102 +197,193 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
     let _changing = CHANGING.lock();
-    let meta = path.metadata();
     let in_use = |area: &Arc<Area>| same(area, &path);
     let mut taken = false;
     super::for_each_area(|area| taken |= in_use(area));
     if taken {
         return Err(Errno::EBUSY);
     }
-    let mut first = [0u8; HEADER_BYTES];
-    let (device, runs, hold, header, is_file) = match meta.file_type {
+    let meta = path.metadata();
+    let opened = match meta.file_type {
         FileType::BlockDevice => {
             let device = block::device(meta.rdev).ok_or(Errno::ENXIO)?;
-            let claim = BlockFile::open(device.clone(), true)?;
-            check(&device)?;
-            device.cache.read(&device, 0, &mut first)?;
-            let header = Header::parse(&first, device.bytes() / PAGE_SIZE as u64, false)?;
-            let mut runs = Vec::new();
-            runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-            runs.push((0, 0));
-            (
-                device,
-                runs,
-                Hold::Device {
-                    _claim: Claim::new(claim),
-                },
-                header,
-                false,
-            )
+            Opened::on(path, device, false)?
         }
-        FileType::Regular => {
-            let file = path.swap()?;
-            let mut header = None;
-            let (device, found) =
-                fs::ext4::start_swap(&**path.inode(), &mut first, |first, size| {
-                    let found = Header::parse(first, size / PAGE_SIZE as u64, true)?;
-                    Ok(header.insert(found).pages)
-                })?;
-            check(&device)?;
-            let mut header = header.expect("it gave the slots");
-            let runs;
-            (runs, header.pages) = found.finish()?;
-            (device, runs, Hold::File { _file: file }, header, true)
-        }
+        FileType::Regular => Opened::file(path, false)?,
         FileType::Directory => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),
     };
-    let slots = Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?;
     let priority = match flags & swap::SWAP_FLAG_PREFER {
         0 => NEXT_PRIORITY.fetch_sub(1, Ordering::Relaxed),
         _ => (flags & swap::SWAP_FLAG_PRIO_MASK) as i32,
     };
-    // What the area writes goes past the device's cache, which must not
-    // keep anything older.
-    device.cache.forget(0..u64::MAX);
-    // The place stays free while `CHANGING` is held, and the area is made
-    // before the table's lock is taken, which allocates nothing.
+    // The place stays free while `CHANGING` is held.
     let index = {
         let table = TABLE.lock();
         (0..MOST_AREAS).find(|&index| table.areas[index].is_none())
     };
-    let index = index.ok_or(Errno::EPERM)?;
-    let area = Arc::new(Area {
-        index,
-        path,
-        is_file,
-        priority,
-        device,
-        runs,
-        slots: IrqSpinLock::new(slots),
-        taking: AtomicBool::new(true),
-        _hold: hold,
-    });
-    let mut table = TABLE.lock();
-    table.areas[index] = Some(area.clone());
-    let len = table.len;
-    let at = table.order[..len]
-        .iter()
-        .position(|&other| {
-            let other = table.areas[usize::from(other)].as_ref();
-            other.is_some_and(|other| other.priority < priority)
-        })
-        .unwrap_or(len);
-    table.order.copy_within(at..len, at + 1);
-    table.order[at] = index as u8;
-    table.len += 1;
-    drop(table);
-    super::CHANGES.fetch_add(1, Ordering::Relaxed);
+    let area = opened.enter(index.ok_or(Errno::EPERM)?, priority, true);
     super::writer::start_over();
     OPENED.fetch_add(1, Ordering::Release);
     log!(
         Info,
         "Epitaph swap: {} pages on {}, priority {priority}",
-        header.good(),
+        area.size().0,
         area.device.name
     );
     super::writer::start();
     Ok(())
+}
+
+/// Has all areas take pages, after [`Opened::enter_again`].
+pub(super) fn open_all() {
+    if TABLE.lock().len == 0 {
+        return;
+    }
+    super::for_each_area(|area| area.set_taking(true));
+    super::writer::start_over();
+    OPENED.fetch_add(1, Ordering::Release);
+    super::writer::start();
+}
+
+/// A device or a file that is an area's own, and what that has.
+pub(super) struct Opened {
+    path: Path,
+    is_file: bool,
+    device: Arc<BlockDevice>,
+    runs: Vec<(u32, u64)>,
+    bad: Vec<u32>,
+    pub(super) slots: Slots,
+    pub(super) header: u32,
+    hold: Hold,
+}
+
+impl Opened {
+    /// What the last kernel had at `path`, on `device` unless it is a file.
+    pub(super) fn again(path: Path, device: Option<Arc<BlockDevice>>) -> Result<Self, Errno> {
+        match device {
+            Some(device) => Self::on(path, device, true),
+            None if path.metadata().file_type == FileType::Regular => Self::file(path, true),
+            None => Err(Errno::EINVAL),
+        }
+    }
+
+    fn on(path: Path, device: Arc<BlockDevice>, is_known: bool) -> Result<Self, Errno> {
+        let claim = BlockFile::open(device.clone(), true)?;
+        check(&device, is_known)?;
+        let mut first = page()?;
+        device.cache.read(&device, 0, &mut first)?;
+        let header = Header::parse(&first, device.bytes() / PAGE_SIZE as u64, false)?;
+        let mut runs = Vec::new();
+        runs.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        runs.push((0, 0));
+        let hold = Hold::Device {
+            _claim: Claim::new(claim),
+        };
+        Self::new((path, hold), device, runs, header, &first)
+    }
+
+    fn file(path: Path, is_known: bool) -> Result<Self, Errno> {
+        let file = path.swap()?;
+        let mut first = page()?;
+        let mut header = None;
+        let (device, found) = fs::ext4::start_swap(&**path.inode(), &mut first, |first, size| {
+            let found = Header::parse(first, size / PAGE_SIZE as u64, true)?;
+            Ok(header.insert(found).pages)
+        })?;
+        check(&device, is_known)?;
+        let mut header = header.expect("it gave the slots");
+        let runs;
+        (runs, header.pages) = found.finish()?;
+        let hold = Hold::File { _file: file };
+        Self::new((path, hold), device, runs, header, &first)
+    }
+
+    fn new(
+        (path, hold): (Path, Hold),
+        device: Arc<BlockDevice>,
+        runs: Vec<(u32, u64)>,
+        header: Header,
+        first: &[u8],
+    ) -> Result<Self, Errno> {
+        // What the area writes goes past the device's cache, which must not
+        // keep anything older.
+        device.cache.forget(0..u64::MAX);
+        Ok(Self {
+            path,
+            is_file: matches!(hold, Hold::File { .. }),
+            device,
+            runs,
+            slots: Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?,
+            bad: header.bad,
+            header: sum_of(first),
+            hold,
+        })
+    }
+
+    pub(super) fn pieces(&self) -> u32 {
+        self.runs.len() as u32
+    }
+
+    /// Enters it as the last kernel had it, without the slots that are `lost`.
+    /// It takes no page yet.
+    pub(super) fn enter_again(
+        mut self,
+        index: usize,
+        priority: i32,
+        lost: &[u32],
+    ) -> Result<Arc<Area>, Why> {
+        if !lost.iter().all(|&slot| self.slots.lose(slot)) {
+            return Err(Why::Value("a slot that cannot be lost"));
+        }
+        // One that is given no priority later comes after all of these.
+        NEXT_PRIORITY.fetch_min(priority.min(-1) - 1, Ordering::Relaxed);
+        Ok(self.enter(index, priority, false))
+    }
+
+    /// Enters it at `index`, which is free, after all of its priority. `taking`
+    /// says whether pages may go there.
+    fn enter(self, index: usize, priority: i32, taking: bool) -> Arc<Area> {
+        // It is made before the table's lock is taken, which allocates nothing.
+        let area = Arc::new(Area {
+            index,
+            path: self.path,
+            is_file: self.is_file,
+            priority,
+            device: self.device,
+            runs: self.runs,
+            bad: self.bad,
+            header: self.header,
+            slots: IrqSpinLock::new(self.slots),
+            taking: AtomicBool::new(taking),
+            _hold: self.hold,
+        });
+        let mut table = TABLE.lock();
+        table.areas[index] = Some(area.clone());
+        let len = table.len;
+        let at = table.order[..len]
+            .iter()
+            .position(|&other| {
+                let other = table.areas[usize::from(other)].as_ref();
+                other.is_some_and(|other| other.priority < priority)
+            })
+            .unwrap_or(len);
+        table.order.copy_within(at..len, at + 1);
+        table.order[at] = index as u8;
+        table.len += 1;
+        drop(table);
+        super::CHANGES.fetch_add(1, Ordering::Relaxed);
+        area
+    }
+}
+
+/// Room for the first page of an area, not on the stack.
+fn page() -> Result<Vec<u8>, Errno> {
+    let mut page = Vec::new();
+    page.try_reserve_exact(HEADER_BYTES)
+        .map_err(|_| Errno::ENOMEM)?;
+    page.resize(HEADER_BYTES, 0);
+    Ok(page)
 }
 
 /// What the header in `first` is known by.
@@ -303,9 +423,14 @@ pub fn is_left_on(device: &BlockDevice, header: u32) -> Result<(), String> {
 /// blocks are larger than a page, or for one that is a loop device or made
 /// of one, whether the area is the device or a file on it: the driver of a
 /// loop device reads and writes a file through pages it allocates, which
-/// memory that runs short cannot wait for.
-fn check(device: &BlockDevice) -> Result<(), Errno> {
-    if device.read_only() {
+/// memory that runs short cannot wait for. `BLKROSET` does not stop one that is
+/// on, and so `is_known`.
+fn check(device: &BlockDevice, is_known: bool) -> Result<(), Errno> {
+    let takes_writes = match is_known {
+        true => device.takes_writes(),
+        false => !device.read_only(),
+    };
+    if !takes_writes {
         return Err(Errno::EPERM);
     }
     device.disk.visit(&mut |disk| match disk.loop_device() {
