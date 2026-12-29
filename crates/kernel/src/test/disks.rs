@@ -27,7 +27,6 @@ pub(super) const TESTS: &[Test] = &[
     ("scsi_long_answer", scsi_long_answer),
     ("every_bus_master_can_stop", every_bus_master_can_stop),
     ("sata_bad_sectors", sata_bad_sectors),
-    ("sata_timeouts", sata_timeouts),
     ("optical_reads", optical_reads),
     ("a_lost_command_is_sent_again", a_lost_command_is_sent_again),
     (
@@ -56,8 +55,14 @@ fn disk(name: &str) -> Result<Arc<BlockDevice>, &'static str> {
         .ok_or("a disk is missing")
 }
 
-fn disks() -> Result<[Arc<BlockDevice>; 2], &'static str> {
-    Ok([disk("sda")?, disk("nvme0n1")?])
+const DISKS: usize = 3;
+/// What becomes of a read from each of them.
+type Reads = [Result<(), Errno>; DISKS];
+const FINE: Reads = [Ok(()); DISKS];
+
+/// One of each driver that looks for lost commands: SCSI, NVMe and SATA.
+fn disks() -> Result<[Arc<BlockDevice>; DISKS], &'static str> {
+    Ok([disk("sda")?, disk("nvme0n1")?, disk("sdb")?])
 }
 
 /// Another kernel may only start once no device writes to memory any more, for
@@ -74,7 +79,7 @@ fn every_bus_master_can_stop() -> TestResult {
 }
 
 fn names_and_sizes() -> TestResult {
-    for (disk, (major, minor)) in disks()?.iter().zip([(8, 0), (259, 0)]) {
+    for (disk, (major, minor)) in disks()?.iter().zip([(8, 0), (259, 0), (8, 16)]) {
         check(
             (disk.dev.major, disk.dev.minor) == (major, minor),
             "a disk has another number",
@@ -103,12 +108,13 @@ fn scsi_long_answer() -> TestResult {
 /// Reads a page from each disk into memory that holds something else,
 /// having the drivers lose `lose` commands in all, and returns how each
 /// read ended.
-fn read_losing(lose: u32) -> Result<Vec<Result<(), Errno>>, &'static str> {
+fn read_losing(lose: u32) -> Result<Reads, &'static str> {
     let disks = disks()?;
-    let memory = frame::alloc_zeroed_frames(1).ok_or("no frames")?;
+    let order = DISKS.next_power_of_two().ilog2() as usize;
+    let memory = frame::alloc_zeroed_frames(order).ok_or("no frames")?;
     let start = memory.to_virt().as_ptr::<u8>();
-    // SAFETY: both frames are this function's until it frees them.
-    unsafe { core::ptr::write_bytes(start, 0xa5, 2 * PAGE_SIZE) };
+    // SAFETY: the frames are this function's until it frees them.
+    unsafe { core::ptr::write_bytes(start, 0xa5, DISKS * PAGE_SIZE) };
     watchdog::LOSE.store(lose, core::sync::atomic::Ordering::SeqCst);
     let mut reads = Vec::new();
     for (index, disk) in disks.iter().enumerate() {
@@ -121,41 +127,35 @@ fn read_losing(lose: u32) -> Result<Vec<Result<(), Errno>>, &'static str> {
         pushed.map_err(|_| "a read was refused")?;
         reads.push(batch.submit());
     }
-    let ended: Vec<_> = reads.iter().map(|read| read.wait()).collect();
+    let ended = core::array::from_fn(|at| reads[at].wait());
     watchdog::LOSE.store(0, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: as above, and the disks are done with them.
-    let bytes = unsafe { core::slice::from_raw_parts(start, 2 * PAGE_SIZE) };
+    let bytes = unsafe { core::slice::from_raw_parts(start, DISKS * PAGE_SIZE) };
     let filled = bytes
         .chunks(PAGE_SIZE)
         .zip(&ended)
         .all(|(page, ended)| ended.is_err() || page.iter().all(|&byte| byte == 0));
-    frame::free_frames(memory, 1);
+    frame::free_frames(memory, order);
     check(filled, "a read that succeeds leaves the memory as it was")?;
     Ok(ended)
 }
 
 fn a_lost_command_is_sent_again() -> TestResult {
+    check(read_losing(0)? == FINE, "a read fails without trouble")?;
     check(
-        read_losing(0)? == [Ok(()), Ok(())],
-        "a read fails without trouble",
-    )?;
-    check(
-        read_losing(2)? == [Ok(()), Ok(())],
+        read_losing(DISKS as u32)? == FINE,
         "a read fails for one lost command",
     )?;
-    check(
-        read_losing(0)? == [Ok(()), Ok(())],
-        "a read fails after a reset",
-    )
+    check(read_losing(0)? == FINE, "a read fails after a reset")
 }
 
 fn a_command_lost_every_time_fails() -> TestResult {
     check(
-        read_losing(u32::MAX)? == [Err(Errno::EIO), Err(Errno::EIO)],
+        read_losing(u32::MAX)? == [Err(Errno::EIO); DISKS],
         "a read the disk never saw succeeds",
     )?;
     check(
-        read_losing(0)? == [Ok(()), Ok(())],
+        read_losing(0)? == FINE,
         "a disk does not work after a read that failed",
     )
 }
@@ -370,20 +370,6 @@ fn a_read_is_lost_while_a_disk_is_found() -> TestResult {
     check(lost, "no read was lost")?;
     let disk = disk("nvme1n1")?;
     read_page(&disk, 0)
-}
-
-/// One command times out, then every attempt times out, then a good
-/// transfer must still see data from the disk.
-fn sata_timeouts() -> TestResult {
-    let drive = disk("sdb")?;
-    check(
-        (drive.dev.major, drive.dev.minor) == (8, 16),
-        "SATA and SCSI numbering",
-    )?;
-    for lost in [1, u32::MAX, 0] {
-        read_page(&drive, lost)?;
-    }
-    Ok(())
 }
 
 fn optical_reads() -> TestResult {
