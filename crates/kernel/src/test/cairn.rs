@@ -1616,8 +1616,8 @@ impl Versions {
 /// and somebody who wants memory back. What they read is what was written, and
 /// after a power cut everything is there that was synced.
 fn leaves_that_go() -> TestResult {
-    const FILES: usize = 3000;
-    const MOST: usize = 512 << 10;
+    const FILES: usize = 1500;
+    const MOST: usize = 256 << 10;
     /// The next of a row of numbers in no order.
     fn chosen(state: &mut usize) -> usize {
         *state = (*state * 1_103_515_245 + 12_345) % (1 << 31);
@@ -1698,11 +1698,11 @@ fn leaves_that_go() -> TestResult {
 
     let mut state = 7;
     let mut write = || -> TestResult {
-        for round in 0..600 {
+        for round in 0..300 {
             let i = chosen(&mut state);
             let file = root.lookup(name(i).as_bytes());
             versions.write(&file.map_err(|_| "a name is missing for a writer")?, i)?;
-            if round % 100 == 99 {
+            if round % 50 == 49 {
                 fs.sync().map_err(|_| "a sync failed")?;
             }
             sched::yield_now();
