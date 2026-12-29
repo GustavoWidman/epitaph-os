@@ -724,6 +724,14 @@ impl Config {
         Some(if named { device } else { first })
     }
 
+    /// Whether the default route that `router` on interface `index` advertised
+    /// is there.
+    pub fn is_default_router(&self, index: u32, router: Ipv6Addr) -> bool {
+        let router = IpAddr::V6(router);
+        let mut routes = self.timed_routes.iter();
+        routes.any(|(route, _)| is_default_by(route, index, router))
+    }
+
     /// The route `flow` takes. Of several hops, one whose link is up. A machine
     /// that is no IPv6 router itself goes by one that gave no answer only if
     /// there is no other, as Linux does.
@@ -2383,6 +2391,16 @@ impl Draft {
         }
     }
 
+    /// Removes the default route that `router` on interface `index` advertised,
+    /// as it is no router any more (RFC 4861 section 7.2.5).
+    pub fn forget_router(&mut self, index: u32, router: IpAddr) {
+        let mut routes = self.config.timed_routes.iter();
+        let route = routes.find(|(route, _)| is_default_by(route, index, router));
+        if let Some(selector) = route.map(|(route, _)| like(route)) {
+            let _ = self.delete_route(&selector);
+        }
+    }
+
     /// Ends `route`, which is in the table, `after` as many seconds.
     pub fn set_route_end(&mut self, route: Route, after: Option<u32>, now: net::Instant) {
         let like = like(&route);
@@ -2461,6 +2479,15 @@ impl Draft {
             let _ = self.delete_route(&like(route));
         }
     }
+}
+
+/// Whether `route` is the default one that `router` on interface `index`
+/// advertised.
+fn is_default_by(route: &Route, index: u32, router: IpAddr) -> bool {
+    route.protocol == protocol::RA
+        && route.dst.is_empty()
+        && route.oif == index
+        && route.gateway == Some(router)
 }
 
 /// What picks an advertised `route`, or one that takes its place.

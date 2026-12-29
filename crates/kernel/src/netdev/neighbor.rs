@@ -297,6 +297,17 @@ fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Opti
     }
 }
 
+/// Whether `addr` on `interface` is known and said last that it is no router.
+pub fn is_host(interface: &Interface, addr: IpAddr) -> bool {
+    let key = Key {
+        ifindex: interface.index,
+        addr,
+    };
+    let shard = interface.net.neighbors().shards[shard_of(key)].lock();
+    let neighbor = shard.cache.get(key);
+    neighbor.is_some_and(|neighbor| neighbor.mac.is_some() && !neighbor.router)
+}
+
 /// Whether the IPv6 router `addr` on `interface` gave no answer, so that a
 /// packet goes by another that leads there too. While they ask for it here, it
 /// is solicited now and then.

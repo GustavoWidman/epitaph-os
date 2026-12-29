@@ -1,7 +1,7 @@
 //! A machine with two IPv6 routers sends by the one that ranks higher, for as
 //! long as that one wants to be a router and answers.
 
-use std::net::{Ipv6Addr, UdpSocket};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
@@ -51,6 +51,28 @@ impl Router {
         }
     }
 
+    /// Has it tell the link that it is no router.
+    fn turn_host(&self) {
+        let mut advert = vec![136, 0, 0, 0, 0x20, 0, 0, 0];
+        advert.extend(self.address().octets());
+        advert.extend([2, 1]);
+        let mac = self.machine.link("wan").attr(16, IFLA_ADDRESS);
+        advert.extend(mac.expect("a MAC"));
+        self.send(&advert);
+    }
+
+    /// The address that it speaks from.
+    fn address(&self) -> Ipv6Addr {
+        let index = self.machine.index("wan") as u32;
+        let all = SocketAddrV6::new("ff02::1".parse().unwrap(), 9, 0, index);
+        let socket = self.machine.on(|| UdpSocket::bind("[::]:0").unwrap());
+        socket.connect(all).unwrap();
+        match socket.local_addr().unwrap() {
+            SocketAddr::V6(address) => *address.ip(),
+            address => cases::fail(format!("{address} is not of IPv6")),
+        }
+    }
+
     fn advertise(&self, preference: u8, lifetime: u16) {
         self.advertise_with(preference, lifetime, &[]);
     }
@@ -61,6 +83,11 @@ impl Router {
         advert.extend(lifetime.to_be_bytes());
         advert.extend([0; 8]);
         advert.extend(options);
+        self.send(&advert);
+    }
+
+    /// Sends `message` to all on the link.
+    fn send(&self, message: &[u8]) {
         let all = SockaddrIn6 {
             family: AF_INET6 as u16,
             port: 0,
@@ -68,7 +95,7 @@ impl Router {
             addr: "ff02::1".parse::<Ipv6Addr>().unwrap().octets(),
             scope_id: self.machine.index("wan") as u32,
         };
-        send_to_raw(&self.advertises, &advert, &all).unwrap();
+        send_to_raw(&self.advertises, message, &all).unwrap();
     }
 
     fn got(&self) -> bool {
@@ -102,6 +129,21 @@ fn way(host: &Machine, routers: &[Router]) -> &'static str {
 fn main() {
     ranks();
     silence();
+    turns();
+}
+
+/// A router that says that it is one no more is no way out.
+fn turns() {
+    let (host, routers) = network();
+    let [first, second] = &routers;
+    first.advertise(HIGH, 1800);
+    second.advertise(LOW, 1800);
+    let count = |count| eventually("the routers", || defaults(&host).len() == count);
+    count(2);
+    expect(way(&host, &routers), "lan1", "the way by the better router");
+    first.turn_host();
+    count(1);
+    expect(way(&host, &routers), "lan2", "the way past the new host");
 }
 
 /// A router that does not answer comes last, whatever its rank.
