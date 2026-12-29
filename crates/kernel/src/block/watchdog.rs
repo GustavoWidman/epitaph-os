@@ -93,6 +93,12 @@ pub fn settle() {
     }
 }
 
+/// Whether the thread sleeps, as no command is out.
+#[cfg(feature = "ktest")]
+pub fn rests() -> bool {
+    WAKE.any_queued() && !SENT.load(Ordering::Acquire)
+}
+
 fn run() {
     loop {
         // A command recorded before `SENT` is cleared here is seen by the

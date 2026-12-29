@@ -2,6 +2,8 @@
 //! What steers and sets them is in [`wall`].
 
 pub mod countdown;
+#[cfg(feature = "ktest")]
+pub(crate) mod skip;
 mod steering;
 pub mod wall;
 

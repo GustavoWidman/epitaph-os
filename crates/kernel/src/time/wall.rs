@@ -283,6 +283,29 @@ pub fn recorded() -> parts::Clock {
     }
 }
 
+/// Has the monotonic clock go on from `next`, unless that has passed or the
+/// clocks are held, and returns how many nanoseconds it left out. The wall clock
+/// stays with those of the world.
+#[cfg(feature = "ktest")]
+pub(super) fn go_to(next: Instant) -> u64 {
+    let state = STATE.lock();
+    if state.is_held {
+        return 0;
+    }
+    let old = params();
+    let base_ticks = CurrentArch::clock_ticks();
+    let now = old.scaled(base_ticks).div_ceil(1 << 32) as u64;
+    let left_out = next.as_nanos().saturating_sub(now);
+    CURRENT.write(Params {
+        base_ticks,
+        base_nanos: now + left_out,
+        wall_offset: old.wall_offset.saturating_sub(left_out),
+        ..old
+    });
+    sched::rearm_timers();
+    left_out
+}
+
 /// Goes on with the steering of the last kernel, which has the clock run as it
 /// does. Nothing happens until [`go_on`], as there are no timers yet. Reports
 /// whether the steering can be one.

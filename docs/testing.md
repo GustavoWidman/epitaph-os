@@ -797,14 +797,14 @@ Every guest test reports through line records on the console. A record starts wi
 ```
 \x1eEPT suite ktest start
 \x1eEPT test mm::heap_churn start
-\x1eEPT test mm::heap_churn pass ms=31
-\x1eEPT test sched::sleep fail ms=212 reason=a 50 ms sleep took less than 50 or more than 200 ms
+\x1eEPT test mm::heap_churn pass ms=31 skipped=0
+\x1eEPT test sched::sleep fail ms=212 skipped=0 reason=a 50 ms sleep took less than 50 or more than 200 ms
 \x1eEPT test fs::xattr skip ms=0 reason=no xattr support
 \x1eEPT suite ktest end pass=11 fail=1 skip=1 ms=1840
 \x1eEPT suite ktest abort reason=panic in mm::heap_churn
 ```
 
-Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. With `--handover`, a test that passed or failed has the fields `kernels`, how many kernels took over while it ran, and `refused`, how often one could not. The `reason` of one that passed says why none did. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
+Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. A kernel test has the field `skipped`, how many milliseconds the clock left out while it ran, which are not in `ms` ([The clock of the kernel tests](#the-clock-of-the-kernel-tests)). With `--handover`, a test that passed or failed has the fields `kernels`, how many kernels took over while it ran, and `refused`, how often one could not. The `reason` of one that passed says why none did. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
 
 A suite starts once, at the latest with its first test, and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A suite that ended may still abort before the machine is off, which fails the boot and leaves the results of its tests as they are. A test that started and has no result when its suite aborts failed with the abort's reason.
 
@@ -887,6 +887,12 @@ pub(super) const TESTS: &[Test] = &[
 ```
 
 The tests run in order on the init thread of one boot. A failing test does not stop the next one. A panic or a fatal exception fails the running test, aborts the suite and powers off. Other CPUs keep running while a test runs: a test that needs threads on given CPUs starts them with `Join::spawn_on` (in `test/sched.rs`), and a test that compares free memory reads `mm::settled_stats`, which first has every CPU empty its allocation caches. The `smp` suite checks that every CPU the MADT lists comes up, that a lock keeps an exact count under threads on every CPU, that a remapped kernel page reads the new frame on every other CPU, and that an idle CPU steals a task queued on a busy one; on one CPU, the tests that need a second pass without checking. The `cgroup` suite stops a fork between counting its child and putting it in the process table, and moves, freezes or kills its group or changes its CPUs there; its `races` then moves, forks, freezes, kills and watches on every CPU at once, which hangs on any two locks taken in both orders, and its `memory_races` charges and frees pages for processes that move while the `memory` controller goes and comes back, and checks that every count ends at zero. The `threads` suite makes and ends thousands of threads on every CPU while others look their numbers up, has clones fail and processes die in the middle, and follows the number of a process whose second thread waits in `execve`, until that goes on or is killed. `sched::moves_between_groups` moves threads between groups and CPUs and changes their policies while they run, wait and sleep, and checks that every group counts none in the end.
+
+#### The clock of the kernel tests
+
+Many tests wait until a limit of the kernel has passed, such as the 3 seconds that a silent disk has before others go on without it. One that holds a `skip::idle_time()` (`crates/kernel/src/time/skip.rs`) has the monotonic clock leave out idle time: once every CPU halts with nothing to run, the clock goes on to the next timer of all of them. On that clock each limit is as long as in any other kernel, and whatever runs takes the time that it takes. The wall clock leaves out nothing. The record of a test says in `skipped` how much that was, and `ms` counts what really passed, by the CPU's counter.
+
+QEMU's devices know nothing of that clock. It leaves out nothing while a disk has a command or the serial port has output, but a test must not hold a `skip::idle_time()` while it waits for a network card or any other device of the machine: the limit for the answer would pass at once. `sched::idle_time_is_left_out`, `sched::busy_time_is_not_left_out` and `disks::a_disk_has_its_time` check the clock itself.
 
 ### A userspace test
 

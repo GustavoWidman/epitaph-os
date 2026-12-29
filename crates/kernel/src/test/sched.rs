@@ -22,7 +22,7 @@ use crate::{
         Group, Place, Sample, Split, Task, WaitQueue, KICKS,
     },
     sync::IrqSpinLock,
-    time::{self, Instant},
+    time::{self, skip, Instant},
 };
 
 const PING_PONG_ROUNDS: u64 = 1000;
@@ -301,6 +301,8 @@ pub(super) const TESTS: &[Test] = &[
     ("ping_pong", ping_pong),
     ("sleep", sleep),
     ("late_look", late_look),
+    ("idle_time_is_left_out", idle_time_is_left_out),
+    ("busy_time_is_not_left_out", busy_time_is_not_left_out),
     ("yield_order", yield_order),
     ("idle_cpu_hears_of_work", idle_cpu_hears_of_work),
     ("exits_free_stacks", exits_free_stacks),
@@ -945,6 +947,81 @@ fn sleep() -> TestResult {
     check(
         (SLEEP..=SLEEP_LIMIT).contains(&slept),
         "a 50 ms sleep took less than 50 or more than 200 ms",
+    )
+}
+
+/// How long the clock and the counter go on while `run` does. The counter is
+/// read first and last, so that a CPU which the host stops in between does not
+/// seem to skip time.
+fn both_times(run: impl FnOnce()) -> [Duration; 2] {
+    let (counter, clock) = (time::raw(), time::now());
+    run();
+    let clock = time::now().saturating_duration_since(clock);
+    [clock, time::raw() - counter]
+}
+
+/// While a test asks for it, every sleep is as long as ever by the clock, and
+/// over long before by the counter. Those of several threads end in turn.
+fn idle_time_is_left_out() -> TestResult {
+    const LONG: Duration = Duration::from_secs(5);
+    const THREADS: usize = 8;
+    let join = Join::new();
+    let turns = Arc::new(IrqSpinLock::new(Vec::new()));
+    let skips = skip::idle_time();
+    let [clock, counter] = both_times(|| {
+        for at in 0..THREADS {
+            let turns = turns.clone();
+            let _ = join.spawn(move || {
+                let time = LONG * (THREADS - at) as u32;
+                let start = time::now();
+                sched::sleep(time);
+                let slept = time::now().saturating_duration_since(start);
+                turns.lock().push(at);
+                check(
+                    (time..time + LONG / 2).contains(&slept),
+                    "a sleep has another length",
+                )
+            });
+        }
+        let _ = join.wait(THREADS);
+    });
+    drop(skips);
+    join.wait(THREADS)?;
+    check(
+        turns.lock().iter().rev().copied().eq(0..THREADS),
+        "the sleeps did not end in turn",
+    )?;
+    check(clock >= LONG * THREADS as u32, "the clock is behind")?;
+    check(counter < LONG, "it waited for the sleeps")
+}
+
+/// The clock goes on like the counter while one thread has work, whatever others
+/// wait for.
+fn busy_time_is_not_left_out() -> TestResult {
+    const BUSY: Duration = Duration::from_millis(100);
+    let join = Join::new();
+    let is_over = Arc::new(AtomicBool::new(false));
+    let over = is_over.clone();
+    let _skips = skip::idle_time();
+    join.spawn(move || {
+        while !over.load(Ordering::Acquire) {
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    })?;
+    // It runs from the first sleep on.
+    sched::sleep(Duration::from_millis(1));
+    let [clock, counter] = both_times(|| {
+        let end = time::raw() + BUSY;
+        while time::raw() < end {
+            sched::sleep(Duration::from_millis(5));
+        }
+    });
+    is_over.store(true, Ordering::Release);
+    join.wait(1)?;
+    check(
+        clock < counter + Duration::from_millis(1),
+        "the clock skipped time that somebody used",
     )
 }
 

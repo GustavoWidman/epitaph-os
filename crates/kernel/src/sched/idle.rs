@@ -228,8 +228,12 @@ pub fn idle() -> ! {
             // Only now, as a short wait for work is no reason to load a root
             // twice. An interrupt that came since is taken by the halt.
             tlb::rest();
+            #[cfg(feature = "ktest")]
+            time::skip::halts(cpu);
             let timer = cpu.sched.lock().armed;
             cpu.idle.halt(timer);
+            #[cfg(feature = "ktest")]
+            time::skip::runs(cpu);
             #[cfg(feature = "ktest")]
             if time::now() < timer && !cpu.sched.lock().waits() {
                 EMPTY_HALTS[cpu.id].fetch_add(1, Ordering::Relaxed);

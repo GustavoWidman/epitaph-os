@@ -988,6 +988,20 @@ pub fn rearm_timers() {
     }
 }
 
+/// When a CPU has something to do next, if no task waits on any of them.
+#[cfg(feature = "ktest")]
+pub(crate) fn next_of_all() -> Option<Instant> {
+    let mut cpus = percpu::online().iter().filter_map(percpu::get);
+    let next = cpus.try_fold(Instant::NEVER, |next, cpu| {
+        let sched = cpu.sched.lock();
+        // The timer is not armed for a moment while a CPU sets it, and its
+        // interrupt takes what is due before it runs that.
+        let own = sched.next_deadline().min(sched.armed);
+        (!sched.waits()).then(|| next.min(own))
+    });
+    next.filter(|&next| next != Instant::NEVER)
+}
+
 /// Has `task` run on those of `cpus` that its control group has, also when
 /// that comes to have others. Reports whether it has one that is up; if not,
 /// nothing changes.
