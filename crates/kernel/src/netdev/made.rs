@@ -316,7 +316,7 @@ impl Port {
 
 impl Link {
     /// Whether the record has a place for the interface.
-    pub(super) fn goes_on(&self) -> bool {
+    pub fn goes_on(&self) -> bool {
         match self.interface.what() {
             What::Card
             | What::Tun(_)

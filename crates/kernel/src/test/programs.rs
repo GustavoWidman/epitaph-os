@@ -7,6 +7,7 @@ mod consoles;
 mod datagrams;
 mod files;
 mod filter;
+mod groups;
 mod ipc;
 mod made;
 mod many;
@@ -227,6 +228,7 @@ pub(super) const TESTS: &[Test] = &[
         "a_bridge_waits_for_the_links_of_its_ports",
         made::a_bridge_waits_for_the_links_of_its_ports,
     ),
+    ("routers_are_known_again", groups::routers_are_known_again),
     ("a_tunnel_is_known_again", tunnels::a_tunnel_is_known_again),
     ("keys_are_forgotten", tunnels::keys_are_forgotten),
     (

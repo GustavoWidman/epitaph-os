@@ -41,6 +41,8 @@ use crate::{
     sync::IrqSpinLock,
 };
 
+pub mod record;
+
 /// How long the timer leaves the CPU to others when more is due than it does
 /// at a time.
 const PAUSE: Duration = Duration::from_millis(1);
@@ -74,6 +76,8 @@ impl Default for Options {
 struct State {
     held: net::multicast::Memberships,
     armed: Option<TimerKey>,
+    /// Nothing is told for now, as no packet would get out.
+    is_at_rest: bool,
 }
 
 #[derive(Default)]
@@ -125,7 +129,7 @@ impl State {
     /// Sets the timer for what is to be told next, `earliest` at the
     /// earliest.
     fn arm(&mut self, net: &Net, earliest: net::Instant) {
-        let Some(next) = self.held.next() else {
+        let Some(next) = self.held.next().filter(|_| !self.is_at_rest) else {
             if let Some(key) = self.armed.take() {
                 timer::cancel(key);
             }
@@ -270,6 +274,19 @@ impl Memberships {
     pub fn forget(&self, net: &Net, index: u32) {
         let mut state = self.0.lock();
         state.held.forget(index);
+        state.arm(net, now());
+    }
+
+    /// Keeps the reports until [`Memberships::go_on`].
+    pub fn rest(&self, net: &Net) {
+        let mut state = self.0.lock();
+        state.is_at_rest = true;
+        state.arm(net, now());
+    }
+
+    pub fn go_on(&self, net: &Net) {
+        let mut state = self.0.lock();
+        state.is_at_rest = false;
         state.arm(net, now());
     }
 
