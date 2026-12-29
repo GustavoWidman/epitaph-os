@@ -217,8 +217,9 @@ impl RootFs {
 
 /// Builds the disk of `target`: `runner` is its `/init`, each `(name, file)`
 /// of `tests` is at `/tests/<name>`, each of `programs` likewise at
-/// `/libexec/<name>`, and `store` is under `/nix/store`. With `containers`, it
-/// has what runs a container as well.
+/// `/libexec/<name>`, and `store` is under `/nix/store`. The programs that the
+/// variable of each `(variable, name)` of `tools` lists are at
+/// `/nix/profile/<name>` as well.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_disk(
     target: Target,
@@ -228,18 +229,18 @@ pub(crate) fn build_disk(
     tests: &[TestFile],
     programs: &[(String, PathBuf)],
     store: &Store,
-    containers: bool,
+    tools: &[(&str, &str)],
 ) -> Result<PathBuf, String> {
     let image = root.image_path(target);
     let mut tree = test_root(target, "disk", deadline, runner, tests, store)?;
     // Only tests that choose util-linux should get its mount and umount.
-    let tools = crate::nix_store::fetch(target.disk_env())?;
-    crate::initramfs::add_store(&mut tree, &tools, "nix/profile/disk")?;
-    let filters = crate::nix_store::fetch(target.filters_env())?;
-    crate::initramfs::add_store(&mut tree, &filters, "nix/profile/filter")?;
-    if containers {
-        let tools = crate::nix_store::fetch(target.containers_env())?;
-        crate::initramfs::add_store(&mut tree, &tools, "nix/profile/container")?;
+    let always = [
+        (target.disk_env(), "disk"),
+        (target.filters_env(), "filter"),
+    ];
+    for (variable, name) in always.iter().chain(tools) {
+        let programs = crate::nix_store::fetch(variable)?;
+        crate::initramfs::add_store(&mut tree, &programs, &format!("nix/profile/{name}"))?;
     }
     add_fixtures(&mut tree);
     tree.insert(

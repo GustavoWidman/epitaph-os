@@ -652,9 +652,16 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                         UserTest::Program(_) | UserTest::Applet(_) => None,
                     }));
                 }
-                let containers = boots
-                    .iter()
-                    .any(|boot| boot.expected.iter().any(|test| test == CONTAINER_TEST));
+                // Those of a test that is not run would take their room.
+                let mut tools = vec![(CONTAINER_TEST, target.containers_env(), "container")];
+                tools.retain(|(test, ..)| {
+                    let expects = |boot: &&Boot| boot.expected.iter().any(|own| own == test);
+                    boots.iter().any(expects)
+                });
+                let tools: Vec<_> = tools
+                    .into_iter()
+                    .map(|(_, variable, name)| (variable, name))
+                    .collect();
                 for root in [RootFs::Ext4, RootFs::Cairn] {
                     if !uses(root.image_path(target)) {
                         continue;
@@ -667,7 +674,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                         &files(&suites.disk, &binaries),
                         &programs,
                         &store,
-                        containers,
+                        &tools,
                     )?;
                 }
                 build_spare(target)?;
