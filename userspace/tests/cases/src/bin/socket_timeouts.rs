@@ -6,6 +6,7 @@ use cases::ipc::{catch, interrupt};
 use cases::net::*;
 use cases::raw::EINTR;
 use cases::sys;
+use cases::turns::is_epitaph;
 use cases::unix::pair;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
@@ -81,5 +82,7 @@ fn connect_timeout() {
         "a connect that waits too long",
     );
     let took = start.elapsed();
-    assert!(took >= timeout, "gave up after {took:?}");
+    // Linux counts ticks, of which the first is over sooner.
+    let tick = Duration::from_millis(if is_epitaph() { 0 } else { 10 });
+    assert!(took >= timeout - tick, "gave up after {took:?}");
 }
