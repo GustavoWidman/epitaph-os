@@ -1001,6 +1001,35 @@ fn reloading_an_inactive_service_is_invalid_but_the_local_tool_still_gets_failed
 }
 
 #[test]
+fn a_reload_goes_through_a_unit_that_has_none() {
+    let mut world = World::new(&[
+        (
+            "all.target",
+            "[Unit]\nPropagatesReloadTo=a.service b.service",
+        ),
+        ("none.target", "[Unit]\nDescription=Nothing to reload"),
+        ("a.service", &format!("{DAEMON}ExecReload=/true a\n")),
+        ("b.service", &format!("{DAEMON}ExecReload=/true b\n")),
+    ]);
+    for unit in ["all.target", "none.target", "a.service"] {
+        world.start(unit);
+    }
+    assert_eq!(world.property("all.target", "CanReload"), "yes");
+    assert_eq!(world.property("none.target", "CanReload"), "no");
+    world.request(Request::Reload, "all.target", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.state("all.target"), "active (active)");
+    // The one that is down stays so.
+    assert_eq!(world.started, ["a.service: /daemon", "a.service: /true a"]);
+    world.request(Request::Reload, "none.target", JobMode::Replace);
+    assert_ne!(world.last_result(), Some(JobResult::Done));
+    world.stop("all.target");
+    world.request(Request::Reload, "all.target", JobMode::Replace);
+    assert_ne!(world.last_result(), Some(JobResult::Done));
+    world.assert_idle();
+}
+
+#[test]
 fn a_missing_device_wakes_on_creation_without_a_timer() {
     let mut world = World::new(&[(
         "dev-late.device.d/wait.conf",
