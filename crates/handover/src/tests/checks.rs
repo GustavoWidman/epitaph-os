@@ -505,7 +505,7 @@ fn everybody_has_a_number_in_each_pid_namespace() {
         ),
         (
             "something that is gone: another number than it had",
-            |record| record.gone[0].process.as_mut().unwrap().numbers[1] = 0,
+            |record| ended(&mut record.gone[0]).unwrap().numbers[1] = 0,
         ),
         ("opening of a control group: no such namespace", |record| {
             record.group_openings[0].namespace = 4
@@ -578,7 +578,7 @@ fn pid_namespaces_are_not_too_deep() {
                 .iter_mut()
                 .for_each(|own| own.namespace = INITIAL);
             for gone in &mut record.gone {
-                gone.process.iter_mut().for_each(|own| own.numbers.clear());
+                ended(gone).into_iter().for_each(|own| own.numbers.clear());
             }
             let all = (0..count).map(|at| {
                 let mut own = Namespace {
@@ -599,6 +599,14 @@ fn pid_namespaces_are_not_too_deep() {
     };
     assert_eq!(nested(32), "fits");
     assert_eq!(nested(33), "namespace: one that is too deep");
+}
+
+/// How `gone` ended, if it is a process.
+fn ended(gone: &mut Gone) -> Option<&mut Ended> {
+    match &mut gone.was {
+        Was::Process(ended) => Some(ended),
+        Was::Thread(_) => None,
+    }
 }
 
 /// Nobody has a number in a PID namespace any more.

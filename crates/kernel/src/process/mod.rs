@@ -1690,6 +1690,8 @@ impl Resources {
 pub struct ThreadEnd {
     pub tid: Pid,
     pub serial: u64,
+    /// With what the thread ended, as `wait4` has it, once `done` is set.
+    status: AtomicU32,
     done: AtomicBool,
     pub head: Arc<Head>,
 }
@@ -1699,6 +1701,7 @@ impl ThreadEnd {
         Arc::new(ThreadEnd {
             tid,
             serial,
+            status: AtomicU32::new(0),
             done: AtomicBool::new(false),
             head: Arc::new(Head::new()),
         })
@@ -1708,7 +1711,13 @@ impl ThreadEnd {
         self.done.load(Ordering::Acquire)
     }
 
-    fn complete(&self) {
+    /// The status word of the thread, if that has ended.
+    pub fn status(&self) -> Option<u32> {
+        self.is_done().then(|| self.status.load(Ordering::Relaxed))
+    }
+
+    fn complete(&self, status: ExitStatus) {
+        self.status.store(status.wait_status(), Ordering::Relaxed);
         self.done.store(true, Ordering::Release);
         self.head.notify(PollEvents::IN | PollEvents::HUP);
     }
@@ -1967,11 +1976,11 @@ impl Thread {
             .is_some_and(|own| Arc::ptr_eq(own, end))
     }
 
-    /// The thread's id stops naming it.
-    fn finish_end(&self) {
+    /// The thread's id stops naming it, as if a thread ended with `status`.
+    fn finish_end(&self, status: ExitStatus) {
         let end = self.end.lock().take();
         if let Some(end) = end {
-            end.complete();
+            end.complete(status);
         }
     }
 

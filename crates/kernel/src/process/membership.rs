@@ -9,7 +9,7 @@ use ::paged::Row;
 use abi::Errno;
 use vfs::OpenFile;
 
-use super::{table, Pid, Process, Thread};
+use super::{table, ExitStatus, Pid, Process, Thread};
 use crate::{
     cgroup::{self, memory::Payer, Doer, Id, Members, ROOT},
     percpu::CpuSet,
@@ -231,7 +231,7 @@ impl Process {
             table::inherit(thread.tid(), self.pid, task);
             self.pid_ns().let_go(thread.tid());
             thread.tid.store(self.pid, Ordering::Relaxed);
-            thread.finish_end();
+            thread.finish_end(ExitStatus::Exited(0));
             if let Some(tree) = place.tree {
                 tree.uncharge(place.id, 1);
             }

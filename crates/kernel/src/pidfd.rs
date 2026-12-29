@@ -54,10 +54,31 @@ pub struct Gone {
     group: cgroup::Id,
     /// The PID namespace that it was in.
     pids: PidNs,
-    /// None for a thread.
-    process: Option<End>,
+    was: Was,
     /// Nothing comes there any more.
     head: Arc<Head>,
+}
+
+enum Was {
+    Process(End),
+    Thread(ExitStatus),
+}
+
+impl Gone {
+    /// How it ended, if it is a process.
+    fn end(&self) -> Option<&End> {
+        match &self.was {
+            Was::Process(end) => Some(end),
+            Was::Thread(_) => None,
+        }
+    }
+
+    fn status(&self) -> ExitStatus {
+        match &self.was {
+            Was::Process(end) => end.status,
+            Was::Thread(status) => *status,
+        }
+    }
 }
 
 /// How a process that is gone ended.
@@ -81,7 +102,7 @@ impl Known {
         match self {
             Known::Process(process) => process.identity().shown(reader),
             Known::Gone(gone) => {
-                let end = gone.process.as_ref();
+                let end = gone.end();
                 end.map_or(0, |end| end.identity.shown(reader))
             }
         }
@@ -118,7 +139,8 @@ impl Target {
 
     /// `PIDFD_GET_INFO`: writes what there is to know of the target into
     /// the `size` bytes at `arg`, which start with what the caller asks for.
-    /// Once the process is collected that is how it ended.
+    /// Once the process is collected, or the thread has ended, that is how it
+    /// ended.
     fn info(&self, arg: u64, size: usize) -> vfs::Result<u64> {
         const PID: u64 = 1;
         const CREDS: u64 = 2;
@@ -168,7 +190,7 @@ impl Target {
             if request & EXIT == 0 {
                 return Err(Errno::ESRCH);
             }
-            info.exit_code = status.wait_status();
+            info.exit_code = status;
             info.mask |= EXIT;
         }
         if request & CORE != 0 {
@@ -176,7 +198,7 @@ impl Target {
             let told = match self {
                 Target::Process(process) => Some(&process.controls.dumped),
                 Target::Thread(..) => None,
-                Target::Gone(gone) => gone.process.as_ref().map(|end| &end.dump),
+                Target::Gone(gone) => gone.end().map(|end| &end.dump),
             };
             let cause = told.and_then(Told::cause);
             // The dump goes on being what it was once the memory is gone.
@@ -227,15 +249,15 @@ impl Target {
         Ok(0)
     }
 
-    /// How the process that it names ended, if it did.
-    fn ended(&self) -> Option<ExitStatus> {
+    /// The status word of what it names, if that has ended.
+    fn ended(&self) -> Option<u32> {
         match self {
             Target::Process(process) => match process.life() {
-                Life::Zombie(status) => Some(status),
+                Life::Zombie(status) => Some(status.wait_status()),
                 _ => None,
             },
-            Target::Thread(..) => None,
-            Target::Gone(gone) => gone.process.as_ref().map(|end| end.status),
+            Target::Thread(_, end) => end.status(),
+            Target::Gone(gone) => Some(gone.status().wait_status()),
         }
     }
 

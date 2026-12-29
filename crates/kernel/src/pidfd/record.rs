@@ -10,7 +10,7 @@ use handover::{
     sort_by_key, Record, Why,
 };
 
-use super::{End, Gone, Known, PidFd, Target};
+use super::{End, Gone, Known, PidFd, Target, Was};
 use crate::{
     cgroup::Id,
     kexec::memory::{list_of, push},
@@ -55,17 +55,20 @@ pub fn gone(
 ) -> Result<Vec<parts::Gone>, Errno> {
     let mut all = Vec::new();
     for target in targets {
-        let process = match target {
+        let was = match target {
             target if target.process().is_ok() => continue,
-            Target::Process(process) => ended(process)?,
-            Target::Thread(..) => None,
-            Target::Gone(gone) => gone.process.as_ref().map(recorded).transpose()?,
+            Target::Process(process) => parts::Was::Process(ended(process)?),
+            Target::Thread(_, end) => parts::Was::Thread(end.status().ok_or(Errno::EBUSY)?),
+            Target::Gone(gone) => match &gone.was {
+                Was::Process(end) => parts::Was::Process(recorded(end)?),
+                Was::Thread(status) => parts::Was::Thread(status.wait_status()),
+            },
         };
         let gone = parts::Gone {
             serial: target.serial(),
             control_group: target.group(),
             namespace: number_of(target.pid_ns())?,
-            process,
+            was,
         };
         push(&mut all, gone)?;
     }
@@ -74,12 +77,12 @@ pub fn gone(
     Ok(all)
 }
 
-fn ended(process: &Process) -> Result<Option<Ended>, Errno> {
+fn ended(process: &Process) -> Result<Ended, Errno> {
     let Life::Zombie(status) = process.life() else {
-        return Ok(None);
+        return Err(Errno::EBUSY);
     };
     let dump = process.controls.dumped.recorded();
-    of(process.identity(), status, dump).map(Some)
+    of(process.identity(), status, dump)
 }
 
 fn recorded(end: &End) -> Result<Ended, Errno> {
@@ -111,7 +114,7 @@ pub struct Targets {
     ends: BTreeMap<i32, Arc<ThreadEnd>>,
 }
 
-/// How a process ended, and its core dump.
+/// How a process or thread ended, and the core dump of a process.
 fn how(status: u32, dump: Option<&Dump>) -> Result<(ExitStatus, Told), Why> {
     let ended = ExitStatus::arrived(status).zip(Told::arrived(dump));
     ended.ok_or(Why::Value("no such end"))
@@ -119,10 +122,11 @@ fn how(status: u32, dump: Option<&Dump>) -> Result<(ExitStatus, Told), Why> {
 
 /// Whether this kernel can say how `left` ended. This takes no memory.
 pub fn check(left: &parts::Gone) -> Result<(), Why> {
-    match &left.process {
-        Some(Ended { status, dump, .. }) => how(*status, dump.as_ref()).map(drop),
-        None => Ok(()),
-    }
+    let (status, dump) = match &left.was {
+        parts::Was::Process(Ended { status, dump, .. }) => (*status, dump.as_ref()),
+        parts::Was::Thread(status) => (*status, None),
+    };
+    how(status, dump).map(drop)
 }
 
 impl Targets {
@@ -150,7 +154,7 @@ impl Targets {
                 serial,
                 control_group,
                 namespace,
-                process,
+                was,
             } = left;
             let pids = with_number(*namespace)?;
             let ended = |left: &Ended| {
@@ -167,12 +171,15 @@ impl Targets {
                     dump,
                 })
             };
-            let process = process.as_ref().map(ended).transpose()?;
+            let was = match was {
+                parts::Was::Process(left) => Was::Process(ended(left)?),
+                parts::Was::Thread(status) => Was::Thread(how(*status, None)?.0),
+            };
             let gone = Gone {
                 serial: *serial,
                 group: *control_group,
                 pids,
-                process,
+                was,
                 head: Arc::new(Head::new()),
             };
             all.insert(*serial, Target::Gone(Arc::new(gone)));

@@ -16,6 +16,7 @@ use cases::identity::{become_user, expect, isolated, must};
 use cases::raw::*;
 use cases::supervise::*;
 use cases::sys::{self, spawn};
+use cases::trace::own_tid;
 
 const ENDED: u32 = POLLIN | POLLRDNORM;
 const SOL_SOCKET: u64 = 1;
@@ -219,6 +220,15 @@ fn process_signals() {
     thread.join().unwrap();
 }
 
+/// The mask and the exit code of `PIDFD_GET_INFO` that asks for `wanted`.
+fn exit_info(fd: i32, wanted: u64) -> Result<(u64, u64), i32> {
+    let mut info = [0u64; 11];
+    info[0] = wanted;
+    let args = [fd as u64, 0xc058_ff0b, info.as_mut_ptr() as u64];
+    call(Sys::ioctl, args)?;
+    Ok((info[0], info[7] >> 32))
+}
+
 fn threads() {
     let (say, hear) = mpsc::channel();
     let (stop, stopped) = mpsc::channel::<()>();
@@ -243,7 +253,22 @@ fn threads() {
         "signal to an ended thread",
     );
     expect(fdinfo_pid(pidfd), -1, "Pid of an ended thread");
+    expect(exit_info(pidfd, 0), Err(ESRCH), "an ended thread's owner");
+    expect(exit_info(pidfd, 8), Ok((4 | 8, 0)), "how a thread ended");
     close(pidfd);
+
+    let child = spawn(|| {
+        let (say, hear) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = say.send(must(pidfd_open(own_tid(), PIDFD_THREAD), "PIDFD_THREAD"));
+            let _ = call(Sys::exit, [5]);
+        });
+        let pidfd = hear.recv().unwrap_or(-1);
+        expect(poll(pidfd, 0, PATIENCE), POLLHUP, "a thread that exits");
+        expect(exit_info(pidfd, 8), Ok((4 | 8, 5 << 8)), "its exit code");
+        0
+    });
+    expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
 
     // The first thread may go before the others; the process has not ended.
     let child = spawn(|| {

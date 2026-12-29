@@ -189,7 +189,7 @@ sections! {
     119 SemaphoreUndo "semaphore undo" version 1,
     124 SemaphoreWait "wait for semaphores" version 1,
     23 ProcessTimer "timer" version 1,
-    28 Gone "something that is gone" version 4,
+    28 Gone "something that is gone" version 5,
     29 Interests "interests" version 1,
     30 Messages "messages" version 1,
     78 Datagrams "datagrams" version 1,
@@ -944,8 +944,7 @@ fields! {
         pub control_group: u64,
         /// The PID namespace that it was in.
         pub namespace: u32,
-        /// None for a thread, of which there is nothing more to tell.
-        pub process: Option<Ended>,
+        pub was: Was,
     }
 
     pub struct Ended {
@@ -1460,6 +1459,13 @@ choices! {
     pub enum Owner {
         1 => Space(u32),
         2 => Object(u32),
+    }
+
+    /// What something was that is gone.
+    pub enum Was {
+        1 => Process(Ended),
+        /// With this status, as `wait4` has it for a process.
+        2 => Thread(u32),
     }
 
     pub enum Life {
