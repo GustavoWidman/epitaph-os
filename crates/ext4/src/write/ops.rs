@@ -12,15 +12,12 @@ use super::extent::Extent;
 use super::search::Request;
 use super::steps::Step;
 use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
-use super::{ERROR_FS, STATE_AT};
 use crate::data::{FILE_BLOCKS_MAX, LOGICAL_LIMIT};
 use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
 };
 use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
-use crate::{
-    le16, le32, set16, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Time, Xattr,
-};
+use crate::{le32, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Time, Xattr};
 
 /// The most links an inode takes; a directory with `dir_nlink` counts as
 /// 1 past it.
@@ -1454,16 +1451,7 @@ impl<S: BlockSource> Filesystem<S> {
             inode.dtime = 0;
             self.write_inode(&inode)?;
         }
-        self.mark_errors()
-    }
-
-    /// Has the superblock say that the filesystem has errors, so that the next
-    /// `e2fsck` looks at all of it.
-    pub(super) fn mark_errors(&mut self) -> Result<(), Error> {
-        let sb = self.sb_mut()?;
-        let state = le16(sb, STATE_AT) | ERROR_FS;
-        set16(sb, STATE_AT, state);
-        Ok(())
+        self.tell_fault(Error::Corrupt("orphan list"), last)
     }
 }
 
@@ -1486,19 +1474,19 @@ impl<S: BlockDevice> Filesystem<S> {
             if self.state()?.orphans.head == ino {
                 freed?;
             } else {
-                self.pass_damage(freed)?;
+                self.pass_damage(ino, freed)?;
             }
             self.commit_if_full()?;
         }
         Ok(())
     }
 
-    /// Goes on after an orphan that is off the list, whatever came of it. One
-    /// with damage keeps the blocks that could not be freed, for `e2fsck` to
-    /// find: as on Linux, a mount does not fail for a file that nobody has.
-    fn pass_damage(&mut self, freed: Result<(), Error>) -> Result<(), Error> {
+    /// Goes on after orphan `ino`, which is off the list, whatever came of it.
+    /// One with damage keeps the blocks that could not be freed, for `e2fsck`
+    /// to find: as on Linux, a mount does not fail for a file that nobody has.
+    fn pass_damage(&mut self, ino: u32, freed: Result<(), Error>) -> Result<(), Error> {
         match freed {
-            Err(Error::Corrupt(_) | Error::Checksum(_)) => self.mark_errors(),
+            Err(err @ (Error::Corrupt(_) | Error::Checksum(_))) => self.tell_fault(err, ino),
             freed => freed,
         }
     }
@@ -1593,13 +1581,13 @@ impl<S: BlockDevice> Filesystem<S> {
                 match self.possible_orphan(orphan)? {
                     Some(inode) if inode.links == 0 => {
                         let freed = self.release(orphan, now);
-                        self.pass_damage(freed)?;
+                        self.pass_damage(orphan, freed)?;
                     }
                     Some(_) if orphan != ino => {
                         let cut = self.cut_to_size(orphan);
-                        self.pass_damage(cut)?;
+                        self.pass_damage(orphan, cut)?;
                     }
-                    _ => self.mark_errors()?,
+                    _ => self.tell_fault(Error::Corrupt("orphan file"), orphan)?,
                 }
                 let has_csum = self.sb.csum_seed.is_some();
                 let block = self.block_mut(physical)?;

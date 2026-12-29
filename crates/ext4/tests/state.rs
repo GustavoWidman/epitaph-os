@@ -4,9 +4,11 @@
 mod common;
 mod rw;
 
+use std::process::Command;
+
 use common::{le32, patch_superblock};
-use ext4::{Filesystem, NodeKind};
-use rw::{at, debugfs, fsck, mkfs, Mem, Rig};
+use ext4::{Error, Fault, Faults, Filesystem, NodeKind};
+use rw::{at, debugfs, fsck, mkfs, Mem, Rig, TempFile};
 
 const MIB: u64 = 1 << 20;
 /// Where `s_state` is on the disk, its bit for a filesystem that was unmounted
@@ -93,4 +95,119 @@ fn an_error_in_the_journal_is_for_e2fsck() {
     let image = rig.dev.bytes();
     assert_eq!(image[STATE_AT] & ERROR_FS, 0);
     assert!(fsck(&image).0);
+}
+
+/// Where the superblock counts the faults that were found.
+const COUNT_AT: usize = 0x194;
+
+/// Runs `tool` on a copy of `image`, and returns it with what the tool said.
+fn run(tool: &str, args: &[&str], image: &[u8]) -> (Vec<u8>, String) {
+    let file = TempFile::new(tool);
+    std::fs::write(&file.0, image).expect("write the image");
+    let out = Command::new(tool).args(args).arg(&file.0).output();
+    let out = out.expect("the tool runs (it ships in the dev shell)");
+    let image = std::fs::read(&file.0).expect("read the image");
+    (image, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What `dumpe2fs` says of the superblock's `field`.
+fn told(image: &[u8], field: &str) -> Option<String> {
+    let (_, about) = run("dumpe2fs", &["-h"], image);
+    let mut lines = about.lines().filter_map(|line| line.split_once(':'));
+    let line = lines.find(|(name, _)| *name == field);
+    line.map(|(_, what)| what.trim().to_string())
+}
+
+fn faults(found: &[Fault]) -> Faults {
+    let mut faults = Faults::new();
+    found.iter().for_each(|&fault| faults.add(fault));
+    faults
+}
+
+fn fault(err: Error, ino: u32, sec: i64) -> Fault {
+    let time = at(sec);
+    Fault { err, ino, time }
+}
+
+/// Damage that was found goes with a commit that has nothing else, and
+/// `e2fsck` looks at a filesystem that it would pass over.
+#[test]
+fn the_superblock_tells_of_damage_that_was_found() {
+    let mut rig = Rig::mount(rw::ext4_image(16 * MIB, &[]));
+    rig.commit();
+    let before = rig.dev.events.borrow().len();
+    rig.fs.tell_faults(&Faults::new()).unwrap();
+    rig.commit();
+    assert_eq!(rig.dev.events.borrow().len(), before);
+
+    let extents = fault(Error::Corrupt("extent header"), 12, 1_700_000_300);
+    let inode = fault(Error::Checksum("inode"), 13, (1 << 32) + 5);
+    rig.fs.tell_faults(&faults(&[extents, inode])).unwrap();
+    rig.commit();
+    rig.fs.unmount().unwrap();
+    let image = rig.dev.bytes();
+    let field = |name: &str| told(&image, name);
+    assert_eq!(
+        field("Filesystem state").as_deref(),
+        Some("clean with errors")
+    );
+    assert_eq!(field("FS Error count").as_deref(), Some("2"));
+    assert_eq!(
+        field("First error function").as_deref(),
+        Some("extent header")
+    );
+    assert_eq!(field("First error inode #").as_deref(), Some("12"));
+    assert_eq!(field("First error err").as_deref(), Some("EFSCORRUPTED"));
+    assert_eq!(le32(&image, 1024 + 0x198), 1_700_000_300);
+    assert_eq!(field("Last error function").as_deref(), Some("inode"));
+    assert_eq!(field("Last error inode #").as_deref(), Some("13"));
+    assert_eq!(field("Last error err").as_deref(), Some("EFSBADCRC"));
+    assert_eq!((le32(&image, 1024 + 0x1CC), image[1024 + 0x279]), (5, 1));
+
+    // The first stays, for as long as `e2fsck` has not looked.
+    let mut rig = Rig::mount(image);
+    let read = fault(Error::Io, 14, 1_700_000_400);
+    rig.fs.tell_faults(&faults(&[read])).unwrap();
+    rig.fs.unmount().unwrap();
+    let image = rig.dev.bytes();
+    let field = |name: &str| told(&image, name);
+    assert_eq!(field("FS Error count").as_deref(), Some("3"));
+    assert_eq!(field("First error inode #").as_deref(), Some("12"));
+    assert_eq!(field("Last error inode #").as_deref(), Some("14"));
+    assert_eq!(field("Last error function").as_deref(), Some("read"));
+    assert_eq!(field("Last error err").as_deref(), Some("EIO"));
+
+    let (image, text) = run("e2fsck", &["-p"], &image);
+    assert!(text.contains("check forced"), "{text}");
+    assert_eq!(told(&image, "Filesystem state").as_deref(), Some("clean"));
+    assert_eq!(told(&image, "FS Error count"), None);
+    let (_, text) = run("e2fsck", &["-p"], &image);
+    assert!(text.contains("clean"), "{text}");
+    assert!(!text.contains("check forced"), "{text}");
+}
+
+/// Whenever the power goes after the commit, the superblock has what it told.
+#[test]
+fn a_power_cut_leaves_what_the_superblock_tells() {
+    let base = rw::ext4_image(16 * MIB, &[]);
+    let mut rig = Rig::mount(base.clone());
+    let found = fault(Error::Checksum("inode"), 12, 1_700_000_300);
+    rig.fs.tell_faults(&faults(&[found])).unwrap();
+    rig.commit();
+    let durable = rig.dev.events.borrow().len();
+    rig.create(2, b"next", NodeKind::Regular).unwrap();
+    rig.commit();
+    rig.fs.unmount().unwrap();
+    let events = rig.dev.events.borrow().clone();
+    let mut rng = rw::churn::Rng(5);
+    for upto in durable..=events.len() {
+        let crashed = rw::crashed(&base, &events, upto, &mut || rng.below(2) == 0);
+        let dev = Mem::new(crashed);
+        let mut fs = Filesystem::mount(dev.clone(), at(1_800_000_000)).unwrap();
+        fs.unmount().unwrap();
+        let image = dev.bytes();
+        assert_eq!(image[STATE_AT] & ERROR_FS, ERROR_FS, "cut at {upto}");
+        assert_eq!(le32(&image, 1024 + COUNT_AT), 1, "cut at {upto}");
+        assert_eq!(le32(&image, 1024 + 0x19C), 12, "cut at {upto}");
+    }
 }

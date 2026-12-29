@@ -402,7 +402,7 @@ impl<S: BlockSource> Filesystem<S> {
     fn note_damage(&mut self, group: u32, checked: Result<(), Error>) -> Result<bool, Error> {
         match checked {
             Err(err @ (Error::Checksum(_) | Error::Corrupt(_))) => {
-                self.mark_errors()?;
+                self.tell_fault(err, 0)?;
                 self.state()?.damaged.news.get_or_insert((group, err));
                 Ok(true)
             }
