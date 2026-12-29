@@ -34,7 +34,7 @@ use handover::{
 use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
-    block::Shutdown,
+    block::{mapper, Shutdown},
     console, device, fatal, fs,
     fs::rest::{self, Rest},
     inet, kprintln, log,
@@ -248,6 +248,10 @@ pub fn start() -> Errno {
     }
     if !device::poll(WIPE_LIMIT, || has_wiped.load(Ordering::Acquire)) {
         reset_instead("the keys are not wiped in time");
+    }
+    // Not before the devices stop, as a disk may still be written to by then.
+    if let Err(why) = mapper::forget() {
+        reset_instead(why);
     }
     console::port::finish();
     mask_lines();

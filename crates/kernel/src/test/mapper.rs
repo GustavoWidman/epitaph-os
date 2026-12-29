@@ -53,6 +53,8 @@ pub const TESTS: &[Test] = &[
     ("suspended_disks_wait", suspended_disks_wait),
     ("closed_disks_forget_pages", closed_disks_forget_pages),
     ("a_wiped_key_is_gone", a_wiped_key_is_gone),
+    ("a_key_goes_from_a_busy_disk", a_key_goes_from_a_busy_disk),
+    ("writes_end_with_their_key", writes_end_with_their_key),
     ("circles_and_bad_tables", circles_and_bad_tables),
     ("stacks_up_to_the_most", stacks_up_to_the_most),
     ("disks_named_twice", disks_named_twice),
@@ -992,6 +994,100 @@ fn a_wiped_key_is_gone() -> TestResult {
     let resumed = upper.disk.test_resume();
     resumed.map_err(|_| "the disk was not resumed")?;
     check(read(&upper.device, 0, PAGE_SIZE)? == data, "a read differs")
+}
+
+/// The key of a disk may go while requests are under way. Those that need it
+/// after that end with an error, and one that waits for a resume does at once.
+fn a_key_goes_from_a_busy_disk() -> TestResult {
+    let below = below(64, CACHED);
+    let upper = crypt(&below, 64, "")?;
+    let data = pattern(11, PAGE_SIZE);
+    write(&upper.device, 0, &data, PAGE_SIZE)?;
+    let (out, back) = (paged(&data)?, paged(&vec![0; PAGE_SIZE])?);
+    let send = |op, sector, pages| batch(&upper.device, op, sector, pages, PAGE_SIZE, PAGE_SIZE);
+    below.ram.holds.store(true, Ordering::Relaxed);
+    let written = send(Op::Write, 8, &out)?.submit();
+    let read = send(Op::Read, 0, &back)?.submit();
+    let forgotten = upper.disk.test_forget();
+    below.ram.holds.store(false, Ordering::Relaxed);
+    below.ram.release();
+    forgotten?;
+    let results = [written.wait(), read.wait()].map(|ended| ended.is_ok());
+    check(
+        results == [true, false],
+        "what the disk had did not go well, or a read did without a key",
+    )?;
+    check(unpaged(&back, PAGE_SIZE) != data, "a read shows the data")?;
+    check(!upper.disk.test_line().contains(&KEY[..16]), "a key stays")?;
+    let sealed = sealed(&data, 8, 1, SECTOR);
+    check(
+        below.ram.bytes.lock()[PAGE_SIZE..][..PAGE_SIZE] == sealed[..],
+        "a write under way is not encrypted",
+    )?;
+
+    let upper = crypt(&below, 64, "")?;
+    upper.disk.test_suspend();
+    below.ram.take_served();
+    let waits = batch(&upper.device, Op::Write, 0, &out, PAGE_SIZE, PAGE_SIZE)?.submit();
+    upper.disk.test_forget()?;
+    check(waits.wait().is_err(), "a write went well without a key")?;
+    check(below.ram.take_served().is_empty(), "a write went through")
+}
+
+/// Wherever a write is when the key goes, each sector below is what that key
+/// makes of it, or was not written.
+fn writes_end_with_their_key() -> TestResult {
+    const LEN: usize = 1 << 20;
+    const ROUNDS: u32 = 24;
+    const UNWRITTEN: [u8; SECTOR] = [0x5a; SECTOR];
+    let data = pattern(12, LEN);
+    let (out, sealed) = (paged(&data)?, sealed(&data, 0, 1, SECTOR));
+    for round in 0..ROUNDS {
+        let below = below(LEN / SECTOR, CACHED);
+        let upper = crypt(&below, LEN / SECTOR, "")?;
+        let write = || {
+            let batch = batch(&upper.device, Op::Write, 0, &out, LEN, PAGE_SIZE)?;
+            Ok::<_, &str>(batch.submit().wait().is_ok())
+        };
+        let from = time::now();
+        check(write()?, "a write failed")?;
+        let takes = time::now().saturating_duration_since(from);
+        below.ram.bytes.lock().fill(UNWRITTEN[0]);
+
+        let step = Arc::new(AtomicU32::new(0));
+        let reach = |step: &AtomicU32, number| {
+            while step.load(Ordering::Acquire) < number {
+                sched::yield_now();
+            }
+        };
+        let (join, disk, its) = (Join::new(), upper.disk.clone(), step.clone());
+        join.spawn(move || {
+            its.store(1, Ordering::Release);
+            reach(&its, 2);
+            let from = time::now();
+            while time::now().saturating_duration_since(from) < takes * round / ROUNDS {
+                core::hint::spin_loop();
+            }
+            let forgotten = disk.test_forget();
+            its.store(3, Ordering::Release);
+            forgotten
+        })?;
+        reach(&step, 1);
+        step.store(2, Ordering::Release);
+        while step.load(Ordering::Acquire) < 3 {
+            write()?;
+            sched::yield_now();
+        }
+        join.wait(1)?;
+        check(!write()?, "a write went well without a key")?;
+        let bytes = below.ram.bytes.lock();
+        let mut sectors = bytes.chunks(SECTOR).zip(sealed.chunks(SECTOR));
+        check(
+            sectors.all(|(there, sealed)| there == sealed || there == UNWRITTEN),
+            "something else than what the key makes is on the disk",
+        )?;
+    }
+    Ok(())
 }
 
 /// Tables that cannot work are refused, and leave their devices free.
