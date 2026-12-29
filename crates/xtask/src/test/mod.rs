@@ -8,6 +8,7 @@ mod boot;
 mod build;
 mod cairn;
 mod catalog;
+mod console;
 mod crash;
 mod disks;
 mod expect;

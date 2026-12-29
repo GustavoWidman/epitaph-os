@@ -25,6 +25,7 @@ use super::catalog::{
     SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST,
     VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
+use super::console::Console;
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
 use super::flood;
@@ -41,8 +42,8 @@ use super::usb;
 use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
-    spawn_stderr_reader, spawn_stdout_reader, wait_for_serial_contains, DiskDevice, Drive, Limit,
-    QemuOutput, DEFAULT_MEMORY, HEADLESS, HOST_CONSOLE, RNG_ARGS,
+    spawn_stderr_reader, spawn_stdout_reader, DiskDevice, Drive, Limit, QemuOutput, DEFAULT_MEMORY,
+    HEADLESS, HOST_CONSOLE, RNG_ARGS,
 };
 use crate::disk::{
     self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
@@ -60,7 +61,6 @@ use crate::utils::{copy_file, path_as_str, workspace_root};
 /// How long a machine may take to finish printing after a fatal line, and to
 /// list its tasks.
 const GRACE: Duration = Duration::from_secs(3);
-const POLL: Duration = Duration::from_millis(20);
 /// How much later than the machine printed it xtask may see a line, for lack of
 /// a CPU. Between two lines it then sees less time than passed.
 const SEEN_LATE: Duration = Duration::from_millis(250);
@@ -382,24 +382,15 @@ fn run_disks_again(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), Strin
     let mut boot = boot.clone();
     boot.variant.options = Some("init=/libexec/disks_again panic=1".to_string());
     let mut machine = Session::start(&boot, work_dir)?;
-    let deadline = Instant::now() + scaled(boot.time_limit());
-    let (mut console, mut stderr) = (Vec::new(), String::new());
+    let mut console = Console::default();
     let result = steps.iter().try_for_each(|(asked, commands)| {
-        wait_for_serial_contains(
-            &mut machine.child,
-            &machine.rx,
-            deadline,
-            &mut console,
-            &mut stderr,
-            asked.as_bytes(),
-        )?;
+        machine.wait_for(&boot, asked, &mut console)?;
         let mut commands = commands.iter();
         commands.try_for_each(|command| machine.monitor.connect()?.run(command))
     });
     let _ = machine.child.kill();
     let _ = machine.child.wait();
-    let text = String::from_utf8_lossy(&console);
-    fs::write(log, format!("{text}{stderr}"))
+    fs::write(log, console.log())
         .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
     result?;
     let filesystems = [
@@ -430,11 +421,11 @@ fn run_secrets(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     boot.variant.options = Some("init=/libexec/secrets panic=1".to_string());
     boot.variant.memory = Some(MEMORY);
     let mut machine = Session::start(&boot, work_dir)?;
-    let (mut console, mut stderr) = (Vec::new(), String::new());
+    let mut console = Console::default();
     let (mut seen, mut wrong) = (0, Vec::new());
     let result = LOOKS.iter().try_for_each(|(says, has)| {
-        machine.wait_for(&boot, says, &mut console, &mut stderr)?;
-        let known = secrets::told(&String::from_utf8_lossy(&console));
+        machine.wait_for(&boot, says, &mut console)?;
+        let known = secrets::told(console.text());
         let mut search = Search::new(&known);
         memory::look(
             &machine.monitor,
@@ -456,8 +447,7 @@ fn run_secrets(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     });
     let _ = machine.child.kill();
     let _ = machine.child.wait();
-    let text = String::from_utf8_lossy(&console);
-    fs::write(log, format!("{text}{stderr}\n{}\n", wrong.join("\n")))
+    fs::write(log, format!("{}\n{}\n", console.log(), wrong.join("\n")))
         .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
     result?;
     match wrong.is_empty() {
@@ -665,15 +655,14 @@ fn run_to(
     let mut boot = boot.clone();
     boot.variant.options = Some(options.to_string());
     let mut machine = Session::start(&boot, work_dir)?;
-    let (mut console, mut stderr) = (Vec::new(), String::new());
-    let result = machine.wait_for(&boot, last, &mut console, &mut stderr);
+    let mut console = Console::default();
+    let result = machine.wait_for(&boot, last, &mut console);
     let result = result.and_then(|()| then(&mut machine.child));
     let _ = machine.child.kill();
     let _ = machine.child.wait();
-    let text = String::from_utf8_lossy(&console).into_owned();
-    fs::write(log, format!("{text}{stderr}"))
+    fs::write(log, console.log())
         .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
-    result.map(|_| text)
+    result.map(|()| console.text().to_string())
 }
 
 /// The build of the kernel that said last on `console` where its first function
@@ -1306,73 +1295,47 @@ impl Session {
     }
 
     /// What the machine is doing, if it runs Epitaph. What it prints
-    /// meanwhile is added to `console` and `stderr`.
-    fn describe(
-        &mut self,
-        kernel: &Path,
-        console: &mut Vec<u8>,
-        stderr: &mut String,
-    ) -> Option<Description> {
-        let start = console.len();
+    /// meanwhile is added to `console`.
+    fn describe(&mut self, kernel: &Path, console: &mut Console) -> Option<Description> {
+        let start = console.text().len();
         let snapshot = hang::snapshot(self.gdb.as_ref()?, kernel);
         if snapshot.is_ok() {
             let _ = self.stdin.write_all(hang::TASKS_KEY);
             let deadline = Instant::now() + scaled(GRACE);
-            while Instant::now() < deadline
-                && !hang::has_tasks(&String::from_utf8_lossy(&console[start..]))
-            {
-                match self.rx.recv_timeout(POLL) {
-                    Ok(QemuOutput::Stdout(chunk)) => console.extend_from_slice(&chunk),
-                    Ok(QemuOutput::Stderr(text)) => stderr.push_str(&text),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            while Instant::now() < deadline && !hang::has_tasks(&console.text()[start..]) {
+                if !console.poll(&self.rx) {
+                    break;
                 }
             }
         }
-        let printed = String::from_utf8_lossy(&console[start..]);
-        Some(hang::describe(snapshot, &printed, kernel))
+        Some(hang::describe(snapshot, &console.text()[start..], kernel))
     }
 
     /// Waits until the machine has printed `text`. If it takes longer than the
     /// boot may, `console` gets what the machine is doing instead.
-    fn wait_for(
-        &mut self,
-        boot: &Boot,
-        text: &str,
-        console: &mut Vec<u8>,
-        stderr: &mut String,
-    ) -> Result<(), String> {
+    fn wait_for(&mut self, boot: &Boot, text: &str, console: &mut Console) -> Result<(), String> {
         let limit = scaled(boot.time_limit());
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
-            let first = self.rx.recv_timeout(POLL);
-            let is_over = matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
-            for output in first.into_iter().chain(self.rx.try_iter()) {
-                match output {
-                    QemuOutput::Stdout(chunk) => console.extend_from_slice(&chunk),
-                    QemuOutput::Stderr(text) => stderr.push_str(&text),
-                }
-            }
-            let printed = String::from_utf8_lossy(console);
-            if printed.contains(text) {
+            let is_open = console.poll(&self.rx);
+            if console.has(text) {
                 return Ok(());
             }
-            if is_over {
-                let tail = tail(&printed);
+            if !is_open {
+                let tail = tail(console.text());
                 return Err(format!(
                     "QEMU ended before the console said {text:?}\n{tail}"
                 ));
             }
         }
-        let printed = String::from_utf8_lossy(console).into_owned();
-        let kernel = running_kernel(boot, &printed);
+        let kernel = running_kernel(boot, console.text());
         let mut why = format!(
             "the console did not say {text:?} within {} s\n{}",
             limit.as_secs(),
-            tail(&printed)
+            tail(console.text())
         );
-        if let Some(Description { summary, report }) = self.describe(&kernel, console, stderr) {
-            console.extend_from_slice(format!("\nThe machine hung:\n{report}").as_bytes());
+        if let Some(Description { summary, report }) = self.describe(&kernel, console) {
+            console.hear(format!("\nThe machine hung:\n{report}").as_bytes());
             why.push_str(&format!("\n{}", summary.trim_end()));
         }
         Err(why)
@@ -1398,8 +1361,7 @@ impl Session {
         let mut suite = image.suite().filter(|_| !is_cut_short).map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
         let mut hooks = Hooks::new(std::mem::take(&mut self.hooks));
-        let mut console = Vec::new();
-        let mut stderr = String::new();
+        let mut console = Console::default();
         let mut parsed = 0;
         let mut last_output = start;
         let mut fatal: Option<(String, Instant)> = None;
@@ -1411,24 +1373,15 @@ impl Session {
             if super::soak::interrupted() {
                 break Err(Stop::Interrupted);
             }
-            // QEMU writes the console a byte at a time, and what follows
-            // looks at all of it: take everything that has arrived first,
-            // or a chatty boot outruns this loop.
-            let first = self.rx.recv_timeout(POLL);
-            drained |= matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
-            for output in first.into_iter().chain(self.rx.try_iter()) {
-                match output {
-                    QemuOutput::Stdout(chunk) => {
-                        console.extend_from_slice(&chunk);
-                        last_output = Instant::now();
-                    }
-                    QemuOutput::Stderr(text) => stderr.push_str(&text),
-                }
-            }
+            let heard = console.heard();
+            drained |= !console.poll(&self.rx);
             let now = Instant::now();
-            let text = String::from_utf8_lossy(&console).replace('\r', "");
+            if console.heard() != heard {
+                last_output = now;
+            }
+            let text = console.text();
             let complete = text.rfind('\n').map_or(0, |end| end + 1);
-            for line in text[parsed.min(complete)..complete].lines() {
+            for line in text[parsed..complete].lines() {
                 if let Some(suite) = suite.as_mut() {
                     match protocol::parse(line) {
                         Some(Ok(record)) => suite.apply(record),
@@ -1497,11 +1450,11 @@ impl Session {
                 }
             }
             parsed = complete;
-            if driver.poll(&text, &mut self.stdin, now) {
+            if driver.poll(text, &mut self.stdin, now) {
                 if let Some(Description { report, .. }) =
-                    self.describe(kernels.last(&text), &mut console, &mut stderr)
+                    self.describe(kernels.last(text), &mut console)
                 {
-                    console.extend_from_slice(format!("\n{report}").as_bytes());
+                    console.hear(format!("\n{report}").as_bytes());
                 }
                 last_output = Instant::now();
                 driver.advance(last_output);
@@ -1518,7 +1471,7 @@ impl Session {
                 if !drained && now.duration_since(start) <= limit {
                     continue;
                 }
-                driver.ended(&text, now);
+                driver.ended(text, now);
                 if image == Image::NixosLogin && !status.success() {
                     break Err(Stop::Failed(format!("QEMU exited with {status}")));
                 }
@@ -1583,29 +1536,22 @@ impl Session {
 
         let mut hung = None;
         if let Err(Stop::Hung(_)) = &stopped {
-            let tail = tail(&String::from_utf8_lossy(&console));
-            let kernel = kernels
-                .last(&String::from_utf8_lossy(&console))
-                .to_path_buf();
+            let tail = tail(console.text());
+            let kernel = kernels.last(console.text());
             hung = self
-                .describe(&kernel, &mut console, &mut stderr)
+                .describe(kernel, &mut console)
                 .map(|description| (tail, description));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        while let Ok(output) = self.rx.recv_timeout(POLL) {
-            match output {
-                QemuOutput::Stdout(chunk) => console.extend_from_slice(&chunk),
-                QemuOutput::Stderr(text) => stderr.push_str(&text),
-            }
-        }
-        let mut output = String::from_utf8_lossy(&console).into_owned();
+        while console.poll(&self.rx) {}
+        let mut output = console.raw().into_owned();
         output.push_str(&looks);
         let hooked = hooks.finish();
         for (_, note) in hooked.iter().filter(|(_, note)| !note.is_empty()) {
             output.push_str(&format!("{note}\n"));
         }
-        output.push_str(&stderr);
+        output.push_str(console.stderr());
         let (mut tail, heading, description) = match hung {
             Some((tail, description)) => (tail, "The machine hung:", Some(description)),
             None => {

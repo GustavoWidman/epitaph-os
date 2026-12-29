@@ -20,10 +20,13 @@ pub(crate) fn wait_for_serial_contains(
     stderr_text: &mut String,
     needle: &[u8],
 ) -> Result<(), String> {
-    while !stdout_bytes
+    let mut from = 0;
+    while !stdout_bytes[from..]
         .windows(needle.len())
         .any(|window| window == needle)
     {
+        // All but the last byte of it may be there already.
+        from = (stdout_bytes.len() + 1).saturating_sub(needle.len());
         wait_for_output(child, rx, deadline, stdout_bytes, stderr_text)?;
     }
     Ok(())
