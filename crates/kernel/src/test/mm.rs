@@ -5,7 +5,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{alloc::Layout, hint::black_box, ptr::NonNull};
+use core::{alloc::Layout, arch::asm, hint::black_box, ptr::NonNull, slice};
 
 use abi::Errno;
 use vfs::Page;
@@ -21,6 +21,7 @@ use crate::mm::{
 
 pub(super) const TESTS: &[Test] = &[
     ("memory_routines", memory_routines),
+    ("copied_keys", copied_keys),
     ("heap_churn", heap_churn),
     ("heap_objects", heap_objects),
     ("frame_blocks", frame_blocks),
@@ -96,6 +97,106 @@ fn memory_routines() -> TestResult {
                     memory[to + at] = old;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Copies so many bytes to the first address from the second.
+type Copy = unsafe extern "C" fn(*mut u8, *const u8, usize);
+
+unsafe extern "C" fn copy_block(to: *mut u8, from: *const u8, len: usize) {
+    // SAFETY: the caller has the memory at both.
+    let (to, from) = unsafe {
+        (
+            slice::from_raw_parts_mut(to, len),
+            slice::from_raw_parts(from, len),
+        )
+    };
+    to.copy_from_slice(from);
+}
+
+unsafe extern "C" fn copy_long_key(to: *mut u8, from: *const u8, len: usize) {
+    // SAFETY: the caller has the memory at both.
+    let (to, from) = unsafe {
+        (
+            slice::from_raw_parts_mut(to, len),
+            slice::from_raw_parts(from, len),
+        )
+    };
+    random::copy_long_key(to, from);
+}
+
+/// What is in the registers that `copy` may change once it has copied `from`.
+fn registers_after(copy: Copy, to: &mut [u8], from: &[u8]) -> [u64; 18] {
+    assert_eq!(to.len(), from.len());
+    let mut registers = [0; 18];
+    // SAFETY: there is memory at both, and room for every register.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!(
+            "blr {copy}",
+            "stp x0, x1, [x20]",
+            "stp x2, x3, [x20, #16]",
+            "stp x4, x5, [x20, #32]",
+            "stp x6, x7, [x20, #48]",
+            "stp x8, x9, [x20, #64]",
+            "stp x10, x11, [x20, #80]",
+            "stp x12, x13, [x20, #96]",
+            "stp x14, x15, [x20, #112]",
+            "stp x16, x17, [x20, #128]",
+            copy = in(reg) copy,
+            in("x20") registers.as_mut_ptr(),
+            inout("x0") to.as_mut_ptr() => _,
+            inout("x1") from.as_ptr() => _,
+            inout("x2") from.len() => _,
+            clobber_abi("C"),
+        );
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        asm!(
+            "call {copy}",
+            "mov [r12], rax",
+            "mov [r12 + 8], rcx",
+            "mov [r12 + 16], rdx",
+            "mov [r12 + 24], rsi",
+            "mov [r12 + 32], rdi",
+            "mov [r12 + 40], r8",
+            "mov [r12 + 48], r9",
+            "mov [r12 + 56], r10",
+            "mov [r12 + 64], r11",
+            copy = in(reg) copy,
+            in("r12") registers.as_mut_ptr(),
+            inout("rdi") to.as_mut_ptr() => _,
+            inout("rsi") from.as_ptr() => _,
+            inout("rdx") from.len() => _,
+            clobber_abi("C"),
+        );
+    }
+    registers
+}
+
+/// A copy of a block leaves some of it in registers. That of a key leaves
+/// nothing there, however long it is.
+fn copied_keys() -> TestResult {
+    // No byte is a zero, as every address and every number has some, or a 255.
+    let key: Vec<u8> = (0..4200).map(|at| (at * 7 % 251) as u8 + 1).collect();
+    let mut room = vec![0; key.len()];
+    for len in (8..=300).chain([511, 512, 1000, 4096]) {
+        for start in [0, 3, 8] {
+            let from = &key[start..start + len];
+            let to = &mut room[5 * start % 16..][..len];
+            let mut is_left_by = |copy| {
+                let registers = registers_after(copy, to, from);
+                registers
+                    .iter()
+                    .any(|word| from.windows(8).any(|bytes| *bytes == word.to_ne_bytes()))
+            };
+            check(is_left_by(copy_block), "a copied block is in no register")?;
+            check(!is_left_by(copy_long_key), "a register has a part of a key")?;
+            check(*to == *from, "a key is copied to something else")?;
         }
     }
     Ok(())

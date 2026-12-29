@@ -7,7 +7,10 @@ use std::slice;
 use std::sync::atomic::Ordering;
 
 use abi::Errno;
-use cred::Cred;
+use cred::{Cred, UserNs};
+use handover::parts::INITIAL;
+use handover::Why;
+use keys::record::Leaving;
 use keys::{Held, Keys};
 use random::Secret;
 
@@ -118,4 +121,46 @@ fn no_payload_stays_in_memory() {
         Err(Errno::EDQUOT)
     );
     after("what comes after it");
+}
+
+/// Neither has a kernel one that left its keys, nor the next one, even if that
+/// takes only some of them.
+#[test]
+fn no_payload_stays_behind_a_record() {
+    let old = Keys::new();
+    let (cred, mut held) = (Cred::user(1000, 1000), Held::default());
+    let mut desk = old.enter(&cred, &mut held, 1000, serial);
+    desk.add(b"user", Some(b"name"), payload(9), SESSION)
+        .unwrap();
+    drop(desk);
+    let number_of = &mut |_: &UserNs| Ok(INITIAL);
+    let mut leaving = Leaving::of(1).unwrap();
+    leaving.add(1, &held);
+    let (keys, keyrings) = old.leave(leaving, number_of).unwrap();
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|key| key.recorded(number_of).unwrap())
+        .collect();
+    let after = |what: &str| assert_eq!(LEFT.get(), 0, "{what}");
+    after("a key that is recorded");
+    for last in 0..keys.len() {
+        let found = Cell::new(0);
+        let namespace = |_| match found.replace(found.get() + 1) {
+            count if count == last => Err(Why::NoMemory),
+            _ => Ok(UserNs::INITIAL),
+        };
+        assert!(Keys::new().arrive(&keys, &keyrings, namespace).is_err());
+        after("a key without its namespace");
+    }
+    let new = Keys::new();
+    let mut arrived = new
+        .arrive(&keys, &keyrings, |_| Ok(UserNs::INITIAL))
+        .unwrap();
+    let mut held = arrived.take(1);
+    let mut desk = new.enter(&cred, &mut held, 1000, serial);
+    let read = desk.payload(b"user", b"name").unwrap();
+    assert_eq!(read.len(), 9 * PIECE.len());
+    assert!(read.chunks(PIECE.len()).all(|piece| piece == PIECE));
+    drop((desk, read, keys));
+    after("a key that arrived");
 }

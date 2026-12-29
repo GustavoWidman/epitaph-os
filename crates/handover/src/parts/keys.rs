@@ -78,15 +78,20 @@ fields! {
 pub struct Payload(pub Vec<u8>);
 
 impl Payload {
+    /// A copy of `bytes` with room for `capacity` of them.
+    fn of(bytes: &[u8], capacity: usize) -> Result<Self, Why> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(capacity)
+            .map_err(|_| Why::NoMemory)?;
+        copy.resize(bytes.len(), 0);
+        random::copy_long_key(&mut copy, bytes);
+        Ok(Self(copy))
+    }
+
     /// Moves the bytes to memory for `capacity` of them, and wipes them where
     /// they were.
     pub(crate) fn grow(&mut self, capacity: usize) -> Result<(), Why> {
-        let mut grown = Vec::new();
-        grown
-            .try_reserve_exact(capacity)
-            .map_err(|_| Why::NoMemory)?;
-        grown.extend_from_slice(&self.0);
-        *self = Self(grown);
+        *self = Self::of(&self.0, capacity)?;
         Ok(())
     }
 }
@@ -112,7 +117,8 @@ impl Field for Payload {
     }
 
     fn get(input: &mut Input<'_>) -> Result<Self, Why> {
-        Bytes::get(input).map(|bytes| Self(bytes.0))
+        let count = input.count(1)?;
+        Self::of(input.take(count)?, count)
     }
 }
 
