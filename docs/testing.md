@@ -1644,7 +1644,7 @@ nix develop -c cargo xtask lint --quick
 | --- | --- |
 | `lint` | `cargo xtask lint`, with `--quick` unless the run is a [whole one](#which-checks-a-change-needs), and whether the lockfiles match the manifests |
 | `unit tests (crates)`, `unit tests (services)` | `cargo xtask host --part crates` and `--part services` |
-| `x86_64 (1/3)` and so on | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM, with the tests on Linux in a whole run or for a test that changed. The `short` tests of [xfstests](#xfstests) and the [mail servers](#a-test-with-mail-servers) are among them. |
+| `x86_64 (1/3)` and so on | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM, with the tests on Linux in a whole run or for a test that changed. The [mail servers](#a-test-with-mail-servers) are among them, and in a whole run the `short` tests of [xfstests](#xfstests). |
 | `aarch64 (1/7)` and so on | Epitaph on emulated `aarch64` |
 | `ktest on x86_64`, `ktest on aarch64` | The boots of the kernel with its own tests in it |
 | `Translated shell commands on x86_64` | The host tests of the translator, `cargo test --example vectors` in `userspace/translator`, and `apps::commands` with foreign bash and coreutils |
@@ -1674,7 +1674,8 @@ Suites that take long are divided between the pull request and the whole run, wh
 | `crash` | One of each kind on x86_64 and one on aarch64. On x86_64 all of Epitaph with itself for ext4, Cairn, overlays, the block layer and its caches | The others, among them the pairs with Linux | One of a kind finds what is plainly broken. Each further seed is one more draw of the moment at which the power goes |
 | `kexec` | On x86_64. On aarch64 a few, for the code of aarch64 alone and for what one kernel leaves to the next | The rest on aarch64 | They find faults that no other test sees, and few of those depend on the machine |
 | `services`, `nixos`, `store`, `swap`, `pressure`, `firmware` | On x86_64. On aarch64 `services` for the code of aarch64 alone, and `firmware` for that of the firmware | The rest on aarch64 | They are short on the CPUs of the runner and long on emulated ones |
-| `xfstests`, `mail-epitaph` | On x86_64 for ext4, the block layer, its caches and the VFS, and `mail-epitaph` for the service manager as well | On x86_64 | Little else reaches what they test |
+| `mail-epitaph` | On x86_64 for ext4, the block layer, its caches, the VFS and the service manager | On x86_64 | Little else reaches what it tests |
+| `xfstests` | On x86_64 if its script changes | On x86_64 | It takes four minutes in one piece, twice as long as a job of a pull request, and `disk`, `crash` and `user` test the same code |
 | `nixos-login` | On x86_64 for its scripts, its module and what `cargo xtask run --nixos` makes a machine of | On x86_64 | Nothing else boots such a machine, and few changes reach it |
 | `nixos-installed-*` | On x86_64 for the loader and the installed machine | On x86_64 | They are the longest boots, and too long for an emulated machine |
 | `server-epitaph` | On x86_64 for the system and the scripts that it shares with `server`, on aarch64 a test of its own that changes | On aarch64 | It tests the system as a whole and no part of it alone |

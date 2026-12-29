@@ -253,7 +253,8 @@ paths = [
 ]
 x86_64 = ["crash::epitaph-epitaph"]
 
-# The largest suites for files, and what stores mail.
+# What stores mail reads and writes files as few tests do. The other large suite
+# for files, `xfstests`, is one test of four minutes, so only a whole run has it.
 [area.files]
 paths = [
     "crates/ext4/",
@@ -263,7 +264,7 @@ paths = [
     "crates/kernel/src/fs/written.rs",
     "crates/vfs/",
 ]
-x86_64 = ["xfstests", "mail-epitaph"]
+x86_64 = ["mail-epitaph"]
 
 [area.cairn]
 paths = [
