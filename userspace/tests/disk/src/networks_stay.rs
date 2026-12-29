@@ -383,9 +383,9 @@ fn with_cards() -> Machine {
 
 /// With an interface there that has no place in the record they cannot go on.
 fn refuse(machine: &Machine) {
-    expect(machine.add("wireguard", "wg0", &[], &[]), 0, "WireGuard");
-    expect(next::reboot(), Err(EBUSY), "leaving with WireGuard");
-    expect(machine.remove("wg0"), 0, "WireGuard goes");
+    expect(machine.add("ipip", "ipip0", &[], &[]), 0, "a tunnel");
+    expect(next::reboot(), Err(EBUSY), "leaving with a tunnel");
+    expect(machine.remove("ipip0"), 0, "the tunnel goes");
 }
 
 /// Has `machine` know `other` by `number`.

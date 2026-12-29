@@ -86,6 +86,12 @@ impl<I, O> Line<I, O> {
         }));
     }
 
+    /// How many packets are in it, and one more while somebody goes on with
+    /// the one that was in front.
+    pub fn under_way(&self) -> usize {
+        self.slots.len() + usize::from(self.drained)
+    }
+
     /// Whether there is a packet that nobody has begun with.
     pub fn waits(&self) -> bool {
         self.begun < self.slots.len()

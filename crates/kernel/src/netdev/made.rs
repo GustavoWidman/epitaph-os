@@ -320,12 +320,13 @@ impl Link {
         match self.interface.what() {
             What::Card
             | What::Tun(_)
+            | What::Wireguard(_)
             | What::Dummy
             | What::Vlan(_)
             | What::Macvlan(_)
             | What::Bridge(_)
             | What::Veth => true,
-            What::Tunnel(_) | What::Wireguard(_) => false,
+            What::Tunnel(_) => false,
         }
     }
 }

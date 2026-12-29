@@ -8,8 +8,8 @@ use handover::{
         FilterInstruction, Gone, Group, GroupFile, GroupInode, Holder, Interests, Interface,
         KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem,
         MemoryInodes, MemoryNode, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
-        SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd, To,
-        TunDevice, UdpSocket, UnixSocket, WaitNow, Was, INITIAL,
+        SecretKey, SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd,
+        To, TunDevice, UdpSocket, UnixSocket, WaitNow, Was, WireguardDevice, INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -18,7 +18,7 @@ use handover::{
 use super::{
     check_values, copy_of,
     process::{left_by_one, make_family},
-    tuns, Program,
+    tunnels, tuns, Program,
 };
 use crate::{
     log,
@@ -203,6 +203,11 @@ const VALUES: &[Value] = &[
         devices[0].offloads = 1 << 31;
         record.tun_devices = devices
     }),
+    (WireguardDevice::NAME, |record| {
+        let mut device = tunnels::device().expect("memory for it");
+        device.private = SecretKey::zeroes().ok();
+        record.wireguard_devices = vec![device]
+    }),
     (Machine::NAME, |record| {
         record.machine.host_name = text(&"n".repeat(65))
     }),
@@ -272,6 +277,7 @@ pub fn leaves_no_value_that_nobody_has() -> TestResult {
         mtu: 65535,
         ..record.interfaces[0].clone()
     });
+    record.wireguard_devices = vec![tunnels::device()?];
     check_values(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it refuses what each kernel has"

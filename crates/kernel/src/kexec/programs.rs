@@ -39,7 +39,7 @@ use crate::{
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     namespace::NetNs,
-    netdev::{config::record::routes::Paths, made::Made},
+    netdev::{config::record::routes::Paths, made::Made, wireguard},
     percpu,
     process::{arrive, Mm},
     sched::reschedule_if_needed,
@@ -337,6 +337,23 @@ impl Holding {
     /// Adds those that somebody made of others or of nothing.
     pub fn with_made(mut self, made: Made) -> Result<Self, Errno> {
         made.add_to(&mut self.record)?;
+        Ok(self)
+    }
+
+    /// Adds the WireGuard interfaces of a namespace, after those of the
+    /// namespaces with lower numbers. What waits there for a key does not go
+    /// on.
+    pub fn with_tunnels(mut self, net: u32, left: wireguard::record::Left) -> Result<Self, Errno> {
+        let interfaces = &mut self.record.interfaces;
+        let from = interfaces.partition_point(|at| at.net < net);
+        for (number, packets) in left.waiting {
+            let at = interfaces[from..].binary_search_by_key(&number, |at| at.number);
+            let at = from + at.map_err(|_| Errno::EAGAIN)?;
+            interfaces[at].counts.sent.dropped += packets;
+        }
+        join(&mut self.record.wireguard_devices, left.devices)?;
+        join(&mut self.record.wireguard_peers, left.peers)?;
+        join(&mut self.record.wireguard_prefixes, left.prefixes)?;
         Ok(self)
     }
 

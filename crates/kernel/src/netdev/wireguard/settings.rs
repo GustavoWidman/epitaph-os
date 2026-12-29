@@ -120,6 +120,11 @@ impl Drop for Held<'_> {
 }
 
 impl Wireguard {
+    /// What `each` makes of all peers together.
+    pub(super) fn sum_of_peers(&self, each: impl FnMut(&Arc<Peer>) -> usize) -> usize {
+        self.settings.lock().each_peer().map(each).sum()
+    }
+
     /// Waits for others to be done with the settings, and has the peers
     /// know whether the interface is up: `ENODEV` if it is gone.
     pub fn hold(&self) -> Result<Held<'_>, Errno> {
@@ -386,17 +391,31 @@ impl Held<'_> {
             return Err(Errno::ENOMEM);
         }
         asked()?;
-        let id = self.settings.next;
-        self.settings.next += 1;
-        let peer = Peer::new(device.arc(), id, *key);
-        self.settings.peers.insert(id, peer.clone());
-        device.peers.lock().insert(*key, peer.clone());
+        let peer = Peer::new(device.arc(), self.settings.next, *key);
+        self.insert(&peer);
         if self.settings.untold != 0 {
             self.settings.untold += 1;
         } else if self.settings.up {
             peer.start();
         }
         Ok(Some(peer))
+    }
+
+    fn insert(&mut self, peer: &Arc<Peer>) {
+        self.settings.next = peer.id + 1;
+        self.settings.peers.insert(peer.id, peer.clone());
+        self.device.peers.lock().insert(peer.key, peer.clone());
+    }
+
+    /// Adds `peer`, which another kernel had, after those with lower ids. The
+    /// interface is down.
+    pub fn arrive(&mut self, peer: &Arc<Peer>) -> Result<(), Errno> {
+        let own = |identity: &Identity| *identity.public() == peer.key;
+        if self.device.identity.read().as_ref().is_some_and(own) {
+            return Err(Errno::EINVAL);
+        }
+        self.insert(peer);
+        Ok(())
     }
 
     pub fn preshare(&self, peer: &Peer, key: Secret<32>) {
@@ -415,6 +434,15 @@ impl Held<'_> {
     pub fn allow(&mut self, peer: &Arc<Peer>, prefix: Prefix) -> Result<(), Errno> {
         asked()?;
         self.settings.allowed.insert(prefix, peer.id, peer);
+        self.changed_prefixes(1);
+        Ok(())
+    }
+
+    /// Gives `prefix` to the peer `id`, as another kernel had it.
+    pub fn allow_again(&mut self, id: u64, prefix: Prefix) -> Result<(), Errno> {
+        let settings = &mut *self.settings;
+        let peer = settings.peers.get(&id).ok_or(Errno::EINVAL)?;
+        settings.allowed.insert(prefix, id, peer);
         self.changed_prefixes(1);
         Ok(())
     }

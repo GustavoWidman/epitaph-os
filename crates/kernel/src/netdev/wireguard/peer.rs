@@ -17,6 +17,8 @@
 //! then, so only a worker that is about to seal or open with a key still has
 //! it, and wipes it when it is done. Nobody waits for that.
 
+mod record;
+
 use alloc::sync::Arc;
 use core::{
     mem,
@@ -195,16 +197,26 @@ fn number() -> u32 {
 
 impl Peer {
     pub fn new(device: Arc<Wireguard>, id: u64, key: PublicKey) -> Arc<Peer> {
+        Peer::with(device, id, key, Handshake::new(key), State::default())
+    }
+
+    fn with(
+        device: Arc<Wireguard>,
+        id: u64,
+        key: PublicKey,
+        handshake: Handshake,
+        state: State,
+    ) -> Arc<Peer> {
         Arc::new(Peer {
             id,
             key,
             device,
             shaking: Mutex::new(Shaking {
-                handshake: Handshake::new(key),
+                handshake,
                 signer: Signer::new(&key),
                 index: None,
             }),
-            state: IrqSpinLock::default(),
+            state: IrqSpinLock::new(state),
             jobs: AtomicU8::new(0),
             crypt: Link::default(),
             shake: Link::default(),
@@ -267,6 +279,14 @@ impl Peer {
         if jobs & Job::Initiate as u8 != 0 {
             handshake::initiate(self);
         }
+    }
+
+    /// How many things somebody is still to do for it, among them its packets
+    /// that are on their way, but not those that wait for a key.
+    pub fn under_way(&self) -> usize {
+        let state = self.state.lock();
+        let of_lines = state.sending.under_way() + state.receiving.under_way();
+        of_lines + usize::from(self.jobs.load(Ordering::Acquire) != 0)
     }
 
     /// Has a worker look at the peer if there is something to do. One that is
