@@ -1119,6 +1119,12 @@ impl<F: Files> Manager<F> {
         self.loader.set_defaults(defaults);
     }
 
+    /// How long a unit has to stop, unless its files say otherwise, and what
+    /// is left at the end of the system to end by itself.
+    pub fn stop_timeout(&self) -> Usec {
+        self.loader.defaults().stop_timeout
+    }
+
     /// Another kernel runs from here on, for the units that are read then.
     pub fn set_kernel_release(&mut self, release: String) {
         self.loader.set_kernel_release(release);

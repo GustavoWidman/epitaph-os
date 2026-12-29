@@ -1165,6 +1165,8 @@ The kernel tests under `ktest::firmware` make the calls themselves. One points a
 
 `console::silent_disk` and `console::slow_disk` have two disks with an ext4 filesystem each, which `disks silent` and `disks slow` make, and write 100 MiB to the second one before a `systemctl reboot -f`, which leaves the unmounts to the last steps of PID 1. The silent one takes 48 MiB and then answers no write any more: PID 1 has to give it up, and the first disk must be closed and have its file. The slow one takes 2 MiB in a second, 50 seconds for all of it, which is longer than PID 1 waits for one that gets nowhere: it must not be given up, and have the whole file. `console::slow_journal` has a second disk that takes 256 KiB in a second and makes 2560 directories on it, which are 10 MiB in the journal and as much again at their places: that must not be given up either. `e2fsck` must find nothing to repair on the disk that works, nor on the slow ones.
 
+`console::patience` leaves a process that needs 11 seconds after its `SIGTERM` to a `systemctl reboot -f`. PID 1 has to say after ten that it waits for it, and the process has to come to its end before the machine restarts.
+
 `console::noruntime` boots with `efi=noruntime`, where there are no variables and no `/dev/rtc0`, and the time is still right.
 
 The dev shell names the store paths in `EPITAPH_FIRMWARE_X86_64` and `EPITAPH_FIRMWARE_AARCH64`, and the disk is `build/<arch>/firmware.img`.

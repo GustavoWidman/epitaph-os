@@ -47,7 +47,7 @@ use std::io::{self, PipeReader, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use unit::command_line::default_unit;
 use unit::config::exec::{DirectoryKind, Stream as Output};
@@ -353,7 +353,8 @@ pub fn run() -> ! {
                 action,
                 EmergencyAction::Reboot | EmergencyAction::RebootForce
             );
-            if let Some(seconds) = init.manager.watchdog().end(restart) {
+            let watchdog = init.manager.watchdog().end(restart);
+            if let Some(seconds) = watchdog {
                 let _ = set_watchdog(seconds);
             }
             init.drain_writer();
@@ -362,7 +363,10 @@ pub fn run() -> ! {
             // waits for the server's next start.
             init.stored.clear();
             init.passed.clear();
-            shutdown::end(action, &mut init.log, &init.manager);
+            // What comes after them needs time before the machine resets too.
+            let half = Duration::from_secs(watchdog.unwrap_or(u32::MAX).into()) / 2;
+            let patience = Duration::from_micros(init.manager.stop_timeout()).min(half);
+            shutdown::end(action, patience, &mut init.log, &init.manager);
         }
     }
 }
