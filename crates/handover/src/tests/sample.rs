@@ -3174,6 +3174,10 @@ fn machine_and_program() -> Record {
         }],
         overlays: vec![overlay()],
         overlay_files: overlay_files(),
+        nfs_mounts: vec![],
+        nfs_files: vec![],
+        nfs_opens: vec![],
+        nfs_locks: vec![],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
         requests: vec![requests()],
@@ -3235,6 +3239,7 @@ fn with_sockets() -> Record {
     super::wireguard::add(&mut record);
     super::queues::add(&mut record);
     super::multicast::add(&mut record);
+    super::nfs::add(&mut record);
     record
 }
 

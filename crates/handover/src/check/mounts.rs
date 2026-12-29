@@ -6,6 +6,7 @@ use core::iter;
 use super::{
     each, find, groups, list_of,
     namespaces::{self, ByInode, Of},
+    nfs::is_nfs,
     overlay::is_overlay,
     rising, Checked,
 };
@@ -110,10 +111,10 @@ pub fn keeps_numbers(record: &Record, number: u32) -> bool {
 }
 
 /// Whether the kernel makes the files of the filesystem itself. Those of an
-/// overlay are in its layers.
+/// overlay are in its layers, and those of NFS at a server.
 fn is_made(record: &Record, number: u32) -> bool {
     let made = find(&record.kernel_filesystems, |at| at.number, number);
-    made.is_some_and(|at| !is_overlay(at))
+    made.is_some_and(|at| !is_overlay(at) && !is_nfs(at))
 }
 
 fn mounted(record: &Record, number: u32) -> Result<&MountedFilesystem, &'static str> {

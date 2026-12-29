@@ -61,6 +61,7 @@ mod landlock;
 mod log;
 mod mounts;
 mod namespaces;
+mod nfs;
 mod overlay;
 mod requests;
 mod screens;
@@ -79,6 +80,7 @@ pub use landlock::*;
 pub use log::*;
 pub use mounts::*;
 pub use namespaces::*;
+pub use nfs::*;
 pub use overlay::*;
 pub use requests::*;
 pub use screens::*;
@@ -213,6 +215,10 @@ sections! {
     31 Devpts "devpts" version 1,
     24 Overlay "overlay" version 1,
     25 OverlayFiles "files of an overlay" version 1,
+    144 NfsMount "mount of NFS" version 1,
+    145 NfsFiles "files of NFS" version 1,
+    146 NfsOpens "opens of NFS" version 1,
+    147 NfsLocks "locks of NFS" version 1,
     9 Process "process" version 7,
     142 ConsoleControl "control of virtual consoles" version 1,
     107 CallFilter "seccomp filter" version 1,

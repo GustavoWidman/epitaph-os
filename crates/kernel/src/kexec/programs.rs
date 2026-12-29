@@ -172,6 +172,13 @@ const COSTS: Costs = Costs {
     overlay_file: 2048,
     // One on a disk has an inode.
     layer_file: 1536,
+    // Its thread, its connection with what waits there, and its slots.
+    nfs_mount: (TASK_STACK_PAGES as u64 + 3 + 32) * PAGE,
+    // With its attributes, its place in two trees, and its pages' tree.
+    nfs_file: 4096,
+    // The table of them is of a power of two. With who has it open.
+    nfs_open: 1024,
+    nfs_owner: 1024,
     // Its directory, its account, its pressure and its place in the tree, with
     // what it has for each CPU.
     control_group: 4096 + GROUP_ON_CPU,

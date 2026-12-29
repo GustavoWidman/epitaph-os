@@ -12,15 +12,16 @@ use crate::{
         Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
         MadeInterface, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
         MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace,
-        Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object,
-        Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue,
-        Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket, Requests, Route,
-        RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
-        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space,
-        SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
-        TimerFd, TrackedConnections, TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket,
-        Unread, UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
-        WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
+        NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
+        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
+        QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
+        Screen, ScreenText, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
+        Setting, SocketAttributes, SocketFilter, Space, SwapArea, SwappedPages, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
+        TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
+        VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice,
+        WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -151,6 +152,11 @@ pub struct Record {
     pub overlays: Vec<Overlay>,
     /// By their filesystems, and then by their numbers.
     pub overlay_files: Vec<OverlayFiles>,
+    pub nfs_mounts: Vec<NfsMount>,
+    /// By the numbers of their filesystems and then their own.
+    pub nfs_files: Vec<NfsFiles>,
+    pub nfs_opens: Vec<NfsOpens>,
+    pub nfs_locks: Vec<NfsLocks>,
     pub processes: Vec<Process>,
     /// There if a program has a say in what is in front, or hears of that.
     pub console_control: Option<ConsoleControl>,
@@ -330,6 +336,10 @@ impl Record {
             devpts: Vec::new(),
             overlays: Vec::new(),
             overlay_files: Vec::new(),
+            nfs_mounts: Vec::new(),
+            nfs_files: Vec::new(),
+            nfs_opens: Vec::new(),
+            nfs_locks: Vec::new(),
             processes: Vec::new(),
             console_control: None,
             call_filters: Vec::new(),
@@ -483,6 +493,10 @@ impl Record {
         all(taker, &self.devpts)?;
         all(taker, &self.overlays)?;
         all(taker, &self.overlay_files)?;
+        all(taker, &self.nfs_mounts)?;
+        all(taker, &self.nfs_files)?;
+        all(taker, &self.nfs_opens)?;
+        all(taker, &self.nfs_locks)?;
         all(taker, &self.processes)?;
         all(taker, self.console_control.as_slice())?;
         all(taker, &self.call_filters)?;
@@ -722,6 +736,10 @@ pub(crate) struct Parts {
     devpts: Vec<Devpts>,
     overlays: Vec<Overlay>,
     overlay_files: Vec<OverlayFiles>,
+    nfs_mounts: Vec<NfsMount>,
+    nfs_files: Vec<NfsFiles>,
+    nfs_opens: Vec<NfsOpens>,
+    nfs_locks: Vec<NfsLocks>,
     processes: Vec<Process>,
     console_control: Vec<ConsoleControl>,
     call_filters: Vec<CallFilter>,
@@ -854,6 +872,10 @@ impl Parts {
             Devpts::KIND => push(&mut self.devpts, found),
             Overlay::KIND => push(&mut self.overlays, found),
             OverlayFiles::KIND => push(&mut self.overlay_files, found),
+            NfsMount::KIND => push(&mut self.nfs_mounts, found),
+            NfsFiles::KIND => push(&mut self.nfs_files, found),
+            NfsOpens::KIND => push(&mut self.nfs_opens, found),
+            NfsLocks::KIND => push(&mut self.nfs_locks, found),
             Process::KIND => push(&mut self.processes, found),
             ConsoleControl::KIND => push(&mut self.console_control, found),
             CallFilter::KIND => push(&mut self.call_filters, found),
@@ -1005,6 +1027,10 @@ impl Parts {
             devpts: self.devpts,
             overlays: self.overlays,
             overlay_files: self.overlay_files,
+            nfs_mounts: self.nfs_mounts,
+            nfs_files: self.nfs_files,
+            nfs_opens: self.nfs_opens,
+            nfs_locks: self.nfs_locks,
             processes: self.processes,
             console_control,
             call_filters: self.call_filters,
