@@ -308,9 +308,9 @@ impl Rules {
         }
     }
 
-    /// Whether a rule names an interface.
-    pub fn names_interfaces(&self) -> bool {
-        self.list.iter().any(|r| r.iif.is_some() || r.oif.is_some())
+    /// The interfaces that the rules name.
+    pub fn interfaces(&self) -> impl Iterator<Item = &Interface> {
+        self.list.iter().flat_map(|r| r.iif.iter().chain(&r.oif))
     }
 
     fn changed(&mut self) {
@@ -532,7 +532,7 @@ mod tests {
             oif: named(b"gone", 0),
             ..Rule::new(5, Action::Lookup(7))
         });
-        assert!(rules.names_interfaces());
+        assert_eq!(rules.interfaces().count(), 1);
         assert_eq!(tables(&rules, &flow()).0, [255, 254, 253]);
         rules.resolve(|name| if name.starts_with(b"gone\0") { 9 } else { 0 });
         let through = Flow { oif: 9, ..flow() };

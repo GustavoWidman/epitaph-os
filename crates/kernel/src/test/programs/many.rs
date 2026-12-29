@@ -1,30 +1,96 @@
-//! Many of a kind that go on. Programs rest until all of them are there, and a
-//! change of a namespace goes through all that it has, so interfaces are to go
-//! on in few of them. That tells more than their time, which is much the same
-//! either way for as many as a test can wait for.
+//! Many of a kind that go on. Programs rest until all of them are there, so
+//! each is to take as long as each of a few.
+//!
+//! A change of a namespace goes through all that it has, so interfaces are to
+//! go on in few of them. That tells more than their time, which is much the
+//! same either way for as many as a test can wait for. So is that of the queues
+//! of TUN devices, and nothing here looks at them.
 
 use alloc::format;
+use core::time::Duration;
 
+use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{Interface, TunDevice, INITIAL},
+    parts::{
+        Host, Interface, InterfaceAddress, InterfaceMarks, Route, RouteHop, RoutePrefix, RouteRule,
+        RouteWay, RuleAction, RuleMarks, TunDevice, INITIAL,
+    },
     Bytes as Name, Record,
 };
+use net::route::{protocol, scope, table, Kind};
 
 use super::{machine, tuns};
 use crate::{
     log,
     namespace::{Net, NetNs},
-    netdev::{config::record, known},
+    netdev::{
+        config::{
+            address_flags,
+            record::{self, routes},
+        },
+        known,
+    },
     process::work,
     test::{check, net::wait_for_work, TestResult},
+    time,
 };
 
+const FEW: u32 = 100;
 const MANY: u32 = 2_000;
+/// How often a few go on, of which the best time counts.
+const ROUNDS: usize = 5;
+/// How often many may, as others may have the CPU meanwhile.
+const TRIES: usize = 3;
+/// How many times as long as each of a few each of many may take. It is about as
+/// long, and three times or more if each goes through all others.
+const MOST: u32 = 2;
 /// How many changes of their namespace many may take.
 const CHANGES: u64 = 100;
 /// The number of the first interface.
 const FIRST: u32 = 10;
+
+/// What takes a while, by its name.
+type Steps<const N: usize> = [(&'static str, Duration); N];
+
+/// Fails if a step of `work` takes too long for each of many.
+fn take_as_long<const N: usize>(
+    work: impl Fn(u32) -> Result<Steps<N>, &'static str>,
+) -> TestResult {
+    let again = |best: &mut Steps<N>, count| {
+        for ((_, best), (_, took)) in best.iter_mut().zip(work(count)?) {
+            *best = took.min(*best);
+        }
+        Ok::<_, &str>(())
+    };
+    let is_slow = |few: &Steps<N>, many: &Steps<N>| {
+        let mut both = few.iter().zip(many);
+        both.any(|((_, few), (_, many))| *many * FEW > *few * MANY * MOST)
+    };
+    let mut few = work(FEW)?;
+    for _ in 1..ROUNDS {
+        again(&mut few, FEW)?;
+    }
+    let mut many = work(MANY)?;
+    for _ in 1..TRIES {
+        if !is_slow(&few, &many) {
+            return Ok(());
+        }
+        again(&mut few, FEW)?;
+        again(&mut many, MANY)?;
+    }
+    if is_slow(&few, &many) {
+        log!(Error, "ktest: {few:?} for {FEW} and {many:?} for {MANY}");
+        return Err("each of many takes longer than each of a few");
+    }
+    Ok(())
+}
+
+fn time_of(work: impl FnOnce() -> TestResult) -> Result<Duration, &'static str> {
+    let from = time::now();
+    work()?;
+    Ok(time::now().saturating_duration_since(from))
+}
 
 /// Fails if `work` takes many changes of `net`.
 fn in_few_changes(net: &Net, work: impl FnOnce() -> TestResult) -> TestResult {
@@ -37,7 +103,7 @@ fn in_few_changes(net: &Net, work: impl FnOnce() -> TestResult) -> TestResult {
     check(changes <= CHANGES, "each goes on in a change of its own")
 }
 
-/// `count` TUN devices.
+/// `count` TUN devices that are up, each with an address, a route and a rule.
 fn devices(count: u32) -> Result<Record, &'static str> {
     let mut record = *machine();
     let (all, interfaces) =
@@ -48,9 +114,12 @@ fn devices(count: u32) -> Result<Record, &'static str> {
     };
     record.all_interfaces.push(all);
     for number in FIRST..FIRST + count {
+        let name = Name(format!("tun{number}").into());
+        let host = Host::V4((0x0a00_0000 + number).to_be_bytes());
         record.interfaces.push(Interface {
             number,
-            name: Name(format!("tun{number}").into()),
+            name: name.clone(),
+            marks: InterfaceMarks::UP,
             mtu: 1300,
             ..lo.clone()
         });
@@ -58,22 +127,108 @@ fn devices(count: u32) -> Result<Record, &'static str> {
             interface: number,
             ..tun.clone()
         });
+        record.addresses.push(InterfaceAddress {
+            net: INITIAL,
+            interface: number,
+            host: host.clone(),
+            prefix_len: 32,
+            peer: None,
+            broadcast: None,
+            label: name.clone(),
+            scope: scope::UNIVERSE,
+            flags: address_flags::PERMANENT,
+            protocol: 0,
+            metric: 0,
+            valid_until: None,
+            preferred_until: None,
+            temporary: None,
+            attempt: 0,
+            is_in_question: false,
+        });
+        record.routes.push(route(host, number));
+        record.rules.push(rule(number, name));
     }
     Ok(record)
 }
 
+fn route(host: Host, interface: u32) -> Route {
+    let hop = RouteHop {
+        gateway: None,
+        interface,
+        is_on_link: false,
+        weight: 1,
+    };
+    Route {
+        net: INITIAL,
+        table: table::MAIN,
+        to: RoutePrefix { host, len: 32 },
+        kind: Kind::Unicast.rtm(),
+        type_of_service: 0,
+        way: RouteWay::Hops([hop].into()),
+        source: None,
+        metric: 0,
+        protocol: protocol::STATIC,
+        scope: scope::LINK,
+        preference: 0,
+        metrics: None,
+    }
+}
+
+/// One for what comes in by the interface `name`.
+fn rule(priority: u32, name: Name) -> RouteRule {
+    RouteRule {
+        net: INITIAL,
+        priority,
+        from: None,
+        to: None,
+        comes_by: Some(name),
+        leaves_by: None,
+        type_of_service: 0,
+        mark: 0,
+        mask: 0,
+        users: None,
+        transport: 0,
+        source_ports: None,
+        ports: None,
+        marks: RuleMarks::default(),
+        action: RuleAction::Lookup(table::MAIN),
+        passes_over: None,
+        protocol: protocol::STATIC,
+    }
+}
+
+/// Has `net` let go of its addresses and routes at once. As it ends, it takes
+/// them from one interface after the other.
+fn clear(net: &Net) -> TestResult {
+    let cleared = net.change(|draft| {
+        draft.clear_paths();
+        Ok::<_, Errno>(())
+    });
+    cleared.map_err(|_| "a namespace keeps its addresses")
+}
+
 pub fn many_devices_go_on() -> TestResult {
     work::start_orphans();
-    let record = devices(MANY)?;
-    let net = NetNs::new(&Cred::root()).map_err(|_| "no new namespace")?;
-    in_few_changes(&net, || {
-        let all = &record.all_interfaces[0];
-        let made = known::take_again(&net, all, &record.interfaces, &record.tun_devices);
-        made.map_err(|_| "no such devices")
-    })?;
-    let there = net.config().links.len();
-    drop(net);
-    // They have to give their memory back before other tests.
-    wait_for_work()?;
-    check(there == MANY as usize + 1, "a device is not there")
+    take_as_long(|count| {
+        let record = devices(count)?;
+        let net = NetNs::new(&Cred::root()).map_err(|_| "no new namespace")?;
+        in_few_changes(&net, || {
+            let all = &record.all_interfaces[0];
+            let made = known::take_again(&net, all, &record.interfaces, &record.tun_devices);
+            made.map_err(|_| "no such devices")
+        })?;
+        let there = net.config().links.len();
+        let paths = time_of(|| {
+            let paths = routes::go_on(&record, &net, INITIAL);
+            paths.map_err(|_| "no addresses and routes")
+        })?;
+        let addresses = net.config().addresses.len();
+        clear(&net)?;
+        drop(net);
+        // They have to give their memory back before there are others.
+        wait_for_work()?;
+        check(there == count as usize + 1, "a device is not there")?;
+        check(addresses == count as usize, "an address is not there")?;
+        Ok([("paths", paths)])
+    })
 }

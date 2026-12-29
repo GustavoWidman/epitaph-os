@@ -230,8 +230,7 @@ impl Draft {
     /// interface that is gone.
     pub(crate) fn take_paths_again(&mut self, record: &Record, net: u32) -> Result<(), Errno> {
         let config = &mut self.config;
-        let links = &config.links;
-        let is_there = |index: u32| links.iter().any(|link| link.index() == index);
+        let is_there = |index: u32| config.link(index).is_some();
 
         let nexthops = of_net(&record.nexthops, net).iter().map(nexthop_again);
         let nexthops: Result<Vec<_>, _> = nexthops.collect();
@@ -270,7 +269,7 @@ impl Draft {
 
         let mut addresses = Pieces::new();
         for left in of_net(&record.addresses, net) {
-            let Some(link) = links.iter().find(|link| link.index() == left.interface) else {
+            let Some(link) = config.link(left.interface) else {
                 continue;
             };
             let mut address = address_again(left)?;
