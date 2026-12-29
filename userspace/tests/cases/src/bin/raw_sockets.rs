@@ -1,7 +1,7 @@
 //! A raw socket gets every datagram of its protocol that arrives, besides
 //! whoever else it is for: those of TCP and UDP too. What it sends of those
 //! gets to their sockets, with an IP header from the kernel or from the
-//! program.
+//! program, and from an address of the machine.
 
 use std::ffi::c_int;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -9,7 +9,8 @@ use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use cases::identity::{expect, must};
-use cases::net::{connect, poll_one, recv, send, socket_of, AF_INET, AF_INET6, POLLIN, SOCK_RAW};
+use cases::net::{bind, connect, local_addr, poll_one, recv, send, socket_of};
+use cases::net::{AF_INET, AF_INET6, POLLIN, SOCK_RAW};
 
 const TCP: c_int = 6;
 const UDP: c_int = 17;
@@ -81,6 +82,31 @@ fn by_hand(to: SocketAddr, protocol: c_int, upper: &[u8], mut arrived: impl FnMu
 fn main() {
     hears();
     speaks();
+    bound_to_many();
+}
+
+/// A raw socket bound to an address of many machines sends from its own.
+fn bound_to_many() {
+    let there = must(UdpSocket::bind("127.0.0.1:0"), "bind");
+    let patience = Some(Duration::from_secs(2));
+    must(there.set_read_timeout(patience), "a timeout");
+    let to = must(there.local_addr(), "its address");
+    let mut datagram = [9u16.to_be_bytes(), to.port().to_be_bytes()].concat();
+    datagram.extend([0, 13, 0, 0]);
+    datagram.extend(b"hello");
+    for many in ["127.255.255.255:0", "224.0.0.1:0"] {
+        let raw = must(socket_of(AF_INET, SOCK_RAW, UDP), "a raw socket");
+        let address: SocketAddr = many.parse().unwrap();
+        must(bind(&raw, address), many);
+        expect(must(local_addr(&raw), many).ip(), address.ip(), many);
+        must(connect(&raw, to), "connect");
+        must(
+            send(&raw, &summed(AF_INET, UDP, datagram.clone(), 6), 0),
+            many,
+        );
+        let (_, from) = must(there.recv_from(&mut [0; 16]), many);
+        expect(from, "127.0.0.1:9".parse().unwrap(), many);
+    }
 }
 
 fn speaks() {
