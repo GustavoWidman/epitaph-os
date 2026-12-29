@@ -179,6 +179,7 @@ linux = [
 # fuller there.
 [area.kernel]
 crates = ["crates/kernel"]
+paths = ["!crates/kernel/src/test/"]
 x86_64 = ["@short", "kexec"]
 aarch64 = [
     "ktest", "exception", "console::shell", "console::provoke_crash",
@@ -188,6 +189,16 @@ aarch64 = [
     "user::rseq", "user::vectors",
     "crash::epitaph-epitaph::journal-1",
 ]
+one_cpu = ["ktest"]
+
+# The kernel's own tests, which no other kernel has in it.
+[area.kernel-tests]
+paths = ["crates/kernel/src/test/"]
+x86_64 = [
+    "ktest", "exception", "console::console_input", "console::fail_early",
+    "console::hang_early", "console::hang_masked", "console::late_cpu",
+]
+aarch64 = ["ktest", "exception"]
 one_cpu = ["ktest"]
 
 # Code that only aarch64 runs, and what programs see of its registers.
