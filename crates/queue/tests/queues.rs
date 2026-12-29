@@ -448,3 +448,35 @@ fn only_the_oldest_idle_history_is_evicted() {
     assert!(q.dequeue(5000).is_none());
     assert_eq!(q.deadline(), Some(1_000_001));
 }
+
+#[test]
+fn a_reset_drops_what_waits_and_keeps_the_choice() {
+    let mut q = Queue::new(
+        Kind::Prio {
+            bands: 3,
+            map: PRIOMAP,
+        },
+        10,
+    );
+    q.handle = 0x10000;
+    let mut leaf = Queue::new(Kind::Fq(Pacing::default()), 7);
+    leaf.handle = 0x20000;
+    q.replace(1, leaf);
+    q.sent_direct(&packet(0));
+    for id in [0, 0, 6] {
+        q.enqueue(packet(id), 0);
+    }
+    assert_eq!(q.stats.queued, 3);
+    q.reset();
+    assert!(q.empty() && q.dequeue(0).is_none());
+    assert_eq!((q.stats.queued, q.stats.backlog, q.stats.memory), (0, 0, 0));
+    assert_eq!((q.stats.packets, q.handle, q.limit), (1, 0x10000, 10));
+    let leaf = &q.children()[1];
+    assert_eq!(
+        (leaf.kind.name(), leaf.handle, leaf.limit),
+        ("fq", 0x20000, 7)
+    );
+    assert_eq!(leaf.stats.band_packets, [0; 3]);
+    q.enqueue(packet(0), 0);
+    assert_eq!(q.dequeue(0).unwrap().0, 0);
+}

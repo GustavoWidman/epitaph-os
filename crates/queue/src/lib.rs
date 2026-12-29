@@ -307,6 +307,26 @@ impl<P: Packet> Queue<P> {
         }
     }
 
+    /// Drops what waits and what is known of flows. The kinds, limits, handles
+    /// and counters of the discipline and its classes stay.
+    pub fn reset(&mut self) {
+        let mut children = core::mem::take(&mut self.children);
+        children.iter_mut().for_each(Self::reset);
+        let stats = Stats {
+            queued: 0,
+            backlog: 0,
+            memory: 0,
+            band_packets: [0; 3],
+            ..self.stats
+        };
+        *self = Self {
+            handle: self.handle,
+            stats,
+            ..Self::new(self.kind, self.limit)
+        };
+        self.children = children;
+    }
+
     /// Change a running discipline of the same kind at monotonic time `now`
     /// in ns. Keep its classes, counters and backlog up to the new limit.
     pub fn change(&mut self, kind: Kind, limit: u32, now: u64) {
