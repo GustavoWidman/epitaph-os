@@ -6,4 +6,4 @@ license.workspace = true
 
 [dependencies]
 abi.workspace = true
-aes = { path = "../aes" }
+random = { path = "../random" }

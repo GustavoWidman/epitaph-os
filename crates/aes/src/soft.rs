@@ -234,7 +234,7 @@ impl Keys {
                 *bytes = word.to_le_bytes();
             }
             *planes = slice(&repeated(&block));
-            crate::wipe(&mut block);
+            wipe_values(&mut block);
         }
         wipe_values(&mut w);
         Some(keys)

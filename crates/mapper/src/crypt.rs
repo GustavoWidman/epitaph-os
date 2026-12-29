@@ -5,7 +5,7 @@ use alloc::vec;
 use core::fmt::{self, Write};
 
 use abi::Errno;
-use aes::Secret;
+use random::Secret;
 
 use crate::{
     line::{number, Words},

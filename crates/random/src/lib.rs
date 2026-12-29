@@ -8,20 +8,19 @@
 //! cannot work out what it gave before. A [`Generator`] is a key with the
 //! bytes of its last expansion that no one has taken yet, from which short
 //! requests are served.
+//!
+//! What must not stay in memory once it is gone is a [`Secret`].
+
+extern crate alloc;
 
 mod blake2s;
 pub mod chacha;
 mod generator;
 mod pool;
+mod secret;
 pub mod vmgenid;
 
 pub use blake2s::Blake2s;
 pub use generator::{Generator, Key, BATCH};
 pub use pool::Pool;
-
-/// Overwrites what must not stay in memory.
-pub fn wipe(bytes: &mut [u8]) {
-    bytes.fill(0);
-    // The compiler must take the zeroes for read, and so write them.
-    core::hint::black_box(bytes);
-}
+pub use secret::{wipe, Secret};

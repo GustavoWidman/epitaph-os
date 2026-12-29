@@ -191,7 +191,7 @@ fn a_line_that_makes_no_sense_is_refused() {
 #[test]
 fn a_wiped_key_is_a_dash() {
     let mut out = String::new();
-    let key = Key::Bytes(aes::Secret::new(Vec::new()));
+    let key = Key::Bytes(random::Secret::new(Vec::new()));
     Crypt::write(&mut out, &key, 0, "7:0", 0, &Options::default()).unwrap();
     assert_eq!(out, "aes-xts-plain64 - 0 7:0 0");
 }

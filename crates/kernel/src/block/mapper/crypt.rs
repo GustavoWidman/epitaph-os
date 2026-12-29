@@ -10,7 +10,8 @@ use core::pin::Pin;
 
 use ::mapper::{Key, Options, Reply, SECTOR};
 use abi::Errno;
-use aes::{Engine, Run, Secret, Xts};
+use aes::{Engine, Run, Xts};
+use random::Secret;
 use vfs::PAGE_SIZE;
 
 use super::{

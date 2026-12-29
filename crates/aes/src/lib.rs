@@ -13,7 +13,6 @@ mod secret;
 pub mod soft;
 mod xts;
 
-pub use secret::{wipe, Secret};
 pub use xts::{Engine, Run, Xts};
 
 /// The bytes AES works on at once.

@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
+use ::random::Secret;
 use abi::Errno;
 use cred::IdKind;
 use keys::{Desk, Held, KeyType, Keys, CAPABILITIES, DESCRIPTION_MAX, PAYLOAD_MAX};
@@ -76,9 +77,9 @@ fn with_keys<R>(work: impl FnOnce(Desk) -> R) -> R {
 /// The payload of the key `name` of the type `kind` in the calling thread's
 /// keyrings, for the kernel to use and not to show: `ENOKEY` if they have
 /// none.
-pub fn payload(kind: &str, name: &str) -> Result<aes::Secret> {
+pub fn payload(kind: &str, name: &str) -> Result<Secret> {
     let payload = with_keys(|mut keys| keys.payload(kind.as_bytes(), name.as_bytes()));
-    payload.map(aes::Secret::new)
+    payload.map(Secret::new)
 }
 
 /// `/proc/keys`.
