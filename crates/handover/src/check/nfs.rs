@@ -14,19 +14,14 @@ use super::{
 use crate::{
     order::sort_by_key,
     parts::{
-        File, FileTime, KernelFilesystem, NamedFile, NfsBackSlot, NfsClient, NfsFile, NfsFiles,
-        NfsLockOwner, NfsLockedThrough, NfsLocks, NfsMount, NfsOpen, NfsOpening, NfsOpens,
-        NfsSession, To, NFS,
+        Credentials, File, FileTime, KernelFilesystem, NamedFile, NfsBackSlot, NfsClient, NfsFile,
+        NfsFiles, NfsLockOwner, NfsLockedThrough, NfsLocks, NfsMount, NfsOpen, NfsOpening,
+        NfsOpens, NfsSession, To, NFS,
     },
     section::Section,
     Error, Record, Why,
 };
 
-/// The most that a client and a server may use of a session.
-const MOST_SLOTS: usize = 64;
-const MOST_BACK_SLOTS: usize = 4;
-/// The most operations of a call back whose results are kept.
-const MOST_STATUSES: usize = 3;
 /// The longest name of a client.
 const LONGEST_CLIENT: usize = 1024;
 /// `NF4REG`, `NF4DIR` and the last kind. A named attribute, the last one, is
@@ -85,7 +80,7 @@ fn find_mount(record: &Record, number: u32) -> Result<&NfsMount, &'static str> {
 fn check_mount(record: &Record, own: &NfsMount) -> Checked {
     let at = find(&record.kernel_filesystems, |at| at.number, own.filesystem);
     at.filter(|at| is_nfs(at)).ok_or("no such filesystem")?;
-    let of_mounter = |credentials: &crate::parts::Credentials| credentials.number;
+    let of_mounter = |credentials: &Credentials| credentials.number;
     exists(&record.credentials, of_mounter, own.mounter, NO_CREDENTIALS)?;
     nets::exists(record, own.net)?;
     if own.most_name == 0 {
@@ -109,11 +104,12 @@ fn check_client(client: &NfsClient) -> Checked {
 
 fn check_session(session: &NfsSession) -> Checked {
     let count = session.slots.len();
-    if !(1..=MOST_SLOTS).contains(&count) || !(1..=count).contains(&(session.limit as usize)) {
+    if !(1..=NfsSession::SLOTS).contains(&count) || !(1..=count).contains(&(session.limit as usize))
+    {
         return Err("no such slots");
     }
-    let fits = |slot: &NfsBackSlot| slot.statuses.len() <= MOST_STATUSES;
-    match session.back.len() <= MOST_BACK_SLOTS && session.back.iter().all(fits) {
+    let fits = |slot: &NfsBackSlot| slot.statuses.len() <= NfsBackSlot::STATUSES;
+    match session.back.len() <= NfsSession::BACK_SLOTS && session.back.iter().all(fits) {
         true => Ok(()),
         false => Err("more calls back than there may be"),
     }
@@ -200,6 +196,10 @@ impl<'a> All<'a> {
         for (filesystem, file) in &self.files {
             self.check_file(*filesystem, file).map_err(Why::Value)?;
         }
+        let has_root = |own: &NfsMount| self.file(own.filesystem, NfsMount::ROOT).is_some();
+        if !self.record.nfs_mounts.iter().all(has_root) {
+            return Err(Why::Value("a mount without its root"));
+        }
         let mut handles = list_of(self.files.len())?;
         let own = self.files.iter();
         handles.extend(own.map(|(filesystem, file)| (*filesystem, &file.handle.0[..])));
@@ -274,6 +274,9 @@ impl<'a> All<'a> {
 
     fn check_opening(&self, filesystem: u32, opening: &NfsOpening) -> Checked {
         let open = self.open(filesystem, opening.open).ok_or(NO_OPEN)?;
+        let of_user = |own: &Credentials| own.number;
+        let known = &self.record.credentials;
+        exists(known, of_user, opening.user, NO_CREDENTIALS)?;
         let is_held = opening.access & !open.held == 0;
         if opening.access == 0 || !is_held {
             return Err("open for more than the server has it open for");

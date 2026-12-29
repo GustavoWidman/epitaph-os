@@ -214,7 +214,13 @@ pub fn add(record: &mut Record) {
         state: state(number as u8),
         held,
     };
-    let opening = |file, open, access| NfsOpening { file, open, access };
+    let opening = |file, open, access| NfsOpening {
+        file,
+        open,
+        access,
+        user: 1,
+        is_unheard: open != 0,
+    };
     record.nfs_opens.push(NfsOpens {
         filesystem,
         opens: vec![of(0, 1000, DATA, 3), of(2, 0, GONE, 3)],
@@ -393,6 +399,10 @@ fn a_file_has_one_handle() {
             ("a number that is still free", |record| {
                 record.nfs_mounts[0].next_file = GONE;
             }),
+            ("a mount without its root", |record| {
+                files(record).remove(0);
+                record.nfs_files[1].files[0].hidden = None;
+            }),
             ("no such handle", |record| files(record)[0].handle.0.clear()),
             ("no such handle", |record| {
                 files(record)[0].handle.0 = vec![1; 129];
@@ -454,6 +464,9 @@ fn an_open_file_is_open_at_the_server() {
                 opens(record).opens.push(NfsOpen { number: 3, ..own });
             }),
             ("no such open", |record| opens(record).openings[2].open = 1),
+            ("no such credentials", |record| {
+                opens(record).openings[0].user = 0;
+            }),
             (more, |record| opens(record).openings[0].access = 0),
             (more, |record| opens(record).opens[0].held = 1),
             ("no such file", |record| {
@@ -596,6 +609,8 @@ fn many_files_are_looked_at_in_time() {
                 file: first + at as u32,
                 open: 1000 + at as u32,
                 access: 3,
+                user: 1,
+                is_unheard: false,
             })
             .collect(),
     });
