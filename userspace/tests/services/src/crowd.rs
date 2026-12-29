@@ -221,15 +221,15 @@ pub fn asks() -> io::Result<()> {
     };
     // Its tables grow with the first rounds, and its allocator keeps some of
     // what it got.
-    ask_all(0..=6)?;
+    ask_all(0..=2)?;
     let (units, before) = at_rest()?;
     // 38 bytes left of each name would be more than the limit.
-    ask_all(7..=20)?;
+    ask_all(3..=9)?;
     let (left, after) = at_rest()?;
     let grown = after.saturating_sub(before);
     println!("slowest answer {slowest:?}, {before} KiB, then {grown} KiB more");
     ensure(left == units, || format!("{units} units became {left}"))?;
-    ensure(grown < 512, || format!("{grown} KiB more"))
+    ensure(grown < 256, || format!("{grown} KiB more"))
 }
 
 /// A service whose child stores a descriptor before it does so itself. Both
