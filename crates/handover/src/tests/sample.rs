@@ -1999,7 +1999,7 @@ fn gone() -> Vec<Gone> {
             serial: 70,
             control_group: 8,
             namespace: 4,
-            process: Some(Ended {
+            was: Was::Process(Ended {
                 pid: 37,
                 numbers: vec![3, 2],
                 status: 0x8b,
@@ -2010,7 +2010,7 @@ fn gone() -> Vec<Gone> {
             serial: 71,
             control_group: 1,
             namespace: INITIAL,
-            process: None,
+            was: Was::Thread(5 << 8),
         },
     ]
 }

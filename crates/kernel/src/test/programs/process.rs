@@ -19,7 +19,7 @@ use handover::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, Extent, File, First, Gone, Handler,
         Handlers, Holder, Interface, Interfaces, Kind, Life, Like, Nameless, Names, Namespace,
         NamespaceFile, News, Phase, Place, Places, Routing, Sleeping, TcpLife, Timer, TimerClock,
-        TimerTells, To, Usage, UserNamespace, View, Worker, INITIAL,
+        TimerTells, To, Usage, UserNamespace, View, Was, Worker, INITIAL,
     },
     Bytes, Record,
 };
@@ -1178,7 +1178,7 @@ fn add_pidfds(record: &mut Record) {
             serial: first + 3,
             control_group: ROOT,
             namespace: INITIAL,
-            process: Some(Ended {
+            was: Was::Process(Ended {
                 pid: 20099,
                 numbers: Vec::new(),
                 status,
@@ -1189,7 +1189,7 @@ fn add_pidfds(record: &mut Record) {
             serial: first + 4,
             control_group: ROOT,
             namespace: INITIAL,
-            process: None,
+            was: Was::Thread(5 << 8),
         },
     ];
     let descriptors = &mut record.descriptors[0].descriptors;
@@ -1704,7 +1704,7 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
                 serial: 1,
                 control_group: ROOT,
                 namespace: INITIAL,
-                process: Some(Ended {
+                was: Was::Process(Ended {
                     pid: 7,
                     numbers: Vec::new(),
                     status: 0x7e,

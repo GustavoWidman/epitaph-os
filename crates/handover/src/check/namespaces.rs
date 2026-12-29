@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use super::{each, find, groups, list_of, rising, Checked, SIGNALS};
 use crate::{
     parts::{
-        Extent, Kind, Life, Namespace, Numbers, Process, Thread, UserNamespace, View, DEEPEST,
+        Extent, Kind, Life, Namespace, Numbers, Process, Thread, UserNamespace, View, Was, DEEPEST,
         DEEPEST_NUMBERS, FIRST_NUMBER, INITIAL, MOST_EXTENTS, MOST_NUMBERS,
     },
     section::Section,
@@ -353,7 +353,7 @@ pub fn check_members(record: &Record) -> Result<(), Error> {
     })?;
     each(&record.gone, |gone| {
         is_there(record, CLONE_NEWPID, gone.namespace)?;
-        let Some(ended) = &gone.process else {
+        let Was::Process(ended) = &gone.was else {
             return Ok(());
         };
         let depth = around(record, gone.namespace).count();

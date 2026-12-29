@@ -154,13 +154,15 @@ impl Kept {
     }
 }
 
-/// A thread of this process that ends once `word` is given, by its id.
-fn start_thread(word: &'static AtomicU64) -> (thread::JoinHandle<()>, Pid) {
+/// A thread of this process that does `last` once `word` is given and ends, by
+/// its id.
+fn start_thread(word: &'static AtomicU64, last: fn()) -> (thread::JoinHandle<()>, Pid) {
     let (tell, told) = std::sync::mpsc::channel();
     let thread = thread::spawn(move || {
         let own = must(call(Sys::gettid, []), "gettid");
         must(tell.send(own as Pid), "telling a thread's number");
         let _ = wait_for(word, 0);
+        last();
     });
     (thread, must(told.recv(), "a thread's number"))
 }
@@ -236,7 +238,7 @@ impl Living {
     fn new(words: &mut Words) -> Self {
         let word = words.take();
         let child = child(word, 3);
-        let (thread, tid) = start_thread(word);
+        let (thread, tid) = start_thread(word, || {});
         let own = std::process::id() as Pid;
         let (held, holder) = held();
         Self {
@@ -340,12 +342,14 @@ impl Ended {
             [zombie, reaped, killed, aborted].map(|pid| open(pid, 0));
         // Two that name the same.
         let again = open(reaped, PIDFD_NONBLOCK);
-        let (thread, tid) = start_thread(word);
+        // It ends too early for somebody to join it.
+        let (_, tid) = start_thread(word, || {
+            let _ = call(Sys::exit, [44]);
+        });
         let of_thread = open(tid, PIDFD_THREAD);
 
         wake(word);
         must(pidfd_kill(of_killed.as_raw_fd(), sys::SIGKILL), "a signal");
-        expect(thread.join().is_ok(), true, "a thread");
         let events = poll(of_thread.as_raw_fd(), 0, PATIENCE);
         expect(events, POLLHUP, "a thread that is gone");
         expect(sys::wait(reaped), 41 << 8, "how a child ended");
@@ -366,6 +370,7 @@ impl Ended {
         ];
         expect(gone[0].status(), 41 << 8, "the status of a child");
         expect(gone[2].status(), 9, "the status of a killed one");
+        expect(gone[4].status(), 44 << 8, "the status of a thread");
         let dumped = gone[3].told.information.map(|info| info[8] >> 32);
         expect(dumped, Ok(SIGABRT), "the signal of a core dump");
         let same = |at: usize| gone[at].told.file;

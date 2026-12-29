@@ -9,7 +9,7 @@ use handover::{
         Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode,
         Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
         SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket,
-        UnixSocket, WaitNow, INITIAL,
+        UnixSocket, WaitNow, Was, INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -43,11 +43,11 @@ const VALUES: &[Value] = &[
     }),
     (Thread::NAME, |record| record.threads[0].policy = 77),
     (Gone::NAME, |record| {
-        let mut ended = record
-            .gone
-            .iter_mut()
-            .filter_map(|gone| gone.process.as_mut());
-        ended.next().expect("a process").status = 0x7e
+        let thread = record.gone.iter_mut().find_map(|gone| match &mut gone.was {
+            Was::Thread(status) => Some(status),
+            Was::Process(_) => None,
+        });
+        *thread.expect("a thread") = 0x7e
     }),
     (CallFilter::NAME, |record| {
         record.call_filters.push(CallFilter {

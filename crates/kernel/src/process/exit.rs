@@ -123,7 +123,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let last = process.remove_thread(current.task(), thread, lingers);
         // It may have been told of a signal that it did not take.
         signal::retarget(&process, !0);
-        thread.finish_end();
+        thread.finish_end(process.final_status().unwrap_or(status));
         let counted = thread.counted.lock().take();
         if last {
             *process.counted.lock() = counted;
