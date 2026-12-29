@@ -11,7 +11,7 @@ use handover::{
         CryptOptions, Faults, FlakeyTarget, MappedDisk, MappedTable, MappedTarget, TargetKind,
         TargetPart,
     },
-    Bytes, Record,
+    Bytes, Record, Why,
 };
 use vfs::Dev;
 
@@ -299,6 +299,20 @@ pub(super) fn leave_part(part: &Part) -> TargetPart {
     TargetPart {
         device: part.device().dev.encode(),
         start: part.start(),
+    }
+}
+
+/// Whether this kernel can have a mapped disk with the number and the names of
+/// `disk`. This takes no memory.
+pub(crate) fn check(disk: &MappedDisk) -> Result<(), Why> {
+    let Dev { major, minor } = Dev::decode(disk.device);
+    if major != MAJOR || minor >= MINORS {
+        return Err(Why::Value("a number that is not one of a mapped disk"));
+    }
+    let is_text = |bytes: &Bytes| str::from_utf8(&bytes.0).is_ok();
+    match is_text(&disk.name) && is_text(&disk.uuid) {
+        true => Ok(()),
+        false => Err(Why::Value("a name or a UUID that is no text")),
     }
 }
 

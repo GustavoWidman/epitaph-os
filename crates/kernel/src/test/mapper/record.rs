@@ -120,6 +120,35 @@ fn crypt(on: TargetPart, key: CryptKey) -> TargetKind {
     })
 }
 
+/// A record with a number or a name that this kernel has no mapped disk for is
+/// told before the programs end.
+pub(super) fn records_have_numbers_of_disks() -> TestResult {
+    let is_fine = |minor, name: &[u8], uuid: &[u8]| {
+        let uuid = Bytes(uuid.into());
+        record::check(&MappedDisk {
+            uuid,
+            ..disk(minor, name)
+        })
+        .is_ok()
+    };
+    check(
+        is_fine((1 << 20) - 1, "é".as_bytes(), b"") && !is_fine(1 << 20, b"a", b""),
+        "a wrong most of the numbers",
+    )?;
+    check(
+        !is_fine(0, b"\xff", b"") && !is_fine(0, b"a", b"\xff"),
+        "a name that is no text",
+    )?;
+    let of_another = MappedDisk {
+        device: Dev::new(MAJOR - 1, 0).encode(),
+        ..disk(0, b"a")
+    };
+    check(
+        record::check(&of_another).is_err(),
+        "a disk of another kind",
+    )
+}
+
 /// Goes on with the disks of `record`. The bytes that those below start with
 /// are looked at only when a driver finds one.
 fn arrive(record: &Record) -> (OnDisks, Cleared) {

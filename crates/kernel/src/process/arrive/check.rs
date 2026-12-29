@@ -12,10 +12,10 @@
 use handover::{
     parts::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
-        GroupFile, Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe,
-        Process, RawSocket, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space,
-        TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
+        GroupFile, Interests, Interface, KernelFilesystem, Kind, LoopDisk, Machine, MappedDisk,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace, NetlinkSocket,
+        PacketSocket, Pipe, Process, RawSocket, SemaphoreWait, SentDatagram, SocketAttributes,
+        SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -24,6 +24,7 @@ use vfs::tmpfs;
 
 use super::{choice, files, process, thread, Made};
 use crate::{
+    block::{loop_device, mapper},
     cgroup, epoll,
     fs::places,
     inet::{errors::record::error_again, filter, record::check_attributes, Common},
@@ -53,6 +54,16 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.gone, Gone::NAME, pidfd::record::check)?;
     each(&record.descriptors, Descriptors::NAME, files::check_table)?;
     each(&record.files, File::NAME, files::check_file)?;
+    each(
+        &record.loop_disks,
+        LoopDisk::NAME,
+        loop_device::record::check,
+    )?;
+    each(
+        &record.mapped_disks,
+        MappedDisk::NAME,
+        mapper::record::check,
+    )?;
     each(&record.pipes, Pipe::NAME, |left| {
         pipe::Pipe::size_again(left).map(drop)
     })?;
