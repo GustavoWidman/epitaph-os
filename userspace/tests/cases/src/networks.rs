@@ -35,9 +35,10 @@ pub const INFO_DATA: u16 = 2;
 pub const INFO_SLAVE_DATA: u16 = 5;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWQDISC: u16 = 36;
-const TCA_KIND: u16 = 1;
-const TCA_OPTIONS: u16 = 2;
-const TC_H_ROOT: u32 = u32::MAX;
+pub const TCA_KIND: u16 = 1;
+pub const TCA_OPTIONS: u16 = 2;
+/// The class of all that an interface sends.
+pub const TC_H_ROOT: u32 = u32::MAX;
 pub const VETH_PEER: u16 = 1;
 pub const RT_SCOPE_NOWHERE: u8 = 255;
 /// When a datagram that did not come is sent again. Linux routes to an
@@ -72,6 +73,21 @@ pub fn octets(address: IpAddr) -> (u8, Vec<u8>) {
     }
 }
 
+/// The options of a `tbf` that lets `rate` bytes a second through and `burst` at
+/// once, while up to `limit` bytes wait.
+pub fn bucket(rate: u32, limit: u32, burst: u32) -> Vec<u8> {
+    const TCA_TBF_PARMS: u16 = 1;
+    const TCA_TBF_BURST: u16 = 6;
+    // `struct tc_tbf_qopt`: two `struct tc_ratespec` of 12 bytes, whose last
+    // word is the rate, then the limit, the burst in ticks and the MTU.
+    let words = [0, 0, rate, 0, 0, 0, limit, 0, 0];
+    let parameters: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    nest(&[
+        (TCA_TBF_PARMS, &parameters),
+        (TCA_TBF_BURST, &burst.to_ne_bytes()),
+    ])
+}
+
 fn parse(text: &str) -> IpAddr {
     let address = text.parse();
     address.unwrap_or_else(|_| fail(format!("{text:?} is no address")))
@@ -102,6 +118,40 @@ pub fn link_body(index: i32, flags: u32, mask: u32) -> [u8; 16] {
     fixed[8..12].copy_from_slice(&flags.to_ne_bytes());
     fixed[12..].copy_from_slice(&mask.to_ne_bytes());
     fixed
+}
+
+/// What a queueing discipline counts.
+pub struct QueueCounts {
+    /// Of what it let through.
+    pub bytes: u64,
+    pub packets: u32,
+    /// The bytes that wait in it.
+    pub backlog: u32,
+    pub drops: u32,
+}
+
+impl QueueCounts {
+    /// Those in what the kernel says of `queue`.
+    pub fn of(queue: &Message) -> QueueCounts {
+        const TCA_STATS2: u16 = 7;
+        const TCA_STATS_BASIC: u16 = 1;
+        const TCA_STATS_QUEUE: u16 = 3;
+        let statistics = Message {
+            kind: 0,
+            flags: 0,
+            seq: 0,
+            body: queue.attr(20, TCA_STATS2).expect("statistics"),
+        };
+        let basic = statistics.attr(0, TCA_STATS_BASIC).expect("counters");
+        let queue = statistics.attr(0, TCA_STATS_QUEUE).expect("a backlog");
+        let word = |of: &[u8], at: usize| u32::from_ne_bytes(of[at..at + 4].try_into().unwrap());
+        QueueCounts {
+            bytes: u64::from(word(&basic, 0)) | u64::from(word(&basic, 4)) << 32,
+            packets: word(&basic, 8),
+            backlog: word(&queue, 4),
+            drops: word(&queue, 8),
+        }
+    }
 }
 
 /// A machine with its own interfaces, addresses, routes and settings.
@@ -306,15 +356,21 @@ impl Machine {
 
     /// The same with the `options` of the discipline.
     pub fn queue_with(&self, name: &str, kind: &str, options: &[(u16, &[u8])]) {
+        self.queue_at(name, (TC_H_ROOT, 0), kind, &nest(options));
+    }
+
+    /// Queues what interface `name` sends in a class of another discipline, or
+    /// for [`TC_H_ROOT`] all of it. The new one gets `handle`, or any for 0, and
+    /// `options` as this `kind` has them.
+    pub fn queue_at(&self, name: &str, (class, handle): (u32, u32), kind: &str, options: &[u8]) {
         let index = self.index(name) as u32;
-        let words = [AF_UNSPEC as u32, index, 0, TC_H_ROOT, 0];
+        let words = [AF_UNSPEC as u32, index, handle, class, 0];
         let body: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
         let kind = [kind.as_bytes(), &[0]].concat();
         let flags = NLM_F_CREATE | NLM_F_REPLACE;
-        let options = nest(options);
         let mut attributes: Vec<(u16, &[u8])> = vec![(TCA_KIND, &kind)];
         if !options.is_empty() {
-            attributes.push((TCA_OPTIONS, &options));
+            attributes.push((TCA_OPTIONS, options));
         }
         let code = self.ask(RTM_NEWQDISC, flags, &body, &attributes);
         expect(code, 0, "a queueing discipline");
@@ -334,21 +390,11 @@ impl Machine {
     /// Has interface `name` send `rate` bytes a second, with up to `limit`
     /// bytes that wait for it.
     pub fn slow_down(&self, name: &str, rate: u32, limit: u32) {
-        const TCA_TBF_PARMS: u16 = 1;
-        const TCA_TBF_BURST: u16 = 6;
-        const BURST: u32 = 10_000;
-        // `struct tc_tbf_qopt`: two `struct tc_ratespec` of 12 bytes, whose
-        // last word is the rate, then the limit, the burst in ticks and the
-        // MTU.
-        let words = [0, 0, rate, 0, 0, 0, limit, 0, 0];
-        let parameters: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let burst = BURST.to_ne_bytes();
-        let options: [(u16, &[u8]); 2] = [(TCA_TBF_PARMS, &parameters), (TCA_TBF_BURST, &burst)];
-        self.queue_with(name, "tbf", &options);
+        self.queue_at(name, (TC_H_ROOT, 0), "tbf", &bucket(rate, limit, 10_000));
     }
 
     /// What is said of each queueing discipline of interface `name`.
-    fn queues(&self, name: &str) -> Vec<Message> {
+    pub fn queues(&self, name: &str) -> Vec<Message> {
         const RTM_GETQDISC: u16 = 38;
         let index = self.index(name).to_ne_bytes();
         let request = Request::new(RTM_GETQDISC, NLM_F_DUMP, 35, &[0; 20]);
@@ -369,21 +415,11 @@ impl Machine {
     /// The bytes that wait to leave interface `name`, and how many packets
     /// its queueing discipline dropped.
     pub fn backlog(&self, name: &str) -> (u32, u32) {
-        const TCA_STATS2: u16 = 7;
-        const TCA_STATS_QUEUE: u16 = 3;
         let queues = self.queues(name);
         let is_root = |queue: &&Message| queue.body[12..16] == TC_H_ROOT.to_ne_bytes();
         let root = queues.iter().find(is_root).expect("a queueing discipline");
-        let body = root.attr(20, TCA_STATS2).expect("statistics");
-        let statistics = Message {
-            kind: 0,
-            flags: 0,
-            seq: 0,
-            body,
-        };
-        let queue = statistics.attr(0, TCA_STATS_QUEUE).expect("a backlog");
-        let word = |at: usize| u32::from_ne_bytes(queue[at..at + 4].try_into().unwrap());
-        (word(4), word(8))
+        let counts = QueueCounts::of(root);
+        (counts.backlog, counts.drops)
     }
 
     /// The names of the interfaces, in the order they are listed.
