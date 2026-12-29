@@ -192,7 +192,7 @@ const XTABLES: [&str; 74] = [
 /// they make, mounts of autofs, overlay, FUSE and configfs, some extensions of
 /// iptables, what lists sockets, the virtio console, a network card, and both
 /// ends of NFS.
-pub(crate) const USER: [&str; 50] = [
+pub(crate) const USER: [&str; 51] = [
     "autofs4",
     "virtio_pci",
     "virtio_console",
@@ -211,6 +211,7 @@ pub(crate) const USER: [&str; 50] = [
     "veth",
     "dummy",
     "bridge",
+    "nft_meta_bridge",
     "nft_compat",
     "ipt_rpfilter",
     "ip6t_rpfilter",
