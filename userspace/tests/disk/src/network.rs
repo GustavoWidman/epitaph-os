@@ -35,10 +35,9 @@ use streams::{Endless, Moments};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
-/// The one that gives up its first starts, and how many. Only the builds of
-/// the odd numbers do that.
+/// The one that gives up its first starts. Only the builds of the odd numbers
+/// do that.
 const REFUSING: u32 = 3;
-const REFUSED: u32 = 300;
 /// How many of these come with connections in all states.
 const REFUSED_WITH_ALL: u32 = 20;
 
@@ -75,6 +74,16 @@ const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOCALHOST6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 const EVERYWHERE: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 const EVERYWHERE6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+
+/// How many starts that one gives up: each comes at another moment of what
+/// everybody does.
+fn refused() -> u32 {
+    if next::is_emulated() {
+        100
+    } else {
+        300
+    }
+}
 
 fn main() {
     match std::env::args().next().as_deref() {
@@ -683,9 +692,10 @@ fn go_on() -> ! {
     let mut kept = Kept::new();
     let used = words.used();
     let mut moments_rng = Rng(6);
+    let refused = refused();
     for number in 1..=KERNELS {
         match number {
-            REFUSING => next.load_with(number, &format!("epitaph.handover=refuses:{REFUSED}")),
+            REFUSING => next.load_with(number, &format!("epitaph.handover=refuses:{refused}")),
             _ => next.load(number),
         }
         if number == 1 {
@@ -694,10 +704,10 @@ fn go_on() -> ! {
         }
         kept.note();
         if number == REFUSING + 1 {
-            let busy: u32 = (REFUSED_WITH_ALL..REFUSED)
+            let busy: u32 = (REFUSED_WITH_ALL..refused)
                 .map(|_| start_next(Err(ECANCELED)))
                 .sum();
-            say(&format!("{REFUSED} starts given up, {busy} more refused"));
+            say(&format!("{refused} starts given up, {busy} more refused"));
             kept.look();
             client.look();
             endless.look();

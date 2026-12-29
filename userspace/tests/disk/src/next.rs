@@ -73,6 +73,12 @@ pub fn command_line() -> String {
     read().unwrap_or_else(|_| with_proc(|| must(read(), "the command line")))
 }
 
+/// Whether the CPUs are emulated, on which a change of the kernel takes some
+/// four times as long.
+pub fn is_emulated() -> bool {
+    command_line().split_whitespace().any(|it| it == "emulated")
+}
+
 fn load(kernel: &str, line: &str, flags: u64) {
     let open = |path: &str| must(File::open(path), path);
     let loaded = kexec::load(&open(kernel), &open(INITRAMFS), line, flags);
