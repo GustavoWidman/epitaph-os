@@ -118,6 +118,7 @@ pub fn execve(
     if let Some(old) = thread.live_mm() {
         exit::clear_child_word(thread, &old);
         mm.core.inherit(&old.core);
+        mm.exec_gain.inherit(&old.exec_gain);
     }
     // The old memory may be another process's too, for which nothing
     // changes. So the new one is guarded before it is there to be seen, and

@@ -589,6 +589,7 @@ fn space(
     // Without `..`, as whoever adds a field has to see to it here.
     let Mm {
         core,
+        exec_gain,
         barriers,
         // The pages and what maps them.
         space: _,
@@ -603,7 +604,8 @@ fn space(
         threads: _,
     } = mm;
     Ok(Space {
-        dumpable: core.dumpable() as u32,
+        dumpable: core.dumpable() as u16,
+        exec_gain: exec_gain.bits() as u16,
         dump_filter: core.filter().0,
         barriers: barriers.load(Ordering::Relaxed),
         user_namespace: namespaces.number_of(owner)?,

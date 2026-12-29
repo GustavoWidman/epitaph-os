@@ -481,6 +481,7 @@ impl AddressSpace {
             most_pages: [self.most_mapped(), self.most_resident()],
             future: marks_of(*future)?,
             dumpable: 0,
+            exec_gain: 0,
             dump_filter: 0,
             barriers: 0,
             user_namespace: 0,

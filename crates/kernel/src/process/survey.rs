@@ -763,6 +763,7 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
     let Mm {
         // The record has these.
         core: _,
+        exec_gain: _,
         barriers: _,
         // These get a line, or what is in them does.
         space: _,

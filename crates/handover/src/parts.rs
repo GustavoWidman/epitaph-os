@@ -137,7 +137,7 @@ sections! {
     68 RouteRule "rule for routes" version 2,
     69 Neighbor "neighbor" version 2,
     3 Object "object" version 4,
-    4 Space "address space" version 5,
+    4 Space "address space" version 6 with the bytes of 5,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
     6 Terminal "terminal" version 2,
@@ -335,8 +335,11 @@ fields! {
         pub most_pages: [u64; 2],
         /// What `mlockall` gives new mappings.
         pub future: Marks,
-        /// `PR_SET_DUMPABLE`, and `/proc/<pid>/coredump_filter`.
-        pub dumpable: u32,
+        /// `PR_SET_DUMPABLE`.
+        pub dumpable: u16,
+        /// `PR_SET_MDWE`, which version 5 has a 0 for.
+        pub exec_gain: u16,
+        /// `/proc/<pid>/coredump_filter`.
         pub dump_filter: u32,
         /// What `MEMBARRIER_CMD_GET_REGISTRATIONS` gives.
         pub barriers: u32,

@@ -165,6 +165,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let populate =
         flags.contains(MapFlags::MAP_POPULATE) && !flags.contains(MapFlags::MAP_NONBLOCK);
     let map_in = |mm: &Arc<Mm>, backing, name| {
+        mm.may_gain(protection, protection)?;
         let (pages, traits) = mm.with_turns(|space| {
             let traits = space.future_traits().changed(asked, refused);
             if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), len as u64) {
@@ -297,7 +298,8 @@ pub fn mprotect(mut address: u64, mut len: u64, prot: u32) -> Result {
         return Err(Errno::EINVAL);
     }
     let current = current();
-    current.thread().mm().with(|space| {
+    let mm = current.thread().mm();
+    mm.with(|space| {
         if down {
             // Everything from the start of the stack that the address is in.
             let end = address.saturating_add(len);
@@ -328,7 +330,18 @@ pub fn mprotect(mut address: u64, mut len: u64, prot: u32) -> Result {
                 return Err(Errno::ENOMEM);
             }
         }
-        space.protect(VirtAddr::new(address), len as usize, protection)
+        let at = VirtAddr::new(address);
+        if mm.exec_gain.bits() != 0 {
+            // Up to the first mapping that would gain execution.
+            let range = address..address.saturating_add(len);
+            let may = |vma: &Vma| mm.may_gain(vma.protection, protection);
+            let (end, outcome) = space.reach(range, may);
+            if outcome == Err(Errno::EACCES) {
+                space.protect(at, (end - address) as usize, protection)?;
+                return outcome;
+            }
+        }
+        space.protect(at, len as usize, protection)
     })?;
     Ok(0)
 }
