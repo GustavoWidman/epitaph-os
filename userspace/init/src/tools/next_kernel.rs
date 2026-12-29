@@ -8,7 +8,7 @@ use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use unit::next_kernel::{
-    in_turn, is_swap, reasons, unit_of, Blocked, Plan, Survey, Units, PROPERTIES,
+    has_no_room, in_turn, is_swap, reasons, unit_of, Blocked, Plan, Survey, Units, PROPERTIES,
 };
 
 use super::kexec::{self, Next, Programs};
@@ -26,6 +26,8 @@ const SURVEY: &str = "/sys/kernel/epitaph_handover";
 const TRIAL: &str = "/proc/sys/kernel/epitaph_trial";
 /// The swap areas that are on.
 const SWAPS: &str = "/proc/swaps";
+/// Has the memory that is free.
+const MEMINFO: &str = "/proc/meminfo";
 /// The generation of NixOS whose units run.
 const SYSTEM: &str = "/run/current-system";
 /// The units that this has stopped, there from before the first one stops until
@@ -135,7 +137,7 @@ impl Found {
         let group = |pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
         let table = fs::read_to_string(SWAPS).unwrap_or_default();
         let target = |path: &str| Some(fs::canonicalize(path).ok()?.to_str()?.to_owned());
-        let swaps = units.of_swaps(&table, target);
+        let swaps = units.swaps(&table, target, disk_at);
         let mut blocked = survey.blocked(&units, &swaps, group);
         problems.append(&mut blocked.for_good);
         let mut at_work = Vec::new();
@@ -152,6 +154,8 @@ impl Found {
             }
             Plan::default()
         });
+        let meminfo = fs::read_to_string(MEMINFO).unwrap_or_default();
+        problems.extend(has_no_room(&swaps, &plan.stop, &meminfo));
         Ok(Self {
             next,
             blocked,
@@ -173,6 +177,21 @@ impl Found {
             "another kernel cannot start under these programs, {why}\n{ways}"
         ))
     }
+}
+
+/// The name of the disk that is the block device at `path`, as `/sys/block` has
+/// it, unless it is a partition.
+fn disk_at(path: &str) -> Option<String> {
+    let of = fs::metadata(path).ok()?;
+    if !of.file_type().is_block_device() {
+        return None;
+    }
+    let (major, minor) = (libc::major(of.rdev()), libc::minor(of.rdev()));
+    let device = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    if device.join("partition").exists() {
+        return None;
+    }
+    Some(device.file_name()?.to_str()?.to_owned())
 }
 
 /// Fails if the kernel comes with other units than those that run, which the
