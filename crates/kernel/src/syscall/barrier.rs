@@ -39,6 +39,16 @@ const KNOWN: u32 = GLOBAL
     | REGISTER_PRIVATE_EXPEDITED_RSEQ
     | GET_REGISTRATIONS;
 
+/// What `GET_REGISTRATIONS` says of those that a process has. Each of the
+/// special ones shows the plain one too, which it does not allow.
+fn shown(registered: u32) -> u32 {
+    const SPECIAL: u32 = REGISTER_PRIVATE_EXPEDITED_SYNC_CORE | REGISTER_PRIVATE_EXPEDITED_RSEQ;
+    match registered & SPECIAL {
+        0 => registered,
+        _ => registered | REGISTER_PRIVATE_EXPEDITED,
+    }
+}
+
 pub fn membarrier(command: u32, flags: u32, cpu: i32) -> Result {
     let cpus = match (command, flags, u32::try_from(cpu)) {
         (PRIVATE_EXPEDITED_RSEQ, FLAG_CPU, Ok(cpu)) => {
@@ -54,7 +64,7 @@ pub fn membarrier(command: u32, flags: u32, cpu: i32) -> Result {
     };
     match command {
         QUERY => return Ok(KNOWN.into()),
-        GET_REGISTRATIONS => return Ok(mm.barriers().load(Ordering::Relaxed).into()),
+        GET_REGISTRATIONS => return Ok(shown(mm.barriers().load(Ordering::Relaxed)).into()),
         // A barrier on every CPU orders every process, registered or not.
         GLOBAL | GLOBAL_EXPEDITED => tlb::barrier(Scope::Kernel, Also::Nothing),
         PRIVATE_EXPEDITED => {

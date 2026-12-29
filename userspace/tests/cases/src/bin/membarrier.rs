@@ -52,6 +52,20 @@ fn commands() {
     }
 
     check("at first", membarrier(GET_REGISTRATIONS), Ok(0));
+    for special in [
+        REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+        REGISTER_PRIVATE_EXPEDITED_RSEQ,
+    ] {
+        let child = sys::spawn(|| {
+            check("registering", membarrier(special), Ok(0));
+            let shown = Ok(special | REGISTER_PRIVATE_EXPEDITED);
+            check("a special one", membarrier(GET_REGISTRATIONS), shown);
+            check("a plain one", membarrier(PRIVATE_EXPEDITED), Err(EPERM));
+            0
+        });
+        let status = sys::exit_code(sys::wait(child));
+        check("a child with a special one", status, Some(0));
+    }
     for (command, register) in [
         (PRIVATE_EXPEDITED, REGISTER_PRIVATE_EXPEDITED),
         (
