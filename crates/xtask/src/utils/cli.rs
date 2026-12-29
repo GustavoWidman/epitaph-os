@@ -62,8 +62,9 @@ impl Cli {
             CommandLine::Products {
                 directory,
                 boots_on,
+                share,
                 options,
-            } => test::products(options, boots_on, &directory),
+            } => test::products(options, boots_on, share, &directory),
             CommandLine::Bench(options) => test::bench(options),
             CommandLine::Lint { quick } => commands::lint(quick),
             CommandLine::Host {
@@ -121,6 +122,10 @@ enum CommandLine {
         /// architecture.
         #[arg(long, value_name = "ARCH")]
         boots_on: Option<Target>,
+        /// Make this share alone. The files of all shares together are the
+        /// products.
+        #[arg(long, value_enum, default_value = "all")]
+        share: test::Share,
         /// The tests, as `cargo xtask test` takes them.
         #[command(flatten)]
         options: test::Options,

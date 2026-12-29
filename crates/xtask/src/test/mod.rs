@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{ArgGroup, Args, ValueEnum};
 
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
+pub(crate) use self::build::Share;
 
 use self::catalog::{Boot, BootKind, Kernel};
 use self::handover::Refusals;
@@ -241,25 +242,26 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     if let Some(dir) = &options.products {
         products::take(dir)?;
     }
-    run_or_compile(options, false)
+    run_or_compile(options, None)
 }
 
-/// Makes what the compilers make for the tests that `options` name, into the
-/// directory `dir`.
+/// Makes what the compilers make for the tests that `options` name, or a share
+/// of it, into the directory `dir`.
 pub(crate) fn products(
     options: Options,
     boots_on: Option<Target>,
+    share: Share,
     dir: &Path,
 ) -> Result<(), String> {
     if options.products.is_some() {
         return Err("the products are made here, and taken with `cargo xtask test`".to_string());
     }
-    products::fill(dir, boots_on, || run_or_compile(options, true))
+    products::fill(dir, boots_on, || run_or_compile(options, Some(share)))
 }
 
-/// Runs the tests that `options` name, or for `products`, makes what the
-/// compilers make for them.
-fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
+/// Runs the tests that `options` name, or for `products`, makes that share of
+/// what the compilers make for them.
+fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), String> {
     let started = Instant::now();
     let targets = match options.arch {
         Arch::X86_64 => vec![Target::X86_64],
@@ -277,7 +279,7 @@ fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
         (false, false) if options.quick => Flavor::Quick,
         (false, false) => Flavor::Debug,
     };
-    if products || options.products.is_some() {
+    if products.is_some() || options.products.is_some() {
         println!("products of {}", flavor.describe());
     }
     let kernels = match options.kernel {
@@ -297,7 +299,7 @@ fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
         ));
     }
     let cut = options.filters == ["journal-crash"];
-    if !products && (cut || options.filters == ["journal-reboot"]) {
+    if products.is_none() && (cut || options.filters == ["journal-reboot"]) {
         suites.nixos.push(catalog::UserTest::Script(
             if cut {
                 "journal_crash"
@@ -446,8 +448,8 @@ fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
             }
         }
     }
-    if products {
-        return build::compile(&boots, &suites, flavor);
+    if let Some(share) = products {
+        return build::compile(&boots, &suites, flavor, share);
     }
     if options.is_soak() {
         return soak::run(

@@ -285,10 +285,35 @@ fn targets(boots: &[Boot]) -> Vec<Target> {
     targets
 }
 
-/// Makes what the compilers make for `boots`, with kernels of the given
-/// flavor, and puts together no image of it. [`build`] then finds all it asks
-/// for among the products.
-pub(crate) fn compile(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(), String> {
+/// What a machine compiles for some boots, while others compile the rest.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Share {
+    All,
+    /// The kernel that takes over in the `kexec` boots.
+    SecondKernel,
+    /// All but the second kernel.
+    Rest,
+}
+
+impl Share {
+    fn has(self, kernel: KernelBuild) -> bool {
+        match self {
+            Self::All => true,
+            Self::SecondKernel => kernel.is_beside(),
+            Self::Rest => !kernel.is_beside(),
+        }
+    }
+}
+
+/// Makes what the compilers make for `boots`, or a share of it, with kernels of
+/// the given flavor, and puts together no image of it. [`build`] then finds all
+/// it asks for among the products.
+pub(crate) fn compile(
+    boots: &[Boot],
+    suites: &Suites,
+    flavor: Flavor,
+    share: Share,
+) -> Result<(), String> {
     for target in targets(boots) {
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
             .iter()
@@ -300,6 +325,19 @@ pub(crate) fn compile(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result
         if installed && !kernels.contains(&KernelBuild::Default) {
             kernels.push(KernelBuild::Default);
         }
+        kernels.retain(|&kernel| share.has(kernel));
+        let compile_kernels = || {
+            each_kernel(&kernels, |kernel| {
+                compile_kernel(target, kernel, flavor).map(drop)
+            })
+        };
+        if share == Share::SecondKernel {
+            if kernels.is_empty() {
+                return Err("none of these boots has a second kernel".to_string());
+            }
+            compile_kernels()?;
+            continue;
+        }
         let translates = installed
             || needs.login
             || !needs.systems.is_empty()
@@ -310,9 +348,7 @@ pub(crate) fn compile(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result
                 if !kernels.is_empty() {
                     build_loader(target)?;
                 }
-                each_kernel(&kernels, |kernel| {
-                    compile_kernel(target, kernel, flavor).map(drop)
-                })
+                compile_kernels()
             }),
             Box::new(|| {
                 if installed || needs.default || needs.login {
