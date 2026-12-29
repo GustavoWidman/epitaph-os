@@ -528,8 +528,15 @@ pub(super) fn kept_from_files() -> usize {
 /// How many more pages would have to be free for the machine not to be
 /// short of memory.
 pub fn shortage() -> usize {
+    missing(1)
+}
+
+/// How many more pages would have to be free for `times` as many as those with
+/// which the machine is short of memory. Those in the caches of the CPUs do
+/// not count.
+pub fn missing(times: usize) -> usize {
     let frames = FRAMES.lock();
-    frames.low.saturating_sub(frames.free_pages)
+    (times * frames.low).saturating_sub(frames.free_pages)
 }
 
 /// Allocates `2^order` contiguous frames with a reference count of one.
