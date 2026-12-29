@@ -84,7 +84,10 @@ def table(files):
     seconds = seconds_of(files)
     names = {name for name, _ in seconds}
     suites = {name.split("::")[0] for name in names} - {"boot"}
-    tests = {name.split("::", 1)[1] for name in names if not name.startswith("boot::")}
+    # No boot has the name of a script of the console, which may have that of one.
+    tests = {
+        name.split("::", 1)[1] for name in names if not name.startswith(("boot::", "console::"))
+    }
     rows = {}
     for name in names:
         suite, _, rest = name.partition("::")

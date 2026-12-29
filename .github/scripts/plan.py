@@ -215,6 +215,9 @@ class Tree:
             if path == f"{before}{stem}{after}" and stem and "/" not in stem:
                 if before == "userspace/tests/cases/src/":
                     return self.tests_with(stem) or names
+                # That one boots only for a filter that names it.
+                if before == "tests/console/" and self.script(path)[0] == "nixos-login":
+                    return ["nixos-login"]
                 return [name.replace("{}", stem) for name in names]
         return []
 
@@ -235,6 +238,8 @@ class Tree:
 
     def script(self, path):
         """What a console script boots, and the machines that have it."""
+        if not (self.root / path).exists():
+            return "", []
         asks = dict(re.findall(r"^(kernel|arch|machine|boot) (\S+)", self.read(path), re.M))
         if "machine" in asks:
             asks["arch"] = "aarch64"
@@ -243,7 +248,7 @@ class Tree:
         return asks["boot"], [
             run
             for run, (arch, kernel) in RUNS.items()
-            if asks["boot"] in ("default", "ktest")
+            if asks["boot"] in self.areas["whole"][run]
             and asks.get("kernel", kernel) == kernel
             and asks.get("arch", arch) == arch
         ]
@@ -260,7 +265,7 @@ class Tree:
     def runs_on(self, name, path):
         """The machines that have a test of this file."""
         suite = name.split("::")[0]
-        if suite == "console":
+        if suite == "console" or path.startswith("tests/console/"):
             return self.script(path)[1]
         suites = {test.split("::")[0] for tests in self.areas["tests"].values() for test in tests}
         if suite not in suites:
