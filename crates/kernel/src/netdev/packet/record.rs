@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use abi::Errno;
 use handover::{
-    parts::{self, Frames, Holder, PacketMember, WaitingFrame},
+    parts::{self, FrameMark, FrameMarks, Frames, Holder, PacketMember, WaitingFrame},
     sort_by_key,
     waiting::{Reader, Writer},
     Record, Why,
@@ -34,7 +34,7 @@ use crate::{
     netdev::{
         links,
         send_buffer::SendBuffer,
-        socket::{LinkSocket, Settings},
+        socket::{Extra, Settings},
     },
     poll::Head,
     sched::reschedule_if_needed,
@@ -43,18 +43,17 @@ use crate::{
     time::nanos,
 };
 
-impl PacketSocket {
-    /// What the record has no place for in the socket.
-    pub fn why_not_kept(&self) -> Option<&'static str> {
-        self.settings().why_not_kept()
-    }
+/// What a record without any says of a frame.
+const NO_MARKS: FrameMark = FrameMark {
+    mark: 0,
+    priority: 0,
+    lost: 0,
+};
 
+impl PacketSocket {
     /// Adds the socket to `record`, with its frames. It is in the namespace
     /// with the number `net`.
     pub fn record(&self, number: u32, net: u32, record: &mut Record) -> Result<(), Errno> {
-        if let Some(why) = self.why_not_kept() {
-            return Err(refused(&format_args!("a socket {why}")));
-        }
         let Self {
             // The caller has its number.
             net: _,
@@ -106,8 +105,7 @@ impl PacketSocket {
             bytes: _,
             queued,
             dropped,
-            // Only a list of sockets and options that stand in the way tell it.
-            lost: _,
+            lost,
             auxdata,
             version,
             vnet,
@@ -135,7 +133,12 @@ impl PacketSocket {
             members,
             waiting,
         };
+        let is_plain = settings.extra == Extra::default() && lost == dropped;
+        let further = (!is_plain).then(|| settings.extra.recorded(holder, *lost));
         drop(state);
+        if let Some(further) = further {
+            push(&mut record.further_options, further)?;
+        }
         push(&mut record.packet_sockets, socket)
     }
 
@@ -170,6 +173,7 @@ impl PacketSocket {
             waiting: _,
         } = left;
         let holder = Holder::packet(*number);
+        let further = record.further_options_of(&holder);
         let frames = frames_again(&holder, record)?;
         let mut asked = list_of(members.len()).map_err(|_| Why::NoMemory)?;
         asked.extend(members.iter().map(Member::arrived));
@@ -184,12 +188,11 @@ impl PacketSocket {
                 last: Last::arrived(*last_read),
                 queued: *queued,
                 dropped: *dropped,
-                // Of those before, the ones that the statistics have yet to tell.
-                lost: *dropped,
+                lost: further.map_or(*dropped, |further| further.lost),
                 auxdata: *tells_more,
                 version: *version as i32,
                 vnet: *virtio_header as usize,
-                settings: Settings::arrived(options)?,
+                settings: Settings::arrived(options, further)?,
                 error: error_again(*error)?,
             }),
             // It asks for them in `go_on`.
@@ -220,17 +223,39 @@ fn record_frames(
         push(&mut some.frames, frame.recorded())?;
         reschedule_if_needed();
     }
-    Ok(writer.len())
+    let bytes = writer.len();
+    record_marks(frames, holder, record)?;
+    Ok(bytes)
+}
+
+/// Adds what else is told of `frames`, if any of it is not 0.
+fn record_marks(frames: &[Arc<Frame>], holder: &Holder, record: &mut Record) -> Result<(), Errno> {
+    if frames.iter().all(|frame| frame.marks() == NO_MARKS) {
+        return Ok(());
+    }
+    for some in frames.chunks(FrameMarks::MOST) {
+        let mut marks = list_of(some.len())?;
+        marks.extend(some.iter().map(|frame| frame.marks()));
+        let some = FrameMarks {
+            socket: holder.clone(),
+            marks,
+        };
+        push(&mut record.frame_marks, some)?;
+        reschedule_if_needed();
+    }
+    Ok(())
 }
 
 fn frames_again(holder: &Holder, record: &Record) -> Result<VecDeque<Arc<Frame>>, Why> {
     let mut frames = VecDeque::new();
     let mut bytes = record.waiting_in(holder);
+    let marks = record.marks_in(holder).iter();
+    let mut marks = marks.flat_map(|some| &some.marks);
     for some in record.frames_in(holder) {
         let room = frames.try_reserve(some.frames.len());
         room.map_err(|_| Why::NoMemory)?;
         for left in &some.frames {
-            frames.push_back(Arc::new(Frame::arrived(left, &mut bytes)?));
+            frames.push_back(Arc::new(Frame::arrived(left, marks.next(), &mut bytes)?));
             reschedule_if_needed();
         }
     }
@@ -248,7 +273,7 @@ impl Frame {
             checksum,
             network_offset,
             tag,
-            // The options that tell these stand in the way.
+            // See `marks`.
             mark: _,
             priority: _,
             lost: _,
@@ -265,7 +290,19 @@ impl Frame {
         }
     }
 
-    fn arrived(left: &WaitingFrame, bytes: &mut Reader<'_>) -> Result<Self, Why> {
+    fn marks(&self) -> FrameMark {
+        FrameMark {
+            mark: self.mark,
+            priority: self.priority,
+            lost: self.lost,
+        }
+    }
+
+    fn arrived(
+        left: &WaitingFrame,
+        marks: Option<&FrameMark>,
+        bytes: &mut Reader<'_>,
+    ) -> Result<Self, Why> {
         let WaitingFrame {
             len,
             whole,
@@ -276,6 +313,11 @@ impl Frame {
             offloads,
             at,
         } = left;
+        let FrameMark {
+            mark,
+            priority,
+            lost,
+        } = marks.cloned().unwrap_or(NO_MARKS);
         let mut data = list_of(*len as usize).map_err(|_| Why::NoMemory)?;
         bytes.each(*len as usize, |piece| data.extend_from_slice(piece))?;
         Ok(Self {
@@ -287,9 +329,9 @@ impl Frame {
             checksum: *checksums,
             network_offset: *packet_at,
             tag: tag.map(|[control, protocol]| Tag { protocol, control }),
-            mark: 0,
-            priority: 0,
-            lost: 0,
+            mark,
+            priority,
+            lost,
         })
     }
 }

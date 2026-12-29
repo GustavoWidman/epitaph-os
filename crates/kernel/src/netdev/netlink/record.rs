@@ -41,7 +41,7 @@ use crate::{
     },
     namespace::{Net, NetNs},
     netdev::{
-        socket::{LinkSocket, Settings},
+        socket::{Extra, Settings},
         LOOPBACK,
     },
     pidfd::{record::Targets, Known},
@@ -64,10 +64,8 @@ impl NetlinkSocket {
         if self.net.netfilter.logs.is_bound(self) {
             return Some("gets what a packet filter logs");
         }
-        if self.net.netfilter.queues.is_bound(self) {
-            return Some("decides about packets of a packet filter");
-        }
-        self.settings().why_not_kept()
+        let decides = self.net.netfilter.queues.is_bound(self);
+        decides.then_some("decides about packets of a packet filter")
     }
 
     /// Who opened the socket.
@@ -171,7 +169,12 @@ impl NetlinkSocket {
             last_event: uevent::last(),
             waiting,
         };
+        let is_plain = settings.extra == Extra::default();
+        let further = (!is_plain).then(|| settings.extra.recorded(holder, 0));
         drop(state);
+        if let Some(further) = further {
+            push(&mut record.further_options, further)?;
+        }
         push(&mut record.netlink_sockets, socket)
     }
 
@@ -231,7 +234,7 @@ impl NetlinkSocket {
                 error: error_again(*error)?,
                 dump: Dumping::Nothing,
                 room: *room as usize,
-                settings: Settings::arrived(options)?,
+                settings: Settings::arrived(options, record.further_options_of(&holder))?,
                 filter: Filter::arrived(&holder, record)?,
                 pktinfo: *tells_groups,
                 broadcast_error: *fails_senders,
@@ -252,7 +255,7 @@ impl NetlinkSocket {
 /// memory.
 pub fn check(left: &parts::NetlinkSocket) -> Result<(), Why> {
     protocol_again(left.protocol)?;
-    Settings::arrived(&left.options)?;
+    Settings::arrived(&left.options, None)?;
     error_again(left.error).map(drop)
 }
 

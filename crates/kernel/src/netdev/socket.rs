@@ -8,7 +8,7 @@ use core::time::Duration;
 use abi::{Errno, SocketOption};
 use buffer::Bytes;
 use handover::{
-    parts::{KeptOptions, LinkOptions},
+    parts::{FurtherOptions, FurtherSwitches, Holder, KeptOptions, LinkOptions},
     Why,
 };
 use vfs::{FileOps, PollEvents};
@@ -166,17 +166,25 @@ impl Extra {
     pub const SEND_LOCK: i32 = 1;
     pub const RECEIVE_LOCK: i32 = 2;
 
+    /// Those that are on or off, as the record names them.
+    const SWITCHES: [(SocketOption, FurtherSwitches); 7] = [
+        (SocketOption::SO_RXQ_OVFL, FurtherSwitches::LOSSES),
+        (SocketOption::SO_WIFI_STATUS, FurtherSwitches::WIFI_STATUS),
+        (SocketOption::SO_NOFCS, FurtherSwitches::NO_CHECKSUM),
+        (
+            SocketOption::SO_SELECT_ERR_QUEUE,
+            FurtherSwitches::SELECT_ERROR,
+        ),
+        (
+            SocketOption::SO_PREFER_BUSY_POLL,
+            FurtherSwitches::PREFER_POLLING,
+        ),
+        (SocketOption::SO_RCVMARK, FurtherSwitches::MARK),
+        (SocketOption::SO_RCVPRIORITY, FurtherSwitches::PRIORITY),
+    ];
+
     fn is_switch(option: SocketOption) -> bool {
-        matches!(
-            option,
-            SocketOption::SO_RXQ_OVFL
-                | SocketOption::SO_WIFI_STATUS
-                | SocketOption::SO_NOFCS
-                | SocketOption::SO_SELECT_ERR_QUEUE
-                | SocketOption::SO_PREFER_BUSY_POLL
-                | SocketOption::SO_RCVMARK
-                | SocketOption::SO_RCVPRIORITY
-        )
+        Extra::SWITCHES.iter().any(|(own, _)| *own == option)
     }
 
     /// Whether `option`, one of those that are on or off, is on.
@@ -230,6 +238,69 @@ impl Extra {
     pub fn lock(&mut self, lock: i32) {
         self.locks |= lock;
     }
+
+    /// What the record has of them for `socket`, which had no room for `lost`
+    /// frames.
+    pub fn recorded(&self, socket: Holder, lost: u32) -> FurtherOptions {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Self {
+            on: _,
+            mark,
+            rate,
+            departures,
+            cpu,
+            polling,
+            budget,
+            locks,
+        } = *self;
+        let switches = Extra::SWITCHES.iter();
+        let switches = switches.filter(|(option, _)| self.is_on(*option));
+        FurtherOptions {
+            socket,
+            switches: switches.fold(FurtherSwitches::default(), |all, (_, one)| all.with(*one)),
+            mark,
+            rate,
+            departures,
+            cpu,
+            // Neither is below zero.
+            polling: polling as u32,
+            budget: budget as u16,
+            locks: [Extra::SEND_LOCK, Extra::RECEIVE_LOCK].map(|lock| locks & lock != 0),
+            lost,
+        }
+    }
+
+    pub fn arrived(left: &FurtherOptions) -> Result<Self, Why> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let FurtherOptions {
+            socket: _,
+            switches,
+            mark,
+            rate,
+            departures,
+            cpu,
+            polling,
+            budget,
+            locks: [send, receive],
+            lost: _,
+        } = *left;
+        if departures.is_some_and(|flags| flags & !3 != 0) {
+            return Err(Why::Value("no such flags of SO_TXTIME"));
+        }
+        let on = Extra::SWITCHES.iter();
+        let on = on.filter(|(_, one)| switches.contains(*one));
+        let lock = |lock, is_on| if is_on { lock } else { 0 };
+        Ok(Self {
+            on: on.fold(0, |all, (option, _)| all | 1 << option.0),
+            mark,
+            rate,
+            departures,
+            cpu,
+            polling: i32::try_from(polling).map_err(|_| Why::Value("so long a poll"))?,
+            budget: budget.into(),
+            locks: lock(Extra::SEND_LOCK, send) | lock(Extra::RECEIVE_LOCK, receive),
+        })
+    }
 }
 
 /// The `SOL_SOCKET` options of these sockets.
@@ -266,21 +337,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// What the record has no place for in them.
-    pub fn why_not_kept(&self) -> Option<&'static str> {
-        let Extra { mark, locks, .. } = self.extra;
-        if mark != 0 {
-            return Some("has a mark");
-        }
-        // No buffer has another size than the one that it was given last, so
-        // nothing follows from its lock.
-        let plain = Extra {
-            locks,
-            ..Extra::default()
-        };
-        (self.extra != plain).then_some("has an option that the record has no place for")
-    }
-
     pub fn recorded(&self) -> LinkOptions {
         // Without `..`, as whoever adds a field has to see to it here.
         let Self {
@@ -291,7 +347,7 @@ impl Settings {
             pass_cred,
             low_water,
             kept,
-            // See `why_not_kept`.
+            // In a section of its own, see `Extra::recorded`.
             extra: _,
             stamps,
         } = *self;
@@ -307,7 +363,8 @@ impl Settings {
         }
     }
 
-    pub fn arrived(left: &LinkOptions) -> Result<Self, Why> {
+    /// Those of a socket with these `further` options, if it has some.
+    pub fn arrived(left: &LinkOptions, further: Option<&FurtherOptions>) -> Result<Self, Why> {
         // Without `..`, as whoever adds a field has to see to it here.
         let LinkOptions {
             send_buffer,
@@ -327,7 +384,7 @@ impl Settings {
             pass_cred: *passes_credentials,
             low_water: *low_water,
             kept: kept.into(),
-            extra: Extra::default(),
+            extra: further.map_or_else(|| Ok(Extra::default()), Extra::arrived)?,
             stamps: stamps.try_into()?,
         })
     }

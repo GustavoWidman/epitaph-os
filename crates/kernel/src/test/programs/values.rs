@@ -5,12 +5,12 @@ use alloc::vec;
 use handover::{
     parts::{
         Attribute, BridgePort, CallFilter, CallsOf, Credentials, Descriptors, File,
-        FilterInstruction, Gone, Group, GroupFile, GroupInode, Holder, Interests, Interface,
-        KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem,
-        MemoryInodes, MemoryNode, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
-        SecretKey, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket,
-        Thread, TimerFd, To, TunDevice, UdpSocket, UnixSocket, WaitNow, Was, WireguardDevice,
-        INITIAL,
+        FilterInstruction, FurtherOptions, Gone, Group, GroupFile, GroupInode, Holder, Interests,
+        Interface, KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNode, Namespace, NetlinkSocket, PacketSocket, Pipe,
+        Process, RawSocket, SecretKey, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter,
+        Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket, UnixSocket, WaitNow, Was,
+        WireguardDevice, INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -181,6 +181,12 @@ const VALUES: &[Value] = &[
     }),
     (SocketAttributes::NAME, |record| {
         record.socket_attributes[0].attributes.push(nameless())
+    }),
+    (FurtherOptions::NAME, |record| {
+        record.further_options[0].departures = Some(4)
+    }),
+    (FurtherOptions::NAME, |record| {
+        record.further_options[0].polling = 1 << 31
     }),
     (Interface::NAME, |record| {
         record.interfaces[0].name = text("a/b")
