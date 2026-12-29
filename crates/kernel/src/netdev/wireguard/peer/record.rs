@@ -96,7 +96,7 @@ impl Peer {
         let waiting = packets.map(|batch| batch.messages).sum();
         let left = core.leave().map(|secret| {
             let mut key = keys.pop().expect("a peer has no more keys");
-            key.bytes_mut().copy_from_slice(&secret[..]);
+            random::copy_key(key.bytes_mut(), &secret[..]);
             key
         });
         let LeftSessions {

@@ -146,7 +146,7 @@ impl Left {
 
 pub(super) fn secret_left(secret: &Secret<32>) -> Result<SecretKey, Errno> {
     let mut left = SecretKey::zeroes().map_err(|_| Errno::ENOMEM)?;
-    left.bytes_mut().copy_from_slice(&secret[..]);
+    random::copy_key(left.bytes_mut(), &secret[..]);
     Ok(left)
 }
 
