@@ -186,9 +186,10 @@ fn hold(qemu: &Child) -> io::Result<()> {
             _ => Ok(()),
         }
     };
-    let waits = format!("{} ", libc::SYS_ppoll);
+    let call = || fs::read_to_string(format!("/proc/{pid}/syscall"));
     trace(libc::PTRACE_SEIZE, "seize")?;
     loop {
+        let before = call()?;
         trace(libc::PTRACE_INTERRUPT, "interrupt")?;
         let mut status = 0;
         // SAFETY: `status` is ours to write to.
@@ -200,7 +201,7 @@ fn hold(qemu: &Child) -> io::Result<()> {
         }
         // Anywhere else it may have the lock that the CPUs need for the
         // serial port.
-        if fs::read_to_string(format!("/proc/{pid}/syscall"))?.starts_with(&waits) {
+        if is_waiting(&before, &call()?) {
             break;
         }
         trace(libc::PTRACE_CONT, "continue")?;
@@ -208,4 +209,54 @@ fn hold(qemu: &Child) -> io::Result<()> {
     }
     thread::sleep(HOLD);
     trace(libc::PTRACE_DETACH, "detach")
+}
+
+/// Whether a thread that is stopped is in `ppoll`, from what its file `syscall`
+/// in `/proc` said `before` the stop and says `stopped`: the number of the call,
+/// its arguments, the stack pointer and the program counter.
+///
+/// Linux on aarch64 has `-1` and no arguments for each stopped thread. It sets
+/// one that waited back to the instruction that makes the call.
+#[cfg(target_os = "linux")]
+fn is_waiting(before: &str, stopped: &str) -> bool {
+    let number = libc::SYS_ppoll.to_string();
+    let is_in = |call: &str| call.split_whitespace().next() == Some(number.as_str());
+    let place = |call: &str| {
+        let mut fields = call.split_whitespace().rev().map(|field| {
+            let digits = field.strip_prefix("0x")?;
+            u64::from_str_radix(digits, 16).ok()
+        });
+        Some((fields.next()??, fields.next()??))
+    };
+    let is_at_call = || {
+        let (Some((after, stack)), Some((at, now))) = (place(before), place(stopped)) else {
+            return false;
+        };
+        stopped.starts_with("-1 ") && at + 4 == after && now == stack
+    };
+    is_in(stopped) || is_in(before) && is_at_call()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_waits_if_it_was_stopped_in_its_call() {
+        let poll = |rest: &str| format!("{} {rest}\n", libc::SYS_ppoll);
+        let before = poll("0x2d4fc450 0x0 0xf0 0x0 0x0 0xb2d398 0xffffc38c9870 0xff3af5a10abc");
+        assert!(is_waiting(&before, &before));
+        assert!(is_waiting("running\n", &before));
+        let at_call = "-1 0xffffc38c9870 0xff3af5a10ab8\n";
+        assert!(is_waiting(&before, at_call));
+        // It went on, in this function or in another one.
+        assert!(!is_waiting(&before, "-1 0xffffc38c9870 0xff3af5a10abc\n"));
+        assert!(!is_waiting(&before, "-1 0xffffc38c9860 0xff3af5a10ab8\n"));
+        assert!(!is_waiting(&before, "running\n"));
+        // It was in another call, or in none.
+        let other = before.replacen(&libc::SYS_ppoll.to_string(), "9999", 1);
+        assert!(!is_waiting(&other, at_call));
+        assert!(!is_waiting("running\n", at_call));
+        assert!(!is_waiting(&before, &other));
+    }
 }
