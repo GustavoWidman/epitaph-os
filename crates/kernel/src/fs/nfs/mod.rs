@@ -9,6 +9,7 @@ mod mount;
 mod names;
 mod node;
 mod open;
+mod rest;
 mod server;
 mod worker;
 mod write;
@@ -37,6 +38,7 @@ use nfs::{
 };
 use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, WriteErrors};
 
+pub use self::rest::{write_ahead, Rest};
 use self::{
     mount::Export,
     node::Node,
