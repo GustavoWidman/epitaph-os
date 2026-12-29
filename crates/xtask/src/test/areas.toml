@@ -297,7 +297,7 @@ aarch64 = [
     "user::fuse_requests", "user::fuse_rights", "user::fuse_servers",
     "user::fuse_silent", "user::fuse_stopped", "user::nfs_away",
     "user::nfs_changes", "user::nfs_client", "user::nfs_deep",
-    "user::nfs_files", "user::nfs_losses", "user::nfs_random",
+    "user::nfs_files", "user::nfs_locks", "user::nfs_losses", "user::nfs_random",
     "user::nfs_requests", "user::nfs_servers",
 ]
 

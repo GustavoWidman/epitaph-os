@@ -124,6 +124,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             // mounted.
             NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" | "proc" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
+            "nfs" | "nfs4" => Some("an NFS mount, whose server knows this kernel by its session"),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }

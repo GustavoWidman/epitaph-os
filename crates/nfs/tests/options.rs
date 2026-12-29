@@ -3,7 +3,8 @@ mod common;
 use abi::Errno;
 use common::Noise;
 use nfs::options::{
-    names, split_source, Ages, Agreed, ListAttributes, NameCache, Options, Recovery, Security, Why,
+    names, split_source, Ages, Agreed, ListAttributes, LocalLock, NameCache, Options, Recovery,
+    Security, Why,
 };
 
 fn parse(text: &str) -> Options {
@@ -32,7 +33,7 @@ fn what_mount_passes() {
     assert_eq!(
         options.show(&agreed),
         ",vers=4.2,rsize=262144,wsize=131072,namlen=255,hard,proto=tcp,timeo=600,retrans=2,\
-         sec=sys,clientaddr=192.0.2.2,local_lock=all,addr=192.0.2.1"
+         sec=sys,clientaddr=192.0.2.2,local_lock=none,addr=192.0.2.1"
     );
 }
 
@@ -126,7 +127,28 @@ fn caches() {
 
 #[test]
 fn locks_and_names() {
-    assert_eq!(parse("local_lock=all"), parse(""));
+    // For `flock` and for `fcntl`.
+    for (value, is_local) in [
+        ("none", [false, false]),
+        ("flock", [true, false]),
+        ("posix", [false, true]),
+        ("all", [true, true]),
+    ] {
+        let option = format!("local_lock={value}");
+        let options = parse(&option);
+        assert_eq!(
+            [true, false].map(|whole| options.local_lock.has(whole)),
+            is_local
+        );
+        let agreed = Agreed {
+            minor: 2,
+            read_size: 4096,
+            write_size: 4096,
+            most_name: 255,
+        };
+        assert!(options.show(&agreed).ends_with(&option));
+    }
+    assert_eq!(parse("").local_lock, LocalLock::None);
     refused("local_lock=some", Why::BadValue, "local_lock=some");
     assert_eq!(parse("sec=sys").security, Security::Sys);
     assert_eq!(parse("sec=krb5p:none:sys").security, Security::None);

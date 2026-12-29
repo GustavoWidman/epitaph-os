@@ -4,6 +4,7 @@
 //! Nothing that a server says is trusted, and nothing waits for it that cannot
 //! be killed.
 
+mod lock;
 mod mount;
 mod names;
 mod node;
@@ -32,7 +33,7 @@ use cred::Cred;
 use nfs::{
     attr::Filesystem,
     ops::Operation,
-    options::{self, Options, Why},
+    options::{self, LocalLock, Options, Why},
 };
 use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, WriteErrors};
 
@@ -118,7 +119,7 @@ pub fn mount(
     let (export, root) = found.inspect_err(|_| server.leave())?;
     remember(&export);
     if !read_only {
-        say_locks(source);
+        say_locks(source, export.options.local_lock);
     }
     Ok(Arc::new(NfsFs {
         export,
@@ -134,10 +135,16 @@ pub fn mount(
 }
 
 /// Whoever may write there may count on a lock against another machine.
-fn say_locks(source: &[u8]) {
+fn say_locks(source: &[u8], local: LocalLock) {
+    let which = match local {
+        LocalLock::None => return,
+        LocalLock::Whole => "locks of flock",
+        LocalLock::Ranges => "locks of fcntl",
+        LocalLock::All => "locks of files",
+    };
     log!(
         Warning,
-        "nfs: {}: locks of files stay within this machine",
+        "nfs: {}: {which} stay within this machine",
         source.escape_ascii()
     );
 }
@@ -305,7 +312,7 @@ impl FileSystem for NfsFs {
     fn remount(&self, read_only: bool) -> Result<()> {
         let was = self.is_read_only.swap(read_only, Ordering::Relaxed);
         if was && !read_only {
-            say_locks(&self.source);
+            say_locks(&self.source, self.export.options.local_lock);
         }
         Ok(())
     }

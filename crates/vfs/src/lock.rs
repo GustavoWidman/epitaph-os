@@ -41,6 +41,9 @@ pub struct LockRequest {
 /// What the kernel knows of a lock that a server is asked for too, or is to let
 /// go of.
 pub trait KnownLocks {
+    /// Stands for the file, as long as somebody has it open.
+    fn file(&self) -> u64;
+
     /// Whether nobody here has a lock in the way.
     fn is_free(&self) -> bool;
 

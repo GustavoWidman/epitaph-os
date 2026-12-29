@@ -28,6 +28,7 @@ use vfs::{
 };
 
 use super::{
+    lock::AtServer,
     mount::{bytes_of, Export},
     names::{Children, Hidden, Names},
     open::View,
@@ -161,6 +162,7 @@ pub struct Node {
     data: Option<Arc<Data>>,
     pub changing: Changing,
     pub commits: Commits,
+    pub locks: AtServer,
     /// How many openings there are.
     openings: AtomicUsize,
     /// How many of the writes that failed the kernel's log knows of.
@@ -251,6 +253,7 @@ impl Node {
             data: (file_type == FileType::Regular).then(Data::new),
             changing: Changing::default(),
             commits: Commits::new(),
+            locks: AtServer::new(),
             openings: AtomicUsize::new(0),
             logged: AtomicUsize::new(0),
             hidden: SpinLock::new(None),

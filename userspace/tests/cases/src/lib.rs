@@ -25,6 +25,7 @@ pub mod ipc;
 pub mod kernel_log;
 pub mod keys;
 pub mod landlock;
+pub mod locks;
 pub mod memory;
 pub mod mount_fds;
 pub mod mqueue;

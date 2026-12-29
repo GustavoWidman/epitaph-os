@@ -164,7 +164,7 @@ impl Nfsd {
         clients().len()
     }
 
-    /// All that clients have open.
+    /// All that clients have open, without what is locked of it.
     pub fn opened(&self) -> Vec<Opened> {
         let states = clients()
             .into_iter()
@@ -172,7 +172,9 @@ impl Nfsd {
         let mut opened: Vec<Opened> = states
             .flat_map(|states| {
                 let states = String::from_utf8_lossy(&states).into_owned();
-                states.lines().map(read_state).collect::<Vec<_>>()
+                let lines = states.lines();
+                let opens = lines.filter(|line| !line.contains("type: lock,"));
+                opens.map(read_state).collect::<Vec<_>>()
             })
             .collect();
         opened.sort();

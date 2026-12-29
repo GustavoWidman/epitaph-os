@@ -97,11 +97,6 @@ fn shown(minor: u32) {
     let options: BTreeSet<&str> = words[3].split(',').collect();
     let version = format!("vers=4.{minor}");
     let address = format!("addr={SERVER}");
-    // Whether others see the locks of programs here differs.
-    let locks = match is_epitaph() {
-        true => "local_lock=all",
-        false => "local_lock=none",
-    };
     for option in [
         "ro",
         &version,
@@ -109,7 +104,7 @@ fn shown(minor: u32) {
         "hard",
         "sec=sys",
         "proto=tcp",
-        locks,
+        "local_lock=none",
     ] {
         assert!(options.contains(option), "{option} is not in {line}");
     }

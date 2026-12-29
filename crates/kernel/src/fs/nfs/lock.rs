@@ -1,0 +1,455 @@
+//! Locks on files that the server has for all who use them, on any machine.
+//!
+//! Who has which bytes is known in [`crate::locks`], and here only what the
+//! server calls the locks of each owner. It is asked for one after the other of
+//! a file, so that both agree on what comes first. While another machine has a
+//! lock in the way nothing is under way, and the server is asked again after a
+//! pause, or as soon as it says that the lock may be free.
+//!
+//! What changed goes to the server before a lock is taken or let go.
+//!
+//! A lock that the server did not keep is not taken again: others may have had
+//! it. New ones fail with `EIO` until the owner has let go of all that he had
+//! locked.
+
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use abi::Errno;
+use nfs::{
+    answer::{Holder, Locked},
+    client::{lock_name, Client},
+    handle::StateId,
+    locks::{locker, LockId, Locking, Word},
+    opens::OpenId,
+    ops::{self, Operation, Taking},
+    status::{Failure, Status},
+};
+use vfs::{KnownLocks, Lock, LockKind, LockRequest, Span, LAST_BYTE};
+
+use super::{node::Node, open::View, server::Leaves};
+use crate::{
+    fs::served::{
+        turns::{wait_killably, Turns},
+        Served, WRITABLE,
+    },
+    locks::first_held,
+    poll::Head,
+    process::signal::{self, Restart},
+    sched::WaitQueue,
+    sync::SpinLock,
+    time,
+};
+
+type Result<T> = core::result::Result<T, Errno>;
+
+/// The first and the longest pause before the server is asked again for a lock
+/// that somebody has in the way.
+const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(1));
+
+/// The locks on a file at its server.
+pub struct AtServer {
+    owners: SpinLock<BTreeMap<Whose, Arc<Held>>>,
+    /// Held to ask for a lock, or to let go of one.
+    turns: Turns,
+    /// How many owners have something there that is to go. Until it has, others
+    /// would find it in their way.
+    owing: AtomicUsize,
+    /// Tells when that is over, and what became of locks in doubt.
+    news: Head,
+}
+
+/// The number of an owner, and whether it is about locks of `flock`.
+type Whose = (u64, bool);
+
+/// All that one owner has locked of a file.
+pub struct Held {
+    pub id: LockId,
+    node: Arc<Node>,
+    open: OpenId,
+    /// Asks [`first_held`] for all of it.
+    all: LockRequest,
+    file: u64,
+    /// Counted in [`AtServer::owing`].
+    is_owing: AtomicBool,
+    /// The server did not keep them.
+    is_lost: AtomicBool,
+    /// How often the server said that a lock in the way may be free.
+    calls: AtomicUsize,
+    called: WaitQueue,
+}
+
+/// What came of asking the server for a lock.
+enum Asked {
+    Done,
+    /// Something is different by now.
+    Again,
+    /// Somebody has one in the way.
+    Denied,
+    /// The server grants none to anybody for now, as after its restart.
+    NotYet,
+}
+
+fn whose(lock: &LockRequest) -> Whose {
+    (lock.owner, lock.is_whole)
+}
+
+/// `span` as the server counts.
+fn range(span: Span) -> ops::Range {
+    ops::Range {
+        start: span.first,
+        len: match span.last {
+            LAST_BYTE => ops::Range::TO_END,
+            last => last - span.first + 1,
+        },
+    }
+}
+
+/// A lock that the server knows of. It does not say which process has it.
+fn known_by_server(holder: &Holder<'_>) -> Lock<i32> {
+    let ops::Range { start, len } = holder.range;
+    let first = start.min(LAST_BYTE);
+    let last = start.saturating_add(len).saturating_sub(1).min(LAST_BYTE);
+    Lock {
+        owner: 0,
+        kind: match holder.is_write {
+            true => LockKind::Exclusive,
+            false => LockKind::Shared,
+        },
+        span: Span {
+            first,
+            last: last.max(first),
+        },
+    }
+}
+
+impl Held {
+    /// The first lock with bytes at `from` or behind.
+    fn first(&self, from: u64) -> Option<(LockKind, Span)> {
+        first_held(self.file, &self.all, from)
+    }
+
+    fn at_server(&self) -> &AtServer {
+        &self.node.locks
+    }
+
+    /// Notes whether the server has yet to let go of something. The caller has
+    /// the lock of the client that says so.
+    pub fn owes(&self, does: bool) {
+        let owing = &self.at_server().owing;
+        match (self.is_owing.swap(does, Ordering::AcqRel), does) {
+            (false, true) => _ = owing.fetch_add(1, Ordering::AcqRel),
+            (true, false) => _ = owing.fetch_sub(1, Ordering::AcqRel),
+            _ => {}
+        }
+    }
+
+    /// Hears `word` from the client, which waits for that. Nobody goes on with a
+    /// request meanwhile.
+    pub fn hear(&self, word: Word, client: &mut Client) {
+        match word {
+            Word::Find { from } => {
+                let found = self.first(from).map(|(kind, span)| nfs::locks::Span {
+                    range: range(span),
+                    is_write: kind == LockKind::Exclusive,
+                });
+                client.found_lock(self.id, found);
+            }
+            Word::Lost if self.first(0).is_none() => client.renew_locks(self.id),
+            Word::Lost => self.is_lost.store(true, Ordering::Release),
+            Word::Settled | Word::Gone => self.owes(client.owes_locks(self.id)),
+            Word::MayBeFree => _ = self.calls.fetch_add(1, Ordering::AcqRel),
+        }
+    }
+
+    /// [`Held::hear`] for locks that nobody has yet.
+    pub fn hear_for_nobody(word: Word, client: &mut Client, id: LockId) {
+        match word {
+            Word::Find { .. } => client.found_lock(id, None),
+            Word::Lost => client.renew_locks(id),
+            Word::Settled | Word::Gone | Word::MayBeFree => {}
+        }
+    }
+
+    /// Does what follows from a word, on the thread of the server.
+    pub fn follow(&self, word: Word) {
+        match word {
+            Word::Find { .. } => {}
+            Word::MayBeFree => _ = self.called.wake_all(),
+            Word::Settled | Word::Gone | Word::Lost => self.at_server().news.notify_all(WRITABLE),
+        }
+    }
+}
+
+impl AtServer {
+    pub fn new() -> AtServer {
+        AtServer {
+            owners: SpinLock::new(BTreeMap::new()),
+            turns: Turns::new(),
+            owing: AtomicUsize::new(0),
+            news: Head::new(),
+        }
+    }
+
+    /// Waits until the server has let go of all that is to go.
+    fn settle(&self) -> Result<()> {
+        wait_killably(&self.news, || {
+            (self.owing.load(Ordering::Acquire) == 0).then_some(())
+        })
+    }
+}
+
+impl Node {
+    /// The owner that `all` names is gone, or without `known` if he has nothing
+    /// locked. The server lets go of the locks once it can be told, or when it
+    /// misses the client. Who asks for one with that owner meanwhile asks again
+    /// with a new one.
+    pub fn leave_locks(&self, all: &LockRequest, known: Option<&dyn KnownLocks>) {
+        let gone = {
+            let mut owners = self.locks.owners.lock();
+            if let Some(known) = known {
+                known.change();
+            }
+            let has_none = |held: &Arc<Held>| held.first(0).is_none();
+            let is_gone = owners.get(&whose(all)).is_some_and(has_none);
+            is_gone.then(|| owners.remove(&whose(all))).flatten()
+        };
+        if let Some(held) = gone {
+            self.export.server.change_locks(&held, Client::leave_locks);
+        }
+    }
+}
+
+impl View {
+    /// Takes `lock` or lets go of it. See [`vfs::Inode::share_lock`].
+    pub fn change_lock(
+        &self,
+        lock: &LockRequest,
+        waits: Option<&mut Duration>,
+        known: &dyn KnownLocks,
+    ) -> Result<()> {
+        match lock.kind {
+            Some(kind) => self.take_lock(lock, kind, waits, known),
+            None => self.let_go(lock, known),
+        }
+    }
+
+    fn let_go(&self, lock: &LockRequest, known: &dyn KnownLocks) -> Result<()> {
+        let (node, locks) = (&self.node, &self.node.locks);
+        // Who has it next is to find what was written under it. A process that is
+        // to end waits for nothing, and lets go all the same.
+        let _ = node.write_back();
+        let _turn = locks.turns.change();
+        let (held, is_over) = {
+            let mut owners = locks.owners.lock();
+            known.change();
+            let Some(held) = owners.get(&whose(lock)).cloned() else {
+                return Ok(());
+            };
+            let is_over = held.is_lost.load(Ordering::Acquire) && held.first(0).is_none();
+            if is_over {
+                // The next lock is one of a new owner for the server.
+                owners.remove(&whose(lock));
+            }
+            (held, is_over)
+        };
+        let server = &node.export.server;
+        if is_over {
+            server.change_locks(&held, Client::leave_locks);
+        } else {
+            server.change_locks(&held, |client, id| client.unlock(id, range(lock.span)));
+        }
+        let _ = locks.settle();
+        Ok(())
+    }
+
+    fn take_lock(
+        &self,
+        lock: &LockRequest,
+        kind: LockKind,
+        waits: Option<&mut Duration>,
+        known: &dyn KnownLocks,
+    ) -> Result<()> {
+        let locks = &self.node.locks;
+        let is_patient = waits.is_some();
+        let mut own_pause = Duration::ZERO;
+        let pause = waits.unwrap_or(&mut own_pause);
+        self.node.write_back()?;
+        loop {
+            let (held, calls, is_denied) = {
+                let _turn = locks.turns.change()?;
+                loop {
+                    locks.settle()?;
+                    if !known.is_free() {
+                        return Err(Errno::EAGAIN);
+                    }
+                    let held = self.held_for(lock, known)?;
+                    let calls = held.calls.load(Ordering::Acquire);
+                    match self.ask_lock(&held, lock.span, kind, is_patient, known)? {
+                        Asked::Done => return Ok(()),
+                        Asked::Again => {}
+                        Asked::Denied => break (held, calls, true),
+                        Asked::NotYet => break (held, calls, false),
+                    }
+                }
+            };
+            // Whoever does not wait for others waits for the server all the same,
+            // as nobody can tell yet whether the lock is free.
+            if is_patient || !is_denied {
+                *pause = (*pause * 2).clamp(PAUSES.0, PAUSES.1);
+                let has_call = || (held.calls.load(Ordering::Acquire) != calls).then_some(());
+                let end = time::now() + *pause;
+                signal::wait(&held.called, Some(end), Restart::Sys, has_call)?;
+            }
+            if is_patient || is_denied {
+                return Err(Errno::EAGAIN);
+            }
+        }
+    }
+
+    /// What the server knows the owner of `lock` by, for who has the turn.
+    fn held_for(&self, lock: &LockRequest, known: &dyn KnownLocks) -> Result<Arc<Held>> {
+        let owners = &self.node.locks.owners;
+        if let Some(held) = owners.lock().get(&whose(lock)) {
+            return Ok(held.clone());
+        }
+        let held = self.export().server.add_locks(self.open, |id| Held {
+            id,
+            node: self.node.clone(),
+            open: self.open,
+            all: *lock,
+            file: known.file(),
+            is_owing: AtomicBool::new(false),
+            is_lost: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            called: WaitQueue::new(),
+        })?;
+        owners.lock().insert(whose(lock), held.clone());
+        Ok(held)
+    }
+
+    /// What names the open, the owner and the locks. Waits while these are in
+    /// doubt.
+    fn names_of(&self, held: &Held) -> Result<(StateId, u64, Option<StateId>)> {
+        let server = &self.export().server;
+        wait_killably(&self.node.locks.news, || {
+            if held.is_lost.load(Ordering::Acquire) {
+                return Some(Err(Errno::EIO));
+            }
+            if let Err(error) = server.state(held.open) {
+                return Some(Err(error));
+            }
+            server.lock_state(held.id).map(Ok)
+        })?
+    }
+
+    fn ask_lock(
+        &self,
+        held: &Arc<Held>,
+        span: Span,
+        kind: LockKind,
+        waits: bool,
+        known: &dyn KnownLocks,
+    ) -> Result<Asked> {
+        let (node, export) = (&self.node, self.export());
+        let server = &export.server;
+        let (open, name, state) = self.names_of(held)?;
+        let range = range(span);
+        let wanted = nfs::locks::Span {
+            range,
+            is_write: kind == LockKind::Exclusive,
+        };
+        let taking = match waits {
+            true => Taking::Waits,
+            false => Taking::Now,
+        };
+        let answer = export.ask_once(
+            &self.cred,
+            Leaves::Lock(Locking { id: held.id, range }),
+            None,
+            |compound| {
+                compound.put(&node.handle);
+                compound.lock(wanted, taking, locker(open, &lock_name(name), state));
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                match answers.lock()? {
+                    Locked::Granted(_) => Ok(true),
+                    Locked::Denied(_) => Ok(false),
+                }
+            },
+        );
+        let drop_it = || {
+            known.give_up();
+            server.change_locks(held, |client, id| client.finish_lock(id, false));
+        };
+        let status = match answer.inspect_err(|_| drop_it())?.0 {
+            Ok(false) => return Ok(Asked::Denied),
+            Ok(true) => {
+                let is_known = self.note_lock(held, known);
+                server.change_locks(held, |client, id| client.finish_lock(id, is_known));
+                // Or a thread closed the file meanwhile, or the locks are lost.
+                return Ok(if is_known { Asked::Done } else { Asked::Again });
+            }
+            Err(Failure::Status(status)) => status,
+            Err(Failure::Error(_)) => {
+                drop_it();
+                return Err(Errno::EIO);
+            }
+        };
+        match status {
+            Status::GRACE | Status::DELAY => Ok(Asked::NotYet),
+            Status::OPENMODE => Err(Errno::EBADF),
+            status if status.has_lost_state() => {
+                if let Some(state) = state {
+                    server.change_locks(held, |client, id| client.doubt_locks(id, state));
+                }
+                match server.doubt(held.open, open) {
+                    true => Ok(Asked::Again),
+                    false => Err(Errno::EIO),
+                }
+            }
+            status => Err(status.errno()),
+        }
+    }
+
+    /// Notes that the owner has a lock that the server granted, unless he is gone
+    /// or has lost his locks: the server may have taken this one with them.
+    fn note_lock(&self, held: &Arc<Held>, known: &dyn KnownLocks) -> bool {
+        let owners = self.node.locks.owners.lock();
+        let is_known = owners.get(&whose(&held.all));
+        let is_known = is_known.is_some_and(|other| Arc::ptr_eq(other, held));
+        if !is_known || held.is_lost.load(Ordering::Acquire) {
+            return false;
+        }
+        known.change();
+        true
+    }
+
+    /// The lock that another client has in the way of `wanted`.
+    pub fn ask_conflict(&self, wanted: &LockRequest) -> Result<Option<Lock<i32>>> {
+        let locks = &self.node.locks;
+        locks.settle()?;
+        let known = locks.owners.lock().get(&whose(wanted)).cloned();
+        let name = match known {
+            Some(held) => self.names_of(&held)?.1,
+            None => self.export().server.new_name(),
+        };
+        self.export().ask(
+            &self.cred,
+            |compound| {
+                compound.put(&self.node.handle);
+                let is_write = wanted.kind == Some(LockKind::Exclusive);
+                compound.test_lock(range(wanted.span), is_write, &lock_name(name));
+            },
+            |answers| {
+                answers.done(Operation::PUTFH)?;
+                let holder = answers.test_lock()?;
+                Ok(holder.as_ref().map(known_by_server))
+            },
+        )
+    }
+}

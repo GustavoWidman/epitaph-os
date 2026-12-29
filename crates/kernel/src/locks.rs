@@ -489,6 +489,10 @@ impl Shared<'_> {
 }
 
 impl KnownLocks for Shared<'_> {
+    fn file(&self) -> u64 {
+        self.entry.key as u64
+    }
+
     fn is_free(&self) -> bool {
         let mut state = self.entry.locks().state.lock();
         let held = &state.table(self.space).held;
@@ -530,6 +534,31 @@ impl KnownLocks for Shared<'_> {
             rest.first = held.span.last + 1;
         }
     }
+}
+
+/// The first lock with bytes at or behind `from` that the owner has who is
+/// `asked` for, of the file that [`KnownLocks::file`] stands for.
+pub fn first_held(file: u64, asked: &LockRequest, from: u64) -> Option<(LockKind, Span)> {
+    if from > LAST_BYTE {
+        return None;
+    }
+    let entry = Entry::by_key(file as usize)?;
+    let owner = Owner {
+        address: asked.owner as usize,
+        pid: 0,
+        taker: -1,
+    };
+    let space = match asked.is_whole {
+        true => Space::Whole,
+        false => Space::Records,
+    };
+    let behind = Span {
+        first: from,
+        last: LAST_BYTE,
+    };
+    let mut state = entry.locks().state.lock();
+    let held = state.table(space).held.held_in(owner, behind)?;
+    Some((held.kind, held.span))
 }
 
 /// Dropping the last use of an entry without locks removes it.
