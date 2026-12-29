@@ -7,7 +7,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 use vfs::{Result, WriteAt, PAGE_SIZE};
 
-use super::{Backing, Loop, MAX_SECTORS};
+use super::{Backing, Data, Loop, On, MAX_SECTORS};
 use crate::{
     block::{cache, Bounce, Op, Piece, Request, SECTOR_SIZE},
     sched::{self, WaitQueue},
@@ -323,9 +323,12 @@ pub(crate) fn carry_out(
     let work = Work {
         backing: Arc::new(Backing {
             file: vfs::OpenFile::anonymous(unused, abi::OpenFlags::O_RDWR)?,
-            told: Arc::new(inode.told()),
-            inode,
-            block: None,
+            on: On::File(Data {
+                told: Arc::new(inode.told()),
+                inode,
+                is_in_memory: false,
+                block: PAGE_SIZE as u32,
+            }),
             below: None,
             info: <abi::loop_device::LoopInfo64 as abi::Pod>::zeroed(),
         }),
@@ -338,7 +341,7 @@ pub(crate) fn carry_out(
     work.backing.transfer(op, sector, sectors, &mut cursor)
 }
 
-impl Backing {
+impl Data {
     fn write_zeroes(&self, offset: u64, len: usize) -> Result<()> {
         let zeroes = zeroes(len.min(ZEROES))?;
         let mut done = 0;
@@ -353,6 +356,16 @@ impl Backing {
         Ok(())
     }
 
+    /// Whether the file can be read and written past its cache at `offset`
+    /// for `len` bytes.
+    fn takes_direct(&self, offset: u64, len: usize) -> bool {
+        self.inode
+            .direct_alignment()
+            .is_some_and(|align| (offset | len as u64).is_multiple_of(align))
+    }
+}
+
+impl Backing {
     /// Reads up to `len` bytes of the file at `offset` and returns how many:
     /// 0 only at its end. A read may come back short before that, as when it
     /// met an error after some bytes, which one from there on then returns.
@@ -364,12 +377,10 @@ impl Backing {
         cursor: &mut Cursor<'_>,
     ) -> Result<usize> {
         let mut sink = |data: &[u8]| cursor.put(data);
-        if self.block.is_some() {
-            self.file.pread_to(len, offset as i64, &mut sink)
-        } else if direct {
-            self.inode.read_direct(offset, len, &mut sink)
-        } else {
-            self.inode.read_to(offset, len, &mut sink)
+        match &self.on {
+            On::Device(_) => self.file.pread_to(len, offset as i64, &mut sink),
+            On::File(data) if direct => data.inode.read_direct(offset, len, &mut sink),
+            On::File(data) => data.inode.read_to(offset, len, &mut sink),
         }
     }
 
@@ -383,36 +394,36 @@ impl Backing {
         len: usize,
         cursor: &mut Cursor<'_>,
     ) -> Result<usize> {
-        let inode = &self.inode;
+        let taken = |cursor: &mut Cursor<'_>| {
+            let mut bytes = zeroes(len)?;
+            cursor.take(&mut bytes)?;
+            Ok::<_, Errno>(bytes)
+        };
+        let On::File(Data { inode, .. }) = &self.on else {
+            return self.file.pwrite(&taken(cursor)?, offset as i64);
+        };
         let at = WriteAt::Offset(offset);
-        if self.block.is_none() && !direct {
+        if !direct {
             let written = inode.write_from(at, len, &mut |_, dst| cursor.take(dst))?;
             return Ok(written.0);
         }
-        if self.block.is_none() {
-            let start = cursor.passed;
-            let mut fill = |dst: &mut [u8]| cursor.take(dst).map(drop);
-            if let Some(started) = inode.start_direct_write(offset, len, &mut fill)? {
-                return started.finish(&mut |_| Ok(0));
-            }
-            // The file may ask for the bytes before it finds out that a hole
-            // or a cached page needs its synchronous path.
-            cursor.go_to(start)?;
+        let start = cursor.passed;
+        let mut fill = |dst: &mut [u8]| cursor.take(dst).map(drop);
+        if let Some(started) = inode.start_direct_write(offset, len, &mut fill)? {
+            return started.finish(&mut |_| Ok(0));
         }
-        let mut bytes = zeroes(len)?;
-        cursor.take(&mut bytes)?;
-        match self.block {
-            Some(_) => self.file.pwrite(&bytes, offset as i64),
-            None => Ok(inode.write_direct(at, &bytes)?.0),
-        }
+        // The file may ask for the bytes before it finds out that a hole or a
+        // cached page needs its synchronous path.
+        cursor.go_to(start)?;
+        Ok(inode.write_direct(at, &taken(cursor)?)?.0)
     }
 
-    /// Whether the file can be read and written past its cache at `offset`
-    /// for `len` bytes.
+    /// [`Data::takes_direct`], which nobody asks of a device.
     fn takes_direct(&self, offset: u64, len: usize) -> bool {
-        self.inode
-            .direct_alignment()
-            .is_some_and(|align| (offset | len as u64).is_multiple_of(align))
+        match &self.on {
+            On::File(data) => data.takes_direct(offset, len),
+            On::Device(_) => false,
+        }
     }
 
     /// Has `step` move the `len` bytes of the file at `offset`, and returns how
@@ -432,7 +443,7 @@ impl Backing {
         step: impl Fn(bool, u64, usize, &mut Cursor<'_>) -> Result<usize>,
     ) -> Result<usize> {
         let asked = self.info.lo_flags & LO_FLAGS_DIRECT_IO != 0;
-        let mut direct = asked && self.inode.direct_alignment().is_some();
+        let mut direct = asked && self.takes_direct(0, 0);
         let mut by_page = false;
         let start = cursor.passed;
         let mut done = 0;
@@ -459,16 +470,18 @@ impl Backing {
         match op {
             Op::Flush => self.flush(),
             Op::Discard | Op::WriteZeroes => {
-                if let Some(block) = &self.block {
-                    return block
-                        .device
-                        .erase(Op::WriteZeroes, [(offset / SECTOR_SIZE, sectors)]);
-                }
+                let data = match &self.on {
+                    On::File(data) => data,
+                    On::Device(block) => {
+                        let run = (offset / SECTOR_SIZE, sectors);
+                        return block.device.erase(Op::WriteZeroes, [run]);
+                    }
+                };
                 let flags = FallocFlags::FALLOC_FL_KEEP_SIZE | FallocFlags::FALLOC_FL_PUNCH_HOLE;
-                match self.inode.fallocate(flags, offset, len as u64) {
+                match data.inode.fallocate(flags, offset, len as u64) {
                     // A filesystem without holes, such as FAT.
                     Err(Errno::EOPNOTSUPP) if op == Op::WriteZeroes => {
-                        self.write_zeroes(offset, len)
+                        data.write_zeroes(offset, len)
                     }
                     // Nobody may count on what a discard leaves.
                     Err(Errno::EOPNOTSUPP) => Ok(()),

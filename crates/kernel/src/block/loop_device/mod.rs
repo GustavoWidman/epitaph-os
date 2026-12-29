@@ -33,7 +33,9 @@ use core::{
 use cred::Capability;
 use spin::Once;
 use uevent::Action;
-use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result, Told, PAGE_SIZE};
+use vfs::{
+    Dev, FileOps, FileSystem, FileType, Inode, OpenFile, PollEvents, Result, Told, PAGE_SIZE,
+};
 
 use super::{
     file::Users, stack, Backend, BlockDevice, BlockFile, Disk, Features, Limits, Media,
@@ -91,13 +93,42 @@ struct Binding {
 #[derive(Clone)]
 struct Backing {
     file: Arc<OpenFile>,
-    inode: Arc<dyn Inode>,
-    /// What a flush was told of data the file lost.
-    told: Arc<Told>,
-    block: Option<Arc<BlockFile>>,
+    on: On,
     /// The disk under the file, including the device of a mounted filesystem.
     below: Option<Arc<BlockDevice>>,
     info: LoopInfo64,
+}
+
+/// What has the sectors.
+#[derive(Clone)]
+enum On {
+    File(Data),
+    Device(Arc<BlockFile>),
+}
+
+/// Those of a file, whatever its open descriptions do.
+#[derive(Clone)]
+struct Data {
+    inode: Arc<dyn Inode>,
+    /// What a flush was told of data the file lost.
+    told: Arc<Told>,
+    /// Its pages are the storage.
+    is_in_memory: bool,
+    /// The bytes that a hole in it takes at least.
+    block: u32,
+}
+
+impl Data {
+    /// Those of `inode`, which is in `filesystem`.
+    fn of(inode: Arc<dyn Inode>, filesystem: &dyn FileSystem) -> Self {
+        let block = filesystem.stats().map(|stats| stats.block_size as u32);
+        Self {
+            told: Arc::new(inode.told()),
+            inode,
+            is_in_memory: filesystem.name() == "tmpfs",
+            block: block.unwrap_or(PAGE_SIZE as u32),
+        }
+    }
 }
 
 fn block(entry: &Device) -> &Arc<BlockDevice> {
@@ -249,10 +280,16 @@ impl FileOps for Control {
 impl Backing {
     fn new(file: Arc<OpenFile>, info: LoopInfo64, disk: &Arc<Disk>) -> Result<Self> {
         let path = file.path().ok_or(Errno::EINVAL)?;
-        let block = file.ops_as::<BlockFile>();
-        let below = match path.file_type() {
-            FileType::Regular => super::device(path.dev()),
-            FileType::BlockDevice => block.as_ref().map(|block| block.device.clone()),
+        let (on, below) = match (path.file_type(), file.ops_as::<BlockFile>()) {
+            (FileType::Regular, _) => {
+                let inode = file.holder().ok_or(Errno::EINVAL)?;
+                let data = Data::of(inode, &**path.filesystem());
+                (On::File(data), super::device(path.dev()))
+            }
+            (FileType::BlockDevice, Some(block)) => {
+                let below = block.device.clone();
+                (On::Device(block), Some(below))
+            }
             _ => return Err(Errno::EINVAL),
         };
         if let Some(below) = &below {
@@ -267,21 +304,18 @@ impl Backing {
                 _ => Errno::EINVAL,
             })?;
         }
-        let inode = file.holder().ok_or(Errno::EINVAL)?;
         Ok(Self {
-            told: Arc::new(inode.told()),
             file,
-            inode,
-            block,
+            on,
             below,
             info,
         })
     }
 
     fn sectors(&self) -> u64 {
-        let size = match &self.block {
-            Some(block) => block.device.bytes(),
-            None => self.inode.metadata().size,
+        let size = match &self.on {
+            On::Device(block) => block.device.bytes(),
+            On::File(data) => data.inode.metadata().size,
         };
         let bytes = size.saturating_sub(self.info.lo_offset);
         let limit = self.info.lo_sizelimit;
@@ -289,9 +323,9 @@ impl Backing {
     }
 
     fn flush(&self) -> Result<()> {
-        match &self.block {
-            Some(block) => block.device.flush(),
-            None => self.inode.fsync_told(false, &self.told),
+        match &self.on {
+            On::Device(block) => block.device.flush(),
+            On::File(data) => data.inode.fsync_told(false, &data.told),
         }
     }
 
@@ -300,29 +334,20 @@ impl Backing {
     /// disk zeroes, so that it reads the same, and one that would have to
     /// write the zeros has none.
     fn discard_granularity(&self) -> u32 {
-        if let Some(block) = &self.block {
-            let disk = &block.device.disk;
-            return match disk.features().write_zeroes {
-                true => disk.discard_granularity(),
-                false => 0,
-            };
+        match &self.on {
+            On::File(data) => data.block,
+            On::Device(block) if block.device.disk.features().write_zeroes => {
+                block.device.disk.discard_granularity()
+            }
+            On::Device(_) => 0,
         }
-        let stats = self.file.path().and_then(|path| path.filesystem().stats());
-        stats.map_or(PAGE_SIZE as u32, |stats| stats.block_size as u32)
     }
 
     fn alignment(&self) -> Option<u64> {
-        match &self.block {
-            Some(block) => Some(block.device.disk.logical().into()),
-            // tmpfs keeps the file in memory. Its pages are the storage.
-            None if self
-                .file
-                .path()
-                .is_some_and(|p| p.filesystem_name() == "tmpfs") =>
-            {
-                Some(SECTOR_SIZE)
-            }
-            None => self.inode.direct_alignment(),
+        match &self.on {
+            On::Device(block) => Some(block.device.disk.logical().into()),
+            On::File(data) if data.is_in_memory => Some(SECTOR_SIZE),
+            On::File(data) => data.inode.direct_alignment(),
         }
     }
 
