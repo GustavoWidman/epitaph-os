@@ -165,3 +165,22 @@ fn room_is_that_of_the_holes() {
     assert_eq!(file.fallocate(grow, 0, 3000 * PAGE), Ok(()));
     assert_eq!(fs.stats().unwrap().free_blocks, 0);
 }
+
+#[test]
+fn a_long_run_of_data_has_one_end() {
+    let (_fs, file) = file_on(&Machine::new(u64::MAX));
+    let grow = FallocFlags::empty();
+    file.fallocate(grow, 3 * PAGE, 5000 * PAGE).unwrap();
+    file.fallocate(grow, 6000 * PAGE, PAGE).unwrap();
+    let mut data = file.next_data(0).unwrap().unwrap();
+    assert_eq!(data.start, 3 * PAGE);
+    assert!(data.end < 2000 * PAGE, "a part at a time");
+    while let Some(more) = file.next_data(data.end).unwrap() {
+        if more.start != data.end {
+            assert_eq!(more, 6000 * PAGE..6001 * PAGE);
+            break;
+        }
+        data.end = more.end;
+    }
+    assert_eq!(data.end, 5003 * PAGE);
+}

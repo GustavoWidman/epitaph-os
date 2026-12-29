@@ -7,7 +7,7 @@ use super::Shared;
 use crate::{page_index::PageMap, Errno, Page, Result};
 
 /// How many pages of a file are looked at or leave it while it is held.
-const SOME: usize = 1024;
+pub const SOME: usize = 1024;
 
 /// The pages of one file by index. Each takes room in the filesystem for as
 /// long as the file has it.

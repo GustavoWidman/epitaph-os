@@ -1878,6 +1878,7 @@ impl OpenFile {
                 let mut at = offset as u64;
                 while let Some(data) = self.next_data(at)?.filter(|data| data.start == at) {
                     at = data.end;
+                    crate::pause();
                 }
                 Some(at as i64)
             }
