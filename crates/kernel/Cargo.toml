@@ -65,7 +65,7 @@ pressure.workspace = true
 ram.workspace = true
 refault.workspace = true
 sched.workspace = true
-screen.workspace = true
+screen = { workspace = true, features = ["record"] }
 spin = { version = "0.9", default-features = false, features = ["mutex", "once", "spin_mutex"] }
 ext4 = { path = "../ext4" }
 fat = { path = "../fat" }

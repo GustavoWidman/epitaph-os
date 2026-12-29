@@ -30,7 +30,9 @@ pub use font::{Font, LARGE, SMALL};
 mod grid;
 mod terminal;
 pub use grid::{Cell, Color, Style};
-pub use terminal::{Copy, CursorShape, Terminal};
+#[cfg(feature = "record")]
+pub use terminal::Copy;
+pub use terminal::{CursorShape, Terminal};
 
 mod render;
 pub use render::{panic_screen, PixelFormat, Renderer, Surface};
