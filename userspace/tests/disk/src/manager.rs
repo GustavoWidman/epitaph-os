@@ -140,7 +140,10 @@ pub fn look() -> (String, String, bool) {
 }
 
 pub fn run(program: &str, arguments: &[&str]) -> Output {
-    must(Command::new(program).args(arguments).output(), program)
+    let mut command = Command::new(program);
+    // Nobody runs udev, so the tools make the names of their disks.
+    command.args(arguments).env("DM_DISABLE_UDEV", "1");
+    must(command.output(), program)
 }
 
 pub fn systemctl(arguments: &[&str]) -> String {

@@ -1,7 +1,8 @@
 //! Has programs go on with pages in swap under one kernel after another. The
-//! areas are a partition, a slow disk and a file, and stay on. Each program
-//! looks itself whether its memory is as it was, also of pages that others have
-//! as well, and one never stops to send pages out and to bring them back.
+//! areas are a partition, a slow disk, one that is encrypted with a key that
+//! nobody else has, and a file, and stay on. Each program looks itself whether
+//! its memory is as it was, also of pages that others have as well, and one
+//! never stops to send pages out and to bring them back.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -44,6 +45,8 @@ const SET_READ_ONLY: u64 = 0x125d;
 const LABEL: u64 = 1052;
 /// The number of the partition with an area, and where on the disk it begins.
 const PARTITION: u64 = 2;
+/// The encrypted disk, which is on the partition before that one.
+const SECRET: &str = "/dev/mapper/secret";
 const START_MIB: u64 = 5;
 
 fn main() -> ! {
@@ -95,10 +98,12 @@ fn mount_all() {
     mount("sysfs", "/sys", "sysfs", bare, "");
 }
 
-/// Runs a tool of util-linux with `input`.
+/// Runs a tool with `input`.
 fn tool(name: &str, arguments: &[&str], input: &str) {
     let mut command = Command::new(format!("{TOOLS}/{name}"));
     command.args(arguments).stdin(Stdio::piped());
+    // Nobody else makes the nodes of the disks.
+    command.env("DM_DISABLE_UDEV", "1");
     let mut child = must(command.stdout(Stdio::null()).spawn(), name);
     let mut stdin = child.stdin.take().expect("it is a pipe");
     must(stdin.write_all(input.as_bytes()), name);
@@ -120,13 +125,13 @@ fn table() -> String {
     must(fs::read_to_string("/proc/swaps"), "/proc/swaps")
 }
 
-/// A partition, a whole disk that is slow, and a file on the root.
-struct Areas([String; 3]);
+/// A partition, a whole disk that is slow, an encrypted one, and a file on the
+/// root.
+struct Areas([String; 4]);
 
 impl Areas {
     fn new() -> Self {
         let (whole, slow) = (stay::disk(0), stay::disk(1));
-        // The second partition, behind one with nothing on it.
         let table = format!("1M,4M,L\n{START_MIB}M,8M,S\n");
         tool("sfdisk", &["-q", &whole], &table);
         let part = format!("{whole}{PARTITION}");
@@ -143,11 +148,13 @@ impl Areas {
             FILE,
         );
         must(must(File::open(FILE), FILE).sync_all(), FILE);
-        for path in [&part, &slow, FILE] {
+        encrypt(&format!("{whole}1"));
+        for path in [&part, &slow, SECRET, FILE] {
             tool("mkswap", &["-q", path], "");
         }
         swapon(&part, PREFER);
         swapon(&slow, PREFER);
+        swapon(SECRET, PREFER);
         swapon(FILE, 0);
         // That keeps nobody from writing to an area that is on.
         let device = must(File::open(&slow), &slow);
@@ -158,7 +165,9 @@ impl Areas {
             &raw const on as u64,
         ];
         must(call(Sys::ioctl, args), "BLKROSET");
-        Self([part, slow, FILE.into()])
+        // The table of areas has what the name leads to.
+        let secret = must(fs::canonicalize(SECRET), SECRET);
+        Self([part, slow, secret.display().to_string(), FILE.into()])
     }
 
     /// The areas but for what is in them, and what there is of swap.
@@ -191,6 +200,7 @@ impl Areas {
             expect(used(path), true, &format!("whether anything is in {path}"));
         }
         self.0.iter().for_each(|path| swapoff(path));
+        tool("dmsetup", &["remove", "secret"], "");
         let table = table();
         expect(
             table.lines().count(),
@@ -198,6 +208,17 @@ impl Areas {
             "how many lines there are for none",
         );
     }
+}
+
+/// Makes [`SECRET`] on `below`.
+fn encrypt(below: &str) {
+    let mut key = [0; 64];
+    let random = must(File::open("/dev/urandom"), "/dev/urandom");
+    must(random.read_exact_at(&mut key, 0), "a key");
+    let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let sectors = 4 * MIB / 512;
+    let table = format!("0 {sectors} crypt aes-xts-plain64 {key} 0 {below} 0\n");
+    tool("dmsetup", &["create", "secret"], &table);
 }
 
 /// Memory of which each page has numbers of its own.

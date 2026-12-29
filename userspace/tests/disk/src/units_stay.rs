@@ -4,9 +4,10 @@
 //! The kernel keeps a connection of it until the other end hears that it is
 //! closed, with the programs of its control group, which are in the way as
 //! well. Before that, one attempt after another fails, and each time all units
-//! have to be there after it. A swap area on a disk that is encrypted with a
-//! key of its own at each start stops before all others and is back after them,
-//! with the service that makes the disk, while another one stays on.
+//! have to be there after it. A swap area on a disk that logs what is written
+//! to it, which no kernel hands over, stops before all others and is back after
+//! them, with the service that makes the disk. Two others stay on, of which one
+//! is on a disk that is encrypted with a key that nobody knows.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, Permissions};
@@ -53,10 +54,12 @@ const HOLD: &str = "/run/hold";
 const HELD: &str = "/run/held";
 /// There until a swap area cannot be switched off.
 const STUCK: &str = "/run/stuck";
-/// The file of the swap unit that goes on, and the link that this names.
+/// The file of a swap unit that goes on, and the link that this names.
 const AREA: [&str; 2] = ["/swapfile", "/area"];
-/// The encrypted disk of the other one, and the link that this names.
+/// The encrypted disk of another one, and the link that this names.
 const CRYPT: [&str; 2] = ["/dev/mapper/crypt", "/crypt"];
+/// The same for the disk that logs, whose unit does not go on.
+const LOGGED: [&str; 2] = ["/dev/mapper/logged", "/logged"];
 const CRYPTSETUP: &str = "/nix/profile/disk/cryptsetup";
 const DMSETUP: &str = "/nix/profile/disk/dmsetup";
 const MKSWAP: &str = "/nix/profile/disk/mkswap";
@@ -64,7 +67,7 @@ const MKSWAP: &str = "/nix/profile/disk/mkswap";
 const OTHER_AREA: &str = "/dev/mapper/other";
 /// Stands before `systemctl` for what the files above tell.
 const SYSTEMCTL: &str = "#!/bin/sh
-if [ \"$*\" = 'stop -- crypt.swap' ] && rm /run/stuck 2>/dev/null; then
+if [ \"$*\" = 'stop -- logged.swap' ] && rm /run/stuck 2>/dev/null; then
     exit 1
 fi
 if [ \"$1\" = daemon-reload ] && rm /run/hold 2>/dev/null; then
@@ -82,7 +85,7 @@ const LAST: &str = "/run/last";
 const SIGKILL: u64 = 9;
 
 /// The units of this test, with what each has beside its name.
-const OWN: [(&str, &str); 18] = [
+const OWN: [(&str, &str); 20] = [
     ("stays.service", "[Service]\nExecStart=/libexec/units_stay stay\n"),
     // It takes longer to start than a stop may take by default.
     (
@@ -155,6 +158,16 @@ const OWN: [(&str, &str); 18] = [
         "crypt.swap",
         "[Unit]\nWants=encrypts.service\nAfter=encrypts.service\n[Swap]\nWhat=/crypt\n",
     ),
+    (
+        "logs.service",
+        "[Service]\nType=oneshot\nRemainAfterExit=yes\nEnvironment=DM_DISABLE_UDEV=1\n\
+         ExecStart=/libexec/units_stay log\n\
+         ExecStop=/nix/profile/disk/dmsetup remove logged logged-log\n",
+    ),
+    (
+        "logged.swap",
+        "[Unit]\nWants=logs.service\nAfter=logs.service\n[Swap]\nWhat=/logged\n",
+    ),
     // It stops if the machine restarts in order, and says so on the console
     // after a while, in which nothing may turn the machine off.
     (
@@ -165,28 +178,32 @@ const OWN: [(&str, &str); 18] = [
     ),
 ];
 /// Those that go on under each kernel.
-const STAY: [&str; 6] = [
+const STAY: [&str; 8] = [
     "stays.service",
     "beats.service",
     "order.service",
     "apart.service",
     "keeps.service",
     "area.swap",
+    "encrypts.service",
+    "crypt.swap",
 ];
 /// Those that are active the whole time, but for what a start of the next
 /// kernel stops meanwhile.
-const ACTIVE: [&str; 11] = [
+const ACTIVE: [&str; 13] = [
     STAY[0],
     STAY[1],
     STAY[2],
     STAY[3],
     STAY[4],
     STAY[5],
+    STAY[6],
+    STAY[7],
     "traced.service",
     "along.service",
     "with.target",
-    "encrypts.service",
-    "crypt.swap",
+    "logs.service",
+    "logged.swap",
 ];
 
 /// How many seconds the last kernel gives for somebody to confirm it. The
@@ -229,7 +246,11 @@ fn main() -> ! {
             stay()
         }
         Some("encrypt") => {
-            encrypt(0, "crypt");
+            encrypt();
+            std::process::exit(0)
+        }
+        Some("log") => {
+            log(1, "logged");
             std::process::exit(0)
         }
         Some("trace") => trace(words.next().is_some()),
@@ -251,7 +272,7 @@ fn main() -> ! {
 /// Goes on as the service manager, which has this program run the test.
 fn become_manager() -> ! {
     make_area(AREA[0]);
-    for [area, link] in [AREA, CRYPT] {
+    for [area, link] in [AREA, CRYPT, LOGGED] {
         must(symlink(area, link), link);
     }
     manager::become_it("/libexec/units_stay", &OWN, stop_limit(), SYSTEMCTL)
@@ -281,10 +302,10 @@ fn areas() -> Vec<String> {
     paths.map(str::to_owned).collect()
 }
 
-/// Whether both swap areas are on, in the order in which they came first.
+/// Whether all swap areas are on, in the order in which they came first.
 fn has_areas() {
-    let both = vec![AREA[0].to_owned(), node(CRYPT[0])];
-    expect(areas(), both, "the swap areas");
+    let all = vec![AREA[0].to_owned(), node(CRYPT[0]), node(LOGGED[0])];
+    expect(areas(), all, "the swap areas");
 }
 
 /// What `path` leads to.
@@ -293,17 +314,32 @@ fn node(path: &str) -> String {
     node.display().to_string()
 }
 
-/// Makes the encrypted disk `name` on the disk number `at` with a key that
-/// nobody knows, and an area there.
-fn encrypt(at: usize, name: &str) {
-    let below = disk(at);
+/// Makes the encrypted disk with a key that nobody knows, and an area there, as
+/// NixOS does with `randomEncryption`.
+fn encrypt() {
     let open = ["open", "--type", "plain", "--cipher", "aes-xts-plain64"];
     let key = ["--key-size", "512", "--key-file", "/dev/urandom"];
-    done(CRYPTSETUP, &[&open[..], &key, &[&below, name]].concat());
+    done(
+        CRYPTSETUP,
+        &[&open[..], &key, &[&disk(0), "crypt"]].concat(),
+    );
+    done(MKSWAP, &[CRYPT[0]]);
+}
+
+/// Makes the disk `name` on the disk number `at`, and an area there. It logs all
+/// writes to another one, which forgets them.
+fn log(at: usize, name: &str) {
+    const SECTORS: usize = 8 << 11;
+    let below = disk(at);
+    let log = format!("{name}-log");
+    let table = format!("0 {SECTORS} zero");
+    done(DMSETUP, &["create", &log, "--table", &table]);
+    let table = format!("0 {SECTORS} log-writes {below} /dev/mapper/{log}");
+    done(DMSETUP, &["create", name, "--table", &table]);
     done(MKSWAP, &[&format!("/dev/mapper/{name}")]);
 }
 
-/// What tells the key of the encrypted disk from the next.
+/// What tells the key of the encrypted disk from any other.
 fn key() -> String {
     done(DMSETUP, &["table", "--showkeys", "crypt"])
 }
@@ -386,8 +422,8 @@ fn test() -> ! {
     must(fs::write(WORK, ""), WORK);
     install(&next, 1);
     systemctl(&["start", "with.target"]);
-    let others = ["along.service", "crypt.swap"];
-    systemctl(&[&["start"], &STAY[..], &others].concat());
+    systemctl(&[&["start"], &STAY[..]].concat());
+    systemctl(&["start", "along.service", "logged.swap"]);
     has_areas();
     let first = Seen::now();
     first.is_whole();
@@ -396,8 +432,8 @@ fn test() -> ! {
     let (looked, why, can_start) = look();
     for line in [
         "Stops and starts again: traced.service",
-        "Stops and starts again: crypt.swap",
-        "Stops and starts again: encrypts.service",
+        "Stops and starts again: logged.swap",
+        "Stops and starts again: logs.service",
         "Does so along with them: along.service",
         "Does so along with them: with.target",
         "Goes on: stays.service",
@@ -409,8 +445,10 @@ fn test() -> ! {
         expect(has, true, &format!("the line {line:?} in {looked}"));
     }
     expect(can_start, true, &format!("whether it can start: {why}"));
-    let is_named = looked.contains("area.swap") || looked.contains(AREA[0]);
-    expect(is_named, false, "whether the other area is in the way");
+    for area in ["area.swap", AREA[0], "crypt.swap", &node(CRYPT[0])] {
+        let is_named = looked.contains(area);
+        expect(is_named, false, &format!("whether {area} is in the way"));
+    }
 
     let shell = Shell::in_session();
     is_refused(&shell, &next, &first);
@@ -466,7 +504,7 @@ fn test() -> ! {
             }
         }
         expect(notes() != old.0, true, "whether another kernel runs");
-        expect(key() != old.1, true, "whether the disk has another key");
+        expect(key() == old.1, true, "whether the disk has its key");
         systemctl(&["start", &word]);
         expect(is_active(&word), true, "whether it has the word of its own");
         let seen = Seen::now();
@@ -658,7 +696,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     let kernel = format!("{BOOT}/kernel");
     must(fs::rename(&kernel, "/kernel"), "taking the kernel away");
     systemctl(&["start", "--no-block", "job.service"]);
-    encrypt(1, "other");
+    log(2, "other");
     let node = node(OTHER_AREA);
     let other = text(OTHER_AREA);
     must(call(Sys::swapon, [at(&other), 0]), "swapon");
@@ -672,7 +710,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
         "next.conf starts /system-of-the-entry, and the units that run are of /system-of-the-units",
         "Cannot open /boot/kernel",
         "it is traced",
-        &format!("{node} is a swap area that is on a disk that is made of others"),
+        &format!("{node} is a swap area that is on a disk that does not go on"),
         &format!("disks: {} is made of ", node.trim_start_matches("/dev/")),
     ];
     // The tracers are there only after a while, that of the session and that of
@@ -707,7 +745,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     must(call(Sys::kill, [group as u64, SIGKILL]), "kill");
     must(joined.wait(), "wait");
     must(call(Sys::swapoff, [at(&other)]), "swapoff");
-    done(CRYPTSETUP, &["close", "other"]);
+    done(DMSETUP, &["remove", "other", "other-log"]);
     must(fs::remove_file(SYSTEM), SYSTEM);
     must(fs::rename("/kernel", &kernel), "bringing it back");
 
@@ -745,9 +783,9 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
 /// before that one is off.
 fn swap_stays_on(shell: &Shell, before: &Seen) {
     must(fs::write(STUCK, ""), STUCK);
-    let whys = ["these swap areas are not off", "  crypt.swap\n"];
+    let whys = ["these swap areas are not off", "  logged.swap\n"];
     let told = fails(shell, "swap that stays on", &whys);
-    let is_first = told.contains("Stopping crypt.swap:") && !told.contains("traced.service");
+    let is_first = told.contains("Stopping logged.swap:") && !told.contains("traced.service");
     expect(
         is_first,
         true,
