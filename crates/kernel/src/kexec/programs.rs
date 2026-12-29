@@ -20,7 +20,7 @@ use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
     parts::{
-        Interface, Interfaces, Key, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
+        Interface, Interfaces, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
         INSTRUCTION_BYTES,
     },
     section::{Sink, Sum},
@@ -529,10 +529,15 @@ impl Programs {
             .try_for_each(|mm| user::leave::check(mm, is_marked))
     }
 
-    /// The keys that the record was written from. Their payloads are wiped when
-    /// they go.
-    pub fn take_keys(&mut self) -> Vec<Key> {
-        core::mem::take(&mut self.holding.record.keys)
+    /// The keys that the record was written from, those of tunnels too. All are
+    /// wiped when they go.
+    pub fn take_keys(&mut self) -> impl Send {
+        let record = &mut self.holding.record;
+        (
+            mem::take(&mut record.keys),
+            mem::take(&mut record.wireguard_devices),
+            mem::take(&mut record.wireguard_peers),
+        )
     }
 
     /// Changes one bit of the bitmap, which the next kernel has to notice.

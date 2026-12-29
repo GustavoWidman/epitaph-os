@@ -304,6 +304,12 @@ impl Control {
         (request.attr(device::IFNAME, &name), seq)
     }
 
+    /// Asks what interface `name` is like and leaves the answer, which has its
+    /// keys, unread.
+    pub fn leave_unread(&self, name: &str) {
+        self.dump_of(name).0.send(&self.fd);
+    }
+
     /// The messages that a dump of interface `name` consists of.
     pub fn messages(&self, name: &str) -> Vec<Message> {
         let (request, seq) = self.dump_of(name);
