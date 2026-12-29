@@ -3,8 +3,10 @@
 //! fills a row slice at a time, including across delayed right-margin wraps.
 
 mod csi;
+#[cfg(feature = "record")]
 mod record;
 
+#[cfg(feature = "record")]
 pub use record::Copy;
 
 use crate::{

@@ -127,6 +127,7 @@ impl Page {
 
     /// One of `lines`, as [`Page::lines`] gives them, of which it keeps as many
     /// as it has room for.
+    #[cfg(feature = "record")]
     pub fn with_lines(
         cols: usize,
         rows: usize,
@@ -141,6 +142,7 @@ impl Page {
 
     /// Those out of sight and then those that scroll there, or none if nobody
     /// wrote on the page. A line where nobody did has no cell.
+    #[cfg(feature = "record")]
     pub fn lines(&self) -> impl Iterator<Item = &[Cell]> {
         self.lines.iter().map(Vec::as_slice)
     }
