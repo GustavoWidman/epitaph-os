@@ -182,8 +182,11 @@ pub(crate) fn has_checksum_hi(extra_isize: usize) -> bool {
     GOOD_OLD_SIZE + extra_isize >= CHECKSUM_HI_AT + 2
 }
 
+/// What reading an inode that is not in use fails with.
+pub(crate) const UNUSED: Error = Error::Corrupt("unused inode");
+
 /// Parses inode `ino` from its `inode_size` bytes. An inode without links
-/// is `Corrupt("unused inode")` unless `unlinked` allows it, as the writer
+/// is [`UNUSED`] unless `unlinked` allows it, as the writer
 /// does for an inode on the orphan list.
 pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Result<Inode, Error> {
     let extra_isize = if raw.len() > GOOD_OLD_SIZE {
@@ -195,7 +198,7 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Re
         return Err(Error::Corrupt("inode extra size"));
     }
     if raw.iter().all(|&byte| byte == 0) {
-        return Err(Error::Corrupt("unused inode"));
+        return Err(UNUSED);
     }
     let generation = le32(raw, 0x64);
     let csum_seed = match sb.csum_seed {
@@ -219,7 +222,7 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Re
     let mode = le16(raw, 0x00);
     let links = le16(raw, 0x1A);
     if links == 0 && !unlinked {
-        return Err(Error::Corrupt("unused inode"));
+        return Err(UNUSED);
     }
     let file_type = FileType::from_mode(mode).ok_or(Error::Corrupt("inode mode"))?;
     let flags = le32(raw, 0x20);

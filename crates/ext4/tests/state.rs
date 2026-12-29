@@ -245,3 +245,30 @@ fn a_replay_leaves_what_the_superblock_tells() {
     // Marked by a kernel that does not count.
     assert_eq!(found(0, 0)[STATE_AT] & ERROR_FS, ERROR_FS);
 }
+
+/// Whoever has a handle may have made it up, so an inode that no file ever had
+/// is no damage.
+#[test]
+fn a_handle_may_name_an_inode_that_is_not_in_use() {
+    let mut rig = Rig::mount(rw::ext4_image(16 * MIB, &[]));
+    let made: Vec<u32> = (0..20)
+        .map(|n| rig.create(2, &[b'a' + n], NodeKind::Regular).unwrap())
+        .collect();
+    let mut image = rig.finish();
+    let (gap, last) = (made[9], made[19]);
+    let place = debugfs(&image, &format!("imap <{gap}>"));
+    let mut numbers = place.rsplit(|c: char| !c.is_ascii_hexdigit());
+    let offset = numbers.find(|number| !number.is_empty()).unwrap();
+    let block = place.split("located at block ").nth(1).unwrap();
+    let block: usize = block.split(',').next().unwrap().parse().unwrap();
+    let at = block * 4096 + usize::from_str_radix(offset, 16).unwrap();
+    image[at..at + 256].fill(0);
+    let fs = Filesystem::mount(Mem::new(image), rw::at(1_800_000_000)).unwrap();
+    assert_eq!(fs.inode_made_with(gap, 0), Ok(None));
+    assert_eq!(fs.inode_made_with(last + 1000, 0), Ok(None));
+    assert_eq!(fs.inode(gap), Err(Error::Corrupt("unused inode")));
+    let generation = fs.inode(last).unwrap().generation;
+    let found = fs.inode_made_with(last, generation).unwrap();
+    assert_eq!(found.map(|inode| inode.ino), Some(last));
+    assert_eq!(fs.inode_made_with(last, generation ^ 1), Ok(None));
+}
