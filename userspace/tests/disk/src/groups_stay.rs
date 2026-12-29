@@ -472,7 +472,8 @@ impl Busy {
         let triggers = [&*group.at("cpu.pressure"), PRESSURE].map(|path| {
             let mut options = OpenOptions::new();
             let mut trigger = must(options.read(true).write(true).open(path), path);
-            must(trigger.write_all(b"some 100000 2000000\0"), path);
+            // It tells at most once in each half second, the shortest there is.
+            must(trigger.write_all(b"some 25000 500000\0"), path);
             trigger
         });
         let mut busy = Self {
