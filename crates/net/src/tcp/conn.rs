@@ -63,6 +63,8 @@ pub struct Undo {
     /// The window before it, or zero if there is nothing to take back.
     pub cwnd: u32,
     pub ssthresh: u32,
+    /// What was not acknowledged then. A timeout before that changed is before
+    /// `una` if it did not begin the recovery.
     pub una: Seq,
     /// Bytes that went out again of which the peer did not say yet that it had
     /// them already. Repeats of an earlier recovery that lie past `una` count
@@ -1239,6 +1241,9 @@ impl Connection {
             self.backoff = self.backoff.saturating_add(1);
         }
         if self.state.synchronized() {
+            if self.recovery.is_some() && !self.loss && self.undo.una == self.snd_una {
+                self.undo.una = self.undo.una - 1;
+            }
             self.recover();
             self.loss = true;
             self.repeats_now = false;
@@ -1614,8 +1619,18 @@ impl Connection {
         self.stats.last_ack_received = now;
         self.unanswered_probes = 0;
         self.error = None;
+        let lost = self.loss.then(|| self.flight.lost());
         if self.sack {
             self.take_sack(now, segment);
+        }
+        if lost.is_some_and(|lost| self.was_early(now, segment, lost)) {
+            self.flight.retract();
+            self.take_back();
+            // So late an answer can be.
+            let echoed = self.echoed(now, segment).map(|at| now.since(at));
+            if let Some(rtt) = echoed.or_else(|| self.flight.round_trip()) {
+                self.sample_rtt(now, rtt);
+            }
         }
         let window = u32::from(segment.header.window) << self.snd_wscale;
         let window_changed = window != self.snd_wnd;
@@ -1656,6 +1671,27 @@ impl Connection {
             self.find_lost(now);
         }
         Some(events)
+    }
+
+    /// Whether the timeout that began the recovery came before an answer that was
+    /// merely late, now that `segment` is the first to say something new. `lost`
+    /// is how much was taken for lost before it.
+    fn was_early(&self, now: Instant, segment: &Segment, lost: usize) -> bool {
+        if self.undo.cwnd == 0 || self.undo.una != self.snd_una {
+            return false;
+        }
+        // Something arrived that did not go out again, F-RTO of RFC 5682.
+        if self.flight.lost() < lost {
+            return true;
+        }
+        // The answer is to what went out before anything did again, RFC 3522. A
+        // probe that repeated a single segment did so before the timeout.
+        let is_single = self.snd_max.since(self.snd_una) <= self.mss;
+        let is_probed = self.undo.repeated as usize > usize::from(self.retries) * self.mss;
+        let is_older = |echoed: Instant| echoed.millis() < self.repeats_since.millis();
+        segment.ack() > self.snd_una
+            && !(is_single && is_probed)
+            && self.echoed(now, segment).is_some_and(is_older)
     }
 
     /// The acknowledgment of a segment on a connection with SACK.
@@ -3898,6 +3934,82 @@ mod tests {
         assert!((924..930).contains(&now.since(start).as_secs()), "{now:?}");
         assert!(tries > 1000, "{tries}");
         assert_eq!(tx.error(), Some(Error::TimedOut));
+    }
+
+    /// A connection whose timer went off for `sent`, its two ends, and when.
+    fn timed_out(count: usize, sack: bool) -> (Connection, Connection, Vec<Segment>, Instant) {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        (tx.sack, rx.sack) = (sack, sack);
+        let sent = stream_at(&mut tx, millis(100), count);
+        let mut now = millis(100);
+        while !tx.loss {
+            (now, _) = expire(&mut tx);
+        }
+        assert_eq!(tx.cwnd, tx.mss);
+        (tx, rx, sent, now + Duration::from_millis(1))
+    }
+
+    #[test]
+    fn a_timeout_before_a_late_answer_takes_nothing() {
+        let before = INITIAL_WINDOW * 1448;
+        // The timestamp tells it, or an answer to what did not go out again.
+        for (sack, timestamps, first) in [(true, true, 1), (false, true, 1), (true, false, 3)] {
+            let (mut tx, mut rx, sent, now) = timed_out(6, sack);
+            (tx.timestamps, rx.timestamps) = (timestamps, timestamps);
+            let sent: Vec<_> = sent
+                .into_iter()
+                .map(|mut segment| {
+                    segment.header.options.timestamp =
+                        segment.header.options.timestamp.filter(|_| timestamps);
+                    segment
+                })
+                .collect();
+            // Of two answers the first alone would have the rest go out again.
+            let answer = answers(&mut rx, now, &sent[..first]).pop().unwrap();
+            let mut wire = Vec::new();
+            tx.input(now, &answer, &mut wire);
+            let what = (sack, timestamps);
+            assert!(!tx.loss && tx.recovery.is_none(), "{what:?}");
+            assert!(tx.cwnd >= before, "{what:?}: {}", tx.cwnd);
+            assert_eq!(tx.ssthresh, usize::MAX, "{what:?}");
+            assert_eq!((wire.len(), tx.flight.lost()), (0, 0), "{what:?}");
+            // The next answer may be as late.
+            assert!(
+                tx.rto() > now.since(millis(100)),
+                "{what:?}: {:?}",
+                tx.rto()
+            );
+            deliver(&mut tx, &mut rx, now, &sent[first..]);
+            assert_eq!((tx.snd_una, tx.recovery), (tx.snd_max, None), "{what:?}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_after_a_loss_counts() {
+        for sack in [true, false] {
+            // All of it was lost.
+            let (mut tx, mut rx, _, now) = timed_out(6, sack);
+            let mut again = Vec::new();
+            for _ in 0..2 {
+                again = expire(&mut tx).1;
+            }
+            assert_eq!(again.len(), 1);
+            let wire = deliver(&mut tx, &mut rx, now + Duration::from_secs(2), &again);
+            assert!(tx.loss && !wire.is_empty());
+            assert!(tx.cwnd <= 2 * tx.mss && tx.ssthresh == 3 * tx.mss);
+        }
+        // What was lost first is no news once the timer goes off as well.
+        let (mut tx, mut rx) = far_apart(Config::default());
+        let sent = stream_at(&mut tx, millis(100), 6);
+        let again = deliver(&mut tx, &mut rx, millis(120), &sent[1..4]);
+        assert!(tx.recovery.is_some() && !tx.loss && !again.is_empty());
+        let ssthresh = tx.ssthresh;
+        let mut now = millis(120);
+        while !tx.loss {
+            (now, _) = expire(&mut tx);
+        }
+        deliver(&mut tx, &mut rx, now + Duration::from_millis(1), &sent[4..]);
+        assert!(tx.loss && tx.ssthresh <= ssthresh);
     }
 
     #[test]
