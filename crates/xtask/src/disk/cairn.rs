@@ -30,9 +30,18 @@ fn open(image: &Path, writes: bool) -> Result<Image, String> {
     Image::open(image, GPT_BYTES, Some(len), writes).map_err(failed)
 }
 
-fn mount(image: &Path, writes: bool) -> Result<Volume<Image>, String> {
-    Volume::mount(open(image, writes)?)
-        .map_err(|err| format!("{}: {}", image.display(), explain(err)))
+fn mount(image: &Path) -> Result<Volume<Image>, String> {
+    mounted(image, open(image, false)?)
+}
+
+/// Mounts the copy of an image that a boot gets, to change it. As with
+/// [`unsynced`](crate::utils::unsynced), no change waits for the host's disk.
+fn mount_copy(image: &Path) -> Result<Volume<Image>, String> {
+    mounted(image, open(image, true)?.unsynced())
+}
+
+fn mounted(path: &Path, image: Image) -> Result<Volume<Image>, String> {
+    Volume::mount(image).map_err(|err| format!("{}: {}", path.display(), explain(err)))
 }
 
 /// Makes the disk at `image`, a GPT whose one partition holds a volume with
@@ -110,7 +119,7 @@ fn find(volume: &mut Volume<Image>, path: &str) -> cairn::Result<u64> {
 
 /// Puts `files`, `(name, contents)`, in `/etc`, in place of any there.
 pub(super) fn set_etc(image: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
-    let mut volume = mount(image, true)?;
+    let mut volume = mount_copy(image)?;
     let mut set = || {
         let etc = find(&mut volume, "/etc")?;
         for (name, contents) in files {
@@ -138,7 +147,7 @@ pub(super) fn fsck(image: &Path) -> Result<(), String> {
     if !errors.is_empty() {
         return Err(damage(image, &errors));
     }
-    match mount(image, false)?.is_saved() {
+    match mount(image)?.is_saved() {
         true => Ok(()),
         false => Err(format!("{}: the log was not emptied", image.display())),
     }
@@ -159,7 +168,7 @@ pub(super) fn recover_copy(image: &Path, scratch: &Path) -> Result<(), String> {
     }
     let copy = scratch.join("recovered.img");
     crate::utils::copy_file(image, &copy)?;
-    let recovered = mount(&copy, true)
+    let recovered = mount_copy(&copy)
         .and_then(|mut volume| {
             volume
                 .release_orphans()
@@ -174,7 +183,7 @@ pub(super) fn recover_copy(image: &Path, scratch: &Path) -> Result<(), String> {
 /// Copies the files, directories and links under `dir` to where they are
 /// under `scratch`.
 pub(super) fn extract(image: &Path, dir: &str, scratch: &Path) -> Result<(), String> {
-    let mut volume = mount(image, false)?;
+    let mut volume = mount(image)?;
     let failed = |path: &str, err: String| format!("{path} of {}: {err}", image.display());
     let mut waiting = vec![dir.to_string()];
     while let Some(path) = waiting.pop() {

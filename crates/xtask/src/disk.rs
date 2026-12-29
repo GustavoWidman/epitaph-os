@@ -33,7 +33,7 @@ use crate::initramfs::{packages_root, test_root, TestFile};
 use crate::nix_store::{closure, registration, Store};
 use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
-use crate::utils::{build_dir, copy_data, path_as_str, run_command};
+use crate::utils::{build_dir, copy_data, path_as_str, run_command, unsynced};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
@@ -778,7 +778,7 @@ pub(crate) fn recover_copy(image: &Path, scratch: &Path) -> Result<(), String> {
     let partition = scratch.join("partition.img");
     extract_partition(image, &partition)?;
     let fs = path_as_str(&partition)?.to_string();
-    let output = Command::new("e2fsck")
+    let output = unsynced("e2fsck")
         .args(["-fy", &fs])
         .output()
         .map_err(|err| format!("failed to start e2fsck: {err}"))?;
@@ -833,31 +833,32 @@ fn extract_partition(image: &Path, to: &Path) -> Result<(), String> {
 
 /// Puts `files`, `(name, contents)`, in `/etc` of the filesystem on the
 /// disk at `image`, in place of any there, before a boot that reads them.
-/// `scratch` is a directory to stage them in.
+/// `image` is the copy that the boot gets, and `scratch` a directory to
+/// stage them in.
 pub(crate) fn set_etc(image: &Path, scratch: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
     let fs = filesystem(image)?;
     for (name, contents) in files {
         let staged = scratch.join(name);
         write_file(&staged, contents)?;
         // `rm` fails for a name that is not there yet, which is fine.
-        let _ = debugfs(&fs, true, &format!("rm /etc/{name}\n"));
+        let _ = edit_copy(&fs, &format!("rm /etc/{name}\n"));
         let written = format!("cd /etc\nwrite {} {name}\n", path_as_str(&staged)?);
         let tail = lost_tail(&format!("etc/{name}"), contents);
-        debugfs(&fs, true, &(written + &tail))?;
+        edit_copy(&fs, &(written + &tail))?;
     }
     Ok(())
 }
 
-/// Gives the filesystem on the disk at `image` a new, empty journal of
-/// `mib` MiB in place of the one it has.
+/// Gives the filesystem on the disk at `image`, the copy that a boot gets,
+/// a new, empty journal of `mib` MiB in place of the one it has.
 pub(crate) fn set_journal_size(image: &Path, mib: u32) -> Result<(), String> {
     let fs = filesystem(image)?;
     run_command(
-        Command::new("tune2fs").args(["-O", "^has_journal", &fs]),
+        unsynced("tune2fs").args(["-O", "^has_journal", &fs]),
         &format!("remove the journal of {}", image.display()),
     )?;
     run_command(
-        Command::new("tune2fs").args(["-J", &format!("size={mib}"), &fs]),
+        unsynced("tune2fs").args(["-J", &format!("size={mib}"), &fs]),
         &format!("give {} a journal of {mib} MiB", image.display()),
     )
 }
@@ -1287,6 +1288,16 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
     if write {
         command.arg("-w");
     }
+    run_debugfs(&mut command, fs, commands)
+}
+
+/// The same for a filesystem in the copy of an image that a boot gets, which
+/// `commands` change.
+fn edit_copy(fs: &str, commands: &str) -> Result<(), String> {
+    run_debugfs(unsynced("debugfs").arg("-w"), fs, commands).map(drop)
+}
+
+fn run_debugfs(command: &mut Command, fs: &str, commands: &str) -> Result<String, String> {
     let output = run_with_input(command.args(["-f", "-", fs]), commands.as_bytes())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let errors: Vec<&str> = stderr
