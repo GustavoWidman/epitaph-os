@@ -158,13 +158,6 @@ impl Child {
     }
 }
 
-/// The umask of the caller.
-fn umask() -> u32 {
-    let task = sched::current();
-    let fs = task.user().and_then(|thread| thread.live_fs());
-    fs.map_or(0, |fs| fs.umask())
-}
-
 /// What `mode` has in the requests that make a file like `node`.
 fn mode_of(node: &NewNode<'_>) -> u32 {
     let perm = match node.kind {
@@ -436,7 +429,7 @@ impl Node {
 
     fn make_in_turn(&self, name: &[u8], node: &NewNode<'_>) -> Result<Arc<Node>> {
         let session = self.connection.session()?;
-        let (mode, umask, group) = (mode_of(node), umask(), self.group_to_tell());
+        let (mode, umask, group) = (mode_of(node), process::umask(), self.group_to_tell());
         let request = match node.kind {
             NodeKind::Directory => {
                 let make = MkdirIn {
@@ -475,7 +468,7 @@ impl Node {
         CreateIn {
             flags: open_flags(flags & !OpenFlags::O_NOCTTY),
             mode: mode_of(node),
-            umask: umask(),
+            umask: process::umask(),
             open_flags: if sheds { OPEN_KILL_SUIDGID } else { 0 },
         }
     }
