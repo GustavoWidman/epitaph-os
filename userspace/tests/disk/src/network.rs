@@ -79,7 +79,7 @@ const EVERYWHERE6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 /// everybody does.
 fn refused() -> u32 {
     if next::is_emulated() {
-        100
+        40
     } else {
         300
     }
