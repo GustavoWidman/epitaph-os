@@ -677,20 +677,31 @@ case $step in
         echo none > "$file"
         refused 'kernel ELF' epitaph-next-kernel start
         cp /tmp/kernel "$file"
-        # Somebody kills the change while a unit stops for it.
-        slow=/run/systemd/system/getty@tty1.service.d
-        mkdir -p $slow
-        printf '[Service]\nExecStop=%s 5\n' "$(command -v sleep)" > $slow/slow.conf
+        # Somebody kills the change while a unit stops for it, one with a file
+        # that no kernel takes from another.
+        sleep=$(command -v sleep)
+        slow=/run/systemd/system/slow.service
+        cat > $slow <<EOF
+[Service]
+ExecStart=$BASH -c 'exec $sleep infinity 3< /dev/fuse'
+ExecStop=$sleep 5
+EOF
         systemctl daemon-reload
+        systemctl start slow
+        remember
         systemctl --no-block start epitaph-next-kernel
-        until [ "$(systemctl is-active getty@tty1)" = deactivating ]; do sleep 0.1; done
+        until [ "$(systemctl is-active slow)" = deactivating ]; do sleep 0.1; done
         systemctl kill -s KILL epitaph-next-kernel
         until systemctl is-failed epitaph-next-kernel; do sleep 0.1; done
         systemctl reset-failed epitaph-next-kernel
         test "$(cat /sys/kernel/kexec_loaded)" = 0
         whole
-        rm $slow/slow.conf
+        sed -i '/^ExecStop=/d' $slow
         systemctl daemon-reload
+        systemctl stop slow
+        rm $slow
+        systemctl daemon-reload
+        remember
 
         # A connection that stays, by the address that others have.
         coproc admin 'while read -r word; do echo "$word again"; done'
