@@ -27,6 +27,10 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: "0"
+  # One fetch of the repository in some 160 says nothing for up to three minutes.
+  # git gives up after 20 seconds of that, and the checkout tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "20"
   # Enough to name the functions and lines of a backtrace, and a third less to
   # compile.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
