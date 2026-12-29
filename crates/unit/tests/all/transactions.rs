@@ -372,6 +372,27 @@ fn on_failure_and_on_success_start_their_units() {
 }
 
 #[test]
+fn on_success_replaces_no_other_job_unless_it_is_told_to() {
+    for (settings, state) in [
+        ("", "inactive (dead)"),
+        ("OnSuccessJobMode=replace", "active (running)"),
+    ] {
+        let settings = format!("OnSuccess=next.service\n{settings}");
+        let mut world = World::new(&[
+            ("a.service", &service(&settings, "/daemon")),
+            ("next.service", &format!("{DAEMON}ExecStop=/sleep 5\n")),
+        ]);
+        world.start("next.service");
+        world.start("a.service");
+        world.stop("next.service");
+        world.exit("a.service", unit::value::Exit::SUCCESS);
+        assert_eq!(world.state("next.service"), "deactivating (stop)");
+        world.pass(5.0);
+        assert_eq!(world.state("next.service"), state, "{settings}");
+    }
+}
+
+#[test]
 fn a_target_comes_after_what_it_pulls_in() {
     let mut world = World::new(&[
         ("all.target", "[Unit]\nWants=a.service\n"),

@@ -2036,7 +2036,11 @@ impl<F: Files> Manager<F> {
     }
 
     fn start_related(&mut self, unit: UnitId, dep: Dep) {
-        let mode = self.units[unit].unit.on_failure_job_mode;
+        let settings = &self.units[unit].unit;
+        let mode = match dep {
+            Dep::OnSuccess => settings.on_success_job_mode,
+            _ => settings.on_failure_job_mode,
+        };
         let others = self.related(unit, &[dep]);
         if others.is_empty() {
             return;

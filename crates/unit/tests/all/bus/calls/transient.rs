@@ -128,6 +128,12 @@ fn unit_properties() {
     );
     check(
         name,
+        "OnSuccessJobMode",
+        string("replace"),
+        "OnSuccessJobMode=replace",
+    );
+    check(
+        name,
         "SourcePath",
         string("/etc/test"),
         "SourcePath=/etc/test",
