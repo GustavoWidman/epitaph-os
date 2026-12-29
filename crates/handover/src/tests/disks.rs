@@ -218,7 +218,11 @@ fn all_are_wrong(cases: &[Wrong]) {
 
 /// Has the loop disk that is on a file have the one at `place`.
 fn move_to(record: &mut Record, place: Place) {
-    match &mut record.files.last_mut().unwrap().to {
+    let LoopOn::File(number) = file_of(record).on else {
+        unreachable!()
+    };
+    let mut files = record.files.iter_mut();
+    match &mut files.find(|file| file.number == number).unwrap().to {
         To::Node(node) => node.place = place,
         _ => unreachable!(),
     }

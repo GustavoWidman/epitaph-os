@@ -57,6 +57,25 @@ fields! {
         pub kind: Kind,
     }
 
+    /// Mounts that are in no namespace, as `open_tree` with `OPEN_TREE_CLONE` and
+    /// `fsmount` make them. They are there as long as the open file that a
+    /// [`TreeHolder`] names.
+    pub struct ApartTree {
+        /// Higher than that of every [`Namespace`]. Its mounts name it as those of
+        /// a namespace do.
+        pub number: u32,
+        /// The user namespace whose capabilities decide about it.
+        pub owner: u32,
+    }
+
+    /// The one open file that an [`ApartTree`] goes with: the mounts go once
+    /// nobody has it any more.
+    pub struct TreeHolder {
+        /// Of a file or directory.
+        pub file: u32,
+        pub tree: u32,
+    }
+
     /// The namespaces that a thread sees the system through, by their numbers.
     pub struct View {
         pub number: u32,
