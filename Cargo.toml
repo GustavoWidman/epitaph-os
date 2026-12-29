@@ -134,6 +134,12 @@ panic = "abort"
 inherits = "dev"
 debug = false
 
+# The kernel is one crate and takes the compiler longer than all others together.
+# It compiles again what changed in it, also where the other crates are compiled
+# as a whole, as in CI.
+[profile.quick.package.kernel]
+incremental = true
+
 [profile.release]
 panic = "abort"
 lto = "fat"
