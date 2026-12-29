@@ -107,6 +107,10 @@ name = "opened_stay"
 path = "src/opened_stay.rs"
 
 [[bin]]
+name = "login_stays"
+path = "src/login_stays.rs"
+
+[[bin]]
 name = "swap_stays"
 path = "src/swap_stays.rs"
 
