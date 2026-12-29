@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use cases::fail;
@@ -14,6 +14,7 @@ use cases::netlink::{self, dump, parse, Message, Request};
 use cases::netlink::{NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL};
 use cases::networks::{eventually, nest, with};
 use cases::nftables::NETLINK_NETFILTER;
+use cases::supervise;
 
 /// The messages about connections: a new one or one that is there, a request
 /// for them, and one that is gone.
@@ -282,12 +283,12 @@ impl Brief {
         }
     }
 
-    /// It is over at its time, and the listener is told once. Whoever looks for
-    /// it may find that it is gone a moment before the listener is told, as the
-    /// kernel tells what it took away after that.
+    /// It is over soon after its time at the latest, and the listener is told
+    /// once. Whoever looks for it may find that it is gone a moment before the
+    /// listener is told, as the kernel tells what it took away after that.
     pub fn end(self) {
         const LATEST: Duration = Duration::from_millis(1100);
-        std::thread::sleep((self.end + LATEST).saturating_duration_since(Instant::now()));
+        let latest = self.end + LATEST;
         let own = tuple(self.number, false);
         let is_gone = || {
             let get = Request::new(GET, NLM_F_ACK, 1, &OF_IPV4);
@@ -307,6 +308,10 @@ impl Brief {
             }
             told
         };
+        while read() == 0 && Instant::now() < latest {
+            let left = latest.saturating_duration_since(Instant::now());
+            supervise::poll(self.listener.as_raw_fd(), supervise::POLLIN, left);
+        }
         is_gone();
         eventually("the listener is told of the end", || read() > 0);
         // A request has the kernel tell what it has not told yet.
