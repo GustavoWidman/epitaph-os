@@ -1345,6 +1345,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
 
+`nixos::nspawn` starts a container with `systemd-nspawn`, once with a scope that it asks for itself and once through `systemd-machined`. The scope has to name `systemd-nspawn` as its `Controller`, and a stop of the scope has to reach it as `RequestStop`, on which it ends the container.
+
 `nixos::linger` enables lingering for `visitor` before any login, checks the runtime directory and the user manager, then disables lingering and waits for the manager to stop. `nixos::tmpfiles_user` compares the user configuration search order and specifiers with systemd's tmpfiles as the same user.
 
 `nixos::pam` starts a confined service with `PAMName=` and `User=visitor`, checks that `pam_env` populates its environment, that `NoNewPrivileges`, `SystemCallFilter`, `CapabilityBoundingSet`, `ProtectSystem=strict`, and a clean descriptor table survive the handoff, that `(sd-pam)` runs as a `visitor`-owned child of `MainPID` in the unit's cgroup, that `/proc/<MainPID>/loginuid` gives the UID of `visitor`, and that `pam_exec` runs at session close when the unit stops.

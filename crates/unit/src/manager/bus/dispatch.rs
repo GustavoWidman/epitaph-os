@@ -790,6 +790,15 @@ impl<F: Files> Manager<F> {
                 ];
                 vec![signal("StartupFinished", times.map(U64).to_vec())]
             }
+            Action::RequestStop { unit, controller } => {
+                let Some(entry) = self.units.get(*unit) else {
+                    return Vec::new();
+                };
+                let ObjectPath(path) = unit_path(&entry.unit.name) else {
+                    return Vec::new();
+                };
+                vec![Message::signal(1, &path, SCOPE, "RequestStop").destination(controller)]
+            }
             Action::UnitChanged(id) => {
                 let Some(entry) = self.units.get(*id) else {
                     return Vec::new();

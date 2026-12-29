@@ -159,6 +159,7 @@ fn signals(interface: &str) -> &'static [(&'static str, &'static [&'static str])
             ("UnitFilesChanged", &[]),
             ("StartupFinished", &["t", "t", "t", "t", "t", "t"]),
         ],
+        SCOPE => &[("RequestStop", &[])],
         PROPERTIES => &[("PropertiesChanged", &["s", "a{sv}", "as"])],
         _ => &[],
     }

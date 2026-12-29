@@ -399,7 +399,13 @@ pub enum Action {
     WriteStamp {
         name: Name,
     },
-    /// Follow this service's name on the system bus, or stop following it.
+    /// Tell the bus client that controls the scope to stop it.
+    RequestStop {
+        unit: UnitId,
+        controller: String,
+    },
+    /// Follow this name on the system bus for the unit, that of a service or
+    /// of who controls a scope, or stop following it.
     WatchBusName {
         unit: UnitId,
         name: Option<String>,
@@ -1479,7 +1485,10 @@ impl<F: Files> Manager<F> {
                 unit,
                 owner,
                 from_signal,
-            } => self.service_bus_name(unit, owner, from_signal),
+            } => match self.units[unit].state {
+                State::Scope(_) => self.scope_bus_name(unit, owner),
+                _ => self.service_bus_name(unit, owner, from_signal),
+            },
             Event::BusNamePid { unit, pid } => self.service_bus_pid(unit, pid),
             Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
             Event::MainGuessed { unit, pid } => self.service_main_guessed(unit, pid),

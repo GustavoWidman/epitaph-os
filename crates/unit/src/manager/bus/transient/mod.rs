@@ -39,6 +39,7 @@ pub struct Transient {
     pub(in crate::manager) add_ref: bool,
     pub(in crate::manager) streams: StandardStreams,
     pub(in crate::manager) processes: Vec<Process>,
+    pub(in crate::manager) controller: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +202,7 @@ impl Transient {
         );
         let private = own_section(kind).ok_or_else(invalid)?;
         let mut add_ref = false;
+        let mut controller = None;
         let mut exec_reset = HashSet::new();
         let mut context = exec::Context::default();
         let mut credential_slots: [Vec<usize>; 2] = Default::default();
@@ -219,6 +221,14 @@ impl Transient {
                     ))
                 }
                 "PIDs" | "PIDFDs" if kind == Kind::Scope => continue,
+                "Controller" if kind == Kind::Scope => {
+                    let name = string(value)?;
+                    if !name.is_empty() && !dbus::valid_bus_name(name) {
+                        return Err(bad(format!("Controller '{name}' is not a valid bus name.")));
+                    }
+                    controller = Some(name.to_string()).filter(|name| !name.is_empty());
+                    continue;
+                }
                 "StandardInputFileDescriptor"
                 | "StandardOutputFileDescriptor"
                 | "StandardErrorFileDescriptor"
@@ -354,6 +364,7 @@ impl Transient {
             name,
             file,
             add_ref,
+            controller,
             processes: members,
             streams,
         })

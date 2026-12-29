@@ -231,7 +231,8 @@ impl World {
             | Action::UnitRemoved(_)
             | Action::UnitChanged(_)
             | Action::Reloading(_)
-            | Action::UnitFilesChanged => {}
+            | Action::UnitFilesChanged
+            | Action::RequestStop { .. } => {}
             Action::StartupFinished => self.startup.extend(self.manager.bus_signals(&action)),
             Action::ReadMounts => return Some(Event::Mounts(self.table.whole())),
             Action::ManagedOomUpdate(unit) => {

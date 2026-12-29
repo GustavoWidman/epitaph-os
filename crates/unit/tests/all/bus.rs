@@ -146,6 +146,7 @@ fn signature(name: &str) -> &'static str {
         | "Options"
         | "DevicePolicy"
         | "DelegateSubgroup"
+        | "Controller"
         | "Slice"
         | "OOMPolicy"
         | "MemoryPressureWatch"
@@ -2309,6 +2310,118 @@ mod calls {
         world.exit_pid(100, Exit::Status(0));
         assert_eq!(world.state("test.scope"), "failed (failed)");
         assert_eq!(world.result("test.scope"), "timeout");
+    }
+
+    /// A scope that `:1.7` controls, on a machine with a system bus.
+    fn controlled() -> World {
+        let mut world = World::new(&[
+            (
+                "worker.service",
+                "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon",
+            ),
+            (
+                "dbus.socket",
+                "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/bus",
+            ),
+            (
+                "dbus.service",
+                "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/bus",
+            ),
+        ]);
+        world.start("dbus.socket");
+        world.connect("dbus.socket");
+        world.start("worker.service");
+        assert!(world.manager.bus_running());
+        let pid = world.main_pid("worker.service");
+        let properties = vec![
+            ("PIDs", pids(&[pid as u32])),
+            ("AddRef", Bool(true)),
+            ("Controller", string(":1.7")),
+            ("KillMode", string("mixed")),
+            ("TimeoutStopUSec", U64(SEC)),
+        ];
+        let reply = answer(
+            &mut world,
+            start_transient("test.scope", properties, vec![]),
+        );
+        assert_eq!(reply.header.kind, Kind::MethodReturn, "{reply:?}");
+        assert_eq!(world.bus_names[&world.id("test.scope")], ":1.7");
+        world.bus_owner(":1.7", Some(7), false);
+        assert_eq!(controller(&world), string(":1.7"));
+        world.signals.clear();
+        world
+    }
+
+    fn controller(world: &World) -> Value {
+        let object = Object::Unit(world.id("test.scope"));
+        let interface = "org.freedesktop.systemd1.Scope";
+        get_all(world, object, interface, &Inputs::default())["Controller"].clone()
+    }
+
+    /// The signals on the bus that ask for a stop of the scope.
+    fn stop_scope(world: &mut World) -> Vec<Message> {
+        let mut requests = Vec::new();
+        let stop = Event::QueueJob {
+            client: 31,
+            request: unit::manager::Request::Stop,
+            name: Name::new("test.scope"),
+            mode: unit::config::JobMode::Replace,
+        };
+        world.observe(stop, |manager, action| {
+            if let Action::RequestStop { .. } = action {
+                requests.extend(manager.bus_signals(action));
+            }
+        });
+        requests
+    }
+
+    #[test]
+    fn scope_asks_its_controller_to_stop_it() {
+        use unit::value::SIGKILL;
+        let mut world = controlled();
+        let requests = stop_scope(&mut world);
+        let [request] = requests.as_slice() else {
+            panic!("{requests:?}")
+        };
+        for (field, value) in [
+            (field::DESTINATION, string(":1.7")),
+            (field::MEMBER, string("RequestStop")),
+            (field::INTERFACE, string("org.freedesktop.systemd1.Scope")),
+        ] {
+            assert_eq!(request.header.field(field), Some(&value));
+        }
+        assert_eq!(world.state("test.scope"), "deactivating (stop-sigterm)");
+        assert!(world.signals.is_empty());
+        world.pass(1.);
+        assert_eq!(world.signals.last().unwrap().1, SIGKILL);
+        assert_eq!(world.result("test.scope"), "timeout");
+        assert_eq!(controller(&world), string(""));
+        assert!(world.bus_names.is_empty());
+    }
+
+    #[test]
+    fn scope_without_its_controller_signals_the_processes() {
+        use unit::value::SIGKILL;
+        // It leaves the bus, or the bus itself goes, whose successor can give
+        // the name to somebody else.
+        for has_bus in [true, false] {
+            let mut world = controlled();
+            match has_bus {
+                true => world.bus_owner(":1.7", None, true),
+                false => world.manager.lost_bus(),
+            }
+            assert_eq!(controller(&world), string(""));
+            assert!(stop_scope(&mut world).is_empty());
+            assert_eq!(world.signals.last().unwrap().1, SIGKILL);
+        }
+        let mut world = worker();
+        world.start("worker.service");
+        let properties = vec![("PIDs", pids(&[0])), ("Controller", string("no bus name"))];
+        error(
+            &mut world,
+            start_transient("test.scope", properties, vec![]),
+            Error::InvalidArgs,
+        );
     }
 
     #[test]
