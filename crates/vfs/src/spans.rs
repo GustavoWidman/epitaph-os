@@ -99,12 +99,17 @@ pub fn pieces(range: Range<u64>, most: u64) -> impl Iterator<Item = Range<u64>> 
 }
 
 /// How many pages one server may owe an answer for before who changes more
-/// waits: a hundredth of the `dirty` pages that the machine may have, as on
-/// Linux, and no more than an eighth of what the memory group of the caller
-/// may have. The server may be in the same group, and needs memory to answer.
-pub fn allowance(dirty: u64, group: Option<u64>) -> u64 {
+/// waits, of the `dirty` pages that the machine may have.
+///
+/// A server on this machine needs memory to answer, so it is a hundredth, as
+/// on Linux. For one elsewhere, `others` is how many all other servers owe:
+/// together they may owe half, and one that is away leaves a hundredth to
+/// each of the others. It is no more than an eighth of what the memory `group`
+/// of the caller may have, which a server here may be in too.
+pub fn allowance(dirty: u64, others: Option<u64>, group: Option<u64>) -> u64 {
+    let left = others.map_or(0, |others| (dirty / 2).saturating_sub(others));
     let share = group.map_or(u64::MAX, |limit| limit / 8);
-    (dirty / 100).min(share).max(LEAST)
+    left.max(dirty / 100).min(share).max(LEAST)
 }
 
 /// How many pages have to change before those of a server that may owe `most`
@@ -198,10 +203,20 @@ mod tests {
 
     #[test]
     fn a_small_group_owes_little() {
-        assert_eq!(allowance(1_000_000, None), 10_000);
-        assert_eq!(allowance(1_000_000, Some(16_384)), 2048);
-        assert_eq!(allowance(1_000_000, Some(100)), LEAST);
-        assert_eq!(allowance(0, None), LEAST);
+        assert_eq!(allowance(1_000_000, None, None), 10_000);
+        assert_eq!(allowance(1_000_000, None, Some(16_384)), 2048);
+        assert_eq!(allowance(1_000_000, None, Some(100)), LEAST);
+        assert_eq!(allowance(0, None, None), LEAST);
+        assert_eq!(allowance(1_000_000, Some(0), Some(16_384)), 2048);
+    }
+
+    #[test]
+    fn servers_elsewhere_share_half() {
+        let allowance = |others| allowance(1_000_000, Some(others), None);
+        assert_eq!(allowance(0), 500_000);
+        assert_eq!(allowance(200_000), 300_000);
+        assert_eq!(allowance(495_000), 10_000);
+        assert_eq!(allowance(2_000_000), 10_000);
     }
 
     #[test]

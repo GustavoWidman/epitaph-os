@@ -33,13 +33,14 @@ use super::{
     node::Node,
     server::{Body, End, Leaves, Patience, Server, Then, MOST_DATA},
     worker,
+    write::Queue,
 };
 use crate::{
     cgroup::memory::Choice,
     fs::{
         clock::{Clock, Clocked, Files},
         next_dev,
-        served::{Served, Unsaved},
+        served::{Served, ServedFrom, Unsaved},
     },
     process::signal,
     sched,
@@ -74,6 +75,7 @@ pub struct Export {
     /// Who mounted it. What nobody asks for in particular is asked for so.
     pub owner: Arc<Cred>,
     pub unsaved: Unsaved<Node>,
+    pub writes: Queue,
     /// Failed writes.
     pub lost: WriteErrors,
     patience: Patience,
@@ -131,7 +133,8 @@ impl Export {
             devs: SpinLock::new(BTreeMap::new()),
             names: NameLock::new(),
             owner,
-            unsaved: Unsaved::new(worker::wake),
+            unsaved: Unsaved::new(worker::wake, ServedFrom::Elsewhere),
+            writes: Queue::new(),
             lost: WriteErrors::default(),
             patience,
             known: SpinLock::new(Known::default()),
@@ -326,6 +329,11 @@ impl Export {
             }
             Err(_) => then(End::Unsent(Errno::ENOMEM)),
         }
+    }
+
+    /// How many ns callers wait for a server that is away, if not for ever.
+    pub fn limit(&self) -> Option<u64> {
+        self.patience.limit
     }
 
     /// What callers are told when the server did not answer in time.

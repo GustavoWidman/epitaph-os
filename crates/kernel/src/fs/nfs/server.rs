@@ -340,6 +340,8 @@ impl Server {
                 whom.tell(End::io());
             }
         }
+        // What the end of some had others ask for.
+        self.end_orders(End::io, |_| true);
     }
 
     /// Has the server carry out what `make` puts together, and waits for the
