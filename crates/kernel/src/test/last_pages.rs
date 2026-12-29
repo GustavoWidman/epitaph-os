@@ -645,7 +645,7 @@ fn is_over_without_memory(
     state.store(1, Ordering::Release);
     let end = time::now() + limit;
     while state.load(Ordering::Acquire) == 1 && time::now() < end {
-        sched::sleep(Duration::from_micros(100));
+        sched::sleep(Duration::from_millis(1));
     }
     let is_over = state.load(Ordering::Acquire) == 2;
     drop(held);
