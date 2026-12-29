@@ -31,8 +31,9 @@ impl FromStr for Shard {
     }
 }
 
-/// Machines at once on a runner of GitHub, one for each of its CPUs.
-const MACHINES: u32 = 4;
+/// Machines at once if nobody says how many: one for each CPU of a runner of
+/// GitHub, so that all hosts come to the same shards.
+const MACHINES: usize = 4;
 
 /// Tests that stay together, and how long they take in each boot of a family.
 type Part = (String, Vec<Duration>);
@@ -41,15 +42,17 @@ type Part = (String, Vec<Duration>);
 type Owners = HashMap<(usize, String), u32>;
 
 impl Shard {
-    /// Keep the tests of this shard and the work they need.
+    /// Keep the tests of this shard and the work they need. A shard runs
+    /// `jobs` machines at once, if it was told how many.
     ///
     /// No boot is divided more than the time of a shard asks for, as each part
     /// starts a machine of its own.
-    pub(super) fn keep(self, boots: &mut Vec<Boot>) {
+    pub(super) fn keep(self, boots: &mut Vec<Boot>, jobs: Option<usize>) {
         if self.count == 1 {
             return;
         }
-        let owners = divide(boots, &Seconds::load(), self.count);
+        let jobs = jobs.unwrap_or(MACHINES).max(1);
+        let owners = divide(boots, &Seconds::load(), self.count, jobs);
         let mut places = 0..;
         boots.retain_mut(|boot| {
             let place = places.next().unwrap_or_default();
@@ -172,11 +175,11 @@ fn parts(boots: &[Boot], places: &[usize], seconds: &Seconds) -> Vec<Part> {
     parts.into_iter().collect()
 }
 
-/// Gives every part of `boots` to one of `count` shards, so that the longest one
-/// ends as early as it can: the largest first, to where it ends the earliest, so
-/// that a shard with a long boot fills its other machines as well. All shards
-/// come to the same answer.
-fn divide(boots: &[Boot], seconds: &Seconds, count: u32) -> Owners {
+/// Gives every part of `boots` to one of `count` shards of `jobs` machines at
+/// once, so that the longest one ends as early as it can: the largest first, to
+/// where it ends the earliest, so that a shard with a long boot fills its other
+/// machines as well. All shards come to the same answer.
+fn divide(boots: &[Boot], seconds: &Seconds, count: u32, jobs: usize) -> Owners {
     // The user boots of a shard share an initramfs, which has all their tests.
     let mut families: Vec<Vec<usize>> = Vec::new();
     for (place, boot) in boots.iter().enumerate() {
@@ -206,7 +209,7 @@ fn divide(boots: &[Boot], seconds: &Seconds, count: u32) -> Owners {
             .flat_map(|it| &it.1)
     };
     let largest = takes().max().copied().unwrap_or_default();
-    let goal = (takes().sum::<Duration>() / (MACHINES * count)).max(largest);
+    let goal = (takes().sum::<Duration>() / (jobs as u32 * count)).max(largest);
 
     // Tests that run one after another in a machine, by the family.
     let mut chains: Vec<(usize, Vec<Duration>, Vec<String>)> = Vec::new();
@@ -240,12 +243,12 @@ fn divide(boots: &[Boot], seconds: &Seconds, count: u32) -> Owners {
     chains.sort_by_key(|(_, chain, _)| Reverse(chain.iter().max().copied()));
 
     let mut owners = Owners::new();
-    let mut shards = vec![[Duration::ZERO; MACHINES as usize]; count as usize];
+    let mut shards = vec![vec![Duration::ZERO; jobs]; count as usize];
     let mut has = vec![vec![false; families.len()]; count as usize];
     for (family, chain, names) in chains {
         // When the boots of the chain end, and what the machines have then.
         let after = |shard: usize| {
-            let mut machines = shards[shard];
+            let mut machines = shards[shard].clone();
             let mut end = Duration::ZERO;
             for &takes in &chain {
                 machines.sort_unstable();
@@ -338,7 +341,7 @@ mod tests {
             let mut actual = Vec::new();
             for index in 1..=count {
                 let mut kept = boots.clone();
-                Shard { index, count }.keep(&mut kept);
+                Shard { index, count }.keep(&mut kept, None);
                 for boot in &kept {
                     let has = |name: &str| boot.expected.iter().any(|n| n == name);
                     for [host, guest] in PAIRS {
@@ -379,7 +382,7 @@ mod tests {
         let scripts = catalog::scripts().unwrap();
         for index in 1..=5 {
             let mut boots = all_boots(&scripts);
-            Shard { index, count: 5 }.keep(&mut boots);
+            Shard { index, count: 5 }.keep(&mut boots, None);
             for target in [Target::X86_64, Target::Aarch64] {
                 let is_user = |boot: &&Boot| {
                     boot.kind == BootKind::Image(Image::User)
@@ -406,7 +409,7 @@ mod tests {
             for boot in boots.iter_mut().filter(|boot| on_linux(boot)) {
                 narrow(boot, &["user::rseq".into()]);
             }
-            Shard { index, count: 3 }.keep(&mut boots);
+            Shard { index, count: 3 }.keep(&mut boots, None);
             for boot in boots.iter().filter(|boot| on_linux(boot)) {
                 assert_eq!(boot.only, ["user::rseq"]);
                 found += 1;
@@ -424,7 +427,7 @@ mod tests {
         narrow(&mut boots[0], &named);
         assert_eq!(boots[0].only, ["user"]);
         assert_eq!(boots[0].expected, named);
-        Shard { index: 1, count: 2 }.keep(&mut boots);
+        Shard { index: 1, count: 2 }.keep(&mut boots, None);
         assert_eq!(boots[0].only, ["user"]);
         assert!(boots[0].expected.len() < 250);
     }
@@ -433,10 +436,10 @@ mod tests {
     fn shards_take_about_the_same_time() {
         let seconds = Seconds::load();
         let scripts = catalog::scripts().unwrap();
-        for target in [Target::X86_64, Target::Aarch64] {
+        for (target, jobs) in [(Target::X86_64, 4), (Target::Aarch64, 3)] {
             let mut boots = all_boots(&scripts);
             boots.retain(|boot| boot.kernel == Kernel::Epitaph && boot.target == target);
-            let owners = divide(&boots, &seconds, 6);
+            let owners = divide(&boots, &seconds, 6, jobs);
             let mut shards = [Duration::ZERO; 6];
             for place in 0..boots.len() {
                 for (name, takes) in parts(&boots, &[place], &seconds) {

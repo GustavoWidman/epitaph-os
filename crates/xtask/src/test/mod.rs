@@ -345,7 +345,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         if !unmatched.is_empty() && !boots.iter().any(Boot::reports_unknown) {
             return Err(format!("no tests matched: {}", unmatched.join(", ")));
         }
-        shard.keep(&mut boots);
+        shard.keep(&mut boots, options.jobs);
         if !boots.iter().any(Boot::reports_unknown) {
             unmatched.clear();
         }
