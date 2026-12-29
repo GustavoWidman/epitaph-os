@@ -428,6 +428,9 @@ These begin anew, and nothing says so:
 - Something in the way belongs to no unit, or to one that a start does not bring back: a session, the manager of a user with all that runs in it, a transient unit, one that may not be stopped or started by hand. End that program or that session, and switch off a swap area of no unit with `swapoff`.
 - A network namespace cannot go on under the running kernel, and a unit with one of its own has descriptors in the manager's store that stay there after a stop (`FileDescriptorStorePreserve=yes`). Stop it and run `systemctl clean --what=fdstore` on it, which throws away what is in there, and start it again afterwards.
 - A job is in the middle of its work, for longer than the 10 seconds that `start` waits for it.
+- Programs have something in the way again and again, each time only for a moment, for longer than 10 seconds in all. Try again once they do less, or stop their units by hand.
+
+Some of what stands in the way ends by itself within milliseconds. Whoever starts a container or a program in one has a tree of mounts that is in no place yet, and a file such as `/proc/self/mountinfo` is read in several pieces. No unit stops for that, unless the same descriptor of the same process is there for 2 seconds. The tool looks again until nothing of the kind is there, and starts the kernel then. If the kernel finds one with all programs at rest, they run again at once and the tool looks again too. A daemon that starts containers all the time may always have one. The tool cannot tell whether that daemon may stop, so it names the unit after 10 seconds and leaves all as it is. A look at the units without a start waits in the same way.
 
 The tool has one line for each process and reason, and says how many more like it there are. The file has all of them.
 

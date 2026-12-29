@@ -2,7 +2,7 @@
 //! and which start again after it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::mount_table::unescape;
 
@@ -32,6 +32,8 @@ pub struct Blocked {
     /// The lines about connections that all programs closed. Each ends by
     /// itself.
     pub passing: Vec<String>,
+    /// The lines about what programs have only for a moment, by whose they are.
+    pub brief: BTreeMap<String, Vec<String>>,
     /// The lines that no stop of a unit helps with.
     pub for_good: Vec<String>,
 }
@@ -55,6 +57,21 @@ const PASSING: [&str; 2] = [
     ", of no program, ",
     "there are connections that come and go",
 ];
+
+/// In the lines about what a program has only for a moment: a tree of mounts
+/// before it is at its place, as whoever starts a container makes one, and a
+/// file or a list of the kernel that is read in several pieces.
+const BRIEF: [&str; 4] = [
+    ", on a tree of mounts that is in no place",
+    " leads to anon_inode:[fscontext]",
+    ", half read from another root",
+    " that has more of a list than its program has read",
+];
+
+/// Whether `line` is about something that most likely ends by itself at once.
+pub fn is_brief(line: &str) -> bool {
+    BRIEF.iter().any(|it| line.contains(it))
+}
 
 /// `lines` with one for each process and reason. It is the first of them, and
 /// says how many more there are.
@@ -106,6 +123,87 @@ fn kind(line: &str) -> (&str, &str, &str) {
     }
 }
 
+/// What programs had only for a moment, over many looks at what is in the way.
+/// One that stays is no such thing, and stands in the way as all else does.
+#[derive(Debug, Default)]
+pub struct Moments {
+    /// When the lines of the last look were there first.
+    lines: BTreeMap<String, Instant>,
+    looked: Option<Instant>,
+    /// Who had any, at how many looks, and the last line about each.
+    whose: BTreeMap<String, (u32, String)>,
+    /// For how long somebody waited for these to be over.
+    waited: Duration,
+}
+
+impl Moments {
+    /// What is there for as long stays.
+    const STAYS: Duration = Duration::from_secs(2);
+    /// How long to wait in all.
+    const MOST: Duration = Duration::from_secs(10);
+
+    /// Takes in what `survey` found `now`.
+    pub fn look(&mut self, survey: &Survey, now: Instant) {
+        let lines = survey.processes.values().flatten();
+        let lines = lines.filter(|line| is_brief(line)).map(|line| {
+            let since = self.lines.get(line).copied().unwrap_or(now);
+            (line.clone(), since)
+        });
+        self.lines = lines.collect();
+        self.looked = Some(now);
+    }
+
+    /// Whether `line` was there at each look for long enough.
+    pub fn stays(&self, line: &str) -> bool {
+        let since = self.lines.get(line).zip(self.looked);
+        since.is_some_and(|(first, last)| last.duration_since(*first) >= Self::STAYS)
+    }
+
+    /// Notes that somebody waited `long` as these lines were there, by whose
+    /// they are.
+    pub fn wait(&mut self, brief: &BTreeMap<String, Vec<String>>, long: Duration) {
+        self.waited += long;
+        for (whose, lines) in brief {
+            let (looks, last) = self.whose.entry(whose.clone()).or_default();
+            *looks += 1;
+            if let Some(line) = lines.last() {
+                last.clone_from(line);
+            }
+        }
+    }
+
+    /// Who was in the way for longer than anybody waits, if it took that long.
+    pub fn too_long(&self) -> Option<Vec<String>> {
+        let whose = self.whose.iter();
+        let whose = whose.map(|(whose, (looks, last))| format!("{whose}, {looks} times: {last}"));
+        (self.waited >= Self::MOST).then(|| whose.collect())
+    }
+}
+
+/// Whose the brief `lines` are that the kernel found while programs rested.
+/// `None` if something else was in the way as well, or nothing.
+pub fn brief_at_rest(
+    lines: &[String],
+    group: impl Fn(u32) -> Option<String>,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let mut brief = BTreeMap::<_, Vec<_>>::new();
+    for line in lines {
+        let pid = line.split(' ').next().and_then(|first| first.parse().ok());
+        let pid = pid.filter(|_| is_brief(line))?;
+        let whose = match group(pid) {
+            Some(group) => holder(&group),
+            None => "a program that has ended".into(),
+        };
+        brief.entry(whose).or_default().push(line.clone());
+    }
+    (!brief.is_empty()).then_some(brief)
+}
+
+/// The unit of a process in this group, or what to call it without one.
+fn holder(group: &str) -> String {
+    unit_of(group).unwrap_or_else(|| "a program of no unit".into())
+}
+
 impl Survey {
     pub fn parse(text: &str) -> Self {
         let mut survey = Self::default();
@@ -138,25 +236,36 @@ impl Survey {
 
     /// Who of `units` has to stop, where `group` is the text of a process's
     /// `/proc/<pid>/cgroup`, and `swaps` has all [swap areas](Units::swaps). A
-    /// process that is gone stands in nobody's way.
+    /// process that is gone stands in nobody's way. `moments` has seen this one
+    /// too.
     pub fn blocked(
         mut self,
         units: &Units,
         swaps: &[Swap],
+        moments: &Moments,
         group: impl Fn(u32) -> Option<String>,
     ) -> Blocked {
         let mut blocked = Blocked {
             units: BTreeMap::new(),
             passing: self.passing,
+            brief: BTreeMap::new(),
             for_good: self.others,
         };
+        let ends = |line: &String| is_brief(line) && !moments.stays(line);
         if let Some(lines) = self.processes.remove(&MANAGER) {
+            let (brief, lines): (Vec<_>, _) = lines.into_iter().partition(ends);
             blocked.add_managers(lines, units);
+            blocked.add_brief("the service manager".into(), brief);
         }
         for (pid, lines) in self.processes {
             let Some(group) = group(pid) else {
                 continue;
             };
+            let (brief, lines): (Vec<_>, Vec<_>) = lines.into_iter().partition(ends);
+            blocked.add_brief(holder(&group), brief);
+            if lines.is_empty() {
+                continue;
+            }
             let lines_of = match unit_of(&group) {
                 Some(unit) => blocked.units.entry(unit).or_default(),
                 None => &mut blocked.for_good,
@@ -241,6 +350,12 @@ impl Blocked {
         lines.push(line);
     }
 
+    fn add_brief(&mut self, whose: String, lines: Vec<String>) {
+        if !lines.is_empty() {
+            self.brief.entry(whose).or_default().extend(lines);
+        }
+    }
+
     /// The manager keeps the network of each unit that has one of its own. Its
     /// `lines` do not say which one they are about, so all such units get
     /// those. A stop does not help if the manager keeps more for the unit.
@@ -266,7 +381,10 @@ impl Blocked {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.units.is_empty() && self.passing.is_empty() && self.for_good.is_empty()
+        self.units.is_empty()
+            && self.passing.is_empty()
+            && self.brief.is_empty()
+            && self.for_good.is_empty()
     }
 }
 
@@ -617,7 +735,7 @@ files: vda: srv/db lost data, which no fsync has told of yet
     #[test]
     fn a_line_belongs_to_the_unit_of_its_process() {
         let none = Units::default();
-        let blocked = Survey::parse(SURVEY).blocked(&none, &[], group);
+        let blocked = Survey::parse(SURVEY).blocked(&none, &[], &Moments::default(), group);
         let line = |at: usize| SURVEY.lines().nth(at).unwrap().to_owned();
         let of = |unit: &str| blocked.units[unit].clone();
         assert_eq!(blocked.units.len(), 2);
@@ -625,15 +743,75 @@ files: vda: srv/db lost data, which no fsync has told of yet
         assert_eq!(of("user@1000.service"), [line(3)]);
         assert_eq!(blocked.for_good, [line(6), line(0), line(4)]);
         assert!(!blocked.is_empty());
-        assert!(Survey::parse("\n").blocked(&none, &[], group).is_empty());
+        assert!(Survey::parse("\n")
+            .blocked(&none, &[], &Moments::default(), group)
+            .is_empty());
         let closed = "1 systemd: there is a connection one from 10.0.0.1:80 to 10.0.0.2:9, \
                       of no program, keeps to the BPF programs of a control group that is gone";
-        let blocked = Survey::parse(closed).blocked(&none, &[], group);
+        let blocked = Survey::parse(closed).blocked(&none, &[], &Moments::default(), group);
         assert_eq!(blocked.passing, [closed]);
         assert!(blocked.for_good.is_empty() && !blocked.is_empty());
         // Whoever has ended meanwhile is no reason to stop anything.
         let gone = Survey::parse("70 gone: it uses io_uring\n");
-        assert!(gone.blocked(&none, &[], group).is_empty());
+        assert!(gone
+            .blocked(&none, &[], &Moments::default(), group)
+            .is_empty());
+    }
+
+    const TREE: &str = "50 runc: descriptor 9 leads to /, on a tree of mounts that is in no place";
+    const LIST: &str =
+        "1 init: descriptor 7 leads to /proc/1/mountinfo, half read from another root";
+
+    #[test]
+    fn nobody_stops_for_what_ends_by_itself() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut moments = Moments::default();
+        let mut look = |millis, lines: &[&str]| {
+            let survey = Survey::parse(&lines.join("\n"));
+            moments.look(&survey, at(millis));
+            survey.blocked(&Units::default(), &[], &moments, group)
+        };
+        let ring = "50 runc: it uses io_uring";
+        let both = look(0, &[TREE, LIST, ring]);
+        assert_eq!(both.units["user@1000.service"], [ring]);
+        assert!(both.for_good.is_empty());
+        assert_eq!(both.brief["user@1000.service"], [TREE]);
+        assert_eq!(both.brief["the service manager"], [LIST]);
+        let one = look(1900, &[TREE]);
+        assert!(one.units.is_empty() && !one.is_empty());
+        // Another descriptor is another file.
+        let other = TREE.replace('9', "10");
+        assert!(look(1950, &[&other, TREE]).units.is_empty());
+        let stays = look(2000, &[&other, TREE]);
+        assert_eq!(stays.units["user@1000.service"], [TREE]);
+        assert_eq!(stays.brief["user@1000.service"], [other.as_str()]);
+        // One look without it, and it may be a new one.
+        assert!(look(2100, &[&other]).units.is_empty());
+        assert!(look(2200, &[TREE]).units.is_empty());
+    }
+
+    #[test]
+    fn nobody_waits_for_a_unit_that_does_it_again_and_again() {
+        let names = |all: &[&str]| -> Vec<String> { all.iter().map(|it| it.to_string()).collect() };
+        let ended = TREE.replace("50 ", "70 ");
+        let at_rest = brief_at_rest(&names(&[TREE, &ended]), group).unwrap();
+        assert_eq!(at_rest["user@1000.service"], [TREE]);
+        assert_eq!(at_rest["a program that has ended"], [ended]);
+        assert_eq!(
+            brief_at_rest(&names(&[TREE, "50 runc: it is traced"]), group),
+            None
+        );
+        assert_eq!(brief_at_rest(&[], group), None);
+        let mut moments = Moments::default();
+        for _ in 0..99 {
+            moments.wait(&at_rest, Duration::from_millis(100));
+        }
+        assert_eq!(moments.too_long(), None);
+        moments.wait(&BTreeMap::new(), Duration::from_millis(100));
+        let whose = moments.too_long().unwrap();
+        assert_eq!(whose[1], format!("user@1000.service, 99 times: {TREE}"));
+        assert_eq!(whose.len(), 2);
     }
 
     #[test]
@@ -821,7 +999,7 @@ files: vda: srv/db lost data, which no fsync has told of yet
         ];
         let blocked = |lines: &[&str], blocks: &[String]| {
             let survey = Survey::parse(&lines.join("\n"));
-            let blocked = survey.blocked(&units(blocks), &[], group);
+            let blocked = survey.blocked(&units(blocks), &[], &Moments::default(), group);
             (blocked.units, blocked.for_good)
         };
         let of = |all: &[&str], lines: &[&str]| -> BTreeMap<_, _> {
@@ -882,7 +1060,9 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         let swaps = units.swaps(TABLE, target, |_| None);
         let named = [Some(label), Some("srv-a\\x20file.swap"), None];
         assert_eq!(units_of(&swaps), named.map(|unit| unit.map(str::to_owned)));
-        let blocked = |swaps: &[_]| Survey::parse(&LINES.join("\n")).blocked(&units, swaps, group);
+        let blocked = |swaps: &[_]| {
+            Survey::parse(&LINES.join("\n")).blocked(&units, swaps, &Moments::default(), group)
+        };
         let with_all = blocked(&swaps);
         assert_eq!(with_all.for_good, [LINES[2], LINES[3]]);
         let of = |unit: &str, line: &str| (unit.to_owned(), names(&[line]));
@@ -898,11 +1078,11 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         assert!(units.swaps("", target, |_| None).is_empty());
         // Another kernel names those alone that are in the way.
         let one = "disks: /srv/a file is a swap area that has a name that does not go on";
-        let one = Survey::parse(one).blocked(&units, &swaps, group);
+        let one = Survey::parse(one).blocked(&units, &swaps, &Moments::default(), group);
         assert!(one.for_good.is_empty() && one.units.len() == 1);
         assert!(one.units.contains_key("srv-a\\x20file.swap"));
         let odd = "disks: /srv/a\\u{7f} is a swap area that goes off";
-        let odd = Survey::parse(odd).blocked(&units, &swaps, group);
+        let odd = Survey::parse(odd).blocked(&units, &swaps, &Moments::default(), group);
         assert!(odd.units.is_empty() && odd.for_good.len() == 1);
     }
 
@@ -926,7 +1106,12 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
             let units = units(&[&[own], others].concat());
             let disk = |path: &str| (path == MAPPED).then(|| "dm-0".to_owned());
             let swaps = units.swaps(TABLE, target, disk);
-            let blocked = Survey::parse(&LINES.join("\n")).blocked(&units, &swaps, group);
+            let blocked = Survey::parse(&LINES.join("\n")).blocked(
+                &units,
+                &swaps,
+                &Moments::default(),
+                group,
+            );
             let plan = units.plan(blocked.units.keys(), OWN);
             (blocked, plan, swaps)
         };

@@ -1128,6 +1128,7 @@ pub(super) const OVERLAYS_TEST: &str = "kexec::overlays";
 pub(super) const CONTAINER_TEST: &str = "kexec::container";
 pub(super) const TAILNET_TEST: &str = "kexec::tailnet";
 pub(super) const UNITS_TEST: &str = "kexec::units";
+pub(super) const MOMENTS_TEST: &str = "kexec::moments";
 pub(super) const SECRETS_TEST: &str = "kexec::secrets";
 /// The tests of the kexec boot that need another machine than the one the others
 /// look at, so each has a boot of its own.
@@ -1163,6 +1164,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     CONTAINER_TEST,
     TAILNET_TEST,
     UNITS_TEST,
+    MOMENTS_TEST,
     SECRETS_TEST,
 ];
 

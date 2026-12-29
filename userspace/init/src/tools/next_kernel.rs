@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CStr;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
@@ -17,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use unit::next_kernel::{
-    has_no_room, in_turn, is_swap, reasons, shortened, unit_of, Blocked, Plan, Survey, Units,
-    PROPERTIES,
+    brief_at_rest, has_no_room, in_turn, is_swap, reasons, shortened, unit_of, Blocked, Moments,
+    Plan, Survey, Units, PROPERTIES,
 };
 
 use super::kexec::{self, Next, Programs};
@@ -117,7 +118,8 @@ struct Found {
 }
 
 impl Found {
-    fn now() -> Result<Self, String> {
+    /// Has `moments` see this look too.
+    fn now(moments: &mut Moments) -> Result<Self, String> {
         let mut problems = Vec::new();
         let left = fs::read_to_string(TRIAL).unwrap_or_default();
         let left = left.trim();
@@ -134,12 +136,12 @@ impl Found {
             problems.extend(next.files().err());
         }
         let survey = survey()?;
+        moments.look(&survey, Instant::now());
         let units = units()?;
-        let group = |pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
         let table = fs::read_to_string(SWAPS).unwrap_or_default();
         let target = |path: &str| Some(fs::canonicalize(path).ok()?.to_str()?.to_owned());
         let swaps = units.swaps(&table, target, disk_at);
-        let mut blocked = survey.blocked(&units, &swaps, group);
+        let mut blocked = survey.blocked(&units, &swaps, moments, group);
         problems.extend(shortened(&blocked.for_good));
         for lines in blocked.units.values_mut() {
             *lines = shortened(lines);
@@ -158,6 +160,9 @@ impl Found {
             }
             Plan::default()
         });
+        // What these have ends with them.
+        let stays = |unit: &String| !plan.stop.contains(unit) && !plan.follow.contains(unit);
+        blocked.brief.retain(|whose, _| stays(whose));
         let meminfo = fs::read_to_string(MEMINFO).unwrap_or_default();
         problems.extend(has_no_room(&swaps, &plan.stop, &meminfo));
         Ok(Self {
@@ -168,6 +173,16 @@ impl Found {
             problems,
             at_work,
         })
+    }
+
+    /// The same once more, after a moment if programs have something in the way
+    /// that ends by itself.
+    fn after_a_moment(&self, moments: &mut Moments) -> Result<Self, String> {
+        let from = Instant::now();
+        thread::sleep(TURN);
+        let next = Self::now(moments);
+        moments.wait(&self.blocked.brief, from.elapsed());
+        next
     }
 
     fn verdict(&self) -> Result<(), String> {
@@ -181,6 +196,24 @@ impl Found {
             "another kernel cannot start under these programs, {why}\n{ways}"
         ))
     }
+}
+
+/// Fails if programs had something in the way again and again, for longer than
+/// anybody waits. A stop of their units would end that, but also all else that
+/// these do.
+fn is_quiet(moments: &Moments) -> Result<(), String> {
+    let Some(whose) = moments.too_long() else {
+        return Ok(());
+    };
+    let why = "another kernel cannot start while programs have something open that it does not \
+               take, each for a moment, but always another one";
+    let ways = "Try again once they do less, or stop what is named here.";
+    Err(format!("{}\n{ways}", told(why, &whose)))
+}
+
+/// The control group of a process, unless that is gone.
+fn group(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
 }
 
 /// The name of the disk that is the block device at `path`, as `/sys/block` has
@@ -216,7 +249,13 @@ fn is_of_these_units(next: &Next) -> Result<(), String> {
 }
 
 fn look() -> Result<(), String> {
-    let found = Found::now()?;
+    let mut moments = Moments::default();
+    let mut found = Found::now(&mut moments)?;
+    let mut quiet = Ok(());
+    while found.problems.is_empty() && !found.blocked.brief.is_empty() && quiet.is_ok() {
+        found = found.after_a_moment(&mut moments)?;
+        quiet = is_quiet(&moments);
+    }
     let mut stops: BTreeSet<_> = found.blocked.units.keys().collect();
     for unit in &found.plan.stop {
         println!("Stops and starts again: {unit}");
@@ -235,7 +274,7 @@ fn look() -> Result<(), String> {
     for line in &found.blocked.passing {
         println!("Has to end before that, which takes up to a minute: {line}");
     }
-    found.verdict()
+    found.verdict().and(quiet)
 }
 
 /// Has the unit do it and prints what that says, and gives its exit status.
@@ -410,7 +449,8 @@ impl Stopped {
     /// Gives for how long programs stood still. Whatever this does, all that it
     /// stopped is in its list before.
     fn change(&mut self) -> Result<Duration, String> {
-        let mut found = Found::now()?;
+        let mut moments = Moments::default();
+        let mut found = Found::now(&mut moments)?;
         if let Some(next) = found.next.take() {
             let loaded = with_reasons(|| next.load(Programs::GoOn));
             match loaded {
@@ -419,18 +459,29 @@ impl Stopped {
                     next.entry()
                 )),
                 // Its files may be known to be gone.
-                Err(problem) if found.problems.contains(&problem) => {}
-                Err(problem) => found.problems.push(problem),
+                Err(refusal) if found.problems.contains(&refusal.problem) => {}
+                Err(refusal) => found.problems.push(refusal.to_string()),
             }
         }
         let mut problem = String::new();
-        for _ in 0..TRIES {
-            found = once_over(found)?;
+        let mut tries = 0;
+        while tries < TRIES {
+            found = once_over(found, &mut moments)?;
             if found.blocked.is_empty() {
+                let from = Instant::now();
                 let (started, pause) = pause_during(|| with_reasons(start_loaded));
-                match started {
-                    Ok(()) => return Ok(pause),
-                    Err(error) => problem = error,
+                let Err(refusal) = started else {
+                    return Ok(pause);
+                };
+                problem = refusal.to_string();
+                match brief_at_rest(&refusal.reasons, group) {
+                    // It came after the last look, and is most likely over soon.
+                    Some(brief) => {
+                        thread::sleep(TURN);
+                        moments.wait(&brief, from.elapsed());
+                        is_quiet(&moments)?;
+                    }
+                    None => tries += 1,
                 }
             } else {
                 let stop = found.plan.stop.iter().cloned();
@@ -443,8 +494,9 @@ impl Stopped {
                 })?;
                 self.stop(&found, &others)?;
                 problem = told("these started again", &found.plan.stop);
+                tries += 1;
             }
-            found = Found::now()?;
+            found = Found::now(&mut moments)?;
         }
         Err(problem)
     }
@@ -470,8 +522,9 @@ fn start_loaded() -> Result<(), String> {
 }
 
 /// What is `found` once all of it is over that ends by itself: the work of
-/// units, and connections that all programs closed.
-fn once_over(mut found: Found) -> Result<Found, String> {
+/// units, connections that all programs closed, and what programs have only for
+/// a moment.
+fn once_over(mut found: Found, moments: &mut Moments) -> Result<Found, String> {
     let since = Instant::now();
     let (mut told_of_work, mut told_of_closed) = (false, false);
     loop {
@@ -480,7 +533,12 @@ fn once_over(mut found: Found) -> Result<Found, String> {
         }
         let closed = &found.blocked.passing;
         if found.at_work.is_empty() && closed.is_empty() {
-            return Ok(found);
+            if found.blocked.brief.is_empty() {
+                return Ok(found);
+            }
+            is_quiet(moments)?;
+            found = found.after_a_moment(moments)?;
+            continue;
         }
         if since.elapsed() > CLOSED {
             return Err(told("these connections do not end", closed));
@@ -499,12 +557,28 @@ fn once_over(mut found: Found) -> Result<Found, String> {
             }
         }
         thread::sleep(LOOK);
-        found = Found::now()?;
+        found = Found::now(moments)?;
+    }
+}
+
+/// What went wrong with a call.
+struct Refusal {
+    problem: String,
+    /// Why, as the kernel says in its log.
+    reasons: Vec<String>,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.reasons.as_slice() {
+            [] => f.write_str(&self.problem),
+            reasons => f.write_str(&told(&self.problem, &shortened(reasons))),
+        }
     }
 }
 
 /// Adds to what goes wrong with `what` why the kernel says so in its log.
-fn with_reasons(what: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn with_reasons(what: impl FnOnce() -> Result<(), String>) -> Result<(), Refusal> {
     let mut log = OpenOptions::new();
     let log = log.read(true).custom_flags(libc::O_NONBLOCK);
     let mut log = log.open("/dev/kmsg").ok();
@@ -515,10 +589,8 @@ fn with_reasons(what: impl FnOnce() -> Result<(), String>) -> Result<(), String>
         return Ok(());
     };
     let said = log.map(messages).unwrap_or_default();
-    match reasons(&said).as_slice() {
-        [] => Err(problem),
-        reasons => Err(told(&problem, &shortened(reasons))),
-    }
+    let reasons = reasons(&said);
+    Err(Refusal { problem, reasons })
 }
 
 /// What is left to read of the kernel's log.

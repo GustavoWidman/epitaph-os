@@ -1306,6 +1306,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "container_stays",
     "tailnet_stays",
     "units_stay",
+    "moments_pass",
     "secrets",
 ];
 
