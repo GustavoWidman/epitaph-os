@@ -85,7 +85,7 @@ fn named(
     disks: &[(&str, &[u8])],
 ) -> Result<(Vec<Option<String>>, usize), String> {
     let mut known = KnownDisk::all_of(record, &[], &[])?;
-    let given = recognize(&mut known, &found(disks))?;
+    let given = recognize(&mut known, &mut found(disks))?;
     let names = given.iter().map(|disk| Some(disk.as_ref()?.name().into()));
     Ok((names.collect(), known.len()))
 }
@@ -185,7 +185,7 @@ pub(super) fn by_its_swap_area() -> TestResult {
     let [own, other] = [1, 2].map(image);
     let named = |filesystems: &[DiskFilesystem], area, disks: &[(&str, &[u8])]| {
         let mut known = KnownDisk::all_of(filesystems, &[area], &[])?;
-        let given = recognize(&mut known, &found(disks))?;
+        let given = recognize(&mut known, &mut found(disks))?;
         let at = given.iter().position(|disk| disk.is_some());
         Ok::<_, String>((at, known.len()))
     };
@@ -312,7 +312,7 @@ pub(super) fn by_their_first_bytes() -> TestResult {
     longer[PAGE_SIZE] ^= 1;
     let named = |lower, disks: &[(&str, &[u8])]| {
         let mut known = KnownDisk::all_of(&[], &[], &[lower])?;
-        let given = recognize(&mut known, &found(disks))?;
+        let given = recognize(&mut known, &mut found(disks))?;
         let at = given.iter().position(|disk| disk.is_some());
         Ok::<_, String>((at, known.first().map(KnownDisk::others)))
     };

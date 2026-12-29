@@ -1,7 +1,7 @@
 //! Disks of the device mapper on their way to the next kernel.
 
 use alloc::{format, sync::Arc, vec, vec::Vec};
-use core::{sync::atomic::Ordering, time::Duration};
+use core::{array, sync::atomic::Ordering, time::Duration};
 
 use abi::Errno;
 use handover::{
@@ -17,7 +17,8 @@ use super::{below, key, pattern, read, sealed, upper, write, Below, CACHED, KEY,
 use crate::{
     block::{
         self, known,
-        lower::Looked,
+        known::{recognize, Candidate, KnownDisk},
+        lower::{Looked, Start},
         mapper::{record, Mapped, MAJOR},
         BlockDevice, Op,
     },
@@ -30,7 +31,8 @@ use crate::{
     kprintln,
     namespace::UtsNs,
     process::leave::machine_only,
-    test::{check, TestResult},
+    sched,
+    test::{check, sched::Join, TestResult},
     time,
 };
 
@@ -395,9 +397,79 @@ pub(super) fn disks_come_to_rest() -> TestResult {
         return Err("there are more disks below others than one");
     };
     let is_it = known::find(b"ram", lower.part.device).is_ok_and(|device| {
-        block::lower::starts_with(&device, lower.part.len, lower.first).is_ok()
+        let start = Start::ask(device, lower.part.len).wait();
+        start == Ok(lower.first)
     });
     check(is_it, "the next kernel would not find the disk")
+}
+
+/// A slow disk does not keep the others waiting: both kernels ask all of them at
+/// the same time for what they start with.
+pub(super) fn slow_disks_are_read_at_once() -> TestResult {
+    let disks: [Below; 3] = array::from_fn(|at| {
+        let disk = below(256, CACHED);
+        disk.ram.bytes.lock().fill(at as u8 + 1);
+        disk
+    });
+    let mut uppers = Vec::new();
+    for disk in &disks {
+        uppers.push(upper(&[(0, 64, "linear", &format!("{} 0", disk.name))])?);
+    }
+    // None answers before each has something to do.
+    let while_slow = |look: &mut dyn FnMut() -> bool| {
+        let all = disks.each_ref().map(|disk| disk.ram.clone());
+        all.iter()
+            .for_each(|ram| ram.holds.store(true, Ordering::Relaxed));
+        let join = Join::new();
+        join.spawn(move || {
+            let deadline = time::now() + Duration::from_secs(2);
+            let is_asked = || all.iter().all(|ram| !ram.held.lock().is_empty());
+            while !is_asked() && time::now() < deadline {
+                sched::sleep(Duration::from_millis(1));
+            }
+            let was_asked = is_asked();
+            for ram in &all {
+                ram.holds.store(false, Ordering::Relaxed);
+                ram.release();
+            }
+            check(was_asked, "one disk is asked after another")
+        })?;
+        let found = look();
+        join.wait(1)?;
+        check(found, "a disk is not found")
+    };
+    let mut looked = None;
+    while_slow(&mut || {
+        looked = Looked::ahead().ok();
+        looked.is_some()
+    })?;
+    let mut lowers = looked
+        .and_then(|looked| looked.recorded().ok())
+        .ok_or("the disks cannot be in a record")?;
+    // The next kernel finds them in another order.
+    let names = ["sdq", "sdr", "sds"];
+    for (at, lower) in lowers.iter_mut().enumerate() {
+        lower.part.name = Bytes(names[at].into());
+        lower.part.disk = Dev::new(65, 16 * at as u32).encode();
+        lower.part.device = lower.part.disk;
+    }
+    let mut candidates = Vec::new();
+    for (disk, name) in disks.iter().rev().zip(names) {
+        let device = block::device(super::below_dev(disk)).ok_or("no disk")?;
+        candidates.push(Candidate::new(&device.disk, name.into()));
+    }
+    let known = KnownDisk::all_of(&[], &[], &lowers);
+    let mut known = known.map_err(|_| "no such disks")?;
+    let mut given = Vec::new();
+    while_slow(&mut || {
+        given = recognize(&mut known, &mut candidates).unwrap_or_default();
+        !given.is_empty()
+    })?;
+    let given = given.iter().map(|disk| Some(disk.as_ref()?.name()));
+    check(
+        given.eq(names.iter().rev().map(|name| Some(*name))),
+        "a disk is taken for another one",
+    )
 }
 
 /// A disk that starts with the same as one that others are made of keeps the

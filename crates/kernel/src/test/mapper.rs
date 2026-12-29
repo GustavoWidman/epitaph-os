@@ -80,6 +80,10 @@ pub const TESTS: &[Test] = &[
         record::records_have_numbers_of_disks,
     ),
     (
+        "slow_disks_are_read_at_once",
+        record::slow_disks_are_read_at_once,
+    ),
+    (
         "disks_are_told_by_their_starts",
         record::disks_are_told_by_their_starts,
     ),
