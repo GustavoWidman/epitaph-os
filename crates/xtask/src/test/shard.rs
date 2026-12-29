@@ -110,12 +110,14 @@ fn keep_of(boot: &mut Boot, owns: impl Fn(&str) -> bool) -> bool {
     if !counts_boot {
         boot.shared.push(boot.name());
     }
-    // Hundreds of user names exceed the kernel command line. The
-    // user initramfs contains exactly the selected tests of this shard.
+    // Hundreds of user names exceed the kernel command line. The user
+    // initramfs contains exactly the selected tests of this shard, so a boot
+    // that has all of them needs no names. One with filters of its own does.
     boot.only = match image {
-        Image::User => vec![image.as_str().into()],
+        Image::User if boot.only.is_empty() => vec![image.as_str().into()],
         _ => boot.expected.clone(),
     };
+    super::shorten(boot, image);
     true
 }
 
@@ -389,6 +391,42 @@ mod tests {
                 assert!(user.all(|boot| boot.expected == first.expected));
             }
         }
+    }
+
+    #[test]
+    fn a_boot_with_filters_of_its_own_runs_no_more_than_those() {
+        let scripts = catalog::scripts().unwrap();
+        let mut found = 0;
+        for index in 1..=3 {
+            let mut boots = all_boots(&scripts);
+            boots.retain(|boot| {
+                boot.kind == BootKind::Image(Image::User) && boot.variant.alone.is_none()
+            });
+            let on_linux = |boot: &Boot| boot.kernel == Kernel::Linux;
+            for boot in boots.iter_mut().filter(|boot| on_linux(boot)) {
+                narrow(boot, &["user::rseq".into()]);
+            }
+            Shard { index, count: 3 }.keep(&mut boots);
+            for boot in boots.iter().filter(|boot| on_linux(boot)) {
+                assert_eq!(boot.only, ["user::rseq"]);
+                found += 1;
+            }
+        }
+        assert!(found > 0);
+    }
+
+    #[test]
+    fn a_boot_with_more_names_than_linux_takes_runs_its_image() {
+        let scripts = catalog::scripts().unwrap();
+        let mut boots = all_boots(&scripts);
+        boots.retain(|boot| boot.id() == "linux-x86_64-smp4-boot-user");
+        let named: Vec<String> = boots[0].expected.iter().take(250).cloned().collect();
+        narrow(&mut boots[0], &named);
+        assert_eq!(boots[0].only, ["user"]);
+        assert_eq!(boots[0].expected, named);
+        Shard { index: 1, count: 2 }.keep(&mut boots);
+        assert_eq!(boots[0].only, ["user"]);
+        assert!(boots[0].expected.len() < 250);
     }
 
     #[test]
