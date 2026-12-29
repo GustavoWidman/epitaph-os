@@ -267,6 +267,30 @@ paths = [
 ]
 x86_64 = ["cairn", "crash::epitaph-epitaph::cairn"]
 
+# Files that a server keeps, on a machine beside or in a program. x86_64 has all
+# of these in `@short`.
+[area.served]
+paths = [
+    "crates/fuse/",
+    "crates/kernel/src/fs/fuse/",
+    "crates/kernel/src/fs/nfs/",
+    "crates/kernel/src/fs/served/",
+    "crates/nfs/",
+    "crates/xtask/src/test/beside.rs",
+    "userspace/tests/cases/src/nfs_*.rs",
+]
+aarch64 = [
+    "disk::nfs_silent", "services::nfs_down", "store::fuse", "user::fuse_deep",
+    "user::fuse_files", "user::fuse_held", "user::fuse_killed",
+    "user::fuse_memory", "user::fuse_model", "user::fuse_notices",
+    "user::fuse_order", "user::fuse_owed", "user::fuse_pages",
+    "user::fuse_requests", "user::fuse_rights", "user::fuse_servers",
+    "user::fuse_silent", "user::fuse_stopped", "user::nfs_away",
+    "user::nfs_changes", "user::nfs_client", "user::nfs_deep",
+    "user::nfs_files", "user::nfs_losses", "user::nfs_random",
+    "user::nfs_requests", "user::nfs_servers",
+]
+
 # What a kernel leaves to the next one, on the machine whose tables and caches
 # differ the most. `kexec::fsck` is a check of the machine that most tests look
 # at, and so names all of that one, but none with a machine of its own.
