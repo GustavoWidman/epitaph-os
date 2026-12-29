@@ -36,6 +36,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--skip FILTER` | none | Use the same matching to leave out boots and tests. Repeat for more |
 | `--on-linux FILTER` | as Epitaph | On Linux, keep the tests that this names instead. Repeat for more |
 | `--on-one-cpu FILTER` | as with more | On Epitaph with one CPU, keep the tests that this names instead. Repeat for more |
+| `--no-benches` | | Leave out the tests that take times to compare, `bench`, `bench_*` and `*_bench`, but for those that a filter names |
 | `--shard I/N` | `1/1` | Run part I of N of the selection, numbered from 1 |
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
