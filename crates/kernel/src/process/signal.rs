@@ -246,6 +246,12 @@ pub enum Resume {
         /// Where the time goes that is left once a handler ends the sleep, or 0.
         remaining: u64,
     },
+    /// The same on a clock of CPU time, until that reads `until`.
+    CpuSleep {
+        clock: i32,
+        until: Duration,
+        remaining: u64,
+    },
     Poll {
         fds: u64,
         count: u64,

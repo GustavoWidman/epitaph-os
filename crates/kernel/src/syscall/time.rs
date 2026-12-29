@@ -228,7 +228,10 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
         | CLOCK_MONOTONIC_RAW
         | CLOCK_REALTIME_COARSE
         | CLOCK_MONOTONIC_COARSE => return Err(Errno::EOPNOTSUPP),
-        id => clock(id).ok_or(Errno::EINVAL)?,
+        id => match clock(id) {
+            Some(clock) => clock,
+            None => return sleep_on_cpu_clock(id, flags, request, remaining),
+        },
     };
     let request = read_duration(request)?;
     if flags & TIMER_ABSTIME == 0 {
@@ -237,6 +240,36 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
     // An absolute sleep restarts as it was, with the same end.
     let end = clock.deadline(request).within(slack::own());
     signal::sleep(end, Restart::NoHandler)?;
+    Ok(0)
+}
+
+/// `clock_nanosleep` on the clock of the CPU time of a process, or of a thread
+/// but the calling one, which spends none while it sleeps.
+fn sleep_on_cpu_clock(id: i32, flags: u32, request: u64, remaining: u64) -> Result {
+    let clock = CpuClock::from_id(id)?;
+    let request = read_duration(request)?;
+    if clock.is_own() {
+        return Err(Errno::EINVAL);
+    }
+    if flags & TIMER_ABSTIME == 0 {
+        return sleep_until_cpu_time(id, clock.now().saturating_add(request), remaining);
+    }
+    clock.sleep_until(request, Restart::NoHandler)?;
+    Ok(0)
+}
+
+/// [`sleep_until`] on the clock of CPU time that `id` names.
+fn sleep_until_cpu_time(id: i32, until: Duration, remaining: u64) -> Result {
+    let clock = CpuClock::from_id(id)?;
+    let restart = Restart::Resume(Resume::CpuSleep {
+        clock: id,
+        until,
+        remaining,
+    });
+    if let Err(errno) = clock.sleep_until(until, restart) {
+        write_remaining(until.saturating_sub(clock.now()), remaining)?;
+        return Err(errno);
+    }
     Ok(0)
 }
 
@@ -263,11 +296,14 @@ fn sleep_until(end: End, until: Instant, remaining: u64) -> Result {
 
 /// Writes the time that is left until `until` to `remaining`, unless that is 0.
 pub(crate) fn tell_remaining(until: Instant, remaining: u64) -> Result<()> {
-    if remaining == 0 {
-        return Ok(());
+    write_remaining(until.saturating_duration_since(time::now()), remaining)
+}
+
+fn write_remaining(left: Duration, remaining: u64) -> Result<()> {
+    match remaining {
+        0 => Ok(()),
+        _ => uaccess::write(remaining, &timespec(left)),
     }
-    let left = until.saturating_duration_since(time::now());
-    uaccess::write(remaining, &timespec(left))
 }
 
 /// `restart_syscall`: goes on with the call that a signal without a handler
@@ -283,6 +319,11 @@ pub(super) fn go_on(call: Resume) -> Result {
         Resume::Sleep { until, remaining } => {
             sleep_until(Deadline::At(until).into(), until, remaining)
         }
+        Resume::CpuSleep {
+            clock,
+            until,
+            remaining,
+        } => sleep_until_cpu_time(clock, until, remaining),
         Resume::Poll { fds, count, until } => poll::poll_until(fds, count, Some(until)),
         Resume::Futex {
             address,

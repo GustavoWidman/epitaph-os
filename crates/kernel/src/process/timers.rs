@@ -32,7 +32,7 @@ use abi::{Errno, Siginfo, Signal};
 use clock::Timer;
 
 use super::{
-    cputime::CpuClock,
+    cputime::{CpuClock, Waiter},
     limits::Counted,
     signal::{self, Fate, SI_TIMER},
     Pid, Process,
@@ -222,7 +222,7 @@ impl PosixTimer {
                 if clock.now().as_nanos() >= u128::from(due) {
                     return true;
                 }
-                clock.watch(due, self.clone());
+                clock.watch(due, Waiter::Timer(self.clone()));
                 state.armed = Armed::Cpu(due);
                 return false;
             }
@@ -239,7 +239,7 @@ impl PosixTimer {
             }
             Armed::Cpu(due) => {
                 if let Clock::Cpu(clock) = &state.base {
-                    clock.unwatch(due, self);
+                    clock.unwatch(due, &Waiter::Timer(self.clone()));
                 }
             }
         }

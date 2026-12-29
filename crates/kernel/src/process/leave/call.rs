@@ -81,6 +81,7 @@ pub fn resume(call: Resume) -> Result<parts::Resume, Errno> {
             until: until.as_nanos(),
             remaining,
         }),
+        Resume::CpuSleep { .. } => return Err(refused(&"a sleep on a clock of CPU time")),
         Resume::Poll { fds, count, until } => parts::Resume::Poll(Polling {
             files: fds,
             count,
