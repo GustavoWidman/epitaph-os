@@ -22,7 +22,7 @@ use super::catalog::{
     NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
     RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
     SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
@@ -247,6 +247,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (GROUPS_TEST, run_groups),
         (PIDS_TEST, run_pids),
         (NETWORKS_TEST, run_networks),
+        (WIREGUARD_TEST, run_wireguard),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
         (FILTER_TEST, run_filter),
@@ -520,6 +521,13 @@ fn run_pids(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
 fn run_networks(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: programs kept their networks under 6 kernels";
     let options = "init=/libexec/networks_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has tunnels of WireGuard go on, with packets in them all the while.
+fn run_wireguard(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: tunnels went on under 6 kernels";
+    let options = "init=/libexec/wireguard_stays panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
