@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""plan.py [passed | filters]: says which checks a run of `check` needs, as the
-outputs of a job.
+"""plan.py [BASE | passed | filters]: says which checks a run of `check` needs, as
+the outputs of a job. Outside of a run it prints what a pull request of the files
+here would have in one, compared with BASE or `origin/main`.
 
 A pull request gets the host tests of the crates that it changes and of all that
 depends on them, and the boots that crates/xtask/src/test/areas.toml gives for
@@ -658,17 +659,22 @@ def summary(plan, parts, boots):
     return "\n".join(lines) + "\n"
 
 
-def main():
+def main(base):
     tree = Tree(ROOT)
-    is_pull_request = os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+    event = os.environ.get("GITHUB_EVENT_NAME", "pull_request")
+    is_pull_request = event == "pull_request"
     changed = []
+    if "GITHUB_EVENT_NAME" in os.environ:
+        base = "HEAD^1"
+    else:
+        base = git("merge-base", base, "HEAD", root=tree.root).strip()
     if is_pull_request:
-        names = git("diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", root=tree.root)
+        names = git("diff", "--name-only", "--no-renames", "-z", base, root=tree.root)
         changed = [name for name in names.split("\0") if name]
 
     def before(path):
         try:
-            return git("show", f"HEAD^1:{path}", root=tree.root)
+            return git("show", f"{base}:{path}", root=tree.root)
         except subprocess.CalledProcessError:
             return None
 
@@ -697,7 +703,7 @@ if __name__ == "__main__":
         for kind, runs in zip(("whole", "some"), filters(Tree(ROOT))):
             for run, names in runs.items():
                 print("\n".join(f"{run} {kind} {name}" for name in sorted(names)))
-    elif sys.argv[1:]:
+    elif len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]):
         raise SystemExit(__doc__)
     else:
-        main()
+        main(*sys.argv[1:] or ["origin/main"])
