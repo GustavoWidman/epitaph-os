@@ -9,14 +9,14 @@
 //! with the service that makes the disk, while another one stays on.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, Permissions};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, park, sleep};
 use std::time::{Duration, Instant};
@@ -30,16 +30,14 @@ use cases::sys;
 use cases::trace::{ptrace, SEIZE};
 use cases::unix::send_files;
 use cases::{emulated, fail};
+use disk::manager::{
+    self, is_active, is_over, look, run, seen, systemctl, until, LIST, NEXT, SURVEY, TOLD,
+};
 use disk::next::{say, Next, BOOT};
 use disk::stay::{disk, make};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 4;
-const MANAGER: &str = "/etc/kexec-manager";
-const TOOLS: [&str; 3] = ["systemctl", "journalctl", "epitaph-next-kernel"];
-/// The units of an image, each after a line with its name.
-const UNITS: &str = "/etc/kexec-units";
-const DIRECTORY: &str = "/etc/systemd/system";
 /// How often the two jobs ran, a line each time.
 const RUNS: &str = "/run/runs";
 /// There as long as the second job works.
@@ -48,11 +46,6 @@ const WORK: &str = "/run/work";
 const PORT: &str = "/run/port";
 /// There once the job that ends by itself has its tracer.
 const AT_WORK: &str = "/run/at-work";
-const NEXT: &str = "epitaph-next-kernel";
-/// What the last change said.
-const TOLD: &str = "/run/epitaph/next-kernel.log";
-/// Has a line for all that is in the way.
-const SURVEY: &str = "/sys/kernel/epitaph_handover";
 /// There until the change of a kernel has its first reload, which never ends
 /// then.
 const HOLD: &str = "/run/hold";
@@ -86,7 +79,6 @@ const SESSION: &str = "/sys/fs/cgroup/user.slice/user-0.slice/session-1.scope";
 const SYSTEM: &str = "/run/current-system";
 /// There once the machine is to restart by itself.
 const LAST: &str = "/run/last";
-const LIST: &str = "/run/epitaph/next-kernel";
 const SIGKILL: u64 = 9;
 
 /// The units of this test, with what each has beside its name.
@@ -227,7 +219,7 @@ fn main() -> ! {
             ];
             must(own.connect(manager), "connecting to the manager");
             send_files(&own.into(), b"FDSTORE=1", &[&stored.into()]);
-            tell_manager(b"READY=1");
+            manager::tell(b"READY=1");
             stay()
         }
         Some("join") => {
@@ -258,48 +250,11 @@ fn main() -> ! {
 
 /// Goes on as the service manager, which has this program run the test.
 fn become_manager() -> ! {
-    make(DIRECTORY);
-    let text = must(fs::read_to_string(UNITS), "reading the units");
-    let units = text.split("== ").skip(1);
-    let units = units.map(|unit| unit.split_once('\n').expect("a unit has a name"));
-    // It is still at work when the machine restarts by itself. A job that a
-    // signal ends has failed otherwise, and that would turn the machine off
-    // before the other units have stopped.
-    let test = "[Unit]\nRequires=basic.target\nAfter=basic.target\nFailureAction=poweroff-force\n\
-                [Service]\nType=oneshot\nSuccessExitStatus=SIGTERM\n\
-                ExecStart=/libexec/units_stay test\n";
-    let others = [
-        ("default.target", "[Unit]\nWants=test.service\n"),
-        ("test.service", test),
-    ];
-    for (name, text) in units.chain(OWN).chain(others) {
-        must(fs::write(Path::new(DIRECTORY).join(name), text), "a unit");
-    }
     make_area(AREA[0]);
     for [area, link] in [AREA, CRYPT] {
         must(symlink(area, link), link);
     }
-    let limit = stop_limit().as_secs();
-    let limits = format!("[Manager]\nDefaultTimeoutStopSec={limit}s\n");
-    must(
-        fs::write("/etc/systemd/system.conf", limits),
-        "the settings",
-    );
-    let mode = Permissions::from_mode(0o755);
-    must(fs::set_permissions(MANAGER, mode), "making it executable");
-    for tool in TOOLS {
-        let _ = fs::remove_file(format!("/bin/{tool}"));
-        must(symlink(MANAGER, format!("/bin/{tool}")), "linking a tool");
-    }
-    make("/real");
-    must(symlink(MANAGER, "/real/systemctl"), "linking a tool");
-    let wrapper = "/bin/systemctl";
-    must(fs::remove_file(wrapper), wrapper);
-    must(fs::write(wrapper, SYSTEMCTL), wrapper);
-    let mode = Permissions::from_mode(0o755);
-    must(fs::set_permissions(wrapper, mode), wrapper);
-    let why = Command::new(MANAGER).arg0("/init").exec();
-    fail(format!("the manager does not start: {why}"));
+    manager::become_it("/libexec/units_stay", &OWN, stop_limit(), SYSTEMCTL)
 }
 
 /// Makes a swap file at `path`, as `mkswap` does.
@@ -388,7 +343,7 @@ fn trace(is_ready: bool) -> ! {
         let port: u16 = must(port.parse(), PORT);
         must(TcpStream::connect(("127.0.0.1", port)), "connecting")
     });
-    tell_manager(b"READY=1");
+    manager::tell(b"READY=1");
     stay()
 }
 
@@ -415,34 +370,17 @@ fn hear_late(listener: &TcpListener) -> ! {
     }
 }
 
-fn tell_manager(what: &[u8]) {
-    let manager = std::env::var_os("NOTIFY_SOCKET").expect("a manager");
-    let socket = must(UnixDatagram::unbound(), "a socket");
-    must(socket.send_to(what, manager), "telling the manager");
-}
-
 /// Says ten times a second that it is alive.
 fn beat() -> ! {
-    tell_manager(b"READY=1");
+    manager::tell(b"READY=1");
     loop {
-        tell_manager(b"WATCHDOG=1");
+        manager::tell(b"WATCHDOG=1");
         sleep(Duration::from_millis(100));
     }
 }
 
 fn test() -> ! {
-    // What a service prints goes to the journal, but the host reads the
-    // console.
-    let console = must(
-        OpenOptions::new().write(true).open("/dev/console"),
-        "/dev/console",
-    );
-    for own in [1, 2] {
-        must(
-            call(Sys::dup3, [console.as_raw_fd() as u64, own, 0]),
-            "dup3",
-        );
-    }
+    manager::to_console();
     let next = Next::on_disk();
     must(fs::write(RUNS, ""), RUNS);
     must(fs::write(WORK, ""), WORK);
@@ -712,30 +650,6 @@ impl Seen {
     }
 }
 
-fn seen(name: &str) -> String {
-    let properties = "ActiveState,MainPID,InvocationID,ActiveEnterTimestampMonotonic,\
-                      NFileDescriptorStore";
-    systemctl(&["show", "--property", properties, name])
-}
-
-fn is_active(name: &str) -> bool {
-    seen(name).contains("ActiveState=active\n")
-}
-
-/// Waits until `is_so`, with `what` it waits for.
-fn until(what: &str, is_so: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !is_so() {
-        let is_late = start.elapsed() > Duration::from_secs(40);
-        expect(
-            is_late,
-            false,
-            &format!("whether it takes long until {what}"),
-        );
-        sleep(Duration::from_millis(50));
-    }
-}
-
 /// Nothing stops while anything stands in the way that a look finds. All of it
 /// is told at once, by the look and by the start.
 fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
@@ -860,14 +774,6 @@ fn fails(shell: &Shell, what: &str, whys: &[&str]) -> String {
     told
 }
 
-/// Nothing is left of an attempt.
-fn is_over() {
-    expect(Path::new(LIST).exists(), false, "whether there is a list");
-    let loaded = "/sys/kernel/kexec_loaded";
-    let loaded = must(fs::read_to_string(loaded), loaded);
-    expect(loaded.trim(), "0", "whether a kernel is loaded");
-}
-
 /// The kernel gives up its first three starts, and the tool has four tries. It
 /// stops units in one of them. A connection that all programs closed right before
 /// a start may cost one more, so the next attempt has to have some to spare.
@@ -937,27 +843,4 @@ fn never_ends(before: &Seen) {
     seen.goes_on_from(before);
     systemctl(&["stop", "holder.target", "again.service"]);
     say("the units are there after a change that never ended");
-}
-
-/// What it says, what is wrong, and whether another kernel can start.
-fn look() -> (String, String, bool) {
-    let done = run(NEXT, &[]);
-    let [out, err] =
-        [done.stdout, done.stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
-    (out, err, done.status.success())
-}
-
-fn run(program: &str, arguments: &[&str]) -> Output {
-    must(Command::new(program).args(arguments).output(), program)
-}
-
-fn systemctl(arguments: &[&str]) -> String {
-    let done = run("systemctl", arguments);
-    if !done.status.success() {
-        let why = String::from_utf8_lossy(&done.stderr);
-        let told = run("journalctl", &["-n", "60", "-o", "cat"]);
-        let told = String::from_utf8_lossy(&told.stdout).into_owned();
-        fail(format!("systemctl {arguments:?} failed: {why}\n{told}"));
-    }
-    String::from_utf8_lossy(&done.stdout).into_owned()
 }

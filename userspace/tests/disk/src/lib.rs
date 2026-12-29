@@ -8,6 +8,7 @@ pub mod clocks;
 pub mod consoles;
 pub mod disciplines;
 pub mod ends;
+pub mod manager;
 pub mod next;
 pub mod objects;
 pub mod paths;
