@@ -6,6 +6,8 @@
 //! all that go connections of either machine, whose segments its rules let in for
 //! nothing but that: others that look like those it has to drop. Some have an end
 //! that the rules translate, and none of their packets may leave without that.
+//! It never sends so much that the machine falls behind: whatever comes to a
+//! slow one waits behind all of that, the segments of the connections too.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -53,12 +55,59 @@ const HEARD: u16 = 7006;
 /// the ports that the machine gives to its own (`ip_local_port_range`).
 const ANY: u16 = 30_000;
 
-/// How long after one round of frames the next one goes out.
-const PAUSE: Duration = Duration::from_millis(4);
+/// When the next round of frames goes out. The last packets of each have its
+/// number, and the machine passes them on, so they tell how far it is.
+struct Pace {
+    /// The number of the last round, and when it went out.
+    sent: u64,
+    at: Instant,
+    /// The last round that the machine is known to have got.
+    done: u64,
+}
+
+impl Pace {
+    /// How long after one round the next one goes out.
+    const PAUSE: Duration = Duration::from_millis(4);
+    /// The same if [`Pace::MOST`] are on their way: the machine may have lost
+    /// them all as its kernel changed, or have no rules yet.
+    const LONG_PAUSE: Duration = Duration::from_millis(100);
+    /// So many rounds wait for a new kernel, or for a slow machine.
+    const MOST: u64 = 8;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            sent: 0,
+            at: now,
+            done: 0,
+        }
+    }
+
+    fn next(&self) -> Instant {
+        let is_behind = self.sent - self.done >= Self::MOST;
+        self.at
+            + if is_behind {
+                Self::LONG_PAUSE
+            } else {
+                Self::PAUSE
+            }
+    }
+
+    /// One more round goes out, which gets this number.
+    fn send(&mut self, now: Instant) -> u64 {
+        self.sent += 1;
+        self.at = now;
+        self.sent
+    }
+
+    fn came_back(&mut self, round: u64) {
+        self.done = self.done.max(round.min(self.sent));
+    }
+}
 
 struct Flood {
     cable: TcpStream,
     mac: Option<Mac>,
+    pace: Pace,
     sent: u64,
     heard: u64,
     passed_on: u64,
@@ -72,15 +121,17 @@ pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
         connections: Machine::new(same.expect("a second handle of the cable")),
         cable,
         mac: None,
+        pace: Pace::new(Instant::now()),
         sent: 0,
         heard: 0,
         passed_on: 0,
         wrong: Vec::new(),
     };
-    let mut next = Instant::now();
     loop {
         flood.connections.timers();
-        match frames.recv_timeout(next.saturating_duration_since(Instant::now())) {
+        // The connections have timers too.
+        let left = flood.pace.next().saturating_duration_since(Instant::now());
+        match frames.recv_timeout(left.min(Pace::PAUSE)) {
             Ok(frame) => {
                 // One that nobody can read means nothing.
                 let _ = flood.receive(&frame);
@@ -89,11 +140,9 @@ pub(super) fn flood(cable: TcpStream, frames: &Receiver<Vec<u8>>) -> Saw {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        // Writing waits for as long as the card takes nothing.
-        if flood.send_round().is_err() {
+        if flood.pace.next() <= Instant::now() && flood.send_round().is_err() {
             break;
         }
-        next = Instant::now() + PAUSE;
     }
     flood.wrong.append(&mut flood.connections.wrong);
     if flood.heard == 0 || flood.passed_on == 0 {
@@ -132,11 +181,12 @@ impl Flood {
 
     /// One packet of each kind over each family.
     fn send_round(&mut self) -> std::io::Result<()> {
+        let round = self.pace.send(Instant::now());
         for family in [0, 1] {
             let to = MACHINE[family];
-            self.send(&datagram(family, to, OPEN))?;
+            self.send(&datagram(family, to, OPEN, round))?;
             for port in CLOSED {
-                self.send(&datagram(family, to, port))?;
+                self.send(&datagram(family, to, port, round))?;
                 self.send(&segment(
                     family,
                     (OPEN, to, port),
@@ -151,7 +201,7 @@ impl Flood {
                 }
             }
             for whose in BEHIND {
-                self.send(&datagram(family, whose[family], OPEN))?;
+                self.send(&datagram(family, whose[family], OPEN, round))?;
             }
         }
         Ok(())
@@ -175,7 +225,14 @@ impl Flood {
         let is_to = |whose: [IpAddr; 2]| whose.contains(&to);
         match datagram.protocol {
             _ if is_to(BEHIND[0]) => self.wrong(format!("the machine passes on a packet to {to}")),
-            _ if is_to(BEHIND[1]) => self.passed_on += 1,
+            _ if is_to(BEHIND[1]) => {
+                self.passed_on += 1;
+                let round = upper.get(udp::HEADER + 1..).unwrap_or(&[]);
+                match round.try_into().map(u64::from_be_bytes) {
+                    Ok(round) => self.pace.came_back(round),
+                    Err(_) => self.wrong(format!("the machine passes on {round:?}")),
+                }
+            }
             _ if is_to(NOWHERE) => {
                 self.wrong(format!("a packet to {to} leaves with that address"));
             }
@@ -259,9 +316,9 @@ fn route(family: usize, dst: IpAddr) -> Route {
     }
 }
 
-/// One that says of which family it is.
-fn datagram(family: usize, to: IpAddr, port: u16) -> Packet {
-    let payload = [family as u8];
+/// One that says of which family it is, and of which round.
+fn datagram(family: usize, to: IpAddr, port: u16, round: u64) -> Packet {
+    let payload = [&[family as u8][..], &round.to_be_bytes()].concat();
     let mut upper = [0; udp::HEADER];
     let header = udp::Header {
         src_port: OPEN,
@@ -295,4 +352,50 @@ fn segment(family: usize, (from, to, port): (u16, IpAddr, u16), flags: Flags, se
         16,
         none,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends for so long to a machine that takes one round each `took`.
+    fn most_under_way(took: Duration, time: Duration) -> (u64, u64) {
+        let start = Instant::now();
+        let (mut pace, mut most, mut got) = (Pace::new(start), 0, start);
+        for millis in 0..time.as_millis() as u64 {
+            let now = start + Duration::from_millis(millis);
+            if pace.next() <= now {
+                pace.send(now);
+            }
+            if pace.done < pace.sent && got + took <= now {
+                pace.came_back(pace.done + 1);
+                got = now;
+            }
+            most = most.max(pace.sent - pace.done);
+        }
+        (pace.sent, most)
+    }
+
+    #[test]
+    fn a_slow_machine_does_not_fall_behind() {
+        let time = Duration::from_secs(60);
+        let (sent, most) = most_under_way(Duration::from_millis(1), time);
+        assert!(sent > 14_000 && most <= 2, "{sent} rounds, {most} at once");
+        let (sent, most) = most_under_way(Duration::from_millis(50), time);
+        assert!(sent > 1100 && most <= Pace::MOST, "{sent}, {most}");
+    }
+
+    #[test]
+    fn the_rounds_go_on_if_all_are_lost() {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let mut now = start;
+        for _ in 0..Pace::MOST + 5 {
+            now = pace.next();
+            pace.send(now);
+        }
+        assert!(now - start > Pace::LONG_PAUSE * 5);
+        pace.came_back(pace.sent);
+        assert_eq!(pace.next(), now + Pace::PAUSE);
+    }
 }
