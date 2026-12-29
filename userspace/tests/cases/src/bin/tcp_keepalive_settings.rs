@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
@@ -21,7 +21,12 @@ const SETTINGS: [(&str, i32, i32); 3] = [
     ("tcp_keepalive_probes", TCP_KEEPCNT, 9),
 ];
 
+/// Each part waits for seconds.
 fn main() {
+    at_once(&[("settings", settings), ("no_time", no_time)]);
+}
+
+fn settings() {
     let scene = Scene::default();
     let machine = &scene.machine;
     let listener = scene.listen();
@@ -67,13 +72,14 @@ fn main() {
         Some(ETIMEDOUT),
         "what the program hears",
     );
-    no_time(&scene, &listener);
 }
 
 /// Times of 0 do not keep the machine busy with a peer that answers, nor with
 /// one that does not.
-fn no_time(scene: &Scene, listener: &TcpListener) {
-    let (peer, stream) = scene.connect(listener, 3);
+fn no_time() {
+    let scene = Scene::default();
+    let listener = scene.listen();
+    let (peer, stream) = scene.connect(&listener, 1);
     for (name, value) in [("time", 0), ("intvl", 0), ("probes", 255)] {
         let name = format!("ipv4/tcp_keepalive_{name}");
         scene.machine.set(&name, value);

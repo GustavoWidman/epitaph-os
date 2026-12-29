@@ -18,17 +18,24 @@ const EADDRNOTAVAIL: i32 = 99;
 /// Longer than the pause between two answers to segments out of place.
 const PAUSE: Duration = Duration::from_millis(600);
 
+/// The parts that wait for seconds go at once.
 fn main() {
-    let scene = Scene::default();
-    late_fin(&scene);
-    resets(&scene);
-    new_connections(&scene);
-    half_open(&scene);
-    still_open(&scene);
-    limit();
-    listed();
-    ports();
-    addresses_again();
+    at_once(&[
+        ("late_fin", || late_fin(&Scene::default())),
+        ("segments", || {
+            let scene = Scene::default();
+            resets(&scene);
+            new_connections(&scene);
+            half_open(&scene);
+            still_open(&scene);
+        }),
+        ("many", || {
+            limit();
+            listed();
+            ports();
+        }),
+        ("addresses_again", addresses_again),
+    ]);
 }
 
 /// The peer sends its end again, as if the answer was lost.
