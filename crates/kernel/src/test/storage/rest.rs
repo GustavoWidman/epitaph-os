@@ -33,7 +33,7 @@ use crate::{
     sched,
     sync::IrqSpinLock,
     test::{check, file_map, sched::Join, TestResult},
-    time,
+    time::{self, skip},
 };
 
 /// Where the superblock says that the journal is needed, and where its list of
@@ -508,6 +508,7 @@ pub(super) fn with_a_disk_that_fails() -> TestResult {
 /// another filesystem from its own way there. The others go on at once, and
 /// theirs do when they answer.
 pub(super) fn with_a_disk_that_is_silent() -> TestResult {
+    let _skips = skip::idle_time();
     let (before, _) = mounted(writable_image())?;
     let silent = [failing()?, failing()?];
     let (after, _) = mounted(writable_image())?;
@@ -550,6 +551,7 @@ pub(super) fn with_a_disk_that_is_silent() -> TestResult {
 /// A disk that nobody uses may have the same on it as one that is at rest. If
 /// it does not answer, the rest ends in time, and the log says why.
 pub(super) fn beside_a_disk_that_is_silent() -> TestResult {
+    let _skips = skip::idle_time();
     let (fs, _) = mounted(writable_image())?;
     let (device, disk) = failing_disk(vec![0; writable_image().len()]);
     let entry = block::publish(None, device);
@@ -581,6 +583,7 @@ pub(super) fn beside_a_disk_that_is_silent() -> TestResult {
 
 /// Writing ahead, for which programs go on, ends with such a disk as well.
 pub(super) fn after_a_disk_that_is_silent() -> TestResult {
+    let _skips = skip::idle_time();
     let (fs, disk) = failing()?;
     let (other, _) = mounted(writable_image())?;
     write(&fs.root(), b"new", b"x")?;
@@ -606,6 +609,7 @@ pub(super) fn after_a_disk_that_is_silent() -> TestResult {
 /// pages of files, and does not wait for a filesystem. When there is none, that
 /// is told, and all goes on.
 pub(super) fn with_little_memory() -> TestResult {
+    let _skips = skip::idle_time();
     const PAGES: usize = 256;
     let (fs, ram) = mounted(writable_image())?;
     let data = pattern(4, PAGES * PAGE_SIZE);

@@ -45,7 +45,7 @@ use crate::{
     process::survey,
     sched,
     sync::IrqSpinLock,
-    time,
+    time::{self, skip},
     virtio_pci::{self, Transport},
 };
 
@@ -201,6 +201,7 @@ impl Device {
 /// A virtio device that was unplugged fails its reset in time, and reaches no
 /// memory from then on.
 fn unplugged_virtio() -> TestResult {
+    let _skips = skip::idle_time();
     let config = &*Box::leak(Box::new(Shared::new(PAGE_SIZE)?));
     let function = Function::simulated(config);
     let transport = Transport::unplugged(function).ok_or("no PCI")?;
@@ -2529,6 +2530,7 @@ fn kernel_waits_for_memory() -> TestResult {
 /// it, when no memory is left for the contents of files, and when some is
 /// left for the first pages of a request alone.
 fn loop_short_of_memory() -> TestResult {
+    let _skips = skip::idle_time();
     const PAGES: usize = 24;
     const LEN: usize = PAGES * PAGE_SIZE;
     let (device, ram) = ram_device(writable_image(), 128);
