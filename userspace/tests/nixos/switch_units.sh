@@ -4,6 +4,7 @@
 # leaves the booted generation. nixos::switch_units_back switches back.
 set -eu
 export LC_ALL=C PATH=/run/current-system/sw/bin:$PATH
+sh /etc/test-end-logins
 fail() {
     echo "$*"
     cat /run/switch-output /run/switch-log

@@ -5,6 +5,7 @@
 # sysinit-reactivation.target. nixos::switch_home_back switches back.
 set -eu
 export PATH=/run/current-system/sw/bin:$PATH
+sh /etc/test-end-logins
 original=$(readlink -e /run/current-system)
 home=/home/reader
 unit=home-manager-reader.service

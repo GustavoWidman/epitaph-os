@@ -334,6 +334,7 @@ in
   };
 
   environment.etc."test-flock".source = "${pkgs.util-linux}/bin/flock";
+  environment.etc."test-end-logins".source = ../tests/nixos/end-logins.sh;
 
   # Hold a lock for the life of the service, not just of one command.
   systemd.services.program-lock = {
