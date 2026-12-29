@@ -57,7 +57,7 @@ const READING: u64 = 3;
 const COSTS: Costs = Costs {
     once: 64 * PAGE,
     // The stack, and what the kernel and the CPU keep of the thread.
-    thread: (TASK_STACK_PAGES as u64 + 3) * PAGE,
+    thread: THREAD,
     process: 16 * PAGE,
     mapping: 256,
     file: 1024,
@@ -227,7 +227,18 @@ const COSTS: Costs = Costs {
     // The most states that the checks keep.
     bpf_check: 8 << 20,
     bpf_programs: 1024,
+    // With its places among devices, those of its table, and its names.
+    made_disk: 6 << 10,
+    partition: 3 << 10,
+    // Its thread, and the opening of its file.
+    loop_file: THREAD + 1024,
+    target: 512,
+    // The pages that it always has, and its keys for every round.
+    cipher: 72 * PAGE,
+    ciphers: THREAD,
 };
+
+const THREAD: u64 = (TASK_STACK_PAGES as u64 + 3) * PAGE;
 
 /// What each CPU has of a control group: the time that it used, its pressure
 /// and what it counts of its memory.
@@ -245,6 +256,8 @@ fn costs() -> Costs {
         control_group: COSTS.control_group + others * GROUP_ON_CPU,
         bridge: COSTS.bridge + others * BRIDGE_ON_CPU,
         bridge_port: COSTS.bridge_port + others * BRIDGE_PORT_ON_CPU,
+        // A thread on each.
+        ciphers: COSTS.ciphers + others * THREAD,
         ..COSTS
     }
 }
@@ -283,7 +296,7 @@ const UNNAMED_FILE: u64 = 2048;
 const NUMBERED_FILE: u64 = 64;
 
 /// How many pages a kernel takes to go on with the filesystems in `record`,
-/// which has been read.
+/// which has been read, and to make the disks between them.
 pub fn pages_to_mount(record: &Record) -> u64 {
     let bytes = record.disk_filesystems.iter().map(|part| {
         let of_disk = part.len.div_ceil(1 << 20) * FOR_MIB;
@@ -293,7 +306,9 @@ pub fn pages_to_mount(record: &Record) -> u64 {
         });
         FILESYSTEM + of_disk + of_volume + part.unnamed.len() as u64 * UNNAMED_FILE
     });
-    (bytes.sum::<u64>() + record.bytes_for_files(&costs())).div_ceil(PAGE)
+    let costs = costs();
+    let of_disks = record.bytes_for_disks(&costs);
+    (bytes.sum::<u64>() + of_disks + record.bytes_for_files(&costs)).div_ceil(PAGE)
 }
 
 /// A record that has a reference to each frame that it names, and the address
