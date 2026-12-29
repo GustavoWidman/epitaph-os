@@ -14,3 +14,7 @@ ExecStart=:/bin/sh -c "setsid -c sh -c 'trap \"\" TERM; \
 ExecStart=:/bin/sh -c "setsid sh -c 'exec 3<> /run/never; \
     trap \"echo ended: suspended > /dev/console; exit\" TERM; \
     kill -STOP $$; while :; do read -r never <&3; done' &"
+# A program for the time after them, where NixOS would have it.
+ExecStart=/bin/sh -c "mkdir -p /nix /etc/systemd/system-shutdown; \
+    mount -t tmpfs nix /nix; cp /usr/lib/epitaph/last /nix; \
+    ln -s /nix/last /etc/systemd/system-shutdown/last"
