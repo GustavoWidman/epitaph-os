@@ -47,6 +47,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `sata`, `nvme`, `nvme-4k` or `usb` instead |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
+| `--products DIR` | none | Boot what `cargo xtask products` made, and run no compiler. See [Products](#products) |
 | `--keep` | | Leave the disks of the boots in `build/test-runs/<boot>/`, to look at what the machines wrote: a journal, a core, a database |
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--check-heap` | | Boot Epitaph kernels whose heap checks its small objects. See [Soak testing](#soak-testing) |
@@ -67,6 +68,19 @@ To divide the same selection between two machines, give one `--shard 1/2` and th
 `crates/xtask/src/test/seconds.txt` has the seconds that each test takes on a runner of GitHub. `.github/scripts/seconds.py RUN` writes it anew from the results that a run of `check` left, and `seconds.py PATH` from files of `--json`. A test that failed keeps the number that it had. A test without a row counts as a short one, so a new test needs none.
 
 Each machine boots only the images it needs. The guest gets the names to run through `tests=`. The `user` list can exceed the kernel command line, so its initramfs holds only that shard's tests and the guest gets `tests=user`. Every shard checks its boots and runs prerequisites such as DHCP. The shard with the first selected test counts the boot result and the checks at shutdown. The other shards still report a failure. Use `--list` on each machine to see the partition.
+
+## Products
+
+`cargo xtask products DIR` takes the options of `cargo xtask test`, and makes what the compilers make for those tests, but no image and no boot. `cargo xtask test --products DIR` with the same options boots from the directory without a compiler, on this machine or on another one with the same files of the repository:
+
+```sh
+cargo xtask products build/products ktest user --arch x86_64
+build/products/xtask test ktest user --arch x86_64 --products build/products
+```
+
+The directory has the kernels as ELF files, the loader, the service manager with its helpers, the translator with the programs that it runs, the programs of the tests, and xtask itself, which a machine without Rust runs. All of it can be made on another architecture than that of the machine that boots, whose name `--boots-on` takes: xtask is then built for Linux there, with all its libraries in it. A NixOS boot adds `<arch>/unit-files/nixos`, the program of `cargo test -p unit --test nixos`. The disks and the archives that hold these are put together where they boot, and what comes from nixpkgs comes from the Nix store there. A second `cargo xtask products` for other tests adds what the directory lacks.
+
+The file `tree` has the git tree of all files that the repository does not ignore, committed or not, and is the last to be written. A run stops if its own files differ from that, if the file is missing, as after a build that failed, or if a product that a boot needs is. It refuses to start `cargo` and `rustc`, so nothing is compiled on the way.
 
 ## Soak testing
 

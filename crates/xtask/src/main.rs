@@ -15,6 +15,7 @@ mod nixos;
 mod numbers;
 mod picture;
 mod platform;
+mod products;
 mod ssh;
 mod stop;
 mod test;

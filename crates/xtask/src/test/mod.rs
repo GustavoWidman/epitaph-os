@@ -56,6 +56,7 @@ use self::seconds::Seconds;
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
 use crate::platform::{Accel, AccelChoice, Target};
+use crate::products;
 use crate::utils::workspace_root;
 
 #[derive(Args)]
@@ -135,6 +136,10 @@ pub(crate) struct Options {
     /// default another one each time.
     #[arg(long, requires = "handover")]
     seed: Option<u64>,
+    /// Boot what `cargo xtask products` put in this directory for these tests, and
+    /// run no compiler.
+    #[arg(long, value_name = "DIR")]
+    products: Option<PathBuf>,
     /// Leave the disks of the boots in `build/test-runs`, for a look at what
     /// the machines wrote.
     #[arg(long)]
@@ -228,7 +233,29 @@ const UNDER_ONE_KERNEL: [&str; 4] = [
     "user::kmsg",
 ];
 
-pub(crate) fn run(mut options: Options) -> Result<(), String> {
+pub(crate) fn run(options: Options) -> Result<(), String> {
+    if let Some(dir) = &options.products {
+        products::take(dir)?;
+    }
+    run_or_compile(options, false)
+}
+
+/// Makes what the compilers make for the tests that `options` name, into the
+/// directory `dir`.
+pub(crate) fn products(
+    options: Options,
+    boots_on: Option<Target>,
+    dir: &Path,
+) -> Result<(), String> {
+    if options.products.is_some() {
+        return Err("the products are made here, and taken with `cargo xtask test`".to_string());
+    }
+    products::fill(dir, boots_on, || run_or_compile(options, true))
+}
+
+/// Runs the tests that `options` name, or for `products`, makes what the
+/// compilers make for them.
+fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
     let started = Instant::now();
     let targets = match options.arch {
         Arch::X86_64 => vec![Target::X86_64],
@@ -245,6 +272,9 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         (false, false) if options.check_heap => Flavor::CheckHeap,
         (false, false) => Flavor::Debug,
     };
+    if products || options.products.is_some() {
+        println!("products of {}", flavor.describe());
+    }
     let kernels = match options.kernel {
         KernelChoice::Linux if options.profile => {
             return Err("only Epitaph has a profiler; use perf for Linux".to_string())
@@ -262,7 +292,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         ));
     }
     let cut = options.filters == ["journal-crash"];
-    if cut || options.filters == ["journal-reboot"] {
+    if !products && (cut || options.filters == ["journal-reboot"]) {
         suites.nixos.push(catalog::UserTest::Script(
             if cut {
                 "journal_crash"
@@ -410,6 +440,9 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
                 boot.leave_out(test);
             }
         }
+    }
+    if products {
+        return build::compile(&boots, &suites, flavor);
     }
     if options.is_soak() {
         return soak::run(

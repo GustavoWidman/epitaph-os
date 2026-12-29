@@ -27,7 +27,7 @@ pub(crate) fn build(target: Target) -> Result<(), String> {
 }
 
 pub(crate) fn initramfs(target: Target) -> Result<(), String> {
-    let path = crate::initramfs::build_initramfs(target)?;
+    let path = crate::initramfs::build_initramfs(target, Flavor::Release)?;
     println!("wrote {}", path.display());
     Ok(())
 }

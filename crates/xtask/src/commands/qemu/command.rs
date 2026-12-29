@@ -236,12 +236,12 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
                 Some(path) => nixos::prebuilt(path)?,
                 None => nixos::build_profile(target, &options.nixos, card.is_some())?,
             };
-            nixos::build_machine(target, profile, &image, options.disk_size)?;
+            nixos::build_machine(target, Flavor::Release, profile, &image, options.disk_size)?;
             image
         } else {
             let store = fetch_packages(target, &packages)?;
             let host_key = options.ssh.then(ssh::host_key).transpose()?;
-            let manager = build_service_manager(target)?;
+            let manager = build_service_manager(target, Flavor::Release, &[])?;
             build_packages_disk(
                 target,
                 &manager,

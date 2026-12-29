@@ -21,6 +21,14 @@ pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
+/// As [`copy_file`], with the mode of the file, which lets it run.
+pub(crate) fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
+    copy_file(from, to)?;
+    std::fs::metadata(from)
+        .and_then(|from| std::fs::set_permissions(to, from.permissions()))
+        .map_err(|err| format!("failed to set the mode of {}: {err}", to.display()))
+}
+
 /// `std::fs::copy` clones a file here.
 #[cfg(target_os = "macos")]
 fn copy(from: &Path, to: &Path) -> io::Result<()> {

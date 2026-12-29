@@ -11,6 +11,8 @@ use std::thread;
 
 use jobserver::Client;
 
+use crate::products;
+
 /// One of the things that [`side_by_side`] does.
 pub(crate) type Lane<'a> = Box<dyn FnOnce() -> Result<(), String> + Send + 'a>;
 
@@ -23,6 +25,7 @@ thread_local! {
 /// Runs a command with the terminal's input and output, or in a lane as
 /// [`side_by_side`] has it.
 pub(crate) fn run_command(command: &mut Command, action: &str) -> Result<(), String> {
+    products::permit(command.get_program(), action)?;
     match FAILED.with_borrow(Clone::clone) {
         Some(failed) => run_in_lane(command, action, &failed, false).map(drop),
         None => check(command.status(), action),
@@ -32,6 +35,7 @@ pub(crate) fn run_command(command: &mut Command, action: &str) -> Result<(), Str
 /// Runs a command like [`run_command`], and returns what it prints to its
 /// standard output.
 pub(crate) fn run_for_output(command: &mut Command, action: &str) -> Result<Vec<u8>, String> {
+    products::permit(command.get_program(), action)?;
     if let Some(failed) = FAILED.with_borrow(Clone::clone) {
         return run_in_lane(command, action, &failed, true);
     }

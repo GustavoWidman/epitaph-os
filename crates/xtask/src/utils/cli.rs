@@ -59,6 +59,11 @@ impl Cli {
             } => commands::package(target, &part, Flavor::Release, &directory),
             CommandLine::Run(options) => commands::run_qemu(&options),
             CommandLine::Test(options) => test::run(options),
+            CommandLine::Products {
+                directory,
+                boots_on,
+                options,
+            } => test::products(options, boots_on, &directory),
             CommandLine::Bench(options) => test::bench(options),
             CommandLine::Lint => commands::lint(),
             CommandLine::Host { part, names } => commands::host(part, &names),
@@ -104,6 +109,18 @@ enum CommandLine {
     Run(commands::RunOptions),
     #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
     Test(test::Options),
+    /// Make what the compilers make for tests, into a directory from which `cargo
+    /// xtask test --products` boots them.
+    Products {
+        directory: PathBuf,
+        /// The machine that boots them, if it is not this one: Linux on this
+        /// architecture.
+        #[arg(long, value_name = "ARCH")]
+        boots_on: Option<Target>,
+        /// The tests, as `cargo xtask test` takes them.
+        #[command(flatten)]
+        options: test::Options,
+    },
     #[command(about = "Take the timings of tests on several kernels in turn and compare them")]
     Bench(test::BenchOptions),
     #[command(about = "Check the format and the lints of every crate, workflow and script")]
