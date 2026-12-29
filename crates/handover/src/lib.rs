@@ -40,7 +40,7 @@ use core::fmt;
 pub use batches::Batches;
 pub use check::{copied_frames, Surroundings};
 pub use need::Costs;
-pub use order::sort_by_key;
+pub use order::{sort_by_key, ByKey};
 pub use record::Record;
 pub use wire::Bytes;
 
