@@ -117,6 +117,10 @@ pub struct Slots {
     named: u32,
     /// The slots that a read or a write is under way of.
     busy: u32,
+    /// The entries that name slots.
+    entries: u64,
+    /// The slots whose write failed, whether or not they are named still.
+    lost: u32,
 }
 
 impl Slots {
@@ -142,6 +146,8 @@ impl Slots {
             good: 0,
             named: 0,
             busy: 0,
+            entries: 0,
+            lost: 0,
         };
         for slot in 0..pages as u32 {
             if slot == 0 || bad.binary_search(&slot).is_ok() {
@@ -181,6 +187,56 @@ impl Slots {
     /// The slots that a read or a write is under way of.
     pub fn busy(&self) -> u32 {
         self.busy
+    }
+
+    /// The entries that name slots, all together.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    /// The slots of `range` whose write failed, given those that were `bad`
+    /// before, in rising order.
+    pub fn lost<'a>(&'a self, range: Range<u32>, bad: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
+        let end = range.end.min(self.len());
+        // Hardly any area has one, and to look for them takes long.
+        let start = match self.lost {
+            0 => end,
+            _ => range.start.min(end),
+        };
+        let looked = &self.slots[start as usize..end as usize];
+        let failed = (start..).zip(looked).filter(move |&(slot, state)| {
+            let is_new = || slot != 0 && bad.binary_search(&slot).is_err();
+            state.has_failed() || state.is_bad() && is_new()
+        });
+        failed.map(|(slot, _)| slot)
+    }
+
+    /// Never gives out `slot`, whose write failed before the area was on.
+    /// `false` if there is no such slot, or it holds something.
+    #[must_use]
+    pub fn lose(&mut self, slot: u32) -> bool {
+        if slot >= self.len() || !self.is_free_slot(slot) {
+            return false;
+        }
+        self.set_free(slot, false);
+        self.slots[slot as usize] = Slot(BAD);
+        self.good -= 1;
+        self.lost += 1;
+        true
+    }
+
+    /// Counts one more entry that names `slot`, whose page has been on the disk
+    /// since before the area was on. The first one has the slot charged to
+    /// `owner`, and returns `true`. `None` if the slot cannot hold a page or
+    /// has as many entries as it can count.
+    pub fn go_on(&mut self, slot: u32, owner: u32) -> Option<bool> {
+        let is_first = !self.get(slot).is_bad() && self.is_free_slot(slot);
+        if is_first {
+            self.set_free(slot, false);
+            self.owners[slot as usize] = owner;
+            self.used += 1;
+        }
+        (!self.get(slot).is_bad() && self.add(slot)).then_some(is_first)
     }
 
     pub fn get(&self, slot: u32) -> Slot {
@@ -246,6 +302,7 @@ impl Slots {
             _ => {}
         }
         state.0 += 1 << COUNT_SHIFT;
+        self.entries += 1;
         true
     }
 
@@ -262,6 +319,7 @@ impl Slots {
         let state = &mut self.slots[slot as usize];
         assert!(state.count() > 0, "a swap slot named less than it was");
         state.0 -= 1 << COUNT_SHIFT;
+        self.entries -= 1;
         let state = *state;
         if state.count() == 0 {
             self.named -= 1;
@@ -339,8 +397,9 @@ impl Slots {
         debug_assert!(state.is_writing());
         state.0 &= !WRITING;
         self.busy -= 1;
-        if !ok {
+        if !ok && !state.has_failed() {
             state.0 |= FAILED;
+            self.lost += 1;
         }
     }
 
