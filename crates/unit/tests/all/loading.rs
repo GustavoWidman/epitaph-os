@@ -1073,7 +1073,11 @@ fn a_mount_that_the_system_needs_stays_until_the_end() {
     assert!(goes("/persist", "mode=755"));
     assert!(!goes("/persist", "x-initrd.mount,mode=755"));
     assert!(goes("/etc/nixos", "mode=755"));
-    for place in ["/", "/usr", "/etc", "/dev/shm", "/proc/x", "/run/nextroot"] {
+    assert!(goes("/nix/var", "mode=755"));
+    for place in ["/", "/usr", "/etc", "/nix", "/nix/store"] {
+        assert!(!goes(place, "mode=755"), "{place}");
+    }
+    for place in ["/dev/shm", "/proc/x", "/run/nextroot"] {
         assert!(!goes(place, "mode=755"), "{place}");
     }
 }

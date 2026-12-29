@@ -79,7 +79,8 @@ pub(crate) fn is_bind(kind: &str, options: &str) -> bool {
 /// it from the kernel. The initrd has made those with `x-initrd.mount`.
 pub(crate) fn is_extrinsic(place: &str, options: &str) -> bool {
     let api = ["/run/initramfs", "/run/nextroot", "/proc", "/sys", "/dev"];
-    matches!(place, "/" | "/usr" | "/etc")
+    // The systemd of nixpkgs has the two of nix among them.
+    matches!(place, "/" | "/usr" | "/etc" | "/nix" | "/nix/store")
         || api.iter().any(|base| Path::new(place).starts_with(base))
         || options.split(',').any(|it| it == "x-initrd.mount")
 }
