@@ -201,10 +201,22 @@ fn join(host: &Machine, guests: &[Machine; 2]) -> [Control; 2] {
         let attributes = [
             (peer::PRESHARED_KEY, &PRESHARED[..]),
             (peer::ENDPOINT, &there),
-            (peer::KEEPALIVE_INTERVAL, &[25, 0]),
             (peer::ALLOWED, &allowed),
         ];
         control.peer("wg0", &keys[other], &attributes);
+    }
+    // The first sign of life takes a handshake. If both ends began one, an
+    // answer that nobody waits for could come at any time.
+    for (at, control) in controls.iter().enumerate() {
+        control.peer(
+            "wg0",
+            &keys[1 - at],
+            &[(peer::KEEPALIVE_INTERVAL, &[25, 0])],
+        );
+        eventually("a key for both ends", || {
+            let has_key = |control: &Control| control.get("wg0").peers[0].last_handshake != 0;
+            controls.iter().all(has_key)
+        });
     }
     controls
 }
