@@ -689,14 +689,18 @@ impl<S: BlockSource> Filesystem<S> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
-        self.truncate_inode(&mut inode, old, size)?;
+        if !self.truncate_inode(&mut inode, old, size)? {
+            self.finish_steps(&mut inode)?;
+        }
         inode.mtime = now;
         inode.ctime = now;
         self.write_inode(&inode)?;
         Ok(inode)
     }
 
-    fn truncate_inode(&mut self, inode: &mut Inode, old: u64, size: u64) -> Result<(), Error> {
+    /// Whether blocks are left to be freed by the next step, which is then to
+    /// come before anything else changes the size.
+    fn truncate_inode(&mut self, inode: &mut Inode, old: u64, size: u64) -> Result<bool, Error> {
         let bs = self.sb.block_size as u64;
         if size.div_ceil(bs) > FILE_BLOCKS_MAX {
             return Err(Error::FileTooBig);
@@ -711,15 +715,22 @@ impl<S: BlockSource> Filesystem<S> {
             data[size.min(inode.size) as usize..].fill(0);
             data.truncate(size as usize);
             inode.size = size;
-            return self.put_inline(inode, &data);
+            return self.put_inline(inode, &data).map(|()| false);
         }
         // Like Linux, a size no larger than the file's also drops blocks
         // past it, such as `fallocate` with `KEEP_SIZE` left there.
+        let mut goes_on = false;
         if size <= old.max(inode.size) && self.has_data_blocks(inode) {
-            self.remove_extents(inode, size.div_ceil(bs), LOGICAL_LIMIT)?;
+            inode.size = size;
+            goes_on = self.cut_tail(inode, size.div_ceil(bs))?;
+        } else if self.is_unfinished(inode.ino) {
+            // The blocks that a cut left past the size are not to show.
+            goes_on = self.cut_tail(inode, inode.size.div_ceil(bs))?;
         }
-        inode.size = size;
-        Ok(())
+        if !goes_on {
+            inode.size = size;
+        }
+        Ok(goes_on)
     }
 
     /// Whether `inode` maps data blocks: not a fast symlink, a device or

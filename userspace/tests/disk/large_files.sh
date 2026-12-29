@@ -41,6 +41,20 @@ os.unlink("/large/file")
 os.close(fd)
 goes_on(b"after a removal")
 assert free() == before, f"{before - free()} blocks in use after the removal"
+
+fd = filled()
+os.pwrite(fd, b"kept", 5000)
+os.ftruncate(fd, 5004)
+goes_on(b"after a cut")
+assert os.pread(fd, 8, 5000) == b"kept"
+os.ftruncate(fd, SIZE)
+assert not any(os.pread(fd, MIB, 5004)) and not any(os.pread(fd, MIB, SIZE - MIB))
+os.close(fd)
+with open("/large/file", "wb"):
+    pass
+os.unlink("/large/file")
+os.sync()
+assert free() == before, f"{before - free()} blocks in use after the cuts"
 PY
 umount /large
 e2fsck -fn /large.img

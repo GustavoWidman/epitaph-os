@@ -202,6 +202,96 @@ fn a_file_that_fits_is_removed_at_once() {
     assert!(fs.orphans().is_empty());
 }
 
+/// What `data` has at `at`, in blocks of file `ino` that are marked written.
+fn write(fs: &mut Filesystem<Mem>, ino: u32, at: u64, data: &[u8]) {
+    let (first, count) = (at / BLOCK, data.len() as u64 / BLOCK);
+    let mut from = 0;
+    for run in fs.allocate_unwritten(ino, first, count).unwrap() {
+        let len = (run.len * BLOCK) as usize;
+        fs.source()
+            .put(run.physical * BLOCK, &data[from..from + len]);
+        from += len;
+    }
+    fs.written(ino, first, count, 0, None).unwrap();
+}
+
+fn read(fs: &Filesystem<Mem>, ino: u32, at: u64, len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    let inode = fs.inode(ino).unwrap();
+    assert_eq!(fs.read(&inode, at, &mut data).unwrap(), len);
+    data
+}
+
+/// The size is on the disk with the first step, and what the file keeps is as
+/// it was all the time.
+#[test]
+fn a_large_file_is_cut_in_steps() {
+    let mut fs = mount(image());
+    let ino = allocated(&mut fs, b"large", LARGE);
+    let kept = pattern(7, 8 * BLOCK as usize);
+    let size = 3 * GROUP + 8 * BLOCK;
+    write(&mut fs, ino, 3 * GROUP, &kept);
+    write(&mut fs, ino, 300 * GROUP, &pattern(8, 4096));
+    fs.commit().unwrap();
+    let is_cut = |fs: &Filesystem<Mem>| {
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!((inode.size, inode.links), (size, 1));
+        assert!(inode.blocks * 512 < size + 16 * BLOCK);
+        assert_eq!(read(fs, ino, 3 * GROUP, kept.len()), kept);
+        assert!(fs.orphans().is_empty());
+    };
+    let mut steps = 0;
+    loop {
+        let inode = fs.truncate(ino, size, at(4)).unwrap();
+        assert_eq!(inode, fs.inode(ino).unwrap());
+        let goes_on = fs.is_unfinished(ino);
+        assert_eq!(fs.orphans(), if goes_on { vec![ino] } else { vec![] });
+        commit(&mut fs, &is_cut);
+        steps += 1;
+        if !goes_on {
+            break;
+        }
+    }
+    assert!(steps > 2);
+    is_cut(&fs);
+    // A larger size shows none of what was there.
+    fs.truncate(ino, LARGE, at(5)).unwrap();
+    assert!(!fs.is_unfinished(ino));
+    assert_eq!(read(&fs, ino, 300 * GROUP, 4096), [0; 4096]);
+}
+
+/// A file that gets its first name while it is cut stays on the orphan list
+/// until that is over, and one that loses its last name after that.
+#[test]
+fn a_file_is_linked_and_removed_while_it_is_cut() {
+    let mut fs = mount(image());
+    let ino = allocated(&mut fs, b"large", LARGE);
+    fs.unlink(2, b"large", at(3)).unwrap();
+    fs.orphan(ino).unwrap();
+    fs.commit().unwrap();
+    fs.truncate(ino, 0, at(4)).unwrap();
+    assert!(fs.is_unfinished(ino));
+    fs.link(2, b"named", ino, at(4)).unwrap();
+    assert_eq!(fs.orphans(), [ino]);
+    commit(&mut fs, &|fs| {
+        assert_eq!(fs.inode(ino).unwrap().blocks, 0);
+        assert!(fs.orphans().is_empty());
+    });
+    fs.truncate(ino, 0, at(5)).unwrap();
+    assert!(fs.is_unfinished(ino));
+    fs.unlink(2, b"named", at(5)).unwrap();
+    fs.orphan(ino).unwrap();
+    commit(&mut fs, &|fs| assert!(fs.orphans().is_empty()));
+    while fs.is_unfinished(ino) {
+        fs.truncate(ino, 0, at(6)).unwrap();
+        fs.commit().unwrap();
+    }
+    assert_eq!(fs.orphans(), [ino]);
+    fs.release(ino, at(7)).unwrap();
+    assert!(!fs.is_unfinished(ino) && fs.orphans().is_empty());
+    commit(&mut fs, &|_| {});
+}
+
 /// A file with every other block of its first ones is freed extent by extent,
 /// through several leaves of its tree.
 #[test]

@@ -5150,9 +5150,29 @@ impl Node {
             self.pages.remove(cut.clone());
             self.forget_dirty(size.div_ceil(self.shared.block_size)..u64::MAX);
         }
-        let raw = {
-            let mut fs = self.shared.fs.write();
-            fs.truncate_from(self.ino, old, size, now).map(|raw| {
+        // More blocks than fit into one transaction go in several. The new size
+        // is in the first.
+        while self.cut_blocks(old, size, now)? {
+            // A reader that saw the old size may be reading blocks that the
+            // commit gives to others.
+            self.pages.remove(cut.clone());
+            sched::patiently(|| self.shared.after_change());
+        }
+        if size < old {
+            // The same reader may have read more since.
+            self.pages.remove(cut);
+        }
+        self.size.store(size, Ordering::Release);
+        self.times.lock().written = None;
+        Ok(())
+    }
+
+    /// Gives the file the `size` on the disk, where it had `old`, and frees
+    /// blocks past it. Returns whether some are left for the next transaction.
+    fn cut_blocks(&self, old: u64, size: u64, now: ext4::Time) -> Result<bool, Errno> {
+        let mut fs = self.shared.fs.write();
+        match fs.truncate_from(self.ino, old, size, now) {
+            Ok(raw) => {
                 // A same-length notification usually changes only times.
                 // Still truncate to drop KEEP_SIZE extents past EOF, and
                 // compare the on-disk size too: cached writes may have
@@ -5162,16 +5182,14 @@ impl Node {
                     size != old || raw.size != before.size || raw.blocks != before.blocks
                 };
                 self.stamped(&mut fs, raw, data, Stamps::Both);
-            })
-        };
-        raw.map_err(report)?;
-        if size < old {
-            // A reader that saw the old size may have read more since.
-            self.pages.remove(cut);
+                Ok(fs.is_unfinished(self.ino))
+            }
+            Err(err) => {
+                // Some blocks may be gone.
+                self.shared.refresh(&mut fs, self.ino);
+                Err(report(err))
+            }
         }
-        self.size.store(size, Ordering::Release);
-        self.times.lock().written = None;
-        Ok(())
     }
 }
 
