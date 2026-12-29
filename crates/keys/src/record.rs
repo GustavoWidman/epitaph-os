@@ -10,7 +10,7 @@ use cred::{UserNs, WeakUserNs};
 use handover::parts::{self, KeyKind, Keyrings, Payload, ThreadKeyrings, UserKeyrings};
 use handover::{sort_by_key, Bytes, Why};
 use lock::Mutex;
-use random::Secret;
+use random::{copy_long_key, Secret};
 
 use crate::desk::put;
 use crate::held::Held;
@@ -203,16 +203,16 @@ impl Key {
         let mut name = Vec::new();
         make_room(&mut name, description.len())?;
         name.extend_from_slice(description);
-        let (mut bytes, mut within) = (Vec::new(), Vec::new());
+        let (mut copy, mut within) = (Payload::default(), Vec::new());
         // Nobody asks for memory with the lock held.
         let body = loop {
             let body = body.lock();
             let (len, count) = (body.payload.len(), body.links.len());
-            if bytes.capacity() >= len && within.capacity() >= count {
+            if copy.0.capacity() >= len && within.capacity() >= count {
                 break body;
             }
             drop(body);
-            make_room(&mut bytes, len)?;
+            make_room(&mut copy.0, len)?;
             make_room(&mut within, count)?;
         };
         let Body {
@@ -228,7 +228,8 @@ impl Key {
             payload,
             links,
         } = &*body;
-        bytes.extend_from_slice(payload);
+        copy.0.resize(payload.len(), 0);
+        copy_long_key(&mut copy.0, payload);
         within.extend(links.values().map(|key| key.serial));
         Ok(parts::Key {
             serial: *serial,
@@ -249,11 +250,22 @@ impl Key {
             revoked: *revoked,
             is_invalid: *invalid,
             is_negative: *negative,
-            payload: Payload(bytes),
+            payload: copy,
             is_restricted: *restricted,
             links: within,
         })
     }
+}
+
+/// A copy of `bytes` that is wiped when it goes, from the first of them on.
+fn secret(bytes: &[u8]) -> core::result::Result<Secret, Why> {
+    let mut room = Vec::new();
+    room.try_reserve_exact(bytes.len())
+        .map_err(|_| Why::NoMemory)?;
+    room.resize(bytes.len(), 0);
+    let mut copy = Secret::new(room);
+    copy_long_key(&mut copy, bytes);
+    Ok(copy)
 }
 
 /// The key `left`, with nothing in it yet if it is a keyring.
@@ -308,7 +320,7 @@ fn made(
             invalid: *is_invalid,
             negative: *is_negative,
             restricted: *is_restricted,
-            payload: Secret::new(payload.0.clone()),
+            payload: secret(&payload.0)?,
             links: BTreeMap::new(),
         }),
     };

@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::{
     fmt,
+    hint::black_box,
     ops::{Deref, DerefMut},
 };
 
@@ -10,7 +11,7 @@ use core::{
 pub fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
     // The compiler must take the zeroes for read, and so write them.
-    core::hint::black_box(bytes);
+    black_box(bytes);
 }
 
 /// Copies a key, which `to` has as many bytes as, one byte at a time. A copy of
@@ -24,8 +25,25 @@ pub fn wipe(bytes: &mut [u8]) {
 pub fn copy_key(to: &mut [u8], from: &[u8]) {
     assert_eq!(to.len(), from.len(), "a key of another length");
     for (to, from) in to.iter_mut().zip(from) {
-        *to = core::hint::black_box(*from);
+        *to = black_box(*from);
     }
+}
+
+/// As [`copy_key`] for one that may be long: all of it at once, and zeroes
+/// behind it. The routine that copies them takes the same registers for both, of
+/// which it has no more than there are zeroes.
+///
+/// # Panics
+///
+/// If `to` has room for more or for less.
+pub fn copy_long_key(to: &mut [u8], from: &[u8]) {
+    const ZEROES: [u8; 96] = [0; 96];
+    to.copy_from_slice(from);
+    let mut behind = ZEROES;
+    // For a number that it knows the compiler would take other registers.
+    let len = black_box(ZEROES.len());
+    black_box(&mut behind)[..len].copy_from_slice(&black_box(&ZEROES)[..len]);
+    black_box(&behind);
 }
 
 /// Bytes that are wiped before their memory goes back.

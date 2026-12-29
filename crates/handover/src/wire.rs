@@ -115,7 +115,7 @@ impl<'a> Input<'a> {
 
     /// Reads how many values of at least `least` bytes follow, which has to
     /// be no more than fit in what is left.
-    fn count(&mut self, least: usize) -> Result<usize, Why> {
+    pub(crate) fn count(&mut self, least: usize) -> Result<usize, Why> {
         let count = u32::get(self)? as usize;
         match count.checked_mul(least) {
             Some(len) if len <= self.0.len() => Ok(count),
