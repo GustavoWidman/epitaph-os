@@ -16,18 +16,18 @@ use handover::{
         Card, Interface as Left, InterfaceCounts, InterfaceMarks, InterfaceSettings,
         InterfaceTraffic, Interfaces,
     },
-    Bytes,
+    Bytes, Why,
 };
 use net::{
     conf::{Shared, Values4, Values6},
     wire::ethernet::Mac,
 };
 
-use super::{flags, Config, Draft, Kind, Link, Port, Secret, What, LOOPBACK};
+use super::{flags, is_odd, Config, Draft, Kind, Link, Port, Secret, What, LOOPBACK, MOST_ALIAS};
 use crate::{
     kexec::memory::{bytes_of, list_from, list_of},
     namespace::Net,
-    netdev::Stats,
+    netdev::{Stats, MIN_MTU},
 };
 
 /// The flags and their places in the record, but for whether it is up.
@@ -145,6 +145,22 @@ impl Link {
             carrier_changes,
             counts,
         })
+    }
+}
+
+/// Whether this kernel gives an interface that has an MTU of `most` at most what
+/// `left` has. The names of all others are not looked at.
+pub fn check(left: &Left, most: usize) -> Result<(), Why> {
+    // Each `%` stands for a number.
+    if is_odd(&left.name.0) || left.name.0.contains(&b'%') {
+        return Err(Why::Value("a name that no interface has"));
+    }
+    if left.alias.0.len() >= MOST_ALIAS {
+        return Err(Why::Value("an alias that is too long"));
+    }
+    match (MIN_MTU..=most).contains(&(left.mtu as usize)) {
+        true => Ok(()),
+        false => Err(Why::Value("an MTU that it cannot have")),
     }
 }
 

@@ -20,11 +20,11 @@ use handover::{
     parts::{
         of_net, Card, Interface as Left, InterfaceMarks, Interfaces, KnownNet, TunDevice, INITIAL,
     },
-    Record,
+    Record, Why,
 };
 use net::wire::ethernet::Mac;
 
-use super::{links, Interface, Name, LOOPBACK};
+use super::{config, links, tun, Interface, Name, LOOPBACK, LOOPBACK_MTU};
 use crate::{
     fs::places, inet::netfilter, log, namespace::Net, sched::WaitQueue, sync::Mutex, time,
 };
@@ -50,6 +50,18 @@ struct Known {
 pub fn expect(left: &[Left]) {
     let cards = left.iter().filter(|left| left.card.is_some());
     KNOWN.lock().missing.extend(cards.cloned());
+}
+
+/// Whether this kernel takes what the interface `left` of `record` has. How
+/// long the packets of a card can be only its driver says, once it finds that.
+pub fn check(record: &Record, left: &Left) -> Result<(), Why> {
+    let tuns = of_net(&record.tun_devices, left.net);
+    let most = match tuns.binary_search_by_key(&left.number, |tun| tun.interface) {
+        _ if left.card.is_some() => usize::MAX,
+        Ok(at) => tun::record::most_mtu(&tuns[at]),
+        Err(_) => LOOPBACK_MTU,
+    };
+    config::record::check(left, most)
 }
 
 /// Has `net` be as the last kernel had it, but for its cards. Those of `left`

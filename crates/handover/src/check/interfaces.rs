@@ -41,15 +41,22 @@ fn check_one(record: &Record, interface: &Interface) -> Checked {
     if interface.card.is_none() != is_no_card {
         return Err("neither lo nor a card nor one of a program");
     }
-    if !(1..=LONGEST_NAME).contains(&interface.name.0.len()) {
-        return Err("a name that is too long or empty");
-    }
+    check_name(&interface.name.0)?;
     // There are few cards.
     let is_there = |other: &&Interface| other.card == interface.card;
     if interface.card.is_some() && record.interfaces.iter().filter(is_there).count() > 1 {
         return Err("two at one place");
     }
     check_settings(&interface.settings)
+}
+
+/// Whether an interface can have `name`, as far as every kernel sees it.
+pub(super) fn check_name(name: &[u8]) -> Checked {
+    match (1..=LONGEST_NAME).contains(&name.len()) {
+        true if name.contains(&0) => Err("a name with a zero in it"),
+        true => Ok(()),
+        false => Err("a name that is too long or empty"),
+    }
 }
 
 /// Whether each interface of a namespace, which are `all`, has a name of its

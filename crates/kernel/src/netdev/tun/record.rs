@@ -125,6 +125,11 @@ pub fn check(left: &TunDevice) -> Result<(), Why> {
     }
 }
 
+/// The highest MTU of the interface that the device `left` is behind.
+pub fn most_mtu(left: &TunDevice) -> usize {
+    super::most_mtu(left.marks.contains(TunMarks::TAP))
+}
+
 /// The device `left`, still without queues and in no namespace, and what its
 /// interface begins with that has to be `own` again.
 pub fn arrived<'a>(

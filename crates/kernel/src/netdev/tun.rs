@@ -234,9 +234,9 @@ impl Device for Tun {
 
 /// A device without queues, in no namespace yet.
 fn port(tap: bool, features: u32) -> Arc<Port> {
-    let (kind, max_mtu) = match tap {
-        true => (Kind::Ethernet, MAX_MTU - HEADER),
-        false => (Kind::Bare, MAX_MTU),
+    let kind = match tap {
+        true => Kind::Ethernet,
+        false => Kind::Bare,
     };
     let tun = Arc::new(Tun {
         tap,
@@ -253,9 +253,16 @@ fn port(tap: bool, features: u32) -> Arc<Port> {
         queues: Published::new(),
         steering: Steering::default(),
     });
-    let port = Port::new(kind, max_mtu, Some(tun.clone()));
+    let port = Port::new(kind, most_mtu(tap), Some(tun.clone()));
     tun.port.call_once(|| Arc::downgrade(&port));
     port
+}
+
+const fn most_mtu(tap: bool) -> usize {
+    match tap {
+        true => MAX_MTU - HEADER,
+        false => MAX_MTU,
+    }
 }
 
 fn queue_len(tap: bool) -> u32 {

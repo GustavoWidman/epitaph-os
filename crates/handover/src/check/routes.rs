@@ -3,6 +3,7 @@
 
 use super::{
     each, exists, find,
+    interfaces::check_name,
     nets::{each_net, interface},
     rising, Checked,
 };
@@ -16,8 +17,6 @@ use crate::{
 
 const NO_INTERFACE: &str = "no such interface";
 const TWO_FAMILIES: &str = "addresses of two families";
-/// A name ends with a zero in `struct ifreq`.
-const LONGEST_NAME: usize = 15;
 
 pub fn check(record: &Record) -> Result<(), Error> {
     each_net(record, &record.addresses, |own| {
@@ -68,13 +67,6 @@ fn check_address(address: &InterfaceAddress) -> Checked {
         return Err(TWO_FAMILIES);
     }
     check_name(&address.label.0)
-}
-
-fn check_name(name: &[u8]) -> Checked {
-    match (1..=LONGEST_NAME).contains(&name.len()) {
-        true => Ok(()),
-        false => Err("a name that is too long or empty"),
-    }
 }
 
 fn check_prefix(prefix: &RoutePrefix) -> Checked {
