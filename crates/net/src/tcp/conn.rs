@@ -1456,11 +1456,12 @@ impl Connection {
     }
 
     /// Answers `segment`, which is not as it should be, with what would be.
-    /// One without data may be such an answer itself, and two ends that do
-    /// not agree would go on for ever, so those get one only now and then.
+    /// One without data or a FIN may be such an answer itself, and two ends
+    /// that do not agree would go on for ever, so those get one only now and
+    /// then.
     fn object(&mut self, now: Instant, segment: &Segment) {
         self.note_old(segment);
-        if !segment.payload.is_empty() {
+        if !segment.is_empty() && !segment.has(Flags::SYN) {
             self.answer_needless();
         } else if self.may_object(now) {
             self.ack_now = true;
@@ -2983,6 +2984,21 @@ mod tests {
             ..tcp::Header::default()
         };
         segment(build(&from.route(), &header, Payload::new()))
+    }
+
+    #[test]
+    fn a_fin_that_comes_again_has_an_answer_each_time() {
+        let (mut tx, mut rx) = connected(Config::default());
+        tx.shutdown();
+        let mut wire = Vec::new();
+        tx.output(Instant(0), &mut wire);
+        let fin = segment(wire.pop().unwrap());
+        for _ in 0..3 {
+            rx.input(Instant(0), &fin, &mut wire);
+            rx.output(Instant(0), &mut wire);
+            let answer = segment(wire.pop().unwrap());
+            assert_eq!((answer.ack(), wire.len()), (tx.snd_max, 0));
+        }
     }
 
     #[test]
