@@ -54,10 +54,11 @@ jobs:
           EPITAPH_SHARED_HOST: "1"
           EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
           EPITAPH_XFSTESTS: short
+          MACHINES: ${{ matrix.machines }}
           # The names of files that a pull request adds are in here.
           OPTIONS: ${{ matrix.options }}
         run: |
-          read -ra options <<< "$OPTIONS"
+          read -ra options <<< "$OPTIONS --jobs $MACHINES"
           cargo xtask test --json build/test-results.json "${options[@]}"
       - name: Read every unit file of the NixOS machine
         if: matrix.units
