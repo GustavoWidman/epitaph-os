@@ -1,0 +1,359 @@
+# What a pull request boots, by the files that it changes. The plan of a run,
+# .github/scripts/plan.py, reads this, and docs/testing.md says how it is used.
+#
+# A path ends in `/` for all that is under a directory, `*` stands for any
+# characters, `/` too, and `!` before a path takes it out of its list. A file may
+# be in several areas, whose boots add up. One that is in none, and in no list
+# below, has everything run, as nobody said yet what it can break:
+# test_plan.py fails for it.
+#
+# The boots are filters of `cargo xtask test`. A test of xtask fails for one
+# that names nothing, and for a boot that no list here reaches.
+
+# Nothing that runs reads these, but for the tests of the crates that name them.
+documents = [
+    "docs/",
+    "*.md",
+    "LICENSE-*",
+    ".gitignore",
+    ".envrc",
+    "justfile",
+    "targets/",
+    "userspace/tests/.gitignore",
+]
+
+# These take the host tests and the lints alone: what only host tests are built
+# from, tools that no check runs, and workflows that run after a merge.
+host = [
+    ".github/actionlint.yaml",
+    ".github/measure.yml",
+    ".github/scripts/",
+    ".github/workflows/",
+    "!.github/workflows/check.yml",
+    "!.github/scripts/cache.sh",
+    "apps/run/",
+    "crates/*/benches/",
+    "crates/*/examples/",
+    "crates/*/fuzz/",
+    "crates/*/src/*tests.rs",
+    "crates/*/src/*tests/",
+    "crates/*/tests/",
+    "!crates/kernel/",
+    "crates/xtask/src/bench*",
+    "crates/xtask/src/commands/host.rs",
+    "crates/xtask/src/commands/lint.rs",
+    "crates/xtask/src/commands/package.rs",
+    "crates/xtask/src/gen_abi*",
+    "crates/xtask/src/numbers*",
+    "crates/xtask/src/test/areas.toml",
+    "crates/xtask/src/test/bench.rs",
+    "crates/xtask/src/test/profile.rs",
+    "crates/xtask/src/test/seconds.txt",
+    "crates/xtask/src/test/soak.rs",
+    "nixos/run.nix",
+    "nixos/test_*.py",
+    "tests/console/nixos-login.nix",
+    "tests/journal/",
+    "tests/nixos/test_*.py",
+    "userspace/journal/tests/",
+    "userspace/tests/apps/",
+    "userspace/tests/cairn-loads/",
+    "userspace/tests/fsbench/",
+    "userspace/tests/hello/",
+    "userspace/tests/libfuse/",
+    "userspace/tests/ltp/",
+    "userspace/tests/origin/",
+]
+
+# What every boot hangs on: the versions of all that nixpkgs has, the compiler,
+# its options, and the jobs of the checks, some of which only a whole run has.
+everything = [
+    ".cargo/",
+    ".github/actions/",
+    ".github/scripts/cache.sh",
+    ".github/workflows/check.yml",
+    "flake.lock",
+    "flake.nix",
+]
+
+# Tests that no run of the checks has.
+never = ["mail-epitaph::bench"]
+
+# What `@short` stands for below: the suites of x86_64 that take less than two
+# minutes, with a crash of each kind. The machines there have the CPUs of the
+# runner, so all of these cost less than one long suite does emulated, and a
+# change to the kernel seldom breaks its own part alone.
+short = [
+    "ktest", "user", "services", "default", "exception", "nix", "disk", "cairn",
+    "scsi", "nvme", "sata", "usb", "net", "e1000e", "igb", "usbnet", "store",
+    "swap", "pressure", "debug", "firmware", "nixos",
+    "crash::epitaph-epitaph::mixed-1", "crash::epitaph-epitaph::journal-1",
+    "crash::epitaph-epitaph::cairn::mixed-1",
+]
+
+# Files that the host tests of a crate read, beside what its sources include.
+[reads]
+"crates/service-script" = ["nixos/"]
+"crates/xtask" = ["docs/assets/", "docs/performance.md", "readme.md"]
+
+# The host tests in Python, by the files that each looks at.
+[scripts]
+".github/scripts/test_checked.py" = [".github/scripts/"]
+".github/scripts/test_old_images.py" = [".github/scripts/"]
+".github/scripts/test_plan.py" = [
+    ".github/", "crates/xtask/src/test/areas.toml",
+    "crates/xtask/src/test/seconds.txt",
+]
+".github/scripts/test_seconds.py" = [".github/scripts/"]
+"apps/run/test_run.py" = ["apps/run/"]
+"nixos/test_cached.py" = ["nixos/", "tests/nixos/"]
+"nixos/test_restarts.py" = ["nixos/", "tests/nixos/", "userspace/init/"]
+
+# What a whole run boots, by the machine and the kernel.
+[whole]
+x86_64 = [
+    "ktest", "user", "nix", "disk", "cairn", "scsi", "nvme", "sata", "usb",
+    "pressure", "swap", "kexec", "net", "e1000e", "igb", "usbnet", "store",
+    "debug", "firmware", "services", "nixos", "nixos-beside", "nixos-fallback",
+    "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
+    "nixos-installed-confirmed", "nixos-installed-failed",
+    "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
+    "xfstests", "mail-epitaph",
+]
+# Emulated. It boots the server that x86_64 has no need to boot twice, and not
+# the installed machines, which take ten minutes each there.
+aarch64 = [
+    "ktest", "user", "nix", "disk", "cairn", "scsi", "nvme", "sata", "usb",
+    "pressure", "swap", "kexec", "net", "e1000e", "igb", "store", "debug",
+    "firmware", "services", "nixos", "nixos-beside", "nixos-fallback",
+    "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
+    "server-epitaph",
+]
+linux = [
+    "user", "nix", "disk", "scsi", "nvme", "sata", "usb", "pressure", "swap",
+    "net", "e1000e", "igb", "usbnet", "store", "debug", "firmware", "services",
+    "nixos", "nixos-fallback", "nixos-mixed", "nixos-mixed-bash", "default",
+    "crash",
+]
+
+# The tests that a file is, by the first path here that it matches. `{}` is the
+# name of the file. They run on both kernels and both machines, as far as a
+# whole run has them there. A file that is a whole suite has it run on x86_64
+# alone.
+[tests]
+"userspace/tests/cases/src/bin/{}.rs" = ["user::{}"]
+"userspace/tests/cases/src/{}.rs" = ["user"]
+"userspace/tests/cases/" = ["user"]
+"userspace/tests/scripts/{}.sh" = ["user::{}"]
+"userspace/tests/disk/src/bin/{}.rs" = ["{}"]
+"userspace/tests/disk/{}.sh" = ["{}"]
+"userspace/tests/net/{}.sh" = ["net::{}", "e1000e", "igb", "usbnet"]
+"userspace/tests/usb/" = ["usb", "usbnet"]
+"userspace/tests/nix/{}.sh" = ["nix::{}"]
+"userspace/tests/nix/" = ["nix"]
+"userspace/tests/store/{}.sh" = ["store::{}"]
+"userspace/tests/store/" = ["store"]
+"userspace/tests/liburing/" = ["store::liburing"]
+"userspace/tests/debug/{}.sh" = ["debug::{}"]
+"userspace/tests/debug/" = ["debug"]
+"userspace/tests/firmware/{}.sh" = ["firmware::{}"]
+"userspace/tests/firmware/" = ["firmware"]
+"userspace/tests/services/{}.sh" = ["services::{}"]
+"userspace/tests/services/" = ["services"]
+"userspace/tests/nixos/{}.sh" = ["nixos::{}"]
+"userspace/tests/nixos/" = ["nixos"]
+"userspace/tests/mail/{}.sh" = ["mail-epitaph::{}"]
+"userspace/tests/mail/" = ["mail-epitaph"]
+"userspace/tests/server-epitaph/{}.sh" = ["server-epitaph::{}"]
+"userspace/tests/server/" = ["server-epitaph"]
+"userspace/tests/server-epitaph/" = ["server-epitaph"]
+"userspace/tests/xfstests/" = ["xfstests"]
+"tests/console/{}.expect" = ["console::{}"]
+"tests/nixos/iptables*" = ["nixos::iptables", "nixos::iptables_batches", "nixos::iptables_random"]
+"nixos/iptables*" = ["nixos::iptables", "nixos::iptables_batches", "nixos::iptables_random"]
+
+# The kernel, or a crate that it is built from. aarch64 is emulated, and has the
+# kernel's own tests, the programs that look at registers, signals and traps, and
+# a crash, whose boots go the deepest into the stacks of the kernel, which are
+# fuller there.
+[area.kernel]
+crates = ["crates/kernel"]
+x86_64 = ["@short", "kexec"]
+aarch64 = [
+    "ktest", "exception", "console::shell", "console::provoke_crash",
+    "user::bad_user_pc", "user::core_dump", "user::failed_sigreturn",
+    "user::fault_signals", "user::kept_registers", "user::ptrace_new_vectors",
+    "user::ptrace_registers", "user::ptrace_signals", "user::ptrace_step",
+    "user::rseq", "user::vectors",
+    "crash::epitaph-epitaph::journal-1",
+]
+one_cpu = ["ktest"]
+
+# Code that only aarch64 runs, and what programs see of its registers.
+[area.aarch64]
+paths = [
+    "crates/abi/",
+    "crates/boot/asm/",
+    "crates/errata/",
+    "crates/kernel/src/arch/aarch64/",
+    "crates/kernel/src/arch/contract/",
+    "crates/kernel/src/asm/*aarch64*",
+    "crates/kernel/src/vdso.rs",
+    "crates/ptrace/",
+    "crates/random/src/chacha/",
+]
+aarch64 = ["ktest", "user", "services", "default", "exception", "kexec::fsck"]
+
+# Locks, interrupts, time and who runs next: what one CPU alone does as well.
+[area.one-cpu]
+paths = [
+    "crates/clock/",
+    "crates/lock/",
+    "crates/order/",
+    "crates/pi/",
+    "crates/sched/",
+    "crates/kernel/src/futex*",
+    "crates/kernel/src/irq*",
+    "crates/kernel/src/percpu.rs",
+    "crates/kernel/src/sched/",
+    "crates/kernel/src/smp.rs",
+    "crates/kernel/src/sync.rs",
+    "crates/kernel/src/time*",
+    "crates/kernel/src/trap.rs",
+]
+one_cpu = ["user"]
+
+# What a disk holds after a power cut.
+[area.crash]
+paths = [
+    "crates/ext4/",
+    "crates/kernel/src/block/",
+    "crates/kernel/src/fs/ext4*",
+    "crates/kernel/src/fs/caches.rs",
+    "crates/kernel/src/fs/written.rs",
+    "crates/overlay/",
+    "crates/xtask/src/test/crash.rs",
+    "crates/xtask/src/test/replay.rs",
+    "userspace/tests/disk/src/crash.rs",
+    "userspace/tests/disk/src/orders.rs",
+    "userspace/tests/disk/src/replay.rs",
+]
+x86_64 = ["crash::epitaph-epitaph"]
+
+# The largest suites for files, and what stores mail.
+[area.files]
+paths = [
+    "crates/ext4/",
+    "crates/kernel/src/block/",
+    "crates/kernel/src/fs/caches.rs",
+    "crates/kernel/src/fs/ext4*",
+    "crates/kernel/src/fs/written.rs",
+    "crates/vfs/",
+]
+x86_64 = ["xfstests", "mail-epitaph"]
+
+[area.cairn]
+paths = [
+    "crates/cairn/",
+    "crates/cairn-check/",
+    "crates/cairn-device/",
+    "crates/kernel/src/fs/cairn/",
+    "crates/xtask/src/disk/cairn.rs",
+    "crates/xtask/src/test/cairn.rs",
+    "userspace/cairn/",
+]
+x86_64 = ["cairn", "crash::epitaph-epitaph::cairn"]
+
+# What a kernel leaves to the next one, on the machine whose tables and caches
+# differ the most. `kexec::fsck` is a check of the machine that most tests look
+# at, and so names all of that one, but none with a machine of its own.
+[area.handover]
+paths = [
+    "crates/handover/",
+    "crates/kexec/",
+    "crates/kernel/src/arch/*/kexec.rs",
+    "crates/kernel/src/kexec/",
+    "crates/xtask/src/test/handover.rs",
+    "userspace/tests/disk/src/",
+    "userspace/tests/handover.toml",
+]
+x86_64 = ["kexec"]
+aarch64 = ["kexec::fsck", "kexec::program", "kexec::family"]
+
+# The service manager, what NixOS gives it, and all that it is built from.
+[area.manager]
+crates = ["userspace/init"]
+paths = [
+    "nixos/",
+    "tests/nixos/",
+    "userspace/console/",
+    "userspace/disk-initramfs/",
+    "userspace/rootfs/",
+]
+x86_64 = [
+    "services", "default", "nixos", "nixos-beside", "nixos-fallback",
+    "nixos-mixed", "nixos-mixed-bash", "kexec::units", "mail-epitaph",
+]
+
+[area.server]
+paths = ["nixos/server.nix"]
+x86_64 = ["server-epitaph"]
+
+# A machine that has NixOS, how it starts, and what it falls back to.
+[area.installed]
+paths = [
+    "crates/boot/",
+    "crates/loader/",
+    "crates/xtask/src/installed.rs",
+    "crates/xtask/src/linux_modules.rs",
+    "crates/xtask/src/test/installed.rs",
+    "loader/",
+    "nixos/epitaph.nix",
+    "nixos/installed/",
+    "nixos/next-kernel.nix",
+    "tests/nixos/installed*",
+]
+x86_64 = [
+    "nixos-installed-confirmed", "nixos-installed-failed",
+    "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
+]
+
+# What Linux has beside its own programs, which its kernel comes without.
+[area.linux]
+paths = ["crates/xtask/src/linux_modules.rs", "userspace/tests/linux-cc.nix"]
+linux = ["user"]
+
+[area.firmware]
+paths = ["crates/efi/", "crates/loader/", "crates/smbios/", "crates/spcr/"]
+x86_64 = ["firmware", "default", "ktest"]
+aarch64 = ["firmware", "default"]
+
+[area.translator]
+crates = ["userspace/translator"]
+paths = ["tests/translate/"]
+jobs = ["translated-commands"]
+x86_64 = ["user"]
+
+# Programs built for Epitaph with a standard library of its own.
+[area.rust]
+crates = ["userspace/epitaph"]
+paths = ["toolchain/", "userspace/tests/rust/"]
+jobs = ["rust"]
+
+# How the images are made and the machines run. A boot of each kind shows
+# whether they still are.
+[area.harness]
+paths = [
+    "crates/xtask/",
+    "tests/expected-failures",
+    "userspace/tests/.cargo/",
+    "userspace/tests/Cargo.lock",
+    "userspace/tests/Cargo.toml",
+    "userspace/tests/linux-cc.nix",
+    "userspace/tests/programs/",
+    "userspace/tests/runner/",
+    "userspace/tests/*/Cargo.toml",
+    "userspace/tests/*build.rs",
+]
+x86_64 = ["@short", "kexec"]
+aarch64 = ["ktest", "exception", "console::shell", "kexec::fsck"]

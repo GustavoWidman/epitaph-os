@@ -21,6 +21,8 @@ mod installed;
 mod journal;
 mod layouts;
 mod net;
+#[cfg(test)]
+mod plan;
 mod profile;
 mod protocol;
 mod replay;

@@ -1602,6 +1602,26 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `Mail servers on x86_64` | The [`mail-epitaph`](#a-test-with-mail-servers) boot without `bench`, and `reset` in a boot of its own. In a pull request only if `xfstests` runs or it touches the service manager or compiled activation (`crates/activation`, `dbus`, `service-script` or `unit`, `userspace/epitaph`, `init` or `journal`), a file directly in `nixos` other than `server.nix`, `userspace/tests/mail` or `flake.lock`. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
 
+### Which checks a change needs
+
+`.github/scripts/plan.py` says which of these a run needs. The run of a pull request is of one of three levels:
+
+| Level | When | What runs |
+| --- | --- | --- |
+| documents | Nothing changed but documents | The host tests that read one of them |
+| pull request | Everything else but what follows | The lints, the host tests of the crates that changed and of all that depend on them, and the boots of the areas that changed |
+| whole | The pull request raises the version, has the label `whole`, or changes a file that every boot hangs on, such as `flake.lock` or `check.yml`, or one that no area has. So does each run outside of a pull request | Everything |
+
+`crates/xtask/src/test/areas.toml` has the areas: paths, or a crate with all that it is built from, and the boots that a change there needs, as filters of `cargo xtask test`. A file may be in several. The file of a test has that test run on both kernels, both machines and with one CPU, as far as it is there. The kernel and every crate in it take all suites of x86_64 that end within two minutes, and on emulated aarch64 the tests of the kernel, of registers and traps, and one crash. A pull request boots no [benches](#comparing-kernels) unless it changes one. The table says why for each area.
+
+A new directory needs an area or a place in one of the lists: `test_plan.py` fails for a file that has none, and until then a change to it is a whole run. A host test of xtask fails if a filter of the table names nothing, or if a boot of the catalog is in no whole run.
+
+The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. The kernel with its own tests is another one, so the boots of it have a job for themselves. To see the plan of a commit whose first parent is the branch it goes into:
+
+```sh
+GITHUB_EVENT_NAME=pull_request python3 .github/scripts/plan.py
+```
+
 A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
 No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
