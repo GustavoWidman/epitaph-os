@@ -223,7 +223,9 @@ fn before_accept(address: &str) {
     let machine = Machine::new();
     let listener = listener(&machine, address, LONG);
     for round in 0..40 {
-        let data = pattern(round, 300_000);
+        // Byte by byte at first, with a call for each.
+        let length = if round == 0 { 30_000 } else { 300_000 };
+        let data = pattern(round, length);
         let near = connect(&machine, &listener);
         let writer = must(near.try_clone(), "dup");
         let sent = data.clone();
