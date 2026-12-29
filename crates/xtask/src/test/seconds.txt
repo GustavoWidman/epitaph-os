@@ -272,6 +272,7 @@ kexec::mounts                                    14           -      20         
 kexec::namespaces                                 6           -      15            -            -             -
 kexec::network                                   48           -     225            -            -             -
 kexec::networks                                   7           -      15            -            -             -
+kexec::nfs                                       33           -      85            -            -             -
 kexec::opened                                    17           -      84            -            -             -
 kexec::overlays                                  11           -      23            -            -             -
 kexec::pidfds                                     5           -       9            -            -             -
