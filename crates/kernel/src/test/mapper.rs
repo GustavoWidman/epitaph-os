@@ -67,6 +67,12 @@ pub const TESTS: &[Test] = &[
         disks_go_with_their_last_close,
     ),
     ("disks_are_made_again", record::disks_are_made_again),
+    ("some_disks_cannot_go_on", record::some_disks_cannot_go_on),
+    ("disks_come_to_rest", record::disks_come_to_rest),
+    (
+        "disks_are_told_by_their_starts",
+        record::disks_are_told_by_their_starts,
+    ),
 ];
 
 const SECTOR: usize = SECTOR_SIZE as usize;
@@ -87,6 +93,8 @@ struct Ram {
     limits: Limits,
     /// Each request but reads, and whether a write was to be durable.
     served: IrqSpinLock<Vec<(Op, u64, u64, bool)>>,
+    /// How many reads there were.
+    reads: AtomicUsize,
     lost: AtomicBool,
     /// Whether requests wait in `held`.
     holds: AtomicBool,
@@ -103,6 +111,8 @@ impl Ram {
         if request.op != Op::Read {
             let served = (request.op, request.sector, request.sectors, request.fua);
             self.served.lock().push(served);
+        } else {
+            self.reads.fetch_add(1, Ordering::Relaxed);
         }
         let mut bytes = self.bytes.lock();
         let mut at = request.sector as usize * SECTOR;
@@ -176,6 +186,7 @@ fn below_with(sectors: usize, features: Features, block: u32, limits: Limits) ->
         bytes: IrqSpinLock::new(vec![0; sectors * SECTOR]),
         limits,
         served: IrqSpinLock::new(Vec::new()),
+        reads: AtomicUsize::new(0),
         lost: AtomicBool::new(false),
         holds: AtomicBool::new(false),
         held: IrqSpinLock::new(Vec::new()),

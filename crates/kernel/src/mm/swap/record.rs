@@ -19,19 +19,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ::swap::Entry;
 use abi::Errno;
 use handover::{
-    parts::{DiskPart, Owner, Place, SwapArea, SwappedPages, SwappedRun},
+    parts::{Owner, Place, SwapArea, SwappedPages, SwappedRun},
     Record, Why,
 };
 use vfs::{Dev, Path};
 
 use super::{area::Opened, for_each_area, frame_of, writer, Area};
 use crate::{
-    block::{self, known, Backend, BlockDevice},
+    block::{self, known, Backend},
     cgroup::memory,
     fs::places::{self, Places},
     kexec::{
         kept::{Kept, Page},
-        memory::{bytes_of, gather, list_of, make_room, push},
+        memory::{gather, list_of, make_room, push},
         programs::refused,
     },
     log,
@@ -117,24 +117,10 @@ impl Area {
             pieces: self.pieces(),
             lost,
             disk: (!self.is_file)
-                .then(|| disk_of(self.device()))
+                .then(|| known::recorded(self.device()))
                 .transpose()?,
         })
     }
-}
-
-fn disk_of(device: &Arc<BlockDevice>) -> Result<DiskPart, Errno> {
-    let partition = device.partition.as_ref().map_or(0, |at| at.number);
-    let whole = block::whole_of(device).ok_or(Errno::ENXIO)?;
-    Ok(DiskPart {
-        name: bytes_of(device.disk.name.as_bytes())?,
-        disk: whole.dev.encode(),
-        is_disk_protected: whole.is_protected(),
-        partition,
-        device: device.dev.encode(),
-        is_protected: partition != 0 && device.is_protected(),
-        len: device.bytes(),
-    })
 }
 
 /// The pages in swap of the address spaces that go on.

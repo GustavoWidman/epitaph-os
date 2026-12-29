@@ -1072,7 +1072,7 @@ impl<'a> Batch<'a> {
             sectors,
             segments: segment.into_iter().collect(),
             fua: self.fua && op == Op::Write,
-            done: stats::Ticket::new(self.done.clone(), self.device, op),
+            done: stats::Ticket::new(self.done.clone(), self.device, op, sector),
         });
     }
 
@@ -1358,14 +1358,10 @@ fn withdraw_with(entry: &Arc<Device>, first: &[String]) -> Result<(), Errno> {
     device::remove_with(entry, first)
 }
 
-/// The names of the disks that a program made of a file or of other disks. No
-/// other kernel would find them.
-pub fn made_disks() -> Vec<String> {
-    let is_made = |disk: &Disk| match &disk.driver {
-        Backend::Hardware(_) => false,
-        Backend::File(driver) => driver.bound(),
-        Backend::Mapped(_) => true,
-    };
+/// The names of the disks that a program made of a file. No other kernel would
+/// find them.
+pub fn disks_of_files() -> Vec<String> {
+    let is_made = |disk: &Disk| disk.loop_device().is_some_and(|driver| driver.bound());
     let mut disks = devices();
     disks.retain(|device| device.is_whole() && is_made(&device.disk));
     disks.iter().map(|device| device.name.clone()).collect()

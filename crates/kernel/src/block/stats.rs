@@ -3,10 +3,13 @@
 use alloc::{string::String, sync::Arc};
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
-use super::{BlockDevice, Completion, Op};
+use super::{BlockDevice, Completion, Op, PAGE_SECTORS};
 use crate::time;
 
 // Paging counts sectors submitted, including a loop device after detach.
@@ -37,6 +40,10 @@ pub struct IoStats {
     pending: [AtomicU64; 2],
     stamp: AtomicU64,
     busy: AtomicU64,
+    /// How many requests may have changed its first page, and how many of those
+    /// have yet to end.
+    starts: AtomicU64,
+    starting: AtomicU64,
 }
 
 impl IoStats {
@@ -57,6 +64,14 @@ impl IoStats {
     pub fn completed(&self) -> u64 {
         let all = [&self.reads, &self.writes, &self.discards, &self.flushes];
         all.map(|op| op.completed.load(Relaxed)).iter().sum()
+    }
+
+    /// How many requests were sent that may have changed its first page. `None`
+    /// while one of them is under way.
+    pub(super) fn starts(&self) -> Option<u64> {
+        // Whoever sends one counts it here last.
+        let starts = self.starts.load(Acquire);
+        (self.starting.load(Acquire) == 0).then_some(starts)
     }
 
     /// Charge each interval only once, even when several queues complete
@@ -108,10 +123,17 @@ pub(crate) struct Ticket {
     pub(super) merges: u64,
     start: u64,
     sectors: u64,
+    /// Whether it may change the first page of the disk, and that of the
+    /// partition.
+    starts: [bool; 2],
 }
 
 impl Ticket {
-    pub(super) fn new(batch: Arc<Completion>, device: &BlockDevice, op: Op) -> Self {
+    /// That of a request for the `sector` of the disk and more, through
+    /// `device`.
+    pub(super) fn new(batch: Arc<Completion>, device: &BlockDevice, op: Op, sector: u64) -> Self {
+        let changes = matches!(op, Op::Write | Op::Discard | Op::WriteZeroes);
+        let starts = [0, device.start].map(|start| changes && sector < start + PAGE_SECTORS);
         Self {
             batch,
             disk: device.disk.stats.clone(),
@@ -120,11 +142,18 @@ impl Ticket {
             merges: 0,
             start: 0,
             sectors: 0,
+            starts,
         }
     }
 
     fn accounts(&self) -> impl Iterator<Item = &IoStats> {
         core::iter::once(self.disk.as_ref()).chain(self.partition.as_deref())
+    }
+
+    /// The accounts of those whose first page it may change.
+    fn changed(&self) -> impl Iterator<Item = &IoStats> {
+        let accounts = self.accounts().zip(self.starts);
+        accounts.filter_map(|(stats, starts)| starts.then_some(stats))
     }
 
     fn pending<'a>(&self, stats: &'a IoStats) -> &'a AtomicU64 {
@@ -155,6 +184,10 @@ impl Ticket {
                     .fetch_add(self.merges, Relaxed);
             }
         }
+        for stats in self.changed() {
+            stats.starting.fetch_add(1, Relaxed);
+            stats.starts.fetch_add(1, Release);
+        }
     }
 
     pub(crate) fn complete(&self, ok: bool) {
@@ -166,6 +199,9 @@ impl Ticket {
             ops.completed.fetch_add(1, Relaxed);
             ops.sectors.fetch_add(self.sectors, Relaxed);
             self.pending(stats).fetch_sub(1, Relaxed);
+        }
+        for stats in self.changed() {
+            stats.starting.fetch_sub(1, Release);
         }
         self.batch.complete(ok);
     }

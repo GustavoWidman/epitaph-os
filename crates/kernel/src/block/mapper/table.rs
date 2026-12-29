@@ -231,7 +231,7 @@ impl Target {
     }
 
     /// Where its sectors are.
-    fn part(&self) -> Option<&Part> {
+    pub(super) fn part(&self) -> Option<&Part> {
         match self {
             Target::Linear(part) => Some(part),
             Target::Flakey(flakey) => Some(&flakey.part),
@@ -293,11 +293,11 @@ impl Target {
 
 /// The lines of a disk.
 pub(super) struct Table {
-    layout: Layout<Target>,
+    pub(super) layout: Layout<Target>,
     /// Each device of the targets once.
-    lowers: Vec<Arc<BlockDevice>>,
+    pub(super) lowers: Vec<Arc<BlockDevice>>,
     /// Those that have the disk's sectors.
-    parts: Vec<Arc<BlockDevice>>,
+    pub(super) parts: Vec<Arc<BlockDevice>>,
     pub(super) features: Features,
     pub(super) read_only: bool,
     pub(super) logical: u32,

@@ -34,7 +34,7 @@ use handover::{
 use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
-    block::{mapper, Shutdown},
+    block::{lower::Looked, mapper, Shutdown},
     console, device, fatal,
     fs::{
         self, nfs,
@@ -343,7 +343,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
         still.held_from = Some(time::now());
-        let rest = still.files.insert(rest::begin()?);
+        let rest = still.files.insert(rest::begin_after(Looked::default())?);
         still.clock = Some(wall::hold());
         let quiet = still.network.insert(quiet_network()?);
         let network = inet::record::recorded(quiet.since());
@@ -358,6 +358,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         return Err(Errno::EBUSY);
     }
     bpf::record::try_programs()?;
+    let starts = Looked::ahead()?;
     let current = process::current();
     still.held_from = Some(time::now());
     // Everybody else sees to that before a rest.
@@ -376,13 +377,14 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     );
     // As long as there is a way to them.
     still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?);
-    let rest = still.files.insert(rest::begin()?);
+    let rest = still.files.insert(rest::begin_after(starts)?);
     still.clock = Some(wall::hold());
     let quiet = still.network.insert(quiet_network()?);
     let network = inet::record::recorded(quiet.since());
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let mounts = fs::vfs().mounts();
-    let programs = process::leave::programs(everybody, changed, mounts, rest.take_parts())?;
+    let (on_disks, lowers) = (rest.take_parts(), rest.take_lowers());
+    let programs = process::leave::programs(everybody, changed, mounts, on_disks, lowers)?;
     with_the_rest(programs, network)
 }
 

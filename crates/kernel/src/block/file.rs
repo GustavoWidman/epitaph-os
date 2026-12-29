@@ -55,6 +55,8 @@ pub struct Users {
     pub(super) count: usize,
     /// Number of open descriptions of each partition.
     pub(super) partitions: BTreeMap<Dev, usize>,
+    /// How often somebody opened the whole disk.
+    opens: u64,
     /// A claim on the disk excludes claims on any partition and vice versa.
     whole_claimed: bool,
     claims: BTreeSet<Dev>,
@@ -66,6 +68,13 @@ impl Users {
         self.claims.contains(&device.dev)
             || (device.is_whole() && !self.claims.is_empty())
             || self.whole_claimed
+    }
+
+    /// How often somebody opened the whole disk, who can write to all of its
+    /// partitions. `None` while somebody has it open.
+    pub(super) fn opens(&self) -> Option<u64> {
+        let of_partitions: usize = self.partitions.values().sum();
+        (self.count == of_partitions).then_some(self.opens)
     }
 }
 
@@ -134,7 +143,9 @@ impl BlockFile {
             users.whole_claimed = device.is_whole();
         }
         users.count += 1;
-        if !device.is_whole() {
+        if device.is_whole() {
+            users.opens += 1;
+        } else {
             *users.partitions.entry(device.dev).or_default() += 1;
         }
         drop(users);

@@ -100,7 +100,22 @@ pub fn before_rest() -> Result<String, Errno> {
         all: &mut all,
         about: About::Part("files"),
     });
+    look_at_disks(&mut Lines {
+        all: &mut all,
+        about: About::Part("disks"),
+    })?;
     Ok(all)
+}
+
+/// The disks that programs made of files and of others.
+fn look_at_disks(lines: &mut Lines<'_>) -> Result<(), Errno> {
+    let of_files = block::disks_of_files();
+    of_files
+        .iter()
+        .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
+    let mapped = block::mapper::record::in_the_way()?;
+    mapped.iter().for_each(|line| lines.add(line));
+    Ok(())
 }
 
 /// A server may be a program that rests before those that wait for it.
@@ -160,9 +175,7 @@ pub fn report() -> Result<String, Errno> {
     consoles::in_graphics_mode()
         .for_each(|number| lines.add(format_args!("tty{number} is in graphics mode")));
     lines.about = About::Part("disks");
-    block::made_disks()
-        .iter()
-        .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
+    look_at_disks(&mut lines)?;
     swap::for_each_area_in_place(|area| {
         if let Some(why) = swap::record::in_the_way(area) {
             let name = area.path.name_from(&fs::vfs().root());
