@@ -763,6 +763,29 @@ fn tables_are_in_order() {
 }
 
 #[test]
+fn disks_and_their_partitions_are_in_order() {
+    let wanted = "settings of a disk: partitions out of order";
+    for partitions in [&[0, 3][..], &[3, 1], &[3, 3]] {
+        let mut record = sample::x86();
+        record.disk_settings[0].protected_partitions = partitions.into();
+        let checked = record.check_filesystems();
+        assert_eq!(checked.unwrap_err().to_string(), wanted, "{partitions:?}");
+    }
+    let before = after(|record| {
+        let mut disk = record.disk_settings[0].clone();
+        disk.place.0 = b"devices/pci0000:00/0000:00:02.0".into();
+        record.disk_settings.push(disk);
+    });
+    assert_eq!(before, "settings of a disk: disks out of order");
+    // Two buses of USB may have a port with the same number.
+    let same = after(|record| {
+        let disk = record.disk_settings[0].clone();
+        record.disk_settings.push(disk);
+    });
+    assert_eq!(same, "fits");
+}
+
+#[test]
 fn a_file_without_a_name_is_there_once() {
     let wanted = "disk filesystem: files out of order";
     let twice = |record: &mut Record| {

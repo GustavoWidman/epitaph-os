@@ -24,6 +24,7 @@ mod names;
 pub mod nvme;
 pub mod pages;
 mod partition;
+pub(crate) mod settings;
 pub(crate) mod stack;
 mod stats;
 pub use stats::{paging, IoStats};
@@ -59,6 +60,8 @@ pub use partition::{uuid, Partition};
 
 /// The unit sectors are counted in, whatever the disk's logical block is.
 pub const SECTOR_SIZE: u64 = 512;
+/// How many of them a page is.
+const PAGE_SECTORS: u64 = PAGE_SIZE as u64 / SECTOR_SIZE;
 /// The largest logical block of a disk the kernel takes, a page: the page
 /// cache reads and writes no less at a time.
 pub const MAX_LOGICAL_BLOCK: u32 = PAGE_SIZE as u32;
@@ -367,7 +370,7 @@ impl Disk {
     /// The most pages that a read-ahead of the disk or of a file on it
     /// takes. Reads that begin after a change go by it.
     pub fn read_ahead(&self) -> u64 {
-        self.ahead.0.load(Ordering::Relaxed)
+        self.ahead.pages()
     }
 
     pub fn set_read_ahead(&self, pages: u64) {
@@ -383,6 +386,12 @@ impl Disk {
 
 /// The pages of [`Disk::read_ahead`].
 pub struct Window(AtomicU64);
+
+impl Window {
+    fn pages(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 impl Default for Window {
     fn default() -> Self {
@@ -647,7 +656,7 @@ impl BlockDevice {
             let stop = end.min(at + ZEROS_AT_ONCE);
             let mut batch = Batch::new(self);
             while at < stop {
-                let len = (stop - at).min(PAGE_SIZE as u64 / SECTOR_SIZE);
+                let len = (stop - at).min(PAGE_SECTORS);
                 let len_bytes = (len * SECTOR_SIZE) as u32;
                 batch.write(
                     at,
@@ -1183,13 +1192,17 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, disk: Disk) {
     }
 }
 
-fn introduce(found: known::Found, named: known::Named) {
+fn introduce(found: known::Found, mut named: known::Named) {
     let known::Found {
         on,
         kind,
         mut disk,
         is_probed,
     } = found;
+    if let Some(left) = settings::take(&on, &disk) {
+        disk.set_read_ahead(left.read_ahead / PAGE_SECTORS);
+        named.protect(&left);
+    }
     let Identity {
         name,
         mut numbers,

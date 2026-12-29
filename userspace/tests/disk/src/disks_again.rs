@@ -3,7 +3,9 @@
 //! give them again, a disk that the host made larger, a table that was changed
 //! while its partition was in use, and a root that is to be mounted read-only.
 //! All of them have the same names and numbers there, and the files that nobody
-//! synced. What the next kernel could not go on with, this one refuses.
+//! synced. A partition that nobody mounted is still protected, and a disk is
+//! read as far ahead as somebody chose. What the next kernel could not go on
+//! with, this one refuses.
 //!
 //! The kernel mounts the root itself and starts this program, with `again=<n>`
 //! on the command line of the `n`th.
@@ -42,10 +44,16 @@ const FITHAW: u64 = 0xc004_5878;
 const BLKROSET: u64 = 0x125d;
 const BLKROGET: u64 = 0x125e;
 const BLKRRPART: u64 = 0x125f;
+const BLKRASET: u64 = 0x1262;
+const BLKRAGET: u64 = 0x1263;
 const BLKPG: u64 = 0x1269;
 const BLKPG_ADD: i32 = 1;
 const BLKPG_DELETE: i32 = 2;
 const MS_REMOUNT: u64 = 32;
+/// A partition of the NVMe disk that nobody mounts.
+const SPARE: u32 = 3;
+/// How many sectors of the SCSI disk to read ahead.
+const AHEAD: u64 = 48;
 
 /// `struct blkpg_ioctl_arg` and `struct blkpg_partition`.
 #[repr(C)]
@@ -95,6 +103,20 @@ fn mount(source: &str, place: &str, kind: &str, flags: u64) -> Result<(), i32> {
 fn control(path: &str, request: u64, arg: u64) -> Result<(), i32> {
     let file = must(File::open(path), path);
     call(Sys::ioctl, [file.as_raw_fd() as u64, request, arg]).map(drop)
+}
+
+/// Whether nobody may write to the disk or partition at `path`.
+fn is_protected(path: &str) -> bool {
+    let mut protected = 0i32;
+    let asked = control(path, BLKROGET, &raw mut protected as u64);
+    done(asked, "BLKROGET");
+    protected != 0
+}
+
+fn protect(path: &str, protected: bool) {
+    let protected = i32::from(protected);
+    let set = control(path, BLKROSET, &raw const protected as u64);
+    done(set, "BLKROSET");
 }
 
 fn done<T>(result: Result<T, i32>, what: &str) -> T {
@@ -344,7 +366,7 @@ fn set_up() -> ! {
 
     // The first gets the number that the second had.
     let two = [(1, 7), (9, 7)];
-    write_table(&nvme, &two);
+    write_table(&nvme, &[two[0], two[1], (16, 1)]);
     done(control(&format!("/dev/{nvme}"), BLKRRPART, 0), "BLKRRPART");
     let before = read_sys(&format!("{nvme}p1"), "dev");
     for number in [1, 2] {
@@ -379,14 +401,13 @@ fn set_up() -> ! {
     refuses_tables(&sata);
 
     // The filesystem on it goes on writing.
-    let read_only = 1i32;
-    let protected = control(
-        &format!("/dev/{sata}"),
-        BLKROSET,
-        &raw const read_only as u64,
-    );
-    done(protected, "BLKROSET");
+    protect(&format!("/dev/{sata}"), true);
     places[4].write(2);
+    protect(&format!("/dev/{nvme}p{SPARE}"), true);
+    done(
+        control(&format!("/dev/{scsi}"), BLKRASET, AHEAD),
+        "BLKRASET",
+    );
     let notes: String = places.iter().map(Place::note).collect();
     must(fs::write(NOTES, notes), "writing notes");
     failed_to_start(start(3, "ro", KEEP_PROGRAMS))
@@ -455,16 +476,24 @@ fn look(number: u32) {
     );
     let notes = must(fs::read_to_string(NOTES), NOTES);
     let places: Vec<Place> = notes.lines().map(Place::noted).collect();
-    let mut protected = 0i32;
     let disk = format!("/dev/{}", places[4].disk);
-    let asked = control(&disk, BLKROGET, &raw mut protected as u64);
-    done(asked, "BLKROGET");
-    if protected != i32::from(number == 3) {
+    let protected = is_protected(&disk);
+    if protected != (number == 3) {
         fail(format!("{disk} is read-only: {protected}"));
     }
-    protected = 0;
-    let taken = control(&disk, BLKROSET, &raw const protected as u64);
-    done(taken, "BLKROSET");
+    protect(&disk, false);
+    let nvme = format!("/dev/{}", places[2].disk);
+    let spare = format!("{nvme}p{SPARE}");
+    if is_protected(&nvme) || !is_protected(&spare) {
+        fail(format!("{spare} alone was read-only, and is not"));
+    }
+    let scsi = format!("/dev/{}", places[1].disk);
+    let mut ahead = 0u64;
+    let asked = control(&scsi, BLKRAGET, &raw mut ahead as u64);
+    done(asked, "BLKRAGET");
+    if ahead != AHEAD {
+        fail(format!("{scsi} is read {ahead} sectors ahead"));
+    }
     for place in &places {
         let sectors = read_sys(&place.device(), "size");
         if sectors != (place.mib * SECTORS).to_string() {

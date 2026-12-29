@@ -2,7 +2,10 @@
 
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
-use handover::parts::DiskFilesystem;
+use handover::{
+    parts::{DiskFilesystem, DiskSettings},
+    Bytes,
+};
 use vfs::{Dev, FileSystem, PAGE_SIZE};
 
 use super::{
@@ -13,6 +16,7 @@ use super::{
 use crate::{
     block::{
         known::{name_each, recognize, Candidate, KnownDisk},
+        settings::take_from,
         BlockDevice, Kind, SECTOR_SIZE,
     },
     test::{check, TestResult},
@@ -231,4 +235,37 @@ pub(super) fn beside_others() -> TestResult {
         names == ["nvme1n1", "nvme2n1", "nvme4n1", "nvme5n1", "nvme6n1"],
         "two disks have the same name, or one that another has to get",
     )
+}
+
+/// A disk that nobody has mounted is known by its place and its number there,
+/// also if it has grown. Of two in one place its length says which one it is.
+pub(super) fn by_their_places() -> TestResult {
+    const PATH: &str = "devices/pci0000:00/0000:00:05.0/nvme/nvme1";
+    let (device, _) = ram_device(vec![0; 1 << 20], 128);
+    let disk = &device.disk;
+    let of = |namespace, sectors, read_ahead| DiskSettings {
+        place: Bytes(b"devices/pci0000:00/0000:00:05.0/nvme/nvme".into()),
+        namespace,
+        sectors,
+        read_ahead,
+        is_protected: true,
+        protected_partitions: Vec::new(),
+    };
+    let mut known = vec![
+        of(Some(1), disk.sectors, 8),
+        of(None, disk.sectors + 8, 16),
+        of(None, disk.sectors - 8, 24),
+        of(None, disk.sectors, 32),
+    ];
+    let other = "devices/pci0000:00/0000:00:06.0/nvme/nvme1";
+    check(
+        take_from(&mut known, other, disk).is_none(),
+        "a disk gets the settings of another place",
+    )?;
+    let mut ahead = || take_from(&mut known, PATH, disk).map(|left| left.read_ahead);
+    check(
+        [ahead(), ahead(), ahead()] == [Some(32), Some(24), None],
+        "a disk gets the settings of another one",
+    )?;
+    check(known.len() == 2, "settings of other disks are gone")
 }
