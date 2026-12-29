@@ -26,7 +26,7 @@ use disk::objects::{
     timerfd, watch, write, EFD_SEMAPHORE, IN, O_NONBLOCK,
 };
 use disk::together::{
-    at, now, send, timespec, Answer, Timed, Waiter, Words, Worker, MONOTONIC, TIMEOUT,
+    at, now, send, timeout, timespec, Answer, Timed, Waiter, Words, Worker, MONOTONIC,
 };
 
 /// How many kernels they go on under.
@@ -245,15 +245,15 @@ fn at_many() -> Answer {
 
 /// Those whose time runs out while the next kernel starts.
 fn timed(words: &mut Words) -> Vec<Timed> {
-    let timeout = TIMEOUT.as_millis() as i32;
+    let milliseconds = timeout().as_millis() as i32;
     vec![
         Timed::new("epoll_wait with a timeout", Ok(0), words, || {
             keep_only(&[]);
-            Ok(epoll_events(epoll().as_raw_fd(), timeout).len() as u64)
+            Ok(epoll_events(epoll().as_raw_fd(), milliseconds).len() as u64)
         }),
         Timed::new("epoll_pwait2 with a timeout", Ok(0), words, || {
             keep_only(&[]);
-            let (time, mut event) = (timespec(TIMEOUT), [0u64; 2]);
+            let (time, mut event) = (timespec(timeout()), [0u64; 2]);
             let events = &raw mut event as u64;
             call(
                 Sys::epoll_pwait2,
@@ -262,14 +262,14 @@ fn timed(words: &mut Words) -> Vec<Timed> {
         }),
         Timed::new("io_getevents with a timeout", Ok(0), words, || {
             keep_only(&[]);
-            let events = Context::new(1).events(1, 1, Some(TIMEOUT))?;
+            let events = Context::new(1).events(1, 1, Some(timeout()))?;
             Ok(events.len() as u64)
         }),
         Timed::new("epoll_wait at a timer", Ok(IN), words, || {
             keep_only(&[]);
             let (epoll, timer) = (epoll(), timerfd(MONOTONIC));
             watch(&epoll, &timer, EPOLLIN, DATA);
-            set(&timer, 0, TIMEOUT, Duration::ZERO);
+            set(&timer, 0, timeout(), Duration::ZERO);
             wait(&epoll)
         }),
     ]
@@ -506,6 +506,7 @@ fn go_on() -> ! {
         words.free(used);
         say(&format!("epolls go on under kernel {number}"));
     }
+    Timed::all_went_on();
     // Its processes have the ends of the pipes of others open.
     service.end();
     waiters.into_iter().for_each(Waiter::end);

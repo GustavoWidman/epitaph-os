@@ -19,8 +19,8 @@ use cases::raw::{call, Sys, EAGAIN, EINTR, ETIMEDOUT};
 use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::together::{
-    at, now, out, send, timespec, wait_for, wake, Answer, Timed, Waiter, Words, Worker, MONOTONIC,
-    TIMEOUT,
+    at, now, out, send, timeout, timespec, wait_for, wake, Answer, Timed, Waiter, Words, Worker,
+    MONOTONIC,
 };
 
 /// How many kernels they go on under.
@@ -370,7 +370,7 @@ impl Copies {
 }
 
 fn timed(words: &mut Words) -> Vec<Timed> {
-    let length = timespec(TIMEOUT);
+    let length = timespec(timeout());
     let word = words.take();
     type Wait<'a> = Box<dyn FnOnce() -> Answer + 'a>;
     let cases: [(&str, Answer, Wait<'_>); 6] = [
@@ -393,7 +393,7 @@ fn timed(words: &mut Words) -> Vec<Timed> {
             "clock_nanosleep until a time",
             Ok(0),
             Box::new(|| {
-                let until = timespec(now() + TIMEOUT);
+                let until = timespec(now() + timeout());
                 call(Sys::clock_nanosleep, [MONOTONIC, ABSOLUTE, at(&until), 0])
             }),
         ),
@@ -437,7 +437,7 @@ fn sleep_past_alarm(length: &[u64; 2]) -> Answer {
     // the clock, so the sum has no upper bound. But the call lasted until the
     // alarm.
     let sum = now() - began + rest;
-    if sum < TIMEOUT || rest > TIMEOUT - ALARM + APART {
+    if sum < timeout() || rest > timeout() - ALARM + APART {
         fail(format!(
             "a sleep has {rest:?} left, and took {sum:?} with that"
         ));
@@ -495,6 +495,7 @@ fn go_on() -> ! {
         words.free(used);
         say(&format!("a family goes on under kernel {number}"));
     }
+    Timed::all_went_on();
     waiters.into_iter().for_each(Waiter::end);
     expect(sys::exit_code(sys::wait(ended)), Some(42), "one that ended");
     copies.end();

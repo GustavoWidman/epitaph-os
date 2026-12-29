@@ -19,7 +19,7 @@ use cases::timers::{
 use cases::{fail, sys};
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::objects::{read_signal, signalfd};
-use disk::together::{at, now as since_boot, Timed, Words, Worker, TIMEOUT};
+use disk::together::{at, now as since_boot, timeout, Timed, Words, Worker};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 4;
@@ -227,7 +227,7 @@ fn timed(words: &mut Words) -> Vec<Timed> {
             create_with(clock, SIGEV_SIGNAL, signal, 0, 3),
             "timer_create",
         );
-        let value = TIMEOUT.as_nanos() as i64;
+        let value = timeout().as_nanos() as i64;
         must(set(id, 0, value, 0), "timer_settime");
     };
     extern "C" fn nothing(_: i32) {}
@@ -353,6 +353,7 @@ fn go_on() -> ! {
         words.free(used);
         say(&format!("timers go on under kernel {number}"));
     }
+    Timed::all_went_on();
     periodic.iter().for_each(|one| delete(one.id));
     worker.end();
     let [(_, plain), (_, walled), (_, relative), ..] = &far;

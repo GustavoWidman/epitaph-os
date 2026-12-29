@@ -35,7 +35,7 @@ use disk::next::{self, say, with_proc, Next, INIT};
 use disk::objects::{
     file, keep_only, new_pipe, number, poll, read, realtime, write, ERR, HUP, IN, OUT,
 };
-use disk::together::{now, out, timespec, Timed, Waiter, Words, Worker, TIMEOUT};
+use disk::together::{now, out, timeout, timeval, Timed, Waiter, Words, Worker};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -344,7 +344,7 @@ fn at_listeners() -> Vec<Waiter> {
 
 /// Those whose call ends under the next kernel, at the time of the socket.
 fn timed(words: &mut Words) -> Vec<Timed> {
-    let limit = timespec(TIMEOUT);
+    let limit = timeval(timeout());
     let [reader, _other] = pair(SOCK_STREAM);
     must(set_opt(&reader, SOL_SOCKET, SO_RCVTIMEO, &limit), "a limit");
     let [writer, _full] = pair(SOCK_STREAM);
@@ -882,6 +882,7 @@ fn go_on() -> ! {
         words.free(used);
         say(&format!("sockets go on under kernel {number}"));
     }
+    Timed::all_went_on();
     waiters.into_iter().for_each(Waiter::end);
     busy.end();
     with_proc(|| kept.end());
