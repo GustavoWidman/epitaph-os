@@ -302,6 +302,27 @@ fn stopping_a_socket_closes_it_and_leaves_its_service() {
 }
 
 #[test]
+fn a_connection_that_nobody_took_does_not_outlive_two_stops() {
+    let service = format!("{DAEMON}ExecStop=/sleep 1\n");
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a")),
+        ("a.service", &service),
+    ]);
+    world.start("a.socket");
+    world.connect("a.socket");
+    world.request(Request::Stop, "a.service", JobMode::Replace);
+    world.request(Request::Stop, "a.socket", JobMode::Replace);
+    assert_eq!(world.state("a.socket"), "active (running)");
+    world.pass(1.0);
+    world.connect("a.socket");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.state("a.socket"), "inactive (dead)");
+    assert_eq!(world.started, ["a.service: /daemon", "a.service: /sleep 1"]);
+    world.start("a.socket");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
 fn a_socket_that_waits_to_be_stopped_turns_connections_away() {
     for accept in ["no", "yes"] {
         let mut world = World::new(&[
