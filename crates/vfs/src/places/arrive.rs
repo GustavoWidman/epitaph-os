@@ -7,7 +7,7 @@ use core::{mem::take, sync::atomic::Ordering};
 use cred::{record::Arrived as UserNamespaces, UserNs};
 use handover::{
     parts::{self, Kind, Made, MountedFilesystem, NamedFile, Place, INITIAL},
-    Bytes, Record, Why,
+    ByKey, Bytes, Record, Why,
 };
 use landlock::{Object, Pin};
 
@@ -76,6 +76,8 @@ fn find(mounts: &[(u32, Arc<Mount>)], number: u32) -> Option<&Arc<Mount>> {
 /// nobody took from here is gone with this.
 pub struct Arrived {
     names: Names,
+    /// The places in `names.mounted` of each filesystem, by its number.
+    mounted: ByKey<u32, usize>,
     mounts: Vec<(u32, Arc<Mount>)>,
     let_go: Vec<Vec<u8>>,
 }
@@ -168,9 +170,12 @@ impl Arrived {
             let tree = trees.get(&number).map_or(&[][..], |tree| tree);
             own.settle_again(tree).map_err(no_memory)?;
         }
+        let mounted = names.mounted.iter().enumerate();
+        let mounted = ByKey::of(mounted.map(|(place, (part, _))| (part.filesystem, place)))?;
         Ok(Arrived {
             let_go,
             names,
+            mounted,
             mounts,
         })
     }
@@ -187,19 +192,16 @@ impl Arrived {
     /// The filesystem with this number in the record as it is mounted, if it is.
     /// What [`Files`] has may be another handle to it, which goes as it came.
     pub fn filesystem(&self, number: u32) -> Option<&Arc<dyn FileSystem>> {
-        let mut mounted = self.names.mounted.iter();
-        let mounted = mounted.find_map(|(part, mounted)| {
-            let mounted = mounted.as_ref()?;
-            (part.filesystem == number).then_some(mounted)
-        });
+        let mut own = self.mounted.with(number);
+        let mounted = own.find_map(|place| self.names.mounted[place].1.as_ref());
         mounted.map(|mounted| &mounted.fs)
     }
 
     /// The id of the mount of the `filesystem` with this number that the last
     /// kernel had for itself, if somebody has a file of it.
     pub fn internal_mount(&self, filesystem: u32) -> Option<u64> {
-        let mut mounted = self.names.mounted.iter().map(|(part, _)| part);
-        mounted.find_map(|part| part.internal.filter(|_| part.filesystem == filesystem))
+        let mut own = self.mounted.with(filesystem);
+        own.find_map(|place| self.names.mounted[place].0.internal)
     }
 
     /// Where there were mounts on files that are gone. They are in no tree any
