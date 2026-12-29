@@ -14,4 +14,4 @@ pub(crate) use self::env::required_env;
 pub(crate) use self::fs::make_writable;
 pub(crate) use self::path::{build_dir, image_path_as_str, path_as_str, workspace_root};
 pub(crate) use self::sparse::{copy_data, copy_file, copy_program};
-pub(crate) use self::unsynced::unsynced;
+pub(crate) use self::unsynced::{sync, unsynced};

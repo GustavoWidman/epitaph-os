@@ -24,20 +24,22 @@ pub(crate) fn image_path(target: Target) -> PathBuf {
     build_dir(target).join("cairn.img")
 }
 
+/// The volume on the disk at `image`. As with
+/// [`unsynced`](crate::utils::unsynced), no change waits for the host's disk.
 fn open(image: &Path, writes: bool) -> Result<Image, String> {
     let failed = |err| format!("failed to open {}: {err}", image.display());
     let len = fs::metadata(image).map_err(failed)?.len() - 2 * GPT_BYTES;
-    Image::open(image, GPT_BYTES, Some(len), writes).map_err(failed)
+    let image = Image::open(image, GPT_BYTES, Some(len), writes).map_err(failed)?;
+    Ok(image.unsynced())
 }
 
 fn mount(image: &Path) -> Result<Volume<Image>, String> {
     mounted(image, open(image, false)?)
 }
 
-/// Mounts the copy of an image that a boot gets, to change it. As with
-/// [`unsynced`](crate::utils::unsynced), no change waits for the host's disk.
+/// Mounts the copy of an image that a boot gets, to change it.
 fn mount_copy(image: &Path) -> Result<Volume<Image>, String> {
-    mounted(image, open(image, true)?.unsynced())
+    mounted(image, open(image, true)?)
 }
 
 fn mounted(path: &Path, image: Image) -> Result<Volume<Image>, String> {
@@ -104,7 +106,8 @@ pub(super) fn make_empty(image: &Path, bytes: u64) -> Result<(), String> {
         secret: [0; 16],
         now: 0,
     };
-    Volume::format(Image::open(image, 0, None, true).map_err(failed)?, &format)
+    let whole = Image::open(image, 0, None, true).map_err(failed)?;
+    Volume::format(whole.unsynced(), &format)
         .and_then(|mut volume| volume.checkpoint())
         .map_err(|err| format!("{}: {}", image.display(), explain(err)))
 }

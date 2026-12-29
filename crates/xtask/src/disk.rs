@@ -33,7 +33,7 @@ use crate::initramfs::{packages_root, test_root, TestFile};
 use crate::nix_store::{closure, registration, Store};
 use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
-use crate::utils::{build_dir, copy_data, path_as_str, run_command, unsynced};
+use crate::utils::{build_dir, copy_data, path_as_str, run_command, sync, unsynced};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
@@ -442,7 +442,7 @@ fn make_filesystem(
         .and_then(|file| write_archive(tree, BufWriter::new(file)))
         .map_err(|err| format!("failed to write {}: {err}", archive.display()))?;
     run_command(
-        Command::new("mke2fs")
+        unsynced("mke2fs")
             .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
             .args(["-O", FEATURES])
             .args(options)
@@ -618,7 +618,8 @@ pub(crate) fn add_swap(image: &Path) -> Result<(), String> {
     write_gpt(image, 512, Some(DISK_GUID), &[root_partition(start), swap])
 }
 
-/// An independent log volume, retained while the system disk is replaced.
+/// An independent log volume, retained while the system disk is replaced. It is
+/// on the host's disk, as a benchmark times what the machine writes there.
 pub(crate) fn journal_volume(image: &Path) -> Result<(), String> {
     let bytes = 128 * MIB;
     File::create(image)
@@ -633,7 +634,7 @@ pub(crate) fn journal_volume(image: &Path) -> Result<(), String> {
     };
     write_gpt(image, 512, None, &[part])?;
     make_filesystem(image, GPT_BYTES, bytes, &Tree::new(), &["-L", "journal"])?;
-    Ok(())
+    sync(image)
 }
 
 /// The spare disk: an ext4 filesystem without a partition around it, in
@@ -842,10 +843,10 @@ pub(crate) fn set_etc(image: &Path, scratch: &Path, files: &[(&str, &[u8])]) -> 
         let staged = scratch.join(name);
         write_file(&staged, contents)?;
         // `rm` fails for a name that is not there yet, which is fine.
-        let _ = edit_copy(&fs, &format!("rm /etc/{name}\n"));
+        let _ = debugfs(&fs, true, &format!("rm /etc/{name}\n"));
         let written = format!("cd /etc\nwrite {} {name}\n", path_as_str(&staged)?);
         let tail = lost_tail(&format!("etc/{name}"), contents);
-        edit_copy(&fs, &(written + &tail))?;
+        debugfs(&fs, true, &(written + &tail))?;
     }
     Ok(())
 }
@@ -1292,20 +1293,10 @@ fn stat(fs: &str, path: &str) -> Result<Stat, String> {
 /// if `write`, and returns what they print. `debugfs` exits 0 even when a
 /// command fails, so anything on stderr past its banner is the error.
 fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
-    let mut command = Command::new("debugfs");
+    let mut command = unsynced("debugfs");
     if write {
         command.arg("-w");
     }
-    run_debugfs(&mut command, fs, commands)
-}
-
-/// The same for a filesystem in the copy of an image that a boot gets, which
-/// `commands` change.
-fn edit_copy(fs: &str, commands: &str) -> Result<(), String> {
-    run_debugfs(unsynced("debugfs").arg("-w"), fs, commands).map(drop)
-}
-
-fn run_debugfs(command: &mut Command, fs: &str, commands: &str) -> Result<String, String> {
     let output = run_with_input(command.args(["-f", "-", fs]), commands.as_bytes())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let errors: Vec<&str> = stderr
@@ -1352,7 +1343,7 @@ fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Output, String>
 /// Runs `e2fsck` with `flags` on `fs`, which passes if it exits with one of
 /// `statuses`. Status 1 means it changed the filesystem, as `-D` asks it to.
 fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
-    let output = Command::new("e2fsck")
+    let output = unsynced("e2fsck")
         .args(flags.split(' '))
         .arg(fs)
         .output()

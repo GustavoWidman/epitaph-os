@@ -23,7 +23,7 @@ use crate::ssh;
 use crate::stop::{describe_stop, stands_still};
 use crate::utils::cli::bytes_of;
 use crate::utils::{
-    build_dir, copy_file, image_path_as_str, make_writable, path_as_str, required_env,
+    build_dir, copy_file, image_path_as_str, make_writable, path_as_str, required_env, sync,
 };
 
 /// The memory of a machine, as QEMU's `-m` takes it, unless its image needs
@@ -251,6 +251,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
                 options.disk_size,
             )?
         };
+        sync(&root)?;
         image_with(target, flavor, &initramfs)?;
         kernel_options.push(format!("root=LABEL={ROOT_LABEL}"));
         Some(root)

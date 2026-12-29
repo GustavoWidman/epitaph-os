@@ -1,19 +1,28 @@
-//! Programs that change a disk image which is thrown away after its boot.
+//! Programs that make, change or check a disk image and do not wait for the
+//! host's disk.
 //!
-//! e2fsprogs end with an fsync, which writes out all of an image that the
-//! host's disk does not have yet: half a GiB for a copy that was made just
-//! before. A boot of a test changes such copies in its work folder, and only
-//! the functions that do so run their programs with [`unsynced`]:
+//! e2fsprogs end with an fsync, also where they only read. It writes out all of
+//! an image that the host's disk does not have yet, which is a GiB for one that
+//! was just made. That only matters if the host itself goes down, and nobody
+//! reads the images of the tests after that: each run makes them anew, and each
+//! boot gets a copy of its own. So all of e2fsprogs runs with [`unsynced`].
 //!
-//! - `disk::set_etc`, which tells the boot what to run,
-//! - `disk::set_journal_size`, for the small journal of a crash test,
-//! - `disk::recover_copy`, which repairs a copy of what a killed machine left,
-//! - `test::boot`, for the label of the USB stick.
+//! An image is synced once, with [`sync`], by
 //!
-//! What makes an image that somebody keeps, in `build/` or as the disk of an
-//! installed system, does not use it.
+//! - the commands that make one for somebody to keep, `cargo xtask image` and
+//!   `cargo xtask run`,
+//! - the benchmarks, before they time what a machine writes.
 
+use std::fs::File;
+use std::path::Path;
 use std::process::Command;
+
+/// Waits until the host's disk has all of the file at `image`.
+pub(crate) fn sync(image: &Path) -> Result<(), String> {
+    File::open(image)
+        .and_then(|image| image.sync_all())
+        .map_err(|err| format!("failed to sync {}: {err}", image.display()))
+}
 
 /// `program` with an fsync and an fdatasync that succeed without waiting for
 /// the disk. Its writes and their errors are what they are without it, and
