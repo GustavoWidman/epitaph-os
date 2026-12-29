@@ -1,0 +1,212 @@
+"""Check what the plan of a run has booted and tested for a change, with the
+crates and the areas of the repository as they are."""
+
+import json
+import pathlib
+import re
+import unittest
+
+import plan
+
+TREE = plan.Tree(plan.ROOT)
+SECONDS = plan.Seconds(TREE.read(plan.SECONDS))
+
+
+def choose(*changed, before=None, labels=()):
+    was = lambda path: (before or {}).get(path)
+    return plan.choose(TREE, list(changed), was, True, labels)
+
+
+def boots(chosen):
+    return plan.matrix(TREE, chosen, SECONDS)
+
+
+def names(chosen):
+    return {it["part"]: it["names"].split() for it in plan.host(TREE, chosen)}
+
+
+class Areas(unittest.TestCase):
+    def test_every_file_is_known(self):
+        lists = [TREE.areas[name] for name in ("documents", "host", "everything")]
+        unknown = [
+            path
+            for path in plan.git("ls-files", "-z", root=TREE.root).split("\0")
+            if path
+            and path not in ("Cargo.toml", "Cargo.lock")
+            and not any(plan.among(patterns, path) for patterns in lists)
+            and not TREE.tests_of(path)
+            and not TREE.areas_of(path)
+        ]
+        self.assertEqual(unknown, [], "add them to a list or an area of areas.toml")
+
+    def test_every_script_with_tests_runs(self):
+        host = TREE.read("crates/xtask/src/commands/host.rs")
+        listed = re.search(r"const PYTHON[^=]*= \[(.*?)\];", host, re.S)[1]
+        self.assertEqual(sorted(re.findall(r'"(.*?)"', listed)), sorted(TREE.areas["scripts"]))
+
+
+class Choice(unittest.TestCase):
+    def assert_whole(self, why, chosen):
+        self.assertEqual(chosen.level, plan.WHOLE)
+        self.assertIn(why, chosen.why[0])
+        self.assertEqual({it["names"] for it in plan.host(TREE, chosen)}, {""})
+
+    def test_what_needs_a_whole_run(self):
+        for path in (
+            "flake.lock",
+            ".github/workflows/check.yml",
+            ".github/actions/setup/action.yml",
+            "somewhere/new.rs",
+        ):
+            with self.subTest(path):
+                self.assert_whole(path, choose("docs/testing.md", path))
+        self.assert_whole("label", choose("readme.md", labels=["no-release", "whole"]))
+        self.assert_whole("no pull request", plan.choose(TREE, [], None, False))
+
+    def test_a_version_that_rises_needs_a_whole_run(self):
+        now = TREE.read("Cargo.toml")
+        version = plan.version(now)
+        before = {"Cargo.toml": now.replace(f'version = "{version}"', 'version = "0.0.1"')}
+        self.assert_whole("version", choose("Cargo.toml", "Cargo.lock", before=before))
+
+    def test_documents_boot_nothing(self):
+        chosen = choose("docs/architecture.md", "LICENSE-MIT")
+        self.assertEqual((chosen.level, chosen.jobs, boots(chosen)), (plan.DOCUMENTS, set(), {}))
+        self.assertEqual(plan.host(TREE, chosen), [])
+        # A test of xtask compares its tables with the numbers.
+        self.assertEqual(names(choose("docs/performance.md")), {"crates": ["xtask"]})
+
+    def test_what_only_host_tests_read_boots_nothing(self):
+        chosen = choose("crates/ext4/tests/all/main.rs", ".github/scripts/checked.py")
+        self.assertEqual((chosen.level, boots(chosen)), (plan.PULL_REQUEST, {}))
+        self.assertEqual(chosen.jobs, {"lint"})
+        tested = names(chosen)
+        self.assertLessEqual({"ext4", "xtask"}, set(tested["crates"]))
+        self.assertIn(".github/scripts/test_checked.py", tested["services"])
+
+    def test_a_crate_has_all_tested_that_is_built_from_it(self):
+        chosen = choose("crates/unit/src/lib.rs")
+        self.assertIn("unit", names(chosen)["crates"])
+        self.assertIn("init", names(chosen)["services"])
+        self.assertNotIn("ext4", names(chosen)["crates"])
+        self.assertNotIn("kernel", names(choose("crates/kernel/src/main.rs"))["crates"])
+
+    def test_the_kernel_boots_the_short_suites_and_a_little_emulated(self):
+        found = boots(choose("crates/kernel/src/sched/mod.rs"))
+        native, emulated = found["x86_64"], found["aarch64"]
+        self.assertIn(" user ", native["build"])
+        self.assertIn("--on-one-cpu user", native["build"])
+        self.assertNotIn(" user ", emulated["build"])
+        self.assertIn("--cpus 4", emulated["build"])
+        self.assertNotIn("--on-linux", native["build"])
+        for arch in found.values():
+            self.assertIn("--no-benches", arch["build"])
+            # The kernel with its own tests is built by the job that boots it.
+            self.assertEqual(len(arch["ktest"]), 1)
+            self.assertIn(" ktest ", arch["ktest"][0]["options"])
+            self.assertLessEqual(arch["ktest"][0]["seconds"], 180)
+            self.assertNotIn(" ktest", arch["build"])
+
+    def test_a_changed_test_runs_wherever_it_can(self):
+        found = boots(choose("userspace/tests/cases/src/bin/rseq.rs"))
+        native = found["x86_64"]["boots"]
+        self.assertEqual(len(native), 1)
+        for option in ("--kernel both user::rseq", "--on-linux user::rseq", "--on-one-cpu user::rseq"):
+            self.assertIn(option, native[0]["options"])
+        self.assertIn("--on-one-cpu user::rseq", found["aarch64"]["build"])
+        self.assertEqual(found["aarch64"]["ktest"], [])
+
+    def test_a_bench_runs_if_it_changes(self):
+        options = boots(choose("userspace/tests/cases/src/bin/poll_bench.rs"))["x86_64"]["build"]
+        self.assertIn(" user::poll_bench ", options)
+        self.assertIn("--no-benches", options)
+
+    def test_a_console_script_for_the_kernel_with_tests_is_beside_it(self):
+        found = boots(choose("tests/console/no_serial.expect"))
+        self.assertEqual(list(found), ["aarch64"])
+        self.assertEqual((found["aarch64"]["build"], found["aarch64"]["boots"]), ("", []))
+        self.assertIn("console::no_serial", found["aarch64"]["ktest"][0]["options"])
+
+    def test_a_pull_request_has_a_few_jobs_that_boot(self):
+        every = [f"crates/{path.name}/src/lib.rs" for path in (TREE.root / "crates").iterdir()]
+        found = boots(choose(*every, "nixos/default.nix", "userspace/init/src/main.rs"))
+        jobs = [it for arch in found.values() for it in arch["boots"]]
+        self.assertEqual(len(jobs), plan.MOST[plan.PULL_REQUEST])
+        self.assertEqual(len({(it["name"], it["key"]) for it in jobs}), len(jobs))
+
+    def test_a_whole_run_has_everything(self):
+        chosen = plan.choose(TREE, [], None, False)
+        found = boots(chosen)
+        self.assertEqual(set(found), {"x86_64", "aarch64"})
+        self.assertEqual(chosen.jobs, {"lint", "rust", "translated-commands"})
+        native, emulated = (found[arch]["build"] for arch in ("x86_64", "aarch64"))
+        self.assertNotIn("--no-benches", native)
+        self.assertIn("--no-benches", emulated)
+        for options in (native, emulated):
+            self.assertNotIn("--on-one-cpu", options)
+            self.assertNotIn("--cpus", options)
+
+
+class Graph(unittest.TestCase):
+    LOCK = """
+[[package]]
+name = "ours"
+dependencies = ["theirs"]
+[[package]]
+name = "other"
+dependencies = []
+[[package]]
+name = "theirs"
+version = "1.0"
+source = "registry"
+dependencies = ["deep"]
+[[package]]
+name = "deep"
+version = "%s"
+source = "registry"
+"""
+
+    def test_a_lockfile_changes_the_crates_that_are_built_otherwise(self):
+        self.assertEqual(plan.relocked(self.LOCK % 1, self.LOCK % 2), {"ours"})
+        self.assertEqual(plan.relocked(self.LOCK % 1, self.LOCK % 1), set())
+
+    def test_a_new_member_leaves_the_settings_as_they_are(self):
+        was = '[workspace]\nmembers = ["a"]\n[workspace.dependencies]\na = {path = "a"}\nx = "1"\n'
+        self.assertEqual(plan.settings(was), plan.settings(was.replace('["a"]', '["a", "b"]')))
+        self.assertNotEqual(plan.settings(was), plan.settings(was.replace('x = "1"', 'x = "2"')))
+
+    def test_who_reads_a_file_of_another_crate(self):
+        readers = TREE.readers()
+        self.assertIn("crates/xtask", readers["docs/performance.md"])
+        for path, crates in readers.items():
+            self.assertNotIn(TREE.crate_of(path), crates)
+
+
+class Passed(unittest.TestCase):
+    def needs(self, planned, **results):
+        needs = {name: {"result": result, "outputs": {}} for name, result in results.items()}
+        outputs = {"jobs": json.dumps(planned)}
+        return {"plan": {"result": "success", "outputs": outputs}} | needs
+
+    def test_only_a_job_that_nobody_planned_may_be_skipped(self):
+        for planned, result, is_passed in [
+            (True, "success", True),
+            (True, "skipped", False),
+            (True, "failure", False),
+            (True, "cancelled", False),
+            (False, "skipped", True),
+            (False, "failure", False),
+            (False, "cancelled", False),
+        ]:
+            with self.subTest(planned=planned, result=result):
+                needs = self.needs(["lint"] * planned, lint=result, unit="skipped")
+                self.assertEqual(plan.passed(needs), [] if is_passed else ["lint"])
+
+    def test_without_a_plan_nothing_passed(self):
+        for result in ("failure", "cancelled", "skipped"):
+            needs = {"plan": {"result": result, "outputs": {}}, "lint": {"result": "skipped"}}
+            self.assertEqual(plan.passed(needs), ["plan"])
+
+
+if __name__ == "__main__":
+    unittest.main()
