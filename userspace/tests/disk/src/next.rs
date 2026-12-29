@@ -201,9 +201,14 @@ pub fn archive_of(files: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// Runs `look` while `/proc` is mounted.
 pub fn with_proc<T>(look: impl FnOnce() -> T) -> T {
-    let (kind, place) = (text("proc"), text("/proc"));
+    with_mounted("proc", look)
+}
+
+/// Runs `look` while a filesystem of `kind` is mounted on `/proc`.
+pub fn with_mounted<T>(kind: &str, look: impl FnOnce() -> T) -> T {
+    let (kind, place) = (text(kind), text("/proc"));
     let args = [at(&kind), at(&place), at(&kind), 0, 0];
-    must(call(Sys::mount, args), "mounting /proc");
+    must(call(Sys::mount, args), "mounting on /proc");
     let seen = look();
     must(call(Sys::umount2, [at(&place), 0]), "unmounting /proc");
     seen

@@ -18,6 +18,7 @@ use cases::net::{IFF_RUNNING, IFF_UP};
 use cases::netlink::{IFLA_ADDRESS, IFLA_IFNAME, IFLA_MTU, RTM_NEWLINK};
 use cases::networks::{eventually, link_body, Machine, IFLA_LINK, IFLA_LINKINFO};
 use cases::raw::{EBUSY, ECANCELED};
+use disk::disciplines;
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::{self, Said};
 
@@ -60,18 +61,17 @@ fn on_machine<T>(ask: impl FnOnce(&Machine) -> T) -> T {
     with_proc(|| ask(&Machine::of(1)))
 }
 
-/// All that the kernel says of the interfaces, of their settings and of where
-/// packets go.
+/// All that the kernel says of the interfaces, of what they send by, of their
+/// settings and of where packets go.
 fn look() -> Said {
-    on_machine(|machine| {
+    let mut all = on_machine(|machine| {
         let mut all = paths::look(machine);
         let said = &mut all.same;
         for name in machine.names() {
             let link = machine.link(&name);
             let word = |at: usize| u32::from_ne_bytes(link.body[at..at + 4].try_into().unwrap());
             let flags = word(8) & !(IFF_RUNNING | IFF_LOWER_UP);
-            let queues = machine.kinds_of_queues(&name);
-            said.insert(format!("{name}: queues"), format!("{queues:?}"));
+            said.insert(format!("{name}: queues"), disciplines::look(machine, &name));
             said.insert(format!("{name}: number"), word(4).to_string());
             said.insert(format!("{name}: flags"), format!("{flags:#x}"));
             for (kind, value) in link.attrs(16) {
@@ -102,7 +102,9 @@ fn look() -> Said {
             said.insert(path.into(), must(fs::read_to_string(path), path));
         }
         all
-    })
+    });
+    all.same.extend(disciplines::look_at_limits());
+    all
 }
 
 /// Names what is another in `after` than in `before`, and returns whether
@@ -181,6 +183,7 @@ fn set_up(machine: &Machine, cards: &[String]) {
     rename("other", fourth);
     paths::set_up(machine, "lan0", fourth);
     make(machine, second, fourth);
+    disciplines::set_up(machine, ["lan0", second], ["br0", "inner"]);
 
     change("lo", IFLA_MTU, &60000u32.to_ne_bytes());
     change("lo", IFLA_IFALIAS, b"home");
@@ -281,6 +284,7 @@ fn go_on() -> ! {
         if number == 1 {
             refuse();
             on_machine(|machine| set_up(machine, &cards));
+            disciplines::limit();
         }
         // By now it has the name of the fourth.
         nexthop = Some(on_machine(|machine| {
@@ -292,10 +296,12 @@ fn go_on() -> ! {
             with_proc(|| made.look());
         }
         let before = look();
+        let counted = on_machine(disciplines::counts);
         expect(next::reboot(), Ok(0), "starting the next kernel");
         // First, as it has to pass at once.
         with_proc(|| made.look());
         compare(&before, &look());
+        disciplines::compare_counts(&counted, &on_machine(disciplines::counts));
         next::look_at_count(number);
         say(&format!("the interfaces go on under kernel {number}"));
     }
