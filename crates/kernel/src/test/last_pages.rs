@@ -20,7 +20,7 @@ use super::{
     check,
     process::{Gone, Lone},
     sched::Join,
-    storage::{new_node, ram_device_with},
+    storage::{new_node, ram_device_with, RamDisk},
     Test, TestResult,
 };
 use crate::{
@@ -563,9 +563,33 @@ fn large_change(root: &dyn Inode, name: u8) -> TestResult {
     })
 }
 
-/// A filesystem and an empty file on it, with a commit due that takes more than
-/// the last pages.
-fn large_commit() -> Result<(Arc<Ext4Fs>, Arc<dyn Inode>), &'static str> {
+/// A filesystem with a commit due that takes more than the last pages. Once it is
+/// dropped nothing has it mounted, and its memory is free.
+struct Changed {
+    fs: Arc<Ext4Fs>,
+    /// An empty one.
+    file: Arc<dyn Inode>,
+    _disk: LastOf,
+}
+
+/// The disk of a filesystem. Dropped after that, it waits for the thread of the
+/// filesystem, which lets go of it a little later than the unmount.
+struct LastOf(Arc<RamDisk>);
+
+impl Drop for LastOf {
+    fn drop(&mut self) {
+        let end = time::now() + Duration::from_secs(5);
+        while Arc::strong_count(&self.0) > 1 {
+            if time::now() > end {
+                kprintln!("something still has the disk of a test");
+                return;
+            }
+            sched::sleep(Duration::from_micros(100));
+        }
+    }
+}
+
+fn large_commit() -> Result<Changed, &'static str> {
     let mut image = Builder::new(Options {
         blocks: 2600,
         inodes_per_group: 1024,
@@ -574,12 +598,18 @@ fn large_commit() -> Result<(Arc<Ext4Fs>, Arc<dyn Inode>), &'static str> {
     image.journal(1300);
     let image = image.finish();
     let size = image.len() as u64;
-    let (device, _) = ram_device_with(image, size, |_| ());
+    let (device, ram) = ram_device_with(image, size, |_| ());
+    let disk = LastOf(ram);
     let fs = ext4fs::mount(device, b"ram".to_vec(), false).map_err(|_| "no mount")?;
     let root = fs.root();
     large_change(&*root, b'a')?;
     let file = root.create(b"file", new_node(NodeKind::Regular));
-    Ok((fs, file.map_err(|_| "no file")?))
+    let file = file.map_err(|_| "no file")?;
+    Ok(Changed {
+        fs,
+        file,
+        _disk: disk,
+    })
 }
 
 /// Runs `work` with the last pages alone until it is over, or for `limit`, and
@@ -594,11 +624,22 @@ fn is_over_without_memory(
         while at.load(Ordering::Acquire) == 0 {
             sched::sleep(Duration::from_micros(100));
         }
+        if at.load(Ordering::Acquire) == 2 {
+            return Ok(());
+        }
         let result = work();
         at.store(2, Ordering::Release);
         result
     })?;
-    let held = Held::new()?;
+    let held = match Held::new() {
+        Ok(held) => held,
+        Err(why) => {
+            // The thread lets go of what `work` has.
+            state.store(2, Ordering::Release);
+            join.wait(1)?;
+            return Err(why);
+        }
+    };
     state.store(1, Ordering::Release);
     let end = time::now() + limit;
     while state.load(Ordering::Acquire) == 1 && time::now() < end {
@@ -612,7 +653,8 @@ fn is_over_without_memory(
 /// An `fsync` whose commit takes more than the last pages waits until there is
 /// memory, and then has the file on the disk.
 fn commit_waits() -> TestResult {
-    let (fs, file) = large_commit()?;
+    let Changed { fs, file, .. } = &large_commit()?;
+    let file = file.clone();
     let is_over = is_over_without_memory(Duration::from_millis(50), move || {
         let synced = file.fsync(false);
         synced.map_err(|_| "an fsync failed for want of memory")
@@ -625,7 +667,7 @@ fn commit_waits() -> TestResult {
 /// no program runs that could give any back. The filesystem goes on, and a
 /// freeze has all on the disk once there is memory.
 fn start_does_not_wait() -> TestResult {
-    let (fs, _file) = large_commit()?;
+    let Changed { fs, .. } = &large_commit()?;
     let shared = fs.clone();
     let is_over = is_over_without_memory(Duration::from_secs(2), move || {
         let came_to = shared.come_to_rest();
@@ -637,11 +679,12 @@ fn start_does_not_wait() -> TestResult {
     check(is_over, "a start waited for memory")?;
     let file = fs.root().create(b"later", new_node(NodeKind::Regular));
     file.map_err(|_| "the filesystem takes no changes")?;
+    let (came_to, thawed) = (fs.come_to_rest(), fs.thaw());
     check(
-        fs.come_to_rest() == [Ok(()); 2],
+        came_to == [Ok(()); 2],
         "the filesystem does not come to rest",
     )?;
-    fs.thaw().map_err(|_| "it was not frozen")
+    thawed.map_err(|_| "it was not frozen")
 }
 
 /// The first process ends the system when it has ended all others, and nobody
@@ -650,7 +693,7 @@ fn start_does_not_wait() -> TestResult {
 /// not written is there once there is memory.
 fn last_gives_up() -> TestResult {
     let all = [large_commit()?, large_commit()?];
-    let of = |at: usize| all[at].0.clone();
+    let of = |at: usize| all[at].fs.clone();
     let gone = Arc::new(Gone::default());
     let other = Lone::new(&gone, || ())?;
     other.process.publish();
@@ -664,7 +707,7 @@ fn last_gives_up() -> TestResult {
     });
     sched::wake(&other.task);
     other.end();
-    let changed = all.iter().try_for_each(|(fs, _)| {
+    let changed = all.iter().try_for_each(|Changed { fs, .. }| {
         fs.sync().map_err(|_| "a filesystem failed")?;
         large_change(&*fs.root(), b'b')
     });
@@ -689,7 +732,7 @@ fn last_gives_up() -> TestResult {
         took.load(Ordering::Relaxed) < 250,
         "it waited for each filesystem",
     )?;
-    for (fs, _) in &all {
+    for Changed { fs, .. } in &all {
         fs.sync().map_err(|_| "a filesystem failed")?;
     }
     Ok(())
