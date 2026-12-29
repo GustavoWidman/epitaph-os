@@ -45,7 +45,13 @@ impl<F: Files> Manager<F> {
         let mut load = Vec::new();
         let mut files = Vec::new();
         for unit in units {
-            load.push((unit.name, unit.add_ref, unit.processes, unit.streams));
+            load.push((
+                unit.name,
+                unit.add_ref,
+                unit.processes,
+                unit.controller,
+                unit.streams,
+            ));
             files.push(unit.file);
         }
         self.loader.stage(files);
@@ -53,10 +59,10 @@ impl<F: Files> Manager<F> {
         // auxiliary can itself depend on a later one or on the main unit.
         let mut existing = Vec::new();
         let mut pending = Vec::new();
-        for (name, add_ref, processes, streams) in load {
+        for (name, add_ref, processes, controller, streams) in load {
             let new = self.fresh.len();
             let id = self.add(&name);
-            pending.push((id, processes, streams));
+            pending.push((id, processes, controller, streams));
             if self.fresh.len() == new {
                 existing.push(id);
             }
@@ -68,9 +74,12 @@ impl<F: Files> Manager<F> {
         for id in existing {
             self.retry_load(id);
         }
-        for (id, processes, streams) in pending {
+        for (id, processes, controller, streams) in pending {
             match &mut self.units[id].state {
-                State::Scope(scope) => scope.pending = processes,
+                State::Scope(scope) => {
+                    scope.pending = processes;
+                    scope.controller = controller;
+                }
                 State::Service(service) => service.streams = streams,
                 _ => {}
             }

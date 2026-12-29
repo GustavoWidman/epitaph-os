@@ -38,6 +38,8 @@ pub(super) struct ScopeState {
     pub outcome: Outcome,
     pub deadline: Option<Usec>,
     pub pending: Vec<Process>,
+    /// The bus name of who stops the scope in a way of its own.
+    pub controller: Option<String>,
 }
 
 impl ScopeState {
@@ -94,6 +96,7 @@ impl<F: Files> Manager<F> {
             return Err(JobResult::Failed);
         }
         let processes = std::mem::take(&mut state.pending);
+        let controller = state.controller.clone();
         let subgroup = self
             .config(unit)
             .resources
@@ -105,7 +108,38 @@ impl<F: Files> Manager<F> {
             subgroup,
             client: None,
         });
+        if controller.is_some() {
+            let name = controller;
+            self.actions.push(Action::WatchBusName { unit, name });
+        }
         Ok(())
+    }
+
+    fn forget_controller(&mut self, unit: UnitId) {
+        let State::Scope(state) = &mut self.units[unit].state else {
+            return;
+        };
+        if state.controller.take().is_some() {
+            self.actions.push(Action::WatchBusName { unit, name: None });
+            self.unit_changed(unit);
+        }
+    }
+
+    /// A controller that is gone cannot stop the scope any more.
+    pub(super) fn scope_bus_name(&mut self, unit: UnitId, owner: Option<String>) {
+        if owner.is_none() {
+            self.forget_controller(unit);
+        }
+    }
+
+    /// The connection to the system bus is gone. The next bus can give the
+    /// name of a controller to somebody else.
+    pub fn lost_bus(&mut self) {
+        let scopes = self.units.iter();
+        let scopes = scopes.filter(|(_, entry)| matches!(entry.state, State::Scope(_)));
+        for unit in scopes.map(|(unit, _)| unit).collect::<Vec<_>>() {
+            self.forget_controller(unit);
+        }
     }
 
     pub(super) fn scope_adopted(&mut self, unit: UnitId, result: Result<(), Refusal>) {
@@ -155,6 +189,7 @@ impl<F: Files> Manager<F> {
             Phase::Failed
         };
         self.release_group(unit, Vec::new());
+        self.forget_controller(unit);
         self.scope_phase(unit, phase, None);
     }
 
@@ -192,17 +227,25 @@ impl<F: Files> Manager<F> {
         self.scope_signal(unit, false, Outcome::Success);
     }
 
+    /// Asks the controller to end the processes, if there is one, or signals
+    /// them.
     fn scope_signal(&mut self, unit: UnitId, hard: bool, result: Outcome) {
+        let has_bus = self.bus_running();
         let State::Scope(state) = &mut self.units[unit].state else {
             return;
         };
         if state.outcome == Outcome::Success {
             state.outcome = result;
         }
+        let asked = state.controller.clone().filter(|_| !hard && has_bus);
         let Body::Scope(config) = &self.config(unit).body else {
             return;
         };
         let kill = &config.kill;
+        if let Some(controller) = asked {
+            self.scope_phase(unit, Phase::StopSigterm, Some(config.stop_timeout));
+            return self.actions.push(Action::RequestStop { unit, controller });
+        }
         // Without a main process, mixed mode goes straight to the final
         // signal. Process mode has nobody to signal at either step.
         let hard = hard || kill.mode == KillMode::Mixed;

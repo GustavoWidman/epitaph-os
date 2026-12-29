@@ -1062,6 +1062,9 @@ const KILL: Table<Kill> = &[
 ];
 
 const SCOPE: Table<ScopeConfig, ScopeState> = &[
+    live("Controller", "s", |_, state| {
+        string(state.controller.as_deref().unwrap_or_default())
+    }),
     live("Result", "s", |_, state| string(state.outcome.as_str())),
     row("TimeoutStopUSec", "t", |it, _| U64(it.stop_timeout)),
     row("RuntimeMaxUSec", "t", |it, _| U64(it.runtime_max)),

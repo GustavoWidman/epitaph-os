@@ -302,6 +302,16 @@ impl Init {
         }
     }
 
+    pub(super) fn tell_controller(&mut self, request: &Action) {
+        let Some(system) = &self.bus.system else {
+            return;
+        };
+        let token = system.token;
+        for signal in self.manager.bus_signals(request) {
+            self.send_bus(token, signal);
+        }
+    }
+
     pub(super) fn bus_name_pid(&mut self, unit: UnitId, owner: &str) {
         if let Some(system) = &mut self.bus.system {
             let token = system.token;
@@ -341,6 +351,7 @@ impl Init {
                     self.manager.disconnect(client);
                     self.file_calls.forget(client);
                 }
+                self.manager.lost_bus();
             }
         } else if !self.bus.peers.remove(&token) {
             return;

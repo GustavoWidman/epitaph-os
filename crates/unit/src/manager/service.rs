@@ -431,10 +431,12 @@ impl<F: Files> Manager<F> {
     /// The connection may come up long after the service started.
     pub fn bus_names(&self) -> impl Iterator<Item = (UnitId, &str)> {
         self.units.iter().filter_map(|(unit, entry)| {
-            let State::Service(state) = &entry.state else {
-                return None;
+            let name = match &entry.state {
+                State::Service(state) => &state.bus_name,
+                State::Scope(state) if !state.active().is_down() => &state.controller,
+                _ => return None,
             };
-            Some((unit, state.bus_name.as_deref()?))
+            Some((unit, name.as_deref()?))
         })
     }
 
