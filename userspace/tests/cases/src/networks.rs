@@ -514,21 +514,39 @@ impl Machine {
         expect(code, 0, "an address");
     }
 
-    /// Waits until interface `name` is in the groups of its own IPv6 address
-    /// and of `count` others, where machines ask for who has an address. Linux
-    /// joins them a little after the calls that add the addresses.
+    /// Waits until interface `name` is in the group of each of its IPv6
+    /// addresses, its own and `count` others, where machines ask for who has an
+    /// address. Linux joins them a little after the calls that add the
+    /// addresses.
     pub fn in_groups_of(&self, name: &str, count: usize) {
-        let path = "/proc/self/net/igmp6";
-        let joined = || {
+        // What the lines about the interface have in column `wanted`.
+        let column = |path: &str, wanted: usize, of_name: usize| -> BTreeSet<String> {
             let text = must(fs::read_to_string(path), path);
-            let of_name = text.lines().filter_map(|line| {
-                let mut fields = line.split_whitespace().skip(1);
-                let group = (fields.next()? == name).then(|| fields.next())??;
-                group.strip_prefix("ff0200000000000000000001ff")
+            let lines = text.lines().filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                (fields[of_name] == name).then(|| fields[wanted].to_string())
             });
-            of_name.collect::<BTreeSet<_>>().len() > count
+            lines.collect()
         };
-        eventually("the groups of addresses", || self.on(joined));
+        // How many addresses there are, and how many of them have no group.
+        let look = || {
+            let addresses = column("/proc/self/net/if_inet6", 0, 5);
+            let groups = column("/proc/self/net/igmp6", 2, 1);
+            let without = addresses.iter().filter(|address| {
+                let group = format!("ff0200000000000000000001ff{}", &address[26..]);
+                !groups.contains(&group)
+            });
+            (addresses.len(), without.count())
+        };
+        let joined = || {
+            let (addresses, without) = self.on(look);
+            addresses > count && without == 0
+        };
+        let state = || {
+            let (addresses, without) = self.on(look);
+            format!(": {without} of {addresses} addresses have none")
+        };
+        eventually_or("the groups of addresses", joined, state);
     }
 
     /// Asks for a route of `kind` to `to`, `default` or `default6`, in the
