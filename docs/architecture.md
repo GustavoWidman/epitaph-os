@@ -1001,7 +1001,7 @@ A request is split by target and goes to the disks below on the CPU that submits
 
 Swap and writeback may go through `crypt`, so each target has 64 pages of its own from the start and at most 32 MiB, or 1/64 of the memory, on the way. A submitter waits for pages only while it holds none, and pages come back when the disk below is done with them, so some always do. The threads never wait for memory.
 
-The key comes in the table's line or from a `user` or `logon` key in the caller's keyrings, which the line then only names. Only an ioctl returns it, never sysfs, and the kernel zeroes its copies, the expanded keys and the buffers of the ioctls once they are of no use. `key wipe` takes it from a suspended disk, whose resume fails with `EAGAIN` until `key set` brings one.
+The key comes in the table's line or from a `user` or `logon` key in the caller's keyrings, which the line then only names. Only an ioctl returns it, never sysfs, and the kernel zeroes its copies, the expanded keys and the buffers of the ioctls once they are of no use. `key wipe` takes it from a suspended disk, whose resume fails with `EAGAIN` until `key set` brings one. Before another kernel starts, all disks lose their keys while requests may still be under way. Each piece of 64 KiB gets the key anew, so a request that finds none ends with an error, and none of a write goes to the disk below unless all of it is encrypted.
 
 ## VFAT
 

@@ -391,6 +391,11 @@ impl Table {
         self.crypts().all(|crypt| crypt.has_key())
     }
 
+    /// See [`super::forget`].
+    pub(super) fn forget(&self) -> Result<(), &'static str> {
+        self.crypts().try_for_each(|crypt| crypt.forget())
+    }
+
     /// Hands `words` to the target of `sector`.
     pub(super) fn message(&self, sector: u64, words: &str, suspended: bool) -> Result<(), Errno> {
         match self.layout.find(sector) {

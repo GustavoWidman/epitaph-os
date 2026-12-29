@@ -162,12 +162,21 @@ impl Parent {
         self.left.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Has the request end with an error, whatever comes of the rest of it.
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
     fn end(&self, ok: bool) {
         if !ok {
-            self.failed.store(true, Ordering::Relaxed);
+            self.fail();
         }
         if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.done.complete(!self.failed.load(Ordering::Relaxed));
+            self.done.complete(!self.has_failed());
         }
     }
 }
@@ -297,6 +306,20 @@ impl Mapped {
         if !waiting.is_empty() {
             self.submit(waiting);
         }
+    }
+
+    /// See [`forget`].
+    fn forget(&self) -> Result<(), &'static str> {
+        let tables = [self.table(), self.next()];
+        tables
+            .iter()
+            .flatten()
+            .try_for_each(|table| table.forget())?;
+        // The devices below may have no room for those that wait for a resume,
+        // as they take no more.
+        let waiting = core::mem::take(&mut self.flow.lock().waiting);
+        fail(waiting);
+        Ok(())
     }
 
     /// Puts the next table in place, if there is one, and lets requests
@@ -499,7 +522,19 @@ impl Mapped {
     }
 }
 
-/// Ends requests that no table is there for.
+/// Wipes the keys of all disks, at the end of the kernel. A request that needs
+/// one from here on ends with an error, so nothing is written that is not
+/// encrypted with it, and so does one that waits at a suspended disk. Fails if
+/// a key stays in use.
+pub fn forget() -> Result<(), &'static str> {
+    let disks: Vec<Arc<Mapped>> = {
+        let disks = DISKS.lock();
+        disks.values().map(|slot| slot.disk.clone()).collect()
+    };
+    disks.iter().try_for_each(|disk| disk.forget())
+}
+
+/// Ends requests that nothing is there for, such as a table.
 fn fail(requests: Vec<Request>) {
     for request in requests {
         request.done.complete(false);
@@ -566,6 +601,10 @@ impl Mapped {
 
     pub fn test_resume(self: &Arc<Self>) -> Result<(), Errno> {
         self.resume(&mut self.setup.lock(), &[]).map(|_| ())
+    }
+
+    pub fn test_forget(&self) -> Result<(), &'static str> {
+        self.forget()
     }
 
     pub fn test_message(&self, words: &str) -> Result<(), Errno> {

@@ -6,7 +6,7 @@
 //! [`Pool`]. Threads help with what is large ([`workers`]).
 
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
-use core::pin::Pin;
+use core::{pin::Pin, time::Duration};
 
 use ::mapper::{Key, Options, Reply, SECTOR};
 use abi::Errno;
@@ -23,6 +23,7 @@ use super::{
 use crate::{
     arch,
     block::{cache, Backend, Batch, Op, Segment},
+    device::poll,
     sync::{IrqSpinLock, Mutex},
 };
 
@@ -34,6 +35,8 @@ const AT_ONCE: usize = 16 << 10;
 /// The smallest write that threads help with. Below that, waking them takes
 /// longer than they save.
 const SHARED_WRITE: usize = 256 << 10;
+/// How long threads have for the piece that each is at when the key goes.
+const LAST_PIECES: Duration = Duration::from_secs(1);
 
 pub(super) struct Crypt {
     pub(super) part: Part,
@@ -120,6 +123,25 @@ impl Crypt {
         self.keys.lock().is_some()
     }
 
+    /// The key for one piece of work. Whoever finds none ends the request
+    /// with an error.
+    fn keys(&self) -> Option<Arc<Xts>> {
+        self.keys.lock().clone()
+    }
+
+    /// Wipes the key while requests are under way, which end with an error if
+    /// they need it from here on. Fails if a thread does not get done with it.
+    pub(super) fn forget(&self) -> Result<(), &'static str> {
+        *self.shown.lock() = Shown::Bytes(Secret::default());
+        let Some(mut keys) = self.keys.lock().take() else {
+            return Ok(());
+        };
+        match poll(LAST_PIECES, || Arc::get_mut(&mut keys).is_some()) {
+            true => Ok(()),
+            false => Err("a thread is at work with the key of a disk"),
+        }
+    }
+
     /// `key wipe` and `key set <key>`, for a suspended disk. A new key is as
     /// long as the old one.
     pub(super) fn message(&self, words: &str) -> Result<(), Errno> {
@@ -191,13 +213,11 @@ impl Crypt {
         memory: Memory<'_>,
         parent: &Arc<Parent>,
     ) -> Option<Batch<'_>> {
-        let keys = self.keys.lock().clone();
-        let Some(keys) = keys.filter(|_| self.is_whole(memory)) else {
+        if !self.has_key() || !self.is_whole(memory) {
             parent.end(false);
             return None;
-        };
+        }
         let reading = Reading {
-            keys,
             crypt: self.clone(),
             at,
             segments: memory.pieces().collect(),
@@ -221,16 +241,14 @@ impl Crypt {
         fua: bool,
         parent: &Arc<Parent>,
     ) -> (u64, Option<Batch<'_>>) {
-        let keys = self.keys.lock().clone();
-        let Some(keys) = keys.filter(|_| self.is_whole(memory)) else {
+        if !self.has_key() || !self.is_whole(memory) {
             parent.end(false);
             return (memory.len as u64 / SECTOR, None);
-        };
+        }
         let pages = self.pool.take(1, memory.len.div_ceil(PAGE_SIZE));
         let len = memory.len.min(pages.len() * PAGE_SIZE);
         let source = Memory { len, ..memory };
         let writing = Arc::new(Writing {
-            keys,
             pages,
             crypt: self.clone(),
             at,
@@ -253,8 +271,13 @@ impl Crypt {
         (len as u64 / SECTOR, batch)
     }
 
-    /// The requests that write out what `writing` encrypted.
+    /// The requests that write out what `writing` encrypted, if that is all of
+    /// it.
     fn encrypted(&self, writing: Arc<Writing>) -> Option<Batch<'_>> {
+        if writing.parent.has_failed() {
+            writing.parent.end(false);
+            return None;
+        }
         let this = writing.clone();
         let pages = writing
             .pages
@@ -282,7 +305,6 @@ impl Crypt {
 
 /// A read on its way.
 struct Reading {
-    keys: Arc<Xts>,
     crypt: Arc<Crypt>,
     at: u64,
     segments: Vec<Segment>,
@@ -295,20 +317,22 @@ struct Reading {
 impl Reading {
     /// The data is there, still encrypted, if `ok`.
     fn arrived(self, ok: bool) {
-        if !ok {
+        let Some(keys) = self.crypt.keys().filter(|_| ok) else {
             return self.parent.end(false);
-        }
-        let quick = self.keys.engine() == Engine::Hardware
+        };
+        let quick = keys.engine() == Engine::Hardware
             && (self.len <= AT_ONCE || self.crypt.options.no_read_workqueue);
         if quick {
-            self.decrypt(0, self.len);
+            self.decrypt(&keys, 0, self.len);
+            drop(keys);
             return self.parent.end(true);
         }
+        drop(keys);
         let helpers = self.pieces.count().min(workers::cpus());
         workers::ask(&Arc::new(self), helpers);
     }
 
-    fn decrypt(&self, from: usize, len: usize) {
+    fn decrypt(&self, keys: &Xts, from: usize, len: usize) {
         let mut at = self.at + from as u64 / SECTOR;
         let memory = Memory {
             segments: &self.segments,
@@ -321,7 +345,7 @@ impl Reading {
             // SAFETY: the memory is the request's to write to until its
             // parent ends, the disk below is done with it, and no other
             // piece has these bytes.
-            unsafe { self.keys.decrypt(run, bytes, bytes) };
+            unsafe { keys.decrypt(run, bytes, bytes) };
             at += u64::from(segment.len) / SECTOR;
         }
     }
@@ -331,7 +355,10 @@ impl Shared for Reading {
     fn help(self: Arc<Self>) {
         let last = self.pieces.work(|piece| {
             let from = piece * PIECE;
-            self.decrypt(from, PIECE.min(self.len - from));
+            match self.crypt.keys() {
+                Some(keys) => self.decrypt(&keys, from, PIECE.min(self.len - from)),
+                None => self.parent.fail(),
+            }
         });
         if last {
             self.parent.end(true);
@@ -346,7 +373,6 @@ impl Shared for Reading {
 
 /// A write on its way, of as much as its pages hold.
 struct Writing {
-    keys: Arc<Xts>,
     pages: Pages,
     crypt: Arc<Crypt>,
     at: u64,
@@ -359,7 +385,7 @@ struct Writing {
 }
 
 impl Writing {
-    fn encrypt(&self, mut from: usize, len: usize) {
+    fn encrypt(&self, keys: &Xts, mut from: usize, len: usize) {
         let memory = Memory {
             segments: &self.source,
             from,
@@ -377,7 +403,7 @@ impl Writing {
                 unsafe {
                     let source = segment.memory().add(done);
                     let target = self.pages[page].as_ptr().add(within);
-                    self.keys.encrypt(run, source, target);
+                    keys.encrypt(run, source, target);
                 }
                 done += len;
                 from += len;
@@ -390,7 +416,10 @@ impl Writing {
     fn work(&self) -> bool {
         self.pieces.work(|piece| {
             let from = piece * PIECE;
-            self.encrypt(from, PIECE.min(self.len - from));
+            match self.crypt.keys() {
+                Some(keys) => self.encrypt(&keys, from, PIECE.min(self.len - from)),
+                None => self.parent.fail(),
+            }
         })
     }
 }
