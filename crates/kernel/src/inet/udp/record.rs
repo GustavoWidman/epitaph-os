@@ -296,7 +296,11 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
     // own.
     handover::sort_by_key(&mut own, |(port, place, ..)| (*port, *place));
     for (port, _, holder, socket) in own {
-        let added = socket.net.inet.udp.add_as_before(port, holder);
+        let ports = &socket.net.inet.udp;
+        let added = match holder.remote {
+            Some(peer) => ports.add_connected_as_before(port, peer, holder),
+            None => ports.add_as_before(port, holder),
+        };
         added.map_err(|_| Why::NoMemory)?;
     }
     Ok(())

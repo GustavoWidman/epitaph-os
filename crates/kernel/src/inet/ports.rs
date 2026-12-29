@@ -197,6 +197,7 @@ pub struct Place {
     pub number: u32,
     pub port: u16,
     pub hold: Hold,
+    /// Whether it has a peer.
     pub is_connected: bool,
 }
 
@@ -459,7 +460,7 @@ impl<S> Ports<S> {
                         number,
                         port,
                         hold: holder.hold,
-                        is_connected: false,
+                        is_connected: holder.remote.is_some(),
                     };
                     all.push((Weak::as_ptr(&holder.socket).addr(), place));
                 }
@@ -491,17 +492,24 @@ impl<S> Ports<S> {
     /// Has the socket of `holder` have `port` behind those that came before, as
     /// it did under the last kernel. Nobody asks whether it may.
     pub fn add_as_before(&self, port: u16, holder: Holder<S>) -> Result<(), Errno> {
-        if let Some(peer) = holder.remote {
-            let hold = holder.hold;
-            self.connected().add(port, peer, holder)?;
-            self.count(port, hold);
-            return Ok(());
-        }
         self.change(port, |holders| {
             asked::grow(holders.list(), 1)?;
             holders.add(holder);
             Ok(())
         })
+    }
+
+    /// The same for one that [`Ports::reconnect`] gave the peer `peer`.
+    pub fn add_connected_as_before(
+        &self,
+        port: u16,
+        peer: SocketAddr,
+        holder: Holder<S>,
+    ) -> Result<(), Errno> {
+        let hold = holder.hold;
+        self.connected().add(port, peer, holder)?;
+        self.count(port, hold);
+        Ok(())
     }
 
     /// Counts a connection that a listener accepted, which shares its port.
