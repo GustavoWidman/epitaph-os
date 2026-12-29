@@ -52,6 +52,11 @@ impl FileObject {
     pub fn new(file: Arc<OpenFile>, shared: bool) -> Result<FileObject, Errno> {
         let inode = file.holder().ok_or(Errno::ENODEV)?;
         inode.will_map(shared)?;
+        FileObject::of(file, inode)
+    }
+
+    /// The pages of `inode`, which is to be mapped through `file`.
+    fn of(file: Arc<OpenFile>, inode: Arc<dyn Inode>) -> Result<FileObject, Errno> {
         if let Err(Errno::ENODEV) = inode.with_page(0, false, &mut |_| {}) {
             return Err(Errno::ENODEV);
         }
@@ -93,7 +98,9 @@ impl FileObject {
     /// The pages of `file` as programs mapped them under the last kernel, which
     /// `takes_stores` of theirs if they share them.
     pub fn go_on(file: Arc<OpenFile>, takes_stores: bool) -> Result<FileObject, Errno> {
-        let mut object = FileObject::new(file, takes_stores)?;
+        let inode = file.holder().ok_or(Errno::ENODEV)?;
+        inode.will_map_again(takes_stores)?;
+        let mut object = FileObject::of(file, inode)?;
         object.writable = takes_stores;
         if takes_stores {
             object.inode.map_writable_again()?;
