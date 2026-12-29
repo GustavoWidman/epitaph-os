@@ -103,4 +103,19 @@ fn no_payload_stays_in_memory() {
     after("a use of it");
     desk.revoke(key).unwrap();
     after("its end");
+
+    let key = desk
+        .add(b"user", Some(b"last"), payload(2), SESSION)
+        .unwrap();
+    drop(desk);
+    keys.forget();
+    after("the end of all");
+    let mut desk = keys.enter(&cred, &mut held, 1000, serial);
+    assert_eq!(desk.read(key).unwrap().1[..], [0; 16]);
+    assert_eq!(desk.update(key, payload(1)), Err(Errno::EDQUOT));
+    assert_eq!(
+        desk.add(b"user", name, payload(1), SESSION),
+        Err(Errno::EDQUOT)
+    );
+    after("what comes after it");
 }

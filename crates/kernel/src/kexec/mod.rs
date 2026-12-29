@@ -16,8 +16,11 @@ mod load;
 pub(crate) mod memory;
 pub(crate) mod programs;
 
-use alloc::{boxed::Box, format, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 
 use ::cred::Capability;
 use abi::Errno;
@@ -43,14 +46,14 @@ use crate::{
     procfs::settings,
     sched,
     sync::IrqSpinLock,
-    syscall::bpf,
+    syscall::{self, bpf},
     time::{self, wall, Instant},
     uaccess,
 };
 use load::Next;
 pub use load::Roots;
 use memory::list_of;
-use programs::{refused, Holding};
+use programs::{refused, Holding, Programs};
 
 const UNLOAD: u64 = 1 << 0;
 const ON_CRASH: u64 = 1 << 1;
@@ -66,6 +69,10 @@ const IGNORED: u64 = DEBUG | NO_CMA | FORCE_DTB;
 
 /// The longest command line, with the zero at its end.
 const MOST_COMMAND_LINE: u64 = 4096;
+
+/// How long the wipe of all keys may take. It is less than a tenth of a second
+/// for a million of them.
+const WIPE_LIMIT: Duration = Duration::from_secs(5);
 
 /// `kernel.kexec_load_disabled`: if not zero, nobody loads a kernel or
 /// unloads the one there is.
@@ -206,7 +213,7 @@ pub fn start() -> Errno {
         }
         _ => Ok(programs),
     });
-    let _programs = match left {
+    let mut programs = match left {
         #[cfg(feature = "handover")]
         Ok(Some(mut programs)) if cmdline::value("epitaph.handover") == Some("damaged") => {
             programs.damage();
@@ -235,8 +242,12 @@ pub fn start() -> Errno {
         );
     }
     kprintln!("Epitaph starts the next kernel");
+    let has_wiped = wipe_keys(&mut programs);
     if let Err(why) = device::shut_down(Shutdown::NextKernel) {
         reset_instead(why);
+    }
+    if !device::poll(WIPE_LIMIT, || has_wiped.load(Ordering::Acquire)) {
+        reset_instead("the keys are not wiped in time");
     }
     console::port::finish();
     mask_lines();
@@ -251,6 +262,27 @@ pub fn start() -> Errno {
     }
     // SAFETY: nothing else runs, and nothing outside the CPU writes to memory.
     unsafe { next.enter() }
+}
+
+/// Wipes the payloads of all keys, those that the record was written from too,
+/// as nobody clears the memory that this kernel leaves. The next one wipes the
+/// pages of the record. The result tells when it is done: a thread does it
+/// while the devices stop, which takes longer unless there are many thousands
+/// of keys.
+fn wipe_keys(programs: &mut Option<Programs>) -> Arc<AtomicBool> {
+    let has_wiped = Arc::new(AtomicBool::new(false));
+    let recorded = programs.as_mut().map(Programs::take_keys);
+    let tells = has_wiped.clone();
+    let thread = sched::spawn("wipe-keys", move || {
+        drop(recorded);
+        syscall::keys::ALL.forget();
+        tells.store(true, Ordering::Release);
+    });
+    if thread.is_err() {
+        syscall::keys::ALL.forget();
+        has_wiped.store(true, Ordering::Relaxed);
+    }
+    has_wiped
 }
 
 /// For tests of a start that fails once all is written down, of which

@@ -29,6 +29,7 @@ mod protocol;
 mod replay;
 mod report;
 mod seconds;
+mod secrets;
 mod shard;
 mod soak;
 mod stacks;

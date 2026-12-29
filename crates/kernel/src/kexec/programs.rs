@@ -20,7 +20,7 @@ use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
     parts::{
-        Interface, Interfaces, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
+        Interface, Interfaces, Key, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
         INSTRUCTION_BYTES,
     },
     section::{Sink, Sum},
@@ -483,6 +483,12 @@ impl Programs {
         spaces
             .iter()
             .try_for_each(|mm| user::leave::check(mm, is_marked))
+    }
+
+    /// The keys that the record was written from. Their payloads are wiped when
+    /// they go.
+    pub fn take_keys(&mut self) -> Vec<Key> {
+        core::mem::take(&mut self.holding.record.keys)
     }
 
     /// Changes one bit of the bitmap, which the next kernel has to notice.

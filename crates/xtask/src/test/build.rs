@@ -938,6 +938,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "container_stays",
     "tailnet_stays",
     "units_stay",
+    "secrets",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

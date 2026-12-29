@@ -429,7 +429,8 @@ impl Desk<'_> {
     fn fill(&self, key: &Key, payload: Secret) -> Result<()> {
         let mut body = key.body.lock();
         let more = payload.len().saturating_sub(body.payload.len());
-        if more > 0 && !self.keys.limits.allow(&body.user, 0, more) {
+        let has_room = more == 0 || self.keys.limits.allow(&body.user, 0, more);
+        if self.state.is_over || !has_room {
             return Err(Errno::EDQUOT);
         }
         body.user.give_back(0, body.payload.len());
