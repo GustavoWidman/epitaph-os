@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 const TELLS: &str = "kexec: secret ";
 /// The bytes that are looked for at once: as many as a register has.
 const PART: usize = 8;
+const PAGE: usize = 4096;
 
 /// How a secret lies in memory that is not written out.
 const BYTES: &str = "its bytes";
@@ -88,12 +89,29 @@ impl<'a> Search<'a> {
 
     /// Goes through `memory`, which is at the address `base`.
     pub(super) fn go_through(&mut self, base: u64, memory: &[u8]) {
-        for (at, part) in memory.array_windows::<PART>().enumerate() {
-            let part = u64::from_le_bytes(*part);
-            if !self.starts[usize::from(part as u16)] {
+        const ZEROS: [u8; PAGE + PART - 1] = [0; PAGE + PART - 1];
+        for start in (0..memory.len()).step_by(PAGE) {
+            // With the rest of the parts that start in it.
+            let piece = &memory[start..memory.len().min(start + ZEROS.len())];
+            // Most of it was never used, and to compare takes much less time.
+            if *piece != ZEROS[..piece.len()] || self.parts.contains_key(&0) {
+                self.go_through_page(base + start as u64, piece);
+            }
+        }
+    }
+
+    /// Calls nothing for nearly all bytes, as xtask is compiled without
+    /// optimization.
+    fn go_through_page(&mut self, base: u64, page: &[u8]) {
+        let mut next = 0;
+        while next + PART <= page.len() {
+            let at = next;
+            next += 1;
+            if !self.starts[page[at] as usize | (page[at + 1] as usize) << 8] {
                 continue;
             }
-            let Some(&(secret, from)) = self.parts.get(&part) else {
+            let part = page[at..].first_chunk().copied().map(u64::from_le_bytes);
+            let Some(&(secret, from)) = part.and_then(|part| self.parts.get(&part)) else {
                 continue;
             };
             let at = base + at as u64;
@@ -186,6 +204,20 @@ mod tests {
                 "key is at 0x102d, its bytes from 0 on: 16 of 16",
             ]
         );
+    }
+
+    #[test]
+    fn finds_what_lies_across_pages() {
+        let secrets = told(CONSOLE);
+        for at in PAGE - 17..=PAGE + 1 {
+            let mut memory = vec![0; 3 * PAGE + 5];
+            memory[at..at + 16].copy_from_slice(&secrets[0].bytes);
+            memory[3 * PAGE - 11..3 * PAGE + 5].copy_from_slice(&secrets[2].bytes);
+            let mut search = Search::new(&secrets);
+            search.go_through(0, &memory);
+            let whole = |at| format!("key is at {at:#x}, its bytes from 0 on: 16 of 16");
+            assert_eq!(search.left(1), [whole(at), whole(3 * PAGE - 11)]);
+        }
     }
 
     #[test]
