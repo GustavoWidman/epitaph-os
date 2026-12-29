@@ -70,6 +70,10 @@ pub(crate) struct Options {
     /// those that the other filters do. May be repeated.
     #[arg(long, value_name = "FILTER", conflicts_with = "cpus")]
     on_one_cpu: Vec<String>,
+    /// Leave out the tests that take times to compare, but for those that a
+    /// filter names.
+    #[arg(long)]
+    no_benches: bool,
     /// Run part I of N of the selected tests, numbered from 1.
     #[arg(long, value_name = "I/N")]
     shard: Option<shard::Shard>,
@@ -302,7 +306,9 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
     for boot in &mut boots {
         let filters = options.filters_on(boot);
         narrow(boot, filters);
-        spare(boot, |name| matches_any(name, &options.skip));
+        spare(boot, |name| {
+            matches_any(name, &options.skip) || options.no_benches && is_idle_bench(name, filters)
+        });
     }
     if boots.is_empty() {
         let mut filters = options.filters.clone();
@@ -766,6 +772,19 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
     unmatched
 }
 
+/// Whether `name` is a test that takes times, and no filter ends in its name.
+fn is_idle_bench(name: &str, filters: &[String]) -> bool {
+    let last = |name: &str| name.rsplit("::").next().map(str::to_string);
+    let is_bench =
+        |test: &String| test == "bench" || test.starts_with("bench_") || test.ends_with("_bench");
+    last(name).is_some_and(|test| {
+        is_bench(&test)
+            && !filters
+                .iter()
+                .any(|filter| last(filter).as_ref() == Some(&test))
+    })
+}
+
 /// Has the guest of `boot` leave out the tests that `is_skipped` says, but for
 /// those that others need: one of a pair, and the lease of a network card. The
 /// checks of the host look at what all tests leave.
@@ -1048,6 +1067,20 @@ mod tests {
         let mut boot = disk_boot(catalog::Image::Swap, &["swap::touch", "swap::fsck"]);
         spare(&mut boot, |name| matches(name, "swap"));
         assert_eq!(boot.expected, ["swap::fsck"]);
+    }
+
+    #[test]
+    fn a_bench_is_idle_unless_a_filter_names_it() {
+        let filters = ["user".into(), "store::bench".into()];
+        for (name, is_idle) in [
+            ("user::wake_bench", true),
+            ("disk::bench_walks", true),
+            ("nix::bench", false),
+            ("store::bench", false),
+            ("user::benches", false),
+        ] {
+            assert_eq!(is_idle_bench(name, &filters), is_idle, "{name}");
+        }
     }
 
     #[test]
