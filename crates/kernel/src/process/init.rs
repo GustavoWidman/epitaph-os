@@ -148,12 +148,18 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     if let Err(why) = known::go_on(&record, &files) {
         crate::fail(format_args!("cannot go on with a network namespace: {why}"));
     }
+    // For a test that what the last kernel counted is enough.
+    #[cfg(feature = "handover")]
+    let held = (crate::cmdline::value("epitaph.handover") == Some("tight"))
+        .then(|| mm::taken::Held::all_but(pages_to_make(&record) as usize));
     let start = time::now();
     #[cfg(feature = "handover")]
     let (entered, taken) = mm::taken::by(|| make(&record, &mut paying, &mut files, vfs));
     #[cfg(not(feature = "handover"))]
     let entered = make(&record, &mut paying, &mut files, vfs);
     drop(paying);
+    #[cfg(feature = "handover")]
+    drop(held);
     let took = time::now().saturating_duration_since(start);
     let left = mm::stats().free_bytes;
     let counted = pages_to_make(&record) * PAGE_SIZE as u64;

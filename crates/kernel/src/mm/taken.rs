@@ -2,11 +2,16 @@
 //! take some of the machine's meanwhile. Those that go again on their own when
 //! memory is short do not count.
 
+use alloc::vec::Vec;
 use core::{
     ptr,
     sync::atomic::{AtomicIsize, AtomicUsize, Ordering},
 };
 
+use super::{
+    frame::{self, Purpose},
+    PhysAddr, PAGE_SIZE,
+};
 use crate::{irq, sched};
 
 /// The address of the task whose frames count, or 0.
@@ -65,4 +70,33 @@ pub fn by<T>(make: impl FnOnce() -> T) -> (T, Taken) {
         of_disks: OF_DISKS.load(Ordering::Relaxed),
     };
     (made, taken)
+}
+
+/// Free frames that nobody gets for as long as this is there.
+pub struct Held(Vec<(PhysAddr, usize)>);
+
+impl Held {
+    /// Holds all but `count` of the frames that may go to a file or the stack of
+    /// a thread.
+    pub fn all_but(count: usize) -> Held {
+        let left = count + frame::kept_from_files();
+        let mut held = Vec::new();
+        for order in (0..=frame::MAX_ORDER).rev() {
+            while super::stats().free_bytes as usize / PAGE_SIZE >= left + (1 << order) {
+                let Some(frames) = frame::alloc_block_once(order, Purpose::Kernel) else {
+                    break;
+                };
+                held.push((frames, order));
+            }
+        }
+        Held(held)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for (frames, order) in self.0.drain(..) {
+            frame::free_frames(frames, order);
+        }
+    }
 }
