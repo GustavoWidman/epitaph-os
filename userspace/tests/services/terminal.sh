@@ -53,3 +53,24 @@ case $terminal in
 esac
 same "the daemon" "$(systemctl show -P SubState seated.service)" running
 systemctl stop seated.service
+
+# A virtual console that a display server left dark shows text again, when the
+# service that has it starts and when it has ended.
+cat > /run/systemd/system/seated.service <<UNIT
+[Service]
+StandardInput=tty
+StandardOutput=journal
+TTYPath=/dev/tty9
+TTYReset=yes
+ExecStart=/bin/sleep 1000
+UNIT
+systemctl daemon-reload
+same "the console is left dark" "$(probe graphics console)" "ok 1 4"
+systemctl start seated.service || fail "the service did not start on the console"
+is_text() {
+    [ "$(probe console)" = "0 3" ]
+}
+until_ is_text
+same "the console is left dark again" "$(probe graphics console)" "ok 1 4"
+systemctl stop seated.service
+same "the console after the service" "$(probe console)" "0 3"

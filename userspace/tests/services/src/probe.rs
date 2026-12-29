@@ -17,12 +17,15 @@
 //! - `bind:tcp:<address>` and `bind:udp:<address>` bind a socket.
 //! - `leave` makes an object of every kind of IPC and leaves it there.
 //! - `queue` makes a queue of Epitaph's own.
+//! - `graphics` leaves a virtual console as a display server that was killed:
+//!   it shows no text, and its keys type nothing.
 //!
 //! These print a value: `scheduler` the policy and priority, `reset` whether
 //! children fall back to the normal one, `cpus` those it may run on as bits,
 //! `slack` the timer slack in nanoseconds, `securebits` the bits, `ipc` how
-//! many shared memories, semaphore sets and message queues there are, and
-//! `now` the microseconds since the machine started.
+//! many shared memories, semaphore sets and message queues there are, `now`
+//! the microseconds since the machine started, and `console` what that virtual
+//! console shows, 0 for text, and how its keys are read, 3 for UTF-8.
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
 use std::fs::OpenOptions;
@@ -88,6 +91,7 @@ const PAGE: usize = 4096;
 const PR_GET_SECUREBITS: c_int = 27;
 const PR_GET_TIMERSLACK: c_int = 30;
 const RESET_ON_FORK: i64 = 0x4000_0000;
+const O_NOCTTY: c_int = 0o400;
 
 fn check(result: i64) -> io::Result<i64> {
     match result {
@@ -102,6 +106,15 @@ fn memory(protection: c_int) -> io::Result<*mut c_void> {
     // SAFETY: the kernel chooses a place that nothing uses.
     let at = unsafe { mmap(null_mut(), PAGE, protection, PRIVATE_ANONYMOUS, -1, 0) };
     check(at as i64).map(|_| at)
+}
+
+/// A virtual console that no login uses.
+fn console() -> io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_NOCTTY)
+        .open("/dev/tty9")
 }
 
 /// A child that starts with `flags` and ends at once.
@@ -148,6 +161,15 @@ fn values(what: &str) -> Option<String> {
                     table.unwrap_or_default().lines().skip(1).count()
                 };
                 format!("{} {} {}", count("shm"), count("sem"), count("msg"))
+            }
+            "console" => {
+                const KDGETMODE: c_ulong = 0x4b3b;
+                const KDGKBMODE: c_ulong = 0x4b44;
+                let console = console().expect("open the console");
+                let (mut shows, mut keys): (c_int, c_int) = (-1, -1);
+                ioctl(console.as_raw_fd(), KDGETMODE, &raw mut shows);
+                ioctl(console.as_raw_fd(), KDGKBMODE, &raw mut keys);
+                format!("{shows} {keys}")
             }
             _ => return None,
         }
@@ -272,7 +294,6 @@ fn attempt(what: &str) -> io::Result<i64> {
             "pty" => {
                 const TIOCGPTN: c_ulong = 0x8004_5430;
                 const TIOCSPTLCK: c_ulong = 0x4004_5431;
-                const O_NOCTTY: c_int = 0o400;
                 let master = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -302,6 +323,15 @@ fn attempt(what: &str) -> io::Result<i64> {
                 let queue = epitaph::Queue::new(1 << 20);
                 queue.map_err(|error| io::Error::from_raw_os_error(error.0))?;
                 0
+            }
+            "graphics" => {
+                const KDSETMODE: c_ulong = 0x4b3a;
+                const KD_GRAPHICS: c_ulong = 1;
+                const KDSKBMODE: c_ulong = 0x4b45;
+                const K_OFF: c_ulong = 4;
+                let console = console()?;
+                check(ioctl(console.as_raw_fd(), KDSETMODE, KD_GRAPHICS).into())?;
+                ioctl(console.as_raw_fd(), KDSKBMODE, K_OFF).into()
             }
             _ => return Err(io::Error::other("no such probe")),
         })
