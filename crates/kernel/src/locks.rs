@@ -492,8 +492,10 @@ pub fn fcntl(
     };
 
     if matches!(command, FcntlCmd::F_GETLK | FcntlCmd::F_OFD_GETLK) {
-        let kind = kind.ok_or(Errno::EINVAL)?;
-        let wanted = Lock { owner, kind, span };
+        // A description may ask with `F_UNLCK` for what it has itself.
+        if kind.is_none() && (!of_description || keeper.is_some()) {
+            return Err(Errno::EINVAL);
+        }
         let conflict = match keeper {
             Some(keeper) => keeper.lock_conflict(&request)?.map(|held| Lock {
                 owner: Owner {
@@ -504,8 +506,13 @@ pub fn fcntl(
                 kind: held.kind,
                 span: held.span,
             }),
-            None => Entry::existing(&file)
-                .and_then(|entry| entry.locks().state.lock().records.held.conflict(&wanted)),
+            None => Entry::existing(&file).and_then(|entry| {
+                let held = &entry.locks().state.lock().records.held;
+                match kind {
+                    Some(kind) => held.conflict(&Lock { owner, kind, span }),
+                    None => held.held_in(owner, span),
+                }
+            }),
         };
         return Ok(Some(match conflict {
             Some(held) => describe(&held),

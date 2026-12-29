@@ -22,6 +22,7 @@ const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
+const LOCK_MAND: c_int = 32;
 
 const F_GETLK: c_int = 5;
 const F_SETLK: c_int = 6;
@@ -171,6 +172,11 @@ fn flock_belongs_to_the_description() {
         flock(&third, LOCK_SH | LOCK_EX),
         EINVAL,
         "two kinds at once",
+    );
+    must(flock(&second, LOCK_MAND | LOCK_EX), "LOCK_MAND");
+    must(
+        flock(&third, LOCK_EX | LOCK_NB),
+        "LOCK_EX beside LOCK_MAND, which nobody has",
     );
 
     // Record locks do not see it, and any file can have one.
@@ -336,6 +342,25 @@ fn descriptions_own_records() {
         ..bytes(F_WRLCK, 0, 10)
     };
     expect(found == expected, &format!("F_OFD_GETLK found {found:?}"));
+    // With `F_UNLCK` it finds what the description has itself.
+    let own = in_the_way(&first, F_OFD_GETLK, bytes(F_UNLCK, 9, 0));
+    expect(
+        own == expected,
+        &format!("F_OFD_GETLK found {own:?} of its own"),
+    );
+    for (file, from) in [(&first, 10), (&second, 0)] {
+        let none = bytes(F_UNLCK, from, 0);
+        let found = in_the_way(file, F_OFD_GETLK, none);
+        expect(
+            found == none,
+            &format!("F_OFD_GETLK found {found:?} as its own"),
+        );
+    }
+    must_fail(
+        record(&first, F_GETLK, bytes(F_UNLCK, 0, 0)),
+        EINVAL,
+        "F_GETLK with F_UNLCK",
+    );
     must_fail(
         record(&second, F_SETLK, bytes(F_WRLCK, 5, 10)),
         EAGAIN,
