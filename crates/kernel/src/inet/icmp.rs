@@ -1020,7 +1020,8 @@ impl RawSocket {
                 options.sticky_if6 = 0;
             }
             let seen = state.options.seen(state.local);
-            let local = source.or(state.local);
+            // What many machines have is no source.
+            let local = source.or(state.local.filter(|local| !local.is_multicast()));
             let checksum_at = state.checksum_at;
             (local, dst, options, state.hdrincl, checksum_at, seen)
         };
@@ -1062,9 +1063,10 @@ impl RawSocket {
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
+        let is_of_all = |ip| path.source != Some(ip) && self.net.is_broadcast(ip);
         let src = match flow.src {
-            Some(local) => local,
-            None => path.source()?,
+            Some(local) if asked.source.is_some() || !is_of_all(local) => local,
+            _ => path.source()?,
         };
         let heeds = self.is_icmp() || self.protocol == RAW_PROTOCOL;
         // The length that IPv4 gives counts the header.

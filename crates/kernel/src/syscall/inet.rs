@@ -428,8 +428,7 @@ fn check_bind(socket: &Socket, address: SocketAddr, any_port: bool) -> Result<()
     }
     let is_of_many = |ip: IpAddr| match socket {
         Socket::Tcp(_) => false,
-        Socket::Udp(_) => ip.is_multicast() || socket.net().is_broadcast(ip),
-        Socket::Raw(_) => ip.is_multicast(),
+        Socket::Udp(_) | Socket::Raw(_) => ip.is_multicast() || socket.net().is_broadcast(ip),
     };
     if !common(socket).bindable(socket.net(), address.ip()) && !is_of_many(address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
