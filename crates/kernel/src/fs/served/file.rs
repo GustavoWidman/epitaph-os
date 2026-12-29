@@ -167,6 +167,24 @@ pub trait Served: Inode + Sized + 'static {
         }
     }
 
+    /// Has all changes that are not on their way yet count as lost for `error`.
+    /// `false` if there are none. Waits for no server.
+    fn lose_changes(self: &Arc<Self>, error: Errno) -> bool {
+        let Some(data) = self.contents() else {
+            return false;
+        };
+        if data.state.lock().dirty.is_empty() {
+            return false;
+        }
+        drop_changed(self, data, 0..u64::MAX);
+        if data.is_mapped() {
+            let inode: Arc<dyn Inode> = self.clone();
+            process::for_each_mm(|mm| mm.with(|space| space.file_punched(&inode, 0..u64::MAX)));
+        }
+        count_loss(self, data, 0..u64::MAX, error);
+        true
+    }
+
     /// Drops the pages of `range` that the server has, as it has others by
     /// now, also where they are mapped.
     fn drop_pages(self: &Arc<Self>, range: Range<u64>) {
@@ -473,6 +491,15 @@ fn drop_changed<F: Served>(file: &Arc<F>, data: &Data, range: Range<u64>) {
     unmark(file, count);
 }
 
+/// The server never gets the changed `pages`, for `error`.
+fn count_loss<F: Served>(file: &Arc<F>, data: &Data, pages: Range<u64>, error: Errno) {
+    data.lost.record(error);
+    file.lost_by_mount().record(error);
+    *data.lost_at_close.lock() = Some(error);
+    data.losses.fetch_add(1, Ordering::Release);
+    file.lost_pages(pages);
+}
+
 /// A change of some bytes that is on its way to the server, until this goes.
 pub struct Span<F: Served> {
     file: Arc<F>,
@@ -548,11 +575,7 @@ impl<F: Served> Drop for Span<F> {
         };
         let count = data.state.lock().writing.remove(pages.clone());
         if let (true, Err(err)) = (count > 0, self.outcome) {
-            data.lost.record(err);
-            file.lost_by_mount().record(err);
-            *data.lost_at_close.lock() = Some(err);
-            data.losses.fetch_add(1, Ordering::Release);
-            file.lost_pages(pages.clone());
+            count_loss(file, data, pages.clone(), err);
         }
         let was_behind = {
             let mut state = data.state.lock();

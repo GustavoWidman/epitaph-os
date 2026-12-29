@@ -9,11 +9,12 @@
 //! What changed goes to the server before a lock is taken or let go.
 //!
 //! A lock that the server did not keep is not taken again: others may have had
-//! it. New ones fail with `EIO` until the owner has let go of all that he had
-//! locked.
+//! it and changed the file. Whoever relies on it fails from there on, with `EIO`
+//! or in a mapping with `SIGBUS`, until he has let go of all that he had locked.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
+    ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -37,9 +38,13 @@ use crate::{
         Served, WRITABLE,
     },
     locks::first_held,
+    log,
     poll::Head,
-    process::signal::{self, Restart},
-    sched::WaitQueue,
+    process::{
+        signal::{self, Restart},
+        Thread,
+    },
+    sched::{self, WaitQueue},
     sync::SpinLock,
     time,
 };
@@ -60,6 +65,10 @@ pub struct AtServer {
     owing: AtomicUsize,
     /// Tells when that is over, and what became of locks in doubt.
     news: Head,
+    /// How many owners lost their locks.
+    lost: AtomicUsize,
+    /// How often changes were lost with a lock.
+    cuts: AtomicUsize,
 }
 
 /// The number of an owner, and whether it is about locks of `flock`.
@@ -73,10 +82,17 @@ pub struct Held {
     /// Asks [`first_held`] for all of it.
     all: LockRequest,
     file: u64,
+    /// [`View::losses_of_locks`] of the openings that locks were taken through.
+    /// They change with [`AtServer::owners`] locked, and never once these are
+    /// lost. Not the openings: the last one to let go of one closes it, which
+    /// takes a lock that the thread of the server has as it says what is lost.
+    losses: SpinLock<Vec<Arc<AtomicUsize>>>,
     /// Counted in [`AtServer::owing`].
     is_owing: AtomicBool,
-    /// The server did not keep them.
+    /// Counted in [`AtServer::lost`].
     is_lost: AtomicBool,
+    /// With changes that the server did not have.
+    has_cut: AtomicBool,
     /// How often the server said that a lock in the way may be free.
     calls: AtomicUsize,
     called: WaitQueue,
@@ -132,6 +148,14 @@ impl Held {
         first_held(self.file, &self.all, from)
     }
 
+    fn has_exclusive(&self) -> bool {
+        let (mut from, mut has) = (0, false);
+        while let Some((kind, span)) = self.first(from).filter(|_| !has) {
+            (has, from) = (kind == LockKind::Exclusive, span.last + 1);
+        }
+        has
+    }
+
     fn at_server(&self) -> &AtServer {
         &self.node.locks
     }
@@ -159,7 +183,7 @@ impl Held {
                 client.found_lock(self.id, found);
             }
             Word::Lost if self.first(0).is_none() => client.renew_locks(self.id),
-            Word::Lost => self.is_lost.store(true, Ordering::Release),
+            Word::Lost => self.lose(),
             Word::Settled | Word::Gone => self.owes(client.owes_locks(self.id)),
             Word::MayBeFree => _ = self.calls.fetch_add(1, Ordering::AcqRel),
         }
@@ -174,13 +198,69 @@ impl Held {
         }
     }
 
+    fn lose(&self) {
+        let has_exclusive = self.has_exclusive();
+        let at_server = self.at_server();
+        let owners = at_server.owners.lock();
+        let is_known = owners.get(&whose(&self.all));
+        if !is_known.is_some_and(|held| ptr::eq(&**held, self)) {
+            // The owner is gone meanwhile.
+            return;
+        }
+        self.is_lost.store(true, Ordering::Release);
+        at_server.lost.fetch_add(1, Ordering::AcqRel);
+        if has_exclusive {
+            self.has_cut.store(true, Ordering::Release);
+            at_server.cuts.fetch_add(1, Ordering::AcqRel);
+        }
+        for losses in self.losses.lock().iter() {
+            losses.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The owner has nothing locked any more, so he relies on nothing that is
+    /// lost. The caller has just taken him from [`AtServer::owners`].
+    fn end_loss(&self) {
+        if !self.is_lost.load(Ordering::Acquire) {
+            return;
+        }
+        self.at_server().lost.fetch_sub(1, Ordering::AcqRel);
+        for losses in self.losses.lock().iter() {
+            losses.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// Does what follows from a word, on the thread of the server.
     pub fn follow(&self, word: Word) {
         match word {
             Word::Find { .. } => {}
             Word::MayBeFree => _ = self.called.wake_all(),
-            Word::Settled | Word::Gone | Word::Lost => self.at_server().news.notify_all(WRITABLE),
+            Word::Settled | Word::Gone => self.at_server().news.notify_all(WRITABLE),
+            Word::Lost => {
+                self.at_server().news.notify_all(WRITABLE);
+                if self.is_lost.load(Ordering::Acquire) {
+                    self.tell_loss();
+                }
+            }
         }
+    }
+
+    fn tell_loss(&self) {
+        let node = &self.node;
+        let is_dropped = self.has_cut.load(Ordering::Acquire) && node.lose_changes(Errno::EIO);
+        // Whoever has it mapped looks at it again, and finds out.
+        node.drop_pages(0..u64::MAX);
+        let server = node.export.server.place.address.ip();
+        let number = node.number();
+        let more = match is_dropped {
+            true => ", and changes under them that it did not have are dropped",
+            false => "",
+        };
+        log!(
+            Warning,
+            "nfs: {server}: locks on the file with inode number {number} are lost, \
+             as the server did not keep them{more}"
+        );
     }
 }
 
@@ -191,7 +271,15 @@ impl AtServer {
             turns: Turns::new(),
             owing: AtomicUsize::new(0),
             news: Head::new(),
+            lost: AtomicUsize::new(0),
+            cuts: AtomicUsize::new(0),
         }
+    }
+
+    /// How often changes were lost with a lock. One that began before the last
+    /// time must not get to the server any more.
+    pub fn cuts(&self) -> usize {
+        self.cuts.load(Ordering::Acquire)
     }
 
     /// Waits until the server has let go of all that is to go.
@@ -218,12 +306,38 @@ impl Node {
             is_gone.then(|| owners.remove(&whose(all))).flatten()
         };
         if let Some(held) = gone {
+            held.end_loss();
             self.export.server.change_locks(&held, Client::leave_locks);
         }
     }
 }
 
 impl View {
+    /// `EIO` if the caller counts on a lock that is lost.
+    pub fn check_locks(&self) -> Result<()> {
+        let locks = &self.node.locks;
+        let is_of_caller = || {
+            let files = sched::with_current(|task| task.user().and_then(Thread::live_files));
+            let Some(files) = files else { return false };
+            let owners = locks.owners.lock();
+            let held = owners.get(&(Arc::as_ptr(&files).addr() as u64, false));
+            held.is_some_and(|held| held.is_lost.load(Ordering::Acquire))
+        };
+        let some_are = locks.lost.load(Ordering::Acquire) > 0;
+        match some_are && is_of_caller() {
+            true => Err(Errno::EIO),
+            false => self.check_own_locks(),
+        }
+    }
+
+    /// The same for locks that were taken through this opening, whoever asks.
+    pub fn check_own_locks(&self) -> Result<()> {
+        match self.losses_of_locks.load(Ordering::Acquire) {
+            0 => Ok(()),
+            _ => Err(Errno::EIO),
+        }
+    }
+
     /// Takes `lock` or lets go of it. See [`vfs::Inode::share_lock`].
     pub fn change_lock(
         &self,
@@ -258,6 +372,7 @@ impl View {
         };
         let server = &node.export.server;
         if is_over {
+            held.end_loss();
             server.change_locks(&held, Client::leave_locks);
         } else {
             server.change_locks(&held, |client, id| client.unlock(id, range(lock.span)));
@@ -322,8 +437,10 @@ impl View {
             open: self.open,
             all: *lock,
             file: known.file(),
+            losses: SpinLock::new(Vec::new()),
             is_owing: AtomicBool::new(false),
             is_lost: AtomicBool::new(false),
+            has_cut: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             called: WaitQueue::new(),
         })?;
@@ -426,6 +543,11 @@ impl View {
             return false;
         }
         known.change();
+        let mut losses = held.losses.lock();
+        let is_own = |other: &Arc<AtomicUsize>| Arc::ptr_eq(other, &self.losses_of_locks);
+        if !losses.iter().any(is_own) {
+            losses.push(self.losses_of_locks.clone());
+        }
         true
     }
 

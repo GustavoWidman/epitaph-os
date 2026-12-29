@@ -84,9 +84,16 @@ impl Drop for Change<'_> {
     }
 }
 
-/// Pages that the server has and that are not safe there yet, with what it said
-/// of itself when it took them.
-type Kept = Vec<(Span<Node>, Verifier)>;
+/// Pages that the server has and that are not safe there yet.
+struct Taken {
+    span: Span<Node>,
+    /// What it said of itself when it took them.
+    by: Verifier,
+    /// See [`Piece::cuts`].
+    cuts: usize,
+}
+
+type Kept = Vec<Taken>;
 
 /// What of a file the server has yet to make safe.
 pub struct Commits {
@@ -122,7 +129,7 @@ impl Commits {
 
     /// A write is over, and leaves something that is not safe. Returns what the
     /// server is to be asked for now.
-    fn end(&self, left: Option<(Span<Node>, Verifier)>) -> Kept {
+    fn end(&self, left: Option<Taken>) -> Kept {
         let mut state = self.state.lock();
         state.on_way -= 1;
         state.kept.extend(left);
@@ -148,6 +155,8 @@ struct Piece {
     verifier: Option<Verifier>,
     stable: Stable,
     pause: Duration,
+    /// The [cuts](super::lock::AtServer::cuts) of the file when they went.
+    cuts: usize,
 }
 
 /// What comes of a piece once the server answered.
@@ -166,7 +175,8 @@ impl Piece {
     fn send(self, not_before: u64) {
         let view = self.view.clone();
         let export = view.export();
-        let Ok(state) = export.server.state(view.open) else {
+        let is_cut = self.cuts != view.node.locks.cuts();
+        let Some(state) = export.server.state(view.open).ok().filter(|_| !is_cut) else {
             return self.finish(Err(Errno::EIO));
         };
         let (offset, len) = (self.start + self.done as u64, self.len - self.done);
@@ -263,9 +273,9 @@ impl Piece {
 
     /// The server has it all, or never will.
     fn finish(self, outcome: Result<()>) {
-        let verifier = self.verifier;
+        let (verifier, cuts) = (self.verifier, self.cuts);
         self.finish_with(|span| match (outcome, verifier) {
-            (Ok(()), Some(verifier)) => Some((span, verifier)),
+            (Ok(()), Some(by)) => Some(Taken { span, by, cuts }),
             (outcome, _) => {
                 span.end(outcome.map_err(as_told));
                 None
@@ -274,7 +284,7 @@ impl Piece {
     }
 
     /// `leave` returns what of it is not safe.
-    fn finish_with(self, leave: impl FnOnce(Span<Node>) -> Option<(Span<Node>, Verifier)>) {
+    fn finish_with(self, leave: impl FnOnce(Span<Node>) -> Option<Taken>) {
         let Piece { view, span, .. } = self;
         let left = leave(span);
         let kept = view.node.commits.end(left);
@@ -307,11 +317,14 @@ fn commit(view: &Arc<View>, kept: Kept, not_before: u64, pause: Duration) {
                 if let Some(attributes) = attributes {
                     node.take_own(&attributes);
                 }
-                for (span, taken_by) in kept {
-                    match taken_by == verifier {
-                        true => span.end(Ok(())),
+                for Taken { span, by, cuts } in kept {
+                    if by == verifier {
+                        span.end(Ok(()));
+                    } else if cuts == node.locks.cuts() {
                         // It restarted, and has them no more.
-                        false => span.was_forgotten(),
+                        span.was_forgotten();
+                    } else {
+                        span.end(Err(Errno::EIO));
                     }
                 }
                 return;
@@ -323,14 +336,15 @@ fn commit(view: &Arc<View>, kept: Kept, not_before: u64, pause: Duration) {
             }
             Err(Why::Status(status)) => status.errno(),
             Err(Why::Unsent(Errno::ENOMEM)) => {
-                return kept.into_iter().for_each(|(span, _)| span.goes_again());
+                return kept.into_iter().for_each(|taken| taken.span.goes_again());
             }
             Err(Why::Unsent(error)) => error,
             Err(Why::Late) => own.export().late(),
             Err(Why::Garbled) => Errno::EIO,
         };
         let error = as_told(error);
-        kept.into_iter().for_each(|(span, _)| span.end(Err(error)));
+        kept.into_iter()
+            .for_each(|taken| taken.span.end(Err(error)));
     });
     view.export().start_at(
         not_before,
@@ -370,6 +384,7 @@ impl View {
             verifier: None,
             stable: if is_small { Stable::File } else { Stable::No },
             pause: PAUSES.0,
+            cuts: self.node.locks.cuts(),
         };
         piece.send(0);
     }
@@ -479,6 +494,7 @@ impl View {
         let _change = node.changing.send();
         let _span = node.begin(offset..offset + len as u64);
         loop {
+            self.check_locks()?;
             let state = export.server.state(self.open)?;
             let answer = export.try_ask_with(
                 &self.cred,
