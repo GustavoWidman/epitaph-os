@@ -3,7 +3,7 @@
 
 use aes::{
     soft::{Keys, WIDTH},
-    Engine, Run, Secret, Xts,
+    Engine, Run, Xts,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -246,14 +246,4 @@ fn keys_of_other_lengths_are_refused() {
     for len in [0, 16, 31, 33, 48, 63, 65, 128] {
         assert!(Xts::new(&vec![0; len], Engine::Software).is_none(), "{len}");
     }
-}
-
-/// A secret takes its bytes over, so that no copy of them stays behind.
-#[test]
-fn a_secret_copies_nothing() {
-    let bytes = vec![7; 64];
-    let at = bytes.as_ptr();
-    let secret = Secret::new(bytes);
-    assert_eq!(secret.as_ptr(), at);
-    assert_eq!(secret[..], [7; 64]);
 }

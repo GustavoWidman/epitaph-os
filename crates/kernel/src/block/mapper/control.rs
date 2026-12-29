@@ -13,8 +13,8 @@ use core::{mem::offset_of, sync::atomic::Ordering};
 
 use ::mapper::{message, name_in, new_name, tables, Listed, Reply, DATA, TARGETS, VERSION};
 use abi::{device_mapper::*, Errno, Pod};
-use aes::Secret;
 use cred::Capability;
+use random::Secret;
 use uevent::Action;
 use vfs::{Dev, FileOps, OpenFile, PollEvents, Result};
 
@@ -148,7 +148,7 @@ impl Call {
         let known = size.min(DATA);
         first[..known].copy_from_slice(&buffer[..known]);
         let mut header = DmIoctl::read_from(&first).ok_or(Errno::EINVAL)?;
-        aes::wipe(&mut first);
+        random::wipe(&mut first);
         if header.flags & DM_SECURE_DATA_FLAG != 0 {
             let zeroes = [0; 512];
             for at in (0..size).step_by(zeroes.len()) {

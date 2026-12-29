@@ -126,7 +126,7 @@ pub struct Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        aes::wipe(&mut self.bytes);
+        random::wipe(&mut self.bytes);
     }
 }
 
