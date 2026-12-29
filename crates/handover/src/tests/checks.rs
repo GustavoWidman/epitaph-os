@@ -2957,6 +2957,10 @@ fn each_interface_is_another_one() {
     assert_eq!(with(|card| card.name.0.clear()), is_no_name);
     assert_eq!(with(|card| card.name = Bytes(vec![b'a'; 16])), is_no_name);
     assert_eq!(with(|card| card.name = Bytes(vec![b'a'; 15])), "fits");
+    assert_eq!(
+        with(|card| card.name = Bytes(b"lan\0".to_vec())),
+        "interface: a name with a zero in it"
+    );
     let again = |all: &mut Vec<Interface>| {
         let mut other = all[1].clone();
         (other.number, other.name) = (6, Bytes(b"lan1".to_vec()));

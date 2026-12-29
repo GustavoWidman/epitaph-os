@@ -5,11 +5,11 @@ use alloc::vec;
 use handover::{
     parts::{
         Attribute, CallFilter, CallsOf, Credentials, Descriptors, File, FilterInstruction, Gone,
-        Group, GroupFile, GroupInode, Holder, Interests, KernelFilesystem, Kind, Machine,
-        MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode, Namespace,
-        NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait, SentDatagram,
-        SocketFilter, Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket, UnixSocket,
-        WaitNow,
+        Group, GroupFile, GroupInode, Holder, Interests, Interface, KernelFilesystem, Kind,
+        Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNode,
+        Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
+        SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket,
+        UnixSocket, WaitNow, INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -22,6 +22,8 @@ use super::{
 };
 use crate::{
     log,
+    namespace::Net,
+    netdev::config::record::recorded,
     test::{check, TestResult},
 };
 
@@ -176,6 +178,22 @@ const VALUES: &[Value] = &[
             program,
         })
     }),
+    (Interface::NAME, |record| {
+        record.interfaces[0].name = text("a/b")
+    }),
+    (Interface::NAME, |record| {
+        record.interfaces[0].name = text("lan%d")
+    }),
+    (Interface::NAME, |record| {
+        record.interfaces[0].alias = text(&"a".repeat(256))
+    }),
+    (Interface::NAME, |record| record.interfaces[0].mtu = 67),
+    (Interface::NAME, |record| record.interfaces[0].mtu = 65537),
+    // Of the TAP device, whose packets have a header more than those of `lo`.
+    (Interface::NAME, |record| {
+        let last = record.interfaces.last_mut().expect("one of a program");
+        last.mtu = 65522
+    }),
     (TunDevice::NAME, |record| {
         let mut devices = tuns::devices();
         devices[0].offloads = 1 << 31;
@@ -226,7 +244,18 @@ pub fn leaves_no_value_that_nobody_has() -> TestResult {
     let holding = left_by_one(&program)?;
     let mut record = copy_of(holding.record());
     make_family(&mut record)?;
+    record.interfaces = recorded(&Net::INITIAL, INITIAL)
+        .map_err(|_| "no interfaces are left")?
+        .1;
     record.tun_devices = tuns::devices();
+    // It has the first one behind it, and the longest packets that go there.
+    record.interfaces.push(Interface {
+        number: record.tun_devices[0].interface,
+        name: text("tap"),
+        card: None,
+        mtu: 65521,
+        ..record.interfaces[0].clone()
+    });
     check_values(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it refuses what each kernel has"

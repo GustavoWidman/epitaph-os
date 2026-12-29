@@ -99,6 +99,12 @@ pub use net::conf::MAX_ADVERTISED_ADDRESSES;
 /// Limit the routes a station can install with advertisements.
 pub const MAX_ADVERTISED_ROUTES: usize = 32;
 
+/// Whether nobody may give an interface this name, for what is in it.
+fn is_odd(name: &[u8]) -> bool {
+    let odd = |byte: &u8| matches!(byte, b'/' | b':') || byte.is_ascii_whitespace();
+    name.iter().any(odd) || matches!(name, b"." | b"..")
+}
+
 /// Linux's default `txqueuelen`, and its `IFALIASZ`.
 pub const QUEUE_LEN: u32 = 1000;
 pub const MOST_ALIAS: usize = 256;
@@ -651,8 +657,7 @@ impl Config {
 
     /// The same, where a number that makes one of the names `not` is not free.
     pub fn free_name_besides(&self, wanted: &[u8], not: &[Name]) -> Result<Name, Errno> {
-        let odd = |byte: &u8| matches!(byte, b'/' | b':') || byte.is_ascii_whitespace();
-        if wanted.iter().any(odd) || matches!(wanted, b"." | b"..") {
+        if is_odd(wanted) {
             return Err(Errno::EINVAL);
         }
         let Some(at) = wanted.iter().position(|&byte| byte == b'%') else {

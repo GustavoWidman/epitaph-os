@@ -12,9 +12,10 @@
 use handover::{
     parts::{
         self, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile, Interests,
-        KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names,
-        Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
-        SentDatagram, SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket,
+        Interface, KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem,
+        MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
+        SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket,
+        UnixSocket,
     },
     section::Section,
     Error, Record,
@@ -28,7 +29,7 @@ use crate::{
     inet::{errors::record::error_again, filter, Common},
     ipc,
     namespace::uts,
-    netdev::{netlink, socket::Settings, tun},
+    netdev::{known, netlink, socket::Settings, tun},
     pidfd, pipe,
     process::seccomp,
     sched::reschedule_if_needed,
@@ -83,6 +84,9 @@ pub fn check(record: &Record) -> Result<(), Error> {
         CallFilter::NAME,
         seccomp::record::check,
     )?;
+    each(&record.interfaces, Interface::NAME, |left| {
+        known::check(record, left)
+    })?;
     each(&record.tun_devices, TunDevice::NAME, tun::record::check)
 }
 
