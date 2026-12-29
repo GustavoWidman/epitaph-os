@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +40,7 @@ fn main() {
     kills_for_shared_memory();
     kills_who_shares();
     kills_in_a_system_call();
+    kills_while_making_room();
     kills_as_a_whole();
     says_who_was_killed();
     chooses();
@@ -351,6 +353,23 @@ fn kills_in_a_system_call() {
     let peak = group.number("memory.peak", "");
     expect(peak < 16 * M + M / 2, true, &format!("a peak of {peak}"));
     expect(event(&group, "oom_kill"), 1, "oom_kill");
+}
+
+/// And for the room that one makes in a file in memory, which goes with it.
+fn kills_while_making_room() {
+    let group = Group::new("room", "+memory");
+    group.set("memory.max", 16 * M);
+    let file = memfd();
+    let maker = spawn_in(&group, || {
+        let made = call(Sys::fallocate, [file.as_raw_fd() as u64, 0, 0, 64 * M]);
+        i32::from(made.is_err())
+    });
+    killed(maker, "room past the limit");
+    let peak = group.number("memory.peak", "");
+    expect(peak < 16 * M + M / 2, true, &format!("a peak of {peak}"));
+    expect(event(&group, "oom_kill"), 1, "oom_kill");
+    let metadata = must(file.metadata().map_err(|_| 0), "fstat");
+    expect((metadata.len(), metadata.blocks()), (0, 0), "the file");
 }
 
 fn kills_as_a_whole() {

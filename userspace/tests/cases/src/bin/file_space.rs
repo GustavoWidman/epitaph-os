@@ -3,8 +3,9 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
 
-use cases::memory::{check, Region, MAP_SHARED, PAGE, PROT_RW};
+use cases::memory::{self, check, Region, MAP_SHARED, PAGE, PROT_RW};
 use cases::raw::{self, call, Sys, EBADF, EINVAL, EOPNOTSUPP, EPERM, ESPIPE};
 use cases::{fail, sys};
 
@@ -94,6 +95,40 @@ fn seals() {
     check("a hole", hole, Err(EPERM));
 }
 
+/// A kill ends a call that is under way. The room it made goes, but for what
+/// somebody has mapped by then, which stays in the file.
+fn killed() {
+    const PAGES: usize = 12 << 10;
+    let all = PAGES as u64 * P;
+    for _ in 0..100 {
+        let file = memory::file(PAGES);
+        let mapped = Region::map(1, PROT_RW, MAP_SHARED, file.as_raw_fd())
+            .unwrap_or_else(|errno| fail(format!("mmap: {errno}")));
+        let child = sys::spawn(|| i32::from(fallocate(&file, 0, 0, all).is_err()));
+        while space(&file).1 == 0 {
+            std::thread::yield_now();
+        }
+        check("a new page", mapped.first_bytes(), vec![0]);
+        // SAFETY: the child is this process's own, which has not waited for it.
+        unsafe { sys::kill(child, sys::SIGKILL) };
+        sys::wait(child);
+        let (size, taken) = space(&file);
+        check("the size", size, all);
+        if taken == all {
+            // The call was through before the signal.
+            continue;
+        }
+        // The pages beside it may be mapped as well.
+        check("the room is back", taken <= 512 * P, true);
+        mapped.set(0, 7);
+        let mut byte = [0];
+        let read = file.read_at(&mut byte, 0).map_err(|err| err.to_string());
+        check("a store to the mapped page", (read, byte), (Ok(1), [7]));
+        return;
+    }
+    fail("each call was through before its caller was killed");
+}
+
 fn advice() {
     let file = memfd();
     check("room", fallocate(&file, 0, 0, 4 * P), Ok(0));
@@ -124,5 +159,6 @@ fn main() {
     filling();
     punching();
     seals();
+    killed();
     advice();
 }

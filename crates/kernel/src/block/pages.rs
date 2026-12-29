@@ -555,7 +555,7 @@ impl Pages {
     pub fn let_go(&self, range: Range<u64>, keep: &dyn Fn(u64) -> bool) {
         self.slots.lock().retain(range, |index, slot| match slot {
             Slot::Ready(page, _) | Slot::Going(page) => {
-                Arc::strong_count(page) > 1 || mapped(page) || keep(index)
+                Arc::strong_count(page) > 1 || is_mapped(page) || keep(index)
             }
             Slot::Loading(..) => true,
         });
@@ -728,7 +728,7 @@ impl Pages {
                 continue;
             };
             let frame = frame_of(page);
-            if !mapped(page) || !choice.has(frame) {
+            if !is_mapped(page) || !choice.has(frame) {
                 continue;
             }
             let stays = keep(index);
@@ -837,7 +837,7 @@ impl Pages {
                 Slot::Loading(_) | Slot::Going(_) => None,
             });
         ready
-            .filter(|(index, page)| mapped(page) && !keep(*index) && takes(choice, page))
+            .filter(|(index, page)| is_mapped(page) && !keep(*index) && takes(choice, page))
             .take(want)
             .map(|(index, page)| (index, page.clone()))
             .collect()
@@ -918,7 +918,7 @@ impl Going<'_> {
     pub fn drop_unmapped(mut self, choice: &Choice, keep: &dyn Fn(u64) -> bool) -> usize {
         self.end(|index, page| {
             // The slot and this have it.
-            let goes = Arc::strong_count(page) == 2 && !mapped(page) && !keep(index);
+            let goes = Arc::strong_count(page) == 2 && !is_mapped(page) && !keep(index);
             if goes {
                 choice.count(frame_of(page), Looks::TAKEN);
             }
@@ -1007,7 +1007,7 @@ fn drop_if_unused(
         choice.count(frame, Looks::AGED);
         return false;
     }
-    if Arc::strong_count(page) != 1 || mapped(page) || keep(index) {
+    if Arc::strong_count(page) != 1 || is_mapped(page) || keep(index) {
         choice.count(frame, Looks::SCANNED);
         return false;
     }
@@ -1038,7 +1038,7 @@ pub fn takes(choice: &Choice, page: &Page) -> bool {
     choice.takes(frame_of(page))
 }
 
-/// Whether a user mapping holds the frame of `page` besides the cache.
-fn mapped(page: &Page) -> bool {
+/// Whether a user mapping holds the frame of `page` besides the file.
+pub fn is_mapped(page: &Page) -> bool {
     frame::page_info(frame_of(page)).refcount() > 1
 }

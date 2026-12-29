@@ -52,6 +52,12 @@ pub trait Host: Send + Sync {
     /// while, have changed.
     fn page_written(&self, _page: &Page, _range: Range<usize>) {}
 
+    /// Whether a program has `page` mapped, which a file has. While the caller
+    /// holds the lock of that file, nobody maps it anew.
+    fn is_mapped(&self, _page: &Page) -> bool {
+        false
+    }
+
     /// How many more pages the files may take before memory runs out.
     fn free_pages(&self) -> u64 {
         u64::MAX
@@ -65,6 +71,14 @@ pub trait Host: Send + Sync {
     /// How many pages of memory the machine has.
     fn total_pages(&self) -> u64 {
         u64::MAX
+    }
+
+    /// Makes up for the memory that the caller took past its limits, between
+    /// two steps of a long change. It may hold what others wait for, but
+    /// nothing that keeps them from a CPU. `ENOMEM` if it may not have more,
+    /// and `EINTR` once it was told to end.
+    fn settle(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Whether the caller was told to end, so that work it has yet to do for
