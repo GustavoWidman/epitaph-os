@@ -63,6 +63,17 @@ impl ByteLimit {
         self.limit = limit.min(self.max).max(self.min);
     }
 
+    /// Begins anew with nothing awaiting completion, within the same bounds.
+    pub fn reset(&mut self) {
+        *self = Self {
+            min: self.min,
+            max: self.max,
+            hold: self.hold,
+            ..Self::default()
+        };
+        self.set(self.limit);
+    }
+
     /// Current budget in bytes.
     pub fn limit(&self) -> usize {
         self.limit

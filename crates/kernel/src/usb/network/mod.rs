@@ -125,9 +125,7 @@ impl Card {
             // All streams have stopped. Release frames waiting on the
             // discipline and account for the cancelled USB requests.
             {
-                let mut tx = self.tx.lock();
-                tx.discipline.cancel();
-                *tx = Transmit::new(Tx::new(self.wake.clone()));
+                self.tx.lock().restart(Tx::new(self.wake.clone()));
             }
             if let Err(why) = result {
                 if !control.dev.gone.load(Ordering::Acquire) {

@@ -72,6 +72,16 @@ impl<R: Ring> Transmit<R> {
         }
     }
 
+    /// Goes on with `ring` in place of the last one. What waited is dropped,
+    /// and the discipline that somebody chose stays.
+    pub fn restart(&mut self, ring: R) {
+        self.ring = ring;
+        self.discipline.cancel();
+        self.discipline.queue.reset();
+        self.limit.reset();
+        self.retry = None;
+    }
+
     /// Puts `slot` on the ring, where its packet no longer takes anything of
     /// its socket's send buffer. A ring that is not full gives finished frames
     /// back only with the next send, so a socket that waited for that might
