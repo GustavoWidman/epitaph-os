@@ -28,7 +28,7 @@ pub fn remove(fd: u64, name: &str) -> Result<u64, i32> {
     call(Sys::fremovexattr, [fd, at(&text(name))])
 }
 
-fn get(fd: u64, name: &str) -> Result<Vec<u8>, i32> {
+pub fn get(fd: u64, name: &str) -> Result<Vec<u8>, i32> {
     let name = text(name);
     let read = |buf, len| call(Sys::fgetxattr, [fd, at(&name), buf, len]);
     let size = read(0, 0)?;
@@ -37,7 +37,8 @@ fn get(fd: u64, name: &str) -> Result<Vec<u8>, i32> {
     Ok(value)
 }
 
-fn names(fd: u64, want: &[u8]) {
+/// Fails unless `want` are the names of the attributes, each with a NUL.
+pub fn names(fd: u64, want: &[u8]) {
     let list = |buf, len| call(Sys::flistxattr, [fd, buf, len]);
     let size = want.len() as u64;
     expect(list(0, 0), Ok(size), "flistxattr size");
