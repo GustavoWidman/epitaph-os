@@ -171,6 +171,11 @@ const COSTS: Costs = Costs {
     control_group: 4096 + GROUP_ON_CPU,
     // Its place in the list, which may be twice as long.
     payer: 2 * size_of::<Payer>() as u64,
+    // Its file, the pages of its header that are read, and what is held.
+    swap_area: 4 * PAGE,
+    // Three lists have 97 bits for each, and none of them is longer than that.
+    swap_slot: 13,
+    swap_piece: 2 * size_of::<(u32, u64)>() as u64,
     // Each of these is short in the record. What is read of it is several times
     // as long, in a list that may be four times as long as what is in it, and in
     // a tree each may have two nodes of its own.

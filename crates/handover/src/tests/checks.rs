@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 52] = [
+    let of_a_program: [fn(&mut Record); 53] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -234,6 +234,7 @@ fn files_go_on_without_a_program() {
         |record| record.control_groups = sample::x86().control_groups,
         |record| record.group_files = sample::x86().group_files,
         |record| record.payers = sample::x86().payers,
+        |record| record.swapped_pages = sample::x86().swapped_pages,
         |record| record.group_openings = sample::x86().group_openings,
         |record| record.udp_sockets = sample::x86().udp_sockets,
         |record| record.raw_sockets = sample::x86().raw_sockets,
@@ -2649,6 +2650,9 @@ fn who_is_in_a_control_group_names_one() {
         record.control_groups.clear();
         record.group_files.clear();
         record.payers.clear();
+        for part in &mut record.swapped_pages {
+            part.runs.iter_mut().for_each(|run| run.group = 0);
+        }
         record.group_programs.clear();
         for process in &mut record.processes {
             process.control_group = Group::ROOT;
@@ -2843,6 +2847,109 @@ fn a_section_has_room_for_so_many_payers() {
     }];
     assert!(record.write(Whole::default()).is_ok());
     record.payers[0].payers.push(payer(u64::MAX));
+    assert!(record.write(Whole::default()).is_err());
+}
+
+/// A failed check and what makes it fail.
+type Wrong = (&'static str, fn(&mut Record));
+
+#[test]
+fn swap_areas_are_told_apart() {
+    let cases: [Wrong; 9] = [
+        ("swap area: areas out of order", |record| {
+            record.swap_areas.swap(0, 1)
+        }),
+        ("swap area: no such number", |record| {
+            record.swap_areas[1].number = 4
+        }),
+        ("swap area: no such number", |record| {
+            record.swap_areas[1].number = 30
+        }),
+        ("swap area: no such file", |record| {
+            record.swap_areas[0].place.file = 99
+        }),
+        ("swap area: a slot outside the area", |record| {
+            record.swap_areas[1].lost[0] = 0
+        }),
+        ("swap area: a slot outside the area", |record| {
+            record.swap_areas[1].lost[1] = 64
+        }),
+        ("swap area: slots out of order", |record| {
+            record.swap_areas[1].lost[1] = 7
+        }),
+        // Pages go to both in turn.
+        ("fits", |record| record.swap_areas[1].priority = 10),
+        ("pages in swap: no such area", |record| {
+            record.swap_areas[1].number = 1
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+#[test]
+fn a_page_is_in_memory_or_in_swap() {
+    let cases: [Wrong; 13] = [
+        ("pages in swap: address spaces out of order", |record| {
+            record.swapped_pages.swap(1, 2)
+        }),
+        ("pages in swap: no such address space", |record| {
+            record.swapped_pages[2].space = 3
+        }),
+        ("pages in swap: pages out of order", |record| {
+            record.swapped_pages.swap(0, 1)
+        }),
+        ("pages in swap: pages out of order", |record| {
+            record.swapped_pages[0].runs[0].count = 0
+        }),
+        ("pages in swap: a run past the end of all pages", |record| {
+            record.swapped_pages[2].runs[0].page = u64::MAX
+        }),
+        ("pages in swap: a page outside the mappings", |record| {
+            record.swapped_pages[0].runs[0].count = 2
+        }),
+        (
+            "pages in swap: a page of its own in a shared mapping",
+            |record| record.swapped_pages[2].runs[0].page = 0x6_3000,
+        ),
+        ("pages in swap: a slot outside the area", |record| {
+            record.swapped_pages[0].runs[0].slot = 0
+        }),
+        ("pages in swap: a slot outside the area", |record| {
+            record.swapped_pages[1].runs[0].slot = 62
+        }),
+        ("pages in swap: a slot outside the area", |record| {
+            record.swapped_pages[1].runs[0].slot = u32::MAX
+        }),
+        ("pages in swap: no such control group", |record| {
+            record.swapped_pages[0].runs[0].group = 8
+        }),
+        ("pages in swap: a page that is in memory, too", |record| {
+            record.swapped_pages[0].runs[0].page = 0x502
+        }),
+        ("pages in swap: a page that is in memory, too", |record| {
+            record.swapped_pages[1].runs[0].page = 0x6_0009
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+#[test]
+fn a_section_has_room_for_so_many_pages_in_swap() {
+    let mut record = sample::x86();
+    let run = |page| SwappedRun {
+        page,
+        ..record.swapped_pages[0].runs[0].clone()
+    };
+    let most: Vec<_> = (0..SwappedPages::MOST as u64).map(run).collect();
+    let one_more = run(u64::MAX);
+    record.swapped_pages.truncate(1);
+    record.swapped_pages[0].runs = most;
+    assert!(record.write(Whole::default()).is_ok());
+    record.swapped_pages[0].runs.push(one_more);
     assert!(record.write(Whole::default()).is_err());
 }
 

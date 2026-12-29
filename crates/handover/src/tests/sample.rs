@@ -456,6 +456,58 @@ fn runs() -> Vec<Runs> {
     ]
 }
 
+/// A file, and a partition of the disk that has the filesystem, to which pages
+/// go last.
+fn swap_areas() -> Vec<SwapArea> {
+    let area = |number, file, priority| SwapArea {
+        number,
+        place: Place { mount: 1, file },
+        priority,
+        slots: 64,
+        header: 0x1234_5678,
+        pieces: 1,
+        lost: Vec::new(),
+        disk: None,
+    };
+    let disk = SwapDisk {
+        name: bytes(b"vda"),
+        disk: 0xfe00,
+        is_disk_protected: false,
+        partition: 2,
+        device: 0xfe02,
+        is_protected: false,
+        len: 64 << 12,
+    };
+    vec![
+        SwapArea {
+            pieces: 3,
+            ..area(4, 3, 10)
+        },
+        SwapArea {
+            lost: vec![7, 63],
+            disk: Some(disk),
+            ..area(0, 1, -2)
+        },
+    ]
+}
+
+/// Beside those of [`runs`]. Both address spaces have a page in one slot.
+fn swapped_pages() -> Vec<SwappedPages> {
+    let run = |page, area, slot, count, group| SwappedRun {
+        page,
+        area,
+        slot,
+        count,
+        group,
+    };
+    let of = |space, runs| SwappedPages { space, runs };
+    vec![
+        of(1, vec![run(0x503, 0, 5, 1, 7)]),
+        of(1, vec![run(0x6_000a, 4, 9, 3, 0)]),
+        of(2, vec![run(0x502, 4, 11, 2, 0)]),
+    ]
+}
+
 fn signal(number: u8) -> Signal {
     let mut info = [0; 128];
     info[0] = number;
@@ -2798,6 +2850,7 @@ fn machine_and_program() -> Record {
         bpf_programs: bpf_programs(),
         group_programs: group_programs(),
         payers: payers(),
+        swapped_pages: swapped_pages(),
         terminals: vec![
             terminal(),
             Terminal {
@@ -3040,6 +3093,7 @@ fn machine_and_program() -> Record {
         mounted_filesystems: mounted_filesystems(),
         named_files: named_files(),
         mounts: mounts(),
+        swap_areas: swap_areas(),
         next_numbers: Some(NextNumbers {
             mount: 26,
             group: 7,

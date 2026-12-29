@@ -46,6 +46,7 @@ mod raw;
 mod requests;
 mod routes;
 mod seccomp;
+mod swap;
 mod terminals;
 mod tmpfs;
 mod tun;
@@ -102,6 +103,7 @@ impl Record {
         })?;
         self.check_order_of_runs()?;
         each(&self.runs, |runs| self.check_runs(runs))?;
+        swap::check_pages(self)?;
         each(&self.pipes, check_pipe)?;
         self.check_waiting()?;
         each(&self.timerfds, |timer| check_countdown(&timer.countdown))?;
@@ -197,6 +199,7 @@ impl Record {
             && self.group_programs.is_empty()
             && self.terminals.is_empty()
             && self.pseudo_terminals.is_empty()
+            && self.swapped_pages.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
             && self.timerfds.is_empty()
@@ -285,6 +288,7 @@ impl Record {
         })?;
         tmpfs::check(self)?;
         mounts::check(self)?;
+        swap::check_areas(self)?;
         tmpfs::check_who_is_named(self)
     }
 

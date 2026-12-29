@@ -156,6 +156,7 @@ fn cut_off_anywhere(mut record: Record) {
     record.mounted_filesystems.clear();
     record.named_files.clear();
     record.mounts.clear();
+    record.swap_areas.clear();
     record.next_numbers = None;
     let (bytes, _) = written(&record);
     let mut seen = Seen::default();
