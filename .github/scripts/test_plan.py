@@ -126,6 +126,22 @@ class Choice(unittest.TestCase):
         self.assertIn("--on-one-cpu user::rseq", found["aarch64"]["build"])
         self.assertEqual(found["aarch64"]["ktest"], [])
 
+    def test_the_files_of_every_suite_boot_something(self):
+        first = {}
+        for path in plan.git("ls-files", "-z", "tests", "userspace/tests", root=TREE.root).split("\0"):
+            suite = "/".join(path.split("/")[:-1][:3])
+            if suite not in first and TREE.tests_of(path):
+                first[suite] = path
+        self.assertIn("userspace/tests/server", first)
+        for path in first.values():
+            with self.subTest(path):
+                self.assertNotEqual(boots(choose(path)), {})
+
+    def test_a_suite_that_changes_is_not_emulated(self):
+        for path in ("userspace/tests/server/docker.sh", "userspace/tests/store/lib/bridge.sh"):
+            with self.subTest(path):
+                self.assertEqual(list(boots(choose(path))), ["x86_64"])
+
     def test_a_bench_runs_if_it_changes(self):
         options = boots(choose("userspace/tests/cases/src/bin/poll_bench.rs"))["x86_64"]["build"]
         self.assertIn(" user::poll_bench ", options)

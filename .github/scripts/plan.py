@@ -452,7 +452,9 @@ def choose(tree, changed, before, is_pull_request, labels=()):
                 for run in tree.runs_on(name, path):
                     is_suite = name in table["whole"][run]
                     if run == "aarch64" and is_suite:
-                        continue
+                        # On the CPUs of the runner, even if a whole run has it
+                        # emulated and nowhere else.
+                        run = "x86_64"
                     plan.boot(run, [name])
                     if name.startswith(ONE_CPU) and not is_suite:
                         plan.boot_one_cpu(run, [name])
