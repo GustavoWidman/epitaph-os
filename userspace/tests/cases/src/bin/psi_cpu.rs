@@ -164,12 +164,14 @@ fn main() {
     assert_eq!(poll(fd, POLLPRI, Duration::from_secs(3)), POLLPRI);
     assert_eq!(ev::epoll_events(epoll, 3000), vec![(POLLPRI, 17)]);
     assert_eq!(poll(fd, POLLPRI, Duration::ZERO), 0);
-    sleep(Duration::from_secs(10).saturating_sub(start.elapsed()));
+    sleep(Duration::from_secs(4).saturating_sub(start.elapsed()));
     let (avg, total) = cpu(&group);
     let elapsed = start.elapsed().as_micros() as f64;
     let ratio = total as f64 / elapsed;
+    // It moves every two seconds, by 18 % of the way to 100. That over a
+    // minute would be at 6 by now.
     assert!(
-        (40.0..=70.0).contains(&avg) && (0.8..=1.1).contains(&ratio),
+        (12.0..=40.0).contains(&avg) && (0.8..=1.1).contains(&ratio),
         "avg10 {avg}, total {total} us over {elapsed} us"
     );
     // Linux stops the counters on the next state change. Run the
