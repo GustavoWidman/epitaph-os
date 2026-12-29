@@ -8,7 +8,7 @@ mod qemu;
 
 use crate::platform::Target;
 
-pub(crate) use self::build::Flavor;
+pub(crate) use self::build::{Compilers, Flavor};
 pub(crate) use self::flash::flash;
 pub(crate) use self::host::{host, HostPart};
 pub(crate) use self::image::{disk, image};
@@ -27,7 +27,7 @@ pub(crate) fn build(target: Target) -> Result<(), String> {
 }
 
 pub(crate) fn initramfs(target: Target) -> Result<(), String> {
-    let path = crate::initramfs::build_initramfs(target, Flavor::Release)?;
+    let path = crate::initramfs::build_initramfs(&Compilers::new(target, Flavor::Release))?;
     println!("wrote {}", path.display());
     Ok(())
 }

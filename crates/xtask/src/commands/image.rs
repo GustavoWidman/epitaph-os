@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::{env, fs};
 
-use super::build::{build_kernel, build_loader, loader_path, Flavor};
+use super::build::{build_kernel, build_loader, loader_path, Compilers, Flavor};
 use super::package::package;
 use crate::disk::{add_esp, build_packages_disk, write_file, ROOT_LABEL};
 use crate::elf::loadable_kernel;
@@ -14,7 +14,7 @@ use crate::platform::Target;
 use crate::utils::build_dir;
 
 pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
-    let initramfs = build_initramfs(target, Flavor::Release)?;
+    let initramfs = build_initramfs(&Compilers::new(target, Flavor::Release))?;
     image_with(target, flavor, &initramfs)
 }
 
@@ -110,7 +110,7 @@ pub(crate) fn disk(
     let programs = match given {
         Some(given) => given,
         None => {
-            package(target, &[], Flavor::Release, &built)?;
+            package(&Compilers::new(target, Flavor::Release), &[], &built)?;
             &built
         }
     };
