@@ -6,6 +6,7 @@ use super::{super::topology::Bus, *};
 use crate::{
     dma, sched,
     test::{check, Test, TestResult},
+    time::skip::{self, Skips},
 };
 use ::usb::{
     class,
@@ -610,11 +611,18 @@ fn write(at: u64, bytes: &[u8]) {
     }
 }
 
+/// How long the controller rests between two looks for something to do: longer
+/// each time that it finds nothing.
+const LEAST_REST: Duration = Duration::from_micros(100);
+const MOST_REST: Duration = Duration::from_millis(2);
+
 /// A controller that runs, and the bus that a driver makes of it.
 struct Machine {
     controller: Arc<Mutex<Controller>>,
     bus: Bus,
     is_over: Arc<AtomicBool>,
+    /// Nothing here waits for a device of the machine.
+    _skips: Skips,
 }
 impl Machine {
     fn start(gadgets: [Option<Gadget>; PORTS]) -> Result<Self> {
@@ -660,6 +668,7 @@ impl Machine {
         {
             let (controller, is_over, host) = (controller.clone(), is_over.clone(), host.clone());
             sched::spawn("simulated-xhci", move || {
+                let mut rest = LEAST_REST;
                 while !is_over.load(Ordering::Acquire) {
                     let interrupt = {
                         let mut controller = controller.lock();
@@ -669,7 +678,11 @@ impl Machine {
                     if let Some(host) = host.get().filter(|_| interrupt) {
                         host.interrupt();
                     }
-                    sched::sleep(Duration::from_micros(100));
+                    rest = match interrupt {
+                        true => LEAST_REST,
+                        false => (2 * rest).min(MOST_REST),
+                    };
+                    sched::sleep(rest);
                 }
             })
             .map_err(|_| "no thread for the controller")?;
@@ -685,6 +698,7 @@ impl Machine {
             controller,
             bus: Bus::new(running, on, true),
             is_over,
+            _skips: skip::idle_time(),
         })
     }
 
