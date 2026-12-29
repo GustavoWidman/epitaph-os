@@ -64,7 +64,7 @@ The `rust`, `fsbench`, `hello`, `apps`, `xfstests`, `nixos-login`, `nixos-system
 
 To divide the same selection between two machines, give one `--shard 1/2` and the other `--shard 2/2`. xtask gives the tests to the shards by how long each takes, so that all of them end at about the same time with four guests at once, or as many as `--jobs` says, and divides a boot only where that shortens the longest shard. Every machine comes to the same answer, so the options have to be the same on all of them. The two ends of a test run together. A boot whose tests only the guest knows, such as `ktest`, goes whole to one machine. A shard with no work succeeds.
 
-`crates/xtask/src/test/seconds.txt` has the seconds that each test takes on a runner of GitHub. `.github/scripts/seconds.py RUN` writes it anew from the results that a run of `check` left, and `seconds.py PATH` from files of `--json`. A test without a row counts as a short one, so a new test needs none.
+`crates/xtask/src/test/seconds.txt` has the seconds that each test takes on a runner of GitHub. `.github/scripts/seconds.py RUN` writes it anew from the results that a run of `check` left, and `seconds.py PATH` from files of `--json`. A test that failed keeps the number that it had. A test without a row counts as a short one, so a new test needs none.
 
 Each machine boots only the images it needs. The guest gets the names to run through `tests=`. The `user` list can exceed the kernel command line, so its initramfs holds only that shard's tests and the guest gets `tests=user`. Every shard checks its boots and runs prerequisites such as DHCP. The shard with the first selected test counts the boot result and the checks at shutdown. The other shards still report a failure. Use `--list` on each machine to see the partition.
 
@@ -1665,7 +1665,7 @@ Nothing runs on `main` after a merge but a release. `.github/workflows/nightly.y
 | `Release kernel for x86_64` | Code changed. It boots the `user` and `disk` tests with the kernel of a release, which has neither debug assertions nor overflow checks |
 | `Package from source for x86_64` | What the flake's package `epitaph` is built from changed |
 
-`.github/scripts/nightly.py` compares with the last commit for which a part passed, so one that failed comes again the next night. A run that somebody starts by hand has all parts. In its summary is how far `crates/xtask/src/test/seconds.txt` is off from what the tests took.
+`.github/scripts/nightly.py` compares with the last commit for which a part passed, so one that failed comes again the next night. A run that somebody starts by hand has all parts. In its summary is how far `crates/xtask/src/test/seconds.txt` is off from what the tests took, also if some of them failed.
 
 GitHub runs 40 jobs of the repository at a time. To measure something on its runners, copy `.github/measure.yml` to `.github/workflows/measure.yml` on a branch `measure/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most.
 

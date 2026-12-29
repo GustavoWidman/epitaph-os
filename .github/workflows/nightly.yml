@@ -212,11 +212,12 @@ jobs:
       - name: Build it in the sandbox of Nix
         run: nix build --keep-going --no-link --print-build-logs .#epitaph
 
-  # The table that divides the tests into jobs is refreshed by hand.
+  # The table that divides the tests into jobs is refreshed by hand. A test that
+  # failed says nothing of its time, and all others do.
   seconds:
     name: How long the tests took
     needs: [check, reference]
-    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    if: ${{ !cancelled() && needs.check.result != 'skipped' }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
