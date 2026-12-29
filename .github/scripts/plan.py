@@ -52,10 +52,13 @@ HOST_TESTED = (".", "userspace/init")
 BOOTED = ("kernel", "loader")
 # What the part `services` of the host tests has a test for, beside scripts.
 SERVICES = ("init", "service-script", "vfs")
-# Machines at once on a runner, for how many seconds a job has them run, and the
-# most jobs that boot. GitHub runs 40 jobs at once for all that an account has,
-# so beyond these the jobs take longer.
-MACHINES = 4
+# Machines at once on a runner. Each has four CPUs, as many as the runner. A
+# fourth emulated one makes each of them take up to twice as long, so that all
+# together are over no sooner.
+MACHINES = {"x86_64": 4, "aarch64": 3}
+# For how many seconds a job has them run, and the most jobs that boot. GitHub
+# runs 40 jobs at once for all that an account has, so beyond these the jobs
+# take longer.
 LIMITS = {DOCUMENTS: 150, PULL_REQUEST: 150, WHOLE: 240}
 MOST = {DOCUMENTS: 8, PULL_REQUEST: 8, WHOLE: 16}
 # For a filter that no test in the table of seconds has.
@@ -314,11 +317,11 @@ def is_bench(test):
     return test == "bench" or test.startswith("bench_") or test.endswith("_bench")
 
 
-def jobs_for(boots, limit):
+def jobs_for(arch, boots, limit):
     """How many jobs end within a limit, and a function that says how long the
     longest of a number of jobs takes. The tests of a boot run one after another,
     but for those that other jobs have."""
-    total = sum(took for took, _ in boots.values()) / MACHINES
+    total = sum(took for took, _ in boots.values()) / MACHINES[arch]
     chain = max((took for took, _ in boots.values()), default=0)
     largest = max((one for _, one in boots.values()), default=0)
     long = lambda jobs: max(total / jobs, chain / jobs, largest)
@@ -567,7 +570,7 @@ def matrix(tree, plan, seconds):
         alone = one_cpu and [name for name in one_cpu if name in own]
         if ktest["epitaph"]:
             chosen, boots = part("ktest", ktest, alone, [])
-            found["ktest"].append(entry(f"ktest on {arch}", scale, "-ktest", chosen, boots, 1))
+            found["ktest"].append(entry(arch, f"ktest on {arch}", scale, "-ktest", chosen, boots, 1))
         rest = wanted | {"epitaph": [name for name in wanted["epitaph"] if name not in own]}
         if any(rest.values()):
             alone = one_cpu and [name for name in one_cpu if name not in own]
@@ -575,8 +578,9 @@ def matrix(tree, plan, seconds):
             chosen, boots = part("boots", rest, alone, others)
             found["build"] = " ".join(chosen)
             sizes[arch] = (chosen, boots, scale)
-    counts = {arch: jobs_for(boots, LIMITS[plan.level])[0] for arch, (_, boots, _) in sizes.items()}
-    long = {arch: jobs_for(boots, LIMITS[plan.level])[1] for arch, (_, boots, _) in sizes.items()}
+    limit = LIMITS[plan.level]
+    counts = {arch: jobs_for(arch, boots, limit)[0] for arch, (_, boots, _) in sizes.items()}
+    long = {arch: jobs_for(arch, boots, limit)[1] for arch, (_, boots, _) in sizes.items()}
     while sum(counts.values()) > MOST[plan.level]:
         # Where one job less makes the longest one the least longer.
         can = [arch for arch, jobs in counts.items() if jobs > 1]
@@ -587,7 +591,7 @@ def matrix(tree, plan, seconds):
             of = f"{job}/{jobs}"
             name = f"{arch} ({of})" if jobs > 1 else arch
             shard = [f"--shard {of}"] if jobs > 1 else []
-            it = entry(name, scale, f"-{job}", chosen + shard, boots, jobs)
+            it = entry(arch, name, scale, f"-{job}", chosen + shard, boots, jobs)
             # One of them has a test of the service manager read all units of the
             # NixOS machine as well.
             epitaph = next(run for run, its in RUNS.items() if its == (arch, "epitaph"))
@@ -596,14 +600,15 @@ def matrix(tree, plan, seconds):
     return {arch: found for arch, found in archs.items() if found["boots"] or found["ktest"]}
 
 
-def entry(name, scale, key, options, boots, jobs):
+def entry(arch, name, scale, key, options, boots, jobs):
     """A job that boots, as an entry of a matrix."""
     return {
         "name": name,
         "scale": scale,
+        "machines": MACHINES[arch],
         "key": key,
         "options": " ".join(options),
-        "seconds": round(jobs_for(boots, 1)[1](jobs)),
+        "seconds": round(jobs_for(arch, boots, 1)[1](jobs)),
     }
 
 
