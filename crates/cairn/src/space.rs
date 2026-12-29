@@ -104,9 +104,10 @@ struct Region {
     least: Option<u32>,
 }
 
-/// How many places for a node a byte of a bitmap has.
-fn places(byte: u8) -> u32 {
-    u32::from(byte & 15 == 15) + u32::from(byte >> 4 == 15)
+/// How many places for a node eight bytes of a bitmap have.
+fn places(bytes: u64) -> u32 {
+    let pairs = bytes & bytes >> 1;
+    (pairs & pairs >> 2 & 0x1111_1111_1111_1111).count_ones()
 }
 
 impl Space {
@@ -168,10 +169,18 @@ impl Space {
 
     /// Counts what the bitmaps have free.
     fn count(&mut self) {
-        let count = |map: &Vec<u8>| map.iter().map(|b| b.count_ones()).sum();
-        self.groups = self.maps.iter().map(count).collect();
+        self.places = 0;
+        self.groups.clear();
+        for map in &self.maps {
+            let mut free = 0;
+            for &bytes in map.as_chunks().0 {
+                let bytes = u64::from_ne_bytes(bytes);
+                free += bytes.count_ones();
+                self.places += places(bytes);
+            }
+            self.groups.push(free);
+        }
         self.free = self.groups.iter().sum();
-        self.places = self.maps.iter().flatten().map(|&b| places(b)).sum();
     }
 
     /// Blocks that data and nodes can have in an empty volume.
@@ -241,7 +250,7 @@ impl Space {
             let (had, has) = (old.count_ones(), byte.count_ones());
             self.free = self.free + has - had;
             self.groups[group] = self.groups[group] + has - had;
-            self.places = self.places + places(*byte) - places(old);
+            self.places = self.places + places((*byte).into()) - places(old.into());
         }
     }
 
@@ -391,7 +400,7 @@ impl Space {
         while i < bytes && self.places != 0 {
             let at = (start + i) % bytes;
             let byte = self.maps[at / BYTES][at % BYTES];
-            if places(byte) == 0 {
+            if places(byte.into()) == 0 {
                 i += 1;
                 continue;
             }
