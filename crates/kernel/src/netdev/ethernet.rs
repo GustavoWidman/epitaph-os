@@ -692,13 +692,16 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 }
                 return;
             }
+            let is_default = link.conf6.hears_routers() && config.is_default_router(index, target);
+            let target = IpAddr::V6(target);
             let update = Update::advertisement(flags.solicited, flags.override_, flags.router);
-            release(neighbor::update(
-                interface,
-                IpAddr::V6(target),
-                target_mac,
-                update,
-            ));
+            release(neighbor::update(interface, target, target_mac, update));
+            if is_default && !flags.router && neighbor::is_host(interface, target) {
+                let _ = net.change(|draft| {
+                    draft.forget_router(index, target);
+                    Ok::<_, abi::Errno>(())
+                });
+            }
         }
         Message::RouterAdvertisement(advert) => {
             if scope_of(IpAddr::V6(src)) != scope::LINK || !link.conf6.hears_routers() {
