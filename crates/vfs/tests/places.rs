@@ -4,6 +4,7 @@
 mod common;
 mod record;
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use abi::{OpenFlags, Seals};
@@ -282,6 +283,7 @@ impl Kernel {
                     number,
                     is_made,
                     keeps_numbers: !is_made,
+                    is_elsewhere: false,
                 }),
                 false => Err(Why::Value("no filesystem of a program")),
             }
@@ -487,6 +489,9 @@ impl Files for Next {
 
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>> {
         self.find(filesystem)?.inode(inode)
+    }
+    fn are_elsewhere(&self, _: u32) -> bool {
+        false
     }
 
     /// Those of mounts have the numbers from 1 and the inodes from 1001 on.
@@ -784,6 +789,7 @@ fn only_files_with_the_same_numbers_are_found_by_them() {
                 number: 7,
                 is_made,
                 keeps_numbers,
+                is_elsewhere: false,
             })
         };
         let number = Leaving::new(&mut know).number_of(&filesystem, &filesystem.root());
@@ -793,6 +799,163 @@ fn only_files_with_the_same_numbers_are_found_by_them() {
         };
         assert_eq!(number, expected);
     }
+}
+
+/// A machine that has files, and what it is asked.
+#[derive(Default)]
+struct Machine {
+    is_silent: AtomicBool,
+    has_removed: AtomicBool,
+}
+
+/// The directory 1 has the directory 2, and that the files 3 and 4.
+struct Remote {
+    at: Arc<Machine>,
+    number: u64,
+}
+
+impl FileSystem for Remote {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.file(1)
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, 1)
+    }
+    fn name(&self) -> &'static str {
+        "remote"
+    }
+}
+
+impl Remote {
+    fn file(&self, number: u64) -> Arc<Remote> {
+        let at = self.at.clone();
+        Arc::new(Remote { at, number })
+    }
+}
+
+impl Inode for Remote {
+    fn metadata(&self) -> Metadata {
+        let kind = match self.number {
+            1 | 2 => FileType::Directory,
+            _ => FileType::Regular,
+        };
+        // Not what the record has for a number.
+        Metadata::kept_by_kernel(self.number + 100, kind, 0o755)
+    }
+    fn kept_number(&self) -> u64 {
+        self.number
+    }
+    fn identity(&self) -> Identity {
+        Identity(1, self.number)
+    }
+    fn setattr(&self, _: &SetAttr) -> vfs::Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
+        assert!(!self.at.is_silent.load(Relaxed), "nobody answers");
+        match (self.number, name) {
+            (1, b"d") => Ok(self.file(2)),
+            (2, b"kept") => Ok(self.file(3)),
+            (2, b"gone") if !self.at.has_removed.load(Relaxed) => Ok(self.file(4)),
+            _ => Err(Errno::ENOENT),
+        }
+    }
+    fn unlink(&self, _: &[u8]) -> vfs::Result<()> {
+        self.at.has_removed.store(true, Relaxed);
+        Ok(())
+    }
+}
+
+/// Both kernels have what is there with other means than its name.
+impl Files for Remote {
+    fn filesystem(&mut self, number: u32, _: &Mounts<'_>) -> Result<Arc<dyn FileSystem>, Why> {
+        Ok(match number {
+            BOTTOM => vfs::nothing(),
+            _ => self.file(1),
+        })
+    }
+    fn internal(&self, _: u32) -> Option<Path> {
+        None
+    }
+    fn inode(&self, _: u32, inode: u64) -> Option<Arc<dyn Inode>> {
+        Some(self.file(inode))
+    }
+    fn are_elsewhere(&self, filesystem: u32) -> bool {
+        filesystem != BOTTOM
+    }
+    fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
+        None
+    }
+}
+
+/// All files that have a place are held, with a name or not, and those of a
+/// machine that says nothing are there again.
+#[test]
+fn files_of_another_machine_go_on_without_a_question_to_it() {
+    let machine = Arc::new(Machine::default());
+    let at = machine.clone();
+    let mut remote = Remote { at, number: 1 };
+    let vfs = Vfs::new(remote.file(1), Arc::new(SpecialHandle(Arc::default())));
+    let mounts = vfs.mounts();
+    let [kept, gone] = [&b"/d/kept"[..], b"/d/gone"].map(|path| within(&vfs, mounts, path));
+    let (fs, files) = (
+        FsContext::new(mounts.root()),
+        vfs::FdTable::new(vfs::DEFAULT_NOFILE),
+    );
+    let caller = Caller {
+        fs: &fs,
+        files: &files,
+        cred: &Arc::new(vfs::Cred::root()),
+    };
+    let flags = abi::AtFlags::empty();
+    vfs.unlinkat(&caller, abi::AT_FDCWD, b"/d/gone", flags)
+        .unwrap();
+    machine.is_silent.store(true, Relaxed);
+
+    let mut know = |filesystem: &Arc<dyn FileSystem>, _: bool| {
+        let is_bottom = filesystem.name() == NOTHING;
+        Ok(Known {
+            number: if is_bottom { BOTTOM } else { 1 },
+            is_made: is_bottom,
+            keeps_numbers: false,
+            is_elsewhere: !is_bottom,
+        })
+    };
+    let mut leaving = Leaving::new(&mut know);
+    leaving.add_tree(mounts, INITIAL).unwrap();
+    let places = [&kept, &gone].map(|path| leaving.place(path).unwrap());
+    let number = leaving.number_of(kept.filesystem(), kept.inode());
+    assert_eq!(number, Err(Why::Value(vfs::places::ELSEWHERE)));
+    let mut record = empty_record();
+    let mut users = LeavingUsers::default();
+    let held = leaving.finish(&mut record, &mut users, 77).unwrap();
+    assert!(held.nameless.is_empty());
+    let held = held.elsewhere.iter();
+    let held: Vec<_> = held.map(|(of, file)| (*of, file.kept_number())).collect();
+    assert_eq!(held, [(1, 1), (1, 2), (1, 3), (1, 4)]);
+
+    record.user_namespaces = users.record().unwrap();
+    let users = Users::of(&record.user_namespaces).unwrap();
+    let mut arrived = Arrived::build(&mut record, &mut remote, &users).unwrap();
+    let again = places.map(|place| arrived.path(&place, &mut remote).unwrap());
+    assert_eq!(
+        again.each_ref().map(|path| path.inode().kept_number()),
+        [3, 4]
+    );
+    assert_eq!(again.each_ref().map(Path::is_unlinked), [false, true]);
+    let root = arrived.namespace().root();
+    assert_eq!(again[0].name_from(&root), b"/d/kept");
+    // Who looks the name up finds the same place.
+    machine.is_silent.store(false, Relaxed);
+    let vfs = Vfs::arrived(
+        arrived.namespace().clone(),
+        Arc::new(SpecialHandle(Arc::default())),
+    );
+    let found = within(&vfs, vfs.mounts(), b"/d/kept");
+    assert_eq!(found.object().0, again[0].object().0);
 }
 
 /// A filesystem that is made of others, with its own files in memory.
@@ -849,6 +1012,9 @@ impl Files for SameAgain {
     fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
         None
     }
+    fn are_elsewhere(&self, _: u32) -> bool {
+        false
+    }
 
     fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
         None
@@ -886,6 +1052,7 @@ fn a_filesystem_on_others_comes_after_those() {
             number: at as u32 + 1,
             is_made: false,
             keeps_numbers: true,
+            is_elsewhere: false,
         })
     };
     let mut leaving = Leaving::new(&mut know);
@@ -1381,6 +1548,7 @@ fn rules_have_their_files() {
                 number,
                 is_made,
                 keeps_numbers: !is_made,
+                is_elsewhere: false,
             })
         };
         Leaving::new(&mut know).ruled(pin)
@@ -1476,6 +1644,9 @@ fn a_filesystem_is_the_one_that_is_mounted() {
         fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
             None
         }
+        fn are_elsewhere(&self, _: u32) -> bool {
+            false
+        }
         fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
             None
         }
@@ -1527,6 +1698,9 @@ fn a_place_has_the_file_that_it_had() {
         }
         fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
             None
+        }
+        fn are_elsewhere(&self, _: u32) -> bool {
+            false
         }
         fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
             None

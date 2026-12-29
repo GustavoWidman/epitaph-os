@@ -234,6 +234,7 @@ impl Filesystems {
             number,
             is_made,
             keeps_numbers: !is_made || is_of_groups(filesystem),
+            is_elsewhere: false,
         })
     }
 
@@ -825,6 +826,10 @@ impl Files for Arrived {
         }
         let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
         is_groups.then(|| cgroup::files::with_number(inode))?
+    }
+
+    fn are_elsewhere(&self, _: u32) -> bool {
+        false
     }
 
     fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {

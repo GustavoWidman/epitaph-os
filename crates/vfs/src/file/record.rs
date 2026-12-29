@@ -22,7 +22,9 @@ impl OpenFile {
         if matches!(self.io, Io::Path { _with: Some(_) }) {
             return Some("a tree of mounts that is in no place");
         }
-        let is_elsewhere = self.view.is_some() || self.is_from_below().is_none();
+        let is_lost = |view: &Arc<dyn Inode>| !view.goes_on();
+        let is_elsewhere =
+            self.view.as_ref().is_some_and(is_lost) || self.is_from_below().is_none();
         is_elsewhere.then_some("a file whose data is elsewhere")
     }
 
@@ -174,6 +176,14 @@ impl OpenFile {
             *file.listing.lock() = Some(Box::new(listing));
         }
         Ok(file)
+    }
+
+    /// Has the description go through `view`, which its filesystem had for it
+    /// alone. Nobody has it yet.
+    pub fn through(mut self, view: Arc<dyn Inode>) -> OpenFile {
+        self.backing = view.backing();
+        self.view = Some(view);
+        self
     }
 
     /// Notes on the file the lost data that others were told of but not the

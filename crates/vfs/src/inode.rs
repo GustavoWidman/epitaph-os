@@ -902,6 +902,12 @@ pub trait Inode: Any + Send + Sync {
         self.metadata().ino
     }
 
+    /// Whether the next kernel has the opening again that this is the
+    /// [view](Inode::open_view) of.
+    fn goes_on(&self) -> bool {
+        false
+    }
+
     /// Whether the directory was removed, so that it takes no names any more,
     /// or the last name of the file. A filesystem whose count of links means
     /// something else knows better.
