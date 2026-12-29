@@ -480,3 +480,56 @@ fn a_reset_drops_what_waits_and_keeps_the_choice() {
     q.enqueue(packet(0), 0);
     assert_eq!(q.dequeue(0).unwrap().0, 0);
 }
+
+/// What another kernel makes of `queue`.
+fn again(queue: &Queue<Frame>, now: u64) -> Queue<Frame> {
+    let classes = queue.children().iter().map(|class| again(class, now));
+    Queue::again(
+        (queue.kind, queue.limit, queue.handle),
+        queue.stats,
+        queue.tokens(),
+        now,
+        classes.collect(),
+    )
+}
+
+#[test]
+fn a_bucket_goes_on_with_the_tokens_it_had() {
+    const MS: u64 = 1_000_000;
+    let kind = Kind::Tbf {
+        rate: 1_000_000,
+        burst: 4000,
+    };
+    let mut q = Queue::new(kind, 10_000);
+    q.handle = 1 << 16;
+    let prio = Kind::Prio {
+        bands: 4,
+        map: [3; 16],
+    };
+    q.replace(0, Queue::new(prio, 100));
+    for id in 0..7 {
+        q.enqueue(packet(id), 0);
+    }
+    for id in 0..3 {
+        assert_eq!(q.dequeue(0).unwrap().0, id);
+    }
+
+    // The time without a kernel fills no bucket, and what waited is lost.
+    let mut next = again(&q, 50 * MS);
+    assert!(next.empty());
+    assert_eq!(
+        (next.handle, next.stats.packets, next.stats.drops),
+        (1 << 16, 3, 4)
+    );
+    let class = &next.children()[0];
+    assert_eq!((class.stats.packets, class.stats.drops), (3, 4));
+    assert_eq!(class.children()[3].stats.packets, 3);
+    assert_eq!(class.children()[0].stats.packets, 0);
+    for id in 0..3 {
+        next.enqueue(packet(id), 50 * MS);
+    }
+    assert_eq!(next.dequeue(50 * MS).unwrap().0, 0);
+    assert!(next.dequeue(50 * MS).is_none());
+    assert_eq!(next.deadline(), Some(51 * MS));
+    assert_eq!(next.dequeue(51 * MS).unwrap().0, 1);
+}

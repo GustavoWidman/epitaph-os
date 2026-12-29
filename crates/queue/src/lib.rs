@@ -196,6 +196,16 @@ impl Kind {
             Self::Tbf { .. } => "tbf",
         }
     }
+
+    /// How many classes a queue of this kind has.
+    pub fn classes(self) -> usize {
+        match self {
+            Self::Tbf { .. } => 1,
+            Self::Prio { bands, .. } => usize::from(bands.clamp(2, 16)),
+            Self::PfifoFast => 3,
+            _ => 0,
+        }
+    }
 }
 
 /// Cumulative counters and current occupancy of one discipline or flow.
@@ -246,6 +256,17 @@ impl Stats {
         self.packets += 1;
         self.bytes += u64::from(bytes);
     }
+    /// What is left once all that waits is gone, which counts as discarded.
+    pub fn without_waiting(self) -> Self {
+        Self {
+            drops: self.drops.wrapping_add(self.queued),
+            queued: 0,
+            backlog: 0,
+            memory: 0,
+            band_packets: [0; 3],
+            ..self
+        }
+    }
     fn add(&mut self, p: &impl Packet) {
         self.queued += 1;
         self.backlog += u64::from(p.bytes());
@@ -282,11 +303,9 @@ const SECOND: u128 = 1_000_000_000;
 impl<P: Packet> Queue<P> {
     /// Empty queue with a limit in packets, or bytes for bfifo and tbf.
     pub fn new(kind: Kind, limit: u32) -> Self {
-        let (classes, leaf) = match kind {
-            Kind::Tbf { .. } => (1, Kind::Bfifo),
-            Kind::Prio { bands, .. } => (usize::from(bands.clamp(2, 16)), Kind::Pfifo),
-            Kind::PfifoFast => (3, Kind::Pfifo),
-            _ => (0, Kind::Pfifo),
+        let leaf = match kind {
+            Kind::Tbf { .. } => Kind::Bfifo,
+            _ => Kind::Pfifo,
         };
         let tokens = if let Kind::Tbf { burst, .. } = kind {
             u128::from(burst) * SECOND
@@ -298,7 +317,9 @@ impl<P: Packet> Queue<P> {
             limit,
             handle: 0,
             stats: Stats::default(),
-            children: (0..classes).map(|_| Self::new(leaf, limit)).collect(),
+            children: (0..kind.classes())
+                .map(|_| Self::new(leaf, limit))
+                .collect(),
             flows: Flows::new(),
             selected: None,
             tokens,
@@ -307,17 +328,49 @@ impl<P: Packet> Queue<P> {
         }
     }
 
+    /// An empty queue that goes on at monotonic time `now` in ns from what
+    /// another one had, with `children` for its classes. `tokens` are those
+    /// that [`Queue::tokens`] told of.
+    pub fn again(
+        (kind, limit, handle): (Kind, u32, u32),
+        stats: Stats,
+        tokens: u64,
+        now: u64,
+        children: Vec<Self>,
+    ) -> Self {
+        assert_eq!(children.len(), kind.classes(), "classes of {}", kind.name());
+        let most = match kind {
+            Kind::Tbf { burst, .. } => u128::from(burst) * SECOND,
+            _ => 0,
+        };
+        Self {
+            kind,
+            limit,
+            handle,
+            stats: stats.without_waiting(),
+            children,
+            flows: Flows::new(),
+            selected: None,
+            tokens: u128::from(tokens).min(most),
+            updated: now,
+            wake: None,
+        }
+    }
+
+    /// What a token bucket may send at once, in billionths of a byte.
+    pub fn tokens(&self) -> u64 {
+        // No more than a burst, of fewer than 2^32 bytes.
+        self.tokens as u64
+    }
+
     /// Drops what waits and what is known of flows. The kinds, limits, handles
     /// and counters of the discipline and its classes stay.
     pub fn reset(&mut self) {
         let mut children = core::mem::take(&mut self.children);
         children.iter_mut().for_each(Self::reset);
         let stats = Stats {
-            queued: 0,
-            backlog: 0,
-            memory: 0,
-            band_packets: [0; 3],
-            ..self.stats
+            drops: self.stats.drops,
+            ..self.stats.without_waiting()
         };
         *self = Self {
             handle: self.handle,
@@ -336,8 +389,8 @@ impl<P: Packet> Queue<P> {
         self.wake = None;
         self.selected = None;
         match kind {
-            Kind::Prio { bands, .. } => {
-                let count = usize::from(bands.clamp(2, 16));
+            Kind::Prio { .. } => {
+                let count = kind.classes();
                 for removed in self.children.iter().skip(count) {
                     self.stats.drops += removed.stats.queued;
                 }
