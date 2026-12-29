@@ -8,3 +8,23 @@ pub(crate) fn wipe_values<T: Copy + Default>(values: &mut [T]) {
     // The compiler must take the zeroes for read, and so write them.
     black_box(values);
 }
+
+/// What [`on_wiped_stack`] zeroes: over twice what making the keys of a disk
+/// takes.
+const STACK: usize = 2048;
+
+/// Calls `f`, and zeroes the stack it ran on.
+pub(crate) fn on_wiped_stack<R>(f: impl FnOnce() -> R) -> R {
+    // Both are calls from the same frame, so theirs begin at the same place.
+    #[inline(never)]
+    fn call<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(never)]
+    fn wipe() {
+        wipe_values(&mut [0u64; STACK / 8]);
+    }
+    let result = call(f);
+    wipe();
+    result
+}

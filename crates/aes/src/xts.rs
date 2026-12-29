@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::{arch::naked_asm, ptr};
 
 use crate::{
-    secret::wipe_values,
+    secret::{on_wiped_stack, wipe_values},
     soft::{Keys, WIDTH},
     BLOCK, ROUNDS,
 };
@@ -41,7 +41,7 @@ pub struct Xts(Schedule);
 
 enum Schedule {
     Hardware(Box<Instructions>),
-    Software(Box<Soft>),
+    Software(Soft),
 }
 
 struct Soft {
@@ -122,14 +122,17 @@ impl Xts {
         if data.len() != tweak.len() {
             return None;
         }
-        let soft = Box::new(Soft {
-            data: Keys::new(data)?,
-            tweak: Keys::new(tweak)?,
-        });
-        Some(Xts(match engine {
-            Engine::Software => Schedule::Software(soft),
-            Engine::Hardware => Schedule::Hardware(Instructions::new(&soft.data, &soft.tweak)),
-        }))
+        // What it returns points to the keys and has no part of them.
+        on_wiped_stack(|| {
+            let soft = Soft {
+                data: Keys::new(data)?,
+                tweak: Keys::new(tweak)?,
+            };
+            Some(Xts(match engine {
+                Engine::Software => Schedule::Software(soft),
+                Engine::Hardware => Schedule::Hardware(Instructions::new(&soft.data, &soft.tweak)),
+            }))
+        })
     }
 
     pub fn engine(&self) -> Engine {

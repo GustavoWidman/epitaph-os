@@ -1,14 +1,14 @@
 //! The device mapper over disks in memory that note what reaches them, hold
 //! requests back and go away.
 
-use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use abi::Errno;
-use aes::{Engine, Run, Xts};
+use aes::{soft::Keys, Engine, Run, Xts};
 use mapper::Entry;
 use vfs::{Dev, Page, PAGE_SIZE};
 
@@ -16,10 +16,11 @@ use super::{
     check,
     sched::Join,
     storage::{assert_within, short_of_memory},
-    walk::stack_used,
+    walk::{stack_left, stack_used},
     Test, TestResult,
 };
 use crate::{
+    arch,
     block::{
         self, mapper::Mapped, stack::MOST, Backend, Batch, BlockDevice, Disk, Driver, Features,
         Limits, Op, Request, Segment, SECTOR_SIZE,
@@ -55,6 +56,7 @@ pub const TESTS: &[Test] = &[
     ("a_wiped_key_is_gone", a_wiped_key_is_gone),
     ("a_key_goes_from_a_busy_disk", a_key_goes_from_a_busy_disk),
     ("writes_end_with_their_key", writes_end_with_their_key),
+    ("keys_leave_the_stack", keys_leave_the_stack),
     ("circles_and_bad_tables", circles_and_bad_tables),
     ("stacks_up_to_the_most", stacks_up_to_the_most),
     ("disks_named_twice", disks_named_twice),
@@ -1088,6 +1090,77 @@ fn writes_end_with_their_key() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// A block in every lane of the bitsliced code: bit `n` of word `b` is bit
+/// `b` of byte `n`.
+fn planes(block: &[u8; aes::BLOCK]) -> [u64; 8] {
+    core::array::from_fn(|b| {
+        let bit = |n: usize| u64::from(block[n % aes::BLOCK] >> b & 1) << n;
+        (0..64).map(bit).sum()
+    })
+}
+
+/// No part of a round key is on the stack once the keys of a disk are made,
+/// after they were used, and when they are gone.
+fn keys_leave_the_stack() -> TestResult {
+    let join = Join::new();
+    join.spawn(|| {
+        let mut key = vec![0; 64];
+        crate::random::fill(&mut key);
+        let mut bytes = vec![0; PAGE_SIZE];
+        let at = bytes.as_mut_ptr();
+        let run = Run {
+            number: 0,
+            step: 1,
+            unit: SECTOR,
+            units: PAGE_SIZE / SECTOR,
+        };
+        let mut seen = Vec::new();
+        for engine in [Engine::Hardware, Engine::Software] {
+            let (left, xts) = stack_left(|| Xts::new(&key, engine));
+            let xts = xts.ok_or("no keys of 64 bytes")?;
+            seen.push((engine, "made", left));
+            if engine == Engine::Software || arch::has_aes() {
+                let (left, ()) = stack_left(|| {
+                    // SAFETY: the run is all of `bytes`.
+                    unsafe {
+                        xts.encrypt(run, at, at);
+                        xts.decrypt(run, at, at);
+                    }
+                });
+                seen.push((engine, "used", left));
+            }
+            let (left, ()) = stack_left(|| drop(xts));
+            seen.push((engine, "gone", left));
+        }
+
+        // Only here, as this leaves the round keys on the stack.
+        let mut words = BTreeSet::new();
+        // Each word of a plane repeats 16 bits, which others may do too.
+        let mut pairs = BTreeSet::new();
+        for half in key.chunks(32) {
+            let keys = Keys::new(half).ok_or("no key of 32 bytes")?;
+            for round in 0..=keys.rounds() {
+                for block in [keys.round(round), keys.unmixed(round)] {
+                    words.extend(block.as_chunks().0.iter().map(|it| u64::from_ne_bytes(*it)));
+                    pairs.extend(planes(&block).array_windows::<2>().copied());
+                }
+            }
+        }
+        let mut clean = true;
+        for (engine, step, left) in &seen {
+            let whole = left.iter().filter(|word| words.contains(word)).count();
+            let sliced = left.array_windows::<2>();
+            let sliced = sliced.filter(|pair| pairs.contains(*pair)).count();
+            if whole + sliced != 0 {
+                kprintln!("{engine:?} {step}: {whole} words, {sliced} pairs of planes");
+                clean = false;
+            }
+        }
+        check(clean, "round keys are on the stack")
+    })?;
+    join.wait(1)
 }
 
 /// Tables that cannot work are refused, and leave their devices free.
