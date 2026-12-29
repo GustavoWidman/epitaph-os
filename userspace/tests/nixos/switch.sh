@@ -24,29 +24,7 @@ active() {
     sort "$dir/active"
 }
 
-# SSH can return before logind closes its session. Once the scopes are
-# gone, terminate the users instead of waiting out UserStopDelaySec.
-deadline=$(($(date +%s) + 6))
-wait_for_exit() {
-    while :; do
-        systemctl list-units --state=active --plain --no-legend "$@" > "$dir/remaining"
-        [ -s "$dir/remaining" ] || return 0
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            loginctl list-sessions
-            systemctl list-units --all 'session-*.scope' 'user*.service' 'run-user-*.mount'
-            exit 1
-        fi
-        sleep 0.1
-    done
-}
-
-wait_for_exit 'session-*.scope'
-systemctl list-units --state=active --plain --no-legend 'user@*.service' > "$dir/users"
-while read -r unit _; do
-    uid=${unit#user@}
-    loginctl terminate-user "${uid%.service}"
-done < "$dir/users"
-wait_for_exit 'session-*.scope' 'user@*.service' 'user-runtime-dir@*.service' 'run-user-*.mount'
+sh /etc/test-end-logins
 
 # Earlier tests activate these daemons over D-Bus. Stop them synchronously
 # so that an idle exit during the switch cannot look like a restart.

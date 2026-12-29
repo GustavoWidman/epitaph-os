@@ -5,6 +5,7 @@
 set -eu
 [ "$(cat /etc/test-suite)" = nixos ] || exit 0
 export LC_ALL=C PATH=/run/current-system/sw/bin:$PATH
+sh /etc/test-end-logins
 original=$(readlink -e /run/current-system)
 next=$(readlink -e "$original/specialisation/plain-scripts")
 units=etc/systemd/system
