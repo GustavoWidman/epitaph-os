@@ -18,15 +18,17 @@ pub struct Flakey<'a> {
 /// What goes wrong, and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Faults {
-    up: u32,
-    down: u32,
-    reads_fail: bool,
-    writes: Writes,
+    /// For how many seconds all goes well, and for how many it does not. Not
+    /// both are 0, and their sum fits.
+    pub up: u32,
+    pub down: u32,
+    pub reads_fail: bool,
+    pub writes: Writes,
 }
 
 /// What becomes of writes, discards and flushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Writes {
+pub enum Writes {
     Pass,
     Vanish,
     Fail,
