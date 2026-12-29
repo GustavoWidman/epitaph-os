@@ -21,7 +21,7 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::get_opt;
 use cases::netlink::{self, dump, Request, NLM_F_CREATE, NLM_F_DUMP};
-use cases::networks::{eventually, eventually_or, nest, with, Machine};
+use cases::networks::{eventually, nest, with, within, Machine};
 use cases::nftables::{
     self, generation, packets_in, Batch, ACCEPT, INET, INPUT, NETLINK_NETFILTER, NEW_ELEMENT,
     NEW_RULE, NEW_TABLE, SUBSYSTEM,
@@ -31,7 +31,7 @@ use disk::ends;
 use disk::next::{self, say, Next, INIT};
 use disk::paths::settle;
 use disk::stay::{make, mount, BIND};
-use disk::together::{around, descriptor_of, Words, Worker};
+use disk::together::{around, descriptor_of, Words, Worker, GOES_ON};
 use disk::tracked::{self, Brief};
 
 /// How many kernels it goes on under before the one with the large rules.
@@ -717,7 +717,7 @@ fn go_on() -> ! {
         let now = connections();
         tracked.compare(&now);
         let went_on = || connections().went_on_since(&now);
-        eventually_or("packets over all connections", went_on, || {
+        within(GOES_ON, "packets over all connections", went_on, || {
             state(&talks.streams, &now)
         });
         talks.look(&now);

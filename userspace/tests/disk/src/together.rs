@@ -191,6 +191,12 @@ pub fn descriptor_of(pid: Pid, fd: i32) -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(must(theirs, "pidfd_getfd") as i32) }
 }
 
+/// So long at most takes what goes on under the next kernel to do something.
+/// The other end of a connection waits longer after each segment that no kernel
+/// answered: on a slow machine for some seconds, and for as long again if the
+/// next one is lost too.
+pub const GOES_ON: Duration = Duration::from_secs(20);
+
 /// One that does something over and over, and counts how often it did.
 pub struct Worker {
     name: &'static str,
@@ -230,7 +236,7 @@ impl Worker {
         let start = Instant::now();
         let last = self.count.load(Ordering::Relaxed);
         while self.count.load(Ordering::Relaxed) < last + 2 {
-            if start.elapsed() > Duration::from_secs(20) {
+            if start.elapsed() > GOES_ON {
                 fail(format!("{} does not go on{}", self.name, state()));
             }
             thread::sleep(Duration::from_millis(1));
