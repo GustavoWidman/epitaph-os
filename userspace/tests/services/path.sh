@@ -52,6 +52,8 @@ cat > /run/systemd/system/self.service <<'UNIT'
 Type=oneshot
 ExecStart=/bin/sh -c 'echo run >> /run/self; echo run $TRIGGER_UNIT $TRIGGER_PATH >> /run/runs'
 UNIT
+# That it appears is a change as well, and comes before the end of the first write.
+: > /run/self
 systemctl daemon-reload
 systemctl start self.path || fail "self.path did not start"
 has_run() {
