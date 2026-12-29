@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
 use handover::{
-    parts::{DiskFilesystem, DiskPart, DiskSettings, Place, SwapArea},
+    parts::{DiskFilesystem, DiskPart, DiskSettings, LowerDisk, Place, SwapArea},
     Bytes,
 };
 use vfs::{Dev, FileSystem, PAGE_SIZE};
@@ -84,7 +84,7 @@ fn named(
     record: &[DiskFilesystem],
     disks: &[(&str, &[u8])],
 ) -> Result<(Vec<Option<String>>, usize), String> {
-    let mut known = KnownDisk::all_of(record, &[])?;
+    let mut known = KnownDisk::all_of(record, &[], &[])?;
     let given = recognize(&mut known, &found(disks))?;
     let names = given.iter().map(|disk| Some(disk.as_ref()?.name().into()));
     Ok((names.collect(), known.len()))
@@ -184,7 +184,7 @@ pub(super) fn by_its_swap_area() -> TestResult {
     };
     let [own, other] = [1, 2].map(image);
     let named = |filesystems: &[DiskFilesystem], area, disks: &[(&str, &[u8])]| {
-        let mut known = KnownDisk::all_of(filesystems, &[area])?;
+        let mut known = KnownDisk::all_of(filesystems, &[area], &[])?;
         let given = recognize(&mut known, &found(disks))?;
         let at = given.iter().position(|disk| disk.is_some());
         Ok::<_, String>((at, known.len()))
@@ -236,7 +236,7 @@ pub(super) fn among_copies() -> TestResult {
     )?;
     let names = named(&part, &[("sda", &image), ("sdb", &image)]);
     check(
-        names == Err("2 disks have what was on sdq".into()),
+        names == Err("2 disks have what was on sdq: sda, sdb".into()),
         "one of two copies is taken",
     )
 }
@@ -249,15 +249,15 @@ pub(super) fn with_its_numbers() -> TestResult {
     let partition = on_partition(&part, "sdq", SDQ, Dev::new(65, 2));
     for record in [partition, of_nvme(701)] {
         let record = [record];
-        let known = KnownDisk::all_of(&record, &[]);
+        let known = KnownDisk::all_of(&record, &[], &[]);
         let known = known.map_err(|_| "a disk cannot have its number again")?;
         check(
-            KnownDisk::all_of(&record, &[]).is_err(),
+            KnownDisk::all_of(&record, &[], &[]).is_err(),
             "two disks have the same number",
         )?;
         drop(known);
         check(
-            KnownDisk::all_of(&record, &[]).is_ok(),
+            KnownDisk::all_of(&record, &[], &[]).is_ok(),
             "a number is not given back",
         )?;
     }
@@ -267,16 +267,87 @@ pub(super) fn with_its_numbers() -> TestResult {
         on(&part, "nvme9n1", SDQ),
         on(&part, "sd", SDQ),
         on(&part, "sdQ", SDQ),
-        on(&part, "loop0", Dev::new(7, 0)),
+        on(&part, "loop0", SDQ),
         on(&part, "", SDQ),
         on_partition(&part, "sdq", SDQ, Dev::new(65, 3)),
         of_nvme(700),
     ];
     let mut wrong = wrong.iter().map(core::slice::from_ref);
     check(
-        wrong.all(|record| KnownDisk::all_of(record, &[]).is_err()),
+        wrong.all(|record| KnownDisk::all_of(record, &[], &[]).is_err()),
         "a disk has a number that is not its own",
+    )?;
+    // No driver finds these.
+    let made = [
+        on(&part, "loop0", Dev::new(7, 0)),
+        on(&part, "dm-0", Dev::new(253, 0)),
+    ];
+    let known = KnownDisk::all_of(&made, &[], &[]);
+    check(
+        known.is_ok_and(|known| known.is_empty()),
+        "a disk that is made of others is looked for",
     )
+}
+
+/// What a disk below others starts with tells it from all others, whatever it is
+/// called, and of two that start with the same it is neither.
+pub(super) fn by_their_first_bytes() -> TestResult {
+    let lower = |partition, device: Dev, image: &[u8]| LowerDisk {
+        part: DiskPart {
+            name: Bytes(b"sdq".into()),
+            disk: SDQ.encode(),
+            is_disk_protected: false,
+            partition,
+            device: device.encode(),
+            is_protected: false,
+            len: image.len() as u64,
+        },
+        first: !checksum::crc32c(!0, &image[..image.len().min(PAGE_SIZE)]),
+    };
+    let own = pattern(1, 4 * PAGE_SIZE);
+    let mut other = own.clone();
+    other[PAGE_SIZE - 1] ^= 1;
+    let mut longer = own.clone();
+    longer.extend_from_slice(&other);
+    longer[PAGE_SIZE] ^= 1;
+    let named = |lower, disks: &[(&str, &[u8])]| {
+        let mut known = KnownDisk::all_of(&[], &[], &[lower])?;
+        let given = recognize(&mut known, &found(disks))?;
+        let at = given.iter().position(|disk| disk.is_some());
+        Ok::<_, String>((at, known.first().map(KnownDisk::others)))
+    };
+    let whole = || lower(0, SDQ, &own);
+    for disk in [&own, &longer] {
+        check(
+            named(whole(), &[("sdq", &other), ("sda", disk)]) == Ok((Some(1), None)),
+            "a disk is not found by its first bytes",
+        )?;
+    }
+    let why = ": on sdq the disk starts with something else, \
+               on sda the disk has 12288 bytes, not 16384";
+    let shorter = &own[..3 * PAGE_SIZE];
+    check(
+        named(whole(), &[("sdq", &other), ("sda", shorter)]) == Ok((None, Some(why.into()))),
+        "nobody says which disks are another one",
+    )?;
+    check(
+        named(whole(), &[("sdb", &other), ("sda", &longer), ("sdq", &own)])
+            == Err("2 disks have what was on sdq: sda, sdq".into()),
+        "one of two that start with the same is taken",
+    )?;
+
+    // Less than a page.
+    let short = &own[..PAGE_SIZE / 2];
+    let sectors = (short.len() as u64 / SECTOR_SIZE) as u32;
+    let table = partitioned(&own, START, sectors);
+    let has = |image: &[u8]| {
+        let lower = lower(PARTITION, Dev::new(65, 2), image);
+        named(lower, &[("sda", &own), ("sdb", &table)]).map(|(at, _)| at)
+    };
+    check(has(short) == Ok(Some(1)), "a partition is not found")?;
+    let mut wrong = short.to_vec();
+    wrong[0] ^= 1;
+    check(has(&wrong) == Ok(None), "another partition is taken")
 }
 
 /// NVMe disks are called after their controllers. Where one has the name of
@@ -287,7 +358,7 @@ pub(super) fn beside_others() -> TestResult {
         on(&part, "nvme1n1", NVME),
         on(&part, "nvme3n1", Dev::new(259, 701)),
     ];
-    let known = KnownDisk::all_of(&record, &[]);
+    let known = KnownDisk::all_of(&record, &[], &[]);
     let mut known = known.map_err(|_| "the disks cannot have their numbers")?;
     let missing = known.split_off(1);
     let mut given: Vec<Option<KnownDisk>> = vec![known.pop()];

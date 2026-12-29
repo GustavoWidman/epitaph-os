@@ -309,7 +309,7 @@ fn finish_boot(left: Option<Box<Record>>) {
 fn expect_what_was_left(record: &Record) {
     use handover::parts::{of_net, INITIAL};
 
-    if let Err(why) = block::known::expect(&record.disk_filesystems, &record.swap_areas) {
+    if let Err(why) = block::known::expect(record) {
         fail(format_args!("cannot go on with the disks: {why}"));
     }
     block::settings::expect(&record.disk_settings);
