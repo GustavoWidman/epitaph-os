@@ -4,6 +4,8 @@
 use alloc::{format, sync::Arc, vec, vec::Vec};
 use core::{
     array,
+    mem::{self, ManuallyDrop},
+    ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -62,14 +64,53 @@ pub(super) const TESTS: &[Test] = &[
 /// All memory that the kernel gets as long as it may wait for more.
 struct Held {
     pages: Vec<PhysAddr>,
-    objects: Arc<IrqSpinLock<Vec<Vec<u8>>>>,
+    objects: Arc<IrqSpinLock<Objects>>,
+}
+
+/// Objects of the heap, of [`LINK`] bytes or more. Each has in it where the one
+/// before is and how long that is, so there may be any number of them.
+#[derive(Default)]
+struct Objects {
+    /// Of no length if there is none.
+    last: Vec<u8>,
+}
+
+const WORD: usize = size_of::<usize>();
+const LINK: usize = 2 * WORD;
+
+impl Objects {
+    fn push(&mut self, mut object: Vec<u8>) {
+        assert!(object.capacity() >= LINK, "no room for a link");
+        let before = ManuallyDrop::new(mem::take(&mut self.last));
+        object.clear();
+        object.extend_from_slice(&before.as_ptr().expose_provenance().to_ne_bytes());
+        object.extend_from_slice(&before.capacity().to_ne_bytes());
+        self.last = object;
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let word = |at: usize| Some(usize::from_ne_bytes(*self.last[at..].first_chunk()?));
+        let (start, room) = (word(0)?, word(WORD)?);
+        let len = if room == 0 { 0 } else { LINK };
+        // SAFETY: `push` had them from a vector that it did not drop, which was
+        // empty or had a link.
+        let before =
+            unsafe { Vec::from_raw_parts(ptr::with_exposed_provenance_mut(start), len, room) };
+        Some(mem::replace(&mut self.last, before))
+    }
+}
+
+impl Drop for Objects {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
 }
 
 impl Held {
     fn new() -> Result<Held, &'static str> {
         let mut held = Held {
             pages: Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE),
-            objects: Arc::new(IrqSpinLock::new(Vec::with_capacity(1 << 16))),
+            objects: Arc::new(IrqSpinLock::new(Objects::default())),
         };
         // The threads that take what the heap has on each CPU start while there
         // is memory, and take turns after it is gone.
@@ -81,9 +122,9 @@ impl Held {
                 while turn.load(Ordering::Acquire) != at {
                     sched::yield_now();
                 }
-                let taken = take_objects(&objects);
+                take_objects(&objects);
                 turn.store(at + 1, Ordering::Release);
-                taken
+                Ok(())
             })?;
         }
         // What the caches of files can give goes first.
@@ -106,20 +147,18 @@ impl Held {
 }
 
 /// Takes what the heap has left of slabs of any size, and what this CPU has.
-fn take_objects(objects: &IrqSpinLock<Vec<Vec<u8>>>) -> TestResult {
-    for size in (16..3072).step_by(16) {
+fn take_objects(objects: &IrqSpinLock<Objects>) {
+    for size in (LINK..3072).step_by(16) {
         while let Some(object) = mm::object_if_left(size) {
-            let mut objects = objects.lock();
-            check(objects.len() < objects.capacity(), "too many objects")?;
-            objects.push(object);
+            objects.lock().push(object);
         }
     }
-    Ok(())
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        drop(core::mem::take(&mut *self.objects.lock()));
+        let objects = mem::take(&mut *self.objects.lock());
+        drop(objects);
         for page in self.pages.drain(..) {
             frame::free_frames(page, 0);
         }
