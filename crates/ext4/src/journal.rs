@@ -668,7 +668,8 @@ impl<S: BlockDevice> Filesystem<S> {
     /// skipping revoked copies, flushes, and marks the log empty. Returns
     /// the number of transactions replayed. Every checksum is verified
     /// before the first write: a damaged log fails with `Checksum`, and it
-    /// and the filesystem stay as they are for e2fsck.
+    /// and the filesystem stay as they are for e2fsck. What the superblock
+    /// tells of damage stays, see [`Filesystem::keep_told`].
     pub(crate) fn replay(&self, journal: &mut Journal) -> Result<usize, Error> {
         let Replay {
             transactions,
@@ -680,7 +681,13 @@ impl<S: BlockDevice> Filesystem<S> {
             let blocks = copies
                 .by_ref()
                 .take(REPLAYED_AT_ONCE)
-                .map(|(&target, copy)| Ok((target, self.replayed(journal, copy)?)))
+                .map(|(&target, copy)| {
+                    let mut bytes = self.replayed(journal, copy)?;
+                    if target == self.superblock_place().0 {
+                        self.keep_told(&mut bytes)?;
+                    }
+                    Ok((target, bytes))
+                })
                 .collect::<Result<Vec<_>, Error>>()?;
             if blocks.is_empty() {
                 break;

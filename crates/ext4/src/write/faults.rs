@@ -3,7 +3,11 @@
 //! was found, and what the first and the last of it was. The fields are those
 //! of Linux, which `dumpe2fs` shows and `e2fsck` empties.
 
+use core::ops::Range;
+
 use super::{ERROR_FS, STATE_AT};
+use crate::crc::crc32c;
+use crate::superblock;
 use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem, Time};
 
 /// How often damage was found.
@@ -41,6 +45,9 @@ const LAST: Place = Place {
     line: 0x1D4,
     code: 0x27B,
 };
+/// All that the superblock tells: the count and most of both faults, and the
+/// bytes that came later.
+const TOLD: [Range<usize>; 2] = [COUNT_AT..0x200, 0x278..0x27C];
 /// The bytes for the name of what is damaged, which ends with them or a zero.
 const WHAT_LEN: usize = 32;
 
@@ -147,6 +154,33 @@ impl<S: BlockSource> Filesystem<S> {
         let mut faults = Faults::new();
         faults.add(Fault { err, ino, time });
         self.tell_faults(&faults)
+    }
+
+    /// Has `block`, the copy of the superblock's block in the journal, tell of
+    /// the damage that the superblock in its place tells of. Linux writes that
+    /// there past the journal where damage ends the changes.
+    pub(crate) fn keep_told(&self, block: &mut [u8]) -> Result<(), Error> {
+        let (number, at) = self.superblock_place();
+        let place = self.read_block(number)?;
+        let place = &place[at..at + superblock::LEN];
+        let sb = &mut block[at..at + superblock::LEN];
+        let has_errors = le16(place, STATE_AT) & ERROR_FS;
+        let is_behind = le32(sb, COUNT_AT) < le32(place, COUNT_AT);
+        if has_errors & !le16(sb, STATE_AT) == 0 && !is_behind {
+            return Ok(());
+        }
+        let state = le16(sb, STATE_AT) | has_errors;
+        set16(sb, STATE_AT, state);
+        if is_behind {
+            for told in TOLD {
+                sb[told.clone()].copy_from_slice(&place[told]);
+            }
+        }
+        if self.sb.csum_seed.is_some() {
+            let sum = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
+            set32(sb, superblock::CHECKSUM_AT, sum);
+        }
+        Ok(())
     }
 
     /// Has the superblock say that the filesystem has errors, so that the next
