@@ -377,7 +377,7 @@ fn copies(space: &mut AddressSpace) -> TestResult {
 fn stack_guard(space: &mut AddressSpace) -> TestResult {
     let stack = anonymous(space, Placement::Anywhere, 1, RW, Sharing::Private)?;
     let (start, end) = (stack.as_u64(), stack.as_u64() + PAGE);
-    space.change_traits(start..end, Traits::GROWS_DOWN, Traits::NONE);
+    space.give_traits(start..end, Traits::GROWS_DOWN, Traits::NONE);
     for depth in [0, 16, 400] {
         let start = start - depth * PAGE;
         check(
@@ -711,7 +711,7 @@ fn asked(space: &mut AddressSpace) -> TestResult {
                     0 => (some, Traits::NONE),
                     _ => (Traits::NONE, some),
                 };
-                space.change_traits(start.as_u64()..end, add, remove);
+                space.give_traits(start.as_u64()..end, add, remove);
                 true
             }
             5 => {

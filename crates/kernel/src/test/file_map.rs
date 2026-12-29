@@ -279,7 +279,7 @@ fn faults_in_order() -> TestResult {
         space
             .map(place, len, RW, Sharing::Shared, backing, VmaName::Anonymous)
             .map_err(|_| "mapping the file failed")?;
-        space.change_traits(base..end, traits, Traits::NONE);
+        space.give_traits(base..end, traits, Traits::NONE);
         for (page, wanted) in steps {
             space
                 .handle_fault(VirtAddr::new(base + page * PAGE), Access::Read)
@@ -416,7 +416,7 @@ pub(super) fn stores_in_order(fs: Arc<dyn FileSystem>) -> TestResult {
         })?;
     }
     clean(&mut space)?;
-    space.change_traits(base..base + PAGES * PAGE, Traits::RANDOM, Traits::NONE);
+    space.give_traits(base..base + PAGES * PAGE, Traits::RANDOM, Traits::NONE);
     store(&mut space, &mut (0..33), &|page| page < 33)
 }
 

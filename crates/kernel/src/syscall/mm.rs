@@ -187,7 +187,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             let start = start.as_u64();
             let pages = start..start + (len as u64).next_multiple_of(PAGE_SIZE as u64);
             if asked != Traits::NONE {
-                space.change_traits(pages.clone(), asked, refused);
+                space.give_traits(pages.clone(), asked, refused);
             }
             Ok((pages, traits))
         })?;
@@ -364,7 +364,7 @@ pub fn mseal(address: u64, len: u64, flags: u64) -> Result {
         if !space.covers(address, end) {
             return Err(Errno::ENOMEM);
         }
-        space.change_traits(address..end, Traits::SEALED, Traits::NONE);
+        space.change_traits(address..end, Traits::SEALED, Traits::NONE)?;
         Ok(0)
     })
 }

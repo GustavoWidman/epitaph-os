@@ -73,7 +73,7 @@ pub(super) fn build(
         Backing::Anonymous,
         VmaName::Stack,
     )?;
-    space.change_traits(start.as_u64()..top, Traits::GROWS_DOWN, Traits::NONE);
+    space.give_traits(start.as_u64()..top, Traits::GROWS_DOWN, Traits::NONE);
 
     let mut stack = Stack { space, top };
     let execfn = stack.push_string(args.started_as)?;
