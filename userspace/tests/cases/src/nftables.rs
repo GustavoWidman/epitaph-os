@@ -484,6 +484,19 @@ pub fn verdict(code: i32, chain: &str) -> Vec<Vec<u8>> {
     vec![expression("immediate", &[(1, &be(0)), (2, &data)])]
 }
 
+/// Flags of [`queue`]: packets go on when nobody listens, and the CPU chooses.
+pub const BYPASS: u16 = 1;
+pub const FANOUT: u16 = 2;
+
+/// Leaves a packet to whoever listens at one of `count` queues from `first`
+/// on.
+pub fn queue(first: u16, count: u16, flags: u16) -> Vec<Vec<u8>> {
+    let data =
+        [(1, first), (2, count), (3, flags)].map(|(kind, value)| (kind, value.to_be_bytes()));
+    let data = data.each_ref().map(|(kind, value)| (*kind, &value[..]));
+    vec![expression("queue", &data)]
+}
+
 /// Refuses a packet with the answer of a closed port.
 pub fn reject() -> Vec<Vec<u8>> {
     const ICMPX: u32 = 2;
