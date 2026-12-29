@@ -1112,6 +1112,7 @@ pub(super) const NETWORK_TEST: &str = "kexec::network";
 pub(super) const OPENED_TEST: &str = "kexec::opened";
 pub(super) const VOLUME_TEST: &str = "kexec::volume";
 pub(super) const KEXEC_SWAP_TEST: &str = "kexec::swap";
+pub(super) const LOGIN_TEST: &str = "kexec::login";
 pub(super) const GROUPS_TEST: &str = "kexec::groups";
 pub(super) const PIDS_TEST: &str = "kexec::pids";
 pub(super) const NETWORKS_TEST: &str = "kexec::networks";
@@ -1145,6 +1146,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     OPENED_TEST,
     VOLUME_TEST,
     KEXEC_SWAP_TEST,
+    LOGIN_TEST,
     GROUPS_TEST,
     PIDS_TEST,
     NETWORKS_TEST,
