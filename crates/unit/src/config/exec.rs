@@ -755,6 +755,18 @@ impl Exec {
         self.tty_path_set || [&self.stdin, &self.stdout, &self.stderr].contains(&&Stream::Tty)
     }
 
+    /// For the commands beside a daemon whose input is a terminal. They may
+    /// write to it, but it stays that of the daemon's session: it would be hung
+    /// up when a session that took it over ends.
+    pub fn leave_terminal(&mut self) {
+        if self.stdin == Stream::Tty {
+            self.stdin = Stream::Null;
+            if self.stdout == Stream::Inherit {
+                self.stdout = Stream::Tty;
+            }
+        }
+    }
+
     /// The variables that tell a process what terminal it is on, if its
     /// environment does not. The kernel's command line, of which these are the
     /// `words`, may say so for each. A virtual console is known, and of any

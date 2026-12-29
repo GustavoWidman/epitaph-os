@@ -3,6 +3,7 @@
 
 use crate::common::world::World;
 use crate::common::Tree;
+use unit::config::exec::Stream;
 use unit::config::{Body, JobMode};
 use unit::manager::{Action, Event, JobResult, Notification, Request};
 use unit::name::Name;
@@ -294,6 +295,36 @@ fn a_reload_reads_the_pid_file_again() {
     assert_eq!(world.last_result(), Some(JobResult::Done));
     assert_eq!(world.main_pid("a.service"), second);
     assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn the_commands_beside_a_daemon_leave_it_its_terminal() {
+    let streams = |world: &World| {
+        let exec = &world.running("a.service").last().expect("it runs").exec;
+        (exec.stdin.clone(), exec.stdout.clone())
+    };
+    for (settings, before, beside) in [
+        ("", Stream::Inherit, Stream::Tty),
+        ("StandardOutput=journal", Stream::Journal, Stream::Journal),
+    ] {
+        let mut world = started(&format!(
+            "StandardInput=tty\nExecStartPre=/sleep 1\nExecStart=/daemon\n\
+             ExecStartPost=/sleep 1\nExecStop=/sleep 1\nExecStopPost=/sleep 1\n{settings}"
+        ));
+        assert_eq!(streams(&world), (Stream::Tty, before.clone()));
+        world.pass(1.0);
+        assert_eq!(world.state("a.service"), "activating (start-post)");
+        let daemon = &world.running("a.service")[0].exec;
+        assert_eq!((&daemon.stdin, &daemon.stdout), (&Stream::Tty, &before));
+        assert_eq!(streams(&world), (Stream::Null, beside.clone()));
+        world.pass(1.0);
+        world.stop("a.service");
+        assert_eq!(world.state("a.service"), "deactivating (stop)");
+        assert_eq!(streams(&world), (Stream::Null, beside.clone()));
+        world.pass(1.0);
+        assert_eq!(world.state("a.service"), "deactivating (stop-post)");
+        assert_eq!(streams(&world), (Stream::Null, beside));
+    }
 }
 
 #[test]
