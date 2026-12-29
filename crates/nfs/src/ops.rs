@@ -5,6 +5,7 @@
 use crate::{
     attr::{Bitmap, Changes},
     handle::{Handle, StateId},
+    locks::Span,
     record,
     rpc::{self, Credential, Target},
     xdr::{Place, Writer, Written, UNIT},
@@ -230,6 +231,17 @@ pub struct Range {
 
 impl Range {
     pub const TO_END: u64 = u64::MAX;
+}
+
+/// How a lock is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taking {
+    /// Now or not at all.
+    Now,
+    /// The client will ask again, so the server may call when it is free.
+    Waits,
+    /// The client had it before the server restarted.
+    Back,
 }
 
 /// Who takes a lock.
@@ -602,11 +614,12 @@ impl Compound {
     }
 
     /// Takes a lock, or fails if another has one in the way.
-    pub fn lock(&mut self, range: Range, is_write: bool, reclaims: bool, locker: Locker<'_>) {
+    pub fn lock(&mut self, span: Span, taking: Taking, locker: Locker<'_>) {
         let writer = self.operation(Operation::LOCK);
-        writer.u32(lock_type(is_write));
-        writer.bool(reclaims);
-        range.write(writer);
+        let waits = if taking == Taking::Waits { 2 } else { 0 };
+        writer.u32(lock_type(span.is_write) + waits);
+        writer.bool(taking == Taking::Back);
+        span.range.write(writer);
         match locker {
             Locker::New { open, owner } => {
                 writer.bool(true);
@@ -720,8 +733,8 @@ fn write_owner(writer: &mut Writer, owner: &[u8]) {
     writer.opaque(owner);
 }
 
-/// There are two more, with which a client says that it will ask again if it
-/// does not get the lock.
+/// The two that follow are for a client that will ask again if it does not get
+/// the lock.
 fn lock_type(is_write: bool) -> u32 {
     if is_write {
         2

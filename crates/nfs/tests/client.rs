@@ -6,11 +6,15 @@ use buffer::Bytes;
 use common::Noise;
 use nfs::{
     answer::Answers,
-    client::{owner_name, Ask, Begun, Client, Do, Errand, Introduction, Opening, Received},
+    client::{
+        lock_name, owner_name, Ask, Begun, Client, Do, Errand, Introduction, Opening, Received,
+    },
     handle::{Handle, StateId},
+    locks::{self, LockId, LockRoom, Locking, Span, Word},
     opens::{OpenId, Room},
     ops::{
-        share, Channel, Claim, ClientOwner, Compound, Open, Operation, Request, SessionId, Stable,
+        share, Channel, Claim, ClientOwner, Compound, Open, Operation, Range, Request, SessionId,
+        Stable, Taking,
     },
     options::Options,
     record::Records,
@@ -35,6 +39,41 @@ const CHANNEL: Channel = Channel {
     slots: 8,
 };
 
+/// What is locked of a file, whose bytes from the last one of these on are
+/// locked together: 0 for nothing, 1 to read, 2 to write.
+type Locked = [u8; 8];
+
+/// A lock of these bytes, with the last of them for all that follow.
+fn range(start: usize, end: usize) -> Range {
+    let start = start as u64;
+    let len = match end {
+        8 => Range::TO_END,
+        end => end as u64 - start,
+    };
+    Range { start, len }
+}
+
+/// The bytes of a range.
+fn places(range: Range) -> std::ops::Range<usize> {
+    let end = range.start.saturating_add(range.len);
+    range.start.min(8) as usize..end.min(8) as usize
+}
+
+/// Whether locks of two owners exclude each other.
+fn exclude(one: &Locked, other: &Locked) -> bool {
+    let mut both = one.iter().zip(other);
+    both.any(|(&one, &other)| one > 0 && other > 0 && one + other > 2)
+}
+
+/// What a server knows of the locks of an owner on a file.
+#[derive(Clone, Copy, Debug)]
+struct ServerLocks {
+    state: StateId,
+    /// The open that they belong to.
+    open: [u8; 12],
+    locked: Locked,
+}
+
 /// What a server knows of an open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
@@ -51,16 +90,20 @@ impl Held {
         })
     }
 
-    /// Whether `state`, which is of this open, is the one that it has now.
-    /// Zero stands for that.
     fn check(&self, state: &StateId) -> Status {
-        if state.sequence == 0 || self.state == *state {
-            Status::OK
-        } else if state.is_after(&self.state) {
-            Status::BAD_STATEID
-        } else {
-            Status::OLD_STATEID
-        }
+        check(&self.state, state)
+    }
+}
+
+/// Whether `state`, which is of the same open as `own`, is the one that it has
+/// now. Zero stands for that.
+fn check(own: &StateId, state: &StateId) -> Status {
+    if state.sequence == 0 || own == state {
+        Status::OK
+    } else if state.is_after(own) {
+        Status::BAD_STATEID
+    } else {
+        Status::OLD_STATEID
     }
 }
 
@@ -106,6 +149,9 @@ struct Server {
     /// To which session the connection belongs.
     bound: BTreeSet<SessionId>,
     opens: BTreeMap<(Vec<u8>, Vec<u8>), Held>,
+    locks: BTreeMap<(Vec<u8>, Vec<u8>), ServerLocks>,
+    /// What another client has locked of each file.
+    elsewhere: BTreeMap<Vec<u8>, Locked>,
     /// Opens that were taken away, until the client has heard of it.
     revoked: BTreeSet<[u8; 12]>,
     calls_back: bool,
@@ -114,6 +160,8 @@ struct Server {
     /// Opens may be had back, and no others made.
     in_grace: bool,
     refuses_reclaims: bool,
+    /// The same for locks alone.
+    refuses_locks: bool,
     reduces_nothing: bool,
     /// Why it does not open a file again that the client names by its handle.
     refuses_handles: Option<Status>,
@@ -151,11 +199,14 @@ impl Server {
             created: SessionId::default(),
             bound: BTreeSet::new(),
             opens: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            elsewhere: BTreeMap::new(),
             revoked: BTreeSet::new(),
             calls_back: true,
             is_broken: false,
             in_grace: false,
             refuses_reclaims: false,
+            refuses_locks: false,
             reduces_nothing: false,
             refuses_handles: None,
             has_reclaimed: false,
@@ -177,6 +228,7 @@ impl Server {
         self.client = None;
         self.sessions.clear();
         self.opens.clear();
+        self.locks.clear();
         self.revoked.clear();
         self.in_grace = true;
         self.has_reclaimed = false;
@@ -189,6 +241,7 @@ impl Server {
         self.client = None;
         self.sessions.clear();
         self.opens.clear();
+        self.locks.clear();
         self.revoked.clear();
         self.has_reclaimed = false;
         self.disconnect();
@@ -198,7 +251,51 @@ impl Server {
     fn revoke(&mut self) {
         if let Some((_, held)) = self.opens.pop_first() {
             self.revoked.insert(held.state.other);
+            let gone = |_: &_, locks: &mut ServerLocks| locks.open == held.state.other;
+            let gone = self.locks.extract_if(.., gone);
+            self.revoked
+                .extend(gone.map(|(_, locks)| locks.state.other));
         }
+    }
+
+    /// The same for locks alone.
+    fn revoke_locks(&mut self) {
+        if let Some((_, locks)) = self.locks.pop_first() {
+            self.revoked.insert(locks.state.other);
+        }
+    }
+
+    /// Whether anybody but `owner` has one in the way of `wanted`.
+    fn is_locked(&self, file: &[u8], owner: &[u8], wanted: &Locked) -> bool {
+        let mut own = self.locks.iter();
+        let elsewhere = self.elsewhere.get(file);
+        elsewhere.is_some_and(|other| exclude(other, wanted))
+            || own.any(|((name, of), locks)| {
+                of == file && name != owner && exclude(&locks.locked, wanted)
+            })
+    }
+
+    /// Another client takes a lock, if it is free. Returns whether it has it.
+    fn lock_elsewhere(&mut self, file: u8, wanted: Locked) -> bool {
+        let is_free = !self.in_grace && !self.is_locked(&[file], &[], &wanted);
+        if is_free {
+            self.elsewhere.insert(vec![file], wanted);
+        }
+        is_free
+    }
+
+    /// What an owner has locked of a file, for one whose locks are known.
+    fn locked(&self, name: u64, file: u8) -> Option<Locked> {
+        let locks = self.locks.get(&(lock_name(name).to_vec(), vec![file]));
+        locks.map(|locks| locks.locked)
+    }
+
+    /// Whether there is an open or a lock that `state` names.
+    fn check(&self, state: &StateId) -> Status {
+        let opens = self.opens.values().map(|held| held.state);
+        let locks = self.locks.values().map(|locks| locks.state);
+        let known = opens.chain(locks).find(|own| own.other == state.other);
+        known.map_or(self.unknown(state), |own| check(&own, state))
     }
 
     fn disconnect(&mut self) {
@@ -552,6 +649,76 @@ impl Server {
                 results.state(held.state);
                 results.writer.raw(&[0; 4 + 16 + 4 + 4 + 4]);
             }
+            Operation::LOCK => {
+                let kind = reader.u32().unwrap();
+                let is_reclaim = reader.bool().unwrap();
+                let (start, len) = (reader.u64().unwrap(), reader.u64().unwrap());
+                let of = places(Range { start, len });
+                let (open, owner) = match reader.bool().unwrap() {
+                    true => {
+                        reader.u32().unwrap();
+                        let open = state(reader);
+                        reader.raw(12).unwrap();
+                        (open, reader.opaque(1024).unwrap().to_vec().unwrap())
+                    }
+                    false => {
+                        let own = state(reader);
+                        reader.u32().unwrap();
+                        let mut locks = self.locks.iter();
+                        let known = locks.find(|(_, locks)| locks.state.other == own.other);
+                        let Some(((owner, _), locks)) = known else {
+                            return end(self.unknown(&own));
+                        };
+                        let other = locks.open;
+                        (StateId { sequence: 0, other }, owner.clone())
+                    }
+                };
+                let status = self.check(&open);
+                match (is_reclaim, self.in_grace) {
+                    _ if status != Status::OK => return end(status),
+                    (true, true) if self.refuses_locks => return end(Status::RECLAIM_CONFLICT),
+                    (true, false) => return end(Status::NO_GRACE),
+                    (false, true) => return end(Status::GRACE),
+                    _ => {}
+                }
+                assert_eq!(is_reclaim, !self.has_reclaimed);
+                let mut wanted = Locked::default();
+                wanted[of.clone()].fill(2 - kind as u8 % 2);
+                if self.is_locked(current, &owner, &wanted) {
+                    end(Status::DENIED);
+                    results.writer.raw(&[0; 8 + 8]);
+                    results.writer.u32(2);
+                    results.writer.raw(&[0; 8 + 4]);
+                    return false;
+                }
+                let mut other = [0; 12];
+                other[..8].copy_from_slice(&self.number().to_be_bytes());
+                let new = ServerLocks {
+                    state: StateId { sequence: 0, other },
+                    open: open.other,
+                    locked: Locked::default(),
+                };
+                let locks = self.locks.entry((owner, current.clone())).or_insert(new);
+                locks.state.sequence += 1;
+                locks.locked[of.clone()].copy_from_slice(&wanted[of]);
+                let state = locks.state;
+                end(Status::OK);
+                results.state(state);
+            }
+            Operation::LOCKU => {
+                reader.raw(8).unwrap();
+                let own = state(reader);
+                let (start, len) = (reader.u64().unwrap(), reader.u64().unwrap());
+                let mut locks = self.locks.values_mut();
+                let Some(locks) = locks.find(|locks| locks.state.other == own.other) else {
+                    return end(self.unknown(&own));
+                };
+                locks.locked[places(Range { start, len })].fill(0);
+                locks.state.sequence += 1;
+                let state = locks.state;
+                end(Status::OK);
+                results.state(state);
+            }
             Operation::OPEN_DOWNGRADE => {
                 let state = state(reader);
                 reader.u32().unwrap();
@@ -597,6 +764,10 @@ impl Server {
                 }
                 let key = key.clone();
                 self.opens.remove(&key);
+                let gone = |_: &_, locks: &mut ServerLocks| locks.open == state.other;
+                for (whose, locks) in self.locks.extract_if(.., gone) {
+                    assert_eq!(locks.locked, Locked::default(), "closed for {whose:?}");
+                }
                 end(Status::OK);
                 results.state(state);
             }
@@ -604,9 +775,7 @@ impl Server {
                 assert_eq!(reader.u32(), Ok(1));
                 self.tests += 1;
                 let state = state(reader);
-                let mut opens = self.opens.values();
-                let held = opens.find(|held| held.state.other == state.other);
-                let status = held.map_or(self.unknown(&state), |held| held.check(&state));
+                let status = self.check(&state);
                 self.outdated += u32::from(status == Status::OLD_STATEID);
                 end(Status::OK);
                 results.writer.u32(1);
@@ -614,19 +783,23 @@ impl Server {
             }
             Operation::FREE_STATEID => {
                 let state = state(reader);
-                let mut opens = self.opens.values();
-                if let Some(held) = opens.find(|held| held.state.other == state.other) {
-                    let status = held.check(&state);
+                // One of no locks goes.
+                let unused = |_: &_, locks: &mut ServerLocks| {
+                    locks.state.other == state.other && locks.locked == Locked::default()
+                };
+                if self.locks.extract_if(.., unused).count() > 0 {
+                    return end(Status::OK);
+                }
+                if !self.revoked.contains(&state.other) {
+                    let status = self.check(&state);
                     self.outdated += u32::from(status == Status::OLD_STATEID);
                     return end(match status {
                         Status::OK => Status::LOCKS_HELD,
                         status => status,
                     });
                 }
-                return match self.revoked.remove(&state.other) {
-                    true => end(Status::OK),
-                    false => end(Status::BAD_STATEID),
-                };
+                self.revoked.remove(&state.other);
+                return end(Status::OK);
             }
             other => panic!("{other:?}"),
         }
@@ -669,6 +842,34 @@ enum Wish {
     Open { owner: u64, file: u8, access: u32 },
     Write { open: OpenId, offset: u64 },
     Remove { name: u32 },
+    Lock { name: u64, span: Span },
+}
+
+/// Who locks parts of an open file.
+struct Owner {
+    id: LockId,
+    open: OpenId,
+    file: u8,
+    /// What it has locked as far as it knows.
+    locked: Locked,
+    is_lost: bool,
+    is_left: bool,
+    /// It may not have what it knows of, as another client took it.
+    is_robbed: bool,
+    /// Something was let go or given up that is not settled.
+    is_unsettled: bool,
+}
+
+impl Owner {
+    /// The server may have a lock that the owner does not want any more. If that
+    /// is a shared one, others can have it too from there on.
+    fn give_up(&mut self, span: Span) {
+        self.is_unsettled = true;
+        if !span.is_write {
+            let locked = &mut self.locked[places(span.range)];
+            locked.iter_mut().for_each(|kind| *kind = (*kind).min(1));
+        }
+    }
 }
 
 /// How a request of a caller ended.
@@ -714,6 +915,11 @@ struct Machine {
     /// connection, and whether that was done.
     dropped: Vec<(u32, usize, bool)>,
     opens: Vec<OpenId>,
+    /// By their names.
+    owners: BTreeMap<u64, Owner>,
+    last_name: u64,
+    /// Who was granted a lock says that it is too late.
+    drops_grants: bool,
     /// All states that the client was ever told of.
     told: BTreeSet<[u8; 12]>,
     is_finished: bool,
@@ -741,6 +947,9 @@ impl Machine {
             ends: Vec::new(),
             dropped: Vec::new(),
             opens: Vec::new(),
+            owners: BTreeMap::new(),
+            last_name: 0,
+            drops_grants: false,
             told: BTreeSet::new(),
             is_finished: false,
         }
@@ -789,7 +998,7 @@ impl Machine {
                         minor: 2,
                         channel: CHANNEL,
                     };
-                    let is_about_open = matches!(errand, Errand::Open { .. });
+                    let is_about_open = matches!(errand, Errand::Open { .. } | Errand::Lock { .. });
                     assert_eq!(errand.owner().is_some(), is_about_open);
                     let request = errand.request(Credential::None, &who).unwrap();
                     self.send(request, sending.xid, sending.turn);
@@ -803,7 +1012,10 @@ impl Machine {
                     let (_, wish, is_wanted) = self.kept.get_mut(&slot).unwrap();
                     assert!(std::mem::take(is_wanted));
                     self.ends.push((*wish, End::Expired));
+                    let wish = *wish;
+                    self.is_left_alone(&wish);
                 }
+                Do::Locks { id, name, word } => self.told_of_locks(id, name, word),
                 Do::Finished => {
                     self.is_finished = true;
                     return;
@@ -813,6 +1025,195 @@ impl Machine {
         // Else whoever waits until then would not wait at all.
         let next = self.client.next_time();
         assert!(next.is_none_or(|next| next > self.now), "{next:?}");
+    }
+
+    /// Nobody waits for a request any more, which goes on.
+    fn is_left_alone(&mut self, wish: &Wish) {
+        if let Wish::Lock { name, span } = wish {
+            self.owners.get_mut(name).unwrap().give_up(*span);
+        }
+    }
+
+    fn told_of_locks(&mut self, id: LockId, name: u64, word: Word) {
+        let owner = self.owners.get_mut(&name).unwrap();
+        assert_eq!(owner.id, id);
+        match word {
+            Word::Find { from } => {
+                let locked = &owner.locked;
+                let start = (from.min(8) as usize..8).find(|&at| locked[at] > 0);
+                let span = start.map(|start| {
+                    let is_same = |at: &usize| locked[*at] == locked[start];
+                    let end = start + (start..8).take_while(is_same).count();
+                    Span {
+                        range: range(start, end),
+                        is_write: locked[start] == 2,
+                    }
+                });
+                self.client.found_lock(id, span);
+            }
+            Word::Lost if owner.locked == Locked::default() => self.client.renew_locks(id),
+            Word::Lost => {
+                (owner.is_lost, owner.locked) = (true, Locked::default());
+            }
+            Word::Settled => assert!(std::mem::take(&mut owner.is_unsettled)),
+            Word::Gone => {
+                assert!(owner.is_left);
+                self.owners.remove(&name);
+            }
+            Word::MayBeFree => {}
+        }
+    }
+
+    /// Another owner for locks on an open file.
+    fn add_owner(&mut self, open: OpenId, file: u8) -> u64 {
+        // No other has had the name of one that is gone.
+        self.last_name += 1;
+        let name = self.last_name;
+        let id = self.client.add_locks(open, name).unwrap_or_else(|| {
+            let room = LockRoom::new(self.client.lock_room_wanted()).unwrap();
+            self.client.grow_locks(room);
+            self.client.add_locks(open, name).unwrap()
+        });
+        let owner = Owner {
+            id,
+            open,
+            file,
+            locked: Locked::default(),
+            is_lost: false,
+            is_left: false,
+            is_robbed: false,
+            is_unsettled: false,
+        };
+        assert!(self.owners.insert(name, owner).is_none());
+        name
+    }
+
+    fn leave_owner(&mut self, name: u64) {
+        let owner = self.owners.get_mut(&name).unwrap();
+        (owner.is_left, owner.locked) = (true, Locked::default());
+        self.client.leave_locks(owner.id);
+    }
+
+    /// Whether something about the locks of a file is under way.
+    fn is_locking(&self, file: u8) -> bool {
+        let mut owners = self.owners.iter().filter(|(_, owner)| owner.file == file);
+        owners.any(|(name, owner)| {
+            let mut wishes = self.kept.values().map(|(_, wish, _)| wish);
+            let is_asked =
+                wishes.any(|wish| matches!(wish, Wish::Lock { name: other, .. } if other == name));
+            owner.is_unsettled || owner.is_left || is_asked
+        })
+    }
+
+    /// Asks for a lock and waits for the answer.
+    fn lock(&mut self, name: u64, start: usize, end: usize, is_write: bool) -> Option<End> {
+        let range = range(start, end);
+        let span = Span { range, is_write };
+        self.ask(Wish::Lock { name, span }).unwrap();
+        self.settle();
+        self.ends.pop().map(|(_, end)| end)
+    }
+
+    fn unlock(&mut self, name: u64, start: usize, end: usize) {
+        let owner = self.owners.get_mut(&name).unwrap();
+        owner.locked[start..end].fill(0);
+        owner.is_robbed &= owner.locked != Locked::default();
+        owner.is_unsettled = true;
+        self.client.unlock(owner.id, range(start, end));
+    }
+
+    /// Takes the ends of requests, and returns the opens that somebody has.
+    fn take_ends(&mut self) -> Vec<(OpenId, u32, u8)> {
+        let ends = std::mem::take(&mut self.ends).into_iter();
+        ends.filter_map(|(wish, end)| match (wish, end) {
+            (Wish::Open { access, file, .. }, End::Opened(id)) => Some((id, access, file)),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The server has locked what the owners know of, and nothing else, and
+    /// nobody believes to have what others could take in between.
+    fn check_locks(&self) {
+        for (name, owner) in &self.owners {
+            assert!(
+                !owner.is_left && !owner.is_unsettled,
+                "{name} is not settled"
+            );
+            assert!(!owner.is_robbed || owner.is_lost, "{name} was not told");
+            let there = self.server.locked(*name, owner.file).unwrap_or_default();
+            // One that was asked for and not wanted may have made another one
+            // stronger.
+            let is_same = |(&there, &own): (&u8, &u8)| there == own || there > own && own > 0;
+            let are_same = there.iter().zip(&owner.locked).all(is_same);
+            assert!(are_same, "{there:?} for {:?} of {name}", owner.locked);
+        }
+        assert!(self.server.locks.len() <= self.owners.len());
+    }
+
+    /// Something random about locks on one of the files that are `open`.
+    fn play_with_locks(&mut self, noise: &mut Noise, open: &[(OpenId, u32, u8)]) {
+        let start = noise.below(8);
+        let end = start + 1 + noise.below(8 - start);
+        let is_write = noise.below(2) == 0;
+        let names: Vec<u64> = self.owners.keys().copied().collect();
+        let any = names.get(noise.below(names.len().max(1))).copied();
+        let idle = any.filter(|name| !self.is_locking(self.owners[name].file));
+        match (noise.below(12), any, idle) {
+            (0 | 1, ..) if !open.is_empty() && names.len() < 6 => {
+                let (id, _, file) = open[noise.below(open.len())];
+                self.add_owner(id, file);
+            }
+            (2..=5, _, Some(name)) => {
+                let range = range(start, end);
+                let span = Span { range, is_write };
+                let _ = self.ask(Wish::Lock { name, span });
+            }
+            (6 | 7, _, Some(name)) => self.unlock(name, start, end),
+            (8, Some(name), _) if !self.owners[&name].is_left => self.leave_owner(name),
+            (9, ..) => {
+                let mut wanted = Locked::default();
+                wanted[start..end].fill(1 + u8::from(is_write));
+                self.rob(noise.below(4) as u8, wanted);
+            }
+            (10, ..) => self.server.elsewhere.clear(),
+            (11, ..) if noise.below(4) == 0 => self.server.revoke_locks(),
+            (11, ..) => self.drops_grants = noise.below(4) == 0,
+            _ => {}
+        }
+    }
+
+    /// One of its users is done with an open, and all who had locks on it.
+    fn close(&mut self, (id, access, _): (OpenId, u32, u8)) {
+        let on_it = self.owners.iter().filter(|(_, owner)| owner.open == id);
+        let names: Vec<u64> = on_it
+            .filter(|(_, owner)| !owner.is_left)
+            .map(|(name, _)| *name)
+            .collect();
+        names.into_iter().for_each(|name| self.leave_owner(name));
+        self.client.close(id, access);
+    }
+
+    /// The server took a lock for a caller that waits for it.
+    fn was_granted(&mut self, name: u64, span: Span) {
+        let owner = self.owners.get_mut(&name).unwrap();
+        let is_kept = !self.drops_grants && !owner.is_left && !owner.is_lost;
+        if is_kept {
+            owner.locked[places(span.range)].fill(1 + u8::from(span.is_write));
+        } else {
+            owner.give_up(span);
+        }
+        self.client.finish_lock(owner.id, is_kept);
+    }
+
+    /// Another client takes a lock if the server lets it. Whoever thought to
+    /// have it here cannot have it back.
+    fn rob(&mut self, file: u8, wanted: Locked) -> bool {
+        let is_free = self.server.lock_elsewhere(file, wanted);
+        for owner in self.owners.values_mut().filter(|owner| owner.file == file) {
+            owner.is_robbed |= is_free && exclude(&owner.locked, &wanted);
+        }
+        is_free
     }
 
     fn lose_connection(&mut self) {
@@ -881,6 +1282,16 @@ impl Machine {
                     panic!("no reply");
                 };
                 let status = Answers::read(reply.outcome.unwrap()).unwrap().status();
+                let (_, wish, is_wanted) = self.kept[&slot];
+                match wish {
+                    Wish::Lock { name, span } if is_wanted && status == Status::OK => {
+                        self.was_granted(name, span);
+                    }
+                    Wish::Lock { name, .. } if status.has_lost_state() => {
+                        self.doubt_owner(name);
+                    }
+                    _ => {}
+                }
                 self.end(slot, open.map_or(End::Status(status), End::Opened));
                 self.opens
                     .extend(open.filter(|open| !self.opens.contains(open)));
@@ -892,7 +1303,21 @@ impl Machine {
             told.extend(state.map(|state| state.other));
             state != Err(Status::BAD_STATEID)
         });
+        for owner in self.owners.values() {
+            let state = client.lock_state(owner.id).and_then(|(_, _, state)| state);
+            told.extend(state.map(|state| state.other));
+        }
         true
+    }
+
+    fn doubt_owner(&mut self, name: u64) {
+        let owner = &self.owners[&name];
+        if let Some((open, _, state)) = self.client.lock_state(owner.id) {
+            self.client.doubt(owner.open, open);
+            if let Some(state) = state {
+                self.client.doubt_locks(owner.id, state);
+            }
+        }
     }
 
     /// What a caller wanted who died may be done yet, but only over the same
@@ -952,6 +1377,8 @@ impl Machine {
             self.now = next.max(self.now + STEP);
             self.poll();
             let _ = self.serve() || self.hear();
+            // Only then does the client say when it wants to go on.
+            self.poll();
         }
         assert!(self.requests.is_empty() && self.replies.is_empty());
     }
@@ -995,7 +1422,7 @@ impl Machine {
 
     fn ask(&mut self, wish: Wish) -> Result<u32, Begun> {
         let mut compound = Compound::new(Credential::None, 2);
-        let mut opening = None;
+        let (mut opening, mut locking) = (None, None);
         match wish {
             Wish::Open {
                 owner,
@@ -1021,12 +1448,25 @@ impl Machine {
                 compound.put(&Handle::new(b"root").unwrap());
                 compound.remove(&name.to_be_bytes());
             }
+            Wish::Lock { name, span } => {
+                let owner = &self.owners[&name];
+                let state = self.client.lock_state(owner.id);
+                let (open, _, state) = state.ok_or(Begun::Failed(Status::IO))?;
+                locking = Some(Locking {
+                    id: owner.id,
+                    range: span.range,
+                });
+                compound.put(&Handle::new(&[owner.file]).unwrap());
+                let name = lock_name(name);
+                compound.lock(span, Taking::Now, locks::locker(open, &name, state));
+            }
         }
         let request = compound.finish().unwrap();
         let ask = Ask {
             changes_state: request.changes_state(),
             limit: self.limit,
             opening,
+            locking,
         };
         let begun = match self.client.begin(self.now, &ask) {
             Begun::NeedsRoom => {
@@ -1048,9 +1488,12 @@ impl Machine {
     }
 
     fn give_up(&mut self, slot: u32) {
-        if let Some((_, _, is_wanted)) = self.kept.get_mut(&slot) {
-            *is_wanted = false;
-            self.client.give_up(slot);
+        if let Some((_, wish, is_wanted)) = self.kept.get_mut(&slot) {
+            if std::mem::take(is_wanted) {
+                self.client.give_up(slot);
+                let wish = *wish;
+                self.is_left_alone(&wish);
+            }
         }
     }
 
@@ -2246,6 +2689,228 @@ fn a_client_that_was_away_for_too_long_begins_anew() {
     assert!(machine.client.state(open).is_ok());
 }
 
+/// An owner who has an open file to itself.
+fn with_owner(machine: &mut Machine) -> (OpenId, u64) {
+    let open = machine.open(1, b'a', share::BOTH);
+    (open, machine.add_owner(open, b'a'))
+}
+
+const GRANTED: Option<End> = Some(End::Status(Status::OK));
+
+#[test]
+fn locks_go_before_the_file_is_closed() {
+    let mut machine = Machine::ready(4);
+    let (open, name) = with_owner(&mut machine);
+    let other = machine.add_owner(open, b'a');
+    assert_eq!(machine.lock(name, 0, 4, true), GRANTED);
+    let denied = Some(End::Status(Status::DENIED));
+    assert_eq!(machine.lock(other, 3, 8, false), denied);
+    machine.unlock(name, 2, 4);
+    machine.settle();
+    assert_eq!(
+        machine.server.locked(name, b'a'),
+        Some([2, 2, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(machine.lock(other, 3, 8, false), GRANTED);
+    machine.check_locks();
+    // The server of the test takes no close of a file with locks.
+    machine.close((open, share::BOTH, b'a'));
+    machine.settle();
+    assert!(machine.owners.is_empty());
+    assert_eq!(machine.held(1, b'a'), None);
+    machine.client.leave();
+    machine.settle();
+    assert!(machine.is_finished);
+}
+
+#[test]
+fn locks_are_had_back_after_a_restart() {
+    let mut machine = Machine::ready(4);
+    let (_, name) = with_owner(&mut machine);
+    for (start, is_write) in [(0, true), (1, false), (4, true)] {
+        assert_eq!(machine.lock(name, start, start + 1, is_write), GRANTED);
+    }
+    machine.server.restart();
+    // Nobody else gets one before the client had the time to come back.
+    assert!(!machine.rob(b'a', [2; 8]));
+    machine.cut();
+    machine.pass(SECOND);
+    assert!(!machine.owners[&name].is_lost);
+    assert_eq!(
+        machine.server.locked(name, b'a'),
+        Some([2, 1, 0, 0, 2, 0, 0, 0])
+    );
+    assert_eq!(machine.lock(name, 7, 8, true), GRANTED);
+    machine.check_locks();
+}
+
+/// Others may have changed the file since.
+#[test]
+fn a_lock_that_was_lost_is_not_taken_again() {
+    let restart = |server: &mut Server| {
+        server.refuses_locks = true;
+        server.restart();
+    };
+    let refuse_all = |server: &mut Server| {
+        server.refuses_reclaims = true;
+        server.restart();
+        server.in_grace = false;
+    };
+    let ways: [fn(&mut Server); 5] = [
+        restart,
+        refuse_all,
+        Server::forget,
+        Server::revoke,
+        Server::revoke_locks,
+    ];
+    for (way, lose) in ways.into_iter().enumerate() {
+        let mut machine = Machine::ready(4);
+        let (open, name) = with_owner(&mut machine);
+        let unused = machine.add_owner(open, b'a');
+        assert_eq!(machine.lock(name, 0, 8, true), GRANTED);
+        lose(&mut machine.server);
+        if !machine.server.bound.is_empty() {
+            machine.make_it_say();
+        } else {
+            machine.cut();
+        }
+        machine.pass(machine.now + 20 * SECOND);
+        assert!(machine.client.is_ready(), "{way}");
+        assert!(machine.owners[&name].is_lost, "{way}");
+        assert!(machine
+            .client
+            .lock_state(machine.owners[&name].id)
+            .is_none());
+        assert_eq!(
+            machine.server.locked(name, b'a').unwrap_or_default(),
+            [0; 8]
+        );
+        // Who had nothing lost nothing.
+        assert!(!machine.owners[&unused].is_lost, "{way}");
+        assert_eq!(machine.lock(unused, 0, 8, true), GRANTED, "{way}");
+        assert!(machine.server.revoked.is_empty());
+        machine.close((open, share::BOTH, b'a'));
+        machine.settle();
+        assert_eq!(machine.held(1, b'a'), None);
+    }
+}
+
+/// The reply that grants one more comes after the owner heard that all are lost.
+/// The server took it away with the others, or gave it after that.
+#[test]
+fn a_lock_that_comes_after_the_loss_is_not_kept() {
+    for is_after in [false, true] {
+        let mut machine = Machine::ready(4);
+        let (open, name) = with_owner(&mut machine);
+        assert_eq!(machine.lock(name, 0, 2, true), GRANTED);
+        let (range, is_write) = (range(4, 8), true);
+        let span = Span { range, is_write };
+        machine.ask(Wish::Lock { name, span }).unwrap();
+        let request = machine.requests.pop_back();
+        machine
+            .requests
+            .extend(request.clone().filter(|_| !is_after));
+        machine.serve();
+        let mut late = std::mem::take(&mut machine.replies);
+        machine.server.revoke_locks();
+        machine.make_it_say();
+        machine.settle();
+        assert!(machine.owners[&name].is_lost);
+        assert!(machine.server.revoked.is_empty());
+        if is_after {
+            machine.requests.extend(request);
+            machine.serve();
+            late = std::mem::take(&mut machine.replies);
+        }
+        assert_eq!(late.len(), 1);
+        machine.replies.extend(late);
+        machine.settle();
+        let owner = &machine.owners[&name];
+        assert!(owner.is_lost && !owner.is_unsettled);
+        assert_eq!(owner.locked, [0; 8]);
+        assert!(machine.client.lock_state(owner.id).is_none());
+        let there = machine.server.locked(name, b'a');
+        assert_eq!(there.unwrap_or_default(), [0; 8]);
+        // Once he has let go, others and the same caller get it.
+        machine.leave_owner(name);
+        machine.settle();
+        let next = machine.add_owner(open, b'a');
+        assert_eq!(machine.lock(next, 0, 8, true), GRANTED);
+        machine.check_locks();
+    }
+}
+
+/// The server may have taken the lock before the caller died or after, and the
+/// reply may be lost with its connection.
+#[test]
+fn a_lock_of_a_caller_that_died_goes() {
+    for (is_served, is_cut) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut machine = Machine::ready(4);
+        let (open, name) = with_owner(&mut machine);
+        assert_eq!(machine.lock(name, 2, 4, false), GRANTED);
+        let range = range(1, 6);
+        let is_write = true;
+        let span = Span { range, is_write };
+        let slot = machine.ask(Wish::Lock { name, span }).unwrap();
+        if is_served {
+            machine.serve();
+        }
+        machine.give_up(slot);
+        if is_cut {
+            machine.cut();
+        }
+        machine.pass(machine.now + 10 * SECOND);
+        machine.check_locks();
+        // What was locked before stays.
+        let there = machine.server.locked(name, b'a').unwrap();
+        let is_there = there.map(|kind| kind > 0);
+        let wanted = [0, 0, 1, 1, 0, 0, 0, 0].map(|kind| kind > 0);
+        assert_eq!(is_there, wanted);
+        let other = machine.add_owner(open, b'a');
+        assert_eq!(machine.lock(other, 4, 8, true), GRANTED);
+    }
+}
+
+/// The server lets others in as soon as it made an exclusive lock a shared one,
+/// whether the caller who asked for that is still there or not.
+#[test]
+fn a_weaker_lock_that_nobody_waited_for_is_there() {
+    for is_known in [false, true] {
+        let mut machine = Machine::ready(4);
+        let (_, name) = with_owner(&mut machine);
+        assert_eq!(machine.lock(name, 0, 6, true), GRANTED);
+        let range = range(2, 8);
+        let is_write = false;
+        let span = Span { range, is_write };
+        let slot = machine.ask(Wish::Lock { name, span }).unwrap();
+        machine.serve();
+        machine.drops_grants = is_known;
+        if !is_known {
+            machine.give_up(slot);
+        }
+        machine.settle();
+        assert_eq!(machine.owners[&name].locked, [2, 2, 1, 1, 1, 1, 0, 0]);
+        assert!(!machine.owners[&name].is_unsettled);
+        assert!(machine.rob(b'a', [0, 0, 1, 1, 1, 1, 2, 2]));
+        machine.check_locks();
+    }
+}
+
+/// The server says that it is not now.
+#[test]
+fn an_unlock_is_asked_for_until_it_is_carried_out() {
+    let mut machine = Machine::ready(4);
+    let (_, name) = with_owner(&mut machine);
+    assert_eq!(machine.lock(name, 0, 8, true), GRANTED);
+    machine.server.postpones = 2;
+    machine.unlock(name, 0, 3);
+    machine.unlock(name, 5, 8);
+    machine.pass(machine.now + 10 * SECOND);
+    let left = [0, 0, 0, 2, 2, 0, 0, 0];
+    assert_eq!(machine.server.locked(name, b'a'), Some(left));
+    machine.check_locks();
+}
+
 /// Says which one it was if the test fails.
 struct Seed(u64);
 
@@ -2265,11 +2930,11 @@ fn live_through(seed: u64) {
     let mut machine = Machine::new(1 + noise.below(6) as u32);
     machine.server.calls_back = noise.below(4) > 0;
     machine.settle();
-    let mut open: Vec<(OpenId, u32)> = Vec::new();
+    let mut open: Vec<(OpenId, u32, u8)> = Vec::new();
     let mut has_lost = false;
     let mut names = 0;
     for _ in 0..300 {
-        match noise.below(16) {
+        match noise.below(20) {
             0..=3 => {
                 let wish = Wish::Open {
                     owner: noise.below(2) as u64,
@@ -2279,8 +2944,7 @@ fn live_through(seed: u64) {
                 let _ = machine.ask(wish);
             }
             4 | 5 if !open.is_empty() => {
-                let (id, access) = open.swap_remove(noise.below(open.len()));
-                machine.client.close(id, access);
+                machine.close(open.swap_remove(noise.below(open.len())));
             }
             6 | 7 if !open.is_empty() => {
                 let open = open[noise.below(open.len())].0;
@@ -2322,6 +2986,9 @@ fn live_through(seed: u64) {
                 machine.limit = [None, Some(SECOND / 4), Some(SECOND)][noise.below(3)];
             }
             10 if noise.below(10) == 0 => {
+                // It remembers that another client had a lock in between.
+                let mut owners = machine.owners.values();
+                machine.server.refuses_locks = owners.any(|owner| owner.is_robbed);
                 machine.server.restart();
                 machine.cut();
             }
@@ -2344,17 +3011,14 @@ fn live_through(seed: u64) {
             14 if noise.below(10) == 0 => {
                 machine.server.revoke();
             }
+            16 | 17 => machine.play_with_locks(&mut noise, &open),
             _ => {
                 machine.hear_at(noise.below(machine.replies.len()));
             }
         }
         machine.poll();
         machine.check_dropped();
-        for (wish, end) in std::mem::take(&mut machine.ends) {
-            if let (Wish::Open { access, .. }, End::Opened(id)) = (wish, end) {
-                open.push((id, access));
-            }
-        }
+        open.extend(machine.take_ends());
     }
     // Long enough to notice a connection that fell silent. One that lost a
     // reply has to end for that to come.
@@ -2365,12 +3029,9 @@ fn live_through(seed: u64) {
     machine.settle();
     machine.check_dropped();
     machine.pass(machine.now + 6 * PATIENCE);
-    for (wish, end) in std::mem::take(&mut machine.ends) {
-        if let (Wish::Open { access, .. }, End::Opened(id)) = (wish, end) {
-            open.push((id, access));
-        }
-    }
-    machine.pass(machine.now + SECOND);
+    open.extend(machine.take_ends());
+    machine.pass(machine.now + 10 * SECOND);
+    machine.check_locks();
     assert!(machine.client.is_ready());
     assert!(machine.kept.is_empty());
     // One whose name was lost with the reply cannot be freed.
@@ -2383,7 +3044,7 @@ fn live_through(seed: u64) {
     removed.dedup();
     assert_eq!(removed.len(), machine.server.removed.len());
     let mut wanted = BTreeMap::new();
-    for (id, access) in &open {
+    for (id, access, _) in &open {
         let state = machine.client.state(*id).unwrap();
         *wanted.entry(state).or_insert(0) |= access;
     }
@@ -2393,8 +3054,8 @@ fn live_through(seed: u64) {
         .collect();
     assert_eq!(held, wanted);
     assert_eq!(machine.server.outdated, 0);
-    for (id, access) in open {
-        machine.client.close(id, access);
+    for open in open {
+        machine.close(open);
     }
     machine.client.leave();
     machine.pass(machine.now + 60 * SECOND);
@@ -2412,10 +3073,10 @@ fn lose_and_notice(seed: u64) {
     let _seed = Seed(seed);
     let mut noise = Noise::new(seed + 1);
     let mut machine = Machine::ready(2 + noise.below(5) as u32);
-    let mut open: Vec<(OpenId, u32)> = Vec::new();
+    let mut open: Vec<(OpenId, u32, u8)> = Vec::new();
     for _ in 0..60 {
         machine.now += SECOND / 100_000;
-        match noise.below(16) {
+        match noise.below(18) {
             0..=3 => {
                 let wish = Wish::Open {
                     owner: noise.below(2) as u64,
@@ -2425,10 +3086,10 @@ fn lose_and_notice(seed: u64) {
                 let _ = machine.ask(wish);
             }
             4 | 5 if !open.is_empty() => {
-                let (id, access) = open.swap_remove(noise.below(open.len()));
-                machine.client.close(id, access);
+                machine.close(open.swap_remove(noise.below(open.len())));
             }
             6 => machine.server.revoke(),
+            16 | 17 => machine.play_with_locks(&mut noise, &open),
             7..=10 => {
                 machine.serve_at(noise.below(machine.requests.len()));
             }
@@ -2437,19 +3098,18 @@ fn lose_and_notice(seed: u64) {
             }
         }
         machine.poll();
-        for (wish, end) in std::mem::take(&mut machine.ends) {
-            if let (Wish::Open { access, .. }, End::Opened(id)) = (wish, end) {
-                open.push((id, access));
-            }
-        }
+        open.extend(machine.take_ends());
     }
     machine.drain();
     machine.make_it_say();
     machine.check_opens();
+    machine.check_locks();
 }
 
 #[test]
 fn a_loss_is_noticed_at_once() {
+    // An owner of locks is gone right before the end, and only then the open.
+    lose_and_notice(1_798_535_354_113);
     try_all(lose_and_notice);
 }
 

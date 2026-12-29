@@ -4,9 +4,10 @@ use common::hex;
 use nfs::{
     attr::{Attribute, Bitmap, Changes, NewTime, Time},
     handle::{Handle, StateId},
+    locks::Span,
     ops::{
         access, share, Channel, Claim, ClientOwner, Compound, Delegated, Listing, Locker, Making,
-        New, Open, Range, Request, Stable, Turn,
+        New, Open, Range, Request, Stable, Taking, Turn,
     },
     rpc::{Credential, Identity},
 };
@@ -314,6 +315,14 @@ fn locks_are_taken_and_left() {
         start: 1,
         len: Range::TO_END,
     };
+    let read = Span {
+        range,
+        is_write: false,
+    };
+    let written = Span {
+        range,
+        is_write: true,
+    };
     let bytes = "0000000000000001 ffffffffffffffff";
     let new = Locker::New {
         open: STATE,
@@ -321,14 +330,18 @@ fn locks_are_taken_and_left() {
     };
     let owner = "0000000000000000 00000002 6d650000";
     check(
-        |c| c.lock(range, true, false, new),
+        |c| c.lock(written, Taking::Now, new),
         &format!(
             "0000000c 00000002 00000000 {bytes} 00000001
             00000000 {STATE_BYTES} 00000000 {owner}"
         ),
     );
     check(
-        |c| c.lock(range, false, true, Locker::Known(STATE)),
+        |c| c.lock(read, Taking::Waits, Locker::Known(STATE)),
+        &format!("0000000c 00000003 00000000 {bytes} 00000000 {STATE_BYTES} 00000000"),
+    );
+    check(
+        |c| c.lock(read, Taking::Back, Locker::Known(STATE)),
         &format!("0000000c 00000001 00000001 {bytes} 00000000 {STATE_BYTES} 00000000"),
     );
     check(

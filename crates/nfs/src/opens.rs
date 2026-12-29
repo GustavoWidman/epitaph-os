@@ -14,13 +14,23 @@ use alloc::vec::Vec;
 use crate::{
     answer::{Answer, Opened},
     handle::{Handle, StateId},
-    hash, next_pause,
+    hash,
+    locks::Base,
+    next_pause,
     ops::share,
     status::{Failure, Status},
     Result,
 };
 
 const NONE: u32 = u32::MAX;
+
+impl OpenId {
+    /// That of no open.
+    pub const NONE: OpenId = OpenId {
+        index: NONE,
+        age: 0,
+    };
+}
 
 /// An open that somebody has. It is over with the last close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +129,11 @@ struct Open {
     waits_for: Option<u64>,
     /// How many have it open to read, to write and for both.
     users: [u32; 3],
+    /// How many owners have locks on it, which the server has to forget before
+    /// it is closed.
+    locks: u32,
+    /// The state that these belong to, unless the server lost it.
+    locked: Option<StateId>,
     health: Health,
     delegation: Option<StateId>,
     is_queued: bool,
@@ -193,6 +208,8 @@ pub struct Opens {
     reclaims: usize,
     /// See [`take_found`](Self::take_found).
     has_found: bool,
+    /// See [`take_replaced`](Self::take_replaced).
+    has_replaced: bool,
     grace: Option<Grace>,
 }
 
@@ -225,6 +242,8 @@ impl Open {
         is_behind: false,
         waits_for: None,
         users: [0; 3],
+        locks: 0,
+        locked: None,
         health: Health::Good,
         delegation: None,
         is_queued: false,
@@ -251,6 +270,7 @@ impl Open {
         }
         let wanted = self.wanted();
         match self.health {
+            _ if wanted == 0 && self.locks > 0 => None,
             Health::Good | Health::Doubt if wanted == 0 => {
                 Some(self.delegation.map_or(Work::Close, Work::Return))
             }
@@ -291,12 +311,32 @@ impl Open {
             Health::Lost(_) => self.held != 0,
             _ => false,
         };
-        self.wanted() == 0 && !is_known && !self.is_busy && self.unsure == 0
+        let is_wanted = self.wanted() != 0 || self.locks > 0;
+        !is_wanted && !is_known && !self.is_busy && self.unsure == 0
     }
 
     /// It can be forgotten.
     fn is_over(&self) -> bool {
         self.is_spent() && !self.is_torn
+    }
+
+    /// Whether the server has something else in the place of what the locks
+    /// belong to. It says so once.
+    fn loses_locks(&mut self) -> bool {
+        if self.locks == 0 {
+            return false;
+        }
+        let is_there = self.health == Health::Good;
+        let is_gone = matches!(self.health, Health::Shut | Health::Lost(_));
+        let is_other = |locked: &StateId| locked.other != self.state.other || is_gone;
+        let is_lost = self.locked.as_ref().is_some_and(is_other);
+        if is_lost {
+            self.locked = None;
+        }
+        if is_there {
+            self.locked = Some(self.state);
+        }
+        is_lost
     }
 
     /// The server may be asked again after a while.
@@ -576,9 +616,13 @@ impl Opens {
 
     /// The file of a task, and the owner who has it open.
     pub fn whose(&self, task: &Task) -> Option<(u64, Handle)> {
-        let open = self.room.opens.get(task.id.index as usize)?;
-        let is_it = open.is_live && open.age == task.id.age;
-        is_it.then_some((open.owner, open.handle))
+        self.file(task.id)
+    }
+
+    /// The owner and the file of an open.
+    pub fn file(&self, id: OpenId) -> Option<(u64, Handle)> {
+        let open = self.room.opens.get(id.index as usize)?;
+        (open.is_live && open.age == id.age).then_some((open.owner, open.handle))
     }
 
     /// The server lost some of them or all.
@@ -599,6 +643,7 @@ impl Opens {
                 _ => Health::Shut,
             };
             if how != Loss::Some {
+                open.locked = None;
                 (open.held, open.unsure) = (0, 0);
                 open.delegation = None;
                 open.is_torn = false;
@@ -639,6 +684,39 @@ impl Opens {
         core::mem::take(&mut self.has_found)
     }
 
+    /// Whether the server lost a file with locks since this was last asked, of
+    /// which it may have said nothing.
+    pub fn take_replaced(&mut self) -> bool {
+        core::mem::take(&mut self.has_replaced)
+    }
+
+    /// One more owner has locks on an open file, until [`Opens::unlocked`].
+    pub fn locked(&mut self, id: OpenId) {
+        if let Some(open) = self.get(id) {
+            open.locks += 1;
+            self.touch(id.index);
+        }
+    }
+
+    pub fn unlocked(&mut self, id: OpenId) {
+        if let Some(open) = self.get(id) {
+            open.locks = open.locks.saturating_sub(1);
+            open.locked = open.locked.filter(|_| open.locks > 0);
+            self.touch(id.index);
+        }
+    }
+
+    /// How an open is for those with locks on it.
+    pub fn base(&self, id: OpenId) -> Base {
+        let open = self.room.opens.get(id.index as usize);
+        let open = open.filter(|open| open.is_live && open.age == id.age);
+        match open.map(|open| open.health) {
+            Some(Health::Good) => Base::There,
+            Some(Health::Reclaim | Health::Doubt | Health::Revoked) => Base::Unsure,
+            Some(Health::Shut | Health::Lost(_)) | None => Base::Gone,
+        }
+    }
+
     /// Whether the client waits to have some back.
     pub fn are_reclaimed(&self) -> bool {
         self.reclaims == 0
@@ -649,6 +727,7 @@ impl Opens {
     fn touch(&mut self, index: u32) {
         let size = self.room.queue.len();
         let open = &mut self.room.opens[index as usize];
+        self.has_replaced |= open.loses_locks();
         let is_over = open.is_over();
         let is_reclaim = !open.is_spent() && open.health == Health::Reclaim;
         let counts = (!is_over && open.is_ill(), is_reclaim);
