@@ -1,6 +1,6 @@
 //! Something between an NFS client and its server, which passes on what they say
-//! and does what a server must not or seldom does: answers late, talks without
-//! end, never listens.
+//! and does what a server must not or seldom does: answers late, says that it
+//! restarted, talks without end, never listens.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -16,12 +16,18 @@ use crate::net::{set_int, SOL_SOCKET, SO_RCVBUF};
 const LAST: u32 = 1 << 31;
 const ACCESS: u32 = 3;
 const GETATTR: u32 = 9;
+const COMMIT: u32 = 5;
 const LOOKUP: u32 = 15;
 const OPEN: u32 = 18;
 const PUTFH: u32 = 22;
 const READ: u32 = 25;
+const WRITE: u32 = 38;
 /// No operation has this number.
 const NONE: u32 = 9999;
+/// Where the results begin in an answer without a tag, and how much of them
+/// comes before that of the third operation, which follows SEQUENCE and PUTFH.
+const RESULTS: usize = 36;
+const BEFORE_THIRD: usize = 44 + 8;
 /// How long anything here may take.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How many records of a flood go out at a time.
@@ -88,6 +94,19 @@ struct State {
     held: Option<[u8; 4]>,
     /// The next request with this is to fail there.
     spoils: Option<Spoiled>,
+    restart: Restart,
+}
+
+/// How far a restart is that the client is to believe in.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Restart {
+    #[default]
+    No,
+    /// It comes with the next COMMIT.
+    Soon,
+    /// That one is here, and nothing goes on to the server.
+    Now,
+    Over,
 }
 
 #[derive(Default)]
@@ -173,6 +192,19 @@ impl Between {
         let client = client.unwrap_or_else(|| fail("no connection to cut"));
         let ended = client.stream.lock().unwrap().shutdown(Shutdown::Both);
         must(ended, "the end of a connection");
+    }
+
+    /// Once the client asks for writes to be safe, `restart` makes the server
+    /// one that has lost them. Nothing goes there meanwhile, and what it says
+    /// afterwards names another start.
+    pub fn restart(&self, restart: impl FnOnce()) {
+        self.shared.change(|state| state.restart = Restart::Soon);
+        let is_now = |state: &State| state.restart == Restart::Now;
+        self.shared.wait("a COMMIT", is_now);
+        // The server is done with what it was asked before.
+        thread::sleep(Duration::from_millis(200));
+        restart();
+        self.shared.change(|state| state.restart = Restart::Over);
     }
 
     pub fn release(&self) {
@@ -288,6 +320,26 @@ fn about_file(request: &[u8]) -> Option<&[u8]> {
     Some(rest)
 }
 
+/// Has the answer to a WRITE or a COMMIT name another start of the server.
+fn rename_start(answer: &mut [u8]) {
+    let Some(result) = answer.get_mut(RESULTS + BEFORE_THIRD..) else {
+        return;
+    };
+    // The start follows the operation and its status, for a WRITE also how much
+    // was written and whether it is safe.
+    let done = |operation: u32| u64::from(operation).rotate_left(32).to_be_bytes();
+    let at = if result.starts_with(&done(COMMIT)) {
+        8
+    } else if result.starts_with(&done(WRITE)) {
+        16
+    } else {
+        return;
+    };
+    let start = result.get_mut(at..at + 8);
+    let start = start.unwrap_or_else(|| fail("a short answer"));
+    start.iter_mut().for_each(|byte| *byte ^= 0x55);
+}
+
 /// Passes on what `client` and `server` say until one of them ends that.
 fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
     for stream in [&client, &server] {
@@ -312,6 +364,14 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
             while state.is_deaf {
                 state = own.news.wait(state).unwrap();
             }
+            let operation = about_file(&request).and_then(|mut rest| word(&mut rest));
+            if state.restart == Restart::Soon && operation == Some(COMMIT) {
+                state.restart = Restart::Now;
+                own.news.notify_all();
+                while state.restart == Restart::Now {
+                    state = own.news.wait(state).unwrap();
+                }
+            }
             let spoils = state.spoils.and_then(|what| last_of(&request, what));
             if let Some(at) = spoils {
                 state.spoils = None;
@@ -331,12 +391,15 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
     });
     let own = shared.clone();
     thread::spawn(move || {
-        while let Ok(answer) = read(&mut server) {
-            let is_held = own
-                .state()
-                .held
-                .as_ref()
-                .is_some_and(|xid| answer.starts_with(xid));
+        while let Ok(mut answer) = read(&mut server) {
+            let (held, restart) = {
+                let state = own.state();
+                (state.held, state.restart)
+            };
+            let is_held = held.is_some_and(|xid| answer.starts_with(&xid));
+            if restart == Restart::Over {
+                rename_start(&mut answer);
+            }
             let (own, to_client) = (own.clone(), to_client.clone());
             let pass = move || {
                 if is_held {

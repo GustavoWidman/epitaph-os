@@ -4,21 +4,20 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
 use cases::nfs_beside::{
     error, mount, numbers, serve, serves, try_mount, Beside, AT, BELOW, SERVER,
 };
+use cases::nfs_use::{as_user, drop_caches, entries, in_pieces, same, soon, ACTIMEO};
 use cases::raw::{call, Sys};
-use cases::sys;
 use cases::turns::is_epitaph;
 
 const ENOENT: i32 = 2;
@@ -32,10 +31,6 @@ const MAGIC: i64 = 0x6969;
 const MANY: usize = 3000;
 /// The lines of the file `big`, which takes several requests to read.
 const LINES: usize = 1_000_000;
-/// How long the attributes of a file and of a directory hold at most in these
-/// mounts, and how long a test waits for new ones.
-const ACTIMEO: &str = "actimeo=1";
-const SOON: Duration = Duration::from_secs(4);
 
 fn main() {
     if serves() {
@@ -182,17 +177,6 @@ fn another_filesystem(beside: &mut Beside) {
     assert_eq!(look(&format!("{BELOW}/..")).ino(), root.ino());
 }
 
-fn entries(dir: &Path) -> Vec<String> {
-    let entries = must(fs::read_dir(dir), "a directory");
-    let name = |entry: io::Result<fs::DirEntry>| {
-        let entry = must(entry, "an entry");
-        entry.file_name().to_string_lossy().into_owned()
-    };
-    let mut names: Vec<String> = entries.map(name).collect();
-    names.sort();
-    names
-}
-
 fn listed(beside: &mut Beside) {
     let at = Path::new(AT);
     assert_eq!(entries(&at.join("empty")), [""; 0]);
@@ -261,21 +245,6 @@ fn in_small_pieces(name: &str) -> Vec<String> {
     }
 }
 
-/// Runs `check` as a user with no group beside `gid`.
-fn as_user(uid: u64, gid: u64, check: impl FnOnce()) {
-    let child = sys::spawn(|| {
-        must(call(Sys::setgroups, [0, 0]), "setgroups");
-        must(call(Sys::setresgid, [gid, gid, gid]), "setresgid");
-        must(call(Sys::setresuid, [uid, uid, uid]), "setresuid");
-        check();
-        0
-    });
-    let status = sys::wait(child);
-    if sys::exit_code(status) != Some(0) {
-        fail(format!("as user {uid} of group {gid}: status {status:#x}"));
-    }
-}
-
 /// `access` of the caller to read, write and execute.
 fn may(name: &str, wanted: u64) -> Result<u64, i32> {
     const AT_FDCWD: u64 = -100i64 as u64;
@@ -301,17 +270,6 @@ fn rights() {
         assert_eq!(may("d/a", READ), Err(EACCES));
         assert_eq!(may("d", READ | RUN), Ok(0));
     });
-}
-
-/// Waits until `is_so`, as long as what is known may be used at most.
-fn soon(what: &str, mut is_so: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !is_so() {
-        if start.elapsed() > SOON {
-            fail(format!("{what} is not seen"));
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// What changes at the server is seen once the attributes are asked for again.
@@ -373,33 +331,6 @@ fn replaced(beside: &mut Beside) {
         must(fs::metadata(at("seen")), "seen").ino() != old
     });
     beside.order("rm -r swap");
-}
-
-fn same(what: &str, is: &[u8], wanted: &[u8]) {
-    if is == wanted {
-        return;
-    }
-    let at = is.iter().zip(wanted).position(|(is, wanted)| is != wanted);
-    let (is, wanted) = (is.len(), wanted.len());
-    fail(format!(
-        "{what}: {is} bytes for {wanted}, the first other one at {at:?}"
-    ));
-}
-
-fn drop_caches() {
-    must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop_caches");
-}
-
-/// Reads all of `file` in pieces of `size`.
-fn in_pieces(file: &File, size: usize) -> Vec<u8> {
-    let (mut all, mut piece) = (Vec::new(), vec![0; size]);
-    loop {
-        let count = must(file.read_at(&mut piece, all.len() as u64), "pread");
-        if count == 0 {
-            return all;
-        }
-        all.extend_from_slice(&piece[..count]);
-    }
 }
 
 fn contents(beside: &mut Beside, big: &[u8]) {

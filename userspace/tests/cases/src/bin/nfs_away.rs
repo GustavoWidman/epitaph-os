@@ -2,14 +2,20 @@
 //! or an administrator say so, and the mount goes away without the server. The
 //! server is Linux on a machine beside.
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{error, mount, serve, serves, try_mount_of, Beside, AT, SERVER};
+use cases::nfs_beside::{error, mount, serve, serves, try_mount, try_mount_of, Beside, AT, SERVER};
+use cases::raw::{call, Sys};
+use cases::sys;
 use cases::turns::is_epitaph;
+
+/// What a program does with a file, and its name.
+type Work<'a> = (&'a str, &'a dyn Fn(&File));
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
@@ -25,6 +31,7 @@ fn main() {
     must(fs::create_dir_all(AT), AT);
     silent(&mut beside);
     refused(&mut beside);
+    ended(&mut beside);
     forced(&mut beside);
 }
 
@@ -66,7 +73,7 @@ fn silent(beside: &mut Beside) {
     assert_eq!(look("none"), ENOENT);
     // Linux waits for the end of the connection too, which it gives as long as
     // the server gives a client: `nfsd::LEASE`, 10 seconds.
-    let (away, most) = if is_epitaph() { (9, 8) } else { (20, 19) };
+    let (away, most) = if is_epitaph() { (7, 6) } else { (20, 19) };
     beside.order(&format!("silent {away}"));
     thread::sleep(Duration::from_millis(600));
     let took = wait();
@@ -89,6 +96,53 @@ fn refused(beside: &mut Beside) {
     assert!(took > least && took < 20 * least, "failed after {took:?}");
     beside.order("start");
     go_on();
+    must(umount(AT, 0), "umount");
+}
+
+/// A program that waits for the server without an end can be ended, by any
+/// signal that does so elsewhere.
+fn ended(beside: &mut Beside) {
+    const SIGNALS: [i32; 2] = [15, 9];
+    must(try_mount("/", "vers=4.2", 0), "mount");
+    assert_eq!(look("none"), ENOENT);
+    let files = SIGNALS.map(|signal| {
+        let name = format!("{AT}/ended_{signal}");
+        must(File::create(&name), &name)
+    });
+    beside.order("stop");
+    let lookup = |_: &File| {
+        look("not_asked_for");
+    };
+    let fsync = |file: &File| {
+        must(file.write_all_at(b"changed", 0), "write");
+        must(file.sync_all(), "fsync");
+    };
+    let works: [Work; 2] = [("a lookup", &lookup), ("an fsync", &fsync)];
+    // Nothing ends a wait for pages on their way to the server on Linux.
+    let works = &works[..if is_epitaph() { 2 } else { 1 }];
+    for (signal, file) in SIGNALS.into_iter().zip(&files) {
+        for &(what, work) in works {
+            let child = sys::spawn(|| {
+                work(file);
+                0
+            });
+            thread::sleep(Duration::from_millis(300));
+            must(call(Sys::kill, [child as u64, signal as u64]), "kill");
+            let start = Instant::now();
+            let status = sys::wait(child);
+            let took = start.elapsed();
+            assert_eq!(sys::term_signal(status), Some(signal), "{what}");
+            println!("{what} is over {took:?} after signal {signal}");
+            assert!(took < Duration::from_secs(5), "{what} took {took:?}");
+        }
+    }
+    beside.order("start");
+    go_on();
+    for file in files {
+        must(file.sync_all(), "fsync");
+    }
+    let there = beside.order("cat ended_*; rm ended_*");
+    assert_eq!(there, "changed".repeat(if is_epitaph() { 2 } else { 0 }));
     must(umount(AT, 0), "umount");
 }
 

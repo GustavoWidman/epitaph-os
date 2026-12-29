@@ -172,10 +172,12 @@ fn main() {
             name if serves && name.starts_with("nfs_") => Duration::from_secs(600),
             // It waits for a server that is away, and until the client notices
             // that it is back.
-            "nfs_away" => Duration::from_secs(150),
+            "nfs_away" | "nfs_losses" => Duration::from_secs(150),
             // The server lets nobody open files for ten seconds after it
             // restarts, however fast the machine is.
-            "nfs_deep" | "nfs_files" | "nfs_requests" | "nfs_servers" => Duration::from_secs(20),
+            "nfs_changes" | "nfs_deep" | "nfs_files" | "nfs_requests" | "nfs_servers" => {
+                Duration::from_secs(20)
+            }
             _ => Duration::ZERO,
         };
         let rests = rests.as_ref();

@@ -57,15 +57,19 @@ pub fn serve() {
         fs::write("/dev/console", "nfs_beside: serves\n"),
         "/dev/console",
     );
-    for stream in listener.incoming() {
-        let mut stream = must(stream, "a connection for orders");
-        while let Ok(order) = hear(&mut stream) {
-            let answer = obey(&server, &order);
-            if say(&mut stream, &answer).is_err() {
-                break;
-            }
+    let server = &server;
+    thread::scope(|scope| {
+        for stream in listener.incoming() {
+            let mut stream = must(stream, "a connection for orders");
+            scope.spawn(move || {
+                while let Ok(order) = hear(&mut stream) {
+                    if say(&mut stream, &obey(server, &order)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-    }
+    });
 }
 
 /// The lines `1` to `count`: a text of which no two parts of a page are the
@@ -107,6 +111,21 @@ fn obey(server: &Nfsd, order: &str) -> String {
             let (count, name) = words.unwrap_or_else(|| fail(lines));
             let count = count.parse().unwrap_or_else(|_| fail(lines));
             must(fs::write(format!("{FILES}/{name}"), numbers(count)), lines);
+        }
+        // Whether a file has these lines and nothing else.
+        lines if lines.starts_with("has ") => {
+            let words = lines[4..].split_once(' ');
+            let (count, name) = words.unwrap_or_else(|| fail(lines));
+            let wanted = numbers(count.parse().unwrap_or_else(|_| fail(lines)));
+            let is = must(fs::read(format!("{FILES}/{name}")), lines);
+            if is != wanted {
+                let same = is
+                    .iter()
+                    .zip(&wanted)
+                    .take_while(|(is, wanted)| is == wanted);
+                let (same, is, wanted) = (same.count(), is.len(), wanted.len());
+                return format!("{is} bytes for {wanted}, of which the first {same} are right");
+            }
         }
         // The cable is as good as cut for so many seconds, and nobody at the
         // other end is told.
@@ -163,6 +182,11 @@ pub struct Beside {
 impl Beside {
     pub fn find() -> Beside {
         plug_in(CLIENT);
+        Beside::again()
+    }
+
+    /// The same for a process that needs a connection of its own.
+    pub fn again() -> Beside {
         let start = Instant::now();
         loop {
             match TcpStream::connect((SERVER, PORT)) {
@@ -180,6 +204,14 @@ impl Beside {
                 }
                 Err(_) => thread::sleep(Duration::from_millis(20)),
             }
+        }
+    }
+
+    /// Fails the test unless the file `name` has the lines `1` to `count` there.
+    pub fn has_numbers(&mut self, name: &str, count: usize) {
+        let answer = self.order(&format!("has {count} {name}"));
+        if !answer.is_empty() {
+            fail(format!("{name} at the server: {answer}"));
         }
     }
 

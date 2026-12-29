@@ -1,14 +1,16 @@
-//! An NFS server that answers late, calls and does not listen, or talks without
-//! end. What it says of a file later than it was asked is not taken for news, it
-//! gets no memory without a limit, and it keeps nobody from going on. Something
-//! between the client and Linux's server on the machine beside plays it.
+//! An NFS server that answers late, forgets what it took, calls and does not
+//! listen, or talks without end. What it says of a file later than it was asked
+//! is not taken for news, it is given again what it lost, it gets no memory
+//! without a limit, and it keeps nobody from going on. Something between the
+//! client and Linux's server on the machine beside plays it.
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{serve, serves, try_mount_of, Beside, AT, SERVER};
+use cases::nfs_beside::{numbers, serve, serves, try_mount_of, Beside, AT, SERVER};
 use cases::nfs_between::{Between, Flood, Kind};
 
 /// How long the server may go on after its client has left or had enough.
@@ -23,13 +25,18 @@ fn main() {
     must(fs::create_dir_all(AT), AT);
     let between = Between::start(&format!("{SERVER}:2049"));
     late(&mut beside, &between);
+    forgets(&mut beside, &between);
     calls(&between);
     answers(&between);
 }
 
 fn mount(between: &Between) {
+    mount_with(between, MS_RDONLY);
+}
+
+fn mount_with(between: &Between, flags: u64) {
     let options = format!("vers=4.2,port={}", between.port);
-    let mounted = try_mount_of(("127.0.0.1", "/"), AT, &options, MS_RDONLY);
+    let mounted = try_mount_of(("127.0.0.1", "/"), AT, &options, flags);
     must(mounted, "mount");
 }
 
@@ -58,6 +65,29 @@ fn late(beside: &mut Beside, between: &Between) {
     assert_eq!(length("late"), 12, "after an answer that was late");
     let text = must(fs::read_to_string(format!("{AT}/late")), "late");
     assert_eq!(text, "much longer\n");
+    must(umount(AT, 0), "umount");
+}
+
+/// It takes writes, restarts before they are safe, and has them no more.
+fn forgets(beside: &mut Beside, between: &Between) {
+    const COUNT: usize = 1_000_000;
+    mount_with(between, 0);
+    let numbers = numbers(COUNT);
+    let file = must(File::create(format!("{AT}/forgotten")), "create");
+    thread::scope(|scope| {
+        let saved = scope.spawn(|| {
+            must(file.write_all_at(&numbers, 0), "write");
+            file.sync_all()
+        });
+        between.restart(|| {
+            assert!(!saved.is_finished(), "safe before the server says so");
+            let zeros = "size=$(stat -c %s forgotten); : > forgotten; truncate -s $size forgotten";
+            beside.order(zeros);
+        });
+        must(saved.join().unwrap(), "fsync");
+    });
+    beside.has_numbers("forgotten", COUNT);
+    drop(file);
     must(umount(AT, 0), "umount");
 }
 
