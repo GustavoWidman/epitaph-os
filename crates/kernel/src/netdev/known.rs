@@ -72,11 +72,12 @@ pub fn take_again(
     left: &[Left],
     tuns: &[TunDevice],
 ) -> Result<(), Errno> {
-    for left in left.iter().filter(|left| left.card.is_none()) {
-        if let Ok(at) = tuns.binary_search_by_key(&left.number, |tun| tun.interface) {
-            links::add_tun_again(net, left, &tuns[at])?;
-            continue;
-        }
+    let device = |left: &Left| {
+        let at = tuns.binary_search_by_key(&left.number, |tun| tun.interface);
+        at.ok().map(|at| &tuns[at])
+    };
+    let own = left.iter().filter(|left| left.card.is_none());
+    for left in own.clone().filter(|left| device(left).is_none()) {
         let config = net.config();
         let lo = &config.link(LOOPBACK).ok_or(Errno::ENODEV)?.interface;
         lo.port.go_on_from(left);
@@ -85,7 +86,7 @@ pub fn take_again(
             draft.take_link_again(LOOPBACK, left)
         })?;
     }
-    Ok(())
+    links::add_tuns_again(net, own.filter_map(|left| Some((left, device(left)?))))
 }
 
 /// Has the network namespaces of `record` but for the initial one be as the

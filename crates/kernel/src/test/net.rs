@@ -1285,7 +1285,7 @@ fn failed_change_of_tunnel() -> TestResult {
 }
 
 /// A marker behind the work the test left on the FIFO.
-fn wait_for_work() -> TestResult {
+pub(super) fn wait_for_work() -> TestResult {
     struct Marker(AtomicBool, WaitQueue, work::Place);
 
     impl work::Work for Marker {
