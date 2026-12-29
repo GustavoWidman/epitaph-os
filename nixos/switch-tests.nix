@@ -38,7 +38,12 @@ in
     switch-socketed = service { };
     switch-timed = service { };
   };
-  systemd.sockets.switch-socketed.listenStreams = [ "127.0.0.1:7791" ];
+  systemd.sockets.switch-socketed = {
+    listenStreams = [ "127.0.0.1:7791" ];
+    # The service takes no connection. One that waits would start it again when
+    # it is stopped before its socket.
+    socketConfig.FlushPending = true;
+  };
   systemd.timers.switch-timed.timerConfig.OnCalendar = lib.mkDefault "*-*-* 03:00:00";
   # The test mounts them, no other boot of the machine does.
   fileSystems = {
