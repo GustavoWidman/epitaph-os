@@ -37,7 +37,7 @@ pub(crate) fn package(
     make(dir)?;
     let has = |part| parts.is_empty() || parts.contains(&part);
     if has(Part::Kernel) {
-        let kernel = build_kernel(target, &[], flavor, &[])?;
+        let kernel = build_kernel(target, flavor)?;
         write_loadable(&kernel, &dir.join("kernel.elf"))?;
     }
     if has(Part::Loader) {

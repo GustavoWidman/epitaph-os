@@ -6,7 +6,7 @@ use crate::products::Part;
 use crate::utils::{run_command, workspace_root};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
-    build_kernel(target, &[], Flavor::Debug, &[]).map(drop)
+    build_kernel(target, Flavor::Debug).map(drop)
 }
 
 /// How a kernel is compiled.
@@ -75,25 +75,31 @@ impl Flavor {
     }
 }
 
-/// Builds the kernel with `features`, linked with `linker_args` as well. The
-/// next kernel of the flavor may replace the file that this returns.
-pub(crate) fn build_kernel(
+/// Builds the kernel. The next one of the flavor may replace the file that this
+/// returns.
+pub(crate) fn build_kernel(target: Target, flavor: Flavor) -> Result<PathBuf, String> {
+    build_kernel_with(target, flavor, &[], &[], flavor.target_dir())
+}
+
+/// The same with `features`, linked with `linker_args` as well. Cargo builds it
+/// in `target_dir`, into which it lets one command at a time.
+pub(crate) fn build_kernel_with(
     target: Target,
-    features: &[&str],
     flavor: Flavor,
+    features: &[&str],
     linker_args: &[&str],
+    target_dir: &str,
 ) -> Result<PathBuf, String> {
     let name = [&["kernel"], features, &[flavor.as_str()]]
         .concat()
         .join("-");
-    let output = target.kernel_output_path(flavor);
-    let dir = output.parent().expect("the kernel is in a directory");
-    let kernel = Part::new(target, name, dir.to_path_buf(), &["kernel"]);
+    let made = target.kernel_dir(flavor, target_dir);
+    let kernel = Part::new(target, name, made, &["kernel"]);
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
     command.args(["rustc", "-p", "kernel", "--bin", "kernel"]);
     command.args(["--target", target.kernel_target()]);
-    command.args(["--target-dir", flavor.target_dir()]);
+    command.args(["--target-dir", target_dir]);
     let mut features = features.to_vec();
     match flavor {
         Flavor::Debug => {}

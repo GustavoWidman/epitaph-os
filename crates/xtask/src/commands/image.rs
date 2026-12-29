@@ -21,7 +21,7 @@ pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
 /// Builds the image of `target` with a kernel of `flavor` that boots
 /// `initramfs`.
 pub(crate) fn image_with(target: Target, flavor: Flavor, initramfs: &Path) -> Result<(), String> {
-    let kernel = build_kernel(target, &[], flavor, &[])?;
+    let kernel = build_kernel(target, flavor)?;
     build_loader(target)?;
     assemble(target, &kernel, Some(initramfs), &target.image_path())
 }

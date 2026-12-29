@@ -11,7 +11,7 @@ use super::catalog::{
     userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST, TAILNET_TEST,
 };
 use crate::commands::build::{
-    build_kernel, build_loader, build_service_manager, build_translator, helpers, Flavor,
+    build_kernel_with, build_loader, build_service_manager, build_translator, helpers, Flavor,
 };
 use crate::commands::image::{assemble, loadable};
 use crate::disk::{
@@ -29,6 +29,7 @@ use crate::platform::Target;
 use crate::products::{self, Part};
 use crate::utils::{
     build_dir, copy_file, copy_program, run_command, run_for_output, side_by_side, workspace_root,
+    Lane,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,12 @@ impl KernelBuild {
             Self::Other => &["--shuffle-sections=.text.*=1"],
             _ => &[],
         }
+    }
+
+    /// Whether cargo builds it in a directory of its own, and so beside the
+    /// others. A kernel alone keeps a machine of four cores half busy.
+    fn is_beside(self) -> bool {
+        self == Self::Other
     }
 }
 
@@ -303,10 +310,9 @@ pub(crate) fn compile(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result
                 if !kernels.is_empty() {
                     build_loader(target)?;
                 }
-                for &kernel in &kernels {
-                    compile_kernel(target, kernel, flavor)?;
-                }
-                Ok(())
+                each_kernel(&kernels, |kernel| {
+                    compile_kernel(target, kernel, flavor).map(drop)
+                })
             }),
             Box::new(|| {
                 if installed || needs.default || needs.login {
@@ -433,8 +439,35 @@ fn kernels_of(boots: &[&Boot]) -> Vec<KernelBuild> {
     kernels
 }
 
+/// Runs `make` for each of `kernels`: for those that share a directory in turn,
+/// and for the others beside them.
+fn each_kernel(
+    kernels: &[KernelBuild],
+    make: impl Fn(KernelBuild) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let make = &make;
+    let (beside, in_turn): (Vec<KernelBuild>, Vec<KernelBuild>) =
+        kernels.iter().partition(|kernel| kernel.is_beside());
+    let mut lanes: Vec<Lane> = vec![Box::new(move || in_turn.into_iter().try_for_each(make))];
+    for kernel in beside {
+        lanes.push(Box::new(move || make(kernel)));
+    }
+    side_by_side(lanes)
+}
+
 fn compile_kernel(target: Target, kernel: KernelBuild, flavor: Flavor) -> Result<PathBuf, String> {
-    build_kernel(target, kernel.features(), flavor, kernel.linker_args())
+    let shared = flavor.target_dir();
+    let dir = match kernel.is_beside() {
+        true => format!("{shared}/{}", kernel.as_str()),
+        false => shared.to_string(),
+    };
+    build_kernel_with(
+        target,
+        flavor,
+        kernel.features(),
+        kernel.linker_args(),
+        &dir,
+    )
 }
 
 /// Builds `kernels` and the loader that starts them.
@@ -444,16 +477,15 @@ fn build_kernels(target: Target, kernels: &[KernelBuild], flavor: Flavor) -> Res
     }
     build_loader(target)?;
     let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
-    for &kernel in kernels {
-        // Every kernel is built to the same output path, so each build is
-        // copied away before the next.
+    each_kernel(kernels, |kernel| {
+        // Those of one directory are built to the same output path, so each
+        // build is copied away before the next.
         let file = match &package {
             Some(package) if kernel == KernelBuild::Default => package.join("kernel.elf"),
             _ => compile_kernel(target, kernel, flavor)?,
         };
-        copy_file(&file, &build_path(target, kernel))?;
-    }
-    Ok(())
+        copy_file(&file, &build_path(target, kernel))
+    })
 }
 
 /// What the initramfs and disks that the boots of a target start from hold.

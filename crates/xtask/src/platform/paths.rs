@@ -10,15 +10,19 @@ impl Target {
     }
 
     pub(crate) fn kernel_output_path(self, flavor: Flavor) -> PathBuf {
+        self.kernel_dir(flavor, flavor.target_dir()).join("kernel")
+    }
+
+    /// The directory of the kernel that cargo builds in `target_dir`.
+    pub(crate) fn kernel_dir(self, flavor: Flavor, target_dir: &str) -> PathBuf {
         workspace_root()
-            .join(flavor.target_dir())
+            .join(target_dir)
             .join(self.kernel_target())
             .join(match flavor {
                 Flavor::Debug | Flavor::CheckHeap => "debug",
                 Flavor::Quick => "quick",
                 Flavor::Release | Flavor::Profile => "release",
             })
-            .join("kernel")
     }
 
     pub(crate) fn initramfs_path(self) -> PathBuf {
