@@ -24,7 +24,7 @@ use disk::objects::{
     realtime, set, signalfd, timerfd, write, ABSOLUTE, EFD_SEMAPHORE, ERR, HUP, IN, OUT,
     O_NONBLOCK, REALTIME,
 };
-use disk::together::{at, now, out, send, timespec, Timed, Waiter, Words, MONOTONIC, TIMEOUT};
+use disk::together::{at, now, out, send, timeout, timespec, Timed, Waiter, Words, MONOTONIC};
 use disk::written::{Rng, PAGE};
 
 /// How many kernels they go on under.
@@ -318,17 +318,17 @@ fn timed(words: &mut Words) -> Vec<Timed> {
     vec![
         Timed::new("read of a timerfd", Ok(1), words, || {
             let timer = blocking(MONOTONIC);
-            set(&timer, 0, TIMEOUT, Duration::ZERO);
+            set(&timer, 0, timeout(), Duration::ZERO);
             read_count(&timer)
         }),
         Timed::new("poll of a timerfd", Ok(IN), words, || {
             let timer = blocking(MONOTONIC);
-            set(&timer, 0, TIMEOUT, Duration::from_secs(1));
+            set(&timer, 0, timeout(), Duration::from_secs(1));
             poll(&timer, IN)
         }),
         Timed::new("read of a timerfd by the wall clock", Ok(1), words, || {
             let timer = blocking(REALTIME);
-            set(&timer, ABSOLUTE, realtime() + TIMEOUT, Duration::ZERO);
+            set(&timer, ABSOLUTE, realtime() + timeout(), Duration::ZERO);
             read_count(&timer)
         }),
     ]
@@ -788,6 +788,7 @@ fn go_on() -> ! {
         words.free(used);
         say(&format!("pipes go on under kernel {number}"));
     }
+    Timed::all_went_on();
     waiters.into_iter().for_each(Waiter::end);
     pipeline.end();
     kept.end();

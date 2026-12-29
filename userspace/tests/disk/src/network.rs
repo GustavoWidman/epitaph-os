@@ -29,7 +29,7 @@ use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EADDRINUSE, EAGAIN, EBUSY, ECANCELED};
 use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
-use disk::together::{at, now, out, Answer, Timed, Waiter, Words, Worker, TIMEOUT};
+use disk::together::{at, now, out, timeout, timeval, Answer, Timed, Waiter, Words, Worker};
 use disk::written::Rng;
 use streams::{Endless, Moments};
 
@@ -592,7 +592,7 @@ fn waiters() -> Vec<Waiter> {
 /// `accept` with a timeout, which runs out under the next kernel.
 fn timed(words: &mut Words) -> Timed {
     let socket = Socket::new(LOCALHOST).bound(LOCALHOST, 0).listening(5);
-    socket.set(SO_RCVTIMEO, &[TIMEOUT.as_secs(), 0]);
+    socket.set(SO_RCVTIMEO, &timeval(timeout()));
     let wait = || socket.accept(0).map(|_| 0);
     Timed::new("accept with a timeout", Err(EAGAIN), words, wait)
 }
@@ -739,6 +739,7 @@ fn go_on() -> ! {
             "sockets go on under kernel {number}, after {busy} times no"
         ));
     }
+    Timed::all_went_on();
     waiters.into_iter().for_each(Waiter::end);
     client.end();
     endless.end();

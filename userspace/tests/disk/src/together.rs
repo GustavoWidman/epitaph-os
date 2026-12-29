@@ -2,10 +2,12 @@
 //! after another: those that wait in a call, and those that never stop.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,8 +24,22 @@ const FUTEX_WAKE: u64 = 1;
 /// `CLOCK_MONOTONIC`
 pub const MONOTONIC: u64 = 1;
 
-/// How long a call with a timeout waits. The next kernel starts meanwhile.
-pub const TIMEOUT: Duration = Duration::from_secs(3);
+/// The least that went by from the beginning of a [`Timed`] to the next kernel,
+/// in nanoseconds.
+static LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// How long a call with a timeout waits that begins before the next kernel
+/// starts: as long as that took from there at the least, and some more, so that
+/// most of them end under that kernel. Nobody knows it before the first one, or
+/// how fast the machine is.
+pub fn timeout() -> Duration {
+    const FIRST: Duration = Duration::from_secs(3);
+    const MORE: Duration = Duration::from_millis(300);
+    match LEAST.load(Ordering::Relaxed) {
+        u64::MAX => FIRST,
+        least => Duration::from_nanos(least + least / 4) + MORE,
+    }
+}
 
 /// What a call says.
 pub type Answer = Result<u64, i32>;
@@ -87,6 +103,10 @@ pub fn send(pid: Pid, signal: u64) {
 
 pub fn timespec(time: Duration) -> [u64; 2] {
     [time.as_secs(), time.subsec_nanos().into()]
+}
+
+pub fn timeval(time: Duration) -> [u64; 2] {
+    [time.as_secs(), time.subsec_micros().into()]
 }
 
 pub fn now() -> Duration {
@@ -232,7 +252,12 @@ pub struct Timed {
     pid: Pid,
     /// When its call began, and when it ended.
     times: [&'static AtomicU64; 2],
+    timeout: Duration,
 }
+
+/// The calls of all [`Timed`], and whether one of each began under one kernel
+/// and ended under the next.
+static WENT_ON: Mutex<BTreeMap<&str, bool>> = Mutex::new(BTreeMap::new());
 
 impl Timed {
     pub fn new(
@@ -250,7 +275,12 @@ impl Timed {
             expect(answer, wanted, name);
             0
         });
-        Self { name, pid, times }
+        Self {
+            name,
+            pid,
+            times,
+            timeout: timeout(),
+        }
     }
 
     /// Fails if its call began anew under the kernel that started at `start`.
@@ -259,9 +289,28 @@ impl Timed {
         expect(status, 0, &format!("how the one with {} ended", self.name));
         let time = |at: usize| Duration::from_nanos(self.times[at].load(Ordering::SeqCst));
         let (began, ended) = (time(0), time(1));
-        if ended - began < TIMEOUT || ended >= start.max(began) + TIMEOUT {
+        let timeout = self.timeout;
+        if ended - began < timeout || ended >= start.max(began) + timeout {
             let took = ended - began;
-            fail(format!("{} took {took:?} of {TIMEOUT:?}", self.name));
+            fail(format!("{} took {took:?} of {timeout:?}", self.name));
         }
+        if let Some(took) = start.checked_sub(began) {
+            LEAST.fetch_min(took.as_nanos() as u64, Ordering::Relaxed);
+        }
+        let mut went_on = WENT_ON.lock().expect("nobody panics with it");
+        *went_on.entry(self.name).or_default() |= began < start && start <= ended;
+    }
+
+    /// Fails if a call ended before the next kernel ran each time. A slow host
+    /// may have that happen now and then.
+    pub fn all_went_on() {
+        let went_on = WENT_ON.lock().expect("nobody panics with it");
+        let missed = went_on.iter().filter(|(_, went_on)| !**went_on);
+        let missed: Vec<&str> = missed.map(|(name, _)| *name).collect();
+        expect(
+            missed,
+            vec![],
+            "calls that never met a change of the kernel",
+        );
     }
 }

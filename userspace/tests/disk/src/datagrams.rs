@@ -15,7 +15,7 @@ use cases::packet::{attach, insn, JEQ_K, LD_B_ABS, RET_K, SO_DETACH_FILTER, SO_L
 use cases::raw::{call, Sys, EAGAIN, EPERM, EPIPE};
 use cases::sys::{self, Pid};
 use disk::objects::{self, epoll, watch, ERR, IN};
-use disk::together::{at, out, send, Answer, Timed, Waiter, Words, Worker, TIMEOUT};
+use disk::together::{at, out, send, timeout, Answer, Timed, Waiter, Words, Worker};
 use disk::written::Rng;
 
 use super::streams::{told, Look, SOON};
@@ -515,7 +515,7 @@ pub fn waiters() -> Vec<Waiter> {
 /// `recv` with a timeout, which runs out under the next kernel.
 pub fn timed(words: &mut Words) -> Timed {
     let socket = bound(LOCALHOST);
-    must(socket.set_read_timeout(Some(TIMEOUT)), "SO_RCVTIMEO");
+    must(socket.set_read_timeout(Some(timeout())), "SO_RCVTIMEO");
     let wait = || receive_one(&socket);
     Timed::new("recv with a timeout", Err(EAGAIN), words, wait)
 }
