@@ -194,7 +194,10 @@ fn removed() {
 fn signals() {
     catch(sys::SIGUSR1, 0);
     let queue = Queue::new();
-    interrupt(queue.receiver(1, LONG, Err(EINTR)), sys::SIGUSR1);
+    let ended = queue.receiver(1, LONG, Err(EINTR));
+    interrupt(ended, sys::SIGUSR1);
+    // Until then it is one of those that a message goes to.
+    expect_success(ended, "a receiver that a signal ended");
     for _ in 0..ROUNDS {
         let one = sys::spawn(|| match queue.receive(1, LONG) {
             Ok(_) => 0,
