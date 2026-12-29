@@ -1651,7 +1651,7 @@ nix develop -c cargo xtask lint --quick
 | pull request | Everything else but what follows | The lints, the host tests of the crates that changed and of all that depend on them, and the boots of the areas that changed |
 | whole | The pull request raises the version, has the label `whole`, or changes a file that every boot hangs on, such as `flake.lock` or `check.yml`, or one that no area has. So does each run outside of a pull request | Everything |
 
-`crates/xtask/src/test/areas.toml` has the areas: paths, or a crate with all that it is built from, and the boots that a change there needs, as filters of `cargo xtask test`. A file may be in several. The file of a test has that test run on both kernels, both machines and with one CPU, as far as it is there. The kernel and every crate in it take all suites of x86_64 that end within two minutes, and on emulated aarch64 the tests of the kernel, of registers and traps, and one crash. The table says why for each area.
+`crates/xtask/src/test/areas.toml` has the areas: paths, or a crate with all that it is built from, and the boots that a change there needs, as filters of `cargo xtask test`. A file may be in several. The file of a test has that test run on both kernels, both machines and with one CPU, as far as it is there. The kernel and every crate in it take all suites of x86_64 that end within two minutes, and on emulated aarch64 the tests of the kernel, of registers and traps, and one crash. A file of the kernel's own tests in `crates/kernel/src/test` takes the boots of the kernel that has them, as no other is built from it. The table says why for each area.
 
 Suites that take long are divided between the pull request and the whole run, which has all that is in the table:
 

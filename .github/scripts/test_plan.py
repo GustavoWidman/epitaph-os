@@ -123,6 +123,16 @@ class Choice(unittest.TestCase):
             self.assertLessEqual(arch["ktest"][0]["seconds"], 180)
             self.assertNotIn(" ktest", options_of(arch))
 
+    def test_the_tests_of_the_kernel_boot_the_kernel_that_has_them(self):
+        found = boots(choose("crates/kernel/src/test/sched.rs"))
+        self.assertEqual(sorted(found), ["aarch64", "x86_64"])
+        for name in TREE.on_ktest("x86_64"):
+            self.assertIn(f" {name} ", found["x86_64"]["ktest"][0]["options"])
+        for arch in found.values():
+            self.assertIn(" ktest ", arch["ktest"][0]["options"])
+            self.assertEqual(arch["boots"], [])
+            self.assertEqual([it["key"] for it in arch["builds"]], ["-ktest"])
+
     def test_the_kernel_with_its_own_tests_is_compiled_by_a_job_of_its_own(self):
         found = boots(choose("crates/kernel/src/sched/mod.rs"))
         for arch in found.values():

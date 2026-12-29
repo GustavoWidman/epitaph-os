@@ -197,13 +197,15 @@ class Tree:
         return found
 
     def areas_of(self, path):
-        """The areas that a file is in, by its path or by its crate."""
+        """The areas that a file is in, by its path or by its crate. A `!` takes
+        it out of either."""
         crate = self.crate_of(path)
-        return [
-            name
-            for name, area in self.areas["area"].items()
-            if among(area.get("paths", []), path) or crate in self.reach[name]
-        ]
+
+        def has(name, area):
+            every = ["*"] if crate in self.reach[name] else []
+            return among(area.get("paths", []) + every, path)
+
+        return [name for name, area in self.areas["area"].items() if has(name, area)]
 
     def tests_of(self, path):
         """The tests that a file of the tests is, as filters."""
