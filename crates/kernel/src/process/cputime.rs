@@ -545,6 +545,11 @@ impl Process {
         self.account.state.lock().shown.advance(sample)
     }
 
+    /// The user and system time of the threads that ended.
+    pub(super) fn ended_time(&self) -> Split {
+        Split::default().advance(self.account.state.lock().ended)
+    }
+
     /// What the children used that the process waited for, with what those
     /// used that they waited for.
     pub fn children_usage(&self) -> Usage {

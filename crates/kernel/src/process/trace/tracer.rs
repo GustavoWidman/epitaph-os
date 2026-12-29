@@ -481,7 +481,8 @@ pub(in crate::process) fn tell_of_end(task: &Arc<Task>) {
     let tracer = thread_of(&tracer).process();
     let status = process.final_status().unwrap_or(status);
     let (tid, uid) = (thread.tid(), thread.own_cred().uid);
-    let info = exit::end_info((tid, uid), Signal::SIGCHLD, status);
+    let mut info = exit::end_info((tid, uid), Signal::SIGCHLD, status);
+    signal::add_time(&mut info, process.ended_time());
     let _ = signal::send_process(tracer, info);
     process.has_told();
     tracer.tell_of_child();
