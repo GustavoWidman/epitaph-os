@@ -228,6 +228,48 @@ fn named_and_busy_slots_are_counted() {
     assert_eq!(slots.in_use(5..20).count(), 0);
 }
 
+#[test]
+fn slots_go_on_in_a_table_made_anew() {
+    let mut old = Slots::new(100, &[5]).unwrap();
+    let taken: vec::Vec<u32> = (0..6).map(|pfn| old.take(pfn, 9).unwrap()).collect();
+    assert_eq!(taken, [1, 2, 3, 4, 6, 7]);
+    for (at, &slot) in taken.iter().enumerate() {
+        (0..=at).for_each(|_| assert!(old.add(slot)));
+        old.flushed(slot);
+        assert!(old.start_write(slot, at as u32));
+        // One is named still when its write fails, and one no longer.
+        old.end_write(slot, ![3, 4].contains(&slot));
+    }
+    (0..4).for_each(|_| _ = old.remove(4));
+    assert_eq!(old.forget(4), Some(9));
+    assert_eq!(old.entries(), 1 + 2 + 3 + 5 + 6);
+    let lost: vec::Vec<u32> = old.lost(0..100, &[5]).collect();
+    assert_eq!(lost, [3, 4]);
+    assert_eq!(old.lost(4..200, &[5]).count(), 1);
+
+    let mut new = Slots::new(100, &[5]).unwrap();
+    assert_eq!(new.lost(0..100, &[5]).count(), 0);
+    lost.iter().for_each(|&slot| assert!(new.lose(slot)));
+    assert!(!new.lose(4) && !new.lose(0) && !new.lose(5) && !new.lose(100));
+    assert_eq!(new.lost(0..100, &[5]).collect::<vec::Vec<_>>(), lost);
+    for slot in [6, 1, 6] {
+        let is_first = slot == 1 || new.get(slot).count() == 0;
+        assert_eq!(new.go_on(slot, 9), Some(is_first));
+    }
+    for slot in [0, 3, 5, 100] {
+        assert_eq!(new.go_on(slot, 9), None);
+    }
+    assert!(!new.lose(6));
+    assert_eq!((new.used(), new.named(), new.entries()), (2, 2, 3));
+    assert_eq!(new.good(), 100 - 4);
+    // What goes out next is none of them, and they are free at the end.
+    assert_eq!(new.take(50, 7), Some(2));
+    assert_eq!(new.take(51, 7), Some(7));
+    assert_eq!(new.remove(6).1, None);
+    assert_eq!(new.remove(6).1, Some(9));
+    assert_eq!(new.remove(1).1, Some(9));
+}
+
 /// The runs and the slots of a file whose extents start at the KiB `at` of the
 /// disk and are `len` KiB long.
 fn runs(wanted: u32, extents: &[(u64, u64)]) -> Result<(vec::Vec<(u32, u64)>, u32), Errno> {
