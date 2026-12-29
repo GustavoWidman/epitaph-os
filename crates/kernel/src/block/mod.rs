@@ -1327,6 +1327,17 @@ pub(crate) fn refresh_links(device: &BlockDevice) {
     }
 }
 
+/// Has `device` own the links that lead to it, unless it has some: an earlier
+/// kernel may have made them, and they go with the device.
+pub(crate) fn find_links(device: &BlockDevice) {
+    let links = crate::fs::disk::Links::found(device);
+    let mut devices = DEVICES.lock();
+    let entry = devices.get_mut(&device.dev);
+    if let Some(entry) = entry.filter(|entry| entry.links.is_empty()) {
+        entry.links = links;
+    }
+}
+
 /// Serialize unplug with partition edits. An edit can have published new
 /// partitions since the transport took its snapshot of the device tree.
 pub(crate) fn remove_disk(disk: &Arc<Disk>) {
