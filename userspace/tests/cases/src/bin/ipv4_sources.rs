@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cases::identity::{expect, must};
 use cases::net::{poll_one, AF_INET, POLLIN};
 use cases::netlink::{RTA_DST, RTA_OIF};
-use cases::networks::{Machine, CREATE};
+use cases::networks::{at_once, Machine, CREATE};
 use cases::tunnel::{checksum, Tunnel, IFF_NO_PI, IFF_TUN};
 
 const OWN: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
@@ -90,10 +90,17 @@ fn takes(machine: &Machine, tun: &Tunnel, of: u8) -> [bool; 3] {
     [[10, 77, 0, 2], [10, 77, 0, 255], [10, 77, 0, 1]].map(|from| answers(tun, from.into()))
 }
 
-fn main() {
-    let (ruled, tun) = machine();
-    let plain = [0, 1, 2].map(|of| takes(&ruled, &tun, of));
+const STRICT: [bool; 3] = [true, false, false];
+
+fn with_the_rules_of_boot() {
+    let (machine, tun) = machine();
+    let plain = [0, 1, 2].map(|of| takes(&machine, &tun, of));
     println!("sources with the rules of boot: {plain:?}");
+    expect(plain, [[true, true, false], STRICT, STRICT], "sources");
+}
+
+fn with_a_rule() {
+    let (ruled, tun) = machine();
     let mut body = [0; 12];
     body[0] = AF_INET as u8;
     body[4] = MAIN;
@@ -103,7 +110,10 @@ fn main() {
     expect(added, 0, "a rule");
     let custom = [0, 1, 2].map(|of| takes(&ruled, &tun, of));
     println!("sources with a rule: {custom:?}");
+    expect(custom, [STRICT; 3], "sources with a rule");
+}
 
+fn with_a_local_route() {
     let (routed, tun) = machine();
     let body = [
         AF_INET as u8,
@@ -126,7 +136,10 @@ fn main() {
     expect(added, 0, "a local route");
     let local = takes(&routed, &tun, 0);
     println!("sources with a local route: {local:?}");
+    expect(local, STRICT, "sources with a local route");
+}
 
+fn sent_back() {
     let (router, tun) = machine();
     router.set("ipv4/ip_forward", 1);
     filter(&router, 0);
@@ -137,11 +150,16 @@ fn main() {
     }
     let quiet = sources.map(|from| forwards(&tun, from.into()));
     println!("sources sent back: {returned:?}, without redirects {quiet:?}");
-
-    let strict = [true, false, false];
-    expect(plain, [[true, true, false], strict, strict], "sources");
-    expect(custom, [strict; 3], "sources with a rule");
-    expect(local, strict, "sources with a local route");
     expect(returned, [true, false], "sources sent back");
     expect(quiet, [true, true], "sources sent back without redirects");
+}
+
+/// A source that is not taken shows in that nothing comes for a while.
+fn main() {
+    at_once(&[
+        ("boot", with_the_rules_of_boot),
+        ("rule", with_a_rule),
+        ("route", with_a_local_route),
+        ("back", sent_back),
+    ]);
 }

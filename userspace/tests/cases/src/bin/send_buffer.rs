@@ -185,19 +185,26 @@ fn close(way: Way, machine: &Machine) {
     way.receive(count);
 }
 
-fn main() {
+fn to_another() {
     let (here, there) = (Machine::new(), Machine::new());
     here.join("out", &there, "in");
     here.address("out", "10.9.0.1/24");
     there.address("in", "10.9.0.2/24");
     here.queue("out", "fq");
+    let way = Way::new(&here, "10.9.0.1", &there, "10.9.0.2");
+    check(&way);
+    close(way, &here);
+}
+
+fn to_itself() {
+    let here = Machine::new();
     here.queue("lo", "fq");
-    for (address, machine, other) in [
-        ("10.9.0.1", &there, "10.9.0.2"),
-        ("127.0.0.1", &here, "127.0.0.1"),
-    ] {
-        let way = Way::new(&here, address, machine, other);
-        check(&way);
-        close(way, &here);
-    }
+    let way = Way::new(&here, "127.0.0.1", &here, "127.0.0.1");
+    check(&way);
+    close(way, &here);
+}
+
+/// Each way waits for seconds.
+fn main() {
+    at_once(&[("another", to_another), ("itself", to_itself)]);
 }

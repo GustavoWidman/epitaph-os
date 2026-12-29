@@ -15,7 +15,7 @@ use cases::net::{
     accept, bind, listen, poll_one, set_int, socket, AF_INET, EAGAIN, POLLIN, SOCK_NONBLOCK,
     SOCK_STREAM,
 };
-use cases::networks::Machine;
+use cases::networks::{at_once, Machine};
 use cases::tunnel::{checksum, Tunnel, IFF_NO_PI, IFF_TUN};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
@@ -338,10 +338,13 @@ fn crowd() {
     }
 }
 
+/// Each part waits for seconds.
 fn main() {
-    waits(7001, false);
-    waits(7002, true);
-    defers(7003);
-    resets(7004);
-    crowd();
+    at_once(&[
+        ("waits", || waits(7001, false)),
+        ("waits_deferred", || waits(7002, true)),
+        ("defers", || defers(7003)),
+        ("resets", || resets(7004)),
+        ("crowd", crowd),
+    ]);
 }

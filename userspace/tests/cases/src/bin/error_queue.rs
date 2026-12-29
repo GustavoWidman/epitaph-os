@@ -456,22 +456,28 @@ fn fragments(net: &Network) {
     expect(got, 4008, "its length");
 }
 
-fn main() {
-    options();
-    for v6 in [false, true] {
-        type Part = fn(&Network);
-        let parts = [
-            ("hops", hops as Part),
-            ("nobody", nobody),
-            ("refused", refused),
-            ("sizes", sizes),
-            ("fragments", fragments),
-        ];
-        let net = Network::new(v6);
-        for (name, part) in parts {
-            let start = std::time::Instant::now();
-            part(&net);
-            println!("{name}, IPv6 {v6}: {} ms", start.elapsed().as_millis());
-        }
+fn all_by(v6: bool) {
+    type Part = fn(&Network);
+    let parts = [
+        ("hops", hops as Part),
+        ("nobody", nobody),
+        ("refused", refused),
+        ("sizes", sizes),
+        ("fragments", fragments),
+    ];
+    let net = Network::new(v6);
+    for (name, part) in parts {
+        let start = std::time::Instant::now();
+        part(&net);
+        println!("{name}, IPv6 {v6}: {} ms", start.elapsed().as_millis());
     }
+}
+
+/// Each family waits for seconds.
+fn main() {
+    at_once(&[
+        ("options", options),
+        ("IPv4", || all_by(false)),
+        ("IPv6", || all_by(true)),
+    ]);
 }
