@@ -6,7 +6,7 @@ use abi::Errno;
 use ext4::{Filesystem, Trimming};
 use vfs::{Result, TrimRange};
 
-use super::{report, spare_blocks, Shared, Source, GIVE_WAY};
+use super::{spare_blocks, Shared, Source, GIVE_WAY};
 use crate::{process, sched};
 
 impl Shared {
@@ -30,7 +30,7 @@ impl Shared {
             .fs
             .read()
             .trim(range.start, range.len, range.shortest, granularity);
-        let Some(mut trimming) = trimming.map_err(report)? else {
+        let Some(mut trimming) = trimming.map_err(|err| self.report(err))? else {
             return Ok(0);
         };
         while self.trim_step(&mut trimming)? {
@@ -47,7 +47,11 @@ impl Shared {
     /// to the disk under it.
     fn trim_step(&self, trimming: &mut Trimming) -> Result<bool> {
         // Most groups have nothing new, which takes no turn to find out.
-        let ahead = self.fs.read().next_trim(trimming).map_err(report)?;
+        let ahead = self
+            .fs
+            .read()
+            .next_trim(trimming)
+            .map_err(|err| self.report(err))?;
         let Some(ahead) = ahead else {
             return Ok(false);
         };
@@ -69,7 +73,7 @@ impl Shared {
             let fs = self.fs.read();
             if !fs.writable() || !self.can_spare(&fs, ahead.blocks()) {
                 // Nobody takes a block while this has the filesystem.
-                let Some(trim) = fs.next_trim(trimming).map_err(report)? else {
+                let Some(trim) = fs.next_trim(trimming).map_err(|err| self.report(err))? else {
                     return Ok(false);
                 };
                 let written = trim.write(&source);
@@ -77,7 +81,11 @@ impl Shared {
                 return Ok(true);
             }
         }
-        let trim = self.fs.write().prepare_trim(trimming).map_err(report)?;
+        let trim = self
+            .fs
+            .write()
+            .prepare_trim(trimming)
+            .map_err(|err| self.report(err))?;
         let Some(trim) = trim else {
             return Ok(false);
         };
@@ -85,7 +93,7 @@ impl Shared {
         self.fs
             .write()
             .finish_trim(trimming, trim, written)
-            .map_err(report)?;
+            .map_err(|err| self.report(err))?;
         Ok(true)
     }
 

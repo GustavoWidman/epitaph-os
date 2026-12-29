@@ -9,7 +9,7 @@ use abi::Errno;
 use order::store_first;
 use vfs::Result;
 
-use super::{report, Node, Shared, Without};
+use super::{Node, Shared, Without};
 use crate::{
     percpu::{self, MAX_CPUS},
     sched::{self, WaitQueue},
@@ -220,7 +220,7 @@ impl Shared {
             self.reap();
             let mut fs = self.fs.write();
             match fs.writable() {
-                true => fs.unmount().map_err(report),
+                true => self.leave_clean(&mut fs),
                 false => Ok(()),
             }
         })
