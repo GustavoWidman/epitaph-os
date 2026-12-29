@@ -158,6 +158,12 @@ pub struct Costs {
     pub bridge: u64,
     pub bridge_port: u64,
     pub bridge_station: u64,
+    /// One that is a WireGuard device, each peer of it, the keys that the two
+    /// share after a handshake, and a prefix that belongs to a peer.
+    pub wireguard_device: u64,
+    pub wireguard_peer: u64,
+    pub wireguard_session: u64,
+    pub wireguard_prefix: u64,
     /// An address of an interface.
     pub address: u64,
     /// A route, and each way that it has.
@@ -268,11 +274,23 @@ impl Record {
         let bridges = self.made_interfaces.iter().filter(is_bridge).count();
         let stations = self.bridge_stations.iter();
         let stations = stations.map(|some| some.stations.len() as u64);
+        let sessions = self.wireguard_peers.iter().map(|peer| {
+            let all = [&peer.previous, &peer.current, &peer.next];
+            all.into_iter().flatten().count()
+        });
+        let prefixes = self
+            .wireguard_prefixes
+            .iter()
+            .map(|some| some.prefixes.len());
         self.tun_devices.len() as u64 * costs.tun_device
             + self.made_interfaces.len() as u64 * costs.made_interface
             + bridges as u64 * costs.bridge
             + self.bridge_ports.len() as u64 * costs.bridge_port
             + stations.sum::<u64>() * costs.bridge_station
+            + self.wireguard_devices.len() as u64 * costs.wireguard_device
+            + self.wireguard_peers.len() as u64 * costs.wireguard_peer
+            + sessions.sum::<usize>() as u64 * costs.wireguard_session
+            + prefixes.sum::<usize>() as u64 * costs.wireguard_prefix
             + self.addresses.len() as u64 * costs.address
             + routes().count() as u64 * costs.route
             + hops.sum::<usize>() as u64 * costs.hop
@@ -714,6 +732,10 @@ impl Costs {
             bridge: 0,
             bridge_port: 0,
             bridge_station: 0,
+            wireguard_device: 0,
+            wireguard_peer: 0,
+            wireguard_session: 0,
+            wireguard_prefix: 0,
             address: 0,
             route: 0,
             hop: 0,
@@ -1037,6 +1059,10 @@ mod tests {
         assert_eq!(count(|costs| costs.bridge = 1), 1);
         assert_eq!(count(|costs| costs.bridge_port = 1), 2);
         assert_eq!(count(|costs| costs.bridge_station = 1), 3);
+        assert_eq!(count(|costs| costs.wireguard_device = 1), 1);
+        assert_eq!(count(|costs| costs.wireguard_peer = 1), 2);
+        assert_eq!(count(|costs| costs.wireguard_session = 1), 3);
+        assert_eq!(count(|costs| costs.wireguard_prefix = 1), 3);
         assert_eq!(
             count(|costs| costs.address = 1),
             record.addresses.len() as u64

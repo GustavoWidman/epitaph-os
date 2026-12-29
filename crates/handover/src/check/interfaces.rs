@@ -47,13 +47,21 @@ fn check_one(record: &Record, interface: &Interface) -> Checked {
     let of_program = find(devices, |at| at.interface, number);
     let made = of_net(&record.made_interfaces, interface.net);
     let made = find(made, |at| at.interface, number);
-    let is_no_card = number == LOOPBACK || of_program.is_some() || made.is_some();
-    if interface.card.is_none() != is_no_card {
+    let devices = of_net(&record.wireguard_devices, interface.net);
+    let of_peers = find(devices, |at| at.interface, number);
+    let kinds = [
+        number == LOOPBACK,
+        interface.card.is_some(),
+        of_program.is_some(),
+        made.is_some(),
+        of_peers.is_some(),
+    ];
+    if kinds.iter().filter(|is_it| **is_it).count() != 1 {
         return Err("not of one kind");
     }
     let marks = interface.marks;
     if marks.contains(InterfaceMarks::AWAITS_QUEUES)
-        && (is_no_card || marks.contains(InterfaceMarks::UP))
+        && (interface.card.is_none() || marks.contains(InterfaceMarks::UP))
     {
         return Err("no queues, though it is up or no card");
     }

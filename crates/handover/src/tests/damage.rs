@@ -276,8 +276,8 @@ impl Sink for Fixed<'_> {
     }
 }
 
-/// The payload of a key is in no memory that anybody gets, wherever the record
-/// goes through.
+/// The payload of a key, or a key of WireGuard, is in no memory that anybody
+/// gets, wherever the record goes through.
 #[test]
 fn no_secret_stays_behind() {
     let mut bytes = Vec::with_capacity(1 << 20);
@@ -287,6 +287,19 @@ fn no_secret_stays_behind() {
         let mut payload = Vec::with_capacity(SECRET.len() * 2000);
         (0..2000).for_each(|_| payload.extend_from_slice(&SECRET));
         record.keys.last_mut().unwrap().payload = Payload(payload);
+        let device = record.wireguard_devices.first_mut().unwrap();
+        let peer = record.wireguard_peers.first_mut().unwrap();
+        let session = peer.current.as_mut().unwrap();
+        let keys = [
+            device.private.as_mut(),
+            Some(&mut peer.preshared),
+            session.sending.as_mut(),
+            Some(&mut session.receiving),
+        ];
+        for key in keys {
+            let bytes = key.unwrap().bytes_mut();
+            *bytes = core::array::from_fn(|at| SECRET[at % SECRET.len()]);
+        }
         let (_, sum) = record.write(Fixed(&mut bytes)).unwrap();
         // One piece ends within the payload, and more than one does.
         for piece in [bytes.len() / 2, 4096, PIECE] {

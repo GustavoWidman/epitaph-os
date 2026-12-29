@@ -69,7 +69,7 @@ fn check_address(address: &InterfaceAddress) -> Checked {
     check_name(&address.label.0)
 }
 
-fn check_prefix(prefix: &RoutePrefix) -> Checked {
+pub(super) fn check_prefix(prefix: &RoutePrefix) -> Checked {
     let (bits, width) = match prefix.host {
         Host::V4(host) => (u128::from(u32::from_be_bytes(host)) << 96, 32),
         Host::V6(host) => (u128::from_be_bytes(host), 128),

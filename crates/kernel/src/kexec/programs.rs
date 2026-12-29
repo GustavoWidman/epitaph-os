@@ -183,6 +183,14 @@ const COSTS: Costs = Costs {
     bridge_port: 1024 + BRIDGE_PORT_ON_CPU,
     // A node of the tree may be half empty.
     bridge_station: 128,
+    // The same, and the shards of its indexes.
+    wireguard_device: 24 << 10,
+    // Its queues, timers and handshake, and a node in three trees.
+    wireguard_peer: 3 << 10,
+    // Most of it is the window, and it has an index.
+    wireguard_session: 2 << 10,
+    // A node in two tries of the peers and in the list of its own.
+    wireguard_prefix: 768,
     route: 1024,
     hop: 48,
     nexthop: 512,

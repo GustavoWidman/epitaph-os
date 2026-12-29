@@ -16,6 +16,7 @@ mod tcp;
 mod tun;
 mod udp;
 mod waiting;
+mod wireguard;
 
 use alloc::vec::Vec;
 use core::iter;
