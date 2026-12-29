@@ -34,6 +34,7 @@ use super::{
 use crate::{
     aio,
     arch::{CurrentArch, Debug, Registers, User, UserFrame},
+    block::settings::recorded as disk_settings,
     cgroup, eventfd,
     fs::{
         autofs, nameless,
@@ -320,6 +321,7 @@ pub fn programs(
 ) -> Result<Holding, Errno> {
     let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
+    record.disk_settings = disk_settings()?;
     record.disk_filesystems = on_disks;
     cgroup::record::leave(&mut record)?;
     bpf::record::leave(&mut record)?;
@@ -618,6 +620,7 @@ fn space(
 #[cfg(feature = "handover")]
 pub fn nothing(uts: &UtsNs, filesystems: Vec<DiskFilesystem>) -> Result<Holding, Errno> {
     let mut record = machine_only(uts);
+    record.disk_settings = disk_settings()?;
     record.disk_filesystems = filesystems;
     let mut kept = Kept::default();
     crate::fs::memory::leave(&mut record, &mut kept)?;

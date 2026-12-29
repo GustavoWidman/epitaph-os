@@ -5,19 +5,19 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, CallFilter,
-        CallLimits, Clock, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, Epoll,
-        EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups,
-        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem,
-        Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
-        MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace, NetlinkSocket, Network,
-        NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
-        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
-        QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
-        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter,
-        Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, Waiting, Watches, X86Registers, READS,
+        CallLimits, Clock, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem,
+        DiskSettings, Epoll, EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening,
+        GroupPrograms, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
+        Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
+        MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue,
+        Messages, Mount, MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace,
+        NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles,
+        Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer,
+        PseudoTerminal, QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules,
+        Ruleset, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
+        Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
+        TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket,
+        Unread, UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -134,6 +134,8 @@ pub struct Record {
     /// One for each thread, of the one kind or the other.
     pub x86_registers: Vec<X86Registers>,
     pub aarch64_registers: Vec<Aarch64Registers>,
+    /// In the order of their places.
+    pub disk_settings: Vec<DiskSettings>,
     pub disk_filesystems: Vec<DiskFilesystem>,
     pub memory_filesystems: Vec<MemoryFilesystem>,
     pub memory_inodes: Vec<MemoryInodes>,
@@ -269,6 +271,7 @@ impl Record {
             gone: Vec::new(),
             x86_registers: Vec::new(),
             aarch64_registers: Vec::new(),
+            disk_settings: Vec::new(),
             disk_filesystems: Vec::new(),
             memory_filesystems: Vec::new(),
             memory_inodes: Vec::new(),
@@ -323,6 +326,7 @@ impl Record {
         all(taker, &self.user_namespaces)?;
         all(taker, &self.namespaces)?;
         all(taker, &self.views)?;
+        all(taker, &self.disk_settings)?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
@@ -619,6 +623,7 @@ pub(crate) struct Parts {
     gone: Vec<Gone>,
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
+    disk_settings: Vec<DiskSettings>,
     disk_filesystems: Vec<DiskFilesystem>,
     memory_filesystems: Vec<MemoryFilesystem>,
     memory_inodes: Vec<MemoryInodes>,
@@ -730,6 +735,7 @@ impl Parts {
             Gone::KIND => push(&mut self.gone, found),
             X86Registers::KIND => push(&mut self.x86_registers, found),
             Aarch64Registers::KIND => push(&mut self.aarch64_registers, found),
+            DiskSettings::KIND => push(&mut self.disk_settings, found),
             DiskFilesystem::KIND => push(&mut self.disk_filesystems, found),
             MemoryFilesystem::KIND => push(&mut self.memory_filesystems, found),
             MemoryInodes::KIND => push(&mut self.memory_inodes, found),
@@ -858,6 +864,7 @@ impl Parts {
             gone: self.gone,
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
+            disk_settings: self.disk_settings,
             disk_filesystems: self.disk_filesystems,
             memory_filesystems: self.memory_filesystems,
             memory_inodes: self.memory_inodes,

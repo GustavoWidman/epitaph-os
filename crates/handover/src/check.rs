@@ -9,10 +9,11 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, FatVolume, File, GoesOn,
-        Gone, Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place,
-        PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpConnection,
-        TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To, Worker,
+        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, DiskSettings, FatVolume,
+        File, GoesOn, Gone, Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase,
+        Pipe, Place, PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space,
+        TcpConnection, TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To,
+        Worker,
     },
     record::place_of,
     section::Section,
@@ -254,6 +255,10 @@ impl Record {
     /// The part of [`Record::check`] that is about filesystems, which need
     /// nothing of the programs.
     pub fn check_filesystems(&self) -> Result<(), Error> {
+        each(&self.disk_settings, check_disk_settings)?;
+        if !self.disk_settings.is_sorted_by_key(|disk| &disk.place.0) {
+            return Err(Why::Value("disks out of order").of(DiskSettings::NAME));
+        }
         rising(&self.disk_filesystems, |filesystem| filesystem.number)?;
         self.check_disks()?;
         // A number is one filesystem's, whichever kind that is.
@@ -892,6 +897,15 @@ impl Record {
             }
             Ok(())
         })
+    }
+}
+
+fn check_disk_settings(disk: &DiskSettings) -> Checked {
+    let partitions = &disk.protected_partitions;
+    // Number 0 would be the disk.
+    match partitions.is_sorted_by(|one, next| one < next) && partitions.first() != Some(&0) {
+        true => Ok(()),
+        false => Err("partitions out of order"),
     }
 }
 

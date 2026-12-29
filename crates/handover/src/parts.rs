@@ -9,6 +9,7 @@
 //! Times are in nanoseconds of the monotonic clock, unless they say
 //! otherwise. Pages and frames are numbers and not addresses.
 
+mod disks;
 mod filters;
 mod interfaces;
 mod links;
@@ -22,6 +23,7 @@ mod udp;
 
 use alloc::vec::Vec;
 
+pub use disks::*;
 pub use filters::*;
 pub use interfaces::*;
 pub use links::*;
@@ -111,6 +113,7 @@ sections! {
     104 UserNamespace "user namespace" version 1,
     116 Namespace "namespace" version 5,
     117 View "view" version 5,
+    54 DiskSettings "settings of a disk" version 1,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 3,

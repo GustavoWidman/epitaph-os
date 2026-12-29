@@ -14,7 +14,7 @@ use vfs::{
     ahead::SharedReads, Dev, DirectIo, FileOps, OpenFile, PollEvents, Told, Watcher, PAGE_SIZE,
 };
 
-use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
+use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, PAGE_SECTORS, SECTOR_SIZE};
 use crate::{process, sched, uaccess};
 
 const BLKPG: u32 = 0x1269;
@@ -356,7 +356,7 @@ impl FileOps for BlockFile {
                 uaccess::write(arg, &(most as u16))?;
             }
             BLKRAGET | BLKFRAGET => {
-                let ahead = disk.read_ahead() * (PAGE_SIZE as u64 / SECTOR_SIZE);
+                let ahead = disk.read_ahead() * PAGE_SECTORS;
                 uaccess::write(arg, &ahead)?;
             }
             BLKGETDISKSEQ => uaccess::write(arg, &disk.diskseq())?,
@@ -367,7 +367,7 @@ impl FileOps for BlockFile {
             FS_IOC_GETLBMD_CAP => uaccess::write(arg, &[0u8; METADATA_CAP_BYTES])?,
             BLKRASET | BLKFRASET => {
                 process::require(Capability::SysAdmin).map_err(|_| Errno::EACCES)?;
-                disk.set_read_ahead(arg / (PAGE_SIZE as u64 / SECTOR_SIZE));
+                disk.set_read_ahead(arg / PAGE_SECTORS);
             }
             BLKROSET => {
                 if !process::capable(Capability::SysAdmin) {

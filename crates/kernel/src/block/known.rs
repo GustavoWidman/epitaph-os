@@ -13,14 +13,14 @@ use core::{
     time::Duration,
 };
 
-use handover::parts::DiskFilesystem;
+use handover::parts::{DiskFilesystem, DiskSettings};
 use vfs::Dev;
 
 use super::{
     device, devices, introduce,
     names::{names_by_probing, Identity},
     partition::{self, Extent},
-    whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
+    settings, whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
 };
 use crate::{device::Device, fail, fs::resume::Mark, sched::WaitQueue, sync::Mutex, time};
 
@@ -57,6 +57,14 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    /// What `BLKROSET` made read-only before the last kernel ended is so again,
+    /// also where nobody had mounted anything.
+    pub(super) fn protect(&mut self, left: &DiskSettings) {
+        self.is_protected |= left.is_protected;
+        self.protected_partitions
+            .extend_from_slice(&left.protected_partitions);
+    }
+
     #[cfg(feature = "ktest")]
     pub(crate) fn name(&self) -> &str {
         &self.identity.name
@@ -358,9 +366,11 @@ pub(crate) fn find(filesystem: &DiskFilesystem) -> Result<Arc<BlockDevice>, Stri
     })
 }
 
-/// Lets go of what is only there to find disks. All are found.
+/// Lets go of what is only there to find disks. All that have filesystems are
+/// found.
 pub(crate) fn all_are_found() {
     *KNOWN.lock() = None;
+    settings::tell_of_missing();
 }
 
 /// Fails, with the reason, if another kernel would not find `device` where it

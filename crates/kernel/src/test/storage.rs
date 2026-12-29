@@ -143,6 +143,7 @@ pub(super) const TESTS: &[Test] = &[
     ("finds_disks_among_copies", known::among_copies),
     ("finds_disks_with_their_numbers", known::with_its_numbers),
     ("names_no_two_disks_alike", known::beside_others),
+    ("disks_keep_their_settings", known::by_their_places),
 ];
 
 const PAGE: u64 = PAGE_SIZE as u64;
