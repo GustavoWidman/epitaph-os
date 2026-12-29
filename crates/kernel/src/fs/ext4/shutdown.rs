@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 use vfs::{LastWrites, Result};
 
-use super::Shared;
+use super::{Shared, Without};
 use crate::log;
 
 impl Shared {
@@ -29,7 +29,7 @@ impl Shared {
         }
         match last {
             LastWrites::Everything => {
-                let thaws = match self.freeze() {
+                let thaws = match self.freeze(Without::Waits) {
                     Ok(()) => true,
                     // Everything is on the disk already.
                     Err(Errno::EBUSY) => false,
@@ -42,7 +42,7 @@ impl Shared {
             }
             LastWrites::Changes => {
                 // What this cannot write is lost with the rest.
-                let _ = self.commit();
+                let _ = self.commit(Without::Waits);
                 self.go_down();
             }
             LastWrites::Nothing => self.go_down(),

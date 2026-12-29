@@ -128,7 +128,8 @@ fn patiently<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Op
         }
     });
     if thread.is_err() {
-        // Without memory for a thread it has to do without a limit.
+        // Without memory for a thread it has to do without a limit of its own.
+        // The kernel then ends a wait for memory, as no other process is left.
         return take(&work).map(|work| work());
     }
     loop {

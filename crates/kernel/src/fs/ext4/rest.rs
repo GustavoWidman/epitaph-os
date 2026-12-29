@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 use handover::parts::{DiskFilesystem, UnnamedFile};
 
-use super::{mounted, report, resume, Shared, ROOT_INO};
+use super::{mounted, report, resume, Shared, Without, ROOT_INO};
 use crate::{
     block::BlockDevice,
     fs::{
@@ -29,6 +29,8 @@ pub(in crate::fs) fn in_use() -> impl Iterator<Item = Arc<dyn CanRest>> {
     all.map(|shared| shared as _)
 }
 
+/// Nothing here waits for memory: programs stand still, so none of them gives
+/// any back, and whoever asked for the start may ask again.
 impl CanRest for Shared {
     fn device(&self) -> &Arc<BlockDevice> {
         &self.device
@@ -43,7 +45,7 @@ impl CanRest for Shared {
     }
 
     fn sync(&self) -> Result<(), Errno> {
-        self.sync()
+        self.sync(Without::Fails)
     }
 
     fn why_no_rest(&self) -> Option<String> {
@@ -67,7 +69,7 @@ impl CanRest for Shared {
     }
 
     fn freeze(&self) -> Result<(), Errno> {
-        self.freeze()
+        self.freeze(Without::Fails)
     }
 
     fn thaw(&self) -> Result<(), Errno> {
@@ -147,5 +149,14 @@ impl Shared {
             true => format!("the file with inode {ino}"),
             false => parts.join("/"),
         }
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl super::Ext4Fs {
+    /// Writes out and freezes as before a start, and returns what each came to.
+    pub fn come_to_rest(&self) -> [Result<(), Errno>; 2] {
+        let shared: &dyn CanRest = &*self.shared;
+        [shared.sync(), shared.freeze()]
     }
 }
