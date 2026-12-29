@@ -10,6 +10,7 @@ use cred::{UserNs, WeakUserNs};
 use handover::parts::{self, KeyKind, Keyrings, Payload, ThreadKeyrings, UserKeyrings};
 use handover::{sort_by_key, Bytes, Why};
 use lock::Mutex;
+use random::Secret;
 
 use crate::desk::put;
 use crate::held::Held;
@@ -307,7 +308,7 @@ fn made(
             invalid: *is_invalid,
             negative: *is_negative,
             restricted: *is_restricted,
-            payload: payload.0.clone(),
+            payload: Secret::new(payload.0.clone()),
             links: BTreeMap::new(),
         }),
     };
