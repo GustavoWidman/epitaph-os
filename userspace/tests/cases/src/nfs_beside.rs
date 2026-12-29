@@ -107,6 +107,7 @@ fn obey(server: &Nfsd, order: &str) -> String {
         "stop" => server.stop(),
         "start" => server.start(),
         "forget" => server.forget(),
+        "await another" => server.await_another(),
         "revoke" => server.revoke(),
         "expire" => server.expire(),
         // Fills a file with so many lines, for which a shell takes seconds

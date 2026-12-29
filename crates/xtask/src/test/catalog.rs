@@ -1402,7 +1402,7 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 14] = [
+pub(super) const OWN_BOOT: [&str; 15] = [
     NO_SCREEN,
     LAST_WORDS_TEST,
     NFS_TESTS[0],
@@ -1415,12 +1415,13 @@ pub(super) const OWN_BOOT: [&str; 14] = [
     NFS_TESTS[7],
     NFS_TESTS[8],
     NFS_TESTS[9],
+    NFS_TESTS[10],
     MAIL_RESETS[0],
     MAIL_RESETS[1],
 ];
 
 /// These tests use the files of a server, which is Linux on a machine beside.
-pub(super) const NFS_TESTS: [&str; 10] = [
+pub(super) const NFS_TESTS: [&str; 11] = [
     "disk::nfs_silent",
     "services::nfs_down",
     "user::nfs_away",
@@ -1429,6 +1430,7 @@ pub(super) const NFS_TESTS: [&str; 10] = [
     "user::nfs_files",
     "user::nfs_locks",
     "user::nfs_losses",
+    "user::nfs_lost_locks",
     "user::nfs_requests",
     "user::nfs_servers",
 ];

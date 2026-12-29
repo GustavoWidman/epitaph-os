@@ -145,6 +145,11 @@ impl Nfsd {
         *self.known.lock().unwrap() = Known::default();
     }
 
+    /// Has it wait after the next restart for a client that never comes.
+    pub fn await_another(&self) {
+        self.known.lock().unwrap().now.push(b"nobody".to_vec());
+    }
+
     /// Takes back all that is open, as an administrator does before the
     /// filesystem goes.
     pub fn revoke(&self) {

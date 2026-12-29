@@ -59,6 +59,9 @@ pub struct View {
     access: u32,
     /// The server emptied the file as it opened it.
     is_emptied: bool,
+    /// How many took a lock through this that the server did not keep, and have
+    /// not let go of it yet.
+    pub losses_of_locks: Arc<AtomicUsize>,
     /// How many writes of the file had failed when it was opened, or when a
     /// program was told last through this opening.
     heard: AtomicUsize,
@@ -289,6 +292,7 @@ impl View {
             open,
             access,
             is_emptied,
+            losses_of_locks: Arc::default(),
             heard: AtomicUsize::new(losses),
         })
     }
@@ -321,6 +325,7 @@ impl View {
     /// Fails once if changes of the file were lost. A program that never asks
     /// for them to be safe would go on for nothing.
     pub fn tell_loss(&self) -> Result<()> {
+        self.check_locks()?;
         let Some((losses, error)) = self.loss() else {
             return Ok(());
         };
@@ -334,6 +339,7 @@ impl View {
     fn read_some(&self, offset: u64, count: u32, take: &mut dyn FnMut(&[u8])) -> Result<bool> {
         let export = self.export();
         loop {
+            self.check_own_locks()?;
             let state = export.server.state(self.open)?;
             let answer = export.try_ask(
                 &self.cred,
@@ -594,6 +600,7 @@ impl Inode for View {
     }
 
     fn fsync_told(&self, _datasync: bool, told: &Told) -> Result<()> {
+        self.check_locks()?;
         self.node.write_back()?;
         let data = self.node.data()?;
         // Counted first: one that fails meanwhile is told once more.
@@ -644,6 +651,7 @@ impl Inode for View {
     }
 
     fn page_mkwrite(&self, index: u64) -> Result<()> {
+        self.check_own_locks()?;
         self.arc()?.ready_store(index)
     }
 
@@ -657,6 +665,7 @@ impl Inode for View {
     }
 
     fn read_to(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        self.check_locks()?;
         self.node.freshen()?;
         self.arc()?.read_cached(offset, len, sink)
     }
@@ -667,10 +676,12 @@ impl Inode for View {
     }
 
     fn read_direct(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        self.check_locks()?;
         self.read_past(offset, len, sink)
     }
 
     fn start_direct_read(&self, offset: u64, len: usize) -> Result<Box<dyn DirectIo>> {
+        self.check_locks()?;
         let mut bytes = asked::room(len)?;
         self.read_past(offset, len, &mut |piece| {
             bytes.extend_from_slice(piece);
@@ -693,6 +704,7 @@ impl Inode for View {
         create: bool,
         visit: &mut dyn FnMut(Option<&Page>),
     ) -> Result<()> {
+        self.check_own_locks()?;
         self.node.with_page(index, create, visit)
     }
 
