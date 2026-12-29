@@ -693,6 +693,8 @@ impl Server {
                         whom.tell(End::Late);
                     }
                 }
+                // Nobody asks it for locks.
+                Do::Locks { .. } => {}
                 Do::Finished => return true,
             }
         }
@@ -988,6 +990,7 @@ impl Order {
                 changes_state: request.changes_state(),
                 limit: patience.limit,
                 opening,
+                locking: None,
             },
             call: Call {
                 request,

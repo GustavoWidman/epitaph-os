@@ -21,15 +21,17 @@
 use alloc::vec::Vec;
 
 use crate::{
-    answer::{lost, Answer, Answers, Opened, Session},
+    answer::{lost, Answer, Answers, Locked, Opened, Session},
     attr::{Attribute, Bitmap},
     callback::{self, BackChannel, Callback, Demand},
     handle::{Handle, StateId},
-    hash, next_pause,
+    hash,
+    locks::{self, LockId, LockRoom, LockTask, LockWork, Locking, Span, Word},
+    next_pause,
     opens::{Loss, OpenId, Openings, Opens, Room, Task, Work},
     ops::{
-        exchange, session, share, Channel, Claim, ClientOwner, Compound, Open, Operation, Request,
-        SessionId,
+        exchange, session, share, Channel, Claim, ClientOwner, Compound, Open, Operation, Range,
+        Request, SessionId, Taking,
     },
     rpc::{Credential, Message, Refusal},
     slots::{self, Entry, Holder, Limit, Sending, Slots, Sort, Verdict},
@@ -72,6 +74,7 @@ enum Own {
     /// Says that it wants nothing more back.
     Complete,
     Open(Task),
+    Lock(LockTask),
 }
 
 /// What a client does outside of sessions, one thing at a time.
@@ -105,6 +108,13 @@ pub enum Errand {
         owner: u64,
         handle: Handle,
     },
+    /// The same about locks on one, which has this state.
+    Lock {
+        task: LockTask,
+        owner: u64,
+        handle: Handle,
+        open: StateId,
+    },
 }
 
 /// What a client is to its server.
@@ -120,7 +130,7 @@ impl Errand {
     /// The owner of the open that it is about.
     pub fn owner(&self) -> Option<u64> {
         match self {
-            Errand::Open { owner, .. } => Some(*owner),
+            Errand::Open { owner, .. } | Errand::Lock { owner, .. } => Some(*owner),
             _ => None,
         }
     }
@@ -161,6 +171,9 @@ impl Errand {
                 owner,
                 handle,
             } => task.add(&mut compound, *owner, handle),
+            Errand::Lock {
+                task, handle, open, ..
+            } => task.add(&mut compound, handle, *open),
         }
         compound.finish()
     }
@@ -194,6 +207,35 @@ impl Task {
     }
 }
 
+impl LockTask {
+    fn add(&self, compound: &mut Compound, handle: &Handle, open: StateId) {
+        // Whatever has no name yet the server does not have.
+        let state = self.state.unwrap_or(StateId::ANONYMOUS).latest();
+        if !matches!(self.work, LockWork::Test | LockWork::Free) {
+            compound.put(handle);
+        }
+        match self.work {
+            LockWork::Reclaim(span) => {
+                let name = lock_name(self.name);
+                let locker = locks::locker(open, &name, self.state);
+                compound.lock(span, Taking::Back, locker);
+            }
+            LockWork::Unlock(range) => compound.unlock(range, state),
+            LockWork::Leave => {
+                compound.unlock(locks::WHOLE, state);
+                compound.free_state(state);
+            }
+            LockWork::Test => compound.test_states(&[state]),
+            LockWork::Free => compound.free_state(state),
+        }
+    }
+}
+
+/// The name of an owner of locks at the server.
+pub fn lock_name(name: u64) -> [u8; 8] {
+    name.to_be_bytes()
+}
+
 /// The name of an owner of opens at the server.
 pub fn owner_name(owner: u64) -> [u8; 8] {
     owner.to_be_bytes()
@@ -201,6 +243,8 @@ pub fn owner_name(owner: u64) -> [u8; 8] {
 
 /// Something that the owner of the client has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// A box would take memory under the owner's lock.
+#[allow(clippy::large_enum_variant)]
 pub enum Do {
     /// Connect, and say so with [`Client::connected`] or
     /// [`Client::disconnected`].
@@ -215,6 +259,8 @@ pub enum Do {
     /// The time of the caller with the request in the slot is over, as if after
     /// [`Client::give_up`]: the request is kept until the slot is named again.
     Expire { slot: u32 },
+    /// Something about the locks that have the name.
+    Locks { id: LockId, name: u64, word: Word },
     /// All that the server had of this client is gone, after
     /// [`Client::leave`].
     Finished,
@@ -233,6 +279,8 @@ pub struct Ask {
     /// If it is an OPEN. Its operations are PUTFH, OPEN and GETFH, and
     /// whatever follows.
     pub opening: Option<Opening>,
+    /// If it is a LOCK. Its operations are PUTFH, LOCK, and whatever follows.
+    pub locking: Option<Locking>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +309,8 @@ pub enum Received {
     /// A call back, for [`callback::read`].
     Call,
     /// The answer to the request in the slot, which is free again. If it opened
-    /// a file, the caller has it open.
+    /// a file, the caller has it open. If it took a lock, the caller has to say
+    /// what becomes of it, with [`Client::finish_lock`].
     Answer { slot: u32, open: Option<OpenId> },
     /// The request in the slot was not carried out, and never will be.
     Refused { slot: u32, status: Status },
@@ -284,13 +333,14 @@ struct Id {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Kept {
     opening: Option<Opening>,
+    locking: Option<Locking>,
     /// That of the opening, if it is one.
     number: u64,
     /// It was sent before, in an earlier session or with a reply that nobody
     /// has any more, and may have been carried out then.
     is_unsure: bool,
-    /// The server took something away while the opening was under way, maybe
-    /// also what this opened.
+    /// The server took something away while this was under way, maybe also what
+    /// it opened or locked.
     is_doubtful: bool,
 }
 
@@ -321,6 +371,7 @@ pub struct Client {
     openings: u64,
     back: BackChannel,
     opens: Opens,
+    locks: locks::Table,
     /// The number of the next open of a caller.
     next_opening: u64,
     /// How long the server keeps what a silent client has.
@@ -382,6 +433,7 @@ impl Client {
             openings: 0,
             back: BackChannel::default(),
             opens: Opens::default(),
+            locks: locks::Table::default(),
             next_opening: 0,
             lease: FIRST_LEASE,
             knows_lease: false,
@@ -446,8 +498,12 @@ impl Client {
 
     /// Whether requests of callers can go, but for a free slot.
     pub fn is_ready(&self) -> bool {
-        let is_whole = self.over == 0 && !self.opens.are_ill();
+        let is_whole = self.over == 0 && !self.are_ill();
         self.is_usable() && self.knows_lease && self.is_complete && is_whole
+    }
+
+    fn are_ill(&self) -> bool {
+        self.opens.are_ill() || self.locks.are_ill()
     }
 
     /// Whether there is no connection to the server.
@@ -492,6 +548,7 @@ impl Client {
         };
         self.kept[slot as usize] = Kept {
             opening: ask.opening,
+            locking: ask.locking,
             number: self.next_opening,
             is_unsure: false,
             is_doubtful: false,
@@ -499,6 +556,9 @@ impl Client {
         if ask.opening.is_some() {
             self.openings |= 1 << slot;
             self.next_opening += 1;
+        }
+        if let Some(locking) = &ask.locking {
+            self.locks.asked(locking);
         }
         match self.slots.send(slot, session, now) {
             Some(sending) => Begun::Go(sending),
@@ -510,6 +570,14 @@ impl Client {
     /// request has to be kept until the slot is named.
     pub fn give_up(&mut self, slot: u32) {
         self.slots.give_up(slot);
+        self.leave_request(slot);
+    }
+
+    /// Nobody waits for the request in `slot` any more.
+    fn leave_request(&mut self, slot: u32) {
+        if let Some(locking) = &self.kept[slot as usize].locking {
+            self.locks.given_up(locking);
+        }
     }
 
     /// How large a [`Room`] has to be so that there is place for more.
@@ -539,6 +607,72 @@ impl Client {
         self.opens.state(open).is_ok()
     }
 
+    /// A place for what one owner locks of a file that is open. The server knows
+    /// the owner by `name`, which nobody had before. `None` if that takes more
+    /// [room](Client::grow_locks).
+    pub fn add_locks(&mut self, open: OpenId, name: u64) -> Option<LockId> {
+        let id = self.locks.insert(open, name)?;
+        self.opens.locked(open);
+        Some(id)
+    }
+
+    /// How large a [`LockRoom`] has to be so that there is place for more.
+    pub fn lock_room_wanted(&self) -> usize {
+        self.locks.room_wanted()
+    }
+
+    /// Takes a larger room for locks. Returns what may be thrown away.
+    pub fn grow_locks(&mut self, room: LockRoom) -> LockRoom {
+        self.locks.grow(room)
+    }
+
+    /// What names the open, the owner and the locks in a request. `None` if the
+    /// locks are lost.
+    pub fn lock_state(&self, id: LockId) -> Option<(StateId, u64, Option<StateId>)> {
+        let (open, name, state) = self.locks.state(id)?;
+        Some((self.opens.state(open).ok()?, name, state))
+    }
+
+    /// Whether the server may still have something locked that nobody wants any
+    /// more. A [`Word::Settled`] or [`Word::Gone`] says when that is over.
+    pub fn owes_locks(&self, id: LockId) -> bool {
+        self.locks.owes(id)
+    }
+
+    /// An operation with `state` failed as if the server did not know it.
+    pub fn doubt_locks(&mut self, id: LockId, state: StateId) {
+        self.locks.doubt(id, state);
+    }
+
+    /// The caller who was granted a lock has noted it, or does not want it any
+    /// more. In that case it hears [`Word::Settled`] when it is gone.
+    pub fn finish_lock(&mut self, id: LockId, is_kept: bool) {
+        self.locks.finish(id, is_kept);
+    }
+
+    /// The owner has let go of `range`, and hears [`Word::Settled`] when the
+    /// server has as well.
+    pub fn unlock(&mut self, id: LockId, range: Range) {
+        self.locks.unlock(id, range);
+    }
+
+    /// The answer to [`Word::Find`]: the first bytes at or behind that one that
+    /// the owner has locked.
+    pub fn found_lock(&mut self, id: LockId, span: Option<Span>) {
+        self.locks.found(id, span);
+    }
+
+    /// The answer to [`Word::Lost`] of an owner who had nothing locked.
+    pub fn renew_locks(&mut self, id: LockId) {
+        self.locks.renew(id);
+    }
+
+    /// Nobody wants any of these locks. Their owner hears [`Word::Gone`] when
+    /// the server has none of them any more.
+    pub fn leave_locks(&mut self, id: LockId) {
+        self.locks.leave(id);
+    }
+
     /// Gives back all that the server has of the client, once its callers are
     /// done.
     pub fn leave(&mut self) {
@@ -554,7 +688,15 @@ impl Client {
             return Some(Do::Return { slot });
         }
         if let Some(slot) = self.slots.expire(now, self.is_away()) {
+            self.leave_request(slot);
             return Some(Do::Expire { slot });
+        }
+        let opens = &self.opens;
+        if let Some((id, name, word, open)) = self.locks.next_word(|open| opens.base(open)) {
+            if word == Word::Gone {
+                self.opens.unlocked(open);
+            }
+            return Some(Do::Locks { id, name, word });
         }
         match self.link {
             Link::Down { not_before } if not_before <= now && self.failure.is_none() => {
@@ -647,7 +789,7 @@ impl Client {
             return None;
         }
         let own = self.next_own(now)?;
-        let changes_state = matches!(own, Own::Open(_));
+        let changes_state = matches!(own, Own::Open(_) | Own::Lock(_));
         let entry = Entry::new(Holder::Own(own), changes_state);
         // `next_own` looked for a slot.
         let slot = self.slots.take(entry)?;
@@ -669,6 +811,15 @@ impl Client {
                 // None goes away while something is done about it.
                 None => Errand::Number,
             },
+            Own::Lock(task) => match (self.opens.file(task.open), self.opens.state(task.open)) {
+                (Some((owner, handle)), open) => Errand::Lock {
+                    task: *task,
+                    owner,
+                    handle,
+                    open: open.unwrap_or(StateId::ANONYMOUS),
+                },
+                (None, _) => Errand::Number,
+            },
         }
     }
 
@@ -682,6 +833,10 @@ impl Client {
         let openings = self.under_way();
         if let Some(task) = self.opens.next_task(now, self.is_complete, openings) {
             return Some(Own::Open(task));
+        }
+        let opens = &self.opens;
+        if let Some(task) = self.locks.next_task(now, |open| opens.base(open)) {
+            return Some(Own::Lock(task));
         }
         if now >= self.renewal() {
             if self.is_doing(Own::Renew) {
@@ -706,7 +861,8 @@ impl Client {
         if !self.knows_lease {
             return Some(Own::Lease);
         }
-        let is_next = !self.is_complete && self.opens.are_reclaimed();
+        let are_there = self.opens.are_reclaimed() && self.locks.are_reclaimed();
+        let is_next = !self.is_complete && are_there;
         is_next.then_some(Own::Complete)
     }
 
@@ -751,7 +907,8 @@ impl Client {
                         let is_due = !self.is_doing(Own::Renew);
                         let renewal = is_due.then(|| self.renewal());
                         let next = self.opens.next_time(self.is_complete, self.under_way());
-                        (next, renewal)
+                        let locks = self.locks.next_time(|open| self.opens.base(open));
+                        (next.into_iter().chain(locks).min(), renewal)
                     }
                 };
                 times[2] = next.map(|time| time.max(self.not_before));
@@ -920,6 +1077,7 @@ impl Client {
                 true => Loss::Restart,
                 false => Loss::All,
             });
+            self.locks.lose(Some(may_reclaim));
         }
     }
 
@@ -938,10 +1096,11 @@ impl Client {
                 continue;
             };
             // One who waits asks again. What nobody waits for goes on if it may
-            // leave something at the server, and so does an open: who asked
-            // for it could be gone before asking again.
-            let is_opening = self.kept[slot as usize].opening.is_some();
-            let goes_on = entry.holder == Holder::Nobody || is_opening;
+            // leave something at the server, and so does an open or a lock: who
+            // asked for it could be gone before asking again.
+            let kept = &self.kept[slot as usize];
+            let leaves_something = kept.opening.is_some() || kept.locking.is_some();
+            let goes_on = entry.holder == Holder::Nobody || leaves_something;
             if goes_on && entry.changes_state {
                 self.kept[slot as usize].is_unsure = true;
                 self.slots.put_back(slot, 0);
@@ -954,6 +1113,7 @@ impl Client {
             }
         }
         self.opens.forget_requests();
+        self.locks.forget_requests();
     }
 
     /// Has `poll` name a slot whose request is over.
@@ -963,7 +1123,10 @@ impl Client {
 
     /// Frees a slot.
     fn end(&mut self, slot: u32, is_used: bool) -> Option<Entry<Own>> {
-        self.kept[slot as usize] = Kept::default();
+        let kept = core::mem::take(&mut self.kept[slot as usize]);
+        if let Some(locking) = &kept.locking {
+            self.locks.unasked(locking);
+        }
         self.openings &= !(1 << slot);
         self.slots.free(slot, is_used)
     }
@@ -1044,8 +1207,9 @@ impl Client {
         }
         let kept = self.kept[slot as usize];
         let opened = kept.opening.zip(read_open(answers.clone()));
+        let locked = kept.locking.zip(read_lock(answers.clone()));
         let is_later = matches!(answers.status(), Status::DELAY | Status::GRACE);
-        if kept.is_unsure && is_later && opened.is_none() {
+        if kept.is_unsure && is_later && opened.is_none() && locked.is_none() {
             // What the first attempt left at the server is there until this
             // one says so.
             self.slots.repeat(slot, now);
@@ -1060,6 +1224,12 @@ impl Client {
             _ if sort == Sort::Number => Ok(Received::Again { slot }),
             holder => {
                 let is_wanted = holder == Holder::Caller;
+                if let Some((locking, state)) = locked {
+                    self.locks.granted(&locking, state, is_wanted);
+                    if kept.is_doubtful {
+                        self.locks.doubt_grant(&locking);
+                    }
+                }
                 let open = opened.and_then(|(opening, (handle, opened))| {
                     let Opening { owner, access } = opening;
                     let id = self
@@ -1093,7 +1263,7 @@ impl Client {
         }
         let some = lost::ALL | lost::SOME | lost::BY_ADMINISTRATOR;
         let is_told = flags & (lost::RESTARTED | some) != 0;
-        let is_well = self.is_complete && !self.opens.are_ill();
+        let is_well = self.is_complete && !self.are_ill();
         if sent <= self.trusts_after {
             // It may be about what was found since, or about something new.
             self.asks_again |= is_told && is_well && self.repeats_until < self.heard;
@@ -1114,26 +1284,37 @@ impl Client {
         if flags & lost::RESTARTED != 0 {
             self.is_complete = false;
             self.opens.lose(Loss::Restart);
+            self.locks.lose(Some(true));
+            self.doubt_kept();
             self.trusts_after = self.heard;
         } else {
             self.opens.lose(Loss::Some);
-            for slot in slots::each(self.openings) {
-                self.kept[slot as usize].is_doubtful = true;
-            }
+            self.locks.lose(None);
+            self.doubt_kept();
             self.trusts_after = self.heard;
             self.is_searching = true;
         }
+    }
+
+    /// What callers open and lock just now may be among what was lost.
+    fn doubt_kept(&mut self) {
+        let leave = |kept: &&mut Kept| kept.opening.is_some() || kept.locking.is_some();
+        let kept = self.kept.iter_mut().filter(leave);
+        kept.for_each(|kept| kept.is_doubtful = true);
     }
 
     /// If the client has just looked for what was lost: something else may have
     /// gone meanwhile, of which the server says nothing but what it said before.
     /// So the client asks and looks again until it finds nothing.
     fn end_search(&mut self) {
-        if self.opens.are_ill() || !self.is_complete {
+        if self.opens.take_replaced() {
+            self.locks.lose(None);
+        }
+        if self.are_ill() || !self.is_complete {
             return;
         }
         let was_searching = core::mem::take(&mut self.is_searching);
-        let has_found = self.opens.take_found();
+        let has_found = self.opens.take_found() | self.locks.take_found();
         if has_found {
             // Replies to older requests may be about what was found.
             self.trusts_after = self.heard;
@@ -1155,11 +1336,11 @@ impl Client {
     }
 
     /// The request in `slot` was carried out, and what came of it is gone. One
-    /// that opened a file is carried out once more even if nobody waits for it:
-    /// only its reply names what has to be closed.
+    /// that opened or locked a file is carried out once more even if nobody waits
+    /// for it: only its reply names what has to go.
     fn forgotten(&mut self, slot: u32, entry: &Entry<Own>) -> Received {
         let kept = &mut self.kept[slot as usize];
-        if kept.opening.is_none() {
+        if kept.opening.is_none() && kept.locking.is_none() {
             return self.again(slot, entry, true);
         }
         kept.is_unsure = true;
@@ -1172,6 +1353,10 @@ impl Client {
         match entry.holder {
             Holder::Own(Own::Open(task)) => {
                 self.opens.release(&task);
+                Received::Nothing
+            }
+            Holder::Own(Own::Lock(task)) => {
+                self.locks.release(&task);
                 Received::Nothing
             }
             Holder::Own(_) => Received::Nothing,
@@ -1203,6 +1388,10 @@ impl Client {
                 Err(Failure::Status(status)) => self.failed_own(now, own, status),
             },
             Own::Open(task) => self.answered_open(now, &task, answers),
+            Own::Lock(task) => {
+                let answer = task.read(answers);
+                self.locks.done(now, &task, answer);
+            }
         }
         Ok(())
     }
@@ -1218,6 +1407,7 @@ impl Client {
                     _ => self.opens.done(now, &task, failed.map(|_| ())),
                 }
             }
+            Own::Lock(task) => self.locks.done(now, &task, Err(Failure::Status(status))),
             Own::Lease | Own::Complete if !self.was_ready && status != Status::DELAY => {
                 self.failure = Some(status);
             }
@@ -1240,13 +1430,7 @@ impl Client {
                 self.opens.downgraded(now, task, state);
             }
             Work::Test => {
-                let tested = answers.test_states(1).and_then(|mut states| {
-                    match states.next().unwrap_or(Status::BAD_STATEID) {
-                        Status::OK => Ok(()),
-                        status => Err(status.into()),
-                    }
-                });
-                self.opens.done(now, task, tested);
+                self.opens.done(now, task, read_test(answers));
             }
             Work::Free => {
                 let freed = answers.done(Operation::FREE_STATEID);
@@ -1265,7 +1449,7 @@ impl Client {
 
     /// Does what the server asks for with a call back.
     pub fn called(&mut self, callback: Callback) -> callback::Answer {
-        let (opens, slots) = (&mut self.opens, &mut self.slots);
+        let (opens, locks, slots) = (&mut self.opens, &mut self.locks, &mut self.slots);
         self.back
             .carry_out(callback, self.session, |demand| match demand {
                 // The reply that gives it may still be on its way. It goes back
@@ -1278,11 +1462,51 @@ impl Client {
                     slots.adjust(*highest, *highest);
                     Status::OK
                 }
-                // Delegations go back at once, so there are none to spare. Who
-                // waits for a lock asks by itself.
-                Demand::ReturnSome { .. } | Demand::LockIsFree { .. } => Status::OK,
+                Demand::LockIsFree { owner, .. } => {
+                    locks.may_be_free(owner.as_slice());
+                    Status::OK
+                }
+                // Delegations go back at once, so there are none to spare.
+                Demand::ReturnSome { .. } => Status::OK,
                 Demand::Other(status) => *status,
             })
+    }
+}
+
+impl LockTask {
+    /// What came of it. The state is that of a lock that was had back.
+    fn read(&self, answers: &mut Answers<'_>) -> Answer<Option<StateId>> {
+        if !matches!(self.work, LockWork::Test | LockWork::Free) {
+            answers.done(Operation::PUTFH)?;
+        }
+        match self.work {
+            LockWork::Reclaim(_) => match answers.lock()? {
+                Locked::Granted(state) => Ok(Some(state)),
+                Locked::Denied(_) => Err(Status::DENIED.into()),
+            },
+            // Whether the server forgets the name of them does not matter then.
+            LockWork::Unlock(_) | LockWork::Leave => answers.unlock().map(|_| None),
+            LockWork::Test => read_test(answers).map(|()| None),
+            LockWork::Free => answers.done(Operation::FREE_STATEID).map(|()| None),
+        }
+    }
+}
+
+/// The state of the locks after a LOCK of a caller that was granted.
+fn read_lock(mut answers: Answers<'_>) -> Option<StateId> {
+    answers.done(Operation::PUTFH).ok()?;
+    match answers.lock().ok()? {
+        Locked::Granted(state) => Some(state),
+        Locked::Denied(_) => None,
+    }
+}
+
+/// Whether the server knows the one state that it was asked after.
+fn read_test(answers: &mut Answers<'_>) -> Answer<()> {
+    let mut states = answers.test_states(1)?;
+    match states.next().unwrap_or(Status::BAD_STATEID) {
+        Status::OK => Ok(()),
+        status => Err(status.into()),
     }
 }
 

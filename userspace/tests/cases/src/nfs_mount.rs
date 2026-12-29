@@ -216,6 +216,7 @@ impl Mount {
                 Do::Expire { slot } => {
                     self.fail(format!("the request in slot {slot} ran out of time"))
                 }
+                Do::Locks { .. } => self.fail("locks that nobody took".into()),
                 Do::Finished => {
                     self.is_finished = true;
                     return;
@@ -349,6 +350,7 @@ impl Mount {
             changes_state: request.changes_state(),
             limit: None,
             opening,
+            locking: None,
         };
         let now = self.now();
         let begun = match self.client.begin(now, &ask) {
