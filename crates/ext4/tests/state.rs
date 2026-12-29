@@ -211,3 +211,37 @@ fn a_power_cut_leaves_what_the_superblock_tells() {
         assert_eq!(le32(&image, 1024 + 0x19C), 12, "cut at {upto}");
     }
 }
+
+/// Linux writes what it found into the superblock in its place, while the log
+/// has a copy from before.
+#[test]
+fn a_replay_leaves_what_the_superblock_tells() {
+    let mut rig = Rig::mount(rw::ext4_image(16 * MIB, &[]));
+    rig.create(2, b"one", NodeKind::Regular).unwrap();
+    rig.commit();
+    let crashed = rig.dev.bytes();
+    let found = |count: u32, ino: u32| {
+        let mut image = crashed.clone();
+        patch_superblock(&mut image, |sb| {
+            sb[STATE_AT - 1024] |= ERROR_FS;
+            common::set32(sb, COUNT_AT, count);
+            for (time, inode, code) in [(0x198, 0x19C, 0x27A), (0x1CC, 0x1D0, 0x27B)] {
+                common::set32(sb, time, 1_700_000_300);
+                common::set32(sb, inode, ino);
+                sb[code] = 5;
+            }
+        });
+        let mut rig = Rig::mount(image);
+        assert!(rig.model_lookup(2, b"one") > 0);
+        rig.fs.unmount().unwrap();
+        rig.dev.bytes()
+    };
+    let image = found(7, 12);
+    assert_eq!(image[STATE_AT] & ERROR_FS, ERROR_FS);
+    let field = |name: &str| told(&image, name);
+    assert_eq!(field("FS Error count").as_deref(), Some("7"));
+    assert_eq!(field("First error inode #").as_deref(), Some("12"));
+    assert_eq!(field("Last error err").as_deref(), Some("EFSCORRUPTED"));
+    // Marked by a kernel that does not count.
+    assert_eq!(found(0, 0)[STATE_AT] & ERROR_FS, ERROR_FS);
+}

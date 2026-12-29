@@ -373,7 +373,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// The superblock's block, and where in it the superblock begins.
-    fn superblock_place(&self) -> (u64, usize) {
+    pub(crate) fn superblock_place(&self) -> (u64, usize) {
         let block = superblock::OFFSET >> self.sb.block_shift;
         let at = superblock::OFFSET - (block << self.sb.block_shift);
         (block, at as usize)
