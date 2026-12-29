@@ -120,24 +120,48 @@ fn set_bridge(machine: &Machine, setting: u16, value: &[u8]) -> i32 {
     machine.change("br", &[(IFLA_LINKINFO, &info)])
 }
 
-/// Three bridges in a ring, with a host at the second and at the third.
-fn ring() {
-    let bridges = [
-        bridge(0x1000, true),
-        bridge(0x2000, true),
-        bridge(0x3000, true),
-    ];
-    let [root, second, third] = &bridges;
-    let news = root.on(|| open(RTMGRP_LINK));
-    let hosts = [Machine::new(), Machine::new()];
-    for (at, (bridge, host)) in [second, third].into_iter().zip(&hosts).enumerate() {
-        bridge.join("host", host, "up");
-        expect(bridge.enslave("host", "br"), 0, "a port");
-        host.address("up", &format!("10.3.0.{}/24", at + 1));
+/// Three bridges in a ring, the first of which is to be the root, with a host at
+/// the second and at the third.
+struct Ring {
+    bridges: [Machine; 3],
+    hosts: [Machine; 2],
+}
+
+impl Ring {
+    fn new() -> Self {
+        Self {
+            bridges: [0x1000, 0x2000, 0x3000].map(|priority| bridge(priority, true)),
+            hosts: [Machine::new(), Machine::new()],
+        }
     }
-    join(root, "a", second, "a");
-    join(second, "b", third, "b");
-    join(third, "c", root, "c");
+
+    fn close(&self) {
+        let [root, second, third] = &self.bridges;
+        for (at, (bridge, host)) in [second, third].into_iter().zip(&self.hosts).enumerate() {
+            bridge.join("host", host, "up");
+            expect(bridge.enslave("host", "br"), 0, "a port");
+            host.address("up", &format!("10.3.0.{}/24", at + 1));
+        }
+        join(root, "a", second, "a");
+        join(second, "b", third, "b");
+        join(third, "c", root, "c");
+    }
+
+    fn passes(&self) -> bool {
+        self.hosts[0].reaches(&self.hosts[1], "10.3.0.2", SOON)
+    }
+}
+
+fn forwards(machine: &Machine, port: &str) -> bool {
+    state(machine, port) == FORWARDING
+}
+
+/// They agree on a tree, and open its ports.
+fn ring() {
+    let ring = Ring::new();
+    let [root, second, third] = &ring.bridges;
+    let news = root.on(|| open(RTMGRP_LINK));
+    ring.close();
 
     // No port forwards before it has listened and learned.
     let start = Instant::now();
@@ -145,7 +169,6 @@ fn ring() {
     expect(root.flags("br") & IFF_RUNNING, 0, "a link of the bridge");
     let left = told(root, "a", INFO_SLAVE_DATA, PORT_FORWARD_TIMER);
     expect((1..=200).contains(&number(&left)), true, "until it learns");
-    let forwards = |machine: &Machine, port| state(machine, port) == FORWARDING;
     eventually("the ring", || {
         let open = [(root, "a"), (root, "c"), (second, "a"), (second, "b")];
         open.iter().all(|&(machine, port)| forwards(machine, port)) && forwards(third, "c")
@@ -165,12 +188,12 @@ fn ring() {
     expect(state(third, "b"), BLOCKING, "the end that is closed");
     let id = of_bridge(root, BR_BRIDGE_ID);
     expect(id[..2].to_vec(), vec![0x10, 0], "the name of the root");
-    for bridge in &bridges {
+    for bridge in &ring.bridges {
         expect(of_bridge(bridge, BR_ROOT_ID), id.clone(), "the root");
     }
     let its = of_bridge(second, BR_BRIDGE_ID);
     let there = told(third, "b", INFO_SLAVE_DATA, PORT_BRIDGE_ID);
-    expect(there, its.clone(), "who speaks there");
+    expect(there, its, "who speaks there");
     // A veth is a link of 10 Gb/s, which costs 2.
     let cost = |bridge| number(&of_bridge(bridge, BR_ROOT_PATH_COST));
     expect((cost(root), cost(third)), (0, 2), "the way to the root");
@@ -182,14 +205,28 @@ fn ring() {
         "until it speaks",
     );
 
-    let passes = |wait| hosts[0].reaches(&hosts[1], "10.3.0.2", wait);
-    expect(passes(SOON), true, "from host to host");
+    expect(ring.passes(), true, "from host to host");
     let refused = set_port(third, "b", PORT_STATE, &[FORWARDING]);
     expect(refused, -EBUSY, "a port that is opened by hand");
+}
 
-    // The root says nothing any more, and its links are still there.
+/// The root says nothing any more, and its links are still there. The others
+/// take six seconds to notice, in which they open the ports of its tree.
+fn silent_root() {
+    let ring = Ring::new();
+    let [root, second, third] = &ring.bridges;
+    ring.close();
+    let id = of_bridge(root, BR_BRIDGE_ID);
+    let its = of_bridge(second, BR_BRIDGE_ID);
+    eventually("a tree", || {
+        let agree = |bridge| of_bridge(bridge, BR_ROOT_ID) == id;
+        agree(second) && agree(third) && state(third, "b") == BLOCKING
+    });
     root.lower("br");
     let silent = Instant::now();
+    eventually("the way by the root", || {
+        forwards(second, "a") && forwards(second, "b") && forwards(third, "c")
+    });
     while of_bridge(third, BR_ROOT_ID) != its {
         expect(silent.elapsed() < 3 * SOON, true, "another root in time");
         thread::sleep(Duration::from_millis(10));
@@ -197,7 +234,7 @@ fn ring() {
     eventually("the other way", || forwards(third, "b"));
     let changes = || of_bridge(second, BR_TOPOLOGY_CHANGE) == [1];
     expect(changes(), true, "a tree that changes");
-    expect(passes(SOON), true, "from host to host");
+    expect(ring.passes(), true, "from host to host");
 }
 
 /// What somebody else on the link of a port says.
@@ -309,8 +346,9 @@ fn say(wire: &OwnedFd, payload: &[u8]) {
     must(send(wire, &frame, 0), "a frame");
 }
 
-const PARTS: [(&str, fn()); 3] = [
+const PARTS: [(&str, fn()); 4] = [
     ("ring", ring),
+    ("silent_root", silent_root),
     ("strangers", strangers),
     ("switched", switched),
 ];
