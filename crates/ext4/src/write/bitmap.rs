@@ -103,9 +103,11 @@ impl Runs {
     }
 }
 
-/// The groups whose block or inode bitmap is not what was written there. What
-/// such a bitmap calls free may be in use, so nothing is taken from the group,
-/// and what is freed in it stays in use until `e2fsck` has been there.
+/// The groups whose block or inode bitmap is not what was written there, or
+/// that the disk failed to read. What such a bitmap calls free may be in use,
+/// so nothing is taken from the group, and what is freed in it stays in use
+/// until `e2fsck` has been there. As on Linux, that holds until the next mount
+/// even if a later read works.
 #[derive(Default)]
 pub(super) struct Damaged {
     blocks: BTreeSet<u32>,
@@ -367,9 +369,9 @@ impl<S: BlockSource> Filesystem<S> {
         if g.flags & BG_BLOCK_UNINIT != 0 {
             return Ok(true);
         }
-        let bitmap = self.read_block(g.block_bitmap)?;
-        let checked = self.check_block_bitmap(group, g, &bitmap);
-        drop(bitmap);
+        let checked = self
+            .read_block(g.block_bitmap)
+            .and_then(|bitmap| self.check_block_bitmap(group, g, &bitmap));
         if !self.note_damage(group, checked)? {
             return Ok(true);
         }
@@ -386,9 +388,9 @@ impl<S: BlockSource> Filesystem<S> {
         if g.flags & BG_INODE_UNINIT != 0 {
             return Ok(true);
         }
-        let bitmap = self.read_block(g.inode_bitmap)?;
-        let checked = self.check_inode_bitmap(group, &bitmap);
-        drop(bitmap);
+        let checked = self
+            .read_block(g.inode_bitmap)
+            .and_then(|bitmap| self.check_inode_bitmap(group, &bitmap));
         if !self.note_damage(group, checked)? {
             return Ok(true);
         }
@@ -397,11 +399,11 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(false)
     }
 
-    /// Whether `checked` found a bitmap of group `group` damaged, which the
-    /// superblock then says for `e2fsck`.
+    /// Whether `checked` found a bitmap of group `group` damaged or could not
+    /// read it, which the superblock then says for `e2fsck`.
     fn note_damage(&mut self, group: u32, checked: Result<(), Error>) -> Result<bool, Error> {
         match checked {
-            Err(err @ (Error::Checksum(_) | Error::Corrupt(_))) => {
+            Err(err @ (Error::Io | Error::Checksum(_) | Error::Corrupt(_))) => {
                 self.tell_fault(err, 0)?;
                 self.state()?.damaged.news.get_or_insert((group, err));
                 Ok(true)

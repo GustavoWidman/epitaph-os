@@ -93,6 +93,8 @@ pub struct Mem {
     pub fail_read: Rc<Cell<Option<usize>>>,
     /// What it fails with.
     pub read_error: Rc<Cell<Error>>,
+    /// The offsets where every read fails.
+    pub bad: Rc<RefCell<BTreeSet<u64>>>,
     /// The 4 KiB pages that a read has to wait for, until one does.
     pub cold: Rc<RefCell<BTreeSet<u64>>>,
 }
@@ -105,6 +107,7 @@ impl Mem {
             fail_at: Rc::new(RefCell::new(None)),
             fail_read: Rc::new(Cell::new(None)),
             read_error: Rc::new(Cell::new(Error::Io)),
+            bad: Rc::default(),
             cold: Rc::default(),
         }
     }
@@ -144,6 +147,9 @@ impl BlockSource for Mem {
             .set(fail.and_then(|after| after.checked_sub(1)));
         if fail == Some(0) {
             return Err(self.read_error.get());
+        }
+        if self.bad.borrow().contains(&offset) {
+            return Err(Error::Io);
         }
         self.cold.borrow_mut().remove(&(offset / 4096));
         let image = self.image.borrow();
@@ -371,17 +377,26 @@ pub fn assert_clean(image: &[u8]) {
 
 /// Replays `image`'s journal with e2fsck, as Linux would at mount.
 pub fn e2fsck_replay(image: &[u8]) -> Vec<u8> {
-    let file = TempFile::new("replay");
+    e2fsck(image, &["-E", "journal_only", "-y"])
+}
+
+/// `image` after e2fsck has repaired what it found.
+pub fn repaired(image: &[u8]) -> Vec<u8> {
+    e2fsck(image, &["-fy"])
+}
+
+fn e2fsck(image: &[u8], args: &[&str]) -> Vec<u8> {
+    let file = TempFile::new("e2fsck");
     file.fill(image);
     let out = Command::new("e2fsck")
-        .args(["-E", "journal_only", "-y"])
+        .args(args)
         .arg(&file.0)
         .stdin(std::process::Stdio::null())
         .output()
         .expect("e2fsck runs");
     assert!(
         out.status.code().is_some_and(|code| code <= 1),
-        "e2fsck journal replay: {}{}",
+        "e2fsck {args:?}: {}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
