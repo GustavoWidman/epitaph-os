@@ -109,6 +109,15 @@ impl Bitmap {
         self.0 == [0; WORDS]
     }
 
+    /// The words that it goes over the wire as.
+    pub const fn words(self) -> [u32; WORDS] {
+        self.0
+    }
+
+    pub const fn of_words(words: [u32; WORDS]) -> Bitmap {
+        Bitmap(words)
+    }
+
     /// Those that are in both.
     pub fn and(mut self, other: Bitmap) -> Bitmap {
         for (word, other) in self.0.iter_mut().zip(other.0) {
@@ -185,8 +194,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn read(reader: &mut Reader<'_>) -> Result<Kind> {
-        Ok(match reader.u32()? {
+    /// The one with this number (`nfs_ftype4`).
+    pub const fn with_number(number: u32) -> Option<Kind> {
+        Some(match number {
             1 => Kind::Regular,
             2 => Kind::Directory,
             3 => Kind::BlockDevice,
@@ -196,8 +206,12 @@ impl Kind {
             7 => Kind::Fifo,
             8 => Kind::AttributeDirectory,
             9 => Kind::NamedAttribute,
-            _ => return Err(Error::Garbled),
+            _ => return None,
         })
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Kind> {
+        Kind::with_number(reader.u32()?).ok_or(Error::Garbled)
     }
 }
 

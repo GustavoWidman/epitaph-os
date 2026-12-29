@@ -69,6 +69,18 @@ impl Client {
         }
     }
 
+    /// When something last came from the server, or a connection to it.
+    pub fn heard(&self) -> u64 {
+        self.heard
+    }
+
+    /// Has a connection made at once that was to be tried later.
+    pub fn hurry(&mut self, now: u64) {
+        if let Link::Down { not_before } = &mut self.link {
+            *not_before = now.min(*not_before);
+        }
+    }
+
     /// For the next client, if this one is [settled](Standing::Settled).
     ///
     /// The server may have taken the number of a request that has no answer, or
@@ -87,6 +99,8 @@ impl Client {
                 slots: self.slots.known(),
                 calls: self.back.known(),
             }),
+            // If both are there, the server keeps the older one as long as it
+            // knows the client. That takes a few KiB there.
             old_session: match session {
                 Some(_) => self.old_session,
                 None => self.session.or(self.old_session),

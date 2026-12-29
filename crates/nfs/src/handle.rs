@@ -12,7 +12,8 @@ use crate::{
     Result,
 };
 
-const MOST: usize = 128;
+/// The longest one, in bytes.
+pub const MOST: usize = 128;
 
 /// The handle of a file. Its bytes mean something to the server alone.
 #[derive(Clone, Copy)]
