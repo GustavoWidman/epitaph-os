@@ -399,7 +399,8 @@ impl Config {
         };
         let has_range = config.kind.name.starts_with(b"bitmap:");
         let fits = config.netmask <= config.width()
-            && config.bucketsize != 0
+            // What a program may ask for.
+            && (2..=12).contains(&config.bucketsize)
             && config.hashsize != 0
             && config.range.is_some() == has_range;
         match fits {
