@@ -7,8 +7,9 @@ use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Line, LogReader, Master, Messages, NfsLocks, Node, PollRequest,
-        PosixQueue, QueueFile, Requests, To, TunOpening, TunQueue, UnixSocket, Written,
+        self, Fifo, GroupOpening, Line, LogReader, LoopDisk, Master, Messages, NfsLocks, Node,
+        PollRequest, PosixQueue, QueueFile, Requests, To, TunOpening, TunQueue, UnixSocket,
+        Written,
     },
     section::Section,
     Error, Record, Why,
@@ -17,7 +18,9 @@ use vfs::{AccessMode, Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 
 use super::{confine::Domains, of, views::Views, wrong, Made, Numbered};
 use crate::{
-    aio, dev,
+    aio,
+    block::loop_device,
+    dev,
     epoll::Epoll,
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
@@ -156,6 +159,12 @@ impl Needs<'_> {
         );
         let files = files.map_err(of("file"))?;
         self.tell_of_losses(&files).map_err(of("file"))?;
+        let on_loops = loop_device::record::open(
+            record,
+            |number| files.get(number),
+            |place| among.path(place),
+        );
+        on_loops.map_err(of(LoopDisk::NAME))?;
         // Before an epoll asks whether there is something to read.
         for left in &record.log_readers {
             let file = files.get(left.file).map_err(of(LogReader::NAME))?;

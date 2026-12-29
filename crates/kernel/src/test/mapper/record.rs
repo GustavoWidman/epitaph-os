@@ -123,7 +123,8 @@ fn crypt(on: TargetPart, key: CryptKey) -> TargetKind {
 /// Goes on with the disks of `record`. The bytes that those below start with
 /// are looked at only when a driver finds one.
 fn arrive(record: &Record) -> (OnDisks, Cleared) {
-    (resume::all(record), Cleared)
+    let on_disks = resume::all(record, resume::order(record), &Default::default());
+    (on_disks, Cleared)
 }
 
 /// A disk is made after those that it is on, whatever their numbers are, and is

@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+pub use crate::check::inode_of_file;
 use crate::{
     check::{filesystem_of_file, find, list_of},
     parts::LoopOn,

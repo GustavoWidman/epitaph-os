@@ -203,7 +203,13 @@ impl Extent {
     }
 }
 
-fn partition(whole: &BlockDevice, numbers: &mut Numbers, extent: Extent) -> Arc<BlockDevice> {
+/// The partition in `extent` of the disk `whole`, which gets one of its
+/// `numbers`.
+pub(super) fn partition(
+    whole: &BlockDevice,
+    numbers: &mut Numbers,
+    extent: Extent,
+) -> Arc<BlockDevice> {
     let name = name_of(&whole.name, extent.entry.number);
     let (start, sectors) = (extent.start, extent.sectors);
     kprintln!("Epitaph partition {name} start={start} sectors={sectors}");

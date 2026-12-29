@@ -13,6 +13,7 @@
 pub(crate) use io::carry_out;
 
 mod io;
+pub(crate) mod record;
 
 #[cfg(target_arch = "aarch64")]
 use abi::loop_device::LoopInfoArm as Legacy;
@@ -92,7 +93,9 @@ struct Binding {
 /// An immutable view of the file for one or more batches.
 #[derive(Clone)]
 struct Backing {
-    file: Arc<OpenFile>,
+    /// `None` for the file of a disk that the last kernel left, until its open
+    /// files are there.
+    file: Option<Arc<OpenFile>>,
     on: On,
     /// The disk under the file, including the device of a mounted filesystem.
     below: Option<Arc<BlockDevice>>,
@@ -138,7 +141,8 @@ fn block(entry: &Device) -> &Arc<BlockDevice> {
     device
 }
 
-fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
+/// Adds an empty disk with this `number`, whose geometry goes to `media`.
+fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32, media: Media) -> Result<Arc<Device>> {
     if number >= MINORS {
         return Err(Errno::EINVAL);
     }
@@ -146,13 +150,12 @@ fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
         return Err(Errno::EEXIST);
     }
     let driver = Arc::new(Loop {
-        media: Media::empty(),
+        media,
         state: Mutex::new(None),
         below: IrqSpinLock::new(None),
         entry: Once::new(),
         rundown: AtomicBool::new(false),
     });
-    driver.media.replace(0, SECTOR_SIZE as u32, false);
     let disk = Disk {
         name: format!("loop{number}"),
         sectors: 0,
@@ -188,15 +191,26 @@ fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
     let _users = whole.disk.users.lock();
     let entry = super::publish(None, whole.clone());
     driver.entry.call_once(|| Arc::downgrade(&entry));
-    disks.insert(number, entry);
-    Ok(number.into())
+    disks.insert(number, entry.clone());
+    Ok(entry)
 }
 
-/// Makes the disks Linux provides before the first control request.
+/// [`add`] for a disk that was not there before.
+fn add_new(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
+    let media = Media::empty();
+    media.replace(0, SECTOR_SIZE as u32, false);
+    add(disks, number, media).map(|_| number.into())
+}
+
+/// Makes the disks Linux provides before the first control request, unless the
+/// last kernel left some.
 pub fn init() {
+    if record::are_expected() {
+        return;
+    }
     let mut disks = DISKS.lock();
     for i in 0..INITIAL {
-        let _ = add(&mut disks, i);
+        let _ = add_new(&mut disks, i);
     }
 }
 
@@ -266,14 +280,14 @@ impl FileOps for Control {
                     }
                 }
             }
-            LOOP_CTL_ADD if number as i32 >= 0 => return add(&mut disks, number),
+            LOOP_CTL_ADD if number as i32 >= 0 => return add_new(&mut disks, number),
             LOOP_CTL_ADD => {}
             _ => return Err(Errno::ENOSYS),
         }
         let free = (0..MINORS)
             .find(|i| !disks.contains_key(i))
             .ok_or(Errno::ENOSPC)?;
-        add(&mut disks, free)
+        add_new(&mut disks, free)
     }
 }
 
@@ -305,11 +319,15 @@ impl Backing {
             })?;
         }
         Ok(Self {
-            file,
+            file: Some(file),
             on,
             below,
             info,
         })
+    }
+
+    fn file(&self) -> Result<&Arc<OpenFile>> {
+        self.file.as_ref().ok_or(Errno::ENXIO)
     }
 
     fn sectors(&self) -> u64 {
@@ -433,7 +451,7 @@ impl Loop {
     /// Follows renames and reports an unlinked backing file as deleted.
     pub fn backing_name(&self) -> Result<Vec<u8>> {
         let backing = self.snapshot()?;
-        let path = backing.file.path().ok_or(Errno::ENXIO)?;
+        let path = backing.file()?.path().ok_or(Errno::ENXIO)?;
         let root = process::with_fs(|fs| fs.root());
         let mut name = path.name_from(&root);
         if path.is_unlinked() {
@@ -479,7 +497,7 @@ impl Loop {
         self.rundown.store(false, Ordering::Release);
         drop(state);
         self.changed(users, true);
-        Some(binding.backing.file.clone())
+        binding.backing.file.clone()
     }
 
     fn configure(&self, open: &BlockFile, file: &OpenFile, config: LoopConfig) -> Result<()> {
@@ -547,7 +565,7 @@ impl Loop {
             return Err(Errno::ENXIO);
         }
         let backing = self.snapshot()?;
-        let stat = backing.file.stat();
+        let stat = backing.file()?.stat();
         let mut info = LoopInfo64::zeroed();
         info.lo_number = block(&*self.entry()?).dev.minor;
         info.lo_device = stat.dev;

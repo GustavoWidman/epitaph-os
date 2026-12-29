@@ -67,14 +67,15 @@ pub fn start_init(mut left: Option<Box<Record>>) {
 fn groups_and_files(record: &mut Record) -> (Arrived, Paying) {
     cgroup::record::arrive(record)
         .unwrap_or_else(|error| crate::fail(format_args!("cannot go on with the groups: {error}")));
-    // The root may be on one of their disks, and is that filesystem then.
-    let on_disks = resume::all(record);
+    let order = resume::order(record);
     let mut paying = Paying::of(record);
     // Each frame has one owner so far, for the one place that names it.
     let mut own = |frame, kind| paying.charge(frame, kind);
     let in_memory = fs::memory::arrive(record, &mut own).unwrap_or_else(|error| {
         crate::fail(format_args!("cannot go on with the files: {error}"));
     });
+    // The root may be on one of their disks, and is that filesystem then.
+    let on_disks = resume::all(record, order, &in_memory);
     let users = UserNamespaces::of(&record.user_namespaces).unwrap_or_else(|why| {
         crate::fail(format_args!("cannot go on with the user namespaces: {why}"));
     });

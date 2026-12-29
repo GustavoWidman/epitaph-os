@@ -57,6 +57,7 @@ mod udp;
 mod wireguard;
 
 pub(crate) use disks::filesystem_of_file;
+pub use disks::inode_of_file;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many epolls may be around another.
