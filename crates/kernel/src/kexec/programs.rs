@@ -68,6 +68,12 @@ const COSTS: Costs = Costs {
     terminal: 2048,
     // Its place in a list, which may be twice as long, and the shortest block.
     line: 96,
+    // Its keyboard, and its three devices with their names.
+    screen: 4 * PAGE,
+    // Its place in a list, which may be twice as long.
+    screen_line: 2 * size_of::<Vec<screen::Cell>>() as u64,
+    // The block of a line may be twice as long.
+    cell: 2 * size_of::<screen::Cell>() as u64,
     // Itself, who waits for it, and its place at a port, whose list may be
     // twice as long.
     socket: 2560,

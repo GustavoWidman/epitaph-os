@@ -50,7 +50,7 @@ fn what_is_named_is_there() {
             let To::Line(line) = &mut record.files[0].to else {
                 unreachable!()
             };
-            line.terminal = 4;
+            line.terminal = 5;
         }),
         ("file: no such pipe", |record| {
             record.files[1].to = To::Pipe(End {
@@ -124,7 +124,7 @@ fn what_is_named_is_there() {
             record.processes[0].space = 3
         }),
         ("process: no such terminal", |record| {
-            record.processes[0].terminal = 4
+            record.processes[0].terminal = 5
         }),
         ("process: no such process", |record| {
             record.processes[0].parent = 7
@@ -820,6 +820,214 @@ fn consoles_are_what_a_kernel_can_have() {
 }
 
 #[test]
+fn a_virtual_console_has_a_screen() {
+    fn page(record: &mut Record) -> &mut ScreenPage {
+        &mut record.screens[0].page
+    }
+
+    fn sequence(record: &mut Record) -> &mut Sequence {
+        &mut record.screens[0].sequence
+    }
+    let cases: [Wrong; 35] = [
+        ("terminal: a virtual console without its screen", |record| {
+            record.screens.clear()
+        }),
+        ("terminal: a line with a screen", |record| {
+            record.terminals[3].device = 0x440
+        }),
+        (
+            "terminal: a virtual console that is there twice",
+            |record| {
+                record.terminals[0].device = Terminal::of_console(2);
+                let own = Screen {
+                    terminal: 1,
+                    ..record.screens[0].clone()
+                };
+                record.screens.insert(0, own);
+            },
+        ),
+        ("screen: numbers out of order", |record| {
+            record.screens.push(record.screens[0].clone())
+        }),
+        ("screen: no such terminal", |record| {
+            let own = Screen {
+                terminal: 9,
+                ..record.screens[0].clone()
+            };
+            record.screens.push(own);
+        }),
+        ("screen: a screen of another size", |record| {
+            record.screens[0].rows = 0
+        }),
+        ("screen: a screen of another size", |record| {
+            record.screens[0].columns = 1 << 16
+        }),
+        ("screen: a screen of another size", |record| {
+            record.screens[0].columns = 1 << 15;
+            record.screens[0].rows = 33;
+        }),
+        ("screen: rows that cannot scroll", |record| {
+            page(record).region = [1, 1]
+        }),
+        ("screen: rows that cannot scroll", |record| {
+            page(record).region = [0, 3]
+        }),
+        ("screen: a cursor outside the screen", |record| {
+            page(record).cursor.column = 80
+        }),
+        ("screen: a cursor outside the screen", |record| {
+            let hidden = record.screens[0].hidden.as_mut();
+            hidden.unwrap().saved.row = 2;
+        }),
+        ("screen: tab stops out of order", |record| {
+            record.screens[0].tabs.swap(0, 1)
+        }),
+        ("screen: tab stops out of order", |record| {
+            record.screens[0].tabs[2] = 80
+        }),
+        ("screen: no such color", |record| {
+            record.screens[0].usual.foreground = 256
+        }),
+        ("screen: no such color", |record| {
+            page(record).cursor.style.background = 2 << 24
+        }),
+        ("screen: no such color", |record| {
+            record.screens[0].underline = Some(16)
+        }),
+        ("screen: no such color", |record| record.screens[0].dim = 16),
+        (
+            "screen: a control sequence with more numbers than it can have",
+            |record| sequence(record).place = 16,
+        ),
+        (
+            "screen: a control sequence with more numbers than it can have",
+            |record| sequence(record).within = Within::Color,
+        ),
+        ("screen: no such characters", |record| {
+            sequence(record).mapping = 13
+        }),
+        ("screen: no part of a character", |record| {
+            sequence(record).character = Bytes(vec![0xff])
+        }),
+        ("screen: no part of a character", |record| {
+            sequence(record).character = Bytes(b"a".into())
+        }),
+        ("text on a screen: texts out of order", |record| {
+            record.screen_texts.swap(0, 1)
+        }),
+        ("text on a screen: no such screen", |record| {
+            record.screen_texts[2].terminal = 5
+        }),
+        (
+            "text on a screen: text of a page that is not there",
+            |record| record.screens[0].hidden = None,
+        ),
+        ("text on a screen: text without a line", |record| {
+            record.screen_texts[0].lines.clear()
+        }),
+        ("text on a screen: another number of columns", |record| {
+            record.screen_texts[0].lines[0] = 81
+        }),
+        ("text on a screen: a run without a cell", |record| {
+            record.screen_texts[0].runs[0].cells = 0
+        }),
+        ("text on a screen: text that is no UTF-8", |record| {
+            record.screen_texts[0].text = Bytes(vec![0xff, 0xff])
+        }),
+        (
+            "text on a screen: another number of characters than it has cells",
+            |record| record.screen_texts[1].lines[0] = 4,
+        ),
+        // Whoever has the other page has no lines above that.
+        ("screen: another number of lines", |record| {
+            record.screen_texts[0].lines.insert(0, 0)
+        }),
+        ("screen: another number of lines", |record| {
+            record.screen_texts[1].lines = vec![0; Screen::HISTORY + 1];
+            record.screen_texts[1].lines[0] = 5;
+        }),
+        (
+            "screen: a page that shows lines that it does not have",
+            |record| page(record).scrolled = 1,
+        ),
+        // Nobody wrote on either page.
+        ("fits", |record| {
+            record.screens[0].hidden.as_mut().unwrap().scrolled = 0;
+            record.screen_texts.clear();
+        }),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+/// A line of any length that a console has is in a section, whatever each cell
+/// looks like.
+#[test]
+fn a_section_has_room_for_the_longest_line() {
+    let cells = Screen::SIDE as usize;
+    let text = ScreenText {
+        terminal: 4,
+        is_hidden: false,
+        lines: vec![Screen::SIDE],
+        runs: vec![
+            TextRun {
+                cells: 1,
+                style: TextStyle::USUAL,
+            };
+            cells
+        ],
+        text: Bytes("\u{1f600}".repeat(cells).into()),
+    };
+    let mut record = sample::x86();
+    record.screen_texts = vec![text];
+    assert!(record.write(Whole::default()).is_ok());
+}
+
+#[test]
+fn who_controls_a_console_is_there() {
+    fn control(record: &mut Record) -> &mut ConsoleControl {
+        record.console_control.as_mut().unwrap()
+    }
+
+    fn controller(record: &mut Record) -> &mut ConsoleController {
+        control(record).modes[0].controller.as_mut().unwrap()
+    }
+    let cases: [Wrong; 7] = [
+        (
+            "control of virtual consoles: consoles out of order",
+            |record| control(record).modes.swap(0, 1),
+        ),
+        ("control of virtual consoles: no such console", |record| {
+            control(record).modes[1].number = 64
+        }),
+        ("control of virtual consoles: no such console", |record| {
+            controller(record).pending = Some(0)
+        }),
+        ("control of virtual consoles: no such process", |record| {
+            controller(record).pid = 99
+        }),
+        (
+            "control of virtual consoles: files out of order",
+            |record| {
+                let hearers = &mut control(record).hearers;
+                hearers.push(hearers[0]);
+            },
+        ),
+        ("control of virtual consoles: no such file", |record| {
+            control(record).hearers.push(999)
+        }),
+        (
+            "control of virtual consoles: a file that tells of nothing",
+            |record| control(record).hearers.insert(0, 1),
+        ),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+#[test]
 fn disks_and_their_partitions_are_in_order() {
     let wanted = "settings of a disk: partitions out of order";
     for partitions in [&[0, 3][..], &[3, 1], &[3, 3]] {
@@ -1019,6 +1227,9 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.unread.clear();
             record.terminals.truncate(1);
             record.pseudo_terminals.clear();
+            record.screens.clear();
+            record.screen_texts.clear();
+            record.console_control = None;
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
             record.packet_filter.clear();
@@ -4122,7 +4333,7 @@ fn a_pseudo_terminal_has_both_its_ends() {
         }),
         ("pseudo-terminal: no such terminal", |record| {
             let another = PseudoTerminal {
-                terminal: 4,
+                terminal: 5,
                 ..record.pseudo_terminals[1].clone()
             };
             record.pseudo_terminals.push(another);

@@ -45,6 +45,7 @@ mod queues;
 mod raw;
 mod requests;
 mod routes;
+mod screens;
 mod seccomp;
 mod swap;
 mod terminals;
@@ -128,6 +129,7 @@ impl Record {
         autofs::check(self)?;
         terminals::check(self)?;
         consoles::check(self)?;
+        screens::check(self)?;
         overlay::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
@@ -199,6 +201,9 @@ impl Record {
             && self.group_programs.is_empty()
             && self.terminals.is_empty()
             && self.pseudo_terminals.is_empty()
+            && self.screens.is_empty()
+            && self.screen_texts.is_empty()
+            && self.console_control.is_none()
             && self.swapped_pages.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()

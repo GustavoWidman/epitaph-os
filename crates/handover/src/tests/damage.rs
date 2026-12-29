@@ -148,6 +148,9 @@ fn cut_off_anywhere(mut record: Record) {
     record.overlay_files.clear();
     record.autofs_files.clear();
     record.log = None;
+    record.screens.clear();
+    record.screen_texts.clear();
+    record.console_control = None;
     record.consoles = None;
     record.virtual_consoles.clear();
     record.log_readers.clear();

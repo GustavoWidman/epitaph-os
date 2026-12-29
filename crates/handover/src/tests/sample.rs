@@ -854,6 +854,110 @@ fn consoles() -> Consoles {
     }
 }
 
+/// A console of two rows, of which a program has the other page.
+fn screen() -> Screen {
+    let page = |scrolled, column| {
+        let cursor = ScreenCursor {
+            column,
+            row: 1,
+            is_past_end: column == 79,
+            style: TextStyle {
+                foreground: TextStyle::RGB | 0x12_3456,
+                background: 255,
+                marks: TextMarks::BOLD.with(TextMarks::REVERSE),
+            },
+            first: Characters::Graphics,
+            second: Characters::Ibm,
+            is_in_second: true,
+        };
+        ScreenPage {
+            scrolled,
+            region: [0, 2],
+            saved: ScreenCursor {
+                row: 0,
+                ..cursor.clone()
+            },
+            cursor,
+        }
+    };
+    Screen {
+        terminal: 4,
+        columns: 80,
+        rows: 2,
+        is_whole: true,
+        page: page(0, 79),
+        hidden: Some(page(1, 7)),
+        modes: ScreenModes::UTF8
+            .with(ScreenModes::WRAPS)
+            .with(ScreenModes::HAS_CURSOR),
+        shape: CursorShape::Block,
+        tabs: vec![0, 8, 79],
+        usual: TextStyle::USUAL,
+        underline: Some(3),
+        dim: 8,
+        sequence: Sequence {
+            within: Within::Designation(b'('),
+            place: 1,
+            numbers: core::array::from_fn(|at| at as u16),
+            prefix: b'?',
+            color: 0x12,
+            character: bytes(b"\xe2\x82"),
+            mapping: 11,
+        },
+        typing: Typing {
+            locks: 1,
+            sticky: 2,
+            composes: true,
+            accent: Some(0x60),
+            number: Some(12),
+        },
+    }
+}
+
+/// `login`, a wide character and three lines that are blank or were never
+/// written.
+fn screen_texts() -> Vec<ScreenText> {
+    let run = |cells, foreground| TextRun {
+        cells,
+        style: TextStyle {
+            foreground,
+            ..TextStyle::USUAL
+        },
+    };
+    let text = |is_hidden, lines, runs, text: &str| ScreenText {
+        terminal: 4,
+        is_hidden,
+        lines,
+        runs,
+        text: bytes(text.as_bytes()),
+    };
+    vec![
+        text(false, vec![0, 2], vec![run(2, 7)], "\u{65e5} "),
+        text(true, vec![5], vec![run(3, 7), run(2, 1)], "login"),
+        text(true, vec![0, 3], vec![run(3, 7)], "\u{e9}t\u{e9}"),
+    ]
+}
+
+fn console_control() -> ConsoleControl {
+    let mode = |number, controller| ConsoleMode {
+        number,
+        wait: 0,
+        release: 10,
+        acquire: 12,
+        controller,
+    };
+    let by = ConsoleController {
+        pid: 1,
+        pending: Some(63),
+    };
+    ConsoleControl {
+        is_blank: true,
+        held: vec![28],
+        modes: vec![mode(2, Some(by)), mode(5, None)],
+        hearers: vec![22],
+    }
+}
+
 fn virtual_consoles() -> Vec<VirtualConsole> {
     let console = VirtualConsole {
         number: 1,
@@ -2866,8 +2970,17 @@ fn machine_and_program() -> Record {
                 foreground: 0,
                 ..terminal()
             },
+            Terminal {
+                number: 4,
+                device: Terminal::of_console(2),
+                session: 0,
+                foreground: 0,
+                ..terminal()
+            },
         ],
         pseudo_terminals: pseudo_terminals(),
+        screens: vec![screen()],
+        screen_texts: screen_texts(),
         pipes: vec![pipe(1, 5), pipe(3, 0), pipe(4, 0)],
         eventfds: vec![EventFd {
             number: 1,
@@ -2944,6 +3057,7 @@ fn machine_and_program() -> Record {
             },
         ],
         processes: processes(),
+        console_control: Some(console_control()),
         call_filters: call_filters(),
         limits: limits(),
         threads: threads(),
