@@ -2,9 +2,12 @@
 //! others.
 
 use alloc::{
+    format,
     string::{String, ToString},
     vec,
+    vec::Vec,
 };
+use std::time::{Duration, Instant};
 
 use super::sample;
 use crate::{parts::*, waiting::Writer, Record};
@@ -167,6 +170,43 @@ fn a_device_is_an_interface() {
             record.tun_devices[1].marks = TunMarks::NO_PI
         }),
     ]);
+}
+
+/// So many that a look at every other one for each takes minutes.
+const MANY: u32 = 200_000;
+
+#[test]
+fn many_devices_have_a_name_each() {
+    let with = |name_of: fn(u32) -> String| {
+        let mut record = sample::x86();
+        let (interface, device) = (&record.interfaces[2], &record.tun_devices[1]);
+        let numbers = TUN + 1..TUN + MANY;
+        let interfaces: Vec<_> = (numbers.clone())
+            .map(|number| Interface {
+                number,
+                name: crate::Bytes(name_of(number).into_bytes()),
+                ..interface.clone()
+            })
+            .collect();
+        let devices: Vec<_> = numbers
+            .map(|interface| TunDevice {
+                interface,
+                ..device.clone()
+            })
+            .collect();
+        let at = of_net(&record.interfaces, INITIAL).len();
+        record.interfaces.splice(at..at, interfaces);
+        let at = of_net(&record.tun_devices, INITIAL).len();
+        record.tun_devices.splice(at..at, devices);
+        let start = Instant::now();
+        let result = sample::check(&record).map_err(|error| error.to_string());
+        (result, start.elapsed())
+    };
+    let (result, took) = with(|number| format!("tun{number}"));
+    assert_eq!(result, Ok(()));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    let (result, _) = with(|number| format!("tun{}", number.min(TUN + MANY - 2)));
+    assert_eq!(result, Err("interface: two of one name".to_string()));
 }
 
 #[test]

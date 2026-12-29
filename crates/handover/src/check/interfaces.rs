@@ -1,9 +1,10 @@
 //! Whether each interface is another one, and has settings that there are.
 
-use super::{each, find, nets::each_net, rising, Checked};
+use super::{each, find, list_of, nets::each_net, rising, sort_by_key, Checked};
 use crate::{
     parts::{of_net, Interface, InterfaceSettings, Interfaces},
-    Error, Record,
+    section::Section,
+    Error, Record, Why,
 };
 
 /// The number of `lo`.
@@ -14,7 +15,8 @@ const LONGEST_NAME: usize = 15;
 pub fn check(record: &Record) -> Result<(), Error> {
     each_net(record, &record.interfaces, |all| {
         rising(all, |at| at.number)?;
-        each(all, |interface| check_one(record, all, interface))
+        each(all, |interface| check_one(record, interface))?;
+        check_names(all).map_err(|why| why.of(Interface::NAME))
     })?;
     each_net(record, &record.all_interfaces, |own| {
         each(own, |shared| {
@@ -31,8 +33,7 @@ fn check_shared(all: &[Interface], shared: &Interfaces) -> Checked {
     check_settings(&shared.new)
 }
 
-/// `all` are those of its namespace.
-fn check_one(record: &Record, all: &[Interface], interface: &Interface) -> Checked {
+fn check_one(record: &Record, interface: &Interface) -> Checked {
     let number = interface.number;
     let devices = of_net(&record.tun_devices, interface.net);
     let of_program = find(devices, |at| at.interface, number);
@@ -43,16 +44,24 @@ fn check_one(record: &Record, all: &[Interface], interface: &Interface) -> Check
     if !(1..=LONGEST_NAME).contains(&interface.name.0.len()) {
         return Err("a name that is too long or empty");
     }
-    // There are few.
-    let mut others = all.iter().filter(|other| other.number != number);
-    if others.any(|other| other.name == interface.name) {
-        return Err("two of one name");
-    }
+    // There are few cards.
     let is_there = |other: &&Interface| other.card == interface.card;
     if interface.card.is_some() && record.interfaces.iter().filter(is_there).count() > 1 {
         return Err("two at one place");
     }
     check_settings(&interface.settings)
+}
+
+/// Whether each interface of a namespace, which are `all`, has a name of its
+/// own. Programs may have made many.
+fn check_names(all: &[Interface]) -> Result<(), Why> {
+    let mut names = list_of(all.len())?;
+    names.extend(all.iter().map(|own| &own.name.0[..]));
+    sort_by_key(&mut names, |name| *name);
+    match names.is_sorted_by(|one, next| one < next) {
+        true => Ok(()),
+        false => Err(Why::Value("two of one name")),
+    }
 }
 
 fn check_settings(settings: &InterfaceSettings) -> Checked {
