@@ -219,10 +219,8 @@ impl Bench {
         match (kernel, self.target) {
             (Kernel::Epitaph, target) => {
                 if target == Target::Aarch64 {
-                    // Both builds leave their program at the same path.
-                    let ordered = build_dir(target).join("test/guests/translator-ordered");
-                    let built = translator_with(target, &["--features", "ordered"])?;
-                    fs::copy(built, &ordered).map_err(|e| e.to_string())?;
+                    let options = ["--features", "ordered"];
+                    let ordered = translator_with(target, "target/ordered", &options)?;
                     files.push(("translator-ordered".into(), ordered));
                 }
                 files.push(("translator".into(), build_translator(target)?));

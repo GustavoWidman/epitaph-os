@@ -186,30 +186,37 @@ pub(crate) fn helpers(init: &Path) -> Vec<(String, PathBuf)> {
 }
 
 pub(crate) fn build_translator(target: Target) -> Result<PathBuf, String> {
-    let file = translator_file(target);
+    let file = translator_file(target, "target");
     let made = file.parent().expect("it is in a directory").to_path_buf();
     let part = Part::new(target, "translator", made, &["translator"]);
-    let dir = part.make(|| translator_with(target, &[]).map(drop))?;
+    let dir = part.make(|| translator_with(target, "target", &[]).map(drop))?;
     Ok(dir.join("translator"))
 }
 
-fn translator_file(target: Target) -> PathBuf {
+fn translator_file(target: Target, dir: &str) -> PathBuf {
     workspace_root()
-        .join("userspace/translator/target")
+        .join("userspace/translator")
+        .join(dir)
         .join(target.linux_target())
         .join("release/translator")
 }
 
-/// Builds the translator with more arguments for cargo.
-pub(crate) fn translator_with(target: Target, options: &[&str]) -> Result<PathBuf, String> {
+/// Builds the translator in the target directory `into` of its workspace, with
+/// more arguments for cargo.
+pub(crate) fn translator_with(
+    target: Target,
+    into: &str,
+    options: &[&str],
+) -> Result<PathBuf, String> {
     let dir = workspace_root().join("userspace/translator");
     run_command(
         Command::new(dir.join("build"))
             .arg(target.as_str())
+            .args(["--target-dir", into])
             .args(options),
         "build the translator",
     )?;
-    Ok(translator_file(target))
+    Ok(translator_file(target, into))
 }
 
 /// Where the loader is once [`build_loader`] has returned.
