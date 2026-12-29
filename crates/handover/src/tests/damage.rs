@@ -146,6 +146,10 @@ fn cut_off_anywhere(mut record: Record) {
     record.devpts.clear();
     record.overlays.clear();
     record.overlay_files.clear();
+    record.nfs_mounts.clear();
+    record.nfs_files.clear();
+    record.nfs_opens.clear();
+    record.nfs_locks.clear();
     record.autofs_files.clear();
     record.log = None;
     record.screens.clear();

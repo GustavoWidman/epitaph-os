@@ -151,6 +151,13 @@ pub struct Costs {
     /// each file of a layer that it stands for.
     pub overlay_file: u64,
     pub layer_file: u64,
+    /// A mount of NFS with its connection, a file of one that somebody has,
+    /// without the bytes of its handle and its name, all that one user has open
+    /// of a file, and the locks of one owner on it.
+    pub nfs_mount: u64,
+    pub nfs_file: u64,
+    pub nfs_open: u64,
+    pub nfs_owner: u64,
     /// A control group, but for the bytes of its name.
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
@@ -247,6 +254,7 @@ impl Record {
             + names.sum::<u64>()
             + of_autofs.sum::<u64>()
             + self.bytes_for_overlays(costs)
+            + self.bytes_for_nfs(costs)
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
     }
@@ -265,6 +273,21 @@ impl Record {
         self.overlays.len() as u64 * costs.overlay
             + layers.sum::<u64>() * costs.layer
             + files.sum::<u64>()
+    }
+
+    /// The bytes that a kernel takes to go on with its mounts of NFS.
+    fn bytes_for_nfs(&self, costs: &Costs) -> u64 {
+        let files = self.nfs_files.iter().flat_map(|all| &all.files);
+        let files = files.map(|file| {
+            let hidden = file.hidden.as_ref().map_or(0, |own| own.name.0.len());
+            costs.nfs_file + (file.handle.0.len() + hidden) as u64 * costs.byte
+        });
+        let opens = self.nfs_opens.iter().map(|all| all.opens.len());
+        let owners = self.nfs_locks.iter().map(|all| all.owners.len());
+        self.nfs_mounts.len() as u64 * costs.nfs_mount
+            + files.sum::<u64>()
+            + opens.sum::<usize>() as u64 * costs.nfs_open
+            + owners.sum::<usize>() as u64 * costs.nfs_owner
     }
 
     /// The bytes that a kernel takes to read where packets go, over what it takes
@@ -784,6 +807,10 @@ impl Costs {
             layer: 0,
             overlay_file: 0,
             layer_file: 0,
+            nfs_mount: 0,
+            nfs_file: 0,
+            nfs_open: 0,
+            nfs_owner: 0,
             control_group: 0,
             payer: 0,
             swap_area: 0,
@@ -1084,7 +1111,9 @@ mod tests {
         // `etc` and `hosts`, each twice, and where a file was and where its data is.
         let of_overlay = 2 * (3 + 5) + "/was/there".len() + "/objects/ab".len();
         let bytes = 2 * bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named;
-        let bytes = (bytes + of_inodes + sources + of_autofs + of_overlay) as u64;
+        // The handles, and the name of the file that lost its own.
+        let of_nfs = 3 * 28 + ".nfs0000000000000005".len();
+        let bytes = (bytes + of_inodes + sources + of_autofs + of_overlay + of_nfs) as u64;
         assert_eq!(count(|costs| costs.byte = 1), bytes);
         let inodes = inodes.len() as u64 + 3;
         assert_eq!(count(|costs| costs.inode = 1), inodes);
@@ -1099,6 +1128,10 @@ mod tests {
         assert_eq!(count(|costs| costs.layer = 1), 3);
         assert_eq!(count(|costs| costs.overlay_file = 1), 4);
         assert_eq!(count(|costs| costs.layer_file = 1), 2 + 1 + 3 + 1);
+        assert_eq!(count(|costs| costs.nfs_mount = 1), 1);
+        assert_eq!(count(|costs| costs.nfs_file = 1), 3);
+        assert_eq!(count(|costs| costs.nfs_open = 1), 2);
+        assert_eq!(count(|costs| costs.nfs_owner = 1), 3);
         // Two of a file, and one of the memory that programs share.
         assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));

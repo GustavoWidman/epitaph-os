@@ -39,6 +39,7 @@ mod multicast;
 mod namespaces;
 mod netfilter;
 mod nets;
+mod nfs;
 mod once;
 mod overlay;
 mod queues;
@@ -131,6 +132,7 @@ impl Record {
         consoles::check(self)?;
         screens::check(self)?;
         overlay::check(self)?;
+        nfs::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
         once::check(self)?;
@@ -180,6 +182,8 @@ impl Record {
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.locks.is_empty()
+            && self.nfs_opens.is_empty()
+            && self.nfs_locks.is_empty()
             && self.leases.is_empty()
             && self.watches.is_empty()
             && self.heard.is_empty()
@@ -251,6 +255,7 @@ impl Record {
         terminals::check(self)?;
         consoles::check(self)?;
         overlay::check(self)?;
+        nfs::check(self)?;
         self.check_frames(take)
     }
 

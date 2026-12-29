@@ -8,6 +8,7 @@ mod made;
 mod multicast;
 mod netfilter;
 mod nets;
+mod nfs;
 mod note;
 mod order;
 mod pages;
