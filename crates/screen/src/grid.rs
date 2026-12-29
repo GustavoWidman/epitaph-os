@@ -125,6 +125,26 @@ impl Page {
         }
     }
 
+    /// One of `lines`, as [`Page::lines`] gives them, of which it keeps as many
+    /// as it has room for.
+    pub fn with_lines(
+        cols: usize,
+        rows: usize,
+        capacity: usize,
+        lines: VecDeque<Vec<Cell>>,
+    ) -> Self {
+        let mut page = Self::new(cols, rows, capacity);
+        page.lines = lines;
+        page.lines.drain(..page.history().saturating_sub(capacity));
+        page
+    }
+
+    /// Those out of sight and then those that scroll there, or none if nobody
+    /// wrote on the page. A line where nobody did has no cell.
+    pub fn lines(&self) -> impl Iterator<Item = &[Cell]> {
+        self.lines.iter().map(Vec::as_slice)
+    }
+
     pub fn history(&self) -> usize {
         self.lines.len().saturating_sub(self.rows)
     }

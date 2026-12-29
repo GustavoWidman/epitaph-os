@@ -30,7 +30,7 @@ pub use font::{Font, LARGE, SMALL};
 mod grid;
 mod terminal;
 pub use grid::{Cell, Color, Style};
-pub use terminal::{CursorShape, Terminal};
+pub use terminal::{Copy, CursorShape, Terminal};
 
 mod render;
 pub use render::{panic_screen, PixelFormat, Renderer, Surface};

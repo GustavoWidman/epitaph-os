@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use super::Terminal;
 use crate::{
     waiting::PART,
-    wire::{bits, choices, fields, Bytes},
+    wire::{bits, choices, fields, Bytes, Field},
 };
 
 fields! {
@@ -220,6 +220,11 @@ impl TextStyle {
         background: 0,
         marks: TextMarks(0),
     };
+}
+
+impl TextRun {
+    /// How long one is in a section.
+    pub const BYTES: usize = <Self as Field>::LEAST;
 }
 
 impl ScreenText {
