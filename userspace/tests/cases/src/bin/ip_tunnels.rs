@@ -111,6 +111,16 @@ const UDP: u8 = 17;
 const IPV6: u8 = 41;
 const SOON: Duration = Duration::from_secs(3);
 
+/// How many bytes go through a tunnel in place of `usual`. An emulated CPU takes
+/// seconds for a megabyte. A quarter is still more than fits a super-segment,
+/// and has to come in some where a test counts them.
+fn stream(usual: usize) -> usize {
+    match cases::emulated() {
+        true => usual / 4,
+        false => usual,
+    }
+}
+
 const LEFT: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
 const RIGHT: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 1);
 const NOBODY: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
@@ -324,8 +334,8 @@ fn way() {
     let path = Path::with_tunnel();
     expect(path.passes(), true, "from end to end");
     let Path { left, right, .. } = &path;
-    left.streams(right, &INNER_RIGHT.to_string(), 3 << 20);
-    right.streams(left, &INNER_LEFT.to_string(), 3 << 20);
+    left.streams(right, &INNER_RIGHT.to_string(), stream(3 << 20));
+    right.streams(left, &INNER_LEFT.to_string(), stream(3 << 20));
 
     let wire = path.watch();
     let socket = left.on(|| UdpSocket::bind((INNER_LEFT, 0)));
@@ -381,8 +391,8 @@ fn narrow() {
     expect(path.passes(), true, "from end to end");
     router.mtu("right", 1300);
     right.mtu("up", 1300);
-    left.streams(right, &INNER_RIGHT.to_string(), 1 << 20);
-    right.streams(left, &INNER_LEFT.to_string(), 1 << 20);
+    left.streams(right, &INNER_RIGHT.to_string(), stream(1 << 20));
+    right.streams(left, &INNER_LEFT.to_string(), stream(1 << 20));
 
     // Nobody is there any more: who sends is told.
     let socket = left.on(|| UdpSocket::bind((INNER_LEFT, 0)));
@@ -409,8 +419,8 @@ fn moved() {
     expect(from.is_some(), true, "where its outer packets are");
     let passes = || inside.reaches(&right, &INNER_RIGHT.to_string(), SOON);
     expect(passes(), true, "from another machine");
-    inside.streams(&right, &INNER_RIGHT.to_string(), 1 << 20);
-    right.streams(&inside, &INNER_LEFT.to_string(), 1 << 20);
+    inside.streams(&right, &INNER_RIGHT.to_string(), stream(1 << 20));
+    right.streams(&inside, &INNER_LEFT.to_string(), stream(1 << 20));
     // It is found there by who wants one with its ends here.
     let again = try_tunnel(&left, "u", LEFT, RIGHT, &[]);
     expect(again, -EEXIST, "a tunnel with the same ends");
@@ -636,14 +646,14 @@ fn sit() {
     let (bytes, _) = packet::receive(&wire, WAIT_MS, ours).expect("a packet");
     expect((bytes[8], bytes[9]), (64, 41), "TTL and protocol");
     expect(bytes[6] & 0x40 != 0, true, "nobody cuts it");
-    left.streams(right, inner[1], 3 << 20);
-    right.streams(left, inner[0], 3 << 20);
+    left.streams(right, inner[1], stream(3 << 20));
+    right.streams(left, inner[0], stream(3 << 20));
 
     // Less than IPv6 needs: what goes in is cut on the way instead.
     router.mtu("right", 1200);
     right.mtu("up", 1200);
-    left.streams(right, inner[1], 1 << 20);
-    right.streams(left, inner[0], 1 << 20);
+    left.streams(right, inner[1], stream(1 << 20));
+    right.streams(left, inner[0], stream(1 << 20));
 
     // Linux tells nobody on the machine: what it says is from the router, so
     // from an address of IPv4, and it takes no such packet of IPv6.
@@ -769,8 +779,8 @@ fn with_gre() {
     }
     for inner in [fours, sixes, plain] {
         expect(path.passes_to(inner), true, "from end to end");
-        left.streams(right, inner[1], 3 << 20);
-        right.streams(left, inner[0], 3 << 20);
+        left.streams(right, inner[1], stream(3 << 20));
+        right.streams(left, inner[0], stream(3 << 20));
     }
 
     let wire = path.watch();
@@ -844,8 +854,8 @@ fn with_gre() {
 
     router.mtu("right", 1300);
     right.mtu("up", 1300);
-    left.streams(right, plain[1], 1 << 20);
-    right.streams(left, plain[0], 1 << 20);
+    left.streams(right, plain[1], stream(1 << 20));
+    right.streams(left, plain[0], stream(1 << 20));
 }
 
 /// Frames behind a header of GRE, over both protocols: a wire between two
@@ -896,8 +906,8 @@ fn frames() {
         let [near, far] = &stations;
         for (address, back) in [("10.7.0.4", "10.7.0.3"), ("fd07::4", "fd07::3")] {
             expect(near.reaches(far, address, SOON), true, "a station");
-            near.streams(far, address, 2 << 20);
-            far.streams(near, back, 2 << 20);
+            near.streams(far, address, stream(2 << 20));
+            far.streams(near, back, stream(2 << 20));
         }
         expect(left.reaches(far, "10.7.0.4", SOON), true, "from the switch");
 
@@ -968,8 +978,8 @@ fn gre_over_v6() {
     expect(mtu_of(left, "t"), 1500 - 40 - 8 - 16, "its MTU");
     for inner in [fours, sixes] {
         expect(path.passes_to(inner), true, "from end to end");
-        left.streams(right, inner[1], 2 << 20);
-        right.streams(left, inner[0], 2 << 20);
+        left.streams(right, inner[1], stream(2 << 20));
+        right.streams(left, inner[0], stream(2 << 20));
     }
 }
 
@@ -1023,8 +1033,8 @@ fn over_v6() {
     expect(near(left), true, "an address for the link");
     for inner in [fours, sixes] {
         expect(path.passes_to(inner), true, "from end to end");
-        left.streams(right, inner[1], 3 << 20);
-        right.streams(left, inner[0], 3 << 20);
+        left.streams(right, inner[1], stream(3 << 20));
+        right.streams(left, inner[0], stream(3 << 20));
     }
 
     let index = router.index("left");
@@ -1111,8 +1121,8 @@ fn over_v6() {
     router.mtu("right", 1400);
     right.mtu("up", 1400);
     for inner in [fours, sixes] {
-        left.streams(right, inner[1], 1 << 20);
-        right.streams(left, inner[0], 1 << 20);
+        left.streams(right, inner[1], stream(1 << 20));
+        right.streams(left, inner[0], stream(1 << 20));
     }
 
     let [four, six] = &sockets;
@@ -1411,8 +1421,8 @@ fn in_udp() {
             machine.address(kind, &format!("{}/{length}", inner[at]));
         }
         expect(path.passes_to(*inner), true, kind);
-        left.streams(right, inner[1], 3 << 20);
-        right.streams(left, inner[0], 3 << 20);
+        left.streams(right, inner[1], stream(3 << 20));
+        right.streams(left, inner[0], stream(3 << 20));
     }
     let unknown = try_kind(
         left,
@@ -1482,8 +1492,8 @@ fn in_udp() {
     router.mtu("right", 1300);
     right.mtu("up", 1300);
     for (_, _, _, _, inner) in &kinds[..2] {
-        left.streams(right, inner[1], 1 << 20);
-        right.streams(left, inner[0], 1 << 20);
+        left.streams(right, inner[1], stream(1 << 20));
+        right.streams(left, inner[0], stream(1 << 20));
     }
 }
 
@@ -1645,8 +1655,6 @@ const UDP_SEGMENT: i32 = 103;
 /// The datagrams of [`send_at_once`].
 const DATAGRAMS: u8 = 40;
 const EACH: usize = 1000;
-/// The bytes of a stream: hundreds of segments.
-const STREAM: usize = 512 << 10;
 
 /// Sends some datagrams at once from `from` to `to`, which routers may cut if
 /// `may_cut`.
@@ -1873,11 +1881,13 @@ fn whole(hides: bool, narrow: bool) {
             passed.take(mtu, &what);
             expect(reached, true, &what);
             let before = count(&router, "left", RX_PACKETS);
-            left.streams(&right, address, STREAM);
+            // A super-segment has 64 KiB at most.
+            let length = stream(512 << 10);
+            left.streams(&right, address, length);
             let came = (count(&router, "left", RX_PACKETS) - before) as usize;
             let [segments, bytes, _] = passed.take(mtu, &what);
             let what = format!("{what}: {came} packets, {segments} segments, {bytes} bytes");
-            expect(bytes >= STREAM, true, &what);
+            expect(bytes >= length, true, &what);
             // The headers of IPv6 in GRE in IPv6 with an encapsulation limit
             // leave no room in front of a packet.
             let long = *kind == "ip6gre" && own.contains(':') && is_epitaph();
@@ -1940,7 +1950,7 @@ fn cut_first() {
         machine.address("cut", &format!("10.6.0.{at}/24"));
     }
     for address in ["10.8.0.2", "10.7.0.2", "10.6.0.2"] {
-        left.streams(right, address, 1 << 20);
+        left.streams(right, address, stream(1 << 20));
     }
     let taker = must(right.on(|| UdpSocket::bind(("10.6.0.2", 0))), "a socket");
     let to = ("10.6.0.2", must(taker.local_addr(), "an address").port());
