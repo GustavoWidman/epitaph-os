@@ -15,11 +15,11 @@ use crate::{
         NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
         PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
         QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
-        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter,
-        Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
-        UserNamespace, VariableFile, View, VirtualConsole, Waiting, Watches, WireguardDevice,
-        WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
+        SocketAttributes, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
+        Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue, TunDevice, TunQueue,
+        UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View, VirtualConsole, Waiting,
+        Watches, WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -117,6 +117,7 @@ pub struct Record {
     pub sent_datagrams: Vec<SentDatagram>,
     /// By their sockets.
     pub socket_filters: Vec<SocketFilter>,
+    pub socket_attributes: Vec<SocketAttributes>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
     pub places: Vec<Places>,
@@ -267,6 +268,7 @@ impl Record {
             datagrams: Vec::new(),
             sent_datagrams: Vec::new(),
             socket_filters: Vec::new(),
+            socket_attributes: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
             places: Vec::new(),
@@ -447,6 +449,7 @@ impl Record {
         all(taker, &self.frames)?;
         all(taker, &self.notices)?;
         all(taker, &self.socket_filters)?;
+        all(taker, &self.socket_attributes)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
         all(taker, &self.memory_inodes)?;
@@ -637,6 +640,7 @@ pub(crate) struct Parts {
     datagrams: Vec<Datagrams>,
     sent_datagrams: Vec<SentDatagram>,
     socket_filters: Vec<SocketFilter>,
+    socket_attributes: Vec<SocketAttributes>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
     places: Vec<Places>,
@@ -758,6 +762,7 @@ impl Parts {
             Datagrams::KIND => push(&mut self.datagrams, found),
             SentDatagram::KIND => push(&mut self.sent_datagrams, found),
             SocketFilter::KIND => push(&mut self.socket_filters, found),
+            SocketAttributes::KIND => push(&mut self.socket_attributes, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
             Places::KIND => push(&mut self.places, found),
@@ -897,6 +902,7 @@ impl Parts {
             datagrams: self.datagrams,
             sent_datagrams: self.sent_datagrams,
             socket_filters: self.socket_filters,
+            socket_attributes: self.socket_attributes,
             credentials: self.credentials,
             handlers: self.handlers,
             places: self.places,

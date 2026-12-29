@@ -355,13 +355,15 @@ impl Record {
                 .map(|own| own.requests.len())
                 .sum::<usize>();
         let of_messages = self.messages.iter().map(|some| some.messages.len());
-        let attributes = self.unix_sockets.iter();
-        let attributes: usize = attributes.map(|socket| socket.attributes.len()).sum();
-        let of_sockets = self.unix_sockets.iter().map(|socket| {
-            let attributes = socket.attributes.iter();
-            let attributes = attributes.map(|one| one.name.0.len() + one.value.0.len());
-            socket.waiting + attributes.sum::<usize>() as u64
-        });
+        let attributes = || {
+            let of_unix = self.unix_sockets.iter().flat_map(|own| &own.attributes);
+            let of_others = self.socket_attributes.iter();
+            of_unix.chain(of_others.flat_map(|own| &own.attributes))
+        };
+        let of_attributes = attributes().map(|one| (one.name.0.len() + one.value.0.len()) as u64);
+        let attributes = attributes().count();
+        let of_sockets = self.unix_sockets.iter().map(|socket| socket.waiting);
+        let of_sockets = of_sockets.chain(of_attributes);
         let datagrams = self.datagrams.iter().map(|some| some.datagrams.len());
         let datagrams = datagrams.sum::<usize>() + self.sent_datagrams.len();
         let of_udp = self.udp_sockets.iter().map(|socket| &socket.joined);
@@ -912,11 +914,17 @@ mod tests {
             count(|costs| costs.unix_socket = 1),
             record.unix_sockets.len() as u64
         );
-        // One of them is an attribute, whose bytes are among those.
+        // Four of them are attributes, whose bytes are among those.
         let mut of_messages = record.messages.iter().map(|some| some.messages.len());
-        assert_eq!(count(|costs| costs.message = 1), lens(&mut of_messages) + 1);
+        assert_eq!(count(|costs| costs.message = 1), lens(&mut of_messages) + 4);
         let waiting = record.unix_sockets.iter().map(|socket| socket.waiting);
-        let of_attribute = "user.what".len() + "for".len();
+        let of_attributes = [
+            "user.what".len() + "for".len(),
+            "user.origin".len() + "a".len(),
+            "user.job".len(),
+            "user.of".len() + 2,
+        ];
+        let of_attribute: usize = of_attributes.iter().sum();
         assert_eq!(
             count(|costs| costs.byte = 1),
             // The last are those of UDP, of a raw socket, of frames, of

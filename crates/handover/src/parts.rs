@@ -217,6 +217,7 @@ sections! {
     88 Frames "frames" version 1,
     89 Notices "netlink messages" version 1,
     84 SocketFilter "socket filter" version 1,
+    132 SocketAttributes "socket attributes" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     34 MemoryInodes "memory inodes" version 1,
@@ -743,6 +744,13 @@ fields! {
     pub struct Attribute {
         pub name: Bytes,
         pub value: Bytes,
+    }
+
+    /// The extended attributes that programs gave a socket, in their order. One
+    /// without any has no such section, and a UNIX socket has them itself.
+    pub struct SocketAttributes {
+        pub socket: Holder,
+        pub attributes: Vec<Attribute>,
     }
 
     /// Who was at the other end of a connection when it was made.
