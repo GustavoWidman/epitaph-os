@@ -20,8 +20,8 @@ use super::catalog::{
     MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
     NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
     RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
-    UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
+    TIMERS_TEST, UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
@@ -253,6 +253,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (NAMESPACES_TEST, run_namespaces),
         (OVERLAYS_TEST, run_overlays),
         (CONTAINER_TEST, run_container),
+        (TAILNET_TEST, run_tailnet),
         (UNITS_TEST, run_units),
     ];
     let run = runs
@@ -554,6 +555,13 @@ fn run_container(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String>
     let options = "init=/libexec/container_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has the daemons of Tailscale go on, with a connection through their tunnel.
+fn run_tailnet(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: Tailscale went on under 6 kernels";
+    let options = "init=/libexec/tailnet_stays panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what

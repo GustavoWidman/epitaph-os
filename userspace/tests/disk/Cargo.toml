@@ -144,3 +144,7 @@ path = "src/overlays_stay.rs"
 [[bin]]
 name = "container_stays"
 path = "src/container_stays.rs"
+
+[[bin]]
+name = "tailnet_stays"
+path = "src/tailnet_stays.rs"

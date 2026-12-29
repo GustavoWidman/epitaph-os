@@ -113,6 +113,8 @@
         # What runs a container, likewise, for `kexec::container`, whose disk
         # alone holds it.
         containerTools = storePaths (p: [ p.crun ]);
+        # A network of Tailscale and its control server, for `kexec::tailnet`.
+        tailnetTools = storePaths (p: [ p.tailscale p.headscale ]);
         # What the store image's disk holds, likewise: nix, what its tests
         # build with, programs that isolate others with namespaces, and a
         # tunnel and what measures it.
@@ -304,6 +306,8 @@
           export EPITAPH_FILTERS_AARCH64="${filterTools "aarch64-linux"}"
           export EPITAPH_CONTAINERS_X86_64="${containerTools "x86_64-linux"}"
           export EPITAPH_CONTAINERS_AARCH64="${containerTools "aarch64-linux"}"
+          export EPITAPH_TAILNET_X86_64="${tailnetTools "x86_64-linux"}"
+          export EPITAPH_TAILNET_AARCH64="${tailnetTools "aarch64-linux"}"
           export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"

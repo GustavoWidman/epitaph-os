@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::catalog::{
-    userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST,
+    userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST, TAILNET_TEST,
 };
 use crate::commands::build::{
     build_kernel, build_loader, build_translator, helpers, service_manager, Flavor,
@@ -653,7 +653,10 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     }));
                 }
                 // Those of a test that is not run would take their room.
-                let mut tools = vec![(CONTAINER_TEST, target.containers_env(), "container")];
+                let mut tools = vec![
+                    (CONTAINER_TEST, target.containers_env(), "container"),
+                    (TAILNET_TEST, target.tailnet_env(), "tailnet"),
+                ];
                 tools.retain(|(test, ..)| {
                     let expects = |boot: &&Boot| boot.expected.iter().any(|own| own == test);
                     boots.iter().any(expects)
@@ -933,6 +936,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "namespaces",
     "overlays_stay",
     "container_stays",
+    "tailnet_stays",
     "units_stay",
 ];
 
