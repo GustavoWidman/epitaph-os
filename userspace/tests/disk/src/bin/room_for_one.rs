@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::raw::{call, Sys};
+use cases::raw::{call, Sys, ENOSPC};
 use cases::turns::is_epitaph;
 
 const IMAGE: &str = "/room-for-one.img";
@@ -93,7 +93,11 @@ fn two(failed: &AtomicU32) {
 }
 
 fn write_out(root: u64) {
-    must(call(Sys::syncfs, [root]), "syncfs");
+    let done = call(Sys::syncfs, [root]);
+    // Linux may find no room to say where a file lies that it has written.
+    if is_epitaph() || done != Err(ENOSPC) {
+        must(done, "syncfs");
+    }
     thread::sleep(Duration::from_millis(1));
 }
 
