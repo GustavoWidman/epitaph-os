@@ -341,7 +341,12 @@ pub fn finish(
     // The card finds all of them at once.
     let _held = doorbell::hold();
     for packet in packets {
-        finish(Frame::new(frame.header, packet))?;
+        finish(Frame {
+            header: frame.header,
+            packet,
+            hooks: frame.hooks,
+            filter: frame.filter.clone(),
+        })?;
     }
     Ok(())
 }
