@@ -922,20 +922,27 @@ constants! {
     SO_SNDBUFFORCE = 32;
     SO_RCVBUFFORCE = 33;
     SO_PASSSEC = 34;
+    SO_MARK = 36;
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
+    SO_RXQ_OVFL = 40;
     SO_PEEK_OFF = 42;
+    SO_SELECT_ERR_QUEUE = 45;
+    SO_MAX_PACING_RATE = 47;
     SO_INCOMING_NAPI_ID = 56;
     SO_COOKIE = 57;
     SO_PEERGROUPS = 59;
+    SO_TXTIME = 61;
     /// With times of 64 bits on every architecture.
     SO_RCVTIMEO_NEW = 66;
     SO_SNDTIMEO_NEW = 67;
     SO_NETNS_COOKIE = 71;
     SO_RESERVE_MEM = 73;
     SO_TXREHASH = 74;
+    SO_RCVMARK = 75;
     SO_PASSPIDFD = 76;
     SO_PEERPIDFD = 77;
+    SO_RCVPRIORITY = 82;
     SO_PASSRIGHTS = 83;
     SO_INQ = 84;
     SO_RIGHTS_NOTRUNC = 85;

@@ -660,7 +660,7 @@ impl UdpSocket {
         let connected = to.is_none()
             && asked.source.is_none()
             && asked.device.is_none()
-            && asked.mark.is_none()
+            && asked.wishes.mark.is_none()
             && asked.tos.is_none()
             && !state.options.freebind;
         // The first piece of a datagram waits for room, for all of them.
