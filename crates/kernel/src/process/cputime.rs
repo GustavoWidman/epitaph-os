@@ -1,6 +1,7 @@
 //! The CPU time of processes and threads, and what comes of it: the clocks
 //! that show it, the interval timers `ITIMER_VIRTUAL` and `ITIMER_PROF`, the
-//! timers of `timer_create` on those clocks, and `RLIMIT_CPU`.
+//! timers of `timer_create` and the sleeps of `clock_nanosleep` on those
+//! clocks, and `RLIMIT_CPU`.
 //!
 //! A process's time is that of its threads, added up when somebody asks, and
 //! what the threads that ended left behind. The timers are looked at by the
@@ -23,14 +24,15 @@ use super::{
     alarm::Setting,
     current,
     limits::{RLIMIT_CPU, RLIM_INFINITY},
-    signal::{self, SI_KERNEL},
+    signal::{self, Restart, SI_KERNEL},
     timers::PosixTimer,
     usage::{self, Events, Usage},
     Pid, Process, Thread,
 };
 use crate::{
-    sched::{Sample, Split, Sum, Task, TICK},
+    sched::{Sample, Split, Sum, Task, WaitQueue, TICK},
     sync::IrqSpinLock,
+    time::nanos,
 };
 
 /// What a process keeps of its CPU time, and of what else it used. Its lock comes after that of the
@@ -82,12 +84,44 @@ struct State {
     watches: BTreeMap<Place, Watch>,
 }
 
-/// A timer that waits for a [`CpuClock`] of the process to read what its
+/// Somebody who waits for a [`CpuClock`] of the process to read what its
 /// [`Place`] says.
 struct Watch {
     /// Which keeps the thread it may be of.
     _clock: CpuClock,
-    timer: Arc<PosixTimer>,
+    waiter: Waiter,
+}
+
+#[derive(Clone)]
+pub(super) enum Waiter {
+    Timer(Arc<PosixTimer>),
+    /// A thread in `clock_nanosleep`.
+    Sleeper(Arc<Sleeper>),
+}
+
+pub(super) struct Sleeper {
+    is_over: AtomicBool,
+    queue: WaitQueue,
+}
+
+impl Waiter {
+    fn address(&self) -> usize {
+        match self {
+            Waiter::Timer(timer) => address(&**timer),
+            Waiter::Sleeper(sleeper) => address(&**sleeper),
+        }
+    }
+
+    /// The clock reads `due`, which the waiter waited for.
+    fn run_out(&self, due: u64) {
+        match self {
+            Waiter::Timer(timer) => timer.run_out(due),
+            Waiter::Sleeper(sleeper) => {
+                sleeper.is_over.store(true, Ordering::Release);
+                sleeper.queue.wake_all();
+            }
+        }
+    }
 }
 
 /// Where a [`Watch`] is: behind those of the same clock that are due before.
@@ -97,25 +131,25 @@ struct Place {
     task: usize,
     kind: Kind,
     due: u64,
-    /// The address of the timer.
-    timer: usize,
+    /// The address of the waiter.
+    waiter: usize,
 }
 
 impl Place {
     /// Those of the clock of `kind` of `task` that are due up to `due`.
     fn up_to(task: usize, kind: Kind, due: u64) -> RangeInclusive<Place> {
-        let place = |due, timer| Place {
+        let place = |due, waiter| Place {
             task,
             kind,
             due,
-            timer,
+            waiter,
         };
         place(0, 0)..=place(due, usize::MAX)
     }
 }
 
-/// How many timers of `timer_create` one tick runs out at most. The next goes
-/// on with the others.
+/// How many timers of `timer_create` and sleeps one tick runs out at most. The
+/// next goes on with the others.
 const MOST_AT_ONCE: usize = 32;
 
 impl State {
@@ -132,9 +166,9 @@ impl State {
         }
     }
 
-    /// Takes timers on the clocks of `task` out that are due once it has
-    /// spent `sample`.
-    fn run_out(&mut self, task: usize, sample: Sample, out: &mut Vec<(u64, Arc<PosixTimer>)>) {
+    /// Takes out who waits for what the clocks of `task` read once it has spent
+    /// `sample`.
+    fn run_out(&mut self, task: usize, sample: Sample, out: &mut Vec<(u64, Waiter)>) {
         for kind in Kind::ALL {
             let due = Place::up_to(task, kind, kind.of(sample));
             while out.len() < MOST_AT_ONCE {
@@ -142,7 +176,7 @@ impl State {
                     break;
                 };
                 let watch = self.watches.remove(&place).expect("it was found");
-                out.push((place.due, watch.timer));
+                out.push((place.due, watch.waiter));
             }
         }
     }
@@ -302,34 +336,59 @@ impl CpuClock {
         }
     }
 
-    fn place(&self, task: Option<&Task>, due: u64, timer: &Arc<PosixTimer>) -> Place {
+    /// Whether it is that of the calling thread.
+    pub fn is_own(&self) -> bool {
+        matches!(&self.of, Subject::Thread(task) if Arc::ptr_eq(task, current().task()))
+    }
+
+    /// Has the calling thread sleep until the clock reads `due`, or a signal
+    /// comes. The ticks of the threads whose time it is end the sleep.
+    pub fn sleep_until(&self, due: Duration, restart: Restart) -> Result<(), Errno> {
+        let sleeper = Arc::new(Sleeper {
+            is_over: AtomicBool::new(false),
+            queue: WaitQueue::new(),
+        });
+        let waiter = Waiter::Sleeper(sleeper.clone());
+        let is_over = || sleeper.is_over.load(Ordering::Acquire).then_some(());
+        self.watch(nanos(due), waiter.clone());
+        // Only once somebody watches: nothing may run any more that would find
+        // the time over later.
+        let slept = match self.now() >= due {
+            true => Ok(None),
+            false => signal::wait(&sleeper.queue, None, restart, is_over),
+        };
+        self.unwatch(nanos(due), &waiter);
+        slept.map(|_| ())
+    }
+
+    fn place(&self, task: Option<&Task>, due: u64, waiter: &Waiter) -> Place {
         Place {
             task: task.map_or(0, address),
             kind: self.kind,
             due,
-            timer: address(&**timer),
+            waiter: waiter.address(),
         }
     }
 
-    /// Has the ticks run `timer` out once the clock reads `due`.
-    pub(super) fn watch(&self, due: u64, timer: Arc<PosixTimer>) {
+    /// Has the ticks tell `waiter` once the clock reads `due`.
+    pub(super) fn watch(&self, due: u64, waiter: Waiter) {
         let Some((process, task)) = self.owner() else {
             return;
         };
-        let place = self.place(task, due, &timer);
+        let place = self.place(task, due, &waiter);
         let watch = Watch {
             _clock: self.clone(),
-            timer,
+            waiter,
         };
         process.change_watches(task, |state| state.watches.insert(place, watch));
     }
 
     /// Takes back [`CpuClock::watch`].
-    pub(super) fn unwatch(&self, due: u64, timer: &Arc<PosixTimer>) {
+    pub(super) fn unwatch(&self, due: u64, waiter: &Waiter) {
         let Some((process, task)) = self.owner() else {
             return;
         };
-        let place = self.place(task, due, timer);
+        let place = self.place(task, due, waiter);
         process.change_watches(task, |state| state.watches.remove(&place));
     }
 }
@@ -684,8 +743,8 @@ impl Process {
         for signal in due.into_iter().flatten() {
             let _ = signal::send_process(self, signal::info(signal, SI_KERNEL));
         }
-        for (due, timer) in run_out {
-            timer.run_out(due);
+        for (due, waiter) in run_out {
+            waiter.run_out(due);
         }
     }
 }
