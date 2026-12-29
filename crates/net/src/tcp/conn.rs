@@ -1547,7 +1547,7 @@ impl Connection {
         if flags.has(Flags::RST) {
             if self.is_reset_at(segment.seq()) {
                 let error = match self.state {
-                    State::SynReceived | State::Closing | State::LastAck | State::TimeWait => None,
+                    State::SynReceived | State::TimeWait => None,
                     State::CloseWait => Some(Error::Broken),
                     _ => Some(Error::Reset),
                 };
@@ -3017,6 +3017,21 @@ mod tests {
         assert_eq!((rx.state, wire.len()), (State::CloseWait, 0));
         rx.input(Instant(0), &reset(&tx, tx.snd_max - 1), &mut wire);
         assert_eq!((rx.state, rx.error), (State::Closed, Some(Error::Broken)));
+    }
+
+    #[test]
+    fn a_reset_tells_that_the_last_data_did_not_arrive() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let mut wire = Vec::new();
+        tx.shutdown();
+        tx.output(Instant(0), &mut wire);
+        rx.input(Instant(0), &segment(wire.pop().unwrap()), &mut wire);
+        rx.write(b"last", false);
+        rx.shutdown();
+        rx.output(Instant(0), &mut Vec::new());
+        assert_eq!(rx.state, State::LastAck);
+        rx.input(Instant(0), &reset(&tx, tx.snd_max), &mut wire);
+        assert_eq!((rx.state, rx.error), (State::Closed, Some(Error::Reset)));
     }
 
     #[test]
