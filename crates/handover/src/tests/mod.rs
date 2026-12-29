@@ -1,6 +1,7 @@
 mod bitmap;
 mod checks;
 mod damage;
+mod disks;
 mod examples;
 mod filters;
 mod links;

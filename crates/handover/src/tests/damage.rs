@@ -11,7 +11,7 @@ use std::{
 
 use super::{parse, sample, with_runs, written};
 use crate::{
-    parts::{Payload, Runs, READS},
+    parts::{CryptKey, Payload, Runs, TargetKind, READS},
     section::Sink,
     Record, Why,
 };
@@ -136,6 +136,9 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
 
 fn cut_off_anywhere(mut record: Record) {
     record.disk_settings.clear();
+    record.mapped_disks.clear();
+    record.mapped_targets.clear();
+    record.loop_disks.clear();
     record.disk_filesystems.clear();
     record.memory_filesystems.clear();
     record.memory_inodes.clear();
@@ -284,8 +287,8 @@ impl Sink for Fixed<'_> {
     }
 }
 
-/// The payload of a key, or a key of WireGuard, is in no memory that anybody
-/// gets, wherever the record goes through.
+/// The payload of a key, a key of WireGuard or that of a disk is in no memory
+/// that anybody gets, wherever the record goes through.
 #[test]
 fn no_secret_stays_behind() {
     let mut bytes = Vec::with_capacity(1 << 20);
@@ -308,6 +311,17 @@ fn no_secret_stays_behind() {
             let bytes = key.unwrap().bytes_mut();
             *bytes = core::array::from_fn(|at| SECRET[at % SECRET.len()]);
         }
+        let crypts = record.mapped_targets.iter_mut();
+        let of_disks = crypts.filter_map(|target| match &mut target.kind {
+            TargetKind::Crypt(crypt) => match &mut crypt.key {
+                CryptKey::Bytes(key) => Some(key),
+                CryptKey::Ring(ring) => Some(&mut ring.key),
+                CryptKey::Wiped(_) => None,
+            },
+            _ => None,
+        });
+        let secrets = of_disks.map(|key| key.0.as_chunks_mut::<16>().0.fill(SECRET));
+        assert_eq!(secrets.count(), 2);
         let (_, sum) = record.write(Fixed(&mut bytes)).unwrap();
         // One piece ends within the payload, and more than one does.
         for piece in [bytes.len() / 2, 4096, PIECE] {

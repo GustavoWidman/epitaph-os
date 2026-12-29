@@ -30,6 +30,7 @@ pub mod page;
 pub mod parts;
 mod record;
 pub mod section;
+pub mod stack;
 #[cfg(test)]
 mod tests;
 pub mod waiting;

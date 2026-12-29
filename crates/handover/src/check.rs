@@ -24,6 +24,7 @@ mod autofs;
 mod bpf;
 mod consoles;
 mod datagrams;
+mod disks;
 mod files;
 mod filters;
 mod groups;
@@ -54,6 +55,8 @@ mod tmpfs;
 mod tun;
 mod udp;
 mod wireguard;
+
+pub(crate) use disks::filesystem_of_file;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many epolls may be around another.
@@ -125,6 +128,7 @@ impl Record {
             return Err(Why::Value("no first process").of("record"));
         }
         files::check(self)?;
+        disks::check(self)?;
         requests::check(self)?;
         log::check(self)?;
         autofs::check(self)?;
@@ -181,6 +185,9 @@ impl Record {
             && self.semaphore_waits.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
+            && self.loop_disks.is_empty()
+            && self.mapped_disks.is_empty()
+            && self.mapped_targets.is_empty()
             && self.locks.is_empty()
             && self.nfs_opens.is_empty()
             && self.nfs_locks.is_empty()
@@ -1027,7 +1034,7 @@ pub fn copied_frames(
 }
 
 /// An empty list with room for `count`.
-fn list_of<T>(count: usize) -> Result<Vec<T>, Why> {
+pub(crate) fn list_of<T>(count: usize) -> Result<Vec<T>, Why> {
     let mut list = Vec::new();
     list.try_reserve_exact(count).map_err(|_| Why::NoMemory)?;
     Ok(list)
@@ -1113,7 +1120,7 @@ fn rising<T: Section, N: Ord + Default>(
     }
 }
 
-fn find<T, N: Ord>(sections: &[T], number: impl Fn(&T) -> N, wanted: N) -> Option<&T> {
+pub(crate) fn find<T, N: Ord>(sections: &[T], number: impl Fn(&T) -> N, wanted: N) -> Option<&T> {
     let at = sections.binary_search_by_key(&wanted, number).ok()?;
     sections.get(at)
 }
