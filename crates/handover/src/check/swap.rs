@@ -13,6 +13,10 @@ pub fn check_areas(record: &Record) -> Result<(), Error> {
     if !areas.is_sorted_by(|one, next| one.priority >= next.priority) {
         return Err(Why::Value("areas out of order").of(SwapArea::NAME));
     }
+    // One that is given none later gets the next lower one.
+    if areas.last().is_some_and(|last| last.priority == i32::MIN) {
+        return Err(Why::Value("no such priority").of(SwapArea::NAME));
+    }
     // There are at most so many, as each has a number of its own.
     for (at, area) in areas.iter().enumerate() {
         let is_twice = areas[..at].iter().any(|one| one.number == area.number);

@@ -2855,7 +2855,7 @@ type Wrong = (&'static str, fn(&mut Record));
 
 #[test]
 fn swap_areas_are_told_apart() {
-    let cases: [Wrong; 9] = [
+    let cases: [Wrong; 10] = [
         ("swap area: areas out of order", |record| {
             record.swap_areas.swap(0, 1)
         }),
@@ -2864,6 +2864,9 @@ fn swap_areas_are_told_apart() {
         }),
         ("swap area: no such number", |record| {
             record.swap_areas[1].number = 30
+        }),
+        ("swap area: no such priority", |record| {
+            record.swap_areas[1].priority = i32::MIN
         }),
         ("swap area: no such file", |record| {
             record.swap_areas[0].place.file = 99
