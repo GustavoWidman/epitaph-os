@@ -176,8 +176,8 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             });
             return report;
         }
-        BootKind::Image(Image::Kexec) if boot.expected.iter().any(|it| has_own_machine(it)) => {
-            return run_kexec_apart(boot, work_dir, log);
+        BootKind::Image(Image::Kexec) if boot.variant.alone.is_some() => {
+            return run_kexec_alone(boot, work_dir, log);
         }
         BootKind::Image(_)
             if boot
@@ -224,25 +224,8 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     }
 }
 
-/// Whether the test `name` of the kexec boot is not of the machine that the
-/// others look at.
-pub(super) fn has_own_machine(name: &str) -> bool {
-    KEXEC_APART.contains(&name)
-}
-
-/// Runs the tests of the kexec boot that have a machine of their own after
-/// the others.
-fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
-    let mut ordinary = boot.clone();
-    ordinary.expected.retain(|name| !has_own_machine(name));
-    let mut report = match ordinary.expected.is_empty() {
-        true => Report {
-            results: Vec::new(),
-            tail: None,
-            interrupted: false,
-        },
-        false => run_once(&ordinary, work_dir, log),
-    };
+/// Runs the one test of the kexec boot that the machine is for.
+fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
     let runs: [(&str, Run); KEXEC_APART.len()] = [
         (DAMAGE_TEST, run_damaged),
@@ -272,28 +255,34 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (CONTAINER_TEST, run_container),
         (UNITS_TEST, run_units),
     ];
-    for (name, run) in runs {
-        if report.interrupted || !boot.expected.iter().any(|it| it == name) {
-            continue;
-        }
-        let start = Instant::now();
-        let short = name.trim_start_matches("kexec::");
-        let log = log.with_extension(format!("{short}.log"));
-        let name = name.to_string();
-        let result = run(&ordinary, &work_dir.join(short), &log);
-        let result = result.and_then(|()| {
-            let text =
-                fs::read(&log).map_err(|err| format!("failed to read {}: {err}", log.display()))?;
-            let text = String::from_utf8_lossy(&text);
-            starts_every_cpu(&text)?;
-            spares_leaving_stacks(&text)
-        });
-        report.results.push(match result {
+    let run = runs
+        .iter()
+        .find(|(test, _)| Some(*test) == boot.variant.alone);
+    let (test, run) = run.expect("a kexec boot is for a test that nobody knows");
+    // The first process of the machine is the test, and asks for no other.
+    let mut machine = boot.clone();
+    machine.expected.clear();
+    machine.only.clear();
+    let start = Instant::now();
+    let result = run(&machine, work_dir, log);
+    let text = fs::read(log).map(|text| String::from_utf8_lossy(&text).into_owned());
+    let result = result.and_then(|()| {
+        let text = text
+            .as_ref()
+            .map_err(|err| format!("failed to read {}: {err}", log.display()))?;
+        starts_every_cpu(text)?;
+        spares_leaving_stacks(text)
+    });
+    let failed = result.is_err();
+    let name = test.to_string();
+    Report {
+        results: vec![match result {
             Ok(()) => Raw::pass(name, start.elapsed()),
             Err(why) => Raw::fail(name, Some(start.elapsed()), why),
-        });
+        }],
+        tail: text.ok().filter(|_| failed).map(|text| tail(&text)),
+        interrupted: false,
     }
-    report
 }
 
 /// Has the first process go on under one kernel after another. It looks

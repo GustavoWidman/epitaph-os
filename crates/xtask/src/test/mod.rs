@@ -708,7 +708,13 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
         return unmatched;
     }
     boots.retain(|boot| {
-        let omit = matches_any(&boot.name(), skip);
+        // What a boot is for alone names it as well.
+        let script = boot.scripts.iter().find(|script| script.is_alone());
+        let alone = script
+            .map(|script| script.name.as_str())
+            .or(boot.variant.alone);
+        let omit =
+            matches_any(&boot.name(), skip) || alone.is_some_and(|name| matches_any(name, skip));
         if filters.is_empty() {
             return !omit;
         }
@@ -722,10 +728,6 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
         }
         !omit && keep
     });
-    for boot in boots {
-        let is_skipped = |name: &str| boot::has_own_machine(name) && matches_any(name, skip);
-        boot.expected.retain(|name| !is_skipped(name));
-    }
     unmatched
 }
 
@@ -967,14 +969,38 @@ mod tests {
     }
 
     #[test]
-    fn a_skipped_test_with_a_machine_of_its_own_does_not_run() {
-        let names = ["kexec::damage", "kexec::network", "kexec::fsck"];
-        let skip = ["kexec::network".into(), "kexec::fsck".into()];
-        for filters in [vec![], vec!["boot::kexec".into()]] {
-            let mut boots = vec![disk_boot(catalog::Image::Kexec, &names)];
+    fn a_skip_leaves_out_the_boot_that_is_for_the_test_alone() {
+        let scripts = catalog::scripts().unwrap();
+        let suites = catalog::Suites::load().unwrap();
+        let ids = |filters: &[&str], skip: &[&str]| -> Vec<String> {
+            let filters: Vec<_> = filters.iter().map(|it| it.to_string()).collect();
+            let skip: Vec<_> = skip.iter().map(|it| it.to_string()).collect();
+            let targets = [(Target::Aarch64, Accel::Tcg)];
+            let all = catalog::boots(&targets, &[Kernel::Epitaph], &scripts, &suites);
+            let mut boots = select(all, &filters);
             exclude(&mut boots, &filters, &skip);
-            assert_eq!(boots[0].expected, ["kexec::damage", "kexec::fsck"]);
+            boots.iter().map(Boot::id).collect()
+        };
+        for (filter, test, id) in [
+            ("default", "console::slow_disk", "smp4-console-slow_disk"),
+            ("kexec", "kexec::units", "smp4-kexec-units"),
+            ("user", "user::nfs_away", "smp4-boot-nfs_away"),
+        ] {
+            let id = format!("epitaph-aarch64-{id}");
+            assert!(ids(&[filter], &[]).contains(&id), "{id}");
+            let left = ids(&[filter], &[test]);
+            assert!(!left.contains(&id) && !left.is_empty(), "{id}");
+            assert!(!ids(&[], &[test]).contains(&id), "{id}");
         }
+        // One of them names the others by the boot, and one by its checks.
+        for filter in ["kexec", "boot::kexec"] {
+            let all = ids(&[filter], &[]);
+            assert_eq!(all.len(), catalog::KEXEC_APART.len() + 1);
+        }
+        assert_eq!(
+            ids(&["kexec::fsck"], &[]),
+            ["epitaph-aarch64-smp4-boot-kexec"]
+        );
     }
 
     #[test]
