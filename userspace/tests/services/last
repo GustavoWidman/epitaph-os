@@ -1,4 +1,8 @@
 #!/bin/sh
-# Runs once the filesystems are closed, and says on the console what for.
+# Runs once the filesystems are closed, and says on the console what for and
+# which services go on.
 exec > /dev/console
 echo "last: $1"
+for service in marked survivor; do
+    grep -q '^State:.[RS]' "/proc/$(cat /run/$service)/status" && echo "last: $service"
+done

@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use unit::config::EmergencyAction;
 use unit::generate;
-use unit::manager::SwapArea;
+use unit::manager::{Pid, SwapArea};
 use unit::mount_table;
 use unit::progress::{Progress, State};
 use unit::value::{SIGCONT, SIGHUP, SIGKILL, SIGTERM};
 
+use super::cgroups::path_of;
 use super::log::Log;
 use super::processes::{self, Stat};
 use super::setup::{generator_at, names_in};
@@ -56,26 +57,9 @@ pub fn end(action: EmergencyAction, reset: Option<Duration>, log: &mut Log, mana
     // Of the time until a reset, each step leaves some to those after it.
     let reset = reset.unwrap_or(Duration::MAX);
     let patience = Duration::from_micros(manager.stop_timeout()).min(reset / 2);
-    for (signal, patience) in [(SIGTERM, patience), (SIGKILL, SOON)] {
-        if sys::kill(-1, signal).is_err() {
-            break;
-        }
-        if signal == SIGTERM {
-            wake();
-        }
-        let begin = Instant::now();
-        let mut said = false;
-        while any_left() && begin.elapsed() < patience {
-            if !said && begin.elapsed() >= SOON {
-                // One of them may have the console still.
-                log.free_console();
-                let text = format!("waiting for {}", names_of_left());
-                log.say(manager, None, 4, text);
-                said = true;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
+    let groups = manager.surviving_groups();
+    end_processes(SIGTERM, patience, &groups, log, manager);
+    end_processes(SIGKILL, SOON, &groups, log, manager);
     log.free_console();
     let synced = sync(log, manager);
     // A forced shutdown may have skipped umount.target. Release any
@@ -148,28 +132,94 @@ pub fn end(action: EmergencyAction, reset: Option<Duration>, log: &mut Log, mana
     }
 }
 
-/// The processes that are left, for the log.
-fn names_of_left() -> String {
-    let left = processes::all().filter(|&pid| pid != 1);
-    let left =
-        left.filter(|&pid| Stat::of(pid).and_then(|stat| stat.is_kernel_thread()) == Some(false));
-    let names = left.map(|pid| match processes::program(pid) {
+/// Sends `signal` to the processes that are left but for those that are
+/// spared, of which some are in `groups`, and gives them `patience` to end.
+fn end_processes(
+    signal: i32,
+    patience: Duration,
+    groups: &[String],
+    log: &mut Log,
+    manager: &Units,
+) {
+    let groups = groups.to_vec();
+    // The arguments of a process that hangs on a disk may never come.
+    let told = patiently(move || others().partition(|&pid| is_spared(pid, &groups)));
+    let (spared, mut left): (Vec<_>, Vec<_>) = told.unwrap_or_else(|| (vec![], others().collect()));
+    if spared.is_empty() {
+        // No new process slips through when the kernel goes over them.
+        let _ = sys::kill(-1, signal);
+    } else {
+        send(&left, signal);
+    }
+    if signal == SIGTERM {
+        wake(&left);
+    }
+    let begin = Instant::now();
+    let mut said = false;
+    while any_left() && begin.elapsed() < patience {
+        if !spared.is_empty() {
+            left.retain(|&pid| runs(pid));
+            if left.is_empty() {
+                break;
+            }
+        }
+        if !said && begin.elapsed() >= SOON {
+            if spared.is_empty() {
+                left = others().collect();
+            }
+            // One of them may have the console still.
+            log.free_console();
+            log.say(manager, None, 4, format!("waiting for {}", names(&left)));
+            said = true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Every process but this one.
+fn others() -> impl Iterator<Item = Pid> {
+    processes::all().filter(|&pid| pid != 1 && runs(pid))
+}
+
+/// Whether a process has not ended, and is not the kernel's.
+fn runs(pid: Pid) -> bool {
+    let stat = Stat::of(pid);
+    stat.is_some_and(|stat| stat.is_kernel_thread() == Some(false) && !stat.is_zombie())
+}
+
+/// Whether a process goes on until the machine stops: `groups`, whose units
+/// say so, have its own, or its name begins with `@`, by which a daemon of
+/// root's says that the root filesystem needs it.
+fn is_spared(pid: Pid, groups: &[String]) -> bool {
+    path_of(pid).is_some_and(|group| groups.contains(&group))
+        || processes::is_marked(pid) && processes::real_user(pid).is_ok_and(|user| user == 0)
+}
+
+/// Names `processes` for the log.
+fn names(processes: &[Pid]) -> String {
+    let names = processes.iter().map(|&pid| match processes::program(pid) {
         Some(name) => format!("process {pid} ({name})"),
         None => format!("process {pid}"),
     });
     names.collect::<Vec<_>>().join(", ")
 }
 
-/// Has the processes hear of the `SIGTERM` that they got: one that somebody
+fn send(processes: &[Pid], signal: i32) {
+    for &pid in processes {
+        let _ = sys::kill(pid, signal);
+    }
+}
+
+/// Has `processes` hear of the `SIGTERM` that they got: one that somebody
 /// suspended goes on, and one on a terminal gets `SIGHUP` too, which a shell
 /// that waits for a command does not ignore.
-fn wake() {
-    for pid in processes::all().filter(|&pid| pid != 1) {
+fn wake(processes: &[Pid]) {
+    for &pid in processes {
         if Stat::of(pid).is_some_and(|stat| stat.has_terminal()) {
             let _ = sys::kill(pid, SIGHUP);
         }
     }
-    let _ = sys::kill(-1, SIGCONT);
+    send(processes, SIGCONT);
 }
 
 /// Reaps what has ended. Returns whether children are left.

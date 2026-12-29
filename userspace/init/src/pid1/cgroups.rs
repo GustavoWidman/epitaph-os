@@ -17,7 +17,7 @@ use unit::name::Name;
 use unit::systemctl::Usage;
 use unit::value::{self, SIGKILL};
 
-use super::processes::Stat;
+use super::processes::{self, Stat};
 use crate::sys;
 
 pub const ROOT: &str = "/sys/fs/cgroup";
@@ -75,15 +75,7 @@ pub(super) fn resolve(
 /// of a containing user namespace may move a process. The pidfd is
 /// checked again before writing cgroup.procs.
 pub(super) fn owned_by(pid: Pid, uid: u32) -> io::Result<bool> {
-    let status = fs::read(format!("/proc/{pid}/status"))?;
-    let real: u32 = status
-        .split(|&byte| byte == b'\n')
-        .find_map(|line| {
-            let ids = std::str::from_utf8(line.strip_prefix(b"Uid:")?).ok()?;
-            ids.split_whitespace().next()?.parse().ok()
-        })
-        .ok_or(ErrorKind::InvalidData)?;
-    if real == uid {
+    if processes::real_user(pid)? == uid {
         return Ok(true);
     }
 
