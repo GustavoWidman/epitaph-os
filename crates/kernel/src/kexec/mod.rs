@@ -233,9 +233,12 @@ pub fn start() -> Errno {
             return why;
         }
     };
+    let after = sched::current().stack_left();
+    // The record has keys, and was written and read again on this stack.
+    sched::wipe_stack();
     say_how_long(still.held_from);
     move_to_boot_cpu();
-    if let Some((left, before)) = sched::current().stack_left().zip(before) {
+    if let Some((left, before)) = after.zip(before) {
         log!(
             Info,
             "Epitaph leaving stack bytes left={left}, before={before}"

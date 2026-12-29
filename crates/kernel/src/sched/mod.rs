@@ -34,7 +34,7 @@ mod wait;
 
 use alloc::{boxed::Box, sync::Arc};
 use core::{
-    hint::spin_loop,
+    hint::{black_box, spin_loop},
     ptr,
     sync::atomic::{fence, AtomicU64, Ordering},
     time::Duration,
@@ -316,6 +316,24 @@ pub fn has_room(bytes: usize) -> bool {
     let here = 0u8;
     let here = core::ptr::from_ref(&here).addr();
     with_current(|task| task.stack_below(here)) >= bytes
+}
+
+/// Zeroes what the caller, which serves no interrupt, has free of its stack,
+/// for one whose calls had secrets: parts of them stay in the frames of those,
+/// and among the registers that an interrupt saved there. It leaves out the
+/// last 3 KiB of the stack, and may leave out a word in each KiB, where the
+/// compiler aligns the frame.
+#[inline(never)]
+pub fn wipe_stack() {
+    const STEP: usize = 1024;
+    let mut free = [0u8; STEP];
+    ::random::wipe(&mut free);
+    // It may look from above `free`, and an interrupt needs some too.
+    if has_room(3 * STEP) {
+        wipe_stack();
+    }
+    // A jump instead of the call would take the same bytes over and over.
+    black_box(&free);
 }
 
 /// Starts a kernel thread running `body`, then `exit`.
