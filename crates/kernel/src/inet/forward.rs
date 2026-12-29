@@ -412,7 +412,7 @@ fn redirect_v6(config: &Config, link: &Link, datagram: &Datagram, src: Ipv6Addr,
     let quote = datagram.packet.to_wire();
     let packet = ndp::redirect(local, src, target, dst, mac, &quote);
     count_output(net, &packet);
-    if let Some((mac, packet)) = neighbor::resolve(&link.interface, src.into(), packet) {
+    if let Some((mac, packet)) = neighbor::resolve(&link.interface, src.into(), packet, 0) {
         netdev::ethernet::send(&link.interface, mac, packet);
     }
 }

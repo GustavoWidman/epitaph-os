@@ -1794,7 +1794,7 @@ fn leave(
     if ip::packet_size(&packet) <= mtu {
         let mut packet = packet;
         packet.tx_queue = meta.queue;
-        netdev::ethernet::output(link, path, dst, packet);
+        netdev::ethernet::output(link, path, dst, packet, meta.mark);
         return None;
     }
     let stats = &out.net.inet.stats;
@@ -1818,7 +1818,7 @@ fn leave(
     stats.add(v6, Stat::FragmentsMade, fragments.len());
     for mut fragment in fragments {
         fragment.tx_queue = meta.queue;
-        netdev::ethernet::output(link, path, dst, fragment);
+        netdev::ethernet::output(link, path, dst, fragment, meta.mark);
     }
     None
 }

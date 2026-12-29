@@ -229,15 +229,16 @@ pub fn send_frame(config: &config::Config, link: &Link, frame: Frame, sender: &P
     }
 }
 
-/// Sends `packet` to `dst` over Ethernet `link`, as `path` says.
-pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet) {
+/// Sends `packet` to `dst` over Ethernet `link`, as `path` says. Whatever sees
+/// it from there on knows it by `mark`.
+pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet, mark: u32) {
     let interface = &link.interface;
     if packet.gso.is_none() && packet.len() > link.mtu {
         interface.count(Count::SendError);
         return;
     }
     if interface.kind == Kind::Bare {
-        return send(interface, Mac::ZERO, packet);
+        return send_marked(interface, Mac::ZERO, packet, mark);
     }
     let mac = match dst {
         _ if path.kind == RouteKind::Broadcast => Mac::BROADCAST,
@@ -249,15 +250,15 @@ pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet) {
                 // Nobody is asked. As with Linux's `NUD_NOARP`, a frame has
                 // the link's own MAC unless somebody set the neighbor's.
                 let set = neighbor::known(&interface.net, interface.index, next_hop);
-                return send(interface, set.unwrap_or(interface.mac), packet);
+                return send_marked(interface, set.unwrap_or(interface.mac), packet, mark);
             }
-            match neighbor::resolve(interface, next_hop, packet) {
-                Some((mac, packet)) => return send(interface, mac, packet),
+            match neighbor::resolve(interface, next_hop, packet, mark) {
+                Some((mac, packet)) => return send_marked(interface, mac, packet, mark),
                 None => return,
             }
         }
     };
-    send(interface, mac, packet);
+    send_marked(interface, mac, packet, mark);
 }
 
 /// The ethertype of an IP packet.
@@ -270,8 +271,18 @@ pub fn ethertype_of(packet: &Packet) -> u16 {
 
 /// Sends the IP packet `packet` to `dst` on `interface`.
 pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
+    send_marked(interface, dst, packet, 0);
+}
+
+/// [`send`] for a packet that is known by `mark` from there on. Only one with
+/// a mark needs memory for that: rules find its priority in the packet.
+pub fn send_marked(interface: &Interface, dst: Mac, packet: Packet, mark: u32) {
     let header = Header::new(dst, interface.mac, ethertype_of(&packet));
-    transmit(interface, Frame::new(header, packet), None);
+    let mut frame = Frame::new(header, packet);
+    if mark != 0 {
+        frame = frame.with_mark(mark, &interface.net);
+    }
+    transmit(interface, frame, None);
 }
 
 /// Hands `frame` to the device of `interface`, with what the device cannot
@@ -647,7 +658,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 Some(mac) => send(interface, mac, packet),
                 None => {
                     if let Some((mac, packet)) =
-                        neighbor::resolve(interface, IpAddr::V6(src), packet)
+                        neighbor::resolve(interface, IpAddr::V6(src), packet, 0)
                     {
                         send(interface, mac, packet);
                     }
