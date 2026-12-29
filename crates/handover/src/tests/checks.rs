@@ -2434,9 +2434,9 @@ fn requests_wait_for_what_is_there() {
         }),
         ("requests of io_setup: two at one address", |record| {
             let mut ring = record.objects[5].clone();
-            ring.number = 8;
+            ring.number = 9;
             record.objects.push(ring);
-            let owner = Owner::Object(8);
+            let owner = Owner::Object(9);
             let runs = record.runs[6].runs.iter().cloned();
             let runs = runs.map(|run| Run {
                 frame: run.frame + 1,
@@ -2445,7 +2445,7 @@ fn requests_wait_for_what_is_there() {
             let runs = runs.collect();
             record.runs.push(Runs { owner, runs });
             let mut other = own(record).clone();
-            other.ring = 8;
+            other.ring = 9;
             record.requests.push(other);
         }),
         ("object: a ring that is not whole", |record| {

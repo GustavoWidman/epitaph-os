@@ -482,7 +482,7 @@ fn memory(
     };
     let opened = |number| mapped.get(number).ok_or(Errno::ENOENT);
     let objects = arrive::objects(record, &opened, &mut find, own).map_err(why)?;
-    if !objects.vdsos().all(|pages| vdso::knows(pages)) {
+    if !objects.vdsos().all(|(pages, _)| vdso::knows(&pages)) {
         return Err(wrong("a vDSO that this kernel does not know"));
     }
     let mut groups = BTreeMap::new();

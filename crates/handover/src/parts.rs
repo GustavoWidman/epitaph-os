@@ -160,7 +160,7 @@ sections! {
     76 TimedRoute "timed route" version 3,
     68 RouteRule "rule for routes" version 2,
     69 Neighbor "neighbor" version 2,
-    3 Object "object" version 4,
+    3 Object "object" version 5 with the bytes of 4,
     4 Space "address space" version 6 with the bytes of 5,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
@@ -1359,6 +1359,10 @@ choices! {
         /// The ring of a context of `io_setup`, all of whose pages are there. A
         /// program may map it longer than the context lasts.
         4 => Ring,
+        /// The copy for time namespaces of the vDSO that is the object with this
+        /// number, which comes before it. It has no pages in the record, as the
+        /// next kernel makes it from those of the other one.
+        5 => VdsoInTime(u32),
     }
 
     /// What an open file leads to.

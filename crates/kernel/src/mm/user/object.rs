@@ -125,6 +125,11 @@ pub trait MemoryObject: Send + Sync {
         None
     }
 
+    /// The vDSO, if this is its copy for time namespaces.
+    fn copied_from(&self) -> Option<&Arc<dyn MemoryObject>> {
+        None
+    }
+
     /// The open file that was mapped, if these are the pages of one.
     fn open_file(&self) -> Option<&alloc::sync::Arc<vfs::OpenFile>> {
         None
@@ -338,6 +343,8 @@ pub struct KernelPages {
     /// as mapped, so that nobody seals a file that the kernel writes to.
     sources: Option<DropInTask<Vec<Arc<dyn MemoryObject>>>>,
     is_ring: bool,
+    /// The vDSO that they are a copy of, for time namespaces.
+    copied_from: Option<Arc<dyn MemoryObject>>,
     serial: Serial,
 }
 
@@ -370,6 +377,14 @@ impl KernelPages {
         pages.frames = frames;
         pages.is_ring = true;
         pages
+    }
+
+    /// These, as the copy of `vdso` for time namespaces.
+    pub fn as_copy_of(mut self, vdso: Arc<dyn MemoryObject>) -> KernelPages {
+        // That one has the lower number, by which a record has it first.
+        vdso.serial();
+        self.copied_from = Some(vdso);
+        self
     }
 
     /// None yet, for [`KernelPages::push`].
@@ -413,6 +428,10 @@ impl MemoryObject for KernelPages {
 
     fn ring(&self) -> Option<&KernelPages> {
         self.is_ring.then_some(self)
+    }
+
+    fn copied_from(&self) -> Option<&Arc<dyn MemoryObject>> {
+        self.copied_from.as_ref()
     }
 }
 

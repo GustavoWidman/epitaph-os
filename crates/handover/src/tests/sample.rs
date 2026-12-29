@@ -2765,6 +2765,11 @@ fn machine_and_program() -> Record {
                 contents: Contents::File(Place { mount: 0, file: 9 }),
                 len: 0,
             },
+            Object {
+                number: 8,
+                contents: Contents::VdsoInTime(2),
+                len: 0x2000,
+            },
         ],
         spaces: vec![space(), other_space()],
         runs: runs(),

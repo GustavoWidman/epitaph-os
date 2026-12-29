@@ -15,6 +15,7 @@ mod queues;
 mod raw;
 pub mod sample;
 mod tcp;
+mod time;
 mod tun;
 mod udp;
 mod waiting;

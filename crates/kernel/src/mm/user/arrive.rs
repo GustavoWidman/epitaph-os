@@ -37,6 +37,7 @@ use crate::{
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
     sched::reschedule_if_needed,
+    vdso,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -150,17 +151,27 @@ pub struct Objects(Vec<(u32, One)>);
 
 enum One {
     Vdso(Arc<KeptPages>),
+    /// Its copy for time namespaces, and its number.
+    VdsoInTime(u32, Arc<KernelPages>),
     Memory(Arc<SharedAnonymous>),
     Ring(Arc<KernelPages>),
     File(Arc<FileObject>),
 }
 
 impl Objects {
-    /// Those that are a vDSO.
-    pub fn vdsos(&self) -> impl Iterator<Item = &Arc<KeptPages>> {
-        self.0.iter().filter_map(|(_, object)| match object {
-            One::Vdso(pages) => Some(pages),
-            One::Memory(_) | One::Ring(_) | One::File(_) => None,
+    /// Those that are a vDSO, each with its copy for time namespaces if that is
+    /// there.
+    pub fn vdsos(&self) -> impl Iterator<Item = (Arc<KeptPages>, Option<Arc<KernelPages>>)> + '_ {
+        self.0.iter().filter_map(|(number, object)| match object {
+            One::Vdso(pages) => Some((pages.clone(), self.copy_of(*number))),
+            One::VdsoInTime(..) | One::Memory(_) | One::Ring(_) | One::File(_) => None,
+        })
+    }
+
+    fn copy_of(&self, vdso: u32) -> Option<Arc<KernelPages>> {
+        self.0.iter().find_map(|(_, object)| match object {
+            One::VdsoInTime(number, copy) if *number == vdso => Some(copy.clone()),
+            _ => None,
         })
     }
 
@@ -169,7 +180,7 @@ impl Objects {
         let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
         match &self.0[at.ok()?].1 {
             One::Ring(ring) => Some(ring.clone()),
-            One::Vdso(_) | One::Memory(_) | One::File(_) => None,
+            One::Vdso(_) | One::VdsoInTime(..) | One::Memory(_) | One::File(_) => None,
         }
     }
 
@@ -177,6 +188,7 @@ impl Objects {
         let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
         Ok(match &self.0[at.map_err(|_| Errno::EINVAL)?].1 {
             One::Vdso(pages) => pages.clone(),
+            One::VdsoInTime(_, copy) => copy.clone(),
             One::Memory(memory) => memory.clone(),
             One::Ring(ring) => ring.clone(),
             One::File(file) => file.clone(),
@@ -250,6 +262,14 @@ pub fn objects(
                 }
                 let pages = KeptPages::new(*version, object.len, all, own);
                 One::Vdso(Arc::new(pages))
+            }
+            Contents::VdsoInTime(vdso) => {
+                let before = objects.binary_search_by_key(vdso, |(number, _)| *number);
+                let Ok(Some((_, One::Vdso(pages)))) = before.map(|at| objects.get(at)) else {
+                    return Err(Errno::EINVAL);
+                };
+                let copy = vdso::copy_for_time(pages).ok_or(Errno::ENOMEM)?;
+                One::VdsoInTime(*vdso, Arc::new(copy))
             }
         };
         objects.push((object.number, made));

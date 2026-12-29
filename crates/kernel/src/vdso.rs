@@ -14,7 +14,8 @@
 //!
 //! A program that went on from an earlier kernel keeps the vDSO of that one, as
 //! it has looked up the functions in it, and in a time namespace it gets a copy
-//! of the same.
+//! of the same. The record names that copy by what it is of, and the next kernel
+//! makes it again.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
@@ -226,9 +227,10 @@ pub fn init() {
             ask(&asking, place),
             "the vDSO's clock_gettime starts at the end of a page"
         );
+        let pages = Arc::new(pages);
         Some(Vdso {
-            pages: Arc::new(pages),
-            asking: Arc::new(asking),
+            asking: Arc::new(asking.as_copy_of(pages.clone())),
+            pages,
             image_pages: image().len().div_ceil(PAGE_SIZE) as u64,
             sigreturn: sigreturn_offset(),
         })
@@ -255,10 +257,11 @@ pub fn knows(pages: &KeptPages) -> bool {
 }
 
 /// Goes on with those of earlier kernels, `all`, as their programs have looked
-/// up the functions in them. This kernel [knows](knows) them all. Runs once,
-/// before the programs do.
-pub fn keep<'a>(all: impl Iterator<Item = &'a Arc<KeptPages>>) {
-    let kept = all.filter_map(|pages| {
+/// up the functions in them, each with its [copy](copy_for_time) if a program
+/// has that. This kernel [knows](knows) them all. Runs once, before the programs
+/// do.
+pub fn keep(all: impl Iterator<Item = (Arc<KeptPages>, Option<Arc<KernelPages>>)>) {
+    let kept = all.filter_map(|(pages, asking)| {
         // SAFETY: the data page comes first, and stays with `pages`, which
         // stay with `KEPT`.
         let data = unsafe { Data::at(pages.first()?) };
@@ -266,12 +269,12 @@ pub fn keep<'a>(all: impl Iterator<Item = &'a Arc<KeptPages>>) {
         let seq = data.seq.load(Ordering::Relaxed);
         data.seq.store(seq.next_multiple_of(2), Ordering::Relaxed);
         data.write_raw();
-        let asking = asking_of(pages).map(|asking| {
-            Data::of(&asking).write_raw();
-            Arc::new(asking)
-        });
+        let asking = asking.or_else(|| copy_for_time(&pages).map(Arc::new));
+        if let Some(asking) = &asking {
+            Data::of(asking).write_raw();
+        }
         Some(Kept {
-            pages: pages.clone(),
+            pages,
             data,
             asking,
         })
@@ -284,8 +287,9 @@ pub fn keep<'a>(all: impl Iterator<Item = &'a Arc<KeptPages>>) {
     }
 }
 
-/// A copy of `pages`, the vDSO of an earlier kernel, for time namespaces.
-fn asking_of(pages: &KeptPages) -> Option<KernelPages> {
+/// A copy of `pages`, the vDSO of an earlier kernel, for time namespaces. Its
+/// data page is empty until this kernel [keeps](keep) it.
+pub fn copy_for_time(pages: &Arc<KeptPages>) -> Option<KernelPages> {
     let count = pages.bytes() as usize / PAGE_SIZE;
     let copy = KernelPages::new(count)?;
     let mut image = vec![0; count.checked_sub(1)? * PAGE_SIZE];
@@ -300,7 +304,7 @@ fn asking_of(pages: &KeptPages) -> Option<KernelPages> {
         }
     });
     let place = kexec::vdso::function(&image, CLOCK_GETTIME_NAME)?;
-    ask(&copy, place).then_some(copy)
+    ask(&copy, place).then(|| copy.as_copy_of(pages.clone()))
 }
 
 /// The data pages of the copies, once there are any.

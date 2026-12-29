@@ -461,6 +461,10 @@ impl Record {
             Kind::Numbers(numbers) => numbers.all.len(),
             Kind::Names(_) | Kind::Mounts | Kind::Groups(_) | Kind::Ipc | Kind::Net => 0,
         });
+        let copies = self.objects.iter().map(|object| match object.contents {
+            Contents::VdsoInTime(_) => object.len,
+            _ => 0,
+        });
         let nets = self.namespaces.iter().filter(|own| own.kind == Kind::Net);
         let of_nets = self.net_namespaces.iter().map(|own| {
             let bytes = own.settings.iter();
@@ -520,6 +524,7 @@ impl Record {
             + of_filters.sum::<u64>()
             + of_limits.sum::<u64>()
             + namespaces.sum::<u64>()
+            + copies.sum::<u64>() * costs.byte
             + nets.count() as u64 * costs.net
             + of_nets.sum::<u64>()
             + self.namespaces.len() as u64 * costs.namespace
@@ -933,8 +938,9 @@ mod tests {
         assert_eq!(
             count(|costs| costs.byte = 1),
             // The last are those of UDP, of a raw socket, of frames, of
-            // netlink, of a TUN device and of the settings of a namespace.
-            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14 + 8 + 33 + 48
+            // netlink, of a TUN device, of the settings of a namespace and of a
+            // copy of the vDSO.
+            waiting.sum::<u64>() + of_attribute as u64 + 16 + 3 + 14 + 8 + 33 + 48 + 0x2000
         );
         assert_eq!(count(|costs| costs.message_file = 1), 2);
         let groups = record.control_groups.len() as u64;

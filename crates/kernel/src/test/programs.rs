@@ -327,6 +327,16 @@ fn name_at(record: &Record, place: &Place) -> Vec<u8> {
     names.flat_map(|name| [b"/", &name[..]].concat()).collect()
 }
 
+/// Whether the object with this `number` is the copy of the vDSO, which the next
+/// kernel makes again.
+fn is_copy(record: &Record, number: u32) -> bool {
+    let mut objects = record.objects.iter();
+    let is_it = |object: &Object| {
+        object.number == number && matches!(object.contents, Contents::VdsoInTime(_))
+    };
+    objects.any(is_it)
+}
+
 /// The object with the pages that the one with `number` shows. Those of a file
 /// in memory are with its filesystem.
 fn with_pages(record: &Record, number: u32) -> Option<u32> {
@@ -417,8 +427,10 @@ impl Program {
         space.copy_from_user(file, &mut [0])?;
         space.copy_to_user(VirtAddr::new(file.as_u64() + PAGE), b"copy")?;
         space.copy_from_user(VirtAddr::new(file.as_u64() + 2 * PAGE), &mut [0])?;
-        let code = vdso::map(space, false, Placement::Anywhere)?;
-        space.copy_from_user(code, &mut [0])?;
+        for clocks_apart in [true, false] {
+            let code = vdso::map(space, clocks_apart, Placement::Anywhere)?;
+            space.copy_from_user(code, &mut [0])?;
+        }
         Ok(file)
     }
 
@@ -545,6 +557,9 @@ fn by_use(mut record: Box<Record>) -> Box<Record> {
     }
     for object in &mut record.objects {
         object.number = place_of(object.number);
+        if let Contents::VdsoInTime(vdso) = &mut object.contents {
+            *vdso = place_of(*vdso);
+        }
     }
     record.objects.sort_unstable_by_key(|object| object.number);
     for runs in &mut record.runs {
@@ -833,6 +848,7 @@ fn names_every_page_once() -> TestResult {
         own_pages += u64::from(of_program.is_some());
         let of_object = match mapping.object {
             0 => None,
+            object if is_copy(record, object) => continue,
             object => {
                 let object = with_pages(record, object).ok_or("a file without its pages")?;
                 named(record, &Owner::Object(object), index)?
@@ -862,6 +878,8 @@ fn names_every_page_once() -> TestResult {
                 0
             }
             Contents::Vdso(_) | Contents::Ring => object.len / PAGE,
+            // The next kernel makes the copy for time namespaces again.
+            Contents::VdsoInTime(_) => 0,
             // The file has all but its hole.
             Contents::Memory(_) => FILE_PAGES - 1,
         };
@@ -869,7 +887,7 @@ fn names_every_page_once() -> TestResult {
         check(has == pages, "not all pages of an object")?;
     }
     let count = record.objects.len();
-    check(count == 3, "not the file, its pages and the vDSO")
+    check(count == 4, "not the file, its pages and both vDSOs")
 }
 
 /// A page that came after the others were kept stands for one of a kind that
