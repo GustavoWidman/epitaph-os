@@ -269,7 +269,7 @@ fn write_sparse<'a>(file: &TempFile, pages: impl Iterator<Item = &'a [u8]>) -> s
     let mut file = File::create(&file.0)?;
     let mut len = 0;
     for page in pages {
-        if page.iter().any(|&byte| byte != 0) {
+        if page.iter().fold(0, |bits, byte| bits | byte) != 0 {
             file.seek(SeekFrom::Start(len))?;
             file.write_all(page)?;
         }
