@@ -423,6 +423,11 @@ pub fn marked(mark: u32) -> Vec<Vec<u8>> {
     is_meta(3, &mark.to_ne_bytes())
 }
 
+/// Goes on for packets of the priority `priority`.
+pub fn prior(priority: u32) -> Vec<Vec<u8>> {
+    is_meta(2, &priority.to_ne_bytes())
+}
+
 /// Marks a packet.
 pub fn mark(mark: u32) -> Vec<Vec<u8>> {
     let set = expression("meta", &[(2, &be(3)), (3, &REGISTER)]);

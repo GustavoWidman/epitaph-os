@@ -9,7 +9,7 @@ use crate::netdev::{
 use alloc::boxed::Box;
 use core::{net::IpAddr, sync::atomic::Ordering};
 use filter::{
-    context::{family, Bridge, Context, Device, Hook, Origin},
+    context::{family, Bridge, Context, Device, Hook, Meta, Origin},
     hooks::{self, Outcome},
 };
 use net::{
@@ -325,7 +325,13 @@ impl Path<'_> {
         frame.header.emit(&mut bytes);
         let bytes = &mut bytes[..frame.header.len()];
         let mut datagram = datagram(frame);
-        let meta = frame.filter.get_or_insert_default();
+        let priority = frame.packet.transmit.priority;
+        let meta = frame.filter.get_or_insert_with(|| {
+            Box::new(Meta {
+                priority,
+                ..Default::default()
+            })
+        });
         meta.namespace = net.origin.inode;
         let mut context = Context {
             hook,
