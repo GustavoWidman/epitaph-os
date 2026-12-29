@@ -25,7 +25,7 @@ Epitaph runs the binaries that nixpkgs builds for Linux, for `x86_64` and `aarch
 ## Network
 
 - **TCP/IP** runs over loopback, virtio-net, Intel Ethernet and USB Ethernet. There are TCP, UDP, ICMP and raw sockets for IPv4 and IPv6, with ARP, neighbor discovery, SLAAC and duplicate address detection, and no lock that every packet shares. The kernel routes between interfaces by tables and rules, bridges them, and gives programs TUN and TAP devices. `ip`, `bridge`, `ss`, `curl` and busybox `udhcpc` work with it.
-- **A firewall**: nftables with sets, maps, connection tracking and NAT, for each network namespace. `nft`, `iptables`, `ipset` and `conntrack` from nixpkgs list their rules as on Linux, and the NixOS firewall runs on either backend.
+- **A firewall**: nftables with sets, maps, connection tracking and NAT, for each network namespace. `nft`, `iptables`, `ipset` and `conntrack` from nixpkgs list their rules as on Linux, and the NixOS firewall runs on either backend. Programs decide about packets through `nfnetlink_queue`.
 - **Tunnels** are IPIP, SIT, GRE and their kin over IPv6, also inside UDP, and WireGuard in the kernel. `wg` and `wg-quick` set up a WireGuard interface, and every CPU seals and opens its packets. Its sockets stay in the network namespace it was made in, so a container can have the tunnel and no other way out.
 
 ## Systems
