@@ -20,6 +20,7 @@ mod host_console;
 mod installed;
 mod journal;
 mod layouts;
+mod memory;
 mod net;
 #[cfg(test)]
 mod plan;

@@ -5,18 +5,15 @@
 //! The guest asks with a line of its own on the console, [`PREFIX`] and a
 //! name, at a time of its choosing.
 
-use std::fs;
 use std::path::Path;
 
-use crate::monitor::{Commands, Monitor};
+use super::memory;
+use crate::monitor::Monitor;
 use crate::platform::Target;
 use crate::utils::cli::bytes_of;
-use crate::utils::path_as_str;
 
 const PREFIX: &str = "\x1eEPM ";
 const PAGE: usize = 4096;
-/// The memory QEMU copies at once.
-const PIECE: u64 = 128 << 20;
 
 /// The name in `line`, if it asks for a look at the machine's memory.
 pub(super) fn asked(line: &str) -> Option<&str> {
@@ -26,8 +23,7 @@ pub(super) fn asked(line: &str) -> Option<&str> {
 
 /// Counts the pages of a machine that hold anything but zeros, and says so as
 /// the result `<name>_touched`, beside the `memory` it has, `<name>_memory`. A
-/// page that was written with zeros alone, or cleared, does not count. The
-/// machine stands still meanwhile.
+/// page that was written with zeros alone, or cleared, does not count.
 pub(super) fn report(
     monitor: &Monitor,
     target: Target,
@@ -36,49 +32,16 @@ pub(super) fn report(
     work_dir: &Path,
 ) -> Result<String, String> {
     let bytes = bytes_of(memory)?;
-    let mut commands = monitor.connect()?;
-    commands.run(r#"{"execute":"stop"}"#)?;
-    let touched = touched_pages(&mut commands, memory_base(target), bytes, work_dir);
-    commands.run(r#"{"execute":"cont"}"#)?;
+    let mut touched = 0;
+    memory::look(monitor, target, memory, work_dir, |_, piece| {
+        let pages = piece.chunks(PAGE);
+        touched += pages.filter(|page| page.iter().any(|&b| b != 0)).count();
+    })?;
     Ok(format!(
         "bench {name}_memory {} KiB\nbench {name}_touched {} KiB\n",
         bytes >> 10,
-        touched? * PAGE / 1024
+        touched * PAGE / 1024
     ))
-}
-
-/// How many of the pages in the `bytes` from the physical address `base` on
-/// hold anything but zeros. `work_dir` takes a copy of a piece at a time.
-fn touched_pages(
-    commands: &mut Commands,
-    base: u64,
-    bytes: u64,
-    work_dir: &Path,
-) -> Result<usize, String> {
-    let piece = work_dir.join("memory");
-    let mut touched = 0;
-    for at in (0..bytes).step_by(PIECE as usize) {
-        commands.run(&format!(
-            r#"{{"execute":"pmemsave","arguments":{{"val":{},"size":{},"filename":"{}"}}}}"#,
-            base + at,
-            PIECE.min(bytes - at),
-            path_as_str(&piece)?
-        ))?;
-        let contents =
-            fs::read(&piece).map_err(|err| format!("no copy of the machine's memory: {err}"))?;
-        let pages = contents.chunks(PAGE);
-        touched += pages.filter(|page| page.iter().any(|&b| b != 0)).count();
-    }
-    let _ = fs::remove_file(&piece);
-    Ok(touched)
-}
-
-/// Where the memory of a machine starts. Less than 2 GiB lie in one piece.
-fn memory_base(target: Target) -> u64 {
-    match target {
-        Target::X86_64 => 0,
-        Target::Aarch64 => 1 << 30,
-    }
 }
 
 #[cfg(test)]
