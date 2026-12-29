@@ -61,14 +61,17 @@ fn go_on() {
 
 /// Nothing comes back, not even from its TCP.
 fn silent(beside: &mut Beside) {
-    // 24 seconds.
-    mount("/", "vers=4.2,soft,timeo=60,retrans=3");
+    // Two seconds, and as many again as nobody says that the server is away.
+    mount("/", "vers=4.2,soft,timeo=10,retrans=1");
     assert_eq!(look("none"), ENOENT);
-    beside.order("silent 40");
-    thread::sleep(Duration::from_secs(1));
+    // Linux waits for the end of the connection too, which it gives as long as
+    // the server gives a client: `nfsd::LEASE`, 10 seconds.
+    let (away, most) = if is_epitaph() { (9, 8) } else { (20, 19) };
+    beside.order(&format!("silent {away}"));
+    thread::sleep(Duration::from_millis(600));
     let took = wait();
     println!("no word from the server: failed after {took:?}");
-    let (least, most) = (Duration::from_secs(20), Duration::from_secs(32));
+    let (least, most) = (Duration::from_millis(1500), Duration::from_secs(most));
     assert!(took > least && took < most, "failed after {took:?}");
     go_on();
     must(umount(AT, 0), "umount");
