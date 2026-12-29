@@ -41,6 +41,8 @@ pub fn leave_all(
 ) -> Result<HeldFiles, Errno> {
     let Held {
         mut nameless,
+        // No filesystem is there that has some.
+        elsewhere: _,
         mut layered,
         in_layers,
     } = held;

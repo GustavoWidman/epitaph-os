@@ -31,8 +31,13 @@ pub trait Files {
     /// every tree.
     fn internal(&self, filesystem: u32) -> Option<Path>;
 
-    /// A file of the filesystem that no name leads to.
+    /// A file of the filesystem that no name leads to, or any of one whose
+    /// files are [elsewhere](Files::are_elsewhere).
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>>;
+
+    /// Whether another machine has the files of the filesystem, and is not to
+    /// be asked for their names.
+    fn are_elsewhere(&self, filesystem: u32) -> bool;
 
     /// The file of the namespace whose number is `inode`. Those of mounts are
     /// among `trees`, by their numbers in the record.
@@ -327,15 +332,20 @@ impl Names {
                     .and_then(|inode| files.namespace(inode, &self.trees));
                 Dentry::alone(name, inode.ok_or(Why::Value("no such namespace"))?)
             }
-            Some(directory) => match (&part.made, part.is_gone) {
-                (Some(made), is_gone) => made_again(&directory, name, made, is_gone)?,
-                (None, true) => {
+            Some(directory) => {
+                let own = || {
                     let inode = part.inode.and_then(|inode| files.inode(filesystem, inode));
-                    let inode = inode.ok_or(Why::Value("a file without a name that is not there"));
-                    Dentry::unnamed(&directory, name, inode?)
+                    inode.ok_or(Why::Value("a file without a name that is not there"))
+                };
+                match (&part.made, part.is_gone) {
+                    (Some(made), is_gone) => made_again(&directory, name, made, is_gone)?,
+                    (None, true) => Dentry::unnamed(&directory, name, own()?),
+                    (None, false) if files.are_elsewhere(filesystem) => {
+                        directory.instantiate(name, own()?)
+                    }
+                    (None, false) => named(&directory, name)?.ok_or(NO_NAME)?,
                 }
-                (None, false) => named(&directory, name)?.ok_or(NO_NAME)?,
-            },
+            }
         };
         let is_it = |inode| dentry.inode().kept_number() == inode;
         match part.inode.is_none_or(is_it) {

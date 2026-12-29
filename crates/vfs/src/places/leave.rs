@@ -31,6 +31,9 @@ pub struct Known {
     pub is_made: bool,
     /// Its files have the same numbers under the next kernel.
     pub keeps_numbers: bool,
+    /// Another machine has its files, and a look at a name would wait for that.
+    /// The next kernel finds every one by a number that the record has.
+    pub is_elsewhere: bool,
 }
 
 /// Says how the record has a filesystem, or why it cannot. The second argument
@@ -39,6 +42,8 @@ pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> 
 
 /// Why the next kernel does not find a file by its number.
 pub const MADE: &str = "a filesystem whose files the kernel makes itself";
+/// The same where only the places in a record are found so.
+pub const ELSEWHERE: &str = "a filesystem whose files another machine has";
 
 /// Files, each with the number of its filesystem.
 pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
@@ -48,6 +53,9 @@ pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
 pub struct Held {
     /// Files that no name leads to, in filesystems of their own.
     pub nameless: HeldFiles,
+    /// All that have a place in filesystems of [other machines]
+    /// (Known::is_elsewhere).
+    pub elsewhere: HeldFiles,
     /// The filesystems with [layers](FileSystem::layer), and the number of the
     /// mount that each of these is in.
     pub layered: Vec<(u32, Vec<u32>)>,
@@ -243,7 +251,11 @@ impl<'a> Leaving<'a> {
     ) -> Result<u32, Why> {
         let known = self.known(filesystem)?;
         if !known.keeps_numbers {
-            return Err(Why::Value(MADE));
+            return Err(Why::Value(if known.is_elsewhere {
+                ELSEWHERE
+            } else {
+                MADE
+            }));
         }
         if filesystem.layer(0).is_some() {
             push(&mut self.in_layers, (known.number, inode.clone()))?;
@@ -274,6 +286,7 @@ impl<'a> Leaving<'a> {
             let (mounted, known, _) = &self.mounted[part.mounted as usize - 1];
             let list = match mounted.fs.layer(0) {
                 Some(_) => &mut held.in_layers,
+                None if known.is_elsewhere => &mut held.elsewhere,
                 None if part.is_gone && !known.is_made => &mut held.nameless,
                 None => continue,
             };
@@ -444,7 +457,8 @@ impl<'a> Leaving<'a> {
         let is_gone = match directory.checked_sub(1) {
             Some(directory) => {
                 let (directory, part) = &self.files[directory as usize];
-                part.is_gone || dentry.is_unlinked() || !leads(directory, &name, &dentry)?
+                let is_known = part.is_gone || dentry.is_unlinked();
+                is_known || !known.is_elsewhere && !leads(directory, &name, &dentry)?
             }
             None if Arc::ptr_eq(&dentry, &mounted.root) => false,
             None if is_alone && known.is_made => false,
