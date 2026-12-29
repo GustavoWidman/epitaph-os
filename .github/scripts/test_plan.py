@@ -281,12 +281,22 @@ class Caches(unittest.TestCase):
         found, _ = caches.builds(TREE, keys, event, lambda commit: (list(changed), text))
         return {it["cache"] for it in found}
 
+    def kernels(self, event, changed, keys=None, was=None):
+        """The kernels of which a run keeps anew what the compiler knows, if as
+        many lines of these files changed since the last."""
+        if keys is None:
+            keys = [f"kernel-{name}-ARM64.flake-commit" for name in KEPT["kernels"]]
+        text = lambda path: (was or {}).get(path) or TREE.read(path)
+        found, _ = caches.kernels(TREE, keys, event, lambda commit: (changed, text))
+        return {it["kernel"] for it in found}
+
     def test_the_list_has_what_the_jobs_of_a_pull_request_take(self):
         texts = [TREE.read(f".github/workflows/{name}.yml") for name in ("boots", "check")]
         find = lambda key: set(re.findall(rf"^ +{key}: (.*)$", "".join(texts), re.M))
         parts = {"unit-crates", "unit-services"}
         taken = find("cache") - {"${{ inputs.arch }}", "unit-${{ matrix.part }}"}
         self.assertEqual(set(KEPT["builds"]), taken | set(plan.SCALES) | parts)
+        self.assertEqual(set(KEPT["kernels"]), set(plan.SCALES))
         others = {it for it in find("shell") if it.startswith("ci-")}
         self.assertEqual(set(KEPT["shells"]), others | {"ci"})
 
@@ -314,6 +324,29 @@ class Caches(unittest.TestCase):
         self.assertEqual(self.made("push", "Cargo.toml", was=options), every)
         command = {caches.CACHES: TREE.read(caches.CACHES).replace("--part crates", "--part all")}
         self.assertEqual(self.made("push", caches.CACHES, was=command), {"unit-crates"})
+
+    def test_a_merge_replaces_what_is_known_of_the_kernels_once_many_lines_changed(self):
+        both, few = set(plan.SCALES), KEPT["kernels"]["x86_64"]["lines"] - 1
+        kernel, vfs = "crates/kernel/src/trap.rs", "crates/vfs/src/lib.rs"
+        for changed, made in [
+            ({kernel: few}, set()),
+            ({kernel: few + 1}, both),
+            ({kernel: few, vfs: 1}, both),
+            ({"crates/unit/src/lib.rs": 9999}, set()),
+            ({"crates/vfs/tests/all/main.rs": 9999, "docs/boot.md": 9999}, set()),
+        ]:
+            with self.subTest(changed):
+                self.assertEqual(self.kernels("push", changed), made)
+        self.assertEqual(self.kernels("schedule", {kernel: 1}), both)
+        self.assertEqual(self.kernels("schedule", {"docs/boot.md": 1}), set())
+        self.assertEqual(self.kernels("workflow_dispatch", {}), both)
+
+    def test_what_another_compiler_knew_is_always_replaced(self):
+        both = set(plan.SCALES)
+        self.assertEqual(self.kernels("push", {}, ["kernel-x86_64-ARM64.flake-commit"]), {"aarch64"})
+        self.assertEqual(self.kernels("push", {"flake.lock": 1}), both)
+        options = {"Cargo.toml": TREE.read("Cargo.toml").replace("opt-level = 2", "opt-level = 1")}
+        self.assertEqual(self.kernels("push", {"Cargo.toml": 1}, was=options), both)
 
     def test_a_crate_is_stale_with_all_that_is_built_from_it(self):
         self.assertIsNone(self.share("crates/kernel/src/main.rs"))
