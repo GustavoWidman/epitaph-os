@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cases::fail;
 use cases::identity::{expect, must};
@@ -42,6 +43,8 @@ const BURST: usize = 32;
 const MESSAGE: usize = 1000;
 /// Nobody answers there.
 const SILENT: u16 = 9;
+/// Nor there, where the marks go that say how far the reader of `lo` is.
+const MARKS: u16 = 10;
 /// How many packets wait for that one as a kernel starts.
 const WAITING: u64 = 3;
 
@@ -92,8 +95,12 @@ fn main() -> ! {
         for _ in 0..WAITING {
             must(waits.send_to(b"it waits", ("10.10.0.2", 1)), "send");
         }
-        let old = must(seen.lock(), "what was seen").clone_short();
+        eventually("a handshake that nobody answers", || {
+            must(seen.lock(), "what was seen").starts(SILENT) != 0
+        });
+        let old = Seen::up_to_now(&seen, &replayer);
         let before = shown();
+        let left = wall();
         start(Ok(0));
         next::look_at_count(number);
         let is_young = begun.elapsed() < YOUNG;
@@ -111,12 +118,17 @@ fn main() -> ! {
         let answer = replayer.recv(&mut [0; 200]);
         expect(answer.is_err(), true, "whether what is old has no answer");
         children.iter().for_each(Child::look);
-        let now = must(seen.lock(), "what was seen").clone_short();
-        if is_young {
-            for port in [PORT, PORT + 1] {
-                let handshakes = |seen: &Seen| (seen.starts(port), seen.answers(port));
-                expect(handshakes(&now), handshakes(&old), "handshakes");
+        let now = Seen::up_to_now(&seen, &replayer);
+        let handshakes =
+            |seen: &Seen| [PORT, PORT + 1].map(|port| (seen.starts(port), seen.answers(port)));
+        if is_young && handshakes(&now) != handshakes(&old) {
+            for (at, to, kind) in &now.shaken[old.shaken.len()..] {
+                let after = at.as_secs_f64() - left.as_secs_f64();
+                say(&format!(
+                    "kind {kind} went to {to} {after:.6} s after the start"
+                ));
             }
+            fail("handshakes though the keys are young");
         }
         let (kernel, all) = (now.messages - old.messages, now.messages);
         say(&format!(
@@ -317,6 +329,10 @@ struct Seen {
     /// The last message with data to each port, and the last initiations.
     last: BTreeMap<u16, Vec<u8>>,
     last_start: BTreeMap<u16, Vec<u8>>,
+    /// When each message of a handshake came, its port and its kind.
+    shaken: Vec<(Duration, u16, u8)>,
+    /// The number of the last mark.
+    mark: u64,
 }
 
 const INITIATION: u8 = 1;
@@ -341,18 +357,34 @@ impl Seen {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let all = seen.clone();
         let mut socket = File::from(socket);
+        // From the first time that somebody asks, each packet has its time.
+        let _ = came_at(&socket);
         thread::spawn(move || {
             let mut packet = vec![0; 70_000];
             loop {
                 let length = must(socket.read(&mut packet), "a packet on lo");
-                must(all.lock(), "what was seen").add(&packet[..length]);
+                let at = must(came_at(&socket), "the time of a packet");
+                must(all.lock(), "what was seen").add(&packet[..length], at);
             }
         });
         seen
     }
 
-    /// Adds an IPv4 packet, which is one message of WireGuard at most.
-    fn add(&mut self, packet: &[u8]) {
+    /// What was seen, with all that went through `lo` before the call. The
+    /// reader may be thousands of messages behind, so `marker` sends it a mark
+    /// to wait for.
+    fn up_to_now(seen: &Mutex<Seen>, marker: &UdpSocket) -> Seen {
+        let look = || must(seen.lock(), "what was seen");
+        let mark = look().mark + 1;
+        let sent = marker.send_to(&mark.to_ne_bytes(), ("127.0.0.1", MARKS));
+        must(sent, "sending a mark");
+        eventually("the mark", || look().mark == mark);
+        look().clone_short()
+    }
+
+    /// Adds an IPv4 packet, which is one message of WireGuard at most and came
+    /// `at` that time.
+    fn add(&mut self, packet: &[u8], at: Duration) {
         const UDP: u8 = 17;
         let header = usize::from(packet[0] & 15) * 4;
         if packet[9] != UDP {
@@ -360,6 +392,10 @@ impl Seen {
         }
         let port = |at: usize| u16::from_be_bytes([packet[header + at], packet[header + at + 1]]);
         let (from, to, message) = (port(0), port(2), &packet[header + 8..]);
+        if to == MARKS {
+            self.mark = u64::from_ne_bytes(message.try_into().expect("a mark"));
+            return;
+        }
         // The others were seen before.
         if ![PORT, PORT + 1].contains(&from) && to != SILENT {
             return;
@@ -367,6 +403,9 @@ impl Seen {
         expect(packet.len() <= 1500, true, "one message in a packet");
         let kind = message[0];
         *self.kinds.entry((to, kind)).or_default() += 1;
+        if kind != DATA {
+            self.shaken.push((at, to, kind));
+        }
         match kind {
             DATA => {
                 let index = u32::from_le_bytes(message[4..8].try_into().unwrap());
@@ -406,8 +445,23 @@ impl Seen {
             kinds: self.kinds.clone(),
             last: self.last.clone(),
             last_start: self.last_start.clone(),
+            shaken: self.shaken.clone(),
+            mark: self.mark,
         }
     }
+}
+
+fn wall() -> Duration {
+    must(SystemTime::now().duration_since(UNIX_EPOCH), "the time")
+}
+
+/// When the packet that was read last came.
+fn came_at(socket: &File) -> Result<Duration, i32> {
+    const SIOCGSTAMPNS: u64 = 0x8907;
+    let mut at = [0u64; 2];
+    let descriptor = socket.as_raw_fd() as u64;
+    call(Sys::ioctl, [descriptor, SIOCGSTAMPNS, &raw mut at as u64])?;
+    Ok(Duration::new(at[0], at[1] as u32))
 }
 
 /// One of the two in the tunnel, the `number`th, which sends datagrams without
