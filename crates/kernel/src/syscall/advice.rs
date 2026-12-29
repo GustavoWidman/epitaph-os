@@ -349,7 +349,7 @@ fn may_see_cached(vma: &Vma) -> bool {
 const LOOK: u64 = 4096;
 
 /// `mincore`: a byte for each page, whose lowest bit says whether the page
-/// is in memory.
+/// is in memory. `ENOMEM` at a hole, with the bytes of the pages before it.
 pub fn mincore(address: u64, len: u64, vector: u64) -> Result {
     if !address.is_multiple_of(PAGE) {
         return Err(Errno::EINVAL);
@@ -366,8 +366,9 @@ pub fn mincore(address: u64, len: u64, vector: u64) -> Result {
         between_steps()?;
         let part = at..end.min(at + LOOK * PAGE);
         pages.clear();
-        mm.with(|space| {
-            space.for_mappings(part.clone(), |space, piece| {
+        let outcome = mm.with(|space| {
+            let (end, outcome) = space.reach(part.clone(), |_| Ok(()));
+            space.for_mappings(part.start..end, |space, piece| {
                 let vma = space.vma_at(VirtAddr::new(piece.start)).expect("a mapping");
                 match may_see_cached(vma) {
                     true => space.in_memory(piece, &mut pages),
@@ -377,9 +378,11 @@ pub fn mincore(address: u64, len: u64, vector: u64) -> Result {
                     }
                 }
                 Ok(())
-            })
-        })?;
+            })?;
+            outcome
+        });
         uaccess::copy_to_user(vector + (at - address) / PAGE, &pages)?;
+        outcome?;
         at = part.end;
     }
     Ok(0)
