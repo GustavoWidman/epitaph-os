@@ -990,6 +990,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.wireguard_devices.clear();
             record.wireguard_peers.clear();
             record.wireguard_prefixes.clear();
+            record.transmit_queues.clear();
             (record.interfaces).retain(|at| at.number == 1 || at.card.is_some());
             record.frames.clear();
             record.netlink_sockets.clear();
@@ -3050,7 +3051,10 @@ fn each_interface_is_another_one() {
     let both = |card: &mut Interface| {
         card.marks = InterfaceMarks::UP.with(InterfaceMarks::AWAITS_QUEUES);
     };
-    let is_down = with(|card| card.marks = InterfaceMarks::AWAITS_QUEUES);
+    let is_down = after(|record| {
+        record.transmit_queues.clear();
+        record.interfaces[1].marks = InterfaceMarks::AWAITS_QUEUES
+    });
     assert_eq!(is_down, "fits");
     let is_odd = "interface: no queues, though it is up or no card";
     assert_eq!(with(both), is_odd);

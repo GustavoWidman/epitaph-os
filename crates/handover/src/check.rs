@@ -40,6 +40,7 @@ mod netfilter;
 mod nets;
 mod once;
 mod overlay;
+mod queues;
 mod raw;
 mod requests;
 mod routes;
@@ -86,6 +87,7 @@ impl Record {
         namespaces::check(self)?;
         nets::check(self)?;
         wireguard::check(self)?;
+        queues::check(self)?;
         self.check_filesystems()?;
         landlock::check(self)?;
         each(&self.credentials, |own| {

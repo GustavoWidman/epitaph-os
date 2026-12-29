@@ -17,6 +17,7 @@ mod links;
 mod made;
 mod net;
 mod netfilter;
+mod queues;
 mod raw;
 mod routes;
 mod tcp;
@@ -34,6 +35,7 @@ pub use links::*;
 pub use made::*;
 pub use net::*;
 pub use netfilter::*;
+pub use queues::*;
 pub use raw::*;
 pub use routes::*;
 pub use tcp::*;
@@ -146,6 +148,7 @@ sections! {
     128 WireguardDevice "WireGuard device" version 1,
     130 WireguardPeer "WireGuard peer" version 1,
     131 WireguardPrefixes "WireGuard prefixes" version 1,
+    95 TransmitQueue "transmit queue" version 1,
     66 InterfaceAddress "interface address" version 2,
     75 Routing "routing" version 2,
     70 Nexthop "nexthop" version 2,

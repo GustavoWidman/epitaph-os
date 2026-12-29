@@ -2713,6 +2713,7 @@ fn machine_and_program() -> Record {
         wireguard_devices: Vec::new(),
         wireguard_peers: Vec::new(),
         wireguard_prefixes: Vec::new(),
+        transmit_queues: Vec::new(),
         addresses: addresses(),
         routing: vec![Routing {
             net: INITIAL,
@@ -3036,6 +3037,7 @@ fn with_sockets() -> Record {
     super::netfilter::add(&mut record);
     super::nets::add(&mut record);
     super::wireguard::add(&mut record);
+    super::queues::add(&mut record);
     record
 }
 

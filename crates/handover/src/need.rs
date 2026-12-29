@@ -164,6 +164,8 @@ pub struct Costs {
     pub wireguard_peer: u64,
     pub wireguard_session: u64,
     pub wireguard_prefix: u64,
+    /// What an interface sends by, or a class of that.
+    pub discipline: u64,
     /// An address of an interface.
     pub address: u64,
     /// A route, and each way that it has.
@@ -282,6 +284,8 @@ impl Record {
             .wireguard_prefixes
             .iter()
             .map(|some| some.prefixes.len());
+        let queues = self.transmit_queues.iter();
+        let disciplines = queues.map(|queue| queue.disciplines.len());
         self.tun_devices.len() as u64 * costs.tun_device
             + self.made_interfaces.len() as u64 * costs.made_interface
             + bridges as u64 * costs.bridge
@@ -291,6 +295,7 @@ impl Record {
             + self.wireguard_peers.len() as u64 * costs.wireguard_peer
             + sessions.sum::<usize>() as u64 * costs.wireguard_session
             + prefixes.sum::<usize>() as u64 * costs.wireguard_prefix
+            + disciplines.sum::<usize>() as u64 * costs.discipline
             + self.addresses.len() as u64 * costs.address
             + routes().count() as u64 * costs.route
             + hops.sum::<usize>() as u64 * costs.hop
@@ -736,6 +741,7 @@ impl Costs {
             wireguard_peer: 0,
             wireguard_session: 0,
             wireguard_prefix: 0,
+            discipline: 0,
             address: 0,
             route: 0,
             hop: 0,
@@ -1063,6 +1069,7 @@ mod tests {
         assert_eq!(count(|costs| costs.wireguard_peer = 1), 2);
         assert_eq!(count(|costs| costs.wireguard_session = 1), 3);
         assert_eq!(count(|costs| costs.wireguard_prefix = 1), 3);
+        assert_eq!(count(|costs| costs.discipline = 1), 13);
         assert_eq!(
             count(|costs| costs.address = 1),
             record.addresses.len() as u64
