@@ -1,7 +1,8 @@
 //! The options of `SOL_SOCKET` that a packet socket takes as every other one
 //! does: which values they have, who may set them, and what the mark, the
 //! priority, the rate and the time of a frame do on its way. Most of them are
-//! the same on a netlink socket, which only keeps them.
+//! the same on a netlink socket, which only keeps them. Packets of IP have their
+//! priority at the link layer too.
 
 use std::ffi::{c_int, c_void};
 use std::net::{Ipv4Addr, UdpSocket};
@@ -14,7 +15,7 @@ use cases::{
     namespaces::{unshare, CLONE_NEWUSER},
     net::*,
     networks::{at_once, eventually, read_message, send_asking, Got, Machine},
-    nftables::{self, count, marked, Batch, BRIDGE, DROP, EGRESS, INGRESS, NETDEV, OUTPUT},
+    nftables::{self, count, marked, prior, Batch, BRIDGE, DROP, EGRESS, INGRESS, NETDEV, OUTPUT},
     packet::*,
     raw::{call, Sys, EACCES, EPERM},
     tunnel::{checksum, datagram, segment, ACK},
@@ -63,6 +64,7 @@ fn main() {
         ("told", told),
         ("losses", losses),
         ("wires", wires),
+        ("datagrams", datagrams),
         ("paced", paced),
         ("errors", errors),
         ("cut", cut),
@@ -281,7 +283,7 @@ fn labels(fd: &impl AsRawFd) -> (Option<i32>, Option<i32>) {
 }
 
 /// Those of the next that `ours` picks. A socket for every protocol hears what
-/// the machines themselves tell their neighbours as well.
+/// the machines themselves tell their neighbors as well.
 fn labels_of(fd: &impl AsRawFd, ours: impl Fn(&[u8]) -> bool) -> (Option<i32>, Option<i32>) {
     let mut data = [0; 2000];
     loop {
@@ -467,6 +469,15 @@ fn losses() {
     });
 }
 
+/// Hears what passes interface `name`, with its mark and its priority.
+fn watch(machine: &Machine, name: &str, protocol: u16) -> OwnedFd {
+    machine.on(|| {
+        let watcher = bound(SOCK_RAW, protocol, if_index(name));
+        tells_labels(&watcher);
+        watcher
+    })
+}
+
 /// Rules of the link layer know a frame by its mark on both ends of a wire. The
 /// priority stays behind, and another machine sees neither.
 fn wires() {
@@ -483,13 +494,6 @@ fn wires() {
         .base_on("in", INGRESS, "two")
         .rule("in", &[marked(7), count("came")])
         .load(&machine);
-    let watch = |machine: &Machine, name: &str, protocol| {
-        machine.on(|| {
-            let watcher = bound(SOCK_RAW, protocol, if_index(name));
-            tells_labels(&watcher);
-            watcher
-        })
-    };
     let two = watch(&machine, "two", ETH_P_TEST);
     let far = watch(&other, "far", ETH_P_TEST);
     let mut sent = frame(ETH_P_TEST, &[1; 100]);
@@ -517,6 +521,57 @@ fn wires() {
     expect(labels(&two), (Some(21), Some(0)), "with a rule's mark");
     let left = labels_of(&out, of(ETH_P_TEST));
     expect(left, (Some(21), Some(5)), "with it as it leaves");
+}
+
+/// Two machines with a wire from `near` to `far`.
+fn joined() -> (Machine, Machine) {
+    let (machine, other) = (Machine::new(), Machine::new());
+    machine.join("near", &other, "far");
+    for (end, name, last) in [(&machine, "near", 1), (&other, "far", 2)] {
+        end.address(name, &format!("192.0.2.{last}/24"));
+        end.address(name, &format!("2001:db8::{last}/64"));
+    }
+    (machine, other)
+}
+
+/// A datagram leaves with the priority of its socket, also after it waited for
+/// the address of a neighbor, and so does each fragment of one.
+fn datagrams() {
+    let (machine, other) = joined();
+    Batch::of_family(NETDEV)
+        .table()
+        .counter("prior")
+        .base_on("out", EGRESS, "near")
+        .rule("out", &[prior(5), count("prior")])
+        .load(&machine);
+    let packets = |name| nftables::packets_of_family(NETDEV, &machine, name);
+    let near = watch(&machine, "near", ETH_P_ALL);
+    let far = watch(&other, "far", ETH_P_ALL);
+    let mut all = 0;
+    for (any, to, protocol) in [
+        ("0.0.0.0:0", "192.0.2.2:9", ETH_P_IP),
+        ("[::]:0", "[2001:db8::2]:9", ETH_P_IPV6),
+    ] {
+        // Who has the port tells nobody that it is closed.
+        let _receiver = must(other.on(|| UdpSocket::bind(to)), "a socket");
+        let sender = must(machine.on(|| UdpSocket::bind(any)), "a socket");
+        set(&sender, SO_PRIORITY, 5);
+        // The first asks for the neighbor, and the last is cut in three.
+        for (data, frames) in [(&b"first"[..], 1), (b"second", 1), (&[1; 4000], 3)] {
+            must(sender.send_to(data, to), "a datagram");
+            let ours = |frame: &[u8]| match frames {
+                1 => frame.ends_with(data),
+                _ => of(protocol)(frame) && frame.len() > 1000,
+            };
+            for _ in 0..frames {
+                let what = format!("a datagram of {} bytes to {to}", data.len());
+                expect(labels_of(&near, ours), (Some(0), Some(5)), &what);
+                expect(labels_of(&far, ours), (Some(0), Some(0)), &what);
+            }
+            all += frames;
+        }
+    }
+    expect(packets("prior"), all, "what the rule counted");
 }
 
 fn monotonic() -> u64 {
