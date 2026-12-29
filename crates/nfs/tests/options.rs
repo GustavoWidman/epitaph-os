@@ -186,6 +186,31 @@ fn addresses() {
     refused("proto=tcp6,addr=192.0.2.1", Why::BadValue, "proto=tcp6");
 }
 
+/// The next kernel mounts with what this one shows, and nothing gets lost.
+#[test]
+fn what_is_shown_means_the_same() {
+    let agreed = Agreed {
+        minor: 2,
+        read_size: 65536,
+        write_size: 4096,
+        most_name: 143,
+    };
+    let of_agreed = "vers=4.2,rsize=65536,wsize=4096";
+    for text in [
+        "addr=192.0.2.1,clientaddr=192.0.2.2",
+        "addr=fe80::1%eth0,port=20049,noresvport,soft,timeo=7,retrans=0",
+        "addr=2001:db8::1,softerr,noac,nocto,lookupcache=none,nordirplus",
+        "addr=192.0.2.1,acregmin=1,acregmax=2,acdirmin=0,acdirmax=9",
+        "addr=192.0.2.1,rdirplus=force,lookupcache=pos,nosharecache,sec=none",
+        "addr=192.0.2.1,local_lock=flock",
+        "addr=192.0.2.1,local_lock=posix",
+        "addr=192.0.2.1,local_lock=all",
+    ] {
+        let shown = parse(text).show(&agreed);
+        assert_eq!(parse(&shown), parse(&format!("{text},{of_agreed}")));
+    }
+}
+
 /// None of these is taken without a word.
 #[test]
 fn what_the_client_does_not_do_is_refused_by_name() {

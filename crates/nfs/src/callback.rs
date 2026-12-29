@@ -253,7 +253,42 @@ pub struct Answer {
     outcome: Outcome,
 }
 
+/// The slots of a [`BackChannel`], as another client can go on with them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownCalls {
+    pub slots: [KnownCall; MOST_SLOTS],
+    pub count: u32,
+}
+
+/// The last call in a slot. The server may not have the reply yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownCall {
+    pub sequence: u32,
+    /// What became of its operations, up to the first that failed.
+    pub statuses: [Option<Status>; MOST_OPERATIONS],
+}
+
 impl BackChannel {
+    pub fn known(&self) -> KnownCalls {
+        KnownCalls {
+            slots: self.slots.map(|slot| KnownCall {
+                sequence: slot.sequence,
+                statuses: slot.outcome.statuses,
+            }),
+            count: self.count,
+        }
+    }
+
+    pub fn go_on(&mut self, known: &KnownCalls) {
+        self.open(known.count);
+        self.slots = known.slots.map(|call| Slot {
+            sequence: call.sequence,
+            outcome: Outcome {
+                statuses: call.statuses,
+            },
+        });
+    }
+
     /// Begins a new session, in which the server has as many slots as it said,
     /// but no more than it was offered.
     pub fn open(&mut self, count: u32) {

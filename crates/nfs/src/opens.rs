@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 
 use crate::{
     answer::{Answer, Opened},
+    client::Standing,
     handle::{Handle, StateId},
     hash,
     locks::Base,
@@ -38,6 +39,23 @@ pub struct OpenId {
     index: u32,
     /// Another one for each file that has the same place.
     age: u32,
+}
+
+impl OpenId {
+    /// Which one it is of all that the client has now.
+    pub fn place(self) -> u32 {
+        self.index
+    }
+}
+
+/// An open as another client can go on with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownOpen {
+    pub owner: u64,
+    pub handle: Handle,
+    pub state: StateId,
+    /// What the server has it open for.
+    pub held: u32,
 }
 
 /// Whether the server knows an open.
@@ -294,6 +312,18 @@ impl Open {
             Health::Revoked => Some(Work::Free),
             Health::Shut => is_complete.then_some(Work::Reopen),
             Health::Lost(_) => (wanted == 0 && self.held != 0).then_some(Work::Close),
+        }
+    }
+
+    fn standing(&self) -> Standing {
+        let is_known = self.unsure == 0 && !self.is_behind && !self.is_former;
+        let is_idle = !self.is_busy && self.delegation.is_none() && self.work(true).is_none();
+        match self.health {
+            // The server has nothing of it.
+            _ if self.is_spent() => Standing::Settled,
+            Health::Good if is_known && is_idle => Standing::Settled,
+            Health::Lost(_) if is_idle => Standing::Lost,
+            _ => Standing::Owes,
         }
     }
 
@@ -671,6 +701,55 @@ impl Opens {
         if let Some(open) = self.get(task.id) {
             open.is_busy = false;
             self.touch(task.id.index);
+        }
+    }
+
+    /// Whether another client could go on with them.
+    pub fn standing(&self) -> Standing {
+        let opens = self.room.opens.iter().filter(|open| open.is_live);
+        let worst = opens.map(Open::standing).max();
+        worst.unwrap_or(Standing::Settled)
+    }
+
+    /// The first one at the place `from` or behind it that the server has.
+    pub fn next_known(&self, from: u32) -> Option<(OpenId, KnownOpen)> {
+        let mut opens = self.room.opens.iter().skip(from as usize).zip(from..);
+        let (open, index) = opens.find(|(open, _)| open.is_live && !open.is_spent())?;
+        let id = OpenId {
+            index,
+            age: open.age,
+        };
+        let known = KnownOpen {
+            owner: open.owner,
+            handle: open.handle,
+            state: open.state,
+            held: open.held,
+        };
+        Some((id, known))
+    }
+
+    /// Goes on with an open that nobody here has yet. `None` if there is no
+    /// room, or if there is one of the same owner and file.
+    pub fn go_on(&mut self, known: &KnownOpen) -> Option<OpenId> {
+        if self.find(known.owner, &known.handle).is_some() {
+            return None;
+        }
+        let index = self.insert(known.owner, known.handle, known.state)?;
+        let open = &mut self.room.opens[index as usize];
+        // If it could be open for more, it is open for both already.
+        (open.held, open.is_vague) = (known.held & share::BOTH, false);
+        open.heard = known.state.sequence;
+        Some(OpenId {
+            index,
+            age: open.age,
+        })
+    }
+
+    /// One more has it open for `access`, for which the server has it.
+    pub fn join(&mut self, id: OpenId, access: u32) {
+        if let Some(open) = self.get(id) {
+            open.users[(access & share::BOTH).max(1) as usize - 1] += 1;
+            self.touch(id.index);
         }
     }
 
