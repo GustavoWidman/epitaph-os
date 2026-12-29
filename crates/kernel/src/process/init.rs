@@ -148,7 +148,7 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     if let Err(why) = known::go_on(&record, &files) {
         crate::fail(format_args!("cannot go on with a network namespace: {why}"));
     }
-    if let Err(why) = made::go_on(&record, &files) {
+    if let Err(why) = made::go_on(&record, |net| files.net(net)) {
         crate::fail(format_args!("cannot go on with the network: {why}"));
     }
     // For a test that what the last kernel counted is enough.

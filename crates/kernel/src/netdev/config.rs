@@ -1840,6 +1840,16 @@ impl Draft {
         Ok(())
     }
 
+    /// [`Draft::ask`] for the frames to `count` more unicast addresses.
+    pub fn ask_for_addresses(&mut self, index: u32, count: u32) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        link.unicast = link.unicast.checked_add(count).ok_or(Errno::EOVERFLOW)?;
+        let interface = link.interface.clone();
+        self.effects.push_back(Effect::ReceiveMode(interface));
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Notes that link `index` changed, once however much of it did.
     fn change_link(&mut self, index: u32) {
         // The last one was most often of the same link.

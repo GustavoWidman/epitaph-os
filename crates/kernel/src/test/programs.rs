@@ -201,6 +201,10 @@ pub(super) const TESTS: &[Test] = &[
     ),
     ("many_devices_go_on", many::many_devices_go_on),
     (
+        "many_made_interfaces_go_on",
+        many::many_made_interfaces_go_on,
+    ),
+    (
         "made_interfaces_are_known_again",
         made::made_interfaces_are_known_again,
     ),

@@ -278,29 +278,101 @@ pub fn add_tuns_again<'a>(
         if some.is_empty() {
             return Ok(());
         }
-        let _moving = moving();
-        net.change(|draft| {
-            some.iter().try_for_each(|(left, port, wanted)| {
-                let name = Name::new(wanted.name).ok_or(Errno::EINVAL)?;
-                let index = attach_as(name, net, draft, port, wanted)?.index;
-                draft.take_link_again(index, left)
-            })
-        })?;
+        attach_again(net, &some)?;
     }
 }
 
-/// Makes the bridge at `index` of `net`, which is new, have those of `ports` as
-/// its ports whose interfaces are there, and know `stations`.
-pub fn join_again<'a>(
+/// An interface without a card that goes on: what the last kernel left of it,
+/// its new port, and what it is to be like.
+pub type Arrival<'a> = (&'a parts::Interface, Arc<Port>, Wanted<'a>);
+
+/// Puts all of `some` into `net` in one change, as they were, but down.
+fn attach_again(net: &Net, some: &[Arrival]) -> Result<(), Errno> {
+    let _moving = moving();
+    net.change(|draft| {
+        some.iter().try_for_each(|(left, port, wanted)| {
+            let name = Name::new(wanted.name).ok_or(Errno::EINVAL)?;
+            let index = attach_as(name, net, draft, port, wanted)?.index;
+            draft.take_link_again(index, left)
+        })
+    })
+}
+
+/// Adds `all`, interfaces that somebody made, to `net` as they were under the
+/// last kernel, but down. What [`Record::check`] says holds for each, so nobody
+/// looks here at their names or at what they stand on.
+///
+/// [`Record::check`]: handover::Record::check
+pub fn add_made_again(net: &Net, all: &[Arrival]) -> Result<(), Errno> {
+    let mut some = all.chunks(arrive_together(all.len()));
+    some.try_for_each(|some| attach_again(net, some))
+}
+
+/// A new VLAN or `macvlan`, and the interface that it is to stand on: the number
+/// of its namespace in the record, and its own.
+pub struct Upper {
+    pub net: u32,
+    pub lower: u32,
+    pub port: Arc<Port>,
+}
+
+/// Has `uppers` stand on the interfaces of `net` that they name, in the order of
+/// which they come. Each hears once of all that stand on it.
+pub fn stand_again(net: &Net, uppers: &[Upper]) -> Result<(), Errno> {
+    let _moving = moving();
+    let config = net.config();
+    let mut asked = Vec::new();
+    for some in uppers.chunk_by(|one, next| one.lower == next.lower) {
+        let index = some[0].lower;
+        let link = config.link(index).ok_or(Errno::ENODEV)?;
+        link.interface.port.change_above(|above| {
+            for upper in some.iter().map(|upper| &upper.port) {
+                match upper.what() {
+                    What::Macvlan(_) => above.macvlans.push(upper.clone()),
+                    _ => above.vlans.push(upper.clone()),
+                }
+            }
+        });
+        let asks = |upper: &&Upper| match upper.port.what() {
+            What::Vlan(vlan) => vlan.begins_to_ask(),
+            _ => true,
+        };
+        match some.iter().filter(asks).count() {
+            0 => {}
+            count => asked.push((index, count as u32)),
+        }
+    }
+    let mut some = asked.chunks(arrive_together(asked.len()));
+    some.try_for_each(|some| {
+        net.change(|draft| {
+            let mut all = some.iter();
+            all.try_for_each(|&(index, count)| draft.ask_for_addresses(index, count))
+        })
+    })
+}
+
+/// A port of a bridge that goes on: the numbers of its interface and of the
+/// bridge's, the port of that one, and the number that it has there.
+pub struct Joined {
+    interface: u32,
+    bridge: u32,
+    master: Arc<Port>,
+    number: u16,
+}
+
+/// Has the bridge at `index` of `net`, which is new, have those of `ports` as its
+/// ports whose interfaces are there, and know `stations`. The interfaces hear of
+/// it by [`join_again`], to which what is added to `joined` goes.
+pub fn enter_again<'a>(
     net: &Net,
     index: u32,
     left: &parts::Bridge,
     ports: impl Iterator<Item = &'a parts::BridgePort>,
     stations: impl Iterator<Item = &'a parts::BridgeStation>,
+    joined: &mut Vec<Joined>,
 ) -> Result<(), Errno> {
-    let _moving = moving();
     let config = net.config();
-    let master = &config.link(index).ok_or(Errno::ENODEV)?.interface;
+    let master = &config.link(index).ok_or(Errno::ENODEV)?.interface.port;
     let bridge = above::bridge_of(master).ok_or(Errno::EOPNOTSUPP)?;
     let ports = ports.filter_map(|left| {
         let link = config.link(left.interface)?;
@@ -308,13 +380,32 @@ pub fn join_again<'a>(
     });
     let ports: Vec<_> = ports.collect();
     bridge.enter(left, &ports, stations)?;
-    net.change(|draft| {
-        for (left, port) in &ports {
-            port.change_above(|above| above.bridge = Some((master.port.clone(), left.number)));
-            draft.ask(left.interface, Membership::Promiscuous, true)?;
-            draft.set_master(left.interface, index)?;
-        }
-        Ok(())
+    joined.extend(ports.iter().map(|(left, _)| Joined {
+        interface: left.interface,
+        bridge: index,
+        master: master.clone(),
+        number: left.number,
+    }));
+    Ok(())
+}
+
+/// Has the interfaces of `net` that are ports of bridges again be that.
+pub fn join_again(net: &Net, all: &[Joined]) -> Result<(), Errno> {
+    let _moving = moving();
+    let mut some = all.chunks(arrive_together(all.len()));
+    some.try_for_each(|some| {
+        net.change(|draft| {
+            some.iter().try_for_each(|joined| {
+                let index = joined.interface;
+                let link = draft.config().link(index).ok_or(Errno::ENODEV)?;
+                let port = link.interface.port.clone();
+                port.change_above(|above| {
+                    above.bridge = Some((joined.master.clone(), joined.number))
+                });
+                draft.ask(index, Membership::Promiscuous, true)?;
+                draft.set_master(index, joined.bridge)
+            })
+        })
     })
 }
 

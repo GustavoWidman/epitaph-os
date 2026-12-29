@@ -66,6 +66,12 @@ impl Vlan {
         }
     }
 
+    /// Whether whoever calls has to ask the lower interface for it, once: it has
+    /// an address of its own, for whose frames nobody has asked yet.
+    pub(super) fn begins_to_ask(&self) -> bool {
+        !self.follows_mac() && !self.asks.swap(true, Ordering::Relaxed)
+    }
+
     pub(super) fn asks(&self) -> bool {
         self.asks.load(Ordering::Relaxed)
     }
