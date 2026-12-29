@@ -113,9 +113,14 @@ impl Timers {
     /// Whether a handshake can start, and if so, that it does: not sooner
     /// than some time after the last. One that was not asked for by a timer
     /// has all its retries before it.
+    ///
+    /// As long as an initiation waits for its answer, only its own timer starts
+    /// another, a random moment later than it could be. Otherwise two ends that
+    /// always have packets would begin at the same time again and again, and
+    /// each give up its own handshake for the other's.
     pub fn initiate(&mut self, now: Instant) -> bool {
         self.retries = 0;
-        self.initiate_again(now)
+        self.retry.is_none() && self.initiate_again(now)
     }
 
     fn initiate_again(&mut self, now: Instant) -> bool {
@@ -130,6 +135,7 @@ impl Timers {
     /// Lets the next handshake start at once.
     pub fn forget_handshake(&mut self) {
         self.last_handshake = None;
+        self.retry = None;
     }
 
     /// An initiation left.

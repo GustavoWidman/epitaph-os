@@ -7,7 +7,7 @@ use wireguard::{
     transport::REKEY_AFTER_MESSAGES,
 };
 
-use crate::ends::{seconds, World};
+use crate::ends::{millis, seconds, World};
 
 const JITTER: f64 = 1.0 / 3.0;
 
@@ -57,6 +57,29 @@ fn an_answer_is_confirmed_with_an_empty_packet() {
     world.pass(seconds(1));
     assert!(world.log.last().unwrap().1.is_keepalive());
     assert!(world.ends.iter().all(|end| end.agreed == 1));
+}
+
+/// Two initiations that cross are both answered, and neither answer counts, as
+/// each end gave up its own for the other's. The ends do not go on like that,
+/// even if both have packets at every moment.
+#[test]
+fn both_may_begin_at_once() {
+    for seed in 0..200 {
+        let mut world = World::new(seed);
+        world.weather.delay = millis(1);
+        for _ in 0..7000 {
+            world.send(0, b"to one");
+            world.send(1, b"to the other");
+            world.pass(millis(1));
+        }
+        let begun = [0, 1].map(|end| world.sent(end, Kind::Initiation).len());
+        // One each, and the one that ends it.
+        assert!(begun[0] + begun[1] > 2, "seed {seed}: they did not cross");
+        assert!(
+            world.ends.iter().all(|end| end.agreed != 0),
+            "seed {seed}: no key after {begun:?} handshakes"
+        );
+    }
 }
 
 /// Packets wait for a key: the last one, and the 128 before it.
