@@ -17,14 +17,15 @@ use super::{
 };
 use crate::{
     block::{self, BlockDevice, Flushed, Shutdown},
-    log,
+    cmdline, log,
     pci::Function,
     sched::{self, WaitQueue},
     sync::IrqSpinLock,
     time::{self, Instant},
 };
 
-/// How long the disks have to empty their caches.
+/// How long the disks have to empty their caches, unless the command line says
+/// otherwise.
 const FLUSH_LIMIT: Duration = Duration::from_secs(30);
 /// How long the drivers have to stop their hardware, unless a disk needs more:
 /// up to 61 seconds for an NVMe controller that says so, and at a power off 5
@@ -43,7 +44,7 @@ type Outcome = Result<(), &'static str>;
 /// stay as it is: it only passes on what they send. A disk that does not
 /// answer may still write to memory, so then the devices stop as for a restart.
 pub fn shut_down(how: Shutdown) -> Outcome {
-    let Flushed { answered, silent } = block::flush_all(FLUSH_LIMIT);
+    let Flushed { answered, silent } = block::flush_all(flush_limit());
     let deadline = time::now() + stop_limit(&answered, how);
     let devices = super::all();
     if how == Shutdown::NextKernel && silent.is_empty() {
@@ -61,6 +62,13 @@ pub fn shut_down(how: Shutdown) -> Outcome {
         true => stopped,
         false => Err("a disk does not answer"),
     }
+}
+
+/// [`FLUSH_LIMIT`], or the seconds of `epitaph.disk-patience=`, by which PID 1
+/// gives up a disk that no longer answers as well.
+fn flush_limit() -> Duration {
+    let limit = cmdline::seconds("epitaph.disk-patience");
+    limit.filter(|it| !it.is_zero()).unwrap_or(FLUSH_LIMIT)
 }
 
 /// [`STOP_LIMIT`], or the longest that one of `disks` asks for.

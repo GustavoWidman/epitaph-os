@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 /// How long nothing may get less until a step counts as stuck, as long as
-/// systemd gives its last sync.
+/// systemd gives its last sync, unless the kernel's command line says otherwise.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// What a step has got to by the last time that it got anywhere, and when that
@@ -13,6 +13,21 @@ const PATIENCE: Duration = Duration::from_secs(30);
 pub struct Progress {
     seen: State,
     since: Duration,
+    patience: Duration,
+}
+
+/// How long a step may get nowhere: the seconds of `epitaph.disk-patience=` on
+/// `command_line`, after which the kernel gives up the last flush of a disk as
+/// well. No time at all would lose what waits to be written, so 0 counts as if
+/// it were not there.
+pub fn patience(command_line: &str) -> Duration {
+    let said = command_line
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("epitaph.disk-patience="))
+        .next_back();
+    let seconds = said.and_then(|seconds| seconds.parse::<u32>().ok());
+    let seconds = seconds.filter(|&seconds| seconds > 0);
+    seconds.map_or(PATIENCE, |seconds| Duration::from_secs(seconds.into()))
 }
 
 /// What tells whether the last steps get on.
@@ -27,10 +42,11 @@ pub struct State {
 
 impl Progress {
     /// Begins at `now`, on any clock.
-    pub fn new(state: State, now: Duration) -> Progress {
+    pub fn new(state: State, now: Duration, patience: Duration) -> Progress {
         Progress {
             seen: state,
             since: now,
+            patience,
         }
     }
 
@@ -41,7 +57,7 @@ impl Progress {
             self.seen.left = self.seen.left.min(state.left);
             self.since = now;
         }
-        now.saturating_sub(self.since) < PATIENCE
+        now.saturating_sub(self.since) < self.patience
     }
 }
 
@@ -85,14 +101,33 @@ mod tests {
 
     #[test]
     fn a_step_that_gets_nowhere_ends() {
-        let mut progress = Progress::new(left(100), seconds(5));
+        let mut progress = Progress::new(left(100), seconds(5), PATIENCE);
         assert!(progress.goes_on(left(100), seconds(34)));
         assert!(!progress.goes_on(left(100), seconds(35)));
     }
 
     #[test]
+    fn the_command_line_says_how_long() {
+        let mut progress = Progress::new(left(100), seconds(5), seconds(2));
+        assert!(progress.goes_on(left(100), seconds(6)));
+        assert!(!progress.goes_on(left(100), seconds(7)));
+
+        assert_eq!(patience("ro epitaph.disk-patience=2 quiet\n"), seconds(2));
+        let twice = "epitaph.disk-patience=2 epitaph.disk-patience=300";
+        assert_eq!(patience(twice), seconds(300));
+        for none in [
+            "",
+            "epitaph.disk-patience",
+            "epitaph.disk-patience=0",
+            "epitaph.disk-patience=soon",
+        ] {
+            assert_eq!(patience(none), PATIENCE, "{none:?}");
+        }
+    }
+
+    #[test]
     fn a_slow_disk_gets_all_the_time_it_needs() {
-        let mut progress = Progress::new(left(1000), seconds(0));
+        let mut progress = Progress::new(left(1000), seconds(0), PATIENCE);
         for turn in 1..=1000 {
             assert!(progress.goes_on(left(1000 - turn), seconds(turn * 29)));
         }
@@ -101,7 +136,7 @@ mod tests {
 
     #[test]
     fn a_disk_that_answers_gets_somewhere() {
-        let mut progress = Progress::new(State::default(), seconds(0));
+        let mut progress = Progress::new(State::default(), seconds(0), PATIENCE);
         for turn in 1..=1000 {
             let state = State {
                 left: 0,
@@ -113,7 +148,7 @@ mod tests {
 
     #[test]
     fn what_comes_and_goes_is_no_progress() {
-        let mut progress = Progress::new(left(100), seconds(0));
+        let mut progress = Progress::new(left(100), seconds(0), PATIENCE);
         assert!(progress.goes_on(left(150), seconds(10)));
         assert!(progress.goes_on(left(100), seconds(20)));
         assert!(!progress.goes_on(left(120), seconds(30)));
