@@ -801,8 +801,15 @@ impl Session {
                     limit: None,
                 });
             }
+            let flushes = image == Image::Bench;
+            if flushes {
+                // The first flush of a benchmark would write all of the copy.
+                fs::File::open(&disk)
+                    .and_then(|disk| disk.sync_all())
+                    .map_err(|err| format!("failed to sync {}: {err}", disk.display()))?;
+            }
             drives.push(Drive {
-                flushes: image == Image::Bench,
+                flushes,
                 ..data_drive(&disk)
             });
             if let Some(volume) = &boot.variant.journal {
@@ -897,7 +904,7 @@ impl Session {
             let stick = work_dir.join("hotplug.img");
             copy_file(&spare_image_path(boot.target), &stick)?;
             crate::utils::run_command(
-                Command::new("tune2fs")
+                crate::utils::unsynced("tune2fs")
                     .args(["-L", "USB stick"])
                     .arg(&stick),
                 "label the removable disk",

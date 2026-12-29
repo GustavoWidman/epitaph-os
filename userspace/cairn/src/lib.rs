@@ -25,6 +25,8 @@ pub struct Image {
     file: File,
     start: u64,
     blocks: u32,
+    /// Whether what a flush covers has to outlast a loss of power.
+    syncs: bool,
     /// What the file or device last failed with. [`Error::Io`] does not say.
     failure: Option<io::Error>,
 }
@@ -52,8 +54,18 @@ impl Image {
             file,
             start,
             blocks: u32::try_from(bytes / BLOCK).unwrap_or(u32::MAX),
+            syncs: true,
             failure: None,
         })
+    }
+
+    /// The same for a volume that nobody needs once the machine has lost its
+    /// power: no flush waits for the disk.
+    pub fn unsynced(self) -> Self {
+        Self {
+            syncs: false,
+            ..self
+        }
     }
 
     pub fn bytes(&self) -> u64 {
@@ -132,7 +144,10 @@ impl Device for Image {
     }
 
     fn flush(&mut self) -> Result<()> {
-        let synced = self.file.sync_data();
+        let synced = match self.syncs {
+            true => self.file.sync_data(),
+            false => Ok(()),
+        };
         self.done(synced)
     }
 }
