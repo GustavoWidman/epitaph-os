@@ -1113,6 +1113,7 @@ pub(super) const VOLUME_TEST: &str = "kexec::volume";
 pub(super) const GROUPS_TEST: &str = "kexec::groups";
 pub(super) const PIDS_TEST: &str = "kexec::pids";
 pub(super) const NETWORKS_TEST: &str = "kexec::networks";
+pub(super) const WIREGUARD_TEST: &str = "kexec::wireguard";
 pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
 pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 pub(super) const FILTER_TEST: &str = "kexec::filter";
@@ -1144,6 +1145,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     GROUPS_TEST,
     PIDS_TEST,
     NETWORKS_TEST,
+    WIREGUARD_TEST,
     INTERFACES_TEST,
     FAR_END_TEST,
     FILTER_TEST,

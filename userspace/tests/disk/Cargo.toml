@@ -119,6 +119,10 @@ name = "networks_stay"
 path = "src/networks_stay.rs"
 
 [[bin]]
+name = "wireguard_stays"
+path = "src/wireguard_stays.rs"
+
+[[bin]]
 name = "pids_stay"
 path = "src/pids_stay.rs"
 
