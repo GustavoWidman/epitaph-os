@@ -2018,8 +2018,10 @@ struct Driver<'a> {
     scripts: &'a [&'a Script],
     script: usize,
     step: usize,
-    /// When the current step became current, and when the script started.
+    /// When the current step became current.
     step_since: Instant,
+    /// What the script's time counts from: the start of a boot of its own, or
+    /// its first step that was met in a boot that has other tests as well.
     script_since: Instant,
     /// Console text that earlier `expect` steps matched.
     consumed: usize,
@@ -2138,9 +2140,12 @@ impl<'a> Driver<'a> {
     }
 
     fn advance(&mut self, now: Instant) {
+        let script = self.scripts[self.script];
+        if self.step == 0 && self.failure.is_none() && !script.is_alone() {
+            self.script_since = now;
+        }
         self.step += 1;
         self.step_since = now;
-        let script = self.scripts[self.script];
         if let Some(reason) = self.failure.take() {
             self.results.push(Raw::fail(
                 script.name.clone(),
@@ -2193,7 +2198,31 @@ fn last_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::starts_every_cpu;
+    use std::time::{Duration, Instant};
+
+    use super::super::expect::parse;
+    use super::{starts_every_cpu, Driver};
+
+    /// How long a script of two steps took, met 100 and 103 seconds after the
+    /// start of its boot.
+    fn time_of(script: &str) -> Option<Duration> {
+        let script = parse("x", script).unwrap();
+        let scripts = [&script];
+        let start = Instant::now();
+        let mut driver = Driver::new(&scripts, start);
+        driver.advance(start + Duration::from_secs(100));
+        driver.advance(start + Duration::from_secs(103));
+        assert!(driver.done());
+        driver.results[0].duration
+    }
+
+    #[test]
+    fn a_script_beside_other_tests_does_not_count_the_time_of_those() {
+        let beside = time_of("boot ktest\nexpect ready\nexpect echo\n");
+        assert_eq!(beside, Some(Duration::from_secs(3)));
+        let alone = time_of("boot ktest\noptions panic=1\nexpect ready\nexpect echo\n");
+        assert_eq!(alone, Some(Duration::from_secs(103)));
+    }
 
     #[test]
     fn says_which_cpu_is_missing() {
