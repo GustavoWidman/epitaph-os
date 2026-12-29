@@ -21,8 +21,8 @@ const NULL: u32 = 0;
 const COMPOUND: u32 = 1;
 
 /// How many operations a call has at most, besides the one with its slot.
-const MOST_OPERATIONS: usize = 3;
-const MOST_SLOTS: usize = 4;
+pub const MOST_OPERATIONS: usize = 3;
+pub const MOST_SLOTS: usize = 4;
 /// The longest name of an owner of locks that this client gives out.
 pub const MOST_OWNER: usize = 32;
 /// More lists of requests than a server that means well has in a call.
