@@ -1,0 +1,9 @@
+[Unit]
+Description=Is there until the machine stops
+DefaultDependencies=no
+SurviveFinalKillSignal=yes
+After=leftover.service
+
+[Service]
+ExecStart=/bin/sh -c "echo $$$$ > /run/survivor; exec 3<> /run/never; \
+    trap 'echo ended: survivor > /dev/console; exit' TERM; read -r never <&3"

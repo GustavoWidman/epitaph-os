@@ -576,6 +576,9 @@ impl<F: Files> Manager<F> {
         row("RefuseManualStop", "b", |m, id| {
             Bool(m.config(*id).refuse_manual_stop)
         }),
+        row("SurviveFinalKillSignal", "b", |m, id| {
+            Bool(m.config(*id).survive_final_kill)
+        }),
         row("CanStart", "b", |m, id| {
             let config = m.config(*id);
             Bool(!config.refuse_manual_start && config.load == Load::Loaded)

@@ -1790,8 +1790,8 @@ fn check_shutdown(output: &str) -> Raw {
         Raw::fail(name, None, format!("the units that stopped: {stopped:?}"))
     } else if ended != ["shell", "suspended"] {
         Raw::fail(name, None, format!("the processes that ended: {ended:?}"))
-    } else if last != ["poweroff"] {
-        Raw::fail(name, None, format!("the program for the end: {last:?}"))
+    } else if last != ["poweroff", "marked", "survivor"] {
+        Raw::fail(name, None, format!("what was there at the end: {last:?}"))
     } else {
         Raw::pass(name, Duration::ZERO)
     }

@@ -1125,6 +1125,16 @@ impl<F: Files> Manager<F> {
         self.loader.defaults().stop_timeout
     }
 
+    /// The control groups whose own processes are to outlive the units, as
+    /// `SurviveFinalKillSignal=` says.
+    pub fn surviving_groups(&self) -> Vec<String> {
+        let units = self.units.values().map(|entry| &entry.unit);
+        units
+            .filter(|unit| unit.survive_final_kill)
+            .map(|unit| unit.group_path())
+            .collect()
+    }
+
     /// Another kernel runs from here on, for the units that are read then.
     pub fn set_kernel_release(&mut self, release: String) {
         self.loader.set_kernel_release(release);

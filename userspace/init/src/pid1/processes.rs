@@ -1,7 +1,7 @@
 //! What `/proc` says of a process.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 
 use unit::journal::Process;
@@ -35,6 +35,11 @@ impl Stat {
         std::str::from_utf8(fields.nth(number - 3)?).ok()
     }
 
+    /// Whether the process has ended, and waits for its parent to see that.
+    pub fn is_zombie(&self) -> bool {
+        self.field(3) == Some("Z")
+    }
+
     /// Whether the process has a controlling terminal.
     pub fn has_terminal(&self) -> bool {
         self.field(7).is_some_and(|terminal| terminal != "0")
@@ -46,6 +51,23 @@ impl Stat {
         let flags: u32 = self.field(9)?.parse().ok()?;
         Some(flags & PF_KTHREAD != 0)
     }
+}
+
+/// Whether the name that the process was started by begins with `@`.
+pub fn is_marked(pid: Pid) -> bool {
+    let mut first = [0];
+    let line = File::open(format!("/proc/{pid}/cmdline"));
+    line.and_then(|mut line| line.read(&mut first)).is_ok() && first == *b"@"
+}
+
+/// The real user ID of a process.
+pub fn real_user(pid: Pid) -> io::Result<u32> {
+    let status = fs::read(format!("/proc/{pid}/status"))?;
+    let user = status.split(|&byte| byte == b'\n').find_map(|line| {
+        let ids = std::str::from_utf8(line.strip_prefix(b"Uid:")?).ok()?;
+        ids.split_whitespace().next()?.parse().ok()
+    });
+    user.ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
 /// The program of a process as the journal has it.

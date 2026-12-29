@@ -207,6 +207,7 @@ fn signature(name: &str) -> &'static str {
         | "CanStop"
         | "RefuseManualStart"
         | "RefuseManualStop"
+        | "SurviveFinalKillSignal"
         | "CanReload"
         | "CanFreeze"
         | "NeedDaemonReload"

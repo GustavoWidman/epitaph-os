@@ -1,0 +1,9 @@
+[Unit]
+Description=Is there until the machine stops, as its name says
+DefaultDependencies=no
+After=leftover.service
+
+[Service]
+# Busybox goes by what is behind the slash.
+ExecStart=@/bin/busybox @/busybox sh -c "echo $$$$ > /run/marked; exec 3<> /run/never; \
+    trap 'echo ended: marked > /dev/console; exit' TERM; read -r never <&3"
