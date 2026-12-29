@@ -145,9 +145,6 @@ may_fail = [
     # It counts what a connection sends again, and what it sends while the
     # network rests gets lost before the programs of a control group see it.
     "user::ip_programs",
-    # What a router is still to hear of a group that somebody left does not go
-    # on, nor that it speaks an older version of IGMP or MLD.
-    "user::multicast_reports",
     # A `sendfile` that waits goes on from where another process has moved the
     # position of the file meanwhile.
     "user::splice_shared",

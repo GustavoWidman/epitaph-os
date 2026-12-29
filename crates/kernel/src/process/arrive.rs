@@ -56,7 +56,7 @@ use crate::{
     cgroup::record::Making,
     eventfd,
     fs::{nameless, places},
-    inet::{icmp, netfilter, tcp, udp},
+    inet::{icmp, multicast, netfilter, tcp, udp},
     ipc::{self, sem::Undo},
     kexec::memory::list_of,
     mm::{
@@ -254,8 +254,14 @@ impl Entered {
                 net.inet.connections.go_on(&net);
             }
         }
+        for (number, net) in nets() {
+            multicast::record::hear_again(record, &net, number);
+        }
         udp::record::go_on(record, &self.waiting.udp_sockets.0);
         icmp::record::go_on(record, &self.waiting.raw_sockets.0);
+        for (number, net) in nets() {
+            multicast::record::tell_again(record, &net, number);
+        }
         // The last, as those who listen need not hear of all this.
         let of_netlink = &self.waiting.netlink_sockets.0;
         if let Err(why) = netlink::record::go_on(record, of_netlink) {

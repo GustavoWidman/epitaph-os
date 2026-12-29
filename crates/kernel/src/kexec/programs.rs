@@ -35,7 +35,7 @@ use super::{
 use crate::cmdline;
 use crate::{
     cgroup,
-    inet::netfilter,
+    inet::{multicast, netfilter},
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     namespace::NetNs,
@@ -358,6 +358,14 @@ impl Holding {
     pub fn with_queues(mut self, net: u32, left: qdisc::record::Recorded) -> Result<Self, Errno> {
         self.count_dropped(net, &left.waiting)?;
         join(&mut self.record.transmit_queues, left.queues)?;
+        Ok(self)
+    }
+
+    /// Adds what routers and the interfaces of a namespace told each other, after
+    /// that of the namespaces with lower numbers.
+    pub fn with_groups(mut self, left: multicast::record::Recorded) -> Result<Self, Errno> {
+        join(&mut self.record.multicast_routers, left.routers)?;
+        join(&mut self.record.group_reports, left.reports)?;
         Ok(self)
     }
 

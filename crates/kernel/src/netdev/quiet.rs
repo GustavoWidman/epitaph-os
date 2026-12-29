@@ -64,7 +64,10 @@ impl Quiet {
             nets: net::all().map_err(|_| NO_MEMORY)?,
         };
         // The first links that close change the configuration after this.
-        quiet.nets.iter().for_each(|net| net.hold_expiry());
+        for net in &quiet.nets {
+            net.hold_expiry();
+            net.inet.groups.rest(net);
+        }
         quiet.close(Link::is_of_card)?;
         all_arrive()?;
         // By `lo` packets came until now.
@@ -103,6 +106,7 @@ impl Drop for Quiet {
         for net in &self.nets {
             net.open();
             net.release_expiry();
+            net.inet.groups.go_on(net);
             netfilter::go_on(net);
             // What they sent meanwhile is lost. Their timers alone would wait
             // twice as long after each start that is given up.
