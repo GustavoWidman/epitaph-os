@@ -921,8 +921,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         Socket::Raw(socket) => socket.filter(),
     };
     if level == SocketOption::SOL_SOCKET.0 {
-        if let Some(bytes) = filter::option(name, filter) {
-            return room.fill(&bytes);
+        if let Some(done) = filter::option(name, filter, room) {
+            return done;
         }
         if SocketOption(name) == SocketOption::SO_PEERNAME {
             let peer = inet::scoped(peer_address(&socket)?, common(&socket).device);

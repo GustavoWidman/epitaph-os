@@ -8,10 +8,12 @@ use bpf::{Instruction, Program, Refused, MAX_INSTRUCTIONS};
 
 use super::{
     inet::{int, read_int},
+    net::OptionRoom,
     Result,
 };
 use crate::{inet::filter::Filter, mm::asked, uaccess};
 
+/// To write, and to read the filter that was attached.
 const SO_ATTACH_FILTER: u32 = 26;
 const SO_DETACH_FILTER: u32 = 27;
 const SO_LOCK_FILTER: u32 = 44;
@@ -47,10 +49,34 @@ impl Listing {
     }
 }
 
-/// The value of the `SOL_SOCKET` option `name` on a socket with `filter`,
+/// Answers who reads the `SOL_SOCKET` option `name` of a socket with `filter`,
 /// if it is about filters.
-pub fn option(name: u32, filter: impl FnOnce() -> Filter) -> Option<Vec<u8>> {
-    (name == SO_LOCK_FILTER).then(|| int(filter().locked().into()))
+pub fn option(name: u32, filter: impl FnOnce() -> Filter, room: OptionRoom) -> Option<Result> {
+    match name {
+        SO_LOCK_FILTER => Some(room.fill(&int(filter().locked().into()))),
+        SO_ATTACH_FILTER => Some(tell(&filter(), room)),
+        _ => None,
+    }
+}
+
+/// Writes the program of `filter`. Here the lengths are in instructions, and
+/// who has no room for any only asks how many there are.
+fn tell(filter: &Filter, room: OptionRoom) -> Result {
+    let Some(program) = filter.program() else {
+        return room.write(&[], 0);
+    };
+    let most = room.bytes()?;
+    if most == 0 {
+        return room.write(&[], program.len());
+    }
+    if most < program.len() {
+        return Err(Errno::EINVAL);
+    }
+    let bytes = asked::list(
+        program.len(),
+        program.instructions().map(Instruction::encode),
+    )?;
+    room.write(bytes.as_flattened(), program.len())
 }
 
 /// Sets the `SOL_SOCKET` option `name` on a socket whose filter `change`

@@ -35,6 +35,10 @@ impl Filter {
         Ok(())
     }
 
+    pub fn program(&self) -> Option<&Program> {
+        self.program.as_deref()
+    }
+
     pub fn is_set(&self) -> bool {
         self.program.is_some()
     }
