@@ -63,6 +63,7 @@ mod mounts;
 mod namespaces;
 mod overlay;
 mod requests;
+mod screens;
 mod seccomp;
 mod swap;
 mod terminals;
@@ -80,6 +81,7 @@ pub use mounts::*;
 pub use namespaces::*;
 pub use overlay::*;
 pub use requests::*;
+pub use screens::*;
 pub use seccomp::*;
 pub use swap::*;
 pub use terminals::*;
@@ -171,6 +173,8 @@ sections! {
     139 SwappedPages "pages in swap" version 1,
     6 Terminal "terminal" version 2,
     22 PseudoTerminal "pseudo-terminal" version 1,
+    141 Screen "screen" version 1,
+    143 ScreenText "text on a screen" version 1,
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
@@ -210,6 +214,7 @@ sections! {
     24 Overlay "overlay" version 1,
     25 OverlayFiles "files of an overlay" version 1,
     9 Process "process" version 7,
+    142 ConsoleControl "control of virtual consoles" version 1,
     107 CallFilter "seccomp filter" version 1,
     111 CallLimits "limits of calls" version 1,
     10 Thread "thread" version 6,

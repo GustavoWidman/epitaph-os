@@ -117,6 +117,11 @@ pub struct Costs {
     pub terminal: u64,
     /// A line that was typed there, without its bytes.
     pub line: u64,
+    /// A virtual console, a line on its screen and a cell of a line that has
+    /// something.
+    pub screen: u64,
+    pub screen_line: u64,
+    pub cell: u64,
     /// A signal that waits.
     pub signal: u64,
     /// Pages in a row of a file, or that several address spaces have.
@@ -495,6 +500,14 @@ impl Record {
             let parts = own.others.len() + own.settings.len();
             parts as u64 * costs.net_part + bytes.sum::<usize>() as u64 * costs.byte
         });
+        let on_screens = self.screens.iter().map(|own| {
+            let texts = [false, true].map(|is_hidden| self.text_of(own.terminal, is_hidden));
+            let lines = texts.iter().copied().flatten().flat_map(|text| &text.lines);
+            let has_some = lines.clone().filter(|&&len| len != 0);
+            costs.screen
+                + lines.count() as u64 * costs.screen_line
+                + has_some.count() as u64 * u64::from(own.columns) * costs.cell
+        });
         let typed = self.terminals.iter().map(|own| match &own.input {
             Typed::Lines(own) => {
                 let lines = own.lines.iter().map(|line| line.0.len());
@@ -559,6 +572,7 @@ impl Record {
             + in_ipc
             + self.pseudo_terminals.len() as u64 * costs.terminal
             + lines.sum::<usize>() as u64 * costs.line
+            + on_screens.sum::<u64>()
             + (unread.sum::<u64>() + in_terminals + of_consoles.sum::<usize>() as u64) * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
@@ -753,6 +767,9 @@ impl Costs {
             view: 0,
             terminal: 0,
             line: 0,
+            screen: 0,
+            screen_line: 0,
+            cell: 0,
             signal: 0,
             run: 0,
             shared_page: 0,
@@ -891,10 +908,10 @@ mod tests {
         assert_eq!(count(|costs| costs.call_instruction = 1), 3);
         assert_eq!(count(|costs| costs.limits = 1), 3);
         assert_eq!(count(|costs| costs.limit = 1), 3);
-        // `yes`, an end of file and `half` twice, `raw`, and `login: `.
+        // `yes`, an end of file and `half` three times, `raw`, and `login: `.
         named.terminals = crate::tests::sample::x86().terminals;
         named.pseudo_terminals = crate::tests::sample::x86().pseudo_terminals;
-        assert_eq!(more(&named), 30 + 11 + 36 + 2 * 8 + 3 + 7);
+        assert_eq!(more(&named), 30 + 11 + 36 + 3 * 8 + 3 + 7);
         assert_eq!(count(|costs| costs.terminal = 1), 2);
         let mut shown = record.clone();
         shown.consoles = crate::tests::sample::x86().consoles;
@@ -904,7 +921,11 @@ mod tests {
         // Two glyphs of 4 bytes and two characters.
         assert_eq!(more(&shown), 512 + 4 + 12 + 8 + 8);
         let lines = named.bytes_to_go_on(&Costs::of(|costs| costs.line = 1));
-        assert_eq!(lines, 2 * 2);
+        assert_eq!(lines, 3 * 2);
+        assert_eq!(count(|costs| costs.screen = 1), 1);
+        // Three lines on the page that is hidden, and two of 80 cells each.
+        assert_eq!(count(|costs| costs.screen_line = 1), 5);
+        assert_eq!(count(|costs| costs.cell = 1), 3 * 80);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
         assert_eq!(count(|costs| costs.namespace = 1), 8);

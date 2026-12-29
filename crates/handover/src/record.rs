@@ -5,21 +5,21 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, BridgePort,
-        BridgeStations, CallFilter, CallLimits, Clock, Consoles, Credentials, Datagrams,
-        Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File, FrameMarks,
-        Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms, GroupReports,
-        Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc,
-        KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
+        BridgeStations, CallFilter, CallLimits, Clock, ConsoleControl, Consoles, Credentials,
+        Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File,
+        FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
+        GroupReports, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
+        Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
         MadeInterface, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
         MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace,
         Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object,
         Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue,
         Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket, Requests, Route,
-        RouteRule, Routing, Rules, Ruleset, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo,
-        SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, SwapArea,
-        SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
-        UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
+        RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
+        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space,
+        SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
+        TimerFd, TrackedConnections, TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket,
+        Unread, UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
         WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
@@ -90,6 +90,9 @@ pub struct Record {
     pub swapped_pages: Vec<SwappedPages>,
     pub terminals: Vec<Terminal>,
     pub pseudo_terminals: Vec<PseudoTerminal>,
+    /// By the numbers of their terminals, as their texts.
+    pub screens: Vec<Screen>,
+    pub screen_texts: Vec<ScreenText>,
     pub pipes: Vec<Pipe>,
     pub eventfds: Vec<EventFd>,
     pub timerfds: Vec<TimerFd>,
@@ -149,6 +152,8 @@ pub struct Record {
     /// By their filesystems, and then by their numbers.
     pub overlay_files: Vec<OverlayFiles>,
     pub processes: Vec<Process>,
+    /// There if a program has a say in what is in front, or hears of that.
+    pub console_control: Option<ConsoleControl>,
     pub call_filters: Vec<CallFilter>,
     pub limits: Vec<CallLimits>,
     pub threads: Vec<Thread>,
@@ -218,6 +223,15 @@ impl Record {
         &all[first..end.max(first)]
     }
 
+    /// The text on a page of the screen of `terminal`.
+    pub fn text_of(&self, terminal: u32, is_hidden: bool) -> &[ScreenText] {
+        let all = &self.screen_texts;
+        let of = |text: &ScreenText| (text.terminal, text.is_hidden);
+        let first = all.partition_point(|text| of(text) < (terminal, is_hidden));
+        let end = all.partition_point(|text| of(text) <= (terminal, is_hidden));
+        &all[first..end.max(first)]
+    }
+
     /// A record without programs and without files.
     pub fn of_machine(machine: Machine, clock: Clock) -> Self {
         Self {
@@ -266,6 +280,8 @@ impl Record {
             swapped_pages: Vec::new(),
             terminals: Vec::new(),
             pseudo_terminals: Vec::new(),
+            screens: Vec::new(),
+            screen_texts: Vec::new(),
             pipes: Vec::new(),
             eventfds: Vec::new(),
             timerfds: Vec::new(),
@@ -315,6 +331,7 @@ impl Record {
             overlays: Vec::new(),
             overlay_files: Vec::new(),
             processes: Vec::new(),
+            console_control: None,
             call_filters: Vec::new(),
             limits: Vec::new(),
             threads: Vec::new(),
@@ -426,6 +443,8 @@ impl Record {
         all(taker, &self.swapped_pages)?;
         all(taker, &self.terminals)?;
         all(taker, &self.pseudo_terminals)?;
+        all(taker, &self.screens)?;
+        all(taker, &self.screen_texts)?;
         all(taker, &self.pipes)?;
         all(taker, &self.eventfds)?;
         all(taker, &self.timerfds)?;
@@ -465,6 +484,7 @@ impl Record {
         all(taker, &self.overlays)?;
         all(taker, &self.overlay_files)?;
         all(taker, &self.processes)?;
+        all(taker, self.console_control.as_slice())?;
         all(taker, &self.call_filters)?;
         all(taker, &self.limits)?;
         all(taker, &self.threads)?;
@@ -652,6 +672,8 @@ pub(crate) struct Parts {
     swapped_pages: Vec<SwappedPages>,
     terminals: Vec<Terminal>,
     pseudo_terminals: Vec<PseudoTerminal>,
+    screens: Vec<Screen>,
+    screen_texts: Vec<ScreenText>,
     pipes: Vec<Pipe>,
     eventfds: Vec<EventFd>,
     timerfds: Vec<TimerFd>,
@@ -701,6 +723,7 @@ pub(crate) struct Parts {
     overlays: Vec<Overlay>,
     overlay_files: Vec<OverlayFiles>,
     processes: Vec<Process>,
+    console_control: Vec<ConsoleControl>,
     call_filters: Vec<CallFilter>,
     limits: Vec<CallLimits>,
     threads: Vec<Thread>,
@@ -781,6 +804,8 @@ impl Parts {
             SwappedPages::KIND => push(&mut self.swapped_pages, found),
             Terminal::KIND => push(&mut self.terminals, found),
             PseudoTerminal::KIND => push(&mut self.pseudo_terminals, found),
+            Screen::KIND => push(&mut self.screens, found),
+            ScreenText::KIND => push(&mut self.screen_texts, found),
             Pipe::KIND => push(&mut self.pipes, found),
             EventFd::KIND => push(&mut self.eventfds, found),
             TimerFd::KIND => push(&mut self.timerfds, found),
@@ -830,6 +855,7 @@ impl Parts {
             Overlay::KIND => push(&mut self.overlays, found),
             OverlayFiles::KIND => push(&mut self.overlay_files, found),
             Process::KIND => push(&mut self.processes, found),
+            ConsoleControl::KIND => push(&mut self.console_control, found),
             CallFilter::KIND => push(&mut self.call_filters, found),
             CallLimits::KIND => push(&mut self.limits, found),
             Thread::KIND => push(&mut self.threads, found),
@@ -871,6 +897,7 @@ impl Parts {
         let (log, network) = (one(self.logs)?, one(self.networks)?);
         let groups = one(self.groups)?;
         let consoles = one(self.consoles)?;
+        let console_control = one(self.console_control)?;
         let bpf_numbers = one(self.bpf_numbers)?;
         if bpf_numbers.is_none() && !(self.bpf_maps.is_empty() && self.bpf_programs.is_empty()) {
             return Err(NOT_ONCE.of(BpfNumbers::NAME));
@@ -928,6 +955,8 @@ impl Parts {
             swapped_pages: self.swapped_pages,
             terminals: self.terminals,
             pseudo_terminals: self.pseudo_terminals,
+            screens: self.screens,
+            screen_texts: self.screen_texts,
             pipes: self.pipes,
             eventfds: self.eventfds,
             timerfds: self.timerfds,
@@ -977,6 +1006,7 @@ impl Parts {
             overlays: self.overlays,
             overlay_files: self.overlay_files,
             processes: self.processes,
+            console_control,
             call_filters: self.call_filters,
             limits: self.limits,
             threads: self.threads,
