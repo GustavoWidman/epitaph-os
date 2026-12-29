@@ -70,7 +70,8 @@ fields! {
         pub is_suspended: bool,
         /// The last close removes it.
         pub goes_when_closed: bool,
-        /// These three as a [`LoopDisk`] has them.
+        /// These three as a [`LoopDisk`] has them. The first is 0 if nobody ever
+        /// loaded a table, as the disk is no device before that.
         pub sequence: u64,
         pub read_ahead: u64,
         pub is_protected: bool,

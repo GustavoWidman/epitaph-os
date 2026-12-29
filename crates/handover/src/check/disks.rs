@@ -129,6 +129,9 @@ fn check_mapped(record: &Record, disk: &MappedDisk) -> Checked {
     if !is_name(&disk.uuid.0, MOST_UUID) {
         return Err("no such UUID");
     }
+    if disk.sequence == 0 && (disk.table.is_some() || disk.next.is_some()) {
+        return Err("a table on what is no device");
+    }
     let targets = record.targets_of(disk.device);
     let own = targets.partition_point(|target| !target.is_next);
     let (own, next) = targets.split_at(own);

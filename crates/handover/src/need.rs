@@ -7,8 +7,8 @@ use core::ops::Range;
 use crate::{
     parts::{
         AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Keymap, Kind,
-        MadeInterface, MadeOf, MemoryNode, NexthopWay, Object, Owner, RouteWay, Run, RunMarks,
-        Typed, VirtualConsole, WaitNow, INSTRUCTION_BYTES,
+        MadeInterface, MadeOf, MappedTarget, MemoryNode, NexthopWay, Object, Owner, RouteWay, Run,
+        RunMarks, TargetKind, Typed, VirtualConsole, WaitNow, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Bytes, Record, PAGE_SIZE,
@@ -204,6 +204,17 @@ pub struct Costs {
     pub bpf_check: u64,
     /// The programs that a control group has in one place.
     pub bpf_programs: u64,
+    /// A loop disk or a mapped one, without what serves its sectors, and a
+    /// partition of one.
+    pub made_disk: u64,
+    pub partition: u64,
+    /// What serves the requests of a loop disk that has a file.
+    pub loop_file: u64,
+    /// A target of a mapped disk, what one that encrypts has more than that, and
+    /// what all of those have together.
+    pub target: u64,
+    pub cipher: u64,
+    pub ciphers: u64,
 }
 
 /// By how many bits of the number of a page the tables of each level differ,
@@ -288,6 +299,25 @@ impl Record {
             + files.sum::<u64>()
             + opens.sum::<usize>() as u64 * costs.nfs_open
             + owners.sum::<usize>() as u64 * costs.nfs_owner
+    }
+
+    /// The bytes that a kernel takes to make the disks that are made of files and
+    /// of others.
+    pub fn bytes_for_disks(&self, costs: &Costs) -> u64 {
+        let files = self.loop_disks.iter().filter_map(|disk| disk.file.as_ref());
+        let of_files = files.map(|file| {
+            let partitions = file.partitions.len() as u64;
+            costs.loop_file + partitions * costs.partition
+        });
+        let targets = &self.mapped_targets;
+        let is_cipher = |target: &&MappedTarget| matches!(target.kind, TargetKind::Crypt(_));
+        let ciphers = targets.iter().filter(is_cipher).count() as u64;
+        let disks = self.loop_disks.len() + self.mapped_disks.len();
+        disks as u64 * costs.made_disk
+            + of_files.sum::<u64>()
+            + targets.len() as u64 * costs.target
+            + ciphers * costs.cipher
+            + ciphers.min(1) * costs.ciphers
     }
 
     /// The bytes that a kernel takes to read where packets go, over what it takes
@@ -839,6 +869,12 @@ impl Costs {
             bpf_instruction: 0,
             bpf_check: 0,
             bpf_programs: 0,
+            made_disk: 0,
+            partition: 0,
+            loop_file: 0,
+            target: 0,
+            cipher: 0,
+            ciphers: 0,
         };
         change(&mut costs);
         costs
@@ -1136,6 +1172,26 @@ mod tests {
         assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));
         assert_eq!(programs, 1);
+    }
+
+    #[test]
+    fn disks_made_of_others_count() {
+        let mut record = sample();
+        let count =
+            |record: &Record, change: fn(&mut Costs)| record.bytes_for_disks(&Costs::of(change));
+        let disks = record.loop_disks.len() + record.mapped_disks.len();
+        assert_eq!(count(&record, |costs| costs.made_disk = 1), disks as u64);
+        // One of the three loop disks has no file.
+        assert_eq!(count(&record, |costs| costs.loop_file = 1), 2);
+        assert_eq!(count(&record, |costs| costs.partition = 1), 2);
+        let targets = record.mapped_targets.len() as u64;
+        assert_eq!(count(&record, |costs| costs.target = 1), targets);
+        assert_eq!(count(&record, |costs| costs.cipher = 1), 3);
+        assert_eq!(count(&record, |costs| costs.ciphers = 1), 1);
+        record
+            .mapped_targets
+            .retain(|target| !matches!(target.kind, TargetKind::Crypt(_)));
+        assert_eq!(count(&record, |costs| costs.ciphers = 1), 0);
     }
 
     #[test]

@@ -376,6 +376,19 @@ fn a_mapped_disk_has_names_and_tables() {
             record.mapped_disks[2].uuid = record.mapped_disks[0].uuid.clone()
         }),
         ("fits", |record| record.mapped_disks[1].uuid.0.clear()),
+        ("fits", |record| {
+            let disk = MappedDisk {
+                device: SWAP + 1,
+                name: Bytes(b"empty".to_vec()),
+                sequence: 0,
+                table: None,
+                ..record.mapped_disks[2].clone()
+            };
+            record.mapped_disks.push(disk)
+        }),
+        ("mapped disk: a table on what is no device", |record| {
+            record.mapped_disks[1].sequence = 0
+        }),
         ("mapped disk: a table without its targets", |record| {
             record.mapped_disks[0].table = None
         }),
