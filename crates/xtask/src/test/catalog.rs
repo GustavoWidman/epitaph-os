@@ -349,7 +349,6 @@ impl Image {
             | Self::Apps
             | Self::Debug
             | Self::Firmware
-            | Self::Nixos
             | Self::NixosBeside
             | Self::NixosFallback
             | Self::NixosMixed
@@ -368,19 +367,16 @@ impl Image {
         }
     }
 
-    /// How long a boot of it may run. The user and disk boots run the most
-    /// tests; a hang in one shows long before, as a silent console or a
-    /// test past its own limit.
+    /// How long a boot of it may run. The user, disk, services and nixos boots
+    /// run the most tests; a hang in one shows long before, as a silent console
+    /// or a test past its own limit.
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
-            Self::User | Self::Disk => Duration::from_secs(180),
+            Self::User | Self::Disk | Self::Services | Self::Nixos => Duration::from_secs(180),
             Self::Ktest | Self::Pressure => Duration::from_secs(90),
-            Self::Cairn
-            | Self::Kexec
-            | Self::Store
-            | Self::Firmware
-            | Self::Nixos
-            | Self::NixosSystemd => Duration::from_secs(120),
+            Self::Cairn | Self::Kexec | Self::Store | Self::Firmware | Self::NixosSystemd => {
+                Duration::from_secs(120)
+            }
             Self::Hello => Duration::from_secs(660),
             Self::Xfstests => XFSTESTS_DEADLINE + Duration::from_secs(60),
             Self::Apps
