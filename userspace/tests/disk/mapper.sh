@@ -95,6 +95,17 @@ done
 [ ! -d /sys/block/"$name" ] || fail "the disk stays after its last user"
 dmsetup mknodes
 
+# A mapped disk has no partitions, whatever a table on it says.
+printf 'label: gpt\nstart=2048,size=8192\n' | sfdisk -q /tmp/two
+dmsetup create whole --table "0 $((16 * 2048)) linear $two 0"
+refused blockdev --rereadpt /dev/mapper/whole
+grep -q "Invalid argument" /tmp/refused || fail "$(cat /tmp/refused)"
+refused addpart /dev/mapper/whole 1 2048 8192
+grep -q "Invalid argument" /tmp/refused || fail "$(cat /tmp/refused)"
+name=$(basename "$(readlink -f /sys/dev/block/"$(numbers /dev/mapper/whole)")")
+[ -z "$(find /sys/block/"$name"/ -name partition)" ] || fail "a mapped disk has partitions"
+dmsetup remove whole
+
 # Tables that are wrong leave nothing behind.
 refused dmsetup create bad --table "0 100000 linear $one 0"
 refused dmsetup create bad --table "8 8 zero"
