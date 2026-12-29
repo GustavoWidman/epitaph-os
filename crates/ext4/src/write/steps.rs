@@ -126,6 +126,20 @@ impl<S: BlockSource> Filesystem<S> {
         self.trim_map(inode, start)
     }
 
+    /// Ends the steps of a change of `inode` that has links, if it had more
+    /// than one. The caller writes the inode.
+    pub(super) fn finish_steps(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        if !self.is_unfinished(inode.ino) {
+            return Ok(());
+        }
+        if inode.links != 0 && self.state()?.orphans.previous.contains_key(&inode.ino) {
+            self.unorphan(inode)?;
+            inode.dtime = 0;
+        }
+        self.state()?.unfinished.remove(&inode.ino);
+        Ok(())
+    }
+
     /// Frees the blocks of `inode` from its last one back to logical block
     /// `start`, until the transaction is full. Returns whether some are left.
     /// The map names none that is free, and the inode is written if this fails.
