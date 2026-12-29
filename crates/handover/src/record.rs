@@ -9,19 +9,20 @@ use crate::{
         Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File,
         FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
         GroupReports, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
-        Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
-        MadeInterface, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
-        MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace,
-        Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
-        NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
-        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
-        QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
-        Screen, ScreenText, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
-        Setting, SocketAttributes, SocketFilter, Space, SwapArea, SwappedPages, TcpClosed,
-        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
-        TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice,
-        WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, LoopDisk,
+        Machine, MadeInterface, MappedDisk, MappedFile, MappedTarget, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
+        MountedFilesystem, MulticastRouters, NamedFile, Namespace, Neighbor, NetNamespace,
+        NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens,
+        Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe,
+        Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket,
+        Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText,
+        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
+        SocketAttributes, SocketFilter, Space, SwapArea, SwappedPages, TcpClosed, TcpConnection,
+        TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue,
+        TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
+        ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
+        WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -120,6 +121,8 @@ pub struct Record {
     pub layers: Vec<Layer>,
     pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
+    /// In the order of their device numbers.
+    pub loop_disks: Vec<LoopDisk>,
     pub interests: Vec<Interests>,
     /// By their sockets, and then in order.
     pub messages: Vec<Messages>,
@@ -174,6 +177,10 @@ pub struct Record {
     pub aarch64_registers: Vec<Aarch64Registers>,
     /// In the order of their places.
     pub disk_settings: Vec<DiskSettings>,
+    /// In the order of their device numbers.
+    pub mapped_disks: Vec<MappedDisk>,
+    /// By their disks.
+    pub mapped_targets: Vec<MappedTarget>,
     pub disk_filesystems: Vec<DiskFilesystem>,
     pub memory_filesystems: Vec<MemoryFilesystem>,
     pub memory_inodes: Vec<MemoryInodes>,
@@ -235,6 +242,15 @@ impl Record {
         let of = |text: &ScreenText| (text.terminal, text.is_hidden);
         let first = all.partition_point(|text| of(text) < (terminal, is_hidden));
         let end = all.partition_point(|text| of(text) <= (terminal, is_hidden));
+        &all[first..end.max(first)]
+    }
+
+    /// The targets of the mapped disk with the number `device`, those of its
+    /// next table last.
+    pub fn targets_of(&self, device: u64) -> &[MappedTarget] {
+        let all = &self.mapped_targets;
+        let first = all.partition_point(|target| target.disk < device);
+        let end = all.partition_point(|target| target.disk <= device);
         &all[first..end.max(first)]
     }
 
@@ -309,6 +325,7 @@ impl Record {
             layers: Vec::new(),
             unix_sockets: Vec::new(),
             files: Vec::new(),
+            loop_disks: Vec::new(),
             interests: Vec::new(),
             messages: Vec::new(),
             datagrams: Vec::new(),
@@ -352,6 +369,8 @@ impl Record {
             x86_registers: Vec::new(),
             aarch64_registers: Vec::new(),
             disk_settings: Vec::new(),
+            mapped_disks: Vec::new(),
+            mapped_targets: Vec::new(),
             disk_filesystems: Vec::new(),
             memory_filesystems: Vec::new(),
             memory_inodes: Vec::new(),
@@ -411,6 +430,8 @@ impl Record {
         all(taker, &self.views)?;
         all(taker, &self.view_times)?;
         all(taker, &self.disk_settings)?;
+        all(taker, &self.mapped_disks)?;
+        all(taker, &self.mapped_targets)?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
@@ -475,6 +496,7 @@ impl Record {
         all(taker, &self.packet_filter)?;
         all(taker, &self.tracked_connections)?;
         all(taker, &self.files)?;
+        all(taker, &self.loop_disks)?;
         all(taker, &self.handlers)?;
         all(taker, &self.places)?;
         all(taker, &self.descriptors)?;
@@ -709,6 +731,7 @@ pub(crate) struct Parts {
     layers: Vec<Layer>,
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
+    loop_disks: Vec<LoopDisk>,
     interests: Vec<Interests>,
     messages: Vec<Messages>,
     datagrams: Vec<Datagrams>,
@@ -752,6 +775,8 @@ pub(crate) struct Parts {
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
     disk_settings: Vec<DiskSettings>,
+    mapped_disks: Vec<MappedDisk>,
+    mapped_targets: Vec<MappedTarget>,
     disk_filesystems: Vec<DiskFilesystem>,
     memory_filesystems: Vec<MemoryFilesystem>,
     memory_inodes: Vec<MemoryInodes>,
@@ -845,6 +870,7 @@ impl Parts {
             Layer::KIND => push(&mut self.layers, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
+            LoopDisk::KIND => push(&mut self.loop_disks, found),
             Interests::KIND => push(&mut self.interests, found),
             Messages::KIND => push(&mut self.messages, found),
             Datagrams::KIND => push(&mut self.datagrams, found),
@@ -888,6 +914,8 @@ impl Parts {
             X86Registers::KIND => push(&mut self.x86_registers, found),
             Aarch64Registers::KIND => push(&mut self.aarch64_registers, found),
             DiskSettings::KIND => push(&mut self.disk_settings, found),
+            MappedDisk::KIND => push(&mut self.mapped_disks, found),
+            MappedTarget::KIND => push(&mut self.mapped_targets, found),
             DiskFilesystem::KIND => push(&mut self.disk_filesystems, found),
             MemoryFilesystem::KIND => push(&mut self.memory_filesystems, found),
             MemoryInodes::KIND => push(&mut self.memory_inodes, found),
@@ -1000,6 +1028,7 @@ impl Parts {
             layers: self.layers,
             unix_sockets: self.unix_sockets,
             files: self.files,
+            loop_disks: self.loop_disks,
             interests: self.interests,
             messages: self.messages,
             datagrams: self.datagrams,
@@ -1043,6 +1072,8 @@ impl Parts {
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
             disk_settings: self.disk_settings,
+            mapped_disks: self.mapped_disks,
+            mapped_targets: self.mapped_targets,
             disk_filesystems: self.disk_filesystems,
             memory_filesystems: self.memory_filesystems,
             memory_inodes: self.memory_inodes,

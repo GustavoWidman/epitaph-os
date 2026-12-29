@@ -1,8 +1,10 @@
-//! What programs set of disks, whether or not somebody uses them.
+//! What programs set of disks, whether or not somebody uses them, and the disks
+//! that they made of files and of others.
 
 use alloc::vec::Vec;
 
-use crate::wire::{fields, Bytes};
+use super::{Payload, Place};
+use crate::wire::{bits, choices, fields, Bytes};
 
 fields! {
     /// A disk that programs changed since a driver found it. The next kernel
@@ -40,5 +42,202 @@ fields! {
         pub is_protected: bool,
         /// The length of the partition, or of the disk, in bytes.
         pub len: u64,
+    }
+
+    /// A disk of the device mapper.
+    pub struct MappedDisk {
+        /// Its device number as `stat` shows it.
+        pub device: u64,
+        pub name: Bytes,
+        /// Empty if it has none.
+        pub uuid: Bytes,
+        /// The number of the last event, for which `DM_DEV_WAIT` waits.
+        pub events: u32,
+        /// It keeps requests until it is resumed.
+        pub is_suspended: bool,
+        /// The last close removes it.
+        pub goes_when_closed: bool,
+        /// These three as a [`LoopDisk`] has them.
+        pub sequence: u64,
+        pub read_ahead: u64,
+        pub is_protected: bool,
+        /// The table that it has, and the one that the next resume puts in its
+        /// place.
+        pub table: Option<MappedTable>,
+        pub next: Option<MappedTable>,
+    }
+
+    pub struct MappedTable {
+        /// Whether whoever loaded it asked for a disk that nobody writes to.
+        pub is_read_only: bool,
+        /// How many [targets](MappedTarget) it has.
+        pub targets: u32,
+    }
+
+    /// What serves some sectors of a mapped disk. Those of a table follow each
+    /// other as their sectors do, from the first one on, and those of the next
+    /// table follow them.
+    pub struct MappedTarget {
+        /// The device number of the disk.
+        pub disk: u64,
+        /// Whether it is of the next table.
+        pub is_next: bool,
+        /// How many sectors of 512 bytes it serves.
+        pub sectors: u64,
+        pub kind: TargetKind,
+    }
+
+    /// The sectors of a device from `start` on.
+    pub struct TargetPart {
+        pub device: u64,
+        pub start: u64,
+    }
+
+    /// A part that is encrypted with AES-XTS.
+    pub struct CryptTarget {
+        pub part: TargetPart,
+        pub key: CryptKey,
+        /// The number of its first sector, from which that sector is encrypted.
+        pub first: u64,
+        /// The bytes that are encrypted as one.
+        pub unit: u32,
+        pub options: CryptOptions,
+    }
+
+    /// A key that a table names and does not have written out.
+    pub struct RingKey {
+        /// The key itself: it may be in no keyring any more.
+        pub key: Payload,
+        /// What it is called in a keyring.
+        pub kind: Bytes,
+        pub name: Bytes,
+    }
+
+    /// A part whose requests go wrong at times.
+    pub struct FlakeyTarget {
+        pub part: TargetPart,
+        /// For how many seconds all goes well, and for how many it does not,
+        /// one after the other from `since` on.
+        pub up: u32,
+        pub down: u32,
+        pub faults: Faults,
+        pub since: u64,
+    }
+
+    /// A loop disk, with or without a file. The next kernel has these and no
+    /// others.
+    pub struct LoopDisk {
+        /// Its device number as `stat` shows it.
+        pub device: u64,
+        /// What `BLKGETDISKSEQ` gives, which no other disk ever has.
+        pub sequence: u64,
+        /// How much to read ahead, in sectors of 512 bytes.
+        pub read_ahead: u64,
+        /// `BLKROSET` made it read-only.
+        pub is_protected: bool,
+        pub file: Option<LoopFile>,
+    }
+
+    /// What a loop disk has its sectors in.
+    pub struct LoopFile {
+        pub on: LoopOn,
+        /// Where in there the disk starts, and at how many bytes it ends or 0
+        /// for all of them.
+        pub offset: u64,
+        pub size_limit: u64,
+        /// How many sectors of 512 bytes it has, whatever became of the file
+        /// since.
+        pub sectors: u64,
+        /// The bytes of a block.
+        pub block: u32,
+        /// `LO_FLAGS_*`.
+        pub flags: u32,
+        /// `lo_file_name`, which is whatever a program says.
+        pub name: [u8; 64],
+        /// In the order of their numbers.
+        pub partitions: Vec<LoopPartition>,
+    }
+
+    /// A device that a loop disk is on.
+    pub struct LoopDevice {
+        pub device: u64,
+        /// The file by which somebody opened it, and the flags of `open`.
+        pub place: Place,
+        pub flags: u32,
+    }
+
+    /// A partition of a loop disk.
+    pub struct LoopPartition {
+        pub number: u32,
+        /// Its device number as `stat` shows it.
+        pub device: u64,
+        /// Where it starts, and its length, in sectors of 512 bytes.
+        pub start: u64,
+        pub sectors: u64,
+        /// What the table on the disk has for it.
+        pub label: Bytes,
+        pub uuid: Bytes,
+        pub is_protected: bool,
+    }
+}
+
+choices! {
+    pub enum TargetKind {
+        1 => Linear(TargetPart),
+        2 => Crypt(CryptTarget),
+        3 => Flakey(FlakeyTarget),
+        /// It reads as zeroes.
+        4 => Zero,
+        5 => Error,
+    }
+
+    /// The two keys of AES-XTS, one after the other.
+    pub enum CryptKey {
+        /// The table has it written out.
+        1 => Bytes(Payload),
+        2 => Ring(RingKey),
+        /// One of so many bytes that somebody wiped. Its disk is suspended, and
+        /// takes no resume until it gets another one.
+        3 => Wiped(u32),
+    }
+
+    /// What a loop disk is on.
+    pub enum LoopOn {
+        /// The number of an open [file](super::File) of a filesystem.
+        1 => File(u32),
+        2 => Device(LoopDevice),
+    }
+}
+
+bits! {
+    /// What a table asks of a target that encrypts.
+    pub struct CryptOptions: u32 {
+        ALLOW_DISCARDS = 1,
+        SAME_CPU_CRYPT = 2,
+        HIGH_PRIORITY = 4,
+        SUBMIT_FROM_CRYPT_CPUS = 8,
+        NO_READ_WORKQUEUE = 16,
+        NO_WRITE_WORKQUEUE = 32,
+        /// Units have numbers that follow each other, not those of sectors.
+        COUNT_UNITS = 64,
+    }
+
+    /// What goes wrong at a flakey target. At most one of the last two does.
+    pub struct Faults: u32 {
+        READS_FAIL = 1,
+        WRITES_VANISH = 2,
+        WRITES_FAIL = 4,
+    }
+}
+
+impl TargetKind {
+    /// The part of a device that has its sectors.
+    pub fn part(&self) -> Option<&TargetPart> {
+        match self {
+            Self::Linear(part) => Some(part),
+            Self::Crypt(crypt) => Some(&crypt.part),
+            Self::Flakey(flakey) => Some(&flakey.part),
+            Self::Zero | Self::Error => None,
+        }
     }
 }

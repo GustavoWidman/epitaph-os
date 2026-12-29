@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 53] = [
+    let of_a_program: [fn(&mut Record); 56] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -264,6 +264,9 @@ fn files_go_on_without_a_program() {
         |record| record.semaphore_waits = sample::x86().semaphore_waits,
         |record| record.queue_directories = sample::x86().queue_directories,
         |record| record.posix_queues = sample::x86().posix_queues,
+        |record| record.loop_disks = sample::x86().loop_disks,
+        |record| record.mapped_disks = sample::x86().mapped_disks,
+        |record| record.mapped_targets = sample::x86().mapped_targets,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -1239,6 +1242,9 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.log_readers.clear();
             record.group_openings.clear();
             record.mapped_files.clear();
+            record.loop_disks.clear();
+            record.mapped_disks.clear();
+            record.mapped_targets.clear();
             record.segments.clear();
             record.posix_queues.clear();
             record.spaces[1]

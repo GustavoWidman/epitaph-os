@@ -3013,6 +3013,7 @@ fn machine_and_program() -> Record {
         layers: layers(),
         unix_sockets: unix_sockets(),
         files: files(),
+        loop_disks: Vec::new(),
         interests: interests(),
         messages: messages(),
         datagrams: Vec::new(),
@@ -3088,6 +3089,8 @@ fn machine_and_program() -> Record {
             is_protected: false,
             protected_partitions: vec![1, 3],
         }],
+        mapped_disks: Vec::new(),
+        mapped_targets: Vec::new(),
         disk_filesystems: vec![disk_filesystem()],
         memory_filesystems: vec![filesystem],
         memory_inodes,
@@ -3240,6 +3243,7 @@ fn with_sockets() -> Record {
     super::queues::add(&mut record);
     super::multicast::add(&mut record);
     super::nfs::add(&mut record);
+    super::disks::add(&mut record);
     record
 }
 
