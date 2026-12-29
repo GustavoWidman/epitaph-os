@@ -40,8 +40,8 @@ use crate::{
         socket::LinkSocket,
     },
     process::work,
+    sched,
     test::{check, net::wait_for_work, TestResult},
-    time,
 };
 
 const PACKET_MR_MULTICAST: u16 = 0;
@@ -98,10 +98,14 @@ fn take_as_long<const N: usize>(
     Ok(())
 }
 
+/// How long the CPU was at `work`. The host of the machine may have it do
+/// something else meanwhile, for longer than a few take and so only as many go
+/// on. It says how long that was, which the time of a thread leaves out.
 fn time_of(work: impl FnOnce() -> TestResult) -> Result<Duration, &'static str> {
-    let from = time::now();
+    let task = sched::current();
+    let from = task.time().ran;
     work()?;
-    Ok(time::now().saturating_duration_since(from))
+    Ok(Duration::from_nanos(task.time().ran - from))
 }
 
 /// Fails if `work` takes many changes of `net`.
