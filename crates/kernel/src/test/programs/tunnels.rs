@@ -17,7 +17,7 @@ use handover::{
     Bytes as Name, Record,
 };
 
-use super::{machine, network::with_each_refused};
+use super::{machine, network::with_each_refused, queues::go_on_with_queues};
 use crate::{
     inet, log,
     namespace::{Net, NetNs},
@@ -293,5 +293,6 @@ fn goes_on(record: &Record, own: &Interface) -> TestResult {
         log!(Error, "ktest: {found:?} and not {own:?}");
         return Err("another interface");
     }
-    check(wireguard::under_way() == 0, "something is under way")
+    check(wireguard::under_way() == 0, "something is under way")?;
+    go_on_with_queues(&[TUNNEL])
 }

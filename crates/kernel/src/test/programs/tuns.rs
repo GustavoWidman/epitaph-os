@@ -20,7 +20,7 @@ use net::{
 };
 use vfs::OpenFile;
 
-use super::{machine, network::with_each_refused};
+use super::{machine, network::with_each_refused, queues::go_on_with_queues};
 use crate::{
     log,
     namespace::{Net, NetNs},
@@ -233,6 +233,7 @@ fn go_on(record: &Record) -> TestResult {
     check(again.frames == record.frames, "other packets")?;
     check(again.waiting == record.waiting, "other bytes of packets")?;
     are_read(&files[0].1)?;
+    go_on_with_queues(&[TAP, TUN])?;
     refuses_others(record)
 }
 

@@ -330,7 +330,7 @@ impl<P: Packet> Queue<P> {
 
     /// An empty queue that goes on at monotonic time `now` in ns from what
     /// another one had, with `children` for its classes. `tokens` are those
-    /// that [`Queue::tokens`] told of.
+    /// that [`Queue::tokens`] told of, or more for a full bucket.
     pub fn again(
         (kind, limit, handle): (Kind, u32, u32),
         stats: Stats,

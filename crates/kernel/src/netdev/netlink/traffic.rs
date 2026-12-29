@@ -50,9 +50,19 @@ mod fq_codel {
 use attribute::{KIND, OPTIONS, STATS2, XSTATS};
 use handle::{MAJOR, ROOT};
 
+/// How many handles were given, and one.
+static NEXT: AtomicU32 = AtomicU32::new(1);
+
 fn new_handle() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
     (handle::FIRST_AUTO + NEXT.fetch_add(1, Ordering::Relaxed) % handle::AUTO_COUNT) << 16
+}
+
+/// Has no other discipline get `handle` soon, which the last kernel gave to one
+/// or somebody chose.
+pub fn keep_handle(handle: u32) {
+    if let Some(given) = (handle >> 16).checked_sub(handle::FIRST_AUTO) {
+        NEXT.fetch_max(given + 1, Ordering::Relaxed);
+    }
 }
 
 /// These disciplines create their classes with the queue. As on Linux

@@ -5,7 +5,7 @@ use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
     cell::Cell,
     iter,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -38,12 +38,14 @@ use net::{
 use crate::{
     device::lasting_place,
     inet::{
-        now,
+        fou, now,
         tcp::{
             self,
             record::connection::{parts_again, recorded, Around, Queues},
             Connections,
         },
+        udp::tunnel::Bound,
+        Family,
     },
     kexec::{memory::scarce, programs::pages_to_read},
     log,
@@ -66,14 +68,24 @@ use crate::{
 
 pub fn what_somebody_set_up_is_named() -> TestResult {
     check_lines("nobody set up", &start::changes(&Net::INITIAL), &[])?;
-    let lo = Net::INITIAL.config();
-    let lo = &lo.links[0].interface;
-    let set_handle = |handle| lo.discipline(0, |it| it.queue.handle = handle);
-    set_handle(1 << 16);
+    let setting = fou::Setting {
+        family: Family::V4,
+        bound: Bound {
+            local: SocketAddr::from(([0; 4], 5555)),
+            remote: None,
+            device: 0,
+        },
+        protocol: 4,
+        no_partial: false,
+    };
+    let ports = &Net::INITIAL.inet.fou;
+    let added = ports.add(&Net::INITIAL, setting);
+    added.map_err(|_| "a port cannot be opened")?;
     let lines = start::changes(&Net::INITIAL);
-    set_handle(0);
-    let queue = "the network interface lo has a queue of tc";
-    check_lines("tc", &lines, &[queue])?;
+    let removed = ports.remove(setting.family, &setting.bound);
+    removed.map_err(|_| "a port cannot be closed")?;
+    let port = "there are ports for tunnels in UDP";
+    check_lines("a port", &lines, &[port])?;
     check_lines(
         "nobody set up any more",
         &start::changes(&Net::INITIAL),

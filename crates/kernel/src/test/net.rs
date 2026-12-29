@@ -4,7 +4,6 @@
 
 use alloc::{
     boxed::Box,
-    format,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
@@ -19,6 +18,7 @@ use core::{
 
 use abi::Errno;
 use buffer::Buffer;
+use handover::parts::INITIAL;
 use net::{
     bytes::{Checksum, PIECES},
     charge::{SendMemory, Sender},
@@ -65,8 +65,7 @@ use crate::{
     netdev::{
         self,
         above::bridge_of,
-        backlog, bridge,
-        config::{self, start},
+        backlog, bridge, config,
         doorbell::{self, Bell},
         ethernet as link, flags, links, macvlan, neighbor, netlink,
         qdisc::{self, Outgoing, Pending},
@@ -2671,10 +2670,11 @@ fn queues_of_a_card(card: &Interface) -> TestResult {
         }
         check(is_right, why)
     };
-    let is_refused = || {
-        let name = card.name;
-        let why = format!("the network interface {name} has other queues than it would get now");
-        start::changes(net).contains(&why)
+    let is_left = || {
+        let left = qdisc::record::recorded(net, INITIAL);
+        let left = left.map_err(|_| "no memory for a record")?;
+        let mut queues = left.queues.iter();
+        Ok::<_, &str>(queues.any(|queue| queue.interface == card.index))
     };
     let name = card.qdisc_name(false);
     check(name == "noop", "a card has queues before it comes up")?;
@@ -2684,14 +2684,11 @@ fn queues_of_a_card(card: &Interface) -> TestResult {
     is_next(QueueKind::Fq(Default::default()));
     raise(true)?;
     has("mq", "fq", "a card comes up without the default queues")?;
-    check(!is_refused(), "the next kernel would give it other queues")?;
+    check(!is_left()?, "queues are left that the next kernel makes")?;
     is_next(QueueKind::Pfifo);
-    check(is_refused(), "nobody says that the queues would change")?;
+    check(is_left()?, "a card would get other queues")?;
     raise(false)?;
-    check(
-        is_refused(),
-        "nobody says that the queues of a card that is down would change",
-    )?;
+    check(is_left()?, "a card that is down would get other queues")?;
     raise(true)?;
     has("mq", "fq", "a card that comes up again has other queues")?;
 
@@ -2703,7 +2700,7 @@ fn queues_of_a_card(card: &Interface) -> TestResult {
     check(is_gone, "the queues of a card that is down do not go")?;
     has("noop", "pfifo", "a card that is down has new queues")?;
     is_next(QueueKind::Bfifo);
-    check(!is_refused(), "a card without queues is in the way")?;
+    check(!is_left()?, "a card without queues leaves some")?;
     is_next(QueueKind::Pfifo);
 
     let is_there = netlink::set_root(net, card.index, Some("mq"));

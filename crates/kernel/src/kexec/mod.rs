@@ -39,7 +39,7 @@ use crate::{
     fs::rest::{self, Rest},
     inet, kprintln, log,
     namespace::{self, Net, NetNs},
-    netdev::{config, made, quiet::Quiet, tun, wireguard},
+    netdev::{config, made, qdisc, quiet::Quiet, tun, wireguard},
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
@@ -403,6 +403,7 @@ fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> 
         let number_in = |net: &Net| number_of(net, &nets).ok_or(Errno::EAGAIN);
         let tunnels = wireguard::record::recorded(net, number, number_in)?;
         programs = programs.with_tunnels(number, tunnels)?;
+        programs = programs.with_queues(number, qdisc::record::recorded(net, number)?)?;
         programs = programs.with_filter(inet::netfilter::record::recorded(net, number)?)?;
     }
     programs.with_payers()?.with_log()

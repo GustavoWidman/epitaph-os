@@ -249,8 +249,8 @@ impl Port {
     /// What the port itself has of `left`.
     fn recorded(&self) -> (InterfaceMarks, [u32; 2], InterfaceCounts) {
         let Self {
-            // The next kernel makes the queues, and one of tc, or one that it
-            // would not make, stands in its way.
+            // The next kernel makes the queues, or has them from a section of
+            // their own.
             traffic: _,
             // The device says these.
             kind: _,

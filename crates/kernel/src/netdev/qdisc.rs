@@ -6,6 +6,8 @@
 //! few at a time as hops of its [`backlog`], so that no sender does so for
 //! as long as others, or a loop of links, bring more.
 
+pub mod record;
+
 use super::{backlog, Count, Frame, Interface, Port};
 use crate::{
     inet,

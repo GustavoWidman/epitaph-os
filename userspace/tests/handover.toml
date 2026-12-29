@@ -37,7 +37,6 @@ refused = [
 
     # Interfaces of a network namespace.
     "the network interface is no card, in the network namespace N",
-    "the network interface has a queue of tc, in the network namespace N",
 
     # Objects of an IPC namespace.
     "there is a message queue that tells a thread of messages",
