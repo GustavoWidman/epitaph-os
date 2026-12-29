@@ -297,6 +297,7 @@ fn group(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::Flavor;
     use crate::platform::{Accel, Target};
     use crate::test::catalog::{self, Kernel, Suites};
     use crate::test::expect::Script;
@@ -335,7 +336,7 @@ mod tests {
 
     #[test]
     fn shards_cover_the_catalog_once_and_keep_prerequisites() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let boots = all_boots(&scripts);
         for count in [2, 5, 14] {
             let mut actual = Vec::new();
@@ -383,7 +384,7 @@ mod tests {
 
     #[test]
     fn the_user_boots_of_a_shard_have_the_same_tests() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         for index in 1..=5 {
             let mut boots = all_boots(&scripts);
             Shard { index, count: 5 }.keep(&mut boots, None);
@@ -402,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_boot_with_filters_of_its_own_runs_no_more_than_those() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let mut found = 0;
         for index in 1..=3 {
             let mut boots = all_boots(&scripts);
@@ -424,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_boot_with_more_names_than_linux_takes_runs_its_image() {
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let mut boots = all_boots(&scripts);
         boots.retain(|boot| boot.id() == "linux-x86_64-smp4-boot-user");
         let named: Vec<String> = boots[0].expected.iter().take(250).cloned().collect();
@@ -439,7 +440,7 @@ mod tests {
     #[test]
     fn shards_take_about_the_same_time() {
         let seconds = Seconds::load();
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         for (target, jobs) in [(Target::X86_64, 4), (Target::Aarch64, 3)] {
             let mut boots = all_boots(&scripts);
             boots.retain(|boot| boot.kernel == Kernel::Epitaph && boot.target == target);

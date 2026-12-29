@@ -25,6 +25,13 @@ strip = true
 lto = true
 codegen-units = 1
 
+# For the machines of `cargo xtask test --quick`. It builds in a fifth of the
+# time.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [features]
 activation-test = []
 

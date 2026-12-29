@@ -127,6 +127,13 @@ vfs = { path = "crates/vfs" }
 opt-level = 2
 panic = "abort"
 
+# For `cargo xtask test --quick`. Without line tables the kernel compiles faster.
+# A backtrace of it still names the functions, but not the lines, nor what is
+# inlined into the functions.
+[profile.quick]
+inherits = "dev"
+debug = false
+
 [profile.release]
 panic = "abort"
 lto = "fat"

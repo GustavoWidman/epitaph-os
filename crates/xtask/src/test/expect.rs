@@ -52,9 +52,15 @@ pub(crate) enum Step {
 /// Lines of the kernel, which may come right behind a prompt.
 const KERNEL_LINES: &str = r"(?:Epitaph [^\n]*\n)*";
 
+/// What a script writes for the place in the source that a call of a backtrace
+/// has behind its name, and what it stands for: nothing where the kernel has
+/// no line tables.
+const PLACE: &str = "{place}";
+const PLACE_REGEX: &str = r" at \S+:\d+:\d+";
+
 /// What an `expect` waits for.
 pub(crate) struct Pattern {
-    /// As the script has it.
+    /// As the script has it, with what `PLACE` stands for.
     text: String,
     regex: Regex,
     /// Whether it ends with the end of a line. The regex takes the end of what
@@ -63,7 +69,8 @@ pub(crate) struct Pattern {
 }
 
 impl Pattern {
-    fn parse(text: &str) -> Result<Self, regex::Error> {
+    fn parse(text: &str, places: bool) -> Result<Self, regex::Error> {
+        let text = &text.replace(PLACE, if places { PLACE_REGEX } else { "" });
         // A prompt ends with a space, and no newline follows it.
         let prompt = text.strip_suffix('$').filter(|text| text.ends_with(' '));
         let regex = match prompt {
@@ -83,7 +90,7 @@ impl Pattern {
         (!self.ends_line || end < text.len()).then_some(end)
     }
 
-    /// As the script has it.
+    /// As the script has it, with what `PLACE` stands for.
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
@@ -101,7 +108,9 @@ impl Script {
     }
 }
 
-pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
+/// Reads the script `text`. With `places`, the kernel it runs on has line
+/// tables, so a backtrace says where in the source each call is.
+pub(crate) fn parse(stem: &str, text: &str, places: bool) -> Result<Script, String> {
     let mut image = None;
     let mut kernel = None;
     let mut arch = None;
@@ -164,7 +173,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
             "timeout" => timeout = seconds(argument).map_err(error)?,
             "least" => least = seconds(argument).map_err(error)?,
             "expect" => steps.push(Step::Expect {
-                pattern: Pattern::parse(argument)
+                pattern: Pattern::parse(argument, places)
                     .map_err(|err| error(format!("bad regex: {err}")))?,
                 least: std::mem::take(&mut least),
                 timeout,
@@ -245,6 +254,15 @@ fn unescape(text: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::super::catalog;
     use super::*;
+    use crate::commands::Flavor;
+
+    fn parse(stem: &str, text: &str) -> Result<Script, String> {
+        super::parse(stem, text, true)
+    }
+
+    fn find_end(pattern: &str, text: &str) -> Option<usize> {
+        Pattern::parse(pattern, true).unwrap().find_end(text)
+    }
 
     #[test]
     fn parses_a_script() {
@@ -301,21 +319,23 @@ mod tests {
 
     #[test]
     fn a_line_ends_with_its_newline_and_a_prompt_with_the_output() {
-        let end = |pattern: &str, text: &str| Pattern::parse(pattern).unwrap().find_end(text);
         // The echo of `echo ready; sleep 9`, as far as it has come.
-        assert_eq!(end("ready$", "# echo ready"), None);
-        assert_eq!(end("ready$", "# echo ready; sleep 9\nready"), None);
-        assert_eq!(end("ready$", "# echo ready; sleep 9\nready\n"), Some(27));
-        assert_eq!(end("^2\\d?$", "2"), None);
-        assert_eq!(end("^2\\d?$", "29\n"), Some(2));
-        assert_eq!(end("# $", "ready\n/ # "), Some(10));
-        assert_eq!(end("costs 5\\$", "costs 5$"), Some(8));
-        assert_eq!(end("ready", "# echo ready"), Some(12));
+        assert_eq!(find_end("ready$", "# echo ready"), None);
+        assert_eq!(find_end("ready$", "# echo ready; sleep 9\nready"), None);
+        assert_eq!(
+            find_end("ready$", "# echo ready; sleep 9\nready\n"),
+            Some(27)
+        );
+        assert_eq!(find_end("^2\\d?$", "2"), None);
+        assert_eq!(find_end("^2\\d?$", "29\n"), Some(2));
+        assert_eq!(find_end("# $", "ready\n/ # "), Some(10));
+        assert_eq!(find_end("costs 5\\$", "costs 5$"), Some(8));
+        assert_eq!(find_end("ready", "# echo ready"), Some(12));
     }
 
     #[test]
     fn lines_of_the_kernel_may_follow_a_prompt() {
-        let end = |text: &str| Pattern::parse("# $").unwrap().find_end(text);
+        let end = |text: &str| find_end("# $", text);
         let line = "/ # Epitaph large stack bytes left=17392\n";
         assert_eq!(end(line), Some(line.len()));
         assert_eq!(end(&line.repeat(2)), Some(2 * line.len()));
@@ -324,8 +344,22 @@ mod tests {
     }
 
     #[test]
+    fn a_call_has_a_place_where_the_kernel_has_line_tables() {
+        let matches = |places: bool, text: &str| {
+            let pattern = Pattern::parse("^    a::(b|c){place}$", places).unwrap();
+            pattern.find_end(text).is_some()
+        };
+        assert!(matches(true, "    a::b at src/a.rs:7:5\n"));
+        assert!(!matches(true, "    a::b\n"));
+        assert!(!matches(true, "    a::bc at src/a.rs:7:5\n"));
+        assert!(matches(false, "    a::c\n"));
+        assert!(!matches(false, "    a::c at src/a.rs:7:5\n"));
+        assert!(!matches(false, "    a::cd\n"));
+    }
+
+    #[test]
     fn every_script_of_the_console_parses() {
-        assert!(!catalog::scripts().unwrap().is_empty());
+        assert!(!catalog::scripts(Flavor::Debug).unwrap().is_empty());
     }
 
     #[test]

@@ -89,6 +89,7 @@ impl Seconds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::Flavor;
     use crate::platform::{Accel, Target};
     use crate::test::catalog::{self, Suites};
     use crate::test::select;
@@ -116,7 +117,7 @@ mod tests {
              user::long 4 5 6 - 8\n\
              boot::user 1 2 3 4 5\n";
         let seconds = Seconds::parse(TABLE);
-        let scripts = catalog::scripts().unwrap();
+        let scripts = catalog::scripts(Flavor::Debug).unwrap();
         let user = |kernel, target, cpus| {
             let found = select(boots(&scripts), &["user::rseq".into()]);
             let mut found = found

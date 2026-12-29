@@ -47,6 +47,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `sata`, `nvme`, `nvme-4k` or `usb` instead |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
+| `--quick` | | Boot kernels and a service manager that compile faster. See [Quick builds](#quick-builds) |
 | `--products DIR` | none | Boot what `cargo xtask products` made, and run no compiler. See [Products](#products) |
 | `--keep` | | Leave the disks of the boots in `build/test-runs/<boot>/`, to look at what the machines wrote: a journal, a core, a database |
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
@@ -81,6 +82,12 @@ build/products/xtask test ktest user --arch x86_64 --products build/products
 The directory has the kernels as ELF files, the loader, the service manager with its helpers, the translator with the programs that it runs, the programs of the tests, and xtask itself, which a machine without Rust runs. All of it can be made on another architecture than that of the machine that boots, whose name `--boots-on` takes: xtask is then built for Linux there, with all its libraries in it. A NixOS boot adds `<arch>/unit-files/nixos`, the program of `cargo test -p unit --test nixos`. The disks and the archives that hold these are put together where they boot, and what comes from nixpkgs comes from the Nix store there. A second `cargo xtask products` for other tests adds what the directory lacks.
 
 The file `tree` has the git tree of all files that the repository does not ignore, committed or not, and is the last to be written. A run stops if its own files differ from that, if the file is missing, as after a build that failed, or if a product that a boot needs is. It refuses to start `cargo` and `rustc`, so nothing is compiled on the way.
+
+## Quick builds
+
+`--quick` saves time at the compiler. The kernel is compiled with cargo's profile `quick`, which is `dev` without line tables. A panic still says its file and line, and a backtrace names the functions, but not the lines in them, nor the functions that are inlined into them. The service manager is compiled without link-time optimization, its own crate in a fifth of the time. The optimization level and the checks of both are those of a build without `--quick`. A test that fails with `--quick` alone says something about such a build, and one that measures times says nothing about a release.
+
+The kernel's package has the version 0.0.0, as cargo compiles a crate again when its version changes. `crates/kernel/src/main.rs` takes the version of the project from the manifest of the workspace, so a new version alone compiles that file alone. `console::version` checks that the log, `uname` and `/proc` have it.
 
 ## Soak testing
 
@@ -1582,7 +1589,7 @@ expect ^hello-42$
 | `report` | Look into the machine as for a hung boot, and add the report to the console output; needs `kernel epitaph` |
 | `reset` | Last: wait for the machine to reset, before which it may print nothing more. With `options`, a `ktest` boot then needs no end of its suite |
 
-Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks. A regex that ends with a space and `$` matches at the end of the output, where a prompt is, also if lines of the kernel, `Epitaph …`, follow the prompt; with any other `$` at its end it waits for the newline, as a line may arrive in parts. Carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. An `expect` waits from the moment the step before it ended, so the first one of a boot includes firmware and kernel start. All scripts for one boot run in that boot, in name order but for the one that ends in `reset`, which is last, and each one starts reading where the previous one stopped. The kernel may panic in a script that ends in `reset` and in no other. A script that fails hands the console to the next one.
+Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks. A regex that ends with a space and `$` matches at the end of the output, where a prompt is, also if lines of the kernel, `Epitaph …`, follow the prompt; with any other `$` at its end it waits for the newline, as a line may arrive in parts. `{place}` behind a function in a backtrace stands for ` at <file>:<line>:<column>`, and for nothing where the kernel has no line tables, as in a quick build. Carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. An `expect` waits from the moment the step before it ended, so the first one of a boot includes firmware and kernel start. All scripts for one boot run in that boot, in name order but for the one that ends in `reset`, which is last, and each one starts reading where the previous one stopped. The kernel may panic in a script that ends in `reset` and in no other. A script that fails hands the console to the next one.
 
 ### The local console
 

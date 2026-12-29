@@ -13,6 +13,6 @@ report
 expect ^CPU \d+ in the kernel
 expect ^    kernel::sched::idle\b
 expect ^task \d+ pid 1 tid 1 "\w+" blocked on cpu \d+$
-expect ^    kernel::sched::(sleep_until_woken|sleep_within) at
+expect ^    kernel::sched::(sleep_until_woken|sleep_within){place}$
 expect ^task \d+ pid \d+ tid \d+ "sleep" blocked on cpu \d+$
-expect ^    kernel::syscall::time::(nano)?sleep at
+expect ^    kernel::syscall::time::(nano)?sleep{place}$
