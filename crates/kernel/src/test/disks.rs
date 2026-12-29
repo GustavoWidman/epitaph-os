@@ -19,7 +19,7 @@ use crate::{
     mm::{self, frame, PAGE_SIZE},
     sched,
     sync::IrqSpinLock,
-    time,
+    time::{self, skip},
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -29,6 +29,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sata_bad_sectors", sata_bad_sectors),
     ("optical_reads", optical_reads),
     ("a_lost_command_is_sent_again", a_lost_command_is_sent_again),
+    ("a_disk_has_its_time", a_disk_has_its_time),
     (
         "a_command_lost_every_time_fails",
         a_command_lost_every_time_fails,
@@ -147,6 +148,31 @@ fn a_lost_command_is_sent_again() -> TestResult {
         "a read fails for one lost command",
     )?;
     check(read_losing(0)? == FINE, "a read fails after a reset")
+}
+
+/// The clock leaves out no idle time while a disk has a command, or the limit
+/// for its answer would pass at once.
+fn a_disk_has_its_time() -> TestResult {
+    // Read first and last, as the host may stop the CPU in between.
+    let (counter, clock) = (time::raw(), time::now());
+    let _skips = skip::idle_time();
+    let lost = Arc::new(IrqSpinLock::new(None));
+    let result = lost.clone();
+    sched::spawn("ktest", move || {
+        let read = read_losing(1);
+        *result.lock() = Some(read);
+    })
+    .map_err(|_| "cannot spawn a thread")?;
+    while lost.lock().is_none() {
+        sched::sleep(Duration::from_millis(20));
+        let clock = time::now().saturating_duration_since(clock);
+        if lost.lock().is_none() && clock > time::raw() - counter + Duration::from_millis(1) {
+            // The reader ends by itself.
+            return Err("the clock skipped time that a disk had");
+        }
+    }
+    let read = lost.lock().take().ok_or("no answer")??;
+    check(read == FINE, "a read fails")
 }
 
 fn a_command_lost_every_time_fails() -> TestResult {

@@ -40,6 +40,7 @@ use alloc::vec::Vec;
 use core::{
     fmt::{self, Display, Write},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use crate::{
@@ -50,7 +51,8 @@ use crate::{
     netdev::{intel, virtio_net},
     power, profile,
     terminal::hvc,
-    time, usb,
+    time::{self, skip},
+    usb,
 };
 
 pub(crate) type TestResult = Result<(), &'static str>;
@@ -101,7 +103,7 @@ const SUITES: &[(&str, &[Test])] = &[
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The running test, counted from 1 in `tests()` order, or 0 between tests.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
-/// When the running test started, in `time::now()` nanoseconds.
+/// When the running test started, in nanoseconds of `time::raw()`.
 static CURRENT_SINCE: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the command line has the machine wait for the exceptions that
@@ -128,7 +130,7 @@ pub(crate) fn run() -> ! {
     block::watchdog::settle();
     usb::beginning::wait();
     intel::settle();
-    let start = time::now().as_nanos();
+    let start = time::raw();
     record(format_args!("suite ktest start"));
     RUNNING.store(true, Ordering::Release);
     let (mut passed, mut failed) = (0, 0);
@@ -137,23 +139,25 @@ pub(crate) fn run() -> ! {
             continue;
         }
         record(format_args!("test {name} start"));
-        let since = time::now().as_nanos();
-        CURRENT_SINCE.store(since, Ordering::Relaxed);
+        let since = time::raw();
+        CURRENT_SINCE.store(time::nanos(since), Ordering::Relaxed);
         CURRENT.store(index + 1, Ordering::Release);
         profile::start();
+        let left_out = skip::left_out();
         let result = test();
         CURRENT.store(0, Ordering::Release);
         let ms = millis_since(since);
+        let skipped = (skip::left_out() - left_out).as_millis();
         profile::stop();
         match result {
             Ok(()) => {
                 passed += 1;
-                record(format_args!("test {name} pass ms={ms}"));
+                record(format_args!("test {name} pass ms={ms} skipped={skipped}"));
             }
             Err(reason) => {
                 failed += 1;
                 record(format_args!(
-                    "test {name} fail ms={ms} reason={}",
+                    "test {name} fail ms={ms} skipped={skipped} reason={}",
                     OneLine(reason)
                 ));
             }
@@ -177,7 +181,8 @@ pub(crate) fn abort(cause: &str, reason: &dyn Display) -> ! {
         let current = CURRENT.load(Ordering::Acquire).checked_sub(1);
         match current.and_then(|index| tests().nth(index)) {
             Some((name, _)) => {
-                let ms = millis_since(CURRENT_SINCE.load(Ordering::Relaxed));
+                let since = CURRENT_SINCE.load(Ordering::Relaxed);
+                let ms = millis_since(Duration::from_nanos(since));
                 print_unlocked(format_args!(
                     "{RECORD}test {name} fail ms={ms} reason={reason}\n\
                      {RECORD}suite ktest abort reason={cause} in {name}\n"
@@ -233,8 +238,10 @@ fn record(args: fmt::Arguments<'_>) {
     kprintln!("{RECORD}{args}");
 }
 
-fn millis_since(nanos: u64) -> u64 {
-    time::now().as_nanos().saturating_sub(nanos) / 1_000_000
+/// The milliseconds since `start` by [`time::raw`], as a test may have the
+/// other clocks skip some.
+fn millis_since(start: Duration) -> u64 {
+    time::raw().saturating_sub(start).as_millis() as u64
 }
 
 /// Text with its line breaks turned into spaces, since a reason runs to the

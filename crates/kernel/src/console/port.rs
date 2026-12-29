@@ -518,6 +518,12 @@ pub(super) fn end_message() {
     ask_if_awaited();
 }
 
+/// Whether output waits for the port.
+#[cfg(feature = "ktest")]
+pub(crate) fn is_sending() -> bool {
+    SENDER.load(Ordering::Acquire) != NOBODY
+}
+
 /// Leaves it to an interrupt to tell the terminal of what was sent.
 fn ask_if_awaited() {
     if came(QUEUE.unsent()) != 0 {
