@@ -312,6 +312,9 @@ fn expect_what_was_left(record: &Record) {
     if let Err(why) = block::known::expect(record) {
         fail(format_args!("cannot go on with the disks: {why}"));
     }
+    if let Err(why) = block::loop_device::record::expect(record) {
+        fail(format_args!("cannot go on with the loop disks: {why}"));
+    }
     block::number_past(record);
     block::settings::expect(&record.disk_settings);
     if let Err(why) = terminal::vt::record::expect(record) {

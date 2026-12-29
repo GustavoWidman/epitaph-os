@@ -314,7 +314,6 @@ pub(crate) fn carry_out(
     sector: u64,
     pages: &[Arc<vfs::Page>],
 ) -> Result<()> {
-    let unused = Arc::new(super::Control);
     let pieces = pages.iter().map(|page| Piece::Page {
         page: page.clone(),
         start: 0,
@@ -322,7 +321,7 @@ pub(crate) fn carry_out(
     });
     let work = Work {
         backing: Arc::new(Backing {
-            file: vfs::OpenFile::anonymous(unused, abi::OpenFlags::O_RDWR)?,
+            file: None,
             on: On::File(Data {
                 told: Arc::new(inode.told()),
                 inode,
@@ -378,7 +377,7 @@ impl Backing {
     ) -> Result<usize> {
         let mut sink = |data: &[u8]| cursor.put(data);
         match &self.on {
-            On::Device(_) => self.file.pread_to(len, offset as i64, &mut sink),
+            On::Device(_) => self.file()?.pread_to(len, offset as i64, &mut sink),
             On::File(data) if direct => data.inode.read_direct(offset, len, &mut sink),
             On::File(data) => data.inode.read_to(offset, len, &mut sink),
         }
@@ -400,7 +399,7 @@ impl Backing {
             Ok::<_, Errno>(bytes)
         };
         let On::File(Data { inode, .. }) = &self.on else {
-            return self.file.pwrite(&taken(cursor)?, offset as i64);
+            return self.file()?.pwrite(&taken(cursor)?, offset as i64);
         };
         let at = WriteAt::Offset(offset);
         if !direct {

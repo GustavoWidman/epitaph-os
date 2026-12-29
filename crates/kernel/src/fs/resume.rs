@@ -13,15 +13,19 @@ use alloc::{
 };
 
 use handover::{
-    parts::{DiskFilesystem, DiskPart},
-    stack::{lower_first, Step},
+    parts::{DiskFilesystem, DiskPart, LoopDisk, LoopOn},
+    stack::{inode_of_file, lower_first, Step},
     Record,
 };
 use vfs::{FileSystem, Inode};
 
-use super::{ext4, vfat};
+use super::{ext4, memory, vfat};
 use crate::{
-    block::{self, known, lower, mapper, stack, BlockDevice, BlockFile},
+    block::{
+        self, known,
+        loop_device::record::{self as loops, FileOn},
+        lower, mapper, stack, BlockDevice, BlockFile,
+    },
     fail,
     kexec::programs::pages_to_mount,
     log,
@@ -119,13 +123,18 @@ impl OnDisks {
     }
 }
 
-/// Goes on with all filesystems in `record` and the disks between them. There
-/// is no way back: if that fails, the machine stops with the reason, and its
-/// disks are at rest.
-pub fn all(record: &Record) -> OnDisks {
+/// The order in which [`all`] goes on with the disks and the filesystems of
+/// `record`, while that has all files in memory.
+pub fn order(record: &Record) -> Vec<Step> {
+    lower_first(record).unwrap_or_else(|none| stop_at(record, none.device, &none.why.to_string()))
+}
+
+/// Goes on with all filesystems in `record` that are on disks, and with the
+/// disks between them, in this `order`. Files that some of those are made of
+/// may be `in_memory`. There is no way back: if that fails, the machine stops
+/// with the reason, and its disks are at rest.
+pub fn all(record: &Record, order: Vec<Step>, in_memory: &memory::Arrived) -> OnDisks {
     let free = mm::stats().free_bytes;
-    let order = lower_first(record)
-        .unwrap_or_else(|none| stop_at(record, none.device, &none.why.to_string()));
     // A driver may take a while to find what the others are made of.
     record.lower_disks.iter().for_each(|disk| {
         wait_for(&disk.part, "what is made of");
@@ -145,8 +154,11 @@ pub fn all(record: &Record) -> OnDisks {
                 resumed.made.extend(made);
             }
             Step::Loop(at) => {
-                let device = record.loop_disks[at].device;
-                stop_at(record, device, "it is made of a file");
+                let disk = &record.loop_disks[at];
+                let on = file_of(record, disk, &resumed, in_memory);
+                let made = on.and_then(|on| loops::arrive(disk, on));
+                let made = made.unwrap_or_else(|why| stop_at(record, disk.device, &why));
+                resumed.made.extend(made);
             }
         }
     }
@@ -165,6 +177,35 @@ pub fn all(record: &Record) -> OnDisks {
         );
     }
     resumed
+}
+
+/// The file that `disk` is on, if it is on one.
+fn file_of(
+    record: &Record,
+    disk: &LoopDisk,
+    on_disks: &OnDisks,
+    in_memory: &memory::Arrived,
+) -> Result<Option<FileOn>, String> {
+    let Some(LoopOn::File(file)) = disk.file.as_ref().map(|file| &file.on) else {
+        return Ok(None);
+    };
+    let (number, inode) = inode_of_file(record, *file)?;
+    let on_disk = || {
+        let resumed = on_disks.with_number(number)?;
+        Some(FileOn {
+            inode: resumed.inode(inode)?,
+            filesystem: resumed.mount()?,
+        })
+    };
+    let of_memory = || {
+        let arrived = in_memory.with_number(number)?;
+        Some(FileOn {
+            inode: arrived.inode(inode)?,
+            filesystem: arrived.filesystem().clone(),
+        })
+    };
+    let found = on_disk().or_else(of_memory);
+    found.map(Some).ok_or_else(|| "its file is gone".into())
 }
 
 fn filesystem(part: &DiskFilesystem) -> Resumed {

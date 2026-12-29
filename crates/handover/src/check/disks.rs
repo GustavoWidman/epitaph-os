@@ -69,17 +69,23 @@ pub fn check(record: &Record) -> Result<(), Error> {
     Ok(())
 }
 
+/// The number of the filesystem that the open file `number` is in, and that of
+/// its inode there.
+pub fn inode_of_file(record: &Record, number: u32) -> Result<(u32, u64), &'static str> {
+    let file = find(&record.files, |file| file.number, number).ok_or(NO_FILE)?;
+    let To::Node(node) = &file.to else {
+        return Err("on what is no file of a filesystem");
+    };
+    inode_at(record, &node.place)
+}
+
 /// The place among those on disks of the filesystem that the open file `number`
 /// is in, or `None` if that is in memory.
 pub(crate) fn filesystem_of_file(
     record: &Record,
     number: u32,
 ) -> Result<Option<usize>, &'static str> {
-    let file = find(&record.files, |file| file.number, number).ok_or(NO_FILE)?;
-    let To::Node(node) = &file.to else {
-        return Err("on what is no file of a filesystem");
-    };
-    let (filesystem, _) = inode_at(record, &node.place)?;
+    let (filesystem, _) = inode_of_file(record, number)?;
     let on_disks = &record.disk_filesystems;
     if let Ok(at) = on_disks.binary_search_by_key(&filesystem, |at| at.number) {
         return Ok(Some(at));

@@ -252,10 +252,15 @@ impl Media {
     }
 
     fn replace(&self, sectors: u64, block: u32, read_only: bool) {
+        self.set(sectors, block, read_only);
+        self.sequence.store(next_sequence(), Ordering::Release);
+    }
+
+    /// [`Media::replace`] for one that keeps its number.
+    fn set(&self, sectors: u64, block: u32, read_only: bool) {
         self.block.store(block, Ordering::Release);
         self.read_only.store(read_only, Ordering::Release);
         self.sectors.store(sectors, Ordering::Release);
-        self.sequence.store(next_sequence(), Ordering::Release);
     }
 }
 

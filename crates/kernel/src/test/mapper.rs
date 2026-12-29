@@ -1,6 +1,7 @@
 //! The device mapper over disks in memory that note what reaches them, hold
 //! requests back and go away.
 
+mod loops;
 mod record;
 
 use alloc::{collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
@@ -72,6 +73,10 @@ pub const TESTS: &[Test] = &[
     (
         "disks_are_told_by_their_starts",
         record::disks_are_told_by_their_starts,
+    ),
+    (
+        "loop_disks_are_made_again",
+        loops::loop_disks_are_made_again,
     ),
 ];
 
