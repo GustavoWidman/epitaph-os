@@ -645,8 +645,18 @@ pub fn eventually(what: &str, done: impl FnMut() -> bool) {
 }
 
 /// Does what [`eventually`] says, and tells the `state` if it fails.
-pub fn eventually_or(what: &str, mut done: impl FnMut() -> bool, state: impl FnOnce() -> String) {
-    let until = Instant::now() + Duration::from_secs(5);
+pub fn eventually_or(what: &str, done: impl FnMut() -> bool, state: impl FnOnce() -> String) {
+    within(Duration::from_secs(5), what, done, state);
+}
+
+/// Waits until `done`, for `most` at most, and tells the `state` if it fails.
+pub fn within(
+    most: Duration,
+    what: &str,
+    mut done: impl FnMut() -> bool,
+    state: impl FnOnce() -> String,
+) {
+    let until = Instant::now() + most;
     while !done() {
         if Instant::now() > until {
             fail(format!("{what}: not in time{}", state()));
