@@ -12,6 +12,7 @@ use handover::parts::{Key, Keyrings, INITIAL};
 use handover::Why;
 use keys::record::Leaving;
 use keys::{Held, Keys};
+use random::Secret;
 
 const USERS: [u32; 4] = [0, 1000, 1000, 1001];
 const STEPS: usize = 2000;
@@ -148,8 +149,8 @@ impl World {
         } = step;
         let (a, b, c) = (*a, *b, *c);
         let payload = match *kind {
-            "keyring" => Vec::new(),
-            _ => vec![*count as u8; *count as usize],
+            "keyring" => Secret::default(),
+            _ => Secret::new(vec![*count as u8; *count as usize]),
         };
         match what {
             0..4 => desk
@@ -176,7 +177,7 @@ impl World {
                 .request(kind.as_bytes(), name.as_bytes(), None, count & 1 == 0)
                 .map(number),
             16 => desk.set_default(b.unsigned_abs() as i32 % 8).map(number),
-            17 => desk.read(a).map(|(_, data)| data),
+            17 => desk.read(a).map(|(_, data)| data.to_vec()),
             18 => desk
                 .search_in(a, kind.as_bytes(), name.as_bytes(), None)
                 .map(number),

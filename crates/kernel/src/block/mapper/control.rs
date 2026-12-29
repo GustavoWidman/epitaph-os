@@ -140,10 +140,7 @@ impl Call {
         if size > MOST {
             return Err(Errno::ENOMEM);
         }
-        let mut bytes = asked::filled(0, size)?;
-        let copied = uaccess::copy_from_user(arg, &mut bytes);
-        let buffer = Secret::new(bytes);
-        copied?;
+        let buffer = uaccess::read_secret(arg, size)?;
         let mut first = [0; DATA];
         let known = size.min(DATA);
         first[..known].copy_from_slice(&buffer[..known]);

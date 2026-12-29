@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use abi::Errno;
 use cred::{Cred, IdKind};
 use keys::{Held, KeyType, Keys};
+use random::Secret;
 
 const THREAD: i32 = -1;
 const PROCESS: i32 = -2;
@@ -45,18 +46,20 @@ impl<'a> Thread<'a> {
     }
 
     fn add(&mut self, name: &str, payload: &str, ring: i32) -> Result<i32, Errno> {
-        let payload = payload.as_bytes().to_vec();
+        let payload = Secret::new(payload.as_bytes().to_vec());
         self.at().add(b"user", Some(name.as_bytes()), payload, ring)
     }
 
     fn ring(&mut self, name: &str, ring: i32) -> i32 {
         let name = Some(name.as_bytes());
-        self.at().add(b"keyring", name, Vec::new(), ring).unwrap()
+        self.at()
+            .add(b"keyring", name, Secret::default(), ring)
+            .unwrap()
     }
 
     fn read(&mut self, id: i32) -> Result<String, Errno> {
         let (_, data) = self.at().read(id)?;
-        Ok(String::from_utf8(data).unwrap())
+        Ok(String::from_utf8(data.to_vec()).unwrap())
     }
 
     fn request(&mut self, name: &str) -> Result<i32, Errno> {
@@ -100,11 +103,11 @@ fn keys_are_added_found_and_changed() {
     assert_eq!(one.request("no"), Err(Errno::ENOKEY));
     assert_eq!(one.add("name", "", SESSION), Err(Errno::EINVAL));
     let mut unknown = one.at();
-    let made = unknown.add(b"rxrpc", Some(b"x"), vec![1], SESSION);
+    let made = unknown.add(b"rxrpc", Some(b"x"), Secret::new(vec![1]), SESSION);
     assert_eq!(made, Err(Errno::ENODEV));
-    let made = unknown.add(b"logon", Some(b"x"), vec![1], SESSION);
+    let made = unknown.add(b"logon", Some(b"x"), Secret::new(vec![1]), SESSION);
     assert_eq!(made, Err(Errno::EINVAL));
-    let logon = unknown.add(b"logon", Some(b"x:y"), vec![1], SESSION);
+    let logon = unknown.add(b"logon", Some(b"x:y"), Secret::new(vec![1]), SESSION);
     drop(unknown);
     assert_eq!(one.read(logon.unwrap()), Err(Errno::EOPNOTSUPP));
     assert_eq!(one.add("x", "y", key), Err(Errno::ENOTDIR));
@@ -125,7 +128,7 @@ fn the_kernel_uses_the_keys_that_a_thread_finds() {
     let keys = Keys::new();
     let mut one = Thread::new(&keys, 1000);
     for kind in [&b"logon"[..], b"user"] {
-        let secret = b"secret".to_vec();
+        let secret = Secret::new(b"secret".to_vec());
         let mut at = one.at();
         at.add(kind, Some(b"disk:x"), secret, SESSION).unwrap();
         assert_eq!(at.payload(kind, b"disk:x").as_deref(), Ok(&b"secret"[..]));
@@ -388,7 +391,7 @@ fn keyrings_close_and_keys_move() {
     one.at().move_to(key, from, to, 0).unwrap();
     let (kind, listed) = one.at().read(to).unwrap();
     assert_eq!(kind, KeyType::Keyring);
-    assert_eq!(listed, key.to_ne_bytes());
+    assert_eq!(listed[..], key.to_ne_bytes());
     let other = one.add("k", "y", from).unwrap();
     assert_eq!(one.at().move_to(other, from, to, 1), Err(Errno::EEXIST));
     one.at().restrict(to, None).unwrap();
@@ -396,7 +399,7 @@ fn keyrings_close_and_keys_move() {
     assert_eq!(one.at().move_to(other, from, to, 0), Err(Errno::EPERM));
     assert_eq!(one.add("new", "y", to), Err(Errno::EPERM));
     one.at().clear(to).unwrap();
-    assert_eq!(one.at().read(to), Ok((KeyType::Keyring, Vec::new())));
+    assert_eq!(one.at().read(to), Ok((KeyType::Keyring, Secret::default())));
 }
 
 #[test]

@@ -78,8 +78,7 @@ fn with_keys<R>(work: impl FnOnce(Desk) -> R) -> R {
 /// keyrings, for the kernel to use and not to show: `ENOKEY` if they have
 /// none.
 pub fn payload(kind: &str, name: &str) -> Result<Secret> {
-    let payload = with_keys(|mut keys| keys.payload(kind.as_bytes(), name.as_bytes()));
-    payload.map(Secret::new)
+    with_keys(|mut keys| keys.payload(kind.as_bytes(), name.as_bytes()))
 }
 
 /// `/proc/keys`.
@@ -125,7 +124,7 @@ pub fn add_key(type_: u64, description: u64, payload: u64, len: u64, ring: i32) 
         return Err(Errno::EPERM);
     }
     // One byte more than any key takes is as wrong as all of them.
-    let payload = uaccess::read_vec(payload, (len as usize).min(PAYLOAD_MAX + 1))?;
+    let payload = uaccess::read_secret(payload, (len as usize).min(PAYLOAD_MAX + 1))?;
     let key = with_keys(|mut keys| keys.add(&kind, description.as_deref(), payload, ring))?;
     Ok(key as u64)
 }
@@ -165,7 +164,7 @@ pub fn keyctl(operation: i32, [a1, a2, a3, a4]: [u64; 4]) -> Result {
             if a3 > PAGE_SIZE as u64 {
                 return Err(Errno::EINVAL);
             }
-            let payload = uaccess::read_vec(a2, a3 as usize)?;
+            let payload = uaccess::read_secret(a2, a3 as usize)?;
             with_keys(|mut keys| keys.update(id, payload)).map(done)
         }
         KEYCTL_REVOKE => with_keys(|mut keys| keys.revoke(id)).map(done),

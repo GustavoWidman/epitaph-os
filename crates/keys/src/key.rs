@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use abi::Errno;
 use cred::{Cred, WeakUserNs};
 use lock::Mutex;
+use random::Secret;
 
 use crate::Result;
 
@@ -155,7 +156,7 @@ pub(crate) struct Body {
     pub(crate) negative: bool,
     /// Whether the keyring takes no more links.
     pub(crate) restricted: bool,
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: Secret,
     pub(crate) links: BTreeMap<Index, Arc<Key>>,
 }
 
@@ -184,8 +185,7 @@ impl Body {
     /// drop once nothing is locked.
     pub(crate) fn empty(&mut self) -> BTreeMap<Index, Arc<Key>> {
         self.user.give_back(0, self.size());
-        random::wipe(&mut self.payload);
-        self.payload = Vec::new();
+        self.payload = Secret::default();
         core::mem::take(&mut self.links)
     }
 }

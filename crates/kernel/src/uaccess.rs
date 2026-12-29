@@ -11,6 +11,7 @@ use core::{ffi::CStr, slice};
 
 use abi::{Errno, Pod};
 use buffer::Buffer;
+use random::Secret;
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::uaccess::{limited, store_halves};
@@ -237,6 +238,14 @@ pub fn read_vec(src: u64, len: usize) -> Result<Vec<u8>, Errno> {
     let spare = unsafe { slice::from_raw_parts_mut(bytes.as_mut_ptr(), len) };
     copy_from_user(src, spare)?;
     unsafe { bytes.set_len(len) };
+    Ok(bytes)
+}
+
+/// [`read_vec`] for a secret. What a copy took is wiped too if it ends before
+/// its time.
+pub fn read_secret(src: u64, len: usize) -> Result<Secret, Errno> {
+    let mut bytes = Secret::new(asked::filled(0, len)?);
+    copy_from_user(src, &mut bytes)?;
     Ok(bytes)
 }
 

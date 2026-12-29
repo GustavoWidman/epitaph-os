@@ -10,6 +10,7 @@ use core::fmt::Write;
 use abi::Errno;
 use cred::{Capability, Cred};
 use lock::{Mutex, MutexGuard};
+use random::Secret;
 
 use crate::held::Held;
 use crate::key::{
@@ -226,7 +227,7 @@ impl Desk<'_> {
                 invalid: false,
                 negative: false,
                 restricted: false,
-                payload: Vec::new(),
+                payload: Secret::default(),
                 links: BTreeMap::new(),
             }),
         })
@@ -425,7 +426,7 @@ impl Desk<'_> {
     }
 
     /// Puts `payload` in `key`, if its owner's quota has room for it.
-    fn fill(&self, key: &Key, payload: Vec<u8>) -> Result<()> {
+    fn fill(&self, key: &Key, payload: Secret) -> Result<()> {
         let mut body = key.body.lock();
         let more = payload.len().saturating_sub(body.payload.len());
         if more > 0 && !self.keys.limits.allow(&body.user, 0, more) {
@@ -433,12 +434,11 @@ impl Desk<'_> {
         }
         body.user.give_back(0, body.payload.len());
         body.user.take(0, payload.len());
-        random::wipe(&mut body.payload);
         body.payload = payload;
         Ok(())
     }
 
-    fn change(&self, key: &Key, payload: Vec<u8>) -> Result<()> {
+    fn change(&self, key: &Key, payload: Secret) -> Result<()> {
         self.fill(key, payload)?;
         let mut body = key.body.lock();
         body.expiry = None;
@@ -452,7 +452,7 @@ impl Desk<'_> {
         &mut self,
         kind: &[u8],
         description: Option<&[u8]>,
-        payload: Vec<u8>,
+        payload: Secret,
         ring: i32,
     ) -> Result<i32> {
         let ring = self.find(ring, Missing::Make, Need::Write)?;
@@ -601,7 +601,7 @@ impl Desk<'_> {
     }
 
     /// `KEYCTL_UPDATE`.
-    pub fn update(&mut self, id: i32, payload: Vec<u8>) -> Result<()> {
+    pub fn update(&mut self, id: i32, payload: Secret) -> Result<()> {
         let found = self.find(id, Missing::Fail, Need::Write)?;
         if !found.key.kind().updatable() {
             return Err(Errno::EOPNOTSUPP);
@@ -704,7 +704,7 @@ impl Desk<'_> {
     /// `KEYCTL_READ`: the payload, or the numbers of the keys in a keyring.
     /// It takes the permission to read or to find the key from a keyring of
     /// the thread's.
-    pub fn read(&mut self, id: i32) -> Result<(KeyType, Vec<u8>)> {
+    pub fn read(&mut self, id: i32) -> Result<(KeyType, Secret)> {
         let found = self.name(id, Missing::Fail).map_err(|_| Errno::ENOKEY)?;
         let key = found.key;
         if key.body.lock().negative {
@@ -722,7 +722,7 @@ impl Desk<'_> {
         let data = match key.kind() {
             KeyType::Keyring => {
                 let serials = body.links.values().map(|key| key.serial.to_ne_bytes());
-                serials.flatten().collect()
+                Secret::new(serials.flatten().collect())
             }
             _ => body.payload.clone(),
         };
@@ -733,7 +733,7 @@ impl Desk<'_> {
     /// keyrings holds, for the kernel to use: `ENOKEY` if there is none.
     /// Nothing here lets the thread see it, so it need not be allowed to
     /// read the key, only to find it.
-    pub fn payload(&mut self, kind: &[u8], description: &[u8]) -> Result<Vec<u8>> {
+    pub fn payload(&mut self, kind: &[u8], description: &[u8]) -> Result<Secret> {
         let kind = match KeyType::named(kind) {
             Some(kind @ (KeyType::User | KeyType::Logon)) => kind,
             _ => return Err(Errno::EINVAL),
