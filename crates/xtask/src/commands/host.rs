@@ -40,12 +40,13 @@ const ALONE: [(&str, &str); 2] = [
 /// What looks at NixOS systems from outside: a comparison of the units of two
 /// versions of the modules, and a look for packages that the binary cache does
 /// not have. Then which run of the checks a release believes, which images it
-/// deletes, which checks a change needs, how long the tests of a run took, and
-/// what `nix run` keeps of the images that it downloads.
-const PYTHON: [&str; 7] = [
+/// deletes, which checks a change needs and which a night, how long the tests of
+/// a run took, and what `nix run` keeps of the images that it downloads.
+const PYTHON: [&str; 8] = [
     "nixos/test_restarts.py",
     "nixos/test_cached.py",
     ".github/scripts/test_checked.py",
+    ".github/scripts/test_nightly.py",
     ".github/scripts/test_old_images.py",
     ".github/scripts/test_plan.py",
     ".github/scripts/test_seconds.py",
