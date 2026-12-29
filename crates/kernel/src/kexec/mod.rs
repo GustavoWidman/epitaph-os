@@ -249,8 +249,9 @@ pub fn start() -> Errno {
     if !device::poll(WIPE_LIMIT, || has_wiped.load(Ordering::Acquire)) {
         reset_instead("the keys are not wiped in time");
     }
-    // Not before the devices stop, as a disk may still be written to by then.
-    if let Err(why) = mapper::forget() {
+    // Not before the devices stop, as a disk may still be written to by then,
+    // and a tunnel may carry packets.
+    if let Err(why) = mapper::forget().and_then(|()| wireguard::forget_keys()) {
         reset_instead(why);
     }
     console::port::finish();

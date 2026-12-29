@@ -19,8 +19,10 @@ use abi::device_mapper::*;
 use abi::Pod;
 use cases::identity::{expect, must};
 use cases::keys::{ctl, one, two, JOIN_SESSION, LINK, REVOKE, SESSION, USER};
+use cases::networks::Machine;
 use cases::raw::{at, call, text, Sys};
-use disk::next::{self, say, Next, INIT};
+use cases::wireguard::{device, peer, Control};
+use disk::next::{self, say, with_proc, Next, INIT};
 
 /// The disk that is encrypted.
 const DISK: &str = "/dev/nvme0n1";
@@ -73,6 +75,8 @@ fn main() {
 fn with_them() -> ! {
     has_keys();
     has_crypt();
+    let tunnels = Tunnels::new();
+    tunnels.leave_answers();
     wait_for_look("kernel 1 has secrets");
     next::start_again()
 }
@@ -85,11 +89,13 @@ fn without_them() -> ! {
     let next = Next::found();
     next.load(1);
     let keys = has_keys();
+    let tunnels = Tunnels::new();
     wait_for_look("kernel 2 has secrets");
     expect(next::reboot(), Ok(0), "going on under another kernel");
     for key in keys {
         must(one(REVOKE, key), "revoking a key that went on");
     }
+    tunnels.remove();
     wait_for_look("kernel 3 has none");
     loop {
         thread::park();
@@ -102,14 +108,25 @@ fn wait_for_look(what: &str) {
     must(io::stdin().read_line(&mut String::new()), "the host's word");
 }
 
-/// `len` bytes that nobody knows, of which the host is told as the secret
-/// `name`.
-fn secret(name: &str, len: usize) -> Vec<u8> {
+/// `len` bytes that nobody knows.
+fn random(len: usize) -> Vec<u8> {
     let mut bytes = vec![0; len];
     let args = [bytes.as_mut_ptr() as u64, len as u64, 0];
     expect(call(Sys::getrandom, args), Ok(len as u64), "getrandom");
+    bytes
+}
+
+/// Tells the host of `bytes` as the secret `name`.
+fn tell(name: &str, bytes: &[u8]) {
     let turned: String = bytes.iter().map(|byte| format!("{:02x}", !byte)).collect();
     say(&format!("secret {name} {turned}"));
+}
+
+/// `len` bytes that nobody knows, of which the host is told as the secret
+/// `name`.
+fn secret(name: &str, len: usize) -> Vec<u8> {
+    let bytes = random(len);
+    tell(name, &bytes);
     bytes
 }
 
@@ -212,5 +229,52 @@ fn is_encrypted() {
     for (number, sector) in bytes.chunks(SECTOR).enumerate() {
         let is_plain = sector == PLAIN || sector == [0; SECTOR];
         expect(is_plain, false, &format!("sector {number} not encrypted"));
+    }
+}
+
+/// Tunnels with a peer each.
+struct Tunnels {
+    machine: Machine,
+    controls: [Control; COUNT],
+}
+
+impl Tunnels {
+    fn new() -> Tunnels {
+        let make = |machine: &Machine, number| {
+            let name = format!("wg{number}");
+            expect(machine.add("wireguard", &name, &[], &[]), 0, "a tunnel");
+            let control = Control::new(machine);
+            let mut private = random(32);
+            // The kernel keeps a private key in this form.
+            private[0] &= 248;
+            private[31] = private[31] & 127 | 64;
+            tell("private", &private);
+            control.set(&name, &[(device::PRIVATE_KEY, &private)]);
+            let preshared = secret("preshared", 32);
+            control.peer(&name, &[9; 32], &[(peer::PRESHARED_KEY, &preshared)]);
+            control
+        };
+        with_proc(|| {
+            let machine = Machine::of(1);
+            let controls = std::array::from_fn(|number| make(&machine, number));
+            Tunnels { machine, controls }
+        })
+    }
+
+    /// Has an answer about each, with its keys, wait for somebody to read it.
+    /// No kernel goes on with a program that has one.
+    fn leave_answers(&self) {
+        for (number, control) in self.controls.iter().enumerate() {
+            control.leave_unread(&format!("wg{number}"));
+        }
+    }
+
+    fn remove(self) {
+        with_proc(|| {
+            for number in 0..self.controls.len() {
+                let code = self.machine.remove(&format!("wg{number}"));
+                expect(code, 0, "removing a tunnel that went on");
+            }
+        });
     }
 }
