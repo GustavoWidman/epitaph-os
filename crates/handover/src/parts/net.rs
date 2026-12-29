@@ -3,9 +3,10 @@
 use alloc::vec::Vec;
 
 use super::{
-    BridgePort, BridgeStations, Interface, InterfaceAddress, Interfaces, MadeInterface, Neighbor,
-    Nexthop, PacketFilter, Route, RouteRule, Routing, Setting, TimedRoute, TrackedConnections,
-    TransmitQueue, TunDevice, WireguardDevice, WireguardPeer, WireguardPrefixes,
+    BridgePort, BridgeStations, GroupReports, Interface, InterfaceAddress, Interfaces,
+    MadeInterface, MulticastRouters, Neighbor, Nexthop, PacketFilter, Route, RouteRule, Routing,
+    Setting, TimedRoute, TrackedConnections, TransmitQueue, TunDevice, WireguardDevice,
+    WireguardPeer, WireguardPrefixes,
 };
 use crate::wire::fields;
 
@@ -49,7 +50,7 @@ in_nets! {
     NetNamespace Interfaces Interface TunDevice MadeInterface BridgePort
     BridgeStations InterfaceAddress Routing Nexthop Route RouteRule Neighbor
     PacketFilter TrackedConnections WireguardDevice WireguardPeer
-    WireguardPrefixes TransmitQueue
+    WireguardPrefixes TransmitQueue MulticastRouters GroupReports
 }
 
 impl InNet for TimedRoute {

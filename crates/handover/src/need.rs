@@ -41,7 +41,7 @@ pub struct Costs {
     /// without what waits in it.
     pub link_socket: u64,
     /// A datagram that waits in one or that it is told of, without its bytes, or
-    /// a group that it is in or a source of one.
+    /// a group that it is in or that routers hear of, or a source of one.
     pub datagram: u64,
     /// An instruction of the filter of a socket.
     pub instruction: u64,
@@ -370,6 +370,11 @@ impl Record {
         let of_raw = self.raw_sockets.iter().map(|socket| &socket.joined);
         let joined = of_udp.chain(of_raw).flatten();
         let joined: usize = joined.map(|group| 1 + group.sources.len()).sum();
+        let reports = self.group_reports.iter().map(|own| {
+            let less = own.less.as_ref();
+            1 + less.map_or(0, |less| less.sources.len())
+        });
+        let joined = joined + reports.sum::<usize>();
         let of_sent = self.sent_datagrams.iter().map(|sent| {
             let told = sent.told.iter().map(|told| told.data.0.len());
             (sent.data.0.len() + told.sum::<usize>()) as u64

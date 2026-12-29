@@ -35,6 +35,7 @@ mod links;
 mod log;
 mod made;
 mod mounts;
+mod multicast;
 mod namespaces;
 mod netfilter;
 mod nets;
@@ -88,6 +89,7 @@ impl Record {
         nets::check(self)?;
         wireguard::check(self)?;
         queues::check(self)?;
+        multicast::check(self)?;
         self.check_filesystems()?;
         landlock::check(self)?;
         each(&self.credentials, |own| {

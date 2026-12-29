@@ -15,6 +15,7 @@ mod filters;
 mod interfaces;
 mod links;
 mod made;
+mod multicast;
 mod net;
 mod netfilter;
 mod queues;
@@ -33,6 +34,7 @@ pub use filters::*;
 pub use interfaces::*;
 pub use links::*;
 pub use made::*;
+pub use multicast::*;
 pub use net::*;
 pub use netfilter::*;
 pub use queues::*;
@@ -149,6 +151,8 @@ sections! {
     130 WireguardPeer "WireGuard peer" version 1,
     131 WireguardPrefixes "WireGuard prefixes" version 1,
     95 TransmitQueue "transmit queue" version 1,
+    135 MulticastRouters "multicast routers" version 1,
+    136 GroupReports "reports of a group" version 1,
     66 InterfaceAddress "interface address" version 2,
     75 Routing "routing" version 2,
     70 Nexthop "nexthop" version 2,
