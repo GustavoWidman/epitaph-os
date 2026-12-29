@@ -18,7 +18,7 @@ use handover::{
     parts::{self, Frames, Holder, TunDevice, TunMarks, TunPlace, TunQueue, WaitingFrame},
     sort_by_key,
     waiting::{Reader, Writer},
-    Record, Why,
+    ByKey, Record, Why,
 };
 use net::{
     tun::{flags, offload, Format, MOST},
@@ -352,18 +352,20 @@ pub fn enter(
     net_of: impl Fn(u32) -> Result<NetNs, Why>,
 ) -> Result<(), Why> {
     let _joining = JOINING.lock();
+    let queues = record.tun_queues.iter().zip(files);
+    let queues = queues.filter_map(|(left, (_, file))| {
+        let at = left.device.as_ref()?;
+        Some(((at.net, at.interface), (at.place, &file.queue)))
+    });
+    let queues = ByKey::of(queues)?;
     for device in &record.tun_devices {
         let config = net_of(device.net)?.config();
         let link = config.link(device.interface);
         let link = link.ok_or(Why::Value("a device that is not there"))?;
         let port = &link.interface.port;
-        let mut own = Vec::new();
-        for (left, (_, file)) in record.tun_queues.iter().zip(files) {
-            let is_it = |at: &&TunPlace| (at.net, at.interface) == (device.net, device.interface);
-            if let Some(at) = left.device.as_ref().filter(is_it) {
-                push(&mut own, (at.place, &file.queue)).map_err(|_| Why::NoMemory)?;
-            }
-        }
+        let of_device = queues.with((device.net, device.interface));
+        let mut own = list_of(of_device.clone().count()).map_err(|_| Why::NoMemory)?;
+        own.extend(of_device);
         // Those that rest are the first.
         sort_by_key(&mut own, |(place, _)| *place);
         let rests = own.partition_point(|(place, _)| place.is_none());
