@@ -69,6 +69,24 @@ pub fn done(result: c_int) -> Result<(), i32> {
     }
 }
 
+/// Maps `pages` pages of `fd`, from `offset` on, at `at` in the place of what is
+/// there. With `MAP_FIXED` the caller has that memory.
+pub fn map_at(
+    at: *mut u8,
+    pages: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: usize,
+) -> Result<(), i32> {
+    // SAFETY: the memory is the test's own.
+    let mapped = unsafe { mmap(at.cast(), pages * PAGE, prot, flags, fd, offset as i64) };
+    match mapped as isize {
+        -1 => Err(sys::errno()),
+        _ => Ok(()),
+    }
+}
+
 /// Pages mapped for a test, which unmaps them at the end.
 pub struct Region {
     pub at: *mut u8,
