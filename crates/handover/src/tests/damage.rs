@@ -169,8 +169,12 @@ fn any_byte_changed(record: &Record) {
     let mut seen = Seen::default();
     for at in 0..bytes.len() {
         let byte = bytes[at];
-        for changed in [byte ^ 1, byte ^ 0x80, 0, 0xff] {
-            bytes[at] = changed;
+        let mut others = vec![byte ^ 1, byte ^ 0x80, 0, 0xff];
+        others.sort_unstable();
+        others.dedup();
+        others.retain(|&other| other != byte);
+        for other in others {
+            bytes[at] = other;
             try_to_read(&bytes, &mut seen);
         }
         bytes[at] = byte;
