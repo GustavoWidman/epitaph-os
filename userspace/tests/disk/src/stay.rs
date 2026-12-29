@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
@@ -45,6 +48,30 @@ pub fn names(directory: &str) -> BTreeSet<OsString> {
     entries
         .map(|entry| must(entry, "an entry").file_name())
         .collect()
+}
+
+/// The path of the disk number `at` of those that the machine has beside its
+/// root, which are known by their sizes. It may take a moment to come.
+pub fn disk(at: usize) -> String {
+    /// The size of each in sectors, a line each.
+    const DISKS: &str = "/etc/kexec-disks";
+    let sizes = must(fs::read_to_string(DISKS), DISKS);
+    let wanted = sizes.lines().nth(at).expect("there are four disks");
+    let start = Instant::now();
+    loop {
+        for name in names("/sys/block") {
+            let size = Path::new("/sys/block").join(&name).join("size");
+            let node = Path::new("/dev").join(&name);
+            let size = fs::read_to_string(size).unwrap_or_default();
+            if size.trim() == wanted && node.exists() {
+                return node.display().to_string();
+            }
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            fail("a disk takes too long");
+        }
+        sleep(Duration::from_millis(20));
+    }
 }
 
 /// The next names in the open `directory`, as many as `room` bytes take.
