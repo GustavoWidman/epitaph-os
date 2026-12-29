@@ -19,7 +19,7 @@ use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
-use super::{is_killed, Flushes, Node, Shared, Wave, What};
+use super::{is_killed, Flushes, Node, Shared, Wave, What, Without};
 use crate::{
     sched::{self, WaitQueue},
     sync::SpinLock,
@@ -202,7 +202,7 @@ impl Shared {
                 Some(Work::Round) => {
                     let files: Vec<u32> = self.dirty.lock().keys().copied().collect();
                     // An error is the file's next `fsync`'s to tell.
-                    let _ = self.write_back_files(&files, Flushes::Never);
+                    let _ = self.write_back_files(&files, Flushes::Never, Without::Fails);
                     pressure.rounds.fetch_add(1, Ordering::Release);
                     pressure.waiting.wake_all();
                 }

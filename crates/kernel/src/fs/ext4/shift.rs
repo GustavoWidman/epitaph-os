@@ -7,7 +7,7 @@ use abi::Errno;
 use ext4::Filesystem;
 use vfs::Result;
 
-use super::{now, Node, Source, Stamps, PAGE};
+use super::{now, Node, Source, Stamps, Without, PAGE};
 
 impl Node {
     /// Takes `len` bytes at `offset` out of the file, or with `insert` puts
@@ -54,13 +54,12 @@ impl Node {
             // The blocks go in several transactions if they are too many for
             // one, and what follows moves in the last.
             let shifted = loop {
-                let goes_on = self.shared.change(step);
+                let goes_on = self.shared.change_with_room(Without::Waits, step);
                 // Before a commit gives the blocks to others.
                 self.pages.remove(moved.clone());
                 if goes_on != Ok(true) {
                     break goes_on;
                 }
-                self.shared.next_step();
             };
             // Before a store may go on: one to a page that is mapped but not
             // in the cache any more would be lost.

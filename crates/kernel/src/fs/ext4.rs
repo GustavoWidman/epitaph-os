@@ -231,6 +231,10 @@ impl ext4::BlockDevice for Source {
     /// A large commit leaves some pages for the small things that nobody can do
     /// without, its writes among them.
     fn has_memory(&self, bytes: usize) -> bool {
+        #[cfg(feature = "ktest")]
+        if COMMITS_LACK_MEMORY.load(Ordering::Relaxed) {
+            return false;
+        }
         bytes <= asked::PROMISED || frame::has_frames(bytes.div_ceil(PAGE_SIZE), Purpose::Contents)
     }
 
@@ -473,6 +477,12 @@ mod mounted {
         /// goes in steps brings it further than about there.
         pub(super) fn overfull(&self) -> bool {
             self.pending.load(Ordering::Acquire) > 2 * self.limit.load(Ordering::Relaxed)
+        }
+
+        /// Whether the transaction has three quarters of the journal. One
+        /// that gets larger than all of it cannot be committed any more.
+        pub(super) fn has_most(&self) -> bool {
+            self.pending.load(Ordering::Acquire) > 3 * self.limit.load(Ordering::Relaxed)
         }
 
         /// Whether the transaction is three quarters of the way there. A
@@ -723,6 +733,9 @@ enum Without {
     Waits,
     /// It goes on with an error, as it makes memory itself, or comes again.
     Fails,
+    /// [`Without::Fails`], for a reclaim. Who waits for memory runs one, and
+    /// may hold a file's writeback, so it does not wait for that either.
+    Reclaims,
 }
 
 /// How long the last process waits for memory that does not come back, for all
@@ -737,6 +750,10 @@ const LAST_WAITS: Duration = match cfg!(feature = "ktest") {
 /// When the last process gives up, and how many pages were free when that was
 /// set. For [`LAST_WAITS`] after that it does so at once.
 static LAST_GIVES_UP: SpinLock<Option<(Instant, usize)>> = SpinLock::new(None);
+
+/// Has every commit find no memory.
+#[cfg(feature = "ktest")]
+pub(crate) static COMMITS_LACK_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// Has every caller count as the first process.
 #[cfg(feature = "ktest")]
@@ -1054,6 +1071,27 @@ impl Shared {
     ) -> Result<T, Errno> {
         self.is_up()?;
         self.after_change();
+        self.make(change)
+    }
+
+    /// [`Shared::change`], but only if the transaction has room for it, see
+    /// [`Shared::room_for_change`]: for a change that can be left out.
+    fn change_with_room<T>(
+        &self,
+        without: Without,
+        change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+    ) -> Result<T, Errno> {
+        self.is_up()?;
+        self.room_for_change(without)?;
+        self.make(change)
+    }
+
+    /// Makes `change` for [`Shared::change`], in the running transaction as it
+    /// is.
+    fn make<T>(
+        &self,
+        change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+    ) -> Result<T, Errno> {
         let attempt = || {
             let result = change(&mut self.fs.write());
             match result {
@@ -1242,7 +1280,7 @@ impl Shared {
     /// Writes every file's dirty pages and times, then commits, and flushes
     /// the disk if the commit did not.
     fn write_out(&self, without: Without) -> Result<(), Errno> {
-        let written = self.write_back_all();
+        let written = self.write_back_all(without);
         let committed = self.commit_through(None, without).map(drop);
         let flushed = self.flush_data();
         written.and(committed).and(flushed)
@@ -1281,9 +1319,9 @@ impl Shared {
 
     /// Writes back every file with dirty pages or times, and waits for the
     /// writebacks others have in flight.
-    fn write_back_all(&self) -> Result<(), Errno> {
+    fn write_back_all(&self, without: Without) -> Result<(), Errno> {
         let files: Vec<u32> = self.dirty.lock().keys().copied().collect();
-        self.write_back_files(&files, Flushes::BetweenPieces)
+        self.write_back_files(&files, Flushes::BetweenPieces, without)
     }
 
     /// Has the flusher write the file `ino` back now.
@@ -1309,7 +1347,12 @@ impl Shared {
     /// before more than [`UNFLUSHED`] is in it. A wave leaves out a file that
     /// nobody can read any more, which stays listed as dirty for one who opens
     /// it by its handle before a commit frees it.
-    fn write_back_files(&self, files: &[u32], flushes: Flushes) -> Result<(), Errno> {
+    fn write_back_files(
+        &self,
+        files: &[u32],
+        flushes: Flushes,
+        without: Without,
+    ) -> Result<(), Errno> {
         let mut result = Ok(());
         let mut unflushed = 0;
         for files in files.chunks(WRITEBACK_WAVE) {
@@ -1332,7 +1375,7 @@ impl Shared {
                 while let Some(&node) = nodes.peek().filter(|_| room > 0) {
                     let started = match self.is_left_to_waves(node) {
                         true => Ok(None),
-                        false => node.start_write_back(&mut due, room, What::DataAndTime),
+                        false => node.start_write_back(&mut due, room, What::DataAndTime, without),
                     };
                     let is_last = match &started {
                         Ok(None) => true,
@@ -1418,53 +1461,61 @@ impl Shared {
 
     /// Has the flusher commit once the transaction nears its limit, and
     /// waits for room at the limit, unless the caller must not wait. Called
-    /// with no lock held, after a change.
+    /// with no lock held, after a change. That is made, so a caller that is
+    /// killed goes on.
     fn after_change(&self) {
+        let _ = self.room_for_change(Without::Waits);
+    }
+
+    /// [`Shared::after_change`] ahead of a change. While there is no memory to
+    /// commit a transaction that has half of the journal, nothing more goes
+    /// into it: larger than the journal it would be the filesystem's last. The
+    /// caller may hold locks of a file, which a reclaim does not wait for.
+    fn room_for_change(&self, without: Without) -> Result<(), Errno> {
         if !self.fs.filling() {
-            return;
+            return Ok(());
         }
-        match self.fs.full() && sched::may_wait() {
-            true => self.wait_for_room(),
-            false => {
-                if !self.filling.swap(true, Ordering::AcqRel) {
-                    self.flusher.wake_all();
-                }
-            }
+        if self.fs.full() && sched::may_wait() {
+            return self.with_memory(without, || self.wait_for_room());
         }
+        if !self.filling.swap(true, Ordering::AcqRel) {
+            self.flusher.wake_all();
+        }
+        Ok(())
     }
 
     /// Waits, whoever the caller is, for the transaction that the next step of
-    /// a change goes into which is too large for one, and which has to get to
-    /// its end.
+    /// a cut goes into. The cut has to get to its end, as a file that grew
+    /// before that would show what is left of it. One that is killed, whose own
+    /// memory may be what a commit lacks, waits for that only once the
+    /// transaction has most of the journal.
     fn next_step(&self) {
-        while !self.has_next_step() && self.fs.takes_changes() {
+        let has_room = || sched::patiently(|| self.room_for_change(Without::Waits)).is_ok();
+        while !has_room() && self.fs.has_most() {
             sched::sleep(Duration::from_millis(1));
         }
-    }
-
-    /// [`Shared::next_step`], but `false` if there is no memory to commit the
-    /// one before. Steps that went on into the same one all the same could make
-    /// it larger than the log.
-    fn has_next_step(&self) -> bool {
-        sched::patiently(|| self.after_change());
-        !self.fs.overfull()
     }
 
     /// Waits until a commit took the full transaction out, not until it is
     /// on the disk, or commits if nobody does: the caller may be the flusher,
     /// or the flusher busy with files. It waits longest while the
     /// transaction before is still being written, or a checkpoint has to
-    /// make room in the log.
-    fn wait_for_room(&self) {
+    /// make room in the log. `ENOMEM` if there is no memory for the commit and
+    /// the transaction can take no more.
+    fn wait_for_room(&self) -> Result<(), Errno> {
         self.commits_waiting.fetch_add(1, Ordering::Relaxed);
         let turn = self.room.wait_until(|| match self.fs.full() {
             true => self.try_turn().map(Some),
             false => Some(None),
         });
         self.commits_waiting.fetch_sub(1, Ordering::Relaxed);
-        if let Some(mut turn) = turn.filter(|_| !self.read_only.load(Ordering::Relaxed)) {
+        let Some(mut turn) = turn.filter(|_| !self.read_only.load(Ordering::Relaxed)) else {
+            return Ok(());
+        };
+        match self.commit_in_turn(&mut turn, None) {
+            Err(Errno::ENOMEM) if self.fs.overfull() => Err(Errno::ENOMEM),
             // An error is for the next change and the next `fsync` to tell.
-            let _ = self.commit_in_turn(&mut turn, None);
+            _ => Ok(()),
         }
     }
 
@@ -2061,14 +2112,14 @@ fn flusher(shared: Arc<Shared>) {
             // An error is the file's next `fsync`'s to tell.
             if !writes && !shared.read_only.load(Ordering::Relaxed) {
                 let soon = Vec::from_iter(soon);
-                let _ = shared.write_back_files(&soon, Flushes::BetweenPieces);
+                let _ = shared.write_back_files(&soon, Flushes::BetweenPieces, Without::Fails);
             }
         }
         if shared.read_only.load(Ordering::Relaxed) || shared.is_down() {
             continue;
         }
         if writes && !commits {
-            let _ = shared.write_back_all();
+            let _ = shared.write_back_all(Without::Fails);
         }
         let committed = match (writes, commits) {
             (true, true) => shared.sync(Without::Fails),
@@ -2241,11 +2292,11 @@ pub fn write_back_of(account: Option<&Account>) {
             mine.map(|(&ino, _)| ino).collect()
         };
         // An error is the file's next `fsync`'s to tell.
-        let _ = shared.write_back_files(&dirty, Flushes::BetweenPieces);
+        let _ = shared.write_back_files(&dirty, Flushes::BetweenPieces, Without::Reclaims);
         // It leaves out a file that a commit frees with its pages. Removed
         // files without a page of `account` are not worth a commit here.
         if shared.any_doomed_of(&dirty) {
-            let _ = shared.commit(Without::Fails);
+            let _ = shared.commit(Without::Reclaims);
         }
     }
 }
@@ -3046,9 +3097,10 @@ impl Drop for Direct {
 }
 
 /// Whether pages whose writeback came to `err` are dirty again, as a later
-/// try may do better, with more room on the disk or in memory.
+/// try may do better: with more room on the disk or in memory, or by a caller
+/// that is not killed.
 fn stays_dirty(err: Errno) -> bool {
-    matches!(err, Errno::ENOSPC | Errno::ENOMEM)
+    matches!(err, Errno::ENOSPC | Errno::ENOMEM | Errno::EINTR)
 }
 
 /// Whether a writeback of several files has the disk make them durable on the
@@ -3091,6 +3143,7 @@ struct Writeback<'a> {
     /// Whether any block came new or unwritten.
     fresh: bool,
     what: What,
+    without: Without,
 }
 
 /// The blocks of `runs` that read as zeros until they are marked written.
@@ -3129,7 +3182,7 @@ impl Writeback<'_> {
         if in_place && !node.has_time_for(self.what) {
             return node.settle(data, Ok(()));
         }
-        let recorded = shared.change(|fs| {
+        let recorded = shared.change_with_room(self.without, |fs| {
             if data.is_ok() {
                 fs.ranges_written(node.ino, &unwritten(&self.runs), 0, None)?;
             }
@@ -3979,7 +4032,7 @@ impl Node {
 
     /// [`Node::write_back`] of `what`.
     fn write_back_what(&self, what: What) -> Result<(), Errno> {
-        match self.start_write_back(&mut None, usize::MAX, what)? {
+        match self.start_write_back(&mut None, usize::MAX, what, Without::Waits)? {
             Some(pending) => pending.finish(),
             None => Ok(()),
         }
@@ -4000,6 +4053,7 @@ impl Node {
         due: &mut Option<PageSet>,
         room: usize,
         what: What,
+        without: Without,
     ) -> Result<Option<Writeback<'_>>, Errno> {
         if !sched::may_wait() {
             let clean = self.unsaved.lock().is_empty() && !self.has_time_for(what);
@@ -4008,7 +4062,13 @@ impl Node {
                 false => Err(Errno::EAGAIN),
             };
         }
-        let one = self.writeback.lock();
+        let one = match without {
+            Without::Reclaims => self.writeback.try_lock(),
+            Without::Waits | Without::Fails => Some(self.writeback.lock()),
+        };
+        let Some(one) = one else {
+            return Ok(None);
+        };
         let bs = self.shared.block_size;
         let indexes = {
             let mut unsaved = self.unsaved.lock();
@@ -4031,7 +4091,7 @@ impl Node {
             blocks.runs(0..size.div_ceil(bs)).collect()
         };
         let given = self.shared.is_up();
-        let runs = match given.and_then(|()| self.give_blocks(&ranges)) {
+        let runs = match given.and_then(|()| self.give_blocks(&ranges, without)) {
             Ok(runs) => runs,
             Err(err) => return self.settle(Err(err), Err(err)).map(|()| None),
         };
@@ -4102,6 +4162,7 @@ impl Node {
             end: ranges.last().map_or(0, |last| size.min(last.end * bs)),
             fresh,
             what,
+            without,
         }))
     }
 
@@ -4177,7 +4238,7 @@ impl Node {
         // This takes them out of `asked` before anything can fail, so a file
         // that cannot be written does not come back for ever. An error is the
         // file's next `fsync`'s to tell.
-        let started = self.start_write_back(&mut Some(due), room, What::Data);
+        let started = self.start_write_back(&mut Some(due), room, What::Data, Without::Fails);
         if let Ok(Some(started)) = started {
             let _ = started.finish();
         }
@@ -4599,12 +4660,16 @@ impl Node {
     /// read as zeros until they are marked written. Their delayed pages need
     /// none any more. The caller keeps others from freeing the blocks, as for
     /// [`Node::written_blocks`].
-    fn give_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<ext4::Run>, Errno> {
+    fn give_blocks(
+        &self,
+        ranges: &[Range<u64>],
+        without: Without,
+    ) -> Result<Vec<ext4::Run>, Errno> {
         if let Some(runs) = self.written_blocks(ranges) {
             return Ok(runs);
         }
         loop {
-            let (runs, goes_on) = self.shared.change(|fs| {
+            let (runs, goes_on) = self.shared.change_with_room(without, |fs| {
                 let runs = fs.allocate_ranges(self.ino, ranges, 0);
                 // The blocks it got before it failed are the file's too.
                 if let Ok(raw) = fs.unlinked_inode(self.ino) {
@@ -4627,10 +4692,6 @@ impl Node {
             })?;
             if !goes_on {
                 return Ok(runs);
-            }
-            // A later writeback goes on from here.
-            if !self.shared.has_next_step() {
-                return Err(Errno::ENOMEM);
             }
         }
     }
@@ -4898,7 +4959,7 @@ impl Node {
         // The reservation makes sure the blocks do not come out of what
         // delayed pages were promised.
         let reserved = self.delay(blocks.clone())?;
-        let runs = self.give_blocks(core::slice::from_ref(&blocks));
+        let runs = self.give_blocks(core::slice::from_ref(&blocks), Without::Waits);
         self.forget_reserved(&reserved, blocks.start);
         let mut runs = runs?;
         let mut batch = Batch::new(&self.shared.device);
@@ -5729,7 +5790,7 @@ impl Inode for Node {
         let blocks = offset / bs..end / bs;
         let reserved = self.delay(blocks.clone())?;
         // No truncate frees the blocks meanwhile: it needs `io`.
-        let runs = self.give_blocks(core::slice::from_ref(&blocks));
+        let runs = self.give_blocks(core::slice::from_ref(&blocks), Without::Waits);
         self.forget_reserved(&reserved, blocks.start);
         let runs = runs?;
         let mut batch = Batch::new(&self.shared.device);
@@ -5940,7 +6001,7 @@ impl Inode for Node {
             let mut due = Some(due);
             while written.is_ok() {
                 written = self
-                    .start_write_back(&mut due, self.shared.piece(), What::Data)
+                    .start_write_back(&mut due, self.shared.piece(), What::Data, Without::Waits)
                     .and_then(|started| started.map_or(Ok(()), Writeback::finish));
                 if due.as_ref().is_none_or(PageSet::is_empty) {
                     break;
@@ -6073,14 +6134,15 @@ impl Inode for Node {
                 }
             };
             // More blocks than fit into one transaction go in several.
-            while self.shared.change(step).inspect_err(|_| {
-                self.shared.unreserve(reserved.take());
-            })? {
+            while self
+                .shared
+                .change_with_room(Without::Waits, step)
+                .inspect_err(|_| self.shared.unreserve(reserved.take()))?
+            {
                 // Before the commit gives the blocks to others.
                 if change == Change::Punch {
                     drop_cached(punched.get())?;
                 }
-                self.shared.next_step();
             }
             drop_cached(0)?;
             if !keep_size {
