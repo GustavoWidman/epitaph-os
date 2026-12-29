@@ -116,6 +116,8 @@ pub(super) const TESTS: &[Test] = &[
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
     ("root_left_to_halt", root_left_to_halt),
+    #[cfg(target_arch = "x86_64")]
+    ("flush_left_to_host", flush_left_to_host),
     ("own_value", own_value),
     ("work_stealing", work_stealing),
     ("bound_tasks", bound_tasks),
@@ -2366,6 +2368,160 @@ fn root_left_to_halt() -> TestResult {
         read?;
     }
     Ok(())
+}
+
+/// What [`flush_left_to_host`] does to an address space that another CPU has
+/// loaded.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    /// Puts another page in the place of one.
+    Remap,
+    /// Orders what the CPUs do that run in it.
+    Barrier,
+    /// Flushes a page of the kernel.
+    Kernel,
+    /// Has its tables given back.
+    Clear,
+}
+
+/// Taking a page from a program does not wait for a CPU that the host has off
+/// its own, but has the host flush that one's TLB, so that the program reads
+/// what is mapped there by then. A CPU that is back is waited for, and so is
+/// one that is off if it has to do more than flush the program's pages.
+#[cfg(target_arch = "x86_64")]
+fn flush_left_to_host() -> TestResult {
+    /// In a virtual machine the host may take the CPU while a round says that
+    /// it did, or that it did not. That round shows nothing.
+    const TRIES: usize = 200;
+    plant::areas();
+    for (is_off, change) in [
+        (true, Change::Remap),
+        (false, Change::Remap),
+        (true, Change::Barrier),
+        (true, Change::Kernel),
+        (true, Change::Clear),
+    ] {
+        let mut shown = false;
+        for _ in 0..TRIES {
+            shown = change_beside(is_off, change)?;
+            if shown {
+                break;
+            }
+        }
+        check(shown, "the host took the other CPU in every round")?;
+    }
+    Ok(())
+}
+
+/// One round of [`flush_left_to_host`], which returns whether it showed
+/// anything.
+#[cfg(target_arch = "x86_64")]
+fn change_beside(is_off: bool, change: Change) -> Result<bool, &'static str> {
+    /// How long the other CPU gives no answer.
+    const SILENT: Duration = Duration::from_micros(500);
+    // This thread may have moved when it last waited.
+    let me = percpu::this().id;
+    let mut others = percpu::online().iter().filter(|&cpu| cpu != me);
+    let Some(other) = others.find(|&cpu| plant::flushes(cpu)) else {
+        return Ok(true);
+    };
+    let is_left = is_off && change == Change::Remap;
+    let mut space = AddressSpace::new().map_err(|_| "no address space")?;
+    let root = space.root().clone();
+    let page = map_word(&mut space, Placement::Anywhere, OLD)?;
+    let space = Arc::new(SpinLock::new(space));
+    let step = Arc::new(AtomicUsize::new(0));
+    const READY: usize = 1;
+    const BEGUN: usize = 2;
+    const DONE: usize = 3;
+    let answers = Arc::new(AtomicBool::new(false));
+    let shown = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let (its_space, its_step) = (space.clone(), step.clone());
+    let (its_answers, its_shown) = (answers.clone(), shown.clone());
+    let its_root = root.clone();
+    join.spawn_on(only(other), move || {
+        let read = || {
+            let mut word = [0; size_of::<u64>()];
+            its_root.activate();
+            uaccess::copy_from_user_in(&mut its_space.lock(), page.as_u64(), &mut word);
+            u64::from_ne_bytes(word)
+        };
+        let before = read();
+        let interrupts = CurrentArch::cpu().disable_interrupts();
+        its_root.activate();
+        let stolen = plant::total(other);
+        plant::off(is_off);
+        its_step.store(READY, Ordering::Release);
+        spin_until(|| its_step.load(Ordering::Acquire) >= BEGUN);
+        let until = time::now() + SILENT;
+        while its_step.load(Ordering::Acquire) != DONE && time::now() < until {
+            spin_loop();
+        }
+        its_answers.store(true, Ordering::Release);
+        let was_asked = plant::off(false);
+        let is_shown = plant::total(other) == stolen;
+        its_shown.store(is_shown, Ordering::Release);
+        CurrentArch::cpu().restore_interrupts(interrupts);
+        let ended = spin_until(|| its_step.load(Ordering::Acquire) == DONE);
+        let after = match change {
+            Change::Remap if ended => read(),
+            _ => NEW,
+        };
+        tlb::deactivate();
+        check(ended, "a change never got its answers")?;
+        check(before == OLD, "the page read wrong before it was unmapped")?;
+        check(
+            after == NEW,
+            "a program read a page through what its CPU kept",
+        )?;
+        check(
+            !is_shown || was_asked == is_left,
+            "the host is not asked for a flush just when nobody else is",
+        )
+    })?;
+    let ready = spin_until(|| step.load(Ordering::Acquire) == READY);
+    step.store(BEGUN, Ordering::Release);
+    let mut changed = Ok(());
+    let has_waited = match change {
+        Change::Remap => {
+            let mut space = space.lock();
+            changed = space.unmap(page, PAGE_SIZE).map_err(|_| "munmap failed");
+            let has_waited = answers.load(Ordering::Acquire);
+            changed = changed
+                .and_then(|()| map_word(&mut space, Placement::Fixed(page), NEW).map(|_| ()));
+            has_waited
+        }
+        Change::Barrier => {
+            tlb::barrier(tlb::Scope::User(&root), Also::Nothing);
+            answers.load(Ordering::Acquire)
+        }
+        Change::Kernel => {
+            tlb::flush_page(tlb::Scope::Kernel, VirtAddr::new(Arc::as_ptr(&step) as u64));
+            answers.load(Ordering::Acquire)
+        }
+        Change::Clear => {
+            space.lock().clear();
+            answers.load(Ordering::Acquire)
+        }
+    };
+    step.store(DONE, Ordering::Release);
+    join.wait(1)?;
+    check(ready, "a pinned thread did not start")?;
+    changed?;
+    if !shown.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    check(
+        !(is_left && has_waited),
+        "a change waited for a CPU that is off its host",
+    )?;
+    check(
+        is_left || has_waited,
+        "a change did not wait for a CPU that has to answer",
+    )?;
+    Ok(true)
 }
 
 /// Maps a page that starts with `word`.

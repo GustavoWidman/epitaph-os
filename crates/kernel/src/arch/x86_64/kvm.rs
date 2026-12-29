@@ -30,6 +30,8 @@ const STEAL_TIME_ENABLE: u64 = 1 << 0;
 const FEATURE_PV_EOI: u32 = 1 << 6;
 const MSR_PV_EOI: u32 = 0x4b56_4d04;
 const PV_EOI_ENABLE: u64 = 1 << 0;
+/// KVM flushes the TLB of a CPU whose area of stolen time asks for it.
+const FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 
 /// Each CPU's word is in a cache line of its own.
 const WORDS_APART: usize = PAGE_SIZE / MAX_CPUS;
@@ -94,13 +96,15 @@ pub(super) fn share_acknowledgements() {
     WORDS.store(page, Ordering::Relaxed);
 }
 
-/// Has KVM say how much time it steals from this CPU. The boot CPU calls it
-/// first. KVM stops at [`stop_sharing`], and when the CPU is reset.
+/// Has KVM say how much time it steals from this CPU, and when it has the CPU
+/// off the host's. The boot CPU calls it first, and each other one before it is
+/// online. KVM stops at [`stop_sharing`], and when the CPU is reset.
 pub(super) fn count_stolen_time() {
     static AREAS: Once<Option<PhysAddr>> = Once::new();
     const _: () = assert!(size_of::<[stolen_time::Area; MAX_CPUS]>() <= PAGE_SIZE);
 
-    if features() & FEATURE_STEAL_TIME == 0 {
+    let features = features();
+    if features & FEATURE_STEAL_TIME == 0 {
         return;
     }
     let Some(areas) = AREAS.call_once(|| frame::alloc_zeroed_frames(0)) else {
@@ -113,6 +117,7 @@ pub(super) fn count_stolen_time() {
         unsafe { stolen_time::tell(cpu, area) };
     }
     write_msr(MSR_STEAL_TIME, area | STEAL_TIME_ENABLE);
+    stolen_time::tell_flushes(cpu, features & FEATURE_PV_TLB_FLUSH != 0);
 }
 
 /// Has KVM write no more to this CPU's word, nor to where it counts the
@@ -122,6 +127,7 @@ pub(super) fn stop_sharing() {
         write_msr(MSR_PV_EOI, 0);
     }
     if features() & FEATURE_STEAL_TIME != 0 {
+        stolen_time::tell_flushes(percpu::this().id, false);
         write_msr(MSR_STEAL_TIME, 0);
     }
 }
