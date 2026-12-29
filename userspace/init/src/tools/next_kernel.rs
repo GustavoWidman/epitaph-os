@@ -17,7 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use unit::next_kernel::{
-    has_no_room, in_turn, is_swap, reasons, unit_of, Blocked, Plan, Survey, Units, PROPERTIES,
+    has_no_room, in_turn, is_swap, reasons, shortened, unit_of, Blocked, Plan, Survey, Units,
+    PROPERTIES,
 };
 
 use super::kexec::{self, Next, Programs};
@@ -139,7 +140,10 @@ impl Found {
         let target = |path: &str| Some(fs::canonicalize(path).ok()?.to_str()?.to_owned());
         let swaps = units.swaps(&table, target, disk_at);
         let mut blocked = survey.blocked(&units, &swaps, group);
-        problems.append(&mut blocked.for_good);
+        problems.extend(shortened(&blocked.for_good));
+        for lines in blocked.units.values_mut() {
+            *lines = shortened(lines);
+        }
         let mut at_work = Vec::new();
         let plan = units.plan(blocked.units.keys(), SERVICE);
         let plan = plan.unwrap_or_else(|lost| {
@@ -513,7 +517,7 @@ fn with_reasons(what: impl FnOnce() -> Result<(), String>) -> Result<(), String>
     let said = log.map(messages).unwrap_or_default();
     match reasons(&said).as_slice() {
         [] => Err(problem),
-        reasons => Err(told(&problem, reasons)),
+        reasons => Err(told(&problem, &shortened(reasons))),
     }
 }
 
