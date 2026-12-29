@@ -32,33 +32,7 @@ struct Cursor {
 }
 
 impl Dump {
-    pub(super) fn new(
-        h: Header,
-        proto: u8,
-        flags: u32,
-        entries: LinkedList<Named>,
-        host: &dyn Host,
-    ) -> Self {
-        let now = host.now().0;
-        let entries = entries
-            .into_iter()
-            .map(|named| {
-                let set = named.slot.get();
-                if set.config.timeout.is_some() {
-                    set.purge(now, false);
-                }
-                // A dump takes no more for that.
-                let _ = host.breathe();
-                // The directory and open dumps do not count as rule or list references.
-                let dumps = named.slot.dumps.fetch_add(1, Relaxed) + 1;
-                let references = Arc::strong_count(&named.slot).saturating_sub(dumps + 1) as u32;
-                Entry {
-                    named,
-                    set,
-                    references,
-                }
-            })
-            .collect();
+    pub(super) fn new(h: Header, proto: u8, flags: u32, now: u64) -> Self {
         Self {
             header: Header {
                 kind: message_type(SUBSYSTEM, command::LIST),
@@ -68,9 +42,29 @@ impl Dump {
             proto,
             flags,
             now,
-            entries,
+            entries: LinkedList::new(),
             cursor: Cursor::default(),
         }
+    }
+
+    /// Adds a set behind the others.
+    pub(super) fn add(&mut self, named: Named, meter: &Meter) -> Result<()> {
+        /// About how many bytes a set takes in the list.
+        const EACH: usize = 256;
+        meter.take(EACH).map_err(|errno| errno as i32)?;
+        let set = named.slot.get();
+        if set.config.timeout.is_some() {
+            set.purge(self.now, false);
+        }
+        // The directory and open dumps do not count as rule or list references.
+        let dumps = named.slot.dumps.fetch_add(1, Relaxed) + 1;
+        let references = Arc::strong_count(&named.slot).saturating_sub(dumps + 1) as u32;
+        self.entries.push_back(Entry {
+            named,
+            set,
+            references,
+        });
+        Ok(())
     }
 
     /// True when only NLMSG_DONE remains to be sent.

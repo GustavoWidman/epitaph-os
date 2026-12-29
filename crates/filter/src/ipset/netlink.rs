@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     context::Host,
+    meter::Meter,
     ruleset::Limits,
     wire::{message_type, Generic, Put, NESTED},
 };
@@ -359,10 +360,10 @@ impl Sets {
                 }
             }
             command::FLUSH => {
-                for e in self.selected(name, host)? {
+                self.each(name, host, |e| {
                     e.slot.get().purge(0, true);
-                    host.breathe().map_err(|errno| errno as i32)?;
-                }
+                    Ok(())
+                })?;
             }
             command::RENAME => {
                 self.expire_lists(host.now().0);
@@ -394,17 +395,15 @@ impl Sets {
                 to.publish(&left);
             }
             command::LIST | command::SAVE => {
-                let entries = self.selected(name, host)?.into_iter();
-                let (mut lists, mut entries): (LinkedList<_>, LinkedList<_>) =
-                    entries.partition(|e| e.slot.get().config.list());
-                entries.append(&mut lists);
-                return Ok(Reply::Dump(Dump::new(
-                    h,
-                    proto,
-                    a.number(LISTED, 0)?,
-                    entries,
-                    host,
-                )));
+                let mut dump = Dump::new(h, proto, a.number(LISTED, 0)?, host.now().0);
+                let meter = Meter::new(host);
+                for lists in [false, true] {
+                    self.each(name, host, |e| match e.slot.get().config.list() == lists {
+                        true => dump.add(e, &meter),
+                        false => Ok(()),
+                    })?;
+                }
+                return Ok(Reply::Dump(dump));
             }
             command::ADD | command::DEL | command::TEST => {
                 let set = get()?.get();
@@ -472,26 +471,38 @@ impl Sets {
         Ok(Reply::Done)
     }
 
-    fn selected(&self, name: Option<&[u8]>, host: &dyn Host) -> Result<LinkedList<Named>> {
-        /// About how many bytes a set takes in the list, and in that of a
-        /// dump.
-        const EACH: usize = 256;
-        if name.is_none() {
-            let count = self.slots.lock().len();
-            host.room(count * EACH).map_err(|errno| errno as i32)?;
+    /// Visits the set with `name`, or all of them. Nobody adds or removes one
+    /// meanwhile.
+    fn each(
+        &self,
+        name: Option<&[u8]>,
+        host: &dyn Host,
+        mut visit: impl FnMut(Named) -> Result<()>,
+    ) -> Result<()> {
+        /// How many sets go at a time.
+        const SOME: usize = 64;
+        let mut some = Vec::with_capacity(SOME);
+        let (mut at, mut found) = (0, false);
+        loop {
+            let slots = self.slots.lock();
+            let mut left = slots.from(at).peekable();
+            if left.peek().is_none() {
+                break;
+            }
+            let is_meant = |e: &&Named| name.is_none_or(|n| n == e.name.as_ref());
+            some.extend(left.take(SOME).flatten().filter(is_meant).cloned());
+            drop(slots);
+            at += SOME;
+            for e in some.drain(..) {
+                found = true;
+                visit(e)?;
+                host.breathe().map_err(|errno| errno as i32)?;
+            }
         }
-        let entries: LinkedList<_> = self
-            .slots
-            .lock()
-            .iter()
-            .flatten()
-            .filter(|e| name.is_none_or(|n| n == e.name.as_ref()))
-            .cloned()
-            .collect();
-        if name.is_some() && entries.is_empty() {
-            return Err(NOENT);
+        match found || name.is_none() {
+            true => Ok(()),
+            false => Err(NOENT),
         }
-        Ok(entries)
     }
     fn expire_lists(&self, now: u64) {
         for entry in self.slots.lock().iter().flatten() {
