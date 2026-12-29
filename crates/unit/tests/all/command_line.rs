@@ -1,6 +1,6 @@
 //! What the manager makes of the kernel's command line.
 
-use unit::command_line::{debug, default_unit, run, words};
+use unit::command_line::{debug, default_unit, fstab, run, words};
 use unit::generate::Generated;
 
 #[test]
@@ -50,6 +50,24 @@ fn the_last_unit_or_runlevel_word_counts() {
     ] {
         assert_eq!(unit(line), None, "{line}");
     }
+}
+
+#[test]
+fn the_line_switches_the_entries_of_an_fstab_off() {
+    let (disk, swap) = ("/dev/sda1 / ext4", "/dev/sda2 none swap sw");
+    let table = format!("{disk}\n{swap}");
+    for (line, left) in [
+        ("quiet rd.fstab=no", table.as_str()),
+        ("fstab=no", ""),
+        ("fstab=0 fstab", &table),
+        ("systemd.swap=no", disk),
+        ("systemd.swap=no systemd.swap=yes", &table),
+    ] {
+        assert_eq!(fstab(line, &table), (left.to_string(), vec![]), "{line}");
+    }
+    let (left, problems) = fstab("fstab=never", &table);
+    assert_eq!(left, table);
+    assert_eq!(problems, ["fstab=never: not a boolean"]);
 }
 
 fn link(path: &str, target: &str) -> Generated {
