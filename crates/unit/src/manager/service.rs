@@ -621,7 +621,12 @@ impl<F: Files> Manager<F> {
 
     fn run_service(&mut self, unit: UnitId, role: Role, command: Command) {
         let service = self.service(unit);
-        let exec = Rc::new(service.exec.clone());
+        let mut exec = service.exec.clone();
+        let phase = self.service_state(unit).phase;
+        if !matches!(phase, Phase::Condition | Phase::StartPre | Phase::Start) {
+            exec.leave_terminal();
+        }
+        let exec = Rc::new(exec);
         let report_exec = role == Role::Main && service.kind == Type::Exec;
         let notify = self.service_state(unit).notify_access(service) != NotifyAccess::None;
         let mut environment = match self.service_state(unit).phase {

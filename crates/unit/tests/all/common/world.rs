@@ -2,7 +2,9 @@
 //! command line says.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
+use unit::config::exec::Exec;
 use unit::config::resources::Resources;
 use unit::config::{Condition, JobMode};
 use unit::journal::{Entry, Journal};
@@ -25,6 +27,7 @@ pub struct Process {
     pub command: String,
     pub environment: Vec<(String, String)>,
     pub sockets: Vec<Name>,
+    pub exec: Rc<Exec>,
     ends: Option<(Usec, Exit)>,
 }
 
@@ -553,6 +556,7 @@ impl World {
             command,
             environment: spawn.environment,
             sockets: spawn.sockets,
+            exec: spawn.exec,
             ends: None,
         });
         self.execute(self.processes.len() - 1);
