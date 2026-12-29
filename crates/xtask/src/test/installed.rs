@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use super::boot::{Report, Session};
 use super::catalog::{Boot, Kernel};
-use super::crash::{tail, Console};
+use super::console::Console;
+use super::crash::tail;
 use super::report::Raw;
 use crate::commands::{
     drive_args, prepare_firmware_vars, qemu_command, scaled, Drive, HEADLESS, RNG_ARGS,
@@ -266,7 +267,7 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
         let _ = writeln!(output, "== {name}");
         let ran = until_reset(boot, &image, &vars, name, &done, output)
             .map_err(|err| format!("{name}: {err}"))?;
-        let (console, answers) = (ran.console, ran.answers);
+        let (mut console, answers) = (ran.console, ran.answers);
         let took = start.elapsed();
         let passed = match end {
             End::Shutdown(_) | End::Jump(_) | End::Crash(_) => console.has(&done),
@@ -422,7 +423,7 @@ fn until_reset(
         if done_after.is_none() && console.has(done) {
             done_after = Some(start.elapsed());
         }
-        if menu && console.text().contains(MENU_ENTRY) {
+        if menu && console.has(MENU_ENTRY) {
             menu = false;
             if let Err(err) = session.stdin.write_all(NEWEST_NIXOS) {
                 break Err(format!("cannot type into the boot menu: {err}"));
@@ -443,7 +444,7 @@ fn until_reset(
     let _ = session.child.kill();
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
-    output.push_str(&console.text());
+    output.push_str(&console.log());
     if let (Err(_), Some(registers)) = (&stopped, registers) {
         let _ = writeln!(output, "== the CPUs when it last was silent:\n{registers}");
     }

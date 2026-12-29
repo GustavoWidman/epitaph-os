@@ -92,11 +92,11 @@ fn write_and_check(
         run.workload.as_str(),
         run.writer.as_str()
     );
-    let console = boot_with(run.writer, &args, limit(WRITING))?;
+    let mut console = boot_with(run.writer, &args, limit(WRITING))?;
     if !console.has("EPT test replay pass") {
         return Err("the workload was not logged".to_string());
     }
-    let console = boot_with(
+    let mut console = boot_with(
         run.checker,
         &format!("check {first} {count} {fs}"),
         limit(CHECKING),

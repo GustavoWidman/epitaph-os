@@ -11,19 +11,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::boot::{copy_disk, data_drive, Report, Session, DISK};
 use super::catalog::{Boot, Crash, Kernel, Workload};
+use super::console::Console;
 use super::report::Raw;
 use super::stacks;
-use crate::commands::{drive_args, scaled, Drive, QemuOutput};
+use crate::commands::{drive_args, scaled, Drive};
 use crate::disk::{self, RootFs};
 use crate::net::Card;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_millis(20);
 const MEMORY: &str = "2G";
 /// The earliest and the span of the kill after the writer says it is
 /// ready. It writes for eight seconds, so every kill lands while it does.
@@ -179,7 +178,7 @@ pub(super) fn reset(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         };
         let _ = session.child.kill();
         let _ = session.child.wait();
-        output.push_str(&console.text());
+        output.push_str(&console.log());
         result?;
         if !was_reset {
             return Err(format!("the test never said `{READY}`"));
@@ -261,12 +260,12 @@ fn write_until_killed(
     let _ = session.child.kill();
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
-    output.push_str(&console.text());
+    output.push_str(&console.log());
     stopped?;
     if console.has("EPT test crash fail") {
         return Err("the writer failed before the kill".to_string());
     }
-    Ok(console.records("crash: synced "))
+    Ok(records(&console, "crash: synced "))
 }
 
 /// Boots `kernel` on the crashed `image` until it powers off, and returns
@@ -279,7 +278,7 @@ fn check(
     output: &mut String,
 ) -> Result<Files, String> {
     let drives = [data_drive(image)];
-    let console = run_to_end(
+    let mut console = run_to_end(
         boot,
         kernel,
         &drives,
@@ -297,13 +296,13 @@ fn check(
     if kernel == Kernel::Epitaph {
         spares_its_stack(&console)?;
     }
-    Ok(console.records("crash: file "))
+    Ok(records(&console, "crash: file "))
 }
 
 /// Fails unless each thread that started Epitaph, one of which mounts the
 /// root, left enough of its stack.
 fn spares_its_stack(console: &Console) -> Result<(), String> {
-    match stacks::least_left(console.lines().iter().map(|line| &**line), "large") {
+    match stacks::least_left(console.lines(), "large") {
         Some(left) if left >= SPARE_STACK => Ok(()),
         Some(left) => Err(format!("a thread left {left} bytes of its stack")),
         None => Err("the kernel did not say what is left of a stack".to_string()),
@@ -344,93 +343,19 @@ pub(super) fn run_to_end(
     let _ = session.child.kill();
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
-    output.push_str(&console.text());
+    output.push_str(&console.log());
     stopped.map(|()| console)
 }
 
-/// A machine's console and stderr as they arrive.
-#[derive(Default)]
-pub(super) struct Console {
-    bytes: Vec<u8>,
-    /// How much of `bytes`, in whole lines, was searched for a fatal error.
-    checked: usize,
-    stderr: String,
-}
-
-impl Console {
-    /// Takes what arrived within a poll interval; returns false once both
-    /// pipes are closed.
-    pub(super) fn poll(&mut self, rx: &mpsc::Receiver<QemuOutput>) -> bool {
-        match rx.recv_timeout(POLL) {
-            Ok(QemuOutput::Stdout(chunk)) => self.bytes.extend_from_slice(&chunk),
-            Ok(QemuOutput::Stderr(text)) => self.stderr.push_str(&text),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-        }
-        true
-    }
-
-    /// How many bytes came so far.
-    pub(super) fn heard(&self) -> usize {
-        self.bytes.len()
-    }
-
-    pub(super) fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.bytes).replace(['\r', '\x1e'], "");
-        text.push_str(&self.stderr);
-        text
-    }
-
-    /// The complete lines so far.
-    fn lines(&self) -> Vec<String> {
-        let text = String::from_utf8_lossy(&self.bytes).replace(['\r', '\x1e'], "");
-        let complete = text.rfind('\n').map_or(0, |end| end + 1);
-        text[..complete].lines().map(str::to_string).collect()
-    }
-
-    pub(super) fn has(&self, needle: &str) -> bool {
-        self.lines().iter().any(|line| line.contains(needle))
-    }
-
-    /// The first line with `needle` in it.
-    pub(super) fn line_with(&self, needle: &str) -> Option<String> {
-        self.lines().into_iter().find(|line| line.contains(needle))
-    }
-
-    /// The first line of those that came since the last call in which a
-    /// kernel says that it failed. The checker lists thousands of files, and
-    /// QEMU may hand over a byte at a time.
-    fn fatal(&mut self) -> Option<String> {
-        let unread = &self.bytes[self.checked..];
-        let end = unread.iter().rposition(|&byte| byte == b'\n')? + 1;
-        self.checked += end;
-        String::from_utf8_lossy(&unread[..end])
-            .replace(['\r', '\x1e'], "")
-            .lines()
-            .find(|line| {
-                [
-                    "Epitaph panic:",
-                    "Kernel panic - not syncing",
-                    "Epitaph init exited",
-                ]
-                .iter()
-                .any(|pattern| line.contains(pattern))
-            })
-            .map(str::to_string)
-    }
-
-    /// `path -> "hash size"` of the lines that start with `prefix`.
-    fn records(&self, prefix: &str) -> Files {
-        self.lines()
-            .iter()
-            .filter_map(|line| {
-                let rest = &line[line.find(prefix)? + prefix.len()..];
-                let mut fields = rest.split_whitespace();
-                let (path, hash, size) = (fields.next()?, fields.next()?, fields.next()?);
-                Some((path.to_string(), format!("{hash} {size}")))
-            })
-            .collect()
-    }
+/// `path -> "hash size"` of the lines of `console` that start with `prefix`.
+fn records(console: &Console, prefix: &str) -> Files {
+    let record = |line: &str| {
+        let rest = &line[line.find(prefix)? + prefix.len()..];
+        let mut fields = rest.split_whitespace();
+        let (path, hash, size) = (fields.next()?, fields.next()?, fields.next()?);
+        Some((path.to_string(), format!("{hash} {size}")))
+    };
+    console.lines().filter_map(record).collect()
 }
 
 pub(super) fn tail(output: &str) -> String {
@@ -468,6 +393,6 @@ pub(super) fn cut_journal(boot: &Boot, work: &Path, log: &Path, seed: u64) -> Re
     };
     let _ = session.child.kill();
     let _ = session.child.wait();
-    fs::write(log, console.text()).map_err(|e| e.to_string())?;
+    fs::write(log, console.log()).map_err(|e| e.to_string())?;
     result
 }
