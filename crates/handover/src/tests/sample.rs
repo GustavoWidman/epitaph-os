@@ -3089,6 +3089,7 @@ fn machine_and_program() -> Record {
             is_protected: false,
             protected_partitions: vec![1, 3],
         }],
+        lower_disks: Vec::new(),
         mapped_disks: Vec::new(),
         mapped_targets: Vec::new(),
         disk_filesystems: vec![disk_filesystem()],

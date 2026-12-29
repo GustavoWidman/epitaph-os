@@ -4,7 +4,10 @@
 use alloc::vec::Vec;
 
 use super::{Payload, Place};
-use crate::wire::{bits, choices, fields, Bytes};
+use crate::{
+    wire::{bits, choices, fields, Bytes},
+    PAGE_SIZE,
+};
 
 fields! {
     /// A disk that programs changed since a driver found it. The next kernel
@@ -42,6 +45,16 @@ fields! {
         pub is_protected: bool,
         /// The length of the partition, or of the disk, in bytes.
         pub len: u64,
+    }
+
+    /// What a driver finds and a mapped disk or a loop disk is on. The next
+    /// kernel knows it by what it starts with, as it may have no filesystem that
+    /// anybody could read.
+    pub struct LowerDisk {
+        pub part: DiskPart,
+        /// The CRC-32C of its first [bytes](LowerDisk::KNOWN_BY), where LUKS
+        /// and LVM have a random number each. No other disk has the same there.
+        pub first: u32,
     }
 
     /// A disk of the device mapper.
@@ -228,6 +241,10 @@ bits! {
         WRITES_VANISH = 2,
         WRITES_FAIL = 4,
     }
+}
+
+impl LowerDisk {
+    pub const KNOWN_BY: usize = PAGE_SIZE;
 }
 
 impl TargetKind {

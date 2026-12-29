@@ -3,17 +3,22 @@
 
 use alloc::vec::Vec;
 
-use super::{each, exists, find, list_of, mounts::inode_at, rising, sort_by_key, Checked, NO_FILE};
+use super::{
+    each, exists, find, list_of,
+    mounts::{check_place, inode_at},
+    rising, sort_by_key, Checked, NO_FILE,
+};
 use crate::{
     parts::{
         CryptKey, CryptOptions, CryptTarget, Faults, FlakeyTarget, LoopDisk, LoopFile, LoopOn,
-        MappedDisk, MappedTable, MappedTarget, TargetKind, TargetPart, To,
+        LowerDisk, MappedDisk, MappedTable, MappedTarget, TargetKind, TargetPart, To,
     },
     section::Section,
     stack::{lower_first, MadeDisks, Step},
     Error, Record, Why,
 };
 
+const NO_DISK: &str = "no such disk";
 /// The bytes of a sector.
 const SECTOR: u64 = 512;
 /// The most sectors of a disk, whose bytes have to fit a file offset.
@@ -34,6 +39,7 @@ const PARTITIONS: u32 = 256;
 pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.loop_disks, |disk| disk.device)?;
     rising(&record.mapped_disks, |disk| disk.device)?;
+    rising(&record.lower_disks, |lower| lower.part.device)?;
     let made = MadeDisks::of(record).map_err(|why| why.of(LoopDisk::NAME))?;
     if !made.are_apart() {
         return Err(Why::Value("a number that is two devices'").of(LoopDisk::NAME));
@@ -44,18 +50,20 @@ pub fn check(record: &Record) -> Result<(), Error> {
     if !record.mapped_targets.is_sorted_by(is_sorted) {
         return Err(Why::Value("targets out of order").of(MappedTarget::NAME));
     }
+    each(&record.lower_disks, |lower| check_lower(lower, &made))?;
+    are_told_apart(&record.lower_disks).map_err(|why| why.of(LowerDisk::NAME))?;
     each(&record.mapped_disks, |disk| check_mapped(record, disk))?;
     each_once(&record.mapped_disks, |disk| &disk.name.0, "two of one name")?;
     each_once(&record.mapped_disks, |disk| &disk.uuid.0, "two of one UUID")?;
     let lengths = Lengths::of(record, made).map_err(|why| why.of(MappedTarget::NAME))?;
     each(&record.mapped_targets, |target| {
         let disks = &record.mapped_disks;
-        exists(disks, |disk| disk.device, target.disk, "no such disk")?;
+        exists(disks, |disk| disk.device, target.disk, NO_DISK)?;
         check_target(target, &lengths)
     })?;
     each(&record.loop_disks, |disk| {
         let on = disk.file.as_ref();
-        on.map_or(Ok(()), |file| check_loop(record, disk, file))
+        on.map_or(Ok(()), |file| check_loop(disk, file, &lengths))
     })?;
     lower_first(record).map_err(|none| none.why.of("disks on each other"))?;
     Ok(())
@@ -79,6 +87,37 @@ pub(crate) fn filesystem_of_file(
     match find(&record.memory_filesystems, |at| at.number, filesystem) {
         Some(_) => Ok(None),
         None => Err("on a file that is neither on a disk nor in memory"),
+    }
+}
+
+fn check_lower(lower: &LowerDisk, made: &MadeDisks) -> Checked {
+    let part = &lower.part;
+    if made.find(part.device).is_some() {
+        return Err("one that is made of others");
+    }
+    let is_whole = part.partition == 0;
+    if is_whole != (part.device == part.disk) {
+        return Err("a partition that is its disk");
+    }
+    match is_whole && part.is_protected {
+        true => Err("a partition that is none"),
+        false => Ok(()),
+    }
+}
+
+/// Whether what each starts with tells it from all others, of which those are
+/// taken for one another that have the same number on their disks.
+fn are_told_apart(lowers: &[LowerDisk]) -> Result<(), Why> {
+    let mut all = list_of(lowers.len())?;
+    all.extend(
+        lowers
+            .iter()
+            .map(|lower| (lower.part.partition, lower.first)),
+    );
+    sort_by_key(&mut all, |known| *known);
+    match all.is_sorted_by(|one, next| one < next) {
+        true => Ok(()),
+        false => Err(Why::Value("two that start with the same")),
     }
 }
 
@@ -160,9 +199,9 @@ impl<'a> Lengths<'a> {
         })
     }
 
-    /// The sectors of the disk or partition `device`.
-    fn sectors(&self, device: u64) -> u64 {
-        match self.made.find(device) {
+    /// The sectors of the disk or partition `device`, which is there.
+    fn sectors(&self, device: u64) -> Result<u64, &'static str> {
+        Ok(match self.made.find(device) {
             Some(Step::Mapped(at)) => self.mapped[at],
             Some(Step::Loop(at)) => {
                 let file = self.record.loop_disks[at].file.as_ref();
@@ -173,14 +212,19 @@ impl<'a> Lengths<'a> {
                 })
             }
             Some(Step::Filesystem(_)) => 0,
-            None => MOST_SECTORS,
-        }
+            None => {
+                let lowers = &self.record.lower_disks;
+                let lower = find(lowers, |lower| lower.part.device, device);
+                lower.ok_or(NO_DISK)?.part.len / SECTOR
+            }
+        })
     }
 
     /// Whether `sectors` of them fit in what `part` is of.
     fn check(&self, part: &TargetPart, sectors: u64) -> Checked {
         let end = part.start.checked_add(sectors);
-        match end.is_some_and(|end| end <= self.sectors(part.device)) {
+        let has = self.sectors(part.device)?;
+        match end.is_some_and(|end| end <= has) {
             true => Ok(()),
             false => Err("sectors past the end of the disk below"),
         }
@@ -237,7 +281,7 @@ fn is_block(bytes: u32, most: u32) -> bool {
     bytes.is_power_of_two() && (SECTOR as u32..=most).contains(&bytes)
 }
 
-fn check_loop(record: &Record, disk: &LoopDisk, file: &LoopFile) -> Checked {
+fn check_loop(disk: &LoopDisk, file: &LoopFile, lengths: &Lengths<'_>) -> Checked {
     if file.flags & !LOOP_FLAGS != 0 {
         return Err("no such flags");
     }
@@ -267,7 +311,10 @@ fn check_loop(record: &Record, disk: &LoopDisk, file: &LoopFile) -> Checked {
     }
     match &file.on {
         LoopOn::Device(on) if on.device == disk.device => Err("a disk on itself"),
-        LoopOn::Device(on) => super::mounts::check_place(record, &on.place).map(|_| ()),
-        LoopOn::File(number) => filesystem_of_file(record, *number).map(|_| ()),
+        LoopOn::Device(on) => {
+            lengths.sectors(on.device)?;
+            check_place(lengths.record, &on.place).map(|_| ())
+        }
+        LoopOn::File(number) => filesystem_of_file(lengths.record, *number).map(|_| ()),
     }
 }

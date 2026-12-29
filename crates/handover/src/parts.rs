@@ -133,6 +133,7 @@ sections! {
     117 View "view" version 5,
     137 ViewTime "time of a view" version 1,
     54 DiskSettings "settings of a disk" version 1,
+    151 LowerDisk "disk below others" version 1,
     149 MappedDisk "mapped disk" version 1,
     150 MappedTarget "target of a mapped disk" version 1,
     32 DiskFilesystem "disk filesystem" version 3,

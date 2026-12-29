@@ -136,6 +136,7 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
 
 fn cut_off_anywhere(mut record: Record) {
     record.disk_settings.clear();
+    record.lower_disks.clear();
     record.mapped_disks.clear();
     record.mapped_targets.clear();
     record.loop_disks.clear();
