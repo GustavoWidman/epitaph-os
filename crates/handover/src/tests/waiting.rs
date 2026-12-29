@@ -4,7 +4,7 @@ use super::{read, sample, tcp, udp, written};
 use crate::{
     parts::*,
     waiting::{Writer, PART},
-    Bytes, Record, Why,
+    Record, Why,
 };
 
 /// Bytes of which no two parts have the same.
@@ -101,7 +101,7 @@ fn every_part_is_there_once() {
             parts.push(Waiting {
                 holder: Holder::pipe(99),
                 part: 0,
-                data: Bytes(vec![1]),
+                data: Payload(vec![1]),
             })
         }),
         // The kind of no object that has bytes.
@@ -125,7 +125,7 @@ fn an_empty_holder_has_no_part() {
         Waiting {
             holder: Holder::pipe(record.pipes[0].number),
             part: 0,
-            data: Bytes::default(),
+            data: Payload::default(),
         },
     );
     assert_eq!(said_of(&record), "waiting bytes: a part out of place");

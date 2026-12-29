@@ -9,12 +9,12 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket, Pipe,
-        PosixQueue, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue,
-        UdpSocket, UnixSocket, Waiting,
+        Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket, Payload,
+        Pipe, PosixQueue, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket,
+        TunQueue, UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
-    Bytes, Error, Record, Why,
+    Error, Record, Why,
 };
 
 /// How long each part is, but for the last of a holder.
@@ -49,17 +49,18 @@ impl<'a> Writer<'a> {
                 self.parts.push(Waiting {
                     holder: self.holder.clone(),
                     part: (self.parts.len() - self.first) as u32,
-                    data: Bytes::default(),
+                    data: Payload::default(),
                 });
             }
             let last = self.parts.len() - 1;
-            let data = &mut self.parts[last].data.0;
-            let (next, rest) = piece.split_at(piece.len().min(PART - data.len()));
+            let data = &mut self.parts[last].data;
+            let (next, rest) = piece.split_at(piece.len().min(PART - data.0.len()));
             // Twice as much each time, but no more than the part may need.
-            let wanted = (2 * data.len()).max(data.len() + next.len()).min(PART);
-            let more = wanted - data.len();
-            data.try_reserve_exact(more).map_err(|_| Why::NoMemory)?;
-            data.extend_from_slice(next);
+            let wanted = (2 * data.0.len()).max(data.0.len() + next.len()).min(PART);
+            if wanted > data.0.capacity() {
+                data.grow(wanted)?;
+            }
+            data.0.extend_from_slice(next);
             piece = rest;
         }
         Ok(())

@@ -2492,10 +2492,10 @@ fn posix_queues() -> Vec<PosixQueue> {
 }
 
 fn waiting() -> Vec<Waiting> {
-    let first = |holder, data| Waiting {
+    let first = |holder, data: &[u8]| Waiting {
         holder,
         part: 0,
-        data: bytes(data),
+        data: Payload(data.to_vec()),
     };
     vec![
         first(Holder::pipe(1), b"in it"),
