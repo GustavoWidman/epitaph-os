@@ -828,6 +828,41 @@ fn an_active_anchor_gets_a_job_but_its_active_dependencies_do_not() {
 }
 
 #[test]
+fn the_reply_does_not_wait_for_the_signals_of_other_units() {
+    let mut world = World::new(&[
+        (
+            "all.target",
+            "[Unit]\nDefaultDependencies=no\nWants=a.service b.service",
+        ),
+        ("a.service", DAEMON),
+        ("b.service", DAEMON),
+    ]);
+    let actions = queue(
+        &mut world,
+        7,
+        Request::Start,
+        "all.target",
+        JobMode::Replace,
+    );
+    let target = world.id("all.target");
+    let events: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::UnitNew(name) => Some(format!("new {name}")),
+            Action::UnitChanged(unit) if *unit == target => Some("changed".into()),
+            Action::JobNew { unit, .. } if *unit == target => Some("job".into()),
+            Action::JobReply { .. } => Some("reply".into()),
+            Action::UnitChanged(_) | Action::JobNew { .. } => Some("other".into()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events[..4], ["new all.target", "changed", "job", "reply"]);
+    for name in ["new a.service", "new b.service"] {
+        assert!(events.iter().any(|event| event == name), "{events:?}");
+    }
+}
+
+#[test]
 fn refusals_name_the_problem_before_any_job_is_installed() {
     use unit::bus::Error;
     let mut world = World::new(&[
