@@ -435,7 +435,7 @@ fn add_numbered(
     namespaces: &mut UserNamespaces,
     record: &mut Record,
 ) -> Result<(), Errno> {
-    (record.namespaces, record.views) = numbers.views.recorded(namespaces)?;
+    numbers.views.add_to(record, namespaces)?;
     for (number, cred) in numbers.credentials.all() {
         push(
             &mut record.credentials,

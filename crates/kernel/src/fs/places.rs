@@ -55,7 +55,7 @@ use crate::{
     },
     log,
     mm::asked,
-    namespace::{CgroupNs, First, Namespace, Net, NetNs, PidNs, UtsNs},
+    namespace::{CgroupNs, First, Namespace, Net, NetNs, PidNs, TimeNs, UtsNs},
     process::arrive,
     procfs::ProcFs,
     sysfs::SysFs,
@@ -77,11 +77,9 @@ enum Way {
 /// it cannot.
 pub fn in_the_way(path: &Path) -> Option<&'static str> {
     let of_mount = places::in_the_way(path);
-    let of_namespace = || match nsfs::at(path)? {
-        _ if nsfs::mount_id() == Some(path.mount_id()) => Some("a mount that only this kernel has"),
-        own => {
-            (!own.goes_on()).then_some("the file of a namespace that the next kernel cannot have")
-        }
+    let of_namespace = || {
+        let is_own = nsfs::at(path).is_some() && nsfs::mount_id() == Some(path.mount_id());
+        is_own.then_some("a mount that only this kernel has")
     };
     of_mount
         .or_else(of_namespace)
@@ -483,6 +481,8 @@ pub struct Arrived {
     ipcs: Vec<(u32, Arc<ipc::Namespace>)>,
     /// The same of the network, without anything in them.
     nets: Vec<(u32, NetNs)>,
+    /// The same of time.
+    times: Vec<(u32, Arc<TimeNs>)>,
     /// Those whose files mounts show, by their inodes, until the mounts are
     /// there.
     shown: BTreeMap<u64, Shown>,
@@ -565,6 +565,13 @@ impl Arrived {
         Ok(self.nets[at].1.clone())
     }
 
+    /// The time namespace with this number in the record.
+    pub fn time(&self, number: u32) -> Result<Arc<TimeNs>, Why> {
+        let at = self.times.binary_search_by_key(&number, |(own, _)| *own);
+        let at = at.map_err(|_| Why::Value("no such time namespace"))?;
+        Ok(self.times[at].1.clone())
+    }
+
     /// Makes the namespaces in `record` that are not of mounts.
     fn make_namespaces(&mut self, record: &Record) -> Result<(), Why> {
         for left in &record.namespaces {
@@ -596,6 +603,10 @@ impl Arrived {
                     let own = NetNs::arrived(left, owner()?);
                     push(&mut self.nets, (left.number, own))
                 }
+                Kind::Time(offsets) => {
+                    let own = TimeNs::arrived(left, offsets, owner()?);
+                    push(&mut self.times, (left.number, own))
+                }
             };
             made.map_err(|_| Why::NoMemory)?;
         }
@@ -622,6 +633,7 @@ impl Arrived {
                 Kind::Groups(_) => Shown::Other(Namespace::Cgroup(self.groups(left.number)?)),
                 Kind::Ipc => Shown::Other(Namespace::Ipc(self.ipc(left.number)?)),
                 Kind::Net => Shown::Other(Namespace::Net(self.net(left.number)?)),
+                Kind::Time(_) => Shown::Other(Namespace::Time(self.time(left.number)?)),
             };
             shown.insert(left.inode, own);
         }

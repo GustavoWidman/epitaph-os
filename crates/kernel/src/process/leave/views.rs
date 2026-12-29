@@ -6,8 +6,8 @@ use core::any::Any;
 
 use abi::Errno;
 use handover::{
-    parts::{self, Kind, View, INITIAL},
-    sort_by_key,
+    parts::{self, Kind, View, ViewTime, INITIAL},
+    sort_by_key, Record,
 };
 use vfs::{MountNs, OpenFile, Path};
 
@@ -23,7 +23,7 @@ use crate::{
         memory::{list_of, make_room, push},
         programs::refused,
     },
-    namespace::{net, CgroupNs, Namespace, Namespaces, Net, NetNs, PidNs, UtsNs},
+    namespace::{net, CgroupNs, Namespace, Namespaces, Net, NetNs, PidNs, TimeNs, UtsNs},
     pidfd::Target,
     process::{Group, Mm, Pid, Thread},
     procfs::ProcFs,
@@ -50,6 +50,8 @@ pub struct Views {
     /// But for the initial one, the oldest first. Their numbers come after
     /// those of System V.
     nets: Vec<NetNs>,
+    /// The same as of the names. Their numbers come after those of the network.
+    times: Shared<TimeNs>,
     /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
@@ -144,6 +146,15 @@ impl Views {
         // Also one that only a socket has.
         let mut nets = net::all()?;
         nets.retain(|own| !own.is_initial());
+        let of_kept = kept.iter().filter_map(|own| match own {
+            Namespace::Time(own) => Some(own.clone()),
+            _ => None,
+        });
+        let of_threads = all.list().iter();
+        let of_threads =
+            of_threads.flat_map(|own| [&own.time, &own.time_for_children].map(Arc::clone));
+        let times = of_threads.chain(of_kept);
+        let times = Shared::of(times.filter(|own| !own.is_initial()))?;
         Ok(Self {
             all,
             first_names,
@@ -154,6 +165,7 @@ impl Views {
             first_ipc,
             ipcs,
             nets,
+            times,
             kept,
         })
     }
@@ -253,6 +265,18 @@ impl Views {
         Ok(self.before_nets() + place as u32 + 1)
     }
 
+    /// The last number that is not of time.
+    fn before_times(&self) -> u32 {
+        self.before_nets() + self.nets.len() as u32
+    }
+
+    fn number_of_time(&self, own: &Arc<TimeNs>) -> Result<u32, Errno> {
+        match own.is_initial() {
+            true => Ok(INITIAL),
+            false => Ok(self.before_times() + self.times.number_of(own)?),
+        }
+    }
+
     /// Whether nobody but the namespaces here names others from one of `all`
     /// groups. The next kernel would forget one that is removed.
     pub fn check_groups(&self, all: &[parts::Group]) -> Result<(), Errno> {
@@ -325,25 +349,18 @@ impl Views {
             Namespace::Cgroup(own) => self.number_of_groups(own),
             Namespace::Ipc(own) => self.number_of_ipc(own),
             Namespace::Net(own) => self.number_of_net(own),
-            other if other.is_initial() => Ok(INITIAL),
-            other => Err(refused(&format_args!(
-                "a file of a new {} namespace",
-                other.kind()
-            ))),
+            Namespace::Time(own) => self.number_of_time(own),
         }
     }
 
-    /// The namespaces whose owners are among the `users`, and which of them
-    /// each view has.
-    pub fn recorded(
-        &self,
-        users: &mut UserNamespaces,
-    ) -> Result<(Vec<parts::Namespace>, Vec<View>), Errno> {
+    /// Adds the namespaces, whose owners are among the `users`, and which of
+    /// them each view has.
+    pub fn add_to(&self, record: &mut Record, users: &mut UserNamespaces) -> Result<(), Errno> {
         // A mount has only the inode of the one that it shows the file of.
         for own in &self.kept {
             self.number_in_file(own, users)?;
         }
-        let mut namespaces = list_of(self.before_nets() as usize + self.nets.len())?;
+        let mut namespaces = list_of(self.before_times() as usize + self.times.len())?;
         for (number, uts) in self.names.all() {
             let origin = &uts.origin;
             let namespace = parts::Namespace {
@@ -412,7 +429,19 @@ impl Views {
             };
             push(&mut namespaces, namespace)?;
         }
-        let mut views = list_of(self.all.len())?;
+        for (number, time) in self.times.all() {
+            let origin = &time.origin;
+            let namespace = parts::Namespace {
+                number: self.before_times() + number,
+                inode: origin.inode,
+                owner: users.number_of(&origin.owner)?,
+                maker: origin.maker(),
+                kind: Kind::Time(time.recorded()),
+            };
+            push(&mut namespaces, namespace)?;
+        }
+        record.namespaces = namespaces;
+        make_room(&mut record.views, self.all.len())?;
         for (number, own) in self.all.all() {
             // Without `..`, as whoever adds a field has to see to it here.
             let Namespaces {
@@ -422,9 +451,8 @@ impl Views {
                 cgroup,
                 ipc,
                 net,
-                // The survey found that they are the first ones.
-                time: _,
-                time_for_children: _,
+                time,
+                time_for_children,
             } = &**own;
             let view = View {
                 number,
@@ -435,9 +463,17 @@ impl Views {
                 ipc: self.number_of_ipc(ipc)?,
                 net: self.number_of_net(net)?,
             };
-            push(&mut views, view)?;
+            push(&mut record.views, view)?;
+            let time = ViewTime {
+                view: number,
+                time: self.number_of_time(time)?,
+                for_children: self.number_of_time(time_for_children)?,
+            };
+            if [time.time, time.for_children] != [INITIAL; 2] {
+                push(&mut record.view_times, time)?;
+            }
         }
-        Ok((namespaces, views))
+        Ok(())
     }
 }
 

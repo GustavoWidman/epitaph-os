@@ -1,4 +1,4 @@
-//! Checks of the vDSO that members of a time namespace have.
+//! Checks of time namespaces, and of the vDSO that their members have.
 
 use alloc::string::{String, ToString};
 
@@ -7,6 +7,8 @@ use crate::{parts::*, Record};
 
 /// What is wrong with it.
 type Damage = fn(&mut Record);
+
+const CLONE_NEWTIME: u64 = 0x80;
 
 fn after(change: impl FnOnce(&mut Record)) -> String {
     let mut record = sample::x86();
@@ -21,6 +23,62 @@ fn look(cases: &[(&str, Damage)]) {
     for (at, (wanted, change)) in cases.iter().enumerate() {
         assert_eq!(after(change), *wanted, "case {at}");
     }
+}
+
+fn offsets(record: &mut Record) -> &mut Offsets {
+    match &mut record.namespaces[7].kind {
+        Kind::Time(offsets) => offsets,
+        _ => panic!("no time namespace"),
+    }
+}
+
+#[test]
+fn clocks_are_those_of_a_namespace() {
+    let jumps = "time of a view: somebody whose clocks may jump";
+    let nowhere = "time of a view: no such namespace";
+    look(&[
+        ("fits", |record| record.view_times.clear()),
+        ("fits", |record| record.view_times[0].for_children = 8),
+        ("time of a view: no such view", |record| {
+            record.view_times[0].view = 3
+        }),
+        ("time of a view: numbers out of order", |record| {
+            let again = record.view_times[0].clone();
+            record.view_times.push(again)
+        }),
+        (nowhere, |record| record.view_times[0].time = 7),
+        (nowhere, |record| record.view_times[0].for_children = 9),
+        (jumps, |record| offsets(record).is_entered = false),
+        ("fits", |record| {
+            offsets(record).is_entered = false;
+            (record.view_times[0].time, record.view_times[0].for_children) = (INITIAL, 8)
+        }),
+        ("fits", |record| offsets(record).monotonic = i64::MAX),
+        ("namespace: an offset that no clock has", |record| {
+            offsets(record).monotonic = i64::MIN
+        }),
+        ("namespace: an offset that no clock has", |record| {
+            offsets(record).boottime = i64::MIN
+        }),
+    ]);
+}
+
+#[test]
+fn a_file_is_of_a_time_namespace() {
+    fn lead(record: &mut Record, to: u32) {
+        let mut files = record.files.iter_mut();
+        let own = files.find_map(|file| match &mut file.to {
+            To::Namespace(own) => Some(own),
+            _ => None,
+        });
+        let own = own.expect("a file of a namespace");
+        (own.kind, own.namespace) = (CLONE_NEWTIME, to);
+    }
+    look(&[
+        ("fits", |record| lead(record, 8)),
+        ("fits", |record| lead(record, INITIAL)),
+        ("file: no such namespace", |record| lead(record, 7)),
+    ]);
 }
 
 #[test]

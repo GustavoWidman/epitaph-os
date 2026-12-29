@@ -459,7 +459,12 @@ impl Record {
         });
         let numbers = self.namespaces.iter().map(|own| match &own.kind {
             Kind::Numbers(numbers) => numbers.all.len(),
-            Kind::Names(_) | Kind::Mounts | Kind::Groups(_) | Kind::Ipc | Kind::Net => 0,
+            Kind::Names(_)
+            | Kind::Mounts
+            | Kind::Groups(_)
+            | Kind::Ipc
+            | Kind::Net
+            | Kind::Time(_) => 0,
         });
         let copies = self.objects.iter().map(|object| match object.contents {
             Contents::VdsoInTime(_) => object.len,
@@ -885,7 +890,7 @@ mod tests {
         assert_eq!(lines, 2 * 2);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
-        assert_eq!(count(|costs| costs.namespace = 1), 7);
+        assert_eq!(count(|costs| costs.namespace = 1), 8);
         assert_eq!(count(|costs| costs.net = 1), 1);
         assert_eq!(count(|costs| costs.net_part = 1), 3 + 2);
         assert_eq!(count(|costs| costs.number = 1), 3);

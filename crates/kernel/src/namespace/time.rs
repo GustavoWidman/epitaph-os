@@ -9,7 +9,8 @@ use core::{
 };
 
 use abi::Errno;
-use cred::{Capability, Cred, NsKind};
+use cred::{Capability, Cred, NsKind, UserNs};
+use handover::parts::{self, Offsets};
 
 use super::Origin;
 use crate::{
@@ -86,6 +87,38 @@ impl TimeNs {
             origin,
             state: IrqSpinLock::new(state),
         }))
+    }
+
+    /// The one that the last kernel `left`, which belongs to `owner`.
+    pub fn arrived(left: &parts::Namespace, offsets: &Offsets, owner: UserNs) -> Arc<TimeNs> {
+        let Offsets {
+            monotonic,
+            boottime,
+            is_entered: entered,
+        } = *offsets;
+        ANY.store(true, Ordering::Relaxed);
+        Arc::new(TimeNs {
+            origin: Origin::arrived(NsKind::Time, left, owner),
+            state: IrqSpinLock::new(State {
+                monotonic,
+                boottime,
+                entered,
+            }),
+        })
+    }
+
+    /// For the next kernel, whose clocks go on from those of this one.
+    pub fn recorded(&self) -> Offsets {
+        let State {
+            monotonic,
+            boottime,
+            entered: is_entered,
+        } = *self.state.lock();
+        Offsets {
+            monotonic,
+            boottime,
+            is_entered,
+        }
     }
 
     pub fn is_initial(&self) -> bool {

@@ -207,8 +207,9 @@ fn a_namespace_knows_others_and_has_its_own_settings() {
             |record| {
                 let is_other = |own: &&Namespace| own.number == OTHER;
                 let other = record.namespaces.iter().find(is_other).unwrap().clone();
+                let last = record.namespaces.last().unwrap().number;
                 record.namespaces.push(Namespace {
-                    number: OTHER + 1,
+                    number: last + 1,
                     inode: other.inode - 100,
                     ..other
                 });
