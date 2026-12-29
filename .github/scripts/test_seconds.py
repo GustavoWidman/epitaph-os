@@ -81,6 +81,18 @@ class Table(unittest.TestCase):
             "user::other": [None, None, 8],
         })
 
+    def test_a_table_that_is_far_off_shows(self):
+        old = {"user::a": [10, 8] + [None] * 4, "user::gone": [6] + [None] * 5, "user::b": [90] + [None] * 5}
+        new = {"user::a": [14, 13] + [None] * 4, "user::new": [30] + [None] * 5, "user::b": [99] + [None] * 5}
+        lines = seconds.compared(old, new).splitlines()
+        self.assertEqual(lines[2:4], ["| x86_64 | 106 | 143 |", "| x86_64-1cpu | 8 | 13 |"])
+        self.assertEqual(lines[7:], [
+            "| user::new | x86_64 | 0 | 30 |",
+            "| user::gone | x86_64 | 6 | 0 |",
+            "| user::a | x86_64-1cpu | 8 | 13 |",
+        ])
+        self.assertEqual(len(seconds.compared(old, old).splitlines()), 4)
+
     def test_a_table_is_read_as_it_was_written(self):
         rows = {"boot::user": [1, 2, 3, 4, 5, None], "user::a": [None, None, 7, None, None, 8]}
         self.assertEqual(seconds.read(seconds.write(rows)), rows)

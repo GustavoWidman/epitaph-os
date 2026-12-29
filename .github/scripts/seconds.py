@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""seconds.py [-] RUN|PATH...: writes how long each test takes, from the results
-of runs of `check`, to crates/xtask/src/test/seconds.txt, or with `-` to the
-standard output.
+"""seconds.py [- | compare] RUN|PATH...: writes how long each test takes, from
+the results of runs of `check`, to crates/xtask/src/test/seconds.txt, or with `-`
+to the standard output. `compare` prints how far the table is off instead.
 
 A number is a run of GitHub, whose results `gh` fetches. Anything else is a
 file that `cargo xtask test --json` wrote, or a directory with such files. A
@@ -26,6 +26,9 @@ COLUMNS = [
 # A test that takes less has no row of its own, and neither has one of a suite
 # whose tests only the guest knows, as all of them are always together.
 LONG = 2
+# What `compare` tells of: a difference of so many seconds that is also so large a
+# part of the greater number.
+FAR = (5, 1 / 3)
 TOGETHER = ("ktest",)
 HEAD = """\
 # How many seconds each test takes on a runner of GitHub, beside the machines of
@@ -144,6 +147,30 @@ def write(rows):
     return HEAD + "\n".join(lines) + "\n"
 
 
+def compared(old, new):
+    """What a person has to see of the difference between two tables: the sums, and
+    the tests that are far off."""
+    lines = ["| Machine | Seconds in the table | in this run |", "| --- | --- | --- |"]
+    far = []
+    for at, where in enumerate(COLUMNS):
+        both = {
+            name: ((old.get(name) or [None] * 6)[at] or 0, (new.get(name) or [None] * 6)[at] or 0)
+            for name in old.keys() | new.keys()
+        }
+        sums = [sum(seconds) for seconds in zip(*both.values())]
+        if sums and any(sums):
+            lines.append(f"| {where} | {sums[0]} | {sums[1]} |")
+        far += [
+            (abs(was - is_), f"| {name} | {where} | {was} | {is_} |")
+            for name, (was, is_) in both.items()
+            if abs(was - is_) >= max(FAR[0], FAR[1] * max(was, is_))
+        ]
+    if far:
+        lines += ["", "| Test | Machine | In the table | in this run |", "| --- | --- | --- | --- |"]
+        lines += [line for _, line in sorted(far, key=lambda it: (-it[0], it[1]))]
+    return "\n".join(lines) + "\n"
+
+
 def results(sources):
     """The results of each file."""
     for source in sources:
@@ -159,17 +186,19 @@ def results(sources):
 
 
 def main(sources):
-    shows = sources[:1] == ["-"]
-    found = list(results(sources[shows:]))
+    action = sources[0] if sources[:1] in (["-"], ["compare"]) else None
+    found = list(results(sources[action is not None :]))
     names = {(result["name"], column(result)) for results in found for result in results}
     if not names:
         raise SystemExit(__doc__)
     old = read(TABLE.read_text()) if TABLE.exists() else {}
-    text = write(merged(old, table(found), names))
-    if shows:
-        print(text, end="")
+    new = merged(old, table(found), names)
+    if action == "compare":
+        print(compared(old, new), end="")
+    elif action:
+        print(write(new), end="")
     else:
-        TABLE.write_text(text)
+        TABLE.write_text(write(new))
 
 
 if __name__ == "__main__":
