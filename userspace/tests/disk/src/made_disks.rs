@@ -196,12 +196,16 @@ impl Disks {
         own
     }
 
+    fn part(&self) -> String {
+        format!("{}1", self.second)
+    }
+
     /// `data`, which is encrypted with a key that its table has, on `pair`,
     /// which is made of a part of a disk and one of a partition.
     fn pair(&self) {
         write_at(&self.first, 0, &bytes_from(0, START));
         tool_with("sfdisk", &["-q", &self.second], "1M,13M,L\n");
-        let part = format!("{}1", self.second);
+        let part = self.part();
         let start = Instant::now();
         while !Path::new(&part).exists() {
             if start.elapsed() > Duration::from_secs(10) {
@@ -292,6 +296,7 @@ impl Disks {
                 all.push((path.clone(), must(fs::read_to_string(&path), &path)));
             }
         }
+        all.push(("/dev/disk".into(), links().join("\n")));
         for name in names("/dev/mapper") {
             let path = Path::new("/dev/mapper").join(name);
             let device = must(fs::metadata(&path), "a disk").rdev();
@@ -323,7 +328,27 @@ impl Disks {
         for name in ["resting", "patches", "data", "pair"] {
             tool("dmsetup", &["remove", name]);
         }
+        // The kernel that made its links is gone.
+        let part = self.part().replace("/dev", "");
+        let leads_there = || links().iter().any(|link| link.ends_with(&part));
+        expect(leads_there(), true, "a link to a partition");
+        tool("partx", &["-d", &self.second]);
+        expect(leads_there(), false, "a link to no partition");
     }
+}
+
+/// The names of filesystems and partitions, and what each leads to.
+fn links() -> Vec<String> {
+    let mut all = Vec::new();
+    for kind in names("/dev/disk") {
+        let directory = Path::new("/dev/disk").join(kind);
+        for name in names(&directory.display().to_string()) {
+            let path = directory.join(name);
+            let to = must(fs::read_link(&path), "a link");
+            all.push(format!("{} -> {}", path.display(), to.display()));
+        }
+    }
+    all
 }
 
 fn create(arguments: &[&str], table: &str) {

@@ -55,13 +55,19 @@ pub(super) fn directory(parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn I
 
 pub(super) fn directories(root: &Arc<dyn Inode>) -> Result<()> {
     let disk = directory(root, "disk")?;
-    for kind in ["by-label", "by-uuid", "by-partlabel", "by-partuuid"] {
-        directory(&disk, kind)?;
-    }
-    Ok(())
+    KINDS
+        .iter()
+        .try_for_each(|kind| directory(&disk, kind).map(drop))
 }
 
-/// Save only names we created. The medium may be gone or reformatted
+/// The directories with links.
+const KINDS: [&str; 4] = ["by-label", "by-uuid", "by-partlabel", "by-partuuid"];
+
+fn path_of(device: &BlockDevice) -> String {
+    format!("../../{}", device.name)
+}
+
+/// The names that lead to a device. The medium may be gone or reformatted
 /// when the device is withdrawn.
 #[derive(Default)]
 pub(crate) struct Links(Vec<(&'static str, String)>);
@@ -79,7 +85,7 @@ impl Links {
         let Ok(disk) = directory(&fs.root(), "disk") else {
             return links;
         };
-        let path = format!("../../{}", device.name);
+        let path = path_of(device);
         let mut add = |kind: &'static str, name: String| {
             if matches!(name.as_str(), "" | "." | "..") {
                 return;
@@ -108,6 +114,43 @@ impl Links {
         links
     }
 
+    /// Those that lead to `device` before this kernel made any.
+    pub(crate) fn found(device: &BlockDevice) -> Self {
+        let nodes = DEVFS.get();
+        nodes.map_or_else(Self::default, |fs| Self::found_in(fs, device))
+    }
+
+    pub(crate) fn found_in(fs: &Tmpfs, device: &BlockDevice) -> Self {
+        let mut links = Self::default();
+        let Ok(disk) = fs.root().lookup(b"disk") else {
+            return links;
+        };
+        let path = path_of(device);
+        for kind in KINDS {
+            let Ok(dir) = disk.lookup(kind.as_bytes()) else {
+                continue;
+            };
+            let mut names = Vec::new();
+            let listed = dir.readdir(0, &mut |entry| {
+                names.extend(str::from_utf8(entry.name).ok().map(String::from));
+                true
+            });
+            if listed.is_err() {
+                continue;
+            }
+            names.retain(|name| {
+                let link = dir.lookup(name.as_bytes());
+                link.is_ok_and(|link| link.readlink().is_ok_and(|to| to == path.as_bytes()))
+            });
+            links.0.extend(names.into_iter().map(|name| (kind, name)));
+        }
+        links
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn remove(self, device: &BlockDevice) {
         if let Some(fs) = DEVFS.get() {
             self.remove_in(fs, device);
@@ -118,7 +161,7 @@ impl Links {
         let Ok(disk) = fs.root().lookup(b"disk") else {
             return;
         };
-        let path = format!("../../{}", device.name);
+        let path = path_of(device);
         for (kind, name) in self.0 {
             let Ok(dir) = disk.lookup(kind.as_bytes()) else {
                 continue;

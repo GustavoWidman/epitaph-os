@@ -382,8 +382,10 @@ pub fn add_block(device: &block::BlockDevice) {
 }
 
 pub(crate) fn add_block_in(root: &Arc<dyn Inode>, device: &block::BlockDevice) {
-    if add_node(root, &device.name, NodeKind::BlockDevice(device.dev), 0o600) {
-        block::refresh_links(device);
+    match add_node(root, &device.name, NodeKind::BlockDevice(device.dev), 0o600) {
+        true => block::refresh_links(device),
+        // The links are there with the node.
+        false => block::find_links(device),
     }
 }
 

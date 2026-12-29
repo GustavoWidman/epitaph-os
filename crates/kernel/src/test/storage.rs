@@ -2878,7 +2878,15 @@ fn disk_links() -> TestResult {
         target("by-label", "swap").is_some() && target("by-uuid", uuid).is_some(),
         "missing swap links",
     )?;
-    links.remove_in(&fs, &area);
+    // Another kernel finds them there, and no more than those.
+    drop(links);
+    Links::found_in(&fs, &other).remove_in(&fs, &other);
+    check(target("by-label", "swap").is_some(), "took another's link")?;
+    Links::found_in(&fs, &area).remove_in(&fs, &area);
+    check(
+        target("by-label", "swap").is_none() && target("by-uuid", uuid).is_none(),
+        "a link that was there outlived its disk",
+    )?;
 
     let mut fat = vec![0; PAGE_SIZE];
     fat[11..13].copy_from_slice(&512u16.to_le_bytes());
