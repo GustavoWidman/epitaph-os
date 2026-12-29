@@ -51,5 +51,6 @@ test "$files" = 0
 rm "$answer"
 # The next writer gets what was kept for it, and the files answer again.
 await back
-journalctl --sync
+# The first says it once if a record was on its way to the writer that ended.
+journalctl --sync || journalctl --sync
 test "$(journalctl -b -t "$tag" --grep=meanwhile -o cat)" = said-meanwhile
