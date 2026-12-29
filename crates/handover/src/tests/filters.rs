@@ -7,7 +7,7 @@ use alloc::{
 };
 
 use super::sample;
-use crate::{parts::*, Record};
+use crate::{parts::*, Bytes, Record};
 
 fn returns(operand: u32) -> FilterInstruction {
     FilterInstruction {
@@ -39,6 +39,23 @@ pub fn add(record: &mut Record) {
     record.socket_filters = vec![of_tcp, of_udp];
 }
 
+/// Gives a socket of TCP and one of netlink in `record` attributes.
+pub fn add_attributes(record: &mut Record) {
+    let attribute = |name: &[u8], value: &[u8]| Attribute {
+        name: Bytes(name.to_vec()),
+        value: Bytes(value.to_vec()),
+    };
+    let of_tcp = SocketAttributes {
+        socket: Holder::tcp(1),
+        attributes: vec![attribute(b"user.origin", b"a"), attribute(b"user.job", b"")],
+    };
+    let of_netlink = SocketAttributes {
+        socket: Holder::netlink(1),
+        attributes: vec![attribute(b"user.of", &[0, 255])],
+    };
+    record.socket_attributes = vec![of_tcp, of_netlink];
+}
+
 type Change = fn(&mut Vec<SocketFilter>);
 
 fn after(change: Change) -> String {
@@ -59,10 +76,9 @@ fn a_filter_is_of_a_socket() {
         (order, |all| all[1].socket = Holder::tcp(1)),
         (none, |all| all[0].socket = Holder::tcp(99)),
         (none, |all| all[1].socket = Holder::udp(99)),
-        (
-            "socket filter: one of something that takes no filter",
-            |all| all[0].socket = Holder::pipe(1),
-        ),
+        ("socket filter: one of something that has none", |all| {
+            all[0].socket = Holder::pipe(1)
+        }),
         ("socket filter: one that does nothing", |all| {
             all[0].is_locked = false
         }),
@@ -90,4 +106,40 @@ fn a_socket_finds_its_filter() {
     assert_eq!(of(Holder::udp(1)), None);
     // The bytes of a connection go by another kind than its socket.
     assert_eq!(of(Holder::connection(1)), None);
+}
+
+#[test]
+fn attributes_are_of_a_socket() {
+    let after = |change: fn(&mut Vec<SocketAttributes>)| {
+        let mut record = sample::x86();
+        change(&mut record.socket_attributes);
+        match sample::check(&record) {
+            Ok(()) => "fits".to_string(),
+            Err(error) => error.to_string(),
+        }
+    };
+    let none = "socket attributes: no such socket";
+    let order = "socket attributes: sockets out of order";
+    assert_eq!(after(|all| all.swap(0, 1)), order);
+    assert_eq!(after(|all| all[1].socket = Holder::tcp(1)), order);
+    assert_eq!(after(|all| all[0].socket = Holder::tcp(99)), none);
+    assert_eq!(after(|all| all[1].socket = Holder::netlink(99)), none);
+    // Those of a UNIX socket are with the socket.
+    let of_unix = "socket attributes: one of something that has none";
+    assert_eq!(after(|all| all[0].socket = Holder::unix(1)), of_unix);
+    let empty = "socket attributes: one without any";
+    assert_eq!(after(|all| all[0].attributes.clear()), empty);
+    assert_eq!(after(|all| all.clear()), "fits");
+}
+
+#[test]
+fn a_socket_finds_its_attributes() {
+    let record = sample::x86();
+    let of = |holder| record.attributes_of(&holder);
+    assert_eq!(of(Holder::tcp(1)), record.socket_attributes[0].attributes);
+    assert_eq!(
+        of(Holder::netlink(1)),
+        record.socket_attributes[1].attributes
+    );
+    assert_eq!(of(Holder::udp(1)), []);
 }

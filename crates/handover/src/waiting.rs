@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket, Payload,
-        Pipe, PosixQueue, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket,
+        Attribute, Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket,
+        Payload, Pipe, PosixQueue, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket,
         TunQueue, UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
@@ -247,6 +247,16 @@ impl Record {
     /// The filter of the socket `holder`, if it has one.
     pub fn filter_of(&self, holder: &Holder) -> Option<&SocketFilter> {
         run_of(&self.socket_filters, |own| own.socket.key(), holder.key()).first()
+    }
+
+    /// The attributes of the socket `holder`, which is no UNIX socket.
+    pub fn attributes_of(&self, holder: &Holder) -> &[Attribute] {
+        let own = run_of(
+            &self.socket_attributes,
+            |own| own.socket.key(),
+            holder.key(),
+        );
+        own.first().map_or(&[], |own| &own.attributes)
     }
 
     /// Puts the parts in the order of their holders, in which everybody looks
