@@ -9,7 +9,7 @@ mod rw;
 use std::process::Command;
 
 use common::patch_superblock;
-use ext4::{Attr, Filesystem, NewNode, NodeKind};
+use ext4::{Attr, Error, Filesystem, Inode, NewNode, NodeKind};
 use rw::{assert_clean, at, crashed, mkfs, mkfs_tree, pattern, Event, Mem, TempFile};
 
 const BLOCK: u64 = 1024;
@@ -53,7 +53,7 @@ fn assert_whole(image: &[u8]) {
     let file = TempFile::new("whole");
     file.fill(image);
     let out = Command::new("e2fsck")
-        .args(["-fy"])
+        .args(["-fy", "-E", "no_optimize_extents"])
         .arg(&file.0)
         .output()
         .expect("e2fsck runs (it ships in the dev shell)");
@@ -290,6 +290,132 @@ fn a_file_is_linked_and_removed_while_it_is_cut() {
     fs.release(ino, at(7)).unwrap();
     assert!(!fs.is_unfinished(ino) && fs.orphans().is_empty());
     commit(&mut fs, &|_| {});
+}
+
+/// Makes `change` of file `ino` until it is over, with a power cut after each
+/// step, and returns how many there were.
+fn in_steps(
+    fs: &mut Filesystem<Mem>,
+    ino: u32,
+    check: &dyn Fn(&Filesystem<Mem>),
+    change: impl Fn(&mut Filesystem<Mem>) -> Result<Inode, Error>,
+) -> usize {
+    for steps in 1.. {
+        let inode = change(fs).unwrap();
+        assert_eq!(inode, fs.inode(ino).unwrap());
+        assert!(fs.orphans().is_empty());
+        let goes_on = fs.is_unfinished(ino);
+        commit(fs, check);
+        if !goes_on {
+            return steps;
+        }
+    }
+    unreachable!()
+}
+
+/// Whether `ino` has blocks for all of the bytes from `from` to `to`, or for
+/// none of them.
+fn all(fs: &Filesystem<Mem>, ino: u32, from: u64, to: u64) -> Option<bool> {
+    let inode = fs.inode(ino).unwrap();
+    let mut block = from / BLOCK;
+    let mut has = None;
+    while block < to / BLOCK {
+        let (mapping, _) = fs.allocation(&inode, block).unwrap();
+        let here = mapping.physical.is_some();
+        if has.is_some_and(|has| has != here) {
+            return None;
+        }
+        has = Some(here);
+        block += mapping.len.max(1);
+    }
+    has
+}
+
+#[test]
+fn a_large_file_gets_its_blocks_in_steps() {
+    let mut fs = mount(image());
+    let ino = create(&mut fs, b"large");
+    let size = |fs: &Filesystem<Mem>| fs.inode(ino).unwrap().size;
+    let steps = in_steps(
+        &mut fs,
+        ino,
+        &|fs| assert!([0, LARGE].contains(&size(fs))),
+        |fs| fs.fallocate(ino, 0, LARGE, false, at(2)),
+    );
+    assert_eq!(steps, 2);
+    assert_eq!(size(&fs), LARGE);
+    assert_eq!(all(&fs, ino, 0, LARGE), Some(true));
+}
+
+/// What is around the hole stays.
+#[test]
+fn a_large_hole_is_punched_in_steps() {
+    let mut fs = mount(image());
+    let ino = allocated(&mut fs, b"large", LARGE);
+    let (from, to) = (GROUP + BLOCK, LARGE - 3 * BLOCK);
+    let edges = [(from - BLOCK, pattern(1, 1024)), (to, pattern(2, 2048))];
+    for (at, data) in &edges {
+        write(&mut fs, ino, *at, data);
+    }
+    write(&mut fs, ino, 200 * GROUP, &pattern(3, 4096));
+    fs.commit().unwrap();
+    let keeps = |fs: &Filesystem<Mem>| {
+        for (at, data) in &edges {
+            assert_eq!(read(fs, ino, *at, data.len()), *data);
+        }
+        assert_eq!(fs.inode(ino).unwrap().size, LARGE);
+    };
+    let steps = in_steps(&mut fs, ino, &keeps, |fs| {
+        fs.punch(ino, from, to - from, at(4))
+    });
+    assert_eq!(steps, 2);
+    assert_eq!(all(&fs, ino, from, to), Some(false));
+}
+
+/// The holes get their blocks first, and what was there reads as zeros with
+/// the last step.
+#[test]
+fn a_large_range_is_zeroed_in_steps() {
+    let mut fs = mount(image());
+    let ino = create(&mut fs, b"large");
+    let data = pattern(5, 4096);
+    write(&mut fs, ino, 100 * GROUP, &data);
+    fs.written(ino, 0, 0, 100 * GROUP + 4096, None).unwrap();
+    fs.commit().unwrap();
+    let zeroed = |fs: &Filesystem<Mem>| {
+        let mut found = vec![0; 4096];
+        let mut inode = fs.inode(ino).unwrap();
+        let is_over = inode.size == LARGE;
+        inode.size = LARGE;
+        fs.read(&inode, 100 * GROUP, &mut found).unwrap();
+        assert_eq!(found, if is_over { vec![0; 4096] } else { data.clone() });
+    };
+    let steps = in_steps(&mut fs, ino, &zeroed, |fs| {
+        fs.zero(ino, 0, LARGE, false, at(4))
+    });
+    assert_eq!(steps, 2);
+    assert_eq!(all(&fs, ino, 0, LARGE), Some(true));
+}
+
+/// The rest moves up once the blocks are free.
+#[test]
+fn a_large_range_is_taken_out_in_steps() {
+    let mut fs = mount(image());
+    let ino = allocated(&mut fs, b"large", LARGE);
+    let data = pattern(6, 4096);
+    write(&mut fs, ino, LARGE - 4096, &data);
+    fs.commit().unwrap();
+    let size = GROUP + 4096;
+    let moved = |fs: &Filesystem<Mem>| {
+        let end = fs.inode(ino).unwrap().size;
+        assert!([LARGE, size].contains(&end));
+        assert_eq!(read(fs, ino, end - 4096, 4096), data);
+    };
+    let steps = in_steps(&mut fs, ino, &moved, |fs| {
+        fs.collapse(ino, GROUP, LARGE - size, at(4))
+    });
+    assert_eq!(steps, 2);
+    assert_eq!(fs.inode(ino).unwrap().size, size);
 }
 
 /// A file with every other block of its first ones is freed extent by extent,

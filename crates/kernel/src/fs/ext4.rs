@@ -57,6 +57,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    cell::Cell,
     ops::{Deref, Range, RangeBounds},
     sync::atomic::{
         fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
@@ -466,6 +467,12 @@ mod mounted {
         /// Whether the transaction is as large as it may get.
         pub(super) fn full(&self) -> bool {
             self.pending.load(Ordering::Acquire) > self.limit.load(Ordering::Relaxed)
+        }
+
+        /// Whether the transaction has half of the journal: no change that
+        /// goes in steps brings it further than about there.
+        pub(super) fn overfull(&self) -> bool {
+            self.pending.load(Ordering::Acquire) > 2 * self.limit.load(Ordering::Relaxed)
         }
 
         /// Whether the transaction is three quarters of the way there. A
@@ -1056,7 +1063,10 @@ impl Shared {
         };
         match attempt()? {
             Tried::Done(done) => Ok(done),
-            Tried::Lacks(blocks) => self.after_commits(blocks, attempt, |_| self.commit_frees()),
+            Tried::Lacks(blocks) => self.after_commits(blocks, attempt, |_| {
+                // It may be the transaction that has no room.
+                self.commit_frees() || self.fs.full()
+            }),
         }
     }
 
@@ -1421,6 +1431,23 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Waits, whoever the caller is, for the transaction that the next step of
+    /// a change goes into which is too large for one, and which has to get to
+    /// its end.
+    fn next_step(&self) {
+        while !self.has_next_step() && self.fs.takes_changes() {
+            sched::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// [`Shared::next_step`], but `false` if there is no memory to commit the
+    /// one before. Steps that went on into the same one all the same could make
+    /// it larger than the log.
+    fn has_next_step(&self) -> bool {
+        sched::patiently(|| self.after_change());
+        !self.fs.overfull()
     }
 
     /// Waits until a commit took the full transaction out, not until it is
@@ -4556,21 +4583,36 @@ impl Node {
         if let Some(runs) = self.written_blocks(ranges) {
             return Ok(runs);
         }
-        self.shared.change(|fs| {
-            let runs = fs.allocate_ranges(self.ino, ranges, 0);
-            // The blocks it got before it failed are the file's too.
-            if let Ok(raw) = fs.unlinked_inode(self.ino) {
-                *self.raw.lock() = raw;
-            }
-            if runs.is_ok() {
+        loop {
+            let (runs, goes_on) = self.shared.change(|fs| {
+                let runs = fs.allocate_ranges(self.ino, ranges, 0);
+                // The blocks it got before it failed are the file's too.
+                if let Ok(raw) = fs.unlinked_inode(self.ino) {
+                    *self.raw.lock() = raw;
+                }
+                let runs = runs?;
+                let goes_on = fs.is_unfinished(self.ino);
                 // Who counts what is free waits for this lock: a block is
                 // either promised or taken, never both.
-                for range in ranges {
-                    self.forget_delayed(range.clone());
+                if goes_on {
+                    for run in &runs {
+                        self.forget_delayed(run.logical..run.logical + run.len);
+                    }
+                } else {
+                    for range in ranges {
+                        self.forget_delayed(range.clone());
+                    }
                 }
+                Ok((runs, goes_on))
+            })?;
+            if !goes_on {
+                return Ok(runs);
             }
-            runs
-        })
+            // A later writeback goes on from here.
+            if !self.shared.has_next_step() {
+                return Err(Errno::ENOMEM);
+            }
+        }
     }
 
     /// Reserves a block for each hole of `range` that has none reserved yet,
@@ -4609,21 +4651,37 @@ impl Node {
     /// delayed pages have; the caller gives them back once it has run.
     fn reserve_holes(&self, range: Range<u64>) -> Result<u64, Errno> {
         self.shared.with_room(|fs, claimed| {
-            let holes = self.holes(fs, range.clone())?;
-            let all: u64 = holes.iter().map(|hole| hole.end - hole.start).sum();
-            let delayed: u64 = {
-                let delayed = self.delayed.lock();
-                delayed
-                    .runs(range.clone())
-                    .map(|run| run.end - run.start)
-                    .sum()
-            };
-            let blocks = all.saturating_sub(delayed);
+            let blocks = self.unpromised(fs, &range)?;
             Ok(match self.shared.reserve(fs, blocks, claimed)? {
                 Tried::Done(()) => Tried::Done(blocks),
                 Tried::Lacks(blocks) => Tried::Lacks(blocks),
             })
         })
+    }
+
+    /// How many blocks the holes in `range` lack beside those that its delayed
+    /// pages were promised.
+    fn unpromised(&self, fs: &Filesystem<Source>, range: &Range<u64>) -> Result<u64, Errno> {
+        let holes = self.holes(fs, range.clone())?;
+        let all: u64 = holes.iter().map(|hole| hole.end - hole.start).sum();
+        let delayed: u64 = {
+            let delayed = self.delayed.lock();
+            let runs = delayed.runs(range.clone());
+            runs.map(|run| run.end - run.start).sum()
+        };
+        Ok(all.saturating_sub(delayed))
+    }
+
+    /// Gives back what was promised to the delayed pages of `range` whose
+    /// blocks are there by now, and returns [`Node::unpromised`] of the rest.
+    fn forget_filled(&self, fs: &Filesystem<Source>, range: &Range<u64>) -> Result<u64, Errno> {
+        let mut from = range.start;
+        for hole in self.holes(fs, range.clone())? {
+            self.forget_delayed(from..hole.start);
+            from = hole.end;
+        }
+        self.forget_delayed(from..range.end);
+        self.unpromised(fs, range)
     }
 
     /// Whether the extents in the inode map each block of `range`. A file that
@@ -5156,7 +5214,7 @@ impl Node {
             // A reader that saw the old size may be reading blocks that the
             // commit gives to others.
             self.pages.remove(cut.clone());
-            sched::patiently(|| self.shared.after_change());
+            self.shared.next_step();
         }
         if size < old {
             // The same reader may have read more since.
@@ -5925,13 +5983,32 @@ impl Inode for Node {
                 Change::Zero | Change::Punch => offset..end.min(old_size),
             };
             let _edges = self.edge_pages(&zeroed)?;
-            let reserved = match change {
+            let reserved = Cell::new(match change {
                 Change::Punch => 0,
                 _ => self.reserve_holes(blocks.clone())?,
+            });
+            // Has the cache show zeros from block `first` of the range on.
+            let drop_cached = |first: u64| {
+                self.zero_range(zeroed.start.max(first * bs), zeroed.end)?;
+                let full = full_blocks.start.max(first)..full_blocks.end;
+                if change != Change::Fill && !full.is_empty() {
+                    self.forget_dirty(full);
+                }
+                // A reader may have read what was there before the change. The
+                // page the file ends in stays, as its zeros are yet to be
+                // written.
+                let first_whole = whole.start.max((first * bs).div_ceil(PAGE));
+                let gone = first_whole..whole.end.min(old_size / PAGE);
+                if change != Change::Fill && !gone.is_empty() {
+                    self.pages.remove(gone);
+                }
+                Ok::<_, Errno>(())
             };
+            // Where a punch has come to: it begins at the end.
+            let punched = Cell::new(full_blocks.end);
             // A writeback in flight may be writing blocks a punch frees.
             let _writeback = self.writeback.lock();
-            let changed = self.shared.change(|fs| {
+            let step = |fs: &mut Filesystem<Source>| {
                 if end >= old_size && change != Change::Fill {
                     self.record_size(fs)?;
                 }
@@ -5942,38 +6019,48 @@ impl Inode for Node {
                 };
                 match raw {
                     Ok(raw) => {
+                        let goes_on = fs.is_unfinished(self.ino);
                         self.stamped(fs, raw, true, Stamps::Both);
                         // The holes have their blocks, those of pages that
                         // waited for some too: nobody is to see them taken
                         // and promised at once.
-                        self.shared.unreserve(reserved);
-                        if change != Change::Punch {
+                        let left = match goes_on && change != Change::Punch {
+                            true => self.forget_filled(fs, &blocks).unwrap_or(0),
+                            false => 0,
+                        };
+                        let left = left.min(reserved.get());
+                        self.shared.unreserve(reserved.replace(left) - left);
+                        if !goes_on && change != Change::Punch {
                             self.forget_delayed(blocks.clone());
                         }
+                        if goes_on && change == Change::Punch {
+                            let holes = self.holes(fs, full_blocks.start..punched.get());
+                            for hole in holes.into_iter().flatten().rev() {
+                                if hole.end == punched.get() {
+                                    punched.set(hole.start);
+                                }
+                            }
+                        }
+                        Ok(goes_on)
                     }
                     Err(err) => {
                         // Some holes may have their blocks.
                         self.shared.refresh(fs, self.ino);
-                        return Err(err);
+                        Err(err)
                     }
                 }
-                Ok(())
-            });
-            if changed.is_err() {
-                self.shared.unreserve(reserved);
+            };
+            // More blocks than fit into one transaction go in several.
+            while self.shared.change(step).inspect_err(|_| {
+                self.shared.unreserve(reserved.take());
+            })? {
+                // Before the commit gives the blocks to others.
+                if change == Change::Punch {
+                    drop_cached(punched.get())?;
+                }
+                self.shared.next_step();
             }
-            changed?;
-            self.zero_range(zeroed.start, zeroed.end)?;
-            if change != Change::Fill && !full_blocks.is_empty() {
-                self.forget_dirty(full_blocks);
-            }
-            // A reader may have read what was there before the change. The
-            // page the file ends in stays, as its zeros are yet to be
-            // written.
-            let gone = whole.start..whole.end.min(old_size / PAGE);
-            if change != Change::Fill && !gone.is_empty() {
-                self.pages.remove(gone);
-            }
+            drop_cached(0)?;
             if !keep_size {
                 self.size.fetch_max(end, Ordering::AcqRel);
             }

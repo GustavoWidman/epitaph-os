@@ -12,6 +12,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::extent::{check_root, index_child, leaf_entry, parse_leaf, Extent, ROOT_MAX};
 use super::inode::empty_extent_root;
@@ -24,9 +25,20 @@ use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem};
 const OTHER_BLOCKS: usize = 8;
 
 /// The blocks a transaction may get from one step.
-struct Step {
-    /// Nothing is freed yet: a step gets on however full the transaction is.
+pub(super) struct Step {
+    /// Nothing is done yet: a step gets on however full the transaction is.
     is_first: bool,
+}
+
+impl Step {
+    pub(super) fn new() -> Self {
+        Self { is_first: true }
+    }
+
+    /// Whether this is asked for the first time.
+    fn begins(&mut self) -> bool {
+        core::mem::replace(&mut self.is_first, false)
+    }
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -95,14 +107,14 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Unmaps the blocks of `inode` from logical block `start` on and frees
     /// them, or in more than one transaction as many as fit into this one:
-    /// then the inode is on the orphan list and unfinished. Returns whether it
-    /// is. The caller writes the inode. When it fails, either nothing has
-    /// changed, or the inode is written as far as this got.
+    /// then the inode is on the orphan list and among the `cuts`. Returns
+    /// whether it is. The caller writes the inode. When it fails, either
+    /// nothing has changed, or the inode is written as far as this got.
     pub(super) fn cut_tail(&mut self, inode: &mut Inode, start: u64) -> Result<bool, Error> {
         let ino = inode.ino;
         let state = self.state()?;
         let is_listed = state.orphans.previous.contains_key(&ino);
-        if !is_listed || !state.unfinished.contains(&ino) {
+        if !is_listed || !state.cuts.contains(&ino) {
             let map = self.load_extents(inode)?;
             let (extents, nodes) = &map;
             let kept = extents.partition_point(|e| e.logical < start);
@@ -118,7 +130,7 @@ impl<S: BlockSource> Filesystem<S> {
             }
             self.orphan(ino)?;
             inode.dtime = self.load(ino)?.dtime;
-            self.state()?.unfinished.insert(ino);
+            self.state()?.cuts.insert(ino);
             self.trim_map(inode, start)?;
             // The next step takes it off the list again.
             return Ok(true);
@@ -126,17 +138,16 @@ impl<S: BlockSource> Filesystem<S> {
         self.trim_map(inode, start)
     }
 
-    /// Ends the steps of a change of `inode` that has links, if it had more
-    /// than one. The caller writes the inode.
-    pub(super) fn finish_steps(&mut self, inode: &mut Inode) -> Result<(), Error> {
-        if !self.is_unfinished(inode.ino) {
-            return Ok(());
+    /// Ends the cut of `inode`, if it is one of the `cuts`: with links it
+    /// leaves the orphan list. The caller writes the inode.
+    pub(super) fn finish_cut(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        if self.state()?.cuts.contains(&inode.ino) {
+            if inode.links != 0 {
+                self.unorphan(inode)?;
+                inode.dtime = 0;
+            }
+            self.state()?.cuts.remove(&inode.ino);
         }
-        if inode.links != 0 && self.state()?.orphans.previous.contains_key(&inode.ino) {
-            self.unorphan(inode)?;
-            inode.dtime = 0;
-        }
-        self.state()?.unfinished.remove(&inode.ino);
         Ok(())
     }
 
@@ -145,7 +156,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// The map names none that is free, and the inode is written if this fails.
     fn trim_map(&mut self, inode: &mut Inode, start: u64) -> Result<bool, Error> {
         let mut root = inode.block;
-        let mut step = Step { is_first: true };
+        let mut step = Step::new();
         let left = if inode.has_extents() {
             let (_, depth) = check_root(&root)?;
             let left = self.trim_node(inode, &mut root, depth, start, &mut step);
@@ -179,8 +190,65 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Whether `step` may free more.
     fn goes_on(&self, step: &mut Step) -> bool {
-        let is_first = core::mem::replace(&mut step.is_first, false);
-        is_first || self.pending_blocks() <= self.transaction_limit()
+        step.begins() || self.pending_blocks() <= self.transaction_limit()
+    }
+
+    /// Whether `step` may take more blocks. The map that names them comes on
+    /// top.
+    pub(super) fn takes_more(&self, step: &mut Step) -> bool {
+        step.begins() || self.pending_blocks() <= self.most_blocks()
+    }
+
+    /// Records whether the change of file `ino` just made is only a part of
+    /// what was asked for.
+    pub(super) fn end_step(&mut self, ino: u32, goes_on: bool) -> Result<(), Error> {
+        let unfinished = &mut self.state()?.unfinished;
+        match goes_on {
+            true => unfinished.insert(ino),
+            false => unfinished.remove(&ino),
+        };
+        Ok(())
+    }
+
+    /// The first of logical blocks `range` from which on all of them can be
+    /// unmapped in this transaction, by a file whose map is `extents` and
+    /// `nodes`.
+    pub(super) fn first_with_place(
+        &self,
+        (extents, nodes): &(Vec<Extent>, Vec<u64>),
+        range: &Range<u64>,
+    ) -> u64 {
+        let first = extents.partition_point(|e| e.end() <= range.start);
+        let end = extents.partition_point(|e| e.logical < range.end);
+        let part = |e: &Extent| {
+            let (from, to) = (e.logical.max(range.start), e.end().min(range.end));
+            (e.physical + (from - e.logical), to - from)
+        };
+        let Some(parts) = extents.get(first..end).map(|parts| parts.iter()) else {
+            return range.start;
+        };
+        let tree = self.tree_blocks(extents.len() + 1);
+        let runs = parts.clone().map(part);
+        if self.has_place(tree, runs.chain(nodes.iter().map(|&node| (node, 1)))) {
+            return range.start;
+        }
+        let taken = self.pending_blocks() + OTHER_BLOCKS + tree;
+        let most = self.most_blocks().saturating_sub(taken) / 2;
+        let mut groups = BTreeSet::new();
+        let mut from = range.end;
+        for extent in parts.rev() {
+            let (start, len) = part(extent);
+            let mut end = start + len;
+            while end > start {
+                groups.insert(self.group_of(end - 1));
+                if groups.len() > most && from != range.end {
+                    return from;
+                }
+                end = self.last_part(start, end);
+                from = extent.logical + (end - extent.physical);
+            }
+        }
+        range.start
     }
 
     /// The part of blocks `start..end` that is in the group of the last one.
