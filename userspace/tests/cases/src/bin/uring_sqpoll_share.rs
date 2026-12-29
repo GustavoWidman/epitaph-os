@@ -73,11 +73,14 @@ fn main() {
         used([&polls], Duration::from_millis(5))[0] > Duration::from_millis(1)
     });
     drain_console();
-    // What it had to itself, but for what the host took, up to the little that
-    // ticks and the program that looks may take, which is most where the CPU is
-    // emulated.
+    // What it had to itself, but for what the host took. Ticks and the test
+    // runner, which looks every 5 ms whether the test is over, take little of
+    // it. Of an emulated CPU they take 2%, and up to 4% are missing where the
+    // host is busy. A poller that rests for a millisecond after each ten of
+    // work has 91% at the most.
+    let least = if cases::emulated() { 93 } else { 97 };
     let alone: Vec<_> = (0..WINDOWS).map(|_| had_and_stolen(&polls)).collect();
-    let is_alone = |&(had, taken): &(Duration, Duration)| (had + taken) * 100 >= WINDOW * 97;
+    let is_alone = |&(had, taken): &(Duration, Duration)| (had + taken) * 100 >= WINDOW * least;
     if !alone.iter().any(is_alone) {
         cases::fail(format!(
             "the poller had, and the host took, {alone:?} of {WINDOW:?} each"
