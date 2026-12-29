@@ -135,7 +135,7 @@ pub(in crate::test) struct Stack {
 }
 
 impl Stack {
-    fn new() -> Result<Self, &'static str> {
+    pub(in crate::test) fn new() -> Result<Self, &'static str> {
         let image = Builder::new(Options {
             blocks: 1536,
             ..Options::default()

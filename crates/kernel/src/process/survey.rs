@@ -109,12 +109,9 @@ pub fn before_rest() -> Result<String, Errno> {
 
 /// The disks that programs made of files and of others.
 fn look_at_disks(lines: &mut Lines<'_>) -> Result<(), Errno> {
-    let of_files = block::disks_of_files();
-    of_files
-        .iter()
-        .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
+    let loops = block::loop_device::record::in_the_way()?;
     let mapped = block::mapper::record::in_the_way()?;
-    mapped.iter().for_each(|line| lines.add(line));
+    loops.iter().chain(&mapped).for_each(|line| lines.add(line));
     Ok(())
 }
 

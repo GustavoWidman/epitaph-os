@@ -236,6 +236,24 @@ pub fn settle_above(disk: &Arc<Disk>, deadline: Instant) -> core::result::Result
     Ok(())
 }
 
+/// Waits until no disk has a request on its way. `asks` hears the name of each
+/// one that has some.
+pub(super) fn settle(mut asks: impl FnMut(String)) {
+    for device in super::devices().iter().filter(|device| device.is_whole()) {
+        let Some(driver) = device.disk.loop_device() else {
+            continue;
+        };
+        let queue = {
+            let state = driver.state.lock();
+            state.as_ref().map(|binding| binding.queue.clone())
+        };
+        if let Some(queue) = queue.filter(|queue| queue.is_busy()) {
+            asks(device.name.clone());
+            queue.drain();
+        }
+    }
+}
+
 impl FileOps for Control {
     fn read(&self, _: &OpenFile, _: &mut [u8]) -> Result<usize> {
         Err(Errno::EINVAL)
@@ -431,6 +449,14 @@ impl Loop {
             .as_ref()
             .map(|binding| binding.backing.clone())
             .ok_or(Errno::ENXIO)
+    }
+
+    /// The device that has the sectors, if it is no file that has them.
+    pub(super) fn device_below(&self) -> Option<Arc<BlockDevice>> {
+        match &self.snapshot().ok()?.on {
+            On::Device(open) => Some(open.device.clone()),
+            On::File(_) => None,
+        }
     }
 
     /// The device that the file is or is on, if it is on one.

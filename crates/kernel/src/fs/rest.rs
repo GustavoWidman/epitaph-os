@@ -19,7 +19,7 @@ use crate::{
     block::{
         self, known, loop_device,
         lower::{self, Looked},
-        mapper, BlockDevice,
+        mapper, stack, BlockDevice,
     },
     kexec::{
         memory::{bytes_of, list_of},
@@ -322,7 +322,7 @@ impl Trial {
         }
         // Nobody sends another one from here on, so what the disks below start
         // with stays as it is found.
-        mapper::record::settle(|name| {
+        stack::settle(|name| {
             self.state.lock().asked = Some(Asked::Made(name));
         })?;
         let looked = mem::take(&mut self.state.lock().looked);

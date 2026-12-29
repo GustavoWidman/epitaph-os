@@ -78,6 +78,11 @@ pub const TESTS: &[Test] = &[
         "loop_disks_are_made_again",
         loops::loop_disks_are_made_again,
     ),
+    ("loop_disks_come_to_rest", loops::loop_disks_come_to_rest),
+    (
+        "some_loop_disks_cannot_go_on",
+        loops::some_loop_disks_cannot_go_on,
+    ),
 ];
 
 const SECTOR: usize = SECTOR_SIZE as usize;
