@@ -1,0 +1,92 @@
+name: boots
+
+# The jobs of check.yml that boot the machines of one architecture, as its job
+# `plan` has them.
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      boots:
+        description: What .github/scripts/plan.py says of the architecture
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  # Enough to name the functions and lines of a backtrace, and a third less to
+  # compile.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    # The profile alone sends Nix to the registry for another copy of
+    # nixpkgs just to find bash.
+    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  boot:
+    name: ${{ matrix.name }}
+    if: ${{ fromJSON(inputs.boots).build != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GC_INITIAL_HEAP_SIZE: 4G
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.boots).boots }}
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: ${{ inputs.arch }}${{ matrix.key }}
+      # Less than the job may take, so that the logs of a boot that hangs are
+      # kept.
+      - name: Boot the machines
+        # Eleven on a common runner. Each test has a limit of its own.
+        timeout-minutes: 20
+        env:
+          EPITAPH_SHARED_HOST: "1"
+          EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
+          EPITAPH_XFSTESTS: short
+          # The names of files that a pull request adds are in here.
+          OPTIONS: ${{ matrix.options }}
+        run: |
+          read -ra options <<< "$OPTIONS"
+          cargo xtask test --json build/test-results.json "${options[@]}"
+      - name: Read every unit file of the NixOS machine
+        if: matrix.units
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          system=$(nix build --no-link --print-out-paths ".#nixos-$ARCH")
+          NIXOS_UNITS=$system/etc/systemd/system cargo test -p unit --test nixos --locked
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ inputs.arch }}${{ matrix.key }}
+          path: |
+            build/test-logs/
+            build/test-results.json
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save
+        with:
+          cache: ${{ inputs.arch }}${{ matrix.key }}
+
+  # Another kernel, with its own tests in it.
+  ktest:
+    name: ${{ matrix.name }}
+    if: ${{ fromJSON(inputs.boots).ktest[0] != null }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.boots).ktest }}
+    steps: *steps

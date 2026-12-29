@@ -45,6 +45,16 @@ class Areas(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r'"(.*?)"', listed)), sorted(TREE.areas["scripts"]))
 
 
+    def test_the_jobs_of_the_plan_are_those_of_the_checks(self):
+        text = TREE.read(".github/workflows/check.yml").split("\njobs:\n")[1]
+        jobs = set(re.findall(r"^  ([\w-]+):$", text, re.M))
+        needs = re.findall(r"^    needs: \[plan, (.*?)\]$", text, re.M)
+        planned = {job for its in needs[:2] for job in its.split(", ")}
+        self.assertEqual(planned, jobs - {"plan", "host", "qemu", "whole"})
+        chosen = plan.choose(TREE, [], None, False)
+        self.assertEqual(planned, chosen.jobs | set(boots(chosen)) | {"unit"})
+
+
 class Choice(unittest.TestCase):
     def assert_whole(self, why, chosen):
         self.assertEqual(chosen.level, plan.WHOLE)
@@ -142,6 +152,8 @@ class Choice(unittest.TestCase):
         native, emulated = (found[arch]["build"] for arch in ("x86_64", "aarch64"))
         self.assertNotIn("--no-benches", native)
         self.assertIn("--no-benches", emulated)
+        for arch in found.values():
+            self.assertEqual([it["units"] for it in arch["boots"]].count(True), 1)
         for options in (native, emulated):
             self.assertNotIn("--on-one-cpu", options)
             self.assertNotIn("--cpus", options)
