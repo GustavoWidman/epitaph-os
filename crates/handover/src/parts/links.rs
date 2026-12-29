@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use super::{Holder, KeptOptions, Nameless, Sender, StampOptions};
-use crate::wire::{fields, Field};
+use crate::wire::{bits, fields, Field};
 
 fields! {
     /// What `setsockopt` set of `SOL_SOCKET`, for both.
@@ -17,6 +17,31 @@ fields! {
         pub low_water: i32,
         pub kept: KeptOptions,
         pub stamps: StampOptions,
+    }
+
+    /// More of what `setsockopt` set of `SOL_SOCKET` for a packet socket or one
+    /// of netlink. One that has nothing of it but what a new socket has, and has
+    /// lost no more than its statistics say, has no such section.
+    pub struct FurtherOptions {
+        pub socket: Holder,
+        pub switches: FurtherSwitches,
+        /// `SO_MARK`
+        pub mark: u32,
+        /// `SO_MAX_PACING_RATE`, in bytes for a second.
+        pub rate: u64,
+        /// The flags of `SO_TXTIME`, whose clock is `CLOCK_MONOTONIC`.
+        pub departures: Option<u32>,
+        /// `SO_INCOMING_CPU`, below zero for none.
+        pub cpu: i32,
+        /// `SO_BUSY_POLL`, in microseconds.
+        pub polling: u32,
+        /// `SO_BUSY_POLL_BUDGET`
+        pub budget: u16,
+        /// `SO_BUF_LOCK`: whether a program chose the size of the buffer for
+        /// what it sends, and of the one for what it gets.
+        pub locks: [bool; 2],
+        /// How many frames a packet socket had no room for since it is there.
+        pub lost: u32,
     }
 
     /// A socket of `AF_PACKET`.
@@ -95,6 +120,22 @@ fields! {
         pub at: Option<u64>,
     }
 
+    /// What else is told of the frames that wait in a packet socket, for each of
+    /// them, in their order. There may be several of these for one, one after the
+    /// other, as each has [so many](FrameMarks::MOST) at the most, and there is
+    /// none if all of it is 0.
+    pub struct FrameMarks {
+        pub socket: Holder,
+        pub marks: Vec<FrameMark>,
+    }
+
+    pub struct FrameMark {
+        pub mark: u32,
+        pub priority: u32,
+        /// How many the socket had lost by then, if it was to tell so.
+        pub lost: u32,
+    }
+
     /// A socket of `AF_NETLINK`.
     pub struct NetlinkSocket {
         pub number: u32,
@@ -165,6 +206,31 @@ impl Notices {
         let largest = NetlinkMessage::LEAST + Sender::LEAST;
         (crate::section::MOST_BYTES - Holder::LEAST - u32::LEAST) / largest
     };
+}
+
+bits! {
+    pub struct FurtherSwitches: u32 {
+        /// `SO_RXQ_OVFL`
+        LOSSES = 1,
+        /// `SO_WIFI_STATUS`
+        WIFI_STATUS = 1 << 1,
+        /// `SO_NOFCS`
+        NO_CHECKSUM = 1 << 2,
+        /// `SO_SELECT_ERR_QUEUE`
+        SELECT_ERROR = 1 << 3,
+        /// `SO_PREFER_BUSY_POLL`
+        PREFER_POLLING = 1 << 4,
+        /// `SO_RCVMARK`
+        MARK = 1 << 5,
+        /// `SO_RCVPRIORITY`
+        PRIORITY = 1 << 6,
+    }
+}
+
+impl FrameMarks {
+    /// The most frames that one section has room for.
+    pub const MOST: usize =
+        (crate::section::MOST_BYTES - Holder::LEAST - u32::LEAST) / FrameMark::LEAST;
 }
 
 impl Frames {

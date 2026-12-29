@@ -171,6 +171,7 @@ pub fn empty(record: &mut Record) {
     let sockets = record.raw_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
     record.frames.clear();
+    record.frame_marks.clear();
     let sockets = record.packet_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
     let queues = record.tun_queues.iter_mut();

@@ -218,6 +218,8 @@ sections! {
     89 Notices "netlink messages" version 1,
     84 SocketFilter "socket filter" version 1,
     132 SocketAttributes "socket attributes" version 1,
+    133 FurtherOptions "further socket options" version 1,
+    134 FrameMarks "marks of frames" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     34 MemoryInodes "memory inodes" version 1,

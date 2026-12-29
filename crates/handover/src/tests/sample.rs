@@ -2830,6 +2830,8 @@ fn machine_and_program() -> Record {
         sent_datagrams: Vec::new(),
         socket_filters: Vec::new(),
         socket_attributes: Vec::new(),
+        further_options: Vec::new(),
+        frame_marks: Vec::new(),
         credentials: vec![credentials(1, 0), credentials(2, 3)],
         handlers: vec![handlers()],
         places: vec![Places {
@@ -3032,6 +3034,7 @@ fn with_sockets() -> Record {
     super::raw::add(&mut record);
     super::links::add(&mut record);
     super::links::add_netlink(&mut record);
+    super::links::add_options(&mut record);
     super::tun::add(&mut record);
     super::made::add(&mut record);
     super::filters::add(&mut record);

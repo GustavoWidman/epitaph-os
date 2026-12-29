@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 49] = [
+    let of_a_program: [fn(&mut Record); 51] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -250,6 +250,8 @@ fn files_go_on_without_a_program() {
         |record| record.group_programs = sample::x86().group_programs,
         |record| record.socket_filters = sample::x86().socket_filters,
         |record| record.socket_attributes = sample::x86().socket_attributes,
+        |record| record.further_options = sample::x86().further_options,
+        |record| record.frame_marks = sample::x86().frame_marks,
         |record| record.terminals = sample::x86().terminals,
         |record| record.pseudo_terminals = sample::x86().pseudo_terminals,
         |record| record.ipc = sample::x86().ipc,
@@ -1000,6 +1002,8 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.sent_datagrams.clear();
             record.socket_filters.clear();
             record.socket_attributes.clear();
+            record.further_options.clear();
+            record.frame_marks.clear();
             without_sockets(record);
             record.locks.clear();
             record.leases.clear();
