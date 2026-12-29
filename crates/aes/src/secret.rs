@@ -9,6 +9,14 @@ pub(crate) fn wipe_values<T: Copy + Default>(values: &mut [T]) {
     black_box(values);
 }
 
+/// Copies a part of a key one byte at a time, so that none of it is in registers
+/// for longer than that takes.
+pub(crate) fn copy<const LEN: usize>(to: &mut [u8; LEN], from: &[u8; LEN]) {
+    for (to, from) in to.iter_mut().zip(from) {
+        *to = black_box(*from);
+    }
+}
+
 /// What [`on_wiped_stack`] zeroes: over twice what making the keys of a disk
 /// takes.
 const STACK: usize = 2048;

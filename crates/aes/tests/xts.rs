@@ -247,3 +247,21 @@ fn keys_of_other_lengths_are_refused() {
         assert!(Xts::new(&vec![0; len], Engine::Software).is_none(), "{len}");
     }
 }
+
+/// The key comes back out of what each engine keeps of it, with both halves in
+/// their places.
+#[test]
+fn the_key_can_be_read_back() {
+    for len in [32, 64] {
+        for engine in engines() {
+            for seed in 0..64 {
+                let key = bytes(seed, len);
+                let xts = Xts::new(&key, engine).unwrap();
+                assert_eq!(xts.key_len(), len, "{engine:?}");
+                let mut read = vec![0; len];
+                xts.write_key(&mut read);
+                assert_eq!(read, key, "{engine:?}");
+            }
+        }
+    }
+}

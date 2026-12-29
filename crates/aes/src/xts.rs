@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::{arch::naked_asm, ptr};
 
 use crate::{
-    secret::{on_wiped_stack, wipe_values},
+    secret::{copy, on_wiped_stack, wipe_values},
     soft::{Keys, WIDTH},
     BLOCK, ROUNDS,
 };
@@ -133,6 +133,54 @@ impl Xts {
                 Engine::Hardware => Schedule::Hardware(Instructions::new(&soft.data, &soft.tweak)),
             }))
         })
+    }
+
+    /// How long the key is that it was made of, in bytes.
+    pub fn key_len(&self) -> usize {
+        2 * BLOCK * self.blocks()
+    }
+
+    /// The blocks of each of the two keys.
+    fn blocks(&self) -> usize {
+        let rounds = match &self.0 {
+            Schedule::Hardware(keys) => keys.rounds,
+            Schedule::Software(soft) => soft.data.rounds(),
+        };
+        match rounds {
+            ROUNDS => 2,
+            _ => 1,
+        }
+    }
+
+    /// Writes the key that it was made of to `key`, which the caller wipes. AES
+    /// takes that itself for the first rounds, so nothing else has to keep it.
+    ///
+    /// # Panics
+    ///
+    /// If `key` has not [as many bytes](Xts::key_len).
+    pub fn write_key(&self, key: &mut [u8]) {
+        assert_eq!(key.len(), self.key_len(), "a key of another length");
+        let (data, tweak) = key.split_at_mut(key.len() / 2);
+        on_wiped_stack(|| {
+            let rounds = data
+                .as_chunks_mut()
+                .0
+                .iter_mut()
+                .zip(tweak.as_chunks_mut().0);
+            for (round, (data, tweak)) in rounds.enumerate() {
+                match &self.0 {
+                    Schedule::Hardware(keys) => {
+                        let at = ROUNDS - keys.rounds + round;
+                        copy(data, &keys.encrypt.data[at]);
+                        copy(tweak, &keys.encrypt.tweak[at]);
+                    }
+                    Schedule::Software(soft) => {
+                        copy(data, &soft.data.round(round));
+                        copy(tweak, &soft.tweak.round(round));
+                    }
+                }
+            }
+        });
     }
 
     pub fn engine(&self) -> Engine {
