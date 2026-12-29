@@ -5,7 +5,11 @@
 //! [`Span`], which others who touch the same bytes wait for.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{mem, ops::Range, sync::atomic::Ordering};
+use core::{
+    mem,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use abi::Errno;
 use vfs::{spans, Inode, Page, PageSet, WriteErrors, PAGE_SIZE};
@@ -135,35 +139,42 @@ pub trait Served: Inode + Sized + 'static {
             return Ok(());
         };
         let pages = pages_of(range.clone());
+        let went_again = || {
+            let count = |count: &AtomicUsize| count.load(Ordering::Acquire);
+            (count(&data.unstored), count(&data.forgotten))
+        };
         // Started first, for a caller that ends and does not wait.
         self.start_write_back();
-        let unstored = || data.unstored.load(Ordering::Acquire);
-        let forgotten = || data.forgotten.load(Ordering::Acquire);
-        let (mut before, mut seen) = (unstored(), forgotten());
-        let mut is_all = false;
+        let mut may_be_older = true;
         loop {
+            let before = went_again();
+            // Whether all that the caller changed and the server does not have
+            // is on its way, whoever sent it. What changes again from here on
+            // is not the caller's.
+            let is_all = match data.has_dirty(pages.clone()) {
+                true => !may_be_older && start_write_back_of(self, &pages),
+                false => true,
+            };
+            if !is_all {
+                // A page that was on its way as it was before goes once it got
+                // there, and those of a file that changes its size after that.
+                // One of which the server has yet to change other bytes than
+                // these goes after those, so all of its bytes count here.
+                data.wait_for_spans(pages.start * PAGE..pages.end.saturating_mul(PAGE))?;
+                wait_for_changes(&data.calm, || (data.state.lock().holds == 0).then_some(()))?;
+                may_be_older = false;
+                continue;
+            }
             data.wait_for_spans(range.clone())?;
-            // What the server had and lost again is still the caller's.
-            let last = mem::replace(&mut seen, forgotten());
-            is_all &= last == seen;
-            if !data.has_dirty(pages.clone()) {
+            let after = went_again();
+            if after == before {
                 return Ok(());
             }
-            if is_all {
-                // What changed again since is not the caller's.
-                return match unstored() == before {
-                    true => Ok(()),
-                    false => Err(Errno::ENOMEM),
-                };
+            // What the server had and lost again is still the caller's.
+            let is_out_of_memory = after.0 != before.0 && data.has_dirty(pages.clone());
+            if is_out_of_memory && !may_be_older {
+                return Err(Errno::ENOMEM);
             }
-            // A page that was on its way as it was before goes once it got
-            // there, and those of a file that changes its size after that. One
-            // of which the server has yet to change other bytes than these
-            // goes after those, so all of its bytes count here.
-            data.wait_for_spans(pages.start * PAGE..pages.end.saturating_mul(PAGE))?;
-            wait_for_changes(&data.calm, || (data.state.lock().holds == 0).then_some(()))?;
-            before = unstored();
-            is_all = start_write_back_of(self, &pages);
         }
     }
 
@@ -523,26 +534,20 @@ impl<F: Served> Span<F> {
     /// The server took the pages, but nobody knows how much of them, as there
     /// was no memory for its answer. They count as changed again.
     pub fn goes_again(self) {
-        let file = self.file.clone();
-        self.back_to_changed();
-        if let Some(data) = file.contents() {
-            data.unstored.fetch_add(1, Ordering::Release);
-        }
+        self.back_to_changed(|data| &data.unstored);
     }
 
     /// The server took the pages and lost them again before they were safe. They
     /// count as changed again, and go soon.
     pub fn was_forgotten(self) {
         let file = self.file.clone();
-        if let Some(data) = file.contents() {
-            // Before they are seen to have arrived.
-            data.forgotten.fetch_add(1, Ordering::Release);
-        }
-        self.back_to_changed();
+        self.back_to_changed(|data| &data.forgotten);
         file.unsaved().write_soon();
     }
 
-    fn back_to_changed(mut self) {
+    /// Notes that in `count`, once they do and before they are seen to have
+    /// arrived.
+    fn back_to_changed(mut self, count: impl FnOnce(&Data) -> &AtomicUsize) {
         self.outcome = Ok(());
         let Some(data) = self.file.contents() else {
             return;
@@ -565,6 +570,7 @@ impl<F: Served> Span<F> {
         WRITING.fetch_sub(back, Ordering::Relaxed);
         // Also wakes whoever waits for fewer, to have them written again.
         count_saved(&*self.file, back - more);
+        count(data).fetch_add(1, Ordering::Release);
     }
 }
 
