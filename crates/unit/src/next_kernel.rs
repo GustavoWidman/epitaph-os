@@ -56,6 +56,56 @@ const PASSING: [&str; 2] = [
     "there are connections that come and go",
 ];
 
+/// `lines` with one for each process and reason. It is the first of them, and
+/// says how many more there are.
+pub fn shortened(lines: &[String]) -> Vec<String> {
+    let mut short: Vec<(&str, u32)> = Vec::new();
+    let mut places = BTreeMap::new();
+    for line in lines {
+        let place = *places.entry(kind(line)).or_insert(short.len());
+        match short.get_mut(place) {
+            Some((_, more)) => *more += 1,
+            None => short.push((line, 0)),
+        }
+    }
+    let short = short.into_iter().map(|(line, more)| match more {
+        0 => line.to_owned(),
+        _ => format!("{line}, and {more} more like it"),
+    });
+    short.collect()
+}
+
+/// The process and the reason of a line, without its thread, its descriptor or
+/// mapping and the name of a file.
+fn kind(line: &str) -> (&str, &str, &str) {
+    let whole = ("", "", line);
+    let Some((subject, what)) = line.split_once(": ") else {
+        return whole;
+    };
+    let pid = subject.split(' ').next().unwrap_or_default();
+    if pid.parse::<u32>().is_err() {
+        return whole;
+    }
+    // `descriptor 4 leads to`, or `7f00-7f10 maps`.
+    let is_range = |word: &str| {
+        let ends = word.split_once('-').map(|(start, end)| [start, end]);
+        ends.is_some_and(|ends| ends.iter().all(|it| u64::from_str_radix(it, 16).is_ok()))
+    };
+    let mut words = what.splitn(3, ' ');
+    let (first, second) = (words.next().unwrap_or_default(), words.next());
+    let (which, what) = match second {
+        Some(number) if first == "descriptor" && number.parse::<u32>().is_ok() => {
+            (first, words.next().unwrap_or_default())
+        }
+        Some(_) if is_range(first) => ("mapping", &what[first.len() + 1..]),
+        _ => ("", what),
+    };
+    match what.rsplit_once(", ") {
+        Some((name, why)) if name.starts_with("leads to /") => (pid, which, why),
+        _ => (pid, which, what),
+    }
+}
+
 impl Survey {
     pub fn parse(text: &str) -> Self {
         let mut survey = Self::default();
@@ -584,6 +634,39 @@ files: vda: srv/db lost data, which no fsync has told of yet
         // Whoever has ended meanwhile is no reason to stop anything.
         let gone = Survey::parse("70 gone: it uses io_uring\n");
         assert!(gone.blocked(&none, &[], group).is_empty());
+    }
+
+    #[test]
+    fn a_reason_has_one_line_for_each_process() {
+        let lines = [
+            "7 db: descriptor 4 leads to anon_inode:[io_uring]",
+            "7 db: it uses io_uring",
+            "7 db: descriptor 5 leads to anon_inode:[io_uring]",
+            "7 db, thread 9: it uses io_uring",
+            "8 db: descriptor 5 leads to anon_inode:[io_uring]",
+            "8 db: 7f00-7f10 maps a file that the next kernel cannot find",
+            "8 db: 8f00-8f10 maps a file that the next kernel cannot find",
+            "8 db: 9f00-9f10 maps a file that the next kernel cannot find",
+            "8 db: descriptor 6 leads to /a, b, on a filesystem",
+            "8 db: descriptor 7 leads to /c, on a filesystem",
+            "8 db: descriptor 8 leads to /c, half read",
+            "8 db: its root directory / is on a filesystem",
+            "files: vda: a: lost",
+            "files: vda: b: lost",
+        ];
+        let short = [
+            format!("{}, and 1 more like it", lines[0]),
+            format!("{}, and 1 more like it", lines[1]),
+            lines[4].into(),
+            format!("{}, and 2 more like it", lines[5]),
+            format!("{}, and 1 more like it", lines[8]),
+            lines[10].into(),
+            lines[11].into(),
+            lines[12].into(),
+            lines[13].into(),
+        ];
+        assert_eq!(shortened(&lines.map(String::from)), short);
+        assert!(shortened(&[]).is_empty());
     }
 
     #[test]

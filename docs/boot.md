@@ -429,6 +429,8 @@ These begin anew, and nothing says so:
 - A network namespace cannot go on under the running kernel, and a unit with one of its own has descriptors in the manager's store that stay there after a stop (`FileDescriptorStorePreserve=yes`). Stop it and run `systemctl clean --what=fdstore` on it, which throws away what is in there, and start it again afterwards.
 - A job is in the middle of its work, for longer than the 10 seconds that `start` waits for it.
 
+The tool has one line for each process and reason, and says how many more like it there are. The file has all of them.
+
 A restart of the machine with `systemctl reboot` needs none of this. Only `start` finds out whether the kernel in the file takes the programs, and says what the kernel's log has on it.
 
 `start` has `epitaph-next-kernel.service` do the work, prints what that says and ends with its status. Whoever types it over SSH may lose the connection or press Ctrl-C, and the unit goes on. A session is in the way only if a program in it is. The unit loads the kernel, stops units, and starts the kernel, up to four times if a unit is back or something else came up. Swap units stop first. What is in their areas has to go back into memory, which may take long, and if there is no room for it the change ends there, while all other units still run. A connection that all programs have closed may take a minute to end if the other end does not answer, and it waits for that. If the change fails, all that it stopped starts again. The same happens if the unit is killed, under either kernel, as its `ExecStopPost=` finds the list of them in `/run/epitaph/next-kernel`.
