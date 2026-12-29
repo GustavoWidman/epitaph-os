@@ -50,6 +50,11 @@ impl Drop for Skips {
     }
 }
 
+/// Has the clock go on by `time` at once, for a CPU that waits without rest.
+pub(crate) fn pass(time: Duration) {
+    go_to(time::now() + time);
+}
+
 /// How much time the clock left out since the start.
 pub(crate) fn left_out() -> Duration {
     Duration::from_nanos(LEFT_OUT.load(Ordering::Relaxed))
