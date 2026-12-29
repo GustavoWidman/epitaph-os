@@ -7,6 +7,7 @@
 use std::ffi::c_int;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use cases::locks::{
 };
 use cases::namespaces::{must, umount, with_sys};
 use cases::nfs_beside::{serve, serves, try_mount, Beside, AT};
+use cases::nfs_use::same;
 use cases::raw::{call, Sys, EINTR};
 use cases::supervise::{alive, pause, until};
 use cases::sys;
@@ -26,6 +28,7 @@ use cases::turns::is_epitaph;
 
 const EBADF: i32 = 9;
 const EAGAIN: i32 = 11;
+const PAGE: usize = 4096;
 /// All of a file.
 const ALL: (i64, i64) = (0, 0);
 /// Attributes hold for longer than the test runs, so what is new is seen for the
@@ -49,6 +52,8 @@ fn main() {
     waits(&mut beside);
     ends(&mut beside);
     closed(&mut beside);
+    changes(&mut beside);
+    one_page(&mut beside);
     must(umount(AT, 0), "umount");
 }
 
@@ -323,4 +328,71 @@ fn is_free(beside: &mut Beside, name: &str) {
         }
     }
     println!("free after {:?}", start.elapsed());
+}
+
+/// What was written under a lock is there for the next who has it, though
+/// neither asks for it to be safe.
+fn changes(beside: &mut Beside) {
+    let file = open("e");
+    let mut bytes = [0; 4];
+    must(file.read_exact_at(&mut bytes, 0), "read");
+    for lock in [record_all, flock_all] {
+        for turn in 0..3 {
+            assert_eq!(lock(&file, true), 0);
+            must(file.read_exact_at(&mut bytes, 0), "read");
+            let number: u32 = String::from_utf8_lossy(&bytes).parse().expect("a number");
+            let next = format!("{:04}", number + 1);
+            must(file.write_all_at(next.as_bytes(), 0), "write");
+            assert_eq!(lock(&file, false), 0);
+            let script = format!(
+                "[ $(head -c 4 e) = {next} ] && printf {:04} | dd of=e conv=notrunc status=none",
+                number + 2,
+            );
+            beside.order(&script);
+            println!("turn {turn}: {next}");
+        }
+    }
+    assert_eq!(beside.order("head -c 4 e"), "0012");
+}
+
+fn record_all(file: &File, takes: bool) -> i32 {
+    let kind = if takes { F_WRLCK } else { F_UNLCK };
+    record(file, F_SETLKW, kind, ALL)
+}
+
+fn flock_all(file: &File, takes: bool) -> i32 {
+    flock(file, if takes { LOCK_EX } else { LOCK_UN })
+}
+
+/// Two machines write different bytes of one page, each under a lock of its own
+/// bytes, and the server's machine writes to the next page as well. It does
+/// between a read and a write of this one, so both changes are one to who
+/// compares what the server says of the file before and after.
+fn one_page(beside: &mut Beside) {
+    beside.order("printf %08192d 0 > f");
+    let file = open("f");
+    let set = |kind, range| record(&file, F_SETLKW, kind, range);
+    let mut pages = [0; 2 * PAGE];
+    for turn in 0..3 {
+        let letter = b'a' + turn;
+        assert_eq!(set(F_WRLCK, (0, 10)), 0);
+        must(file.read_exact_at(&mut pages, 0), "read");
+        let theirs = letter.to_ascii_uppercase();
+        for at in [10, PAGE] {
+            beside.order(&format!(
+                "printf %010d 0 | tr 0 {} | dd of=f seek={at} bs=1 conv=notrunc status=none",
+                char::from(theirs),
+            ));
+        }
+        must(file.write_all_at(&[letter; 10], 0), "write");
+        assert_eq!(set(F_UNLCK, (0, 10)), 0);
+        assert_eq!(set(F_RDLCK, (10, 0)), 0);
+        must(file.read_exact_at(&mut pages, 0), "read");
+        let wanted = [[letter; 10], [theirs; 10]].concat();
+        same("the page under a lock", &pages[..20], &wanted);
+        same("the next page", &pages[PAGE..][..10], &[theirs; 10]);
+        assert_eq!(set(F_UNLCK, ALL), 0);
+        let is = beside.order("head -c 20 f");
+        same("the page at the server", is.as_bytes(), &wanted);
+    }
 }

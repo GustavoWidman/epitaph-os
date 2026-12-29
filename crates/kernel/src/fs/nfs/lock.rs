@@ -6,7 +6,8 @@
 //! lock in the way nothing is under way, and the server is asked again after a
 //! pause, or as soon as it says that the lock may be free.
 //!
-//! What changed goes to the server before a lock is taken or let go.
+//! What changed goes to the server before a lock is taken or let go, and what is
+//! in memory of the file may be old when a lock is there.
 //!
 //! A lock that the server did not keep is not taken again: others may have had
 //! it and changed the file. Whoever relies on it fails from there on, with `EIO`
@@ -22,6 +23,7 @@ use core::{
 use abi::Errno;
 use nfs::{
     answer::{Holder, Locked},
+    attr::Attributes,
     client::{lock_name, Client},
     handle::StateId,
     locks::{locker, LockId, Locking, Word},
@@ -282,6 +284,16 @@ impl AtServer {
         self.cuts.load(Ordering::Acquire)
     }
 
+    /// Whether somebody here has locked a part of the file, so that another
+    /// machine may change the bytes beside it.
+    pub fn have_parts(&self) -> bool {
+        let is_part = |held: &Arc<Held>| {
+            let first = held.first(0);
+            first.is_some_and(|(_, span)| span != Span::FILE)
+        };
+        self.owners.lock().values().any(is_part)
+    }
+
     /// Waits until the server has let go of all that is to go.
     fn settle(&self) -> Result<()> {
         wait_killably(&self.news, || {
@@ -392,6 +404,7 @@ impl View {
         let is_patient = waits.is_some();
         let mut own_pause = Duration::ZERO;
         let pause = waits.unwrap_or(&mut own_pause);
+        // Behind changes of its own nobody sees those of others.
         self.node.write_back()?;
         loop {
             let (held, calls, is_denied) = {
@@ -483,6 +496,7 @@ impl View {
             true => Taking::Waits,
             false => Taking::Now,
         };
+        let asked = export.next_ask();
         let answer = export.ask_once(
             &self.cred,
             Leaves::Lock(Locking { id: held.id, range }),
@@ -490,12 +504,13 @@ impl View {
             |compound| {
                 compound.put(&node.handle);
                 compound.lock(wanted, taking, locker(open, &lock_name(name), state));
+                compound.attributes(Attributes::ALL);
             },
             |answers| {
                 answers.done(Operation::PUTFH)?;
                 match answers.lock()? {
-                    Locked::Granted(_) => Ok(true),
-                    Locked::Denied(_) => Ok(false),
+                    Locked::Granted(_) => Ok(Some(answers.attributes().ok())),
+                    Locked::Denied(_) => Ok(None),
                 }
             },
         );
@@ -504,10 +519,11 @@ impl View {
             server.change_locks(held, |client, id| client.finish_lock(id, false));
         };
         let status = match answer.inspect_err(|_| drop_it())?.0 {
-            Ok(false) => return Ok(Asked::Denied),
-            Ok(true) => {
+            Ok(None) => return Ok(Asked::Denied),
+            Ok(Some(attributes)) => {
                 let is_known = self.note_lock(held, known);
                 server.change_locks(held, |client, id| client.finish_lock(id, is_known));
+                node.was_locked(attributes, asked);
                 // Or a thread closed the file meanwhile, or the locks are lost.
                 return Ok(if is_known { Asked::Done } else { Asked::Again });
             }

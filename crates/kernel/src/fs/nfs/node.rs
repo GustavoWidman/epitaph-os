@@ -122,6 +122,9 @@ struct State {
     /// came with a change of the kernel's own count as asked for when they
     /// arrived.
     asked: u64,
+    /// The kernel changed the file since somebody locked it last. Others may
+    /// have as well just before, which the server does not tell.
+    is_mixed: bool,
     /// How often others changed the file, as far as is known.
     others: u64,
     /// How long they hold, on the clock of [`time::now`].
@@ -242,6 +245,7 @@ impl Node {
                 grown: None,
                 has_lost: false,
                 asked: 0,
+                is_mixed: false,
                 others: 0,
                 until: 0,
                 age: 0,
@@ -390,6 +394,7 @@ impl Node {
             if !is_changing && !is_unsaved {
                 (state.grown, state.has_lost) = (None, false);
             }
+            state.is_mixed |= is_own && state.attributes.change != new.change;
             state.others += u64::from(!is_own && state.attributes.change != new.change);
             let mut new = *new;
             new.size = new.size.max(state.grown.unwrap_or(0));
@@ -400,6 +405,20 @@ impl Node {
         }
         if old.change != new.change && !is_own {
             self.follow(&old, &new);
+        }
+    }
+
+    /// Somebody locked some of the file, and the server says that it is so since
+    /// a question of the time `asked`: `None` if it could not say. Whoever had the
+    /// lock before may have changed it.
+    pub fn was_locked(&self, new: Option<Attributes>, asked: u64) {
+        match new {
+            Some(new) => self.take(&new, asked),
+            None => self.expire(),
+        }
+        let is_mixed = mem::take(&mut self.state.lock().is_mixed);
+        if let Some(node) = self.this.upgrade().filter(|_| is_mixed || new.is_none()) {
+            node.drop_pages(0..u64::MAX);
         }
     }
 
