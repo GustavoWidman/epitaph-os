@@ -57,7 +57,7 @@ use crate::utils::workspace_root;
 pub(crate) struct Options {
     /// Keep tests whose name holds these `::` segments in a row.
     filters: Vec<String>,
-    /// Omit matching boots and test results. May be repeated.
+    /// Leave out matching boots and tests. May be repeated.
     #[arg(long, value_name = "FILTER")]
     skip: Vec<String>,
     /// Run part I of N of the selected tests, numbered from 1.
@@ -276,6 +276,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
     let mut unmatched = exclude(&mut boots, &options.filters, &options.skip);
     for boot in &mut boots {
         narrow(boot, &options.filters);
+        spare(boot, |name| matches_any(name, &options.skip));
     }
     if boots.is_empty() {
         let mut filters = options.filters.clone();
@@ -731,6 +732,30 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
     unmatched
 }
 
+/// Has the guest of `boot` leave out the tests that `is_skipped` says, but for
+/// those that others need: one of a pair, and the lease of a network card. The
+/// checks of the host look at what all tests leave.
+fn spare(boot: &mut Boot, is_skipped: impl Fn(&str) -> bool) {
+    let BootKind::Image(image) = boot.kind else {
+        return;
+    };
+    let is_needed = |name: &String| {
+        PAIRS.iter().any(|pair| pair.contains(&name.as_str()))
+            || image.card().is_some() && name.ends_with(&format!("::{}", net::FIRST_TEST))
+            || image.host_checks().contains(&name.as_str())
+            || image.host_tests().contains(&name.as_str())
+    };
+    let skipped: Vec<String> = boot
+        .expected
+        .iter()
+        .filter(|name| is_skipped(name) && !is_needed(name))
+        .cloned()
+        .collect();
+    for name in skipped {
+        boot.leave_out(&name);
+    }
+}
+
 /// Tests that run only together: what the host does and the guest's end of it,
 /// and a step with the one before.
 const PAIRS: [[&str; 2]; 10] = [
@@ -966,6 +991,19 @@ mod tests {
             &["swap::touch".into(), "swap::off".into()],
         );
         assert!(boots.is_empty());
+    }
+
+    #[test]
+    fn a_skipped_test_does_not_run_unless_another_needs_it() {
+        let names = ["net::dhcp", "net::curl", "net::link", "net::hostfwd"];
+        let mut boot = disk_boot(catalog::Image::Net, &names);
+        let skip = ["dhcp", "curl", "hostfwd"].map(str::to_string);
+        spare(&mut boot, |name| matches_any(name, &skip));
+        assert_eq!(boot.expected, ["net::dhcp", "net::link", "net::hostfwd"]);
+        assert_eq!(boot.without, ["net::curl"]);
+        let mut boot = disk_boot(catalog::Image::Swap, &["swap::touch", "swap::fsck"]);
+        spare(&mut boot, |name| matches(name, "swap"));
+        assert_eq!(boot.expected, ["swap::fsck"]);
     }
 
     #[test]
