@@ -8,7 +8,10 @@ send root
 expect Password:
 send epitaph
 expect root@nixos:~\]#
-send systemd-run -q --unit=iced bash -c 'trap "echo saved-$((6*7)) >/dev/console; exit 0" TERM; while :; do sleep 1; done' && systemctl freeze iced && printf '\\n' && systemctl show -P FreezerState iced
+# It has started before it handles the signal, so it says when it does.
+send systemd-run -q --unit=iced bash -c 'trap "echo saved-$((6*7)) >/dev/console; exit 0" TERM; echo ready-$((6*7)) >/dev/console; while :; do sleep 1; done'
+expect ready-42$
+send systemctl freeze iced && printf '\\n' && systemctl show -P FreezerState iced
 expect ^frozen$
 expect root@nixos:~\]#
 send poweroff
