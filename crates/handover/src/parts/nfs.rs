@@ -185,6 +185,11 @@ fields! {
         pub open: u32,
         /// What it has it open for.
         pub access: u32,
+        /// The credentials of who opened it, in whose name the server is asked.
+        /// A program that runs is opened by nobody else.
+        pub user: u32,
+        /// The next write through it fails, as changes of the file were lost.
+        pub is_unheard: bool,
     }
 
     /// Who has locks at the server of one mount. Which bytes those are is with
@@ -218,6 +223,23 @@ fields! {
         pub name: u64,
         pub file: u32,
     }
+}
+
+impl NfsMount {
+    /// The number of the file that it shows at its top.
+    pub const ROOT: u64 = 1;
+}
+
+impl NfsSession {
+    /// The most slots that a client and a server may use, and the most in which
+    /// the server calls.
+    pub const SLOTS: usize = 64;
+    pub const BACK_SLOTS: usize = 4;
+}
+
+impl NfsBackSlot {
+    /// The most operations of a call whose results are kept.
+    pub const STATUSES: usize = 3;
 }
 
 impl NfsFile {
