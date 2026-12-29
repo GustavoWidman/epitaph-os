@@ -3412,8 +3412,9 @@ fn told(
     true
 }
 
-/// The segment at `sequence` from `local` to `remote` did not get there.
-pub fn failed(key: Key, sequence: u32, error: Errno, out: &mut Queue) {
+/// The segment at `sequence` from `local` to `remote` did not get there,
+/// maybe as a router `has_no_way` for it.
+pub fn failed(key: Key, sequence: u32, error: Errno, has_no_way: bool, out: &mut Queue) {
     let error = match error {
         Errno::ECONNREFUSED | Errno::ENOPROTOOPT => tcp::Error::Refused,
         Errno::ENETUNREACH => tcp::Error::NoRoute,
@@ -3421,6 +3422,9 @@ pub fn failed(key: Key, sequence: u32, error: Errno, out: &mut Queue) {
         _ => tcp::Error::NoHost,
     };
     told(key, out, |connection, _| {
+        if has_no_way {
+            connection.try_sooner(Seq(sequence));
+        }
         connection.unreachable(Seq(sequence), error)
     });
 }

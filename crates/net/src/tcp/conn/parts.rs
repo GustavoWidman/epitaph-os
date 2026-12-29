@@ -210,6 +210,9 @@ impl Connection {
 
     /// Nothing happened after `now`, and no timer waits longer than it can.
     fn check_times(&self, now: Instant) -> Result<(), Wrong> {
+        // At the end of the clock a timer would go off for ever at the same
+        // moment.
+        check(now.0 <= u64::MAX / 2, "clock")?;
         let stats = &self.stats;
         let past = [
             Some(self.peer_clock.taken_at),
