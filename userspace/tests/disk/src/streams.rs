@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -14,6 +14,7 @@ use cases::ev::{epoll_events, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::net::set_int;
+use cases::networks::eventually;
 use cases::packet::{attach, insn, JGE_K, LD_LEN, RET_K, SO_DETACH_FILTER};
 use cases::raw::{call, Sys, EADDRINUSE, EINPROGRESS};
 use cases::sys::{self, Pid};
@@ -103,13 +104,14 @@ pub struct Moments(Vec<Look>);
 impl Moments {
     /// They come to be in their states. While `/proc` is mounted.
     pub fn new(rng: &mut Rng) -> Self {
-        let cases: [fn(&mut Rng) -> Look; 16] = [
+        let cases: [fn(&mut Rng) -> Look; 17] = [
             |rng| full(LOCALHOST, rng),
             |rng| full(LOCALHOST6, rng),
             not_accepted,
             half_shut,
             closed_with_bytes,
             closed_at_both_ends,
+            from_a_chosen_port,
             reset,
             urgent,
             connecting,
@@ -228,6 +230,25 @@ fn closed_at_both_ends(_: &mut Rng) -> Look {
     };
     look();
     Box::new(look)
+}
+
+/// One end had chosen its port before it connected, which is free once that is
+/// closed.
+fn from_a_chosen_port(_: &mut Rng) -> Look {
+    let listener = Socket::new(LOCALHOST).bound(LOCALHOST, 0).listening(5);
+    let client = Socket::new(LOCALHOST).bound(Ipv4Addr::UNSPECIFIED.into(), 0);
+    let client = client.connected(listener.address());
+    let server = must(listener.accept(0), "accept");
+    let own = must(client.local_addr(), "getsockname");
+    Box::new(move || {
+        let address = must(client.local_addr(), "getsockname");
+        expect(address, own, "the address of one that chose its port");
+        let another = Socket::new(LOCALHOST);
+        expect(another.bind(own), Err(EADDRINUSE), "its port");
+        // The first to close is the one that waits in `TIME_WAIT`.
+        exchange(server, client);
+        eventually("its port is free", || another.bind(own).is_ok());
+    })
 }
 
 /// One end was reset, which its program has not heard of.
