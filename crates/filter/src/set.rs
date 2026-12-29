@@ -24,7 +24,7 @@ use core::{
 use abi::Errno;
 use net::{
     hash::Secret,
-    map::Map,
+    map::{Map, Place as PlaceIn, Room as RoomFor},
     pieces::{Edit, Pieces},
     Instant,
 };
@@ -33,6 +33,7 @@ use crate::{
     data::{Data, Value},
     expr::{need, Expression},
     lock::Lock,
+    meter::Meter,
     ruleset::{Blob, Name},
     wire::Result,
 };
@@ -368,18 +369,57 @@ pub struct View {
 
 /// Elements that a new ruleset has no more and the one before it does.
 #[derive(Default)]
-pub struct Leaving(LinkedList<(Arc<Live>, Arc<Element>)>);
+pub struct Leaving(Changed);
+
+/// What a batch does to live sets, by the places of their tables and of
+/// themselves.
+pub(crate) type Changed = BTreeMap<(u32, u32), Coming>;
 
 impl Leaving {
+    /// Has the changes come true, for which there is memory. What goes stays
+    /// for the rulesets before.
+    pub(crate) fn after(mut changed: Changed) -> Leaving {
+        changed.values_mut().for_each(Coming::come);
+        Leaving(changed)
+    }
+
     /// Takes them away, once no packet goes through the old ruleset.
     pub fn leave(self) {
-        for (live, element) in self.0 {
-            live.take(&element, |one| Arc::ptr_eq(one, &element));
+        for Coming { view, changes, .. } in self.0.into_values() {
+            for old in changes.into_iter().filter_map(|change| change.old) {
+                view.live.take(&old, |one| Arc::ptr_eq(one, &old));
+            }
         }
     }
 }
 
+/// What a batch is about to do to a live set, with the memory for all of it.
+pub(crate) struct Coming {
+    /// The set as the new ruleset sees it.
+    view: View,
+    changes: LinkedList<Change>,
+    /// How many elements come.
+    pub count: usize,
+    /// Whether an element that is there then counts connections.
+    pub tracks: bool,
+}
+
+/// What becomes of the element with one key.
+struct Change {
+    /// With its hash. None for the element for all other keys.
+    key: Option<(u64, Value)>,
+    new: Option<PlaceIn<Arc<Element>>>,
+    /// The one before.
+    old: Option<Arc<Element>>,
+}
+
 const PARTS: usize = 16;
+
+/// The part that a key is in by its hash.
+fn part_of(hash: u64) -> usize {
+    (hash >> 32) as usize % PARTS
+}
+
 /// What the elements may count for that packets add, in all sets of a
 /// ruleset.
 const MOST_COST: usize = 64 << 20;
@@ -436,6 +476,12 @@ impl Set {
             }
             Elements::Live(view) => view.live.tracking.load(Relaxed) != 0,
         };
+        self.needs_if(tracks)
+    }
+
+    /// [`Set::needs`] once a batch changed the elements, which then count
+    /// connections or not.
+    pub(crate) fn needs_if(&self, tracks: bool) -> u32 {
         let needs = if tracks { need::TRACK } else { 0 };
         self.expressions
             .iter()
@@ -583,16 +629,6 @@ fn note_expiry(first: &mut Option<u64>, element: &Element) {
 }
 
 impl Fixed {
-    /// How much memory it takes to find out where the boxes are, before the
-    /// first one of a batch comes.
-    pub(crate) fn boxes_with(&self, set: &Shape) -> usize {
-        const EACH: usize = 256;
-        match self.near.is_none() && set.is_interval() && set.fields.len() > 1 {
-            true => self.len() * set.fields.len() * EACH,
-            false => 0,
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.tree.len() + usize::from(self.catch_all.is_some())
     }
@@ -650,7 +686,12 @@ impl Fixed {
 
     /// Adds an element, or fails with `EEXIST` when another one has one of
     /// its keys.
-    pub fn add(&mut self, set: &Shape, element: Arc<Element>) -> Result<Added> {
+    pub(crate) fn add(
+        &mut self,
+        set: &Shape,
+        element: Arc<Element>,
+        meter: &Meter,
+    ) -> Result<Added> {
         note_expiry(&mut self.expires, &element);
         let exists = |old: &Arc<Element>| match old.is_like(&element) {
             true => Ok(Added::Same(old.clone())),
@@ -671,9 +712,9 @@ impl Fixed {
                 if let Some(old) = there {
                     return exists(old);
                 }
-                self.check_boxes(set, &element)?;
+                self.check_boxes(set, &element, meter)?;
                 if let Some(near) = &mut self.near {
-                    near.add(&element);
+                    near.add(&element, meter)?;
                 }
             } else if element.is_end() {
                 let open = self.open.take();
@@ -706,16 +747,20 @@ impl Fixed {
 
     /// Fails when the box of intervals that `element` is has its first or
     /// last corner in another one.
-    fn check_boxes(&mut self, set: &Shape, element: &Element) -> Result<()> {
+    fn check_boxes(&mut self, set: &Shape, element: &Element, meter: &Meter) -> Result<()> {
         let end = element.end.unwrap_or(element.key);
         if !set.contains(&element.key, &end, &element.key) {
             return Err(Errno::EINVAL.into());
         }
-        let near = self.near.get_or_insert_with(|| {
-            let mut near = Near::new(&set.fields);
-            self.tree.values().for_each(|old| near.add(old));
-            near
-        });
+        let near = match &mut self.near {
+            Some(near) => near,
+            none => {
+                let mut near = Near::new(&set.fields);
+                let mut there = self.tree.values();
+                there.try_for_each(|old| near.add(old, meter))?;
+                none.insert(near)
+            }
+        };
         let taken = |corner| {
             near.around(corner).any(|old| {
                 let old_end = old.end.unwrap_or(old.key);
@@ -729,7 +774,12 @@ impl Fixed {
     }
 
     /// Replace the times without resetting counters or changing a published element.
-    pub(crate) fn renew(&mut self, old: &Element, times: &Element) {
+    pub(crate) fn renew(
+        &mut self,
+        old: &Arc<Element>,
+        times: &Element,
+        meter: &Meter,
+    ) -> Result<()> {
         let renewed = Arc::new(Element {
             end: old.end,
             flags: old.flags,
@@ -743,10 +793,14 @@ impl Fixed {
         });
         if old.is_catch_all() {
             self.catch_all = Some(renewed);
-        } else {
-            self.tree.replace(&Order::of(old), renewed);
-            self.near = None;
+            return Ok(());
         }
+        self.tree.replace(&Order::of(old), renewed.clone());
+        if let Some(near) = &mut self.near {
+            near.remove(old);
+            near.add(&renewed, meter)?;
+        }
+        Ok(())
     }
 
     /// The elements of a set that a record tells of, without any so far. The
@@ -839,6 +893,9 @@ struct Blocks {
 }
 
 impl Near {
+    /// About how many bytes a box takes in each field.
+    const EACH: usize = 256;
+
     fn new(lengths: &[u8]) -> Near {
         let fields = places(lengths)
             .map(|place| Blocks {
@@ -850,7 +907,8 @@ impl Near {
         Near { fields }
     }
 
-    fn add(&mut self, element: &Arc<Element>) {
+    fn add(&mut self, element: &Arc<Element>, meter: &Meter) -> Result<()> {
+        meter.take(self.fields.len() * Near::EACH)?;
         for blocks in &mut self.fields {
             let block = blocks.of(element);
             let boxes = blocks.boxes.entry(block).or_default();
@@ -859,6 +917,7 @@ impl Near {
             }
             boxes.push(element.clone());
         }
+        Ok(())
     }
 
     fn remove(&mut self, element: &Arc<Element>) {
@@ -975,7 +1034,7 @@ impl Live {
 
     fn part(&self, key: &Value) -> (u64, &Lock<Map<Arc<Element>>>) {
         let hash = self.secret.hash_bytes(key.as_slice());
-        (hash, &self.parts[(hash >> 32) as usize % PARTS])
+        (hash, &self.parts[part_of(hash)])
     }
 
     /// The element with the key of `like` that `is` picks.
@@ -1139,46 +1198,52 @@ impl View {
     }
 
     /// Makes this the view of a new ruleset, which has the element of each
-    /// change in the place of any with its key, or none. What `leaving` gets
-    /// stays for the rulesets before.
-    pub fn change<'a>(
+    /// change in the place of any with its key, or none, and takes the memory for
+    /// all of that. Packets see none of it before [`Leaving::after`].
+    pub(crate) fn change<'a>(
         &mut self,
-        changes: impl Iterator<Item = (Element, Option<&'a Arc<Element>>)>,
-        leaving: &mut Leaving,
-    ) {
+        changes: impl Iterator<Item = (Value, bool, Option<&'a Arc<Element>>)>,
+        meter: &Meter,
+    ) -> Result<Coming> {
         let live = &*self.live;
-        let before = self.state;
-        self.state += 1;
-        for (like, new) in changes {
-            let retire = |old: Option<&Arc<Element>>| {
-                let old = old?;
-                old.until.store(self.state, Relaxed);
-                if old.tracks() {
-                    live.tracking.fetch_sub(1, Relaxed);
-                }
-                Some(old.clone())
-            };
-            if let Some(new) = new {
-                new.since.store(self.state, Relaxed);
-                live.hold(new);
+        let mut tracking = live.tracking.load(Relaxed);
+        let mut coming = Coming {
+            view: View {
+                live: self.live.clone(),
+                state: self.state + 1,
+            },
+            changes: LinkedList::new(),
+            count: 0,
+            tracks: false,
+        };
+        let mut started = [false; PARTS];
+        for (key, catch_all, new) in changes {
+            meter.take(Change::COST)?;
+            if tracking != 0 {
+                let old = live.find(&Element::like(key, catch_all), |one| one.is_in(self.state));
+                let goes = old.is_some_and(|old| old.tracks());
+                tracking = tracking.saturating_sub(goes.into());
             }
-            let old = if like.is_catch_all() {
-                let mut all = live.catch_all.lock();
-                let old = retire(all.iter().find(|one| one.is_in(before)));
-                all.extend(new.cloned());
-                old
-            } else {
-                let (hash, part) = live.part(&like.key);
-                let mut part = part.lock();
-                let is = |one: &Arc<Element>| one.key == like.key && one.is_in(before);
-                let old = retire(part.get(hash, is));
-                if let Some(new) = new {
-                    part.insert(hash, new.clone());
+            let (hash, part) = live.part(&key);
+            let new = new.map(|new| {
+                coming.count += 1;
+                tracking += usize::from(new.tracks());
+                if catch_all {
+                    live.catch_all.lock().reserve(1);
+                } else if !core::mem::replace(&mut started[part_of(hash)], true) {
+                    part.lock().start();
                 }
-                old
-            };
-            leaving.0.extend(old.map(|old| (self.live.clone(), old)));
+                PlaceIn::new(hash, new.clone())
+            });
+            coming.changes.push_back(Change {
+                key: (!catch_all).then_some((hash, key)),
+                new,
+                old: None,
+            });
         }
+        coming.tracks = tracking != 0;
+        self.state += 1;
+        Ok(coming)
     }
 
     /// Adds the next elements after `place` to `some`, but for the one for all
@@ -1205,6 +1270,55 @@ impl View {
     /// Takes out what has timed out.
     pub fn sweep(&self, now: Instant) {
         self.live.sweep(now);
+    }
+}
+
+impl Change {
+    /// What one takes with its place in the set. The first element of a part
+    /// brings the array.
+    const COST: usize = 384;
+}
+
+impl Coming {
+    fn come(&mut self) {
+        let View { live, state } = &self.view;
+        let retire = |old: Option<&Arc<Element>>| {
+            let old = old?;
+            old.until.store(*state, Relaxed);
+            if old.tracks() {
+                live.tracking.fetch_sub(1, Relaxed);
+            }
+            Some(old.clone())
+        };
+        let before = state - 1;
+        for Change { key, new, old } in &mut self.changes {
+            let new = new.take();
+            if let Some(new) = &new {
+                new.value().since.store(*state, Relaxed);
+                live.hold(new.value());
+            }
+            let Some((hash, key)) = key else {
+                let mut all = live.catch_all.lock();
+                *old = retire(all.iter().find(|one| one.is_in(before)));
+                all.extend(new.map(PlaceIn::into_value));
+                continue;
+            };
+            let part = &live.parts[part_of(*hash)];
+            let mut locked = part.lock();
+            *old = retire(locked.get(*hash, |one| one.key == *key && one.is_in(before)));
+            let Some(new) = new else {
+                continue;
+            };
+            locked.put(new);
+            let wanted = locked.wants();
+            drop(locked);
+            // Without the memory for it, the set is only slower.
+            if let Some(Ok(list)) = wanted.map(asked::room) {
+                let room = RoomFor::within(list);
+                let spare = part.lock().grow(room);
+                drop(spare);
+            }
+        }
     }
 }
 

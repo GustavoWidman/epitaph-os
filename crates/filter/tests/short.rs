@@ -103,19 +103,20 @@ fn passes(world: &World, number: u32) -> bool {
     fate == Outcome::Accept
 }
 
-/// Runs `batch` with nothing for its first request, then for its second, and so
-/// on, until all are served. Says how many there were.
+/// Runs `batch` with nothing for its first request and those after it, then from
+/// the second on, and so on, until it works. The last requests may be for larger
+/// arrays of live sets, which are only faster. Says how many it needs.
 fn refuse_each(world: &mut World, batch: &[u8], passing: [(u32, bool); 2]) -> usize {
     let before = (world.ruleset.generation, world.record().unwrap());
     for refused in 0.. {
         world.machine.is_short.set(false);
         UNTIL_REFUSED.set(Some(refused));
         let (_, leaving, acks) = world.begin(batch);
-        let is_over = UNTIL_REFUSED.replace(None).is_some();
+        UNTIL_REFUSED.set(None);
         leaving.leave();
         let error = acks.iter().find_map(|ack| ack.error);
-        if is_over {
-            assert_eq!((error, world.machine.is_short.get()), (None, false));
+        if error.is_none() {
+            assert!(!world.machine.is_short.get());
             return refused;
         }
         assert_eq!(error, Some(Errno::ENOMEM), "request {refused}");
