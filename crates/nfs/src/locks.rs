@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use crate::{
     answer::Answer,
+    client::Standing,
     handle::StateId,
     next_pause,
     opens::OpenId,
@@ -33,6 +34,22 @@ pub struct LockId {
     index: u32,
     /// Another one for each that has the same place.
     age: u32,
+}
+
+impl LockId {
+    /// Which one it is of all that the client has now.
+    pub fn place(self) -> u32 {
+        self.index
+    }
+}
+
+/// The locks of one owner as another client can go on with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownLocks {
+    pub name: u64,
+    pub open: OpenId,
+    /// `None` if the server has given them no name yet.
+    pub state: Option<StateId>,
 }
 
 /// Bytes that are locked.
@@ -225,6 +242,16 @@ impl Locks {
         self.is_left && self.is_quiet() && !is_known
     }
 
+    fn standing(&self) -> Standing {
+        let has_said_all = !self.is_unsettled && !self.may_be_free && !self.is_searching;
+        let is_idle = self.is_quiet() && self.undo.is_none() && !self.is_left && has_said_all;
+        match self.health {
+            Health::Good if is_idle => Standing::Settled,
+            Health::Lost(true) if is_idle && self.state.is_none() => Standing::Lost,
+            _ => Standing::Owes,
+        }
+    }
+
     /// Whether they keep the client from going on: somebody would use the file
     /// who has to hear first that they are lost.
     fn is_ill(&self) -> bool {
@@ -378,6 +405,36 @@ impl Table {
             index: index as u32,
             age: locks.age,
         })
+    }
+
+    /// Whether another client could go on with them.
+    pub fn standing(&self) -> Standing {
+        let all = self.room.0.iter().filter(|locks| locks.is_live);
+        let worst = all.map(Locks::standing).max();
+        worst.unwrap_or(Standing::Settled)
+    }
+
+    /// The first of them at the place `from` or behind it.
+    pub fn next_known(&self, from: u32) -> Option<(LockId, KnownLocks)> {
+        let mut all = self.room.0.iter().skip(from as usize).zip(from..);
+        let (locks, index) = all.find(|(locks, _)| locks.is_live)?;
+        let id = LockId {
+            index,
+            age: locks.age,
+        };
+        let known = KnownLocks {
+            name: locks.name,
+            open: locks.open,
+            state: locks.state,
+        };
+        Some((id, known))
+    }
+
+    /// Goes on with those of one owner. `None` if there is no room.
+    pub fn go_on(&mut self, known: &KnownLocks) -> Option<LockId> {
+        let id = self.insert(known.open, known.name)?;
+        self.change(id, |locks| locks.state = known.state)?;
+        Some(id)
     }
 
     fn get(&mut self, id: LockId) -> Option<&mut Locks> {

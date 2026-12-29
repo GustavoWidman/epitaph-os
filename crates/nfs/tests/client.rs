@@ -8,9 +8,10 @@ use nfs::{
     answer::Answers,
     client::{
         lock_name, owner_name, Ask, Begun, Client, Do, Errand, Introduction, Opening, Received,
+        Standing,
     },
     handle::{Handle, StateId},
-    locks::{self, LockId, LockRoom, Locking, Span, Word},
+    locks::{self, KnownLocks, LockId, LockRoom, Locking, Span, Word},
     opens::{OpenId, Room},
     ops::{
         share, Channel, Claim, ClientOwner, Compound, Open, Operation, Range, Request, SessionId,
@@ -890,6 +891,8 @@ struct Machine {
     now: u64,
     is_connected: bool,
     connections: usize,
+    /// How often another client went on in the place of the one before.
+    replaced: usize,
     /// Nothing gets through any more, and nobody was told.
     is_silent: bool,
     /// There is nothing to connect to.
@@ -933,6 +936,7 @@ impl Machine {
             now: 0,
             is_connected: false,
             connections: 0,
+            replaced: 0,
             is_silent: false,
             is_refused: false,
             is_deaf: false,
@@ -1214,6 +1218,53 @@ impl Machine {
             owner.is_robbed |= is_free && exclude(&owner.locked, &wanted);
         }
         is_free
+    }
+
+    /// Has another client go on in the place of this one, if that can be.
+    /// `open` has all that somebody has open.
+    fn replace(&mut self, open: &mut [(OpenId, u32, u8)]) -> bool {
+        if self.client.standing() != Standing::Settled {
+            return false;
+        }
+        assert!(self.kept.values().all(|(_, _, is_wanted)| !is_wanted));
+        self.kept.clear();
+        // The next connection comes at once.
+        self.check_dropped();
+        let old = &self.client;
+        let mut next = Client::go_on(self.now, &old.known().unwrap()).unwrap();
+        let count =
+            std::iter::successors(old.next_open(0), |(id, _)| old.next_open(id.place() + 1));
+        next.grow(Room::new(count.clone().count()).unwrap());
+        next.grow_locks(LockRoom::new(old.lock_room_wanted()).unwrap());
+        let mut ids = BTreeMap::new();
+        for (id, known) in count {
+            let new = next.go_on_with(&known).unwrap();
+            assert!(next.go_on_with(&known).is_none());
+            ids.insert(id.place(), new);
+        }
+        for (id, access, _) in open {
+            *id = ids[&id.place()];
+            next.join(*id, *access);
+        }
+        let mut from = 0;
+        while let Some((id, known)) = old.next_locks(from) {
+            from = id.place() + 1;
+            let open = ids[&known.open.place()];
+            let new = next.go_on_with_locks(&KnownLocks { open, ..known });
+            let owner = self.owners.get_mut(&known.name).unwrap();
+            assert_eq!(owner.id, id);
+            (owner.id, owner.open) = (new.unwrap(), open);
+        }
+        let mut places = self.opens.iter().filter_map(|id| ids.get(&id.place()));
+        self.opens = places.by_ref().copied().collect();
+        assert!(self
+            .owners
+            .values()
+            .all(|owner| self.opens.contains(&owner.open)));
+        self.client = next;
+        self.lose_connection();
+        self.replaced += 1;
+        true
     }
 
     fn lose_connection(&mut self) {
@@ -2911,6 +2962,114 @@ fn an_unlock_is_asked_for_until_it_is_carried_out() {
     machine.check_locks();
 }
 
+/// What the next client has of a file that two have open, with locks.
+#[test]
+fn another_client_goes_on_in_the_place_of_one() {
+    let mut machine = Machine::ready(4);
+    let (open, name) = with_owner(&mut machine);
+    let unused = machine.add_owner(open, b'a');
+    assert_eq!(machine.lock(name, 0, 4, true), GRANTED);
+    let reader = machine.open(2, b'b', share::READ);
+    let mut all = [
+        (open, share::BOTH, b'a'),
+        (open, share::READ, b'a'),
+        (reader, share::READ, b'b'),
+    ];
+    machine.client.join(open, share::READ);
+    let (client, sessions) = (machine.server.client, machine.server.sessions.len());
+    let (openings, state) = (machine.server.openings, machine.client.state(open));
+    assert!(machine.replace(&mut all));
+    machine.settle();
+    machine.check_opens();
+    machine.check_locks();
+    let server = &machine.server;
+    assert_eq!((server.client, server.sessions.len()), (client, sessions));
+    assert_eq!((server.openings, server.tests), (openings, 0));
+    assert_eq!(machine.client.state(all[0].0), state);
+    // One of the two is done with it, and the other still has it open to read.
+    assert_eq!(machine.lock(unused, 4, 8, true), GRANTED);
+    machine.leave_owner(name);
+    machine.leave_owner(unused);
+    machine.client.close(all[0].0, share::BOTH);
+    machine.settle();
+    assert_eq!(machine.held(1, b'a'), Some(share::READ));
+    machine.client.close(all[1].0, share::READ);
+    machine.close(all[2]);
+    machine.client.leave();
+    machine.settle();
+    assert!(machine.is_finished && machine.server.opens.is_empty());
+}
+
+/// Nobody knows whether the server took the number of the request that keeps
+/// the lease. Another session has all that was open in the last one.
+#[test]
+fn a_session_with_a_request_on_its_way_is_not_used_again() {
+    for is_served in [false, true] {
+        let mut machine = Machine::ready(4);
+        let (open, name) = with_owner(&mut machine);
+        assert_eq!(machine.lock(name, 0, 4, true), GRANTED);
+        machine.now += LEASE * SECOND / 3 * 2;
+        machine.poll();
+        assert_eq!(machine.requests.len(), 1);
+        if is_served {
+            machine.serve();
+        }
+        let (client, session) = (machine.server.client.unwrap(), machine.server.created);
+        let known = machine.client.known().unwrap();
+        assert_eq!((known.session, known.old_session), (None, Some(session)));
+        let mut all = [(open, share::BOTH, b'a')];
+        assert!(machine.replace(&mut all));
+        machine.settle();
+        machine.check_locks();
+        assert_eq!(machine.held(1, b'a'), Some(share::BOTH));
+        let server = &machine.server;
+        assert_eq!(server.client, Some((client.0, client.1 + 1, true)));
+        assert!(server.created != session && server.sessions.len() == 1);
+        assert_eq!(machine.lock(name, 4, 8, true), GRANTED);
+    }
+}
+
+/// A client whose server is away goes on if nothing of it is on its way. What
+/// was asked for and has no answer keeps it.
+#[test]
+fn what_is_on_its_way_keeps_a_client() {
+    let mut machine = Machine::ready(4);
+    let (open, name) = with_owner(&mut machine);
+    assert_eq!(machine.lock(name, 0, 4, true), GRANTED);
+    machine.is_refused = true;
+    machine.cut();
+    machine.pass(machine.now + 30 * SECOND);
+    assert_eq!(machine.client.standing(), Standing::Settled);
+    machine.unlock(name, 0, 2);
+    machine.poll();
+    assert_eq!(machine.client.standing(), Standing::Owes);
+    machine.is_refused = false;
+    machine.pass(machine.now + 10 * SECOND);
+    assert_eq!(machine.client.standing(), Standing::Settled);
+    let wish = Wish::Open {
+        owner: 3,
+        file: b'c',
+        access: share::READ,
+    };
+    machine.ask(wish).unwrap();
+    assert_eq!(machine.client.standing(), Standing::Owes);
+    machine.settle();
+    assert_eq!(machine.client.standing(), Standing::Settled);
+    machine.close_all(share::READ);
+    assert_eq!(machine.client.standing(), Standing::Owes);
+    machine.settle();
+    assert_eq!(machine.client.standing(), Standing::Settled);
+    // The owner has not let go of what the server does not have any more.
+    machine.server.revoke_locks();
+    machine.make_it_say();
+    machine.close_all(share::READ);
+    machine.settle();
+    assert_eq!(machine.client.standing(), Standing::Lost);
+    machine.close((open, share::BOTH, b'a'));
+    machine.settle();
+    assert_eq!(machine.client.standing(), Standing::Settled);
+}
+
 /// Says which one it was if the test fails.
 struct Seed(u64);
 
@@ -3010,6 +3169,15 @@ fn live_through(seed: u64) {
             14 if noise.below(10) == 0 => machine.server.postpones = noise.below(4),
             14 if noise.below(10) == 0 => {
                 machine.server.revoke();
+            }
+            // Another kernel begins, sooner or later after somebody did
+            // something.
+            15 if noise.below(8) == 0 => {
+                if noise.below(2) == 0 {
+                    machine.settle();
+                    open.extend(machine.take_ends());
+                }
+                machine.replace(&mut open);
             }
             16 | 17 => machine.play_with_locks(&mut noise, &open),
             _ => {

@@ -116,6 +116,20 @@ pub struct Slots<T> {
     next_look: u64,
 }
 
+/// The slots of a session without any requests, as another client can go on
+/// with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownSlots {
+    /// The number of the next request in each, zeros behind those that there
+    /// are.
+    pub sequences: [u32; MOST],
+    pub count: u32,
+    /// How many of them the server wants to see used.
+    pub limit: u32,
+    /// How many calls there were, in the session or not.
+    pub calls: u32,
+}
+
 fn bit(slot: u32) -> u64 {
     1 << slot
 }
@@ -156,6 +170,32 @@ impl<T: Copy> Slots<T> {
             unsent: 0,
             next_look: u64::MAX,
         })
+    }
+
+    pub fn known(&self) -> KnownSlots {
+        let mut sequences = [0; MOST];
+        let slots = self.slots.iter().take(self.count);
+        for (sequence, slot) in sequences.iter_mut().zip(slots) {
+            *sequence = slot.sequence;
+        }
+        KnownSlots {
+            sequences,
+            count: self.count as u32,
+            limit: self.limit as u32,
+            calls: self.calls,
+        }
+    }
+
+    pub fn go_on(known: &KnownSlots) -> Result<Slots<T>> {
+        let mut slots = Slots::new()?;
+        slots.open(known.count);
+        slots.limit = (known.limit as usize).clamp(1, slots.count.max(1));
+        slots.calls = known.calls;
+        let own = slots.slots.iter_mut().take(slots.count);
+        for (slot, sequence) in own.zip(known.sequences) {
+            slot.sequence = sequence;
+        }
+        Ok(slots)
     }
 
     /// Begins a session with `count` slots. Requests that are still in slots

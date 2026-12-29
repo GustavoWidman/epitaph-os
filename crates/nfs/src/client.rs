@@ -40,6 +40,10 @@ use crate::{
     Error, Result,
 };
 
+mod onward;
+
+pub use onward::{Known, KnownSession, Standing};
+
 /// In nanoseconds, as all times here. Since when they count does not matter.
 const SECOND: u64 = 1_000_000_000;
 /// How long the client waits before it connects once more after it failed. It
