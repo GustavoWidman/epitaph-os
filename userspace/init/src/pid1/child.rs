@@ -576,6 +576,14 @@ fn command_line(
             environment.extend(words::environment_file(&text));
         }
     }
+    if exec.is_on_terminal() && !environment.contains_key("TERM") {
+        let line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let console = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
+        let console = console.split_whitespace().last();
+        for (name, value) in exec.terminal_environment(&unit::command_line::words(&line), console) {
+            environment.insert(name.to_string(), value);
+        }
+    }
     environment.retain(|name, value| {
         !exec.unset_environment.iter().any(|unset| {
             unset

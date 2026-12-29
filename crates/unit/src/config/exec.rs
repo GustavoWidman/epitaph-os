@@ -750,6 +750,52 @@ impl Exec {
             || [&self.stdin, &self.stdout, &self.stderr].contains(&&Stream::Tty)
     }
 
+    /// Whether its processes may use the terminal of `TTYPath=`.
+    pub fn is_on_terminal(&self) -> bool {
+        self.tty_path_set || [&self.stdin, &self.stdout, &self.stderr].contains(&&Stream::Tty)
+    }
+
+    /// The variables that tell a process what terminal it is on, if its
+    /// environment does not. The kernel's command line, of which these are the
+    /// `words`, may say so for each. A virtual console is known, and of any
+    /// other one it is taken that it does what almost all do. `console` is the
+    /// terminal behind `/dev/console`.
+    pub fn terminal_environment(
+        &self,
+        words: &[String],
+        console: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
+        let said = |key: &str| {
+            let mut values = words.iter().rev().filter_map(|word| word.split_once('='));
+            let (_, value) = values.find(|(name, _)| *name == key)?;
+            Some(value.to_string())
+        };
+        let name = self.tty_path.trim_start_matches("/dev/");
+        let is_console = name == "console";
+        if let Some(term) = said("TERM").filter(|_| is_console) {
+            let colors = ["COLORTERM", "NO_COLOR"];
+            let colors = colors
+                .into_iter()
+                .filter_map(|name| Some((name, said(name)?)));
+            return [("TERM", term)].into_iter().chain(colors).collect();
+        }
+        if let Some(term) = said(&format!("systemd.tty.term.{name}")) {
+            return vec![("TERM", term)];
+        }
+        let behind = console.filter(|_| is_console).unwrap_or(name);
+        let number = behind.strip_prefix("tty").map(str::parse::<u32>);
+        let mut variables = Vec::new();
+        if matches!(number, Some(Ok(_))) {
+            variables.push(("TERM", "linux".to_string()));
+        } else {
+            variables.push(("TERM", "vt220".to_string()));
+            if !is_console {
+                variables.push(("COLORTERM", "truecolor".to_string()));
+            }
+        }
+        variables
+    }
+
     /// The variables that tell a process who it is. `USER` is always there.
     /// The others are for a service that names its user, without a home or a
     /// shell that are of no use.
