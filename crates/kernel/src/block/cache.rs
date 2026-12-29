@@ -195,6 +195,8 @@ impl Cache {
                 }
                 break;
             }
+            #[cfg(feature = "handover")]
+            mm::taken::give_to_cache();
             if let Err(err) =
                 batch.page(Op::Read, sector, &page, 0, (sectors * SECTOR_SIZE) as usize)
             {

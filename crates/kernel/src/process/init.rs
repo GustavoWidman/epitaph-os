@@ -170,9 +170,10 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     #[cfg(feature = "handover")]
     log!(
         Info,
-        "Epitaph took {} of {} KiB to make them",
-        taken * PAGE_SIZE / 1024,
-        counted / 1024
+        "Epitaph took {} of {} KiB to make them, and read {} KiB of disks",
+        taken.frames * PAGE_SIZE / 1024,
+        counted / 1024,
+        taken.of_disks * PAGE_SIZE / 1024
     );
     let set_next = || pid::set_next(record.machine.next_pid);
     // Until then the numbers of the programs count as free.
