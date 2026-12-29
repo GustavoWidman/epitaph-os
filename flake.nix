@@ -252,16 +252,19 @@
         # disk boot's initramfs for Linux.
         linuxModules = kernel:
           builtins.unsafeDiscardStringContext (toString kernel.modules);
-        imagePackages = [
+        # What puts images together and boots them.
+        bootPackages = [
           pkgs.qemu
-          (pkgs.perl.withPackages (p: [ p.FileSlurp p.JSON ]))
-          pkgs.openssl
-          # The unit tests run the same snapshot builder as the image.
-          pkgs.python3
           pkgs.dosfstools
           pkgs.mtools
           pkgs.e2fsprogs
           pkgs.xz
+        ];
+        imagePackages = bootPackages ++ [
+          (pkgs.perl.withPackages (p: [ p.FileSlurp p.JSON ]))
+          pkgs.openssl
+          # The unit tests run the same snapshot builder as the image.
+          pkgs.python3
         ];
         scriptTestPackages = [
           pkgs.shfmt
@@ -271,12 +274,21 @@
           pkgs.zstd
         ];
         lintPackages = [ pkgs.actionlint pkgs.shellcheck ];
+        # LLVM's symbolizer for a machine whose tests mostly pass. It is fetched
+        # when a kernel stops and its backtrace needs names: LLVM is larger than
+        # the rest of the shell.
+        symbolizer = pkgs.writeShellScriptBin "llvm-symbolizer" ''
+          llvm=${builtins.unsafeDiscardStringContext (toString pkgs.llvmPackages.llvm)}
+          nix build --max-jobs 0 --no-link "$llvm" >&2
+          exec "$llvm/bin/llvm-symbolizer" "$@"
+        '';
         # The C compiler for the `abi` tests and the translator's test inputs.
         clangShellHook = ''
           export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
         '';
-        # What the tests of the `abi` crate compare it with.
+        # What the tests of the `abi` and `activation` crates compare them with.
         abiShellHook = clangShellHook + ''
+          export EPITAPH_USERS_SCRIPT="${nixpkgs}/nixos/modules/config/update-users-groups.pl"
           export EPITAPH_LINUX_HEADERS_X86_64="${linuxHeaders.x86_64}"
           export EPITAPH_LINUX_HEADERS_AARCH64="${linuxHeaders.aarch64}"
           # Linux leaves the SCSI generic header to libc.
@@ -284,7 +296,6 @@
           export EPITAPH_GLIBC_HEADERS_AARCH64="${nixpkgs.legacyPackages.aarch64-linux.glibc.dev}"
         '';
         imageShellHook = ''
-          export EPITAPH_USERS_SCRIPT="${nixpkgs}/nixos/modules/config/update-users-groups.pl"
           export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
           export EPITAPH_OVMF_VARS="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_VARS.fd"
           # The build of AAVMF in nixpkgs never hears its timer on a GICv3 under
@@ -381,6 +392,13 @@
         devShells.ci = pkgs.mkShell {
           packages = [ (rustToolchain [ ]) pkgs.llvmPackages.llvm ] ++ imagePackages ++ lintPackages;
           shellHook = clangShellHook + imageShellHook;
+        };
+
+        # What boots the products of `cargo xtask products --boots-on`. It has no
+        # compiler.
+        devShells.ci-boot = pkgs.mkShellNoCC {
+          packages = [ symbolizer ] ++ bootPackages;
+          shellHook = imageShellHook;
         };
 
         # What the host tests need.

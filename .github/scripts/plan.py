@@ -15,9 +15,11 @@ difference to its first parent. The outputs:
 level   `documents`, `pull request` or `whole`
 jobs    the ids of the jobs that the run needs
 host    the parts of the host tests, each with the names of its tests
-boots   for each architecture `build`, the options of `cargo xtask test` that all
-        of its boots have, `boots`, the jobs that share them, and `ktest`, the
-        job of the boots whose kernel has its own tests in it
+boots   for each architecture `builds`, the jobs that compile, with the options
+        of `cargo xtask products`: one for the boots whose kernel has its own
+        tests in it, and one for the others. `ktest` has the job of the first
+        and `boots` those that share the others, with the options of `cargo
+        xtask test`
 
 `passed` looks at the results of the jobs in NEEDS, the `needs` of a job, and
 fails unless each one that the plan asks for has passed. `filters` prints what
@@ -564,7 +566,7 @@ def matrix(tree, plan, seconds):
             boots |= seconds.of(runs["epitaph"], alone, skip, benches, 1)
             return options(arch, wanted, one_cpu, skip, benches), boots
 
-        found = archs[arch] = {"build": "", "boots": [], "ktest": []}
+        found = archs[arch] = {"builds": [], "boots": [], "ktest": []}
         ktest = {
             "epitaph": [
                 name
@@ -578,12 +580,13 @@ def matrix(tree, plan, seconds):
         if ktest["epitaph"]:
             chosen, boots = part("ktest", ktest, alone, [])
             found["ktest"].append(entry(arch, f"ktest on {arch}", scale, "-ktest", chosen, boots, 1))
+            found["builds"].append(build("ktest", chosen))
         rest = wanted | {"epitaph": [name for name in wanted["epitaph"] if name not in own]}
         if any(rest.values()):
             alone = one_cpu and [name for name in one_cpu if name not in own]
             others = [name for name in own if name.startswith("console::")]
             chosen, boots = part("boots", rest, alone, others)
-            found["build"] = " ".join(chosen)
+            found["builds"].append(build("", chosen))
             sizes[arch] = (chosen, boots, scale)
     limit = LIMITS[plan.level]
     counts = {arch: jobs_for(arch, boots, limit)[0] for arch, (_, boots, _) in sizes.items()}
@@ -605,6 +608,15 @@ def matrix(tree, plan, seconds):
             it["units"] = job == 1 and "nixos" in plan.boots[epitaph]
             archs[arch]["boots"].append(it)
     return {arch: found for arch, found in archs.items() if found["boots"] or found["ktest"]}
+
+
+def build(kernel, options):
+    """A job that compiles a kernel, and what else its options ask for."""
+    return {
+        "name": f"build ({kernel})" if kernel else "build",
+        "key": f"-{kernel}" if kernel else "",
+        "options": " ".join(options),
+    }
 
 
 def entry(arch, name, scale, key, options, boots, jobs):
@@ -670,8 +682,9 @@ def summary(plan, parts, boots):
         for it in found["ktest"]:
             lines.append(f"- {it['name']}, about {it['seconds']} s: `{it['options']}`")
         if found["boots"]:
-            jobs, seconds = len(found["boots"]), found["boots"][0]["seconds"]
-            lines.append(f"- {jobs} x {arch}, about {seconds} s: `{found['build']}`")
+            jobs, first = len(found["boots"]), found["boots"][0]
+            options = first["options"].partition(" --shard ")[0]
+            lines.append(f"- {jobs} x {arch}, about {first['seconds']} s: `{options}`")
     return "\n".join(lines) + "\n"
 
 

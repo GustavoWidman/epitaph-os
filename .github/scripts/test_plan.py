@@ -21,6 +21,12 @@ def boots(chosen):
     return plan.matrix(TREE, chosen, SECONDS)
 
 
+def options_of(arch):
+    """What all of the boots of an architecture have."""
+    options = {it["options"].partition(" --shard ")[0] for it in arch["boots"]}
+    return options.pop() if len(options) == 1 else options
+
+
 def names(chosen):
     return {it["part"]: it["names"].split() for it in plan.host(TREE, chosen)}
 
@@ -104,18 +110,26 @@ class Choice(unittest.TestCase):
     def test_the_kernel_boots_the_short_suites_and_a_little_emulated(self):
         found = boots(choose("crates/kernel/src/sched/mod.rs"))
         native, emulated = found["x86_64"], found["aarch64"]
-        self.assertIn(" user ", native["build"])
-        self.assertIn("--on-one-cpu user", native["build"])
-        self.assertNotIn(" user ", emulated["build"])
-        self.assertIn("--cpus 4", emulated["build"])
-        self.assertNotIn("--on-linux", native["build"])
+        self.assertIn(" user ", options_of(native))
+        self.assertIn("--on-one-cpu user", options_of(native))
+        self.assertNotIn(" user ", options_of(emulated))
+        self.assertIn("--cpus 4", options_of(emulated))
+        self.assertNotIn("--on-linux", options_of(native))
         for arch in found.values():
-            self.assertIn("--no-benches", arch["build"])
-            # The kernel with its own tests is built by the job that boots it.
+            self.assertIn("--no-benches", options_of(arch))
+            # The kernel with its own tests is another one.
             self.assertEqual(len(arch["ktest"]), 1)
             self.assertIn(" ktest ", arch["ktest"][0]["options"])
             self.assertLessEqual(arch["ktest"][0]["seconds"], 180)
-            self.assertNotIn(" ktest", arch["build"])
+            self.assertNotIn(" ktest", options_of(arch))
+
+    def test_the_kernel_with_its_own_tests_is_compiled_by_a_job_of_its_own(self):
+        found = boots(choose("crates/kernel/src/sched/mod.rs"))
+        for arch in found.values():
+            self.assertEqual([it["key"] for it in arch["builds"]], ["-ktest", ""])
+            ktest, others = (it["options"] for it in arch["builds"])
+            self.assertEqual(ktest, arch["ktest"][0]["options"])
+            self.assertEqual(others, options_of(arch))
 
     def test_a_changed_test_runs_wherever_it_can(self):
         found = boots(choose("userspace/tests/cases/src/bin/rseq.rs"))
@@ -123,7 +137,7 @@ class Choice(unittest.TestCase):
         self.assertEqual(len(native), 1)
         for option in ("--kernel both user::rseq", "--on-linux user::rseq", "--on-one-cpu user::rseq"):
             self.assertIn(option, native[0]["options"])
-        self.assertIn("--on-one-cpu user::rseq", found["aarch64"]["build"])
+        self.assertIn("--on-one-cpu user::rseq", options_of(found["aarch64"]))
         self.assertEqual(found["aarch64"]["ktest"], [])
 
     def test_the_files_of_every_suite_boot_something(self):
@@ -143,14 +157,15 @@ class Choice(unittest.TestCase):
                 self.assertEqual(list(boots(choose(path))), ["x86_64"])
 
     def test_a_bench_runs_if_it_changes(self):
-        options = boots(choose("userspace/tests/cases/src/bin/poll_bench.rs"))["x86_64"]["build"]
+        options = options_of(boots(choose("userspace/tests/cases/src/bin/poll_bench.rs"))["x86_64"])
         self.assertIn(" user::poll_bench ", options)
         self.assertIn("--no-benches", options)
 
     def test_a_console_script_for_the_kernel_with_tests_is_beside_it(self):
         found = boots(choose("tests/console/no_serial.expect"))
         self.assertEqual(list(found), ["aarch64"])
-        self.assertEqual((found["aarch64"]["build"], found["aarch64"]["boots"]), ("", []))
+        self.assertEqual(found["aarch64"]["boots"], [])
+        self.assertEqual([it["key"] for it in found["aarch64"]["builds"]], ["-ktest"])
         self.assertIn("console::no_serial", found["aarch64"]["ktest"][0]["options"])
 
     def test_what_the_login_machine_is_made_of_boots_it(self):
@@ -162,7 +177,7 @@ class Choice(unittest.TestCase):
             with self.subTest(path):
                 found = boots(choose(path))
                 self.assertEqual(list(found), ["x86_64"])
-                self.assertIn("--kernel epitaph nixos-login --cpus 4", found["x86_64"]["build"])
+                self.assertIn("--kernel epitaph nixos-login --cpus 4", options_of(found["x86_64"]))
 
     def test_a_pull_request_has_a_few_jobs_that_boot(self):
         every = [f"crates/{path.name}/src/lib.rs" for path in (TREE.root / "crates").iterdir()]
@@ -176,7 +191,7 @@ class Choice(unittest.TestCase):
         found = boots(chosen)
         self.assertEqual(set(found), {"x86_64", "aarch64"})
         self.assertEqual(chosen.jobs, {"lint", "rust", "translated-commands"})
-        native, emulated = (found[arch]["build"] for arch in ("x86_64", "aarch64"))
+        native, emulated = (options_of(found[arch]) for arch in ("x86_64", "aarch64"))
         self.assertNotIn("--no-benches", native)
         self.assertIn("--no-benches", emulated)
         for arch in found.values():
