@@ -19,7 +19,7 @@ use cases::locks::{
 };
 use cases::namespaces::{must, umount};
 use cases::nfs_beside::{error, serve, serves, try_mount, Beside, AT};
-use cases::nfs_use::Mapped;
+use cases::nfs_use::{look_at_survey, Mapped};
 use cases::raw::{call, Sys, EINTR};
 use cases::supervise::{alive, pause, until};
 use cases::sys;
@@ -28,6 +28,8 @@ use cases::turns::is_epitaph;
 const EIO: i32 = 5;
 const EAGAIN: i32 = 11;
 const PAGE: usize = 4096;
+/// Why the next kernel cannot go on with these programs.
+const LOST: &str = "the server of this NFS mount took a file or a lock away from a program";
 /// All of a file.
 const ALL: (i64, i64) = (0, 0);
 /// How long the client may take to go on with a server that is back.
@@ -152,6 +154,7 @@ fn lost(beside: &mut Beside) {
         assert_eq!(&bytes, b"them");
         is_logged(&mut log, must(ranges.metadata(), "fstat").ino());
     }
+    look_at_survey(|lines| assert!(lines.contains(LOST), "{lines}"));
 
     // It is over once all is let go, and a new lock is like any other.
     beside.order("let go");
@@ -163,6 +166,7 @@ fn lost(beside: &mut Beside) {
         assert_eq!(error(whole.sync_all()), EIO);
     }
     let _ = (ranges.sync_all(), whole.sync_all(), shared.sync_all());
+    look_at_survey(|lines| assert!(!lines.contains("NFS"), "{lines}"));
     assert_eq!(record(&ranges, F_SETLK, F_WRLCK, (0, 1)), 0);
     assert_eq!(flock(&whole, LOCK_EX | LOCK_NB), 0);
     let mut bytes = [0; 4];

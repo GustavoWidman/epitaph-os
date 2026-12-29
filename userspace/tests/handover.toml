@@ -8,7 +8,6 @@ refused = [
     "leads to a file, on a filesystem that the next kernel cannot make again",
     "leads to a file, on an overlay with a layer that the next kernel cannot have",
     "leads to a file, half read from another root",
-    "leads to a file, on an NFS mount, whose server knows this kernel by its session",
     "leads to a file, on a tree of mounts that is in no place",
     "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, on an autofs of another mount namespace",
@@ -55,13 +54,11 @@ refused = [
 
     # What the machine has.
     "files: there is a filesystem of FUSE",
-    "files: there is a filesystem of NFS",
     "a mount of type autofs, is an autofs of another mount namespace",
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
     "a mount of type devtmpfs, is a mount in the directory of a process",
     "a mount of type fuse, is a filesystem that the next kernel cannot make again",
     "a mount of type mqueue, is the message queues of an IPC namespace that nobody is in",
-    "a mount of type nfs4, is an NFS mount, whose server knows this kernel by its session",
     "a mount of type overlay, is an overlay that somebody within a Landlock domain mounted",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
     "a mount of type sysfs, is a sysfs of a network namespace that is gone",

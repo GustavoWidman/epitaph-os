@@ -39,7 +39,7 @@ use crate::{
         turns::{wait_killably, Turns},
         Served, WRITABLE,
     },
-    locks::first_held,
+    locks::{self, first_held},
     log,
     poll::Head,
     process::{
@@ -263,6 +263,57 @@ impl Held {
             "nfs: {server}: locks on the file with inode number {number} are lost, \
              as the server did not keep them{more}"
         );
+    }
+}
+
+impl Held {
+    /// What stands for the owner in [`crate::locks`], and whether it is about
+    /// locks of `flock`.
+    pub fn whose(&self) -> (usize, bool) {
+        (self.all.owner as usize, self.all.is_whole)
+    }
+
+    pub fn node(&self) -> &Arc<Node> {
+        &self.node
+    }
+
+    /// Calls `visit` with the [`View::losses_of_locks`] of each opening that a
+    /// lock was taken through.
+    pub fn each_through(&self, visit: impl FnMut(&Arc<AtomicUsize>)) {
+        self.losses.lock().iter().for_each(visit);
+    }
+
+    /// Has the server know the locks `id` of `node`, which it has for `open`,
+    /// as those of `owner` again. Those were taken `through` some openings.
+    pub fn go_on(
+        node: &Arc<Node>,
+        (id, name, open): (LockId, u64, OpenId),
+        owner: &locks::record::Known,
+        is_whole: bool,
+        through: Vec<Arc<AtomicUsize>>,
+    ) {
+        let held = Arc::new(Held {
+            id,
+            node: node.clone(),
+            open,
+            all: LockRequest {
+                owner: owner.address as u64,
+                kind: None,
+                span: Span::FILE,
+                is_whole,
+            },
+            file: owner.file as u64,
+            losses: SpinLock::new(through),
+            is_owing: AtomicBool::new(false),
+            is_lost: AtomicBool::new(false),
+            has_cut: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            called: WaitQueue::new(),
+        });
+        let mut owners = node.locks.owners.lock();
+        owners.insert(whose(&held.all), held.clone());
+        drop(owners);
+        node.export.server.has_locks(name, held);
     }
 }
 

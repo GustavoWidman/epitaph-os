@@ -1,6 +1,8 @@
 //! The files of a server that the kernel knows: what it knows of each, and for
 //! how long that is taken for right.
 
+mod record;
+
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -232,14 +234,28 @@ impl Node {
         if !attributes.has.has(Attribute::TYPE) {
             return Err(Errno::EIO);
         }
+        let dev = export.dev_of(attributes.fsid);
+        let node = Node::with(export, number, handle, attributes, dev);
+        node.take(attributes, asked);
+        Ok(node)
+    }
+
+    /// One of which nobody has asked anything yet.
+    fn with(
+        export: &Arc<Export>,
+        number: u64,
+        handle: &Handle,
+        attributes: &Attributes,
+        dev: Dev,
+    ) -> Arc<Node> {
         let file_type = file_type(attributes.kind);
-        let node = Arc::new_cyclic(|this| Node {
+        Arc::new_cyclic(|this| Node {
             this: this.clone(),
             number,
             export: export.clone(),
             handle: *handle,
             file_type,
-            dev: export.dev_of(attributes.fsid),
+            dev,
             state: SpinLock::new(State {
                 attributes: *attributes,
                 grown: None,
@@ -265,9 +281,7 @@ impl Node {
             tag: Tag::default(),
             is_gone: AtomicBool::new(false),
             next_gone: SpinLock::new(None),
-        });
-        node.take(attributes, asked);
-        Ok(node)
+        })
     }
 
     /// The number of the file at the server.
@@ -292,7 +306,7 @@ impl Node {
 
     /// Notes in the kernel's log if changes were lost and nobody who had the
     /// file open was told.
-    fn log_loss(&self) {
+    pub fn log_loss(&self) {
         let Some(data) = &self.data else { return };
         let losses = data.losses();
         let Some(error) = data.lost.unheard(&Told::default()) else {
@@ -874,6 +888,12 @@ impl Inode for Node {
             stat.stx_btime.tv_sec = attributes.created.seconds;
             stat.stx_btime.tv_nsec = attributes.created.nanoseconds;
         }
+    }
+
+    /// The number at the server is only the file's in its own filesystem there,
+    /// of which a mount may show several.
+    fn kept_number(&self) -> u64 {
+        self.number
     }
 
     fn dev(&self) -> Option<Dev> {

@@ -279,6 +279,12 @@ impl Data {
         self.losses.load(Ordering::Acquire)
     }
 
+    /// Writes may have failed under the last kernel, of which not everybody has
+    /// heard who has the file open. It counts as one that did.
+    pub fn may_have_losses(&self) {
+        self.losses.store(1, Ordering::Release);
+    }
+
     pub fn cached(&self, range: Range<u64>) -> Cached {
         let count = |pages: &PageSet| {
             let runs = pages.runs(range.clone());

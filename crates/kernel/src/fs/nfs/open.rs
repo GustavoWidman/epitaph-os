@@ -297,6 +297,33 @@ impl View {
         })
     }
 
+    /// An opening that the last kernel had, of `open` for `access`. If it
+    /// `is_unheard` that changes were lost, the next write tells of it.
+    pub fn arrived(
+        node: Arc<Node>,
+        cred: Arc<Cred>,
+        open: OpenId,
+        access: u32,
+        is_unheard: bool,
+    ) -> Arc<View> {
+        node.export.server.join(open, access);
+        let view = View::new(node, cred, open, access, false);
+        if is_unheard {
+            view.heard.store(0, Ordering::Release);
+        }
+        view
+    }
+
+    /// What the server has it open for, of [`share`].
+    pub fn access(&self) -> u32 {
+        self.access
+    }
+
+    /// Whether the next write fails, as changes were lost.
+    pub fn is_unheard(&self) -> bool {
+        self.loss().is_some()
+    }
+
     fn arc(&self) -> Result<Arc<View>> {
         self.this.upgrade().ok_or(Errno::EIO)
     }
@@ -528,6 +555,14 @@ impl Inode for View {
         self.node.statx_fields(mask, stat);
     }
 
+    fn kept_number(&self) -> u64 {
+        self.node.kept_number()
+    }
+
+    fn goes_on(&self) -> bool {
+        true
+    }
+
     fn dev(&self) -> Option<Dev> {
         self.node.dev()
     }
@@ -718,6 +753,10 @@ impl Inode for View {
 
     fn will_map(&self, shared: bool) -> Result<()> {
         self.node.freshen()?;
+        self.node.will_map(shared)
+    }
+
+    fn will_map_again(&self, shared: bool) -> Result<()> {
         self.node.will_map(shared)
     }
 

@@ -24,7 +24,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        autofs,
+        autofs, nfs,
         nsfs::{self, NsFile},
         places::Places,
         written::{self, OfGroup, Written},
@@ -109,12 +109,14 @@ pub fn of(
 }
 
 /// Those of `file` that the record has: of who opened it, of who opened the
-/// socket of netlink that it is, and of who chose whom it signals.
+/// socket of netlink that it is, in whose name a server is asked for it, and of
+/// who chose whom it signals.
 pub fn credentials(file: &OpenFile) -> impl Iterator<Item = Arc<Cred>> {
     let opener = file.opener().cloned();
     let socket = file.ops_as::<NetlinkSocket>();
     let of_socket = socket.map(|socket| socket.opener().clone());
-    let openers = opener.into_iter().chain(of_socket);
+    let of_view = nfs::record::user(file);
+    let openers = opener.into_iter().chain(of_socket).chain(of_view);
     openers.chain(sigio::record::chooser(file))
 }
 
@@ -398,6 +400,7 @@ impl Numbers<'_> {
             };
             push(&mut record.descriptors, table)?;
         }
+        nfs::record::leave_open(self.files, self.tables, self.credentials, places, record)?;
         locks::record::leave(self.files, self.tables, record)
     }
 
