@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# The packages of the flake that go into the machines of this runner's
+# architecture: the NixOS systems, and tests that a C compiler builds. Nix takes
+# two minutes to evaluate one of the systems, and few changes make it another.
+#
+#   packages digest
+#     Prints a digest of all that they are made from.
+#   packages keep <directory>
+#     Builds them. Writes as a binary cache what cache.nixos.org has not of them
+#     and of the flake's inputs, and to `paths` the name and store path of each.
+#   packages path <name>
+#     Prints the store path of one, which `cargo xtask` also takes from the file
+#     that $EPITAPH_FLAKE_PACKAGES names. Builds it if it is not there.
+#   packages check
+#     Fails if the flake has another store path than that file for one of them.
+set -euo pipefail
+
+# All that Nix reads for them. `keep` evaluates a copy that has nothing else, so
+# it fails if something is missing here.
+sources=(
+  flake.nix flake.lock nixos tests/nixos
+  userspace/init/pam.c userspace/init/units
+  userspace/tests/linux-cc.nix userspace/tests/xfstests/uring.nix
+  userspace/tests/{liburing,libfuse,ltp,mail}
+)
+actions=.github/actions
+arch=$(uname -m)
+
+case "${1:-}" in
+  digest)
+    git ls-files --stage -- "${sources[@]}" "$actions/setup/packages" "$actions/save/unpublished" |
+      sha256sum | cut -d ' ' -f 1
+    ;;
+  keep)
+    kept=$2
+    flake=$(mktemp -d)
+    git ls-files -z -- "${sources[@]}" | xargs -0 cp --parents --target-directory "$flake"
+    mapfile -t inputs < <(nix flake archive --json "path:$flake" | jq --raw-output '.. | .path? // empty')
+    # Nix evaluates on one thread, so two are built at once, each by a process of
+    # its own. They would wait for each other to write what they evaluated to a
+    # cache, which nothing reads.
+    # shellcheck disable=SC2016 # The inner shell expands these.
+    nix eval --json "path:$flake#packages.$arch-linux" --apply builtins.attrNames |
+      jq --raw-output '.[]' | grep --extended-regexp -- "-$arch(-|$)|^ipset-tests$" |
+      xargs --max-args=1 --max-procs=2 bash -euo pipefail -c '
+        path=$(nix build --no-eval-cache --no-link --print-out-paths "path:$0#$1")
+        echo "$1 $path"' "$flake" > "$flake/paths"
+    mapfile -t built < <(cut -d ' ' -f 2 "$flake/paths")
+    "$actions/save/unpublished" "$kept" "${inputs[@]}" "${built[@]}"
+    cp "$flake/paths" "$kept/paths"
+    ;;
+  path)
+    path=$(sed -n "s/^$2 //p" "${EPITAPH_FLAKE_PACKAGES:-/dev/null}")
+    if [[ -z $path ]] || ! nix build --no-link --max-jobs 0 "$path"; then
+      path=$(nix build --no-link --print-out-paths ".#$2")
+    fi
+    echo "$path"
+    ;;
+  check)
+    if [[ -z ${EPITAPH_FLAKE_PACKAGES:-} ]]; then
+      echo "Nothing is kept for these files"
+      exit 0
+    fi
+    names=$(cut -d ' ' -f 1 "$EPITAPH_FLAKE_PACKAGES" | jq --raw-input '{ (.): null }' | jq --slurp add)
+    # In one process, which reads nixpkgs once for all.
+    nix eval --json ".#packages.$arch-linux" --apply "
+      all: builtins.mapAttrs (name: package: package.outPath)
+        (builtins.intersectAttrs (builtins.fromJSON ''$names'') all)" |
+      jq --raw-output 'to_entries[] | "\(.key) \(.value)"' | sort |
+      diff <(sort "$EPITAPH_FLAKE_PACKAGES") - || {
+      echo "The sources in $0 lack a file that these are made from" >&2
+      exit 1
+    }
+    ;;
+  *)
+    sed -n '6,16s/^# \{0,1\}//p' "$0" >&2
+    exit 64
+    ;;
+esac

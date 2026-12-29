@@ -1681,7 +1681,7 @@ A pull request also has to raise the workspace version in `Cargo.toml` and `Carg
 
 No job may take more than 25 minutes, which its `timeout-minutes` enforces, and the whole should take about five.
 
-Nothing runs on `main` after a merge but a release. `.github/workflows/nightly.yml` runs at 03:00 in Brasília, in one run whose failure GitHub mails:
+Nothing runs on `main` after a merge but [the caches](#what-the-jobs-compile) and a release. `.github/workflows/nightly.yml` runs at 03:00 in Brasília, in one run whose failure GitHub mails:
 
 | Part | When it is due |
 | --- | --- |
@@ -1715,6 +1715,16 @@ After a failure, run the failed jobs again, or merge a repair: the version has n
 
 In a pull request everything is [a quick build](#quick-builds), and a whole run compiles without `--quick`. So a fault of such a build alone, or one that it hides, shows in the night or before a release.
 
-`.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, which is the nightly one and builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. Only `main` keeps builds of crates, and a branch keeps a binary cache only if it changes more of it than the files under `nixos/`, which take seconds to build: GitHub holds 10 GB for a repository, and those of a branch would push out those of `main`.
+`.github/actions/setup` installs Nix and a dev shell of the flake: `ci`, or one of two that hold less, `ci-unit` for the unit tests and `ci-boot` for the jobs that boot products. A step runs in it with `shell: /tmp/enter {0}`. The action brings back three kinds of entries from GitHub's cache, each for the runner's own architecture:
+
+| Entry | What it holds |
+| --- | --- |
+| `shell-*` | The environment of a dev shell, and as a binary cache what cache.nixos.org has not of it. With it Nix evaluates nothing. It is keyed by the flake, its lockfile and the script. If there is none, or something of it cannot be fetched, Nix evaluates the flake |
+| `packages-*` | The NixOS systems, the tests in C and the flake's inputs: as a binary cache what cache.nixos.org has not of them, and the store path of each system and test. `EPITAPH_FLAKE_PACKAGES` names the file with the paths, from which `cargo xtask` takes them. Nix evaluates one of the systems for two minutes and fetches it in three seconds. The entry is keyed by all files that they are made from, which `.github/actions/setup/packages` lists |
+| `cargo-*` | The crates that a job builds. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it |
+
+The packages are evaluated from a copy of the files in their key alone, so a file that is missing there fails that job. A whole run evaluates those for x86_64 from the repository as well, and fails if it finds another path. Those for aarch64 are made from the same files.
+
+`.github/workflows/caches.yml` makes the entries, after each merge that changes something that is built. It boots nothing and runs no test. It builds the crates from nothing, so that an entry holds nothing that is not in use and no mistake of an earlier build, and `.github/actions/save` deletes the entry that a new one replaces. No other run keeps anything: GitHub holds 10 GB for a repository, and the entries of a branch would push out those of `main`.
 
 `.github/actions/setup` also turns `io_uring` off on the runner. QEMU 11.1.2 waits for its descriptors through `io_uring` if the host lets it, and then its main loop can miss the first request to a disk that a kernel has just set up, until something else wakes it a second later. On GitHub's runners that made 53 of 345 starts of one kernel by another a second slower, and none of 404 without `io_uring`. On another Linux host, `sysctl kernel.io_uring_disabled=2` does the same.

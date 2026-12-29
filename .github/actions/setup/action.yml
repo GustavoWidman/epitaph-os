@@ -1,32 +1,25 @@
 name: Setup
 description: >-
-  Installs Nix and the CI dev shell, which `nix develop /tmp/shell` enters, and
-  brings back what the same job built on `main`. .github/actions/save keeps
-  what it builds.
+  Installs Nix and a dev shell of the flake, which a step runs in with
+  `shell: /tmp/enter {0}`, and brings back what `main` built of crates.
+  .github/actions/save keeps both.
 inputs:
   cache:
-    description: The name of the job's builds, if it builds anything
+    description: The name of the builds of crates to bring back, if any
     default: ""
   shell:
     description: The dev shell of the flake that the job works in
     default: ci
+  packages:
+    description: >-
+      Whether the job builds packages of the flake, such as NixOS systems, and
+      so what .github/actions/save keeps of them
+    default: "false"
 runs:
   using: composite
   steps:
-    # The dev shell and the builds are gigabytes, and the machine is gone after
-    # the job. Linux keeps them in memory for as long as nothing else needs it,
-    # instead of making the job wait for the disk.
-    - name: Let writes wait
-      shell: bash
-      run: >-
-        sudo sysctl vm.dirty_ratio=80 vm.dirty_background_ratio=60
-        vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000
-    # QEMU 11.1 waits for its descriptors through io_uring where it can, and
-    # then sees the first request to a disk that a kernel has set up only after
-    # a second, now and then. Without io_uring it polls them.
-    - name: Have QEMU notice new disks at once
-      shell: bash
-      run: sudo sysctl kernel.io_uring_disabled=2
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/host"'
     # nixpkgs marks the small files it generates as not worth a download. Those
     # for aarch64 are nothing else here, where nothing builds for it.
     - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
@@ -39,15 +32,39 @@ runs:
           max-substitution-jobs = 64
           max-jobs = auto
           always-allow-substitutes = true
+    - id: shell
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/shell
+        # The CI shells take nothing else of the repository.
+        key: shell-${{ inputs.shell }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup/shell') }}
+        restore-keys: shell-${{ inputs.shell }}-${{ runner.arch }}.
+    - id: digest
+      if: inputs.packages == 'true'
+      shell: bash
+      run: echo "packages=$("$GITHUB_ACTION_PATH/packages" digest)" >> "$GITHUB_OUTPUT"
     # A key that changed still restores the newest entry under its prefix: most
     # of what it holds is still in use.
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - id: packages
+      if: inputs.packages == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/store
-        key: store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
-        restore-keys: |
-          store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-
-          store-${{ runner.arch }}-
+        path: ${{ runner.temp }}/packages
+        key: packages-${{ runner.arch }}.${{ steps.digest.outputs.packages }}
+        restore-keys: packages-${{ runner.arch }}.
+    # The paths carry no signature, and need none: `main` wrote them.
+    - if: inputs.packages == 'true'
+      shell: bash
+      env:
+        EXACT: ${{ steps.packages.outputs.cache-hit }}
+      run: |
+        kept=$RUNNER_TEMP/packages
+        if [[ -f $kept/nix-cache-info ]]; then
+          echo "extra-substituters = file://$kept?trusted=1&priority=10" >> ~/.config/nix/nix.conf
+        fi
+        if [[ $EXACT == true ]]; then
+          echo "EPITAPH_FLAKE_PACKAGES=$kept/paths" >> "$GITHUB_ENV"
+        fi
     # `main` builds from nothing, so that what it keeps holds nothing that is
     # not in use and no mistake of an earlier build.
     - if: inputs.cache != '' && github.ref != 'refs/heads/main'
@@ -59,26 +76,20 @@ runs:
           target
           userspace/init/target
           userspace/tests/target
-        key: cargo-${{ inputs.cache }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+          userspace/translator/target
+        key: cargo-${{ inputs.cache }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
         # A change to the images need not change the compiler. Cargo checks the
         # Rust compiler and the inputs of each crate when it sees the build, and
         # `sources age` the C compiler.
         restore-keys: |
-          cargo-${{ inputs.cache }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
-          cargo-${{ inputs.cache }}-${{ runner.arch }}-
+          cargo-${{ inputs.cache }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-
+          cargo-${{ inputs.cache }}-${{ runner.arch }}.
     - name: Enter the dev shell
       shell: bash
-      run: |
-        # The paths carry no signature, and need none: a cache this run can
-        # read was written by a run on `main` or on its own branch.
-        if [[ -f $RUNNER_TEMP/store/nix-cache-info ]]; then
-          echo "extra-substituters = file://$RUNNER_TEMP/store?trusted=1&priority=10" >> ~/.config/nix/nix.conf
-        fi
-        nix develop --profile /tmp/shell .#${{ inputs.shell }} --command true
+      run: >-
+        "$GITHUB_ACTION_PATH/shell" enter "${{ inputs.shell }}" "$RUNNER_TEMP/shell"
+        "${{ steps.shell.outputs.cache-hit }}"
     - if: inputs.cache != ''
       name: Keep the builds of unchanged files
-      shell: bash
+      shell: /tmp/enter {0}
       run: '"$GITHUB_ACTION_PATH/sources" age'
-    - name: Let the tests use the host's CPUs
-      shell: bash
-      run: if [[ -e /dev/kvm ]]; then sudo chmod 666 /dev/kvm; fi

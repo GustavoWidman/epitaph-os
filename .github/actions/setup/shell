@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Makes `/tmp/enter`, which runs a script in a dev shell of the flake as a step
+# with `shell: /tmp/enter {0}`.
+#
+#   shell enter <name> <directory> <exact>
+#     Takes the shell from what `keep` wrote to the directory, for which Nix
+#     evaluates nothing. `exact` is `true` if that is of this flake. From
+#     another one Nix only takes the store paths that the shell still has. It
+#     evaluates the flake then, and where the directory is missing or lacks
+#     something.
+#   shell keep <name> <directory>
+#     Writes the environment of the shell, the store paths that it names, and as
+#     a binary cache those of them that cache.nixos.org has not.
+set -euo pipefail
+
+actions=$(realpath "$(dirname "$0")/..")
+profile=/tmp/shell/profile
+
+evaluate() {
+  mkdir -p /tmp/shell
+  nix develop --profile "$profile" ".#$1" --command true
+  nix print-dev-env "$profile"
+}
+
+case "${1:-}" in
+  enter)
+    name=$2 kept=$3 exact=$4
+    if [[ -f $kept/cache/nix-cache-info ]]; then
+      # The paths carry no signature, and need none: only `main` writes the
+      # entry, and a branch reads that or its own.
+      echo "extra-substituters = file://$kept/cache?trusted=1&priority=10" >> ~/.config/nix/nix.conf
+    fi
+    if [[ $exact == true ]] && xargs nix build --no-link --max-jobs 0 < "$kept/paths"; then
+      cp "$kept/environment" /tmp/environment
+    else
+      evaluate "$name" > /tmp/environment
+    fi
+    cat > /tmp/enter <<'ENTER'
+#!/usr/bin/env bash
+set +u
+# shellcheck source=/dev/null
+source /tmp/environment
+exec bash -euo pipefail "$1"
+ENTER
+    chmod +x /tmp/enter
+    ;;
+  keep)
+    name=$2 kept=$3
+    rm -rf "$kept"
+    mkdir -p "$kept"
+    evaluate "$name" > "$kept/environment"
+    # Neither the environment itself, which no other machine has and the file
+    # stands for, nor the derivations that it was made by.
+    nix-store --query --references "$profile" |
+      { grep --invert-match --extended-regexp '(\.drv|-shell-env)$' || true; } > "$kept/paths"
+    mapfile -t paths < "$kept/paths"
+    "$actions/save/unpublished" "$kept/cache" "${paths[@]}"
+    ;;
+  *)
+    sed -n '5,14s/^# \{0,1\}//p' "$0" >&2
+    exit 64
+    ;;
+esac

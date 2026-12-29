@@ -156,14 +156,13 @@ jobs:
           - crash::epitaph-epitaph::journal-1
     defaults:
       run:
-        # The profile alone sends Nix to the registry for another copy of
-        # nixpkgs just to find bash.
-        shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+        # A dev shell of the flake, from .github/actions/setup.
+        shell: /tmp/enter {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: release
+          packages: "true"
       - name: Fetch the package that the module gives a machine, and build nothing
         env:
           SYSTEM: ${{ matrix.arch }}-linux
@@ -221,14 +220,14 @@ jobs:
         arch: [x86_64, aarch64]
     defaults:
       run:
-        shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+        shell: /tmp/enter {0}
     env:
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: release
+          packages: "true"
       - name: Fetch the archive of the package
         shell: bash
         env:

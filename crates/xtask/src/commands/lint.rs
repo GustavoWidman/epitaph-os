@@ -23,8 +23,12 @@ const KERNELS: [&str; 7] = [
 
 /// Shell programs of the repository itself. Those of the images run in a
 /// busybox shell.
-const SCRIPTS: [&str; 6] = [
-    ".github/actions/save/store",
+const SCRIPTS: [&str; 10] = [
+    ".github/actions/save/prune",
+    ".github/actions/save/unpublished",
+    ".github/actions/setup/host",
+    ".github/actions/setup/packages",
+    ".github/actions/setup/shell",
     ".github/actions/setup/sources",
     ".github/scripts/cache.sh",
     ".github/scripts/version-check.sh",

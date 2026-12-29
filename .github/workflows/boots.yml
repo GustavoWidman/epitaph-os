@@ -31,9 +31,8 @@ env:
 
 defaults:
   run:
-    # The profile alone sends Nix to the registry for another copy of
-    # nixpkgs just to find bash.
-    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+    # A dev shell of the flake, from .github/actions/setup.
+    shell: /tmp/enter {0}
 
 jobs:
   # An ARM runner has four cores, and one for x86_64 has two with two threads
@@ -49,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: ${{ inputs.arch }}${{ matrix.key }}
+          cache: ${{ inputs.arch }}
       - name: Compile what the machines need
         env:
           # The names of files that a pull request adds are in here.
@@ -60,9 +59,6 @@ jobs:
       - uses: ./.github/actions/products
         with:
           name: ${{ inputs.arch }}${{ matrix.key }}
-      - uses: ./.github/actions/save
-        with:
-          cache: ${{ inputs.arch }}${{ matrix.key }}
 
   boot:
     name: ${{ matrix.name }}
@@ -89,6 +85,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           shell: ci-boot
+          packages: "true"
       # Less than the job may take, so that the logs of a boot that hangs are
       # kept.
       - name: Boot the machines
@@ -106,7 +103,7 @@ jobs:
       - name: Read every unit file of the NixOS machine
         if: matrix.units
         run: |
-          system=$(nix build --no-link --print-out-paths ".#nixos-$ARCH")
+          system=$(.github/actions/setup/packages path "nixos-$ARCH")
           NIXOS_UNITS=$system/etc/systemd/system "build/products/$ARCH/unit-files/nixos"
       - name: Keep the boot logs
         if: always()

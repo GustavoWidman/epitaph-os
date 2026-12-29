@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Deletes what an entry of the cache replaces: the others of its branch whose
+# keys are the same up to the first dot.
+#
+#   prune <key>
+set -euo pipefail
+
+key=$1
+entries=$(gh api --paginate --jq '.actions_caches[] | "\(.id) \(.key)"' \
+  "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100&ref=$GITHUB_REF&key=${key%%.*}.")
+if ! grep --quiet --line-regexp --extended-regexp "[0-9]+ ${key//./\\.}" <<< "$entries"; then
+  echo "$key is not there, so the others stay"
+  exit
+fi
+while read -r id old; do
+  if [[ $old != "$key" ]]; then
+    echo "delete $old"
+    gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+  fi
+done <<< "$entries"
