@@ -105,7 +105,7 @@ The manager makes the units of `/etc/fstab` and of the consoles itself, and runs
 
 A boot waits for them before it loads any unit. A reload does not hold up the manager: it goes on with the units it has, so calls made in between act on the old definitions, where systemd would hold them. `daemon-reload` returns once the new units are in place. One asked for while generators run is answered by another run after that one.
 
-A link to `/dev/null` or an empty file in `/run/systemd/system-generators` or `/etc/systemd/system-generators` masks the generator of that name, the built-in `systemd-fstab-generator`, `systemd-getty-generator`, `systemd-debug-generator` and `systemd-run-generator` included. On the kernel's command line `systemd.mask=`, `systemd.wants=`, `systemd.debug_shell`, `systemd.run=` and the runlevel words such as `rescue` or `emergency` do what they do with systemd. `systemd.break=` and units from credentials are not read.
+A link to `/dev/null` or an empty file in `/run/systemd/system-generators` or `/etc/systemd/system-generators` masks the generator of that name, the built-in `systemd-fstab-generator`, `systemd-getty-generator`, `systemd-debug-generator` and `systemd-run-generator` included. On the kernel's command line `systemd.mask=`, `systemd.wants=`, `systemd.debug_shell`, `systemd.run=`, `fstab=`, `systemd.swap=` and the runlevel words such as `rescue` or `emergency` do what they do with systemd. `systemd.break=`, `systemd.mount-extra=`, `systemd.swap-extra=` and units from credentials are not read.
 
 ### Swap
 

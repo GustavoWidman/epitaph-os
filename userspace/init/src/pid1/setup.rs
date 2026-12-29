@@ -477,6 +477,8 @@ pub fn generate(writer: bool, environment: &Environment, directories: &Directori
         true => fs::read_to_string("/etc/fstab").unwrap_or_default(),
         false => String::new(),
     };
+    let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let (fstab, switches) = command_line::fstab(&command_line, &fstab);
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     // The programs that check filesystems are in the manager's own path.
     let unit_paths = unit_paths(environment);
@@ -502,6 +504,7 @@ pub fn generate(writer: bool, environment: &Environment, directories: &Directori
         .into_iter()
         .chain(absent)
         .map(|problem| format!("/etc/fstab: {problem}"))
+        .chain(switches)
         .collect();
     let getty = built_in(generate::GETTY_GENERATOR);
     if getty {
@@ -529,7 +532,6 @@ pub fn generate(writer: bool, environment: &Environment, directories: &Directori
             .and_then(|path| path.canonicalize().ok());
         units.extend(generate::local_getty(logind.as_deref(), template));
     }
-    let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let mut early = Vec::new();
     if built_in(generate::DEBUG_GENERATOR) {
         let asked = command_line::debug(&command_line);

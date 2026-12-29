@@ -109,6 +109,31 @@ fn wants(target: &str, name: &str) -> Generated {
     }
 }
 
+/// What `fstab=` and `systemd.swap=` leave of an fstab, and what is wrong with
+/// them.
+pub fn fstab(line: &str, text: &str) -> (String, Vec<String>) {
+    let (mut mounts, mut swap) = (true, true);
+    let mut problems = Vec::new();
+    for word in words(line) {
+        let (key, value) = word.split_once('=').unwrap_or((&word, "yes"));
+        let switch = match key {
+            "fstab" => &mut mounts,
+            "systemd.swap" => &mut swap,
+            _ => continue,
+        };
+        match crate::value::boolean(value) {
+            Some(on) => *switch = on,
+            None => problems.push(format!("{word}: not a boolean")),
+        }
+    }
+    let is_left = |entry: &&str| {
+        let is_swap = entry.split_whitespace().nth(2) == Some("swap");
+        mounts && (swap || !is_swap)
+    };
+    let left: Vec<&str> = text.lines().filter(is_left).collect();
+    (left.join("\n"), problems)
+}
+
 /// `systemd.mask=`, `systemd.wants=` and `systemd.debug_shell`.
 pub fn debug(line: &str) -> Written {
     let mut written = Written::default();
