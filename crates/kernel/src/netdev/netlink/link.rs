@@ -228,6 +228,10 @@ fn describe(
         out.u32(ifla::TSO_MAX_SEGS, MOST_SEGMENTS);
         out.u32(ifla::NUM_RX_QUEUES, interface.tx_queues() as u32);
         out.u8(ifla::CARRIER, interface.carrier().into());
+        let (up, down) = interface.carrier_changes();
+        out.u32(ifla::CARRIER_CHANGES, up.wrapping_add(down));
+        out.u32(ifla::CARRIER_UP_COUNT, up);
+        out.u32(ifla::CARRIER_DOWN_COUNT, down);
         out.string(ifla::QDISC, interface.qdisc_name(link.is_up()).as_bytes());
         if link.master != 0 {
             out.u32(ifla::MASTER, link.master);

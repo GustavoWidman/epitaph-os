@@ -118,7 +118,10 @@ pub mod ifla {
     pub const NUM_TX_QUEUES: u16 = 31;
     pub const NUM_RX_QUEUES: u16 = 32;
     pub const CARRIER: u16 = 33;
+    pub const CARRIER_CHANGES: u16 = 35;
     pub const LINK_NETNSID: u16 = 37;
+    pub const CARRIER_UP_COUNT: u16 = 47;
+    pub const CARRIER_DOWN_COUNT: u16 = 48;
     pub const MIN_MTU: u16 = 50;
     pub const MAX_MTU: u16 = 51;
     pub const ALT_IFNAME: u16 = 53;

@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::namespaces::with_sys;
+use cases::net::if_index;
+use cases::netlink::{
+    self, link_of, IFLA_CARRIER_CHANGES, IFLA_CARRIER_DOWN_COUNT, IFLA_CARRIER_UP_COUNT,
+};
 use cases::raw::{at, call, text, Sys, CWD, EACCES, EINVAL, EPERM};
 
 fn path(path: impl AsRef<Path>) -> PathBuf {
@@ -302,11 +306,25 @@ fn queues() {
             must(read(&file).trim().parse::<u32>(), name)
         })
     };
+    let told = || {
+        let link = link_of(&netlink::open(0), if_index("queues0"), 1);
+        let kinds = [
+            IFLA_CARRIER_CHANGES,
+            IFLA_CARRIER_UP_COUNT,
+            IFLA_CARRIER_DOWN_COUNT,
+        ];
+        kinds.map(|kind| {
+            let count = link.attr(16, kind).and_then(|count| count.try_into().ok());
+            u32::from_ne_bytes(count.unwrap_or_else(|| fail(format!("no attribute {kind}"))))
+        })
+    };
     let [total, up, down] = changes();
+    expect(told(), [total, up, down], "carrier changes by netlink");
     for value in [0, 0, 1] {
         must(first.set(cases::tunnel::TUNSETCARRIER, value), "carrier");
     }
     expect(changes(), [total + 2, up + 1, down + 1], "carrier changes");
+    expect(told(), changes(), "carrier changes by netlink");
     let second = open();
     check(two);
     must(second.queue(IFF_DETACH_QUEUE), "detach");
