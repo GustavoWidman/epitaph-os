@@ -13,8 +13,13 @@ pub struct Survey {
     processes: BTreeMap<u32, Vec<String>>,
     /// Those about connections that all programs closed.
     passing: Vec<String>,
-    /// Those about swap areas, in the order of `/proc/swaps`.
+    /// Those about swap areas that a kernel has for each that is on, in the
+    /// order of `/proc/swaps`.
     swaps: Vec<String>,
+    /// Those about single swap areas, with the path of each as the line has it.
+    areas: Vec<(String, String)>,
+    /// Those about disks that are made of others, with the name of each.
+    made: Vec<(String, String)>,
     /// Those about the machine, its filesystems and its disks.
     others: Vec<String>,
 }
@@ -36,8 +41,14 @@ const MANAGER: u32 = 1;
 /// In the lines of descriptors that lead to a network namespace, or to a socket
 /// in one. Only a kernel under which those cannot go on has such lines.
 const TO_NETWORK: [&str; 2] = [" leads to net:[", " of another network namespace"];
-/// At the end of the line of a swap area on a disk, and of one in a file.
+/// At the end of the line of a swap area on a disk, and of one in a file, under
+/// a kernel that hands over none.
 const SWAP: [&str; 2] = [" has a swap area that is on", " has a swap file that is on"];
+/// Before the path or the name in the lines about disks, and after it: in that
+/// of a swap area that does not go on, and in that of a disk like `dm-0`.
+const DISK: &str = "disks: ";
+const AREA: &str = " is a swap area that ";
+const MADE: &str = " is made of ";
 /// In the line of a connection that all programs closed, and in the one for so
 /// many that come and go that the kernel cannot count them.
 const PASSING: [&str; 2] = [
@@ -53,6 +64,16 @@ impl Survey {
             let number = line
                 .split_once(' ')
                 .and_then(|(first, _)| first.parse().ok());
+            let about = |what| line.strip_prefix(DISK)?.split_once(what);
+            let is_of = |(name, _): (&str, _)| (name.to_owned(), line.to_owned());
+            if let Some(area) = about(AREA).map(is_of) {
+                survey.areas.push(area);
+                continue;
+            }
+            if let Some(disk) = about(MADE).map(is_of) {
+                survey.made.push(disk);
+                continue;
+            }
             let lines = match number {
                 // The kernel has the first process stand for these.
                 _ if PASSING.iter().any(|it| line.contains(it)) => &mut survey.passing,
@@ -66,12 +87,12 @@ impl Survey {
     }
 
     /// Who of `units` has to stop, where `group` is the text of a process's
-    /// `/proc/<pid>/cgroup`, and `swaps` has the [unit](Units::of_swaps) of each
-    /// swap area. A process that is gone stands in nobody's way.
+    /// `/proc/<pid>/cgroup`, and `swaps` has all [swap areas](Units::swaps). A
+    /// process that is gone stands in nobody's way.
     pub fn blocked(
         mut self,
         units: &Units,
-        swaps: &[Option<String>],
+        swaps: &[Swap],
         group: impl Fn(u32) -> Option<String>,
     ) -> Blocked {
         let mut blocked = Blocked {
@@ -95,18 +116,81 @@ impl Survey {
         // While one is switched on or off, nobody knows which line is whose.
         let is_known = self.swaps.len() == swaps.len();
         for (at, line) in self.swaps.into_iter().enumerate() {
-            let unit = swaps.get(at).filter(|_| is_known).cloned().flatten();
-            let lines_of = match unit {
-                Some(unit) => blocked.units.entry(unit).or_default(),
-                None => &mut blocked.for_good,
-            };
-            lines_of.push(line);
+            let swap = swaps.get(at).filter(|_| is_known);
+            blocked.add(swap.and_then(|swap| swap.unit.as_ref()), line);
+        }
+        for (path, line) in self.areas {
+            let swap = swaps.iter().find(|swap| swap.is_called(&path));
+            blocked.add(swap.and_then(|swap| swap.unit.as_ref()), line);
+        }
+        // One that is there for swap goes with the unit that made it.
+        for (name, line) in self.made {
+            let swap = swaps.iter().find(|swap| swap.disk.as_ref() == Some(&name));
+            let unit = swap.and_then(|swap| swap.unit.as_ref());
+            let makers = unit.map_or(Vec::new(), |unit| units.makers(unit));
+            if makers.is_empty() {
+                blocked.add(None, line.clone());
+            }
+            for maker in &makers {
+                blocked.add(Some(maker), line.clone());
+            }
         }
         blocked
     }
 }
 
+/// A swap area that is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Swap {
+    path: String,
+    /// The name of its disk, such as `dm-0`, unless it is a file.
+    disk: Option<String>,
+    /// What is in it, in KiB, and what has room there still.
+    used: u64,
+    free: u64,
+    /// The one that switches it on again after a stop.
+    unit: Option<String>,
+}
+
+impl Swap {
+    /// Whether the kernel calls it `name` in a line of the survey.
+    fn is_called(&self, name: &str) -> bool {
+        self.path.escape_debug().to_string() == name
+    }
+}
+
+/// Why the areas of `swaps` whose units are in `stop` cannot go off, if that is
+/// known before one tries. `meminfo` is `/proc/meminfo`.
+pub fn has_no_room(swaps: &[Swap], stop: &[String], meminfo: &str) -> Option<String> {
+    let available = meminfo.lines().find_map(|line| {
+        let value = line.strip_prefix("MemAvailable:")?;
+        value.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+    })?;
+    let goes = |swap: &&Swap| swap.unit.as_ref().is_some_and(|unit| stop.contains(unit));
+    let (gone, stay): (Vec<_>, Vec<_>) = swaps.iter().partition(goes);
+    let used: u64 = gone.iter().map(|swap| swap.used).sum();
+    let room = available + stay.iter().map(|swap| swap.free).sum::<u64>();
+    (used > room).then(|| {
+        let paths: Vec<_> = gone.iter().map(|swap| swap.path.as_str()).collect();
+        format!(
+            "{} cannot go off: {} MiB are there, and there is room for {} MiB elsewhere",
+            paths.join(" and "),
+            used.div_ceil(1024),
+            room / 1024
+        )
+    })
+}
+
 impl Blocked {
+    /// Adds a line about something of `unit`, or of nobody that can stop.
+    fn add(&mut self, unit: Option<&String>, line: String) {
+        let lines = match unit {
+            Some(unit) => self.units.entry(unit.clone()).or_default(),
+            None => &mut self.for_good,
+        };
+        lines.push(line);
+    }
+
     /// The manager keeps the network of each unit that has one of its own. Its
     /// `lines` do not say which one they are about, so all such units get
     /// those. A stop does not help if the manager keeps more for the unit.
@@ -189,13 +273,16 @@ const FOLLOWERS: [&str; 5] = [
     "PropagatesStopTo",
 ];
 
+/// What a unit has the manager start with it.
+const NEEDS: [&str; 3] = ["Requires", "BindsTo", "Wants"];
+
 /// When a unit was active for the last time, and since when it is again, in
 /// microseconds.
 const LEFT: &str = "ActiveExitTimestampMonotonic";
 const CAME: &str = "ActiveEnterTimestampMonotonic";
 
 /// The properties that [`Units`] looks at.
-pub const PROPERTIES: [&str; 18] = [
+pub const PROPERTIES: [&str; 21] = [
     "Id",
     "ActiveState",
     LEFT,
@@ -214,6 +301,9 @@ pub const PROPERTIES: [&str; 18] = [
     FOLLOWERS[2],
     FOLLOWERS[3],
     FOLLOWERS[4],
+    NEEDS[0],
+    NEEDS[1],
+    NEEDS[2],
 ];
 
 /// Which units stop, and which start after that.
@@ -280,29 +370,62 @@ impl Units {
         all.filter(|unit| has_processes(unit) && !self.is_down(unit))
     }
 
-    /// The unit of each swap area in `table`, which is `/proc/swaps`, where
-    /// `target` gives the path that another one leads to. The manager makes a unit
-    /// also for an area that somebody else switched on. That one has no file, so
-    /// nothing switches the area on again, and it does not count.
-    pub fn of_swaps(
+    /// Each swap area in `table`, which is `/proc/swaps`, where `target` gives
+    /// the path that another one leads to, and `disk` the name of the disk at
+    /// one. The manager makes a unit also for an area that somebody else
+    /// switched on. That one has no file, so nothing switches the area on
+    /// again, and it does not count.
+    pub fn swaps(
         &self,
         table: &str,
         target: impl Fn(&str) -> Option<String>,
-    ) -> Vec<Option<String>> {
+        disk: impl Fn(&str) -> Option<String>,
+    ) -> Vec<Swap> {
         let own = self.0.keys().filter(|unit| {
             is_swap(unit) && !self.is_down(unit) && !self.says(unit, "FragmentPath").is_empty()
         });
         let own: Vec<_> = own
             .map(|unit| (unit, target(self.says(unit, "What"))))
             .collect();
-        let areas = table.lines().skip(1);
-        let areas = areas.filter_map(|line| line.split_whitespace().next());
-        let unit_of = |area: &str| {
-            let area = unescape(area);
-            let leads = |(_, what): &&(&String, Option<String>)| what.as_ref() == Some(&area);
-            own.iter().find(leads).map(|(unit, _)| (*unit).clone())
+        let swap = |line: &str| {
+            let words: Vec<_> = line.split_whitespace().collect();
+            let path = unescape(words.first()?);
+            let leads = |(_, what): &&(&String, Option<String>)| what.as_ref() == Some(&path);
+            let unit = own.iter().find(leads).map(|(unit, _)| (*unit).clone());
+            let kib = |at: usize| words.get(at)?.parse::<u64>().ok();
+            let (size, used) = (kib(2).unwrap_or(0), kib(3).unwrap_or(0));
+            Some(Swap {
+                disk: disk(&path),
+                path,
+                used,
+                free: size.saturating_sub(used),
+                unit,
+            })
         };
-        areas.map(unit_of).collect()
+        table.lines().skip(1).filter_map(swap).collect()
+    }
+
+    /// The services that made the disk for `unit` before it started, and take
+    /// it apart when they stop, such as one of `cryptsetup`. The manager starts
+    /// them again with it. The unit has them itself, or its disk does.
+    fn makers(&self, unit: &str) -> Vec<String> {
+        let needs = |unit: &str| {
+            let all = NEEDS.iter().flat_map(|name| {
+                let names = self.says(unit, name).split_whitespace();
+                names.map(str::to_owned).collect::<Vec<_>>()
+            });
+            all.collect::<BTreeSet<_>>()
+        };
+        let own = needs(unit);
+        let devices = own.iter().filter(|name| name.ends_with(".device"));
+        let of_devices: Vec<_> = devices.flat_map(|name| needs(name)).collect();
+        // One that has ended and counts as there.
+        let is_maker = |name: &String| {
+            let is_done = self.state(name) == "active" && self.says(name, "Type") == "oneshot";
+            name.ends_with(".service") && is_done
+        };
+        let all: BTreeSet<_> = own.into_iter().chain(of_devices).collect();
+        all.into_iter().filter(is_maker).collect()
     }
 
     /// Those that have a network of their own, or something stored in one.
@@ -644,6 +767,10 @@ files: vda: srv/db lost data, which no fsync has told of yet
             "disks: vdb has a swap area that is on",
             "disks: loop0 is made of a file or of other disks",
         ];
+        let units_of = |swaps: &[Swap]| -> Vec<_> {
+            let units = swaps.iter().map(|swap| swap.unit.clone());
+            units.collect()
+        };
         const TABLE: &str = "\
 Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
 /dev/vda2                               partition\t1024\t\t0\t\t-2
@@ -669,12 +796,12 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
             "/gone" => None,
             path => Some(path.to_owned()),
         };
-        let swaps = units.of_swaps(TABLE, target);
+        let swaps = units.swaps(TABLE, target, |_| None);
         let named = [Some(label), Some("srv-a\\x20file.swap"), None];
-        assert_eq!(swaps, named.map(|unit| unit.map(str::to_owned)));
+        assert_eq!(units_of(&swaps), named.map(|unit| unit.map(str::to_owned)));
         let blocked = |swaps: &[_]| Survey::parse(&LINES.join("\n")).blocked(&units, swaps, group);
         let with_all = blocked(&swaps);
-        assert_eq!(with_all.for_good, [LINES[3], LINES[2]]);
+        assert_eq!(with_all.for_good, [LINES[2], LINES[3]]);
         let of = |unit: &str, line: &str| (unit.to_owned(), names(&[line]));
         let both = [
             of(named[0].unwrap(), LINES[0]),
@@ -685,7 +812,81 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         // One went between the two looks.
         let with_less = blocked(&swaps[1..]);
         assert!(with_less.units.is_empty() && with_less.for_good.len() == 4);
-        assert!(units.of_swaps("", target).is_empty());
+        assert!(units.swaps("", target, |_| None).is_empty());
+        // Another kernel names those alone that are in the way.
+        let one = "disks: /srv/a file is a swap area that has a name that does not go on";
+        let one = Survey::parse(one).blocked(&units, &swaps, group);
+        assert!(one.for_good.is_empty() && one.units.len() == 1);
+        assert!(one.units.contains_key("srv-a\\x20file.swap"));
+        let odd = "disks: /srv/a\\u{7f} is a swap area that goes off";
+        let odd = Survey::parse(odd).blocked(&units, &swaps, group);
+        assert!(odd.units.is_empty() && odd.for_good.len() == 1);
+    }
+
+    #[test]
+    fn a_disk_that_is_there_for_swap_goes_with_its_service() {
+        const LINES: [&str; 3] = [
+            "disks: dm-0 is made of a file or of other disks",
+            "disks: dm-1 is made of a file or of other disks",
+            "disks: /dev/mapper/swap is a swap area that is on a disk that is made of others",
+        ];
+        const TABLE: &str = "\
+Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/mapper/swap                        partition\t8192\t\t3000\t\t-2
+/dev/vdb                                partition\t2048\t\t1024\t\t-3
+";
+        const MAPPED: &str = "/dev/mapper/swap";
+        let target = |path: &str| Some(path.to_owned());
+        let blocked = |swap: &str, others: &[String]| {
+            let own = format!("FragmentPath=/etc/x\nWhat=/dev/mapper/swap\n{swap}");
+            let own = block("crypt.swap", "active", &own);
+            let units = units(&[&[own], others].concat());
+            let disk = |path: &str| (path == MAPPED).then(|| "dm-0".to_owned());
+            let swaps = units.swaps(TABLE, target, disk);
+            let blocked = Survey::parse(&LINES.join("\n")).blocked(&units, &swaps, group);
+            let plan = units.plan(blocked.units.keys(), OWN);
+            (blocked, plan, swaps)
+        };
+        let done = "Type=oneshot";
+        let makes = block("mkswap.service", "active", done);
+        let (own, plan, swaps) = blocked(
+            "Wants=mkswap.service gone.service",
+            std::slice::from_ref(&makes),
+        );
+        let of = |unit: &str, line: &str| (unit.to_owned(), names(&[line]));
+        let both = [of("crypt.swap", LINES[2]), of("mkswap.service", LINES[0])];
+        assert_eq!(own.units, both.into_iter().collect());
+        assert_eq!(own.for_good, [LINES[1]]);
+        let plan = plan.unwrap();
+        assert_eq!(plan.start.len(), 2);
+
+        // The disk has the service start.
+        let device = block(
+            "dev-mapper-swap.device",
+            "active",
+            "Requires=mkswap.service",
+        );
+        let of_disk = "BindsTo=dev-mapper-swap.device";
+        let (own, ..) = blocked(of_disk, &[makes, device]);
+        assert!(own.units.contains_key("mkswap.service"));
+        // Nobody knows who made it.
+        for other in [
+            block("mkswap.service", "inactive", done),
+            block("mkswap.service", "active", "Type=simple"),
+        ] {
+            let (own, ..) = blocked("Requires=mkswap.service", &[other]);
+            assert_eq!(own.for_good, [LINES[0], LINES[1]]);
+        }
+
+        // What is there has to go elsewhere: to memory, or to the other area.
+        let room = |kib: u64| {
+            let meminfo = format!("MemTotal: 99999 kB\nMemAvailable:  {kib} kB\n");
+            has_no_room(&swaps, &plan.stop, &meminfo)
+        };
+        assert_eq!(room(1976), None);
+        let why = "/dev/mapper/swap cannot go off: 3 MiB are there, and there is room for 2 MiB elsewhere";
+        assert_eq!(room(1975).as_deref(), Some(why));
+        assert_eq!(has_no_room(&swaps, &[], "MemAvailable: 0 kB\n"), None);
     }
 
     #[test]
