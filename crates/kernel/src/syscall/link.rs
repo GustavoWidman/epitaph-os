@@ -103,8 +103,8 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
         let (bytes, reported) = socket.option(level, name, most)?;
         return room.write(&bytes[..bytes.len().min(most)], reported);
     }
-    if let Some(bytes) = filter::option(name, || socket.filter()) {
-        return room.fill(&bytes);
+    if let Some(done) = filter::option(name, || socket.filter(), room) {
+        return done;
     }
     let settings = socket.settings();
     let bytes = match name {

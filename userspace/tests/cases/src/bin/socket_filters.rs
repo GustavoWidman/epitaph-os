@@ -5,11 +5,12 @@
 //! ask for the ethertype and interface a packet came with. What it keeps
 //! off a TCP socket is not acknowledged and comes again. Accepted
 //! connections have the filter of their listener. On a packet socket one may
-//! ask for the VLAN tag, which is beside the frame.
+//! ask for the VLAN tag, which is beside the frame. Every socket gives its
+//! program back.
 
 use std::ffi::c_int;
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use cases::ev::{EINVAL, EPERM};
@@ -37,6 +38,7 @@ const ETH_P_8021Q: u16 = 0x8100;
 
 fn main() {
     refusals();
+    given_back();
     udp();
     raw_v4();
     raw_v6();
@@ -105,6 +107,55 @@ fn refusals() {
         must(attach(&fd, &[insn(RET_K, 0, 0, 0)]), "SO_ATTACH_FILTER");
         must(detach(&fd), "SO_DETACH_FILTER");
         must_fail(detach(&fd), ENOENT, "detaching a filter twice");
+    }
+}
+
+/// Reading `SO_ATTACH_FILTER` gives the program, with lengths in instructions.
+fn given_back() {
+    let program = [insn(LD_LEN, 0, 0, 0), insn(RET_K, 0, 0, 77)];
+    let word = |one: &SockFilter| {
+        let code = u64::from(one.code) | u64::from(one.k) << 32;
+        code.to_ne_bytes()
+    };
+    let bytes = program.iter().flat_map(word).collect::<Vec<u8>>();
+    let read = |fd: &OwnedFd, room: u32| {
+        let (mut value, mut length) = ([0u8; 24], room);
+        let at = value.as_mut_ptr().cast();
+        // SAFETY: the program that the socket has is shorter than `value`.
+        let done = unsafe {
+            raw::getsockopt(
+                fd.as_raw_fd(),
+                SOL_SOCKET,
+                SO_ATTACH_FILTER,
+                at,
+                &mut length,
+            )
+        };
+        let told = (done == 0).then_some(length);
+        (told, value)
+    };
+    for (family, kind) in [
+        (AF_INET, SOCK_DGRAM),
+        (AF_INET6, SOCK_STREAM),
+        (AF_INET, SOCK_RAW),
+        (AF_PACKET, SOCK_RAW),
+        (AF_NETLINK, SOCK_RAW),
+    ] {
+        let protocol = if family == AF_INET && kind == SOCK_RAW {
+            IPPROTO_ICMP
+        } else {
+            0
+        };
+        let fd = must(socket_of(family, kind, protocol), "socket");
+        let what = format!("family {family}, kind {kind}");
+        assert_eq!(read(&fd, 3), (Some(0), [0; 24]), "no filter: {what}");
+        must(attach(&fd, &program), "SO_ATTACH_FILTER");
+        // Without room only the length is told.
+        for (room, told) in [(0, Some(2)), (1, None)] {
+            assert_eq!(read(&fd, room), (told, [0; 24]), "room for {room}: {what}");
+        }
+        let (told, value) = read(&fd, 3);
+        assert_eq!((told, &value[..16]), (Some(2), &bytes[..]), "{what}");
     }
 }
 
