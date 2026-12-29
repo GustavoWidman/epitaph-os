@@ -9,32 +9,35 @@ use alloc::{
 use core::{
     any::Any,
     ops::{ControlFlow, Range},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use abi::{Errno, OpenFlags, Statx};
 use cred::Cred;
 use nfs::{
     answer::{Answer, Answers},
-    attr::Attributes,
+    attr::{Attribute, Attributes, Changes, NewTime},
     client::{owner_name, Opening},
     handle::{Handle, StateId},
     opens::OpenId,
-    ops::{share, Claim, Open, Operation},
+    ops::{share, Claim, Making, Open, Operation, Verifier},
     status::{Failure, Status},
 };
 use vfs::{
-    ahead::Nearby, notify::Identity, Access, Arrival, By, Cached, Dev, DirectIo, FileUsage, Inode,
-    Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, PAGE_SIZE,
+    ahead::Nearby, notify::Identity, Access, Arrival, By, Cached, Created, Dev, DirectIo,
+    FileUsage, Inode, Metadata, NewNode, Page, Refresh, SetAttr, Shown, Tag, Told, Watcher,
+    WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 use super::{
-    mount::{read_end, Export},
-    node::Node,
+    mount::{read_end, read_found, Export},
+    names::next_attributes,
+    node::{Node, Seen},
 };
 use crate::{
-    fs::served::{Arriving, OpenFile, Served, Sink, Span, PAGE},
+    fs::served::{Arriving, Fill, OpenFile, Served, Sink, Span, PAGE},
     mm::{asked, contents},
-    process,
+    process, random,
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -47,10 +50,17 @@ const SMALL: u64 = 16 << 10;
 /// One opening of a regular file.
 pub struct View {
     this: Weak<View>,
-    node: Arc<Node>,
-    /// Who opened it, and reads.
-    cred: Arc<Cred>,
-    open: OpenId,
+    pub node: Arc<Node>,
+    /// Who opened it, and reads and writes.
+    pub cred: Arc<Cred>,
+    pub open: OpenId,
+    /// What the server has it open for, of [`share`].
+    access: u32,
+    /// The server emptied the file as it opened it.
+    is_emptied: bool,
+    /// How many writes of the file had failed when it was opened, or when a
+    /// program was told last through this opening.
+    heard: AtomicUsize,
 }
 
 /// Pages in the order of the file, filled one after the other.
@@ -78,13 +88,13 @@ impl Filling {
         Ok(data.is_end || self.done == self.len())
     }
 
-    /// They have all that there is for them, which the server read after it was
-    /// at `change`.
-    fn are_read(self, node: &Arc<Node>, change: u64) {
+    /// They have all that there is for them, which the server read when the file
+    /// was as `seen` or later.
+    fn are_read(self, node: &Arc<Node>, seen: Seen) {
         if self.done < self.len() {
-            node.ends_at(self.pages.first * PAGE + self.done as u64, change);
+            node.ends_at(self.pages.first * PAGE + self.done as u64, seen);
         }
-        self.finish(node, change);
+        self.finish(node, seen);
     }
 
     fn put(&mut self, mut bytes: &[u8]) {
@@ -101,7 +111,7 @@ impl Filling {
     }
 
     /// They have their contents, and zeros behind them.
-    fn finish(self, node: &Arc<Node>, change: u64) {
+    fn finish(self, node: &Arc<Node>, seen: Seen) {
         let Filling { pages, done } = self;
         let range = pages.first..pages.first + pages.pages.len() as u64;
         for (index, page) in pages.pages.iter().enumerate().skip(done / PAGE_SIZE) {
@@ -110,7 +120,7 @@ impl Filling {
         }
         pages.are_there();
         // Nobody knows whether they are of the file before or after.
-        if node.change() != change {
+        if node.is_other_since(seen) {
             node.drop_pages(range);
         }
     }
@@ -143,110 +153,179 @@ fn leads_to(answers: &mut Answers<'_>, handle: &Handle) -> Answer<bool> {
     }
 }
 
+/// What the server said to an opening: what `T` has of it, whether it is open,
+/// and for what.
+type Outcome<T> = Result<core::result::Result<(T, Option<OpenId>), Status>>;
+
+/// Has `ask` open a file with `flags` for `cred`. One that is only written is
+/// opened to be read as well if the server permits it, as part of a page can
+/// only change once the rest is there.
+fn open_with<T>(
+    cred: &Cred,
+    flags: OpenFlags,
+    mut ask: impl FnMut(Opening) -> Outcome<T>,
+) -> Result<(T, OpenId, u32)> {
+    let (mut access, mut other) = match flags & OpenFlags::O_ACCMODE {
+        OpenFlags::O_RDONLY => (share::READ, None),
+        OpenFlags::O_WRONLY => (share::BOTH, Some(share::WRITE)),
+        _ => (share::BOTH, None),
+    };
+    loop {
+        let owner = u64::from(cred.fsuid);
+        match (ask(Opening { owner, access })?, other.take()) {
+            // The client may have had no memory for it.
+            (Ok((value, open)), _) => return Ok((value, open.ok_or(Errno::ENOMEM)?, access)),
+            (Err(Status::ACCESS), Some(less)) => access = less,
+            (Err(status), _) => return Err(status.errno()),
+        }
+    }
+}
+
 impl View {
-    /// Has the server open `node` for the caller to read. What was written
-    /// before others closed it is there then.
+    /// Has the server open `node` for the caller. What was written before
+    /// others closed it is there then.
     ///
     /// The name [by](By) which it was found may be older than that. The server
     /// says in the same answer what it leads to, and if that is another file the
     /// name is forgotten.
     ///
-    /// A small file of which nothing is in memory is read in the same request,
-    /// unless `flags` have reads go past the memory. What is read is at least as
-    /// new as the attributes, which come before it. If that does not work out
-    /// the file is open all the same, and who reads it asks for itself.
+    /// A small file of which nothing is in memory is read in the same request
+    /// if `flags` only have it read, and not past the memory. What is read is at
+    /// least as new as the attributes, which come before it. If that does not
+    /// work out the file is open all the same, and who reads it asks for itself.
     pub fn open(node: Arc<Node>, flags: OpenFlags, by: By<'_>) -> Result<Arc<View>> {
         let cred = process::cred();
-        let opening = Opening {
-            owner: u64::from(cred.fsuid),
-            access: share::READ,
-        };
         let by = by().filter(|(dir, name)| {
             let dir = Node::of(&**dir);
-            dir.is_some_and(|dir| dir.remembers(name, &node))
+            dir.is_some_and(|dir| dir.names.lead_to(name, &node))
         });
         let by = by
             .as_ref()
             .and_then(|(dir, name)| Some((Node::of(&**dir)?, &name[..])));
-        let mut whole = match flags.contains(OpenFlags::O_DIRECT) {
-            true => None,
-            false => claim_small(&node).map(|pages| Filling { pages, done: 0 }),
+        let is_read = flags & OpenFlags::O_ACCMODE == OpenFlags::O_RDONLY;
+        let mut whole = match is_read && !flags.contains(OpenFlags::O_DIRECT) {
+            true => claim_small(&node).map(|pages| Filling { pages, done: 0 }),
+            false => None,
         };
         let range = whole.as_ref().map(Filling::range);
-        let asked = node.export.next_ask();
-        let opened = node.export.try_ask(
-            &cred,
-            Some(opening),
-            |compound| {
-                compound.put(&node.handle);
-                compound.open(&Open {
-                    access: opening.access | share::NO_DELEGATION,
-                    owner: &owner_name(opening.owner),
-                    making: None,
-                    claim: Claim::Current,
-                });
-                compound.handle();
-                compound.attributes(Attributes::ALL);
-                if let Some((dir, name)) = by {
-                    compound.save();
-                    compound.put(&dir.handle);
-                    compound.look_up(name);
+        let ask = |opening: Opening| {
+            node.export.try_ask(
+                &cred,
+                Some(opening),
+                |compound| {
+                    compound.put(&node.handle);
+                    compound.open(&Open {
+                        access: opening.access | share::NO_DELEGATION,
+                        owner: &owner_name(opening.owner),
+                        making: None,
+                        claim: Claim::Current,
+                    });
                     compound.handle();
-                }
-                if let Some((offset, count)) = range {
-                    if by.is_some() {
-                        // With the state that it was opened with.
-                        compound.restore();
+                    compound.attributes(Attributes::ALL);
+                    if let Some((dir, name)) = by {
+                        compound.save();
+                        compound.put(&dir.handle);
+                        compound.look_up(name);
+                        compound.handle();
                     }
-                    compound.read(StateId::CURRENT, offset, count);
-                }
-            },
-            |answers| {
-                answers.done(Operation::PUTFH)?;
-                answers.open()?;
-                answers.handle()?;
-                let attributes = answers.attributes()?;
-                let is_there = by.is_none() || leads_to(answers, &node.handle)?;
-                let read = whole.as_mut().map_or(Ok(false), |whole| {
-                    if by.is_some() {
-                        answers.done(Operation::RESTOREFH)?;
+                    if let Some((offset, count)) = range {
+                        if by.is_some() {
+                            // With the state that it was opened with.
+                            compound.restore();
+                        }
+                        compound.read(StateId::CURRENT, offset, count);
                     }
-                    whole.take(answers)
-                });
-                let is_whole = match read {
-                    Err(Failure::Status(_)) => false,
-                    read => read?,
-                };
-                Ok((attributes, is_there, is_whole))
-            },
-        )?;
-        let opened = node.heard(opened.map_err(|status| status.errno()))?;
-        let ((attributes, is_there, is_whole), open) = opened;
-        // The client had no memory for it.
-        let open = open.ok_or(Errno::ENOMEM)?;
-        let view = Arc::new_cyclic(|this| View {
+                },
+                |answers| {
+                    answers.done(Operation::PUTFH)?;
+                    answers.open()?;
+                    answers.handle()?;
+                    let attributes = answers.attributes()?;
+                    let is_there = by.is_none() || leads_to(answers, &node.handle)?;
+                    let read = whole.as_mut().map_or(Ok(false), |whole| {
+                        if by.is_some() {
+                            answers.done(Operation::RESTOREFH)?;
+                        }
+                        whole.take(answers)
+                    });
+                    let is_whole = match read {
+                        Err(Failure::Status(_)) => false,
+                        read => read?,
+                    };
+                    Ok((attributes, is_there, is_whole))
+                },
+            )
+        };
+        let asked = node.export.next_ask();
+        let opened = node.heard(open_with(&cred, flags, ask))?;
+        let ((attributes, is_there, is_whole), open, access) = opened;
+        let view = View::new(node.clone(), cred, open, access, false);
+        node.take(&attributes, asked);
+        let seen = node.seen_at(attributes.change).filter(|_| is_whole);
+        if let Some((whole, seen)) = whole.zip(seen) {
+            whole.are_read(&node, seen);
+        }
+        if let Some((dir, name)) = by.filter(|_| !is_there) {
+            dir.names.forget(name);
+            return Err(Errno::ESTALE);
+        }
+        Ok(view)
+    }
+
+    fn new(
+        node: Arc<Node>,
+        cred: Arc<Cred>,
+        open: OpenId,
+        access: u32,
+        is_emptied: bool,
+    ) -> Arc<View> {
+        node.was_opened();
+        let losses = node.contents().map_or(0, |data| data.losses());
+        Arc::new_cyclic(|this| View {
             this: this.clone(),
             node,
             cred,
             open,
-        });
-        view.node.take(&attributes, asked);
-        if let Some(whole) = whole.filter(|_| is_whole) {
-            whole.are_read(&view.node, attributes.change);
-        }
-        if let Some((dir, name)) = by.filter(|_| !is_there) {
-            dir.forget_name(name);
-            return Err(Errno::ESTALE);
-        }
-        Ok(view)
+            access,
+            is_emptied,
+            heard: AtomicUsize::new(losses),
+        })
     }
 
     fn arc(&self) -> Result<Arc<View>> {
         self.this.upgrade().ok_or(Errno::EIO)
     }
 
-    fn export(&self) -> &Arc<Export> {
+    pub fn export(&self) -> &Arc<Export> {
         &self.node.export
+    }
+
+    pub fn may_read(&self) -> bool {
+        self.access & share::READ != 0
+    }
+
+    fn may_write(&self) -> bool {
+        self.access & share::WRITE != 0
+    }
+
+    /// How many writes of the file failed so far, and the error of the last, if
+    /// there is one that no program was told of through this opening.
+    fn loss(&self) -> Option<(usize, Errno)> {
+        let data = self.node.contents()?;
+        let losses = data.losses();
+        let error = data.lost.unheard(&Told::default())?;
+        (losses != self.heard.load(Ordering::Acquire)).then_some((losses, error))
+    }
+
+    /// Fails once if changes of the file were lost. A program that never asks
+    /// for them to be safe would go on for nothing.
+    pub fn tell_loss(&self) -> Result<()> {
+        let Some((losses, error)) = self.loss() else {
+            return Ok(());
+        };
+        self.heard.store(losses, Ordering::Release);
+        self.close_failed();
+        Err(error)
     }
 
     /// Has the server read up to `count` bytes at `offset`, and hands them to
@@ -283,7 +362,7 @@ impl View {
 
     /// Reads `pages`, and waits for them.
     fn read_now(&self, pages: Arriving) -> Result<()> {
-        let (change, start) = (self.node.change(), pages.first * PAGE);
+        let (seen, start) = (self.node.seen(), pages.first * PAGE);
         let mut filling = Filling { pages, done: 0 };
         let most = self.export().agreed.read_size as usize;
         while filling.done < filling.len() {
@@ -291,7 +370,7 @@ impl View {
             let count = (filling.len() - before).min(most) as u32;
             let is_end = self.read_some(offset, count, &mut |bytes| filling.put(bytes))?;
             if is_end {
-                self.node.ends_at(start + filling.done as u64, change);
+                self.node.ends_at(start + filling.done as u64, seen);
                 break;
             }
             if filling.done == before {
@@ -299,7 +378,7 @@ impl View {
                 return Err(Errno::EIO);
             }
         }
-        filling.finish(&self.node, change);
+        filling.finish(&self.node, seen);
         Ok(())
     }
 
@@ -308,7 +387,7 @@ impl View {
     fn read_later(self: &Arc<Self>, pages: Arriving) -> Result<()> {
         let export = self.export();
         let state = export.server.state(self.open)?;
-        let (view, change) = (self.clone(), self.node.change());
+        let (view, seen) = (self.clone(), self.node.seen());
         let mut filling = Filling { pages, done: 0 };
         let (offset, count) = filling.range();
         let then = move |end| {
@@ -316,8 +395,8 @@ impl View {
                 answers.done(Operation::PUTFH)?;
                 filling.take(answers)
             });
-            if is_whole == Some(true) {
-                filling.are_read(&view.node, change);
+            if matches!(is_whole, Ok(true)) {
+                filling.are_read(&view.node, seen);
             }
         };
         export.start(
@@ -327,11 +406,14 @@ impl View {
                 compound.read(state, offset, count);
             },
             Box::new(then),
-        )
+        );
+        Ok(())
     }
 
     /// Reads from the server, past the pages in memory.
     fn read_past(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        let end = offset.saturating_add(len as u64);
+        self.node.write_back_range(offset..end)?;
         let most = self.export().agreed.read_size as usize;
         let mut done = 0;
         while done < len {
@@ -363,7 +445,8 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        self.export().server.close(self.open, share::READ);
+        self.export().server.close(self.open, self.access);
+        self.node.was_closed();
     }
 }
 
@@ -396,9 +479,16 @@ impl OpenFile for View {
         }
     }
 
-    fn write_pages(self: &Arc<Self>, _first: u64, _pages: Vec<Arc<Page>>, span: Span<Node>) {
-        // The mount is read-only.
-        span.end(Err(Errno::EROFS));
+    fn write_pages(self: &Arc<Self>, first: u64, pages: Vec<Arc<Page>>, span: Span<Node>) {
+        self.send_pages(first, pages, span);
+    }
+}
+
+/// Brings the bytes of `buf` to a write.
+fn from(buf: &[u8]) -> impl FnMut(usize, &mut [u8]) -> Result<usize> + '_ {
+    |done, to| {
+        to.copy_from_slice(&buf[done..done + to.len()]);
+        Ok(to.len())
     }
 }
 
@@ -456,7 +546,104 @@ impl Inode for View {
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        self.node.setattr(attr)
+        // Who may write to the open file may cut it, whatever its mode is.
+        let has_right = attr.size.is_some() && self.may_write();
+        self.node.set(attr, has_right.then_some(self))
+    }
+
+    fn heeds_owner(&self) -> bool {
+        self.node.heeds_owner()
+    }
+
+    fn sheds_itself(&self) -> bool {
+        self.node.sheds_itself()
+    }
+
+    fn is_removed(&self) -> bool {
+        self.node.is_removed()
+    }
+
+    fn opened_empty(&self) -> bool {
+        self.is_emptied
+    }
+
+    /// The server has everything once the file is closed, so that who opens it
+    /// elsewhere finds it.
+    fn descriptor_closed(&self, _table: u64) -> Result<()> {
+        if !self.may_write() {
+            return Ok(());
+        }
+        let node = &self.node;
+        match node.write_back() {
+            // Who is to end does not wait for it, nor who owes too much memory.
+            // The server gets it all.
+            Err(Errno::EINTR) => {}
+            Err(Errno::ENOMEM) => return Err(Errno::ENOMEM),
+            outcome => outcome?,
+        }
+        // Each descriptor of the opening tells, as others may have it from a
+        // process that made this one.
+        self.loss().map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// Many a program takes no notice of that, so who syncs the file later
+    /// hears of the loss all the same, as on Linux.
+    fn close_failed(&self) {
+        self.node.loss_was_told();
+    }
+
+    fn fsync_told(&self, _datasync: bool, told: &Told) -> Result<()> {
+        self.node.write_back()?;
+        let data = self.node.data()?;
+        // Counted first: one that fails meanwhile is told once more.
+        let losses = data.losses();
+        data.lost
+            .tell(told)
+            .inspect_err(|_| self.heard.store(losses, Ordering::Release))
+    }
+
+    fn lost(&self) -> Option<&WriteErrors> {
+        self.node.lost()
+    }
+
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.write_from(at, buf.len(), &mut from(buf))
+    }
+
+    fn write_from(&self, at: WriteAt, len: usize, fill: Fill<'_>) -> Result<(usize, u64)> {
+        self.arc()?.write_somehow(at, len, fill)
+    }
+
+    fn write_direct(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.write_direct_from(at, buf.len(), &mut from(buf))
+    }
+
+    fn write_direct_from(&self, at: WriteAt, len: usize, fill: Fill<'_>) -> Result<(usize, u64)> {
+        self.arc()?.write_past(at, len, fill)
+    }
+
+    fn map_writable(&self) -> Result<()> {
+        self.node.map_writable()
+    }
+
+    fn unmap_writable(&self) {
+        self.node.unmap_writable();
+    }
+
+    fn tracks_writes(&self) -> bool {
+        self.node.tracks_writes()
+    }
+
+    fn page_writable(&self, index: u64) -> bool {
+        self.node.page_writable(index)
+    }
+
+    fn page_stored(&self, index: u64) -> bool {
+        self.node.page_stored(index)
+    }
+
+    fn page_mkwrite(&self, index: u64) -> Result<()> {
+        self.arc()?.ready_store(index)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -546,8 +733,88 @@ impl View {
         let any: &dyn Any = inode;
         any.downcast_ref::<View>()
     }
+}
 
-    pub fn node(&self) -> &Node {
-        &self.node
+impl Node {
+    /// Makes the regular file `name` in the directory and opens it. If somebody
+    /// else made it just now it is opened as it is, or not at all with `O_EXCL`.
+    pub fn make_open(&self, name: &[u8], new: &NewNode<'_>, flags: OpenFlags) -> Result<Created> {
+        self.check_dir()?;
+        let cred = process::cred();
+        let limits = &self.export.limits;
+        // The server knows by it that a request is the same one once more.
+        let verifier = flags.contains(OpenFlags::O_EXCL).then(|| {
+            let mut verifier = Verifier::default();
+            random::fill(&mut verifier);
+            verifier
+        });
+        let empties = verifier.is_none() && flags.contains(OpenFlags::O_TRUNC);
+        let mut changes = self.changes_for(new.perm);
+        if verifier.is_some() && !changes.bitmap().without(limits.exclusive).is_empty() {
+            // They come afterwards.
+            changes = Changes::default();
+        }
+        changes.size = empties.then_some(0);
+        let making = match verifier {
+            Some(verifier) => Making::Exclusive(verifier, &changes),
+            None => Making::IfMissing(&changes),
+        };
+        let ask = |opening: Opening| {
+            self.export.try_ask(
+                &cred,
+                Some(opening),
+                |compound| {
+                    compound.put(&self.handle);
+                    compound.open(&Open {
+                        access: opening.access | share::NO_DELEGATION,
+                        owner: &owner_name(opening.owner),
+                        making: Some(making),
+                        claim: Claim::Name(name),
+                    });
+                    compound.handle();
+                    compound.attributes(Attributes::ALL);
+                    compound.put(&self.handle);
+                    compound.attributes(Attributes::ALL);
+                },
+                |answers| {
+                    answers.done(Operation::PUTFH)?;
+                    let opened = answers.open()?;
+                    let found = read_found(answers)?;
+                    let own = next_attributes(answers, Operation::PUTFH)?;
+                    // On the way through all the results it would take KiB of
+                    // the stack that is still needed.
+                    Ok(Box::new((opened, found, own)))
+                },
+            )
+        };
+        let asked = self.export.next_ask();
+        let made = self
+            .heard(open_with(&cred, flags, ask))
+            .inspect_err(|_| self.doubt_name(name));
+        let (made, open, access) = made?;
+        let (opened, found, own) = &*made;
+        let node = match self.take_made(name, &opened.directory, *own, found, asked) {
+            Ok(node) => node,
+            Err(error) => {
+                self.export.server.close(open, access);
+                return Err(error);
+            }
+        };
+        let view = View::new(node.clone(), cred, open, access, empties);
+        if verifier.is_some() {
+            // The server may have kept the verifier in the place of the times.
+            let has_mode = opened.set.has(Attribute::MODE) || opened.set.has(Attribute::MODE_UMASK);
+            let rest = Changes {
+                mode: (!has_mode).then(|| self.masked(new.perm)),
+                accessed: Some(NewTime::Now),
+                modified: Some(NewTime::Now),
+                ..Changes::default()
+            };
+            node.send_changes(&rest, Some(&view))?;
+        }
+        Ok(Created {
+            inode: node,
+            view: Some(view),
+        })
     }
 }

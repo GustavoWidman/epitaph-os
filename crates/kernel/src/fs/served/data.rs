@@ -64,8 +64,12 @@ pub struct Data {
     /// Failed writes, for `fsync`, and the last since a descriptor closed.
     pub lost: WriteErrors,
     pub lost_at_close: SpinLock<Option<Errno>>,
+    /// How many writes failed.
+    pub(super) losses: AtomicUsize,
     /// How often pages have to go to the server again.
     pub(super) unstored: AtomicUsize,
+    /// How often the server lost some again that were not safe yet.
+    pub(super) forgotten: AtomicUsize,
     /// Shared mappings that may write.
     pub(super) writable_maps: AtomicUsize,
     /// Changes on their way to the server that are no pages written back. One
@@ -162,7 +166,9 @@ impl Data {
             calm: Head::new(),
             lost: WriteErrors::default(),
             lost_at_close: SpinLock::new(None),
+            losses: AtomicUsize::new(0),
             unstored: AtomicUsize::new(0),
+            forgotten: AtomicUsize::new(0),
             writable_maps: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             was_mapped: AtomicBool::new(false),
@@ -265,6 +271,12 @@ impl Data {
 
     pub fn is_clean(&self) -> bool {
         self.state.lock().is_clean()
+    }
+
+    /// How many writes failed so far. The error of the last is in
+    /// [`Data::lost`] by then.
+    pub fn losses(&self) -> usize {
+        self.losses.load(Ordering::Acquire)
     }
 
     pub fn cached(&self, range: Range<u64>) -> Cached {

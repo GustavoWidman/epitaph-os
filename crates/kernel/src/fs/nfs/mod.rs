@@ -5,9 +5,12 @@
 //! be killed.
 
 mod mount;
+mod names;
 mod node;
 mod open;
 mod server;
+mod worker;
+mod write;
 
 use alloc::{
     collections::BTreeMap,
@@ -20,7 +23,8 @@ use core::{
     iter,
     net::SocketAddr,
     ops::Bound,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
 };
 
 use abi::Errno;
@@ -30,7 +34,7 @@ use nfs::{
     ops::Operation,
     options::{self, Options, Why},
 };
-use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock};
+use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, WriteErrors};
 
 use self::{
     mount::Export,
@@ -39,7 +43,15 @@ use self::{
     server::{Place, Server},
 };
 use super::{clock::Clocked, served::Served};
-use crate::{cgroup::memory::Choice, log, namespace::Net, process, random, sync::SpinLock};
+use crate::{
+    cgroup::memory::{Account, Choice},
+    log,
+    namespace::Net,
+    process::{self, signal},
+    random, sched,
+    sync::SpinLock,
+    time,
+};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -59,6 +71,9 @@ struct NfsFs {
     root: Arc<Node>,
     name: &'static str,
     source: Vec<u8>,
+    is_read_only: AtomicBool,
+    /// The last mount of it is gone, and what changed has been saved.
+    is_gone: AtomicBool,
 }
 
 /// Checks the text of options as `mount` takes them.
@@ -90,10 +105,7 @@ pub fn mount(
     let source = source.ok_or(Errno::EINVAL)?;
     let (_, path) = options::split_source(source).ok_or(Errno::EINVAL)?;
     let address = options.address.ok_or(Errno::EINVAL)?;
-    if !read_only {
-        // `mount` tries once more with `ro` then, and says so.
-        return Err(Errno::EROFS);
-    }
+    worker::start()?;
     let place = Place {
         address: SocketAddr::new(address, options.port),
         minor: options.minor.unwrap_or(NEWEST),
@@ -105,6 +117,9 @@ pub fn mount(
     let found = Export::find(server.clone(), options, path, super::next_dev(), owner);
     let (export, root) = found.inspect_err(|_| server.leave())?;
     remember(&export);
+    if !read_only {
+        say_locks(source);
+    }
     Ok(Arc::new(NfsFs {
         export,
         root,
@@ -113,7 +128,18 @@ pub fn mount(
             _ => "nfs4",
         },
         source: source.to_vec(),
+        is_read_only: AtomicBool::new(read_only),
+        is_gone: AtomicBool::new(false),
     }))
+}
+
+/// Whoever may write there may count on a lock against another machine.
+fn say_locks(source: &[u8]) {
+    log!(
+        Warning,
+        "nfs: {}: locks of files stay within this machine",
+        source.escape_ascii()
+    );
 }
 
 /// A name for the client that no other machine gives, and none after a boot. Two
@@ -174,6 +200,29 @@ pub fn unmap_of(choice: &Choice, want: usize) -> usize {
     unmapped
 }
 
+/// Starts to write back what changed in every file. Waits for no server.
+pub fn write_back() {
+    exports().for_each(|export| export.write_back());
+}
+
+/// Writes back what changed in every file, and waits for the servers as long as
+/// their mounts say. Whoever loses something hears of it elsewhere.
+pub fn sync_all() {
+    exports().for_each(|export| _ = export.sync());
+}
+
+/// Starts to write back every file that has pages charged to `account` or
+/// below it, or any. Waits for no server.
+pub fn write_back_of(account: Option<&Account>) {
+    for export in exports() {
+        export.unsaved.each(|node| {
+            if node.has_pages_of(account) {
+                node.start_write_back();
+            }
+        });
+    }
+}
+
 /// Lets go of every name that the kernel remembers of servers' files, and so
 /// of the files that nobody uses. Allocates nothing.
 pub fn forget_names() {
@@ -185,8 +234,35 @@ pub fn forget_names() {
     }
 }
 
+impl NfsFs {
+    /// The last mount is gone. Who unmounts it waits until the server has what
+    /// changed. A process that was killed does not, nor does a thread of the
+    /// kernel, which others wait for: the server gets it afterwards, if it is
+    /// there.
+    fn save(&self) {
+        if self.is_gone.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let export = &self.export;
+        let task = sched::current();
+        let Some(thread) = task.user() else {
+            return export.write_back();
+        };
+        // Memory that the thread owes is no reason to stop. What the server
+        // refused is lost, and not what is left.
+        while export.sync().is_err() && !export.unsaved.is_empty() {
+            if signal::gives_up(thread) {
+                return export.write_back();
+            }
+            let soon = time::now() + Duration::from_millis(10);
+            sched::sleep_until_woken(Some(soon), || signal::gives_up(thread));
+        }
+    }
+}
+
 impl Drop for NfsFs {
     fn drop(&mut self) {
+        self.save();
         self.export.server.leave();
         // A server that has a directory below itself has the names keep each
         // other.
@@ -223,14 +299,27 @@ impl FileSystem for NfsFs {
     }
 
     fn read_only(&self) -> bool {
-        true
+        self.is_read_only.load(Ordering::Relaxed)
     }
 
     fn remount(&self, read_only: bool) -> Result<()> {
-        match read_only {
-            true => Ok(()),
-            false => Err(Errno::EROFS),
+        let was = self.is_read_only.swap(read_only, Ordering::Relaxed);
+        if was && !read_only {
+            say_locks(&self.source);
         }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.export.sync()
+    }
+
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.export.lost)
+    }
+
+    fn unmounted(&self) {
+        self.save();
     }
 
     /// Without the server, which may take its time.
@@ -243,7 +332,7 @@ impl FileSystem for NfsFs {
     }
 
     fn stats_at(&self, file: &dyn Inode) -> Result<Option<FsStats>> {
-        let node = Node::of(file).or_else(|| Some(View::of(file)?.node()));
+        let node = Node::of(file).or_else(|| Some(&*View::of(file)?.node));
         let node = node.unwrap_or(&self.root);
         let cred: Arc<Cred> = process::cred();
         let room = self.export.ask(

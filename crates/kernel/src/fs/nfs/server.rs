@@ -20,7 +20,7 @@ use core::{
 };
 
 use abi::Errno;
-use buffer::Bytes;
+use buffer::{Buffer, Bytes};
 use nfs::{
     callback,
     client::{Ask, Begun, Client, Do, Introduction, Opening, Received, LAST_TRY},
@@ -29,11 +29,11 @@ use nfs::{
     ops::{Channel, ClientOwner, Request},
     options::Silence,
     record::{Record, Records},
-    rpc::{Credential, Identity, Message},
+    rpc::{self, Credential, Identity},
     slots::Sending,
     status::Status,
 };
-use vfs::{FileOps, PollEvents, PollHead, WatchPlace, Watcher};
+use vfs::{FileOps, Page, PollEvents, PollHead, WatchPlace, Watcher, PAGE_SIZE};
 
 use crate::{
     fs::served::{turns::wait_killably, WRITABLE},
@@ -41,6 +41,7 @@ use crate::{
         tcp::{Data, SendFlags, TcpSocket},
         Family, Owner,
     },
+    mm::contents,
     namespace::NetNs,
     poll::Head,
     sched::{self, Task, WaitQueue},
@@ -76,6 +77,10 @@ const SPARE: usize = 1 << 10;
 /// How many messages wait for the connection at most when the server calls
 /// back. Requests alone are never as many, so it calls and does not listen.
 const MOST_LEFT: usize = 4 * SLOTS as usize;
+/// How many bytes wait for the connection at most before orders wait for them.
+const MOST_WAITING: usize = 1 << 20;
+/// How the bytes of pages are copied: so many together.
+const PIECE: usize = 1 << 16;
 const EVENTS: PollEvents =
     PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
 
@@ -137,10 +142,20 @@ enum Whom {
     Then(Then),
 }
 
+/// Bytes in the pages of a file, which a request takes along.
+pub struct Body {
+    pub pages: Vec<Arc<Page>>,
+    /// Where they begin in the first page.
+    pub start: usize,
+    pub len: usize,
+}
+
 /// A request that goes out once there is a place for it.
 struct Order {
     call: Call,
     ask: Ask,
+    /// It does not go out before.
+    not_before: u64,
     /// When somebody looks whether the server is away, if the request may fail
     /// for that, and whether that was done before.
     look: Option<u64>,
@@ -153,6 +168,7 @@ struct Call {
     request: Request,
     /// Room for a copy of it: no memory is taken under a lock.
     copy: Vec<u8>,
+    body: Option<Arc<Body>>,
     /// `None` once the caller is gone.
     whom: Option<Whom>,
     /// The access that it asks for, if it is to open a file.
@@ -171,9 +187,12 @@ struct State {
     orders: LinkedList<Order>,
     /// Nobody has to [look](Order::look) before.
     next_look: u64,
-    /// The client leaves once there are no orders, and nobody asks for anything
-    /// more.
+    /// None of the orders that may not go out yet may do so before.
+    next_due: u64,
+    /// The client leaves once nothing is under way.
     is_leaving: bool,
+    /// Nobody sends orders any more.
+    is_over: bool,
 }
 
 /// What goes out. Records follow each other whole, whoever sends them.
@@ -244,7 +263,9 @@ impl Server {
                 no_way: None,
                 orders: LinkedList::new(),
                 next_look: u64::MAX,
+                next_due: u64::MAX,
                 is_leaving: false,
+                is_over: false,
             }),
             bell: Arc::new(Bell {
                 waits: WaitQueue::new(),
@@ -290,11 +311,12 @@ impl Server {
     /// Has the server carry out what `make` puts together, and waits for the
     /// answer. A signal that ends the caller ends the wait with `EINTR`; the
     /// request may be carried out all the same. What it opened then is closed
-    /// again.
+    /// again. The request takes `body` along.
     pub fn ask(
         &self,
         patience: &Patience,
         opening: Option<Opening>,
+        body: Option<&Arc<Body>>,
         make: &dyn Fn() -> nfs::Result<Request>,
     ) -> Result<(Record, Option<OpenId>)> {
         loop {
@@ -304,7 +326,14 @@ impl Server {
                 news: SpinLock::new(News::NoneYet),
             });
             let whom = Whom::Caller(waiting.clone());
-            self.submit(Order::new(request, opening, patience, whom)?);
+            self.submit(Order::new(request, opening, body.cloned(), patience, whom)?);
+            // It may be anywhere in a call, even in another socket that copies
+            // from a mapped file of the server.
+            if sched::has_room(SENDING) {
+                self.start_here();
+            } else {
+                self.bell.ring();
+            }
             let end = wait_killably(&waiting.head, || waiting.take());
             match end {
                 Ok(End::Answer(record, open)) => return Ok((record, open)),
@@ -323,42 +352,62 @@ impl Server {
         }
     }
 
-    /// Has the server carry out `request`, and `then` called at its end, maybe
-    /// before this returns. Waits for nothing.
-    pub fn order(&self, patience: &Patience, request: Request, then: Then) -> Result<()> {
-        let order = Order::new(request, None, patience, Whom::Then(then))?;
-        self.submit(order);
-        Ok(())
+    /// Has the server carry out `request`, not before the time `not_before`,
+    /// and `then` called at its end, maybe before this returns. Waits for
+    /// nothing. The thread sends it: callers may be deep in their stack, and a
+    /// socket takes most of one.
+    pub fn order(
+        &self,
+        patience: &Patience,
+        request: Request,
+        body: Option<Arc<Body>>,
+        not_before: u64,
+        then: Then,
+    ) {
+        match copy_of(&request) {
+            Ok(copy) => {
+                let whom = Whom::Then(then);
+                let mut order = Order::with(copy, request, None, body, patience, whom);
+                order.not_before = not_before;
+                self.submit(order);
+                self.bell.ring();
+            }
+            Err(error) => then(End::Unsent(error)),
+        }
     }
 
-    /// Has `order` go out in its turn. The caller sends it if it has the room
-    /// for that on its stack: it may be anywhere in a call, even in another
-    /// socket that copies from a mapped file of the server.
+    /// Has `order` go out in its turn, once somebody starts the orders.
     fn submit(&self, order: Order) {
         // With its place in the list, which takes memory.
         let mut order = LinkedList::from([order]);
+        let mut is_sooner = false;
         let refusal = {
             let mut state = self.state.lock();
             let first = order.front().expect("the order");
-            if state.is_leaving {
+            if state.is_over {
                 Some(Errno::EIO)
             } else if let Some(error) = state.no_way.filter(|_| first.is_first) {
                 Some(error)
             } else {
-                state.next_look = state.next_look.min(first.look.unwrap_or(u64::MAX));
+                let (look, due) = (first.look.unwrap_or(u64::MAX), first.not_before);
+                let next = state.next_look.min(state.next_due);
+                state.next_look = state.next_look.min(look);
+                if due > now() {
+                    state.next_due = state.next_due.min(due);
+                }
+                is_sooner = state.next_look.min(state.next_due) < next;
                 state.orders.append(&mut order);
                 None
             }
         };
-        match refusal {
-            Some(error) => {
-                for order in order {
-                    self.tell(Some(order.call), End::Unsent(error));
-                }
+        if is_sooner {
+            // The thread sleeps until later.
+            self.bell.ring();
+        }
+        if let Some(error) = refusal {
+            for order in order {
+                self.tell(Some(order.call), End::Unsent(error));
             }
-            None if sched::has_room(SENDING) => self.start_here(),
-            // The thread is not deep in its stack.
-            None => self.bell.ring(),
         }
     }
 
@@ -380,16 +429,24 @@ impl Server {
         loop {
             let wanted = {
                 let mut out = self.out.lock();
+                // The thread goes on once the connection took that.
+                if out.waiting() > MOST_WAITING && (!out.flush() || out.waiting() > MOST_WAITING) {
+                    return;
+                }
                 let mut state = self.state.lock();
-                let Some(ask) = state.orders.front().map(|order| order.ask) else {
+                let now = now();
+                let is_due = |order: &Order| order.not_before <= now;
+                let Some(at) = state.orders.iter().position(is_due) else {
                     return;
                 };
-                match state.client.begin(now(), &ask) {
+                let ask = state.orders.iter().nth(at).expect("the order").ask;
+                match state.client.begin(now, &ask) {
                     Begun::Go(sending) => {
-                        let order = state.orders.pop_front().expect("the first order");
+                        let mut taken = take_at(&mut state.orders, at);
+                        let order = taken.pop_front().expect("the order");
                         let message = state.keep(order.call, &sending);
                         drop(state);
-                        self.push(&mut out, message);
+                        self.push(&mut out, &sending, message);
                         continue;
                     }
                     Begun::Wait => return,
@@ -458,6 +515,16 @@ impl Server {
         state.next_look = state.next_look.min(next_look);
     }
 
+    /// Has the thread come back for the orders that may not go out yet.
+    fn look_for_due(&self) {
+        let now = now();
+        let mut state = self.state.lock();
+        if now >= state.next_due {
+            let times = state.orders.iter().map(|order| order.not_before);
+            state.next_due = times.filter(|&at| at > now).min().unwrap_or(u64::MAX);
+        }
+    }
+
     /// Whether so much is under way that nobody should ask for what is not
     /// needed yet.
     pub fn is_busy(&self) -> bool {
@@ -523,10 +590,18 @@ impl Server {
         drop(gone);
     }
 
-    /// Puts a record behind those that go out, and as many as there is room for
-    /// into the socket. The thread sees to the rest.
-    fn push(&self, out: &mut Out, message: Vec<u8>) {
-        out.left.push_back(Bytes::from_vec(message));
+    /// Puts a request behind what goes out, and as much of that as there is room
+    /// for into the socket. The thread sees to the rest.
+    fn push(&self, out: &mut Out, sending: &Sending, message: Message) {
+        match message.pieces() {
+            Some(pieces) => self.push_pieces(out, pieces),
+            // Without memory it is as if it was lost on the way.
+            None => self.state.lock().client.unsent(now(), sending),
+        }
+    }
+
+    fn push_pieces(&self, out: &mut Out, pieces: impl IntoIterator<Item = Bytes>) {
+        out.left.extend(pieces);
         if !out.flush() {
             self.bell.ring();
         }
@@ -549,7 +624,11 @@ impl Server {
             }
             let next = {
                 let state = self.state.lock();
-                [state.client.next_time(), Some(state.next_look)]
+                [
+                    state.client.next_time(),
+                    Some(state.next_look),
+                    Some(state.next_due),
+                ]
             };
             let deadline = next.into_iter().flatten().chain([ends_at]).min();
             let deadline = deadline.filter(|&at| at != u64::MAX);
@@ -565,11 +644,12 @@ impl Server {
     /// Does what the client wants done. Returns whether that was the last.
     fn poll(&self, link: &mut Option<Link>) -> bool {
         self.expire_orders();
+        self.look_for_due();
         loop {
             self.start_orders();
             let mut out = self.out.lock();
             let mut state = self.state.lock();
-            if state.is_leaving && state.orders.is_empty() {
+            if state.is_leaving && state.orders.is_empty() && state.count == 0 {
                 state.client.leave();
             }
             let Some(what) = state.client.poll(now()) else {
@@ -589,16 +669,15 @@ impl Server {
                 }
                 Do::Send(sending, errand) => {
                     drop(state);
-                    // Without memory it is as if it was lost on the way.
                     match self.message(&sending, &errand) {
-                        Some(message) => self.push(&mut out, message),
+                        Some(message) => self.push(&mut out, &sending, message),
                         None => self.state.lock().client.unsent(now(), &sending),
                     }
                 }
                 Do::Resend(sending) => {
                     drop(state);
                     let message = self.again(&sending);
-                    self.push(&mut out, message);
+                    self.push(&mut out, &sending, message);
                 }
                 Do::Return { slot } => {
                     let call = state.end(slot);
@@ -620,7 +699,7 @@ impl Server {
     }
 
     /// The request of the caller in a slot once more.
-    fn again(&self, sending: &Sending) -> Vec<u8> {
+    fn again(&self, sending: &Sending) -> Message {
         let slot = sending.slot as usize;
         let len = {
             let state = self.state.lock();
@@ -636,7 +715,7 @@ impl Server {
         call.message(sending)
     }
 
-    fn message(&self, sending: &Sending, errand: &nfs::client::Errand) -> Option<Vec<u8>> {
+    fn message(&self, sending: &Sending, errand: &nfs::client::Errand) -> Option<Message> {
         let who = Introduction {
             owner: ClientOwner {
                 verifier: self.verifier,
@@ -660,7 +739,10 @@ impl Server {
         });
         let mut request = errand.request(machine, &who).ok()?;
         request.address(sending.xid, sending.turn);
-        Some(request.into_message().bytes)
+        Some(Message {
+            bytes: request.into_message().bytes,
+            body: None,
+        })
     }
 
     /// Begins a connection. How it ends the socket tells.
@@ -818,7 +900,7 @@ impl Server {
 
     /// The server asks something of the client.
     fn called(&self, record: &Record) -> Result<()> {
-        let Ok(Message::Call(call)) = Message::read(record.reader()) else {
+        let Ok(rpc::Message::Call(call)) = rpc::Message::read(record.reader()) else {
             return Err(Errno::EIO);
         };
         let reply = match callback::read(&call, self.place.minor) {
@@ -830,12 +912,13 @@ impl Server {
         if out.left.len() >= MOST_LEFT {
             return Err(Errno::ENOBUFS);
         }
-        self.push(&mut out, reply.bytes);
+        self.push_pieces(&mut out, [Bytes::from_vec(reply.bytes)]);
         Ok(())
     }
 
     /// Nobody answers any more.
     fn end_all(&self) {
+        self.state.lock().is_over = true;
         for slot in 0..SLOTS {
             let call = self.state.lock().end(slot);
             self.tell(call, End::io());
@@ -857,7 +940,7 @@ impl Server {
 
 impl State {
     /// Keeps `call` in its slot, and returns what goes to the server.
-    fn keep(&mut self, mut call: Call, sending: &Sending) -> Vec<u8> {
+    fn keep(&mut self, mut call: Call, sending: &Sending) -> Message {
         let message = call.message(sending);
         self.calls[sending.slot as usize] = Some(call);
         self.count += 1;
@@ -872,17 +955,35 @@ impl State {
     }
 }
 
+/// Room for a copy of `request`.
+fn copy_of(request: &Request) -> Result<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(request.message().len())
+        .map_err(|_| Errno::ENOMEM)?;
+    Ok(copy)
+}
+
 impl Order {
     fn new(
         request: Request,
         opening: Option<Opening>,
+        body: Option<Arc<Body>>,
         patience: &Patience,
         whom: Whom,
     ) -> Result<Order> {
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(request.message().len())
-            .map_err(|_| Errno::ENOMEM)?;
-        Ok(Order {
+        let copy = copy_of(&request)?;
+        Ok(Order::with(copy, request, opening, body, patience, whom))
+    }
+
+    fn with(
+        copy: Vec<u8>,
+        request: Request,
+        opening: Option<Opening>,
+        body: Option<Arc<Body>>,
+        patience: &Patience,
+        whom: Whom,
+    ) -> Order {
+        Order {
             ask: Ask {
                 changes_state: request.changes_state(),
                 limit: patience.limit,
@@ -891,13 +992,15 @@ impl Order {
             call: Call {
                 request,
                 copy,
+                body,
                 whom: Some(whom),
                 opens: opening.map(|opening| opening.access),
             },
+            not_before: 0,
             look: patience.limit.map(|limit| now().saturating_add(limit)),
             is_overdue: false,
             is_first: patience.is_first,
-        })
+        }
     }
 }
 
@@ -911,16 +1014,54 @@ fn take_at(orders: &mut LinkedList<Order>, at: usize) -> LinkedList<Order> {
 
 impl Call {
     /// What goes to the server, in the room for a copy.
-    fn message(&mut self, sending: &Sending) -> Vec<u8> {
+    fn message(&mut self, sending: &Sending) -> Message {
         self.request.address(sending.xid, sending.turn);
-        let mut message = mem::take(&mut self.copy);
-        message.extend_from_slice(&self.request.message().bytes);
-        message
+        let (before, after) = self.request.message().around();
+        let mut bytes = mem::take(&mut self.copy);
+        bytes.extend_from_slice(before);
+        bytes.extend_from_slice(after);
+        let body = self.body.clone().map(|body| (body, before.len()));
+        Message { bytes, body }
+    }
+}
+
+/// A request as it goes out.
+struct Message {
+    bytes: Vec<u8>,
+    /// Goes between these, after so many of them.
+    body: Option<(Arc<Body>, usize)>,
+}
+
+impl Message {
+    /// What it has for the connection. The bytes of pages are copied, as
+    /// programs may change them before the server has them. `None` if there is
+    /// no memory for that.
+    fn pieces(self) -> Option<Vec<Bytes>> {
+        let bytes = Bytes::from_vec(self.bytes);
+        let Some((body, at)) = self.body else {
+            return Some(Vec::from([bytes]));
+        };
+        let mut pieces = Vec::new();
+        pieces.push(bytes.slice(0..at));
+        let (mut left, mut start) = (body.len, body.start);
+        for pages in body.pages.chunks(PIECE / PAGE_SIZE) {
+            let mut piece = Buffer::try_new((pages.len() * PAGE_SIZE - start).min(left))?;
+            for page in pages {
+                let len = left.min(PAGE_SIZE - start);
+                piece.extend(contents::bytes(page, start..start + len));
+                (left, start) = (left - len, 0);
+            }
+            pieces.push(piece.freeze());
+        }
+        if at < bytes.len() {
+            pieces.push(bytes.slice(at..bytes.len()));
+        }
+        Some(pieces)
     }
 }
 
 impl End {
-    fn io() -> End {
+    pub fn io() -> End {
         End::Refused(Status::IO)
     }
 }
@@ -969,6 +1110,11 @@ impl Waiting {
 }
 
 impl Out {
+    /// How many bytes the connection has yet to take.
+    fn waiting(&self) -> usize {
+        self.left.iter().map(Bytes::len).sum()
+    }
+
     /// Returns whether the connection takes what there is, now or later.
     fn flush(&mut self) -> bool {
         let Some(socket) = &self.socket else {
