@@ -316,14 +316,18 @@ impl FdTable {
     /// Lets go of files taken out of the table, without its lock held. They
     /// are closed whatever the error is, which is the first.
     fn closed(&self, files: impl IntoIterator<Item = Arc<OpenFile>>) -> Result<()> {
-        let hook = self.close_hook.get();
-        let number = core::ptr::from_ref(self).addr() as u64;
         let mut result = Ok(());
         for file in files {
-            result = result.and(file.descriptor_closed(number));
-            if let Some(hook) = hook {
-                hook(self, &file);
-            }
+            result = result.and(self.descriptor_closed(&file));
+        }
+        result
+    }
+
+    fn descriptor_closed(&self, file: &OpenFile) -> Result<()> {
+        let number = core::ptr::from_ref(self).addr() as u64;
+        let result = file.descriptor_closed(number);
+        if let Some(hook) = self.close_hook.get() {
+            hook(self, file);
         }
         result
     }
@@ -446,7 +450,9 @@ impl FdTable {
     pub fn close(&self, fd: i32) -> Result<()> {
         let fd = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         let removed = self.take(&mut self.inner.lock(), fd);
-        self.closed([removed.ok_or(Errno::EBADF)?])
+        let file = removed.ok_or(Errno::EBADF)?;
+        self.descriptor_closed(&file)
+            .inspect_err(|_| file.close_failed())
     }
 
     /// Closes every open descriptor from `first` to `last`, both included,
