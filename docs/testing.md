@@ -34,6 +34,8 @@ nix develop -c cargo xtask test --json build/results.json
 | --- | --- | --- |
 | `FILTERS...` | all | Keep tests whose name contains the filter's `::` segments in a row: `mm`, `ktest::mm`, `mm::heap_churn` |
 | `--skip FILTER` | none | Use the same matching to leave out boots and tests. Repeat for more |
+| `--on-linux FILTER` | as Epitaph | On Linux, keep the tests that this names instead. Repeat for more |
+| `--on-one-cpu FILTER` | as with more | On Epitaph with one CPU, keep the tests that this names instead. Repeat for more |
 | `--shard I/N` | `1/1` | Run part I of N of the selection, numbered from 1 |
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |

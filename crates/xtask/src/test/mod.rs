@@ -62,6 +62,14 @@ pub(crate) struct Options {
     /// Leave out matching boots and tests. May be repeated.
     #[arg(long, value_name = "FILTER")]
     skip: Vec<String>,
+    /// On Linux, keep the tests that this names, instead of those that the
+    /// other filters do. May be repeated.
+    #[arg(long, value_name = "FILTER")]
+    on_linux: Vec<String>,
+    /// On Epitaph with one CPU, keep the tests that this names, instead of
+    /// those that the other filters do. May be repeated.
+    #[arg(long, value_name = "FILTER", conflicts_with = "cpus")]
+    on_one_cpu: Vec<String>,
     /// Run part I of N of the selected tests, numbered from 1.
     #[arg(long, value_name = "I/N")]
     shard: Option<shard::Shard>,
@@ -145,6 +153,15 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    /// The filters for `boot`.
+    fn filters_on(&self, boot: &Boot) -> &[String] {
+        match (boot.kernel, boot.cpus) {
+            (Kernel::Linux, _) if !self.on_linux.is_empty() => &self.on_linux,
+            (Kernel::Epitaph, 1) if !self.on_one_cpu.is_empty() => &self.on_one_cpu,
+            _ => &self.filters,
+        }
+    }
+
     fn is_soak(&self) -> bool {
         self.repeat.is_some() || self.duration.is_some()
     }
@@ -274,14 +291,28 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
         all.iter_mut().for_each(|boot| boot.disk = disk);
     }
-    let mut boots = select(all, &options.filters);
-    let mut unmatched = exclude(&mut boots, &options.filters, &options.skip);
+    let mut boots = Vec::new();
+    let mut unmatched = Vec::new();
+    for filters in [&options.filters, &options.on_linux, &options.on_one_cpu] {
+        let its = all.extract_if(.., |boot| options.filters_on(boot) == filters.as_slice());
+        let mut its = select(its.collect(), filters);
+        unmatched.extend(exclude(&mut its, filters, &options.skip));
+        boots.extend(its);
+    }
     for boot in &mut boots {
-        narrow(boot, &options.filters);
+        let filters = options.filters_on(boot);
+        narrow(boot, filters);
         spare(boot, |name| matches_any(name, &options.skip));
     }
     if boots.is_empty() {
         let mut filters = options.filters.clone();
+        filters.extend(options.on_linux.iter().map(|f| format!("--on-linux {f}")));
+        filters.extend(
+            options
+                .on_one_cpu
+                .iter()
+                .map(|f| format!("--on-one-cpu {f}")),
+        );
         filters.extend(options.skip.iter().map(|f| format!("--skip {f}")));
         return Err(format!(
             "no tests matched filters: {}{}",
@@ -594,7 +625,7 @@ pub(super) fn judge(
     let boot_name = boot.name();
     let results = report.results.into_iter();
     results
-        .filter(|raw| is_told(raw, boot, &options.filters))
+        .filter(|raw| is_told(raw, boot, options.filters_on(boot)))
         .filter(|raw| !matches_any(&raw.name, &options.skip))
         .map(|raw| {
             let outcome = expected_failures.outcome(boot.kernel, boot.target, &raw);
@@ -867,6 +898,16 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
         // The other tests named run in the ordinary boot of the image.
         boot.only = boot.expected.clone();
     }
+    shorten(boot, image);
+}
+
+/// Linux cuts its command line at 2048 bytes, and there is more on it than the
+/// names of tests. A user boot with too many has all run that its initramfs
+/// has, which are those that its run has for any of the user boots.
+fn shorten(boot: &mut Boot, image: catalog::Image) {
+    if image == catalog::Image::User && boot.only.join(",").len() > 1000 {
+        boot.only = vec![image.as_str().into()];
+    }
 }
 
 fn matches_any(name: &str, filters: &[String]) -> bool {
@@ -1007,6 +1048,25 @@ mod tests {
         let mut boot = disk_boot(catalog::Image::Swap, &["swap::touch", "swap::fsck"]);
         spare(&mut boot, |name| matches(name, "swap"));
         assert_eq!(boot.expected, ["swap::fsck"]);
+    }
+
+    #[test]
+    fn linux_and_one_cpu_have_filters_of_their_own() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            options: Options,
+        }
+        let line = "xtask user --on-linux user::rseq --on-one-cpu ktest";
+        let mut options = <Line as clap::Parser>::parse_from(line.split(' ')).options;
+        let mut boot = disk_boot(catalog::Image::User, &[]);
+        assert_eq!(options.filters_on(&boot), ["user::rseq"]);
+        boot.kernel = Kernel::Epitaph;
+        assert_eq!(options.filters_on(&boot), ["user"]);
+        boot.cpus = 1;
+        assert_eq!(options.filters_on(&boot), ["ktest"]);
+        options.on_one_cpu.clear();
+        assert_eq!(options.filters_on(&boot), ["user"]);
     }
 
     #[test]
