@@ -18,6 +18,10 @@
 //! serves does for all who use the files over a network. Then they are not
 //! here, and it lets go of them as it hears of closes.
 //!
+//! Another has the locks at its server too, which knows of those that others
+//! have who use the file elsewhere. Such a lock is free here first, then the
+//! server gives it, and then it is here as any other.
+//!
 //! A file has an entry here while something holds or awaits a lock on it.
 //! Whoever does keeps the file open, so its inode's address names it.
 
@@ -25,12 +29,12 @@ pub mod leases;
 pub mod record;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::{cmp::Ordering, fmt::Write};
+use core::{cmp::Ordering, fmt::Write, time::Duration};
 
 use abi::{Errno, FcntlCmd, Flock, FlockOp, LockType};
 use vfs::{
-    Dev, FdTable, HeldLocks, Inode, Lock, LockKind, LockRequest, LockWaiters, Locks, OpenFile,
-    Span, Whence, LAST_BYTE,
+    AccessMode, Dev, FdTable, HeldLocks, Inode, KnownLocks, Lock, LockKind, LockRequest,
+    LockWaiters, Locks, OpenFile, Span, Whence, LAST_BYTE,
 };
 
 use crate::{
@@ -88,6 +92,16 @@ impl Waiter {
     /// Its place in [`WAITS`].
     fn place(&self) -> (usize, i32) {
         (self.owner, self.thread)
+    }
+}
+
+impl Waiter {
+    fn for_lock(lock: &Lock<Owner>) -> Arc<Waiter> {
+        Arc::new(Waiter {
+            owner: lock.owner.address,
+            thread: current().thread().tid(),
+            called: WaitQueue::new(),
+        })
     }
 }
 
@@ -303,44 +317,218 @@ impl Entry {
         drop(held);
     }
 
-    /// Takes `lock`. While another is in its way, fails with `EAGAIN`, or
-    /// waits: until a signal comes, or not at all if the one in the way
-    /// waits for the caller already, which is `EDEADLK`.
-    fn lock(&self, space: Space, lock: Lock<Owner>, wait: bool) -> Result<(), Errno> {
-        let locks = self.locks();
-        if locks.state.lock().table(space).take(lock).is_ok() {
+    /// Takes `lock`, at the `server` too if it has one. While another is in its
+    /// way, fails with `EAGAIN`, or waits: until a signal comes, or not at all if
+    /// the one in the way waits for the caller already, which is `EDEADLK`.
+    fn lock(
+        &self,
+        space: Space,
+        lock: Lock<Owner>,
+        wait: bool,
+        server: Option<&Arc<dyn Inode>>,
+    ) -> Result<(), Errno> {
+        if let Some(server) = server {
+            return self.lock_shared(space, lock, wait, server);
+        }
+        if self.locks().state.lock().table(space).take(lock).is_ok() {
             return Ok(());
         }
         if !wait {
             return Err(Errno::EAGAIN);
         }
-        let waiter = Arc::new(Waiter {
-            owner: lock.owner.address,
-            thread: current().thread().tid(),
-            called: WaitQueue::new(),
+        let waiter = Waiter::for_lock(&lock);
+        let outcome = self.wait(space, &lock, &waiter, |table| {
+            // Whoever it is in the way of waits for it already.
+            table.take(lock).map(|()| _ = table.leave(&waiter))
         });
+        self.leave(space, &waiter, outcome.is_ok());
+        outcome
+    }
+
+    /// [`Entry::lock`] for a file whose locks its `server` has too. While that is
+    /// asked, those who wait here for the same bytes go on doing so.
+    fn lock_shared(
+        &self,
+        space: Space,
+        lock: Lock<Owner>,
+        wait: bool,
+        server: &Arc<dyn Inode>,
+    ) -> Result<(), Errno> {
+        let Lock { owner, kind, span } = lock;
+        let shared = self.shared(space, owner, Some(kind), span);
+        let is_free = |table: &mut Table| match table.held.conflict(&lock) {
+            Some(other) => Err(other.owner),
+            None => Ok(()),
+        };
+        if !wait {
+            is_free(self.locks().state.lock().table(space)).map_err(|_| Errno::EAGAIN)?;
+            return server.share_lock(&shared.request(), None, &shared);
+        }
+        let waiter = Waiter::for_lock(&lock);
+        let mut pause = Duration::ZERO;
+        let outcome = loop {
+            let waited = self.wait(space, &lock, &waiter, is_free);
+            let outcome = waited
+                .and_then(|()| server.share_lock(&shared.request(), Some(&mut pause), &shared));
+            if waited.is_err() || outcome != Err(Errno::EAGAIN) {
+                break outcome;
+            }
+        };
+        self.leave(space, &waiter, outcome.is_ok());
+        outcome
+    }
+
+    /// Waits until `take` finds nothing in the way of `lock`.
+    fn wait(
+        &self,
+        space: Space,
+        lock: &Lock<Owner>,
+        waiter: &Arc<Waiter>,
+        take: impl Fn(&mut Table) -> Result<(), Owner>,
+    ) -> Result<(), Errno> {
         let attempt = || {
-            let mut state = locks.state.lock();
+            let mut state = self.locks().state.lock();
             let table = state.table(space);
-            match table.take(lock) {
-                Ok(()) => {
-                    // Whoever it is in the way of waits for it already.
-                    let _ = table.leave(&waiter);
-                    Some(Ok(()))
-                }
-                Err(other) if table.wait(&waiter, lock, other) => None,
+            match take(table) {
+                Ok(()) => Some(Ok(())),
+                Err(other) if table.wait(waiter, *lock, other) => None,
                 Err(_) => Some(Err(Errno::EDEADLK)),
             }
         };
-        let outcome = signal::wait(&waiter.called, None, Restart::Sys, attempt);
-        if !matches!(outcome, Ok(Some(Ok(())))) {
-            let mut state = locks.state.lock();
-            let table = state.table(space);
-            if table.leave(&waiter) {
-                table.call();
+        signal::wait(&waiter.called, None, Restart::Sys, attempt)?.expect("no deadline")
+    }
+
+    /// `waiter` waits no more. Unless it `has` its lock, others are to try who
+    /// would have waited for it.
+    fn leave(&self, space: Space, waiter: &Arc<Waiter>, has: bool) {
+        let mut state = self.locks().state.lock();
+        let table = state.table(space);
+        if table.leave(waiter) && !has {
+            table.call();
+        }
+    }
+
+    fn shared(&self, space: Space, owner: Owner, kind: Option<LockKind>, span: Span) -> Shared<'_> {
+        Shared {
+            entry: self,
+            space,
+            owner,
+            kind,
+            span,
+        }
+    }
+
+    /// Lets go of what `owner` has of `span`, at the `server` too if it has one.
+    fn let_go(
+        &self,
+        space: Space,
+        owner: Owner,
+        span: Span,
+        server: Option<&Arc<dyn Inode>>,
+    ) -> Result<(), Errno> {
+        let Some(server) = server else {
+            self.unlock(space, owner, span);
+            return Ok(());
+        };
+        let has_some = {
+            let mut state = self.locks().state.lock();
+            state.table(space).held.held_in(owner, span).is_some()
+        };
+        if !has_some {
+            return Ok(());
+        }
+        let shared = self.shared(space, owner, None, span);
+        server.share_lock(&shared.request(), None, &shared)
+    }
+}
+
+/// Gives up what `owner` has on `file`, who goes away and waits for nothing.
+fn release(file: &OpenFile, space: Space, owner: Owner) {
+    match sharer(file, matches!(space, Space::Whole)) {
+        // It may know the owner of locks that are gone already.
+        Some(server) => {
+            if let Ok(entry) = Entry::of(file) {
+                let shared = entry.shared(space, owner, None, Span::FILE);
+                server.leave_locks(&shared.request(), Some(&shared));
             }
         }
-        outcome?.expect("no deadline")
+        None => {
+            if let Some(entry) = Entry::existing(file) {
+                entry.unlock(space, owner, Span::FILE);
+            }
+        }
+    }
+}
+
+/// A lock that a server is asked for as well, or is to let go of.
+struct Shared<'a> {
+    entry: &'a Entry,
+    space: Space,
+    owner: Owner,
+    kind: Option<LockKind>,
+    span: Span,
+}
+
+impl Shared<'_> {
+    fn request(&self) -> LockRequest {
+        LockRequest {
+            owner: self.owner.address as u64,
+            kind: self.kind,
+            span: self.span,
+            is_whole: matches!(self.space, Space::Whole),
+        }
+    }
+
+    fn lock(&self) -> Option<Lock<Owner>> {
+        self.kind.map(|kind| Lock {
+            owner: self.owner,
+            kind,
+            span: self.span,
+        })
+    }
+}
+
+impl KnownLocks for Shared<'_> {
+    fn is_free(&self) -> bool {
+        let mut state = self.entry.locks().state.lock();
+        let held = &state.table(self.space).held;
+        self.lock()
+            .is_none_or(|lock| held.conflict(&lock).is_none())
+    }
+
+    fn change(&self) {
+        match self.lock() {
+            Some(lock) => {
+                let mut state = self.entry.locks().state.lock();
+                let taken = state.table(self.space).take(lock);
+                debug_assert!(taken.is_ok(), "nobody else took one since it was free");
+            }
+            None => self.entry.unlock(self.space, self.owner, self.span),
+        }
+    }
+
+    fn give_up(&self) {
+        let is_weaker = |lock: &Lock<Owner>| lock.kind == LockKind::Shared;
+        let Some(lock) = self.lock().filter(is_weaker) else {
+            return;
+        };
+        let mut state = self.entry.locks().state.lock();
+        let table = state.table(self.space);
+        let mut rest = self.span;
+        while let Some(held) = table.held.held_in(self.owner, rest) {
+            if held.kind == LockKind::Exclusive {
+                let span = Span {
+                    first: held.span.first.max(rest.first),
+                    last: held.span.last.min(rest.last),
+                };
+                let taken = table.take(Lock { span, ..lock });
+                debug_assert!(taken.is_ok(), "nobody has one beside an exclusive one");
+            }
+            if held.span.last >= rest.last {
+                break;
+            }
+            rest.first = held.span.last + 1;
+        }
     }
 }
 
@@ -395,6 +583,20 @@ fn keeper(file: &OpenFile, whole: bool) -> Option<&Arc<dyn Inode>> {
     file.inode().filter(|inode| inode.keeps_locks(whole))
 }
 
+/// The same if a server has them as well as the kernel.
+fn sharer(file: &OpenFile, whole: bool) -> Option<&Arc<dyn Inode>> {
+    file.inode().filter(|inode| inode.shares_locks(whole))
+}
+
+/// Whether a file that is open for `access` may have a lock of `kind` that not
+/// only its users here see.
+fn allows(access: AccessMode, kind: LockKind) -> bool {
+    match kind {
+        LockKind::Shared => access.readable(),
+        LockKind::Exclusive => access.writable(),
+    }
+}
+
 /// Asks `keeper` to take a lock or to let go of one.
 fn ask(keeper: &Arc<dyn Inode>, lock: &LockRequest, waits: bool) -> Result<(), Errno> {
     keeper.set_lock(lock, waits).map_err(|err| match err {
@@ -430,14 +632,20 @@ pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
         };
         return ask(keeper, &lock, wait).map(|()| 0);
     }
+    let server = sharer(file, true);
     let Some(kind) = kind else {
         if let Some(entry) = Entry::existing(file) {
-            entry.unlock(Space::Whole, owner, Span::FILE);
+            entry.let_go(Space::Whole, owner, Span::FILE, server)?;
         }
         return Ok(0);
     };
     let entry = Entry::of(file)?;
-    {
+    if server.is_some() {
+        // For the server it is one of `fcntl`, which changes in one step.
+        if !file.access().is_some_and(|access| allows(access, kind)) {
+            return Err(Errno::EBADF);
+        }
+    } else {
         let mut state = entry.locks().state.lock();
         match state.whole.held.kind_of(owner) {
             Some(held) if held == kind => return Ok(0),
@@ -451,7 +659,7 @@ pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
         kind,
         span: Span::FILE,
     };
-    entry.lock(Space::Whole, lock, wait)?;
+    entry.lock(Space::Whole, lock, wait, server)?;
     Ok(0)
 }
 
@@ -484,6 +692,7 @@ pub fn fcntl(
     };
     let span = span(&file, flock)?;
     let keeper = keeper(&file, false);
+    let server = sharer(&file, false);
     let request = LockRequest {
         owner: owner.address as u64,
         kind,
@@ -496,8 +705,17 @@ pub fn fcntl(
         if kind.is_none() && (!of_description || keeper.is_some()) {
             return Err(Errno::EINVAL);
         }
-        let conflict = match keeper {
-            Some(keeper) => keeper.lock_conflict(&request)?.map(|held| Lock {
+        let known = keeper.is_none().then(|| Entry::existing(&file)).flatten();
+        let known = known.and_then(|entry| {
+            let held = &entry.locks().state.lock().records.held;
+            match kind {
+                Some(kind) => held.conflict(&Lock { owner, kind, span }),
+                None => held.held_in(owner, span),
+            }
+        });
+        let elsewhere = keeper.or(server.filter(|_| kind.is_some()));
+        let conflict = match elsewhere.filter(|_| known.is_none()) {
+            Some(elsewhere) => elsewhere.lock_conflict(&request)?.map(|held| Lock {
                 owner: Owner {
                     address: 0,
                     pid: if of_description { -1 } else { held.owner },
@@ -506,13 +724,7 @@ pub fn fcntl(
                 kind: held.kind,
                 span: held.span,
             }),
-            None => Entry::existing(&file).and_then(|entry| {
-                let held = &entry.locks().state.lock().records.held;
-                match kind {
-                    Some(kind) => held.conflict(&Lock { owner, kind, span }),
-                    None => held.held_in(owner, span),
-                }
-            }),
+            None => known,
         };
         return Ok(Some(match conflict {
             Some(held) => describe(&held),
@@ -526,15 +738,11 @@ pub fn fcntl(
         if let Some(keeper) = keeper {
             ask(keeper, &request, false)?;
         } else if let Some(entry) = Entry::existing(&file) {
-            entry.unlock(Space::Records, owner, span);
+            entry.let_go(Space::Records, owner, span, server)?;
         }
         return Ok(None);
     };
-    let allowed = match kind {
-        LockKind::Shared => access.readable(),
-        LockKind::Exclusive => access.writable(),
-    };
-    if !allowed {
+    if !allows(access, kind) {
         return Err(Errno::EBADF);
     }
     let wait = matches!(command, FcntlCmd::F_SETLKW | FcntlCmd::F_OFD_SETLKW);
@@ -559,12 +767,18 @@ pub fn fcntl(
         false => crate::fs::watch_closes(files),
     }
     let entry = Entry::of(&file)?;
-    entry.lock(Space::Records, Lock { owner, kind, span }, wait)?;
-    if !of_description && !still_open() {
-        entry.unlock(Space::Records, owner, span);
-        return Err(Errno::EBADF);
+    let taken = entry.lock(Space::Records, Lock { owner, kind, span }, wait, server);
+    if of_description || still_open() {
+        return taken.map(|()| None);
     }
-    Ok(None)
+    if taken.is_ok() {
+        let _ = entry.let_go(Space::Records, owner, span, server);
+    }
+    if let Some(server) = server {
+        // It may have met the owner after the last descriptor was closed.
+        server.leave_locks(&request, None);
+    }
+    Err(taken.err().unwrap_or(Errno::EBADF))
 }
 
 /// The bytes `flock` names in `file`.
@@ -623,10 +837,10 @@ fn shown_owner(pid: i32) -> i32 {
 
 /// Gives up what the description `file`, which goes away, owns.
 fn description_released(file: &OpenFile) {
+    let owner = Owner::description(file);
+    release(file, Space::Whole, owner);
+    release(file, Space::Records, owner);
     if let Some(entry) = Entry::existing(file) {
-        let owner = Owner::description(file);
-        entry.unlock(Space::Whole, owner, Span::FILE);
-        entry.unlock(Space::Records, owner, Span::FILE);
         let locks = entry.locks();
         let _ = locks.state.lock().leases.release(locks, owner);
     }
@@ -635,14 +849,12 @@ fn description_released(file: &OpenFile) {
 /// Gives up the record locks on `file` of the process that closed a
 /// descriptor of it.
 pub fn descriptor_closed(table: &FdTable, file: &OpenFile) {
-    if let Some(entry) = Entry::existing(file) {
-        let owner = Owner {
-            address: (&raw const *table).addr(),
-            pid: 0,
-            taker: -1,
-        };
-        entry.unlock(Space::Records, owner, Span::FILE);
-    }
+    let owner = Owner {
+        address: (&raw const *table).addr(),
+        pid: 0,
+        taker: -1,
+    };
+    release(file, Space::Records, owner);
 }
 
 /// `/proc/locks`: the locks that are held. A piece goes on in the file, by its

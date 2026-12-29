@@ -38,6 +38,20 @@ pub struct LockRequest {
     pub is_whole: bool,
 }
 
+/// What the kernel knows of a lock that a server is asked for too, or is to let
+/// go of.
+pub trait KnownLocks {
+    /// Whether nobody here has a lock in the way.
+    fn is_free(&self) -> bool;
+
+    /// Notes that the owner has the lock, or lets go of it.
+    fn change(&self);
+
+    /// Notes that nobody knows whether the server gave the lock. An exclusive
+    /// one that it was to replace may have become shared there.
+    fn give_up(&self);
+}
+
 impl Span {
     pub const FILE: Span = Span {
         first: 0,

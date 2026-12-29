@@ -77,7 +77,7 @@ pub use self::inode::{
     S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::lock::{
-    Held as HeldLocks, Lock, LockKind, LockRequest, LockWaiters, Locks, Span, LAST_BYTE,
+    Held as HeldLocks, KnownLocks, Lock, LockKind, LockRequest, LockWaiters, Locks, Span, LAST_BYTE,
 };
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{nothing, MountNs, NewMount, NOTHING};

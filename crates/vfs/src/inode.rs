@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use core::time::Duration;
 
 use abi::{FallocFlags, OpenFlags, Seals, Timespec};
 use lock::Mutex;
@@ -14,8 +15,8 @@ use crate::names::Known;
 use crate::notify::Identity;
 use crate::tag::Tag;
 use crate::{
-    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Lock, LockRequest, MountNs, Page, Path,
-    PollEvents, PollHead, Result, SleepyMutex, Synchrony, Told, Watcher, WriteErrors,
+    Access, Acl, AclKind, Acls, Cred, Errno, FileOps, KnownLocks, Lock, LockRequest, MountNs, Page,
+    Path, PollEvents, PollHead, Result, SleepyMutex, Synchrony, Told, Watcher, WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -1013,9 +1014,37 @@ pub trait Inode: Any + Send + Sync {
         false
     }
 
+    /// Whether a server has the locks on the open file as well as the kernel, for
+    /// those who use the file elsewhere. The kernel asks for them there once
+    /// nobody here has one in the way.
+    fn shares_locks(&self, _whole: bool) -> bool {
+        false
+    }
+
+    /// Takes a lock at the server that [shares](Inode::shares_locks) them, or lets
+    /// go of one, and has `known` note that at the right moment. While another is
+    /// in the way it fails with `EAGAIN`. Who `waits` comes again then, after a
+    /// pause here that follows the last one, which a signal ends.
+    fn share_lock(
+        &self,
+        _lock: &LockRequest,
+        _waits: Option<&mut Duration>,
+        _known: &dyn KnownLocks,
+    ) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// The owner that `all` names is gone with all its locks, which `known` notes.
+    /// Without that he is gone only if he has nothing locked. Waits for nothing.
+    fn leave_locks(&self, _all: &LockRequest, known: Option<&dyn KnownLocks>) {
+        if let Some(known) = known {
+            known.change();
+        }
+    }
+
     /// The lock that is in the way of `wanted`, for a filesystem that
-    /// [keeps](Inode::keeps_locks) them, with the process that has it: 0 for
-    /// one that cannot be told.
+    /// [keeps](Inode::keeps_locks) or [shares](Inode::shares_locks) them, with the
+    /// process that has it: 0 for one that cannot be told.
     fn lock_conflict(&self, _wanted: &LockRequest) -> Result<Option<Lock<i32>>> {
         Err(Errno::EOPNOTSUPP)
     }
