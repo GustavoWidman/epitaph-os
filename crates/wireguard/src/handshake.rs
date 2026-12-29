@@ -210,6 +210,13 @@ impl Handshake {
         self.accepted = None;
     }
 
+    /// Wipes all that is secret, also what is shared before a handshake.
+    pub fn forget(&mut self) {
+        self.clear();
+        self.shared = None;
+        self.preshared = Secret::zero();
+    }
+
     /// The index of the initiation that waits for an answer.
     pub fn index(&self) -> Option<u32> {
         self.sent.as_ref().map(|sent| sent.index)

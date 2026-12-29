@@ -192,6 +192,11 @@ impl Signer {
         }
     }
 
+    /// Wipes the cookie.
+    pub fn forget(&mut self) {
+        self.cookie = None;
+    }
+
     /// Takes the cookie that came for the last message. Returns whether it
     /// did.
     pub fn take(&mut self, reply: &Cookie, now: Instant) -> bool {

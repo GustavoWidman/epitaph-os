@@ -2,7 +2,10 @@
 //! and which packets have come already.
 
 use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicBool, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
     time::Duration,
 };
 
@@ -56,6 +59,30 @@ impl<S> LeftKey<S> {
     }
 }
 
+/// How many [`Keypair`]s there are, whoever has them.
+static ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any [`Keypair`] is not wiped yet.
+pub fn is_any_alive() -> bool {
+    ALIVE.load(Acquire) != 0
+}
+
+/// Counts a [`Keypair`] for as long as it has its keys.
+struct Alive;
+
+impl Alive {
+    fn new() -> Alive {
+        ALIVE.fetch_add(1, Relaxed);
+        Alive
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, Release);
+    }
+}
+
 /// The two keys of a session.
 pub struct Keypair {
     /// Whether this side asked for the handshake. It alone asks for the next
@@ -72,6 +99,8 @@ pub struct Keypair {
     seals: AtomicBool,
     /// What `next` was when the key was left.
     left: AtomicU64,
+    /// The last field, as those before it are wiped first.
+    _alive: Alive,
 }
 
 impl Keypair {
@@ -98,6 +127,7 @@ impl Keypair {
             next: AtomicU64::new(0),
             seals: AtomicBool::new(true),
             left: AtomicU64::new(0),
+            _alive: Alive::new(),
         }
     }
 
@@ -122,6 +152,7 @@ impl Keypair {
             receiving,
             next: AtomicU64::new(next),
             left: AtomicU64::new(0),
+            _alive: Alive::new(),
         }
     }
 
