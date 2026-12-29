@@ -265,6 +265,126 @@ fn starts_at_the_emptiest() -> TestResult {
     ended
 }
 
+/// A thread that waited for long counts as one that could use more of a CPU
+/// until after its next sleep. What the host took of the time is no wait, so
+/// the thread that keeps the CPU goes by the time without it.
+fn long_waits_count() -> TestResult {
+    let last = percpu::online().iter().last().unwrap_or(0);
+    if last == 0 {
+        return Ok(());
+    }
+    plant::areas();
+    // A CPU that starts a thread on another may not hear yet what that one had
+    // lost before, which then counts as lost while the thread waits. So this is
+    // far more than has to count.
+    let long = sched::STARVES * 4;
+    // The last CPU has lost time by then that the one a thread moves to has not.
+    for (stolen, moves) in [
+        (long, false),
+        (Duration::ZERO, false),
+        (Duration::ZERO, true),
+    ] {
+        let starves = stolen.is_zero();
+        let waited = Arc::new(AtomicBool::new(false));
+        let (join, waits) = (Join::new(), waited.clone());
+        join.spawn_on(only(last), move || {
+            while percpu::this().waiting.load(Ordering::Relaxed) == 0 {
+                spin_loop();
+            }
+            if !starves {
+                rob(stolen, true);
+                return Ok(());
+            }
+            // The other thread may move after the first of these.
+            for _ in 0..2 {
+                let end = plant::unstolen() + long.as_nanos() as u64;
+                while plant::unstolen() < end {
+                    spin_loop();
+                }
+                waited.store(true, Ordering::Release);
+            }
+            Ok(())
+        })?;
+        let waiting = join.spawn_on(only(last), move || {
+            let task = sched::current();
+            check(
+                task.is_starved() == starves,
+                "a wait counts with what the host took, or a long one does not",
+            )?;
+            sched::sleep(Duration::from_millis(1));
+            check(
+                task.is_starved() == starves,
+                "nobody knows any more that a thread waited for long",
+            )?;
+            sched::sleep(Duration::from_millis(1));
+            check(
+                !task.is_starved(),
+                "a thread that does not wait any more counts as if it did",
+            )
+        })?;
+        if moves {
+            while !waits.load(Ordering::Acquire) {
+                sched::sleep(Duration::from_millis(1));
+            }
+            sched::set_affinity(&waiting, only(0));
+        }
+        join.wait(2)?;
+    }
+    Ok(())
+}
+
+/// Many threads on one CPU that sleep now and then spread over the CPUs that
+/// they may run on.
+fn threads_that_nap_spread() -> TestResult {
+    const COUNT: usize = 100;
+    const WORK: Duration = Duration::from_micros(300);
+    const REST: Duration = Duration::from_millis(2);
+    let me = percpu::this().id;
+    let others: Vec<usize> = percpu::online().iter().filter(|&cpu| cpu != me).collect();
+    let &[first, second, ..] = &others[..] else {
+        return Ok(());
+    };
+    let (join, over) = (Join::new(), Arc::new(AtomicBool::new(false)));
+    let mut tasks = Vec::new();
+    let mut failed = Ok(());
+    for _ in 0..COUNT {
+        let ends = over.clone();
+        let spawned = join.spawn_on(only(first), move || {
+            while !ends.load(Ordering::Acquire) {
+                compute_until(time::now() + WORK);
+                sched::sleep(REST);
+            }
+            Ok(())
+        });
+        match spawned {
+            Ok(task) => tasks.push(task),
+            Err(why) => failed = Err(why),
+        }
+    }
+    for task in &tasks {
+        sched::set_affinity(task, CpuSet(1 << first | 1 << second));
+    }
+    let on_first = || tasks.iter().filter(|task| task.cpu() == first).count();
+    let end = time::now() + Duration::from_secs(10);
+    // A few may come and go, so it has to be about half of them for a while.
+    let mut even = 0;
+    while even < 10 && time::now() < end {
+        sched::sleep(Duration::from_millis(10));
+        even = match on_first().abs_diff(COUNT / 2) <= COUNT / 10 {
+            true => even + 1,
+            false => 0,
+        };
+    }
+    over.store(true, Ordering::Release);
+    let ended = join.wait(tasks.len());
+    failed?;
+    ended?;
+    check(
+        even >= 10,
+        "threads that sleep now and then stay on a full CPU",
+    )
+}
+
 /// How long a thread that always has work may keep its CPU from another:
 /// many slices, as the machine of the test may stand still for a while.
 const HOGGED: Duration = Duration::from_secs(1);
@@ -508,6 +628,8 @@ pub(super) const TESTS: &[Test] = &[
     ("share_of_endless_work", share_of_endless_work),
     ("share_of_short_sleeps", share_of_short_sleeps),
     ("starts_at_the_emptiest", starts_at_the_emptiest),
+    ("long_waits_count", long_waits_count),
+    ("threads_that_nap_spread", threads_that_nap_spread),
     ("wakes_beside_a_busy_thread", wakes_beside_a_busy_thread),
     ("waits_with_nothing_to_give", waits_with_nothing_to_give),
     (

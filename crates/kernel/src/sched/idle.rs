@@ -308,10 +308,11 @@ pub(crate) fn quiet(
 /// Queues `task`, which is new, on `cpu`, this one, whose state `sched` is.
 #[cfg(feature = "ktest")]
 fn add_quietly(cpu: &PerCpu, sched: &mut super::CpuSched, task: alloc::sync::Arc<super::Task>) {
-    let now = time::now();
+    let moment = sched.moment();
+    let now = moment.now;
     task.set_cpu(cpu.id);
     task.set_state(super::State::Runnable);
-    task.queued.wait(now);
+    task.queued.wait(moment);
     pressure::queued(cpu.id, &task, now);
     sched.add(task);
     sched.show(cpu);

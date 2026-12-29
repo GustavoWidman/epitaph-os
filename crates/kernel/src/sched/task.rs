@@ -165,6 +165,8 @@ pub struct Task {
     /// A tick found the task running since it last blocked. Changes under
     /// the lock of the CPU the task is on.
     pub(super) busy: AtomicBool,
+    /// One of [`Starved`]. Changes under the lock of the CPU the task is on.
+    pub(super) starved: AtomicU8,
     /// Whether it gave others something to do since it last woke up. Only the
     /// task itself writes it.
     gives: AtomicBool,
@@ -227,7 +229,7 @@ impl cgroup::cpu::Task for Task {
     }
 
     fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::Relaxed)
+        self.counts_as_busy()
     }
 
     fn gives_way(&self) -> bool {
@@ -238,6 +240,18 @@ impl cgroup::cpu::Task for Task {
     fn cpus(&self) -> u64 {
         self.affinity().0
     }
+}
+
+/// Whether a task had to [wait for long](super::STARVES) for a CPU: since it
+/// last woke up, or before it last went to sleep. That holds until the next time
+/// that it sleeps, as a balancer sees only tasks that wait, and a wait is over
+/// when its length is known.
+pub(super) struct Starved;
+
+impl Starved {
+    pub const NO: u8 = 0;
+    pub const BEFORE: u8 = 1;
+    pub const NOW: u8 = 2;
 }
 
 impl Task {
@@ -281,6 +295,7 @@ impl Task {
             turns: AtomicU64::new(0),
             queued: Queued::new(),
             busy: AtomicBool::new(false),
+            starved: AtomicU8::new(Starved::NO),
             gives: AtomicBool::new(false),
             gave: AtomicBool::new(false),
             cut_in: AtomicU64::new(0),
@@ -330,6 +345,7 @@ impl Task {
             turns: AtomicU64::new(0),
             queued: Queued::new(),
             busy: AtomicBool::new(false),
+            starved: AtomicU8::new(Starved::NO),
             gives: AtomicBool::new(false),
             gave: AtomicBool::new(false),
             cut_in: AtomicU64::new(0),
@@ -358,6 +374,11 @@ impl Task {
     #[inline]
     pub(super) fn ends_run(&self) {
         self.busy.store(false, Ordering::Relaxed);
+        match self.starved.load(Ordering::Relaxed) {
+            Starved::NO => {}
+            Starved::NOW => self.starved.store(Starved::BEFORE, Ordering::Relaxed),
+            _ => self.starved.store(Starved::NO, Ordering::Relaxed),
+        }
         let gives = self.gives.load(Ordering::Relaxed);
         self.gave.store(gives, Ordering::Relaxed);
         self.gives.store(false, Ordering::Relaxed);
@@ -384,6 +405,16 @@ impl Task {
     #[cfg(feature = "ktest")]
     pub(crate) fn times_held_back(&self) -> u64 {
         self.held_back.load(Ordering::Relaxed)
+    }
+
+    /// Whether the task keeps a CPU busy, or would if it got more of one.
+    pub(super) fn counts_as_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed) || self.starved.load(Ordering::Relaxed) != Starved::NO
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn is_starved(&self) -> bool {
+        self.starved.load(Ordering::Relaxed) != Starved::NO
     }
 
     /// Whether a tick found the task running since it last blocked.
@@ -430,6 +461,10 @@ impl Task {
     }
 
     pub(super) fn set_cpu(&self, cpu: usize) {
+        let before = self.cpu.load(Ordering::Relaxed);
+        if before != cpu {
+            self.queued.moves(before, cpu);
+        }
         self.cpu.store(cpu, Ordering::Release);
     }
 

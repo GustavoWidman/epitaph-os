@@ -19,8 +19,8 @@ use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
 use super::{
-    choose_cpu, enqueue, group::Starving, let_go, pressure, schedule, wake, with_current, CpuSched,
-    State, Task, SHORT_SLICE, SLICE,
+    choose_cpu, enqueue, group::Starving, let_go, pressure, schedule, task::Starved, wake,
+    with_current, CpuSched, State, Task, SHORT_SLICE, SLICE,
 };
 use crate::{
     percpu::{self, CpuSet, PerCpu},
@@ -392,6 +392,7 @@ fn reclass(task: &Arc<Task>, new: Scheduling, lent: Rank) {
         }
         // Only ordinary tasks count as busy.
         task.busy.store(false, Ordering::Relaxed);
+        task.starved.store(Starved::NO, Ordering::Relaxed);
         task.store_scheduling(new, lent);
         task.standing.reweigh(shares(old), shares(new));
         task.begin_turn();

@@ -254,6 +254,13 @@ pub(crate) mod plant {
         super::total(cpu)
     }
 
+    /// The clock, in nanoseconds, less what was stolen from this CPU until
+    /// then. A difference is what the CPU had meanwhile.
+    pub fn unstolen() -> u64 {
+        let moment = moment(percpu::this().id);
+        moment.now.as_nanos().saturating_sub(moment.stolen)
+    }
+
     pub fn is_off(cpu: usize) -> bool {
         super::is_off(cpu)
     }
