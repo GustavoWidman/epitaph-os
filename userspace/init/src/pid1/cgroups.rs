@@ -17,6 +17,7 @@ use unit::name::Name;
 use unit::systemctl::Usage;
 use unit::value::{self, SIGKILL};
 
+use super::processes::Stat;
 use crate::sys;
 
 pub const ROOT: &str = "/sys/fs/cgroup";
@@ -57,18 +58,8 @@ pub(super) fn resolve(
             (pid, Rc::clone(fd))
         }
     };
-    // Field 9 is flags. The parenthesized comm can itself contain spaces,
-    // closing parentheses, newlines and bytes outside UTF-8.
-    let stat = fs::read(format!("/proc/{pid}/stat")).map_err(|_| missing(pid))?;
-    let fields = stat.rsplit(|b| *b == b')').next().unwrap_or_default();
-    let flags = fields
-        .split(u8::is_ascii_whitespace)
-        .filter(|s| !s.is_empty())
-        .nth(6)
-        .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
-        .ok_or_else(invalid)?;
-    const PF_KTHREAD: u32 = 0x0020_0000;
-    if flags & PF_KTHREAD != 0 {
+    let stat = Stat::of(pid).ok_or_else(|| missing(pid))?;
+    if stat.is_kernel_thread().ok_or_else(invalid)? {
         return Err((
             Error::InvalidArgs,
             format!("Process {pid} is a kernel thread, refusing."),
