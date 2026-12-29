@@ -83,6 +83,25 @@ pub enum VmaName {
     Segment(Attachment),
 }
 
+impl VmaName {
+    /// What comes before the name that a program gave: that of private memory,
+    /// and of shared memory without a file.
+    const GIVEN: [&[u8]; 2] = [b"[anon:", b"[anon_shmem:"];
+
+    /// The one of anonymous memory that a program named `name`.
+    fn given(name: &[u8], is_shared: bool) -> Self {
+        let before = Self::GIVEN[usize::from(is_shared)];
+        Self::Path([before, name, b"]"].concat().into())
+    }
+
+    fn is_given(&self) -> bool {
+        match self {
+            Self::Path(path) => Self::GIVEN.iter().any(|before| path.starts_with(before)),
+            _ => false,
+        }
+    }
+}
+
 /// What a program asked of a mapping with the flags of `mmap`, `madvise`,
 /// `mlock` and `mseal`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -251,6 +270,25 @@ impl Vma {
         };
         let file = object.file();
         file.is_some_and(|file| file.mount_flags().contains(MountFlags::NOEXEC))
+    }
+
+    /// What it is called once a program names it `name`, or nothing. The heap,
+    /// the stack and the kernel's own pages keep their names. `EBADF` for a
+    /// mapping of a file.
+    pub(super) fn renamed(&self, name: Option<&[u8]>) -> Result<VmaName, Errno> {
+        match &self.name {
+            VmaName::Heap | VmaName::Stack | VmaName::Vdso | VmaName::Vvar => {
+                return Ok(self.name.clone())
+            }
+            VmaName::Path(_) if !self.name.is_given() => return Err(Errno::EBADF),
+            VmaName::Segment(_) => return Err(Errno::EBADF),
+            VmaName::Path(_) | VmaName::Anonymous => {}
+        }
+        let is_shared = self.sharing == Sharing::Shared && !self.traits.contains(Traits::PINNED);
+        Ok(match name {
+            Some(name) => VmaName::given(name, is_shared),
+            None => VmaName::Anonymous,
+        })
     }
 
     /// Whether `next`, which starts where this one ends, goes on with it:

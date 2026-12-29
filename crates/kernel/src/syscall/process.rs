@@ -9,7 +9,7 @@ use abi::{
     Pod, Rlimit, Rusage, Siginfo, Signal, Timeval, AT_FDCWD,
 };
 
-use super::{cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
+use super::{advice, cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     block::Shutdown,
@@ -776,6 +776,8 @@ const PR_GET_SPECULATION_CTRL: u32 = 52;
 const PR_SET_SPECULATION_CTRL: u32 = 53;
 const PR_SPEC_STORE_BYPASS: u64 = 0;
 const PR_SPEC_INDIRECT_BRANCH: u64 = 1;
+const PR_SET_VMA: u32 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
 const PR_SET_PTRACER: u32 = 0x5961_6d61;
 const PR_SET_PTRACER_ANY: u64 = u64::MAX;
 const PR_SET_MM_ARG_START: u64 = 8;
@@ -872,6 +874,7 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
             PR_SPEC_INDIRECT_BRANCH => thread.thread().choose_branches(arg3).map(|()| 0),
             _ => Err(Errno::ENODEV),
         },
+        PR_SET_VMA if arg2 == PR_SET_VMA_ANON_NAME => advice::name(arg3, arg4, arg5),
         PR_SET_PTRACER => {
             let exception = match arg2 {
                 0 => None,
