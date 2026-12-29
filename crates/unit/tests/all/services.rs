@@ -186,6 +186,22 @@ fn forking_is_up_when_its_first_process_ends() {
     assert_eq!(world.result("a.service"), "exit-code");
 }
 
+#[test]
+fn the_first_process_of_a_forking_service_may_end_by_a_signal() {
+    // What it leaves is judged as with a daemon that is told to end.
+    for (signal, state) in [
+        (SIGTERM, "active (running)"),
+        (SIGHUP, "active (running)"),
+        (SIGABRT, "failed (failed)"),
+    ] {
+        let mut world = started("Type=forking\nPIDFile=/run/a.pid\nExecStart=/sleep 1");
+        world.pid_files.insert("/run/a.pid".to_string(), 101);
+        let starter = world.running("a.service")[0].pid;
+        world.exit_pid(starter, killed(signal));
+        assert_eq!(world.state("a.service"), state, "{signal}");
+    }
+}
+
 fn write_pid_file(world: &mut World, pid: i32) {
     world.pid_files.insert("/run/a.pid".to_string(), pid);
 }

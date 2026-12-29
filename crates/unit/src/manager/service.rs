@@ -1315,9 +1315,10 @@ impl<F: Files> Manager<F> {
     fn judge(&self, unit: UnitId, command: Option<&Command>, exit: Exit) -> Outcome {
         let service = self.service(unit);
         let phase = self.service_state(unit).phase;
-        // The programs of a oneshot service, and all control processes, are
-        // meant to end by themselves.
-        let long_running = command.is_none() && service.kind != Type::Oneshot;
+        // The programs of a oneshot service, and all control processes but the
+        // starter of a daemon, are meant to end by themselves.
+        let is_main = command.is_none() || phase == Phase::Start;
+        let long_running = is_main && service.kind != Type::Oneshot;
         let ignored = command.is_some_and(|command| command.ignore_failure);
         if ignored || exit.is_clean(&service.success, long_running) {
             return Outcome::Success;
