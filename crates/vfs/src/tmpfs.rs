@@ -32,7 +32,7 @@ pub use self::{
 };
 use self::{
     options::{Asked, INODE_SIZE},
-    pages::Pages,
+    pages::{Pages, SOME},
     room::Room,
     target::Target,
 };
@@ -1284,10 +1284,9 @@ impl Inode for Node {
         let Some((first, _)) = pages.next() else {
             return Ok(None);
         };
-        let mut end = first + 1;
-        while pages.next().is_some_and(|(index, _)| index == end) {
-            end += 1;
-        }
+        // The caller asks for what follows, if it wants more.
+        let run = (first + 1..).zip(pages.take(SOME));
+        let end = first + 1 + run.take_while(|&(at, (index, _))| index == at).count() as u64;
         Ok(Some(from.max(first * PAGE)..(end * PAGE).min(data.size)))
     }
 
