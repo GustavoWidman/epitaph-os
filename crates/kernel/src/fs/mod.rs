@@ -580,7 +580,10 @@ pub fn has_type(name: &[u8]) -> bool {
 /// Lets go of what walks keep of the names they looked up, which holds the
 /// inodes of files nobody uses.
 pub fn forget_names() {
-    vfs().forget_dentries();
+    // Tests of the kernel have none.
+    if let Some((vfs, _)) = VFS.get() {
+        vfs.forget_dentries();
+    }
     overlay::forget_names();
     fuse::forget_names();
     nfs::forget_names();

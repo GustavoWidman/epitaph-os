@@ -6,7 +6,7 @@
 
 mod fat;
 mod known;
-mod rest;
+pub(super) mod rest;
 mod resume;
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};

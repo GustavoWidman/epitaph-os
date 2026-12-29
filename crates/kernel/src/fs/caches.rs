@@ -3,7 +3,7 @@
 //! go when memory runs low.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use vfs::{
     dirty::{Limits, Periods, Thresholds},
@@ -13,7 +13,9 @@ use vfs::{
 use super::{cairn, clock::Clocked, ext4, fuse, nfs, served, vfat};
 use crate::{
     cgroup::memory::{Account, Choice, Reclaimer},
-    mm, time,
+    mm,
+    sched::WaitQueue,
+    time,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -273,12 +275,56 @@ fn in_turn<const N: usize>(want: usize, all: [&dyn Fn(usize) -> usize; N]) -> us
 }
 
 /// Writes every file back that has pages charged to `account` or below it, or
-/// any. Waits for disks, but for no server.
+/// any. Waits for disks, but for no server. For the whole machine it waits for
+/// no loop disk either, whose worker may itself need memory: the flushers of
+/// the filesystems there do that part, and [`may_go_soon`] tells of them.
 pub fn write_back_of(account: Option<&Account>) {
     ext4::write_back_of(account);
     cairn::write_back_of(account);
     fuse::write_back_of(account);
     nfs::write_back_of(account);
+}
+
+/// Whether pages that are charged to `account` or below it, or any, may go
+/// soon, as a server or a flusher that [`write_back_of`] left them to is
+/// writing them, or such a flusher got through since [`left_written`] returned
+/// `before`. Waits for spin locks only.
+pub fn may_go_soon(account: Option<&Account>, before: usize) -> bool {
+    // In this order, as a flusher that is through counts itself first.
+    let is_left = || {
+        ext4::is_writing_for_memory() || cairn::is_writing_for_memory() || left_written() != before
+    };
+    served::is_writing_of(account) || account.is_none() && is_left()
+}
+
+/// How often a flusher got through with what [`write_back_of`] left to it.
+pub fn left_written() -> usize {
+    LEFT_WRITTEN.load(Ordering::Acquire)
+}
+
+static LEFT_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// What a reclaim leaves to the flusher of a filesystem.
+#[derive(Default)]
+pub(super) struct ForMemory(AtomicBool);
+
+impl ForMemory {
+    /// Leaves it to the flusher, which waits in `flusher`.
+    pub(super) fn leave_to(&self, flusher: &WaitQueue) {
+        self.0.store(true, Ordering::Release);
+        flusher.wake_all();
+    }
+
+    /// Whether the flusher has yet to do it, or is at it.
+    pub(super) fn is_due(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// The flusher is through with it.
+    pub(super) fn is_done(&self) {
+        LEFT_WRITTEN.fetch_add(1, Ordering::Release);
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Writes back and commits every mounted filesystem, as `sync` asks. A FUSE

@@ -98,7 +98,8 @@ use crate::{
 
 use super::{
     caches::{
-        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, DIRTY, DIRTY_PERIODS, WRITING,
+        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, ForMemory, DIRTY,
+        DIRTY_PERIODS, WRITING,
     },
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
@@ -610,6 +611,8 @@ struct Shared {
     filling: AtomicBool,
     /// Files the flusher writes back at once, without a commit.
     soon: SpinLock<BTreeSet<u32>>,
+    /// Has the flusher do what [`Shared::write_back_of`] does for memory.
+    for_memory: ForMemory,
     flusher: sched::WaitQueue,
     /// Who needs the blocks of a removed file that a wave writes.
     waves: sched::WaitQueue,
@@ -1336,6 +1339,26 @@ impl Shared {
     fn write_back_all(&self, without: Without) -> Result<(), Errno> {
         let files: Vec<u32> = self.dirty.lock().keys().copied().collect();
         self.write_back_files(&files, Flushes::BetweenPieces, without)
+    }
+
+    /// Writes every file back that has pages charged to `account` or below it,
+    /// or any, and has the disk flushed as `flushes` says.
+    fn write_back_of(&self, account: Option<&Account>, flushes: Flushes) {
+        if self.read_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let dirty: Vec<u32> = {
+            let dirty = self.dirty.lock();
+            let mine = dirty.iter().filter(|(_, node)| node.pages.has_of(account));
+            mine.map(|(&ino, _)| ino).collect()
+        };
+        // An error is the file's next `fsync`'s to tell.
+        let _ = self.write_back_files(&dirty, flushes, Without::Reclaims);
+        // It leaves out a file that a commit frees with its pages. Removed
+        // files without a page of `account` are not worth a commit here.
+        if self.any_doomed_of(&dirty) {
+            let _ = self.commit(Without::Reclaims);
+        }
     }
 
     /// Has the flusher write the file `ino` back now.
@@ -2095,6 +2118,7 @@ fn flusher(shared: Arc<Shared>) {
     enum Work {
         Look,
         Transaction,
+        Memory,
         Files,
     }
     let since_boot = || Duration::from_nanos(time::now().as_nanos());
@@ -2111,6 +2135,9 @@ fn flusher(shared: Arc<Shared>) {
                 if shared.filling.swap(false, Ordering::AcqRel) {
                     return Some(Work::Transaction);
                 }
+                if shared.for_memory.is_due() {
+                    return Some(Work::Memory);
+                }
                 if !shared.soon.lock().is_empty() {
                     return Some(Work::Files);
                 }
@@ -2118,6 +2145,11 @@ fn flusher(shared: Arc<Shared>) {
             });
         if shared.stop.load(Ordering::Acquire) {
             return;
+        }
+        if work == Some(Work::Memory) {
+            // The pages go before what they were copied to is safe.
+            shared.write_back_of(None, Flushes::Never);
+            shared.for_memory.is_done();
         }
         let (writes, commits) = due.take(since_boot(), longest);
         if writes || work == Some(Work::Files) {
@@ -2292,26 +2324,20 @@ pub fn unmap_of(choice: &Choice, want: usize) -> usize {
     unmapped
 }
 
-/// Writes every file back that has pages charged to `account` or below it, or
-/// any.
-pub fn write_back_of(account: Option<&Account>) {
+/// See [`super::caches::write_back_of`].
+pub(super) fn write_back_of(account: Option<&Account>) {
     for shared in mounted() {
-        if shared.read_only.load(Ordering::Relaxed) {
-            continue;
-        }
-        let dirty: Vec<u32> = {
-            let dirty = shared.dirty.lock();
-            let mine = dirty.iter().filter(|(_, node)| node.pages.has_of(account));
-            mine.map(|(&ino, _)| ino).collect()
-        };
-        // An error is the file's next `fsync`'s to tell.
-        let _ = shared.write_back_files(&dirty, Flushes::BetweenPieces, Without::Reclaims);
-        // It leaves out a file that a commit frees with its pages. Removed
-        // files without a page of `account` are not worth a commit here.
-        if shared.any_doomed_of(&dirty) {
-            let _ = shared.commit(Without::Reclaims);
+        match account.is_none() && shared.device.disk.is_on_a_loop() {
+            true if shared.dirty.lock().is_empty() => {}
+            true => shared.for_memory.leave_to(&shared.flusher),
+            false => shared.write_back_of(account, Flushes::BetweenPieces),
         }
     }
+}
+
+/// Whether a flusher writes files back that [`write_back_of`] left to it.
+pub(super) fn is_writing_for_memory() -> bool {
+    mounted().iter().any(|shared| shared.for_memory.is_due())
 }
 
 /// Writes back and commits every mounted filesystem, as `sync` asks.
@@ -2547,6 +2573,7 @@ fn share(
         orphans: SpinLock::new(BTreeSet::new()),
         filling: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
+        for_memory: ForMemory::default(),
         flusher: sched::WaitQueue::new(),
         waves: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),

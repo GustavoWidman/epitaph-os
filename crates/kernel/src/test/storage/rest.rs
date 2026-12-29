@@ -91,7 +91,7 @@ fn has(fs: &Ext4Fs, name: &[u8], data: &[u8]) -> TestResult {
     holds(&file, data)
 }
 
-pub(super) fn holds(file: &Arc<dyn Inode>, data: &[u8]) -> TestResult {
+pub(in crate::test) fn holds(file: &Arc<dyn Inode>, data: &[u8]) -> TestResult {
     let mut back = vec![0u8; data.len() + 1];
     let read = file.read_at(0, &mut back);
     check(
@@ -100,11 +100,37 @@ pub(super) fn holds(file: &Arc<dyn Inode>, data: &[u8]) -> TestResult {
     )
 }
 
+/// What `mount` makes of a loop disk whose file is on `lower` and has what
+/// `fill` writes. The disk lets go of the file with its last user.
+pub(in crate::test) fn on_a_loop<T>(
+    lower: &Arc<Ext4Fs>,
+    fill: impl FnOnce(&OpenFile) -> TestResult,
+    mount: impl FnOnce(Arc<BlockDevice>) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let vfs = Vfs::new(lower.clone(), Arc::new(crate::dev::Devices));
+    let file: Arc<OpenFile> = file_map::create_in(&vfs, b"")?;
+    fill(&file)?;
+    let is_free =
+        |device: &Arc<BlockDevice>| device.disk.loop_device().is_some_and(|it| !it.bound());
+    let device = block::devices().into_iter().find(is_free);
+    let device = device.ok_or("no loop disk is free")?;
+    let open = BlockFile::open(device.clone(), false);
+    let open = open.map_err(|_| "the loop disk did not open")?;
+    let info = LoopInfo64 {
+        lo_flags: LO_FLAGS_AUTOCLEAR,
+        ..LoopInfo64::zeroed()
+    };
+    let driver = device.disk.loop_device().ok_or("no loop disk")?;
+    let bound = driver.bind(&open, true, file, info, 0);
+    bound.map_err(|_| "the loop disk did not take its file")?;
+    mount(device)
+}
+
 /// An ext4 filesystem on a loop disk whose file is on another ext4 filesystem.
-struct Stack {
-    upper: Arc<Ext4Fs>,
-    lower: Arc<Ext4Fs>,
-    disk: Arc<RamDisk>,
+pub(in crate::test) struct Stack {
+    pub(in crate::test) upper: Arc<Ext4Fs>,
+    pub(in crate::test) lower: Arc<Ext4Fs>,
+    pub(in crate::test) disk: Arc<RamDisk>,
     entry: Arc<Device>,
 }
 
@@ -114,7 +140,12 @@ impl Stack {
             blocks: 1536,
             ..Options::default()
         });
-        let (device, disk) = ram_device(image.finish(), 128);
+        Self::on(image.finish())
+    }
+
+    /// With `image` for the disk of the lower one.
+    pub(in crate::test) fn on(image: Vec<u8>) -> Result<Self, &'static str> {
+        let (device, disk) = ram_device(image, 128);
         let entry = block::publish(None, device.clone());
         let lower = mount(device)?;
         let upper = Self::on_a_loop(&lower)?;
@@ -127,24 +158,11 @@ impl Stack {
     }
 
     fn on_a_loop(lower: &Arc<Ext4Fs>) -> Result<Arc<Ext4Fs>, &'static str> {
-        let vfs = Vfs::new(lower.clone(), Arc::new(crate::dev::Devices));
-        let file: Arc<OpenFile> = file_map::create_in(&vfs, b"")?;
-        let written = file.pwrite(&writable_image(), 0);
-        written.map_err(|_| "writing the image failed")?;
-        let is_free =
-            |device: &Arc<BlockDevice>| device.disk.loop_device().is_some_and(|it| !it.bound());
-        let device = block::devices().into_iter().find(is_free);
-        let device = device.ok_or("no loop disk is free")?;
-        let open = BlockFile::open(device.clone(), false);
-        let open = open.map_err(|_| "the loop disk did not open")?;
-        let info = LoopInfo64 {
-            lo_flags: LO_FLAGS_AUTOCLEAR,
-            ..LoopInfo64::zeroed()
+        let written = |file: &OpenFile| match file.pwrite(&writable_image(), 0) {
+            Ok(_) => Ok(()),
+            Err(_) => Err("writing the image failed"),
         };
-        let driver = device.disk.loop_device().ok_or("no loop disk")?;
-        let bound = driver.bind(&open, true, file, info, 0);
-        bound.map_err(|_| "the loop disk did not take its file")?;
-        mount(device)
+        on_a_loop(lower, written, mount)
     }
 
     /// The disk of the upper filesystem, out of the one below.
