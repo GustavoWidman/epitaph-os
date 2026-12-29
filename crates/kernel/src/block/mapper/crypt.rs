@@ -11,11 +11,16 @@ use core::{pin::Pin, time::Duration};
 use ::mapper::{Key, Options, Reply, SECTOR};
 use abi::Errno;
 use aes::{Engine, Run, Xts};
+use handover::{
+    parts::{CryptKey, CryptTarget, RingKey},
+    Bytes,
+};
 use random::Secret;
 use vfs::PAGE_SIZE;
 
 use super::{
     pool::{Pages, Pool},
+    record,
     table::{Memory, Part},
     workers::{self, Pieces, Place, Shared},
     Parent,
@@ -42,7 +47,7 @@ pub(super) struct Crypt {
     pub(super) part: Part,
     pub(super) options: Options,
     /// The number of the target's first sector.
-    first: u64,
+    pub(super) first: u64,
     /// `None` once the key was wiped.
     keys: IrqSpinLock<Option<Arc<Xts>>>,
     shown: Mutex<Shown>,
@@ -50,7 +55,7 @@ pub(super) struct Crypt {
 }
 
 /// What a table line has for the key.
-enum Shown {
+pub(super) enum Shown {
     Bytes(Secret),
     Ring {
         len: usize,
@@ -60,6 +65,11 @@ enum Shown {
 }
 
 impl Shown {
+    /// What is there for a key of `len` bytes that somebody wiped.
+    fn wiped(len: usize) -> Self {
+        Self::Bytes(Secret::new(vec![0; len]))
+    }
+
     fn key(&self) -> Key<'_> {
         match self {
             Shown::Bytes(bytes) => Key::Bytes(Secret::new(bytes.to_vec())),
@@ -82,13 +92,8 @@ impl Shown {
 /// The key that `key` says and what is shown for it. `ENOKEY` if the
 /// caller's keyrings do not have it, `EINVAL` if it has another length.
 fn expand(key: Key<'_>) -> Result<(Arc<Xts>, Shown), Errno> {
-    let engine = match arch::has_aes() {
-        true => Engine::Hardware,
-        false => Engine::Software,
-    };
-    let expand = |bytes: &[u8]| Xts::new(bytes, engine).map(Arc::new).ok_or(Errno::EINVAL);
     match key {
-        Key::Bytes(bytes) => Ok((expand(&bytes)?, Shown::Bytes(bytes))),
+        Key::Bytes(bytes) => Ok((schedule(&bytes)?, Shown::Bytes(bytes))),
         Key::Ring { len, kind, name } => {
             let bytes = crate::syscall::keys::payload(kind, name)?;
             if bytes.len() != len {
@@ -99,24 +104,75 @@ fn expand(key: Key<'_>) -> Result<(Arc<Xts>, Shown), Errno> {
                 kind: kind.into(),
                 name: name.into(),
             };
-            Ok((expand(&bytes)?, shown))
+            Ok((schedule(&bytes)?, shown))
         }
     }
+}
+
+/// The round keys of `key`, for what this CPU has.
+fn schedule(key: &[u8]) -> Result<Arc<Xts>, Errno> {
+    let engine = match arch::has_aes() {
+        true => Engine::Hardware,
+        false => Engine::Software,
+    };
+    Xts::new(key, engine).map(Arc::new).ok_or(Errno::EINVAL)
 }
 
 impl Crypt {
     pub(super) fn new(line: &str, sectors: u64) -> Result<Crypt, Errno> {
         let line = ::mapper::Crypt::parse(line, sectors)?;
-        workers::start()?;
         let (keys, shown) = expand(line.key)?;
+        let part = Part::open(line.device, line.start, sectors)?;
+        Crypt::of(part, line.options, line.first, Some(keys), shown)
+    }
+
+    /// One that shows its key as `shown`, and has `keys` unless that was wiped.
+    fn of(
+        part: Part,
+        options: Options,
+        first: u64,
+        keys: Option<Arc<Xts>>,
+        shown: Shown,
+    ) -> Result<Crypt, Errno> {
+        workers::start()?;
         Ok(Crypt {
-            part: Part::open(line.device, line.start, sectors)?,
-            options: line.options,
-            first: line.first,
-            keys: IrqSpinLock::new(Some(keys)),
+            part,
+            options,
+            first,
+            keys: IrqSpinLock::new(keys),
             shown: Mutex::new(shown),
             pool: Pool::new()?,
         })
+    }
+
+    /// The one that `target` of a record says, with its sectors in `part`.
+    pub(super) fn again(target: &CryptTarget, part: Part) -> Result<Crypt, Errno> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let CryptTarget {
+            part: _,
+            key,
+            first,
+            unit,
+            options,
+        } = target;
+        let (keys, shown) = match key {
+            CryptKey::Bytes(key) => {
+                let mut copy = Secret::new(vec![0; key.0.len()]);
+                random::copy_long_key(&mut copy, &key.0);
+                (Some(schedule(&copy)?), Shown::Bytes(copy))
+            }
+            CryptKey::Ring(RingKey { key, kind, name }) => {
+                let text = |bytes: &Bytes| String::from_utf8(bytes.0.clone());
+                let shown = Shown::Ring {
+                    len: key.0.len(),
+                    kind: text(kind).map_err(|_| Errno::EINVAL)?,
+                    name: text(name).map_err(|_| Errno::EINVAL)?,
+                };
+                (Some(schedule(&key.0)?), shown)
+            }
+            CryptKey::Wiped(len) => (None, Shown::wiped(*len as usize)),
+        };
+        Crypt::of(part, record::options(*unit, *options), *first, keys, shown)
     }
 
     pub(super) fn has_key(&self) -> bool {
@@ -151,7 +207,7 @@ impl Crypt {
         }
         let mut shown = self.shown.lock();
         let (keys, new) = match words.word()? {
-            "wipe" => (None, Shown::Bytes(Secret::new(vec![0; shown.len()]))),
+            "wipe" => (None, Shown::wiped(shown.len())),
             "set" => {
                 let (keys, new) = expand(Key::parse(words.word()?)?)?;
                 if new.len() != shown.len() {

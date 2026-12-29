@@ -1,6 +1,8 @@
 //! The device mapper over disks in memory that note what reaches them, hold
 //! requests back and go away.
 
+mod record;
+
 use alloc::{collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -64,6 +66,7 @@ pub const TESTS: &[Test] = &[
         "disks_go_with_their_last_close",
         disks_go_with_their_last_close,
     ),
+    ("disks_are_made_again", record::disks_are_made_again),
 ];
 
 const SECTOR: usize = SECTOR_SIZE as usize;

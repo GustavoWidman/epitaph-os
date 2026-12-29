@@ -41,7 +41,7 @@ use super::{
     nfs::{self, NfsFs},
     nsfs, overlays,
     pseudo::{self, Huge},
-    resume::Resumed,
+    resume::OnDisks,
     vfat, vfs, DEVFS, MEMFD, NEXT_MINOR,
 };
 use crate::{
@@ -483,7 +483,7 @@ fn refused_at(path: &Path, why: Why) -> Errno {
 /// took from here is gone with this.
 #[derive(Default)]
 pub struct Arrived {
-    on_disks: Vec<(u32, Resumed)>,
+    on_disks: OnDisks,
     pub(super) in_memory: memory::Arrived,
     /// The numbers rise.
     made: Vec<(u32, Arc<dyn FileSystem>)>,
@@ -525,11 +525,7 @@ enum Shown {
 
 impl Arrived {
     /// Those of `users` are the owners of files in some mounts.
-    pub fn new(
-        on_disks: Vec<(u32, Resumed)>,
-        in_memory: memory::Arrived,
-        users: record::Arrived,
-    ) -> Self {
+    pub fn new(on_disks: OnDisks, in_memory: memory::Arrived, users: record::Arrived) -> Self {
         Self {
             on_disks,
             in_memory,
@@ -830,8 +826,7 @@ impl Files for Arrived {
             let made = left.build(mounts, |of, inode| Files::inode(self, of, inode))?;
             self.overlays.put(number, made);
         }
-        let on_disk = self.on_disks.iter().find(|(own, _)| *own == number);
-        let found = if let Some((_, disk)) = on_disk {
+        let found = if let Some(disk) = self.on_disks.with_number(number) {
             disk.mount()
         } else if let Some(memory) = self.in_memory.with_number(number) {
             Some(Huge::of(memory.filesystem().clone()))
@@ -853,7 +848,7 @@ impl Files for Arrived {
     }
 
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>> {
-        if let Some((_, disk)) = self.on_disks.iter().find(|(own, _)| *own == filesystem) {
+        if let Some(disk) = self.on_disks.with_number(filesystem) {
             return disk.inode(inode);
         }
         if let Some(memory) = self.in_memory.with_number(filesystem) {

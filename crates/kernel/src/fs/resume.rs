@@ -1,20 +1,27 @@
-//! Going on with the filesystems that the last kernel left at rest, before
-//! anything is mounted. A mount of one of their disks, such as the root's, then
-//! finds it in use by that same filesystem.
+//! Going on with the filesystems that the last kernel left at rest, and with
+//! the disks that programs made of others, before anything is mounted. A mount
+//! of one of those disks, such as the root's, then finds it in use by that same
+//! filesystem.
 //!
 //! Nothing is written: a disk stays at rest until the first change.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 
 use handover::{
     parts::{DiskFilesystem, DiskPart},
+    stack::{lower_first, Step},
     Record,
 };
 use vfs::{FileSystem, Inode};
 
 use super::{ext4, vfat};
 use crate::{
-    block::{self, known, lower, BlockDevice},
+    block::{self, known, lower, mapper, stack, BlockDevice, BlockFile},
     fail,
     kexec::programs::pages_to_mount,
     log,
@@ -93,41 +100,86 @@ impl Resumed {
     }
 }
 
-/// Goes on with all filesystems in `record`, of which each comes before those
-/// that it is on, and returns them with their numbers. There is no way back:
-/// if that fails, the machine stops with the reason, and its disks are at
-/// rest.
-pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
+/// What the last kernel had on disks, which goes on for as long as this is
+/// there.
+#[derive(Default)]
+pub struct OnDisks {
+    /// With their numbers.
+    filesystems: Vec<(u32, Resumed)>,
+    /// Each disk that is made of others is open, so that none goes with its
+    /// last close before all that used it has it open again.
+    made: Vec<BlockFile>,
+}
+
+impl OnDisks {
+    /// The filesystem with this number in the record.
+    pub fn with_number(&self, number: u32) -> Option<&Resumed> {
+        let mut all = self.filesystems.iter();
+        all.find(|(own, _)| *own == number).map(|(_, found)| found)
+    }
+}
+
+/// Goes on with all filesystems in `record` and the disks between them. There
+/// is no way back: if that fails, the machine stops with the reason, and its
+/// disks are at rest.
+pub fn all(record: &Record) -> OnDisks {
     let free = mm::stats().free_bytes;
-    let lower_first = record.disk_filesystems.iter().rev();
-    let resumed = lower_first.map(|part| {
-        let device = known::find(&part.disk.0, part.device);
-        let resumed = device.and_then(|device| Resumed::new(device, part));
-        let resumed = resumed.unwrap_or_else(|why| {
-            let disk = name_of(&part.disk.0, part.partition);
-            fail(format_args!("cannot go on with the files of {disk}: {why}"))
-        });
-        (part.number, resumed)
-    });
-    let resumed: Vec<_> = resumed.collect();
+    let order = lower_first(record)
+        .unwrap_or_else(|none| stop_at(record, none.device, &none.why.to_string()));
+    // A driver may take a while to find what the others are made of.
     record.lower_disks.iter().for_each(|disk| {
         wait_for(&disk.part, "what is made of");
     });
+    let mut resumed = OnDisks::default();
+    for step in order {
+        match step {
+            Step::Filesystem(at) => {
+                let part = &record.disk_filesystems[at];
+                let own = filesystem(part);
+                resumed.filesystems.push((part.number, own));
+            }
+            Step::Mapped(at) => {
+                let disk = &record.mapped_disks[at];
+                let made = mapper::record::arrive(disk, record.targets_of(disk.device));
+                let made = made.unwrap_or_else(|why| stop_at(record, disk.device, &why));
+                resumed.made.extend(made);
+            }
+            Step::Loop(at) => {
+                let device = record.loop_disks[at].device;
+                stop_at(record, device, "it is made of a file");
+            }
+        }
+    }
     let areas = record.swap_areas.iter();
     let of_areas = areas.filter_map(|area| area.disk.as_ref());
     of_areas.for_each(|part| wait_for(part, "the swap area on"));
     known::all_are_found();
-    if !resumed.is_empty() {
+    if !resumed.filesystems.is_empty() {
         let took = free.saturating_sub(mm::stats().free_bytes);
         log!(
             Info,
             "Epitaph goes on with {} filesystems, in {} of {} KiB",
-            resumed.len(),
+            resumed.filesystems.len(),
             took / 1024,
             pages_to_mount(record) * PAGE_SIZE as u64 / 1024
         );
     }
     resumed
+}
+
+fn filesystem(part: &DiskFilesystem) -> Resumed {
+    let device = known::find(&part.disk.0, part.device);
+    let resumed = device.and_then(|device| Resumed::new(device, part));
+    resumed.unwrap_or_else(|why| {
+        let disk = name_of(&part.disk.0, part.partition);
+        fail(format_args!("cannot go on with the files of {disk}: {why}"))
+    })
+}
+
+/// Stops the machine, as the disk `device` of `record` does not go on.
+fn stop_at(record: &Record, device: u64, why: &str) -> ! {
+    let disk = stack::name_in(record, device);
+    fail(format_args!("cannot go on with the disk {disk}: {why}"))
 }
 
 /// Waits for the disk of `part`, which has something on it. The machine stops if

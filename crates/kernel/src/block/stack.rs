@@ -1,10 +1,12 @@
 //! How many disks may be made of each other.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
 use abi::Errno;
+use handover::{stack::MOST_ON_EACH_OTHER, Record};
+use vfs::Dev;
 
-use super::{Backend, BlockDevice, Disk};
+use super::{mapper, Backend, BlockDevice, Disk};
 use crate::log;
 
 /// The most mapped and loop disks on top of each other. A mapped disk sends
@@ -12,6 +14,8 @@ use crate::log;
 /// bytes and the lowest up to 1.5 KiB. With this many that is 3.3 KiB, and the
 /// deepest callers leave 5 KiB ([`crate::mm::stack::TASK_STACK_PAGES`]).
 pub(crate) const MOST: usize = 6;
+// What the next kernel takes is what this one lets programs make.
+const _: () = assert!(MOST == MOST_ON_EACH_OTHER as usize);
 
 /// Which disk `disk` is, if it is made of others or of a file.
 fn made(disk: &Disk) -> Option<usize> {
@@ -60,4 +64,17 @@ pub(super) fn check(own: usize, below: &[Arc<BlockDevice>]) -> Result<(), Errno>
         "Epitaph refuses to stack more than {MOST} mapped and loop disks"
     );
     Err(Errno::EMLINK)
+}
+
+/// What messages call the disk with the number `device` in `record`.
+pub(crate) fn name_in(record: &Record, device: u64) -> String {
+    let dev = Dev::decode(device);
+    let mut mapped = record.mapped_disks.iter();
+    if let Some(disk) = mapped.find(|disk| disk.device == device) {
+        return mapper::record::called(dev, &disk.name.0);
+    }
+    match super::device(dev) {
+        Some(device) => device.name.clone(),
+        None => format!("{}:{}", dev.major, dev.minor),
+    }
 }
