@@ -184,6 +184,8 @@ fn rearm(net: &Net, index: usize, shard: &mut Shard) {
 /// at the bridge, with the same port, source MAC and connection.
 struct Pending {
     packet: Packet,
+    /// What rules and packet sockets know it by, unless it is for a bridge.
+    mark: u32,
     bridge: Option<(net::wire::ethernet::Header, Box<filter::context::Meta>)>,
 }
 
@@ -191,7 +193,7 @@ impl Pending {
     /// Sends it to the neighbor, which has `mac`; `None` if it cannot.
     fn go_on(self, interface: &Interface, mac: Mac) -> Option<()> {
         let Some((mut header, meta)) = self.bridge else {
-            super::ethernet::send(interface, mac, self.packet);
+            super::ethernet::send_marked(interface, mac, self.packet, self.mark);
             return Some(());
         };
         let config = interface.net.config();
@@ -222,17 +224,24 @@ impl Pending {
 pub fn resolve_bridge(interface: &Interface, addr: IpAddr, frame: super::Frame) -> Option<Mac> {
     let pending = Pending {
         packet: frame.packet,
+        mark: 0,
         bridge: Some((frame.header, frame.filter?)),
     };
     resolve_pending(interface, addr, pending).map(|(mac, _)| mac)
 }
 
 /// Sends `packet` to the neighbor `addr` on `interface`: gives it back with
-/// the neighbor's MAC when that is known, else holds it while the neighbor
-/// resolves.
-pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(Mac, Packet)> {
+/// the neighbor's MAC when that is known, else holds it, with its `mark`,
+/// while the neighbor resolves.
+pub fn resolve(
+    interface: &Interface,
+    addr: IpAddr,
+    packet: Packet,
+    mark: u32,
+) -> Option<(Mac, Packet)> {
     let pending = Pending {
         packet,
+        mark,
         bridge: None,
     };
     resolve_pending(interface, addr, pending).map(|(mac, pending)| (mac, pending.packet))

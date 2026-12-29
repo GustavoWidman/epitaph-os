@@ -2,10 +2,11 @@
 //! does: which values they have, who may set them, and what the mark, the
 //! priority, the rate and the time of a frame do on its way. Most of them are
 //! the same on a netlink socket, which only keeps them. Packets of IP have their
-//! priority at the link layer too.
+//! mark and their priority at the link layer too.
 
 use std::ffi::{c_int, c_void};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,10 @@ use cases::{
     namespaces::{unshare, CLONE_NEWUSER},
     net::*,
     networks::{at_once, eventually, read_message, send_asking, Got, Machine},
-    nftables::{self, count, marked, prior, Batch, BRIDGE, DROP, EGRESS, INGRESS, NETDEV, OUTPUT},
+    nftables::{
+        self, count, marked, prior, to_port, Batch, ACCEPT, BRIDGE, DROP, EGRESS, FORWARD, INET,
+        INGRESS, NETDEV, OUTPUT, POSTROUTING, PREROUTING,
+    },
     packet::*,
     raw::{call, Sys, EACCES, EPERM},
     tunnel::{checksum, datagram, segment, ACK},
@@ -65,6 +69,9 @@ fn main() {
         ("losses", losses),
         ("wires", wires),
         ("datagrams", datagrams),
+        ("connections", connections),
+        ("ruled", ruled),
+        ("around", around),
         ("paced", paced),
         ("errors", errors),
         ("cut", cut),
@@ -534,20 +541,22 @@ fn joined() -> (Machine, Machine) {
     (machine, other)
 }
 
-/// A datagram leaves with the priority of its socket, also after it waited for
-/// the address of a neighbor, and so does each fragment of one.
+/// A datagram leaves with the mark and the priority of its socket, also after
+/// it waited for the address of a neighbor, and so does each fragment of one.
 fn datagrams() {
     let (machine, other) = joined();
     Batch::of_family(NETDEV)
         .table()
+        .counter("marked")
         .counter("prior")
         .base_on("out", EGRESS, "near")
+        .rule("out", &[marked(7), count("marked")])
         .rule("out", &[prior(5), count("prior")])
         .load(&machine);
     let packets = |name| nftables::packets_of_family(NETDEV, &machine, name);
     let near = watch(&machine, "near", ETH_P_ALL);
     let far = watch(&other, "far", ETH_P_ALL);
-    let mut all = 0;
+    let (mut with_mark, mut all) = (0, 0);
     for (any, to, protocol) in [
         ("0.0.0.0:0", "192.0.2.2:9", ETH_P_IP),
         ("[::]:0", "[2001:db8::2]:9", ETH_P_IPV6),
@@ -557,7 +566,13 @@ fn datagrams() {
         let sender = must(machine.on(|| UdpSocket::bind(any)), "a socket");
         set(&sender, SO_PRIORITY, 5);
         // The first asks for the neighbor, and the last is cut in three.
-        for (data, frames) in [(&b"first"[..], 1), (b"second", 1), (&[1; 4000], 3)] {
+        for (data, mark, frames) in [
+            (&b"first"[..], 7, 1),
+            (b"second", 7, 1),
+            (b"plain", 0, 1),
+            (&[1; 4000], 7, 3),
+        ] {
+            set(&sender, SO_MARK, mark);
             must(sender.send_to(data, to), "a datagram");
             let ours = |frame: &[u8]| match frames {
                 1 => frame.ends_with(data),
@@ -565,13 +580,154 @@ fn datagrams() {
             };
             for _ in 0..frames {
                 let what = format!("a datagram of {} bytes to {to}", data.len());
-                expect(labels_of(&near, ours), (Some(0), Some(5)), &what);
+                expect(labels_of(&near, ours), (Some(mark), Some(5)), &what);
                 expect(labels_of(&far, ours), (Some(0), Some(0)), &what);
             }
             all += frames;
+            with_mark += if mark == 7 { frames } else { 0 };
         }
     }
-    expect(packets("prior"), all, "what the rule counted");
+    let counted = [packets("marked"), packets("prior")];
+    expect(counted, [with_mark, all], "what the rules counted");
+}
+
+/// No segment of a connection leaves without the mark of its socket, whichever
+/// end began it.
+fn connections() {
+    const LENGTH: usize = 300_000;
+    const TCP: u8 = 6;
+    let (machine, other) = joined();
+    Batch::of_family(NETDEV)
+        .table()
+        .counter("marked")
+        .counter("bare")
+        .base_on("out", EGRESS, "near")
+        .rule(
+            "out",
+            &[nftables::protocol(TCP), marked(7), count("marked")],
+        )
+        .rule("out", &[nftables::protocol(TCP), marked(0), count("bare")])
+        .load(&machine);
+    let packets = |name| nftables::packets_of_family(NETDEV, &machine, name);
+    let mut before = 0;
+    for (called, listens) in [
+        ("192.0.2.2:80", false),
+        ("192.0.2.1:80", true),
+        ("[2001:db8::2]:80", false),
+        ("[2001:db8::1]:80", true),
+    ] {
+        let to: SocketAddr = must(called.parse(), "an address");
+        let family = if to.is_ipv4() { AF_INET } else { AF_INET6 };
+        let end = |machine: &Machine, mark, listens| {
+            machine.on(|| {
+                let end = must(socket(family, SOCK_STREAM), "a socket");
+                set(&end, SO_MARK, mark);
+                if listens {
+                    must(bind(&end, to), "bind");
+                    must(listen(&end, 1), "listen");
+                }
+                end
+            })
+        };
+        let (ours, theirs) = (end(&machine, 7, listens), end(&other, 0, !listens));
+        let swap = |(one, two)| if listens { (two, one) } else { (one, two) };
+        let (caller, listener) = swap((ours, theirs));
+        must(connect(&caller, to), "connect");
+        let accepted = must(accept(&listener, 0), "accept").0;
+        let (ours, theirs) = swap((caller, accepted));
+        let (mut ours, mut theirs) = (TcpStream::from(ours), TcpStream::from(theirs));
+        let echo = std::thread::spawn(move || {
+            let mut data = Vec::new();
+            must(theirs.read_to_end(&mut data), "what comes");
+            must(theirs.write_all(&data), "the same again");
+        });
+        must(ours.write_all(&[1; LENGTH]), "a stream");
+        must(ours.shutdown(Shutdown::Write), "its end");
+        let mut data = Vec::new();
+        must(ours.read_to_end(&mut data), "what comes back");
+        echo.join().unwrap();
+        expect(data.len(), LENGTH, "what came back");
+        expect(packets("bare"), 0, called);
+        let after = packets("marked");
+        expect(after > before, true, "segments with a mark");
+        before = after;
+    }
+}
+
+/// The mark that a rule of IP gives a packet is the one that the link layer
+/// has, for what the machine sends itself and for what it sends on.
+fn ruled() {
+    const UDP: u8 = 17;
+    let (machine, other) = joined();
+    let behind = Machine::new();
+    behind.join("behind", &machine, "side");
+    behind.address("behind", "198.51.100.2/24");
+    machine.address("side", "198.51.100.1/24");
+    machine.set("ipv4/ip_forward", 1);
+    behind.route("192.0.2.0/24", "198.51.100.1");
+    other.route("198.51.100.0/24", "192.0.2.1");
+    Batch::new()
+        .table()
+        .base("out", ("filter", OUTPUT, 0), ACCEPT)
+        .rule("out", &[to_port(UDP, 1000), nftables::mark(9)])
+        .base("last", ("filter", POSTROUTING, 0), ACCEPT)
+        .rule("last", &[to_port(UDP, 1001), nftables::mark(11)])
+        .base("on", ("filter", FORWARD, 0), ACCEPT)
+        .rule("on", &[to_port(UDP, 1002), nftables::mark(13)])
+        .load(&machine);
+    Batch::of_family(NETDEV)
+        .table()
+        .base_on("out", EGRESS, "near")
+        .rule("out", &[marked(9), nftables::mark(21)])
+        .load(&machine);
+    let near = watch(&machine, "near", ETH_P_ALL);
+    for (from, port, mark) in [
+        (&machine, 1000, 21),
+        (&machine, 1001, 11),
+        (&behind, 1002, 13),
+        (&behind, 1003, 0),
+    ] {
+        let to = ("192.0.2.2", port);
+        let _receiver = must(other.on(|| UdpSocket::bind(to)), "a socket");
+        let sender = must(from.on(|| UdpSocket::bind("0.0.0.0:0")), "a socket");
+        let data = format!("to {port}");
+        must(sender.send_to(data.as_bytes(), to), "a datagram");
+        let told = labels_of(&near, |frame| frame.ends_with(data.as_bytes()));
+        expect(told, (Some(mark), Some(0)), &data);
+    }
+}
+
+/// Where both ends of a wire are of one machine, a packet arrives with its mark.
+fn around() {
+    const GROUP: &str = "224.0.0.77:9";
+    let machine = Machine::new();
+    machine.join("one", &machine, "two");
+    machine.address("one", "192.0.2.1/24");
+    Batch::of_family(NETDEV)
+        .table()
+        .counter("came")
+        .base_on("in", INGRESS, "two")
+        .rule("in", &[marked(7), count("came")])
+        .load(&machine);
+    Batch::new()
+        .table()
+        .counter("came")
+        .base("in", ("filter", PREROUTING, 0), ACCEPT)
+        .rule("in", &[marked(7), count("came")])
+        .load(&machine);
+    let two = watch(&machine, "two", ETH_P_IP);
+    let sender = must(machine.on(|| UdpSocket::bind((HOST, 0))), "a socket");
+    set(&sender, SO_MARK, 7);
+    set(&sender, SO_PRIORITY, 5);
+    // Only what comes over the wire is to be counted.
+    must(sender.set_multicast_loop_v4(false), "no copy for itself");
+    must(sender.send_to(b"hello", GROUP), "a datagram");
+    let told = labels_of(&two, |frame| frame.ends_with(b"hello"));
+    expect(told, (Some(7), Some(0)), "at the far end");
+    eventually("the rules of the link layer and of IP", || {
+        let came = |family| nftables::packets_of_family(family, &machine, "came");
+        [came(NETDEV), came(INET)] == [1, 1]
+    });
 }
 
 fn monotonic() -> u64 {

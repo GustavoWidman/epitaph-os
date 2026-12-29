@@ -429,7 +429,7 @@ fn held_packets_bounded() -> TestResult {
             Checksum::Unchecked,
         );
         for _ in 0..4 {
-            neighbor::resolve(interface, target, packet.clone());
+            neighbor::resolve(interface, target, packet.clone(), 0);
         }
     }
     let (entries, packets, bytes) = neighbor::held(&Net::INITIAL);

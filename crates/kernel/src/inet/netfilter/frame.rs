@@ -448,7 +448,9 @@ pub(super) fn transmit(config: &Config, index: u32, context: &Context, next: Opt
     };
     let mut packet = context.datagram.packet.clone();
     if let Some(address) = next {
-        let Some((mac, resolved)) = neighbor::resolve(&link.interface, address, packet) else {
+        let Some((mac, resolved)) =
+            neighbor::resolve(&link.interface, address, packet, context.meta.mark)
+        else {
             return;
         };
         header.dst = mac;
