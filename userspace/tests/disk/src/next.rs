@@ -112,6 +112,15 @@ impl Next {
         }
     }
 
+    /// The same with a program there, for one whose root is not that disk. No
+    /// kernel that goes on with programs starts it.
+    pub fn on_disk_with(init: &[u8]) -> Self {
+        Self {
+            archive: archive_of(&[(INIT, init)]),
+            ..Self::on_disk()
+        }
+    }
+
     /// Has the `number`th be what the boot loader would start.
     pub fn install(&self, number: u32) {
         self.install_with(number, "");

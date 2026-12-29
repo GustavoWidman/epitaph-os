@@ -115,6 +115,10 @@ name = "swap_stays"
 path = "src/swap_stays.rs"
 
 [[bin]]
+name = "made_disks"
+path = "src/made_disks.rs"
+
+[[bin]]
 name = "volume_stays"
 path = "src/volume_stays.rs"
 
