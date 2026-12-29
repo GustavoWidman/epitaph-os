@@ -7,7 +7,7 @@
 mod probe;
 mod shutdown;
 
-use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
+use alloc::{borrow::ToOwned, format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Write, time::Duration};
 
 use ::uevent::{Action, Event};
@@ -17,8 +17,8 @@ use spin::Once;
 use vfs::Dev;
 
 use crate::{
-    block::BlockDevice, dev, dmi, netdev::netlink::uevent, pci::Function, percpu, sched,
-    sync::IrqSpinLock, terminal::console, time,
+    block::BlockDevice, dev, dmi, kexec::memory::list_of, netdev::netlink::uevent, pci::Function,
+    percpu, sched, sync::IrqSpinLock, terminal::console, time,
 };
 
 #[cfg(feature = "ktest")]
@@ -447,6 +447,40 @@ fn change(change: impl Fn(&mut Places<Arc<Device>>)) {
             return;
         }
     }
+}
+
+/// The `path` of a device without the numbers that are given in the order in
+/// which devices are found: those of virtio devices, of buses of USB, of hosts
+/// of SCSI and of NVMe controllers. The next kernel may give others.
+pub fn lasting_place(path: &str) -> Result<Vec<u8>, Errno> {
+    // Without the numbers it is no longer than that.
+    let mut place = list_of(path.len())?;
+    let mut is_on_usb = false;
+    for (at, name) in path.split('/').enumerate() {
+        let is_digit = |at: char| at.is_ascii_digit();
+        let kind = name.split(is_digit).next().unwrap_or_default();
+        let rest = name[kind.len()..].trim_start_matches(is_digit);
+        let is_numbered = match kind {
+            "virtio" | "usb" | "host" | "nvme" => rest.is_empty(),
+            // The host is followed by the channel, the target and the unit.
+            "target" => rest.starts_with(':'),
+            "" => is_on_usb || rest.split(':').count() == 4,
+            _ => false,
+        };
+        is_on_usb |= is_numbered && kind == "usb";
+        if at != 0 {
+            place.push(b'/');
+        }
+        let shown = if is_numbered {
+            [kind, rest]
+        } else {
+            [name, ""]
+        };
+        shown
+            .iter()
+            .for_each(|part| place.extend_from_slice(part.as_bytes()));
+    }
+    Ok(place)
 }
 
 /// Every device, each after the one it is on.

@@ -36,6 +36,7 @@ use net::{
 };
 
 use crate::{
+    device::lasting_place,
     inet::{
         now,
         tcp::{
@@ -551,7 +552,7 @@ impl Device for At {
     fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
 }
 
-/// The place of a card is the same whatever was found before it.
+/// The place of a card or a disk is the same whatever was found before it.
 pub fn a_place_has_no_number_of_its_turn() -> TestResult {
     let places = [
         (
@@ -566,10 +567,22 @@ pub fn a_place_has_no_number_of_its_turn() -> TestResult {
             "devices/pci0000:00/0000:01:00.1",
             "devices/pci0000:00/0000:01:00.1",
         ),
+        (
+            "devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0/host7/target7:0:0/7:0:0:1",
+            "devices/pci0000:00/0000:00:14.0/usb/-2/-2:1.0/host/target:0:0/:0:0:1",
+        ),
+        (
+            "devices/pci0000:00/0000:00:1f.2/ata2/host12/target12:0:0/12:0:0:0",
+            "devices/pci0000:00/0000:00:1f.2/ata2/host/target:0:0/:0:0:0",
+        ),
+        (
+            "devices/pci0000:00/0000:02:00.0/nvme/nvme10",
+            "devices/pci0000:00/0000:02:00.0/nvme/nvme",
+        ),
         ("", ""),
     ];
     let is_so = |&(path, place): &(&str, &str)| {
-        record::place_of(path).is_ok_and(|found| found == place.as_bytes())
+        lasting_place(path).is_ok_and(|found| found == place.as_bytes())
     };
     check(places.iter().all(is_so), "a place with another path")
 }

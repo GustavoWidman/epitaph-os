@@ -25,7 +25,8 @@ use net::{
 
 use super::{flags, is_odd, Config, Draft, Kind, Link, Port, Secret, What, LOOPBACK, MOST_ALIAS};
 use crate::{
-    kexec::memory::{bytes_of, list_from, list_of},
+    device::lasting_place,
+    kexec::memory::{bytes_of, list_from},
     namespace::Net,
     netdev::{Stats, MIN_MTU},
 };
@@ -171,39 +172,9 @@ pub fn check(left: &Left, most: usize) -> Result<(), Why> {
 pub fn card_of(port: &Port) -> Result<Card, Errno> {
     let on = port.device().and_then(|device| device.hardware());
     Ok(Card {
-        place: Bytes(place_of(on.map_or("", |on| &on.path))?),
+        place: Bytes(lasting_place(on.map_or("", |on| &on.path))?),
         address: port.permanent_mac().map(|mac| mac.0),
     })
-}
-
-/// The path of a device without the numbers of virtio devices and of buses of
-/// USB, which are given in the order in which those are found.
-pub(crate) fn place_of(path: &str) -> Result<Vec<u8>, Errno> {
-    // Without the numbers it is no longer than that.
-    let mut place = list_of(path.len())?;
-    let mut is_on_usb = false;
-    for (at, name) in path.split('/').enumerate() {
-        let is_numbered = |kind: &str| {
-            let number = name.strip_prefix(kind);
-            number.is_some_and(|it| !it.is_empty() && it.bytes().all(|at| at.is_ascii_digit()))
-        };
-        let shown = if is_numbered("virtio") {
-            "virtio"
-        } else if is_numbered("usb") {
-            is_on_usb = true;
-            "usb"
-        } else if is_on_usb {
-            // The number of the bus, and the ports that lead there.
-            name.trim_start_matches(|at: char| at.is_ascii_digit())
-        } else {
-            name
-        };
-        if at != 0 {
-            place.push(b'/');
-        }
-        place.extend_from_slice(shown.as_bytes());
-    }
-    Ok(place)
 }
 
 impl Draft {
