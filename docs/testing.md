@@ -1616,11 +1616,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 
 A new directory needs an area or a place in one of the lists: `test_plan.py` fails for a file that has none, and until then a change to it is a whole run. A host test of xtask fails if a filter of the table names nothing, or if a boot of the catalog is in no whole run.
 
-The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. The kernel with its own tests is another one, so the boots of it have a job for themselves. To see the plan of a commit whose first parent is the branch it goes into:
-
-```sh
-GITHUB_EVENT_NAME=pull_request python3 .github/scripts/plan.py
-```
+The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. The kernel with its own tests is another one, so the boots of it have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
 
 A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
