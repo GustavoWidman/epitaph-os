@@ -31,13 +31,13 @@ static LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// How long a call with a timeout waits that begins before the next kernel
 /// starts: as long as that took from there at the least, and some more, so that
 /// most of them end under that kernel. Nobody knows it before the first one, or
-/// how fast the machine is.
+/// how fast the machine is. Whole milliseconds, which `epoll_wait` takes.
 pub fn timeout() -> Duration {
     const FIRST: Duration = Duration::from_secs(3);
     const MORE: Duration = Duration::from_millis(300);
     match LEAST.load(Ordering::Relaxed) {
         u64::MAX => FIRST,
-        least => Duration::from_nanos(least + least / 4) + MORE,
+        least => Duration::from_millis((least + least / 4) / 1_000_000) + MORE,
     }
 }
 
