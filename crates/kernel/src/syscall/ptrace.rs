@@ -7,8 +7,8 @@ use alloc::{sync::Arc, vec::Vec};
 use ::cred::Capability;
 use abi::{
     ptrace::{
-        NoteType, PeekSiginfoArgs, RseqConfiguration, SeccompMetadata, SyscallInfo, TraceEvent,
-        TraceOptions, TraceRequest, PTRACE_PEEKSIGINFO_SHARED,
+        NoteType, PeekSiginfoArgs, SeccompMetadata, SyscallInfo, TraceEvent, TraceOptions,
+        TraceRequest, PTRACE_PEEKSIGINFO_SHARED,
     },
     seccomp::FilterFlags,
     Errno, Iovec, Pod, Siginfo, Signal,
@@ -198,10 +198,12 @@ fn held(task: &Arc<Task>, request: TraceRequest, address: u64, data: u64) -> Res
         TraceRequest::PTRACE_SECCOMP_GET_METADATA => return filter_metadata(task, address, data),
         TraceRequest::PTRACE_GET_RSEQ_CONFIGURATION => {
             let thread = task.user().ok_or(Errno::ESRCH)?;
-            let len = (address as usize).min(size_of::<RseqConfiguration>());
             let configuration = thread.rseq.configuration();
-            uaccess::copy_to_user(data, &configuration.as_bytes()[..len])?;
-            return Ok(len as u64);
+            let whole = configuration.as_bytes();
+            let len = (address as usize).min(whole.len());
+            uaccess::copy_to_user(data, &whole[..len])?;
+            // Which says how much there is to have.
+            return Ok(whole.len() as u64);
         }
         other => return arch_request(task, other, address, data),
     }

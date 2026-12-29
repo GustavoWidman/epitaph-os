@@ -357,22 +357,27 @@ fn restartable_sequences() {
     struct Area(#[allow(dead_code)] [u32; 8]);
     let area = Area([0; 8]);
     let at = &raw const area as u64;
-    let configuration = || {
+    let configuration = |room: u64| {
         let pid = traced(0, pause);
         let mut words = [1u64; 3];
         let place = words.as_mut_ptr() as u64;
         expect(
-            ptrace(GET_RSEQ_CONFIGURATION, pid, 24, place),
+            ptrace(GET_RSEQ_CONFIGURATION, pid, room, place),
             Ok(24),
-            "the size",
+            "the whole size",
         );
         put_down(pid);
         std::hint::black_box(words)
     };
-    expect(configuration(), [0; 3], "no registration");
+    expect(configuration(24), [0; 3], "no registration");
+    expect(
+        configuration(8),
+        [0, 1, 1],
+        "no more than there is room for",
+    );
     must(raw::call(raw::Sys::rseq, [at, 32, 0, SIGNATURE]), "rseq");
     expect(
-        configuration(),
+        configuration(24),
         [at, 32 | SIGNATURE << 32, 0],
         "the registration",
     );
