@@ -33,7 +33,7 @@ use crate::{
     inet::{
         errors::record::{error_again, number_of},
         filter::Filter,
-        record::{file, inode_again},
+        record::{file, inode_again, record_attributes},
     },
     kexec::{
         memory::{gather, list_of, make_room_behind, push},
@@ -66,10 +66,6 @@ impl NetlinkSocket {
         }
         if self.net.netfilter.queues.is_bound(self) {
             return Some("decides about packets of a packet filter");
-        }
-        let has_more = self.inode.socket_xattrs().is_some_and(|all| all.has_more());
-        if has_more {
-            return Some("has attributes that a program set");
         }
         self.settings().why_not_kept()
     }
@@ -118,6 +114,7 @@ impl NetlinkSocket {
         let holder = Holder::netlink(number);
         let filter = self.state.lock().filter.clone();
         filter.record(&holder, record)?;
+        record_attributes(inode, &holder, record)?;
         let mut messages = Vec::new();
         gather(&mut messages, |give| {
             self.state.lock().queue.iter().for_each(give);
@@ -246,7 +243,7 @@ impl NetlinkSocket {
             }),
             head: Arc::new(Head::new()),
             room: Head::new(),
-            inode: inode_again(file, c"NETLINK")?,
+            inode: inode_again(file, c"NETLINK", record.attributes_of(&holder))?,
         }))
     }
 }

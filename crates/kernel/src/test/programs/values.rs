@@ -8,8 +8,9 @@ use handover::{
         FilterInstruction, Gone, Group, GroupFile, GroupInode, Holder, Interests, Interface,
         KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes, MemoryFilesystem,
         MemoryInodes, MemoryNode, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
-        SecretKey, SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TimerFd,
-        To, TunDevice, UdpSocket, UnixSocket, WaitNow, Was, WireguardDevice, INITIAL,
+        SecretKey, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket,
+        Thread, TimerFd, To, TunDevice, UdpSocket, UnixSocket, WaitNow, Was, WireguardDevice,
+        INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -177,6 +178,9 @@ const VALUES: &[Value] = &[
             is_locked: false,
             program,
         })
+    }),
+    (SocketAttributes::NAME, |record| {
+        record.socket_attributes[0].attributes.push(nameless())
     }),
     (Interface::NAME, |record| {
         record.interfaces[0].name = text("a/b")

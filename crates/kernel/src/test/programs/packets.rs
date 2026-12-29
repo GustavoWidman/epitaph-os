@@ -18,7 +18,7 @@ use net::Bytes;
 use vfs::FdTable;
 
 use super::{
-    datagrams::by_number,
+    datagrams::{by_number, is_labeled, label},
     process::{add as add_file, Order},
 };
 use crate::{
@@ -98,6 +98,7 @@ fn add_packet_sockets(files: &FdTable) -> TestResult {
     let program = Arc::new(program);
     let set = receiver.change_filter(&mut |filter| filter.set(Some(program.clone())));
     set.map_err(|_| "a packet socket takes no filter")?;
+    label(&*receiver)?;
 
     let mut address = [0; 20];
     address[..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
@@ -166,6 +167,7 @@ fn add_netlink(files: &FdTable) -> TestResult {
     };
     let bound = socket.bind(&address(PORT));
     bound.map_err(|_| "a socket of netlink is not bound")?;
+    label(&*socket)?;
     let connected = socket.connect(&address(PORT + 1));
     connected.map_err(|_| "a socket of netlink has no peer")?;
     for name in [NETLINK_PKTINFO, NETLINK_EXT_ACK] {
@@ -195,6 +197,7 @@ fn netlink_is_in(record: &Record) -> TestResult {
         group: GROUP,
     };
     check(socket.peer.as_ref() == Some(&peer), "another peer")?;
+    is_labeled(record, &Holder::netlink(socket.number))?;
     check(
         socket.tells_groups && socket.explains_errors && !socket.is_strict,
         "other options of netlink",
@@ -249,6 +252,7 @@ pub fn are_in(record: &Record) -> TestResult {
     let filter = record.filter_of(&holder);
     let is_there = filter.is_some_and(|filter| !filter.is_locked && filter.program.len() == 1);
     check(is_there, "another filter of frames")?;
+    is_labeled(record, &holder)?;
     let member = PacketMember {
         interface: LOOPBACK,
         kind: NO_KIND,
@@ -295,7 +299,9 @@ pub fn put_in_order(record: &mut Record) {
     let bytes = record.waiting.iter_mut().map(|part| &mut part.holder);
     let filters = record.socket_filters.iter_mut().map(|one| &mut one.socket);
     let notices = record.notices.iter_mut().map(|some| &mut some.socket);
-    for holder in frames.chain(notices).chain(bytes).chain(filters) {
+    let attributes = record.socket_attributes.iter_mut();
+    let others = filters.chain(attributes.map(|own| &mut own.socket));
+    for holder in frames.chain(notices).chain(bytes).chain(others) {
         if *holder == Holder::packet(holder.number) {
             sockets.put(&mut holder.number);
         } else if *holder == Holder::netlink(holder.number) {

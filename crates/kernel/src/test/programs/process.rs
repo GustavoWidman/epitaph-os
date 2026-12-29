@@ -233,6 +233,9 @@ fn add_sockets(files: &FdTable) -> TestResult {
         socket.set_options(|options| options.common.reuseport = true);
         socket.bind(place).map_err(|_| "no port")?;
         place = socket.local_address();
+        if member == 0 {
+            datagrams::label(&*socket)?;
+        }
         // One of them only has the port.
         if member != 2 {
             let listens = socket.listen(member + 1);
@@ -886,6 +889,13 @@ fn in_order(mut record: Box<Record>) -> Box<Record> {
     record
         .tcp_connections
         .sort_unstable_by_key(|one| one.socket);
+    for own in &mut record.socket_attributes {
+        if own.socket == Holder::tcp(own.socket.number) {
+            tcp_sockets.put(&mut own.socket.number);
+        }
+    }
+    let key = |holder: &Holder| (holder.kind, holder.number);
+    (record.socket_attributes).sort_unstable_by_key(|own| key(&own.socket));
     for part in &mut record.waiting {
         let number = part.holder.number;
         if part.holder == Holder::pipe(number) {
@@ -1119,6 +1129,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (
             again.socket_filters == record.socket_filters,
             "other filters",
+        ),
+        (
+            again.socket_attributes == record.socket_attributes,
+            "other attributes of sockets",
         ),
         (again.epolls == record.epolls, "other epolls"),
         (again.interests == record.interests, "other files in epolls"),
@@ -1765,6 +1779,12 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
     let of_timers = process.pending.iter().map(|signal| signal.is_of_timer);
     check(of_timers.eq([false, false, true]), "a signal of no timer")?;
     has_timers(record, before)?;
+    let of_tcp = datagrams::by_number(record, |to| match to {
+        To::TcpSocket(number) => Some(number),
+        _ => None,
+    });
+    let first = of_tcp.first().ok_or("no socket of TCP")?;
+    datagrams::is_labeled(record, &Holder::tcp(**first))?;
     datagrams::are_in(record)?;
     packets::are_in(record)?;
 

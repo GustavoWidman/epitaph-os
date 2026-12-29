@@ -24,7 +24,7 @@ use crate::{
     inet::{
         errors::record::{error_again, number_of},
         filter::Filter,
-        record::{file, inode_again},
+        record::{file, inode_again, record_attributes},
     },
     kexec::{
         memory::{gather, list_of, push},
@@ -46,10 +46,6 @@ use crate::{
 impl PacketSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        let has_more = self.inode.socket_xattrs().is_some_and(|all| all.has_more());
-        if has_more {
-            return Some("has attributes that a program set");
-        }
         self.settings().why_not_kept()
     }
 
@@ -85,6 +81,7 @@ impl PacketSocket {
         } = hook;
         let holder = Holder::packet(number);
         filter.record(&holder, record)?;
+        record_attributes(inode, &holder, record)?;
         let mut frames = Vec::new();
         gather(&mut frames, |give| {
             self.state.lock().frames.iter().for_each(give);
@@ -172,7 +169,8 @@ impl PacketSocket {
             // Its frames say it.
             waiting: _,
         } = left;
-        let frames = frames_again(&Holder::packet(*number), record)?;
+        let holder = Holder::packet(*number);
+        let frames = frames_again(&holder, record)?;
         let mut asked = list_of(members.len()).map_err(|_| Why::NoMemory)?;
         asked.extend(members.iter().map(Member::arrived));
         let head = Arc::new(Head::new());
@@ -196,7 +194,7 @@ impl PacketSocket {
             }),
             // It asks for them in `go_on`.
             members: Mutex::new(asked),
-            inode: inode_again(file, c"PACKET")?,
+            inode: inode_again(file, c"PACKET", record.attributes_of(&holder))?,
             buffer: SendBuffer::new(&head),
             head,
         }))

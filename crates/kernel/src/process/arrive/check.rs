@@ -14,8 +14,8 @@ use handover::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile,
         Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem,
         MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
-        SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket,
-        UnixSocket, WireguardDevice,
+        SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread,
+        TunDevice, UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -26,7 +26,7 @@ use super::{choice, files, process, thread, Made};
 use crate::{
     cgroup, epoll,
     fs::places,
-    inet::{errors::record::error_again, filter, Common},
+    inet::{errors::record::error_again, filter, record::check_attributes, Common},
     ipc,
     namespace::uts,
     netdev::{bridge, known, netlink, socket::Settings, tun, wireguard},
@@ -159,7 +159,10 @@ fn check_sockets(record: &Record) -> Result<(), Error> {
         &record.socket_filters,
         SocketFilter::NAME,
         filter::record::check,
-    )
+    )?;
+    each(&record.socket_attributes, SocketAttributes::NAME, |own| {
+        check_attributes(&own.attributes)
+    })
 }
 
 fn each<T>(all: &[T], part: &'static str, check: impl Fn(&T) -> Made<()>) -> Result<(), Error> {
