@@ -33,6 +33,8 @@ pub(crate) struct Script {
 pub(crate) enum Step {
     Expect {
         pattern: Pattern,
+        /// What comes sooner than this is a failure.
+        least: Duration,
         timeout: Duration,
         line: usize,
     },
@@ -107,6 +109,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
     let mut board = None;
     let mut disks = None;
     let mut timeout = DEFAULT_TIMEOUT;
+    let mut least = Duration::ZERO;
     let mut steps = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
@@ -149,7 +152,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
             "disks" => {
                 disks = Some(Disks::parse(argument).ok_or_else(|| {
                     error(format!(
-                        "unknown disks `{argument}`; use slow-flush, silent or slow"
+                        "unknown disks `{argument}`; use slow-flush, silent, slow or slow-journal"
                     ))
                 })?)
             }
@@ -158,17 +161,12 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                     .map(Image::boot_timeout)
                     .ok_or_else(|| error("`timeout boot` needs the `boot` line first".into()))?;
             }
-            "timeout" => {
-                let seconds = argument
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|seconds| *seconds > 0.0)
-                    .ok_or_else(|| error(format!("bad timeout `{argument}`")))?;
-                timeout = Duration::from_secs_f64(seconds);
-            }
+            "timeout" => timeout = seconds(argument).map_err(error)?,
+            "least" => least = seconds(argument).map_err(error)?,
             "expect" => steps.push(Step::Expect {
                 pattern: Pattern::parse(argument)
                     .map_err(|err| error(format!("bad regex: {err}")))?,
+                least: std::mem::take(&mut least),
                 timeout,
                 line: number,
             }),
@@ -185,6 +183,9 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
             "sendraw" => steps.push(Step::Send(unescape(argument).map_err(error)?)),
             _ => return Err(error(format!("unknown directive `{directive}`"))),
         }
+    }
+    if !least.is_zero() {
+        return Err("`least` needs an `expect` after it".into());
     }
     if kernel != Some(Kernel::Epitaph) && steps.iter().any(|step| matches!(step, Step::Report)) {
         return Err("`report` needs `kernel epitaph`".into());
@@ -206,6 +207,12 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
         disks,
         steps,
     })
+}
+
+fn seconds(text: &str) -> Result<Duration, String> {
+    let seconds = text.parse::<f64>().ok().filter(|seconds| *seconds > 0.0);
+    let time = seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+    time.ok_or_else(|| format!("bad number of seconds `{text}`"))
 }
 
 fn unescape(text: &str) -> Result<Vec<u8>, String> {
@@ -270,6 +277,26 @@ mod tests {
         assert!(matches!(&script.steps[0], Step::Expect { timeout, .. } if *timeout == limit));
         assert!(parse("x", "timeout boot\nboot ktest\nexpect a\n").is_err());
         assert!(parse("x", "timeout boot\nexpect a\n").is_err());
+    }
+
+    #[test]
+    fn one_step_alone_may_come_too_soon() {
+        let script = parse("x", "boot default\nleast 2.5\nexpect a\nexpect b\n").unwrap();
+        let least: Vec<Duration> = script
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Expect { least, .. } => Some(*least),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(least, [Duration::from_millis(2500), Duration::ZERO]);
+        for wrong in ["least 3\n", "least 0\nexpect a\n", "least\nexpect a\n"] {
+            assert!(
+                parse("x", &format!("boot default\n{wrong}")).is_err(),
+                "{wrong:?}"
+            );
+        }
     }
 
     #[test]

@@ -2008,13 +2008,23 @@ impl<'a> Driver<'a> {
                 }
                 Step::Expect {
                     pattern,
+                    least,
                     timeout,
                     line,
                 } => {
                     let unread = &text[self.consumed.min(text.len())..];
+                    let waited = now.duration_since(self.step_since);
                     match pattern.find_end(unread) {
+                        Some(_) if waited < *least => {
+                            self.failure = Some(format!(
+                                "line {line}: /{}/ came after {:.1} s, less than {} s",
+                                pattern.as_str(),
+                                waited.as_secs_f64(),
+                                least.as_secs_f64()
+                            ));
+                        }
                         Some(end) => self.consumed += end,
-                        None if now.duration_since(self.step_since) > scaled(*timeout) => {
+                        None if waited > scaled(*timeout) => {
                             self.failure = Some(format!(
                                 "line {line}: no output matched /{}/ within {} s{}",
                                 pattern.as_str(),
