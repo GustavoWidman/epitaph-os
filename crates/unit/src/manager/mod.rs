@@ -1768,11 +1768,14 @@ impl<F: Files> Manager<F> {
                 let notify_oom = running && fresh.can_set_managed_oom();
                 slice_filter_changed |= name.kind() == Kind::Slice
                     && self.units[unit].unit.resources.ip != fresh.resources.ip;
+                let mut cut = false;
                 let entry = &mut self.units[unit];
                 match (&mut entry.state, &entry.unit.body, &fresh.body) {
                     (State::Service(state), Body::Service(old), Body::Service(new)) => {
                         let of = service::commands_of;
                         state.runs.keep(|phase| of(old, phase) == of(new, phase));
+                        let phase = state.phase;
+                        cut = state.find_command(of(old, phase), of(new, phase));
                     }
                     (State::Socket(state), Body::Socket(old), Body::Socket(new)) => {
                         let of = socket::commands_of;
@@ -1794,6 +1797,10 @@ impl<F: Files> Manager<F> {
                 entry.tested = Default::default();
                 self.update_bus_watch(unit);
                 self.report_load(unit);
+                if cut {
+                    let text = "no command follows the one that runs, which its files do not have any more";
+                    self.log_unit(unit, 4, text);
+                }
                 if limited {
                     limits.push(unit);
                 }
