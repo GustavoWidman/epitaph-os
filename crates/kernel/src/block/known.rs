@@ -18,7 +18,9 @@ use handover::parts::{DiskFilesystem, DiskPart, DiskSettings, LowerDisk, SwapAre
 use vfs::Dev;
 
 use super::{
-    devices, introduce, loop_device, mapper,
+    devices, introduce, loop_device,
+    lower::{self, Start},
+    mapper,
     names::{names_by_probing, Identity},
     partition::{self, Extent},
     settings, whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
@@ -287,6 +289,9 @@ impl KnownDisk {
 pub(crate) struct Candidate {
     whole: Arc<BlockDevice>,
     table: Vec<Extent>,
+    /// What it and its partitions start with, as far as that was read, and the
+    /// CRC-32C of each.
+    starts: Vec<(Start, Result<u32, Errno>)>,
     /// What it is called if it is none that the last kernel had.
     name: String,
 }
@@ -311,23 +316,64 @@ impl Candidate {
         Some(Self {
             table: partition::table(&whole),
             whole,
+            starts: Vec::new(),
             name,
         })
+    }
+
+    /// Reads what each of the `candidates` starts with where some of what is
+    /// `left` is known by that. All disks are at it at the same time.
+    fn read_starts<'a>(
+        candidates: &mut [Option<Self>],
+        left: impl Iterator<Item = &'a Left> + Clone,
+    ) {
+        let asked = candidates.iter().flatten().map(|candidate| {
+            let mut asked: Vec<Start> = Vec::new();
+            for left in left.clone() {
+                let device = candidate.device(left.partition);
+                let device = device.ok().filter(|device| device.bytes() >= left.len);
+                let (Mark::First(_), Some(device)) = (left.mark, device) else {
+                    continue;
+                };
+                if !asked.iter().any(|start| start.is_of(&device, left.len)) {
+                    asked.push(Start::ask(device, left.len));
+                }
+            }
+            asked
+        });
+        let asked: Vec<_> = asked.collect();
+        for (candidate, asked) in candidates.iter_mut().flatten().zip(asked) {
+            let read = |mut start: Start| {
+                let first = start.wait();
+                (start, first)
+            };
+            candidate.starts = asked.into_iter().map(read).collect();
+        }
+    }
+
+    /// The whole disk, which is number 0, or one of its partitions.
+    fn device(&self, partition: u32) -> Result<Arc<BlockDevice>, String> {
+        if partition == 0 {
+            return Ok(self.whole.clone());
+        }
+        let mut extents = self.table.iter();
+        let extent = extents.find(|extent| extent.entry.number == partition);
+        let extent = extent.ok_or_else(|| format!("it has no partition {partition}"))?;
+        Ok(partition::unnamed(&self.whole, extent))
     }
 
     /// Fails, with the reason, unless all that is `left` of a disk is here.
     fn has(&self, left: &[Left]) -> Result<(), String> {
         left.iter().try_for_each(|left| {
-            let device = match left.partition {
-                0 => self.whole.clone(),
-                number => {
-                    let mut extents = self.table.iter();
-                    let extent = extents.find(|extent| extent.entry.number == number);
-                    let extent = extent.ok_or_else(|| format!("it has no partition {number}"))?;
-                    partition::unnamed(&self.whole, extent)
+            let device = self.device(left.partition)?;
+            let mut starts = self.starts.iter();
+            let start = starts.find(|(start, _)| start.is_of(&device, left.len));
+            match (left.mark, start) {
+                (Mark::First(first), Some((_, found))) if device.bytes() >= left.len => {
+                    lower::is_left(*found, first)
                 }
-            };
-            left.mark.is_on(&device, left.len)
+                (mark, _) => mark.is_on(&device, left.len),
+            }
         })
     }
 }
@@ -337,8 +383,9 @@ impl Candidate {
 /// one that has the name anyway, unless that says nothing.
 pub(crate) fn recognize(
     known: &mut Vec<KnownDisk>,
-    candidates: &[Option<Candidate>],
+    candidates: &mut [Option<Candidate>],
 ) -> Result<Vec<Option<KnownDisk>>, String> {
+    Candidate::read_starts(candidates, known.iter().flat_map(|disk| &disk.left));
     let mut given: Vec<Option<KnownDisk>> = candidates.iter().map(|_| None).collect();
     let mut left = Vec::new();
     for disk in mem::take(known) {
@@ -423,7 +470,11 @@ pub(super) fn name(on: &Arc<Device>, kind: Kind, disk: Disk) -> Option<(Found, N
         waiting.held_back.push(found);
         return None;
     }
-    if let Some(candidate) = Candidate::new(&found.disk, String::new()) {
+    let mut candidate = [Candidate::new(&found.disk, String::new())];
+    let given = waiting.given.iter().flat_map(|given| &given.left);
+    let left = waiting.disks.iter().flat_map(|disk| &disk.left);
+    Candidate::read_starts(&mut candidate, given.chain(left));
+    if let [Some(candidate)] = candidate {
         let is_there = |given: &&Given| candidate.has(&given.left).is_ok();
         if let Some(Given { name, .. }) = waiting.given.iter().find(is_there) {
             let why = cannot_tell(name, &[name, "one that came later"]);
@@ -458,10 +509,10 @@ pub(crate) fn name_all() {
         let held_back = mem::take(&mut waiting.held_back);
         let names = names_by_probing(held_back.iter().map(|found| found.kind));
         let candidates = held_back.iter().zip(names);
-        let candidates: Vec<_> = candidates
+        let mut candidates: Vec<_> = candidates
             .map(|(found, name)| Candidate::new(&found.disk, name))
             .collect();
-        let given = recognize(&mut waiting.disks, &candidates);
+        let given = recognize(&mut waiting.disks, &mut candidates);
         let given = given.unwrap_or_else(|why| {
             fail(format_args!("cannot go on with the files: {why}"));
         });

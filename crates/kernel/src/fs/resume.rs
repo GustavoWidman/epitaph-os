@@ -67,7 +67,9 @@ impl Mark {
             Self::Ext4(rest) => ext4::resume::is_left_on(device, rest),
             Self::Fat(rest) => vfat::resume::is_left_on(device, rest),
             Self::Swap(header) => swap::is_left_on(device, header),
-            Self::First(first) => lower::starts_with(device, len, first),
+            Self::First(first) => {
+                lower::is_left(lower::Start::ask(device.clone(), len).wait(), first)
+            }
         }
     }
 }

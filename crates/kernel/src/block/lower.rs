@@ -9,6 +9,7 @@
 //! with the same, as nobody could tell the two from each other.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::mem;
 
 use abi::Errno;
 use handover::{parts::LowerDisk, sort_by_key};
@@ -109,6 +110,16 @@ enum First {
     Asked(Reading),
 }
 
+impl First {
+    /// Begins to read the first `len` bytes of `device`.
+    fn ask(device: &BlockDevice, len: usize) -> Self {
+        match Reading::begin(device, len) {
+            Ok(reading) => Self::Asked(reading),
+            Err(why) => Self::Known(Err(why)),
+        }
+    }
+}
+
 impl Look {
     /// Begins with what `device` starts with, unless that is `known` still.
     fn begin(device: Arc<BlockDevice>, of: &Arc<BlockDevice>, len: usize, known: &[Seen]) -> Self {
@@ -119,10 +130,7 @@ impl Look {
         let known = known.iter().find(is_this).filter(|_| stamp.is_some());
         let first = match known {
             Some(seen) => First::Known(seen.first),
-            None => match Reading::begin(&device, len) {
-                Ok(reading) => First::Asked(reading),
-                Err(why) => First::Known(Err(why)),
-            },
+            None => First::ask(&device, len),
         };
         Self {
             device,
@@ -305,16 +313,44 @@ fn used() -> Result<Vec<Arc<BlockDevice>>, Errno> {
     Ok(all)
 }
 
-/// Fails, with the reason, unless `device` starts with the bytes that a disk
-/// with `len` of them is known by, whose CRC-32C is `first`.
-pub(crate) fn starts_with(device: &BlockDevice, len: u64, first: u32) -> Result<(), String> {
-    let found = match Reading::begin(device, known_by(len)) {
-        Ok(reading) => reading.end(None),
-        Err(why) => Some(Err(why)),
-    };
+/// What a device starts with, as far as a disk of some length is known by it.
+pub(crate) struct Start {
+    device: Arc<BlockDevice>,
+    len: usize,
+    first: First,
+}
+
+impl Start {
+    /// Begins to read it for a disk with `len` bytes.
+    pub(crate) fn ask(device: Arc<BlockDevice>, len: u64) -> Self {
+        let len = known_by(len);
+        let first = First::ask(&device, len);
+        Self { device, len, first }
+    }
+
+    /// Whether it is what `device`, which is on the same disk, starts with, as
+    /// far as one with `len` bytes is known by it.
+    pub(crate) fn is_of(&self, device: &BlockDevice, len: u64) -> bool {
+        (self.device.start, self.len) == (device.start, known_by(len))
+    }
+
+    /// Waits until it is there, and returns its CRC-32C.
+    pub(crate) fn wait(&mut self) -> Result<u32, Errno> {
+        let first = match mem::replace(&mut self.first, First::Known(Err(Errno::EIO))) {
+            First::Known(first) => first,
+            First::Asked(reading) => reading.end(None).unwrap_or(Err(Errno::EIO)),
+        };
+        self.first = First::Known(first);
+        first
+    }
+}
+
+/// Fails, with the reason, unless what a device starts with, of which the
+/// CRC-32C was `found`, is what the last kernel left there, whose is `first`.
+pub(crate) fn is_left(found: Result<u32, Errno>, first: u32) -> Result<(), String> {
     match found {
-        Some(Ok(found)) if found == first => Ok(()),
-        Some(Err(why)) => Err(format!("the disk cannot be read: {why:?}")),
-        _ => Err("the disk starts with something else".into()),
+        Ok(found) if found == first => Ok(()),
+        Ok(_) => Err("the disk starts with something else".into()),
+        Err(why) => Err(format!("the disk cannot be read: {why:?}")),
     }
 }
