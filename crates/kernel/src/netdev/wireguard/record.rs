@@ -73,7 +73,6 @@ impl Wireguard {
             me: _,
             port: _,
             origin,
-            number: _,
             user: _,
             seats: _,
             // Those are held.
@@ -89,6 +88,7 @@ impl Wireguard {
             mark,
             // That of the interface.
             mtu: _,
+            _number: _,
         } = self;
         let private = match &*identity.read() {
             Some(identity) => Some(secret_left(identity.private())?),

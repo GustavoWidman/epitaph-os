@@ -219,6 +219,11 @@ pub(super) const TESTS: &[Test] = &[
         made::a_bridge_waits_for_the_links_of_its_ports,
     ),
     ("a_tunnel_is_known_again", tunnels::a_tunnel_is_known_again),
+    ("keys_are_forgotten", tunnels::keys_are_forgotten),
+    (
+        "answers_with_keys_are_forgotten",
+        tunnels::answers_with_keys_are_forgotten,
+    ),
     (
         "paths_are_the_same_again",
         network::paths_are_the_same_again,

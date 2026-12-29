@@ -1299,7 +1299,7 @@ A super-segment is cut before it is sealed, and its messages leave as one UDP su
 
 The sockets are in the network namespace that the interface was made in and stay there when the interface moves, so a container can have the tunnel and no other way out. When that namespace ends, the interface has no carrier any more. Outer packets that would leave by the interface itself are dropped, as an endpoint within its own allowed IPs would have them sealed again and again. Two interfaces that lead into each other are not found out, as on Linux.
 
-A peer that is removed is marked at once and gives up its keys; its slots are emptied. A thread that is sealing or opening at that moment has the last reference to a key, and wipes it when it is done, so nobody waits for the threads. Outer IPv4 packets over the MTU of the path are cut; IPv6 ones are not and are lost, so the MTU of a tunnel over IPv6 has to be right.
+A peer that is removed is marked at once and gives up its keys; its slots are emptied. A thread that is sealing or opening at that moment has the last reference to a key, and wipes it when it is done, so nobody waits for the threads. All else that is secret of a peer or an interface is wiped when it goes, and so is a part of a dump of generic netlink, which may have keys, once it is read. Before another kernel starts, `wireguard::forget_keys` takes the keys of all interfaces while programs and packets may still go on, and waits until no thread has one. Outer IPv4 packets over the MTU of the path are cut; IPv6 ones are not and are lost, so the MTU of a tunnel over IPv6 has to be right.
 
 ## The service manager
 

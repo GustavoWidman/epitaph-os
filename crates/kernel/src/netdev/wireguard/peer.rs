@@ -693,6 +693,15 @@ impl Peer {
         drop(waiting);
     }
 
+    /// Wipes all that is secret, also what is shared before a handshake.
+    pub fn forget(&self) {
+        let mut shaking = self.shaking.lock();
+        shaking.handshake.forget();
+        shaking.signer.forget();
+        drop(shaking);
+        self.wipe();
+    }
+
     /// Lets no key seal any more, because this side is someone else from here
     /// on.
     pub fn stop_sealing(&self) {
@@ -719,6 +728,11 @@ impl Peer {
         }
     }
 
+    #[cfg(feature = "ktest")]
+    pub fn test_key(&self) -> Option<Arc<Keypair>> {
+        self.state.lock().core.keys().next().cloned()
+    }
+
     /// Takes the peer out of use for good.
     pub fn end(&self) {
         let armed = {
@@ -728,6 +742,7 @@ impl Peer {
         };
         armed.map(timer::cancel);
         self.stop();
+        self.forget();
     }
 }
 
