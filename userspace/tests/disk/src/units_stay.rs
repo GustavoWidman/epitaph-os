@@ -487,7 +487,7 @@ fn test() -> ! {
 fn install(next: &Next, number: u32) {
     // The second to last one gives up the first starts of the next.
     let refuses = match number + 1 == KERNELS {
-        true => "epitaph.handover=refuses:5",
+        true => "epitaph.handover=refuses:3",
         false => "",
     };
     next.install_with(number, &format!("kexec.number={number} {refuses}"));
@@ -782,7 +782,9 @@ fn is_over() {
     expect(loaded.trim(), "0", "whether a kernel is loaded");
 }
 
-/// The kernel gives up its first five starts, and the tool tries four times.
+/// The kernel gives up its first three starts, and the tool has four tries. It
+/// stops units in one of them. A connection that all programs closed right before
+/// a start may cost one more, so the next attempt has to have some to spare.
 fn is_out_of_tries(shell: &Shell) {
     let whys = [
         "the next kernel does not start",
