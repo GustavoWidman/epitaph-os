@@ -2091,7 +2091,13 @@ fn remap(disk: &str) {
     let region = private(pages);
     fill(&region, 0..pages, 21);
     page_out(&region, 0..pages);
+    let swapped = count_swapped(&region, 0..pages);
     let before = own_swapped_kib();
+    // Linux adds up `VmSwap` from a part for each CPU, some of which it leaves
+    // out.
+    if is_epitaph() {
+        check("VmSwap", before, swapped as u64 * 4);
+    }
 
     // Grown and moved: the pages go along on swap.
     let reserve = private(pages + 4096);
@@ -2113,7 +2119,7 @@ fn remap(disk: &str) {
     check(
         "pages on swap after the move",
         count_swapped(&region, 0..pages),
-        before as usize / 4,
+        swapped,
     );
     expect(&region, pages..pages + 4096, None, "the grown part");
     expect(&region, 0..1024, Some(21), "pages moved on swap");
