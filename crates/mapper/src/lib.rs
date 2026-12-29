@@ -16,7 +16,7 @@ mod line;
 mod log_writes;
 
 pub use crypt::{Crypt, Key, Options, KEY_MAX};
-pub use flakey::{Faults, Flakey};
+pub use flakey::{Faults, Flakey, Writes};
 pub use ioctl::{message, name_in, new_name, tables, Listed, Reply, Table, DATA};
 pub use layout::{Extent, Layout};
 pub use line::{Linear, Words};
