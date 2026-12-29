@@ -6,7 +6,7 @@ use std::io::{self, IsTerminal, Write};
 use std::panic::resume_unwind;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use jobserver::Client;
@@ -79,6 +79,23 @@ pub(crate) fn side_by_side(lanes: Vec<Lane>) -> Result<(), String> {
     }
 }
 
+/// Does `jobs` in the order given, up to `count` of them at once, as
+/// [`side_by_side`] does its lanes. One that fails takes its lane with it.
+pub(crate) fn side_by_side_up_to(count: usize, jobs: Vec<Lane>) -> Result<(), String> {
+    let count = count.min(jobs.len());
+    let jobs = &Mutex::new(jobs.into_iter());
+    let lane = || -> Lane {
+        Box::new(|| {
+            let next = || jobs.lock().expect("no lane panics with the lock").next();
+            while let Some(job) = next() {
+                job()?;
+            }
+            Ok(())
+        })
+    };
+    side_by_side((0..count).map(|_| lane()).collect())
+}
+
 /// Returns the standard output, which `kept` leaves for the caller to show.
 fn run_in_lane(
     command: &mut Command,
@@ -140,6 +157,7 @@ fn check(status: io::Result<ExitStatus>, action: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Barrier;
 
     use super::*;
@@ -170,6 +188,22 @@ mod tests {
         .unwrap_err();
         assert!(failure.starts_with("the first failed with"), "{failure}");
         assert!(failure.contains("; the third failed with"), "{failure}");
+    }
+
+    #[test]
+    fn as_many_jobs_run_at_once_as_allowed() {
+        let (together, running) = (Barrier::new(2), AtomicUsize::new(0));
+        let jobs = (0..6).map(|_| -> Lane {
+            Box::new(|| {
+                assert!(running.fetch_add(1, Ordering::SeqCst) < 2);
+                together.wait();
+                running.fetch_sub(1, Ordering::SeqCst);
+                together.wait();
+                Ok(())
+            })
+        });
+        side_by_side_up_to(2, jobs.collect()).unwrap();
+        side_by_side_up_to(2, Vec::new()).unwrap();
     }
 
     #[test]
