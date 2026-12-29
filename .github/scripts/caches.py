@@ -9,10 +9,10 @@ compiles it again although it does not touch it. After a merge a build is
 replaced if the stale crates have the share of all lines of code that the list
 gives. The kernel does not count, as each job compiles it anyway. What the
 compiler knows of the kernel has entries of its own, which are replaced once as
-many lines are others as the list gives. The night replaces every build with a
-crate that changed. One that is missing, or from before a change to the compiler,
-helps nobody and is always made, and so is everything in a run that somebody
-starts by hand.
+many lines are others as the list gives, or once cargo takes the kernel for
+another crate. The night replaces every build with a crate that changed. One that
+is missing, or from before a change to the compiler, helps nobody and is always
+made, and so is everything in a run that somebody starts by hand.
 
 A dev shell is made if there is none for the files that it comes from."""
 
@@ -92,11 +92,48 @@ def stale_share(tree, lines, changed, was):
     return sum(lines[at] for at in stale) / sum(lines.values())
 
 
+def identity(manifest):
+    """What cargo makes the identity of a crate from, and of all that is built
+    from it, as far as the crate's own manifest says it."""
+    top = tomllib.loads(manifest)
+    parts = ("features", "dependencies", "build-dependencies", "target")
+    return [top["package"].get("version"), *(top.get(part) for part in parts)]
+
+
+def is_another_kernel(tree, changed, was):
+    """Whether cargo takes the kernel for another crate after a change, of which
+    the compiler knows nothing. It does if any crate that the kernel is built from
+    has another version, other features or other dependencies."""
+    its = tree.built_from(KERNEL)
+
+    def shared(manifest):
+        entries = tomllib.loads(manifest)["workspace"].get("dependencies", {})
+        return {
+            name: entry
+            for name, entry in entries.items()
+            if isinstance(entry, dict) and entry.get("path") in its
+        }
+
+    for path in changed:
+        directory, _, name = path.rpartition("/")
+        if path == "Cargo.lock":
+            if tree.crates[KERNEL]["name"] in plan.relocked(was(path), tree.read(path)):
+                return True
+        elif path == "Cargo.toml":
+            if shared(was(path)) != shared(tree.read(path)):
+                return True
+        elif name == "Cargo.toml" and directory in its:
+            old = was(path)
+            if not old or identity(old) != identity(tree.read(path)):
+                return True
+    return False
+
+
 def stale_lines(tree, changed, was):
     """How many lines of the kernel, and of the crates that it is built from, are
-    others after a change, which has the number by the file. None if the kernel
-    is compiled otherwise."""
-    if changed_crates(tree, changed, was) is None:
+    others after a change, which has the number by the file. None if nothing that
+    the compiler knew is of use."""
+    if changed_crates(tree, changed, was) is None or is_another_kernel(tree, changed, was):
         return None
     its = tree.built_from(KERNEL)
     left_out = tree.areas["documents"] + tree.areas["host"]

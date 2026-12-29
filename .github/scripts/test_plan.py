@@ -389,6 +389,36 @@ class Caches(unittest.TestCase):
         options = {"Cargo.toml": TREE.read("Cargo.toml").replace("opt-level = 2", "opt-level = 1")}
         self.assertEqual(self.kernels("push", {"Cargo.toml": 1}, was=options), every)
 
+    def test_what_is_known_of_a_kernel_that_is_another_to_cargo_is_replaced(self):
+        every = set(KEPT["kernels"])
+        kernel, vfs, xtask = (f"crates/{it}/Cargo.toml" for it in ("kernel", "vfs", "xtask"))
+
+        def put(path, before, text):
+            """A file as it was, with something more in it."""
+            old = TREE.read(path)
+            self.assertIn(before, old)
+            return {path: old.replace(before, text + before, 1)}
+
+        def locked(name):
+            """The lockfile with another version of a package."""
+            start = f'name = "{name}"\nversion = "'
+            old = TREE.read("Cargo.lock")
+            self.assertIn(start, old)
+            return {"Cargo.lock": old.replace(start, f"{start}9")}
+
+        for what, was, made in [
+            ("a feature", put(vfs, "[package]", "[features]\nmore = []\n"), every),
+            ("a dependency", put(kernel, "abi.workspace", 'more = "1"\n'), every),
+            ("a version", put(vfs, '0.0.0"\n', "9."), every),
+            ("a crate of the registry", locked("hashbrown"), every),
+            ("what all ask of a crate", put("Cargo.toml", 'path = "crates/vfs"', "a = 1, "), every),
+            ("another crate", put(xtask, "[package]", "[features]\nmore = []\n"), set()),
+            ("a comment", put(vfs, "[package]", "# More\n"), set()),
+            ("the version of the project", locked("xtask"), set()),
+        ]:
+            with self.subTest(what):
+                self.assertEqual(self.kernels("push", dict.fromkeys(was, 1), was=was), made)
+
     def test_a_crate_is_stale_with_all_that_is_built_from_it(self):
         self.assertIsNone(self.share("crates/kernel/src/main.rs"))
         # A test is built from its crate, and nothing from a test.

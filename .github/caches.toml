@@ -48,7 +48,8 @@ EPITAPH_TRANSLATE_APPS=1 cargo xtask products /tmp/products apps::commands --arc
 
 # What the compiler knows of the kernels of a quick build, by the architecture: a
 # job compiles again what changed since. A merge replaces it once `lines` lines
-# of the kernel and of the crates that it is built from are others.
+# of the kernel and of the crates that it is built from are others, or once cargo
+# takes the kernel for another crate.
 [kernels.x86_64]
 runner = "ubuntu-24.04-arm"
 build = "env -u CI cargo xtask products /tmp/products console::shell ktest --arch x86_64 --kernel epitaph --quick"
