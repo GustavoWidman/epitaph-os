@@ -86,6 +86,46 @@ fn until_a_handler() {
     }
 }
 
+static FRAMES: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
+
+/// Notes the flags of the stack in the frame of the first signal, and then in
+/// that of one that comes on top of it.
+extern "C" fn note_frame(signal: c_int, _: *mut SigInfo, context: *mut c_void) {
+    let is_second = signal == trace::SIGUSR2;
+    // SAFETY: the kernel's `ucontext`: its flags, its link, the address of the
+    // stack and then the flags of that.
+    let flags = unsafe { context.cast::<c_int>().add(6).read() };
+    FRAMES[usize::from(is_second)].store(flags, SeqCst);
+    if !is_second {
+        trace::raise(trace::SIGUSR2);
+    }
+}
+
+/// A frame has the flags that `sigaltstack` got, wherever the program is. They
+/// do not say whether that is on the stack.
+fn in_frames() {
+    let memory = vec![0u8; 64 << 10];
+    let handler = note_frame as *const () as usize;
+    let flags = SA_ONSTACK | sys::SA_SIGINFO;
+    sys::set_handler(sys::SIGUSR1, handler, flags);
+    sys::set_handler(trace::SIGUSR2, handler, flags);
+    for flags in [0, SS_ONSTACK, SS_AUTODISARM, SS_AUTODISARM | SS_ONSTACK] {
+        let mut stack = [memory.as_ptr() as u64, flags, 64 << 10];
+        swap(&mut stack, true);
+        trace::raise(sys::SIGUSR1);
+        let then = match flags & SS_AUTODISARM {
+            0 => flags,
+            _ => SS_DISABLE,
+        };
+        let found = [0, 1].map(|frame| FRAMES[frame].load(SeqCst) as u32);
+        let what = format!("the flags {flags:#x} in two frames");
+        expect(found, [flags as u32, then as u32], &what);
+    }
+    let off = SS_DISABLE | SS_AUTODISARM;
+    swap(&mut [memory.as_ptr() as u64, off, 64 << 10], true);
+    expect(setting(), [0, off, 0], "no stack, with a flag");
+}
+
 /// The signal whose frame finds no room does not have its handler, and that
 /// of `SIGSEGV` goes back to where the program was, with its mask.
 fn without_room() {
@@ -121,6 +161,7 @@ fn main() {
 
     isolated(set_while_on_it);
     isolated(until_a_handler);
+    isolated(in_frames);
     isolated(without_room);
 
     let pid = sys::spawn(|| {

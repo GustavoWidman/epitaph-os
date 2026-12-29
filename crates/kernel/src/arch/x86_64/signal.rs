@@ -29,7 +29,7 @@ use super::{
 use crate::{
     arch::{SignalDelivery, SignalReturn},
     mm::USER_END,
-    process::signal::SS_ONSTACK,
+    process::signal::on_stack,
     uaccess::{copy_from_user, copy_to_user, read, write},
 };
 
@@ -85,7 +85,7 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
     let fpstate = top.checked_sub(fpstate_size()).ok_or(Errno::EFAULT)? & !63;
     let base = ((fpstate.checked_sub(FRAME_SIZE).ok_or(Errno::EFAULT)? + 8) & !15) - 8;
     let altstack = &delivery.altstack;
-    let is_there = delivery.stack_top.is_some() || altstack.ss_flags & SS_ONSTACK != 0;
+    let is_there = delivery.stack_top.is_some() || on_stack(altstack, frame.rsp);
     if is_there && base <= altstack.ss_sp {
         return Err(Errno::EFAULT);
     }

@@ -1715,15 +1715,16 @@ pub fn on_stack(stack: &SigaltStack, sp: u64) -> bool {
     holds && sp > stack.ss_sp && sp - stack.ss_sp <= stack.ss_size
 }
 
-/// The `ss_flags` the alternate stack setting reports at `sp`.
+/// The `ss_flags` that `sigaltstack` reports of `stack` at `sp`.
 pub fn stack_flags(stack: &SigaltStack, sp: u64) -> i32 {
-    if stack.ss_flags & SS_DISABLE != 0 {
+    let mode = if stack.ss_flags & SS_DISABLE != 0 {
         SS_DISABLE
     } else if on_stack(stack, sp) {
         SS_ONSTACK
     } else {
-        stack.ss_flags & SS_AUTODISARM
-    }
+        0
+    };
+    mode | stack.ss_flags & SS_AUTODISARM
 }
 
 /// The work on the way back to user mode: ends or stops the thread when
@@ -2064,10 +2065,7 @@ fn prepare_handler(
         info,
         action,
         mask,
-        altstack: SigaltStack {
-            ss_flags: stack_flags(&altstack, sp),
-            ..altstack
-        },
+        altstack,
         stack_top,
         sigreturn: thread
             .mm()
@@ -2228,18 +2226,16 @@ pub fn leave_handler(mask: u64, altstack: SigaltStack, sp: u64) {
 }
 
 /// The setting `sigaltstack` stores for `stack`, or `None` if it would
-/// refuse it.
+/// refuse it. The flags stay as the program gave them, for the frames of
+/// signals.
 pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
-    let mode = stack.ss_flags & !SS_AUTODISARM;
-    if mode == SS_DISABLE {
-        Some(super::NO_ALTSTACK)
-    } else if mode == 0 || mode == SS_ONSTACK {
-        Some(SigaltStack {
-            ss_flags: stack.ss_flags & SS_AUTODISARM,
-            ..stack
-        })
-    } else {
-        None
+    match stack.ss_flags & !SS_AUTODISARM {
+        SS_DISABLE => Some(SigaltStack {
+            ss_flags: stack.ss_flags,
+            ..super::NO_ALTSTACK
+        }),
+        0 | SS_ONSTACK => Some(stack),
+        _ => None,
     }
 }
 
