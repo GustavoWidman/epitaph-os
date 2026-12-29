@@ -17,9 +17,9 @@ jobs    the ids of the jobs that the run needs
 host    the parts of the host tests, each with the names of its tests
 boots   for each architecture `builds`, the jobs that compile, with the options
         of `cargo xtask products`: one for the boots whose kernel has its own
-        tests in it, and one for the others. `ktest` has the job of the first
-        and `boots` those that share the others, with the options of `cargo
-        xtask test`
+        tests in it, and one for the others, or two if one of those changes to
+        a second kernel. `ktest` has the job of the first and `boots` those that
+        share the others, with the options of `cargo xtask test`
 
 `passed` looks at the results of the jobs in NEEDS, the `needs` of a job, and
 fails unless each one that the plan asks for has passed. `filters` prints what
@@ -586,7 +586,11 @@ def matrix(tree, plan, seconds):
             alone = one_cpu and [name for name in one_cpu if name not in own]
             others = [name for name in own if name.startswith("console::")]
             chosen, boots = part("boots", rest, alone, others)
-            found["builds"].append(build("", chosen))
+            if any(name.split("::")[0] == "kexec" for name, _ in boots):
+                found["builds"].append(build("", [*chosen, "--share rest"]))
+                found["builds"].append(build("kexec", [*chosen, "--share second-kernel"]))
+            else:
+                found["builds"].append(build("", chosen))
             sizes[arch] = (chosen, boots, scale)
     limit = LIMITS[plan.level]
     counts = {arch: jobs_for(arch, boots, limit)[0] for arch, (_, boots, _) in sizes.items()}
@@ -611,7 +615,8 @@ def matrix(tree, plan, seconds):
 
 
 def build(kernel, options):
-    """A job that compiles a kernel, and what else its options ask for."""
+    """A job that compiles a kernel, and what else its options ask for. Two side
+    by side on one runner take one and a half times as long as one."""
     return {
         "name": f"build ({kernel})" if kernel else "build",
         "key": f"-{kernel}" if kernel else "",
