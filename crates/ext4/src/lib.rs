@@ -554,11 +554,11 @@ impl<S: BlockSource> Filesystem<S> {
         if ino != inode::ROOT && !may_be_file {
             return Ok(None);
         }
-        if !self.inode_slot(ino)?.1 {
-            return Ok(None);
+        match self.read_inode(ino, true) {
+            // No file ever had the number.
+            Err(inode::UNUSED) => Ok(None),
+            read => Ok(Some(read?).filter(|inode| inode.generation == generation)),
         }
-        let inode = self.read_inode(ino, true)?;
-        Ok((inode.generation == generation).then_some(inode))
     }
 
     /// Where inode `ino` is on the disk, in bytes, and whether it may be in
@@ -595,7 +595,7 @@ impl<S: BlockSource> Filesystem<S> {
         let sb = &self.sb;
         let (offset, may_be_used) = self.inode_slot(ino)?;
         if !may_be_used {
-            return Err(Error::Corrupt("unused inode"));
+            return Err(inode::UNUSED);
         }
         let chunk = sb.inode_size.max(1024);
         let base = offset & !(chunk as u64 - 1);
