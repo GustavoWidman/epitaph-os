@@ -395,12 +395,20 @@ impl View {
         len: usize,
         fill: Fill<'_>,
     ) -> Result<(usize, u64)> {
-        if !self.may_read() {
-            // A page cannot be put together from what is there and what is new.
+        let node = &self.node;
+        let has_part_of_page = match at {
+            WriteAt::Offset(offset) => {
+                !(offset.is_multiple_of(PAGE) && len.is_multiple_of(PAGE_SIZE))
+            }
+            WriteAt::End => true,
+        };
+        // A page cannot be put together from what is there and what is new. And
+        // from memory it goes as a whole, with bytes that another machine may
+        // have locked and changed.
+        if !self.may_read() || has_part_of_page && node.locks.have_parts() {
             return self.write_past(at, len, fill);
         }
         self.tell_loss()?;
-        let node = &self.node;
         node.export.wait_for_room()?;
         let _turn = node.data()?.turns.change()?;
         let _change = node.changing.fill();
