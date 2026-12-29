@@ -48,6 +48,7 @@ use crate::{
     console::print_unlocked,
     fs::fuse,
     irq, kprintln,
+    mm::{frame, PhysAddr, PAGE_SIZE},
     netdev::{intel, virtio_net},
     power, profile,
     terminal::hvc,
@@ -236,6 +237,36 @@ const RECORD: &str = "\x1eEPT ";
 
 fn record(args: fmt::Arguments<'_>) {
     kprintln!("{RECORD}{args}");
+}
+
+/// Most of the free memory, in blocks, for a test that then takes what is left
+/// frame by frame until there is no more. The kernel is as short of memory as if
+/// all had gone that way, but does not take as long to get there.
+pub(crate) struct MostMemory(Vec<PhysAddr>);
+
+impl MostMemory {
+    const ORDER: usize = 8;
+
+    /// Leaves far more than there is when the kernel begins to reclaim.
+    pub(crate) fn take() -> Self {
+        let least = frame::stats().total_bytes as usize / PAGE_SIZE / 16;
+        let mut blocks = Vec::new();
+        while frame::free_pages() > least {
+            let Some(block) = frame::alloc_frames(Self::ORDER) else {
+                break;
+            };
+            blocks.push(block);
+        }
+        Self(blocks)
+    }
+}
+
+impl Drop for MostMemory {
+    fn drop(&mut self) {
+        for block in self.0.drain(..) {
+            frame::free_frames(block, Self::ORDER);
+        }
+    }
 }
 
 /// The milliseconds since `start` by [`time::raw`], as a test may have the

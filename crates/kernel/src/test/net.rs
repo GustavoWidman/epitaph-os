@@ -45,7 +45,7 @@ use super::{
     check,
     sched::{wake_beside_a_busy_thread, Join, MANY_ROUNDS},
     smp::{comes_within, only, PATIENCE},
-    Test, TestResult,
+    MostMemory, Test, TestResult,
 };
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
@@ -961,26 +961,33 @@ fn ask(port: &Port) {
     }
 }
 
-/// The pages that a test holds for the kernel to have none for packets.
-pub(super) struct Shortage(Vec<PhysAddr>);
+/// The memory that a test holds for the kernel to have none for packets.
+pub(super) struct Shortage {
+    most: Option<MostMemory>,
+    frames: Vec<PhysAddr>,
+}
 
 impl Shortage {
     pub(super) fn new() -> Shortage {
         let pages = mm::stats().total_bytes as usize / mm::PAGE_SIZE;
-        Shortage(Vec::with_capacity(pages))
+        Shortage {
+            most: None,
+            frames: Vec::with_capacity(pages),
+        }
     }
 
-    /// Takes all that there are, with those that came back since.
+    /// Takes all that there is, with what came back since.
     pub(super) fn take(&mut self) {
+        self.most.get_or_insert_with(MostMemory::take);
         while let Some(frame) = frame::alloc_frame(Purpose::Spare) {
-            self.0.push(frame);
+            self.frames.push(frame);
         }
     }
 }
 
 impl Drop for Shortage {
     fn drop(&mut self) {
-        for frame in self.0.drain(..) {
+        for frame in self.frames.drain(..) {
             frame::free_frames(frame, 0);
         }
     }

@@ -22,7 +22,7 @@ use super::{
     last_pages::space_with_a_word,
     process::{Gone, Lone},
     sched::Join,
-    Test, TestResult,
+    MostMemory, Test, TestResult,
 };
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Paging, Platform},
@@ -530,6 +530,7 @@ fn sleepy_mutex_in_order() -> TestResult {
 
 /// Memory that nobody else gets, as this has it.
 struct Taken {
+    most: Option<MostMemory>,
     frames: Vec<PhysAddr>,
     objects: Vec<Vec<u8>>,
 }
@@ -537,6 +538,7 @@ struct Taken {
 impl Taken {
     fn nothing() -> Self {
         Self {
+            most: None,
             frames: Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE),
             objects: Vec::with_capacity(1 << 16),
         }
@@ -545,6 +547,7 @@ impl Taken {
     /// Takes all that there is on this CPU, and says whether it had room for
     /// it.
     fn take(&mut self) -> bool {
+        self.most.get_or_insert_with(MostMemory::take);
         while let Some(frame) = frame::alloc_frame(frame::Purpose::Kernel) {
             self.frames.push(frame);
         }
