@@ -125,6 +125,13 @@ fn look_at_servers() {
     fs::create_dir(on).unwrap();
     let before = is_told();
     let device = open_device();
+    // Once this goes on, the session of `tests/nixos/installed.sh` that a next
+    // kernel is refused for needs something else that does not.
+    let opened = format!("descriptor {} leads to /dev/fuse", device.as_raw_fd());
+    let own = lines(std::process::id());
+    if !own.contains(&opened) {
+        fail(format!("the survey says {own:?}, and not that {opened}"));
+    }
     must(served::mount(&device, on, &Setup::default()), "a mount");
     let while_it_is = is_told();
     must(umount(on, 0), "umount");
