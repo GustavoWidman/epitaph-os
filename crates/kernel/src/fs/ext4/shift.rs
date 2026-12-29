@@ -1,15 +1,13 @@
 //! `fallocate` that moves the rest of a file: `FALLOC_FL_COLLAPSE_RANGE`
 //! and `FALLOC_FL_INSERT_RANGE`.
 
-use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
 use ext4::Filesystem;
-use vfs::{Inode, Result};
+use vfs::Result;
 
 use super::{now, Node, Source, Stamps, PAGE};
-use crate::process;
 
 impl Node {
     /// Takes `len` bytes at `offset` out of the file, or with `insert` puts
@@ -66,12 +64,7 @@ impl Node {
             };
             // Before a store may go on: one to a page that is mapped but not
             // in the cache any more would be lost.
-            if let Some(me) = self.me.upgrade() {
-                let inode: Arc<dyn Inode> = me;
-                process::for_each_mm(|mm| {
-                    mm.with(|space| space.file_punched(&inode, moved.clone()));
-                });
-            }
+            self.unmap(moved);
             self.times.lock().written = None;
             shifted?;
         }
