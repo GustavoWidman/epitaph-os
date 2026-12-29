@@ -162,6 +162,13 @@ pub fn named(number: Pid) -> Option<Pid> {
     current().process().pid_ns().id(number)
 }
 
+/// The umask of the caller, which a thread of the kernel has none of.
+pub fn umask() -> u32 {
+    let task = sched::current();
+    let fs = task.user().and_then(|thread| thread.live_fs());
+    fs.map_or(0, |fs| fs.umask())
+}
+
 /// The number the caller knows `pid` by; 0 for what it cannot name. A
 /// kernel thread knows the id itself.
 pub fn shown(pid: Pid) -> Pid {
