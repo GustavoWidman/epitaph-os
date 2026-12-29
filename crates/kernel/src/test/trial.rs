@@ -16,7 +16,7 @@ pub(super) const TESTS: &[Test] = &[
     ("called_off", called_off),
 ];
 
-const GRACE: Duration = Duration::from_secs(30);
+const GRACE: fn() -> Duration = || Duration::from_secs(30);
 
 fn at(seconds: u64) -> Instant {
     Instant::from_nanos(seconds * 1_000_000_000)

@@ -10,7 +10,8 @@
 //! `/proc/sys/kernel/epitaph_watchdog`, the machine resets that long after,
 //! unless it is written again or a 0 ends it. PID 1 does so from its main
 //! loop. A virtual machine that was paused may find the time over before PID 1
-//! had a chance to run, so whoever finds that first gives it [`GRACE`] more.
+//! had a chance to run, so whoever finds that first gives it half a minute more,
+//! or what `epitaph.watchdog-grace=SECONDS` on the command line says.
 //!
 //! The reset comes from the timer interrupt, so it needs no task to run,
 //! PID 1 least of all. A CPU that waits for another one with its interrupts
@@ -30,11 +31,12 @@ use crate::{
     time::{self, Instant},
 };
 
-/// What a paused machine gets to come back to life.
+/// What a paused machine gets to come back to life, unless the command line
+/// says otherwise.
 const GRACE: Duration = Duration::from_secs(30);
 
 static TRIAL: Limit = Limit::new(None, "nobody confirmed this boot in time");
-static WATCHDOG: Limit = Limit::new(Some(GRACE), "PID 1 no longer says that it runs");
+static WATCHDOG: Limit = Limit::new(Some(grace), "PID 1 no longer says that it runs");
 
 /// A time at which the machine resets.
 pub(crate) struct Limit {
@@ -44,14 +46,14 @@ pub(crate) struct Limit {
     /// Changes when the CPUs have to watch from anew. What they armed before
     /// that ends by itself.
     round: AtomicU32,
-    grace: Option<Duration>,
+    grace: Option<fn() -> Duration>,
     reason: &'static str,
 }
 
 const GRANTED: u64 = 1;
 
 impl Limit {
-    pub(crate) const fn new(grace: Option<Duration>, reason: &'static str) -> Limit {
+    pub(crate) const fn new(grace: Option<fn() -> Duration>, reason: &'static str) -> Limit {
         Limit {
             deadline: AtomicU64::new(0),
             round: AtomicU32::new(0),
@@ -90,7 +92,7 @@ impl Limit {
             return false;
         }
         let grace = self.grace.filter(|_| deadline & GRANTED == 0);
-        let next = grace.map_or(0, |grace| (now + grace).as_nanos() | GRANTED);
+        let next = grace.map_or(0, |grace| (now + grace()).as_nanos() | GRANTED);
         let exchange =
             self.deadline
                 .compare_exchange(deadline, next, Ordering::AcqRel, Ordering::Relaxed);
@@ -180,6 +182,11 @@ fn end(reason: &str) {
     let _console = console::hold();
     console::print_unlocked(format_args!("Epitaph resets, as {reason}\n"));
     power::reset()
+}
+
+/// The grace of the watchdog.
+fn grace() -> Duration {
+    cmdline::seconds("epitaph.watchdog-grace").unwrap_or(GRACE)
 }
 
 /// The seconds of `epitaph.trial=` on the command line, if this boot is on
