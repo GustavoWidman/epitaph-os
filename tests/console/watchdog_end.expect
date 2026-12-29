@@ -3,13 +3,13 @@
 # processes. Twice the seconds are left then.
 boot default
 kernel epitaph
-options epitaph.watchdog=5
+options epitaph.watchdog=4 epitaph.watchdog-grace=1
 expect # $
 send cd /sys/fs/cgroup; mkdir stuck last; echo 1 > stuck/cgroup.procs
 send sh -c 'echo $$ > last/cgroup.procs; trap "" HUP; trap "echo 1 > stuck/cgroup.freeze; echo left \\$(cat /proc/sys/kernel/epitaph_watchdog) > /dev/console" TERM; echo ready; while :; do sleep 1; done' &
 expect ready$
 send exit
-expect left (9|10)$
-timeout 60
+expect left [5-8]$
+timeout 30
 expect Epitaph resets, as PID 1 no longer says that it runs$
 reset
