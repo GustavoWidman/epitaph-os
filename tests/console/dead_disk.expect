@@ -1,12 +1,13 @@
 # A disk that does not answer its last flush keeps the machine from a restart
-# for 30 seconds, and no longer.
+# for as long as the command line says, and no longer.
 boot default
 kernel epitaph
 disks slow-flush
+options epitaph.disk-patience=3
 expect # $
-timeout 40
 send echo kept > /dev/vda; echo lost > /dev/vdb; echo written
 expect ^written$
 send reboot -f
-expect ^.*Epitaph disk vdb: gave no answer to the last flush in 30 s$
+least 3
+expect ^.*Epitaph disk vdb: gave no answer to the last flush in 3 s$
 reset

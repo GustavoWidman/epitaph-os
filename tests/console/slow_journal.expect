@@ -5,7 +5,7 @@
 boot default
 kernel epitaph
 disks slow-journal
-options systemd.show_status=1
+options systemd.show_status=1 epitaph.disk-patience=3
 expect / #
 send mkdir /kept /other; mount -t ext4 /dev/vda /kept; echo kept > /kept/line
 expect / #
@@ -14,6 +14,7 @@ expect ^mounted$
 send cd /other && echo kept > line && seq 2560 | xargs mkdir && cd / && echo made
 expect ^made$
 send systemctl reboot -f
-timeout 200
+timeout 60
+least 5
 expect restarting the system$
 reset
