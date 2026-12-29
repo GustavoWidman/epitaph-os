@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
-    hint::black_box,
+    hint::{black_box, spin_loop},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -9,7 +9,11 @@ use ::sched::{Policy, Scheduling};
 use cgroup::cpu::{Limit, Settings};
 use spin::Once;
 
-use super::{check, Test, TestResult};
+use super::{
+    check,
+    smp::{comes_within, only},
+    Test, TestResult,
+};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     device, irq,
@@ -80,6 +84,185 @@ impl Join {
             (results.len() == threads).then(|| results.iter().copied().collect::<TestResult>())
         })
     }
+}
+
+/// If no CPU is idle, a new thread goes to the one with the fewest others, and
+/// so does one that may not run where it was. It stays with the thread that
+/// starts it if no other CPU has less to do. A CPU whose thread gives way comes
+/// first, for one new thread, and one with a real-time thread last.
+fn starts_at_the_emptiest() -> TestResult {
+    const LIMIT: Duration = Duration::from_secs(10);
+    const GIVING_WAY: usize = 8;
+    let me = percpu::this().id;
+    let others: Vec<usize> = percpu::online().iter().filter(|&cpu| cpu != me).collect();
+    let &[full, empty, ..] = &others[..] else {
+        return Ok(());
+    };
+    sched::set_affinity(&sched::current(), only(me));
+    let (join, over) = (Join::new(), Arc::new(AtomicBool::new(false)));
+    let both = CpuSet(1 << full | 1 << empty);
+    let threads = AtomicUsize::new(0);
+    let start = |cpus: CpuSet, body: fn() -> TestResult| {
+        threads.fetch_add(1, Ordering::Relaxed);
+        join.spawn_on(cpus, body)
+    };
+    let go = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+    let test = || -> TestResult {
+        // Neither CPU lets go of its thread, so all that come wait there, but
+        // while `yields` says so.
+        let yields = Arc::new(AtomicBool::new(false));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let has_turns = || {
+            let end = turns.load(Ordering::Acquire) + 2;
+            comes_within(LIMIT, || turns.load(Ordering::Acquire) >= end)
+        };
+        let waiting = |cpu: usize| {
+            let cpu = percpu::get(cpu).expect("the CPU is up");
+            cpu.waiting.load(Ordering::Relaxed)
+        };
+        let mut spinners = Vec::new();
+        for cpu in [full, empty] {
+            let begun = Arc::new(AtomicBool::new(false));
+            let (begins, ends) = (begun.clone(), over.clone());
+            let (yields, turns) = (yields.clone(), turns.clone());
+            threads.fetch_add(1, Ordering::Relaxed);
+            spinners.push(join.spawn_on(only(cpu), move || {
+                begins.store(true, Ordering::Release);
+                while !ends.load(Ordering::Acquire) {
+                    if cpu == empty && yields.load(Ordering::Acquire) {
+                        sched::yield_now();
+                        turns.fetch_add(1, Ordering::Release);
+                    }
+                    spin_loop();
+                }
+                Ok(())
+            })?);
+            check(
+                comes_within(LIMIT, || begun.load(Ordering::Acquire)),
+                "a thread did not begin on an idle CPU",
+            )?;
+        }
+        let parked = {
+            let go = go.clone();
+            threads.fetch_add(1, Ordering::Relaxed);
+            join.spawn_on(only(me), move || {
+                go.1.wait_until(|| go.0.load(Ordering::Acquire).then_some(()));
+                Ok(())
+            })?
+        };
+        while !(parked.has_begun() && parked.state() == sched::State::Blocked) {
+            sched::yield_now();
+        }
+        let any = CpuSet(both.0 | 1 << me);
+        // A thread that gives way, on a CPU that nobody asked to switch.
+        set_policy(&spinners[1], Policy::Idle, 0);
+        yields.store(true, Ordering::Release);
+        check(has_turns(), "a thread that yields does not go on")?;
+        yields.store(false, Ordering::Release);
+        check(
+            start(any, || Ok(()))?.cpu() == empty,
+            "a new thread waits although another CPU would run it at once",
+        )?;
+        check(
+            start(any, || Ok(()))?.cpu() != empty,
+            "a new thread went to a CPU that is to switch to another one",
+        )?;
+        // More of them there than threads elsewhere.
+        yields.store(true, Ordering::Release);
+        let leaves = Arc::new(AtomicUsize::new(0));
+        for _ in 0..GIVING_WAY {
+            let (leaves, ends) = (leaves.clone(), over.clone());
+            threads.fetch_add(1, Ordering::Relaxed);
+            let gives_way = join.spawn_on(only(empty), move || {
+                while leaves.load(Ordering::Acquire) == 0 && !ends.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                leaves.fetch_add(1, Ordering::Release);
+                Ok(())
+            })?;
+            set_policy(&gives_way, Policy::Idle, 0);
+        }
+        // That CPU may be about to switch at one look, and stay so if its host
+        // stops it, but not each time after it went on.
+        let mut goes = false;
+        for _ in 0..100 {
+            goes = has_turns() && start(any, || Ok(()))?.cpu() == empty;
+            if goes {
+                break;
+            }
+            sched::sleep(Duration::from_millis(1));
+        }
+        leaves.store(1, Ordering::Release);
+        check(
+            comes_within(LIMIT, || leaves.load(Ordering::Acquire) > GIVING_WAY),
+            "threads that give way do not end",
+        )?;
+        set_policy(&spinners[1], Policy::Other, 0);
+        check(has_turns(), "a thread that yields does not go on")?;
+        yields.store(false, Ordering::Release);
+        check(goes, "a new thread stays away from many that give way")?;
+        while waiting(me) > 0 {
+            sched::yield_now();
+        }
+        for _ in 0..2 {
+            let task = start(any, || Ok(()))?;
+            check(
+                task.cpu() == me,
+                "a new thread left for a CPU with as much to do",
+            )?;
+        }
+        for _ in 0..20 {
+            start(only(full), || Ok(()))?;
+            // These wait here for as long as the test runs, however slow it is.
+            let ends = over.clone();
+            threads.fetch_add(1, Ordering::Relaxed);
+            join.spawn_on(only(me), move || {
+                while !ends.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                Ok(())
+            })?;
+        }
+        for _ in 0..8 {
+            // The CPU of the test, which starts it, is one of them.
+            let task = start(any, || Ok(()))?;
+            check(
+                task.cpu() == empty,
+                "a new thread went to the fuller one of two CPUs",
+            )?;
+        }
+        sched::set_affinity(&parked, both);
+        go.0.store(true, Ordering::Release);
+        go.1.wake_one();
+        check(
+            parked.cpu() == empty,
+            "a thread that has to move went to the fuller one of two CPUs",
+        )?;
+        for _ in 0..20 {
+            start(both, || Ok(()))?;
+        }
+        check(
+            waiting(full).abs_diff(waiting(empty)) <= 2,
+            "new threads did not even out what two CPUs have to do",
+        )?;
+        set_policy(&spinners[1], Policy::Fifo, 10);
+        for _ in 0..8 {
+            let task = start(both, || Ok(()))?;
+            check(
+                task.cpu() == full,
+                "a new thread waits behind a real-time one",
+            )?;
+        }
+        Ok(())
+    };
+    let tested = test();
+    over.store(true, Ordering::Release);
+    go.0.store(true, Ordering::Release);
+    go.1.wake_one();
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    let ended = join.wait(threads.load(Ordering::Relaxed));
+    tested?;
+    ended
 }
 
 /// How long a thread that always has work may keep its CPU from another:
@@ -324,6 +507,7 @@ pub(super) const TESTS: &[Test] = &[
     ("endless_work", endless_work),
     ("share_of_endless_work", share_of_endless_work),
     ("share_of_short_sleeps", share_of_short_sleeps),
+    ("starts_at_the_emptiest", starts_at_the_emptiest),
     ("wakes_beside_a_busy_thread", wakes_beside_a_busy_thread),
     ("waits_with_nothing_to_give", waits_with_nothing_to_give),
     (

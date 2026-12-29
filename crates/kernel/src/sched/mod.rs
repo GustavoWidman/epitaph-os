@@ -637,7 +637,8 @@ fn rouse_locked(task: &Arc<Task>) -> bool {
 
 /// Where a woken task runs: the CPU it ran on last if that one is idle or
 /// no other is, else an idle CPU, looking from this CPU on so that wakers
-/// spread their tasks.
+/// spread their tasks. If none is idle, one that is new or may not run where it
+/// was goes to the [emptiest](emptiest).
 fn choose_cpu(task: &Task, home: usize) -> usize {
     let allowed = task.affinity().intersect(percpu::online());
     let idle = CpuSet(IDLE.load(Ordering::Acquire)).intersect(allowed);
@@ -648,13 +649,41 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
     if let Some(cpu) = idle.first_from(me) {
         return cpu;
     }
-    if task.rank() != Rank::ORDINARY || policy::any_unusual() {
+    let is_ordinary = task.rank() == Rank::ORDINARY;
+    if is_ordinary && !(task.has_begun() && allowed.contains(home)) {
+        return emptiest(allowed).unwrap_or(me);
+    }
+    if !is_ordinary || policy::any_unusual() {
         return policy::lowest(allowed, home).map_or(me, |(cpu, _)| cpu);
     }
-    if allowed.contains(home) {
-        return home;
-    }
-    allowed.first_from(me).unwrap_or(me)
+    home
+}
+
+/// The CPU of `allowed` with the fewest ordinary tasks to run, one with a
+/// real-time task only if all have one, and first of all one whose task gives
+/// way to any that comes, until one has. Of several it is the first from this CPU
+/// on, so that those which start tasks at the same time do not all choose the
+/// same one. What runs on this CPU, and most often is what starts the task,
+/// does not count: it may soon wait for the task, and two that talk to each other
+/// take less time on one CPU. So the task leaves only for a CPU with less to do.
+///
+/// This reads what each CPU shows of itself, without its lock, so it may be a
+/// little old. Each write there costs the next look a cache miss, which is why
+/// a task that wakes where it was does without.
+#[cold]
+fn emptiest(allowed: CpuSet) -> Option<usize> {
+    let me = percpu::this().id;
+    let cpus = allowed.iter().filter_map(percpu::get);
+    let cpus = cpus.min_by_key(|cpu| {
+        let rank = cpu.rank();
+        let runs = u32::from(rank == Rank::ORDINARY && cpu.id != me);
+        let away = (cpu.id + MAX_CPUS - me) % MAX_CPUS;
+        let tasks = cpu.waiting.load(Ordering::Relaxed) + runs;
+        // It is asked to switch by the first that comes, and may take a while.
+        let gives_way = rank == Rank::IDLE && !cpu.need_resched.load(Ordering::Relaxed);
+        (rank.is_realtime(), !gives_way, tasks, away)
+    });
+    cpus.map(|cpu| cpu.id)
 }
 
 /// How many tasks wait in `cpu`'s queues.
