@@ -44,6 +44,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    ops::Bound,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -64,7 +65,7 @@ use crate::{
     block::{pages::Pages, BlockDevice, BlockFile},
     cgroup::memory::{Account, Choice, ForAll},
     log, sched,
-    sync::{Mutex, SpinLock},
+    sync::{Mutex, SpinLock, SpinLockGuard},
     time::{self, Instant},
 };
 
@@ -160,6 +161,12 @@ struct Shared {
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
     /// go. They hold the filesystem in turn; the last unmount empties it.
     nodes: SpinLock<BTreeMap<u64, Arc<Node>>>,
+    /// The file that left `nodes` and still has pages. Only a reclaim finds
+    /// it, so that memory which is about to be free is not taken for memory
+    /// that cannot go. There is one at most, as whoever has a file leave has
+    /// the volume to change it until the file is gone. Its lock comes after
+    /// that of `nodes`.
+    leaving: SpinLock<Option<Arc<Node>>>,
     clock: Clock,
     /// The device name `mount` was given, for `/proc/mounts`.
     source: Vec<u8>,
@@ -205,6 +212,12 @@ struct Shared {
     /// write.
     #[cfg(feature = "ktest")]
     commits_between: AtomicBool,
+    /// Whether a reclaim comes while a file leaves, and how many pages those
+    /// dropped.
+    #[cfg(feature = "ktest")]
+    reclaims_between: AtomicBool,
+    #[cfg(feature = "ktest")]
+    dropped_between: AtomicUsize,
     saver: sched::WaitQueue,
     stop: AtomicBool,
     /// The mounts of it in the tree.
@@ -619,24 +632,14 @@ impl Shared {
         // From here on nobody reads an inode from the volume, so one that
         // leaves the list below does not come back before it is freed.
         let mut volume = self.volume.write_anyway();
-        let doomed: Vec<Arc<Node>> = {
-            let mut orphans = self.orphans.lock();
-            let mut nodes = self.nodes.lock();
-            let mut dirty = self.dirty.lock();
-            let doomed = unused_orphans(&orphans, &nodes, &dirty);
-            for id in &doomed {
-                orphans.remove(id);
-            }
-            doomed
-                .iter()
-                .filter_map(|id| {
-                    dirty.remove(id);
-                    nodes.remove(id)
-                })
-                .collect()
-        };
-        for node in doomed {
-            node.forget_dirty(0..u64::MAX);
+        let mut next = self.orphans.lock().first().copied();
+        while let Some(id) = next {
+            let behind = (Bound::Excluded(id), Bound::Unbounded);
+            next = self.orphans.lock().range(behind).next().copied();
+            let Some(node) = self.take_orphan(id) else {
+                continue;
+            };
+            self.emptied(&node);
             match volume.release(node.id) {
                 Ok(()) => {}
                 // It waits for the room that others leave.
@@ -662,7 +665,61 @@ impl Shared {
             let holders = 1 + usize::from(self.dirty.lock().contains_key(&id));
             Arc::strong_count(node) > holders
         });
-        (in_use, if in_use { None } else { nodes.remove(&id) })
+        let unused = if in_use { None } else { nodes.remove(&id) };
+        self.leaves(nodes, unused.as_ref());
+        (in_use, unused)
+    }
+
+    /// Takes the orphan `id` off the lists, if nothing holds it still. What
+    /// waits to be written goes with it. The caller holds the lock of the
+    /// volume to change it.
+    fn take_orphan(&self, id: u64) -> Option<Arc<Node>> {
+        let mut nodes = self.nodes.lock();
+        let node = {
+            let mut dirty = self.dirty.lock();
+            if !is_unused_orphan(id, &nodes, &dirty) {
+                return None;
+            }
+            dirty.remove(&id);
+            nodes.remove(&id)?
+        };
+        node.forget_dirty(0..u64::MAX);
+        self.leaves(nodes, Some(&node));
+        self.orphans.lock().remove(&id);
+        Some(node)
+    }
+
+    /// `node` is not in `nodes` any more, and in [`leaving`](Self::leaving)
+    /// before others see that.
+    fn leaves(&self, nodes: SpinLockGuard<'_, BTreeMap<u64, Arc<Node>>>, node: Option<&Arc<Node>>) {
+        if let Some(node) = node {
+            *self.leaving.lock() = Some(node.clone());
+        }
+        drop(nodes);
+        #[cfg(feature = "ktest")]
+        self.reclaim_between();
+    }
+
+    /// Drops the pages of `node`, which leaves and has nothing to write.
+    fn emptied(&self, node: &Arc<Node>) {
+        node.forget_pages();
+        self.has_left();
+    }
+
+    /// The file that leaves has no pages any more, or is in the list of files
+    /// again.
+    fn has_left(&self) {
+        let left = self.leaving.lock().take();
+        drop(left);
+    }
+
+    #[cfg(feature = "ktest")]
+    fn reclaim_between(&self) {
+        if self.reclaims_between.load(Ordering::Acquire) {
+            let of = |node: &Arc<Node>| node.reclaim_of(&Choice::all(), usize::MAX);
+            let dropped = self.nodes_of(None).iter().map(of).sum();
+            self.dropped_between.fetch_add(dropped, Ordering::Relaxed);
+        }
     }
 
     /// The inode of `node`, which [`Shared::take_unused`] took, is gone, or
@@ -672,11 +729,13 @@ impl Shared {
             return;
         };
         if failed {
-            self.nodes.lock().insert(node.id, node);
+            self.nodes.lock().insert(node.id, node.clone());
+            self.has_left();
             return;
         }
         let listed = self.dirty.lock().remove(&node.id);
         node.forget_dirty(0..u64::MAX);
+        self.emptied(&node);
         drop(listed);
     }
 
@@ -705,6 +764,11 @@ impl Shared {
             }
             dropped += node.reclaim(choice, want - dropped);
         }
+        if dropped < want {
+            let leaving = self.leaving.try_lock();
+            let node = leaving.as_ref().and_then(|leaving| leaving.as_ref());
+            dropped += node.map_or(0, |node| node.reclaim(choice, want - dropped));
+        }
         for node in nodes.values() {
             if dropped >= want {
                 break;
@@ -721,8 +785,11 @@ impl Shared {
     /// all that have any.
     fn nodes_of(&self, account: Option<&Account>) -> Vec<Arc<Node>> {
         let nodes = self.nodes.lock();
-        let mine = nodes.values().filter(|node| node.has_pages_of(account));
-        mine.cloned().collect()
+        let leaving = self.leaving.lock();
+        let all = nodes.values().chain(leaving.iter());
+        all.filter(|node| node.has_pages_of(account))
+            .cloned()
+            .collect()
     }
 
     /// Forgets up to `want` inodes that nothing holds and that have no page
@@ -1074,13 +1141,21 @@ fn unused_orphans(
     nodes: &BTreeMap<u64, Arc<Node>>,
     dirty: &BTreeMap<u64, Arc<Node>>,
 ) -> Vec<u64> {
-    let is_unused = |id: &u64| {
-        nodes.get(id).is_some_and(|node| {
-            let holders = 1 + usize::from(dirty.contains_key(id));
-            !node.is_named() && Arc::strong_count(node) == holders
-        })
-    };
-    orphans.iter().copied().filter(is_unused).collect()
+    let all = orphans.iter().copied();
+    all.filter(|&id| is_unused_orphan(id, nodes, dirty))
+        .collect()
+}
+
+/// Whether nothing but the lists holds the inode `id`, which has no name.
+fn is_unused_orphan(
+    id: u64,
+    nodes: &BTreeMap<u64, Arc<Node>>,
+    dirty: &BTreeMap<u64, Arc<Node>>,
+) -> bool {
+    nodes.get(&id).is_some_and(|node| {
+        let holders = 1 + usize::from(dirty.contains_key(&id));
+        !node.is_named() && Arc::strong_count(node) == holders
+    })
 }
 
 /// Mounts the volume on `device`. A read-write mount needs a writable disk
@@ -1166,6 +1241,7 @@ fn start(
         volume: Shelf::new(volume),
         device: claim.device.clone(),
         nodes: SpinLock::new(BTreeMap::new()),
+        leaving: SpinLock::new(None),
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
@@ -1186,6 +1262,10 @@ fn start(
         is_heavy: AtomicBool::new(false),
         #[cfg(feature = "ktest")]
         commits_between: AtomicBool::new(false),
+        #[cfg(feature = "ktest")]
+        reclaims_between: AtomicBool::new(false),
+        #[cfg(feature = "ktest")]
+        dropped_between: AtomicUsize::new(0),
         saver: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: Mounts::new(claim),
@@ -1247,6 +1327,16 @@ impl CairnFs {
         self.shared
             .commits_between
             .store(commits, Ordering::Release);
+    }
+
+    /// Has a reclaim come while a file leaves, from now on.
+    pub(crate) fn reclaim_between(&self) {
+        self.shared.reclaims_between.store(true, Ordering::Release);
+    }
+
+    /// How many pages those reclaims dropped since the last call.
+    pub(crate) fn dropped_between(&self) -> usize {
+        self.shared.dropped_between.swap(0, Ordering::Relaxed)
     }
 
     /// Bytes of its leaves that are in memory, and of those that could go.

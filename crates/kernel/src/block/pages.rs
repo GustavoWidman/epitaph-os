@@ -578,6 +578,21 @@ impl Pages {
         });
     }
 
+    /// [`Pages::forget`] of the whole file, in steps: whoever wants the lock
+    /// gets it in between, and finds what is left.
+    pub fn forget_all(&self) {
+        let first = || {
+            self.slots
+                .lock()
+                .range(0..u64::MAX)
+                .next()
+                .map(|(at, _)| at)
+        };
+        while let Some(first) = first() {
+            self.forget(first..first.saturating_add(Self::AT_ONCE as u64));
+        }
+    }
+
     /// Empties the slot at `index` unless it holds `page`, whoever else holds
     /// what is there. A read on its way there goes on, for those who wait for
     /// it already and nobody else.

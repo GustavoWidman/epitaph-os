@@ -332,7 +332,12 @@ impl Node {
                     cache::store(copy, 0, contents::bytes(&page, 0..len));
                     contents::fill(copy, len..PAGE_SIZE, |rest| rest.fill(0));
                     Ok(())
-                })?;
+                });
+                // An unlink drops the pages too.
+                if blocks.is_err() && self.is_gone() {
+                    return Ok(());
+                }
+                let blocks = blocks?;
                 let run = start..start + blocks.len() as u64;
                 if run.end - run.start < count {
                     most = SHORT_RUN;
