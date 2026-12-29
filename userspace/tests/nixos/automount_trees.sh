@@ -20,13 +20,17 @@ gone() {
 }
 # All mounts but those that systemd makes for a service as it starts.
 mounts() { grep -v " /run/credentials/" /proc/self/mountinfo; }
-# Goes to everything in the tree at $1.
+# Goes to everything in the tree at $1, none of which can go meanwhile.
 visit() {
-    [ "$(cat "$1/one/file")" = inside ] || told "$1/one/file is missing"
-    [ "$(cat "$1/two/three/four/file")" = inside ] || told "nothing three deep in $1"
+    [ -f "$1/one/file" ] || told "$1/one is not mounted"
+    [ -f "$1/two/three/four/file" ] || told "nothing three deep in $1"
+    exec 4< "$1/one/file" 5< "$1/two/three/four/file"
+    [ "$(cat <&4)" = inside ] || told "$1/one has another file"
+    [ "$(cat <&5)" = inside ] || told "$1/two/three/four has another file"
     for at in "$1/one" "$1/two" "$1/two/three" "$1/two/three/four"; do
         mounted "$at" || told "$at is not mounted"
     done
+    exec 4<&- 5<&-
 }
 
 mounts > /run/automount-before
@@ -47,12 +51,15 @@ gone /run/automount-shown/tree/one
 mounted $hidden/two/three/four || told "a mount goes while a file on it is open"
 exec 3<&-
 for at in two/three/four two/three two one; do gone $hidden/$at; done
-visit $hidden
 
 # A daemon that ends while the tree goes leaves the rest to the next.
+visit $hidden
+exec 3< $hidden/two/three
 gone $hidden/two/three/four
 systemctl kill --signal=KILL autofs.service
 while [ "$(systemctl show -P ActiveState autofs.service)" = active ]; do sleep 0.1; done
+mounted $hidden/two/three || told "the rest of the tree goes with the daemon"
+exec 3<&-
 systemctl reset-failed autofs.service
 systemctl start autofs.service || told "it does not start again"
 for name in $names; do visit $name/tree; done

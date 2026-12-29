@@ -132,7 +132,8 @@ in
 
   # The `automount` tests start it. Its maps have names that show before a
   # visit and names that do not, one with mounts only below it, three deep, and
-  # one whole path.
+  # one whole path. A mount goes after a second in which nobody uses it, so a
+  # test keeps a file open in each one that it looks at.
   services.autofs = {
     enable = true;
     autoMaster =
@@ -148,9 +149,9 @@ in
         '';
       in
       ''
-        /run/automount-hidden file:${names} --timeout=2 nobrowse
-        /run/automount-shown file:${names} --timeout=2 browse
-        /- file:${paths} --timeout=2
+        /run/automount-hidden file:${names} --timeout=1 nobrowse
+        /run/automount-shown file:${names} --timeout=1 browse
+        /- file:${paths} --timeout=1
       '';
   };
   systemd.services.autofs.wantedBy = lib.mkForce [ ];
