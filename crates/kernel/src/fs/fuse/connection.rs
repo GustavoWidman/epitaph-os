@@ -46,7 +46,7 @@ use crate::{
         clock::{Clock, Files},
         served::{
             turns::{wait_killably, wait_owing},
-            Fill, Served, Span, Unsaved,
+            Fill, Served, ServedFrom, Span, Unsaved,
         },
     },
     mm::{self, contents, PhysAddr},
@@ -236,7 +236,7 @@ impl Connection {
             key: [word(0), word(4), word(8), word(12)],
             nodes: SpinLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
-            unsaved: Unsaved::new(worker::wake),
+            unsaved: Unsaved::new(worker::wake, ServedFrom::Here),
             lost: WriteErrors::default(),
             clock: Clock::new(),
             disk: Mutex::new(disk),

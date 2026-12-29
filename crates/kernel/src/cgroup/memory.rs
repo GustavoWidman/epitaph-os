@@ -433,10 +433,11 @@ pub fn in_use(kind: Kind) -> u64 {
 
 /// How many pages programs could have before one of them has to end: those
 /// that are free and not kept back, those of files but for what programs run
-/// of them, and what filesystems can read again.
+/// of them and what waits for a server that does not answer, and what
+/// filesystems can read again.
 pub fn available() -> u64 {
     let free = mm::stats().free_bytes / PAGE_SIZE as u64;
-    let files = in_use(Kind::File);
+    let files = in_use(Kind::File).saturating_sub(caches::stuck_pages() as u64);
     let running = Short::Machine.spared().min(files / 2);
     let known = caches::reclaimable_pages() as u64;
     free.saturating_sub(frame::kept() as u64) + files - running + known

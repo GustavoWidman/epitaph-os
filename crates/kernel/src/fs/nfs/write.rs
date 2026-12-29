@@ -5,7 +5,7 @@
 //! as they are until it says so for all of them, and go once more if it
 //! restarted in between.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::LinkedList, sync::Arc, vec::Vec};
 use core::{
     mem,
     ops::Range,
@@ -34,7 +34,7 @@ use crate::{
     fs::served::{pages_of, Fill, OpenFile, Served, Span, PAGE},
     mm::contents,
     sync::SpinLock,
-    time,
+    time::{self, Instant},
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -42,6 +42,15 @@ type Result<T> = core::result::Result<T, Errno>;
 /// How many requests with bytes that are not safe yet a file has at most before
 /// the server is asked to make them so.
 const MOST_KEPT: usize = 32;
+
+/// How many pieces of a mount its server is asked to write at a time: as many
+/// as it takes requests. The others wait as pages alone, which takes less
+/// memory than requests do, and what programs ask for goes before them.
+const MOST_SENT: usize = 64;
+
+/// A server that has something to write and says nothing for as long is taken
+/// for one that is away.
+const SILENCE: Duration = Duration::from_secs(1);
 
 /// Counts what is under way about the contents and attributes of a file.
 #[derive(Default)]
@@ -140,6 +149,118 @@ impl Commits {
     }
 }
 
+/// The pieces of a mount that go to its server, in their turn.
+pub struct Queue {
+    state: SpinLock<QueueState>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    /// How many the server is asked to write.
+    sent: usize,
+    waiting: LinkedList<Piece>,
+    /// Somebody sends those that wait, and sees what is added meanwhile.
+    is_sending: bool,
+    /// When the server last answered one, or was sent the first.
+    heard: u64,
+}
+
+impl Queue {
+    pub fn new() -> Queue {
+        Queue {
+            state: SpinLock::new(QueueState::default()),
+        }
+    }
+
+    /// Has `piece` go in its turn. Waits for nothing.
+    fn add(&self, piece: Piece) {
+        // With its place in the list, which takes memory.
+        let mut piece = LinkedList::from([piece]);
+        self.state.lock().waiting.append(&mut piece);
+        self.send();
+    }
+
+    /// The server is done with one.
+    fn end(&self) {
+        self.state.lock().sent -= 1;
+        self.send();
+    }
+
+    /// The server said something about one.
+    fn hears(&self) {
+        self.state.lock().heard = time::now().as_nanos();
+    }
+
+    /// Whether the server says nothing about what it is to write. One that has
+    /// answered every write and owes no more than the answer to a `COMMIT` does
+    /// not count, however long it takes.
+    pub fn is_stuck(&self) -> bool {
+        let (sent, heard) = {
+            let state = self.state.lock();
+            (state.sent, state.heard)
+        };
+        sent > 0 && time::now() > Instant::from_nanos(heard) + SILENCE
+    }
+
+    /// Sends as many as may go. One that is refused at once ends in here, and
+    /// must not send the next one on the same stack.
+    fn send(&self) {
+        let mut is_own = false;
+        loop {
+            let next = {
+                let mut state = self.state.lock();
+                if state.is_sending && !is_own {
+                    return;
+                }
+                let next = match state.sent < MOST_SENT {
+                    true => take_first(&mut state.waiting),
+                    false => LinkedList::new(),
+                };
+                if state.sent == 0 {
+                    state.heard = time::now().as_nanos();
+                }
+                state.sent += next.len();
+                is_own = !next.is_empty();
+                state.is_sending = is_own;
+                next
+            };
+            if next.is_empty() {
+                return;
+            }
+            next.into_iter().for_each(|piece| piece.send(0));
+        }
+    }
+
+    /// None of those that wait since the time `before` or longer goes to the
+    /// server, for `error`.
+    pub fn give_up(&self, before: u64, error: Errno) {
+        loop {
+            // They are in the order in which they came. There may be very many,
+            // so each is taken out by itself, for others to have the lock.
+            let next = {
+                let mut state = self.state.lock();
+                let first = state.waiting.front();
+                match first.is_some_and(|piece| piece.since <= before) {
+                    true => take_first(&mut state.waiting),
+                    false => return,
+                }
+            };
+            for piece in next {
+                piece.finish(Err(error));
+            }
+        }
+    }
+}
+
+/// The first piece with its place in the list, which is not freed under a lock.
+fn take_first(pieces: &mut LinkedList<Piece>) -> LinkedList<Piece> {
+    let rest = match pieces.is_empty() {
+        true => LinkedList::new(),
+        false => pieces.split_off(1),
+    };
+    mem::replace(pieces, rest)
+}
+
 /// Changed pages on their way to the server.
 struct Piece {
     view: Arc<View>,
@@ -157,6 +278,8 @@ struct Piece {
     pause: Duration,
     /// The [cuts](super::lock::AtServer::cuts) of the file when they went.
     cuts: usize,
+    /// When it was ready to go.
+    since: u64,
 }
 
 /// What comes of a piece once the server answered.
@@ -168,6 +291,8 @@ enum Next {
     /// There was no memory to ask with. The pages are as good as before.
     Later,
     Failed(Errno),
+    /// The server is away for longer than the mount has patience.
+    Late,
 }
 
 impl Piece {
@@ -177,7 +302,8 @@ impl Piece {
         let export = view.export();
         let is_cut = self.cuts != view.node.locks.cuts();
         let Some(state) = export.server.state(view.open).ok().filter(|_| !is_cut) else {
-            return self.finish(Err(Errno::EIO));
+            self.finish(Err(Errno::EIO));
+            return view.node.export.writes.end();
         };
         let (offset, len) = (self.start + self.done as u64, self.len - self.done);
         let body = Body {
@@ -215,18 +341,31 @@ impl Piece {
             }
             stored
         });
+        let writes = &node.export.writes;
+        if matches!(answer, Ok(_) | Err(Why::Status(_))) {
+            writes.hears();
+        }
         match self.next(answer, state) {
+            Next::Again { after } => {
+                let after = after.map_or(0, |pause| (time::now() + pause).as_nanos());
+                return self.send(after);
+            }
             Next::Done => self.finish(Ok(())),
             Next::Later => self.finish_with(|span| {
                 span.goes_again();
                 None
             }),
             Next::Failed(error) => self.finish(Err(error)),
-            Next::Again { after } => {
-                let after = after.map_or(0, |pause| (time::now() + pause).as_nanos());
-                self.send(after);
+            Next::Late => {
+                let error = node.export.late();
+                self.finish(Err(error));
+                // Those that waited for their turn as long are late as well.
+                let limit = node.export.limit().unwrap_or(0);
+                let before = time::now().as_nanos().saturating_sub(limit);
+                writes.give_up(before, error);
             }
         }
+        writes.end();
     }
 
     fn next(&mut self, answer: core::result::Result<Stored, Why>, state: StateId) -> Next {
@@ -266,7 +405,7 @@ impl Piece {
             Err(Why::Status(status)) => Next::Failed(status.errno()),
             Err(Why::Unsent(Errno::ENOMEM)) => Next::Later,
             Err(Why::Unsent(error)) => Next::Failed(error),
-            Err(Why::Late) => Next::Failed(export.late()),
+            Err(Why::Late) => Next::Late,
             Err(Why::Garbled) => Next::Failed(Errno::EIO),
         }
     }
@@ -385,8 +524,9 @@ impl View {
             stable: if is_small { Stable::File } else { Stable::No },
             pause: PAUSES.0,
             cuts: self.node.locks.cuts(),
+            since: time::now().as_nanos(),
         };
-        piece.send(0);
+        self.node.export.writes.add(piece);
     }
 
     pub fn write_somehow(

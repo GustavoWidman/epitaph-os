@@ -34,6 +34,11 @@ pub fn dirty_pages() -> usize {
     DIRTY.load(Ordering::Relaxed) + served::dirty_pages()
 }
 
+/// Pages that stay in memory until a server answers that does not.
+pub fn stuck_pages() -> usize {
+    nfs::stuck_pages()
+}
+
 /// Those of them that wait for a disk. Who writes to a disk must not wait for
 /// a server, so no more than these hold a writer back.
 pub(super) fn dirty_for_disks() -> usize {

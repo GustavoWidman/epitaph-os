@@ -4,10 +4,13 @@
 
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::fail;
+use cases::groups::{adjust, touch};
 use cases::namespaces::{must, umount, MS_RDONLY};
 use cases::nfs_beside::{error, mount, serve, serves, try_mount, try_mount_of, Beside, AT, SERVER};
 use cases::raw::{call, Sys};
@@ -19,9 +22,12 @@ type Work<'a> = (&'a str, &'a dyn Fn(&File));
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
+const EBUSY: i32 = 16;
 const MNT_FORCE: u64 = 1;
 /// How long a client may take to notice that its server is back.
 const BACK: Duration = Duration::from_secs(90);
+/// How long anything may take that waits for no server.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 fn main() {
     if serves() {
@@ -33,6 +39,10 @@ fn main() {
     refused(&mut beside);
     ended(&mut beside);
     forced(&mut beside);
+    if is_epitaph() {
+        start_anew(&mut beside);
+        owed(&mut beside);
+    }
 }
 
 /// The error for a name that nobody has asked for before.
@@ -180,4 +190,97 @@ fn forced(beside: &mut Beside) {
             must(umount(AT, MNT_FORCE), "umount -f");
         }
     });
+}
+
+/// Starts the server without its clients of before. The mounts that went by
+/// force never told it, and it would wait for them for as long as a lease.
+fn start_anew(beside: &mut Beside) {
+    beside.order("forget");
+    beside.order("start");
+}
+
+/// Writes every other page of a file, which takes a request for each, until one
+/// waits.
+struct Writer {
+    pages: u64,
+    thread: thread::JoinHandle<Option<i32>>,
+}
+
+impl Writer {
+    fn start(file: File) -> Writer {
+        let done = Arc::new(AtomicU64::new(0));
+        let count = done.clone();
+        let thread = thread::spawn(move || loop {
+            let page = count.load(Ordering::Relaxed);
+            if let Err(err) = file.write_all_at(&[b'w'; 4096], 2 * page * 4096) {
+                return err.raw_os_error();
+            }
+            count.store(page + 1, Ordering::Relaxed);
+        });
+        loop {
+            let pages = done.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(500));
+            if pages > 0 && done.load(Ordering::Relaxed) == pages {
+                println!("{pages} pages written until one waits");
+                return Writer { pages, thread };
+            }
+        }
+    }
+
+    /// Ends the wait and unmounts `at`, where the file is.
+    fn drop_all(self, at: &str) {
+        let start = Instant::now();
+        // The mount stays while the file is open. Before the writer hears of
+        // the loss it may write once more, and to close the file it waits for
+        // the server to have that, until the next try.
+        while let Err(err) = umount(at, MNT_FORCE) {
+            if err != EBUSY || start.elapsed() > PATIENCE {
+                fail(format!("umount -f {at}: {err}"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("umount -f {at} took {:?}", start.elapsed());
+        let end = self.thread.join();
+        let end = end.unwrap_or_else(|_| fail("the writer failed"));
+        assert_eq!(end, Some(EIO), "the writer");
+    }
+}
+
+/// Programs change as much as they may in two mounts while there is no server,
+/// and the second has little left. One that then needs more memory than there
+/// is gets what can go or is ended, and does not wait for the server.
+/// `umount -f` drops all that is owed.
+fn owed(beside: &mut Beside) {
+    const SECOND: &str = "/tmp/nfs_second";
+    must(fs::create_dir_all(SECOND), SECOND);
+    must(try_mount("/", "vers=4.2", 0), "mount");
+    let second = try_mount_of((SERVER, "/"), SECOND, "vers=4.2", 0);
+    must(second, "a second mount");
+    let paths = [format!("{AT}/much"), format!("{SECOND}/little")];
+    let [much, little] = paths.each_ref().map(|path| must(File::create(path), path));
+    beside.order("stop");
+    let (much, little) = (Writer::start(much), Writer::start(little));
+    // A FUSE server may owe about a fiftieth of that.
+    assert!(much.pages > 4096, "only {} pages", much.pages);
+    assert!(little.pages < much.pages / 8, "{} pages more", little.pages);
+
+    let start = Instant::now();
+    let hungry = sys::spawn(|| {
+        adjust(1000);
+        loop {
+            touch(64 << 20);
+        }
+    });
+    let status = sys::wait(hungry);
+    let took = start.elapsed();
+    println!("a program that takes all memory is over after {took:?}");
+    assert_eq!(sys::term_signal(status), Some(9), "its end");
+    assert!(took < PATIENCE, "it ended after {took:?}");
+
+    much.drop_all(AT);
+    little.drop_all(SECOND);
+    start_anew(beside);
+    must(try_mount("/", "vers=4.2", 0), "mount");
+    must(fs::write(&paths[0], "again"), &paths[0]);
+    must(umount(AT, 0), "umount");
 }

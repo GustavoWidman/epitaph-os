@@ -212,6 +212,12 @@ pub fn write_back() {
     exports().for_each(|export| export.write_back());
 }
 
+/// Pages that changed and stay until a server answers that says nothing.
+pub fn stuck_pages() -> usize {
+    let silent = exports().filter(|export| export.writes.is_stuck());
+    silent.map(|export| export.unsaved.owed()).sum()
+}
+
 /// Writes back what changed in every file, and waits for the servers as long as
 /// their mounts say. Whoever loses something hears of it elsewhere.
 pub fn sync_all() {
@@ -374,6 +380,9 @@ impl FileSystem for NfsFs {
     }
 
     fn give_up(&self) {
+        // First, or they would go in the place of those that end.
+        let now = time::now().as_nanos();
+        self.export.writes.give_up(now, Errno::EIO);
         self.export.server.end_waits();
     }
 }

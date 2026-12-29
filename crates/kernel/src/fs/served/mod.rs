@@ -22,7 +22,7 @@ pub use self::{
     file::{Served, Span},
     open::{OpenFile, Sink},
     part::{pages_of, parts, Fill, Part},
-    unsaved::Unsaved,
+    unsaved::{ServedFrom, Unsaved},
 };
 
 /// What those who wait are told once there is something new.

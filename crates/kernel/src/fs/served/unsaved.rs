@@ -38,6 +38,15 @@ pub struct Unsaved<F: Served> {
     is_urgent: AtomicBool,
     /// Has somebody look whether files are to be written.
     pub(super) wake: fn(),
+    server: ServedFrom,
+}
+
+/// Where the server of a mount runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServedFrom {
+    /// On this machine, whose memory it needs to answer.
+    Here,
+    Elsewhere,
 }
 
 /// A file with changed pages.
@@ -50,7 +59,7 @@ pub(super) struct Entry<F: Served> {
 }
 
 impl<F: Served> Unsaved<F> {
-    pub fn new(wake: fn()) -> Unsaved<F> {
+    pub fn new(wake: fn(), server: ServedFrom) -> Unsaved<F> {
         Unsaved {
             pages: AtomicUsize::new(0),
             fresh: AtomicUsize::new(0),
@@ -59,11 +68,17 @@ impl<F: Served> Unsaved<F> {
             room: Head::new(),
             is_urgent: AtomicBool::new(false),
             wake,
+            server,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.files.lock().is_empty()
+    }
+
+    /// How many pages the server does not have.
+    pub fn owed(&self) -> usize {
+        self.pages.load(Ordering::Relaxed)
     }
 
     /// Has what changed written without the usual wait. Waits for nothing.
@@ -150,18 +165,24 @@ impl<F: Served> Unsaved<F> {
     /// need.
     pub fn wait_for_room(&self, write_back: impl Fn()) -> Result<()> {
         let most = caches::dirty_thresholds().most as u64;
-        let most = spans::allowance(most, memory::least_limit()) as usize;
-        let owed = || self.pages.load(Ordering::Relaxed);
+        let others = match self.server {
+            ServedFrom::Here => None,
+            ServedFrom::Elsewhere => {
+                let all = super::data::dirty_pages() + super::data::writeback_pages();
+                Some(all.saturating_sub(self.owed()) as u64)
+            }
+        };
+        let most = spans::allowance(most, others, memory::least_limit()) as usize;
         let send = || {
             self.fresh.store(0, Ordering::Relaxed);
             write_back();
         };
         let batch = spans::batch(most as u64) as usize;
-        if owed() > most / 2 && self.fresh.load(Ordering::Relaxed) >= batch {
+        if self.owed() > most / 2 && self.fresh.load(Ordering::Relaxed) >= batch {
             send();
         }
         wait_for_changes(&self.room, || {
-            if owed() <= most {
+            if self.owed() <= most {
                 return Some(());
             }
             // Others may have changed more since.
