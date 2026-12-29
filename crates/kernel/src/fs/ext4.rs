@@ -4252,6 +4252,26 @@ impl Node {
         process::for_each_mm(|mm| mm.with(|space| space.write_protect_file(&inode, indexes)));
     }
 
+    /// Unmaps the pages of `range`, which have left the cache, if a program may
+    /// store to them. The caller holds `io`: whoever changes the file next and
+    /// then stores to it finds a page that the file has.
+    fn unmap_stores(&self, range: Range<u64>) {
+        if self.writable_maps.load(Ordering::Acquire) != 0 {
+            self.unmap(range);
+        }
+    }
+
+    /// Unmaps the pages of `range` wherever they are mapped, but for private
+    /// copies.
+    fn unmap(&self, range: Range<u64>) {
+        if let Some(me) = self.me.upgrade() {
+            let inode: Arc<dyn Inode> = me;
+            process::for_each_mm(|mm| {
+                mm.with(|space| space.file_punched(&inode, range.clone()));
+            });
+        }
+    }
+
     /// Starts reading the pages of `range` the cache does not hold, and
     /// returns without waiting, but for direct writes on their way to the
     /// first page. Holes stay zero, and the part of a page past the end of
@@ -5206,6 +5226,7 @@ impl Node {
             self.zero_in_page(size, size.next_multiple_of(PAGE))?;
             self.size.store(size, Ordering::Release);
             self.pages.remove(cut.clone());
+            self.unmap_stores(cut.clone());
             self.forget_dirty(size.div_ceil(self.shared.block_size)..u64::MAX);
         }
         // More blocks than fit into one transaction go in several. The new size
@@ -6000,7 +6021,8 @@ impl Inode for Node {
                 let first_whole = whole.start.max((first * bs).div_ceil(PAGE));
                 let gone = first_whole..whole.end.min(old_size / PAGE);
                 if change != Change::Fill && !gone.is_empty() {
-                    self.pages.remove(gone);
+                    self.pages.remove(gone.clone());
+                    self.unmap_stores(gone);
                 }
                 Ok::<_, Errno>(())
             };
