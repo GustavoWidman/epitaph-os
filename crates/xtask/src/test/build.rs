@@ -1289,6 +1289,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "network",
     "opened_stay",
     "volume_stays",
+    "swap_stays",
     "groups_stay",
     "networks_stay",
     "wireguard_stays",

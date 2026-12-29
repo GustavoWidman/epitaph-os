@@ -18,11 +18,12 @@ use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
     CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
-    MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
-    NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
-    RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
+    KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST,
+    NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST,
+    PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SECRETS_TEST,
+    SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
+    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST,
+    VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
@@ -247,6 +248,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (NETWORK_TEST, run_network),
         (OPENED_TEST, run_opened),
         (VOLUME_TEST, run_volume),
+        (KEXEC_SWAP_TEST, run_swap),
         (GROUPS_TEST, run_groups),
         (PIDS_TEST, run_pids),
         (NETWORKS_TEST, run_networks),
@@ -502,6 +504,14 @@ fn run_volume(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     run_until(boot, options, DONE, work_dir, log)?;
     let volume = work_dir.join(format!("{}.img", DiskDevice::Nvme.as_str()));
     disk::fsck_volume(&volume)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has programs go on with pages in swap.
+fn run_swap(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: pages in swap went on under 6 kernels";
+    let options = "init=/libexec/swap_stays panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
@@ -965,8 +975,12 @@ impl Session {
             for (device, mib) in KEXEC_DISKS {
                 let blank = work_dir.join(format!("{}.img", device.as_str()));
                 blank_file(&blank, mib << 20)?;
+                // One that a write to swap is on its way to at any time.
+                let is_slow =
+                    boot.variant.alone == Some(KEXEC_SWAP_TEST) && device == DiskDevice::Nvme;
                 let drive = Drive {
                     id: device.as_str(),
+                    limit: is_slow.then_some(Limit::KibASecond(KEXEC_SLOW_MIB_A_SECOND << 10)),
                     ..data_drive(&blank)
                 };
                 disks.extend(drive_args(boot.target, device, &[drive])?);

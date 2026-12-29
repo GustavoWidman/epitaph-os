@@ -1111,6 +1111,7 @@ pub(super) const MOUNTS_TEST: &str = "kexec::mounts";
 pub(super) const NETWORK_TEST: &str = "kexec::network";
 pub(super) const OPENED_TEST: &str = "kexec::opened";
 pub(super) const VOLUME_TEST: &str = "kexec::volume";
+pub(super) const KEXEC_SWAP_TEST: &str = "kexec::swap";
 pub(super) const GROUPS_TEST: &str = "kexec::groups";
 pub(super) const PIDS_TEST: &str = "kexec::pids";
 pub(super) const NETWORKS_TEST: &str = "kexec::networks";
@@ -1143,6 +1144,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     NETWORK_TEST,
     OPENED_TEST,
     VOLUME_TEST,
+    KEXEC_SWAP_TEST,
     GROUPS_TEST,
     PIDS_TEST,
     NETWORKS_TEST,
@@ -1172,6 +1174,9 @@ pub(crate) const KEXEC_DISKS: [(DiskDevice, u64); 4] = [
     (DiskDevice::Sata, 18),
     (DiskDevice::Usb, 15),
 ];
+
+/// How many MiB the second of them moves in a second for `kexec::swap`.
+pub(crate) const KEXEC_SLOW_MIB_A_SECOND: u32 = 16;
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
 const SWAP_TESTS: [&str; 35] = [
