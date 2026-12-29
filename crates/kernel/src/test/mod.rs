@@ -16,6 +16,7 @@ mod file_map;
 mod firmware;
 mod going;
 mod last_pages;
+mod locks;
 mod mapper;
 mod memory;
 mod mm;
@@ -62,6 +63,7 @@ pub(crate) type Test = (&'static str, fn() -> TestResult);
 const SUITES: &[(&str, &[Test])] = &[
     ("mm", mm::TESTS),
     ("last_pages", last_pages::TESTS),
+    ("locks", locks::TESTS),
     ("user_mm", user_mm::TESTS),
     ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
