@@ -6,12 +6,13 @@ mod common;
 mod rw;
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use ext4::{
     BlockDevice, Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename, Time, Xattr,
     XattrSet,
 };
-use rw::{assert_clean, at, debugfs_script, mkfs, Mem};
+use rw::{assert_clean, at, debugfs_script, mkfs, Image, Mem};
 
 type Fs = Filesystem<Mem>;
 
@@ -239,8 +240,8 @@ fn describe(fs: &Fs) -> String {
 }
 
 /// Mounts `image` and prepares it for an operation.
-fn mount(image: &[u8], prepare: &dyn Fn(&mut Fs, &Names)) -> (Fs, Names) {
-    let mut fs = Filesystem::mount(Mem::new(image.to_vec()), at(10)).unwrap();
+fn mount(image: &Image, prepare: &dyn Fn(&mut Fs, &Names)) -> (Fs, Names) {
+    let mut fs = Filesystem::mount(Mem::new(image.clone()), at(10)).unwrap();
     let root = fs.root().unwrap();
     let [d, e] = [b"d", b"e"].map(|name| fs.lookup(&root, name).unwrap().unwrap().ino);
     let [first, second, third] = [0; 3].map(|_| {
@@ -271,17 +272,34 @@ fn find(fs: &Fs, dir: u32, name: &[u8]) -> u32 {
     fs.lookup(&dir, name).unwrap().unwrap().ino
 }
 
-/// Unmounts `fs`, and runs e2fsck on the image unless one with the same
-/// bytes was `checked`.
-fn finish(mut fs: Fs, checked: &mut BTreeSet<Vec<u8>>, what: &str) {
-    fs.unmount().unwrap();
-    // The files that no directory names are freed by the next mount.
-    let mut fs = Filesystem::mount(Mem::new(fs.source().bytes()), at(30)).unwrap();
-    fs.unmount().unwrap();
-    let image = fs.source().bytes();
-    if checked.insert(image.clone()) {
-        let (clean, text) = rw::fsck(&image);
-        assert!(clean, "{what}:\n{text}");
+/// The images that e2fsck was run on.
+struct Checked {
+    /// What all of them were at first.
+    base: Image,
+    /// What each has in place of that.
+    seen: BTreeSet<Vec<(usize, Rc<[u8]>)>>,
+}
+
+impl Checked {
+    fn new(base: Image) -> Self {
+        Self {
+            base,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    /// Unmounts `fs`, and runs e2fsck on the image unless it was run on one
+    /// with the same bytes.
+    fn finish(&mut self, mut fs: Fs, what: &str) {
+        fs.unmount().unwrap();
+        // The files that no directory names are freed by the next mount.
+        let mut fs = Filesystem::mount(Mem::new(fs.source().image()), at(30)).unwrap();
+        fs.unmount().unwrap();
+        let image = fs.source().image();
+        if self.seen.insert(image.changes(&self.base)) {
+            let (clean, text) = rw::fsck_image(&image);
+            assert!(clean, "{what}:\n{text}");
+        }
     }
 }
 
@@ -291,19 +309,24 @@ type Operation<'a> = &'a dyn Fn(&mut Fs, &Names) -> Result<(), Error>;
 type Outcome<'a> = &'a mut dyn FnMut(Fs, &Names, Fault, Result<(), Error>);
 
 struct Check {
-    image: Vec<u8>,
+    image: Image,
     layout: Layout,
-    checked: BTreeSet<Vec<u8>>,
+    checked: Checked,
     /// How many failures were checked.
     failures: usize,
 }
 
 impl Check {
     fn new(layout: Layout) -> Self {
+        Self::of(image(layout), layout)
+    }
+
+    fn of(image: Vec<u8>, layout: Layout) -> Self {
+        let image = Image::from(image);
         Self {
-            image: image(layout),
+            checked: Checked::new(image.clone()),
+            image,
             layout,
-            checked: BTreeSet::new(),
             failures: 0,
         }
     }
@@ -324,7 +347,7 @@ impl Check {
         let before = describe(&fs);
         operation(&mut fs, &names).unwrap();
         let after = describe(&fs);
-        finish(fs, &mut self.checked, name);
+        self.checked.finish(fs, name);
         each_fault(
             &self.image,
             prepare,
@@ -338,11 +361,11 @@ impl Check {
                 } else {
                     same(&describe(&fs), &before, &what);
                     fs.commit().unwrap();
-                    finish(remount(&fs), &mut self.checked, &what);
+                    self.checked.finish(remount(&fs), &what);
                     operation(&mut fs, names).unwrap();
                     same(&describe(&fs), &after, &what);
                 }
-                finish(fs, &mut self.checked, &what);
+                self.checked.finish(fs, &what);
                 self.failures += 1;
             },
         );
@@ -366,12 +389,12 @@ impl Check {
                 fs.commit().unwrap();
                 let next = remount(&fs);
                 same(&describe(&next), &remounted, &what);
-                finish(next, &mut self.checked, &what);
+                self.checked.finish(next, &what);
                 if result.is_err() {
                     operation(&mut fs, names).unwrap();
                 }
                 same(&describe(&fs), &after, &what);
-                finish(fs, &mut self.checked, &what);
+                self.checked.finish(fs, &what);
                 self.failures += 1;
             },
         );
@@ -382,7 +405,7 @@ impl Check {
 /// it left and its result. A commit that has to wait must keep the
 /// transaction for the next one.
 fn each_fault(
-    image: &[u8],
+    image: &Image,
     prepare: &dyn Fn(&mut Fs, &Names),
     operation: Operation<'_>,
     check: Outcome<'_>,
@@ -433,7 +456,7 @@ fn each_fault(
 }
 
 fn remount(fs: &Fs) -> Fs {
-    Filesystem::mount(Mem::new(fs.source().bytes()), at(20)).unwrap()
+    Filesystem::mount(Mem::new(fs.source().image()), at(20)).unwrap()
 }
 
 #[track_caller]
@@ -720,12 +743,7 @@ fn a_shared_attribute_block() {
     image[block * 1024 + 4] = 2;
     assert_clean(&image);
 
-    let mut check = Check {
-        image,
-        layout: Layout::Block,
-        checked: BTreeSet::new(),
-        failures: 0,
-    };
+    let mut check = Check::of(image, Layout::Block);
     check.atomic("change a shared attribute", &|fs, at_| {
         let ino = find_or_io(fs, at_.d, b"g")?;
         fs.set_xattr(ino, b"user.b", b"own", XattrSet::Create, at(12))

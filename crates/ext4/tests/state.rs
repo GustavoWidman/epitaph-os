@@ -16,7 +16,7 @@ const VALID_FS: u8 = 1;
 const ERROR_FS: u8 = 2;
 
 fn is_whole(rig: &Rig) -> bool {
-    rig.dev.image.borrow()[STATE_AT] & VALID_FS != 0
+    rig.dev.bytes()[STATE_AT] & VALID_FS != 0
 }
 
 /// Without a journal nothing else tells that a crash left the filesystem in
