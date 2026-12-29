@@ -244,6 +244,7 @@ fn marked() -> Region {
     const DONTFORK: c_int = 10;
     const DONTDUMP: c_int = 16;
     const WIPEONFORK: c_int = 18;
+    const PR_SET_VMA: u64 = 0x5356_4d41;
     let marks = [RANDOM, SEQUENTIAL, DONTFORK, DONTDUMP, WIPEONFORK];
     let pages = Region::anonymous(marks.len() + 1, MAP_PRIVATE);
     for (page, mark) in marks.into_iter().enumerate() {
@@ -251,6 +252,9 @@ fn marked() -> Region {
     }
     let last = pages.page(marks.len()) as u64;
     must(call(Sys::mlock, [last, PAGE as u64]), "mlock");
+    let name = c"a name".as_ptr() as u64;
+    let named = [PR_SET_VMA, 0, last, PAGE as u64, name];
+    must(call(Sys::prctl, named), "a name");
     pages
 }
 

@@ -232,6 +232,27 @@ impl AddressSpace {
         self.join(range.start, range.end);
     }
 
+    /// Calls the anonymous memory in `range` `name`, or nothing. What lies
+    /// between mappings is skipped, and then the result is `ENOMEM`.
+    pub fn rename(&mut self, range: Range<u64>, name: Option<&[u8]>) -> Result<(), Errno> {
+        self.for_mappings(range, |space, piece| {
+            let vma = space.vma_at(VirtAddr::new(piece.start));
+            let vma = vma.expect("a mapping");
+            let name = vma.renamed(name)?;
+            if name == vma.name {
+                return Ok(());
+            }
+            let has_room = space.check_cuts(piece.clone(), |_| true);
+            has_room.map_err(|_| Errno::EAGAIN)?;
+            space.split_at(piece.start);
+            space.split_at(piece.end);
+            let vma = space.vmas.get_mut(&piece.start);
+            vma.expect("split at the start").name = name;
+            space.join(piece.start, piece.end);
+            Ok(())
+        })
+    }
+
     /// Unmaps the pages of `range`, but not what guards an address. Memory
     /// that nobody else has goes, and is zeroes or the file's contents at
     /// the next access.

@@ -8,6 +8,7 @@ use cases::identity::must;
 use cases::memory::*;
 use cases::raw::{call, Sys};
 use cases::sys;
+use cases::turns::is_epitaph;
 
 const COUNT: &str = "/proc/sys/vm/max_map_count";
 const MOST: usize = 300;
@@ -17,6 +18,7 @@ const LEN: u64 = PAGE as u64;
 const MADV_DONTDUMP: u64 = 16;
 const MADV_DODUMP: u64 = 17;
 const MLOCK_ONFAULT: u64 = 1;
+const PR_SET_VMA: u64 = 0x5356_4d41;
 
 /// How many mappings the process has, but for one that x86_64 shows of the
 /// kernel's own.
@@ -54,6 +56,16 @@ fn calls() {
     fails_at_the_limit("mlock", ENOMEM, |page| {
         call(Sys::mlock2, [page, LEN, MLOCK_ONFAULT])
     });
+    // Linux need not be built with names.
+    let name = |page| {
+        call(
+            Sys::prctl,
+            [PR_SET_VMA, 0, page, LEN, c"a name".as_ptr() as u64],
+        )
+    };
+    if name(Region::anonymous(1, MAP_PRIVATE).at as u64) != Err(EINVAL) || is_epitaph() {
+        fails_at_the_limit("a name", EAGAIN, name);
+    }
     // It stays until the process ends.
     std::mem::forget(fails_at_the_limit("mseal", ENOMEM, |page| {
         call(Sys::mseal, [page, LEN, 0])

@@ -121,6 +121,29 @@ pub(super) fn advise(mm: &Mm, address: u64, len: u64, advice: u32) -> Result<()>
     Ok(())
 }
 
+/// `PR_SET_VMA_ANON_NAME`: `maps` shows the anonymous memory of a range with
+/// the string at `name`, or without a name again if that is 0.
+pub(super) fn name(address: u64, len: u64, name: u64) -> Result {
+    /// The most bytes of a name, with the NUL at its end.
+    const MOST: usize = 80;
+    let name = match name {
+        0 => None,
+        name => Some(match uaccess::read_c_string(name, MOST) {
+            Err(Errno::ENAMETOOLONG) => return Err(Errno::EINVAL),
+            read => read?,
+        }),
+    };
+    let is_shown = |byte: &u8| matches!(byte, b' '..=b'~') && !br"\`$[]".contains(byte);
+    if !name.iter().flatten().all(is_shown) || !address.is_multiple_of(PAGE) {
+        return Err(Errno::EINVAL);
+    }
+    let range = whole_pages(address, len)?;
+    if !range.is_empty() {
+        with_mm(|mm| mm.with(|space| space.rename(range, name.as_deref())))?;
+    }
+    Ok(0)
+}
+
 /// The pages that `len` bytes from `start`, which begins one, touch.
 fn whole_pages(start: u64, len: u64) -> Result<Range<u64>> {
     let len = len.checked_next_multiple_of(PAGE).ok_or(Errno::EINVAL)?;
