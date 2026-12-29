@@ -74,6 +74,7 @@ fn forgets(beside: &mut Beside, between: &Between) {
     mount_with(between, 0);
     let numbers = numbers(COUNT);
     let file = must(File::create(format!("{AT}/forgotten")), "create");
+    between.will_restart();
     thread::scope(|scope| {
         let saved = scope.spawn(|| {
             must(file.write_all_at(&numbers, 0), "write");

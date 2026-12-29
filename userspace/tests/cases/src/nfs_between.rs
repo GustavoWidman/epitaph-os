@@ -14,6 +14,8 @@ use crate::namespaces::must;
 use crate::net::{set_int, SOL_SOCKET, SO_RCVBUF};
 
 const LAST: u32 = 1 << 31;
+const CALL: u32 = 0;
+const REPLY: u32 = 1;
 const ACCESS: u32 = 3;
 const GETATTR: u32 = 9;
 const COMMIT: u32 = 5;
@@ -22,6 +24,8 @@ const OPEN: u32 = 18;
 const PUTFH: u32 = 22;
 const READ: u32 = 25;
 const WRITE: u32 = 38;
+/// What a WRITE asks for that a COMMIT is to follow.
+const UNSTABLE: u32 = 0;
 /// No operation has this number.
 const NONE: u32 = 9999;
 /// Where the results begin in an answer without a tag, and how much of them
@@ -64,6 +68,8 @@ struct Client {
     stream: Mutex<TcpStream>,
     /// How many have something to say beside a flood, which lets them go first.
     waiting: AtomicUsize,
+    /// How many of its requests the server has yet to answer.
+    asked: AtomicUsize,
 }
 
 impl Client {
@@ -102,7 +108,7 @@ struct State {
 enum Restart {
     #[default]
     No,
-    /// It comes with the next COMMIT.
+    /// It comes with the next COMMIT, and no write is safe before.
     Soon,
     /// That one is here, and nothing goes on to the server.
     Now,
@@ -194,15 +200,23 @@ impl Between {
         must(ended, "the end of a connection");
     }
 
-    /// Once the client asks for writes to be safe, `restart` makes the server
-    /// one that has lost them. Nothing goes there meanwhile, and what it says
-    /// afterwards names another start.
-    pub fn restart(&self, restart: impl FnOnce()) {
+    /// Has the server restart once the client asks for writes to be safe. None
+    /// is safe before, whatever the client asks for with it.
+    pub fn will_restart(&self) {
         self.shared.change(|state| state.restart = Restart::Soon);
+    }
+
+    /// Waits for that time, when `restart` makes the server one that has lost
+    /// the writes. Nothing goes there meanwhile, and what it says afterwards
+    /// names another start.
+    pub fn restart(&self, restart: impl FnOnce()) {
         let is_now = |state: &State| state.restart == Restart::Now;
         self.shared.wait("a COMMIT", is_now);
-        // The server is done with what it was asked before.
-        thread::sleep(Duration::from_millis(200));
+        // An answer from before that came later would name the other start.
+        self.shared.wait("the answers to all before it", |state| {
+            let client = state.client.as_ref();
+            client.is_none_or(|client| client.asked.load(Ordering::Acquire) == 0)
+        });
         restart();
         self.shared.change(|state| state.restart = Restart::Over);
     }
@@ -314,6 +328,12 @@ fn word(rest: &mut &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(*word))
 }
 
+/// Whether a message is a [`CALL`] or a [`REPLY`], as both sides ask.
+fn is_of(message: &[u8], direction: u32) -> bool {
+    let mut rest = message.get(4..).unwrap_or_default();
+    word(&mut rest) == Some(direction)
+}
+
 fn is_kind(request: &[u8], kind: Kind) -> bool {
     let first = match kind {
         Kind::Attributes => GETATTR,
@@ -372,6 +392,15 @@ fn about_file(request: &[u8]) -> Option<&[u8]> {
     Some(rest)
 }
 
+/// Has a WRITE ask for no more than that the server takes it.
+fn keep_unsafe(request: &mut [u8]) {
+    // Behind the operation, what names the open file, and the offset.
+    let at = about_file(request).map(|rest| request.len() - rest.len() + 4 + 16 + 8);
+    let how = at.and_then(|at| request.get_mut(at..at + 4));
+    let how = how.unwrap_or_else(|| fail("a short request"));
+    how.copy_from_slice(&UNSTABLE.to_be_bytes());
+}
+
 /// Has the answer to a WRITE or a COMMIT name another start of the server.
 fn rename_start(answer: &mut [u8]) {
     let Some(result) = answer.get_mut(RESULTS + BEFORE_THIRD..) else {
@@ -402,6 +431,7 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
     let to_client = Arc::new(Client {
         stream: Mutex::new(must(client.try_clone(), "a stream")),
         waiting: AtomicUsize::new(0),
+        asked: AtomicUsize::new(0),
     });
     let mut to_server = must(server.try_clone(), "a stream");
     shared.change(|state| {
@@ -409,7 +439,7 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
         state.connections += 1;
         (state.is_deaf, state.held) = (false, None);
     });
-    let own = shared.clone();
+    let (own, asks) = (shared.clone(), to_client.clone());
     thread::spawn(move || {
         while let Ok(mut request) = read(&mut client) {
             let mut state = own.state();
@@ -424,6 +454,9 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
                     state = own.news.wait(state).unwrap();
                 }
             }
+            if state.restart == Restart::Soon && operation == Some(WRITE) {
+                keep_unsafe(&mut request);
+            }
             let spoils = state.spoils.and_then(|what| last_of(&request, what));
             if let Some(at) = spoils {
                 state.spoils = None;
@@ -433,6 +466,9 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
                 state.holds = None;
                 state.held = request.first_chunk().copied();
                 own.news.notify_all();
+            }
+            if is_of(&request, CALL) {
+                asks.asked.fetch_add(1, Ordering::AcqRel);
             }
             drop(state);
             if to_server.write_all(&record(&request)).is_err() {
@@ -446,6 +482,10 @@ fn connect(shared: &Arc<Shared>, mut client: TcpStream, mut server: TcpStream) {
         while let Ok(mut answer) = read(&mut server) {
             let (held, restart) = {
                 let state = own.state();
+                if is_of(&answer, REPLY) {
+                    to_client.asked.fetch_sub(1, Ordering::AcqRel);
+                    own.news.notify_all();
+                }
                 (state.held, state.restart)
             };
             let is_held = held.is_some_and(|xid| answer.starts_with(&xid));
