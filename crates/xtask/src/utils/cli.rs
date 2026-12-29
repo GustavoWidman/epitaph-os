@@ -65,7 +65,7 @@ impl Cli {
                 options,
             } => test::products(options, boots_on, &directory),
             CommandLine::Bench(options) => test::bench(options),
-            CommandLine::Lint => commands::lint(),
+            CommandLine::Lint { quick } => commands::lint(quick),
             CommandLine::Host { part, names } => commands::host(part, &names),
             CommandLine::GenAbi => gen_abi::gen_abi(),
             CommandLine::Numbers => numbers::numbers(),
@@ -124,7 +124,12 @@ enum CommandLine {
     #[command(about = "Take the timings of tests on several kernels in turn and compare them")]
     Bench(test::BenchOptions),
     #[command(about = "Check the format and the lints of every crate, workflow and script")]
-    Lint,
+    Lint {
+        /// Check the kernel with no feature and with all of them, instead of
+        /// with each set of features that it is built with.
+        #[arg(long)]
+        quick: bool,
+    },
     #[command(about = "Run every test that runs on the host, as CI does")]
     Host {
         /// Run this part alone, as each machine of CI does.

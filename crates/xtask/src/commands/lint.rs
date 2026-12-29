@@ -34,28 +34,19 @@ const SCRIPTS: [&str; 6] = [
 
 /// Makes every check, and fails with the names of those that found
 /// something. Cargo lets one command at a time into a target directory, so
-/// each lane has its own.
-pub(crate) fn lint() -> Result<(), String> {
+/// each lane has its own. If it has to be `quick`, it checks the kernel with no
+/// feature and with all of them, which between them compile every line that
+/// one of [`KERNELS`] has.
+pub(crate) fn lint(quick: bool) -> Result<(), String> {
     let root = workspace_root();
     let userspace = root.join("userspace");
     let (tests, init) = (userspace.join("tests"), userspace.join("init"));
     let translator = userspace.join("translator");
-    let lints = Lints::default();
+    let lints = Lints {
+        quick,
+        failed: Mutex::default(),
+    };
 
-    for (what, dir) in [
-        ("the workspace", &root),
-        ("the userspace tests", &tests),
-        ("the Rust target tests", &tests.join("rust")),
-        ("the service manager", &init),
-        ("the translator", &translator),
-    ] {
-        lints.run(
-            format!("format of {what}"),
-            dir,
-            "cargo",
-            &["fmt", "--all", "--check"],
-        );
-    }
     lints.run("the workflows".to_string(), &root, "actionlint", &[]);
     lints.run(
         "the workflow of a proof".to_string(),
@@ -69,6 +60,23 @@ pub(crate) fn lint() -> Result<(), String> {
     });
     let targets = [Target::X86_64, Target::Aarch64];
     side_by_side(vec![
+        Box::new(|| {
+            for (what, dir) in [
+                ("the workspace", &root),
+                ("the userspace tests", &tests),
+                ("the Rust target tests", &tests.join("rust")),
+                ("the service manager", &init),
+                ("the translator", &translator),
+            ] {
+                lints.run(
+                    format!("format of {what}"),
+                    dir,
+                    "cargo",
+                    &["fmt", "--all", "--check"],
+                );
+            }
+            Ok(())
+        }),
         Box::new(|| {
             lints.clippy(
                 "the host crates",
@@ -161,8 +169,8 @@ fn failed(path: &Path, err: io::Error) -> String {
     format!("{}: {err}", path.display())
 }
 
-#[derive(Default)]
 struct Lints {
+    quick: bool,
     failed: Mutex<Vec<String>>,
 }
 
@@ -173,15 +181,21 @@ impl Lints {
         let root = workspace_root();
         let arch = target.as_str();
         let built = format!("--target-dir={built}");
-        for features in KERNELS {
-            let name = match features {
-                "" => format!("the {arch} kernel"),
-                _ => format!("the {arch} kernel with {features}"),
-            };
-            let target = format!("--target={}", target.kernel_target());
-            let features = format!("--features={features}");
-            let options = ["-p=kernel", &target, &features, &built, "--locked"];
+        let kernel = format!("--target={}", target.kernel_target());
+        let check = |with: &str, features: &str| {
+            let name = format!("the {arch} kernel{with}");
+            let options = ["-p=kernel", &kernel, features, &built, "--locked"];
             self.clippy(&name, &root, &options);
+        };
+        for features in KERNELS.iter().filter(|it| !self.quick || it.is_empty()) {
+            let with = match *features {
+                "" => String::new(),
+                _ => format!(" with {features}"),
+            };
+            check(&with, &format!("--features={features}"));
+        }
+        if self.quick {
+            check(" with every feature", "--all-features");
         }
         let loader = format!("--target={}", target.loader_target());
         self.clippy(
@@ -225,6 +239,75 @@ impl Lints {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conditions of `text`, each the whole argument of a `cfg`, or the
+    /// first one of a `cfg_attr`.
+    fn conditions(text: &str) -> Vec<&str> {
+        let mut found = Vec::new();
+        for begin in ["cfg(", "cfg!(", "cfg_attr("] {
+            for (at, _) in text.match_indices(begin) {
+                let argument = &text[at + begin.len()..];
+                let mut depth = 0;
+                let end = argument.find(|c| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth < 0 || depth == 0 && c == ','
+                });
+                found.push(&argument[..end.expect("it ends")]);
+            }
+        }
+        found
+    }
+
+    /// The features that `condition` names, each once.
+    fn features(condition: &str) -> Vec<&str> {
+        let names = condition.split("feature = \"").skip(1);
+        let mut names: Vec<&str> = names.filter_map(|it| it.split('"').next()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn sources(dir: &Path, found: &mut Vec<(String, String)>) {
+        for name in names(dir).unwrap() {
+            let path = dir.join(&name);
+            if path.is_dir() {
+                sources(&path, found);
+            } else if name.ends_with(".rs") {
+                found.push((
+                    path.display().to_string(),
+                    fs::read_to_string(&path).unwrap(),
+                ));
+            }
+        }
+    }
+
+    /// Code under a condition on two features may be in neither of the kernels
+    /// that `lint` checks if it has to be quick.
+    #[test]
+    fn a_condition_of_the_kernel_names_one_feature() {
+        let two = r#"#[cfg(all(test, feature = "a", not(feature = "b")))] #[cfg(feature = "a")]"#;
+        let found: Vec<_> = conditions(two).into_iter().map(features).collect();
+        assert_eq!(found, [vec!["a", "b"], vec!["a"]]);
+        let attribute = r#"#[cfg_attr(not(feature = "a"), cfg(feature = "b"))]"#;
+        let found: Vec<_> = conditions(attribute).into_iter().map(features).collect();
+        assert_eq!(found, [vec!["b"], vec!["a"]]);
+
+        let mut files = Vec::new();
+        sources(&workspace_root().join("crates/kernel/src"), &mut files);
+        let mut conditional = 0;
+        for (path, text) in &files {
+            for condition in conditions(text) {
+                let named = features(condition).len();
+                assert!(named < 2, "{path}: cfg({condition}) names two features");
+                conditional += named;
+            }
+        }
+        assert!(conditional > 100, "{conditional} conditions are too few");
+    }
 
     /// Assembly that names no section may follow in the same codegen unit.
     #[test]
