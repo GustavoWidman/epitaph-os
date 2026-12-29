@@ -93,7 +93,7 @@ pub struct Mem {
     pub fail_read: Rc<Cell<Option<usize>>>,
     /// What it fails with.
     pub read_error: Rc<Cell<Error>>,
-    /// The offsets where every read fails.
+    /// The 4 KiB pages of which every read fails.
     pub bad: Rc<RefCell<BTreeSet<u64>>>,
     /// The 4 KiB pages that a read has to wait for, until one does.
     pub cold: Rc<RefCell<BTreeSet<u64>>>,
@@ -148,7 +148,7 @@ impl BlockSource for Mem {
         if fail == Some(0) {
             return Err(self.read_error.get());
         }
-        if self.bad.borrow().contains(&offset) {
+        if self.bad.borrow().contains(&(offset / 4096)) {
             return Err(Error::Io);
         }
         self.cold.borrow_mut().remove(&(offset / 4096));
