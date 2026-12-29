@@ -23,7 +23,7 @@ use crate::{
     netdev::{
         netlink::NetlinkSocket,
         packet::{PacketSocket, PACKET_HDRLEN, SOL_PACKET},
-        socket::{LinkSocket, Received},
+        socket::{Extra, LinkSocket, Received},
     },
     process::capable,
     stamp::Stamps,
@@ -33,6 +33,10 @@ use crate::{
 /// The longest message a call gathers from user memory. One so long takes
 /// `SO_SNDBUFFORCE`, for a ruleset that goes in one piece.
 const MAX_MESSAGE: usize = 128 << 20;
+
+/// `SKF_AD_MAX`: how many kinds of things a filter can ask for besides the
+/// bytes of a packet, by which libpcap knows that it gets VLAN tags so.
+const BPF_EXTENSIONS: i64 = 64;
 
 pub type Socket = Arc<dyn LinkSocket>;
 
@@ -124,7 +128,14 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
             SocketOption::SO_ACCEPTCONN => int(0),
             SocketOption::SO_RCVLOWAT => int(settings.low_water.into()),
             SocketOption::SO_SNDLOWAT => int(1),
-            _ => return Err(Errno::ENOPROTOOPT),
+            SocketOption::SO_BPF_EXTENSIONS => int(BPF_EXTENSIONS),
+            SocketOption::SO_ZEROCOPY => int(0),
+            SocketOption::SO_MEMINFO => socket.memory().map(u32::to_ne_bytes).concat(),
+            SocketOption::SO_PEERNAME => {
+                let peer = socket.peer_address().map_err(|_| Errno::ENOTCONN)?;
+                return room.name(&peer);
+            }
+            name => int(settings.extra.get(name).ok_or(Errno::ENOPROTOOPT)?.into()),
         },
     };
     room.fill(&bytes)
@@ -166,12 +177,18 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             option @ (SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE) => {
                 let force = option == SocketOption::SO_SNDBUFFORCE;
                 let size = buffer_size(read_int(value, length)?, force, &SEND_BUFFER);
-                socket.set_settings(&mut |settings| settings.send_buffer = size);
+                socket.set_settings(&mut |settings| {
+                    settings.send_buffer = size;
+                    settings.extra.lock(Extra::SEND_LOCK);
+                });
             }
             option @ (SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE) => {
                 let force = option == SocketOption::SO_RCVBUFFORCE;
                 let size = buffer_size(read_int(value, length)?, force, &RECEIVE_BUFFER);
-                socket.set_settings(&mut |settings| settings.receive_buffer = size);
+                socket.set_settings(&mut |settings| {
+                    settings.receive_buffer = size;
+                    settings.extra.lock(Extra::RECEIVE_LOCK);
+                });
             }
             SocketOption::SO_PEEK_OFF => return Err(Errno::EOPNOTSUPP),
             SocketOption::SO_RCVLOWAT => {
@@ -182,10 +199,28 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
                 let on = read_int(value, length)? != 0;
                 socket.set_settings(&mut |settings| settings.pass_cred = on);
             }
-            _ => return Err(Errno::ENOPROTOOPT),
+            // It asks for another route, of which these have none.
+            SocketOption::SO_CNX_ADVICE => {}
+            SocketOption::SO_ZEROCOPY => return Err(Errno::EOPNOTSUPP),
+            option => set_extra(socket, option, read_int(value, length)?)?,
         },
     }
     Ok(0)
+}
+
+/// Sets an option of [`Extra`] if the caller may.
+fn set_extra(socket: &Socket, option: SocketOption, value: i32) -> Result<()> {
+    let is_reserved = match option {
+        SocketOption::SO_PREFER_BUSY_POLL => value != 0,
+        SocketOption::SO_BUSY_POLL_BUDGET => value > socket.settings().extra.budget(),
+        _ => false,
+    };
+    if is_reserved && !capable(Capability::NetAdmin) {
+        return Err(Errno::EPERM);
+    }
+    let mut done = Ok(());
+    socket.set_settings(&mut |settings| done = settings.extra.set(option, value));
+    done
 }
 
 /// Sends the bytes of `source`, to `to` when given.

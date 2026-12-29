@@ -31,7 +31,11 @@ use crate::{
         programs::refused,
     },
     namespace::NetNs,
-    netdev::{links, send_buffer::SendBuffer, socket::Settings},
+    netdev::{
+        links,
+        send_buffer::SendBuffer,
+        socket::{LinkSocket, Settings},
+    },
     poll::Head,
     sched::reschedule_if_needed,
     stamp::Last,
@@ -43,7 +47,10 @@ impl PacketSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
         let has_more = self.inode.socket_xattrs().is_some_and(|all| all.has_more());
-        has_more.then_some("has attributes that a program set")
+        if has_more {
+            return Some("has attributes that a program set");
+        }
+        self.settings().why_not_kept()
     }
 
     /// Adds the socket to `record`, with its frames. It is in the namespace
@@ -102,6 +109,8 @@ impl PacketSocket {
             bytes: _,
             queued,
             dropped,
+            // Only a list of sockets and options that stand in the way tell it.
+            lost: _,
             auxdata,
             version,
             vnet,
@@ -177,6 +186,8 @@ impl PacketSocket {
                 last: Last::arrived(*last_read),
                 queued: *queued,
                 dropped: *dropped,
+                // Of those before, the ones that the statistics have yet to tell.
+                lost: *dropped,
                 auxdata: *tells_more,
                 version: *version as i32,
                 vnet: *virtio_header as usize,

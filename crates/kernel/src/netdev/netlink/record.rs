@@ -38,7 +38,10 @@ use crate::{
         programs::refused,
     },
     namespace::{Net, NetNs},
-    netdev::{socket::Settings, LOOPBACK},
+    netdev::{
+        socket::{LinkSocket, Settings},
+        LOOPBACK,
+    },
     pidfd::{record::Targets, Known},
     poll::Head,
     sched::{
@@ -63,7 +66,10 @@ impl NetlinkSocket {
             return Some("decides about packets of a packet filter");
         }
         let has_more = self.inode.socket_xattrs().is_some_and(|all| all.has_more());
-        has_more.then_some("has attributes that a program set")
+        if has_more {
+            return Some("has attributes that a program set");
+        }
+        self.settings().why_not_kept()
     }
 
     /// Who opened the socket.

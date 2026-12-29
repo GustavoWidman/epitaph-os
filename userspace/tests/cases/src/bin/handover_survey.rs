@@ -29,7 +29,10 @@ use cases::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
         CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, MS_BIND, MS_PRIVATE, MS_REC,
     },
-    net::{socket_of, AF_INET, SOCK_RAW, SOCK_STREAM},
+    net::{
+        set_int, socket, socket_of, AF_INET, AF_NETLINK, AF_PACKET, SOCK_RAW, SOCK_STREAM,
+        SOL_SOCKET,
+    },
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{self, Batch, NETLINK_NETFILTER},
@@ -822,6 +825,31 @@ fn look_at_sockets_of_gone() {
     }
 }
 
+/// The record has a place for the priority of a packet or netlink socket, for
+/// one, but not for how long it looks for packets.
+fn look_at_options_of_sockets() {
+    const PRIORITY: c_int = 12;
+    const BUSY_POLL: c_int = 46;
+    const MORE: &str = "has an option that the record has no place for";
+    let own = std::process::id();
+    for (family, kind) in [(AF_PACKET, "packet"), (AF_NETLINK, "netlink")] {
+        let socket = must(socket(family, SOCK_RAW), "a socket");
+        let number = socket.as_raw_fd();
+        for (option, value, why) in [
+            (PRIORITY, 5, None),
+            (BUSY_POLL, 50, Some(MORE)),
+            (BUSY_POLL, 0, None),
+        ] {
+            must(set_int(&socket, SOL_SOCKET, option, value), "an option");
+            let start = format!("descriptor {number} leads to a {kind} socket that ");
+            let found = lines(own);
+            let mut found = found.iter().filter_map(|line| line.strip_prefix(&start));
+            let what = format!("option {option} of a {kind} socket set to {value}");
+            expect(found.next(), why, &what);
+        }
+    }
+}
+
 /// A request may wait for a file, but not for the signals of a thread that has
 /// ended, and not with too many others.
 fn look_at_requests() {
@@ -1509,6 +1537,7 @@ fn main() {
         look_at_filter();
         look_at_bpf();
         look_at_sockets_of_gone();
+        look_at_options_of_sockets();
         look_at_requests();
         look_at_network();
         look_at_tunnels();
