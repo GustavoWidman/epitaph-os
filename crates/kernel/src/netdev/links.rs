@@ -928,6 +928,7 @@ fn rest() {
 pub fn end(net: &Net) {
     wireguard::end(net);
     dismantle_tunnels(net);
+    take_bridges(net);
     while let Some(link) = next_to_go(net) {
         let port = &link.interface.port;
         match port.what() {
@@ -945,6 +946,20 @@ pub fn end(net: &Net) {
     neighbor::end(net);
     #[cfg(feature = "ktest")]
     crate::test::net::ended(net);
+}
+
+/// Takes the bridges of `net` away. Each lets go of many of its ports at once,
+/// while a port that goes before its bridge leaves it by a change of its own.
+fn take_bridges(net: &Net) {
+    let config = net.config();
+    let ports = config.links.iter().map(|link| &link.interface.port);
+    let bridges = ports.filter(|port| matches!(port.what(), What::Bridge(_)));
+    let bridges: Vec<_> = bridges.cloned().collect();
+    drop(config);
+    for bridge in bridges {
+        let _ = take_apart(&bridge, None);
+        rest();
+    }
 }
 
 /// An interface of `net` other than `lo`, the cards last.
