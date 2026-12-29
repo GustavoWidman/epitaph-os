@@ -415,6 +415,22 @@ pub(super) fn height(interface: &Interface) -> usize {
     above::under(&interface.port).longest()
 }
 
+/// Adds the WireGuard interface of `left` to `net` as it was under the last
+/// kernel with its peers in `record`, but down. Its sockets go to `origin`.
+pub fn add_wireguard_again(
+    net: &Net,
+    left: &handover::parts::Interface,
+    record: &handover::Record,
+    device: &handover::parts::WireguardDevice,
+    origin: &Net,
+) -> Result<(), Errno> {
+    let (port, wanted) = wireguard::record::arrived(record, device, left, origin)?;
+    let _moving = moving();
+    let index = attach(net, &port, &wanted, None)?.index;
+    port.go_on_from(left);
+    net.change(|draft| draft.take_link_again(index, left))
+}
+
 /// Adds the two ends of a `veth`, each with the namespace it goes to: the
 /// second, and then the first, which it returns.
 pub fn add_veth(

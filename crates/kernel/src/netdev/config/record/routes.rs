@@ -28,7 +28,7 @@ use net::{
 
 use super::{
     super::{dad::Dad, temporary::Temporary, Address, Change, Config, Draft, Effect, Link, Name},
-    LOOPBACK,
+    What, LOOPBACK,
 };
 use crate::{
     inet::{
@@ -316,6 +316,9 @@ impl Draft {
             interface.attach_queues(link.queue_len)?;
         }
         let asks_routers = is_up && index != LOOPBACK && !link.conf6.disabled();
+        if is_up && matches!(interface.what(), What::Wireguard(_)) {
+            self.tunnels.push((interface.clone(), true));
+        }
         // Which tells the card what to receive as well.
         self.tell(Change::Link(index));
         self.effects

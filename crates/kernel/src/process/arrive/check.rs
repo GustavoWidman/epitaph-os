@@ -15,7 +15,7 @@ use handover::{
         Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem,
         MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
         SemaphoreWait, SentDatagram, SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket,
-        UnixSocket,
+        UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -29,7 +29,7 @@ use crate::{
     inet::{errors::record::error_again, filter, Common},
     ipc,
     namespace::uts,
-    netdev::{bridge, known, netlink, socket::Settings, tun},
+    netdev::{bridge, known, netlink, socket::Settings, tun, wireguard},
     pidfd, pipe,
     process::seccomp,
     sched::reschedule_if_needed,
@@ -92,6 +92,11 @@ pub fn check(record: &Record) -> Result<(), Error> {
         &record.bridge_ports,
         BridgePort::NAME,
         bridge::record::check,
+    )?;
+    each(
+        &record.wireguard_devices,
+        WireguardDevice::NAME,
+        wireguard::record::check,
     )
 }
 

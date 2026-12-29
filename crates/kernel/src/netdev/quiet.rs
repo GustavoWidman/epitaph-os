@@ -3,14 +3,15 @@
 //! them stays right.
 //!
 //! The cards come first, as other machines may send without an end. Then the
-//! packets under way inside this machine arrive. No other machine knows of
-//! them, and both ends of their connections stand still here. Then every other
-//! link closes as well. Each gets a mark, and what still sends finds no way
-//! out: the timers of connections, whose segments get lost like any others and
-//! go out once more later. The interfaces stay up and keep their addresses and
-//! routes, also those whose time is over: the kernel that goes on ends them,
-//! and tells whoever listens. If that is this one after all, its
-//! connections ask at once for what may be lost.
+//! packets under way inside this machine arrive, once what is sealed for
+//! WireGuard is opened. No other machine knows of them, and both ends of their
+//! connections stand still here. Then every other link closes as well. Each
+//! gets a mark, and what still sends finds no way out: the timers of
+//! connections, whose segments get lost like any others and go out once more
+//! later. The interfaces stay up and keep their addresses and routes, also
+//! those whose time is over: the kernel that goes on ends them, and tells
+//! whoever listens. If that is this one after all, its connections ask at once
+//! for what may be lost.
 
 use alloc::{sync::Weak, vec::Vec};
 use core::{
@@ -18,7 +19,7 @@ use core::{
     time::Duration,
 };
 
-use super::Link;
+use super::{wireguard, Link};
 use crate::{
     inet::{netfilter, tcp},
     kexec::memory::list_of,
@@ -97,6 +98,8 @@ impl Quiet {
 
 impl Drop for Quiet {
     fn drop(&mut self) {
+        // Before anything can leave by a link.
+        wireguard::stay();
         for net in &self.nets {
             net.open();
             net.release_expiry();
@@ -132,7 +135,8 @@ fn all_arrive() -> Result<(), &'static str> {
 /// are counted may be missed.
 pub fn under_way() -> usize {
     let cpus = percpu::online().iter().filter_map(percpu::get);
-    cpus.map(|cpu| cpu.backlog.under_way()).sum()
+    let arriving: usize = cpus.map(|cpu| cpu.backlog.under_way()).sum();
+    arriving + wireguard::under_way()
 }
 
 fn comes_true(limit: Duration, mut it: impl FnMut() -> bool) -> bool {

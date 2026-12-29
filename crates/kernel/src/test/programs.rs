@@ -19,6 +19,7 @@ mod requests;
 mod settings;
 mod sockets;
 mod terminals;
+mod tunnels;
 mod tuns;
 mod values;
 mod watches;
@@ -217,6 +218,7 @@ pub(super) const TESTS: &[Test] = &[
         "a_bridge_waits_for_the_links_of_its_ports",
         made::a_bridge_waits_for_the_links_of_its_ports,
     ),
+    ("a_tunnel_is_known_again", tunnels::a_tunnel_is_known_again),
     (
         "paths_are_the_same_again",
         network::paths_are_the_same_again,

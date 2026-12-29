@@ -1,6 +1,6 @@
 //! The interfaces in the record of the programs that the next kernel goes on
-//! with: `lo`, the cards and TUN devices, with all that somebody set of them,
-//! and the [paths](routes) by them.
+//! with: `lo`, the cards, TUN devices and WireGuard interfaces, with all that
+//! somebody set of them, and the [paths](routes) by them.
 //!
 //! The patterns here name every field and have no `..`: whoever adds one has
 //! to see to it here.
@@ -325,6 +325,10 @@ impl Port {
             tx_dropped: sent.dropped,
         });
         let [up, down] = left.carrier_changes;
+        if let What::Wireguard(_) = self.what() {
+            // It is made with a carrier, which is among those.
+            self.carrier_up.store(0, Ordering::Relaxed);
+        }
         self.carrier_up.fetch_add(up, Ordering::Relaxed);
         self.carrier_down.fetch_add(down, Ordering::Relaxed);
         self.set_merges(left.marks.contains(InterfaceMarks::MERGES));

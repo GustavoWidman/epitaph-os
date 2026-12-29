@@ -23,6 +23,7 @@ mod handshake;
 mod index;
 mod line;
 pub mod peer;
+pub mod record;
 pub mod settings;
 mod user;
 mod workers;
@@ -32,7 +33,9 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use core::{
+    iter,
     net::{IpAddr, SocketAddr},
+    ops::{Bound, RangeInclusive},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -180,15 +183,7 @@ pub fn of(port: &Port) -> Option<&Wireguard> {
 /// way out any more.
 pub fn end(net: &Net) {
     let here = (net.origin.inode, 0)..=(net.origin.inode, u64::MAX);
-    let next = || {
-        let mut devices = DEVICES.lock();
-        let number = *devices.range(here.clone()).next()?.0;
-        devices.remove(&number)
-    };
-    while let Some(device) = next() {
-        let Some(device) = device.upgrade() else {
-            continue;
-        };
+    devices_in(here).for_each(|device| {
         {
             let mut sockets = device.sockets.lock();
             sockets.ended = true;
@@ -197,7 +192,42 @@ pub fn end(net: &Net) {
         if let Some(port) = device.port() {
             port.set_carrier(false);
         }
-    }
+    });
+}
+
+/// Every interface there is, one after the other.
+fn each_device() -> impl Iterator<Item = Arc<Wireguard>> {
+    devices_in((0, 0)..=(u64::MAX, u64::MAX))
+}
+
+/// The interfaces whose numbers are in `range`. None is locked meanwhile.
+fn devices_in(range: RangeInclusive<(u64, u64)>) -> impl Iterator<Item = Arc<Wireguard>> {
+    let (mut from, to) = (Bound::Included(*range.start()), *range.end());
+    let next = move || {
+        let devices = DEVICES.lock();
+        let (number, device) = devices.range((from, Bound::Included(to))).next()?;
+        from = Bound::Excluded(*number);
+        Some(device.upgrade())
+    };
+    iter::from_fn(next).flatten()
+}
+
+/// How many packets their peers seal, open or are about to send or hand up, and
+/// how many of these have something else to do.
+pub fn under_way() -> usize {
+    let of_one = |device: Arc<Wireguard>| device.sum_of_peers(|peer| peer.under_way());
+    each_device().map(of_one).sum()
+}
+
+/// Has the peers go on with the keys that were left to the next kernel, which
+/// does not start.
+pub fn stay() {
+    each_device().for_each(|device| {
+        device.sum_of_peers(|peer| {
+            peer.stay();
+            0
+        });
+    });
 }
 
 impl Drop for Wireguard {
@@ -227,6 +257,11 @@ impl Wireguard {
 
     pub fn is_up(&self) -> bool {
         self.sockets.lock().up
+    }
+
+    /// Whether the namespace that had its sockets is gone.
+    pub fn is_cut_off(&self) -> bool {
+        self.sockets.lock().ended
     }
 
     fn peer(&self, key: &PublicKey) -> Option<Arc<Peer>> {

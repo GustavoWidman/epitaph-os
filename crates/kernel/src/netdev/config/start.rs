@@ -20,6 +20,11 @@ pub fn changes(net: &Net) -> Vec<String> {
             continue;
         }
         let name = interface.name;
+        if matches!(interface.what(), What::Wireguard(own) if own.is_cut_off()) {
+            lines.push(format!(
+                "the network namespace that the network interface {name} sends from is gone"
+            ));
+        }
         if has_discipline(interface) {
             lines.push(format!("the network interface {name} has a queue of tc"));
         } else if has_other_queues(link) {
@@ -106,12 +111,13 @@ impl Config {
             match link.interface.what() {
                 What::Card
                 | What::Tun(_)
+                | What::Wireguard(_)
                 | What::Dummy
                 | What::Bridge(_)
                 | What::Vlan(_)
                 | What::Macvlan(_)
                 | What::Veth => {}
-                What::Tunnel(_) | What::Wireguard(_) => {
+                What::Tunnel(_) => {
                     lines.push(format!("the network interface {name} is no card"));
                 }
             }

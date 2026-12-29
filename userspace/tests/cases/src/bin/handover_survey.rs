@@ -945,7 +945,7 @@ fn look_at_network() {
     if before.contains(&made) {
         fail(format!("{made}, before anybody made it"));
     }
-    if machine.add("wireguard", NAME, &[], &[]) != 0 {
+    if machine.add("ipip", NAME, &[], &[]) != 0 {
         fail("no interface");
     }
     look("an interface", &[&made]);

@@ -221,10 +221,10 @@ fn change(machine: &Machine, number: u32, third: &str, nexthop: Option<u32>) -> 
 /// With an interface of a kind that does not go on they cannot.
 fn refuse() {
     let of_machine = |ask: fn(&Machine) -> i32| on_machine(ask);
-    let made = of_machine(|machine| machine.add("wireguard", "wg0", &[], &[]));
-    expect(made, 0, "a WireGuard interface");
-    expect(next::reboot(), Err(EBUSY), "leaving with WireGuard");
-    let gone = of_machine(|machine| machine.remove("wg0"));
+    let made = of_machine(|machine| machine.add("ipip", "ipip0", &[], &[]));
+    expect(made, 0, "a tunnel of IP in IP");
+    expect(next::reboot(), Err(EBUSY), "leaving with such a tunnel");
+    let gone = of_machine(|machine| machine.remove("ipip0"));
     expect(gone, 0, "it goes");
 }
 

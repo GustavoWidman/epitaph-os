@@ -24,7 +24,7 @@ use handover::{
 };
 use net::wire::ethernet::Mac;
 
-use super::{bridge, config, links, tun, Interface, Name, LOOPBACK, LOOPBACK_MTU};
+use super::{bridge, config, links, tun, wireguard, Interface, Name, LOOPBACK, LOOPBACK_MTU};
 use crate::{
     fs::places, inet::netfilter, log, namespace::Net, sched::WaitQueue, sync::Mutex, time,
 };
@@ -70,10 +70,15 @@ pub fn all_are_made() {
 /// long the packets of a card can be only its driver says, once it finds that.
 pub fn check(record: &Record, left: &Left) -> Result<(), Why> {
     let tuns = of_net(&record.tun_devices, left.net);
+    let tunnels = of_net(&record.wireguard_devices, left.net);
+    let is_tunnel = tunnels
+        .binary_search_by_key(&left.number, |tunnel| tunnel.interface)
+        .is_ok();
     let most = match tuns.binary_search_by_key(&left.number, |tun| tun.interface) {
         _ if left.card.is_some() => usize::MAX,
         Ok(at) => tun::record::most_mtu(&tuns[at]),
         Err(_) if left.number == LOOPBACK => LOOPBACK_MTU,
+        Err(_) if is_tunnel => wireguard::record::most_mtu(),
         // Somebody made it. One that stands on another has no larger MTU than
         // that.
         Err(_) => bridge::MAX_MTU,
@@ -81,8 +86,9 @@ pub fn check(record: &Record, left: &Left) -> Result<(), Why> {
     config::record::check(left, most)
 }
 
-/// Has `net` be as the last kernel had it, but for its cards. Those of `left`
-/// that are in `tuns` have a program for a card.
+/// Has `net` be as the last kernel had it, but for its cards and its WireGuard
+/// interfaces, whose sockets may be in a namespace that is not there yet. Those
+/// of `left` that are in `tuns` have a program for a card.
 pub fn take_again(
     net: &Net,
     all: &Interfaces,
@@ -109,7 +115,8 @@ pub fn take_again(
 
 /// Has the network namespaces of `record` but for the initial one be as the
 /// last kernel had them, with their cards, which are down, and their packet
-/// filters. They are in `nets`, with nothing in them yet.
+/// filters. They are in `nets`, with nothing in them yet. Then it adds the
+/// WireGuard interfaces of all, which are down as well.
 pub fn go_on(record: &Record, nets: &places::Arrived) -> Result<(), String> {
     let others = record.all_interfaces.iter();
     for all in others.filter(|all| all.net != INITIAL) {
@@ -133,6 +140,15 @@ pub fn go_on(record: &Record, nets: &places::Arrived) -> Result<(), String> {
         let net = nets.net(left.net).map_err(|why| format!("{why}"))?;
         let moved = links::move_again(&card, &net, &left);
         moved.map_err(|why| format!("{} does not go there: {why:?}", described(&left)))?;
+    }
+    for device in &record.wireguard_devices {
+        let net = nets.net(device.net).map_err(|why| format!("{why}"))?;
+        let origin = nets.net(device.origin).map_err(|why| format!("{why}"))?;
+        let all = of_net(&record.interfaces, device.net);
+        let at = all.binary_search_by_key(&device.interface, |left| left.number);
+        let left = &all[at.map_err(|_| "a device without an interface")?];
+        let added = links::add_wireguard_again(&net, left, record, device, &origin);
+        added.map_err(|why| format!("{} does not go on: {why:?}", described(left)))?;
     }
     Ok(())
 }
@@ -213,6 +229,9 @@ pub fn wait_for_all() -> Result<(), String> {
 
 fn described(left: &Left) -> String {
     let name = String::from_utf8_lossy(&left.name.0);
+    if left.card.is_none() {
+        return format!("the network interface {name}");
+    }
     let card = left.card.as_ref();
     let place = card.map_or_else(Default::default, |card| {
         String::from_utf8_lossy(&card.place.0)
