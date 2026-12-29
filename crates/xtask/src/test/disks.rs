@@ -1,5 +1,8 @@
 //! The disks of a console script that tests how a machine ends with one of
-//! them that is slow, or no longer answers. Beside it is one that works.
+//! them that is slow, or no longer answers. Beside it is one that works. The
+//! scripts set `epitaph.disk-patience=3`, after which a disk that gets nowhere
+//! is given up, and the slow ones take longer than that and the second in which
+//! PID 1 looks once.
 
 use std::fs;
 use std::path::Path;
@@ -18,24 +21,24 @@ const OTHER: &str = "other.img";
 /// What the script writes to the one that works.
 const LINE: &[u8] = b"kept\n";
 
-/// What makes a flush take 36 s, more than the kernel waits. QEMU does not end
+/// What makes a flush take 4.5 s, more than the kernel waits. QEMU does not end
 /// before it is over.
-const FLUSH_DELAY: Duration = Duration::from_secs(12);
+const FLUSH_DELAY: Duration = Duration::from_millis(1500);
 
 /// What the silent disk still takes, and what the slow one takes in a second.
-const SILENT_AFTER_MIB: u32 = 48;
-const SLOW_MIB_A_SECOND: u32 = 2;
+const SILENT_AFTER_MIB: u32 = 8;
+const SLOW_MIB_A_SECOND: u32 = 4;
 /// What the disk with the full journal takes in a second. The 10 MiB that the
-/// script's directories are take it 40 s, once into the journal and once to
-/// their places.
-const JOURNAL_KIB_A_SECOND: u32 = 256;
+/// script's directories are take it 4 s, once into the journal and once to
+/// their places. A single write of the journal is much shorter than what PID 1
+/// waits.
+const JOURNAL_KIB_A_SECOND: u32 = 2560;
 /// The size of that journal. A quarter of it, the most that a transaction has,
 /// is enough for all the directories.
 const JOURNAL_MIB: u32 = 64;
 /// The size of the file that the script writes to either, as `yes` prints it.
-/// The slow disk takes 50 s for that, longer than PID 1 waits for one that gets
-/// nowhere.
-const FILE_BYTES: usize = 100 << 20;
+/// The slow disk takes 6 s for that.
+const FILE_BYTES: usize = 24 << 20;
 const FILE_LINE: &[u8] = b"epitaph\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +70,7 @@ impl Disks {
     pub(super) fn patience(self) -> Duration {
         match self {
             Disks::SlowFlush => Duration::ZERO,
-            Disks::Silent | Disks::Slow => Duration::from_secs(90),
-            Disks::SlowJournal => Duration::from_secs(150),
+            Disks::Silent | Disks::Slow | Disks::SlowJournal => Duration::from_secs(20),
         }
     }
 
