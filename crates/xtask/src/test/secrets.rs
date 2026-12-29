@@ -1,13 +1,12 @@
 //! Looks for secrets in the memory of a machine. The machine makes them itself
 //! and tells of each with every bit turned, so that what it says is none.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a line of the console starts with that tells of a secret: its name and
 /// its bytes in hexadecimal come next.
 const TELLS: &str = "kexec: secret ";
-/// The bytes that are looked for at once. As few of a secret are found too, and
-/// nobody has them by chance.
+/// The bytes that are looked for at once: as many as a register has.
 const PART: usize = 8;
 
 /// How a secret lies in memory that is not written out.
@@ -126,8 +125,17 @@ impl<'a> Search<'a> {
             .collect()
     }
 
-    /// Where a part of any secret lies.
-    pub(super) fn left(&self) -> Vec<String> {
+    /// Where all that is found of any secret lies, if it is more than `cpus`
+    /// CPUs may have left on stacks, which nobody wipes: a thread that handles
+    /// a secret has a part of it in a register, and an interrupt or a call
+    /// saves that. So one part for each CPU passes, if none lies beside another
+    /// of its secret. It counts once wherever it lies, as an object that is
+    /// made on a stack takes along what was there.
+    pub(super) fn left(&self, cpus: usize) -> Vec<String> {
+        let parts: HashSet<_> = self.found.iter().map(|it| (it.secret, it.from)).collect();
+        if parts.len() <= cpus && self.found.iter().all(|it| it.len == PART) {
+            return Vec::new();
+        }
         let says = |it: &Found| {
             let secret = &self.secrets[it.secret];
             format!(
@@ -151,12 +159,12 @@ mod tests {
     const CONSOLE: &str = "kexec: secret key ffeeddccbbaa99887766554433221100\r\n\
                            kexec: secret key f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\r\n";
 
-    /// Which are missing, but for the first one, and which are left.
+    /// Which are missing, but for the first one, and which are left by one CPU.
     fn search(memory: &[u8]) -> [Vec<String>; 2] {
         let secrets = told(CONSOLE);
         let mut search = Search::new(&secrets);
         search.go_through(0x1000, memory);
-        [search.missing(2), search.left()]
+        [search.missing(2), search.left(1)]
     }
 
     #[test]
@@ -165,9 +173,7 @@ mod tests {
         let last: Vec<u8> = (0..16).rev().collect();
         let zeros = [0; 5];
         assert_eq!(search(&zeros), [vec!["key is not found"], vec![]]);
-        let [missing, left] = search(&last[..15]);
-        assert_eq!(missing, ["key is not found"]);
-        assert_eq!(left, ["key is at 0x1000, its bytes from 0 on: 8 of 16"]);
+        assert_eq!(search(&last[..15]), [vec!["key is not found"], vec![]]);
         let digits = b"0f0e0d0c0b0a09080706050403020100";
         let memory = [&zeros, &first[8..], &digits[..], &last[..]].concat();
         let [missing, left] = search(&memory);
@@ -179,6 +185,38 @@ mod tests {
                 "key is at 0x100d, its digits from 0 on: 32 of 32",
                 "key is at 0x102d, its bytes from 0 on: 16 of 16",
             ]
+        );
+    }
+
+    #[test]
+    fn lets_a_register_for_each_cpu_pass() {
+        let lines = (0..5u8).map(|secret| {
+            let turned = (0..24).map(|at| format!("{:02x}", !(secret * 24 + at)));
+            format!("kexec: secret key {}\n", turned.collect::<String>())
+        });
+        let secrets = told(&lines.collect::<String>());
+        let left = |memory: &[&[u8]]| {
+            let mut search = Search::new(&secrets);
+            search.go_through(0, &memory.join(&[0xff; 8][..]));
+            search.left(4)
+        };
+        // What stays of each if its last eight bytes are not wiped.
+        let ends: Vec<&[u8]> = secrets
+            .iter()
+            .step_by(2)
+            .map(|it| &it.bytes[16..])
+            .collect();
+        assert_eq!(left(&ends[..4]), [""; 0]);
+        assert_eq!(left(&[ends[0]; 9]), [""; 0]);
+        let lies = |number| {
+            let at = number * 16;
+            format!("key is at {at:#x}, its bytes from 16 on: 8 of 24")
+        };
+        assert_eq!(left(&ends), (0..5).map(lies).collect::<Vec<_>>());
+        // Two parts in a row are no register's.
+        assert_eq!(
+            left(&[&secrets[0].bytes[8..]]),
+            ["key is at 0x0, its bytes from 8 on: 16 of 24"]
         );
     }
 }

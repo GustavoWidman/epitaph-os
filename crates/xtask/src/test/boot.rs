@@ -442,7 +442,7 @@ fn run_secrets(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
         )?;
         let found = match has {
             true => search.missing(seen),
-            false => search.left(),
+            false => search.left(boot.cpus as usize),
         };
         seen = known.len();
         wrong.extend(found.iter().map(|it| format!("{says}: {it}")));
