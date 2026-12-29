@@ -39,7 +39,7 @@ const WITH_COUNT: usize = 12;
 /// What Tailscale gives its interface.
 const MTU: u32 = 1280;
 
-pub const CASES: [fn(&mut Rng) -> Look; 9] = [
+pub const CASES: [fn(&mut Rng) -> Look; 10] = [
     waiting,
     full,
     with_segments_to_cut,
@@ -49,6 +49,7 @@ pub const CASES: [fn(&mut Rng) -> Look; 9] = [
     of_one_that_is_gone,
     watched,
     of_frames,
+    with_routers,
 ];
 
 /// The network of the machine, of which nothing is open after it. While `/proc`
@@ -173,6 +174,80 @@ fn full(_: &mut Rng) -> Look {
             are(&all_of(&tunnel), &first, what);
             send_more(&sender);
         }
+    })
+}
+
+/// Says of a report of IGMP whether it is one of `kind` about `group`: a report
+/// or a leave of version 2, or a record of one of version 3.
+fn tells(packet: &[u8], kind: u8, group: Ipv4Addr) -> bool {
+    // Behind a header with a router alert.
+    let Some(report) = packet.get(24..).filter(|_| packet[9] == 2) else {
+        return false;
+    };
+    match report[0] {
+        0x22 => report[8] == kind && report[12..16] == group.octets(),
+        version2 => version2 == kind && report[4..8] == group.octets(),
+    }
+}
+
+/// Reads until something [`tells`] so.
+fn hears_of(tunnel: &Tunnel, kind: u8, group: Ipv4Addr) {
+    eventually(&format!("a report {kind:#x} of {group}"), || {
+        all_of(tunnel)
+            .iter()
+            .any(|packet| tells(packet, kind, group))
+    });
+}
+
+/// The query about all groups of a router of IGMPv2 at the far end, which wants
+/// answers within a tenth of a second.
+fn query(net: u8) -> Vec<u8> {
+    let mut packet = vec![0x46, 0xc0, 0, 32, 0, 0, 0, 0, 1, 2, 0, 0];
+    packet.extend(ends(net)[1].octets());
+    packet.extend([224, 0, 0, 1, 148, 4, 0, 0]);
+    let sum = checksum(&packet).to_be_bytes();
+    packet[10..12].copy_from_slice(&sum);
+    let mut query = [0x11, 1, 0, 0, 0, 0, 0, 0];
+    let sum = checksum(&query).to_be_bytes();
+    query[2..4].copy_from_slice(&sum);
+    packet.extend(query);
+    packet
+}
+
+/// A router speaks an older version of IGMP and hears of all groups in that. One
+/// of the version of today is told twice that somebody left a group.
+fn with_routers(_: &mut Rng) -> Look {
+    const OLD: u8 = 11;
+    const NEW: u8 = 12;
+    const JOINED: u8 = 0x16;
+    const LEFT: u8 = 0x17;
+    /// `CHANGE_TO_INCLUDE_MODE`, of no sources.
+    const NOTHING: u8 = 3;
+    let [first, second] = [1, 2].map(|last| Ipv4Addr::new(239, 7, 1, last));
+    let old = raised("oldrouter", BARE, OLD);
+    let new = raised("newrouter", BARE, NEW);
+    let socket = must(UdpSocket::bind("0.0.0.0:0"), "bind");
+    let [at_old, at_new] = [OLD, NEW].map(|net| ends(net)[0]);
+    let packet = query(OLD);
+    expect(old.write(&packet), Ok(packet.len()), "a query");
+    must(socket.join_multicast_v4(&first, &at_old), "join");
+    hears_of(&old, JOINED, first);
+    must(socket.join_multicast_v4(&first, &at_new), "join");
+    must(socket.leave_multicast_v4(&first, &at_new), "leave");
+    Box::new(move || {
+        must(socket.leave_multicast_v4(&first, &at_old), "leave");
+        hears_of(&old, LEFT, first);
+        must(socket.join_multicast_v4(&second, &at_old), "join");
+        hears_of(&old, JOINED, second);
+        must(socket.leave_multicast_v4(&second, &at_old), "leave");
+        hears_of(&old, LEFT, second);
+        let mut count = 0;
+        eventually("a second report of a group that was left", || {
+            let packets = all_of(&new);
+            let leaves = packets.iter().filter(|one| tells(one, NOTHING, first));
+            count += leaves.count();
+            count >= 2
+        });
     })
 }
 
