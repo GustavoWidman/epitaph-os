@@ -9,7 +9,7 @@ use abi::Errno;
 use order::store_first;
 use vfs::Result;
 
-use super::{report, Node, Shared};
+use super::{report, Node, Shared, Without};
 use crate::{
     percpu::{self, MAX_CPUS},
     sched::{self, WaitQueue},
@@ -183,7 +183,7 @@ impl Shared {
     /// Waits for the changes on their way, holds off new ones and leaves
     /// the disk as an unmount does, but with the orphans that are still in
     /// use on its list.
-    pub(super) fn freeze(&self) -> Result<()> {
+    pub(super) fn freeze(&self, without: Without) -> Result<()> {
         let freezing = &self.freezing;
         let _one = freezing.one.lock();
         if freezing.is_frozen() {
@@ -193,7 +193,7 @@ impl Shared {
         freezing.outer.close();
         freezing.inner.close();
         if !self.read_only.load(Ordering::Relaxed) {
-            if let Err(err) = self.write_all_in_place() {
+            if let Err(err) = self.write_all_in_place(without) {
                 freezing.end();
                 return Err(err);
             }
@@ -202,7 +202,7 @@ impl Shared {
         Ok(())
     }
 
-    fn write_all_in_place(&self) -> Result<()> {
+    fn write_all_in_place(&self, without: Without) -> Result<()> {
         // Direct writes end without the call that started them.
         let nodes: Vec<Arc<Node>> = {
             let nodes = self.nodes.lock();
@@ -214,14 +214,16 @@ impl Shared {
             // It counts there only once a program asks how it went.
             self.data_writes.fetch_add(1, Ordering::AcqRel);
         }
-        self.write_out()?;
-        let _one = self.turn_to_commit();
-        self.reap();
-        let mut fs = self.fs.write();
-        match fs.writable() {
-            true => fs.unmount().map_err(report),
-            false => Ok(()),
-        }
+        self.write_out(without)?;
+        self.with_memory(without, || {
+            let _one = self.turn_to_commit();
+            self.reap();
+            let mut fs = self.fs.write();
+            match fs.writable() {
+                true => fs.unmount().map_err(report),
+                false => Ok(()),
+            }
+        })
     }
 
     pub(super) fn thaw(&self) -> Result<()> {

@@ -1,23 +1,24 @@
 //! The kernel goes on with the last pages of the machine alone: what it takes
 //! of them is given back by the time it has done what it was asked.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{format, sync::Arc, vec, vec::Vec};
 use core::{
     array,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
-use abi::{EpollEvent, EpollFlags, OpenFlags, Signal};
+use abi::{EpollEvent, EpollFlags, Errno, OpenFlags, Signal};
 use buffer::Buffer;
 use cred::UserNs;
-use vfs::{OpenFile, PollEvents, Watcher};
+use ext4::craft::{Builder, Options};
+use vfs::{FileSystem, Inode, NodeKind, OpenFile, PollEvents, Watcher};
 
 use super::{
     check,
     process::{Gone, Lone},
     sched::Join,
-    storage::ram_device_with,
+    storage::{new_node, ram_device_with},
     Test, TestResult,
 };
 use crate::{
@@ -25,7 +26,10 @@ use crate::{
     cgroup::memory::{self, Holds},
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
-    fs::caches,
+    fs::{
+        caches,
+        ext4::{self as ext4fs, Ext4Fs},
+    },
     futex, kprintln,
     mm::{
         self,
@@ -50,6 +54,9 @@ pub(super) const TESTS: &[Test] = &[
     ("reclaims_that_give_little_rest", few_reclaims),
     ("memory_back_in_a_rest", back_in_a_rest),
     ("large_buffers", large_buffers),
+    ("commit_waits_for_memory", commit_waits),
+    ("start_does_not_wait_for_memory", start_does_not_wait),
+    ("last_process_gives_up_on_memory", last_gives_up),
 ];
 
 /// All memory that the kernel gets as long as it may wait for more.
@@ -498,6 +505,153 @@ fn large_buffers() -> TestResult {
             "a large buffer had no memory",
         )?;
         check(!gets_large_buffer(512, alloc)?, "a buffer without pages")?;
+    }
+    Ok(())
+}
+
+/// Makes links in `root`, whose names begin with `name`. Their blocks begin with
+/// the number that marks those of the journal, so the commit makes a copy of
+/// each. That is more than it takes without leaving some.
+fn large_change(root: &dyn Inode, name: u8) -> TestResult {
+    const LINKS: usize = 200;
+    let mut target = [b'x'; 200];
+    target[..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+    (0..LINKS).try_for_each(|at| {
+        let name = format!("{}{at}", name as char);
+        let link = new_node(NodeKind::Symlink { target: &target });
+        let made = root.create(name.as_bytes(), link);
+        made.map(drop).map_err(|_| "no link")
+    })
+}
+
+/// A filesystem and an empty file on it, with a commit due that takes more than
+/// the last pages.
+fn large_commit() -> Result<(Arc<Ext4Fs>, Arc<dyn Inode>), &'static str> {
+    let mut image = Builder::new(Options {
+        blocks: 2600,
+        inodes_per_group: 1024,
+        ..Options::default()
+    });
+    image.journal(1300);
+    let image = image.finish();
+    let size = image.len() as u64;
+    let (device, _) = ram_device_with(image, size, |_| ());
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false).map_err(|_| "no mount")?;
+    let root = fs.root();
+    large_change(&*root, b'a')?;
+    let file = root.create(b"file", new_node(NodeKind::Regular));
+    Ok((fs, file.map_err(|_| "no file")?))
+}
+
+/// Runs `work` with the last pages alone until it is over, or for `limit`, and
+/// has the memory back after that. Returns whether it was over before.
+fn is_over_without_memory(
+    limit: Duration,
+    work: impl FnOnce() -> TestResult + Send + 'static,
+) -> Result<bool, &'static str> {
+    let state = Arc::new(AtomicUsize::new(0));
+    let (at, join) = (state.clone(), Join::new());
+    join.spawn(move || {
+        while at.load(Ordering::Acquire) == 0 {
+            sched::sleep(Duration::from_micros(100));
+        }
+        let result = work();
+        at.store(2, Ordering::Release);
+        result
+    })?;
+    let held = Held::new()?;
+    state.store(1, Ordering::Release);
+    let end = time::now() + limit;
+    while state.load(Ordering::Acquire) == 1 && time::now() < end {
+        sched::sleep(Duration::from_micros(100));
+    }
+    let is_over = state.load(Ordering::Acquire) == 2;
+    drop(held);
+    join.wait(1).map(|()| is_over)
+}
+
+/// An `fsync` whose commit takes more than the last pages waits until there is
+/// memory, and then has the file on the disk.
+fn commit_waits() -> TestResult {
+    let (fs, file) = large_commit()?;
+    let is_over = is_over_without_memory(Duration::from_millis(50), move || {
+        let synced = file.fsync(false);
+        synced.map_err(|_| "an fsync failed for want of memory")
+    })?;
+    check(!is_over, "a commit had more than the last pages")?;
+    fs.sync().map_err(|_| "the filesystem failed")
+}
+
+/// Before another kernel starts, a commit without memory fails at once, since
+/// no program runs that could give any back. The filesystem goes on, and a
+/// freeze has all on the disk once there is memory.
+fn start_does_not_wait() -> TestResult {
+    let (fs, _file) = large_commit()?;
+    let shared = fs.clone();
+    let is_over = is_over_without_memory(Duration::from_secs(2), move || {
+        let came_to = shared.come_to_rest();
+        check(
+            came_to == [Err(Errno::ENOMEM); 2],
+            "a start did not fail for want of memory",
+        )
+    })?;
+    check(is_over, "a start waited for memory")?;
+    let file = fs.root().create(b"later", new_node(NodeKind::Regular));
+    file.map_err(|_| "the filesystem takes no changes")?;
+    check(
+        fs.come_to_rest() == [Ok(()); 2],
+        "the filesystem does not come to rest",
+    )?;
+    fs.thaw().map_err(|_| "it was not frozen")
+}
+
+/// The first process ends the system when it has ended all others, and nobody
+/// can kill it. What it writes out then comes to an end without memory, for the
+/// second filesystem at once. While another process is there it waits. What was
+/// not written is there once there is memory.
+fn last_gives_up() -> TestResult {
+    let all = [large_commit()?, large_commit()?];
+    let of = |at: usize| all[at].0.clone();
+    let gone = Arc::new(Gone::default());
+    let other = Lone::new(&gone, || ())?;
+    other.process.publish();
+    other.process.begin_with(&other.task);
+    let (first, [second, third]) = (of(0), [of(0), of(1)]);
+    ext4fs::ALL_ARE_FIRST.store(true, Ordering::Relaxed);
+    let beside = is_over_without_memory(Duration::from_millis(1500), move || {
+        first
+            .sync()
+            .map_err(|_| "it gave up beside another process")
+    });
+    sched::wake(&other.task);
+    other.end();
+    let changed = all.iter().try_for_each(|(fs, _)| {
+        fs.sync().map_err(|_| "a filesystem failed")?;
+        large_change(&*fs.root(), b'b')
+    });
+    let took = Arc::new(AtomicUsize::new(0));
+    let last = took.clone();
+    let alone = is_over_without_memory(Duration::from_secs(10), move || {
+        let came_to = second.sync();
+        let began = time::now();
+        let came_to = [came_to, third.sync()];
+        let ms = time::now().saturating_duration_since(began).as_millis();
+        last.store(ms as usize, Ordering::Relaxed);
+        check(
+            came_to == [Err(Errno::ENOMEM); 2],
+            "the last process did not fail for want of memory",
+        )
+    });
+    ext4fs::ALL_ARE_FIRST.store(false, Ordering::Relaxed);
+    changed?;
+    check(!beside?, "a commit had more than the last pages")?;
+    check(alone?, "the last process waited without an end")?;
+    check(
+        took.load(Ordering::Relaxed) < 250,
+        "it waited for each filesystem",
+    )?;
+    for (fs, _) in &all {
+        fs.sync().map_err(|_| "a filesystem failed")?;
     }
     Ok(())
 }

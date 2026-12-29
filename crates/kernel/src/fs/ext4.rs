@@ -84,11 +84,15 @@ use crate::{
     },
     cgroup::memory::{self, Account, Choice, ForAll},
     log,
-    mm::{contents, Row},
-    process,
+    mm::{
+        asked, contents,
+        frame::{self, Purpose},
+        Row,
+    },
+    process::{self, signal::is_ending, Life},
     sched::{self, WaitQueue},
     sync::{Mutex, MutexGuard, ReadGuard, RwLock, SpinLock, SpinLockGuard, WriteGuard},
-    time,
+    time::{self, Instant},
 };
 
 use super::{
@@ -218,6 +222,12 @@ impl BlockSource for Source {
 impl ext4::BlockDevice for Source {
     fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
         until_sent(|| self.device.cache.write_many(&self.device, blocks))
+    }
+
+    /// A large commit leaves some pages for the small things that nobody can do
+    /// without, its writes among them.
+    fn has_memory(&self, bytes: usize) -> bool {
+        bytes <= asked::PROMISED || frame::has_frames(bytes.div_ceil(PAGE_SIZE), Purpose::Contents)
     }
 
     fn write_in_place(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
@@ -695,7 +705,110 @@ fn is_killed() -> bool {
     task.user().is_some_and(process::signal::is_killed)
 }
 
+/// What who needs a commit does while there is no memory for it.
+#[derive(Clone, Copy, PartialEq)]
+enum Without {
+    /// It waits until it is killed. The memory may be what a program has that
+    /// ends for it.
+    Waits,
+    /// It goes on with an error, as it makes memory itself, or comes again.
+    Fails,
+}
+
+/// How long the last process waits for memory that does not come back, for all
+/// filesystems together. It is the first one, which no signal kills, and ends
+/// the system: a machine whose memory nobody gives back starts again all the
+/// same.
+const LAST_WAITS: Duration = match cfg!(feature = "ktest") {
+    true => Duration::from_millis(500),
+    false => Duration::from_secs(10),
+};
+
+/// When the last process gives up, and how many pages were free when that was
+/// set. For [`LAST_WAITS`] after that it does so at once.
+static LAST_GIVES_UP: SpinLock<Option<(Instant, usize)>> = SpinLock::new(None);
+
+/// Has every caller count as the first process.
+#[cfg(feature = "ktest")]
+pub(crate) static ALL_ARE_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the caller is the first process and has ended all others, as it does
+/// before it ends the system. While others run, it waits as they do: a
+/// filesystem that it unmounts would lose what was not committed.
+fn is_last() -> bool {
+    let is_first =
+        sched::with_current(|task| task.user().is_some_and(|me| me.process().pid() == 1));
+    #[cfg(feature = "ktest")]
+    let is_first = is_first || ALL_ARE_FIRST.load(Ordering::Relaxed);
+    let mut is_last = is_first;
+    if is_first {
+        process::for_each(|other| {
+            let has_ended = matches!(other.life(), Life::Zombie(_));
+            is_last &= other.pid() == 1 || has_ended || is_ending(other);
+        });
+    }
+    is_last
+}
+
+/// Whether the last process, which lacks memory, has waited long enough since
+/// there was more of it.
+fn last_gives_up() -> bool {
+    let (now, free) = (time::now(), frame::free_pages());
+    let mut gives_up = LAST_GIVES_UP.lock();
+    match *gives_up {
+        Some((at, before))
+            if now < at + LAST_WAITS && free < before + asked::PROMISED / PAGE_SIZE =>
+        {
+            now >= at
+        }
+        _ => {
+            *gives_up = Some((now + LAST_WAITS, free));
+            false
+        }
+    }
+}
+
 impl Shared {
+    /// What `work` gives, which holds nothing when it returns. Who waits does
+    /// so until there is the memory for it, or gets `EINTR` if it is killed
+    /// before. The last process gets `ENOMEM` after [`LAST_WAITS`].
+    fn with_memory<T>(
+        &self,
+        without: Without,
+        mut work: impl FnMut() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let mut has_waited = false;
+        loop {
+            match work() {
+                Err(Errno::ENOMEM) if without == Without::Waits => {}
+                done => {
+                    if done.is_ok() && has_waited {
+                        *LAST_GIVES_UP.lock() = None;
+                    }
+                    return done;
+                }
+            }
+            has_waited = true;
+            // It may say that no process is left that could end for memory. The
+            // changes are not on the disk then either, and memory still comes
+            // back: a file of a tmpfs is deleted, a disk or a server answers.
+            memory::wait_for_some(memory::Holds::Something);
+            if is_last() && last_gives_up() {
+                log!(
+                    Error,
+                    "Epitaph ext4: no memory to write out what changed on {}",
+                    self.device.name
+                );
+                return Err(Errno::ENOMEM);
+            }
+            // Others may have taken it by the next try.
+            let soon = time::now() + Duration::from_millis(1);
+            if sched::sleep_until_woken(Some(soon), is_killed) {
+                return Err(Errno::EINTR);
+            }
+        }
+    }
+
     /// Sets what `options` says and a mounted filesystem can change.
     fn configure(&self, options: &MountOptions) {
         if let Some(grpid) = options.grpid {
@@ -791,10 +904,10 @@ impl Shared {
     /// memory can spare. File data is not written: every block a
     /// transaction maps either got its data before it was marked written,
     /// or is unwritten and reads as zeros.
-    fn commit(&self) -> Result<(), Errno> {
+    fn commit(&self, without: Without) -> Result<(), Errno> {
         match self.read_only.load(Ordering::Relaxed) {
             true => Ok(()),
-            false => self.commit_through(None).map(drop),
+            false => self.commit_through(None, without).map(drop),
         }
     }
 
@@ -802,8 +915,9 @@ impl Shared {
     /// commit that ran while this one waited may have made it; returns
     /// whether this call committed. `None` commits whatever runs, and as
     /// often as it takes to free the orphans that nothing holds. `EAGAIN`
-    /// for a caller that must not wait.
-    fn commit_through(&self, sequence: Option<u32>) -> Result<bool, Errno> {
+    /// for a caller that must not wait. One that waits for memory lets others
+    /// commit meanwhile.
+    fn commit_through(&self, sequence: Option<u32>, without: Without) -> Result<bool, Errno> {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
@@ -812,8 +926,10 @@ impl Shared {
         if sequence.is_some_and(|sequence| self.fs.has_committed(sequence)) {
             return Ok(false);
         }
-        let _one = self.turn_to_commit();
-        self.commit_in_turn(sequence)
+        self.with_memory(without, || {
+            let _one = self.turn_to_commit();
+            self.commit_in_turn(sequence)
+        })
     }
 
     /// Waits for `committing`, ahead of the next step of a trim.
@@ -1080,28 +1196,31 @@ impl Shared {
         pause::come_to(pause::Point::Superblocks);
         let _changing = self.start_change()?;
         self.after_change();
-        let _one = self.turn_to_commit();
+        let mut turn = Some(self.turn_to_commit());
         self.writable()?;
         change(&mut self.fs.write()).map_err(report)?;
-        self.commit_in_turn(None)?;
-        self.checkpoint()
+        self.with_memory(Without::Waits, || {
+            let _one = turn.take().unwrap_or_else(|| self.turn_to_commit());
+            self.commit_in_turn(None)?;
+            self.checkpoint()
+        })
     }
 
     /// Makes everything written so far durable: `sync`, `syncfs` and the
     /// flusher. On a frozen filesystem all is.
-    fn sync(&self) -> Result<(), Errno> {
+    fn sync(&self, without: Without) -> Result<(), Errno> {
         self.is_up()?;
         match self.read_only.load(Ordering::Relaxed) || self.freezing.is_frozen() {
             true => Ok(()),
-            false => self.write_out(),
+            false => self.write_out(without),
         }
     }
 
     /// Writes every file's dirty pages and times, then commits, and flushes
     /// the disk if the commit did not.
-    fn write_out(&self) -> Result<(), Errno> {
+    fn write_out(&self, without: Without) -> Result<(), Errno> {
         let written = self.write_back_all();
-        let committed = self.commit_through(None).map(drop);
+        let committed = self.commit_through(None, without).map(drop);
         let flushed = self.flush_data();
         written.and(committed).and(flushed)
     }
@@ -1113,17 +1232,22 @@ impl Shared {
     fn close(&self) -> Result<(), Errno> {
         let give_up = time::now() + ORPHAN_WAIT;
         loop {
-            self.write_out()?;
-            {
+            self.write_out(Without::Waits)?;
+            let is_closed = self.with_memory(Without::Waits, || {
                 let _one = self.turn();
                 self.reap();
                 let mut fs = self.fs.write();
                 if !fs.writable() {
-                    return Ok(());
+                    return Ok(true);
                 }
-                if self.orphans.lock().is_empty() {
-                    return fs.unmount().map_err(report);
+                let has_none = self.orphans.lock().is_empty();
+                match has_none {
+                    true => fs.unmount().map(|()| true).map_err(report),
+                    false => Ok(false),
                 }
+            })?;
+            if is_closed {
+                return Ok(());
             }
             if time::now() >= give_up {
                 return Err(Errno::EBUSY);
@@ -1880,12 +2004,13 @@ fn flusher(shared: Arc<Shared>) {
             let _ = shared.write_back_all();
         }
         let committed = match (writes, commits) {
-            (true, true) => shared.sync(),
-            (false, true) => shared.commit(),
+            (true, true) => shared.sync(Without::Fails),
+            (false, true) => shared.commit(Without::Fails),
             _ if work == Some(Work::Transaction) => shared.commit_filling(),
             _ => Ok(()),
         };
-        if let Err(err) = committed {
+        // Without memory for it, the next one has the changes.
+        if let Some(err) = committed.err().filter(|err| *err != Errno::ENOMEM) {
             log!(
                 Error,
                 "Epitaph ext4: commit on {} failed: {err:?}",
@@ -2053,7 +2178,7 @@ pub fn write_back_of(account: Option<&Account>) {
         // It leaves out a file that a commit frees with its pages. Removed
         // files without a page of `account` are not worth a commit here.
         if shared.any_doomed_of(&dirty) {
-            let _ = shared.commit();
+            let _ = shared.commit(Without::Fails);
         }
     }
 }
@@ -2061,7 +2186,7 @@ pub fn write_back_of(account: Option<&Account>) {
 /// Writes back and commits every mounted filesystem, as `sync` asks.
 pub fn sync_all() {
     for shared in mounted() {
-        let _ = shared.sync();
+        let _ = shared.sync(Without::Waits);
     }
 }
 
@@ -2651,7 +2776,7 @@ impl FileSystem for Ext4Fs {
     }
 
     fn sync(&self) -> vfs::Result<()> {
-        self.shared.sync()
+        self.shared.sync(Without::Waits)
     }
 
     fn lost(&self) -> Option<&WriteErrors> {
@@ -2692,7 +2817,7 @@ impl FileSystem for Ext4Fs {
     }
 
     fn freeze(&self) -> vfs::Result<()> {
-        self.shared.freeze()
+        self.shared.freeze(Without::Waits)
     }
 
     fn thaw(&self) -> vfs::Result<()> {
@@ -2721,7 +2846,7 @@ impl FileSystem for Ext4Fs {
             return Err(Errno::EROFS);
         }
         if read_only {
-            shared.sync()?;
+            shared.sync(Without::Waits)?;
             // No change starts from here on; those on their way are out
             // once the filesystem is closed.
             shared.read_only.store(true, Ordering::Relaxed);
@@ -3958,7 +4083,7 @@ impl Node {
     fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
         self.shared.is_up()?;
         if self.raw.lock().file_type() != ext4::FileType::Regular {
-            return self.shared.commit();
+            return self.shared.commit(Without::Waits);
         }
         let written = self.write_back_what(match datasync {
             true => What::Data,
@@ -3971,7 +4096,7 @@ impl Node {
             false => &self.changed,
         };
         let sequence = sequence_of(changed.load(Ordering::Acquire));
-        match self.shared.commit_through(sequence)? {
+        match self.shared.commit_through(sequence, Without::Waits)? {
             true => Ok(()),
             false => self.shared.flush_data(),
         }

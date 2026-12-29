@@ -623,7 +623,7 @@ pub(super) fn after_reclaiming<T>(
 /// Whether a buffer of `pages` single frames for `purpose` has them, once
 /// reclaims have made room if need be, or for the kernel with its last pages.
 /// It holds none of them yet: others may take some before the buffer does.
-pub(super) fn has_frames(pages: usize, purpose: Purpose) -> bool {
+pub fn has_frames(pages: usize, purpose: Purpose) -> bool {
     let takes_turns = matches!(purpose, Purpose::Kernel | Purpose::Spare);
     let is_worth_it = || !takes_turns || may_wait() && !reclaims_rest();
     comes_to(pages, purpose, is_worth_it)
