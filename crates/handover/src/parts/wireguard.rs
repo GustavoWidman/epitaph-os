@@ -177,7 +177,7 @@ impl Field for SecretKey {
     fn get(input: &mut Input<'_>) -> Result<Self, Why> {
         let bytes = input.take(Self::LEN)?;
         let mut key = Self::zeroes()?;
-        key.0.copy_from_slice(bytes);
+        random::copy_key(&mut key.0, bytes);
         Ok(key)
     }
 }

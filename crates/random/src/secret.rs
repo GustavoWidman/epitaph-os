@@ -13,6 +13,21 @@ pub fn wipe(bytes: &mut [u8]) {
     core::hint::black_box(bytes);
 }
 
+/// Copies a key, which `to` has as many bytes as, one byte at a time. A copy of
+/// whole words leaves the last ones in registers, and what is there may come to
+/// memory: an interrupt saves it, or the compiler puts it into a field that has
+/// no value.
+///
+/// # Panics
+///
+/// If `to` has room for more or for less.
+pub fn copy_key(to: &mut [u8], from: &[u8]) {
+    assert_eq!(to.len(), from.len(), "a key of another length");
+    for (to, from) in to.iter_mut().zip(from) {
+        *to = core::hint::black_box(*from);
+    }
+}
+
 /// Bytes that are wiped before their memory goes back.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);

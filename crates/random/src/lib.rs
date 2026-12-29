@@ -23,4 +23,4 @@ pub mod vmgenid;
 pub use blake2s::Blake2s;
 pub use generator::{Generator, Key, BATCH};
 pub use pool::Pool;
-pub use secret::{wipe, Secret};
+pub use secret::{copy_key, wipe, Secret};

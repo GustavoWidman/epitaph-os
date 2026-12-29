@@ -6,7 +6,6 @@ use subtle::ConstantTimeEq;
 /// Bytes that no one else may learn. They stay at one place, so that moving
 /// them leaves no copy behind, and are wiped there when they are dropped.
 /// How long a comparison takes says nothing about them.
-#[derive(Clone)]
 pub struct Secret<const N: usize>(Box<[u8; N]>);
 
 impl<const N: usize> Secret<N> {
@@ -23,11 +22,17 @@ impl<const N: usize> Secret<N> {
 
     /// Of bytes that stay the caller's, who wipes them.
     pub fn copy(bytes: &[u8; N]) -> Secret<N> {
-        Secret::with(|secret| secret.copy_from_slice(bytes))
+        Secret::with(|secret| random::copy_key(secret, bytes))
     }
 
     pub fn is_zero(&self) -> bool {
         self.0[..].ct_eq(&[0; N][..]).into()
+    }
+}
+
+impl<const N: usize> Clone for Secret<N> {
+    fn clone(&self) -> Secret<N> {
+        Secret::copy(self)
     }
 }
 
