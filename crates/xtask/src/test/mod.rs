@@ -25,6 +25,7 @@ mod profile;
 mod protocol;
 mod replay;
 mod report;
+mod seconds;
 mod shard;
 mod soak;
 mod stacks;
@@ -47,6 +48,7 @@ pub(crate) use self::bench::{run as bench, Options as BenchOptions};
 use self::catalog::{Boot, BootKind, Kernel};
 use self::handover::Refusals;
 use self::report::{Entry, ExpectedFailures, Outcome, Raw, Status};
+use self::seconds::Seconds;
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
 use crate::platform::{Accel, AccelChoice, Target};
@@ -302,7 +304,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         if !unmatched.is_empty() && !boots.iter().any(Boot::reports_unknown) {
             return Err(format!("no tests matched: {}", unmatched.join(", ")));
         }
-        boots.retain_mut(|boot| shard.keep(boot));
+        shard.keep(&mut boots);
         if !boots.iter().any(Boot::reports_unknown) {
             unmatched.clear();
         }
@@ -511,7 +513,8 @@ impl Runner<'_> {
     fn run(&self, boots: &[Boot], suffix: &str) -> Vec<Vec<Entry>> {
         let mut queue: Vec<(usize, &Boot)> = boots.iter().enumerate().collect();
         // One that takes long and starts last would run on alone at the end.
-        queue.sort_by_key(|(_, boot)| Reverse(boot.likely_time()));
+        let seconds = Seconds::load();
+        queue.sort_by_key(|(_, boot)| Reverse(seconds.of(boot)));
         let queue = Mutex::new(VecDeque::from(queue));
         let room = Room {
             free: Mutex::new(self.jobs),

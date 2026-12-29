@@ -1,10 +1,14 @@
-//! Divide a narrowed suite by name, before building its images.
+//! Divide a narrowed suite by how long its tests take, before building its
+//! images.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
+use std::time::Duration;
 
 use super::catalog::{Boot, BootKind, Image, CONSOLE_TEST, SHUTDOWN_TEST};
+use super::seconds::Seconds;
 use super::{net, PAIRS};
-use crate::disk::fnv64;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Shard {
@@ -27,72 +31,243 @@ impl FromStr for Shard {
     }
 }
 
+/// Machines at once on a runner of GitHub, one for each of its CPUs.
+const MACHINES: u32 = 4;
+
+/// Tests that stay together, and how long they take in each boot of a family.
+type Part = (String, Vec<Duration>);
+
+/// Which shard has a part of a boot, by its place in the list of all.
+type Owners = HashMap<(usize, String), u32>;
+
 impl Shard {
-    fn owns(self, name: &str) -> bool {
-        // FNV's low bit depends only on the low bit of each byte.
-        let hash = fnv64(group(name).as_bytes()) >> 32;
-        hash % u64::from(self.count) == u64::from(self.index - 1)
-    }
-
-    /// Keep the tests of this shard and the work they need. The shard
-    /// with the first test counts the boot and its end-of-boot checks.
-    pub(super) fn keep(self, boot: &mut Boot) -> bool {
+    /// Keep the tests of this shard and the work they need.
+    ///
+    /// No boot is divided more than the time of a shard asks for, as each part
+    /// starts a machine of its own.
+    pub(super) fn keep(self, boots: &mut Vec<Boot>) {
         if self.count == 1 {
-            return true;
+            return;
         }
-        let BootKind::Image(image) = boot.kind else {
-            return self.owns(&boot.name());
-        };
-        if boot.reports_unknown() {
-            return self.owns(&boot.name());
-        }
-
-        let checks = |name: &str| {
-            image.host_checks().contains(&name)
-                && (name.ends_with("::fsck") || matches!(name, SHUTDOWN_TEST | CONSOLE_TEST))
-        };
-        let first = boot
-            .expected
-            .iter()
-            .find(|n| !checks(n))
-            .or_else(|| boot.scripts.first().map(|s| &s.name));
-        let Some(first) = first else {
-            return self.owns(&boot.name());
-        };
-        let counts_boot = self.owns(first);
-        let lease = image
-            .card()
-            .map(|_| format!("{}::{}", image.as_str(), net::FIRST_TEST));
-        boot.scripts.retain(|s| self.owns(&s.name));
-        let mut work = !boot.scripts.is_empty();
-        boot.expected.retain(|name| {
-            if checks(name) {
-                if !counts_boot {
-                    boot.shared.push(name.clone());
-                }
-            } else if self.owns(name) {
-                work = true;
-            } else if Some(name) == lease.as_ref() {
-                boot.shared.push(name.clone());
-            } else {
-                return false;
-            }
-            true
+        let owners = divide(boots, &Seconds::load(), self.count);
+        let mut places = 0..;
+        boots.retain_mut(|boot| {
+            let place = places.next().unwrap_or_default();
+            keep_of(boot, |name| {
+                let part = (place, group(name).to_string());
+                owners.get(&part) == Some(&self.index)
+            })
         });
-        if !work {
+    }
+}
+
+/// Keep the tests of `boot` that `owns` names, or say that there are none. The
+/// shard with the first test counts the boot and its end-of-boot checks.
+fn keep_of(boot: &mut Boot, owns: impl Fn(&str) -> bool) -> bool {
+    let image = match boot.kind {
+        BootKind::Image(image) if is_divided(boot) => image,
+        _ => return owns(&whole_name(boot)),
+    };
+    let checks = |name: &str| is_check(image, name);
+    let first = boot
+        .expected
+        .iter()
+        .find(|n| !checks(n))
+        .or_else(|| boot.scripts.first().map(|s| &s.name));
+    let Some(first) = first else {
+        return owns(&boot.name());
+    };
+    let scripts = boot.scripts.iter().map(|script| &script.name);
+    let mut tests = boot.expected.iter().filter(|n| !checks(n)).chain(scripts);
+    if tests.all(|name| owns(name)) {
+        // Nothing to name. Linux cuts its command line at 2048 bytes, and all
+        // names of a suite can take more.
+        return true;
+    }
+    let counts_boot = owns(first);
+    let lease = image
+        .card()
+        .map(|_| format!("{}::{}", image.as_str(), net::FIRST_TEST));
+    boot.scripts.retain(|s| owns(&s.name));
+    let mut work = !boot.scripts.is_empty();
+    boot.expected.retain(|name| {
+        if checks(name) {
+            if !counts_boot {
+                boot.shared.push(name.clone());
+            }
+        } else if owns(name) {
+            work = true;
+        } else if Some(name) == lease.as_ref() {
+            boot.shared.push(name.clone());
+        } else {
             return false;
         }
-        if !counts_boot {
-            boot.shared.push(boot.name());
-        }
-        // Hundreds of user names exceed the kernel command line. The
-        // user initramfs contains exactly the selected tests of this shard.
-        boot.only = match image {
-            Image::User if boot.variant.alone.is_none() => vec![image.as_str().into()],
-            _ => boot.expected.clone(),
-        };
         true
+    });
+    if !work {
+        return false;
     }
+    if !counts_boot {
+        boot.shared.push(boot.name());
+    }
+    // Hundreds of user names exceed the kernel command line. The
+    // user initramfs contains exactly the selected tests of this shard.
+    boot.only = match image {
+        Image::User => vec![image.as_str().into()],
+        _ => boot.expected.clone(),
+    };
+    true
+}
+
+/// Whether the tests of `boot` may run in several machines.
+fn is_divided(boot: &Boot) -> bool {
+    matches!(boot.kind, BootKind::Image(_))
+        && boot.variant.alone.is_none()
+        && !boot.scripts.iter().any(|script| script.is_alone())
+        // Only the guest knows its tests.
+        && !boot.reports_unknown()
+}
+
+/// What the one part of a boot that is not divided is called.
+fn whole_name(boot: &Boot) -> String {
+    let script = boot.scripts.iter().find(|script| script.is_alone());
+    script.map_or_else(|| boot.name(), |script| script.name.clone())
+}
+
+/// A check of what all tests of a boot leave.
+fn is_check(image: Image, name: &str) -> bool {
+    image.host_checks().contains(&name)
+        && (name.ends_with("::fsck") || matches!(name, SHUTDOWN_TEST | CONSOLE_TEST))
+}
+
+/// The parts of the boots at `places`, which have the same tests.
+fn parts(boots: &[Boot], places: &[usize], seconds: &Seconds) -> Vec<Part> {
+    let mut parts: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    for (member, &place) in places.iter().enumerate() {
+        let boot = &boots[place];
+        let mut add = |name: &str, takes: Duration| {
+            let part = parts
+                .entry(name.to_string())
+                .or_insert_with(|| vec![Duration::ZERO; places.len()]);
+            part[member] += takes;
+        };
+        let image = match boot.kind {
+            BootKind::Image(image) if is_divided(boot) => image,
+            _ => {
+                add(&whole_name(boot), seconds.of(boot));
+                continue;
+            }
+        };
+        let mut names: Vec<String> = boot.known_names().skip(1).collect();
+        names.retain(|name| !is_check(image, name));
+        if names.is_empty() {
+            names.push(boot.name());
+        }
+        for (name, takes) in names.iter().zip(seconds.each(boot, &names)) {
+            add(group(name), takes);
+        }
+    }
+    parts.into_iter().collect()
+}
+
+/// Gives every part of `boots` to one of `count` shards, so that the longest one
+/// ends as early as it can: the largest first, to where it ends the earliest, so
+/// that a shard with a long boot fills its other machines as well. All shards
+/// come to the same answer.
+fn divide(boots: &[Boot], seconds: &Seconds, count: u32) -> Owners {
+    // The user boots of a shard share an initramfs, which has all their tests.
+    let mut families: Vec<Vec<usize>> = Vec::new();
+    for (place, boot) in boots.iter().enumerate() {
+        let is_user =
+            |boot: &Boot| boot.kind == BootKind::Image(Image::User) && boot.variant.alone.is_none();
+        let shares = |family: &&mut Vec<usize>| {
+            let first = &boots[family[0]];
+            is_user(first) && is_user(boot) && first.target == boot.target
+        };
+        match families.iter_mut().find(shares) {
+            Some(family) => family.push(place),
+            None => families.push(vec![place]),
+        }
+    }
+    let families: Vec<(Vec<usize>, Vec<Part>)> = families
+        .into_iter()
+        .map(|places| {
+            let parts = parts(boots, &places, seconds);
+            (places, parts)
+        })
+        .collect();
+
+    let takes = || {
+        families
+            .iter()
+            .flat_map(|(_, parts)| parts)
+            .flat_map(|it| &it.1)
+    };
+    let largest = takes().max().copied().unwrap_or_default();
+    let goal = (takes().sum::<Duration>() / (MACHINES * count)).max(largest);
+
+    // Tests that run one after another in a machine, by the family.
+    let mut chains: Vec<(usize, Vec<Duration>, Vec<String>)> = Vec::new();
+    for (family, (places, parts)) in families.iter().enumerate() {
+        let member = |member: usize| parts.iter().map(|it| it.1[member]).sum::<Duration>();
+        let longest = (0..places.len()).map(member).max().unwrap_or_default();
+        let machines = match goal.as_millis() {
+            0 => 1,
+            goal => longest.as_millis().div_ceil(goal).clamp(1, count.into()),
+        };
+        let mut sorted: Vec<&Part> = parts.iter().collect();
+        sorted.sort_by_key(|part| Reverse(part.1.iter().sum::<Duration>()));
+        let mut parted = vec![(vec![Duration::ZERO; places.len()], Vec::new()); machines as usize];
+        for (name, takes) in sorted {
+            let least = parted
+                .iter_mut()
+                .min_by_key(|it| it.0.iter().sum::<Duration>());
+            let (chain, names) = least.expect("a boot has a machine");
+            for (all, one) in chain.iter_mut().zip(takes) {
+                *all += *one;
+            }
+            names.push(name.clone());
+        }
+        chains.extend(
+            parted
+                .into_iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(chain, names)| (family, chain, names)),
+        );
+    }
+    chains.sort_by_key(|(_, chain, _)| Reverse(chain.iter().max().copied()));
+
+    let mut owners = Owners::new();
+    let mut shards = vec![[Duration::ZERO; MACHINES as usize]; count as usize];
+    let mut has = vec![vec![false; families.len()]; count as usize];
+    for (family, chain, names) in chains {
+        // When the boots of the chain end, and what the machines have then.
+        let after = |shard: usize| {
+            let mut machines = shards[shard];
+            let mut end = Duration::ZERO;
+            for &takes in &chain {
+                machines.sort_unstable();
+                machines[0] += takes;
+                end = end.max(machines[0]);
+            }
+            (end, machines)
+        };
+        let free = (0..shards.len()).filter(|&shard| !has[shard][family]);
+        let best = free.min_by_key(|&shard| {
+            let (end, machines) = after(shard);
+            (end, machines.iter().sum::<Duration>())
+        });
+        // A family is in no more machines than there are shards.
+        let best = best.expect("every shard has the boot already");
+        shards[best] = after(best).1;
+        has[best][family] = true;
+        for &place in &families[family].0 {
+            for name in &names {
+                owners.insert((place, name.clone()), best as u32 + 1);
+            }
+        }
+    }
+    owners
 }
 
 /// Both ends of a protocol and the writers of files checked together
@@ -119,6 +294,7 @@ mod tests {
     use super::*;
     use crate::platform::{Accel, Target};
     use crate::test::catalog::{self, Kernel, Suites};
+    use crate::test::expect::Script;
     use crate::test::{narrow, select};
 
     #[test]
@@ -126,56 +302,112 @@ mod tests {
         for bad in ["0/2", "1/0", "3/2", "2", "1/2/3", "a/b"] {
             assert!(bad.parse::<Shard>().is_err());
         }
-        assert!("1/1".parse::<Shard>().unwrap().owns("user::read"));
+        assert!("1/1".parse::<Shard>().is_ok());
         assert!("2/2".parse::<Shard>().is_ok());
+    }
+
+    fn all_boots(scripts: &[Script]) -> Vec<Boot<'_>> {
+        let machines = [(Target::X86_64, Accel::Kvm), (Target::Aarch64, Accel::Tcg)];
+        let kernels = [Kernel::Linux, Kernel::Epitaph];
+        let all = catalog::boots(&machines, &kernels, scripts, &Suites::load().unwrap());
+        let mut boots = select(all, &[]);
+        boots.iter_mut().for_each(|boot| narrow(boot, &[]));
+        boots
+    }
+
+    /// What each boot does, by its name and the test.
+    fn work(boots: &[Boot]) -> Vec<(String, String)> {
+        let mut work = Vec::new();
+        for boot in boots {
+            let own = boot
+                .known_names()
+                .filter(|name| !boot.shared.contains(name));
+            work.extend(own.map(|name| (boot.id(), name)));
+        }
+        work.sort();
+        work
     }
 
     #[test]
     fn shards_cover_the_catalog_once_and_keep_prerequisites() {
         let scripts = catalog::scripts().unwrap();
-        let all = catalog::boots(
-            &[(Target::Aarch64, Accel::Tcg)],
-            &[Kernel::Linux, Kernel::Epitaph],
-            &scripts,
-            &Suites::load().unwrap(),
-        );
-        for mut boot in select(all, &[]) {
-            narrow(&mut boot, &[]);
-            let mut expected: Vec<_> = boot.known_names().collect();
-            expected.sort();
-            for count in [2, 5] {
-                let mut actual = Vec::new();
-                let mut parts = 0;
-                for index in 1..=count {
-                    let mut part = boot.clone();
-                    if !(Shard { index, count }).keep(&mut part) {
-                        continue;
-                    }
-                    parts += 1;
-                    let has = |name: &str| part.expected.iter().any(|n| n == name);
-                    if let BootKind::Image(image) = part.kind {
-                        if image.card().is_some() {
-                            assert!(has(&format!("{}::dhcp", image.as_str())));
-                        }
-                        if image == Image::User && part.variant.alone.is_none() {
-                            assert_eq!(part.only, ["user"]);
-                            assert!(part.expected.len() < boot.expected.len());
-                        } else if !part.reports_unknown() {
-                            assert_eq!(part.only, part.expected);
-                        }
-                    }
+        let boots = all_boots(&scripts);
+        for count in [2, 5, 14] {
+            let mut actual = Vec::new();
+            for index in 1..=count {
+                let mut kept = boots.clone();
+                Shard { index, count }.keep(&mut kept);
+                for boot in &kept {
+                    let has = |name: &str| boot.expected.iter().any(|n| n == name);
                     for [host, guest] in PAIRS {
                         assert_eq!(has(host), has(guest));
                     }
                     assert_eq!(has("disk::metadata"), has("disk::write_meta"));
                     assert_eq!(has("disk::written"), has("disk::write_data"));
-                    actual.extend(part.known_names().filter(|n| !part.shared.contains(n)));
+                    let BootKind::Image(image) = boot.kind else {
+                        continue;
+                    };
+                    if boot.variant.alone.is_some() {
+                        continue;
+                    }
+                    if image.card().is_some() {
+                        assert!(has(&format!("{}::dhcp", image.as_str())));
+                    }
+                    let all = boots.iter().find(|all| all.id() == boot.id()).unwrap();
+                    if boot.only.is_empty() {
+                        assert_eq!(boot.expected, all.expected);
+                    } else if image == Image::User {
+                        assert_eq!(boot.only, ["user"]);
+                    } else if is_divided(boot) {
+                        assert_eq!(boot.only, boot.expected);
+                    }
+                    if boot.kernel == Kernel::Linux {
+                        assert!(boot.only.join(",").len() < 1600, "{}", boot.id());
+                    }
                 }
-                if boot.reports_unknown() || !matches!(boot.kind, BootKind::Image(_)) {
-                    assert_eq!(parts, 1);
+                actual.extend(work(&kept));
+            }
+            actual.sort();
+            assert_eq!(actual, work(&boots), "{count} shards");
+        }
+    }
+
+    #[test]
+    fn the_user_boots_of_a_shard_have_the_same_tests() {
+        let scripts = catalog::scripts().unwrap();
+        for index in 1..=5 {
+            let mut boots = all_boots(&scripts);
+            Shard { index, count: 5 }.keep(&mut boots);
+            for target in [Target::X86_64, Target::Aarch64] {
+                let is_user = |boot: &&Boot| {
+                    boot.kind == BootKind::Image(Image::User)
+                        && boot.variant.alone.is_none()
+                        && boot.target == target
+                };
+                let mut user = boots.iter().filter(is_user);
+                let Some(first) = user.next() else { continue };
+                assert!(user.all(|boot| boot.expected == first.expected));
+            }
+        }
+    }
+
+    #[test]
+    fn shards_take_about_the_same_time() {
+        let seconds = Seconds::load();
+        let scripts = catalog::scripts().unwrap();
+        for target in [Target::X86_64, Target::Aarch64] {
+            let mut boots = all_boots(&scripts);
+            boots.retain(|boot| boot.kernel == Kernel::Epitaph && boot.target == target);
+            let owners = divide(&boots, &seconds, 6);
+            let mut shards = [Duration::ZERO; 6];
+            for place in 0..boots.len() {
+                for (name, takes) in parts(&boots, &[place], &seconds) {
+                    shards[owners[&(place, name)] as usize - 1] += takes[0];
                 }
-                actual.sort();
-                assert_eq!(actual, expected, "{}", boot.id());
+            }
+            let mean = shards.iter().sum::<Duration>() / 6;
+            for takes in shards {
+                assert!(takes < mean * 5 / 4, "{takes:?} of {shards:?}");
             }
         }
     }
