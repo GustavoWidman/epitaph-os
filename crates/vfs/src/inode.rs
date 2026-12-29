@@ -1273,6 +1273,12 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// The same for one that programs had mapped under the last kernel. Nobody
+    /// else can be asked for anything yet.
+    fn will_map_again(&self, shared: bool) -> Result<()> {
+        self.will_map(shared)
+    }
+
     /// Somebody maps the file to run code in it. Never sleeps.
     fn will_run(&self) {}
 
