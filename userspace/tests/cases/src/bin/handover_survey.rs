@@ -34,6 +34,7 @@ use cases::{
     networks::Machine,
     nftables::{self, Batch, NETLINK_NETFILTER},
     overlays::{self, Layers},
+    packet_queues::{self, Queue},
     pty,
     raw::{at, call, text, Sys, CWD},
     served::{self, open_device, Setup},
@@ -904,6 +905,20 @@ fn look_at_filter() {
     goes_on(plain(table()));
     goes_on(rule(plain(table()), "goes", nftables::in_state(NEW)));
     goes_on(table().base("to", ("nat", HOOK.1, HOOK.2), nftables::ACCEPT));
+
+    // Packets wait for as long as the socket that decides about them is there.
+    let queue = Queue::bind(&Machine::of(1), 5);
+    let line = format!(
+        "descriptor {} leads to a netlink socket that decides about packets of a packet filter",
+        queue.socket.as_raw_fd()
+    );
+    let is_told = || lines(std::process::id()).contains(&line);
+    if !is_told() {
+        fail(format!("nobody says: {line}"));
+    }
+    if (queue.command(packet_queues::UNBIND), is_told()) != (0, false) {
+        fail(format!("without a queue: {line}"));
+    }
 }
 
 /// The network of the machine is told with the first process, too. Addresses,

@@ -59,6 +59,9 @@ impl NetlinkSocket {
         if self.net.netfilter.logs.is_bound(self) {
             return Some("gets what a packet filter logs");
         }
+        if self.net.netfilter.queues.is_bound(self) {
+            return Some("decides about packets of a packet filter");
+        }
         let has_more = self.inode.socket_xattrs().is_some_and(|all| all.has_more());
         has_more.then_some("has attributes that a program set")
     }
