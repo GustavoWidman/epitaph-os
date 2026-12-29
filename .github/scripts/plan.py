@@ -71,8 +71,9 @@ RUNS = {
 # The suites that a machine with one CPU boots as well, but for the scripts of
 # the console, some of which have no other machine.
 ONE_CPU = ("console::", "user::")
-# How often a test may take the time that it has. aarch64 is emulated.
-SCALES = {"x86_64": 2, "aarch64": 4}
+# How often a test may take the time that it has. aarch64 is emulated, and one
+# runner may take two and a half times as long for it as another.
+SCALES = {"x86_64": 2, "aarch64": 6}
 
 
 def covers(pattern, path):
