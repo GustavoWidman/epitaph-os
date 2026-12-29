@@ -21,7 +21,7 @@ use cases::identity::{expect, isolated, must, PR_GET_DUMPABLE, PR_SET_DUMPABLE};
 use cases::keys::{add, ctl, data, join, one, two, GET_KEYRING_ID, LINK, SESSION, SETPERM, USER};
 use cases::namespaces::{
     get, listns, mount_at, mounts_of, namespace, pivot_root, put, turns, unshare, CLONE_NEWNET,
-    CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, MS_PRIVATE, MS_REC,
+    CLONE_NEWNS, CLONE_NEWTIME, CLONE_NEWUSER, CLONE_NEWUTS, MS_PRIVATE, MS_REC,
 };
 use cases::net::SOCK_STREAM;
 use cases::pty;
@@ -29,6 +29,7 @@ use cases::raw::*;
 use cases::supervise::PATIENCE;
 use cases::sys::{self, Pid};
 use cases::unix::{pair, receive_files, send_files};
+use disk::clocks;
 use disk::next::{self, say, Next};
 use disk::stay::{
     self, compare, make, mount, unmount, Child, BIND, NODEV, NOEXEC, NOSUID, SHARED, SLAVE,
@@ -133,6 +134,9 @@ fn children() -> Vec<Child> {
         Child::new("that keeps what nobody is in", keeps),
         Child::new("with mounts that show namespaces", shows),
         Child::new("with networks of its own", networks),
+        Child::new("whose clocks are ahead", clocks::ahead),
+        Child::new("whose children have other clocks", clocks::for_children),
+        Child::new("that moved its vDSO", clocks::with_a_moved_vdso),
     ]
 }
 
@@ -169,10 +173,13 @@ fn youngest() -> u64 {
 
 /// What the kernel says of the namespaces of all children, and of itself.
 fn describe(children: &[Child]) -> Vec<(String, String)> {
-    let kinds = CLONE_NEWUSER | CLONE_NEWUTS;
+    let kinds = CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWTIME;
     let listed = must(listns(0, kinds, 0, 1000), "listns");
     let mut all = vec![
-        ("the user and UTS namespaces".into(), format!("{listed:?}")),
+        (
+            "the user, UTS and time namespaces".into(),
+            format!("{listed:?}"),
+        ),
         (NAME.to_string(), must(fs::read_to_string(NAME), NAME)),
         (DOMAIN.to_string(), must(fs::read_to_string(DOMAIN), DOMAIN)),
     ];
@@ -198,7 +205,7 @@ fn describe(children: &[Child]) -> Vec<(String, String)> {
         for thread in must(fs::read_dir(format!("/proc/{pid}/task")), "its threads") {
             let thread = must(thread, "a thread").path();
             let mut text = String::new();
-            for kind in ["user", "uts", "mnt"] {
+            for kind in ["user", "uts", "mnt", "time", "time_for_children"] {
                 let link = thread.join("ns").join(kind);
                 text += &format!("{kind}: {}\n", around(&link.to_string_lossy()));
             }
@@ -763,7 +770,7 @@ fn visit(of: [&OwnedFd; 3], place: &str, round: u32) {
 fn shows() -> impl FnMut() {
     const PLACE: &str = "/tmp/shown";
     const WITHIN: &str = "/tmp/of-the-shown";
-    const KINDS: [&str; 4] = ["user", "uts", "mnt", "net"];
+    const KINDS: [&str; 5] = ["user", "uts", "mnt", "net", "time_for_children"];
     let at = |kind: &str| format!("{PLACE}/{kind}");
     must(unshare(CLONE_NEWNS), "mounts of its own");
     mount("none", "/", "", MS_PRIVATE | MS_REC, "");
@@ -773,7 +780,8 @@ fn shows() -> impl FnMut() {
     let (here, there) = turns();
     let maker = sys::spawn(|| {
         enter("0 600000 1000\n");
-        must(unshare(CLONE_NEWUTS | CLONE_NEWNS), "names and mounts");
+        let kinds = CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWTIME;
+        must(unshare(kinds), "names, mounts and clocks");
         mount("of the shown", WITHIN, "tmpfs", 0, "size=64k");
         there.pass();
         0
@@ -789,7 +797,7 @@ fn shows() -> impl FnMut() {
     let open = move || KINDS.map(|kind| OwnedFd::from(must(File::open(at(kind)), kind)));
     let names = open()[1].try_clone();
     let names = must(names, "a copy");
-    let describe = move |files: &[OwnedFd; 4]| {
+    let describe = move |files: &[OwnedFd; 5]| {
         let shown = KINDS.map(|kind| {
             let of = must(fs::metadata(at(kind)), kind);
             (of.dev(), of.ino(), mount_at(&at(kind)).map(|at| at.part))
