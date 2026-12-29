@@ -1431,6 +1431,10 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// Somebody hears the error of [`Inode::descriptor_closed`]. Nobody does
+    /// where a process ends, or puts another file in the descriptor's place.
+    fn close_failed(&self) {}
+
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)
     }

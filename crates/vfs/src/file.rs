@@ -1068,6 +1068,14 @@ impl OpenFile {
         }
     }
 
+    /// Who closed a descriptor of it hears the error of that: see
+    /// [`Inode::close_failed`].
+    pub fn close_failed(&self) {
+        if let Some(view) = &self.view {
+            view.close_failed();
+        }
+    }
+
     /// Whether the data of both is that of one file: they are open files of
     /// the same one, or of an overlay's and the one that holds its data.
     pub fn shares_data_with(&self, other: &OpenFile) -> bool {
