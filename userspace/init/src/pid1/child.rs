@@ -1029,6 +1029,18 @@ fn streams(
         (Stream::File(output), Stream::File(input)) => output == input,
         _ => false,
     };
+    let is_apart = exec.stdin != Stream::Tty && exec.is_on_terminal();
+    if is_main && is_apart && (exec.tty_reset || exec.tty_hangup) {
+        // Its program opens the terminal itself.
+        if let Ok(terminal) = open_terminal() {
+            if exec.tty_reset {
+                reset_terminal(&terminal);
+            }
+            if exec.tty_hangup {
+                hang_up(&terminal);
+            }
+        }
+    }
     let input = if let Some(fd) = &spawn.streams[0] {
         duplicate(fd.as_raw_fd())
     } else {
@@ -1203,31 +1215,77 @@ fn hang_up(terminal: &OwnedFd) {
     unsafe { libc::ioctl(terminal.as_raw_fd(), TIOCVHANGUP as _) };
 }
 
-/// Makes a terminal this session's own, as it was when new.
-fn take_terminal(terminal: &OwnedFd, exec: &Exec) {
+/// Undoes what the programs before did to a terminal: a virtual console shows
+/// text and hears the keyboard again, and lines are edited as when it was new.
+/// What fails leaves the terminal as it is.
+fn reset_terminal(terminal: &impl AsRawFd) {
+    const KDSETMODE: libc::c_ulong = 0x4b3a;
+    const TEXT: i32 = 0;
+    const KDSKBMODE: libc::c_ulong = 0x4b45;
+    const TRANSLATED: i32 = 1;
+    const UNICODE: i32 = 3;
+    const CONTROLS: [(usize, u8); 15] = [
+        (libc::VINTR, 0o3),
+        (libc::VQUIT, 0o34),
+        (libc::VERASE, 0o177),
+        (libc::VKILL, 0o25),
+        (libc::VEOF, 0o4),
+        (libc::VSTART, 0o21),
+        (libc::VSTOP, 0o23),
+        (libc::VSUSP, 0o32),
+        (libc::VLNEXT, 0o26),
+        (libc::VWERASE, 0o27),
+        (libc::VREPRINT, 0o22),
+        (libc::VEOL, 0),
+        (libc::VEOL2, 0),
+        (libc::VTIME, 0),
+        (libc::VMIN, 1),
+    ];
+    const IUCLC: libc::tcflag_t = 0o1000;
     let fd = terminal.as_raw_fd();
-    // SAFETY: `state` outlives the calls that use it. What fails leaves the
-    // terminal as it is.
+    let encoding = fs::read("/sys/module/vt/parameters/default_utf8");
+    let keyboard = match encoding.ok().as_deref() {
+        Some([b'0' | b'N', ..]) => TRANSLATED,
+        _ => UNICODE,
+    };
+    // SAFETY: `state` outlives the calls that use it.
     unsafe {
-        if exec.tty_reset {
-            let mut state: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &mut state) == 0 {
-                state.c_iflag = libc::ICRNL | libc::IMAXBEL | libc::IUTF8;
-                state.c_oflag = libc::OPOST | libc::ONLCR;
-                state.c_cflag |= libc::CREAD | libc::CLOCAL;
-                state.c_lflag = libc::ISIG
-                    | libc::ICANON
-                    | libc::IEXTEN
-                    | libc::ECHO
-                    | libc::ECHOE
-                    | libc::ECHOK
-                    | libc::ECHOCTL
-                    | libc::ECHOKE;
-                libc::tcsetattr(fd, libc::TCSANOW, &state);
+        libc::ioctl(fd, libc::TIOCNXCL);
+        libc::ioctl(fd, KDSETMODE as _, TEXT);
+        libc::ioctl(fd, KDSKBMODE as _, keyboard);
+        let mut state: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut state) == 0 {
+            state.c_iflag &=
+                !(libc::IGNBRK | libc::BRKINT | libc::ISTRIP | libc::INLCR | libc::IGNCR | IUCLC);
+            state.c_iflag |= libc::ICRNL | libc::IMAXBEL | libc::IUTF8;
+            state.c_oflag |= libc::OPOST | libc::ONLCR;
+            state.c_cflag |= libc::CREAD;
+            state.c_lflag = libc::ISIG
+                | libc::ICANON
+                | libc::IEXTEN
+                | libc::ECHO
+                | libc::ECHOE
+                | libc::ECHOK
+                | libc::ECHOCTL
+                | libc::ECHOKE;
+            for (index, value) in CONTROLS {
+                state.c_cc[index] = value;
             }
+            libc::tcsetattr(fd, libc::TCSANOW, &state);
         }
-        libc::ioctl(fd, libc::TIOCSCTTY, 1);
+        // What was typed for the program before is not for the next one. What
+        // that one wrote may still be on its way out.
+        libc::tcflush(fd, libc::TCIFLUSH);
     }
+}
+
+/// Makes a terminal this session's own.
+fn take_terminal(terminal: &OwnedFd, exec: &Exec) {
+    if exec.tty_reset {
+        reset_terminal(terminal);
+    }
+    // SAFETY: no pointers.
+    unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSCTTY, 1) };
 }
 
 /// Who may write to a terminal besides its user: the programs of its group.
@@ -1245,10 +1303,22 @@ fn give_terminal(uid: u32) -> io::Result<()> {
     fchown(input, Some(uid), None)
 }
 
-/// Gives the terminal at `path` back to root once its service has ended.
-pub(super) fn take_terminal_back(path: &str) -> io::Result<()> {
+/// Gives the terminal at `path` back to root once its service has ended, and
+/// resets it if it is a virtual console. A line that is stuck could hold the
+/// manager up when it closes it, and is reset for the next service that asks.
+pub(super) fn take_terminal_back(path: &str, reset: bool) -> io::Result<()> {
     let terminal = Held::open(fs::canonicalize(path)?)?;
     let found = terminal.metadata()?;
+    let is_virtual = libc::major(found.rdev()) == 4 && libc::minor(found.rdev()) < 64;
+    if reset && is_virtual && found.file_type().is_char_device() {
+        let options = libc::O_NOCTTY | libc::O_NONBLOCK;
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(options)
+            .open(terminal.path())?;
+        reset_terminal(&opened);
+    }
     if !found.file_type().is_char_device() || found.uid() == 0 {
         return Ok(());
     }

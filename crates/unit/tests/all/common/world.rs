@@ -455,7 +455,7 @@ impl World {
                 return Some(Event::MainGuessed { unit, pid });
             }
             Action::RemovePidFile { path } => drop(self.pid_files.remove(&path)),
-            Action::TakeTerminal { path } => self.terminals.push(path),
+            Action::TakeTerminal { path, .. } => self.terminals.push(path),
             Action::Log(said) => {
                 let line = said.text.clone();
                 let unit = said.unit.as_ref().map(|unit| unit.as_str().into());
