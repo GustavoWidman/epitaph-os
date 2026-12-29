@@ -26,7 +26,7 @@ use crate::{
 const BETWEEN_INITIATIONS: Duration = Duration::from_millis(20);
 
 /// Seconds and nanoseconds, big-endian, in the TAI64N format.
-type Timestamp = [u8; 12];
+pub type Timestamp = [u8; 12];
 
 /// The timestamp for the time `now` since 1970. It tells the time only as
 /// finely as a peer has to tell initiations apart.
@@ -157,6 +157,28 @@ impl Handshake {
             latest: [0; 12],
             last_accepted: None,
         }
+    }
+
+    /// One that goes on where that of another kernel ended, which took no
+    /// initiation after `latest` and took the last at `last`.
+    pub fn again(
+        remote: PublicKey,
+        preshared: Secret<32>,
+        latest: Timestamp,
+        last: Option<Instant>,
+    ) -> Handshake {
+        Handshake {
+            preshared,
+            latest,
+            last_accepted: last,
+            ..Handshake::new(remote)
+        }
+    }
+
+    /// The highest timestamp of an initiation that was accepted, and when the
+    /// last one was. With these another kernel accepts none again.
+    pub fn accepted_last(&self) -> (Timestamp, Option<Instant>) {
+        (self.latest, self.last_accepted)
     }
 
     /// What `identity` and the peer agree on, if they can.

@@ -7,7 +7,8 @@ use net::Instant;
 
 use crate::{
     timers::{Due, Timers},
-    transport::{Keypair, Window},
+    transport::{Keypair, LeftKey, Window},
+    Secret,
 };
 
 /// While more messages than this wait for a key, the oldest are dropped for
@@ -36,11 +37,58 @@ struct Sessions {
     next: Option<Session>,
 }
 
+/// What another kernel needs of a session. `S` is a secret.
+pub struct LeftSession<S> {
+    pub key: LeftKey<S>,
+    /// The end of the window of what came.
+    pub end: u64,
+}
+
+/// What another kernel needs of the sessions of a peer.
+pub struct LeftSessions<S> {
+    pub previous: Option<LeftSession<S>>,
+    pub current: Option<LeftSession<S>>,
+    pub next: Option<LeftSession<S>>,
+}
+
+impl<S> LeftSessions<S> {
+    /// The same with what `make` makes of each secret.
+    pub fn map<T>(self, mut make: impl FnMut(S) -> T) -> LeftSessions<T> {
+        let [previous, current, next] = [self.previous, self.current, self.next].map(|left| {
+            left.map(|left| LeftSession {
+                key: left.key.map(&mut make),
+                end: left.end,
+            })
+        });
+        LeftSessions {
+            previous,
+            current,
+            next,
+        }
+    }
+}
+
 /// Keys that are no longer in use. Their indexes are free.
 pub type Gone = [Option<Arc<Keypair>>; 2];
 
 fn retire(session: Option<Session>) -> Option<Arc<Keypair>> {
     session.map(|session| session.key)
+}
+
+impl Session {
+    fn leave(&self, seals: bool) -> LeftSession<&Secret<32>> {
+        LeftSession {
+            key: self.key.leave(seals),
+            end: self.window.end(),
+        }
+    }
+
+    fn again(left: LeftSession<Secret<32>>) -> Session {
+        Session {
+            key: Arc::new(Keypair::again(left.key)),
+            window: Box::new(Window::again(left.end)),
+        }
+    }
 }
 
 impl Sessions {
@@ -134,6 +182,56 @@ impl<P> Default for Peer<P> {
 }
 
 impl<P: Outgoing> Peer<P> {
+    /// The peer that another kernel left, without packets.
+    pub fn again(left: LeftSessions<Secret<32>>, timers: Timers) -> Peer<P> {
+        let LeftSessions {
+            previous,
+            current,
+            next,
+        } = left;
+        Peer {
+            sessions: Sessions {
+                previous: previous.map(Session::again),
+                current: current.map(Session::again),
+                next: next.map(Session::again),
+            },
+            timers,
+            ..Peer::default()
+        }
+    }
+
+    /// Leaves the keys to another kernel. Until [`Peer::stay`] none of them
+    /// seals here. The one before the current one never will again, so that
+    /// the other kernel gets it only to open with.
+    pub fn leave(&self) -> LeftSessions<&Secret<32>> {
+        let Sessions {
+            previous,
+            current,
+            next,
+        } = &self.sessions;
+        LeftSessions {
+            previous: previous.as_ref().map(|session| session.leave(false)),
+            current: current.as_ref().map(|session| session.leave(true)),
+            next: next.as_ref().map(|session| session.leave(true)),
+        }
+    }
+
+    /// Goes on with keys that were left, as no other kernel ever will.
+    pub fn stay(&self) {
+        self.keys().for_each(|key| key.stay());
+    }
+
+    /// The keys in use.
+    pub fn keys(&self) -> impl Iterator<Item = &Arc<Keypair>> {
+        let Sessions {
+            previous,
+            current,
+            next,
+        } = &self.sessions;
+        let all = [previous, current, next].into_iter().flatten();
+        all.map(|session| &session.key)
+    }
+
     /// Puts `packet` behind those that wait. Returns the oldest of them if
     /// there were too many.
     #[must_use]

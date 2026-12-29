@@ -70,12 +70,85 @@ pub struct Timers {
     asked_late: bool,
 }
 
+/// What another kernel needs of the [`Timers`]: when each is due, and what they
+/// count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftTimers {
+    pub interval: Option<Duration>,
+    /// There is one while an initiation waits for its answer.
+    pub retry: Option<Instant>,
+    pub keepalive: Option<Instant>,
+    pub unanswered: Option<Instant>,
+    pub wipe: Option<Instant>,
+    pub persistent: Option<Instant>,
+    pub retries: u32,
+    pub last_handshake: Option<Instant>,
+    pub asked_late: bool,
+}
+
 /// Starts `timer`, unless it runs.
 fn begin(timer: &mut Option<Instant>, end: Instant) {
     timer.get_or_insert(end);
 }
 
 impl Timers {
+    /// What another kernel has to go on with.
+    pub fn leave(&self) -> LeftTimers {
+        let Timers {
+            // The interface says it.
+            running: _,
+            interval,
+            retry,
+            keepalive,
+            unanswered,
+            wipe,
+            persistent,
+            retries,
+            last_handshake,
+            asked_late,
+        } = *self;
+        LeftTimers {
+            interval,
+            retry,
+            keepalive,
+            unanswered,
+            wipe,
+            persistent,
+            retries,
+            last_handshake,
+            asked_late,
+        }
+    }
+
+    /// Those that another kernel left, which go on when they are
+    /// [started](Timers::start). A handshake that was under way ended with
+    /// that kernel, so the next one is due at once.
+    pub fn again(left: LeftTimers, now: Instant) -> Timers {
+        let LeftTimers {
+            interval,
+            retry,
+            keepalive,
+            unanswered,
+            wipe,
+            persistent,
+            retries,
+            last_handshake,
+            asked_late,
+        } = left;
+        Timers {
+            running: false,
+            interval: interval.filter(|interval| !interval.is_zero()),
+            retry: retry.map(|_| now),
+            keepalive,
+            unanswered,
+            wipe,
+            persistent,
+            retries,
+            last_handshake: last_handshake.filter(|_| retry.is_none()),
+            asked_late,
+        }
+    }
+
     pub fn start(&mut self) {
         self.running = true;
     }
