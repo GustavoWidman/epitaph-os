@@ -35,6 +35,7 @@ pub mod networks;
 pub mod nfs_beside;
 pub mod nfs_between;
 pub mod nfs_mount;
+pub mod nfs_use;
 pub mod nfsd;
 pub mod nftables;
 pub mod overlays;

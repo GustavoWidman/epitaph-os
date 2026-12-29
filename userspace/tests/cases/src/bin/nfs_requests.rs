@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{mount, serve, serves, try_mount_of, Beside, AT, SERVER};
+use cases::nfs_beside::{mount, serve, serves, try_mount, try_mount_of, Beside, AT, SERVER};
 use cases::nfs_between::{Between, Kind, Spoiled};
 use cases::turns::is_epitaph;
 
@@ -68,6 +68,9 @@ fn main() {
     crowd(&mut beside);
     past(&mut beside);
     sizes(&mut beside);
+    must(umount(AT, 0), "umount");
+    must(try_mount("/", "vers=4.2", 0), "mount");
+    changed_names(&mut beside);
     must(umount(AT, 0), "umount");
     let between = Between::start(&format!("{SERVER}:2049"));
     news(&mut beside, &between);
@@ -168,6 +171,29 @@ fn alone(beside: &mut Beside) {
         assert_eq!(read(&format!("whole/{file}")).len(), SMALL);
     }
     before.since(beside, 10).check("several pages", 10, 3, 1);
+}
+
+/// Changes of names in one directory. The kernel looks for the new name first,
+/// which Linux leaves to the server, and what a user may do there is the same
+/// after a change of its own.
+fn changed_names(beside: &mut Beside) {
+    must(fs::create_dir(at("changed")), "mkdir");
+    let name = |what: &str, turn: usize| at(&format!("changed/{what}_{turn}"));
+    let before = Counts::now(beside);
+    for turn in 0..FILES {
+        must(fs::create_dir(name("new", turn)), "mkdir");
+    }
+    before.since(beside, 0).check("mkdir", FILES, 2, 1);
+    let before = Counts::now(beside);
+    for turn in 0..FILES {
+        must(fs::rename(name("new", turn), name("old", turn)), "rename");
+    }
+    before.since(beside, 0).check("rename", FILES, 2, 1);
+    let before = Counts::now(beside);
+    for turn in 0..FILES {
+        must(fs::remove_dir(name("old", turn)), "rmdir");
+    }
+    before.since(beside, 0).check("rmdir", FILES, 1, 1);
 }
 
 /// Many at once, all in a directory that nobody has seen.
