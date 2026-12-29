@@ -94,6 +94,9 @@ const TCP_USER_TIMEOUT: u32 = 18;
 const TCP_FASTOPEN: u32 = 23;
 const TCP_NOTSENT_LOWAT: u32 = 25;
 
+/// The congestion control of all connections.
+const CONGESTION: &[u8; 16] = b"reno\0\0\0\0\0\0\0\0\0\0\0\0";
+
 const UDP_CORK: u32 = 1;
 pub(super) const UDP_SEGMENT: u32 = 103;
 pub(super) const UDP_GRO: u32 = 104;
@@ -1044,7 +1047,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 TCP_FASTOPEN => int(options.fastopen.into()),
                 TCP_NOTSENT_LOWAT => int(options.notsent_lowat.into()),
                 TCP_INFO => tcp.info().to_linux(),
-                TCP_CONGESTION => b"reno\0\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
+                TCP_CONGESTION => CONGESTION.to_vec(),
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
@@ -1284,12 +1287,12 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
     };
     // TCP and UDP integer options require an entire int. IPv4 also
     // takes a byte for some of its options.
-    if length < 4
-        && matches!(
-            (level, &socket),
-            (IPPROTO_TCP, Socket::Tcp(_)) | (IPPROTO_UDP, Socket::Udp(_))
-        )
-    {
+    let is_number = match (level, &socket) {
+        (IPPROTO_TCP, Socket::Tcp(_)) => name != TCP_CONGESTION,
+        (IPPROTO_UDP, Socket::Udp(_)) => true,
+        _ => false,
+    };
+    if length < 4 && is_number {
         return Err(Errno::EINVAL);
     }
     if level == SocketOption::SOL_SOCKET.0 && name != SO_BINDTODEVICE && length < 4 {
@@ -1440,6 +1443,18 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 _ => return Err(Errno::ENOPROTOOPT),
             },
         },
+        (IPPROTO_TCP, Socket::Tcp(_)) if name == TCP_CONGESTION => {
+            if length < 1 {
+                return Err(Errno::EINVAL);
+            }
+            let mut wanted = [0; CONGESTION.len()];
+            let take = (length as usize).min(wanted.len() - 1);
+            uaccess::copy_from_user(value, &mut wanted[..take])?;
+            let end = wanted.iter().position(|&byte| byte == 0).unwrap_or(take);
+            if !CONGESTION.starts_with(&wanted[..=end]) {
+                return Err(Errno::ENOENT);
+            }
+        }
         (IPPROTO_TCP, Socket::Tcp(tcp)) => {
             let number = read_int(value, length)?;
             let seconds = |low: i32, high: i32| -> Result<Duration> {
