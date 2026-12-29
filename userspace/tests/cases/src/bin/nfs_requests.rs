@@ -51,12 +51,14 @@ fn main() {
         return;
     }
     let mut beside = Beside::find();
+    // The shell fills the files itself: hundreds of programs would take longer
+    // than the test where the CPUs are emulated.
     beside.order(
         "mkdir alone crowd past whole sizes dir; i=0
          while [ $i -lt 200 ]; do
-             head -c 4096 /dev/zero | tee alone/$i > crowd/$i; i=$((i+1)); done
+             printf %04096d 0 > alone/$i; printf %04096d 0 > crowd/$i; i=$((i+1)); done
          for i in 0 1 2 3 4 5 6 7 8 9; do
-             head -c 16384 /dev/zero | tee past/$i > whole/$i; done
+             printf %016384d 0 > past/$i; printf %016384d 0 > whole/$i; done
          for name in rights reading lost killed; do echo $name > $name; done",
     );
     must(fs::create_dir_all(AT), AT);
