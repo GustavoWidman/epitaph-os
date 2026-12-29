@@ -1,8 +1,13 @@
 //! WireGuard interfaces that go on, with their peers and the keys of these.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
-use abi::Errno;
+use ::wireguard::Secret;
+use abi::{
+    socket::{MSG_DONTWAIT, MSG_PEEK, SOCK_RAW},
+    Errno,
+};
+use cred::Cred;
 use handover::{
     parts::{
         Address, Host, Interface, InterfaceMarks, RoutePrefix, SecretKey, WireguardDevice,
@@ -15,11 +20,13 @@ use handover::{
 use super::{machine, network::with_each_refused};
 use crate::{
     inet, log,
-    namespace::Net,
+    namespace::{Net, NetNs},
     netdev::{
         config::record,
         links,
-        wireguard::{self, record::Left},
+        netlink::{NetlinkSocket, Protocol},
+        socket::LinkSocket,
+        wireguard::{self, peer::Peer, record::Left, settings::Held, Wireguard},
     },
     test::{check, TestResult},
 };
@@ -164,9 +171,9 @@ pub fn interface() -> Result<Interface, &'static str> {
     Ok(own)
 }
 
-/// The interface and its peers are there again with all that they had, also
-/// after a start that was given up.
-pub fn a_tunnel_is_known_again() -> TestResult {
+/// Has `look` look at the interface, whose peers have keys of all kinds, and at
+/// the record that it is from.
+fn with_tunnel(look: impl FnOnce(&Wireguard, &Record, &Interface) -> TestResult) -> TestResult {
     let mut record = machine();
     let own = interface()?;
     record.wireguard_devices = vec![device()?];
@@ -178,11 +185,84 @@ pub fn a_tunnel_is_known_again() -> TestResult {
     let link = net.config().link(TUNNEL).cloned();
     let link = link.ok_or("no such interface")?;
     let result = match (made, wireguard::of(&link.interface.port)) {
-        (Ok(()), Some(_)) => goes_on(&record, &own),
+        (Ok(()), Some(device)) => look(device, &record, &own),
         _ => Err("it is no tunnel, or not as it was"),
     };
     let gone = links::delete(&link.interface, None);
     gone.map_err(|_| "the interface does not go")?;
+    result
+}
+
+/// The interface and its peers are there again with all that they had, also
+/// after a start that was given up.
+pub fn a_tunnel_is_known_again() -> TestResult {
+    with_tunnel(|_, record, own| goes_on(record, own))
+}
+
+/// Before another kernel starts, no interface has a key any more and none takes
+/// one. Whoever is still at work with a key is waited for.
+pub fn keys_are_forgotten() -> TestResult {
+    let result = with_tunnel(|device, _, _| {
+        let hold = || device.hold().map_err(|_| "nobody has the settings");
+        let in_use = hold()?.peers(0).next().and_then(|peer| peer.test_key());
+        check(in_use.is_some(), "a peer has no key")?;
+        let late = "a thread is at work with a key of WireGuard";
+        check(
+            wireguard::forget_keys() == Err(late),
+            "a key in use is gone",
+        )?;
+        drop(in_use);
+        wireguard::forget_keys()?;
+
+        let mut held = hold()?;
+        let has_none = |held: &Held| {
+            let is_bare =
+                |peer: &Arc<Peer>| peer.preshared().is_zero() && peer.test_key().is_none();
+            held.shown().keys.is_none() && held.peers(0).all(is_bare)
+        };
+        check(has_none(&held), "a key is still there")?;
+        let key = |byte| Secret::copy(&[byte; 32]);
+        held.set_private(&key(0x48));
+        let peer = held.peers(0).next().ok_or("the peers are gone")?.clone();
+        held.preshare(&peer, key(9));
+        check(has_none(&held), "there is a new key")
+    });
+    wireguard::test_go_on();
+    result
+}
+
+/// An answer with keys that no program has read goes with them, and what comes
+/// after it has none.
+pub fn answers_with_keys_are_forgotten() -> TestResult {
+    let opener = Arc::new(Cred::root());
+    let made = NetlinkSocket::opened(SOCK_RAW, Protocol::Generic, opener, NetNs::INITIAL);
+    let socket = made.map_err(|_| "no socket of netlink")?;
+    let result = with_tunnel(|_, _, _| {
+        let link = Net::INITIAL.config().link(TUNNEL).cloned();
+        let told = socket.test_tell(link.ok_or("no interface")?.interface);
+        told.map_err(|_| "nobody tells of the interface")?;
+        // The private key, and a preshared one.
+        let has_keys = |answer: &[u8]| {
+            let mut runs = answer.windows(32);
+            runs.any(|run| run == [0x48; 32] || run == [9; 32])
+        };
+        let read = |flags| {
+            let mut had = false;
+            let got = socket.recv(1 << 15, MSG_DONTWAIT | flags, true, &mut |bytes| {
+                had = has_keys(bytes);
+                Ok(bytes.len())
+            });
+            got.map(|_| had)
+        };
+        check(read(MSG_PEEK) == Ok(true), "the answer has no keys")?;
+        wireguard::forget_keys()?;
+        while let Ok(had) = read(0) {
+            check(!had, "a key is still there to read")?;
+        }
+        Ok(())
+    });
+    socket.close();
+    wireguard::test_go_on();
     result
 }
 

@@ -23,6 +23,7 @@ use wireguard::{
 };
 
 use super::{
+    forget,
     peer::{Endpoint, Peer},
     Wireguard,
 };
@@ -78,7 +79,7 @@ pub struct Settings {
 impl Settings {
     /// The peers in turn. There may be very many, so others get the CPU
     /// between two of them.
-    fn each_peer(&self) -> impl Iterator<Item = &Arc<Peer>> {
+    pub(super) fn each_peer(&self) -> impl Iterator<Item = &Arc<Peer>> {
         let peers = self.peers.values();
         peers.inspect(|_| sched::reschedule_if_needed())
     }
@@ -348,6 +349,9 @@ impl Held<'_> {
     /// Makes the interface the owner of `private`, or of no key for zeroes. A
     /// peer that has the same key goes.
     pub fn set_private(&mut self, private: &Secret<32>) {
+        if forget::is_time() {
+            return;
+        }
         let device = self.device;
         let same = |identity: &Identity| identity.private() == private;
         let held = device.identity.read().as_ref().map(same);
@@ -419,7 +423,9 @@ impl Held<'_> {
     }
 
     pub fn preshare(&self, peer: &Peer, key: Secret<32>) {
-        peer.preshare(key);
+        if !forget::is_time() {
+            peer.preshare(key);
+        }
     }
 
     pub fn set_endpoint(&self, peer: &Peer, address: SocketAddr) {

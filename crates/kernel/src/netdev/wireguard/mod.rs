@@ -19,6 +19,7 @@
 //! and nothing else, and reach others through it alone.
 
 mod crypt;
+mod forget;
 mod handshake;
 mod index;
 mod line;
@@ -47,6 +48,9 @@ use wireguard::{
     allowed::Table, cookie::Checker, handshake::Identity, inner, message::Kind as Type, PublicKey,
 };
 
+pub use self::forget::forget_keys;
+#[cfg(feature = "ktest")]
+pub use self::forget::test_go_on;
 use self::{
     crypt::{Batch, ToOpen},
     handshake::Message,
@@ -109,8 +113,6 @@ pub struct Wireguard {
     port: Once<Weak<Port>>,
     /// Where it was made, and has its sockets.
     origin: Net,
-    /// Its place among [`DEVICES`].
-    number: (u64, u64),
     /// Who takes what it takes of the machine, and its places at the workers.
     user: Arc<User>,
     seats: Seats,
@@ -130,6 +132,8 @@ pub struct Wireguard {
     sockets: IrqSpinLock<Sockets>,
     mark: AtomicU32,
     mtu: AtomicUsize,
+    /// The last field: it is among [`DEVICES`] until its keys are wiped.
+    _number: Number,
 }
 
 /// The interfaces there are, for a namespace that ends to find those that
@@ -149,7 +153,6 @@ pub fn port(origin: &Net) -> Result<Arc<Port>, Errno> {
         me: me.clone(),
         port: Once::new(),
         origin: origin.clone(),
-        number,
         user,
         seats,
         settings: Mutex::default(),
@@ -163,6 +166,7 @@ pub fn port(origin: &Net) -> Result<Arc<Port>, Errno> {
         sockets: IrqSpinLock::default(),
         mark: AtomicU32::new(0),
         mtu: AtomicUsize::new(MTU),
+        _number: Number(number),
     });
     DEVICES.lock().insert(number, Arc::downgrade(&device));
     let port = Port::new(Kind::Bare, MAX_MTU, Some(device.clone()));
@@ -230,9 +234,12 @@ pub fn stay() {
     });
 }
 
-impl Drop for Wireguard {
+/// The place of a device among [`DEVICES`].
+struct Number((u64, u64));
+
+impl Drop for Number {
     fn drop(&mut self) {
-        let _ = DEVICES.lock().remove(&self.number);
+        let _ = DEVICES.lock().remove(&self.0);
     }
 }
 
