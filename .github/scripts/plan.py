@@ -27,6 +27,7 @@ any plan may ask `cargo xtask test` for, which a test of xtask holds against the
 catalog. See docs/testing.md."""
 
 import fnmatch
+import functools
 import json
 import math
 import os
@@ -178,6 +179,7 @@ class Tree:
                 return str(parent)
         return None
 
+    @functools.cache
     def readers(self):
         """The crates that read a file outside of their own directories, by the
         path: what they include, and what the areas say."""
