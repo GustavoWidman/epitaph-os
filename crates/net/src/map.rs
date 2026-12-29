@@ -10,10 +10,12 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{iter, mem, ops::Bound};
 
-type Link<T> = Option<Box<Node<T>>>;
+/// The start of a chain, or the rest of one.
+pub type Link<T> = Option<Box<Node<T>>>;
 
+/// A value in its chain.
 #[derive(Clone)]
-struct Node<T> {
+pub struct Node<T> {
     hash: u64,
     value: T,
     next: Link<T>,
@@ -107,6 +109,10 @@ impl<T> Place<T> {
         Place(Box::new(Node { hash, value, next }))
     }
 
+    pub fn value(&self) -> &T {
+        &self.0.value
+    }
+
     pub fn into_value(self) -> T {
         self.0.value
     }
@@ -119,6 +125,13 @@ impl<T> Room<T> {
     /// One of the size that [`Map::wants`], if there is memory for it.
     pub fn new(size: usize) -> Option<Room<T>> {
         Chains::new(size).map(Room)
+    }
+
+    /// One in `list`, which has room for as many chains as [`Map::wants`] and
+    /// none so far.
+    pub fn within(mut list: Vec<Link<T>>) -> Room<T> {
+        list.resize_with(list.capacity(), || None);
+        Room(Chains(list))
     }
 }
 
@@ -206,12 +219,17 @@ impl<T> Map<T> {
         }
     }
 
-    /// Adds a value, which the caller knows is not there, in a place made
-    /// before. Only the very first allocates, a few words.
-    pub fn put(&mut self, place: Place<T>) {
+    /// Makes the few words that the first [`Map::put`] allocates otherwise.
+    pub fn start(&mut self) {
         if self.chains.0.is_empty() {
             self.chains.0.resize_with(LEAST, || None);
         }
+    }
+
+    /// Adds a value, which the caller knows is not there, in a place made
+    /// before. Only the very first allocates, a few words.
+    pub fn put(&mut self, place: Place<T>) {
+        self.start();
         self.chains.put(place.0);
         self.len += 1;
         self.step();
