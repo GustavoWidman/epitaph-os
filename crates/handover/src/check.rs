@@ -186,6 +186,7 @@ impl Record {
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.loop_disks.is_empty()
+            && self.lower_disks.is_empty()
             && self.mapped_disks.is_empty()
             && self.mapped_targets.is_empty()
             && self.locks.is_empty()

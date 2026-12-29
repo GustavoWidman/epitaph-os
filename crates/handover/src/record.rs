@@ -10,7 +10,7 @@ use crate::{
         FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
         GroupReports, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
         Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, LoopDisk,
-        Machine, MadeInterface, MappedDisk, MappedFile, MappedTarget, MemoryAttributes,
+        LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile, MappedTarget, MemoryAttributes,
         MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
         MountedFilesystem, MulticastRouters, NamedFile, Namespace, Neighbor, NetNamespace,
         NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens,
@@ -177,7 +177,8 @@ pub struct Record {
     pub aarch64_registers: Vec<Aarch64Registers>,
     /// In the order of their places.
     pub disk_settings: Vec<DiskSettings>,
-    /// In the order of their device numbers.
+    /// In the order of their device numbers, as the next ones are.
+    pub lower_disks: Vec<LowerDisk>,
     pub mapped_disks: Vec<MappedDisk>,
     /// By their disks.
     pub mapped_targets: Vec<MappedTarget>,
@@ -369,6 +370,7 @@ impl Record {
             x86_registers: Vec::new(),
             aarch64_registers: Vec::new(),
             disk_settings: Vec::new(),
+            lower_disks: Vec::new(),
             mapped_disks: Vec::new(),
             mapped_targets: Vec::new(),
             disk_filesystems: Vec::new(),
@@ -430,6 +432,7 @@ impl Record {
         all(taker, &self.views)?;
         all(taker, &self.view_times)?;
         all(taker, &self.disk_settings)?;
+        all(taker, &self.lower_disks)?;
         all(taker, &self.mapped_disks)?;
         all(taker, &self.mapped_targets)?;
         all(taker, &self.disk_filesystems)?;
@@ -775,6 +778,7 @@ pub(crate) struct Parts {
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
     disk_settings: Vec<DiskSettings>,
+    lower_disks: Vec<LowerDisk>,
     mapped_disks: Vec<MappedDisk>,
     mapped_targets: Vec<MappedTarget>,
     disk_filesystems: Vec<DiskFilesystem>,
@@ -914,6 +918,7 @@ impl Parts {
             X86Registers::KIND => push(&mut self.x86_registers, found),
             Aarch64Registers::KIND => push(&mut self.aarch64_registers, found),
             DiskSettings::KIND => push(&mut self.disk_settings, found),
+            LowerDisk::KIND => push(&mut self.lower_disks, found),
             MappedDisk::KIND => push(&mut self.mapped_disks, found),
             MappedTarget::KIND => push(&mut self.mapped_targets, found),
             DiskFilesystem::KIND => push(&mut self.disk_filesystems, found),
@@ -1072,6 +1077,7 @@ impl Parts {
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
             disk_settings: self.disk_settings,
+            lower_disks: self.lower_disks,
             mapped_disks: self.mapped_disks,
             mapped_targets: self.mapped_targets,
             disk_filesystems: self.disk_filesystems,

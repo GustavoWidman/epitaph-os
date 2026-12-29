@@ -55,6 +55,23 @@ pub fn add(record: &mut Record) {
         notice: None,
         ..model
     });
+    let lower = |name: &[u8], disk, partition, first| LowerDisk {
+        part: DiskPart {
+            name: Bytes(name.to_vec()),
+            disk,
+            is_disk_protected: partition == 0,
+            partition,
+            device: disk + u64::from(partition),
+            is_protected: partition == 1,
+            len: 1 << 30,
+        },
+        first,
+    };
+    record.lower_disks = vec![
+        lower(b"vdb", OTHER - 0x10, 1, 0x1357_9bdf),
+        lower(b"vdb", OTHER - 0x10, 2, 0x1357_9bdf),
+        lower(b"vdc", OTHER, 0, 0x0246_8ace),
+    ];
     let mapped = |device, name: &[u8], uuid: &[u8]| MappedDisk {
         device,
         name: Bytes(name.to_vec()),
@@ -414,6 +431,46 @@ fn a_mapped_disk_has_names_and_tables() {
 }
 
 #[test]
+fn a_disk_below_others_is_known_by_its_start() {
+    all_are_wrong(&[
+        ("disk below others: numbers out of order", |record| {
+            record.lower_disks.swap(0, 1)
+        }),
+        ("disk below others: one that is made of others", |record| {
+            let lower = record.lower_disks.pop().unwrap();
+            record.lower_disks.insert(0, lower);
+            record.lower_disks[0].part.device = LOOP;
+        }),
+        (
+            "disk below others: a partition that is its disk",
+            |record| record.lower_disks[0].part.partition = 0,
+        ),
+        ("disk below others: a partition that is none", |record| {
+            record.lower_disks[2].part.is_protected = true
+        }),
+        // The two halves of something above, if nothing else tells them apart.
+        (
+            "disk below others: two that start with the same",
+            |record| {
+                let mut other = record.lower_disks[2].clone();
+                (other.part.disk, other.part.device) = (OTHER + 0x10, OTHER + 0x10);
+                record.lower_disks.push(other);
+            },
+        ),
+        ("target of a mapped disk: no such disk", |record| {
+            record.lower_disks.pop();
+        }),
+        ("loop disk: no such disk", |record| {
+            let file = record.loop_disks[2].file.as_mut().unwrap();
+            let LoopOn::Device(on) = &mut file.on else {
+                unreachable!()
+            };
+            on.device = OTHER + 1;
+        }),
+    ]);
+}
+
+#[test]
 fn a_target_is_one_that_a_table_may_have() {
     fn flakey(record: &mut Record) -> &mut FlakeyTarget {
         match &mut record.mapped_targets[1].kind {
@@ -436,6 +493,7 @@ fn a_target_is_one_that_a_table_may_have() {
         (LONG, |record| {
             record.mapped_targets[0].kind = linear(EMPTY_LOOP, 0)
         }),
+        (LONG, |record| record.mapped_targets[6].sectors = 1 << 22),
         (KEY, |record| crypt_at(record, 4).key = CryptKey::Wiped(48)),
         (KEY, |record| {
             crypt_at(record, 6).key = CryptKey::Bytes(Payload(vec![1; 63]))
