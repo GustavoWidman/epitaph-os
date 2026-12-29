@@ -90,7 +90,10 @@ jobs:
             cargo metadata --locked --format-version 1 --manifest-path $workspace/Cargo.toml > /dev/null
           done
       - name: Format and lints
-        run: cargo xtask lint
+        env:
+          # Nothing, or one option.
+          QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
+        run: cargo xtask lint $QUICK
       - uses: ./.github/actions/save
         with:
           cache: lint

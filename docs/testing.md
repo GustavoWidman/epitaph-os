@@ -1622,13 +1622,16 @@ A boot may run for 60 seconds, each of a crash test's two boots too, the `ktest`
 
 ```sh
 nix develop -c cargo xtask lint    # the format, clippy on every target and feature, the workflows, the scripts
+nix develop -c cargo xtask lint --quick
 ```
+
+`cargo xtask lint` checks the kernel for each architecture with every set of features that it is built with, which are seven. With `--quick` it checks one without features and one with all of them. No condition in the kernel names two features, which a test of xtask makes sure of, so between them the two have every line that one of the seven has. Only code that nothing uses with a single one of the features escapes them.
 
 `.github/workflows/check.yml` runs on every pull request. Its job `plan` says [which of the others](#which-checks-a-change-needs) the change needs, and they run side by side:
 
 | Job | What it runs |
 | --- | --- |
-| `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
+| `lint` | `cargo xtask lint`, with `--quick` unless the run is a [whole one](#which-checks-a-change-needs), and whether the lockfiles match the manifests |
 | `unit tests (crates)`, `unit tests (services)` | `cargo xtask host --part crates` and `--part services` |
 | `x86_64 (1/3)` and so on | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM, with the tests on Linux in a whole run or for a test that changed. `.github/workflows/boots.yml` has the steps. The `short` tests of [xfstests](#xfstests) and the [mail servers](#a-test-with-mail-servers) are among them. |
 | `aarch64 (1/7)` and so on | Epitaph on emulated `aarch64` |
