@@ -4,10 +4,12 @@
 //! hardware's breakpoints and watchpoints.
 
 use std::ffi::c_int;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::supervise::{pause, put_down};
-use cases::{fail, raw, sys, trace::*};
+use cases::{cpu, fail, raw, sched, sys, trace::*};
 
 const X86_64: bool = cfg!(target_arch = "x86_64");
 /// The trap flag, with which x86_64 steps. The tracer never sees it.
@@ -160,6 +162,42 @@ fn steps_over_what_traps() {
         let pc = Registers::of(pid).pc();
         expect(pc, start + n * NOP, "a step over a wait");
     }
+    put_down(pid);
+}
+
+/// A step stays a single instruction if another thread takes the CPU between
+/// the instruction and the stop.
+fn steps_without_the_cpu() {
+    const TIME: Duration = Duration::from_millis(500);
+    let cpus = cpu::usable();
+    let pid = traced(0, pause);
+    let mask = cpu::mask_of(&cpus[..1]);
+    let args = [pid as u64, size_of_val(&mask) as u64, mask.as_ptr() as u64];
+    must(raw::call(raw::Sys::sched_setaffinity, args), "the CPU");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            cpu::pin(cpus[0]);
+            must(sched::set(0, sched::FIFO, 1), "a real-time thread");
+            while !done.load(SeqCst) {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        });
+        let start = Instant::now();
+        while start.elapsed() < TIME {
+            let at = enter(pid, slide);
+            step(pid);
+            expect(Registers::of(pid).pc(), at + NOP, "a step");
+            #[cfg(target_arch = "aarch64")]
+            {
+                let at = enter(pid, processor);
+                step(pid);
+                let pc = Registers::of(pid).pc();
+                expect(pc, at + NOP, "a step over a register");
+            }
+        }
+        done.store(true, SeqCst);
+    });
     put_down(pid);
 }
 
@@ -322,6 +360,7 @@ fn main() {
     steps_over_a_call();
     #[cfg(target_arch = "aarch64")]
     steps_over_what_traps();
+    steps_without_the_cpu();
     steps_into_a_handler();
     breakpoint();
     hardware(Watch::Execute, "a hardware breakpoint");

@@ -96,6 +96,9 @@ pub struct Trace {
     /// The mark in the thread's frame that has it step is the tracer's and
     /// not the program's own.
     forced: AtomicBool,
+    /// The CPU made the step that the tracer asked for, and is to say so as
+    /// soon as the thread is back in user mode. That holds until a stop.
+    stepped: AtomicBool,
     /// This CPU looks for the thread's breakpoints.
     armed: AtomicBool,
     /// The thread ends, and traces nobody any more. Written under the lock
@@ -191,6 +194,7 @@ impl Trace {
             due: AtomicBool::new(false),
             told: AtomicU64::new(0),
             forced: AtomicBool::new(false),
+            stepped: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             state: IrqSpinLock::new(State::default()),
@@ -352,6 +356,10 @@ pub(crate) fn relax(frame: &mut TrapFrame) {
     sched::with_current(|task| {
         let trace = &task.user().expect("a user task").trace;
         if trace.involved.load(Ordering::Relaxed) && trace.forced.swap(false, Ordering::Relaxed) {
+            // A CPU that is told of steps takes the mark away as it makes one.
+            if CurrentArch::CPU_STEPS && !frame.steps() {
+                trace.stepped.store(true, Ordering::Relaxed);
+            }
             frame.set_steps(false);
         }
     });
@@ -379,7 +387,7 @@ pub(crate) fn tense(frame: &mut TrapFrame) {
             return;
         }
         let steps = thread.mode().steps;
-        if steps && !frame.steps() {
+        if steps && !frame.steps() && !trace.stepped.load(Ordering::Relaxed) {
             frame.set_steps(true);
             trace.forced.store(true, Ordering::Relaxed);
         }
