@@ -1015,6 +1015,14 @@ impl Draft {
         &self.config
     }
 
+    /// Lets go of all addresses, routes and rules at once, and tells nobody.
+    #[cfg(feature = "ktest")]
+    pub fn clear_paths(&mut self) {
+        self.config.addresses = Pieces::default();
+        self.config.routes = route::Tables::default();
+        self.dirty = true;
+    }
+
     fn tell(&mut self, change: Change) {
         self.steps.push_back(Step::Tell(Box::new(change)));
     }
@@ -1120,12 +1128,18 @@ impl Draft {
         let links = &self.config.links;
         for v6 in [false, true] {
             let rules = self.config.routes.rules_mut(v6);
-            if rules.names_interfaces() {
-                rules.resolve(|name| {
-                    let named = |link: &&Link| link.interface.name.padded() == *name;
-                    links.iter().find(named).map_or(0, Link::index)
-                });
+            // There may be many of both.
+            let names = rules.interfaces().map(|interface| (interface.name, 0));
+            let mut named: BTreeMap<_, _> = names.collect();
+            if named.is_empty() {
+                continue;
             }
+            for link in links.iter() {
+                if let Some(index) = named.get_mut(&link.interface.name.padded()) {
+                    *index = link.index();
+                }
+            }
+            rules.resolve(|name| named.get(name).copied().unwrap_or(0));
         }
     }
 
