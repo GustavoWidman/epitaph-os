@@ -25,7 +25,7 @@ use vfs::{
 };
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
-use super::{check, mm::in_single_frames, sched::Join, Test, TestResult};
+use super::{check, mm::in_single_frames, sched::Join, MostMemory, Test, TestResult};
 use crate::{
     block::{
         self,
@@ -2152,6 +2152,7 @@ pub(crate) fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static
 /// Runs `work` while `spare` pages are left for the contents of files.
 fn short_but_for<T>(spare: usize, work: impl FnOnce() -> T) -> Result<T, &'static str> {
     let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
+    let most = MostMemory::take();
     // Another thread may free some meanwhile.
     let short = (0..100).any(|_| {
         while let Some(frame) = frame::alloc_frame(frame::Purpose::Contents) {
@@ -2166,6 +2167,7 @@ fn short_but_for<T>(spare: usize, work: impl FnOnce() -> T) -> Result<T, &'stati
     for frame in held {
         frame::free_frames(frame, 0);
     }
+    drop(most);
     check(short, "memory was left for the contents of files")?;
     Ok(result)
 }

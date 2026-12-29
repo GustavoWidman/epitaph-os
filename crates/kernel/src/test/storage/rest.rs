@@ -32,7 +32,7 @@ use crate::{
     mm::frame,
     sched,
     sync::IrqSpinLock,
-    test::{check, file_map, sched::Join, TestResult},
+    test::{check, file_map, sched::Join, MostMemory, TestResult},
     time::{self, skip},
 };
 
@@ -622,6 +622,7 @@ pub(super) fn with_little_memory() -> TestResult {
     ram.served.lock().clear();
     // All that is there, which takes the pages of the file as well.
     let mut held = Vec::with_capacity(crate::mm::stats().total_bytes as usize / PAGE_SIZE);
+    let most = MostMemory::take();
     while let Some(frame) = frame::alloc_frame(frame::Purpose::Program) {
         held.push(frame);
     }
@@ -632,6 +633,7 @@ pub(super) fn with_little_memory() -> TestResult {
     for frame in held.drain(..) {
         frame::free_frames(frame, 0);
     }
+    drop(most);
     check(is_none, "there was memory for the record")?;
     check(ram.served.lock().is_empty(), "a disk at rest was used")?;
     holds(&file, &data)?;
