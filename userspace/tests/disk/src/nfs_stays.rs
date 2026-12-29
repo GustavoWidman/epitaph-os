@@ -1,0 +1,540 @@
+//! Has programs go on with files of an NFS server under one kernel after
+//! another. The server is Linux on a machine beside. Programs have files open
+//! and locked there, map them, run one, are half through a directory, keep one
+//! that has no name any more, write to one all the while and lose changes that
+//! the server does not take. The first process asks the server's machine what
+//! it has of that. The machine mounts more of the server under a later kernel,
+//! and one kernel starts while there is no server, which is back afterwards and
+//! has forgotten everything. With a write on its way to a server that says
+//! nothing, none starts.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{chown, fchown, FileExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cases::identity::{expect, must};
+use cases::locks::{flock, record, F_OFD_SETLK, F_SETLK, F_WRLCK, LOCK_EX, LOCK_NB};
+use cases::nfs_beside::{
+    numbers, serve, serves, try_mount_of, Beside, AT, BELOW, SERVER, SLOW_PORT,
+};
+use cases::nfs_use::{entries, same, soon, Mapped};
+use cases::raw::{call, Sys, EACCES, EAGAIN, EBUSY, ECANCELED, EIO};
+use cases::{fail, sys};
+use disk::next::{self, is_emulated, say, Next};
+use disk::stay::{self, compare, make, mount, unmount, Child, NODEV, NOEXEC, NOSUID};
+
+/// How many kernels they go on under.
+const KERNELS: u32 = 6;
+/// The kernel under which another mount comes.
+const JOINED: u32 = 2;
+/// The kernel that gives up as many starts once it has written all down.
+const REFUSING: u32 = 3;
+const REFUSED: u32 = 5;
+/// The kernel that starts while there is no server.
+const ALONE: u32 = 5;
+/// The kernel that gets no more memory to go on with than was counted, and
+/// leaves as little to the next one, which has no room to load another.
+const TIGHT: u32 = 5;
+/// The one that does not start as long as the server owes an answer.
+const WAITING: u32 = 6;
+/// How many milliseconds the server takes to answer the other mount, and to
+/// have on its disk what was written there, by the kernel that starts.
+const SLOW: [(u32, &str); 2] = [(JOINED, "slow 50 50"), (REFUSING, "slow 1 300")];
+/// Where the other mount is.
+const AGAIN: &str = "/tmp/again";
+/// Has this program do nothing but wait.
+const WAIT: &str = "wait";
+/// How many lines the files have that the server's machine made.
+const LINES: usize = 40_000;
+const PAGE: usize = 4096;
+/// How many names there are in a directory.
+const NAMES: usize = 300;
+/// A user who owns a file there.
+const USER: u32 = 1000;
+/// The files of the program that loses changes, and its place among all.
+const REFUSED_FILES: &str = "heard unheard";
+const LOSER: usize = 5;
+/// How long the first request to a server may take under the next kernel. One
+/// that is lost on its way goes out again after a second.
+const FIRST: Duration = Duration::from_millis(900);
+
+fn main() -> ! {
+    if env::args().nth(1).as_deref() == Some(WAIT) {
+        stay::answer(|| ());
+    }
+    let bare = NOSUID | NODEV | NOEXEC;
+    mount("proc", "/proc", "proc", bare, "");
+    mount("tmpfs", "/tmp", "tmpfs", NOSUID | NODEV, "");
+    if serves() {
+        mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
+        serve();
+        fail("the server is over");
+    }
+    let next = Next::on_disk();
+    stay::begin();
+    mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
+    let mut beside = Beside::find();
+    make(AT);
+    make(AGAIN);
+    join(AT, 2049);
+    prepare(&mut beside);
+    let children = [
+        Child::new("with locks", locks),
+        Child::new("with a file without a name", hides),
+        Child::new("that maps a file", maps),
+        Child::new("that is half through a directory", lists),
+        Child::new("of another user", is_another),
+        Child::new("that loses changes", loses),
+        runs(),
+    ];
+    // Its changes are lost right before the first start.
+    beside.order(&format!("chown 0:0 {REFUSED_FILES}"));
+    children[LOSER].look();
+    let mut writers = vec![Child::new("that writes", || writes(AT))];
+    let first = must(File::create(format!("{AT}/first")), "create");
+    for number in 1..=KERNELS {
+        match number {
+            REFUSING => next.load_with(number, &format!("epitaph.handover=refuses:{REFUSED}")),
+            TIGHT => next.load_with(number, "epitaph.handover=tight"),
+            _ => next.load(number),
+        }
+        match number {
+            JOINED => {
+                beside.order(&format!("chown {USER}:{USER} {REFUSED_FILES}"));
+                join(AGAIN, SLOW_PORT);
+                writers.push(Child::new("that writes far away", || writes(AGAIN)));
+                writers.push(Child::new("that writes much", fills));
+            }
+            ALONE => {
+                writers.drain(..).for_each(Child::end);
+                for at in [AT, AGAIN] {
+                    has_written(&mut beside, at);
+                }
+                // Nobody waits for the end of an opening.
+                soon("the end of what was written", || {
+                    let opened = beside.order("opened");
+                    !opened.contains("much") && !opened.contains("written")
+                });
+            }
+            WAITING => silent(&mut beside, &first),
+            _ => {}
+        }
+        if let Some((_, slow)) = SLOW.iter().find(|(own, _)| *own == number) {
+            beside.order(slow);
+        }
+        if number == REFUSING + 1 {
+            (0..REFUSED).for_each(|_| start(Err(ECANCELED)));
+            children.iter().for_each(Child::look);
+        }
+        let seen = look(&mut beside);
+        if number == ALONE {
+            // It would have to be there for a write.
+            must(call(Sys::sync, []), "sync");
+            beside.order("stop");
+        }
+        start(Ok(0));
+        next::look_at_count(number);
+        if number == ALONE {
+            beside.order("start");
+        }
+        let begun = Instant::now();
+        must(first.write_all_at(&[number as u8; 100], 0), "write");
+        must(first.sync_all(), "fsync");
+        let took = begun.elapsed();
+        say(&format!("the server has a write {took:?} after the start"));
+        if number != ALONE && !is_emulated() && took > FIRST {
+            fail("the first request takes long");
+        }
+        children.iter().chain(&writers).for_each(Child::look);
+        compare(&seen, &look(&mut beside));
+        say(&format!("files of a server are kept under kernel {number}"));
+    }
+    drop(first);
+    children.into_iter().for_each(Child::end);
+    // The last to close a file that has no name takes it away.
+    soon("the end of a file without a name", || {
+        let names = entries(Path::new(AT));
+        !names.iter().any(|name| name.starts_with(".nfs"))
+    });
+    expect(beside.order("opened"), String::new(), "what is open");
+    for at in [AT, AGAIN] {
+        must(unmount(at, 0), at);
+    }
+    soon("the end of the clients", || beside.order("clients") == "0");
+    say(&format!(
+        "files of a server went on under {KERNELS} kernels"
+    ));
+    loop {
+        thread::park();
+    }
+}
+
+fn join(at: &str, port: u16) {
+    let options = format!("vers=4.2,port={port}");
+    must(try_mount_of((SERVER, "/"), at, &options, 0), at);
+}
+
+/// Has the server's machine make the files that the programs use, and puts this
+/// program there.
+fn prepare(beside: &mut Beside) {
+    for name in ["locked", "mapped"] {
+        beside.order(&format!("numbers {LINES} {name}"));
+    }
+    beside.order(&format!(
+        "echo here > {BELOW}/below; mkdir many; cd many; \
+         i=0; while [ $i -lt {NAMES} ]; do : > file_$i; i=$((i+1)); done"
+    ));
+    let own = must(env::current_exe(), "this program");
+    must(fs::copy(own, format!("{AT}/program")), "a program there");
+}
+
+/// What the kernel says of the mounts, and the server of what is open and
+/// locked.
+fn look(beside: &mut Beside) -> Vec<(String, String)> {
+    let mounts = "/proc/self/mountinfo";
+    let below = format!("{AT}/{BELOW}/below");
+    let text = must(fs::read_to_string(&below), &below);
+    // Nobody waits for the end of an opening.
+    soon("the end of a file that was read", || {
+        !beside.order("opened").contains("below ")
+    });
+    let mut seen = vec![
+        (below, text),
+        (mounts.into(), must(fs::read_to_string(mounts), mounts)),
+        ("what is open".into(), beside.order("opened")),
+    ];
+    for range in ["0 10", "10 10", "20 10", "30 10"] {
+        let answer = beside.order(&format!("try ex {range} locked"));
+        seen.push((format!("a lock of {range}"), answer));
+    }
+    seen.push((
+        "a lock of all".into(),
+        beside.order("try ex 0 0 locked_whole"),
+    ));
+    seen
+}
+
+/// Starts the next kernel, or has it given up.
+fn start(wanted: Result<u64, i32>) {
+    let mut busy = 0;
+    loop {
+        match next::reboot() {
+            Err(EBUSY) if busy < 20 => {
+                busy += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => {
+                expect(result, wanted, "starting the next kernel");
+                break;
+            }
+        }
+    }
+    if busy != 0 {
+        say(&format!("{busy} starts were refused before one"));
+    }
+}
+
+/// Has the server say nothing while a write is on its way to it, which keeps
+/// the next kernel from starting.
+fn silent(beside: &mut Beside, file: &File) {
+    beside.order("silent 5");
+    thread::sleep(Duration::from_millis(600));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            must(file.write_all_at(b"on its way", 200), "write");
+            must(file.sync_all(), "fsync");
+        });
+        thread::sleep(Duration::from_millis(100));
+        let begun = Instant::now();
+        expect(next::reboot(), Err(EIO), "a start with a write on its way");
+        say(&format!("that was refused after {:?}", begun.elapsed()));
+    });
+}
+
+/// Has a file open with locks of each kind, and changes it.
+fn locks() -> impl FnMut() {
+    let open = |name: &str| {
+        let path = format!("{AT}/{name}");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        must(options.open(&path), &path)
+    };
+    let file = open("locked");
+    expect(
+        record(&file, F_OFD_SETLK, F_WRLCK, (0, 10)),
+        0,
+        "F_OFD_SETLK",
+    );
+    expect(record(&file, F_SETLK, F_WRLCK, (20, 10)), 0, "F_SETLK");
+    let whole = open("locked_whole");
+    expect(flock(&whole, LOCK_EX), 0, "flock");
+    let mut text = numbers(LINES);
+    let mut turn = 0;
+    move || {
+        turn += 1;
+        let mut is = vec![0; text.len()];
+        must(file.read_exact_at(&mut is, 0), "read");
+        same("the file with locks", &is, &text);
+        let piece = format!("turn {turn} ");
+        let at = turn * PAGE - 3;
+        text[at..at + piece.len()].copy_from_slice(piece.as_bytes());
+        must(file.write_all_at(piece.as_bytes(), at as u64), "write");
+        must(file.sync_all(), "fsync");
+        let same_file = must(whole.metadata(), "fstat").ino();
+        let others = [open("locked"), open("locked_whole")];
+        expect(
+            must(others[1].metadata(), "fstat").ino(),
+            same_file,
+            "its number",
+        );
+        let taken = record(&others[0], F_OFD_SETLK, F_WRLCK, (0, 10));
+        expect(taken, EAGAIN, "a lock that is taken");
+        expect(flock(&others[1], LOCK_EX | LOCK_NB), EAGAIN, "flock");
+    }
+}
+
+/// Has a file open that has no name any more.
+fn hides() -> impl FnMut() {
+    let path = format!("{AT}/gone");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    let file = must(options.open(&path), &path);
+    must(fs::remove_file(&path), &path);
+    let mut text = Vec::new();
+    move || {
+        let mut is = vec![0; text.len()];
+        must(file.read_exact_at(&mut is, 0), "read");
+        same("a file without a name", &is, &text);
+        expect(Path::new(&path).exists(), false, "whether it has its name");
+        must(file.write_all_at(&[b'x'; 5000], text.len() as u64), "write");
+        text.extend([b'x'; 5000]);
+    }
+}
+
+/// Changes a file by a mapping, which has no descriptor.
+fn maps() -> impl FnMut() {
+    let mut text = numbers(LINES);
+    let path = format!("{AT}/mapped");
+    let file = OpenOptions::new().read(true).write(true).open(&path);
+    let mapped = Mapped::new(&must(file, &path), text.len());
+    let mut turn = 0;
+    move || {
+        turn += 1;
+        let mut is = vec![0; text.len()];
+        mapped.get(0, &mut is);
+        same("a mapped file", &is, &text);
+        for at in [turn * PAGE + 5, text.len() - 100 * turn] {
+            text[at] = b'A' + turn as u8;
+            mapped.put(at, &text[at..=at]);
+        }
+        // Half of the time the kernel has to see to that as it leaves.
+        if turn % 2 == 0 {
+            mapped.sync();
+        }
+    }
+}
+
+/// Is in a directory and reads some names of it under each kernel.
+fn lists() -> impl FnMut() {
+    let path = format!("{AT}/many");
+    must(env::set_current_dir(&path), &path);
+    let directory = must(File::open("."), "the directory");
+    let mut names = BTreeSet::new();
+    let mut turns = 0;
+    move || {
+        turns += 1;
+        // All others at the end.
+        let mut left = if turns > KERNELS { usize::MAX } else { 1 };
+        while left != 0 {
+            let more = stay::entries(&directory, 1024);
+            left = if more.is_empty() { 0 } else { left - 1 };
+            for name in more {
+                expect(names.insert(name.clone()), true, &name);
+            }
+        }
+        expect(Path::new("file_7").exists(), true, "a name in it");
+        if turns > KERNELS {
+            expect(names.len(), NAMES + 2, "how many names there were");
+        }
+    }
+}
+
+/// Has files asked for in the name of the user alone. The first process hears
+/// of this one as before.
+fn asks_as_user() {
+    must(call(Sys::setgroups, [0, 0]), "setgroups");
+    for own in [Sys::setfsgid, Sys::setfsuid] {
+        must(call(own, [USER.into()]), "the user");
+        // It never fails, and returns who it was.
+        let is = must(call(own, [USER.into()]), "the user");
+        expect(is, USER.into(), "who asks for files");
+    }
+}
+
+/// Writes to a file that only another user may use, whom the server is asked
+/// for.
+fn is_another() -> impl FnMut() {
+    let path = format!("{AT}/private");
+    must(fs::write(&path, "0"), &path);
+    let mode = PermissionsExt::from_mode(0o600);
+    must(fs::set_permissions(&path, mode), &path);
+    must(chown(&path, Some(USER), Some(USER)), &path);
+    asks_as_user();
+    let file = OpenOptions::new().read(true).write(true).open(&path);
+    let file = must(file, &path);
+    let mut turn = 0u8;
+    move || {
+        let mut is = [0];
+        must(file.read_exact_at(&mut is, 0), "read");
+        expect(is[0], b'0' + turn, "what another user wrote");
+        turn += 1;
+        must(file.write_all_at(&[b'0' + turn], 0), "write");
+        must(file.sync_all(), "fsync");
+    }
+}
+
+/// Writes to files that the server no longer lets it change, and hears of that
+/// once by each descriptor, also by those that it asks under the next kernel.
+fn loses() -> impl FnMut() {
+    let open = |name: &str| {
+        let path = format!("{AT}/{name}");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        must(options.open(&path), &path)
+    };
+    for name in REFUSED_FILES.split(' ') {
+        let file = open(name);
+        must(file.set_permissions(PermissionsExt::from_mode(0o600)), name);
+        must(fchown(&file, Some(USER), Some(USER)), name);
+    }
+    asks_as_user();
+    let [first, second, third] = [(); 3].map(|()| open("heard"));
+    let alone = open("unheard");
+    fn failed(result: io::Result<()>) -> Option<i32> {
+        result.err().and_then(|why| why.raw_os_error())
+    }
+    let sync = |file: &File| failed(file.sync_all());
+    let write = |file: &File| failed(file.write_all_at(b"changes", 0));
+    let mut turn = 0;
+    move || {
+        turn += 1;
+        match turn {
+            2 => {
+                expect(write(&first), None, "a write");
+                expect(sync(&first), Some(EIO), "the first fsync");
+                expect(sync(&first), None, "another fsync");
+                // The kernel has it go to the server as it leaves.
+                expect(write(&alone), None, "a write that nobody asks for");
+            }
+            3 => {
+                expect(sync(&first), None, "an fsync after a start");
+                expect(sync(&second), Some(EIO), "that of another one");
+                expect(sync(&second), None, "its second fsync");
+                expect(write(&third), Some(EIO), "the next write of a third");
+                expect(sync(&alone), Some(EIO), "the fsync that comes late");
+                // It has to read again what was lost. Root could.
+                expect(write(&alone), Some(EACCES), "a write of the same user");
+            }
+            4 => {
+                for file in [&first, &second, &alone] {
+                    expect(write(file), None, "a write that may be");
+                    expect(sync(file), None, "an fsync of it");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs a program that is on the server.
+fn runs() -> Child {
+    let path = must(CString::new(format!("{AT}/program")), "a path");
+    let wait = must(CString::new(WAIT), "an argument");
+    let pid = sys::spawn(|| {
+        let args = [path.as_ptr() as u64, wait.as_ptr() as u64, 0];
+        let none = [0u64];
+        let call = call(
+            Sys::execve,
+            [
+                path.as_ptr() as u64,
+                args.as_ptr() as u64,
+                none.as_ptr() as u64,
+            ],
+        );
+        fail(format!("a program of the server: {call:?}"));
+    });
+    let name = "that runs from the server";
+    Child { name, pid }.ready()
+}
+
+/// The file that is written all the while by the mount `at`.
+fn written(at: &str) -> String {
+    format!("{at}/written_{}", &at[5..])
+}
+
+/// Never stops to write as much as the server takes, so that there is always
+/// something that it has yet to have on its disk.
+fn fills() -> impl FnMut() {
+    const PIECE: usize = 256 << 10;
+    let path = format!("{AGAIN}/much");
+    let file = must(File::create(&path), &path);
+    let written = Arc::new(AtomicU64::new(0));
+    let count = written.clone();
+    thread::spawn(move || {
+        let piece = vec![7; PIECE];
+        for number in 1..=u64::MAX {
+            let at = number % 64 * PIECE as u64;
+            must(file.write_all_at(&piece, at), "write");
+            count.store(number, Ordering::Release);
+        }
+    });
+    let mut last = 0;
+    move || {
+        soon("a further piece", || written.load(Ordering::Acquire) > last);
+        last = written.load(Ordering::Acquire);
+    }
+}
+
+/// Never stops to write lines to the end of a file.
+fn writes(at: &str) -> impl FnMut() {
+    let path = written(at);
+    let written = Arc::new(AtomicU64::new(0));
+    let count = written.clone();
+    let mut file = must(File::options().append(true).create(true).open(&path), &path);
+    thread::spawn(move || {
+        for number in 1..=u64::MAX {
+            must(file.write_all(format!("{number}\n").as_bytes()), "write");
+            count.store(number, Ordering::Release);
+            if number % 1000 == 0 {
+                must(file.sync_all(), "fsync");
+            }
+            if number % 10 == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    let mut last = 0;
+    move || {
+        soon("a further line", || written.load(Ordering::Acquire) > last);
+        last = written.load(Ordering::Acquire);
+    }
+}
+
+/// Looks whether the server has every line that was written.
+fn has_written(beside: &mut Beside, at: &str) {
+    let path = written(at);
+    must(must(File::open(&path), &path).sync_all(), "fsync");
+    let text = must(fs::read(&path), &path);
+    let count = text.iter().filter(|&&byte| byte == b'\n').count();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    beside.has_numbers(name, count);
+    say(&format!("the server has all of {count} lines"));
+}

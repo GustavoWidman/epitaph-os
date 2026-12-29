@@ -1117,6 +1117,7 @@ pub(super) const GROUPS_TEST: &str = "kexec::groups";
 pub(super) const PIDS_TEST: &str = "kexec::pids";
 pub(super) const NETWORKS_TEST: &str = "kexec::networks";
 pub(super) const WIREGUARD_TEST: &str = "kexec::wireguard";
+pub(super) const KEXEC_NFS_TEST: &str = "kexec::nfs";
 pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
 pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 pub(super) const FILTER_TEST: &str = "kexec::filter";
@@ -1151,6 +1152,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     PIDS_TEST,
     NETWORKS_TEST,
     WIREGUARD_TEST,
+    KEXEC_NFS_TEST,
     INTERFACES_TEST,
     FAR_END_TEST,
     FILTER_TEST,
@@ -1738,7 +1740,7 @@ impl Boot<'_> {
     pub(super) fn has_other_beside(&self) -> bool {
         self.variant
             .alone
-            .is_some_and(|name| NFS_TESTS.contains(&name))
+            .is_some_and(|name| name == KEXEC_NFS_TEST || NFS_TESTS.contains(&name))
     }
 
     /// How many machines it runs at once.

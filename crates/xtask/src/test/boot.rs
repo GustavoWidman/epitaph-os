@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::beside;
+use super::beside::{self, Beside};
 use super::build::{
     image_path, initramfs_path, kernel_path, manager_path, other_kernel_path, paths_of, Kernels,
     PROXY_BENCH,
@@ -18,10 +18,10 @@ use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
     CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
-    KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MAIL_RESETS, MEMORY_FILES_TEST,
-    MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST,
-    OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
-    SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MAIL_RESETS,
+    MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NO_SCREEN,
+    OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
+    SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
     TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
@@ -254,6 +254,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (PIDS_TEST, run_pids),
         (NETWORKS_TEST, run_networks),
         (WIREGUARD_TEST, run_wireguard),
+        (KEXEC_NFS_TEST, run_nfs),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
         (FILTER_TEST, run_filter),
@@ -547,6 +548,18 @@ fn run_wireguard(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String>
     const DONE: &str = "kexec: tunnels went on under 6 kernels";
     let options = "init=/libexec/wireguard_stays panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has programs go on with files that the machine beside serves.
+fn run_nfs(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: files of a server went on under 6 kernels";
+    const INIT: &str = "init=/libexec/nfs_stays";
+    let server = Beside::start(boot, &format!("{INIT} serves"), work_dir, log)?;
+    let mut boot = boot.clone();
+    boot.variant.cable = Some(server.cable());
+    let result = run_until(&boot, &format!("{INIT} panic=1"), DONE, work_dir, log);
+    server.end(log);
+    result.map(drop)
 }
 
 /// Has the cards of a machine go on as somebody set them up.
@@ -990,6 +1003,12 @@ impl Session {
                 disks.extend(drive_args(boot.target, device, &[drive])?);
             }
             let mut cards: Vec<Card> = every_card().collect();
+            if let Some(Cable::At(_)) = boot.variant.cable {
+                // Two machines on a cable have different addresses, and this
+                // one needs no more than that card.
+                cards.truncate(1);
+                cards[0].index = 1;
+            }
             cards[0].cable = boot.variant.cable.clone();
             disks.extend(cards.iter().flat_map(Card::args));
         }
