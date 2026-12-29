@@ -170,6 +170,11 @@ pub fn objects<'a>(
                 added?;
             }
             (Contents::Vdso(version), len)
+        } else if let Some(vdso) = object.copied_from() {
+            // It came before this one.
+            let number = objects.number_of(&**vdso, sharing).ok_or(Errno::EAGAIN)?;
+            let (_, len) = vdso_of(&**vdso).ok_or(Errno::EINVAL)?;
+            (Contents::VdsoInTime(number), len)
         } else if let Some(ring) = object.ring() {
             for index in 0..ring.len() {
                 let page = Page::Frame(ring.frame(index));
@@ -228,16 +233,22 @@ fn keep_memory(memory: &SharedAnonymous, owner: &Owner, kept: &mut Kept) -> Resu
 /// What a mapping shows, and whether others see what is stored there.
 type Seen = (Arc<dyn MemoryObject>, Sharing);
 
-/// What the mappings show, and the rings of `io_setup`, whose programs may have
-/// unmapped them. By [`MemoryObject::serial`], and many of them more than once.
+/// What the mappings show, the rings of `io_setup`, whose programs may have
+/// unmapped them, and the vDSO that a copy for time namespaces is of. By
+/// [`MemoryObject::serial`], and many of them more than once.
 fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Seen>, Errno> {
     let mut all: Vec<Seen> = Vec::new();
     for mm in spaces {
         make_room(&mut all, mm.with(|space| space.vmas.len()))?;
         mm.with(|space| {
-            space.vmas().try_for_each(|vma| match &vma.backing {
-                Backing::Object { object, .. } => push(&mut all, (object.clone(), vma.sharing)),
-                Backing::Anonymous => Ok(()),
+            space.vmas().try_for_each(|vma| {
+                let Backing::Object { object, .. } = &vma.backing else {
+                    return Ok(());
+                };
+                if let Some(vdso) = object.copied_from() {
+                    push(&mut all, (vdso.clone(), vma.sharing))?;
+                }
+                push(&mut all, (object.clone(), vma.sharing))
             })
         })?;
         for (_, context) in mm.aio.all()? {
@@ -290,8 +301,8 @@ pub fn space(
 }
 
 /// Fails if a frame that `mm` has in place is not `marked`, by its number, and
-/// no file has it, which the next kernel reads again. That finds a kind of page
-/// that [`space`] does not know to be one.
+/// the next kernel does not [have it again](is_made_again) either. That finds a
+/// kind of page that [`space`] does not know to be one.
 pub fn check(mm: &Mm, marked: impl Fn(u64) -> bool) -> Result<(), Errno> {
     let mut at = 0;
     while at < USER_END {
@@ -309,7 +320,7 @@ pub fn check(mm: &Mm, marked: impl Fn(u64) -> bool) -> Result<(), Errno> {
                 }
                 let vma = vma_of(space, &mut last, &entry)?;
                 match shown_by(vma, virt) {
-                    Some((object, index)) if is_of_file(object, index, frame) => Ok(()),
+                    Some((object, index)) if is_made_again(object, index, frame) => Ok(()),
                     _ => Err(refused(&format_args!("nobody keeps the page at {virt:#x}"))),
                 }
             })
@@ -364,7 +375,7 @@ fn keep(
         let number = objects.number_of(object, vma.sharing);
         let number = number.ok_or(Errno::EAGAIN)?;
         let own = kept.frame_of(&Owner::Object(number), index);
-        if own == Some(frame.pfn() as u64) || is_of_file(object, index, frame) {
+        if own == Some(frame.pfn() as u64) || is_made_again(object, index, frame) {
             return Ok(());
         }
     }
@@ -386,11 +397,16 @@ fn shown_by(vma: &Vma, virt: u64) -> Option<(&dyn MemoryObject, u64)> {
 }
 
 /// Whether `frame` is page `index` of the file that `object` is of, which the
-/// next kernel finds there.
-fn is_of_file(object: &dyn MemoryObject, index: u64, frame: PhysAddr) -> bool {
+/// next kernel finds there, or of a copy of the vDSO, which that one makes.
+fn is_made_again(object: &dyn MemoryObject, index: u64, frame: PhysAddr) -> bool {
     let mut is_its = false;
     if object.file().is_some() {
         object.frames_in(index..index + 1, &mut |_, own| is_its |= own == frame);
+    } else if object.copied_from().is_some() {
+        if let Ok(own) = object.frame(index, false) {
+            is_its = own == frame;
+            frame::put_frames(own);
+        }
     }
     is_its
 }

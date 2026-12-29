@@ -10,10 +10,10 @@ use crate::{
     order::sort_by_key,
     parts::{
         Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, DiskSettings, FatVolume,
-        File, GoesOn, Gone, Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase,
-        Pipe, Place, PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space,
-        TcpConnection, TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To,
-        Worker,
+        File, GoesOn, Gone, Handlers, Host, Interest, Interests, Life, Mapping, News, Object,
+        Owner, Phase, Pipe, Place, PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting,
+        Space, TcpConnection, TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock,
+        TimerTells, To, Worker,
     },
     record::place_of,
     section::Section,
@@ -293,6 +293,7 @@ impl Record {
         each(&self.objects, |object| match &object.contents {
             Contents::File(_) if object.len != 0 => Err("a length that is the file's"),
             Contents::File(place) => is_there(place),
+            Contents::VdsoInTime(other) => self.check_copy(object, *other),
             Contents::Vdso(_) | Contents::Memory(_) | Contents::Ring => Ok(()),
         })?;
         each(&self.spaces, |space| {
@@ -331,6 +332,21 @@ impl Record {
             is_there(&places.root)?;
             is_there(&places.working)
         })
+    }
+
+    /// Whether `object` can be the copy of the vDSO with the number `other`.
+    fn check_copy(&self, object: &Object, other: u32) -> Checked {
+        let vdso = find(&self.objects, |at| at.number, other).ok_or(NO_OBJECT)?;
+        let is_before = other < object.number;
+        let is_vdso = matches!(vdso.contents, Contents::Vdso(_));
+        if !is_before || !is_vdso || vdso.len != object.len {
+            return Err("a copy of what is no vDSO");
+        }
+        let mut runs = self.runs_of(Owner::Object(object.number));
+        match runs.any(|runs| !runs.is_empty()) {
+            true => Err("a copy with pages of its own"),
+            false => Ok(()),
+        }
     }
 
     /// No two have the same serial number, and neither a pidfd nor a sender has
