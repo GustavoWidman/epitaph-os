@@ -4,7 +4,6 @@
 
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{
-    hint::spin_loop,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -22,7 +21,10 @@ use crate::{
     sched,
     terminal::{Line, Terminal, OUTPUT},
     test::{Test, TestResult},
-    time,
+    time::{
+        self,
+        skip::{self, Skips},
+    },
     virtio_pci::{Transport, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER, QUEUE_SIZE},
 };
 
@@ -51,6 +53,7 @@ struct Simulated {
     terminal: Arc<Terminal>,
     /// How many buffers it has read.
     seen: u16,
+    _skips: Skips,
 }
 
 impl Simulated {
@@ -64,6 +67,7 @@ impl Simulated {
             registers,
             terminal: terminal(Port::new(&transport)?),
             seen: 0,
+            _skips: skip::idle_time(),
         })
     }
 
@@ -254,7 +258,7 @@ fn finish_unread() -> TestResult {
 
 /// How long the end of the machine takes if the host reads nothing.
 fn finish_masked(terminal: &Terminal) -> Duration {
-    masked(|| finish_on(terminal, spin_loop))
+    masked(|| finish_on(terminal, || skip::pass(Duration::from_millis(1))))
 }
 
 /// How long `run` takes with interrupts off.
