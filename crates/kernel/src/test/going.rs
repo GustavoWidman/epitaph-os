@@ -8,7 +8,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use cred::UserNs;
 use vfs::{FileSystem, OpenFile, Page, Vfs};
 
-use super::{cairn, check, file_map::create_in, sched::Join, storage, Test, TestResult};
+use super::{
+    cairn, check, file_map::create_in, rounds_of_race, sched::Join, storage, Test, TestResult,
+};
 use crate::{
     block::{
         cache::page_address,
@@ -245,9 +247,8 @@ fn waited_for() -> TestResult {
     check(dropped == 1, "a page did not go")
 }
 
-/// The pages of a file that rounds go over, and how many rounds.
+/// The pages of a file that rounds go over.
 const PAGES: u64 = 256;
-const ROUNDS: usize = 200;
 /// From this page on the file is cut in [`beside_a_cut`].
 const CUT: u64 = PAGES / 2;
 
@@ -378,7 +379,7 @@ fn beside(fs: Arc<dyn FileSystem>, beside: Beside, cuts: bool) -> Result<usize, 
     })?;
     let mut dropped = 0;
     let mut synced = Ok(());
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds_of_race(200) {
         // What was changed may go once the disk has it.
         synced = synced.and(inode.fsync(false));
         dropped += caches::drop_used(&Choice::all(), PAGES as usize);
