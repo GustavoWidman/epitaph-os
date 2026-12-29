@@ -1585,22 +1585,19 @@ A boot may run for 60 seconds, each of a crash test's two boots too, the `ktest`
 nix develop -c cargo xtask lint    # the format, clippy on every target and feature, the workflows, the scripts
 ```
 
-`.github/workflows/check.yml` runs on every pull request, and on `main` after a merge. Its jobs run side by side:
+`.github/workflows/check.yml` runs on every pull request. Its job `plan` says [which of the others](#which-checks-a-change-needs) the change needs, and they run side by side:
 
 | Job | What it runs |
 | --- | --- |
 | `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
 | `unit tests (crates)`, `unit tests (services)` | `cargo xtask host --part crates` and `--part services` |
-| `x86_64 on initramfs (1/2)` and `(2/2)`, `x86_64 on disk` | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM. Two runners split the initramfs tests. |
-| `aarch64 on initramfs (1/3)` to `(3/3)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Three runners split the initramfs tests. |
-| `x86_64 on disk (nixos)`, `aarch64 on disk (nixos)`, `aarch64 on disk (nixos-mixed)` | The boots of whole NixOS systems. On aarch64 the plain one has a runner of its own. |
-| `aarch64 on disk (server, store, swap)` | The `server-epitaph` boot on emulated aarch64, including Docker, Podman, the scope checks and Prometheus, and the `store` and `swap` boots, which `aarch64 on disk` has no time for. |
-| `x86_64 on disk (kexec)`, `aarch64 on disk (kexec)`, `aarch64 on disk (kexec, network)` | The machines on which one kernel starts the next. Emulated aarch64 takes two runners, the second of which has `kexec::network`, which takes longest, and seven more. `kexec::units` runs beside the crash tests on both architectures, in `x86_64 on disk (crash, units)` and `aarch64 on disk (crash, cairn, units)`. |
+| `x86_64 (1/3)` and so on | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM, with the tests on Linux in a whole run or for a test that changed. `.github/workflows/boots.yml` has the steps. The `short` tests of [xfstests](#xfstests) and the [mail servers](#a-test-with-mail-servers) are among them. |
+| `aarch64 (1/7)` and so on | Epitaph on emulated `aarch64` |
+| `ktest on x86_64`, `ktest on aarch64` | The boots of the kernel with its own tests, which is built for them |
 | `Translated shell commands on x86_64` | The host tests of the translator, `cargo test --example vectors` in `userspace/translator`, and `apps::commands` with foreign bash and coreutils |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
-| `xfstests on x86_64` | The `short` tests of [xfstests](#xfstests) on Epitaph. In a pull request only if it touches `crates/ext4`, `crates/vfs`, `fs` or `block` in `crates/kernel/src`, `userspace/tests/xfstests` or the workflow, which the job `changes` finds out. |
-| `Mail servers on x86_64` | The [`mail-epitaph`](#a-test-with-mail-servers) boot without `bench`, and `reset` in a boot of its own. In a pull request only if `xfstests` runs or it touches the service manager or compiled activation (`crates/activation`, `dbus`, `service-script` or `unit`, `userspace/epitaph`, `init` or `journal`), a file directly in `nixos` other than `server.nix`, `userspace/tests/mail` or `flake.lock`. |
-| `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
+| `host tests`, `qemu tests` | Nothing: they pass when every job above that the plan asks for did, and are what the branch rules ask for |
+| `whole` | Nothing: it passes with the two above, and only a run of everything has it. A release looks for it |
 
 ### Which checks a change needs
 
@@ -1614,13 +1611,15 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 
 `crates/xtask/src/test/areas.toml` has the areas: paths, or a crate with all that it is built from, and the boots that a change there needs, as filters of `cargo xtask test`. A file may be in several. The file of a test has that test run on both kernels, both machines and with one CPU, as far as it is there. The kernel and every crate in it take all suites of x86_64 that end within two minutes, and on emulated aarch64 the tests of the kernel, of registers and traps, and one crash. A pull request boots no [benches](#comparing-kernels) unless it changes one. The table says why for each area.
 
+If a pull request needs more than the plan gives it, give it the label `whole` and re-run all jobs of `check`: the plan reads the labels each time that it runs, and a push after that has everything as well.
+
 A new directory needs an area or a place in one of the lists: `test_plan.py` fails for a file that has none, and until then a change to it is a whole run. A host test of xtask fails if a filter of the table names nothing, or if a boot of the catalog is in no whole run.
 
-The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. The kernel with its own tests is another one, so the boots of it have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
+The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. The boots of the kernel with its own tests have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
 
 A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
-No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
+No job may take more than 25 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
 
 GitHub runs 40 jobs of the repository at a time. To measure something on its runners, copy `.github/measure.yml` to `.github/workflows/measure.yml` on a branch `measure/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most.
 

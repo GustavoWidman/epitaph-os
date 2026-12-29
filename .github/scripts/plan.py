@@ -586,9 +586,12 @@ def matrix(tree, plan, seconds):
             of = f"{job}/{jobs}"
             name = f"{arch} ({of})" if jobs > 1 else arch
             shard = [f"--shard {of}"] if jobs > 1 else []
-            archs[arch]["boots"].append(
-                entry(name, scale, f"-{job}", chosen + shard, boots, jobs)
-            )
+            it = entry(name, scale, f"-{job}", chosen + shard, boots, jobs)
+            # One of them has a test of the service manager read all units of the
+            # NixOS machine as well.
+            epitaph = next(run for run, its in RUNS.items() if its == (arch, "epitaph"))
+            it["units"] = job == 1 and "nixos" in plan.boots[epitaph]
+            archs[arch]["boots"].append(it)
     return {arch: found for arch, found in archs.items() if found["boots"] or found["ktest"]}
 
 
