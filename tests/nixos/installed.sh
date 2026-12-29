@@ -662,8 +662,8 @@ case $step in
         done
         to newer switch
         remember
-        # A session with something that no kernel takes.
-        admin unshare --time --fork sleep 1000 &
+        # A session with a file that no kernel takes from another.
+        admin 'exec sleep 1000 3< /dev/fuse' &
         until pgrep -x sleep -a | grep -q ' 1000$'; do sleep 0.1; done
         for how in look start; do
             refused '^ *session-.*\.scope: ' epitaph-next-kernel $how
