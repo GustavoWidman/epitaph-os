@@ -1468,12 +1468,12 @@ pub(crate) fn caller_is_killed() -> bool {
 }
 
 /// Whether `thread`, which is the caller, stops waiting for a program that
-/// may never answer. That is [`is_killed`], but a thread that closes its files
-/// at the end of a process that ends by itself waits as `close` does, until
-/// `SIGKILL` comes.
+/// may never answer: it [`is_killed`], or a signal is pending that ends it once
+/// it gets there. A thread that closes its files at the end of a process that
+/// ends by itself waits as `close` does, until `SIGKILL` comes.
 pub(crate) fn gives_up(thread: &Thread) -> bool {
     if !thread.is_leaving.load(Ordering::Relaxed) {
-        return is_killed(thread);
+        return is_killed(thread) || deadly(thread).is_some();
     }
     let process = thread.process();
     let state = process.state.lock();

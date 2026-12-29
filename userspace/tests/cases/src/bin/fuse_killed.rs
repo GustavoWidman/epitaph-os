@@ -21,6 +21,7 @@ use cases::sys;
 use fuse::proto::{flags, Opcode, OutHeader, ReadIn, Wire, WriteIn};
 
 const HERE: &str = "/tmp/fuse_killed";
+const SIGTERM: i32 = 15;
 const SIGSTOP: u64 = 19;
 /// By when something that waits for no server is over.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -64,8 +65,8 @@ fn with_file(tree: &mut Tree) {
     tree.put("file", S_IFREG | 0o644, &vec![7; 8 * PAGE]);
 }
 
-/// Each kind of call that waits ends with a kill.
-fn callers() {
+/// Each kind of call that waits ends with a signal that ends the program.
+fn callers(signal: i32) {
     type Work = fn(&str);
     let cases: [(Opcode, Work); 9] = [
         (Opcode::Lookup, |path| drop(fs::metadata(path))),
@@ -101,13 +102,10 @@ fn callers() {
             0
         });
         server.wait_for(op, 1);
-        kill(client, 9);
-        let status = on_time(&format!("a killed {op:?}"), || sys::wait(client));
-        expect(
-            sys::term_signal(status),
-            Some(sys::SIGKILL),
-            &format!("a killed {op:?}"),
-        );
+        kill(client, signal as u64);
+        let what = format!("{op:?} after signal {signal}");
+        let status = on_time(&what, || sys::wait(client));
+        expect(sys::term_signal(status), Some(signal), &what);
         // The answer comes when nobody waits for it, and the file goes on.
         server.set_hook(honest());
         for late in server.calls(op) {
@@ -306,7 +304,8 @@ fn closed() {
 
 fn main() {
     inside(0, || {
-        callers();
+        callers(sys::SIGKILL);
+        callers(SIGTERM);
         in_order();
         itself(5);
         itself(0);
