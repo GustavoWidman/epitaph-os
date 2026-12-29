@@ -1,17 +1,17 @@
-# What a branch `measure/<name>` copies to .github/workflows/measure.yml to
+# What a branch `proof/<name>` copies to .github/workflows/proof.yml to prove or
 # measure something on GitHub's runners. It may change the matrix, the steps,
 # their environment and `timeout-minutes`, but not `concurrency`,
 # `max-parallel` or `continue-on-error`: all such branches share them, so that
 # the checks of pull requests, `main` and releases find free runners.
-name: measure
+name: proof
 
 on:
   push:
-    branches: ["measure/**"]
+    branches: ["proof/**"]
 
 # One run at a time, in the order they came.
 concurrency:
-  group: measure
+  group: proof
   queue: max
 
 permissions:
@@ -26,7 +26,7 @@ defaults:
     shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
 
 jobs:
-  measure:
+  proof:
     name: ${{ matrix.arch }} (${{ matrix.part }})
     runs-on: ubuntu-24.04
     # One part that fails says nothing of the others.

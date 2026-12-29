@@ -58,10 +58,10 @@ pub(crate) fn lint() -> Result<(), String> {
     }
     lints.run("the workflows".to_string(), &root, "actionlint", &[]);
     lints.run(
-        "the workflow to measure with".to_string(),
+        "the workflow of a proof".to_string(),
         &root,
         "actionlint",
-        &[".github/measure.yml"],
+        &[".github/proof.yml"],
     );
     lints.run("the scripts".to_string(), &root, "shellcheck", &SCRIPTS);
     lints.look("the lists of tests", || {

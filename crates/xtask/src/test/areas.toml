@@ -26,7 +26,7 @@ documents = [
 # from, tools that no check runs, and workflows that run after a merge.
 host = [
     ".github/actionlint.yaml",
-    ".github/measure.yml",
+    ".github/proof.yml",
     ".github/scripts/",
     ".github/workflows/",
     "!.github/workflows/boots.yml",
