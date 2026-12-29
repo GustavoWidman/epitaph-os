@@ -10,11 +10,12 @@ use service_script as script;
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, IsTerminal, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{
     chown, fchown, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -999,6 +1000,7 @@ fn streams(
     let named = |name: &str| -> io::Result<OwnedFd> {
         let found = handed.descriptors.iter().find(|(_, known)| known == name);
         let (fd, _) = found.ok_or_else(|| missing("there is no such descriptor"))?;
+        let _ = sys::set_non_blocking(*fd, false);
         duplicate(*fd)
     };
     let socket = || -> io::Result<OwnedFd> {
@@ -1015,6 +1017,10 @@ fn streams(
         duplicate(fd)
     };
 
+    let is_input = |stream: &Stream| match (stream, &exec.stdin) {
+        (Stream::File(output), Stream::File(input)) => output == input,
+        _ => false,
+    };
     let input = if let Some(fd) = &spawn.streams[0] {
         duplicate(fd.as_raw_fd())
     } else {
@@ -1033,7 +1039,15 @@ fn streams(
             }
             Stream::Socket => socket(),
             Stream::Named(name) => named(name),
-            Stream::File(path) => File::open(path).map(OwnedFd::from),
+            Stream::File(path) => {
+                let is_output = is_input(&exec.stdout) || is_input(&exec.stderr);
+                let access = if is_output {
+                    libc::O_RDWR
+                } else {
+                    libc::O_RDONLY
+                };
+                stream_file(path, access, exec.umask)
+            }
             Stream::Data => data(&exec.stdin_data),
             _ => null(false),
         }
@@ -1043,23 +1057,17 @@ fn streams(
     let shared_input = matches!(exec.stdin, Stream::Tty | Stream::Socket | Stream::Named(_));
     let outputs = [(1, &exec.stdout, STDOUT), (2, &exec.stderr, STDERR)];
     for (target, stream, status) in outputs {
-        let write = |path: &str, append: bool, truncate: bool| -> io::Result<OwnedFd> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .append(append)
-                .truncate(truncate)
-                .mode(0o666 & !exec.umask)
-                .open(path)?;
-            Ok(file.into())
-        };
+        let write = |path, flags| stream_file(path, libc::O_WRONLY | flags, exec.umask);
         if let Some(fd) = &spawn.streams[target as usize] {
             place(duplicate(fd.as_raw_fd()), target)
                 .step(status, || format!("set up descriptor {target}"))?;
             continue;
         }
+        // Both write at one place in a file, not each over the other.
+        let is_shared = *stream == Stream::Inherit || *stream == exec.stdout;
         let output = match stream {
-            Stream::Inherit if target == 2 => duplicate(1),
+            _ if target == 2 && is_shared => duplicate(1),
+            stream if is_input(stream) => duplicate(0),
             Stream::Inherit if shared_input => duplicate(0),
             Stream::Journal | Stream::Kmsg | Stream::Console => match &handed.journal {
                 Some(journal) => duplicate(journal.as_raw_fd()),
@@ -1068,9 +1076,9 @@ fn streams(
             Stream::Tty => open_terminal(),
             Stream::Socket => socket(),
             Stream::Named(name) => named(name),
-            Stream::File(path) => write(path, false, false),
-            Stream::Append(path) => write(path, true, false),
-            Stream::Truncate(path) => write(path, false, true),
+            Stream::File(path) => write(path, 0),
+            Stream::Append(path) => write(path, libc::O_APPEND),
+            Stream::Truncate(path) => write(path, libc::O_TRUNC),
             Stream::Inherit | Stream::Null | Stream::Data => null(true),
         };
         place(output, target).step(status, || format!("set up descriptor {target}"))?;
@@ -1089,6 +1097,33 @@ fn streams(
 
 fn missing(problem: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, problem)
+}
+
+/// Opens a file for a standard stream, or connects to it if it is a socket.
+/// It is made if it is to be written. A terminal does not become that of the
+/// service.
+fn stream_file(path: &str, flags: i32, umask: u32) -> io::Result<OwnedFd> {
+    let access = flags & libc::O_ACCMODE;
+    let create = match access {
+        libc::O_RDONLY => 0,
+        _ => libc::O_CREAT,
+    };
+    let flags = flags | create | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let name = c_string(path);
+    // SAFETY: `name` outlives the call.
+    let file = sys::owned(unsafe { libc::open(name.as_ptr(), flags, 0o666 & !umask) });
+    match file {
+        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+            let stream = UnixStream::connect(path)?;
+            match access {
+                libc::O_RDONLY => stream.shutdown(Shutdown::Write)?,
+                libc::O_WRONLY => stream.shutdown(Shutdown::Read)?,
+                _ => {}
+            }
+            Ok(stream.into())
+        }
+        file => file,
+    }
 }
 
 fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
