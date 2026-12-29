@@ -11,7 +11,7 @@ use vfs::{
 };
 
 use super::{make, root::Volume, DEVFS, NODES};
-use crate::block::BlockDevice;
+use crate::block::{mapper, BlockDevice};
 
 /// libblkid's blkid_encode_string, used by udev for both kinds of label.
 pub(crate) fn encode(bytes: &[u8]) -> String {
@@ -106,6 +106,11 @@ impl Links {
                 "by-partlabel",
                 encode(part.label.as_bytes().trim_ascii_end()),
             );
+        }
+        // Whoever makes a disk on one that is suspended is the one to resume
+        // that. The others come with the next resume of this one.
+        if mapper::record::suspended_in(&device.disk).is_some() {
+            return links;
         }
         let volume = Volume::read(device);
         let label = volume.label.split(|&b| b == 0).next().unwrap_or_default();

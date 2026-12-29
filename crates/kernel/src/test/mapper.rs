@@ -13,12 +13,12 @@ use core::{
 use abi::Errno;
 use aes::{soft::Keys, Engine, Run, Xts};
 use mapper::Entry;
-use vfs::{Dev, Page, PAGE_SIZE};
+use vfs::{tmpfs::Tmpfs, Dev, Page, PAGE_SIZE};
 
 use super::{
     check,
     sched::Join,
-    storage::{assert_within, short_of_memory},
+    storage::{assert_within, short_of_memory, Clock},
     walk::{stack_left, stack_used},
     Test, TestResult,
 };
@@ -28,6 +28,7 @@ use crate::{
         self, mapper::Mapped, stack::MOST, Backend, Batch, BlockDevice, Disk, Driver, Features,
         Limits, Op, Request, Segment, SECTOR_SIZE,
     },
+    fs::disk::Links,
     kprintln,
     mm::{frame, PhysAddr},
     sched,
@@ -70,6 +71,10 @@ pub const TESTS: &[Test] = &[
     ("disks_are_made_again", record::disks_are_made_again),
     ("some_disks_cannot_go_on", record::some_disks_cannot_go_on),
     ("disks_come_to_rest", record::disks_come_to_rest),
+    (
+        "names_do_not_wait_for_a_resume",
+        names_do_not_wait_for_a_resume,
+    ),
     (
         "disks_are_told_by_their_starts",
         record::disks_are_told_by_their_starts,
@@ -1355,6 +1360,27 @@ fn disks_named_twice() -> TestResult {
         read(&top, 0, data.len())? == data,
         "the halves are not the same sectors",
     )
+}
+
+/// A disk on one that is suspended can be made, though nobody can read what its
+/// volume is called. The names come once both go on.
+fn names_do_not_wait_for_a_resume() -> TestResult {
+    let ram = below(256, CACHED);
+    {
+        let mut bytes = ram.ram.bytes.lock();
+        let superblock = &mut bytes[1024..][..1024];
+        superblock[56..58].copy_from_slice(&[0x53, 0xef]);
+        superblock[120..125].copy_from_slice(b"label");
+    }
+    let disk = block::device(below_dev(&ram)).ok_or("no disk")?;
+    let one = upper(&[(0, 256, "linear", &all_of(&disk))])?;
+    one.disk.test_suspend();
+    let two = upper(&[(0, 256, "linear", &all_of(&one.device))])?;
+    let fs = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
+    let has_names = || !Links::create_in(&fs, &two.device).is_empty();
+    check(!has_names(), "a suspended disk was read")?;
+    one.disk.test_resume().map_err(|_| "no resume")?;
+    check(has_names(), "a volume without its name")
 }
 
 fn below_dev(below: &Below) -> Dev {
