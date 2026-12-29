@@ -68,6 +68,28 @@ pub fn serve() {
     }
 }
 
+/// The lines `1` to `count`: a text of which no two parts of a page are the
+/// same. Both machines make it, so none has to be sent the other's.
+pub fn numbers(count: usize) -> Vec<u8> {
+    let (mut lines, mut line) = (Vec::with_capacity(8 * count), b"0\n".to_vec());
+    for _ in 0..count {
+        let nines = line
+            .iter()
+            .rev()
+            .skip(1)
+            .take_while(|&&digit| digit == b'9');
+        let last = line.len() - 1;
+        let kept = last - nines.count();
+        line[kept..last].fill(b'0');
+        match kept.checked_sub(1) {
+            Some(digit) => line[digit] += 1,
+            None => line.insert(0, b'1'),
+        }
+        lines.extend_from_slice(&line);
+    }
+    lines
+}
+
 /// One of the words below, or a script for the shell in the directory that is
 /// exported. The answer to that is what it prints, and starts with a `!` if it
 /// failed.
@@ -78,6 +100,14 @@ fn obey(server: &Nfsd, order: &str) -> String {
         "forget" => server.forget(),
         "revoke" => server.revoke(),
         "expire" => server.expire(),
+        // Fills a file with so many lines, for which a shell takes seconds
+        // where the CPUs are emulated.
+        lines if lines.starts_with("numbers ") => {
+            let words = lines[8..].split_once(' ');
+            let (count, name) = words.unwrap_or_else(|| fail(lines));
+            let count = count.parse().unwrap_or_else(|_| fail(lines));
+            must(fs::write(format!("{FILES}/{name}"), numbers(count)), lines);
+        }
         // The cable is as good as cut for so many seconds, and nobody at the
         // other end is told.
         silent if silent.starts_with("silent ") => {
