@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{mount, serve, serves, try_mount, try_mount_of, Beside, AT, SERVER};
+use cases::nfs_beside::{
+    mount, numbers, serve, serves, try_mount, try_mount_of, Beside, AT, SERVER,
+};
 use cases::nfs_between::{Between, Kind, Spoiled};
 use cases::turns::is_epitaph;
 
@@ -33,6 +35,7 @@ const SMALL: usize = 16 << 10;
 /// Numbers of operations.
 const CLOSE: usize = 4;
 const READ: usize = 25;
+const WRITE: usize = 38;
 const READ_PLUS: usize = 68;
 /// How long anything may take that needs no more than a few answers.
 const SOON: Duration = Duration::from_secs(5);
@@ -71,6 +74,7 @@ fn main() {
     must(umount(AT, 0), "umount");
     must(try_mount("/", "vers=4.2", 0), "mount");
     changed_names(&mut beside);
+    a_page_each(&mut beside);
     must(umount(AT, 0), "umount");
     let between = Between::start(&format!("{SERVER}:2049"));
     news(&mut beside, &between);
@@ -171,6 +175,25 @@ fn alone(beside: &mut Beside) {
         assert_eq!(read(&format!("whole/{file}")).len(), SMALL);
     }
     before.since(beside, 10).check("several pages", 10, 3, 1);
+}
+
+/// A program that writes a page at a time, and more than a server may owe, costs
+/// far fewer requests than pages.
+fn a_page_each(beside: &mut Beside) {
+    const LINES: usize = 1_000_000;
+    let text = numbers(LINES);
+    let pages = text.len().div_ceil(PAGE);
+    let before = Counts::now(beside);
+    let mut file = must(File::create(at("pages")), "create");
+    for page in text.chunks(PAGE) {
+        must(file.write_all(page), "a write");
+    }
+    must(file.sync_all(), "fsync");
+    drop(file);
+    let writes = before.since(beside, 1).done[WRITE];
+    println!("{writes} requests for {pages} pages");
+    assert!(writes <= pages as u64 / 8, "{writes} for {pages} pages");
+    beside.has_numbers("pages", LINES);
 }
 
 /// Changes of names in one directory. The kernel looks for the new name first,

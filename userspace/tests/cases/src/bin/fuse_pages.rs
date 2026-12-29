@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, isolated};
 use cases::ipc::until_asleep;
@@ -221,6 +221,37 @@ fn written_back() {
         (stat.mtime() as u64, stat.mtime_nsec() as u32),
         "the time of the change",
     );
+    server.end();
+}
+
+/// A program that writes a page at a time, and more than a server may owe, costs
+/// far fewer requests than pages. The last of them are not kept for longer than
+/// any other change.
+fn a_page_each() {
+    const PAGES: usize = 1024;
+    /// Five seconds, and plenty for the rest where a busy host has the machine.
+    /// Nothing else sends the last of them.
+    const AT_LAST: Duration = Duration::from_secs(20);
+    let server = server(flags::WRITEBACK_CACHE, 0, b"");
+    let mut file = open(&server);
+    let want = noise(PAGES * PAGE);
+    for page in want.chunks(PAGE) {
+        must(file.write_all(page), "a write");
+    }
+    let written = Instant::now();
+    // Linux keeps them for half a minute.
+    if is_epitaph() {
+        while held(&server) != want {
+            expect(written.elapsed() < AT_LAST, true, "all of it in time");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    must(file.sync_all(), "fsync");
+    expect(held(&server) == want, true, "what the server has");
+    let writes = server.count(Opcode::Write);
+    println!("{writes} requests for {PAGES} pages");
+    expect(writes <= PAGES / 4, true, "few requests");
+    drop(file);
     server.end();
 }
 
@@ -586,6 +617,7 @@ fn main() {
         kept();
         written_through();
         written_back();
+        a_page_each();
         scattered();
         refused();
         mapped(0);

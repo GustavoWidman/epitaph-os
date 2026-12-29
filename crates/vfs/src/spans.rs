@@ -8,6 +8,9 @@ use core::{iter, mem, ops::Range};
 /// on however little memory there is.
 const LEAST: u64 = 32;
 
+/// The pages of the longest request, 1 MiB.
+const LONGEST: u64 = 256;
+
 /// The changes of one file that the server has not answered yet, as ranges of
 /// bytes. One whose caller was killed is among them: the server may still get
 /// to it, so whatever touches the same bytes waits.
@@ -104,6 +107,14 @@ pub fn allowance(dirty: u64, group: Option<u64>) -> u64 {
     (dirty / 100).min(share).max(LEAST)
 }
 
+/// How many pages have to change before those of a server that may owe `most`
+/// are sent, though nobody waits for them: as many as the longest request
+/// takes, so that a program that writes a little at a time costs no request
+/// each time, and few enough that the server has work while others change.
+pub fn batch(most: u64) -> u64 {
+    (most / 4).min(LONGEST)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -191,5 +202,12 @@ mod tests {
         assert_eq!(allowance(1_000_000, Some(16_384)), 2048);
         assert_eq!(allowance(1_000_000, Some(100)), LEAST);
         assert_eq!(allowance(0, None), LEAST);
+    }
+
+    #[test]
+    fn a_batch_is_part_of_what_may_be_owed() {
+        assert_eq!(batch(LEAST), 8);
+        assert_eq!(batch(1000), 250);
+        assert_eq!(batch(1_000_000), LONGEST);
     }
 }

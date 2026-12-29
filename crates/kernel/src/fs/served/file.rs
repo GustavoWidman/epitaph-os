@@ -324,6 +324,7 @@ fn add_dirty<F: Served>(file: &Arc<F>, data: &Data, through: &Arc<F::Open>, inde
     }
     DIRTY.fetch_add(1, Ordering::Relaxed);
     unsaved.pages.fetch_add(1, Ordering::Relaxed);
+    unsaved.fresh.fetch_add(1, Ordering::Relaxed);
     let is_first = files.is_empty();
     let entry = files.entry(address(file)).or_insert_with(|| Entry {
         through: None,
