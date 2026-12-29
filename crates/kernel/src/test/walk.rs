@@ -17,6 +17,7 @@ use crate::{
 
 pub(super) const TESTS: &[Test] = &[
     ("stack_used_counts", stack_used_counts),
+    ("a_wiped_stack_is_zero", a_wiped_stack_is_zero),
     ("links_take_no_stack", links_take_no_stack),
 ];
 
@@ -117,6 +118,28 @@ fn stack_used_counts() -> TestResult {
             page <= PAGE_SIZE + MARGIN + 2 * SLACK,
             "a page on the stack counted as more",
         )
+    })?;
+    join.wait(1)
+}
+
+/// Of what a call left on the stack, no two words in a row are there after the
+/// wipe.
+fn a_wiped_stack_is_zero() -> TestResult {
+    const LEFT: u64 = u64::from_ne_bytes([1; 8]);
+    let join = Join::new();
+    join.spawn(|| {
+        let pairs = |left: &[u64]| {
+            let pairs = left.array_windows().filter(|&&pair| pair == [LEFT; 2]);
+            pairs.count()
+        };
+        let call = hold::<{ 2 * PAGE_SIZE }>;
+        let (left, _) = stack_left(call);
+        check(pairs(&left) >= PAGE_SIZE / 8, "a call left nothing")?;
+        let (left, ()) = stack_left(|| {
+            call();
+            sched::wipe_stack();
+        });
+        check(pairs(&left) == 0, "what a call left is still there")
     })?;
     join.wait(1)
 }
