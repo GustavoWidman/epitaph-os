@@ -5,13 +5,16 @@ use alloc::{
     sync::{Arc, Weak},
     vec,
 };
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use ::fuse::{
     answer::{Attributes, Entry},
     init::Session,
     options::Options,
-    proto::{InHeader, OutHeader, ReadIn, Wire},
+    proto::{InHeader, OutHeader, ReadIn, Wire, WriteOut},
     queue::{Failure, Taken},
     request::Request,
 };
@@ -32,10 +35,11 @@ use crate::{
         served::{dirty_pages, Served},
     },
     namespace::PidNs,
+    percpu::{self, CpuSet},
     poll::Head,
     sched,
     sync::SpinLock,
-    test::{check, storage::short_of_memory, Test, TestResult},
+    test::{check, sched::Join, storage::short_of_memory, Test, TestResult},
     time,
 };
 
@@ -43,6 +47,10 @@ pub(crate) const TESTS: &[Test] = &[
     ("ends_without_a_request", ends_without_a_request),
     ("an_answer_without_memory", an_answer_without_memory),
     ("a_write_goes_again", a_write_goes_again),
+    (
+        "a_sync_waits_for_what_others_send",
+        a_sync_waits_for_what_others_send,
+    ),
 ];
 
 const REGULAR: u32 = 0o100644;
@@ -70,8 +78,13 @@ fn connect() -> Result<(Arc<Connection>, u32), &'static str> {
 }
 
 fn ends(connection: &Connection, within: Duration) -> bool {
+    comes(within, || connection.with(|queue| queue.is_dead()))
+}
+
+/// Whether `is_so` within that time, in which other threads run.
+fn comes(within: Duration, is_so: impl Fn() -> bool) -> bool {
     let until = time::now() + within;
-    while !connection.with(|queue| queue.is_dead()) {
+    while !is_so() {
         if time::now() >= until {
             return false;
         }
@@ -101,11 +114,15 @@ fn changed_file(connection: &Arc<Connection>) -> Result<Arc<Node>, &'static str>
     let data = node.data.as_ref().ok_or("a file without contents")?;
     let page = data.claim(0..1, 1).map_err(|_| "no memory")?;
     page.ok_or("a page that is there already")?.are_there();
+    change(&node)?;
+    Ok(node)
+}
+
+/// Changes that page.
+fn change(node: &Arc<Node>) -> TestResult {
+    let data = node.data.as_ref().ok_or("a file without contents")?;
     let view = View::new(node.clone(), None, 0, 0, false);
-    match node.mark(data, &view, 0, None) {
-        true => Ok(node),
-        false => Err("a page that is not there"),
-    }
+    check(node.mark(data, &view, 0, None), "a page that is not there")
 }
 
 /// The last mount goes while nothing of a file may be written back, and the
@@ -258,4 +275,62 @@ fn a_write_goes_again() -> TestResult {
     )?;
     connection.abort(false);
     Ok(())
+}
+
+/// Whoever waits until the server has a file waits for a page that another
+/// thread sent in the meantime too: one that changed again while it was on its
+/// way, or that has to go again.
+fn a_sync_waits_for_what_others_send() -> TestResult {
+    let (connection, number) = connect()?;
+    let node = changed_file(&connection)?;
+    // Threads of one CPU take turns only where they wait.
+    let own = CpuSet(1 << percpu::this().id);
+    sched::set_affinity(&sched::current(), own);
+    let answered = |outcome: Result<(), Failure>| {
+        let (key, _) = read_next(&connection, number)?;
+        let written = WriteOut {
+            size: PAGE_SIZE as u32,
+            padding: 0,
+        };
+        let ended = connection.change(|queue| queue.finish(key, outcome));
+        let body = Bytes::copy_from(&written.to_bytes());
+        connection.end(ended.map_err(|_| "no request")?, body);
+        Ok::<(), &'static str>(())
+    };
+    let round = |outcome: Result<(), Failure>| {
+        check(node.start_write_back(), "nothing to write")?;
+        if outcome.is_ok() {
+            change(&node)?;
+        }
+        let steps = Arc::new([const { AtomicBool::new(false) }; 2]);
+        let join = Join::new();
+        let (file, told) = (node.clone(), steps.clone());
+        join.spawn_on(own, move || {
+            told[0].store(true, Ordering::Release);
+            let saved = file.write_back();
+            told[1].store(true, Ordering::Release);
+            check(saved.is_ok(), "the file is not saved")
+        })?;
+        let [waits, is_saved] = &*steps;
+        check(
+            comes(SOON, || waits.load(Ordering::Acquire)),
+            "the other thread does not run",
+        )?;
+        answered(outcome)?;
+        // Before the other thread hears of the answer.
+        let is_sent = node.start_write_back();
+        sched::sleep(Duration::from_millis(20));
+        let is_early = is_saved.load(Ordering::Acquire);
+        answered(Ok(()))?;
+        join.wait(1)?;
+        check(is_sent, "the page did not go once more")?;
+        check(!is_early, "a page on its way counts as saved")
+    };
+    let result = round(Ok(())).and_then(|()| {
+        change(&node)?;
+        round(Err(Failure::Unstored))
+    });
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    connection.abort(false);
+    result
 }
