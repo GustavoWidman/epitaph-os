@@ -231,7 +231,7 @@ fn run() {
         // Without an area it has nothing to look at, and lets the CPU rest.
         WAKE.wait_until(|| has_areas().then_some(()));
         let wanted = || {
-            let short = frame::free_pages() < 2 * frame::kept();
+            let short = frame::missing(2) > 0;
             (has_areas() && (short || ASKED.load(Ordering::Acquire))).then_some(())
         };
         if WAKE
@@ -256,13 +256,12 @@ fn run() {
 fn make_room() -> bool {
     /// The pages it looks for at a time, among files first.
     const AT_ONCE: u64 = 1024;
-    let goal = 4 * frame::kept();
     loop {
-        let free = frame::free_pages();
-        if free >= goal {
+        let missing = frame::missing(4) as u64;
+        if missing == 0 {
             return true;
         }
-        let want = ((goal - free) as u64).min(AT_ONCE);
+        let want = missing.min(AT_ONCE);
         sched::reschedule_if_needed();
         let mut is_full = false;
         let take = |choice: &Choice| {
