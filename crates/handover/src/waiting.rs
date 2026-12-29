@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Attribute, Datagrams, Frames, Holder, MessageQueue, NetlinkSocket, Notices, PacketSocket,
-        Payload, Pipe, PosixQueue, RawSocket, SentDatagram, SocketFilter, TcpConnection, TcpSocket,
-        TunQueue, UdpSocket, UnixSocket, Waiting,
+        Attribute, Datagrams, FrameMarks, Frames, FurtherOptions, Holder, MessageQueue,
+        NetlinkSocket, Notices, PacketSocket, Payload, Pipe, PosixQueue, RawSocket, SentDatagram,
+        SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
     Error, Record, Why,
@@ -257,6 +257,17 @@ impl Record {
             holder.key(),
         );
         own.first().map_or(&[], |own| &own.attributes)
+    }
+
+    /// The further options of the socket `holder`, if it has some.
+    pub fn further_options_of(&self, holder: &Holder) -> Option<&FurtherOptions> {
+        run_of(&self.further_options, |own| own.socket.key(), holder.key()).first()
+    }
+
+    /// What else is told of the frames of the socket `holder`, in sections of
+    /// which there may be none.
+    pub fn marks_in(&self, holder: &Holder) -> &[FrameMarks] {
+        run_of(&self.frame_marks, |some| some.socket.key(), holder.key())
     }
 
     /// Puts the parts in the order of their holders, in which everybody looks

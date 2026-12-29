@@ -4,6 +4,7 @@
 use alloc::{
     string::{String, ToString},
     vec,
+    vec::Vec,
 };
 
 use super::sample;
@@ -93,6 +94,45 @@ pub fn add(record: &mut Record) {
     let mut writer = Writer::new(&mut record.waiting, Holder::packet(1));
     writer.add(b"a frame and it").unwrap();
     record.sort_waiting();
+}
+
+/// Gives that socket and its frames, and the one of [`add_netlink`], what else
+/// they can have.
+pub fn add_options(record: &mut Record) {
+    let of_packets = FurtherOptions {
+        socket: Holder::packet(1),
+        switches: FurtherSwitches::LOSSES.with(FurtherSwitches::MARK),
+        mark: 0x8000_0001,
+        rate: 1 << 33,
+        departures: Some(3),
+        cpu: 2,
+        polling: 50,
+        budget: 64,
+        locks: [true, false],
+        lost: 3,
+    };
+    let of_netlink = FurtherOptions {
+        socket: Holder::netlink(1),
+        switches: FurtherSwitches::default(),
+        mark: 0,
+        rate: u64::MAX,
+        departures: None,
+        cpu: -1,
+        polling: 0,
+        budget: 0,
+        locks: [false, true],
+        lost: 0,
+    };
+    record.further_options = vec![of_packets, of_netlink];
+    let mark = |mark, lost| FrameMark {
+        mark,
+        priority: 6,
+        lost,
+    };
+    record.frame_marks = vec![FrameMarks {
+        socket: Holder::packet(1),
+        marks: vec![mark(0, 0), mark(7, 2)],
+    }];
 }
 
 /// Gives `record` a socket of netlink with two messages, one of which another
@@ -308,6 +348,64 @@ fn messages_are_those_of_a_socket() {
     }
 }
 
+#[test]
+fn further_options_are_of_a_socket() {
+    let order = "further socket options: sockets out of order";
+    let none = "further socket options: no such socket";
+    let cases: [(&str, Damage<Vec<FurtherOptions>>); 6] = [
+        (order, |all| all.swap(0, 1)),
+        (order, |all| all[1].socket = Holder::packet(1)),
+        (none, |all| all[1].socket = Holder::netlink(99)),
+        (
+            "further socket options: those of something that has none",
+            |all| all[0].socket = Holder::tcp(1),
+        ),
+        (
+            "further socket options: frames that one of netlink lost",
+            |all| all[1].lost = 1,
+        ),
+        ("fits", Vec::clear),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        let said = after(|record| change(&mut record.further_options));
+        assert_eq!(said, wanted, "case {at}");
+    }
+    let record = sample::x86();
+    let of = |holder| record.further_options_of(&holder);
+    assert_eq!(of(Holder::packet(1)), record.further_options.first());
+    assert_eq!(of(Holder::netlink(1)), record.further_options.last());
+    assert_eq!(of(Holder::packet(2)), None);
+}
+
+#[test]
+fn marks_are_those_of_all_frames() {
+    let order = "marks of frames: frames out of order";
+    let others = "marks of frames: not those of the frames";
+    let cases: [(&str, Damage<Vec<FrameMarks>>); 6] = [
+        (order, |all| all[0].marks.clear()),
+        (order, |all| {
+            let mut other = all[0].clone();
+            other.socket = Holder::netlink(1);
+            all.insert(0, other)
+        }),
+        (others, |all| {
+            all[0].marks.pop();
+        }),
+        // A device has nobody to tell them.
+        (others, |all| all[0].socket = Holder::tun(1)),
+        ("fits", |all| {
+            let marks = all[0].marks.split_off(1);
+            let socket = Holder::packet(1);
+            all.push(FrameMarks { socket, marks });
+        }),
+        ("fits", Vec::clear),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        let said = after(|record| change(&mut record.frame_marks));
+        assert_eq!(said, wanted, "case {at}");
+    }
+}
+
 /// However many of its values each has, a section takes that many.
 #[test]
 fn a_section_has_room_for_the_most() {
@@ -321,6 +419,16 @@ fn a_section_has_room_for_the_most() {
         frames: vec![frame(0, Some([0; 2])); Frames::MOST],
     };
     assert!(is_full(&|body| frames.put(body).unwrap(), Frames::MOST));
+    let mark = FrameMark {
+        mark: 1,
+        priority: 2,
+        lost: 3,
+    };
+    let marks = FrameMarks {
+        socket: Holder::packet(1),
+        marks: vec![mark; FrameMarks::MOST],
+    };
+    assert!(is_full(&|body| marks.put(body).unwrap(), FrameMarks::MOST));
     let notice = NetlinkMessage {
         len: 0,
         group: 0,

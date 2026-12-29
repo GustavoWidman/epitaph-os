@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{
     order::sort_by_key,
-    parts::{of_net, Frames, NetlinkSocket, Notices, PacketSocket, To, TunQueue, Waiting},
+    parts::{
+        of_net, FrameMarks, Frames, FurtherOptions, NetlinkSocket, Notices, PacketSocket, To,
+        TunQueue, Waiting,
+    },
     section::Section,
     Error, Record, Why,
 };
@@ -34,7 +37,9 @@ pub(super) fn check(record: &Record) -> Result<(), Error> {
         To::NetlinkSocket(number) => Some(*number),
         _ => None,
     })?;
-    check_notices(record)
+    check_notices(record)?;
+    check_options(record)?;
+    check_marks(record)
 }
 
 /// The interface that a socket is bound to may be gone, and nobody asks one that
@@ -97,6 +102,44 @@ fn check_frames(record: &Record) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Whether they are those of packet sockets and of netlink.
+fn check_options(record: &Record) -> Result<(), Error> {
+    let all = &record.further_options;
+    if !all.is_sorted_by(|one, next| one.socket.key() < next.socket.key()) {
+        return Err(Why::Value("sockets out of order").of(FurtherOptions::NAME));
+    }
+    each(all, |own| {
+        let (number, why) = (own.socket.number, "no such socket");
+        match own.socket.kind {
+            PacketSocket::KIND => exists(&record.packet_sockets, |at| at.number, number, why),
+            NetlinkSocket::KIND if own.lost != 0 => Err("frames that one of netlink lost"),
+            NetlinkSocket::KIND => exists(&record.netlink_sockets, |at| at.number, number, why),
+            _ => Err("those of something that has none"),
+        }
+    })
+}
+
+/// Whether each packet socket has them for all of its frames or for none.
+fn check_marks(record: &Record) -> Result<(), Error> {
+    let all = &record.frame_marks;
+    let is_whole = |some: &FrameMarks| !some.marks.is_empty();
+    let rise = |one: &FrameMarks, next: &FrameMarks| one.socket.key() <= next.socket.key();
+    if !all.iter().all(is_whole) || !all.is_sorted_by(rise) {
+        return Err(Why::Value("frames out of order").of(FrameMarks::NAME));
+    }
+    let mut parts = all.chunk_by(|one, next| one.socket == next.socket);
+    let is_for_all = |own: &[FrameMarks]| {
+        let marks = own.iter().map(|some| some.marks.len());
+        let frames = record.frames_in(&own[0].socket).iter();
+        let frames = frames.map(|some| some.frames.len());
+        own[0].socket.kind == PacketSocket::KIND && marks.sum::<usize>() == frames.sum()
+    };
+    match parts.all(is_for_all) {
+        true => Ok(()),
+        false => Err(Why::Value("not those of the frames").of(FrameMarks::NAME)),
+    }
 }
 
 fn check_netlink_socket(record: &Record, socket: &NetlinkSocket) -> Checked {

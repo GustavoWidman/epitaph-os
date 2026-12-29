@@ -6,13 +6,13 @@ use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, BridgePort,
         BridgeStations, CallFilter, CallLimits, Clock, Consoles, Credentials, Datagrams,
-        Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File, Frames, Gone,
-        Group, GroupFile, GroupOpening, GroupPrograms, Groups, Handlers, Heard, Interests,
-        Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem, Key, Keyrings, Layer,
-        Lease, Locks, Log, LogReader, Machine, MadeInterface, MappedFile, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
-        MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace, NetlinkSocket, Network,
-        NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
+        Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File, FrameMarks,
+        Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups,
+        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem,
+        Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine, MadeInterface, MappedFile,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages,
+        Mount, MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace, NetlinkSocket,
+        Network, NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
         PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
         QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
         Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
@@ -118,6 +118,9 @@ pub struct Record {
     /// By their sockets.
     pub socket_filters: Vec<SocketFilter>,
     pub socket_attributes: Vec<SocketAttributes>,
+    pub further_options: Vec<FurtherOptions>,
+    /// By their sockets, and in the order of the frames.
+    pub frame_marks: Vec<FrameMarks>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
     pub places: Vec<Places>,
@@ -269,6 +272,8 @@ impl Record {
             sent_datagrams: Vec::new(),
             socket_filters: Vec::new(),
             socket_attributes: Vec::new(),
+            further_options: Vec::new(),
+            frame_marks: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
             places: Vec::new(),
@@ -450,6 +455,8 @@ impl Record {
         all(taker, &self.notices)?;
         all(taker, &self.socket_filters)?;
         all(taker, &self.socket_attributes)?;
+        all(taker, &self.further_options)?;
+        all(taker, &self.frame_marks)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
         all(taker, &self.memory_inodes)?;
@@ -641,6 +648,8 @@ pub(crate) struct Parts {
     sent_datagrams: Vec<SentDatagram>,
     socket_filters: Vec<SocketFilter>,
     socket_attributes: Vec<SocketAttributes>,
+    further_options: Vec<FurtherOptions>,
+    frame_marks: Vec<FrameMarks>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
     places: Vec<Places>,
@@ -763,6 +772,8 @@ impl Parts {
             SentDatagram::KIND => push(&mut self.sent_datagrams, found),
             SocketFilter::KIND => push(&mut self.socket_filters, found),
             SocketAttributes::KIND => push(&mut self.socket_attributes, found),
+            FurtherOptions::KIND => push(&mut self.further_options, found),
+            FrameMarks::KIND => push(&mut self.frame_marks, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
             Places::KIND => push(&mut self.places, found),
@@ -903,6 +914,8 @@ impl Parts {
             sent_datagrams: self.sent_datagrams,
             socket_filters: self.socket_filters,
             socket_attributes: self.socket_attributes,
+            further_options: self.further_options,
+            frame_marks: self.frame_marks,
             credentials: self.credentials,
             handlers: self.handlers,
             places: self.places,
