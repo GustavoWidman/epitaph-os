@@ -483,6 +483,7 @@ fn memory(
     for process in &record.processes {
         groups.entry(process.space).or_insert(process.control_group);
     }
+    let requests = aio::record::of_spaces(record)?;
     let mut contexts = BTreeMap::new();
     let shown = Shows {
         objects: &objects,
@@ -496,7 +497,7 @@ fn memory(
         let gain = mm.exec_gain.refuse(space.exec_gain.into());
         gain.map_err(|_| wrong("no such choice of what may run in it"))?;
         mm.barriers().store(space.barriers, Ordering::Relaxed);
-        aio::record::arrive(record, space.number, &mm, &objects, &mut contexts)?;
+        aio::record::arrive(&requests, space.number, &mm, &objects, &mut contexts)?;
         Ok(mm)
     };
     let spaces = Numbered::of(&record.spaces, |space| space.number, make)?;

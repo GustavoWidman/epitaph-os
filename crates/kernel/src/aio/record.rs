@@ -9,7 +9,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use abi::Errno;
 use handover::{
     parts::{PollRequest, Requests},
-    Record, Why,
+    ByKey, Record, Why,
 };
 use uring::aio::Events;
 use vfs::OpenFile;
@@ -120,16 +120,23 @@ pub type Named = (Option<u64>, Arc<Context>);
 /// The contexts of a record by the numbers of their rings.
 pub type Arrived = BTreeMap<u32, Arc<Context>>;
 
-/// Gives `mm`, which is `space` of `record`, its contexts, and adds them to
-/// `arrived`. They have none of their requests yet.
+/// The contexts of a record by the numbers of their spaces.
+pub type OfSpaces<'a> = ByKey<u32, &'a Requests>;
+
+pub fn of_spaces(record: &Record) -> Result<OfSpaces<'_>, Why> {
+    ByKey::of(record.requests.iter().map(|left| (left.space, left)))
+}
+
+/// Gives `mm`, which is `space` of a record, its contexts among `all`, and adds
+/// them to `arrived`. They have none of their requests yet.
 pub fn arrive(
-    record: &Record,
+    all: &OfSpaces<'_>,
     space: u32,
     mm: &Mm,
     objects: &arrive::Objects,
     arrived: &mut Arrived,
 ) -> Result<(), Why> {
-    for left in record.requests.iter().filter(|left| left.space == space) {
+    for left in all.with(space) {
         let ring = objects.ring(left.ring).ok_or(Why::Value("no such ring"))?;
         let context = Arc::new(Context::arrived(left, ring)?);
         mm.aio.take_back(left.address, context.clone());
