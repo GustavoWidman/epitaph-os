@@ -1116,7 +1116,8 @@ impl<F: Files> Manager<F> {
         }
         if exec.has_terminal() {
             let path = exec.tty_path.clone();
-            self.actions.push(Action::TakeTerminal { path });
+            let reset = exec.tty_reset;
+            self.actions.push(Action::TakeTerminal { path, reset });
         }
         self.release(unit, &exec, restarts);
         if !keeps_descriptors {

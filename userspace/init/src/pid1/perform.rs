@@ -346,9 +346,9 @@ impl Init {
             }
             // Most daemons do so themselves.
             Action::RemovePidFile { path } => drop(fs::remove_file(path)),
-            Action::TakeTerminal { path } => {
+            Action::TakeTerminal { path, reset } => {
                 // One on a cable may be gone.
-                let taken = child::take_terminal_back(&path);
+                let taken = child::take_terminal_back(&path, reset);
                 if let Err(error) = taken {
                     if error.kind() != io::ErrorKind::NotFound {
                         self.say(None, 4, format!("cannot take {path} back: {error}"));

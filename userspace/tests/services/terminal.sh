@@ -34,6 +34,7 @@ cat > /run/systemd/system/seated.service <<UNIT
 StandardInput=tty
 StandardOutput=journal
 TTYPath=$terminal
+TTYReset=yes
 ExecStart=/bin/sh /run/seated
 ExecStartPost=/bin/sh -c 'until [ -e /run/seated-up ]; do sleep 0.1; done'
 UNIT
