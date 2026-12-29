@@ -24,9 +24,8 @@ env:
 
 defaults:
   run:
-    # The profile alone sends Nix to the registry for another copy of
-    # nixpkgs just to find bash.
-    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+    # A dev shell of the flake, from .github/actions/setup.
+    shell: /tmp/enter {0}
 
 jobs:
   due:
@@ -63,12 +62,12 @@ jobs:
     uses: ./.github/workflows/check.yml
 
   # The same tests on Linux for aarch64, which say whether a test is right rather
-  # than whether Epitaph is. The runners emulate aarch64.
+  # than whether Epitaph is. The runners emulate aarch64, those for ARM faster.
   reference:
     needs: due
     if: ${{ needs.due.outputs.reference == 'true' }}
     name: Linux for aarch64 on ${{ matrix.root }}${{ matrix.suffix }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     # Some runners take twice the time of others.
     timeout-minutes: 25
     strategy:
@@ -144,7 +143,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: aarch64-${{ matrix.root }}
+          packages: "true"
       - name: Boot the selected tests on Linux
         env:
           EPITAPH_TIMEOUT_SCALE: "20"
@@ -173,8 +172,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-        with:
-          cache: release-kernel
       - name: Boot the user and disk tests
         # Ten on a common runner. Each test has a limit of its own.
         timeout-minutes: 20
@@ -193,9 +190,6 @@ jobs:
             build/test-logs/
             build/test-results.json
           if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        with:
-          cache: release-kernel
 
   # Nothing else tries the flake's package before a release.
   package:
@@ -207,8 +201,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-        with:
-          cache: package
       - name: Build it in the sandbox of Nix
         run: nix build --keep-going --no-link --print-build-logs .#epitaph
 

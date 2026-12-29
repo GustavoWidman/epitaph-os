@@ -1,25 +1,28 @@
 name: Save
 description: >-
-  Keeps what the job built for the jobs of the same name after it, which
-  .github/actions/setup gives it to. Only `main` keeps builds of crates, which
-  are as good for the next run of a branch. All that a repository keeps shares
-  10 GB, and what others keep pushes out those of `main`.
+  Keeps what a job on `main` built for the jobs that .github/actions/setup gives
+  it to, and deletes what it replaces. It does nothing on a branch: all that a
+  repository keeps shares 10 GB, and what others keep pushes out that of `main`.
+  The job needs the permission `actions: write`.
 inputs:
   cache:
-    description: The name of the job's builds
-    required: true
-  store:
+    description: The name of the builds of crates to keep, if any
+    default: ""
+  shell:
+    description: The dev shell of the flake to keep, if any
+    default: ""
+  packages:
     description: >-
-      Whether the job is the one that keeps the dev shell, the NixOS systems
-      and the tests that use liburing for every job
+      Whether to keep the flake's inputs, the NixOS systems and the tests that
+      use liburing
     default: "false"
 runs:
   using: composite
   steps:
-    - if: github.ref == 'refs/heads/main'
-      shell: bash
+    - if: inputs.cache != '' && github.ref == 'refs/heads/main'
+      shell: /tmp/enter {0}
       run: '"$GITHUB_ACTION_PATH/../setup/sources" save'
-    - if: github.ref == 'refs/heads/main'
+    - if: inputs.cache != '' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -28,25 +31,59 @@ runs:
           target
           userspace/init/target
           userspace/tests/target
-        key: cargo-${{ inputs.cache }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
-    - id: store
-      if: inputs.store == 'true'
+          userspace/translator/target
+        key: cargo-${{ inputs.cache }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+    - if: inputs.cache != '' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KEY: cargo-${{ inputs.cache }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+      run: '"$GITHUB_ACTION_PATH/prune" "$KEY"'
+
+    - id: shell
+      if: inputs.shell != '' && github.ref == 'refs/heads/main'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/store
-        key: store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
-        # The systems of a branch differ in files that take seconds to build, for
-        # which the entry of `main` will do.
-        restore-keys: ${{ github.ref != 'refs/heads/main' && format('store-{0}-{1}-', runner.arch, hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*')) || '' }}
+        path: ${{ runner.temp }}/shell
+        key: shell-${{ inputs.shell }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup/shell') }}
         lookup-only: true
-    - if: inputs.store == 'true' && steps.store.outputs.cache-matched-key == ''
+    - if: steps.shell.outcome == 'success' && steps.shell.outputs.cache-hit != 'true'
       shell: bash
-      run: >-
-        "$GITHUB_ACTION_PATH/store" "$RUNNER_TEMP/store"
-        .#nixos-x86_64 .#nixos-aarch64
-        .#liburing-tests-x86_64 .#liburing-tests-aarch64 .#xfstests-uring-x86_64
-    - if: inputs.store == 'true' && steps.store.outputs.cache-matched-key == ''
+      run: '"$GITHUB_ACTION_PATH/../setup/shell" keep "${{ inputs.shell }}" "$RUNNER_TEMP/shell"'
+    - if: steps.shell.outcome == 'success' && steps.shell.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/store
-        key: store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
+        path: ${{ runner.temp }}/shell
+        key: shell-${{ inputs.shell }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup/shell') }}
+    - if: steps.shell.outcome == 'success' && steps.shell.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KEY: shell-${{ inputs.shell }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup/shell') }}
+      run: '"$GITHUB_ACTION_PATH/prune" "$KEY"'
+
+    - id: digest
+      if: inputs.packages == 'true' && github.ref == 'refs/heads/main'
+      shell: bash
+      run: echo "key=packages-$RUNNER_ARCH.$("$GITHUB_ACTION_PATH/../setup/packages" digest)" >> "$GITHUB_OUTPUT"
+    - id: packages
+      if: steps.digest.outcome == 'success'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/packages
+        key: ${{ steps.digest.outputs.key }}
+        lookup-only: true
+    - if: steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../setup/packages" keep "$RUNNER_TEMP/packages"'
+    - if: steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/packages
+        key: ${{ steps.digest.outputs.key }}
+    - if: steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KEY: ${{ steps.digest.outputs.key }}
+      run: '"$GITHUB_ACTION_PATH/prune" "$KEY"'

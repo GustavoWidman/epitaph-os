@@ -15,9 +15,10 @@ export LC_ALL=C
 manifest=target/sources
 compiler=target/compiler
 
-# Where it looks for its parts and for the C library.
+# Where the C compiler of the shell that this runs in looks for its parts and for
+# the C library.
 compiler_of_shell() {
-  nix develop --inputs-from . /tmp/shell --command cc -print-search-dirs
+  cc -print-search-dirs
 }
 
 case "${1:-}" in
@@ -33,7 +34,7 @@ case "${1:-}" in
     fi
     if [[ ! -f $compiler || $(< "$compiler") != "$(compiler_of_shell)" ]]; then
       echo "The builds are of another C compiler"
-      rm -rf target userspace/init/target userspace/tests/target
+      rm -rf target userspace/{init,tests,translator}/target
       exit 0
     fi
     git ls-files --stage -z | sort -z | comm -z -12 "$manifest" - | cut -z -f 2- |

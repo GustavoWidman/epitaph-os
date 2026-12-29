@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Sets up a runner for builds and machines.
+set -euo pipefail
+
+# The dev shell and the builds are gigabytes, and the runner is gone after the
+# job. Linux keeps them in memory for as long as nothing else needs it, instead
+# of making the job wait for the disk.
+#
+# QEMU 11.1 waits for its descriptors through io_uring where it can, and then
+# sees the first request to a disk that a kernel has set up only after a second,
+# now and then. Without io_uring it polls them.
+sudo sysctl vm.dirty_ratio=80 vm.dirty_background_ratio=60 \
+  vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000 \
+  kernel.io_uring_disabled=2
+# The machines run on the host's CPUs where it lets them.
+if [[ -e /dev/kvm ]]; then sudo chmod 666 /dev/kvm; fi

@@ -23,7 +23,7 @@ env:
 
 defaults:
   run:
-    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+    shell: /tmp/enter {0}
 
 jobs:
   proof:
@@ -42,9 +42,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-        with:
-          # The builds of a job of check.yml.
-          cache: ${{ matrix.arch }}-initramfs-1
       - name: Measure
         env:
           EPITAPH_SHARED_HOST: "1"

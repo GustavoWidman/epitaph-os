@@ -33,9 +33,8 @@ env:
 
 defaults:
   run:
-    # The profile alone sends Nix to the registry for another copy of
-    # nixpkgs just to find bash.
-    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+    # A dev shell of the flake, from .github/actions/setup.
+    shell: /tmp/enter {0}
 
 jobs:
   # The commit of a pull request is the merge into its base, which is the first
@@ -84,20 +83,21 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: lint
+          packages: ${{ needs.plan.outputs.level == 'whole' }}
       - name: Require lockfiles that match the manifests
         run: |
           for workspace in . userspace/init userspace/tests userspace/tests/rust userspace/translator; do
             cargo metadata --locked --format-version 1 --manifest-path $workspace/Cargo.toml > /dev/null
           done
-      - name: Format and lints
-        env:
-          # Nothing, or one option.
-          QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
-        run: cargo xtask lint $QUICK
-      - uses: ./.github/actions/save
-        with:
-          cache: lint
-          store: "true"
+      - parallel:
+          - name: Format and lints
+            env:
+              # Nothing, or one option.
+              QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
+            run: cargo xtask lint $QUICK
+          - name: Compare what is kept of the flake's packages with the flake
+            if: needs.plan.outputs.level == 'whole'
+            run: .github/actions/setup/packages check
 
   unit:
     name: unit tests (${{ matrix.part }})
@@ -126,9 +126,6 @@ jobs:
         run: |
           read -ra names <<< "$NAMES"
           TMPDIR=/dev/shm cargo xtask host --part "$PART" "${names[@]}"
-      - uses: ./.github/actions/save
-        with:
-          cache: unit-${{ matrix.part }}
 
   x86_64:
     needs: plan
@@ -180,10 +177,6 @@ jobs:
           name: test-logs-translated-commands
           path: build/test-logs/
           if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        if: always()
-        with:
-          cache: translated-commands
 
   # Build both standard libraries once, alongside the other boots.
   rust:
@@ -219,9 +212,6 @@ jobs:
           name: test-logs-rust
           path: build/test-logs/
           if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        with:
-          cache: rust
 
   # The checks the branch rules ask for, whatever jobs there are. Without
   # `always()` a failed job would skip them, and a skipped check counts as
