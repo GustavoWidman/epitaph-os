@@ -2,11 +2,11 @@
 # resets.
 boot default
 kernel epitaph
-options epitaph.watchdog=5
+options epitaph.watchdog=4 epitaph.watchdog-grace=1
 expect # $
-send sleep 8; cat /proc/sys/kernel/epitaph_watchdog; cd /sys/fs/cgroup; mkdir stuck; echo 1 > stuck/cgroup.procs
-expect ^[45]$
-timeout 45
+send sleep 6; cat /proc/sys/kernel/epitaph_watchdog; cd /sys/fs/cgroup; mkdir stuck; echo 1 > stuck/cgroup.procs
+expect ^[2-4]$
+timeout 30
 send echo 1 > stuck/cgroup.freeze; echo frozen
 expect ^frozen$
 expect Epitaph resets, as PID 1 no longer says that it runs$

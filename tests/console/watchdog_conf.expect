@@ -1,16 +1,17 @@
 # RuntimeWatchdogSec= of system.conf replaces the time of the command line, and
-# gets 10 seconds at least. Once PID 1 hangs, the machine resets after it.
+# gets 10 seconds at least, half of which pass before PID 1 renews it. Once PID 1
+# hangs, the machine resets after it.
 boot default
 kernel epitaph
-options epitaph.watchdog=300
+options epitaph.watchdog=300 epitaph.watchdog-grace=1
 expect # $
 send cat /proc/sys/kernel/epitaph_watchdog; mkdir -p /etc/systemd/system.conf.d; printf '[Manager]\nRuntimeWatchdogSec=5\n' > /etc/systemd/system.conf.d/watchdog.conf
 expect ^(29\d|300)$
-send systemctl daemon-reload; sleep 8; cat /proc/sys/kernel/epitaph_watchdog; systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
-expect ^([4-9]|10)$
+send systemctl daemon-reload; sleep 6; cat /proc/sys/kernel/epitaph_watchdog; systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+expect ^([5-9]|10)$
 expect ^RuntimeWatchdogUSec=10s\nRebootWatchdogUSec=20s$
 send cd /sys/fs/cgroup; mkdir stuck; echo 1 > stuck/cgroup.procs
-timeout 60
+timeout 30
 send echo 1 > stuck/cgroup.freeze; echo frozen
 expect ^frozen$
 expect Epitaph resets, as PID 1 no longer says that it runs$
