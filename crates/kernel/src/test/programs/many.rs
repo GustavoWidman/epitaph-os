@@ -6,10 +6,13 @@
 //! which is much the same either way for as many as a test can wait for. So is
 //! that of the queues of TUN devices, and nothing here looks at them.
 
-use alloc::{format, vec::Vec};
+use alloc::{format, sync::Arc, vec::Vec};
 use core::time::Duration;
 
-use abi::Errno;
+use abi::{
+    socket::{AF_NETLINK, SOCK_RAW},
+    Errno,
+};
 use cred::Cred;
 use handover::{
     parts::{
@@ -30,7 +33,10 @@ use crate::{
             address_flags,
             record::{self, routes},
         },
-        known, packet,
+        known,
+        netlink::{self, NetlinkSocket, Protocol},
+        packet,
+        socket::LinkSocket,
     },
     process::work,
     test::{check, net::wait_for_work, TestResult},
@@ -38,6 +44,8 @@ use crate::{
 };
 
 const PACKET_MR_MULTICAST: u16 = 0;
+const RTMGRP_LINK: u32 = 1;
+const PORT: u32 = 4712;
 
 const FEW: u32 = 100;
 const MANY: u32 = 2_000;
@@ -117,6 +125,7 @@ fn devices(count: u32) -> Result<Record, &'static str> {
         return Err("no device");
     };
     record.all_interfaces.push(all);
+    record.interfaces.push(lo.clone());
     let socket = packet::PacketSocket::opened(true, 0, 0, NetNs::INITIAL);
     let socket = socket.map_err(|_| "no packet socket")?;
     let recorded = socket.record(1, INITIAL, &mut record);
@@ -234,10 +243,23 @@ fn clear(net: &Net) -> TestResult {
     cleared.map_err(|_| "a namespace keeps its addresses")
 }
 
+/// One that hears of the interfaces of `net`, as the only one of `record`.
+fn listener(net: &NetNs, record: &mut Record) -> Result<Arc<NetlinkSocket>, &'static str> {
+    let opener = Arc::new(Cred::root());
+    let socket = NetlinkSocket::opened(SOCK_RAW, Protocol::Route, opener, net.clone());
+    let socket = socket.map_err(|_| "no socket of netlink")?;
+    let words = [AF_NETLINK, PORT, RTMGRP_LINK];
+    let bound = socket.bind(words.map(u32::to_ne_bytes).as_flattened());
+    bound.map_err(|_| "a socket of netlink is not bound")?;
+    let recorded = socket.record(1, INITIAL, 1, record);
+    recorded.map_err(|_| "a socket of netlink is not in the record")?;
+    Ok(socket)
+}
+
 pub fn many_devices_go_on() -> TestResult {
     work::start_orphans();
     take_as_long(|count| {
-        let record = devices(count)?;
+        let mut record = devices(count)?;
         let net = NetNs::new(&Cred::root()).map_err(|_| "no new namespace")?;
         in_few_changes(&net, || {
             let all = &record.all_interfaces[0];
@@ -260,18 +282,27 @@ pub fn many_devices_go_on() -> TestResult {
             let entered = entered.and_then(|()| packet::record::go_on(&record, &sockets));
             entered.map_err(|_| "packet sockets do not go on")
         })?;
+        let listener = [(1, listener(&net, &mut record)?)];
+        let heard = time_of(|| {
+            let done = netlink::record::go_on(&record, &listener);
+            done.map_err(|_| "netlink does not go on")
+        })?;
+        let [(_, listener)] = listener;
+        let has_lost = listener.take_error().is_some();
+        listener.close();
         let config = net.config();
         let addresses = config.addresses.len();
         let devices = config.links.iter().filter(|link| link.index() >= FIRST);
         let has_groups = devices.map(|link| link.multicast.len()).all(|len| len == 1);
         net.packets.clear();
         clear(&net)?;
-        drop((net, config, sockets));
+        drop((net, config, sockets, listener));
         // They have to give their memory back before there are others.
         wait_for_work()?;
         check(there == count as usize + 1, "a device is not there")?;
         check(addresses == count as usize, "an address is not there")?;
         check(has_groups, "a packet socket gets no group")?;
-        Ok([("paths", paths)])
+        check(!has_lost, "netlink tells of other devices")?;
+        Ok([("paths", paths), ("netlink", heard)])
     })
 }
