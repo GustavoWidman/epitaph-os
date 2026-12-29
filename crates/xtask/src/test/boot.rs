@@ -57,7 +57,7 @@ use crate::names::Names;
 use crate::net::{tap_args, Cable, Card, Model};
 use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
-use crate::utils::{copy_file, path_as_str, workspace_root};
+use crate::utils::{copy_file, path_as_str, sync, workspace_root};
 
 /// How long a machine may take to finish printing after a fatal line, and to
 /// list its tasks.
@@ -893,8 +893,8 @@ impl Session {
         if let Some(kind) = boot.variant.disks {
             disks = kind.make(boot.target, work_dir)?;
         }
-        if let Some(disk) = image.disk_path(boot.target) {
-            let disk = copy_disk(boot, &disk, work_dir)?;
+        if let Some(made) = image.disk_path(boot.target) {
+            let disk = copy_disk(boot, &made, work_dir)?;
             let mut etc = image.etc(&boot.expected);
             etc.push(("logical-block", format!("{}\n", boot.disk.logical_block())));
             if let Some(host) = &host {
@@ -927,10 +927,10 @@ impl Session {
             }
             let flushes = image == Image::Bench;
             if flushes {
-                // The first flush of a benchmark would write all of the copy.
-                fs::File::open(&disk)
-                    .and_then(|disk| disk.sync_all())
-                    .map_err(|err| format!("failed to sync {}: {err}", disk.display()))?;
+                // The first flush of a benchmark would write all of the copy,
+                // and the host could write the image itself in the middle.
+                sync(&made)?;
+                sync(&disk)?;
             }
             drives.push(Drive {
                 flushes,

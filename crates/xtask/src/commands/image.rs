@@ -11,7 +11,7 @@ use crate::image::{
 use crate::initramfs::{build_disk_initramfs, build_initramfs};
 use crate::nix_store::fetch_packages;
 use crate::platform::Target;
-use crate::utils::build_dir;
+use crate::utils::{build_dir, sync};
 
 pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
     let initramfs = build_initramfs(&Compilers::new(target, Flavor::Release))?;
@@ -150,6 +150,7 @@ pub(crate) fn disk(
             (&entry_conf, "/loader/entries/epitaph.conf"),
         ],
     )?;
+    sync(&image)?;
     println!("wrote {}", image.display());
     Ok(())
 }
