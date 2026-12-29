@@ -72,6 +72,10 @@ pub(super) fn flood(left: Left) -> Left {
 
 /// Asks the gateway for its address and returns whether a frame came.
 fn is_answered(net: &Net) -> bool {
+    is_answered_within(net, ANSWER)
+}
+
+fn is_answered_within(net: &Net, limit: Duration) -> bool {
     let received = || net.port.get().map_or(0, |port| port.stats().rx_packets);
     let before = received();
     let mut body = [0; arp::LEN];
@@ -80,7 +84,7 @@ fn is_answered(net: &Net) -> bool {
     let packet = Packet::new(&body, Payload::new(), Checksum::Unchecked);
     let header = Header::new(Mac::BROADCAST, mac, ethertype::ARP);
     net.transmit(Frame::new(header, packet));
-    poll(ANSWER, || received() != before)
+    poll(limit, || received() != before)
 }
 
 /// The thread sleeps between its tries, and the card receives again once
@@ -204,8 +208,12 @@ fn no_vectors() -> TestResult {
 /// The card without vectors is deaf from here on.
 fn unclaimed_pin() -> TestResult {
     let net = WITHOUT_VECTORS.get().ok_or("no card without vectors")?;
+    let asked = time::now();
+    check(is_answered(net), "a frame raises no interrupt")?;
+    // Many times what an answer takes while somebody claims the interrupt.
+    let long = 50 * time::now().saturating_duration_since(asked);
     UNASKED.store(true, Ordering::Relaxed);
-    let heard = is_answered(net);
+    let heard = is_answered_within(net, long.clamp(Duration::from_millis(100), ANSWER));
     let taken = || percpu::online().iter().map(irq::count::of_devices).sum();
     // The interrupts of the other devices go on.
     let is_quiet = poll(ANSWER * 5, || {
