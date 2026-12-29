@@ -3719,6 +3719,9 @@ fn full(disk: &str) {
         let child = spawn_in(&group, || {
             end_with_parent();
             groups::adjust(-1000);
+            // `memory.reclaim` takes pages of the program as well, and one that
+            // it needs while the group is full would not come back.
+            lock_all(MCL_CURRENT);
             let rest = groups::memfd();
             let mapped = Region::map(PAGES, PROT_READ, MAP_SHARED, file.as_raw_fd());
             let mapped = mapped.unwrap_or_else(|errno| fail(format!("mmap failed with {errno}")));
