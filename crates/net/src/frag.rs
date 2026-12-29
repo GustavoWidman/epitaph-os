@@ -208,8 +208,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_DATAGRAMS: usize = 64;
 /// The most fragment bytes held at once, Linux's `ipfrag_high_thresh`.
 pub const MAX_BYTES: usize = 4 << 20;
-/// The most fragments one datagram may arrive in.
-const MAX_FRAGMENTS: usize = 64;
+/// The most fragments one datagram may arrive in: as many as the longest one
+/// takes over a link with an MTU of 552.
+const MAX_FRAGMENTS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
@@ -901,6 +902,25 @@ mod tests {
             assert_eq!(datagram.upper_payload().to_vec(), whole);
             assert_eq!(reassembler.held(), 0);
             assert_eq!(reassembler.in_progress(), 0);
+        }
+    }
+
+    #[test]
+    fn the_longest_datagram_comes_over_links_with_a_small_mtu() {
+        const LONGEST: usize = 65_535 - ipv4::HEADER;
+        let whole = data(LONGEST);
+        for mtu in [576, 552] {
+            let length = (mtu - ipv4::HEADER) / 8 * 8;
+            let mut reassembler = Reassembler::new();
+            let mut last = None;
+            for (index, part) in whole.chunks(length).enumerate() {
+                assert!(last.is_none());
+                let offset = index * length;
+                let piece = fragment(9, offset, part, offset + part.len() < LONGEST);
+                last = reassembler.insert(Instant(0), &piece, 1).unwrap();
+            }
+            let datagram = ip::parse(last.unwrap().packet).unwrap();
+            assert_eq!(datagram.upper_payload().to_vec(), whole);
         }
     }
 
