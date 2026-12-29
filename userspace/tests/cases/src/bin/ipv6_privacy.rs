@@ -34,10 +34,12 @@ fn main() {
     let m = Machine::new();
     let peer = Machine::new();
     m.join("lan", &peer, "peer");
+    // Linux lets a second pass between two looks at its addresses, so one that
+    // is deprecated for no longer than that may go without having been seen so.
     for (setting, value) in [
         ("accept_ra", 0),
         ("use_tempaddr", 2),
-        ("temp_valid_lft", 4),
+        ("temp_valid_lft", 5),
         ("temp_prefered_lft", 3),
         ("regen_min_advance", 1),
         ("regen_max_retry", 3),
