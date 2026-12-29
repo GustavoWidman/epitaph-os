@@ -13,7 +13,7 @@ use unit::config::EmergencyAction;
 use unit::generate;
 use unit::manager::{Pid, SwapArea};
 use unit::mount_table;
-use unit::progress::{Progress, State};
+use unit::progress::{self, Progress, State};
 use unit::value::{SIGCONT, SIGHUP, SIGKILL, SIGTERM};
 
 use super::cgroups::path_of;
@@ -236,7 +236,8 @@ fn patiently<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Op
     let read = |file| fs::read_to_string(file).unwrap_or_default();
     let state = || State::read(&read("/proc/meminfo"), &read("/proc/diskstats"));
     let begin = Instant::now();
-    let mut progress = Progress::new(state(), begin.elapsed());
+    let patience = progress::patience(&read("/proc/cmdline"));
+    let mut progress = Progress::new(state(), begin.elapsed(), patience);
     do_while(|| progress.goes_on(state(), begin.elapsed()), work)
 }
 
