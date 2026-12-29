@@ -199,13 +199,17 @@ fn accepts(filter: &Filter, source: IpAddr) -> bool {
     filter.sources.binary_search(&source).is_ok() == filter.include
 }
 
-/// What is known of the routers on an interface.
-#[derive(Default)]
-struct Router {
-    v1: Instant,
-    legacy: Instant,
-    robustness: u8,
-    interval: Duration,
+/// What is known of the routers on an interface, as their queries say it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Router {
+    /// Until when there is one of IGMPv1.
+    pub v1: Instant,
+    /// Until when there is one of IGMPv2 or MLDv1.
+    pub legacy: Instant,
+    /// How often a change is told, or 0 if none has said.
+    pub robustness: u8,
+    /// How long it is from one query to the next, or zero if none has said.
+    pub interval: Duration,
 }
 
 impl Router {
@@ -519,6 +523,113 @@ impl Memberships {
         };
         let members = &self.groups.get(&(index, group))?.members;
         Some((index, members.get(&socket)?))
+    }
+
+    /// What is known of the routers of an interface in one family, for the one
+    /// after `last` or the first one.
+    pub fn router_after(&self, last: Option<(u32, bool)>) -> Option<((u32, bool), Router)> {
+        let after = last.map_or(Bound::Unbounded, Bound::Excluded);
+        let (place, router) = self.routers.range((after, Bound::Unbounded)).next()?;
+        Some((*place, *router))
+    }
+
+    /// Has the reports to the routers of `place` be as `router` has it.
+    pub fn hear_again(&mut self, place: (u32, bool), router: Router) {
+        self.routers.insert(place, router);
+    }
+
+    /// The group after the one of `last`, or the first one, of which there is
+    /// something in [`Memberships::less`] or [`Memberships::is_last`]. It may be
+    /// one that has neither.
+    pub fn told_after(&self, last: Option<Key>) -> Option<Key> {
+        let after = (
+            last.map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        );
+        let pending = self.pending.range(after).next().map(|(key, _)| *key);
+        let last = self.last.range(after).next().copied();
+        match (pending, last) {
+            (Some(one), Some(other)) => Some(one.min(other)),
+            (one, other) => one.or(other),
+        }
+    }
+
+    /// Whether the last report of the group of `key` to a router of an older
+    /// version came from here.
+    pub fn is_last(&self, key: Key) -> bool {
+        self.last.contains(&key)
+    }
+
+    /// How often routers are still to be told that the interface wants less of
+    /// the group of `key` than before, and the sources that it does not want any
+    /// more, which may be there twice. Without any it tells all that it still
+    /// wants, which is nothing if it left the group.
+    pub fn less(&self, key: Key) -> Option<(u8, impl Iterator<Item = IpAddr> + '_)> {
+        let changes = self.pending.get(&key)?.iter();
+        let changes = changes
+            .filter(|report| !report.answer)
+            .filter(|report| matches!(report.record, Record::ToInclude | Record::Block));
+        let repeats = changes.clone().map(|report| report.repeats).max()?;
+        let blocked = changes.filter(|report| report.record == Record::Block);
+        let sources = blocked.flat_map(|report| report.sources.iter().copied());
+        Some((repeats, sources))
+    }
+
+    /// Goes on with what [`Memberships::is_last`] and [`Memberships::less`] said
+    /// of the group of `key`. The sockets that are in it have joined it again by
+    /// now, which routers are told of.
+    pub fn tell_again(
+        &mut self,
+        key: Key,
+        is_last: bool,
+        less: Option<(u8, Vec<IpAddr>)>,
+        now: Instant,
+    ) {
+        let group = self.groups.get(&key);
+        if is_last && group.is_some() {
+            self.last.insert(key);
+        }
+        let Some((repeats, mut sources)) = less.filter(|_| reportable(key)) else {
+            return;
+        };
+        let filter = group.map_or_else(
+            || Filter {
+                include: true,
+                sources: Vec::new(),
+            },
+            Group::whole,
+        );
+        let is_whole = sources.is_empty();
+        let is_left = filter.include && filter.sources.is_empty();
+        let is_old = self.version(key.0, key.1.is_ipv6(), now) != Version::Sources;
+        // Those of an older version hear of whole groups alone, and whoever hears
+        // that the interface wants all but some knows the rest by that.
+        if !is_left && is_old || !filter.include {
+            return;
+        }
+        let record = if is_whole {
+            sources = filter.sources;
+            Record::ToInclude
+        } else {
+            sources.retain(|source| !accepts(&filter, *source));
+            sources.sort_unstable();
+            sources.dedup();
+            Record::Block
+        };
+        if record == Record::Block && sources.is_empty() {
+            return;
+        }
+        let mut reports = self.take(key);
+        reports.retain(|report| report.answer || !is_whole);
+        reports.push(Pending {
+            at: now + Duration::from_millis(1),
+            repeats,
+            record,
+            sources,
+            answer: false,
+            partial: false,
+        });
+        self.put(key, reports);
     }
 
     /// Whether `socket` wants what `source` sends to the group of `key`;

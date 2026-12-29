@@ -380,3 +380,116 @@ fn a_socket_says_its_groups() {
     let again = held.ask(1, (LINK, v4(1)), JOIN);
     assert_eq!(again, Err(Refused::Joined));
 }
+
+/// What `held` has to say when another one goes on from it, in which `sockets`
+/// are in their groups again.
+fn goes_on(held: &Memberships, sockets: &[u64]) -> Memberships {
+    let mut next = Memberships::default();
+    let mut last = None;
+    while let Some((place, router)) = held.router_after(last) {
+        next.hear_again(place, router);
+        last = Some(place);
+    }
+    for &socket in sockets {
+        let mut last = None;
+        while let Some((key, filter)) = held.group_after(socket, last) {
+            next.ask(socket, key, Change::Join(filter.clone())).unwrap();
+            last = Some(key);
+        }
+    }
+    let mut last = None;
+    while let Some(key) = held.told_after(last) {
+        let less = held.less(key);
+        let less = less.map(|(repeats, sources)| (repeats, sources.collect()));
+        next.tell_again(key, held.is_last(key), less, START);
+        last = Some(key);
+    }
+    next
+}
+
+fn records(held: &mut Memberships) -> Vec<(Version, Record, Vec<IpAddr>)> {
+    let told = held.tell_all(START + Duration::from_secs(60), &mut random());
+    let told = told.into_iter().flatten();
+    told.map(|one| (one.version, one.record, one.sources))
+        .collect()
+}
+
+#[test]
+fn a_leave_goes_on() {
+    let leave = (Version::Sources, Record::ToInclude, vec![]);
+    let mut held = Memberships::default();
+    held.ask(1, group(1), JOIN).unwrap();
+    records(&mut held);
+    held.ask(1, group(1), Change::Leave).unwrap();
+    // Before the first time and before the second one.
+    let mut next = goes_on(&held, &[1]);
+    assert_eq!(records(&mut next), [leave.clone(), leave.clone()]);
+    held.expire(START + Duration::from_millis(1), &mut random());
+    let mut next = goes_on(&held, &[1]);
+    assert_eq!(records(&mut next), [leave]);
+    assert!(next.is_empty());
+    records(&mut held);
+    assert_eq!(records(&mut goes_on(&held, &[1])), []);
+}
+
+#[test]
+fn fewer_sources_go_on() {
+    let some = |sources: &[u32]| Filter {
+        include: true,
+        sources: sources.iter().map(|at| source(*at)).collect(),
+    };
+    let all = |sources| some(sources).sources;
+    let mut held = Memberships::default();
+    held.ask(1, group(1), Change::Join(some(&[1, 2, 3, 4])))
+        .unwrap();
+    records(&mut held);
+    for left in [&[1, 3, 4][..], &[1, 4]] {
+        held.ask(1, group(1), Change::Replace(some(left))).unwrap();
+    }
+    let version = Version::Sources;
+    let allow = (version, Record::Allow, all(&[1, 4]));
+    let block = (version, Record::Block, all(&[2, 3]));
+    let told = records(&mut goes_on(&held, &[1]));
+    for one in [&allow, &block] {
+        assert_eq!(told.iter().filter(|told| *told == one).count(), 2);
+    }
+    assert_eq!(told.len(), 4);
+
+    // From all sources to some, which says the rest as well.
+    held.ask(1, group(1), Change::Leave).unwrap();
+    held.ask(1, group(1), JOIN).unwrap();
+    records(&mut held);
+    held.ask(1, group(1), Change::Replace(some(&[7]))).unwrap();
+    let whole = (version, Record::ToInclude, all(&[7]));
+    assert_eq!(
+        records(&mut goes_on(&held, &[1])),
+        [whole.clone(), whole.clone()]
+    );
+    // Somebody else wants all by now.
+    held.ask(2, group(1), JOIN).unwrap();
+    let told = records(&mut goes_on(&held, &[1, 2]));
+    assert_eq!(told, vec![(version, Record::ToExclude, vec![]); 2]);
+}
+
+#[test]
+fn an_older_router_goes_on() {
+    for (version, leaves) in [(Version::Legacy, 1), (Version::Igmp1, 0)] {
+        let key = (LINK, IpAddr::from([239, 1, 1, 1]));
+        let mut held = Memberships::default();
+        held.ask(1, key, JOIN).unwrap();
+        let every = Ipv4Addr::UNSPECIFIED.into();
+        held.input(LINK, false, query(version, every), START, &mut random());
+        held.expire(START + Duration::from_secs(20), &mut random());
+        assert!(held.is_last(key));
+        let mut next = goes_on(&held, &[1]);
+        assert_eq!(next.version(LINK, false, START), version);
+        // Before it says a word of its own.
+        next.ask(1, key, Change::Leave).unwrap();
+        let told = records(&mut next);
+        assert_eq!(told, vec![(version, Record::ToInclude, vec![]); leaves]);
+
+        held.ask(1, key, Change::Leave).unwrap();
+        let told = records(&mut goes_on(&held, &[1]));
+        assert_eq!(told, vec![(version, Record::ToInclude, vec![]); leaves]);
+    }
+}
