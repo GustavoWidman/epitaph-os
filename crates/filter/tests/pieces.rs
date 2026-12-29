@@ -11,10 +11,11 @@ use std::{
 };
 
 use common::{
-    equals, expression, hook, ipset, payload, verdict, Batch, World, ACCEPT, ASKER, JUMP, ON_LOOK,
+    equals, expression, extension, hook, ipset, ipset_addr, payload, verdict, Batch, World, ACCEPT,
+    ASKER, JUMP, ON_LOOK,
 };
 use filter::{
-    context::family::INET,
+    context::family::{INET, IPV4},
     ipset::Reply,
     ruleset::{self, Limits},
     set::flag,
@@ -312,4 +313,45 @@ fn a_list_of_sets_looks_before_it_takes_much() {
     assert!(matches!(reply, Reply::Done));
     let reply = measure("all sets listed", || world.ipset(&all(LIST)));
     assert!(matches!(reply, Reply::Dump(_)));
+}
+
+#[test]
+fn a_record_that_is_checked_looks_before_it_takes_much() {
+    let mut world = world();
+    let mut batch = Batch::new(IPV4);
+    batch.table();
+    batch.base("first", "filter", (hook::FORWARD, 0), ACCEPT);
+    for number in 0..3000 {
+        let chain = format!("chain{number}");
+        batch.chain(&chain);
+        batch.rule("first", &[verdict(JUMP, Some(&chain))]);
+    }
+    let mut info = [0; 228];
+    info[8] = 2;
+    info[212..].fill(0xff);
+    for number in 0..10 {
+        info[10..12].copy_from_slice(&[b'r', b'0' + number]);
+        batch.rule("first", &[extension("match", "recent", 1, &info)]);
+    }
+    world.load(&batch.end());
+    let done = |reply| assert!(matches!(reply, Reply::Done));
+    done(world.ipset(&ipset(2, 7, b"s", |out| {
+        out.string(3, b"hash:ip");
+        out.u8(4, 0);
+        out.u8(5, 2);
+        // Counters and comments.
+        out.nested(0x8007, |out| out.be32(0x4008, 8 | 16));
+    })));
+    for number in 1..=5000 {
+        done(world.ipset(&ipset(9, 7, b"s", |out| {
+            out.nested(0x8007, |out| {
+                ipset_addr(out, 1, number);
+                out.string(26, &[b'c'; 200]);
+            });
+        })));
+    }
+    let pieces = world.record().expect("a record");
+    let host = common::Machine::new();
+    let check = || filter::record::check(&pieces, &host, world.limits);
+    measure("a record", check).expect("the same filter");
 }

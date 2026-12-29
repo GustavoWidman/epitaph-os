@@ -11,10 +11,13 @@ use net::{
 };
 
 use super::{
-    netlink::SUBSYSTEM, Config, Element, Extension, Key, Named, Prefix, Set, Sets, Skb, Slot, KINDS,
+    netlink::SUBSYSTEM, Config, Element, Extension, Key, Local, Named, Prefix, Set, Sets, Skb,
+    Slot, KINDS,
 };
 use crate::{
-    lock::PerCpu,
+    context::Host,
+    lock::{Lock, PerCpu},
+    meter::Meter,
     record::{text, Out},
     ruleset::{Limits, ITEM},
     wire::{Attrs, Generic, Put, Refused, Result},
@@ -276,15 +279,25 @@ pub(crate) fn name(message: &Message) -> String {
 pub(crate) struct Reader<'a> {
     sets: &'a Sets,
     limits: Limits,
+    meter: Meter<'a>,
 }
+
+/// About how many bytes a set takes without its elements, but for what each CPU
+/// has of it, and an element without its comment and the name of its set.
+const OF_SET: usize = 4096;
+const OF_ELEMENT: usize = 512;
 
 fn invalid() -> Refused {
     Errno::EINVAL.into()
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(sets: &'a Sets, limits: Limits) -> Reader<'a> {
-        Reader { sets, limits }
+    pub fn new(sets: &'a Sets, limits: Limits, host: &'a dyn Host) -> Reader<'a> {
+        Reader {
+            sets,
+            limits,
+            meter: Meter::new(host),
+        }
     }
 
     pub fn take(&mut self, message: &Message) -> core::result::Result<(), Errno> {
@@ -305,6 +318,7 @@ impl<'a> Reader<'a> {
             return Err(Errno::EEXIST.into());
         }
         let secret = Secret(attrs.words64(SECRET)?.ok_or_else(invalid)?);
+        self.meter.take(OF_SET + PerCpu::<Lock<Local>>::size())?;
         let local = PerCpu::default();
         let (budget, cpus) = (self.sets.budget.clone(), local.iter().count());
         // What the kernel before had is no more than there may be.
@@ -332,6 +346,7 @@ impl<'a> Reader<'a> {
         let index = attrs.be16(INDEX)?.ok_or_else(invalid)?;
         let set = self.sets.at(index).ok_or(Errno::ENOENT)?.get();
         for (_, one) in attrs.nested(LIST).ok_or_else(invalid)?.iter() {
+            self.meter.take(OF_ELEMENT + one.len())?;
             let one = Attrs::new(one);
             let mut element = Element::recorded(&one)?;
             if set.config.list() {

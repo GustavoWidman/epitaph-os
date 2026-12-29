@@ -624,6 +624,10 @@ impl<'a> Reader<'a> {
                 expr::resume(&mut element.expressions, &list)?;
             }
             let element = Arc::new(element);
+            if let Elements::Live(_) = &self.batch.set(table, place)?.elements {
+                self.batch.takes(element.cost());
+                self.batch.may_go_on()?;
+            }
             if let Elements::Live(view) = &self.batch.set(table, place)?.elements {
                 view.put(element)?;
                 continue;
