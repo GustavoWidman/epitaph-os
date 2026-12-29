@@ -203,6 +203,26 @@ pub(super) fn commands_of(service: &Service, phase: Phase) -> &[Command] {
 }
 
 impl ServiceState {
+    /// Looks for the command that runs, which was in the list `old`, in the
+    /// list `new` that takes its place, so that the commands behind it there
+    /// follow. If it is not in there, none does, and the result is whether
+    /// some would have.
+    pub fn find_command(&mut self, old: &[Command], new: &[Command]) -> bool {
+        if old.is_empty() || old == new {
+            return false;
+        }
+        let what = |command: &Command| (command.program.clone(), command.arguments.clone());
+        let place = old.get(self.command).map(what).and_then(|runs| {
+            let is_same = |&place: &usize| new.get(place).map(what).as_ref() == Some(&runs);
+            std::iter::once(self.command)
+                .chain(0..new.len())
+                .find(is_same)
+        });
+        let follows = self.command + 1 < old.len();
+        self.command = place.unwrap_or(new.len());
+        place.is_none() && follows
+    }
+
     /// Who may speak for the service, which can change that itself.
     pub fn notify_access(&self, service: &Service) -> NotifyAccess {
         self.notify_access

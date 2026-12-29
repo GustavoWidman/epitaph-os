@@ -1284,6 +1284,42 @@ fn a_reload_of_a_service_that_has_none_or_is_down_does_not_happen() {
 }
 
 #[test]
+fn a_list_of_commands_goes_on_behind_the_one_that_runs() {
+    let files = |commands: &[&str]| {
+        let commands = commands.iter().map(|it| format!("{it}\n"));
+        format!(
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\n{}",
+            commands.collect::<String>()
+        )
+    };
+    let reloaded = |before: &[&str], after: &[&str]| {
+        let mut world = World::new(&[("a.service", &files(before))]);
+        world.start("a.service");
+        world.tree.unit("a.service", &files(after));
+        world.event(unit::manager::Event::DaemonReload);
+        // Another one changes nothing.
+        world.event(unit::manager::Event::DaemonReload);
+        world.pass(5.0);
+        assert_eq!(world.state("a.service"), "inactive (dead)");
+        assert_eq!(world.last_result(), Some(JobResult::Done));
+        let started = world.started.iter();
+        let started = started.map(|it| it.trim_start_matches("a.service: /").to_string());
+        started.collect::<Vec<_>>()
+    };
+    let (one, two) = ("ExecStart=/sleep 1 a", "ExecStart=/sleep 1 b");
+    let (three, before) = ("ExecStart=/sleep 1 c", "ExecStartPre=/sleep 1 before");
+    let moved = reloaded(&[one, two], &[three, one, three]);
+    assert_eq!(moved, ["sleep 1 a", "sleep 1 c"]);
+    let gone = reloaded(&[one, two], &[three, two]);
+    assert_eq!(gone, ["sleep 1 a"]);
+    let control = reloaded(
+        &[before, one],
+        &["ExecStartPre=/true", "ExecStartPre=/true 2", two],
+    );
+    assert_eq!(control, ["sleep 1 before", "sleep 1 b"]);
+}
+
+#[test]
 fn commands_see_what_became_of_the_service() {
     let mut world = started("ExecStart=/daemon\nExecStop=/daemon stop\nExecStopPost=/daemon post");
     let main = world.main_pid("a.service").to_string();
