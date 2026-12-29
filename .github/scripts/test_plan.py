@@ -315,6 +315,15 @@ class Caches(unittest.TestCase):
         others = {it for it in find("shell") if it.startswith("ci-")}
         self.assertEqual(set(KEPT["shells"]), others | {"ci"})
 
+    def test_the_kernels_are_made_as_the_jobs_compile_them(self):
+        """Cargo has other names for what it compiles where `CI` is set."""
+        command = "env -u CI cargo xtask products "
+        self.assertIn(command, TREE.read(".github/workflows/boots.yml"))
+        for kind in ("builds", "kernels"):
+            for arch in plan.SCALES:
+                with self.subTest(kind=kind, arch=arch):
+                    self.assertTrue(KEPT[kind][arch]["build"].startswith(command))
+
     def test_a_merge_replaces_the_kernels_once_half_of_the_code_is_stale(self):
         self.assertEqual(self.made("push", "crates/abi/src/lib.rs"), {"x86_64", "aarch64"})
         for crate in ("ext4", "net", "unit", "xtask"):

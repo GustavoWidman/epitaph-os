@@ -7,15 +7,17 @@
 # build once `share` of the code in it is stale. Without a share only the night
 # does.
 
-# The kernels, which the machines of a pull request wait for.
+# The kernels, which the machines of a pull request wait for. Cargo compiles a
+# kernel for a job where `CI` is set apart from one without, so these are made as
+# boots.yml compiles them.
 [builds.x86_64]
 runner = "ubuntu-24.04-arm"
-build = "cargo xtask products /tmp/products --arch x86_64 --boots-on x86_64 --quick"
+build = "env -u CI cargo xtask products /tmp/products --arch x86_64 --boots-on x86_64 --quick"
 share = 0.5
 
 [builds.aarch64]
 runner = "ubuntu-24.04-arm"
-build = "cargo xtask products /tmp/products --arch aarch64 --boots-on aarch64 --quick"
+build = "env -u CI cargo xtask products /tmp/products --arch aarch64 --boots-on aarch64 --quick"
 share = 0.5
 
 # The second kernel of a quick one is none of the seven.
