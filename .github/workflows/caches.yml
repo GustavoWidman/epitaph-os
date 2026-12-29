@@ -35,7 +35,8 @@ permissions:
   actions: write
 
 env:
-  CARGO_INCREMENTAL: "0"
+  # As in boots.yml.
+  CARGO_PROFILE_DEV_INCREMENTAL: "false"
   # As in check.yml.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
@@ -71,7 +72,7 @@ jobs:
         run: .github/scripts/caches.py "$GITHUB_REPOSITORY"
 
   builds:
-    name: ${{ matrix.cache }}
+    name: ${{ matrix.cache || format('kernels of {0}', matrix.kernel) }}
     needs: due
     if: ${{ needs.due.outputs.builds != '[]' }}
     runs-on: ${{ matrix.runner }}
@@ -90,6 +91,7 @@ jobs:
       - uses: ./.github/actions/save
         with:
           cache: ${{ matrix.cache }}
+          kernel: ${{ matrix.kernel }}
 
   # The dev shells, each in a job that has nothing else of the Nix store, and what
   # the boots take from the flake.

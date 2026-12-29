@@ -1724,13 +1724,14 @@ After a failure, run the failed jobs again, or merge a repair: the version has n
 
 In a pull request everything is [a quick build](#quick-builds), and a whole run compiles without `--quick`. So a fault of such a build alone, or one that it hides, shows in the night or before a release.
 
-`.github/actions/setup` installs Nix and a dev shell of the flake: `ci`, or one of two that hold less, `ci-unit` for the unit tests and `ci-boot` for the jobs that boot products. A step runs in it with `shell: /tmp/enter {0}`. The action brings back three kinds of entries from GitHub's cache, each for the runner's own architecture:
+`.github/actions/setup` installs Nix and a dev shell of the flake: `ci`, or one of two that hold less, `ci-unit` for the unit tests and `ci-boot` for the jobs that boot products. A step runs in it with `shell: /tmp/enter {0}`. The action brings back four kinds of entries from GitHub's cache, each for the runner's own architecture:
 
 | Entry | What it holds |
 | --- | --- |
 | `shell-*` | The environment of a dev shell, and as a binary cache what cache.nixos.org has not of it. With it Nix evaluates nothing. It is keyed by the flake, its lockfile and the script. If there is none, or something of it cannot be fetched, Nix evaluates the flake |
 | `packages-*` | The NixOS systems, the tests in C and the flake's inputs: as a binary cache what cache.nixos.org has not of them, and the store path of each system and test. `EPITAPH_FLAKE_PACKAGES` names the file with the paths, from which `cargo xtask` takes them. Nix evaluates one of the systems for two minutes and fetches it in three seconds. The entry is keyed by all files that they are made from, which `.github/actions/setup/packages` lists |
 | `cargo-*` | The crates that a job builds. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it |
+| `kernel-*` | What rustc knows of the kernels of [a quick build](#quick-builds) for an architecture: the usual one and the one with its own tests. Whole runs do without it. rustc compares what the files hold, not their times, and leaves it aside if the compiler or its options are others |
 
 The packages are evaluated from a copy of the files in their key alone, so a file that is missing there fails that job. A whole run evaluates those for x86_64 from the repository as well, and fails if it finds another path. Those for aarch64 are made from the same files.
 
@@ -1740,11 +1741,14 @@ The packages are evaluated from a copy of the files in their key alone, so a fil
 | --- | --- | --- |
 | `cargo-x86_64`, `cargo-aarch64` | If half of the code is stale | If any crate changed |
 | The other `cargo-*` | Not at all | If any crate changed |
+| `kernel-*` | If 200 lines of the kernel and the crates it is built from are others | If one line is |
 | `shell-*`, `packages-*` | If there is none for the files in their keys | The same |
 
 A crate is stale if it changed since the commit at the end of the entry's key, or anything that it is built from. A pull request compiles it again although it does not touch it. The code is measured in lines, without tests and without the kernel, which each job compiles anyway. A build that is missing, or from before a change to the flake, to the options of the compiler or to the workflow, helps nobody and is made at once. A run that somebody starts by hand makes everything.
 
 Stale crates cost a pull request little. A kernel takes two and a half minutes, mostly of one CPU, and other crates compile beside it or in a few seconds before it: with all of them stale the machines of most pull requests start less than a minute later. To make both entries again takes two jobs eight minutes each. So one more crate is not worth it, and a change to `abi`, from which five sixths of the code are built, is. A replay of 193 merges and 293 runs of pull requests chose the limit: at half, a run ends 7 seconds later on average than with nothing stale. At 60% these are 12 seconds, and at 40% `main` compiles a sixth more to save one of them. The other builds have no such limit, as the lints and the host tests mostly end before the machines do. Only the night makes them again, before [the nightly run](#which-checks-a-change-needs).
+
+The kernel is the last that the machines of a pull request wait for, and how much of it rustc compiles again depends on all that changed since the entry was made. On an ARM runner the kernel with its own tests takes about 150 seconds from nothing. With an entry from the commit before, it took 61 seconds for a change of one file, 79 and 94 for changes of 7 and 18 files, and 126 to 140 for changes of 32 to 55 files. An entry that is a large merge behind saves nothing. A replay of 59 merges chose the limit: at 200 lines an entry saves 63 seconds on average, and `main` makes it 30 times. If every change replaced it, it would save 68 seconds and be made 46 times. A job fetches the entry in four to six seconds. GitHub's ARM runners differ by up to twice in speed, so only times from one machine can be compared.
 
 The crates are built from nothing, so that an entry holds nothing that is not in use and no mistake of an earlier build, and `.github/actions/save` deletes the entry that a new one replaces. No other run keeps anything: GitHub holds 10 GB for a repository, and the entries of a branch would push out those of `main`.
 

@@ -44,6 +44,19 @@ cargo test --manifest-path userspace/translator/Cargo.toml --example vectors --l
 EPITAPH_TRANSLATE_APPS=1 cargo xtask products /tmp/products apps::commands --arch x86_64 --kernel epitaph --quick
 """
 
+# What the compiler knows of the kernels of a quick build, by the architecture: a
+# job compiles again what changed since. A merge replaces it once `lines` lines
+# of the kernel and of the crates that it is built from are others.
+[kernels.x86_64]
+runner = "ubuntu-24.04-arm"
+build = "env -u CI cargo xtask products /tmp/products console::shell ktest --arch x86_64 --kernel epitaph --quick"
+lines = 200
+
+[kernels.aarch64]
+runner = "ubuntu-24.04-arm"
+build = "env -u CI cargo xtask products /tmp/products console::shell ktest --arch aarch64 --kernel epitaph --quick"
+lines = 200
+
 # The dev shells, with the runners that enter them. `ci-boot` has the flake's
 # packages for the machines with it.
 [shells]

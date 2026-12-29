@@ -7,6 +7,11 @@ inputs:
   cache:
     description: The name of the builds of crates to bring back, if any
     default: ""
+  kernel:
+    description: >-
+      The architecture whose kernels the job compiles for a quick build, if any.
+      What the compiler knows of those of `main` is brought back
+    default: ""
   shell:
     description: The dev shell of the flake that the job works in
     default: ci
@@ -84,6 +89,13 @@ runs:
         restore-keys: |
           cargo-${{ inputs.cache }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-
           cargo-${{ inputs.cache }}-${{ runner.arch }}.
+    # Another compiler would leave it aside, so another flake gets none.
+    - if: inputs.kernel != '' && github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/*/quick/incremental
+        key: kernel-${{ inputs.kernel }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+        restore-keys: kernel-${{ inputs.kernel }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-
     - name: Enter the dev shell
       shell: bash
       run: >-

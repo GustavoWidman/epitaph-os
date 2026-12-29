@@ -7,10 +7,12 @@ The key of a build of crates ends in the commit that it is from. A crate is stal
 if it changed since then, or anything that it is built from: a pull request
 compiles it again although it does not touch it. After a merge a build is
 replaced if the stale crates have the share of all lines of code that the list
-gives. The kernel does not count, as each job compiles it anyway. The night
-replaces every build with a crate that changed. One that is missing, or from
-before a change to the compiler, helps nobody and is always made, and so is
-everything in a run that somebody starts by hand.
+gives. The kernel does not count, as each job compiles it anyway. What the
+compiler knows of the kernel has entries of its own, which are replaced once as
+many lines are others as the list gives. The night replaces every build with a
+crate that changed. One that is missing, or from before a change to the compiler,
+helps nobody and is always made, and so is everything in a run that somebody
+starts by hand.
 
 A dev shell is made if there is none for the files that it comes from."""
 
@@ -90,6 +92,21 @@ def stale_share(tree, lines, changed, was):
     return sum(lines[at] for at in stale) / sum(lines.values())
 
 
+def stale_lines(tree, changed, was):
+    """How many lines of the kernel, and of the crates that it is built from, are
+    others after a change, which has the number by the file. None if the kernel
+    is compiled otherwise."""
+    if changed_crates(tree, changed, was) is None:
+        return None
+    its = tree.built_from(KERNEL)
+    left_out = tree.areas["documents"] + tree.areas["host"]
+    return sum(
+        lines
+        for path, lines in changed.items()
+        if tree.crate_of(path) in its and not plan.among(left_out, path)
+    )
+
+
 def is_due(event, share, limit):
     """Whether to replace a build of which a share is stale, and a merge does so
     from a limit on, or never if that is None."""
@@ -105,26 +122,48 @@ def architecture(runner):
     return "ARM64" if runner.endswith("-arm") else "X64"
 
 
+def behind(tree, kind, prefix, keys, since):
+    """What the list has of a kind of entry, by the name, each with the files that
+    changed since the commit of the newest one, and what `was` there. The files
+    are None if there is no entry, or if it was made in another way."""
+    for name, table in tomllib.loads(tree.read(CACHES))[kind].items():
+        start = f"{prefix}-{name}-{architecture(table['runner'])}."
+        key = next((key for key in keys if key.startswith(start)), None)
+        changed, was = since(key.rpartition("-")[2]) if key else (None, None)
+        if changed is not None:
+            old = tomllib.loads(was(CACHES) or "").get(kind, {}).get(name, table)
+            if any(old.get(it) != table.get(it) for it in ("runner", "shell", "build")):
+                changed = None
+        yield name, table, changed, was
+
+
 def builds(tree, keys, event, since):
     """The builds to make, as the matrix of caches.yml has them, and how much of
-    each is stale. `since` gives the files that changed since a commit, or None,
-    and what `was` is there."""
+    each is stale. `since` gives the files that changed since a commit, with the
+    number of lines, or None, and what `was` is there."""
     lines = lines_of(tree)
     found, shares = [], {}
-    for name, table in tomllib.loads(tree.read(CACHES))["builds"].items():
-        prefix = f"cargo-{name}-{architecture(table['runner'])}."
-        key = next((key for key in keys if key.startswith(prefix)), None)
-        changed, was = since(key.rpartition("-")[2]) if key else (None, None)
-        share = 1
-        if changed is not None:
-            old = tomllib.loads(was(CACHES) or "").get("builds", {}).get(name, table)
-            if all(old.get(it) == table.get(it) for it in ("runner", "shell", "build")):
-                share = stale_share(tree, lines, changed, was)
+    for name, table, changed, was in behind(tree, "builds", "cargo", keys, since):
+        share = 1 if changed is None else stale_share(tree, lines, changed, was)
         shares[name] = share
         if is_due(event, share, table.get("share")):
             entry = {it: table[it] for it in ("runner", "build")}
             found.append({"cache": name, "shell": table.get("shell", "ci")} | entry)
     return found, shares
+
+
+def kernels(tree, keys, event, since):
+    """The same for what the compiler knows of the kernels, with the number of
+    lines that are others, or None."""
+    found, stale = [], {}
+    for name, table, changed, was in behind(tree, "kernels", "kernel", keys, since):
+        lines = None if changed is None else stale_lines(tree, changed, was)
+        stale[name] = lines
+        limit = 1 if event == "schedule" else table["lines"]
+        if event == "workflow_dispatch" or lines is None or lines >= limit:
+            entry = {it: table[it] for it in ("runner", "build")}
+            found.append({"kernel": name, "shell": "ci"} | entry)
+    return found, stale
 
 
 def shells(tree, keys, event, digests):
@@ -157,8 +196,12 @@ def since(commit):
         except subprocess.CalledProcessError:
             return None
 
-    names = git("diff", "--name-only", "--no-renames", "-z", commit, "HEAD")
-    changed = None if names is None else [name for name in names.split("\0") if name]
+    text = git("diff", "--numstat", "--no-renames", "-z", commit, "HEAD")
+    changed = None if text is None else {}
+    for line in (text or "").split("\0")[:-1]:
+        added, removed, path = line.split("\t", 2)
+        # Of a binary file git says `-`.
+        changed[path] = sum(int(it) for it in (added, removed) if it != "-")
     return changed, lambda path: git("show", f"{commit}:{path}")
 
 
@@ -170,13 +213,21 @@ def main(repository):
     packages = subprocess.run(digest, cwd=plan.ROOT, stdout=subprocess.PIPE, text=True, check=True)
     digests = {"shells": os.environ["SHELLS"], "packages": packages.stdout.strip()}
     due, shares = builds(tree, keys, event, since)
-    outputs = {"builds": due, "shells": shells(tree, keys, event, digests)}
+    states, stale = kernels(tree, keys, event, since)
+    outputs = {"builds": due + states, "shells": shells(tree, keys, event, digests)}
     names = {it["cache"] for it in due}
     text = [
         f"- {name}: {'as it is' if share is None else f'{share:.0%} stale'}"
         f"{', made again' if name in names else ''}"
         for name, share in shares.items()
-    ] + [f"- {it['shell']} on {it['runner']}, made again" for it in outputs["shells"]]
+    ]
+    names = {it["kernel"] for it in states}
+    text += [
+        f"- kernels of {name}: {'all' if lines is None else lines} lines are others"
+        f"{', made again' if name in names else ''}"
+        for name, lines in stale.items()
+    ]
+    text += [f"- {it['shell']} on {it['runner']}, made again" for it in outputs["shells"]]
     print("\n".join(text))
     with open(os.environ["GITHUB_OUTPUT"], "a") as file:
         for name, value in outputs.items():

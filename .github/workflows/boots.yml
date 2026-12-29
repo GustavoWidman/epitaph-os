@@ -22,7 +22,9 @@ permissions:
   contents: read
 
 env:
-  CARGO_INCREMENTAL: "0"
+  # For all but the kernel of a quick build, which Cargo.toml has compiled
+  # incrementally.
+  CARGO_PROFILE_DEV_INCREMENTAL: "false"
   # Enough to name the functions and lines of a backtrace, and a third less to
   # compile.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -49,13 +51,15 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: ${{ inputs.arch }}
+          kernel: ${{ inputs.level != 'whole' && inputs.arch || '' }}
       - name: Compile what the machines need
         env:
           # The names of files that a pull request adds are in here.
           OPTIONS: ${{ matrix.options }}
+        # Where `CI` is set, cargo compiles nothing incrementally.
         run: |
           read -ra options <<< "$OPTIONS $QUICK"
-          cargo xtask products build/products --boots-on "$ARCH" "${options[@]}"
+          env -u CI cargo xtask products build/products --boots-on "$ARCH" "${options[@]}"
       - uses: ./.github/actions/products
         with:
           name: ${{ inputs.arch }}${{ matrix.key }}
