@@ -10,6 +10,7 @@ use wireguard::{
     limit::{Limiter, Load},
     message::{Cookie, Data, Initiation, Kind, Response},
     peer::{Next, Outgoing, Peer, Ready},
+    timers::Timers,
     transport::Keypair,
     Secret,
 };
@@ -340,6 +341,54 @@ impl End {
         }
     }
 
+    /// The end under the next kernel, which has what this one leaves it. This
+    /// one still tries to send, and nothing may come of that.
+    fn leave(&mut self) -> End {
+        let left = self.peer.leave().map(Secret::clone);
+        let timers = self.peer.timers.leave();
+        let peer = Peer::again(left, Timers::again(timers, self.now));
+        let before = self.out.len();
+        self.peer.unstage();
+        self.send(b"after the record");
+        let sent = &self.out[before..];
+        assert!(sent.iter().all(|letter| letter.kind() != Kind::Data));
+        self.out.truncate(before);
+
+        let keys = peer.keys().map(|key| (key.local(), key.clone()));
+        let mut random = Random::new(self.random.number());
+        let (latest, last) = self.handshake.accepted_last();
+        End {
+            identity: Identity::new(self.identity.private()).unwrap(),
+            address: self.address,
+            endpoint: self.endpoint,
+            handshake: Handshake::again(
+                *self.handshake.remote(),
+                self.handshake.preshared().clone(),
+                latest,
+                last,
+            ),
+            keys: keys.collect(),
+            peer,
+            checker: Checker::new(self.identity.public(), random.secret(), self.now),
+            limiter: Limiter::new(),
+            load: Load::new(),
+            waiting: 0,
+            signer: Signer::new(self.handshake.remote()),
+            random,
+            now: self.now,
+            out: std::mem::take(&mut self.out),
+            came: std::mem::take(&mut self.came),
+            dropped: self.dropped,
+            agreed: self.agreed,
+        }
+    }
+
+    /// Writes a record for the next kernel, and goes on as if it had not.
+    pub fn gives_up(&mut self) {
+        self.peer.leave();
+        self.peer.stay();
+    }
+
     /// Does what is due.
     pub fn expire(&mut self) {
         let due = self.peer.expire(self.now);
@@ -384,6 +433,9 @@ pub struct World {
     /// Every message that left, and when.
     pub log: Vec<(Instant, Letter)>,
 }
+
+/// How long a kernel takes to start.
+pub const START: Duration = Duration::from_millis(300);
 
 pub const ADDRESSES: [&str; 2] = ["192.0.2.1:51820", "[2001:db8::2]:51821"];
 
@@ -431,6 +483,20 @@ impl World {
             },
         );
         self.ends[which] = new;
+    }
+
+    /// Has an end go on under another kernel. What comes while that starts is
+    /// lost.
+    pub fn next_kernel(&mut self, which: usize) {
+        self.collect();
+        let mut next = self.ends[which].leave();
+        let old = &mut self.ends[which];
+        old.peer = Peer::default();
+        old.address = source("203.0.113.1:1");
+        self.pass(START);
+        next.now = self.now;
+        next.peer.timers.start();
+        self.ends[which] = next;
     }
 
     /// Puts what the ends sent on its way.

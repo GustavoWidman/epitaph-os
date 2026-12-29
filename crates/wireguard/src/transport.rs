@@ -24,6 +24,38 @@ pub const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
 pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - Window::SIZE - 1;
 pub const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 
+/// The counter of a key that is left to another kernel, of which no packet
+/// gets one.
+const LEFT: u64 = u64::MAX;
+
+/// What another kernel needs to go on with a [`Keypair`]. `S` is a secret.
+pub struct LeftKey<S> {
+    pub initiator: bool,
+    pub local: u32,
+    pub remote: u32,
+    pub born: Instant,
+    /// None if the key only opens.
+    pub sending: Option<S>,
+    pub receiving: S,
+    /// The counter of the next packet.
+    pub next: u64,
+}
+
+impl<S> LeftKey<S> {
+    /// The same with what `make` makes of each secret.
+    pub fn map<T>(self, mut make: impl FnMut(S) -> T) -> LeftKey<T> {
+        LeftKey {
+            initiator: self.initiator,
+            local: self.local,
+            remote: self.remote,
+            born: self.born,
+            sending: self.sending.map(&mut make),
+            receiving: make(self.receiving),
+            next: self.next,
+        }
+    }
+}
+
 /// The two keys of a session.
 pub struct Keypair {
     /// Whether this side asked for the handshake. It alone asks for the next
@@ -34,10 +66,12 @@ pub struct Keypair {
     born: Instant,
     sending: Secret<32>,
     receiving: Secret<32>,
-    /// The counter of the next packet.
+    /// The counter of the next packet, or [`LEFT`].
     next: AtomicU64,
     /// Whether the key may still seal.
     seals: AtomicBool,
+    /// What `next` was when the key was left.
+    left: AtomicU64,
 }
 
 impl Keypair {
@@ -63,6 +97,64 @@ impl Keypair {
             receiving,
             next: AtomicU64::new(0),
             seals: AtomicBool::new(true),
+            left: AtomicU64::new(0),
+        }
+    }
+
+    /// The key that another kernel left.
+    pub fn again(left: LeftKey<Secret<32>>) -> Keypair {
+        let LeftKey {
+            initiator,
+            local,
+            remote,
+            born,
+            sending,
+            receiving,
+            next,
+        } = left;
+        Keypair {
+            initiator,
+            local,
+            remote,
+            born,
+            seals: AtomicBool::new(sending.is_some()),
+            sending: sending.unwrap_or_else(Secret::zero),
+            receiving,
+            next: AtomicU64::new(next),
+            left: AtomicU64::new(0),
+        }
+    }
+
+    /// Leaves the key to another kernel, which may seal with it if this one
+    /// may and `seals` says so. From then on no packet gets a counter here
+    /// before [`Keypair::stay`].
+    ///
+    /// Two messages with one counter give the key away. Each counter that a
+    /// packet gets is taken from `next` in one step, and so is `next` itself
+    /// here. So packets that took theirs before have lower ones than the other
+    /// kernel begins with, whenever they are sealed, and none takes one after.
+    ///
+    /// Only one thread leaves a key or has it stay at a time.
+    pub fn leave(&self, seals: bool) -> LeftKey<&Secret<32>> {
+        let next = self.next.swap(LEFT, Relaxed);
+        if next != LEFT {
+            self.left.store(next, Relaxed);
+        }
+        LeftKey {
+            initiator: self.initiator,
+            local: self.local,
+            remote: self.remote,
+            born: self.born,
+            sending: (seals && self.seals.load(Relaxed)).then_some(&self.sending),
+            receiving: &self.receiving,
+            next: self.left.load(Relaxed),
+        }
+    }
+
+    /// Goes on with a key that was left, as no other kernel ever will.
+    pub fn stay(&self) {
+        if self.next.load(Relaxed) == LEFT {
+            self.next.store(self.left.load(Relaxed), Relaxed);
         }
     }
 
@@ -95,13 +187,16 @@ impl Keypair {
                 .checked_add(count)
                 .filter(|end| *end <= REJECT_AFTER_MESSAGES)
         };
-        let first = (!self.older(REJECT_AFTER_TIME, now))
-            .then(|| self.next.try_update(Relaxed, Relaxed, end).ok())
-            .flatten();
-        if first.is_none() {
-            self.stop_sealing();
+        if !self.older(REJECT_AFTER_TIME, now) {
+            match self.next.try_update(Relaxed, Relaxed, end) {
+                Ok(first) => return Some(first),
+                // It may come back.
+                Err(LEFT) => return None,
+                Err(_) => {}
+            }
         }
-        first
+        self.stop_sealing();
+        None
     }
 
     /// Whether it is time for a new key, asked after a packet left.
@@ -164,6 +259,20 @@ impl Window {
             end: 0,
             came: [0; WORDS as usize],
         }
+    }
+
+    /// Where the window ends, which is all that another kernel gets of it.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The window that ends at `end`, where all counters below count as come.
+    /// Packets that were overtaken are lost with it.
+    pub fn again(end: u64) -> Window {
+        let mut came = [u64::MAX; WORDS as usize];
+        // Those of the last word that are ahead have not come.
+        came[(end / WORD % WORDS) as usize] = u64::MAX >> (WORD - 1 - end % WORD);
+        Window { end, came }
     }
 
     /// Takes `counter`, unless it came before or is too old to tell.
@@ -244,6 +353,34 @@ mod tests {
         let key = pair(false);
         assert_eq!(key.take(5, at(1)), Some(0));
         assert_eq!(key.take(u64::MAX, at(1)), None);
+    }
+
+    /// A window that was left takes what is ahead of it as the one before
+    /// does, and nothing else.
+    #[test]
+    fn a_window_that_was_left_takes_only_what_is_ahead() {
+        let around = [0, 1, 2, WORD - 1, WORD, WORD + 1, 1000, Window::SIZE];
+        let ends = around.iter().flat_map(|at| [*at, at + 5 * WORDS * WORD]);
+        for end in ends {
+            let mut old = Window::new();
+            assert!(end == 0 || old.take(end - 1));
+            assert_eq!(old.end(), end);
+            let from = end.saturating_sub(Window::SIZE + 2 * WORD);
+            assert!((from..end).all(|counter| !Window::again(end).take(counter)));
+            for step in [1, 3, WORD, WORD + 1, Window::SIZE, 3 * Window::SIZE] {
+                let (mut one, mut all) = (Window::again(end), Window::again(end));
+                assert!(one.take(end + step) && !one.take(end + step));
+                // What is overtaken only now still comes.
+                assert!(step >= Window::SIZE || one.take(end + step - 1));
+                assert!(end == 0 || !one.take(end - 1));
+                assert!((end..end + step).all(|counter| all.take(counter)));
+                assert!((end..end + step).all(|counter| !all.take(counter)));
+            }
+        }
+        // The end of what a key can count.
+        let last = REJECT_AFTER_MESSAGES - 1;
+        assert!(Window::again(last).take(last));
+        assert!(!Window::again(last + 1).take(last));
     }
 
     /// The cases of wireguard-go's `replay_test.go`.
