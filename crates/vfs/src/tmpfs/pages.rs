@@ -6,8 +6,8 @@ use core::ops::Range;
 use super::Shared;
 use crate::{page_index::PageMap, Errno, Page, Result};
 
-/// How many pages leave a file while it is held.
-const LEAVING: usize = 1024;
+/// How many pages of a file are looked at or leave it while it is held.
+const SOME: usize = 1024;
 
 /// The pages of one file by index. Each takes room in the filesystem for as
 /// long as the file has it.
@@ -38,13 +38,12 @@ impl Pages {
         self.pages.range(range)
     }
 
-    /// How many pages of `range` the file does not have.
-    pub fn holes(&self, range: Range<u64>) -> u64 {
-        let there = match self.pages.is_empty() {
-            true => 0,
-            false => self.pages.range(range.clone()).count() as u64,
-        };
-        range.end - range.start - there
+    /// Counts the first [`SOME`] pages of `range` that the file has. Returns
+    /// where the ones that are left start as well.
+    pub fn count_some(&self, range: Range<u64>) -> (u64, Option<u64>) {
+        let mut pages = self.range(range);
+        let count = pages.by_ref().take(SOME).count() as u64;
+        (count, pages.next().map(|(index, _)| index))
     }
 
     /// The page at `index`, a new one of zeroes if there is none. `ENOSPC`
@@ -79,13 +78,23 @@ impl Pages {
         }
     }
 
-    /// Takes the first [`LEAVING`] pages of `range` out of the file. Returns
+    /// Takes the first [`SOME`] pages of `range` out of the file. Returns
     /// where the ones that are left start.
     pub fn remove_some(&mut self, range: Range<u64>) -> Option<u64> {
-        let left = self.range(range.clone()).nth(LEAVING);
+        let left = self.range(range.clone()).nth(SOME);
         let left = left.map(|(index, _)| index);
         self.remove(range.start..left.unwrap_or(range.end));
         left
+    }
+
+    /// Takes the pages of `range` out of the file that hold only zeroes and
+    /// that no program has mapped.
+    pub fn remove_unused(&mut self, range: Range<u64>) {
+        let before = self.len();
+        let host = &self.fs.host;
+        self.pages
+            .retain(range, |_, page| host.is_mapped(page) || !page.is_zero());
+        self.fs.pages.give(before - self.len());
     }
 
     /// Takes the pages of `range` out of the file.

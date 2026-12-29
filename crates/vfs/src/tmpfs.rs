@@ -39,9 +39,9 @@ use self::{
 use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
     xattr, AccessTimes, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage,
-    FsStats, Handle, Host, Inode, Known, Metadata, NameLock, NewNode, NodeKind, Page, RenameMode,
-    Result, SetAttr, SleepyMutex, Synchrony, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE,
-    S_ISGID, S_ISUID, WHITEOUT_DEV,
+    FsStats, Handle, Host, Inode, Known, Metadata, NameLock, NewNode, NodeKind, Page, PageSet,
+    RenameMode, Result, SetAttr, SleepyMutex, Synchrony, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX,
+    PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod arrive;
@@ -856,32 +856,76 @@ impl Node {
     }
 
     /// Puts a page in every hole of `pages`, for a file that is to hold
-    /// `end` bytes, and notes them in `added`.
-    fn fill(&self, pages: Range<u64>, end: u64, added: &mut Vec<(u64, Arc<Page>)>) -> Result<()> {
+    /// `end` bytes, and notes them in `added`. A file may have millions, so
+    /// others get at the file and at the CPU in between. `EINTR` once the
+    /// caller was told to end.
+    fn fill(&self, pages: Range<u64>, end: u64, added: &mut PageSet) -> Result<()> {
+        let sealed = |data: &Data| end > data.size && data.seals.contains(Seals::F_SEAL_GROW);
+        // The lock of the writers keeps the seals and the size.
+        match &self.state.lock().body {
+            Body::Regular(data) if sealed(data) => return Err(Errno::EPERM),
+            _ => {}
+        }
+        self.has_room(pages.clone())?;
         let mut at = pages.start;
         while at < pages.end {
             let part = at..pages.end.min(at + FILL_PAGES);
-            let mut state = self.state.lock();
-            let Body::Regular(data) = &mut state.body else {
-                return Err(Errno::ENODEV);
-            };
-            if end > data.size && data.seals.contains(Seals::F_SEAL_GROW) {
-                return Err(Errno::EPERM);
-            }
-            if at == pages.start {
-                let room = self.fs.pages.left().min(self.fs.host.free_pages());
-                if data.pages.holes(pages.clone()) > room {
-                    return Err(Errno::ENOSPC);
-                }
-            }
-            for index in part.clone() {
-                if data.pages.get(index).is_none() {
-                    added.push((index, data.pages.get_or_add(index)?.clone()));
+            {
+                let mut state = self.state.lock();
+                let Body::Regular(data) = &mut state.body else {
+                    return Err(Errno::ENODEV);
+                };
+                for index in part.clone() {
+                    if data.pages.get(index).is_none() {
+                        data.pages.get_or_add(index)?;
+                        added.insert(index..index + 1);
+                    }
                 }
             }
             at = part.end;
+            if at < pages.end {
+                crate::pause();
+                self.fs.host.settle()?;
+            }
         }
         Ok(())
+    }
+
+    /// `ENOSPC` if there are not as many pages left as `pages` has holes.
+    fn has_room(&self, mut pages: Range<u64>) -> Result<()> {
+        let room = self.fs.pages.left().min(self.fs.host.free_pages());
+        let mut holes = pages.end - pages.start;
+        // Those that are there count only where all of them are too many.
+        while holes > room {
+            let (count, left) = match &self.state.lock().body {
+                Body::Regular(data) => data.pages.count_some(pages.clone()),
+                _ => return Err(Errno::ENODEV),
+            };
+            holes -= count;
+            match left {
+                Some(left) => pages.start = left,
+                None if holes > room => return Err(Errno::ENOSPC),
+                None => break,
+            }
+            crate::pause();
+        }
+        Ok(())
+    }
+
+    /// Takes the pages in `added` out of the file again that nobody has put
+    /// anything in or mapped since [`Node::fill`] put them there. The caller
+    /// has held the `writer` lock all along.
+    fn empty(&self, added: &PageSet) {
+        for mut run in added.runs(0..u64::MAX) {
+            while !run.is_empty() {
+                let part = run.start..run.end.min(run.start + FILL_PAGES);
+                run.start = part.end;
+                if let Body::Regular(data) = &mut self.state.lock().body {
+                    data.pages.remove_unused(part);
+                }
+                crate::pause();
+            }
+        }
     }
 
     /// Sets the size of the file, whose `writer` lock the caller holds.
@@ -1351,22 +1395,13 @@ impl Inode for Node {
         }
         let page_size = PAGE_SIZE as u64;
         let pages = offset / page_size..end.div_ceil(page_size);
-        let mut added = Vec::new();
-        let filled = self.fill(pages, end, &mut added);
+        let mut added = PageSet::new();
+        self.fill(pages, end, &mut added)
+            .inspect_err(|_| self.empty(&added))?;
         let mut state = self.change();
         let Body::Regular(data) = &mut state.body else {
             return Err(Errno::ENODEV);
         };
-        if filled.is_err() {
-            // What was written there meanwhile stays.
-            for (index, page) in added {
-                let ours = |kept: &Arc<Page>| Arc::ptr_eq(kept, &page);
-                if data.pages.get(index).is_some_and(ours) && page.is_zero() {
-                    data.pages.remove(index..index + 1);
-                }
-            }
-            return filled;
-        }
         if !keep_size && end > data.size {
             data.size = end;
             let now = state.time_of_change(now, &*self.fs.host);

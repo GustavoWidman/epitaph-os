@@ -127,12 +127,24 @@ impl Host for Kernel {
         mm::code::written(page, range);
     }
 
+    fn is_mapped(&self, page: &Page) -> bool {
+        crate::block::pages::is_mapped(page)
+    }
+
     fn free_pages(&self) -> u64 {
         mm::stats().free_bytes / PAGE_SIZE as u64
     }
 
     fn total_pages(&self) -> u64 {
         mm::stats().total_bytes / PAGE_SIZE as u64
+    }
+
+    fn settle(&self) -> vfs::Result<()> {
+        cgroup::memory::settle_holding()?;
+        match self.is_killed() {
+            true => Err(Errno::EINTR),
+            false => Ok(()),
+        }
     }
 
     fn is_killed(&self) -> bool {
