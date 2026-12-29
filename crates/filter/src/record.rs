@@ -118,9 +118,7 @@ impl Out<'_> {
         self.host.breathe()?;
         if self.writer.room() < LONGEST {
             self.end()?;
-            let mut room = Vec::new();
-            room.try_reserve_exact(PIECE).map_err(|_| Errno::ENOMEM)?;
-            self.writer = Writer::within(room);
+            self.writer = Writer::within(asked::room(PIECE)?);
         }
         let header = Header {
             kind: message_type(subsystem, kind),
@@ -196,25 +194,15 @@ fn make<'p>(
     making: &Making,
     limits: Limits,
 ) -> Result<Ruleset> {
-    // How much more memory an element takes than its bytes, and after how much
-    // to ask for as much again.
-    const FOR_BYTE: usize = 32;
-    const ASKED: usize = 32 << 10;
     let Making { sets, lists, .. } = *making;
-    let mut taken = 0;
-    let mut of_sets = ipset::Recorded::new(sets, limits);
-    let mut of_lists = recent::Recorded::new(lists, sets.allowance(limits.memory));
+    let mut of_sets = ipset::Recorded::new(sets, limits, making);
+    let mut of_lists = recent::Recorded::new(lists, sets.allowance(limits.memory), making);
     let mut of_rules = ruleset::Recorded::new(making, limits);
     for piece in pieces {
         let mut length = 0;
         for message in messages(piece) {
             making.breathe()?;
             length += message.whole.len().next_multiple_of(4);
-            taken += message.whole.len() * FOR_BYTE;
-            if taken >= ASKED {
-                making.room(taken + ASKED)?;
-                taken = 0;
-            }
             let taken = match (message.header.kind >> 8) as u8 {
                 ipset::SUBSYSTEM => of_sets.take(&message),
                 recent::SUBSYSTEM => of_lists.take(&message),

@@ -11,8 +11,10 @@ use super::{
     chain_of, head, Entries, Key, List, Lists, Slot, Times, CHAINS, MOST, MOST_TIMES, NONE, PIECE,
 };
 use crate::{
+    context::Host,
     ipset::Allowance,
     lock::Lock,
+    meter::Meter,
     record::{text, Out},
     wire::{Attrs, Generic, Put},
 };
@@ -149,6 +151,7 @@ pub(crate) fn name(message: &Message) -> String {
 pub(crate) struct Reader<'a> {
     lists: &'a Lists,
     allowance: Allowance,
+    meter: Meter<'a>,
     /// A list goes when nobody has it, and the rules that do come later.
     made: Vec<Arc<List>>,
     /// The addresses of the last one, and their places by their ranks.
@@ -157,10 +160,11 @@ pub(crate) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(lists: &'a Lists, allowance: Allowance) -> Reader<'a> {
+    pub fn new(lists: &'a Lists, allowance: Allowance, host: &'a dyn Host) -> Reader<'a> {
         Reader {
             lists,
             allowance,
+            meter: Meter::new(host),
             made: Vec::new(),
             entries: Entries::new(1),
             ranks: BTreeMap::new(),
@@ -202,6 +206,7 @@ impl<'a> Reader<'a> {
             return Err(Errno::EEXIST.into());
         }
         let number = attrs.be64(NUMBER)?.ok_or(Errno::EINVAL)? / CHAINS as u64;
+        self.meter.take(List::cost(name))?;
         let mask = attrs.get(MASK).and_then(|mask| mask.try_into().ok());
         let room = attrs.need32(ROOM)?;
         if !room.is_power_of_two() || room > MOST_TIMES {
@@ -237,14 +242,12 @@ impl<'a> Reader<'a> {
             return Err(Errno::EINVAL.into());
         }
         if entries.charge.is_none() {
-            let slots = entries.slots.try_reserve_exact(MOST);
-            slots.map_err(|_| Errno::ENOMEM)?;
+            entries.slots = asked::room(MOST)?;
             entries.charge = Some(self.allowance.must_charge(MOST * size_of::<Slot>()));
         }
         let room = entries.room as usize;
-        let mut times = Vec::new();
-        let reserved = times.try_reserve_exact(room);
-        reserved.map_err(|_| Errno::ENOMEM)?;
+        self.meter.take(room * size_of::<u64>())?;
+        let times = asked::room(room)?;
         let at = entries.slots.len() as u8;
         let next = attrs.need32(NEXT)?;
         let rank = attrs.u8(RANK)?.ok_or_else(invalid)?;
