@@ -126,10 +126,21 @@ class Choice(unittest.TestCase):
     def test_the_kernel_with_its_own_tests_is_compiled_by_a_job_of_its_own(self):
         found = boots(choose("crates/kernel/src/sched/mod.rs"))
         for arch in found.values():
-            self.assertEqual([it["key"] for it in arch["builds"]], ["-ktest", ""])
-            ktest, others = (it["options"] for it in arch["builds"])
-            self.assertEqual(ktest, arch["ktest"][0]["options"])
-            self.assertEqual(others, options_of(arch))
+            ktest, others, *_ = arch["builds"]
+            self.assertEqual((ktest["key"], others["key"]), ("-ktest", ""))
+            self.assertEqual(ktest["options"], arch["ktest"][0]["options"])
+            self.assertEqual(others["options"].removesuffix(" --share rest"), options_of(arch))
+
+    def test_the_kernel_that_takes_over_is_compiled_by_a_job_of_its_own(self):
+        found = boots(choose("crates/kernel/src/sched/mod.rs"))
+        self.assertIn(" kexec ", options_of(found["x86_64"]))
+        _, first, second = found["x86_64"]["builds"]
+        self.assertEqual((first["key"], second["key"]), ("", "-kexec"))
+        self.assertEqual(first["options"], f"{options_of(found['x86_64'])} --share rest")
+        self.assertEqual(second["options"], f"{options_of(found['x86_64'])} --share second-kernel")
+        # Where nothing boots a second kernel, nothing compiles one.
+        self.assertNotIn("kexec", options_of(found["aarch64"]))
+        self.assertEqual([it["key"] for it in found["aarch64"]["builds"]], ["-ktest", ""])
 
     def test_a_changed_test_runs_wherever_it_can(self):
         found = boots(choose("userspace/tests/cases/src/bin/rseq.rs"))

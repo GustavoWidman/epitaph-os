@@ -1711,7 +1711,7 @@ After a failure, run the failed jobs again, or merge a repair: the version has n
 
 ### What the jobs compile
 
-`.github/workflows/boots.yml` has the jobs that boot the machines of one architecture. `build (ktest)` compiles [the products](#products) of the boots whose kernel has its own tests in it, and `build` those of all others. Each hands them on as an artifact. The jobs that boot take it, run the `xtask` in it and have no compiler. `build` runs on an ARM runner for both architectures: that has four cores, where one for x86_64 has two with two threads each, and compiles a kernel in half the time. Machines of aarch64 boot on ARM runners as well, which emulate them faster. Those of x86_64 need the KVM of the others.
+`.github/workflows/boots.yml` has the jobs that boot the machines of one architecture. `build (ktest)` compiles [the products](#products) of the boots whose kernel has its own tests in it, and `build` those of all others. `build (kexec)` compiles the second kernel of the [`kexec` boot](#the-kexec-boot), if it is among them. Each hands them on as an artifact. The jobs that boot take them, run the `xtask` in them and have no compiler. `build` runs on an ARM runner for both architectures: that has four cores, where one for x86_64 has two with two threads each, and compiles a kernel in half the time. Machines of aarch64 boot on ARM runners as well, which emulate them faster. Those of x86_64 need the KVM of the others.
 
 In a pull request everything is [a quick build](#quick-builds), and a whole run compiles without `--quick`. So a fault of such a build alone, or one that it hides, shows in the night or before a release.
 
