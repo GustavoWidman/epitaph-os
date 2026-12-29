@@ -119,6 +119,11 @@ impl<T> Pieces<T> {
         self.first.is_empty()
     }
 
+    /// How many bytes of its own a copy takes.
+    pub fn copied(&self) -> usize {
+        size_of_val(&self.first[..]) + size_of_val(&self.rest[..])
+    }
+
     fn piece(&self, index: usize) -> Option<&[T]> {
         match index.checked_sub(1) {
             None => Some(&self.first[..]).filter(|first| !first.is_empty()),
@@ -460,6 +465,15 @@ mod tests {
 
     fn wide(n: u64) -> Wide {
         [n; 16]
+    }
+
+    #[test]
+    fn a_copy_takes_little() {
+        let list: Pieces<Wide> = (0..800).map(wide).collect();
+        assert_eq!(list.copied(), PIECE + 99 * size_of::<usize>());
+        let copy = list.clone();
+        let is_shared = |(one, other)| Arc::ptr_eq(one, other);
+        assert!(list.rest.iter().zip(&copy.rest).all(is_shared));
     }
 
     #[test]
