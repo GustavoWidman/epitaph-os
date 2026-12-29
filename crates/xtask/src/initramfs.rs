@@ -398,8 +398,9 @@ fn write(target: Target, path: PathBuf, archive: Vec<u8>) -> Result<PathBuf, Str
     Ok(path)
 }
 
-/// The release of Epitaph, as `RELEASE` in the kernel's `procfs`. `modprobe`
-/// looks for the modules in a directory of that name.
+/// The release of Epitaph, as `kernel::release` has it. `modprobe` looks
+/// for the modules in a directory of that name, and `console::version` holds the
+/// kernel's against it.
 const RELEASE: &str = concat!("6.18.0-epitaph-", env!("CARGO_PKG_VERSION"));
 
 fn overlay_dir() -> PathBuf {

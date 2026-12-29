@@ -1,6 +1,9 @@
 [package]
 name = "kernel"
-version.workspace = true
+# Not the version of the project, which `src/main.rs` takes from the manifest of
+# the workspace: cargo builds a crate whose version changes from nothing, and
+# this one takes minutes.
+version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 build = "build.rs"

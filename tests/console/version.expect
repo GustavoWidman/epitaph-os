@@ -1,0 +1,11 @@
+# The kernel is of the version that its build was for, which xtask has given the
+# directory of its modules: in its log, for uname and in /proc.
+boot default
+kernel epitaph
+expect # $
+send cd /lib/modules; echo *-epitaph-*; r=$(uname -r); test -d $r && echo "uname: $((40 + 2))"
+expect ^6[.]18[.]0-epitaph-[0-9.]+$\n^uname: 42$
+send dmesg | grep -q "Epitaph kernel entered version=${r##*-} " && echo "log: $((40 + 2))"
+expect ^log: 42$
+send test $(cat /proc/sys/kernel/osrelease) = $r && grep -q "^Linux version $r (epitaph) " /proc/version && echo "proc: $((40 + 2))"
+expect ^proc: 42$

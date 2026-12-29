@@ -93,6 +93,30 @@ use handover::Record;
 
 use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 
+/// What the release begins with: the Linux whose interface programs may expect.
+pub const LINUX: &str = "6.18.0-epitaph-";
+
+/// The release that `uname` reports, from `main.rs`: [`LINUX`] and the version of
+/// the project.
+#[cfg(target_os = "none")]
+pub fn release() -> &'static str {
+    unsafe extern "Rust" {
+        safe static EPITAPH_RELEASE: &'static str;
+    }
+    EPITAPH_RELEASE
+}
+
+/// No kernel is linked for a hosted target.
+#[cfg(not(target_os = "none"))]
+pub fn release() -> &'static str {
+    "6.18.0-epitaph-0.0.0"
+}
+
+/// The version of the project.
+pub fn version() -> &'static str {
+    &release()[LINUX.len()..]
+}
+
 /// Tells a kernel that is about to start this one which boot information to
 /// pass.
 #[cfg(target_os = "none")]
@@ -159,7 +183,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let stats = mm::stats();
     kprintln!(
         "Epitaph kernel entered version={} entry={:#018x} memory_total_kib={} memory_free_kib={} initrd_bytes={}",
-        env!("CARGO_PKG_VERSION"),
+        version(),
         kernel_main as *const () as usize,
         stats.total_bytes / 1024,
         stats.free_bytes / 1024,

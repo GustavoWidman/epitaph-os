@@ -30,7 +30,7 @@ fn field(text: &[u8]) -> [u8; 65] {
 /// The release for a program that only knows versions that start with 2:
 /// 7.1 is 2.6.61.
 fn release_26() -> String {
-    let release = procfs::RELEASE;
+    let release = crate::release();
     let minor = release.split('.').nth(1).and_then(|it| it.parse().ok());
     let suffix = release.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
     format!("2.6.{}{suffix}", 60 + minor.unwrap_or(0u32))
@@ -47,7 +47,7 @@ pub fn uname(personality: Personality, buf: u64) -> Result {
     let uts = UtsNs::current();
     let release = match thread.has_persona(persona::UNAME26) {
         true => field(release_26().as_bytes()),
-        false => field(procfs::RELEASE.as_bytes()),
+        false => field(crate::release().as_bytes()),
     };
     let name = Utsname {
         sysname: field(b"Linux"),
