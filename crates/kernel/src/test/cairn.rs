@@ -17,7 +17,7 @@ use vfs::{
 };
 
 use super::{
-    check,
+    check, rounds_of_race,
     sched::Join,
     storage::{new_node, pattern, ram_device_with, short_of_memory},
     Test, TestResult,
@@ -703,7 +703,7 @@ fn synced_beside_removals() -> TestResult {
     })?;
     let root = fs.root();
     let removed = (|| {
-        for round in 0..4000 {
+        for round in 0..rounds_of_race(4000) {
             drop(file(&root, b"gone", b"data")?);
             if round % 2 == 0 {
                 root.unlink(b"gone").map_err(|_| "unlink failed")?;
@@ -2127,7 +2127,6 @@ fn promises_hold() -> TestResult {
 /// between the two steps that it has to come between, and the test shows no
 /// more than that nothing hangs.
 fn promised_beside_a_writeback() -> TestResult {
-    const ROUNDS: usize = 2000;
     /// The flusher writes the file back on its own now and then, between the
     /// last write and the look at what is promised.
     const BY_THE_FLUSHER: usize = 5;
@@ -2139,7 +2138,7 @@ fn promised_beside_a_writeback() -> TestResult {
             .ok_or("no statfs counts")
     };
     let mut without = 0;
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds_of_race(2000) {
         small
             .write_at(WriteAt::End, b"first")
             .map_err(|_| "writing failed")?;

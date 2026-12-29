@@ -15,7 +15,7 @@ use cred::Cred;
 use super::{
     check,
     process::{Gone, Lone},
-    Test, TestResult,
+    rounds_of_race, Test, TestResult,
 };
 use crate::{
     arch::{TrapFrame, UserFrame as _},
@@ -420,7 +420,7 @@ fn one_that_starts_others() -> TestResult {
 
 /// Whether it had started some and not all when they rested.
 fn rests_while_it_starts(end: Instant) -> Result<bool, &'static str> {
-    const CHILDREN: u32 = 50;
+    let wanted = rounds_of_race(50) as u32;
     let mut met = false;
     with(1, |programs| {
         let started = Arc::new(AtomicU32::new(0));
@@ -431,7 +431,7 @@ fn rests_while_it_starts(end: Instant) -> Result<bool, &'static str> {
             while !shared.is_over.load(Ordering::Acquire) {
                 if rest::is_due(current.thread()) {
                     rest::stand(current.thread(), GoesOn::ToUser(None));
-                } else if count.load(Ordering::Relaxed) == CHILDREN {
+                } else if count.load(Ordering::Relaxed) == wanted {
                     sched::sleep_until(time::now() + MOMENT);
                 } else {
                     let others = shared.clone();
@@ -458,8 +458,8 @@ fn rests_while_it_starts(end: Instant) -> Result<bool, &'static str> {
             check(look() == before, "one runs")?;
             check(freeze.is_whole(), "one came")?;
             drop(freeze);
-            met |= (1..CHILDREN).contains(&before.0);
-            if before.0 == CHILDREN {
+            met |= (1..wanted).contains(&before.0);
+            if before.0 == wanted {
                 return Ok(());
             }
             while started.load(Ordering::Acquire) == before.0 {

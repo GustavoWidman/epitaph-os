@@ -50,7 +50,7 @@ use crate::{
     irq, kprintln,
     mm::{frame, PhysAddr, PAGE_SIZE},
     netdev::{intel, virtio_net},
-    power, profile,
+    percpu, power, profile,
     terminal::hvc,
     time::{self, skip},
     usb,
@@ -237,6 +237,17 @@ const RECORD: &str = "\x1eEPT ";
 
 fn record(args: fmt::Arguments<'_>) {
     kprintln!("{RECORD}{args}");
+}
+
+/// How often a test repeats what threads do beside each other, of the `usual`
+/// times. Kernel code is not preempted. On one CPU the threads take turns only
+/// where they wait or give it away, and nearly every round goes like the one
+/// before.
+pub(crate) fn rounds_of_race(usual: usize) -> usize {
+    match percpu::online().len() {
+        1 => usual.div_ceil(8),
+        _ => usual,
+    }
 }
 
 /// Most of the free memory, in blocks, for a test that then takes what is left

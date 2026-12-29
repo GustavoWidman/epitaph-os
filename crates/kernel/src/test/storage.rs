@@ -25,7 +25,9 @@ use vfs::{
 };
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
-use super::{check, mm::in_single_frames, sched::Join, MostMemory, Test, TestResult};
+use super::{
+    check, mm::in_single_frames, rounds_of_race, sched::Join, MostMemory, Test, TestResult,
+};
 use crate::{
     block::{
         self,
@@ -536,7 +538,7 @@ fn immediate_read_error() -> TestResult {
 /// A page whose read fails while somebody looks it up is gone, and what its
 /// memory held is never taken for what the disk has.
 fn looked_up_as_it_fails() -> TestResult {
-    const ROUNDS: u64 = 100_000;
+    let rounds = rounds_of_race(100_000) as u64;
     /// Keeps every request.
     #[derive(Default)]
     struct Held(IrqSpinLock<Vec<Request>>);
@@ -557,7 +559,7 @@ fn looked_up_as_it_fails() -> TestResult {
     let join = Join::new();
     let (looked_up, looks, over) = (pages.clone(), seen.clone(), is_over.clone());
     join.spawn(move || {
-        for index in 0..ROUNDS {
+        for index in 0..rounds {
             for turn in 1.. {
                 if turn % 64 == 0 {
                     sched::yield_now();
@@ -576,7 +578,7 @@ fn looked_up_as_it_fails() -> TestResult {
     })?;
     let read = (|| {
         let page = Arc::new(Page::new().map_err(|_| "no memory for a page")?);
-        for index in 0..ROUNDS {
+        for index in 0..rounds {
             let mut batch = Batch::new(&device);
             let begun = pages.begin(index, &page, &batch.completion());
             check(begun.is_ok(), "a slot was taken")?;
@@ -1259,7 +1261,6 @@ fn finds_all(file: &dyn Inode, len: u64) -> TestResult {
 /// Whoever looks for the data of a file finds all of it while it is on its way
 /// to the disk and gets its blocks, as a copy leaves out what is a hole.
 fn ext4_data_beside_writeback() -> TestResult {
-    const ROUNDS: usize = 2000;
     const LOOKERS: usize = 3;
     const LEN: u64 = 4 * PAGE;
     let fs = writable()?;
@@ -1282,7 +1283,7 @@ fn ext4_data_beside_writeback() -> TestResult {
         })?;
     }
     let data = pattern(7, LEN as usize);
-    let written = (0..ROUNDS).try_for_each(|_| {
+    let written = (0..rounds_of_race(2000)).try_for_each(|_| {
         let own = root
             .create(b"new", new_node(vfs::NodeKind::Regular))
             .map_err(|_| "creating a file failed")?;
