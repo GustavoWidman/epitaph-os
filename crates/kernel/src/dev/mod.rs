@@ -11,6 +11,7 @@ use spin::Once;
 use vfs::{AccessMode, Dev, DeviceUse, Errno, FileOps, FileType, Path, SpecialFiles};
 
 use crate::{
+    block::{loop_device, mapper},
     cgroup,
     fs::fuse,
     log::kmsg::Kmsg,
@@ -35,7 +36,7 @@ impl Node {
     /// What `/sys` and `/proc/misc` call its device: the last part of its
     /// name, but for the control device of the device mapper.
     pub(crate) fn device(&self) -> &'static str {
-        if self.dev == crate::block::mapper::CONTROL {
+        if self.dev == mapper::CONTROL {
             return "device-mapper";
         }
         let name = self.name.rsplit(|&byte| byte == b'/').next();
@@ -70,13 +71,13 @@ static NODES: [Node; 14] = [
     },
     Node {
         name: b"loop-control",
-        dev: crate::block::loop_device::CONTROL,
+        dev: loop_device::CONTROL,
         perm: 0o600,
         class: "misc",
     },
     Node {
         name: b"mapper/control",
-        dev: crate::block::mapper::CONTROL,
+        dev: mapper::CONTROL,
         perm: 0o600,
         class: "misc",
     },
@@ -202,6 +203,8 @@ fn of_nobody(rdev: Dev) -> Option<Arc<dyn FileOps>> {
             waits: rdev == RANDOM,
         }),
         AUTOFS => Arc::new(crate::fs::autofs::Control),
+        loop_device::CONTROL => Arc::new(loop_device::Control),
+        mapper::CONTROL => Arc::new(mapper::Control),
         _ => return None,
     })
 }
@@ -230,8 +233,6 @@ impl SpecialFiles for Devices {
             return Ok(ops);
         }
         Ok(match rdev {
-            crate::block::loop_device::CONTROL => Arc::new(crate::block::loop_device::Control),
-            crate::block::mapper::CONTROL => Arc::new(crate::block::mapper::Control),
             KMSG => Arc::new(Kmsg::open(AccessMode::from_flags(flags)?)?),
             TTY => {
                 let terminal = job::controlling().ok_or(Errno::ENXIO)?;

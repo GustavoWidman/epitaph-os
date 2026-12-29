@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use abi::device_mapper::{DmIoctl, DM_VERSION};
+use abi::Pod;
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::kernel_log::KernelLog;
@@ -66,6 +68,7 @@ const OFFSET: u64 = 512;
 /// One that each kernel makes and that is taken away.
 const REMOVED: u64 = 6;
 const LOOP_CTL_REMOVE: u64 = 0x4c81;
+const LOOP_CTL_GET_FREE: u64 = 0x4c82;
 
 fn main() -> ! {
     let own = std::env::args().next().unwrap_or_default();
@@ -489,7 +492,28 @@ fn children() -> Vec<Child> {
         Child::new("with a deleted file", has_deleted),
         Child::new("that never stops to write", || writes("/data/busy")),
         Child::new("that writes to a loop disk", || writes("/loop/busy")),
+        Child::new("with the control devices", has_controls),
     ]
+}
+
+/// Has the devices open that make disks, and asks each for something.
+fn has_controls() -> impl FnMut() {
+    let control = |path: &str| must(File::open(path), path);
+    let [loops, mapper] = ["/dev/loop-control", "/dev/mapper/control"].map(control);
+    move || {
+        let ask = [loops.as_raw_fd() as u64, LOOP_CTL_GET_FREE];
+        must(call(Sys::ioctl, ask), "the number of a free loop disk");
+        let mut header = DmIoctl::zeroed();
+        header.version = [4, 0, 0];
+        header.data_size = size_of::<DmIoctl>() as u32;
+        let ask = [
+            mapper.as_raw_fd() as u64,
+            DM_VERSION.into(),
+            &raw mut header as u64,
+        ];
+        must(call(Sys::ioctl, ask), "the version of the device mapper");
+        expect(header.version[1] > 0, true, "whether it says which it is");
+    }
 }
 
 /// Appends a line that nobody syncs, and reads it from another descriptor.
