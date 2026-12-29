@@ -570,6 +570,19 @@ struct Waiting<'a> {
     free: usize,
 }
 
+/// The order in which `boots` start, each with its place among them. One that
+/// takes long and starts last would run on alone at the end. One with another
+/// machine beside it would do so as well: it takes the room of one and a half,
+/// and what others leave when they end is that of one.
+fn in_order<'a>(
+    boots: &'a [Boot<'a>],
+    takes: impl Fn(&Boot) -> Duration,
+) -> Vec<(usize, &'a Boot<'a>)> {
+    let mut all: Vec<_> = boots.iter().enumerate().collect();
+    all.sort_by_key(|(_, boot)| Reverse((boot.halves(), takes(boot))));
+    all
+}
+
 /// The room that a boot has until this goes.
 struct Taken<'q, 'a> {
     queue: &'q Queue<'a>,
@@ -630,11 +643,8 @@ impl Runner<'_> {
     /// each of them found. `suffix` sets their logs apart from those of
     /// another run of the same boots.
     fn run(&self, boots: &[Boot], suffix: &str) -> Vec<Vec<Entry>> {
-        let mut queue: Vec<(usize, &Boot)> = boots.iter().enumerate().collect();
-        // One that takes long and starts last would run on alone at the end.
         let seconds = Seconds::load();
-        queue.sort_by_key(|(_, boot)| Reverse(seconds.of(boot) * boot.halves() as u32));
-        let queue = Queue::new(queue, self.jobs);
+        let queue = Queue::new(in_order(boots, |boot| seconds.of(boot)), self.jobs);
         let (tx, rx) = mpsc::channel();
         let mut found: Vec<Vec<Entry>> = boots.iter().map(|_| Vec::new()).collect();
         thread::scope(|scope| {
@@ -1063,6 +1073,20 @@ mod tests {
         let all = queue(&["two", "one"], 1);
         let places = [(); 3].map(|()| all.next().map(|(at, ..)| at));
         assert_eq!(places, [Some(0), Some(1), None]);
+    }
+
+    #[test]
+    fn those_with_another_beside_them_start_first_and_then_the_longest() {
+        let one = |name| disk_boot(catalog::Image::Disk, &[name]);
+        let two = |name| {
+            let mut boot = one(name);
+            boot.variant.alone = Some(catalog::NFS_TESTS[0]);
+            boot
+        };
+        let boots = [one("9"), one("100"), two("5"), two("20"), one("60")];
+        let takes = |boot: &Boot| Duration::from_secs(boot.expected[0].parse().unwrap());
+        let places = in_order(&boots, takes).into_iter().map(|(at, _)| at);
+        assert_eq!(places.collect::<Vec<_>>(), [3, 2, 1, 4, 0]);
     }
 
     #[test]
