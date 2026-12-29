@@ -27,7 +27,7 @@ use handover::{
     Record, Why,
 };
 use landlock::Domain;
-use vfs::{FileType, OpenFile, OwnedInode, Path, SetAttr, SocketXattrs};
+use vfs::{FileType, OpenFile, OwnedInode, Path};
 
 pub use self::reached::{Reached, Seen};
 use super::{
@@ -35,8 +35,11 @@ use super::{
     Socket, State, INODES, IN_FLIGHT,
 };
 use crate::{
-    fs::{nameless::kept_socket_inode, places::Places},
-    inet::errors::record::error_again,
+    fs::places::Places,
+    inet::{
+        errors::record::error_again,
+        record::{attributes, check_attributes, inode_again},
+    },
     kexec::{
         memory::{buffer_of, bytes_of, gather, list_of, push},
         programs::refused,
@@ -330,20 +333,6 @@ fn nameless(inode: &OwnedInode) -> Nameless {
     }
 }
 
-fn attributes(inode: &OwnedInode) -> Result<Vec<parts::Attribute>, Errno> {
-    let mut all = Vec::new();
-    if let Some(attributes) = inode.socket_xattrs() {
-        for (name, value) in attributes.all()? {
-            let attribute = parts::Attribute {
-                name: handover::Bytes(name),
-                value: handover::Bytes(value),
-            };
-            push(&mut all, attribute)?;
-        }
-    }
-    Ok(all)
-}
-
 impl Address {
     fn recorded(&self) -> Result<parts::UnixAddress, Errno> {
         Ok(match self {
@@ -553,8 +542,7 @@ impl Socket {
             SocketKind::Datagram => Kind::Datagram,
             SocketKind::Packets => Kind::SeqPacket,
         };
-        let inode = kept_socket_inode(file.inode, kind.protocol());
-        own(&inode, file, attributes).map_err(|_| Why::Value(NO_FILE))?;
+        let inode = inode_again(file, kind.protocol(), attributes)?;
         let socket = Self::made(kind, net, domain, inode);
         {
             let mut state = socket.state.lock();
@@ -629,32 +617,7 @@ impl Socket {
 pub fn check(left: &parts::UnixSocket) -> Result<(), Why> {
     Settings::arrived(&left.options)?;
     error_again(left.error)?;
-    let attributes = left.attributes.iter();
-    let attributes = attributes.map(|own| (&own.name.0[..], &own.value.0[..]));
-    SocketXattrs::check(attributes).map_err(|_| Why::Value(NO_FILE))
-}
-
-const NO_FILE: &str = "a file that no socket has";
-
-/// Makes `inode` what `file` says, with these `attributes`.
-fn own(inode: &OwnedInode, file: &Nameless, attributes: &[parts::Attribute]) -> Result<(), Errno> {
-    let Nameless {
-        inode: _,
-        user,
-        group,
-        mode,
-    } = *file;
-    inode.setattr(&SetAttr {
-        uid: Some(user),
-        gid: Some(group),
-        perm: Some(mode),
-        ..SetAttr::default()
-    })?;
-    let own = inode.socket_xattrs().ok_or(Errno::EOPNOTSUPP)?;
-    for parts::Attribute { name, value } in attributes {
-        own.set(&name.0, &value.0, 0)?;
-    }
-    Ok(())
+    check_attributes(&left.attributes)
 }
 
 /// Gives the sockets the messages of `record`, with the files that go with

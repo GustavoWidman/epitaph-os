@@ -101,6 +101,7 @@ pub fn add(files: &FdTable) -> TestResult {
     });
     let is_first = got.is_ok_and(|got| got.length == 5) && first == [0, 1, 2, 3, 4];
     check(is_first, "a datagram does not come")?;
+    label(&*receiver)?;
 
     // Nobody has the port of this one's peer any more.
     let gone = UdpSocket::opened(
@@ -120,6 +121,27 @@ pub fn add(files: &FdTable) -> TestResult {
     let shut = unheard.shutdown(abi::socket::SHUT_WR);
     shut.map_err(|_| "it cannot be shut")?;
     add_raw(files)
+}
+
+/// Gives `socket` attributes, as a program does with `fsetxattr`.
+pub(super) fn label(socket: &dyn FileOps) -> TestResult {
+    let own = socket.owned().ok_or("a socket without an inode")?;
+    let own = own.socket_xattrs().ok_or("a socket without attributes")?;
+    for (name, value) in LABELS {
+        let set = own.set(name, value, 0);
+        set.map_err(|_| "a socket takes no attribute")?;
+    }
+    Ok(())
+}
+
+/// They stay in this order.
+const LABELS: [(&[u8], &[u8]); 2] = [(b"user.origin", b"\0\xff"), (b"user.empty", b"")];
+
+/// Whether `record` has the attributes that [`label`] gave the socket `holder`.
+pub(super) fn is_labeled(record: &Record, holder: &Holder) -> TestResult {
+    let own = record.attributes_of(holder).iter();
+    let own = own.map(|one| (&one.name.0[..], &one.value.0[..]));
+    check(own.eq(LABELS), "a socket has other attributes")
 }
 
 /// What two sockets for echo requests share.
@@ -150,6 +172,7 @@ fn add_raw(files: &FdTable) -> TestResult {
     raw.connect(Some(here)).map_err(|_| "no peer")?;
     let sent = raw.send(b"hello", None, &Asked::default(), true);
     check(sent == Ok(5), "a raw datagram is not sent")?;
+    label(&*raw)?;
     for socket in [later, raw, earlier] {
         add_file(files, socket, OpenFlags::O_RDWR)?;
     }
@@ -169,6 +192,7 @@ fn raw_ones_are_in(record: &Record) -> TestResult {
     let host = Some(Host::V4([127, 0, 0, 1]));
     let is_connected = raw.has_chosen_address && raw.local == host && raw.remote == host;
     check(is_connected && raw.protocol == OSPF, "another raw socket")?;
+    is_labeled(record, &Holder::raw(raw.number))?;
     check(raw.groups == [7, 8], "other groups of who opened it")?;
     check(raw.blocked_types == [1 << 5; 8], "other types")?;
     // With the header of IPv4.
@@ -271,6 +295,7 @@ pub fn are_in(record: &Record) -> TestResult {
     let filter = record.filter_of(&holder);
     let has_all = filter.is_some_and(|filter| filter.is_locked && filter.program.len() == 4);
     check(has_all, "another filter")?;
+    is_labeled(record, &holder)?;
     check(
         receiver.takes_batches && receiver.last_read.is_none(),
         "other options",
@@ -319,8 +344,10 @@ pub fn put_in_order(record: &mut Record) {
     let sent = record.sent_datagrams.iter_mut().map(|one| &mut one.socket);
     let bytes = record.waiting.iter_mut().map(|part| &mut part.holder);
     let filters = record.socket_filters.iter_mut().map(|one| &mut one.socket);
+    let attributes = record.socket_attributes.iter_mut();
+    let others = filters.chain(attributes.map(|own| &mut own.socket));
     let kinds = [Holder::udp(0), Holder::raw(0)].map(|holder| holder.kind);
-    for holder in datagrams.chain(sent).chain(bytes).chain(filters) {
+    for holder in datagrams.chain(sent).chain(bytes).chain(others) {
         if holder.kind == kinds[0] {
             udp.put(&mut holder.number);
         } else if holder.kind == kinds[1] {
@@ -331,4 +358,5 @@ pub fn put_in_order(record: &mut Record) {
     record.datagrams.sort_by_key(|some| key(&some.socket));
     record.sent_datagrams.sort_by_key(|one| key(&one.socket));
     record.socket_filters.sort_by_key(|one| key(&one.socket));
+    record.socket_attributes.sort_by_key(|own| key(&own.socket));
 }

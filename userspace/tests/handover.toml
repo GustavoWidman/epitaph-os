@@ -26,15 +26,9 @@ refused = [
     "is on a virtual terminal",
 
     # Sockets.
-    "leads to a TCP socket that has attributes that a program set",
     "leads to a UDP socket that has a datagram that waits for the rest of it",
-    "leads to a UDP socket that has attributes that a program set",
     "leads to a netlink socket that gets what a packet filter logs",
     "leads to a netlink socket that has more of a list than its program has read",
-    "leads to a netlink socket that has attributes that a program set",
-    "leads to a packet socket that has attributes that a program set",
-    "leads to a raw socket that has attributes that a program set",
-    "there is a connection one from N to N of no program, has attributes that a program set",
 
     # Interfaces of a network namespace.
     "the network interface is no card, in the network namespace N",

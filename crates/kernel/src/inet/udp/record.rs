@@ -23,7 +23,8 @@ use crate::{
         filter::Filter,
         ports::{Holder, Place, Places},
         record::{
-            address, address_again, file, host, host_again, inode_again, rights_again, rights_of,
+            address, address_again, file, host, host_again, inode_again, record_attributes,
+            rights_again, rights_of,
         },
         Arrival, Common, Family, Owner,
     },
@@ -39,9 +40,6 @@ use crate::{
 impl UdpSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
-            return Some("has attributes that a program set");
-        }
         if self.group.is_lost() {
             return Some("keeps to the BPF programs of a control group that is gone");
         }
@@ -68,8 +66,10 @@ impl UdpSocket {
             let mut state = self.state.lock();
             (mem::take(&mut state.inbox), mem::take(&mut state.errors))
         };
-        let filter = self.filter().record(&parts::Holder::udp(number), record);
+        let holder = parts::Holder::udp(number);
+        let filter = self.filter().record(&holder, record);
         let left = filter
+            .and_then(|()| record_attributes(&self.inode, &holder, record))
             .and_then(|()| self.record_with((number, net), places, (&inbox, &errors), record));
         let mut state = self.state.lock();
         (state.inbox, state.errors) = (inbox, errors);
@@ -238,7 +238,7 @@ impl UdpSocket {
         let inbox = Inbox::arrived(&holder, record)?;
         let errors = Errors::arrived(record.sent_by(&holder), *error, path.as_ref())?;
         let filter = Filter::arrived(&holder, record)?;
-        let inode = inode_again(file, protocol_name(family))?;
+        let inode = inode_again(file, protocol_name(family), record.attributes_of(&holder))?;
         let socket = Arc::new_cyclic(|me| Self {
             groups: (!groups.is_empty()).then(|| Arc::from(&groups[..])),
             ..Self::bare(

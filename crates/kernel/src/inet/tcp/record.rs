@@ -35,7 +35,10 @@ use crate::{
         filter::Filter,
         pair::Pair,
         ports::{Held, Hold, Holder, Place, Places},
-        record::{address, address_again, file, inode_again, port_rights, rights_again, rights_of},
+        record::{
+            address, address_again, file, inode_again, port_rights, record_attributes,
+            rights_again, rights_of,
+        },
         Common, Family, Queue,
     },
     kexec::{
@@ -92,9 +95,6 @@ struct Before<'a> {
 impl TcpSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
-            return Some("has attributes that a program set");
-        }
         let is_served = self.is_served.load(Ordering::Relaxed);
         if is_served || self.destination.is_set() {
             return Some("is served by a program that makes calls of Epitaph's own");
@@ -132,7 +132,9 @@ impl TcpSocket {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
-        self.filter().record(&Socket::tcp(number), record)?;
+        let holder = Socket::tcp(number);
+        self.filter().record(&holder, record)?;
+        record_attributes(&self.inode, &holder, record)?;
         let mut waiting = Vec::new();
         for child in &self.accept_queue()? {
             push(&mut waiting, numbers.number_of(child)?)?;
@@ -339,8 +341,10 @@ impl TcpSocket {
         };
         let options = Options::arrived(own_options, Common::arrived(options)?);
         let groups = (!groups.is_empty()).then(|| Arc::from(&groups[..]));
-        let inode = inode_again(file, family.protocol_name())?;
-        let filter = Filter::arrived(&Socket::tcp(*number), record)?;
+        let holder = Socket::tcp(*number);
+        let attributes = record.attributes_of(&holder);
+        let inode = inode_again(file, family.protocol_name(), attributes)?;
+        let filter = Filter::arrived(&holder, record)?;
         let group = PacketFilters::of_group(*control_group);
         let socket = Self::with_inode(family, &net, options, group, groups, inode);
         {

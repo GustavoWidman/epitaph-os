@@ -650,18 +650,6 @@ fn start_next(wanted: Answer) -> u32 {
 
 /// With such sockets open they cannot go on, and all stays as it is.
 fn refuse() {
-    let labeled = Socket::new(LOCALHOST);
-    let (name, value) = (c"user.name", b"value");
-    let args = [
-        labeled.number(),
-        name.as_ptr() as u64,
-        at(value),
-        value.len() as u64,
-        0,
-    ];
-    must(call(Sys::fsetxattr, args), "fsetxattr");
-    expect(next::reboot(), Err(EBUSY), "a socket with an attribute");
-    drop(labeled);
     let listing = netlink_sockets::with_a_part();
     expect(next::reboot(), Err(EBUSY), "a part of a list");
     drop(listing);

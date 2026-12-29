@@ -26,7 +26,7 @@ use crate::{
     inet::{
         errors::Errors,
         filter::Filter,
-        record::{file, host, host_again, inode_again},
+        record::{file, host, host_again, inode_again, record_attributes},
         udp::Inbox,
         Common, Family,
     },
@@ -72,9 +72,6 @@ impl RawSockets {
 impl RawSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
-            return Some("has attributes that a program set");
-        }
         let is_lost = self.group.is_lost();
         is_lost.then_some("keeps to the BPF programs of a control group that is gone")
     }
@@ -100,9 +97,11 @@ impl RawSocket {
             let mut state = self.state.lock();
             (mem::take(&mut state.inbox), mem::take(&mut state.errors))
         };
-        let filter = self.filter().record(&Holder::raw(number), record);
-        let left =
-            filter.and_then(|()| self.record_with((number, net, place), (&inbox, &errors), record));
+        let holder = Holder::raw(number);
+        let filter = self.filter().record(&holder, record);
+        let left = filter
+            .and_then(|()| record_attributes(&self.inode, &holder, record))
+            .and_then(|()| self.record_with((number, net, place), (&inbox, &errors), record));
         let mut state = self.state.lock();
         (state.inbox, state.errors) = (inbox, errors);
         drop(state);
@@ -239,7 +238,11 @@ impl RawSocket {
                 filter: Filter::arrived(&holder, record)?,
                 errors: Errors::arrived(record.sent_by(&holder), *error, path.as_ref())?,
             }),
-            inode: inode_again(file, protocol_name(family, *is_ping))?,
+            inode: inode_again(
+                file,
+                protocol_name(family, *is_ping),
+                record.attributes_of(&holder),
+            )?,
             buffer: SendBuffer::new(&head),
             head,
         }))

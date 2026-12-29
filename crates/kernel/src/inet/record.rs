@@ -4,21 +4,23 @@
 //! The patterns here name every field and have no `..`: whoever adds an option
 //! has to see to it here.
 
+use alloc::vec::Vec;
 use core::{
     ffi::CStr,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     time::Duration,
 };
 
+use abi::Errno;
 use handover::{
     parts::{
-        Address, DatagramArrival, HoldMarks, Host, MulticastOptions, Nameless, Network, PortRights,
-        SocketOptions, Switches, Tells as Told,
+        Address, Attribute, DatagramArrival, HoldMarks, Holder, Host, MulticastOptions, Nameless,
+        Network, PortRights, SocketAttributes, SocketOptions, Switches, Tells as Told,
     },
-    Why,
+    Bytes, Record, Why,
 };
 use net::{bytes::Transmit, source::Preferences};
-use vfs::{OwnedInode, SetAttr};
+use vfs::{OwnedInode, SetAttr, SocketXattrs};
 
 use super::{
     multicast,
@@ -27,6 +29,7 @@ use super::{
 };
 use crate::{
     fs::nameless::kept_socket_inode,
+    kexec::memory::{list_of, push},
     stamp::Stamps,
     time::{nanos, Instant},
 };
@@ -91,8 +94,53 @@ pub fn file(inode: &OwnedInode) -> Nameless {
     }
 }
 
-/// The inode of a socket of `protocol` whose file was `left`.
-pub fn inode_again(left: &Nameless, protocol: &'static CStr) -> Result<OwnedInode, Why> {
+/// The attributes that programs gave the socket of `inode`.
+pub fn attributes(inode: &OwnedInode) -> Result<Vec<Attribute>, Errno> {
+    let Some(own) = inode.socket_xattrs() else {
+        return Ok(Vec::new());
+    };
+    let own = own.all()?;
+    let mut all = list_of(own.len())?;
+    all.extend(own.into_iter().map(|(name, value)| Attribute {
+        name: Bytes(name),
+        value: Bytes(value),
+    }));
+    Ok(all)
+}
+
+/// Adds them to `record` as those of `holder`, if there are any.
+pub fn record_attributes(
+    inode: &OwnedInode,
+    holder: &Holder,
+    record: &mut Record,
+) -> Result<(), Errno> {
+    let attributes = attributes(inode)?;
+    if attributes.is_empty() {
+        return Ok(());
+    }
+    let own = SocketAttributes {
+        socket: holder.clone(),
+        attributes,
+    };
+    push(&mut record.socket_attributes, own)
+}
+
+/// Whether a socket can have these `attributes`.
+pub fn check_attributes(attributes: &[Attribute]) -> Result<(), Why> {
+    let all = attributes.iter();
+    let all = all.map(|own| (&own.name.0[..], &own.value.0[..]));
+    SocketXattrs::check(all).map_err(|_| Why::Value(NO_ATTRIBUTES))
+}
+
+const NO_ATTRIBUTES: &str = "attributes that no socket has";
+
+/// The inode of a socket of `protocol` whose file was `left`, with its
+/// `attributes`.
+pub fn inode_again(
+    left: &Nameless,
+    protocol: &'static CStr,
+    attributes: &[Attribute],
+) -> Result<OwnedInode, Why> {
     let Nameless {
         inode,
         user,
@@ -108,6 +156,11 @@ pub fn inode_again(left: &Nameless, protocol: &'static CStr) -> Result<OwnedInod
     };
     let set = inode.setattr(&owner);
     set.map_err(|_| Why::Value("an owner that no socket has"))?;
+    for Attribute { name, value } in attributes {
+        let own = inode.socket_xattrs();
+        let set = own.map(|own| own.set(&name.0, &value.0, 0));
+        set.and_then(Result::ok).ok_or(Why::Value(NO_ATTRIBUTES))?;
+    }
     Ok(inode)
 }
 
