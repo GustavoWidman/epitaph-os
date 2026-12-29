@@ -286,7 +286,7 @@ fn group(name: &str) -> &str {
     match name.split_once("::") {
         Some(("disk", "metadata")) => "disk::write_meta",
         Some((
-            "disk" | "scsi" | "sata" | "nvme" | "usb",
+            "disk" | "cairn" | "scsi" | "sata" | "nvme" | "usb",
             "written" | "write_data" | "write_sync" | "write_tree" | "direct_io" | "full_disk"
             | "sync_scope",
         )) => "disk::written",
@@ -348,10 +348,14 @@ mod tests {
                         assert_eq!(has(host), has(guest));
                     }
                     assert_eq!(has("disk::metadata"), has("disk::write_meta"));
-                    assert_eq!(has("disk::written"), has("disk::write_data"));
                     let BootKind::Image(image) = boot.kind else {
                         continue;
                     };
+                    let [written, writer] =
+                        ["written", "write_data"].map(|test| format!("{}::{test}", image.as_str()));
+                    if image.host_checks().contains(&&*written) {
+                        assert_eq!(has(&written), has(&writer), "{}", boot.id());
+                    }
                     if boot.variant.alone.is_some() {
                         continue;
                     }
