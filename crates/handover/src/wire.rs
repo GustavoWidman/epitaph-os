@@ -124,7 +124,7 @@ impl<'a> Input<'a> {
     }
 }
 
-fn put_count(len: usize, out: &mut Output) -> Result<(), Why> {
+pub(crate) fn put_count(len: usize, out: &mut Output) -> Result<(), Why> {
     u32::try_from(len)
         .map_err(|_| Why::Value("too many entries"))?
         .put(out)
