@@ -14,10 +14,10 @@ use cases::{
     namespaces::{unshare, CLONE_NEWUSER},
     net::*,
     networks::{at_once, eventually, read_message, send_asking, Got, Machine},
-    nftables::{self, count, marked, Batch, EGRESS, INGRESS, NETDEV},
+    nftables::{self, count, marked, Batch, BRIDGE, DROP, EGRESS, INGRESS, NETDEV, OUTPUT},
     packet::*,
     raw::{call, Sys, EACCES, EPERM},
-    tunnel::datagram,
+    tunnel::{checksum, datagram, segment, ACK},
 };
 
 const SO_DEBUG: c_int = 1;
@@ -42,6 +42,7 @@ const SO_BUF_LOCK: c_int = 72;
 const SO_RCVMARK: c_int = 75;
 const SO_RCVPRIORITY: c_int = 82;
 const PACKET_STATISTICS: c_int = 6;
+const PACKET_VNET_HDR: c_int = 15;
 
 const ENOPROTOOPT: i32 = 92;
 const EPROTONOSUPPORT: i32 = 93;
@@ -64,6 +65,7 @@ fn main() {
         ("wires", wires),
         ("paced", paced),
         ("errors", errors),
+        ("cut", cut),
     ]);
 }
 
@@ -589,4 +591,88 @@ fn errors() {
         expect(error, ENETDOWN, "the error");
         machine.raise("near");
     }
+}
+
+/// What a discipline has cut out of a long segment is as marked as that was,
+/// and no less for the rules of a bridge.
+fn cut() {
+    const EACH: usize = 1000;
+    const COUNT: usize = 5;
+    let (machine, other) = (Machine::new(), Machine::new());
+    machine.join("one", &machine, "two");
+    expect(machine.add("bridge", "bridge", &[], &[]), 0, "a bridge");
+    machine.join("port", &other, "far");
+    expect(machine.enslave("port", "bridge"), 0, "a port");
+    machine.raise("bridge");
+    eventually("a bridge", || machine.runs("bridge"));
+    for name in ["one", "bridge"] {
+        machine.queue(name, "pfifo");
+    }
+
+    let long = segment_of(EACH, COUNT);
+    let sends = |name: &str| {
+        let sender = machine.on(|| bound(SOCK_RAW, 0, if_index(name)));
+        must(set_int(&sender, SOL_PACKET, PACKET_VNET_HDR, 1), "a header");
+        set(&sender, SO_MARK, 7);
+        must(send(&sender, &long, 0), "a long segment");
+    };
+    let watch = |machine: &Machine, name: &str| {
+        let watcher = machine.on(|| bound(SOCK_DGRAM, ETH_P_IP, if_index(name)));
+        tells_labels(&watcher);
+        watcher
+    };
+    // A bridge tells the network of its groups, in packets of IGMP.
+    const TCP: u8 = 6;
+    let ours = |packet: &[u8]| packet[9] == TCP;
+    // The bytes of the segment that come, and the marks they have.
+    let comes = |watcher: &OwnedFd| {
+        let (mut bytes, mut marks) = (0, Vec::new());
+        let mut data = [0; 10_000];
+        while bytes < EACH * COUNT && must(poll_one(watcher, POLLIN, WAIT_MS), "poll") != 0 {
+            let got = must(read_message(watcher, &mut data, MSG_DONTWAIT), "recvmsg");
+            if ours(&data[..got.length]) {
+                bytes += got.length - 40;
+                marks.push(number(&got, SO_MARK));
+            }
+        }
+        marks.dedup();
+        (bytes, marks)
+    };
+    let two = watch(&machine, "two");
+    sends("one");
+    expect(comes(&two), (EACH * COUNT, vec![Some(7)]), "over a wire");
+
+    let far = watch(&other, "far");
+    sends("bridge");
+    expect(comes(&far), (EACH * COUNT, vec![Some(0)]), "over a bridge");
+    Batch::of_family(BRIDGE)
+        .table()
+        .base("out", ("filter", OUTPUT, 0), DROP)
+        .load(&machine);
+    sends("bridge");
+    let came = receive(&far, QUIET_MS, ours).is_some();
+    expect(came, false, "what a rule of the bridge drops");
+}
+
+/// A `struct virtio_net_hdr` and a frame to everybody with a segment of TCP
+/// that is `count` times as long as each that it is to be cut into.
+fn segment_of(each: usize, count: usize) -> Vec<u8> {
+    const NEEDS_CHECKSUM: u8 = 1;
+    const TCPV4: u8 = 1;
+    let (from, to) = (HOST, STRANGER);
+    let data = vec![1; each * count];
+    let mut packet = segment((from, 9), (to, 9), (0, 0), ACK, &data);
+    // Whoever cuts it goes on with the checksum from the sum of these.
+    let length = (packet.len() - 20) as u16;
+    let start = [&packet[12..20], &[0, 6], &length.to_be_bytes()].concat();
+    packet[36..38].copy_from_slice(&(!checksum(&start)).to_be_bytes());
+
+    let mut whole = vec![NEEDS_CHECKSUM, TCPV4];
+    for value in [ETH_HEADER + 40, each, ETH_HEADER + 20, 16] {
+        whole.extend((value as u16).to_ne_bytes());
+    }
+    let mut frame = frame(ETH_P_IP, &packet);
+    frame[..6].fill(0xff);
+    whole.extend(frame);
+    whole
 }
