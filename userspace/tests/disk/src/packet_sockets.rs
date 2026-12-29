@@ -26,7 +26,29 @@ use super::streams::Look;
 
 const SOCKET: c_int = 1;
 const SO_RCVBUF: c_int = 8;
+const SO_PRIORITY: c_int = 12;
 const SO_TIMESTAMPNS: c_int = 35;
+const SO_MARK: c_int = 36;
+const SO_RXQ_OVFL: c_int = 40;
+const SO_MAX_PACING_RATE: c_int = 47;
+const SO_MEMINFO: c_int = 55;
+const SO_TXTIME: c_int = 61;
+const SO_BUSY_POLL_BUDGET: c_int = 70;
+const SO_RCVMARK: c_int = 75;
+const SO_RCVPRIORITY: c_int = 82;
+/// The rest of those that sockets of all families take.
+const OTHERS: [(c_int, c_int); 8] = [
+    // `SO_DEBUG`, `SO_WIFI_STATUS`, `SO_NOFCS`, `SO_SELECT_ERR_QUEUE`,
+    // `SO_BUSY_POLL`, `SO_INCOMING_CPU`, `SO_PREFER_BUSY_POLL`, `SO_BUF_LOCK`
+    (1, 1),
+    (41, 1),
+    (43, 1),
+    (45, 1),
+    (46, 50),
+    (49, 1),
+    (69, 1),
+    (72, 1),
+];
 const PACKET_ADD_MEMBERSHIP: c_int = 1;
 const PACKET_DROP_MEMBERSHIP: c_int = 2;
 const PACKET_STATISTICS: c_int = 6;
@@ -38,13 +60,14 @@ const PACKET_MR_PROMISC: c_int = 1;
 const HEADER: usize = 14;
 const EVERY_LINK: c_int = 0;
 
-pub const CASES: [fn(&mut Rng) -> Look; 6] = [
+pub const CASES: [fn(&mut Rng) -> Look; 7] = [
     waiting,
     with_all_told,
     filtered,
     without_room,
     of_both_ways,
     promiscuous,
+    marked,
 ];
 
 /// Sends a frame of `protocol` through `lo`.
@@ -250,6 +273,95 @@ fn of_both_ways(_: &mut Rng) -> Look {
         }
         let ignores = get_int(&incoming, SOL_PACKET, PACKET_IGNORE_OUTGOING);
         expect(must(ignores, "getsockopt"), 1, "PACKET_IGNORE_OUTGOING");
+    })
+}
+
+/// One tells the mark and the priority of each frame, and how many it had no
+/// room for before, of which its statistics have told already. Those of the
+/// frames are those of the socket that sends them. Another one and a socket of
+/// netlink have all the other options.
+fn marked(rng: &mut Rng) -> Look {
+    const PROTOCOL: u16 = 0x9209;
+    const SENT: u32 = 100;
+    const RATE: u64 = 7 << 32;
+    const TIMES: [u32; 2] = [1, 3];
+    let lo = if_index("lo");
+    let receiver = bound(SOCK_RAW, PROTOCOL, lo);
+    let sender = bound(SOCK_RAW, 0, lo);
+    let others = [bound(SOCK_RAW, 0, lo), netlink::open(0)];
+    set(&receiver, SOCKET, SO_RCVBUF, 5000);
+    for option in [SO_RXQ_OVFL, SO_RCVMARK, SO_RCVPRIORITY] {
+        set(&receiver, SOCKET, option, 1);
+    }
+    let sent = frame(PROTOCOL, &rng.bytes(1000));
+    let same = sent.clone();
+    let send_one = move |sender: &OwnedFd| must(send(sender, &same, 0), "send");
+    for _ in 0..SENT {
+        send_one(&sender);
+    }
+    let [_, lost] = statistics(&receiver);
+    expect((1..SENT).contains(&lost), true, "a socket without room");
+    set(&sender, SOCKET, SO_MARK, 7);
+    set(&sender, SOCKET, SO_PRIORITY, 5);
+    for socket in &others {
+        // Nobody can read this one.
+        set(socket, SOCKET, SO_BUSY_POLL_BUDGET, 9);
+        for (option, value) in OTHERS {
+            set(socket, SOCKET, option, value);
+        }
+        must(set_opt(socket, SOCKET, SO_MAX_PACING_RATE, &RATE), "a rate");
+        must(set_opt(socket, SOCKET, SO_TXTIME, &TIMES), "SO_TXTIME");
+    }
+    // The first one that has room again.
+    take(&receiver, "a frame that had room");
+    send_one(&sender);
+    let waiting = SENT - lost;
+
+    Box::new(move || {
+        let told = |what: &str| {
+            let mut data = vec![0; 2000];
+            let got = must(read_message(&receiver, &mut data, MSG_DONTWAIT), what);
+            expect(data[..got.length] == sent, true, what);
+            [SO_MARK, SO_PRIORITY, SO_RXQ_OVFL].map(|kind| {
+                let data = got.told(SOCKET, kind)?;
+                Some(u32::from_ne_bytes(data.try_into().expect("4 bytes")))
+            })
+        };
+        let losses = || {
+            let read = get_opt::<[u32; 9]>(&receiver, SOCKET, SO_MEMINFO);
+            must(read, "SO_MEMINFO")[8]
+        };
+        expect(
+            statistics(&receiver),
+            [1, 0],
+            "what came since the last time",
+        );
+        expect(losses(), lost, "how many were lost");
+        let first = told("the first frame that waited");
+        expect(first, [Some(0), Some(0), None], "of the first");
+        for _ in 2..waiting {
+            told("another frame that waited");
+        }
+        let wanted = [Some(7), Some(5), Some(lost)];
+        expect(told("the last that waited"), wanted, "of the last");
+        has_nothing(&receiver, "a socket whose frames were read");
+        send_one(&sender);
+        expect(told("a new frame"), wanted, "of a new one");
+        for _ in 0..SENT {
+            send_one(&sender);
+        }
+        let [_, more] = statistics(&receiver);
+        expect(losses(), lost + more, "how many are lost by now");
+        for socket in &others {
+            for (option, value) in OTHERS {
+                let what = format!("option {option}");
+                expect(must(get_int(socket, SOCKET, option), &what), value, &what);
+            }
+            let rate = get_opt::<u64>(socket, SOCKET, SO_MAX_PACING_RATE);
+            expect(must(rate, "a rate"), RATE, "SO_MAX_PACING_RATE");
+            let times = get_opt::<[u32; 2]>(socket, SOCKET, SO_TXTIME);
+            expect(must(times, "SO_TXTIME"), TIMES, "SO_TXTIME");
+        }
     })
 }
 
