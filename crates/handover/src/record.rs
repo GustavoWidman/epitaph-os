@@ -4,25 +4,25 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, BridgePort,
-        BridgeStations, CallFilter, CallLimits, Clock, ConsoleControl, Consoles, Credentials,
-        Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File,
-        FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
-        GroupReports, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
-        Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, LoopDisk,
-        LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile, MappedTarget, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
-        MountedFilesystem, MulticastRouters, NamedFile, Namespace, Neighbor, NetNamespace,
-        NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens,
-        Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe,
-        Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket,
-        Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText,
-        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
+        Aarch64Registers, ApartTree, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram,
+        BridgePort, BridgeStations, CallFilter, CallLimits, Clock, ConsoleControl, Consoles,
+        Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd,
+        File, FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening,
+        GroupPrograms, GroupReports, Groups, Handlers, Heard, Interests, Interface,
+        InterfaceAddress, Interfaces, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks,
+        Log, LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
+        MappedTarget, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue,
+        Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, Neighbor,
+        NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount,
+        NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket,
+        Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory,
+        RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen,
+        ScreenText, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
         SocketAttributes, SocketFilter, Space, SwapArea, SwappedPages, TcpClosed, TcpConnection,
         TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue,
-        TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
-        ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
-        WireguardPrefixes, X86Registers, READS,
+        TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
+        VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice,
+        WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -54,6 +54,7 @@ pub struct Record {
     pub views: Vec<View>,
     /// Those of views in the order of their numbers.
     pub view_times: Vec<ViewTime>,
+    pub apart_trees: Vec<ApartTree>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
     /// All that are in network namespaces are in the order of these.
@@ -123,6 +124,8 @@ pub struct Record {
     pub files: Vec<File>,
     /// In the order of their device numbers.
     pub loop_disks: Vec<LoopDisk>,
+    /// In the order of the files.
+    pub tree_holders: Vec<TreeHolder>,
     pub interests: Vec<Interests>,
     /// By their sockets, and then in order.
     pub messages: Vec<Messages>,
@@ -275,6 +278,7 @@ impl Record {
             namespaces: Vec::new(),
             views: Vec::new(),
             view_times: Vec::new(),
+            apart_trees: Vec::new(),
             network: None,
             net_namespaces: Vec::new(),
             all_interfaces: Vec::new(),
@@ -327,6 +331,7 @@ impl Record {
             unix_sockets: Vec::new(),
             files: Vec::new(),
             loop_disks: Vec::new(),
+            tree_holders: Vec::new(),
             interests: Vec::new(),
             messages: Vec::new(),
             datagrams: Vec::new(),
@@ -431,6 +436,7 @@ impl Record {
         all(taker, &self.namespaces)?;
         all(taker, &self.views)?;
         all(taker, &self.view_times)?;
+        all(taker, &self.apart_trees)?;
         all(taker, &self.disk_settings)?;
         all(taker, &self.lower_disks)?;
         all(taker, &self.mapped_disks)?;
@@ -500,6 +506,7 @@ impl Record {
         all(taker, &self.tracked_connections)?;
         all(taker, &self.files)?;
         all(taker, &self.loop_disks)?;
+        all(taker, &self.tree_holders)?;
         all(taker, &self.handlers)?;
         all(taker, &self.places)?;
         all(taker, &self.descriptors)?;
@@ -683,6 +690,7 @@ pub(crate) struct Parts {
     namespaces: Vec<Namespace>,
     views: Vec<View>,
     view_times: Vec<ViewTime>,
+    apart_trees: Vec<ApartTree>,
     networks: Vec<Network>,
     net_namespaces: Vec<NetNamespace>,
     all_interfaces: Vec<Interfaces>,
@@ -735,6 +743,7 @@ pub(crate) struct Parts {
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
     loop_disks: Vec<LoopDisk>,
+    tree_holders: Vec<TreeHolder>,
     interests: Vec<Interests>,
     messages: Vec<Messages>,
     datagrams: Vec<Datagrams>,
@@ -823,6 +832,7 @@ impl Parts {
             Namespace::KIND => push(&mut self.namespaces, found),
             View::KIND => push(&mut self.views, found),
             ViewTime::KIND => push(&mut self.view_times, found),
+            ApartTree::KIND => push(&mut self.apart_trees, found),
             Network::KIND => push(&mut self.networks, found),
             NetNamespace::KIND => push(&mut self.net_namespaces, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
@@ -875,6 +885,7 @@ impl Parts {
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
             LoopDisk::KIND => push(&mut self.loop_disks, found),
+            TreeHolder::KIND => push(&mut self.tree_holders, found),
             Interests::KIND => push(&mut self.interests, found),
             Messages::KIND => push(&mut self.messages, found),
             Datagrams::KIND => push(&mut self.datagrams, found),
@@ -982,6 +993,7 @@ impl Parts {
             namespaces: self.namespaces,
             views: self.views,
             view_times: self.view_times,
+            apart_trees: self.apart_trees,
             network,
             net_namespaces: self.net_namespaces,
             all_interfaces: self.all_interfaces,
@@ -1034,6 +1046,7 @@ impl Parts {
             unix_sockets: self.unix_sockets,
             files: self.files,
             loop_disks: self.loop_disks,
+            tree_holders: self.tree_holders,
             interests: self.interests,
             messages: self.messages,
             datagrams: self.datagrams,

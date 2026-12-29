@@ -88,7 +88,7 @@ pub struct Costs {
     /// A user namespace, and an extent of its maps.
     pub user_namespace: u64,
     pub extent: u64,
-    /// A namespace of another kind.
+    /// A namespace of another kind, or a tree of mounts that is in none.
     pub namespace: u64,
     /// What one of the network has more than that.
     pub net: u64,
@@ -616,7 +616,7 @@ impl Record {
             + copies.sum::<u64>() * costs.byte
             + nets.count() as u64 * costs.net
             + of_nets.sum::<u64>()
-            + self.namespaces.len() as u64 * costs.namespace
+            + (self.namespaces.len() + self.apart_trees.len()) as u64 * costs.namespace
             + numbers.sum::<usize>() as u64 * costs.number
             + self.views.len() as u64 * costs.view
             + self.layers.len() as u64 * costs.landlock_layer
@@ -991,7 +991,7 @@ mod tests {
         assert_eq!(count(|costs| costs.cell = 1), 3 * 80);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);
         assert_eq!(count(|costs| costs.extent = 1), 4);
-        assert_eq!(count(|costs| costs.namespace = 1), 8);
+        assert_eq!(count(|costs| costs.namespace = 1), 8 + 1);
         assert_eq!(count(|costs| costs.net = 1), 1);
         assert_eq!(count(|costs| costs.net_part = 1), 3 + 2);
         assert_eq!(count(|costs| costs.number = 1), 3);

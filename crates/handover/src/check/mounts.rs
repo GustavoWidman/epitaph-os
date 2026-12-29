@@ -14,8 +14,8 @@ use crate::{
     order::sort_by_key,
     parts::{
         Group, KernelFilesystem, Kind, Made, Mount, MountedFilesystem, NamedFile, NamespaceFile,
-        NextNumbers, Place, Shows, VariableFile, CONTROL_GROUPS, DEVICES, INITIAL, NAMESPACES,
-        PROCESSES, VARIABLES,
+        NextNumbers, Place, Shows, To, TreeHolder, VariableFile, CONTROL_GROUPS, DEVICES, INITIAL,
+        NAMESPACES, PROCESSES, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -28,6 +28,8 @@ const CHARACTER: u32 = 0o2;
 const DIRECTORY: u32 = 0o4;
 const REGULAR: u32 = 0o10;
 const LINK: u32 = 0o12;
+/// Whoever has a tree of mounts can only name what is in it.
+const O_PATH: u32 = 0o1000_0000;
 const NO_FILESYSTEM: &str = "no such filesystem";
 const NO_FILE: &str = "no such file";
 
@@ -56,6 +58,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.named_files, |file| file.number)?;
     let all = namespaces::by_inode(record).map_err(|why| why.of(NamedFile::NAME))?;
     each(&record.named_files, |file| check_file(record, file, &all))?;
+    check_apart(record)?;
     rising(&record.mounts, |mount| mount.number)?;
     each(&record.mounts, |mount| check_mount(record, mount))?;
     check_once(record)?;
@@ -195,6 +198,43 @@ fn check_file(record: &Record, file: &NamedFile, all: &ByInode) -> Checked {
     }
 }
 
+/// Whether the trees that are in no namespace have numbers that no namespace
+/// has.
+fn check_apart(record: &Record) -> Result<(), Error> {
+    rising(&record.apart_trees, |tree| tree.number)?;
+    let last = record.namespaces.last().map_or(INITIAL, |own| own.number);
+    each(&record.apart_trees, |tree| match tree.number > last {
+        true => namespaces::exists(record, tree.owner),
+        false => Err("the number of a namespace"),
+    })
+}
+
+fn is_apart(record: &Record, number: u32) -> bool {
+    find(&record.apart_trees, |tree| tree.number, number).is_some()
+}
+
+/// Whether an open file has each tree that is in no namespace, and only one
+/// has it.
+pub fn check_holders(record: &Record) -> Result<(), Error> {
+    rising(&record.tree_holders, |holder| holder.file)?;
+    each(&record.tree_holders, |holder| {
+        let file = find(&record.files, |file| file.number, holder.file).ok_or(NO_FILE)?;
+        match file.to {
+            To::Node(_) if file.flags & O_PATH != 0 => Ok(()),
+            _ => Err("a file that has no tree"),
+        }
+    })?;
+    let wrong = |why: Why| why.of(TreeHolder::NAME);
+    let mut held = list_of(record.tree_holders.len()).map_err(wrong)?;
+    held.extend(record.tree_holders.iter().map(|holder| holder.tree));
+    sort_by_key(&mut held, |tree| *tree);
+    let trees = record.apart_trees.iter().map(|tree| tree.number);
+    match held.into_iter().eq(trees) {
+        true => Ok(()),
+        false => Err(wrong(Why::Value("a tree without one holder"))),
+    }
+}
+
 fn check_mount(record: &Record, mount: &Mount) -> Checked {
     let shown = mounted(record, mount.mounted)?;
     if shown.internal.is_some() {
@@ -222,7 +262,7 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     if mount.peers != 0 && (mount.is_unbindable || mount.peers <= mount.master) {
         return Err("no such propagation");
     }
-    if let Some(tree) = mount.tree {
+    if let Some(tree) = mount.tree.filter(|tree| !is_apart(record, *tree)) {
         namespaces::is_of_kind(record, tree, |kind| *kind == Kind::Mounts)?;
     }
     if mount.is_internal && (mount.tree.is_some() || mount.place.is_some()) {
@@ -242,14 +282,17 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
 }
 
 /// Whether the mount shows no namespace of mounts that is as old as the one it
-/// is in: one that kept itself, through others or not, would never go.
+/// is in: one that kept itself, through others or not, would never go. No mount
+/// shows a tree that is in no namespace, so such a one may keep any.
 fn keeps_newer(record: &Record, mount: &Mount, all: &ByInode) -> Checked {
+    let tree = mount.tree.unwrap_or(INITIAL);
+    if is_apart(record, tree) {
+        return Ok(());
+    }
     let root = named(record, mount.root)?;
     let inode = root.inode.filter(|_| root.is_of_namespace());
     match inode.and_then(|inode| all.get(inode)) {
-        Some((Of::Mounts, kept)) if kept <= mount.tree.unwrap_or(INITIAL) => {
-            Err("a namespace that keeps an older one")
-        }
+        Some((Of::Mounts, kept)) if kept <= tree => Err("a namespace that keeps an older one"),
         _ => Ok(()),
     }
 }
@@ -286,7 +329,9 @@ fn check_trees(record: &Record) -> Result<(), Why> {
         .namespaces
         .iter()
         .filter(|own| own.kind == Kind::Mounts);
+    let apart = record.apart_trees.iter().map(|tree| tree.number);
     let wanted = iter::once(INITIAL).chain(of_mounts.map(|own| own.number));
+    let wanted = wanted.chain(apart);
     match first.tree == Some(INITIAL) && trees.into_iter().eq(wanted) {
         true => Ok(()),
         false => Err(Why::Value("a tree without one bottom")),

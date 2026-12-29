@@ -2043,8 +2043,29 @@ fn named_files() -> Vec<NamedFile> {
     ]
 }
 
+/// The file that has the tree of mounts that is in no namespace.
+fn add_holder(record: &mut Record) {
+    let mut nodes = record.files.iter().filter_map(|file| match &file.to {
+        To::Node(node) => Some(node.clone()),
+        _ => None,
+    });
+    let mut node = nodes.next().unwrap();
+    node.place = Place { mount: 10, file: 2 };
+    let number = record.files.last().unwrap().number + 1;
+    record.files.push(File {
+        number,
+        flags: 0o1000_0000,
+        notice: None,
+        to: To::Node(node),
+    });
+    record.tree_holders = vec![TreeHolder {
+        file: number,
+        tree: 9,
+    }];
+}
+
 /// A tree of three, the tree of another namespace, the file of that one in the
-/// first tree, and three layers of an overlay.
+/// first tree, three layers of an overlay and a tree that is in no namespace.
 fn mounts() -> Vec<Mount> {
     let on = |mount, file| Some(Place { mount, file });
     let mount = |number, mounted, root, place| Mount {
@@ -2057,6 +2078,7 @@ fn mounts() -> Vec<Mount> {
         tree: match number {
             4 | 8 | 9 => None,
             5 | 6 => Some(2),
+            10 => Some(9),
             _ => Some(INITIAL),
         },
         is_internal: matches!(number, 4 | 8 | 9),
@@ -2093,6 +2115,7 @@ fn mounts() -> Vec<Mount> {
         mount(7, 5, 13, on(1, 11)),
         mount(8, 2, 2, None),
         mount(9, 1, 6, None),
+        mount(10, 2, 2, None),
     ]
 }
 
@@ -3213,6 +3236,11 @@ fn machine_and_program() -> Record {
             takes_none: false,
         }],
         mounted_filesystems: mounted_filesystems(),
+        apart_trees: vec![ApartTree {
+            number: 9,
+            owner: 1,
+        }],
+        tree_holders: Vec::new(),
         named_files: named_files(),
         mounts: mounts(),
         swap_areas: swap_areas(),
@@ -3245,6 +3273,7 @@ fn with_sockets() -> Record {
     super::multicast::add(&mut record);
     super::nfs::add(&mut record);
     super::disks::add(&mut record);
+    add_holder(&mut record);
     record
 }
 

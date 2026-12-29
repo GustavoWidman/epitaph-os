@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 57] = [
+    let of_a_program: [fn(&mut Record); 59] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -246,6 +246,8 @@ fn files_go_on_without_a_program() {
         |record| record.datagrams = sample::x86().datagrams,
         |record| record.sent_datagrams = sample::x86().sent_datagrams,
         |record| record.view_times = sample::x86().view_times,
+        |record| record.apart_trees = sample::x86().apart_trees,
+        |record| record.tree_holders = sample::x86().tree_holders,
         |record| record.bpf_numbers = sample::x86().bpf_numbers,
         |record| record.bpf_maps = sample::x86().bpf_maps,
         |record| record.bpf_programs = sample::x86().bpf_programs,
@@ -400,6 +402,22 @@ fn a_clock_goes_on() {
     assert_eq!(after(|record| record.clock.nanos_per_tick = 0), wanted);
     let boot = after(|record| record.clock.boot_nanos_per_tick = 0);
     assert_eq!(boot, wanted);
+}
+
+/// The file that has the tree of mounts that is in no namespace.
+fn holder_of(record: &mut Record) -> &mut File {
+    let number = record.tree_holders[0].file;
+    let mut files = record.files.iter_mut();
+    files.find(|file| file.number == number).unwrap()
+}
+
+/// Leaves out the tree of mounts that is in no namespace, and who has it.
+fn without_apart_trees(record: &mut Record) {
+    let holder = record.tree_holders[0].file;
+    record.files.retain(|file| file.number != holder);
+    record.apart_trees.clear();
+    record.tree_holders.clear();
+    record.mounts.retain(|mount| mount.tree != Some(9));
 }
 
 /// Leaves out the sockets, but not the files that lead to them.
@@ -577,6 +595,7 @@ fn pid_namespaces_are_not_too_deep() {
     let nested = |count: u32| {
         after(move |record| {
             without_numbers(record);
+            without_apart_trees(record);
             let model = record.namespaces[2].clone();
             record
                 .processes
@@ -1228,6 +1247,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.watches.clear();
             record.heard.clear();
             record.tcp_connections.clear();
+            without_apart_trees(record);
             let stay = [Holder::pipe(0).kind, Holder::messages(0).kind];
             record.waiting.retain(|at| stay.contains(&at.holder.kind));
             record.unread.clear();
@@ -1743,7 +1763,7 @@ fn names_lead_to_files() {
 
 #[test]
 fn mounts_make_a_tree() {
-    let cases: [(&str, Damage); 42] = [
+    let cases: [(&str, Damage); 55] = [
         ("mount: numbers out of order", |record| {
             record.mounts.swap(1, 2)
         }),
@@ -1814,8 +1834,68 @@ fn mounts_make_a_tree() {
             let trees = record.mounts.iter_mut();
             trees
                 .filter_map(|mount| mount.tree.as_mut())
+                .filter(|tree| **tree != 9)
                 .for_each(|tree| *tree ^= 2)
         }),
+        ("mount: a tree without one bottom", |record| {
+            record.mounts.truncate(9)
+        }),
+        ("mount: a tree without one bottom", |record| {
+            let second = Mount {
+                number: 11,
+                id: 13,
+                ..record.mounts[9].clone()
+            };
+            record.mounts.insert(10, second);
+        }),
+        ("mount: no such namespace", |record| {
+            record.apart_trees.clear()
+        }),
+        (
+            "tree of mounts apart: the number of a namespace",
+            |record| record.apart_trees[0].number = 8,
+        ),
+        ("tree of mounts apart: no such user namespace", |record| {
+            record.apart_trees[0].owner = 3
+        }),
+        ("tree of mounts apart: numbers out of order", |record| {
+            let again = record.apart_trees[0].clone();
+            record.apart_trees.push(again);
+        }),
+        ("holder of a tree of mounts: no such file", |record| {
+            record.tree_holders[0].file = 99
+        }),
+        (
+            "holder of a tree of mounts: a file that has no tree",
+            |record| record.tree_holders[0].file = 1,
+        ),
+        (
+            "holder of a tree of mounts: a file that has no tree",
+            |record| holder_of(record).flags = 0,
+        ),
+        (
+            "holder of a tree of mounts: numbers out of order",
+            |record| {
+                let again = record.tree_holders[0].clone();
+                record.tree_holders.push(again);
+            },
+        ),
+        (
+            "holder of a tree of mounts: a tree without one holder",
+            |record| record.tree_holders[0].tree = 8,
+        ),
+        (
+            "holder of a tree of mounts: a tree without one holder",
+            |record| record.tree_holders.clear(),
+        ),
+        (
+            "holder of a tree of mounts: a tree without one holder",
+            |record| {
+                record.files[33].flags = holder_of(record).flags;
+                let second = TreeHolder { file: 34, tree: 9 };
+                record.tree_holders.insert(0, second);
+            },
+        ),
         ("mount: no such namespace", |record| {
             record.mounts[4].tree = Some(1)
         }),
@@ -1928,7 +2008,7 @@ fn programs_have_places() {
     for (at, section) in sections.into_iter().enumerate() {
         let file = after(|record| wrong(record, at).file = 99);
         assert_eq!(file, alloc::format!("{section}: no such file"));
-        let mount = after(|record| wrong(record, at).mount = 10);
+        let mount = after(|record| wrong(record, at).mount = 11);
         assert_eq!(mount, alloc::format!("{section}: no such mount"));
         let other = after(|record| *wrong(record, at) = Place { mount: 2, file: 1 });
         assert_eq!(
@@ -2991,7 +3071,7 @@ fn whoever_opens_a_fifo_meets_the_others() {
             fifo(record).node.opener = 9
         }),
         ("file: no such mount", |record| {
-            fifo(record).node.place.mount = 10
+            fifo(record).node.place.mount = 11
         }),
         ("file: a file that the kernel makes itself", |record| {
             fifo(record).node.place = Place { mount: 2, file: 4 }
@@ -3681,7 +3761,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 41] = [
+    let cases: [(&str, Damage); 42] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -3779,7 +3859,7 @@ fn user_namespaces_fit_together() {
         }),
         ("file: no such mount", |record| {
             of_namespace(record, 3).place = Some(Place {
-                mount: 10,
+                mount: 11,
                 file: 13,
             })
         }),
@@ -3800,6 +3880,10 @@ fn user_namespaces_fit_together() {
         }),
         ("mount: a namespace that keeps an older one", |record| {
             record.named_files[12].inode = Some(0xefff_fff8)
+        }),
+        ("fits", |record| {
+            (record.mounts[9].mounted, record.mounts[9].root) = (5, 13);
+            holder_of(record).to = record.files[33].to.clone();
         }),
         ("user namespace: one that is too deep", |record| {
             nest(record, 34)
@@ -3910,7 +3994,7 @@ fn an_overlay_has_its_layers() {
             on_top(record).data_only = u32::MAX
         }),
         ("overlay: no such mount", |record| {
-            on_top(record).layers[1].mount = 10
+            on_top(record).layers[1].mount = 11
         }),
         ("overlay: a layer that others see", |record| {
             on_top(record).layers[1].mount = 1
@@ -4238,7 +4322,7 @@ fn files_of_an_overlay_stand_for_others() {
 fn open_below(record: &mut Record) {
     super::nfs::take_away(record);
     let mount = Mount {
-        number: 10,
+        number: 11,
         id: 40,
         mounted: 9,
         root: 14,
@@ -4261,7 +4345,7 @@ fn open_below(record: &mut Record) {
 
 /// Has it lead to this `file` of the overlay, as what is mapped through it.
 fn move_to(record: &mut Record, file: u32) {
-    let place = Place { mount: 10, file };
+    let place = Place { mount: 11, file };
     node(record).place = place.clone();
     let number = record.mapped_files[0].object;
     let object = record.objects.iter_mut().find(|at| at.number == number);

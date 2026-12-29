@@ -130,6 +130,7 @@ impl Record {
         }
         files::check(self)?;
         disks::check(self)?;
+        mounts::check_holders(self)?;
         requests::check(self)?;
         log::check(self)?;
         autofs::check(self)?;
@@ -176,6 +177,7 @@ impl Record {
             && self.namespaces.is_empty()
             && self.views.is_empty()
             && self.view_times.is_empty()
+            && self.apart_trees.is_empty()
             && self.ipc.is_empty()
             && self.segments.is_empty()
             && self.semaphore_sets.is_empty()
@@ -190,6 +192,7 @@ impl Record {
             && self.lower_disks.is_empty()
             && self.mapped_disks.is_empty()
             && self.mapped_targets.is_empty()
+            && self.tree_holders.is_empty()
             && self.locks.is_empty()
             && self.nfs_opens.is_empty()
             && self.nfs_locks.is_empty()
