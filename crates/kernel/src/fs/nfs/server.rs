@@ -8,12 +8,13 @@
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, LinkedList, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
-    mem,
+    iter, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::Bound,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
@@ -222,6 +223,18 @@ struct State {
     is_leaving: bool,
     /// Nobody sends orders any more.
     is_over: bool,
+    pause: Pause,
+}
+
+/// The way to another kernel, which is to go on with all that the server has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pause {
+    /// There is none.
+    No,
+    /// Nothing goes out any more, and the thread is to end the connection.
+    Asked,
+    /// It has, and sleeps.
+    Reached,
 }
 
 /// What goes out. Records follow each other whole, whoever sends them.
@@ -272,6 +285,30 @@ fn now() -> u64 {
     time::now().as_nanos()
 }
 
+/// Those with a thread, in the order in which they began.
+static ALL: SpinLock<BTreeMap<u64, Weak<Server>>> = SpinLock::new(BTreeMap::new());
+
+/// Every server that something may be on its way to. Holds no lock from one to
+/// the next.
+pub fn all() -> impl Iterator<Item = Arc<Server>> {
+    let mut last = 0;
+    iter::from_fn(move || {
+        let all = ALL.lock();
+        let mut later = all.range((Bound::Excluded(last), Bound::Unbounded));
+        let (place, server) = later.find_map(|(&place, known)| Some((place, known.upgrade()?)))?;
+        last = place;
+        Some(server)
+    })
+}
+
+/// Has [`all`] find `server`.
+fn remember(server: &Arc<Server>) {
+    let mut all = ALL.lock();
+    all.retain(|_, known| known.strong_count() > 0);
+    let last = all.last_key_value().map_or(0, |(&last, _)| last);
+    all.insert(last + 1, Arc::downgrade(server));
+}
+
 impl Server {
     /// A server that nobody has asked for anything, with its thread.
     pub fn start(place: Place, net: NetNs, name: Vec<u8>) -> Result<Arc<Server>> {
@@ -298,6 +335,7 @@ impl Server {
                 next_due: u64::MAX,
                 is_leaving: false,
                 is_over: false,
+                pause: Pause::No,
             }),
             bell: Arc::new(Bell {
                 waits: WaitQueue::new(),
@@ -308,8 +346,61 @@ impl Server {
             ends_at: AtomicU64::new(u64::MAX),
         });
         let own = server.clone();
+        remember(&server);
         sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
         Ok(server)
+    }
+
+    /// What the server has yet to answer, or to be asked for, that must not get
+    /// lost on the way to another kernel.
+    pub fn owes(&self) -> Option<&'static str> {
+        let state = self.state.lock();
+        let orders = state.orders.iter().map(|order| &order.call);
+        let mut under_way = state.calls.iter().flatten().chain(orders);
+        let first = under_way.find_map(Call::changes);
+        // Of one that is unmounted nobody has anything any more.
+        first.or_else(|| state.client.owed().filter(|_| !state.is_leaving))
+    }
+
+    /// Whether nobody uses it any more.
+    pub fn is_leaving(&self) -> bool {
+        self.state.lock().is_leaving
+    }
+
+    /// Whether another client could have the same session. Without a connection
+    /// there is no use in waiting for that.
+    pub fn is_idle(&self) -> bool {
+        let state = self.state.lock();
+        let has_session = || state.client.known().is_some_and(|it| it.session.is_some());
+        state.client.is_away() || state.count == 0 && has_session()
+    }
+
+    /// When the server last said anything.
+    pub fn heard(&self) -> u64 {
+        self.state.lock().client.heard()
+    }
+
+    /// Lets nothing go to the server any more, until [`Server::go_on`], and has
+    /// the thread end the connection.
+    pub fn pause(&self) {
+        self.state.lock().pause = Pause::Asked;
+        self.bell.ring();
+    }
+
+    /// Whether the thread has done that, or there is none any more.
+    pub fn is_paused(&self) -> bool {
+        let state = self.state.lock();
+        state.is_over || state.pause == Pause::Reached
+    }
+
+    /// Goes on after [`Server::pause`], with a new connection.
+    pub fn go_on(&self) {
+        {
+            let mut state = self.state.lock();
+            state.pause = Pause::No;
+            state.client.hurry(now());
+        }
+        self.bell.ring();
     }
 
     /// Lets go of what the server has for this client, if the server is there
@@ -470,6 +561,9 @@ impl Server {
                     return;
                 }
                 let mut state = self.state.lock();
+                if state.pause != Pause::No {
+                    return;
+                }
                 let now = now();
                 let is_due = |order: &Order| order.not_before <= now;
                 let Some(at) = state.orders.iter().position(is_due) else {
@@ -699,6 +793,7 @@ impl Server {
             if now() >= ends_at {
                 break;
             }
+            self.wait_out_pause(&mut link);
             let has_more = self.receive(&mut link);
             if self.poll(&mut link) {
                 break;
@@ -724,6 +819,28 @@ impl Server {
         }
         self.disconnect(&mut link);
         self.end_all();
+    }
+
+    /// Sleeps for as long as there is a [`Pause`], without a connection.
+    fn wait_out_pause(&self, link: &mut Option<Link>) {
+        if self.state.lock().pause == Pause::No {
+            return;
+        }
+        if let Some(open) = link {
+            // The server is told at once: it would not know the next connection
+            // from this one if that has the same port.
+            open.socket
+                .set_options(|options| options.common.linger = Some(0));
+        }
+        self.disconnect(link);
+        self.bell.waits.wait_until(|| {
+            let mut state = self.state.lock();
+            if state.pause == Pause::No {
+                return Some(());
+            }
+            state.pause = Pause::Reached;
+            None
+        });
     }
 
     /// Does what the client wants done. Returns whether that was the last.
@@ -1120,6 +1237,18 @@ fn take_at(orders: &mut LinkedList<Order>, at: usize) -> LinkedList<Order> {
 }
 
 impl Call {
+    /// What it would leave undone if it was lost.
+    fn changes(&self) -> Option<&'static str> {
+        if self.body.is_some() {
+            Some("a write")
+        } else if self.opens.is_some() {
+            Some("an open")
+        } else {
+            let request = &self.request;
+            (request.changes_state() || request.is_once()).then_some("a change")
+        }
+    }
+
     /// What goes to the server, in the room for a copy.
     fn message(&mut self, sending: &Sending) -> Message {
         self.request.address(sending.xid, sending.turn);

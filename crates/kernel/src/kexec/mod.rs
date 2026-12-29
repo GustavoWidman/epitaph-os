@@ -35,8 +35,11 @@ use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
     block::{mapper, Shutdown},
-    console, device, fatal, fs,
-    fs::rest::{self, Rest},
+    console, device, fatal,
+    fs::{
+        self, nfs,
+        rest::{self, Rest},
+    },
     inet, kprintln, log,
     mm::swap,
     namespace::{self, Net, NetNs},
@@ -200,6 +203,7 @@ pub fn start() -> Errno {
     let mut still = Still::default();
     let left = next.leave_programs(|settings| {
         rest::write_ahead()?;
+        nfs::write_ahead()?;
         find_programs(&mut still, settings)
     });
     let left = left.and_then(|programs| match &still.programs {
@@ -318,6 +322,7 @@ fn say_how_long(held_from: Option<Instant>) {
 struct Still {
     network: Option<Quiet>,
     files: Option<Rest>,
+    servers: Option<nfs::Rest>,
     clock: Option<wall::Held>,
     swap: Option<swap::record::Held>,
     programs: Option<Freeze>,
@@ -369,6 +374,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         Info,
         "Epitaph has its programs at rest after {rested} us, and nothing in the way after {looked} us"
     );
+    // As long as there is a way to them.
+    still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?);
     let rest = still.files.insert(rest::begin()?);
     still.clock = Some(wall::hold());
     let quiet = still.network.insert(quiet_network()?);

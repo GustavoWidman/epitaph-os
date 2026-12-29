@@ -54,6 +54,15 @@ pub struct KnownSession {
 impl Client {
     /// Looks at everything that is open and locked.
     pub fn standing(&self) -> Standing {
+        match self.owed() {
+            None => self.opens.standing().max(self.locks.standing()),
+            Some(_) => Standing::Owes,
+        }
+    }
+
+    /// What the server has yet to answer before another client could go on, or
+    /// what it has yet to be asked for.
+    pub fn owed(&self) -> Option<&'static str> {
         let is_sure = self.id.is_some() && self.knows_lease && self.is_complete;
         let is_idle = self.over == 0
             && self.slots.entries().all(|(_, entry)| {
@@ -63,9 +72,14 @@ impl Client {
                     matches!(entry.holder, Holder::Nobody | Holder::Own(Own::Renew));
                 is_for_nobody && !entry.changes_state
             });
-        match is_sure && is_idle {
-            true => self.opens.standing().max(self.locks.standing()),
-            false => Standing::Owes,
+        if !is_sure {
+            Some("a session")
+        } else if self.opens.standing() == Standing::Owes {
+            Some("an open")
+        } else if self.locks.standing() == Standing::Owes {
+            Some("a lock")
+        } else {
+            (!is_idle).then_some("a change")
         }
     }
 
