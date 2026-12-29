@@ -6,10 +6,10 @@ use std::sync::{
     Arc, Mutex,
 };
 
-use abi::Timespec;
+use abi::{FallocFlags, Timespec};
 use vfs::{
     tmpfs::Tmpfs, Acls, Dev, FileSystem, FsContext, Host, Inode, NewNode, NodeKind, RenameMode,
-    SetAttr, TimeSet, Vfs, WriteAt, XATTR_CREATE,
+    SetAttr, TimeSet, Vfs, WriteAt, PAGE_SIZE, XATTR_CREATE,
 };
 
 mod common;
@@ -143,6 +143,41 @@ fn a_change_after_a_look_shows() {
             let now = root.metadata_to_show();
             assert!(now.mtime > dir.mtime && now.ctime > dir.ctime, "{what}");
         }
+    }
+}
+
+#[test]
+fn room_and_a_cut_that_leave_the_size_move_both_times() {
+    const PAGE: u64 = PAGE_SIZE as u64;
+    let (clock, fs) = mounted();
+    let made = file(&fs.root(), b"file");
+    let room = |mode, offset| made.fallocate(mode, offset, PAGE).unwrap();
+    room(FallocFlags(0), 0);
+    // How many pages the file has after each.
+    let changes: [(&str, u64, &dyn Fn()); 3] = [
+        ("room that is there", 1, &|| room(FallocFlags(0), 0)),
+        ("room past the end", 2, &|| {
+            room(FallocFlags::FALLOC_FL_KEEP_SIZE, 4 * PAGE)
+        }),
+        ("a cut at the end", 1, &|| {
+            let attr = SetAttr {
+                size: Some(PAGE),
+                ..SetAttr::default()
+            };
+            made.setattr(&attr).unwrap();
+        }),
+    ];
+    for (what, pages, change) in changes {
+        clock.next();
+        change();
+        let meta = made.metadata();
+        let now = clock.now();
+        assert_eq!((meta.mtime, meta.ctime), (now, now), "{what}");
+        assert_eq!(
+            (meta.size, meta.blocks),
+            (PAGE, pages * PAGE / 512),
+            "{what}"
+        );
     }
 }
 

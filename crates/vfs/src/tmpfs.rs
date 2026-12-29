@@ -652,12 +652,13 @@ impl Data {
     }
 
     /// Sets the size. Returns the pages that are to leave the file, which
-    /// nobody finds there any more.
+    /// nobody finds there any more: unless it grows all past the end, those
+    /// among them that a `fallocate` put there without moving it.
     fn resize(&mut self, size: u64) -> Range<u64> {
         let page_size = PAGE_SIZE as u64;
-        let shrinks = size < self.size;
+        let grows = size > self.size;
         self.size = size;
-        if !shrinks {
+        if grows {
             return 0..0;
         }
         if !size.is_multiple_of(page_size) {
@@ -943,9 +944,6 @@ impl Node {
                     || (size > data.size && data.seals.contains(Seals::F_SEAL_GROW))
                 {
                     return Err(Errno::EPERM);
-                }
-                if data.size == size {
-                    return Ok(());
                 }
                 data.resize(size)
             }
@@ -1401,11 +1399,11 @@ impl Inode for Node {
         let Body::Regular(data) = &mut state.body else {
             return Err(Errno::ENODEV);
         };
-        if !keep_size && end > data.size {
-            data.size = end;
-            let now = state.time_of_change(now, &*self.fs.host);
-            (state.mtime, state.ctime) = (now, now);
+        if !keep_size {
+            data.size = data.size.max(end);
         }
+        let now = state.time_of_change(now, &*self.fs.host);
+        (state.mtime, state.ctime) = (now, now);
         Ok(())
     }
 

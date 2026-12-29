@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 use cases::memory::{self, check, Region, MAP_SHARED, PAGE, PROT_RW};
 use cases::raw::{self, call, Sys, EBADF, EINVAL, EOPNOTSUPP, EPERM, ESPIPE};
@@ -33,7 +33,6 @@ fn fallocate(file: &File, mode: u64, offset: u64, len: u64) -> Result<u64, i32> 
 
 /// The size, and how much memory the file takes.
 fn space(file: &File) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
     let metadata = file
         .metadata()
         .unwrap_or_else(|err| fail(format!("fstat: {err}")));
@@ -78,6 +77,46 @@ fn punching() {
     let hole = PAGE + 10..3 * PAGE + 10;
     let wrong = (0..4 * PAGE).find(|at| (bytes[*at] == 0) != hole.contains(at));
     check("the first wrong byte", wrong, None);
+}
+
+/// Room and a cut move the times of a file whose size they leave, and the cut
+/// takes the room past the end back.
+fn within() {
+    let file = memfd();
+    check("room", fallocate(&file, 0, 0, 2 * P), Ok(0));
+    let times = || {
+        let metadata = file.metadata();
+        let metadata = metadata.unwrap_or_else(|err| fail(format!("fstat: {err}")));
+        [
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (metadata.ctime(), metadata.ctime_nsec()),
+        ]
+    };
+    let moves_both = |what: &str, change: &dyn Fn()| {
+        let before = times();
+        change();
+        let after = times();
+        let is_later = [0, 1].map(|at| after[at] > before[at]);
+        check(what, is_later, [true; 2]);
+    };
+    moves_both("the times of room that is there", &|| {
+        check("room again", fallocate(&file, 0, 0, P), Ok(0));
+    });
+    moves_both("the times of room past the end", &|| {
+        let room = fallocate(&file, KEEP_SIZE, 4 * P, P);
+        check("room past the end", room, Ok(0));
+    });
+    check("three pages", space(&file), (2 * P, 3 * P));
+    moves_both("the times of a cut at the end", &|| {
+        let cut = file.set_len(2 * P).map_err(|err| err.to_string());
+        check("a cut at the end", cut, Ok(()));
+    });
+    check("the room past the end went", space(&file), (2 * P, 2 * P));
+    moves_both("the times of a cut at the end by name", &|| {
+        let path = raw::text(&format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let cut = call(Sys::truncate, [raw::at(&path), 2 * P]);
+        check("a cut at the end by name", cut, Ok(0));
+    });
 }
 
 fn seals() {
@@ -158,6 +197,7 @@ fn advice() {
 fn main() {
     filling();
     punching();
+    within();
     seals();
     killed();
     advice();
