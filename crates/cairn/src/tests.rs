@@ -780,6 +780,30 @@ fn full_during_allocation_returns_every_run() -> Result<()> {
     Ok(())
 }
 
+/// Changes keep count of what is free, a mount counts it in the bitmaps.
+#[test]
+fn a_mount_counts_the_free_blocks() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let name = |i| format!("{i}").into_bytes();
+    // They begin and end anywhere in a byte of the bitmaps.
+    for i in 0..300 {
+        fs.file(ROOT, &name(i), &vec![1; (1 + i % 11) * BLOCK])?;
+    }
+    fs.checkpoint()?;
+    let packed = fs.space.places();
+    for i in (0..300).step_by(3) {
+        fs.remove(ROOT, &name(i))?;
+    }
+    fs.checkpoint()?;
+    let counts = |fs: &Volume<Disk>| (fs.space.free(), fs.space.places());
+    let kept = counts(&fs);
+    // Some of the runs in between have a place for a node, others are too
+    // short or begin at the wrong block.
+    assert!(kept.1 > packed && kept.0 / 4 > kept.1 + 50, "{kept:?}");
+    assert_eq!(counts(&mount(fs.disk)?), kept);
+    Ok(())
+}
+
 #[test]
 fn blocks_of_a_cancelled_write_wait_for_a_checkpoint() -> Result<()> {
     let mut fs = format_disk(Disk {
