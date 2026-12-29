@@ -71,7 +71,6 @@ struct NfsFs {
     export: Arc<Export>,
     root: Arc<Node>,
     name: &'static str,
-    source: Vec<u8>,
     is_read_only: AtomicBool,
     /// The last mount of it is gone, and what changed has been saved.
     is_gone: AtomicBool,
@@ -115,8 +114,9 @@ pub fn mount(
     };
     let server = Server::start(place, Net::current(), new_name())?;
     let owner = process::cred();
-    let found = Export::find(server.clone(), options, path, super::next_dev(), owner);
-    let (export, root) = found.inspect_err(|_| server.leave())?;
+    let dev = super::next_dev();
+    let export = Export::new(server.clone(), options, source.to_vec(), dev, owner);
+    let (export, root) = export.find(path).inspect_err(|_| server.leave())?;
     remember(&export);
     if !read_only {
         say_locks(source, export.options.local_lock);
@@ -128,7 +128,6 @@ pub fn mount(
             b"nfs" => "nfs",
             _ => "nfs4",
         },
-        source: source.to_vec(),
         is_read_only: AtomicBool::new(read_only),
         is_gone: AtomicBool::new(false),
     }))
@@ -304,7 +303,7 @@ impl FileSystem for NfsFs {
     }
 
     fn source(&self) -> Option<Vec<u8>> {
-        Some(self.source.clone())
+        Some(self.export.source.clone())
     }
 
     fn options(&self) -> String {
@@ -318,7 +317,7 @@ impl FileSystem for NfsFs {
     fn remount(&self, read_only: bool) -> Result<()> {
         let was = self.is_read_only.swap(read_only, Ordering::Relaxed);
         if was && !read_only {
-            say_locks(&self.source, self.export.options.local_lock);
+            say_locks(&self.export.source, self.export.options.local_lock);
         }
         Ok(())
     }
