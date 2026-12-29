@@ -44,7 +44,16 @@ impl Group {
     }
 
     pub fn below(&self, name: &str) -> Group {
-        let path = format!("{}/{name}", self.path);
+        Group::made(format!("{}/{name}", self.path))
+    }
+
+    /// A new group in the one that is the working directory, which has to be
+    /// that whenever the new one is used.
+    pub fn here(name: &str) -> Group {
+        Group::made(name.into())
+    }
+
+    fn made(path: String) -> Group {
         fs::create_dir(&path).unwrap_or_else(|err| fail(format!("mkdir {path}: {err}")));
         Group { path }
     }
