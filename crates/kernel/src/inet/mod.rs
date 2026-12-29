@@ -85,7 +85,10 @@ use crate::{
     cgroup::PacketFilters,
     irq,
     namespace::Net,
-    netdev::{self, config, config::scope_of, Config, Count, Direction, Kind, Link, LOOPBACK},
+    netdev::{
+        self, config, config::scope_of, socket::Wishes, Config, Count, Direction, Kind, Link,
+        LOOPBACK,
+    },
     percpu::{self, MAX_CPUS},
     random,
     stamp::Stamps,
@@ -445,13 +448,11 @@ impl Arrival {
 /// has.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Asked {
-    /// SCM_TXTIME in nanoseconds on CLOCK_MONOTONIC.
-    pub departure: Option<u64>,
+    pub wishes: Wishes,
     pub source: Option<IpAddr>,
     pub device: Option<u32>,
     pub ttl: Option<u8>,
     pub tos: Option<u8>,
-    pub mark: Option<u32>,
     /// `UDP_SEGMENT`
     pub segment: Option<u16>,
     /// `IPV6_DONTFRAG`
@@ -470,8 +471,14 @@ impl Asked {
         }
         options.tos = self.tos.unwrap_or(options.tos);
         options.whole6 = self.whole6.unwrap_or(options.whole6);
-        options.mark = self.mark.unwrap_or(options.mark);
-        options.transmit.departure = self.departure.unwrap_or(0);
+        let Wishes {
+            departure,
+            mark,
+            priority,
+        } = self.wishes;
+        options.mark = mark.unwrap_or(options.mark);
+        options.transmit.departure = departure.unwrap_or(0);
+        options.transmit.priority = priority.unwrap_or(options.transmit.priority);
         options
     }
 }

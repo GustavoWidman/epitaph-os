@@ -10,14 +10,14 @@ use super::{
     inet::{
         IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_2292HOPLIMIT, IPV6_2292PKTINFO, IPV6_DONTFRAG,
         IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_RECVFRAGSIZE, IPV6_TCLASS, IP_PKTINFO, IP_RECVFRAGSIZE,
-        IP_TOS, IP_TTL, SO_MARK, SO_RXQ_OVFL, UDP_GRO, UDP_SEGMENT,
+        IP_TOS, IP_TTL, UDP_GRO, UDP_SEGMENT,
     },
     Result,
 };
 use crate::{
     inet::{self, Arrival, Asked, Common, Family, Tells},
     namespace::Net,
-    netdev::socket::Control,
+    netdev::socket::{self, Control, Wishes},
     uaccess,
 };
 
@@ -52,32 +52,46 @@ fn read(
     Ok(())
 }
 
+/// The number that is the whole of `data`.
+fn number(data: &[u8]) -> Result<i32> {
+    let bytes = data.try_into().map_err(|_| Errno::EINVAL)?;
+    Ok(i32::from_ne_bytes(bytes))
+}
+
+/// Adds to `wishes` what a control message of `SOL_SOCKET` asks of a packet
+/// that is sent in `net`.
+fn wish(net: &Net, kind: u32, data: &[u8], wishes: &mut Wishes) -> Result<()> {
+    match SocketOption(kind) {
+        SocketOption::SO_TXTIME => {
+            let bytes = data.try_into().map_err(|_| Errno::EINVAL)?;
+            wishes.departure = Some(u64::from_ne_bytes(bytes));
+        }
+        SocketOption::SO_MARK => {
+            super::inet::may_mark(net)?;
+            wishes.mark = Some(number(data)? as u32);
+        }
+        SocketOption::SO_PRIORITY => {
+            wishes.priority = Some(super::inet::may_prioritize(net, number(data)?)?);
+        }
+        // Those of Unix sockets mean nothing to the others.
+        _ if [SCM_RIGHTS, SCM_CREDENTIALS].contains(&(kind as i32)) => {}
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(())
+}
+
 /// What the control messages that `given` has ask of a datagram that a socket
 /// of `family` sends in `net`.
 pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Result<Asked> {
     let mut asked = Asked::default();
     read(given, |level, kind, data| {
-        let number = || {
-            let bytes = data.try_into().map_err(|_| Errno::EINVAL)?;
-            Ok(i32::from_ne_bytes(bytes))
-        };
-        let byte = |low: i32| match number()? {
+        let byte = |low: i32| match number(data)? {
             number if number == -1 && low == -1 => Ok(None),
             number => u8::try_from(number).map(Some).map_err(|_| Errno::EINVAL),
         };
         match (level, kind) {
-            (level, super::inet::SO_TXTIME) if level == SocketOption::SOL_SOCKET.0 => {
-                asked.departure = Some(u64::from_ne_bytes(
-                    data.try_into().map_err(|_| Errno::EINVAL)?,
-                ));
-            }
-            (level, SO_MARK) if level == SocketOption::SOL_SOCKET.0 => {
-                super::inet::may_mark(net)?;
-                asked.mark = Some(number()? as u32);
-            }
             (level, kind) if level == SocketOption::SOL_SOCKET.0 => {
-                let of_unix = [SCM_RIGHTS, SCM_CREDENTIALS].contains(&(kind as i32));
-                return if of_unix { Ok(()) } else { Err(Errno::EINVAL) };
+                return wish(net, kind, data, &mut asked.wishes);
             }
             (IPPROTO_IP, IP_PKTINFO) if data.len() == 12 => {
                 let source = Ipv4Addr::from(<[u8; 4]>::try_from(&data[4..8]).expect("4 bytes"));
@@ -102,7 +116,7 @@ pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Re
             }
             (IPPROTO_IPV6, IPV6_TCLASS) if family == Family::V6 => asked.tos = byte(-1)?,
             (IPPROTO_IPV6, IPV6_DONTFRAG) if family == Family::V6 => {
-                asked.whole6 = Some(match number()? {
+                asked.whole6 = Some(match number(data)? {
                     0 => false,
                     1 => true,
                     _ => return Err(Errno::EINVAL),
@@ -138,21 +152,12 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
     if tells == Tells::default() && arrival.segment.is_none() {
         return told;
     }
+    told.extend(socket::told(
+        tells.has(Tells::DROPS).then_some(arrival.drops),
+        tells.has(Tells::MARK).then_some(arrival.mark),
+        tells.has(Tells::PRIORITY).then_some(arrival.priority),
+    ));
     let mut tell = |level, kind, data| told.push(Control { level, kind, data });
-    let socket = SocketOption::SOL_SOCKET.0;
-    if tells.has(Tells::DROPS) && arrival.drops != 0 {
-        tell(socket, SO_RXQ_OVFL, arrival.drops.to_ne_bytes().to_vec());
-    }
-    if tells.has(Tells::MARK) {
-        tell(socket, SO_MARK, arrival.mark.to_ne_bytes().to_vec());
-    }
-    if tells.has(Tells::PRIORITY) {
-        tell(
-            socket,
-            super::inet::SO_PRIORITY,
-            arrival.priority.to_ne_bytes().to_vec(),
-        );
-    }
     if let Some(segment) = arrival.segment {
         let segment = i32::from(segment).to_ne_bytes();
         tell(IPPROTO_UDP, UDP_GRO, segment.to_vec());

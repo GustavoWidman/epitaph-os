@@ -211,6 +211,38 @@ pub struct Control {
     pub data: Vec<u8>,
 }
 
+/// What `SO_RXQ_OVFL`, `SO_RCVMARK` and `SO_RCVPRIORITY` tell of a packet, for
+/// a socket that has them on: how many were lost before it, if any were, its
+/// mark and its priority.
+pub fn told(
+    lost: Option<u32>,
+    mark: Option<u32>,
+    priority: Option<u32>,
+) -> impl Iterator<Item = Control> {
+    let all = [
+        (SocketOption::SO_RXQ_OVFL, lost.filter(|&lost| lost != 0)),
+        (SocketOption::SO_MARK, mark),
+        (SocketOption::SO_PRIORITY, priority),
+    ];
+    all.into_iter().filter_map(|(kind, value)| {
+        Some(Control {
+            level: SocketOption::SOL_SOCKET.0,
+            kind: kind.0,
+            data: value?.to_ne_bytes().to_vec(),
+        })
+    })
+}
+
+/// What the control messages of `SOL_SOCKET` ask of one packet, in place of
+/// what its socket has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wishes {
+    /// `SCM_TXTIME`, in nanoseconds on `CLOCK_MONOTONIC`.
+    pub departure: Option<u64>,
+    pub mark: Option<u32>,
+    pub priority: Option<u32>,
+}
+
 /// What a receive got besides the bytes it copied.
 pub struct Received {
     /// The sender's address.

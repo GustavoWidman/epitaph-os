@@ -1,13 +1,13 @@
 //! What sockets tell of how packets came, beyond the options of UDP: the
-//! longest fragment of a datagram, and how the SYN of a connection came. Then
-//! two options for what raw and other datagram sockets of IPv6 send: where a
-//! checksum goes, and the interface to take.
+//! priority and the longest fragment of a datagram, and how the SYN of a
+//! connection came. Then two options for what raw and other datagram sockets of
+//! IPv6 send: where a checksum goes, and the interface to take.
 
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use cases::identity::expect;
+use cases::identity::{become_user, expect, isolated, GROUP, USER};
 use cases::net::*;
 use cases::networks::*;
 
@@ -38,8 +38,11 @@ const IPV6_RECVTCLASS: i32 = 66;
 const IPV6_TCLASS: i32 = 67;
 const IPV6_RECVFRAGSIZE: i32 = 77;
 
+const SO_PRIORITY: i32 = 12;
 const SO_BINDTODEVICE: i32 = 25;
+const SO_RCVPRIORITY: i32 = 82;
 
+const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
 const ENOPROTOOPT: i32 = 92;
 const ENETUNREACH: i32 = 101;
@@ -353,8 +356,39 @@ fn interfaces(net: &Network) {
     }
 }
 
+/// The priority of a datagram is the one of its socket, or the one that it asks
+/// for itself.
+fn priorities(net: &Network) {
+    let here = IpAddr::from([127, 0, 0, 1]);
+    let receiver = bound(&net.near, here);
+    give(&receiver, SOL_SOCKET, SO_RCVPRIORITY, 1);
+    let sender = must(net.near.on(|| UdpSocket::bind((here, 0))), "a socket");
+    give(&sender, SOL_SOCKET, SO_PRIORITY, 2);
+    let to = SocketAddr::from((here, PORT));
+    let which = (SOL_SOCKET, SO_PRIORITY);
+    let ask = |asked: &[u8]| error(send_with(&sender, to, which, asked, b"hello"));
+    let next = || told(&receiver, &mut [0; 8], SOL_SOCKET, SO_PRIORITY).1;
+    must(sender.send_to(b"hello", to), "a datagram");
+    expect(next(), 2i32.to_ne_bytes().to_vec(), "the socket's");
+    expect(ask(&5i32.to_ne_bytes()), None, "a priority");
+    expect(next(), 5i32.to_ne_bytes().to_vec(), "the datagram's");
+    expect(ask(&[0; 2]), Some(EINVAL), "half of one");
+    expect(ask(&[0; 8]), Some(EINVAL), "two of them");
+    // Those above the one of interactive programs are not for everybody.
+    isolated(|| {
+        become_user(USER, GROUP, &[GROUP]);
+        expect(ask(&6i32.to_ne_bytes()), None, "6 by a user");
+        for priority in [7i32, -1] {
+            let what = format!("{priority} by a user");
+            expect(ask(&priority.to_ne_bytes()), Some(EPERM), &what);
+        }
+    });
+    expect(next(), 6i32.to_ne_bytes().to_vec(), "the user's");
+}
+
 fn main() {
     let net = Network::new();
+    priorities(&net);
     fragments(&net);
     streams(&net);
     checksums(&net);

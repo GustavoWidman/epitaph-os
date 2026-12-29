@@ -72,9 +72,9 @@ pub(super) const SO_SNDTIMEO: u32 = SocketOption::SO_SNDTIMEO.0;
 pub(super) const SO_BINDTODEVICE: u32 = 25;
 const SOL_SOCKET: u32 = SocketOption::SOL_SOCKET.0;
 const SO_BINDTOIFINDEX: u32 = 62;
-pub(super) const SO_MARK: u32 = 36;
-const SO_MAX_PACING_RATE: u32 = 47;
-pub(super) const SO_TXTIME: u32 = 61;
+const SO_MARK: u32 = SocketOption::SO_MARK.0;
+const SO_MAX_PACING_RATE: u32 = SocketOption::SO_MAX_PACING_RATE.0;
+const SO_TXTIME: u32 = SocketOption::SO_TXTIME.0;
 
 const TCP_NODELAY: u32 = 1;
 const TCP_MAXSEG: u32 = 2;
@@ -110,10 +110,10 @@ const IP_PKTOPTIONS: u32 = 9;
 pub(super) const IP_RECVFRAGSIZE: u32 = 25;
 pub(super) const IP_ORIGDSTADDR: u32 = 20;
 pub(super) const IPV6_ORIGDSTADDR: u32 = 74;
-pub(super) const SO_RXQ_OVFL: u32 = 40;
-const SO_SELECT_ERR_QUEUE: u32 = 45;
-const SO_RCVMARK: u32 = 75;
-const SO_RCVPRIORITY: u32 = 82;
+const SO_RXQ_OVFL: u32 = SocketOption::SO_RXQ_OVFL.0;
+const SO_SELECT_ERR_QUEUE: u32 = SocketOption::SO_SELECT_ERR_QUEUE.0;
+const SO_RCVMARK: u32 = SocketOption::SO_RCVMARK.0;
+const SO_RCVPRIORITY: u32 = SocketOption::SO_RCVPRIORITY.0;
 const IP_UNICAST_IF: u32 = 50;
 const IP_LOCAL_PORT_RANGE: u32 = 51;
 const IPV6_UNICAST_IF: u32 = 76;
@@ -963,19 +963,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             SO_RCVTIMEO => timeval(options.receive_timeout),
             SO_SNDTIMEO => timeval(options.send_timeout),
             SO_PRIORITY => int(options.transmit.priority.into()),
-            SO_MAX_PACING_RATE => {
-                let rate = options.transmit.rate;
-                if room.bytes()? >= 8 {
-                    rate.to_ne_bytes().to_vec()
-                } else {
-                    int(rate.min(u64::from(u32::MAX)) as i64)
-                }
-            }
-            SO_TXTIME => [
-                1u32.to_ne_bytes(),
-                options.txtime.unwrap_or(0).to_ne_bytes(),
-            ]
-            .concat(),
+            SO_MAX_PACING_RATE => rate_bytes(options.transmit.rate, room)?,
+            SO_TXTIME => departures_bytes(options.txtime),
             SO_SELECT_ERR_QUEUE | SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY
                 if matches!(socket, Socket::Udp(_)) =>
             {
@@ -1225,17 +1214,56 @@ fn receive_errors(socket: &Socket, six: bool, on: bool) {
     }
 }
 
-/// Reads the value of `SO_PRIORITY`. Priorities above those of interactive
+/// Checks a priority for a packet in `net`. Those above the one of interactive
 /// programs are for who administers the network.
-pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<u32> {
-    let priority = read_int(value, length)?;
-    if !(0..=6).contains(&priority)
-        && !net.allows(Capability::NetRaw)
-        && !net.allows(Capability::NetAdmin)
-    {
-        return Err(Errno::EPERM);
+pub(super) fn may_prioritize(net: &Net, priority: i32) -> Result<u32> {
+    if !(0..=6).contains(&priority) {
+        may_mark(net)?;
     }
     Ok(priority as u32)
+}
+
+/// Reads the value of `SO_PRIORITY`.
+pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<u32> {
+    may_prioritize(net, read_int(value, length)?)
+}
+
+/// Reads the value of `SO_MAX_PACING_RATE`, in bytes per second, which may
+/// have 32 bits.
+pub(super) fn read_rate(value: u64, length: u32) -> Result<u64> {
+    if length >= 8 {
+        return uaccess::read(value);
+    }
+    Ok(match uaccess::read::<u32>(value)? {
+        u32::MAX => u64::MAX,
+        rate => rate.into(),
+    })
+}
+
+/// What a program with this `room` reads of the rate.
+pub(super) fn rate_bytes(rate: u64, room: OptionRoom) -> Result<Vec<u8>> {
+    Ok(match room.bytes()? {
+        8.. => rate.to_ne_bytes().to_vec(),
+        _ => int(rate.min(u32::MAX.into()) as i64),
+    })
+}
+
+/// Reads the value of `SO_TXTIME`, whose clock has to be `CLOCK_MONOTONIC`:
+/// its flags.
+pub(super) fn read_departures(value: u64, length: u32) -> Result<u32> {
+    if length != 8 {
+        return Err(Errno::EINVAL);
+    }
+    let [clock, flags]: [u32; 2] = uaccess::read(value)?;
+    if clock != 1 || flags & !3 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(flags)
+}
+
+/// What a program reads of `SO_TXTIME`.
+pub(super) fn departures_bytes(flags: Option<u32>) -> Vec<u8> {
+    [1, flags.unwrap_or(0)].map(u32::to_ne_bytes).concat()
 }
 
 /// Reads an `int` option, which Linux takes from a shorter value too.
@@ -1317,25 +1345,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 set_common(&socket, |options| options.transmit.priority = priority);
             }
             SO_MAX_PACING_RATE => {
-                let rate = if length >= 8 {
-                    uaccess::read::<u64>(value)?
-                } else {
-                    match uaccess::read::<u32>(value)? {
-                        u32::MAX => u64::MAX,
-                        n => u64::from(n),
-                    }
-                };
+                let rate = read_rate(value, length)?;
                 set_common(&socket, |options| options.transmit.rate = rate);
             }
             SO_TXTIME => {
-                if length != 8 {
-                    return Err(Errno::EINVAL);
-                }
-                let bits = uaccess::read::<u64>(value)?;
-                let flags = (bits >> 32) as u32;
-                if bits as u32 != 1 || flags & !3 != 0 {
-                    return Err(Errno::EINVAL);
-                }
+                let flags = read_departures(value, length)?;
                 set_common(&socket, |options| options.txtime = Some(flags));
             }
             SO_SELECT_ERR_QUEUE | SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY
@@ -1852,7 +1866,7 @@ pub fn send(
         Socket::Tcp(_) => Asked::default(),
         _ => control::asked(socket.net(), socket.family(), asks)?,
     };
-    if asked.departure.is_some() && common(socket).txtime.is_none() {
+    if asked.wishes.departure.is_some() && common(socket).txtime.is_none() {
         return Err(Errno::EINVAL);
     }
     let to = match to {
