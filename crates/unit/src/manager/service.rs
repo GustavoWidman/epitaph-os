@@ -1332,7 +1332,12 @@ impl<F: Files> Manager<F> {
     pub(super) fn main_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
         let service = self.service(unit);
         let kind = service.kind;
-        let index = self.service_state(unit).command;
+        // Only a oneshot service has several. Of the others the index is that
+        // of the commands beside the daemon.
+        let index = match kind {
+            Type::Oneshot => self.service_state(unit).command,
+            _ => 0,
+        };
         let command = service.start.get(index).cloned();
         let ignored = command
             .as_ref()

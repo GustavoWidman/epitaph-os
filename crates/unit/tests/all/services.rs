@@ -202,6 +202,19 @@ fn the_first_process_of_a_forking_service_may_end_by_a_signal() {
     }
 }
 
+#[test]
+fn a_failure_that_is_ignored_stays_so_after_the_commands_beside_it() {
+    let two = |setting: &str| format!("{setting}=/true\n{setting}=/true\n");
+    let beside = two("ExecStartPost") + &two("ExecReload");
+    let mut world = started(&format!("ExecStart=-/daemon\n{beside}"));
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.result("a.service"), "success");
+    let mut world = started(&format!("ExecStart=/daemon\n{beside}"));
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.result("a.service"), "exit-code");
+}
+
 fn write_pid_file(world: &mut World, pid: i32) {
     world.pid_files.insert("/run/a.pid".to_string(), pid);
 }
