@@ -8,7 +8,9 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Barrier;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::memory::{
@@ -68,16 +70,23 @@ fn value(round: u64, page: usize, of: usize) -> u64 {
     round << 32 | (page as u64) << 8 | (of as u64 + 1)
 }
 
-/// Runs `work` in all threads, which start as close together as they can.
+/// Runs `work` in all threads, which start as close together as they can. Each
+/// sleeps until all are there. If it looked again and again instead, it would
+/// keep a CPU of the host busy, which the last one may be waiting for. They wake
+/// one after the other, and wait for each other without sleep then, but no
+/// longer than a moment.
 fn together(work: impl Fn(usize) + Sync) {
-    let ready = AtomicUsize::new(0);
+    const MOMENT: Duration = Duration::from_millis(1);
     let count = cpu::usable().len().min(THREADS);
+    let (there, awake) = (Barrier::new(count), AtomicUsize::new(0));
     thread::scope(|scope| {
         for of in 0..count {
-            let (ready, work) = (&ready, &work);
+            let (there, awake, work) = (&there, &awake, &work);
             scope.spawn(move || {
-                ready.fetch_add(1, Ordering::SeqCst);
-                while ready.load(Ordering::SeqCst) < count {
+                there.wait();
+                let start = Instant::now();
+                awake.fetch_add(1, Ordering::SeqCst);
+                while awake.load(Ordering::SeqCst) < count && start.elapsed() < MOMENT {
                     std::hint::spin_loop();
                 }
                 work(of);
