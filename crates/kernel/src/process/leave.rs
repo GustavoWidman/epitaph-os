@@ -51,7 +51,7 @@ use crate::{
         memory::{gather, list_of, make_room, push},
         programs::{refused, Holding},
     },
-    mm::user,
+    mm::{swap::record::Leaving as InSwap, user},
     namespace::{self, UtsNs},
     random,
     sched::{self, Task},
@@ -350,6 +350,7 @@ pub fn with_files(
     let mut kept = Kept::default();
     let known = (&files, segments);
     let shown = show(&spaces, known, &mut places, &mut record, &mut kept)?;
+    let mut in_swap = InSwap::of(&mut places, &mut record)?;
     let held = places.finish(mounts, &mut record, &mut namespaces)?;
     let mut mounters = Vec::new();
     filesystems.leave(held, &mut record, &mut kept, &mut |cred, record| {
@@ -357,7 +358,9 @@ pub fn with_files(
     })?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
     tcp::record::check(&record)?;
-    memory(&spaces, shown, &mut namespaces, &mut record, &mut kept)?;
+    let pages = (&mut kept, &mut in_swap);
+    memory(&spaces, shown, &mut namespaces, &mut record, pages)?;
+    in_swap.finish(&mut record)?;
     record.user_namespaces = namespaces.record()?;
     Holding::new(record, kept, spaces)
 }
@@ -565,17 +568,18 @@ impl<'a> Shown<'a> {
 }
 
 /// Adds the memory of `spaces`, which have `shown` the rest, to `record`, and
-/// all pages in `kept`. The number of each is its place, counted from 1.
+/// all pages to `kept` or to those `in_swap`. The number of each is its place,
+/// counted from 1.
 fn memory(
     spaces: &[Arc<Mm>],
     shown: Shown<'_>,
     namespaces: &mut UserNamespaces,
     record: &mut Record,
-    kept: &mut Kept,
+    (kept, in_swap): (&mut Kept, &mut InSwap),
 ) -> Result<(), Errno> {
     let Shown { objects, programs } = shown;
     for ((number, mm), program) in (1..).zip(spaces).zip(programs) {
-        let space = space(mm, number, program, &objects, namespaces, kept)?;
+        let space = space(mm, number, program, &objects, namespaces, (kept, in_swap))?;
         push(&mut record.spaces, space)?;
     }
     Ok(())
@@ -587,7 +591,7 @@ fn space(
     program: Option<Place>,
     objects: &user::leave::Objects<'_>,
     namespaces: &mut UserNamespaces,
-    kept: &mut Kept,
+    (kept, in_swap): (&mut Kept, &mut InSwap),
 ) -> Result<Space, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Mm {
@@ -612,7 +616,7 @@ fn space(
         dump_filter: core.filter().0,
         barriers: barriers.load(Ordering::Relaxed),
         user_namespace: namespaces.number_of(owner)?,
-        ..user::leave::space(mm, number, program, objects, kept)?
+        ..user::leave::space(mm, number, program, objects, kept, in_swap)?
     })
 }
 

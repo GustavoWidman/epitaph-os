@@ -38,6 +38,7 @@ use crate::{
     console, device, fatal, fs,
     fs::rest::{self, Rest},
     inet, kprintln, log,
+    mm::swap,
     namespace::{self, Net, NetNs},
     netdev::{config, made, qdisc, quiet::Quiet, tun, wireguard},
     percpu::{self, CpuSet},
@@ -318,6 +319,7 @@ struct Still {
     network: Option<Quiet>,
     files: Option<Rest>,
     clock: Option<wall::Held>,
+    swap: Option<swap::record::Held>,
     programs: Option<Freeze>,
     held_from: Option<Instant>,
     /// Lines for the log, which come once all this goes on.
@@ -357,6 +359,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     process::work::finish_transfers();
     let freeze = Freeze::begin(current.task())?;
     let freeze = still.programs.insert(freeze);
+    still.swap = Some(swap::record::Held::begin());
     let rested = freeze.lasts().as_micros();
     // This holds what programs have open, and one that ran and closed something
     // would find it open still.

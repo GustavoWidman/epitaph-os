@@ -29,7 +29,8 @@ use crate::{
     },
     mm::{
         frame,
-        paging::{self, Entry, TABLE_SPAN},
+        paging::{self, Entry, Leaf, TABLE_SPAN},
+        swap::record::Leaving as InSwap,
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
     process::{leave::shared::Shared, Mm},
@@ -268,14 +269,16 @@ fn vdso_of(object: &dyn MemoryObject) -> Option<(u32, u64)> {
 }
 
 /// The address space of `mm` with the number `number`, but for what `mm` says
-/// of it besides, which is 0 here. Keeps the pages that are its own. Its
-/// program is in the file at `executable`.
+/// of it besides, which is 0 here. Keeps the pages that are its own, and adds
+/// those that are not in memory to `in_swap`. Its program is in the file at
+/// `executable`.
 pub fn space(
     mm: &Mm,
     number: u32,
     executable: Option<Place>,
     objects: &Objects<'_>,
     kept: &mut Kept,
+    in_swap: &mut InSwap,
 ) -> Result<Space, Errno> {
     let mut mappings = list_of(mm.with(|space| space.vmas.len()))?;
     let space = mm.with(|space| {
@@ -288,11 +291,19 @@ pub fn space(
     let mut at = 0;
     while at < USER_END {
         kept.make_room(&owner, IN_TABLE)?;
+        in_swap.make_room(number, IN_TABLE)?;
         at = mm.with(|space| {
             let mut last = None;
             space.look_at_table(at, |entry| {
                 let vma = vma_of(space, &mut last, &entry)?;
-                keep(vma, entry, &owner, objects, kept)
+                match entry {
+                    Entry::Page(leaf) => keep(vma, leaf, &owner, objects, kept),
+                    Entry::Swapped(swapped) => {
+                        let page = swapped.virt.as_u64() / PAGE;
+                        let begins = swapped.virt == vma.start;
+                        in_swap.add(number, page, swapped.entry, begins, kept)
+                    }
+                }
             })
         })?;
         reschedule_if_needed();
@@ -310,7 +321,7 @@ pub fn check(mm: &Mm, marked: impl Fn(u64) -> bool) -> Result<(), Errno> {
             let mut last = None;
             space.look_at_table(at, |entry| {
                 let Entry::Page(leaf) = &entry else {
-                    // It went there after its frame was kept.
+                    // [`InSwap::finish`] has seen to those.
                     return Ok(());
                 };
                 let (virt, frame) = (leaf.virt.as_u64(), leaf.frame());
@@ -346,21 +357,14 @@ fn vma_of<'a>(
     last.ok_or_else(|| refused(&"a page that no mapping covers"))
 }
 
-/// Keeps the page of `entry` in `vma` if it is the program's alone.
+/// Keeps the page of `leaf` in `vma` if it is the program's alone.
 fn keep(
     vma: &Vma,
-    entry: Entry<'_>,
+    leaf: Leaf<'_>,
     owner: &Owner,
     objects: &Objects<'_>,
     kept: &mut Kept,
 ) -> Result<(), Errno> {
-    let leaf = match entry {
-        Entry::Page(leaf) => leaf,
-        Entry::Swapped(_) => {
-            refused(&"a page in swap");
-            return Err(Errno::EBUSY);
-        }
-    };
     let (virt, frame) = (leaf.virt.as_u64(), leaf.frame());
     if frame == zero_page() {
         return Ok(());

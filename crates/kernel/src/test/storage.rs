@@ -21,7 +21,7 @@ use abi::{Errno, FallocFlags};
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
 use vfs::{
     ahead::Nearby, tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileOps, FileSystem, FileType,
-    FsContext, Host, Inode, Page, Vfs, PAGE_SIZE,
+    FsContext, Host, Inode, Page, Path, Vfs, PAGE_SIZE,
 };
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
@@ -56,7 +56,7 @@ pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("unplugged_virtio", unplugged_virtio),
     ("disk_links", disk_links),
-    ("a_swap_area_is_in_the_way", a_swap_area_is_in_the_way),
+    ("a_swap_area_goes_on", a_swap_area_goes_on),
     ("nodes_made_by_a_driver", nodes_made_by_a_driver),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
@@ -476,42 +476,95 @@ pub(super) fn ram_device_with(
     (device, ram)
 }
 
-/// The next kernel under running programs has no swap area, so one that is on
-/// keeps it from starting, also if no page is there.
-fn a_swap_area_is_in_the_way() -> TestResult {
-    const LINE: &str = "disks: spare has a swap area that is on\n";
-    let mut image = swap::Header::write(4, &[], [0xab; 16], b"swap");
-    image.resize(4 * PAGE_SIZE, 0);
-    let (mut device, _) = ram_device(image, 8);
-    let own = Arc::get_mut(&mut device).ok_or("somebody else has the device")?;
-    (own.name, own.dev) = ("spare".into(), Dev::new(259, 77));
-    let root = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
-    fs::add_block_in(&root.root(), &device);
-    let vfs = Vfs::new(root, Arc::new(dev::Devices));
-    let (context, files) = (FsContext::new(vfs.root()), FdTable::new(0));
-    let caller = Caller {
-        fs: &context,
-        files: &files,
-        cred: &Arc::new(Cred::root()),
-    };
-    let node = || vfs.lookup_plain(&caller, b"/spare");
-    let is_told = || {
-        let all = survey::report().map_err(|_| "nobody can look")?;
-        Ok::<_, &str>(all.contains(LINE))
-    };
+/// A disk in memory whose swap area has [`Spare::SLOTS`] slots, of which one is
+/// the header's.
+pub(super) struct Spare {
+    pub ram: Arc<RamDisk>,
+    entry: Arc<device::Device>,
+}
 
-    let entry = block::publish(None, device);
-    let looked = (|| {
-        check(!is_told()?, "an area that is off is in the way")?;
-        let on = node().and_then(|node| mm::swap::swapon(node, 0));
-        on.map_err(|_| "swapon failed")?;
-        let told = is_told();
-        let off = node().and_then(mm::swap::swapoff);
-        off.map_err(|_| "swapoff failed")?;
-        check(told?, "an area that is on is not in the way")?;
-        check(!is_told()?, "an area that was on is in the way")
-    })();
-    block::withdraw(&entry);
+impl Spare {
+    pub const SLOTS: u32 = 33;
+    const PATH: &'static [u8] = b"/spare";
+
+    /// One that has its node at [`Spare::PATH`] in `vfs`.
+    pub fn new(vfs: &Vfs) -> Result<Self, &'static str> {
+        let mut image = swap::Header::write(Self::SLOTS, &[], [0xab; 16], b"swap");
+        image.resize(Self::SLOTS as usize * PAGE_SIZE, 0);
+        let (device, ram) = Self::disk("spare", 77, image)?;
+        fs::add_block_in(vfs.root().inode(), &device);
+        let entry = block::publish(None, device);
+        Ok(Self { ram, entry })
+    }
+
+    fn disk(name: &str, minor: u32, image: Vec<u8>) -> Result<Disks, &'static str> {
+        let (mut device, ram) = ram_device(image, 8);
+        let own = Arc::get_mut(&mut device).ok_or("somebody else has the device")?;
+        (own.name, own.dev) = (name.into(), Dev::new(259, minor));
+        let disk = Arc::get_mut(&mut own.disk).ok_or("somebody else has the disk")?;
+        disk.name = name.into();
+        Ok((device, ram))
+    }
+
+    fn path(vfs: &Vfs) -> Result<Path, Errno> {
+        let (context, files) = (FsContext::new(vfs.root()), FdTable::new(0));
+        let caller = Caller {
+            fs: &context,
+            files: &files,
+            cred: &Arc::new(Cred::root()),
+        };
+        vfs.lookup_plain(&caller, Self::PATH)
+    }
+
+    /// Switches it on for `vfs`, which has its node, with this `priority`.
+    pub fn on(&self, vfs: &Vfs, priority: u32) -> TestResult {
+        let flags = swap::SWAP_FLAG_PREFER | priority;
+        let on = Self::path(vfs).and_then(|path| mm::swap::swapon(path, flags));
+        on.map_err(|_| "swapon failed")
+    }
+
+    pub fn off(&self, vfs: &Vfs) -> TestResult {
+        let off = Self::path(vfs).and_then(mm::swap::swapoff);
+        off.map_err(|_| "swapoff failed")
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        block::withdraw(&self.entry);
+    }
+}
+
+type Disks = (Arc<BlockDevice>, Arc<RamDisk>);
+
+/// An area that is on is in nobody's way while its disk has the header that
+/// `swapon` found there, and no other disk has the same.
+fn a_swap_area_goes_on() -> TestResult {
+    let root = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
+    let vfs = Vfs::new(root, Arc::new(dev::Devices));
+    let spare = Spare::new(&vfs)?;
+    let rests = || crate::fs::rest::begin().map(drop);
+    let looks = || {
+        let told = survey::report().map_err(|_| "nobody can look")?;
+        check(!told.contains("swap area"), "an area is in the way")?;
+        check(rests() == Ok(()), "an area does not come to rest")?;
+        // In the label.
+        let change = || spare.ram.bytes.lock()[1052] ^= 1;
+        change();
+        let changed = rests();
+        change();
+        check(changed == Err(Errno::EBUSY), "nobody saw another header")?;
+        let copy = spare.ram.bytes.lock().clone();
+        let (device, _) = Spare::disk("other", 78, copy)?;
+        let entry = block::publish(None, device);
+        let beside = rests();
+        block::withdraw(&entry);
+        check(beside == Err(Errno::EBUSY), "nobody saw a copy")?;
+        check(rests() == Ok(()), "an area does not come to rest again")
+    };
+    spare.on(&vfs, 1)?;
+    let looked = looks();
+    spare.off(&vfs)?;
     looked
 }
 

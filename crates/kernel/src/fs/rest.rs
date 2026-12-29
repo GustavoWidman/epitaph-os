@@ -19,7 +19,7 @@ use crate::{
     block::{self, known, loop_device, BlockDevice},
     kexec::memory::{bytes_of, list_of},
     log,
-    mm::PAGE_SIZE,
+    mm::{swap, PAGE_SIZE},
     sched::{self, WaitQueue},
     sync::SpinLock,
     time,
@@ -160,9 +160,10 @@ impl Drop for Rest {
     }
 }
 
-/// Brings every filesystem to rest and looks at the disks whether they are. No
-/// program runs. If it fails, or a disk does not answer in time, all go on,
-/// and the log says which one did not come to rest and why.
+/// Brings every filesystem to rest and looks at the disks whether they are, and
+/// whether they have the swap areas that are on. No program runs. If it fails,
+/// or a disk does not answer in time, all go on, and the log says which one did
+/// not come to rest and why.
 pub fn begin() -> Result<Rest, Errno> {
     let waves = upper_first()?;
     may_wait_for_disks(&waves.concat())?;
@@ -203,9 +204,12 @@ pub fn begin() -> Result<Rest, Errno> {
         for shared in &at {
             refused(&**shared, &why, Errno::EIO);
         }
-        if let Some((shared, disk)) = asked {
-            let why = format!("{disk} does not answer, and may have the same on it");
-            refused(&*shared, &why, Errno::EIO);
+        if let Some((device, disk)) = asked {
+            let why = match disk {
+                Some(disk) => format!("{disk} does not answer, and may have the same on it"),
+                None => format!("does not answer in {} s", LIMIT.as_secs()),
+            };
+            refused_on(&device, &why, Errno::EIO);
         }
         return Err(Errno::EIO);
     };
@@ -236,9 +240,9 @@ struct State {
     at: Vec<Arc<Shared>>,
     /// The ones that are there, and what each disk is known by.
     at_rest: Vec<(Arc<Shared>, Mark)>,
-    /// One of those, and the disk that is read for whether it has the same on
-    /// it.
-    asked: Option<(Arc<Shared>, String)>,
+    /// The disk of one of those or of a swap area, which is read itself or, if
+    /// there is one, the disk with this name for whether it has the same on it.
+    asked: Option<(Arc<BlockDevice>, Option<String>)>,
     /// The first failure, after which no thread begins with another one.
     error: Option<Errno>,
     result: Option<Result<(), Errno>>,
@@ -265,15 +269,25 @@ impl Trial {
         // Another one may have come to rest just like it.
         let all = mem::take(&mut self.state.lock().at_rest);
         for (shared, known) in &all {
-            let asks = |disk: &str| {
-                let asked = Some((shared.clone(), disk.into()));
-                self.state.lock().asked = asked;
-            };
             let device = shared.device();
+            let asks = |disk: &str| self.asks(device, Some(disk));
             let sure = known::is_unmistakable(device, device.bytes(), *known, asks);
             sure.map_err(|why| refused(&**shared, &why, Errno::EBUSY))?;
         }
+        // The files that are swap areas do not move any more.
+        for area in swap::record::areas()? {
+            let device = area.device();
+            self.asks(device, None);
+            let is_there = area.check_at_rest(|disk| self.asks(device, Some(disk)));
+            is_there.map_err(|why| refused_on(device, &why, Errno::EBUSY))?;
+        }
         Ok(())
+    }
+
+    /// Notes what is read next, as in [`State::asked`].
+    fn asks(&self, device: &Arc<BlockDevice>, disk: Option<&str>) {
+        let asked = Some((device.clone(), disk.map(String::from)));
+        self.state.lock().asked = asked;
     }
 
     /// Brings to rest what is left, until something fails.
@@ -354,10 +368,14 @@ pub fn in_the_way() -> Vec<String> {
 }
 
 fn refused(shared: &Shared, why: &str, err: Errno) -> Errno {
+    refused_on(shared.device(), why, err)
+}
+
+fn refused_on(device: &BlockDevice, why: &str, err: Errno) -> Errno {
     log!(
         Error,
         "Epitaph cannot leave its files: {}: {why}",
-        shared.device().name
+        device.name
     );
     err
 }

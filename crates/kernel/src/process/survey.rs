@@ -160,10 +160,15 @@ pub fn report() -> Result<String, Errno> {
     block::made_disks()
         .iter()
         .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
-    // The next kernel would have none of them, and no program would hear of it.
     swap::for_each_area_in_place(|area| {
-        let what = if area.is_file { "file" } else { "area" };
-        lines.add(format_args!("{} has a swap {what} that is on", area.disk()));
+        if let Some(why) = swap::record::in_the_way(area) {
+            let name = area.path.name_from(&fs::vfs().root());
+            let name = String::from_utf8_lossy(&name).into_owned();
+            lines.add(format_args!(
+                "{} is a swap area that {why}",
+                name.escape_debug()
+            ));
+        }
     });
     Ok(all)
 }
@@ -759,7 +764,7 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
         threads: _,
     } = &*mm;
     let (mut count, mut has_segments, mut has_domains) = (0, false, false);
-    let (mappings, swapped) = mm.with(|space| {
+    let mappings = mm.with(|space| {
         let odd = space.vmas().filter_map(|vma| {
             count += 1;
             has_segments |= matches!(vma.name, VmaName::Segment(_));
@@ -767,7 +772,7 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
             let why = why_not(vma)?;
             Some((vma.start.as_u64(), vma.end.as_u64(), why))
         });
-        (odd.collect::<Vec<_>>(), space.swapped())
+        odd.collect::<Vec<_>>()
     });
     let is_full = count > Space::MOST_MAPPINGS;
     lines.add_if(is_full, "it has more mappings than the next kernel takes");
@@ -792,7 +797,6 @@ fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) -> Re
     for (start, end, why) in mappings {
         lines.add(format_args!("{start:x}-{end:x} {why}"));
     }
-    lines.add_if(swapped != 0, "it has pages in swap");
     if !aio.is_empty() && look_at_requests(thread, aio, seen, lines).is_err() {
         lines.add("it has more requests of io_submit than there is memory for");
     }

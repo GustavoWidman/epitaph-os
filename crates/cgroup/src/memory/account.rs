@@ -234,6 +234,16 @@ impl<T> Account<T> {
         Ok(())
     }
 
+    /// Charges `pages` that are in swap already, whatever the limits.
+    pub fn charge_swap(&self, pages: u64) {
+        for account in self.upward() {
+            let more = pages << SWAP_SHIFT;
+            let now = account.pages.fetch_add(more, Ordering::Relaxed) + more;
+            let now = (now & SWAP) >> SWAP_SHIFT;
+            account.swap_peak.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
     /// Gives a page in swap back, and has `gone` let go of each account
     /// that nothing uses any more.
     pub fn uncharge_swap(&self, mut gone: impl FnMut(&Account<T>)) {

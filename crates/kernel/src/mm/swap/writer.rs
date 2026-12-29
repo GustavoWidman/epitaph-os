@@ -13,7 +13,7 @@ use core::{
 use ::swap::AREAS as MOST_AREAS;
 use order::store_first;
 
-use super::{area, drop_clean, frame_of, write_out, Pushed, TABLE};
+use super::{area, drop_clean, frame_of, record::is_held, write_out, Pushed, TABLE};
 use crate::{
     cgroup::memory::{self, Account, Choice, Looks},
     log,
@@ -93,7 +93,7 @@ impl Hand {
         let (mut place, mut from) = self.get();
         let mut out = Vec::new();
         let (mut freed, mut turns) = (0, 0);
-        while freed < pages && !caller_is_killed() {
+        while freed < pages && !caller_is_killed() && !is_held() {
             // Held only for one scan: an address space that its program let
             // go of meanwhile goes with its slots in swap then, not when this
             // reclaim ends, after it waited for writes.
@@ -160,13 +160,19 @@ pub(super) fn start_over() {
     HOPELESS.store(false, Ordering::Relaxed);
 }
 
+/// [`start_over`] without a wait, where no reclaim can have missed an area. One
+/// that runs and found nothing says so for [`HOPELESS_WAIT`] at most.
+pub(super) fn has_hope_again() {
+    HOPELESS.store(false, Ordering::Relaxed);
+}
+
 /// Whether pages of programs may still go to swap, for `account` if given:
 /// an area has room and the group, and every one above it, may have more
 /// there.
 pub fn may_take(account: Option<&Account>) -> bool {
     let cached = super::CACHED.load(Ordering::Relaxed) > 0;
     let has_none = account.is_none() && is_full() || super::stats().free == 0;
-    if HOPELESS.load(Ordering::Relaxed) || has_none && !cached {
+    if HOPELESS.load(Ordering::Relaxed) || is_held() || has_none && !cached {
         return false;
     }
     account.is_none_or(|account| {
@@ -303,7 +309,7 @@ fn take(choice: &Choice, pages: u64, takes_rest: bool) -> u64 {
         return 0;
     };
     let mut freed = shrink_cache(choice, pages);
-    if freed >= pages {
+    if freed >= pages || is_held() {
         return freed;
     }
     if account.is_none() && is_full() && !takes_rest {

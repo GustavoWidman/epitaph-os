@@ -184,6 +184,8 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
         counted / 1024,
         taken.of_disks * PAGE_SIZE / 1024
     );
+    // All pages in swap are in an address space again.
+    mm::swap::record::go_on();
     let set_next = || pid::set_next(record.machine.next_pid);
     // Until then the numbers of the programs count as free.
     set_next();

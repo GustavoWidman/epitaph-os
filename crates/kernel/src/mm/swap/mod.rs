@@ -12,6 +12,7 @@
 //! any of them, and nothing frees a frame under an area's lock.
 
 mod area;
+pub mod record;
 mod writer;
 
 use alloc::sync::Arc;
@@ -175,10 +176,14 @@ pub struct Pushed {
 /// table maps, an entry in swap that the table names instead once the
 /// caller has taken the frame out of it. The page goes to the swap cache,
 /// which keeps the frame until it is written. `None` if no area has room,
-/// its group may not have more in swap, or its slot is in an area that
-/// `swapoff` empties. Until the caller flushed the TLBs that may still let
-/// CPUs store to the page and [`settle`]d it, a new slot is not written.
+/// its group may not have more in swap, its slot is in an area that
+/// `swapoff` empties, or pages stay [where they are](record::Held). Until the
+/// caller flushed the TLBs that may still let CPUs store to the page and
+/// [`settle`]d it, a new slot is not written.
 pub fn push_out(frame: PhysAddr) -> Option<Pushed> {
+    if record::is_held() {
+        return None;
+    }
     let pfn = frame.pfn() as u32;
     if let Some(entry) = entry_of(frame) {
         let area = area(entry.area())?;
