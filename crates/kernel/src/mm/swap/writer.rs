@@ -132,9 +132,10 @@ impl Hand {
     }
 }
 
-/// Starts the writer, once.
+/// Has the writer look after areas, now that there are some.
 pub(super) fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
+        WAKE.wake_all();
         return;
     }
     if sched::spawn("kswapd0", run).is_err() {
@@ -221,6 +222,8 @@ fn has_areas() -> bool {
 fn run() {
     let mut is_stuck = false;
     loop {
+        // Without an area it has nothing to look at, and lets the CPU rest.
+        WAKE.wait_until(|| has_areas().then_some(()));
         let wanted = || {
             let short = frame::free_pages() < 2 * frame::kept();
             (has_areas() && (short || ASKED.load(Ordering::Acquire))).then_some(())
