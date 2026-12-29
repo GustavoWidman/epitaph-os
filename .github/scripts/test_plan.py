@@ -128,6 +128,21 @@ class Choice(unittest.TestCase):
             self.assertLessEqual(arch["ktest"][0]["seconds"], 180)
             self.assertNotIn(" ktest", options_of(arch))
 
+    def test_the_code_of_one_architecture_boots_only_that(self):
+        kernel = "crates/kernel/src"
+        for arch, paths in {
+            "aarch64": ("arch/aarch64/its.rs", "asm/aarch64_switch.S", "asm/vdso_aarch64.S"),
+            "x86_64": ("arch/x86_64/apic.rs", "asm/x86_64_switch.asm", "asm/vdso_x86_64.S"),
+        }.items():
+            for path in paths:
+                with self.subTest(path):
+                    found = boots(choose(f"{kernel}/{path}"))
+                    self.assertEqual(list(found), [arch])
+                    self.assertIn(" user ", options_of(found[arch]))
+                    self.assertIn(" ktest ", found[arch]["ktest"][0]["options"])
+        both = boots(choose(f"{kernel}/arch/aarch64/its.rs", f"{kernel}/arch/mod.rs"))
+        self.assertEqual(sorted(both), ["aarch64", "x86_64"])
+
     def test_the_tests_of_the_kernel_boot_the_kernel_that_has_them(self):
         found = boots(choose("crates/kernel/src/test/sched.rs"))
         self.assertEqual(sorted(found), ["aarch64", "x86_64"])
