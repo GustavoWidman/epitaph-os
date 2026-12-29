@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use ::swap::{Entry, AREAS as MOST_AREAS};
 
 pub use self::{
-    area::{opened, reopens, swapoff, swapon, Area},
+    area::{is_left_on, opened, reopens, swapoff, swapon, Area},
     writer::{
         is_full, is_scarce, may_take, reclaim, reclaim_rest, wake_writer, was_full, was_scarce,
         write, Hand,

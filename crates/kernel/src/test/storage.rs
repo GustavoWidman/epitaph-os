@@ -142,6 +142,7 @@ pub(super) const TESTS: &[Test] = &[
     ("resumes_fat_ten_times_in_a_row", fat::ten_times_in_a_row),
     ("rests_with_fat", fat::what_stands_in_the_way),
     ("finds_disks_by_what_is_on_them", known::by_what_is_on_it),
+    ("finds_disks_by_their_swap_area", known::by_its_swap_area),
     ("finds_disks_among_copies", known::among_copies),
     ("finds_disks_with_their_numbers", known::with_its_numbers),
     ("names_no_two_disks_alike", known::beside_others),

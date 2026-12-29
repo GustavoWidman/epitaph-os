@@ -309,8 +309,8 @@ fn finish_boot(left: Option<Box<Record>>) {
 fn expect_what_was_left(record: &Record) {
     use handover::parts::{of_net, INITIAL};
 
-    if let Err(why) = block::known::expect(&record.disk_filesystems) {
-        fail(format_args!("cannot go on with the files: {why}"));
+    if let Err(why) = block::known::expect(&record.disk_filesystems, &record.swap_areas) {
+        fail(format_args!("cannot go on with the disks: {why}"));
     }
     block::settings::expect(&record.disk_settings);
     terminal::vt::record::expect(record);

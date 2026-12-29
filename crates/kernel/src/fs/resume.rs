@@ -6,7 +6,10 @@
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
-use handover::{parts::DiskFilesystem, Record};
+use handover::{
+    parts::{DiskFilesystem, SwapArea},
+    Record,
+};
 use vfs::{FileSystem, Inode};
 
 use super::{ext4, vfat};
@@ -15,15 +18,17 @@ use crate::{
     fail,
     kexec::programs::pages_to_mount,
     log,
-    mm::{self, PAGE_SIZE},
+    mm::{self, swap, PAGE_SIZE},
 };
 
-/// What tells the disk of a filesystem at rest from that of another one, and
-/// from its own after anybody used it.
+/// What tells the disk of a filesystem at rest or of a swap area from that of
+/// another one, and that of a filesystem from its own after anybody used it.
 #[derive(Clone, Copy)]
 pub enum Mark {
     Ext4(::ext4::Rest),
     Fat(::fat::Rest),
+    /// The CRC-32C of the header, which has a random number.
+    Swap(u32),
 }
 
 impl Mark {
@@ -40,13 +45,14 @@ impl Mark {
         }
     }
 
-    /// Fails, with the reason, unless `device` has the filesystem of `len`
-    /// bytes that was left so. It may have room for more.
+    /// Fails, with the reason, unless `device` has what was left so with `len`
+    /// bytes. It may have room for more.
     pub fn is_on(self, device: &Arc<BlockDevice>, len: u64) -> Result<(), String> {
         has_room(device, len)?;
         match self {
             Self::Ext4(rest) => ext4::resume::is_left_on(device, rest),
             Self::Fat(rest) => vfat::resume::is_left_on(device, rest),
+            Self::Swap(header) => swap::is_left_on(device, header),
         }
     }
 }
@@ -91,14 +97,16 @@ pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
     let free = mm::stats().free_bytes;
     let lower_first = record.disk_filesystems.iter().rev();
     let resumed = lower_first.map(|part| {
-        let resumed = known::find(part).and_then(|device| Resumed::new(device, part));
+        let device = known::find(&part.disk.0, part.device);
+        let resumed = device.and_then(|device| Resumed::new(device, part));
         let resumed = resumed.unwrap_or_else(|why| {
-            let disk = name_of(part);
+            let disk = name_of(&part.disk.0, part.partition);
             fail(format_args!("cannot go on with the files of {disk}: {why}"))
         });
         (part.number, resumed)
     });
     let resumed: Vec<_> = resumed.collect();
+    record.swap_areas.iter().for_each(wait_for);
     known::all_are_found();
     if !resumed.is_empty() {
         let took = free.saturating_sub(mm::stats().free_bytes);
@@ -113,10 +121,23 @@ pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
     resumed
 }
 
-/// The name of the disk or partition of `part`.
-fn name_of(part: &DiskFilesystem) -> String {
-    let disk = String::from_utf8_lossy(&part.disk.0);
-    match part.partition {
+/// Waits for the disk of `area`, unless that is a file. The machine stops if it
+/// does not come.
+fn wait_for(area: &SwapArea) {
+    if let Some(on) = &area.disk {
+        if let Err(why) = known::find(&on.name.0, on.device) {
+            let disk = name_of(&on.name.0, on.partition);
+            fail(format_args!(
+                "cannot go on with the swap area on {disk}: {why}"
+            ));
+        }
+    }
+}
+
+/// The name of the partition with this number of `disk`, or of all of it for 0.
+fn name_of(disk: &[u8], partition: u32) -> String {
+    let disk = String::from_utf8_lossy(disk);
+    match partition {
         0 => disk.into(),
         number => block::partition_name(&disk, number),
     }
