@@ -357,8 +357,9 @@ fn sockets_and_datagrams_count() {
     // Three that wait and one that was sent, and two groups with one source. The
     // raw ones have one that waits and one group, and the socket of the link
     // layer two frames and one that it asked an interface for. That of netlink
-    // has two messages, and a TUN device two packets.
-    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2 + 3 + 2 + 2);
+    // has two messages, and a TUN device two packets. Routers hear of three
+    // groups, one of which has two sources.
+    assert_eq!(count(|costs| costs.datagram = 1), 4 + 3 + 2 + 3 + 2 + 2 + 5);
     let mut without = record.clone();
     without.sent_datagrams.clear();
     empty(&mut without);

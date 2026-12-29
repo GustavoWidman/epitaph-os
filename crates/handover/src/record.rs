@@ -7,19 +7,20 @@ use crate::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, BridgePort,
         BridgeStations, CallFilter, CallLimits, Clock, Consoles, Credentials, Datagrams,
         Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd, File, FrameMarks,
-        Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms, Groups,
-        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc, KernelFilesystem,
-        Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine, MadeInterface, MappedFile,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages,
-        Mount, MountedFilesystem, NamedFile, Namespace, Neighbor, NetNamespace, NetlinkSocket,
-        Network, NextNumbers, Nexthop, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
-        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
-        QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
-        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
-        SocketAttributes, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
-        Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue, TunDevice, TunQueue,
-        UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View, VirtualConsole, Waiting,
-        Watches, WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening, GroupPrograms, GroupReports,
+        Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, Ipc,
+        KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
+        MadeInterface, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
+        MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace,
+        Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, Notices, Object,
+        Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue,
+        Process, ProcessTimer, PseudoTerminal, QueueDirectory, RawSocket, Requests, Route,
+        RouteRule, Routing, Rules, Ruleset, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo,
+        SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
+        TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
+        VariableFile, View, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
+        WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -69,6 +70,8 @@ pub struct Record {
     pub wireguard_prefixes: Vec<WireguardPrefixes>,
     /// Those of a namespace in the order of the interfaces and of their rings.
     pub transmit_queues: Vec<TransmitQueue>,
+    pub multicast_routers: Vec<MulticastRouters>,
+    pub group_reports: Vec<GroupReports>,
     pub addresses: Vec<InterfaceAddress>,
     /// One for each namespace that has interfaces.
     pub routing: Vec<Routing>,
@@ -232,6 +235,8 @@ impl Record {
             wireguard_peers: Vec::new(),
             wireguard_prefixes: Vec::new(),
             transmit_queues: Vec::new(),
+            multicast_routers: Vec::new(),
+            group_reports: Vec::new(),
             addresses: Vec::new(),
             routing: Vec::new(),
             nexthops: Vec::new(),
@@ -386,6 +391,8 @@ impl Record {
         all(taker, &self.wireguard_peers)?;
         all(taker, &self.wireguard_prefixes)?;
         all(taker, &self.transmit_queues)?;
+        all(taker, &self.multicast_routers)?;
+        all(taker, &self.group_reports)?;
         all(taker, &self.addresses)?;
         all(taker, &self.routing)?;
         all(taker, &self.nexthops)?;
@@ -608,6 +615,8 @@ pub(crate) struct Parts {
     wireguard_peers: Vec<WireguardPeer>,
     wireguard_prefixes: Vec<WireguardPrefixes>,
     transmit_queues: Vec<TransmitQueue>,
+    multicast_routers: Vec<MulticastRouters>,
+    group_reports: Vec<GroupReports>,
     addresses: Vec<InterfaceAddress>,
     routing: Vec<Routing>,
     nexthops: Vec<Nexthop>,
@@ -732,6 +741,8 @@ impl Parts {
             WireguardPeer::KIND => push(&mut self.wireguard_peers, found),
             WireguardPrefixes::KIND => push(&mut self.wireguard_prefixes, found),
             TransmitQueue::KIND => push(&mut self.transmit_queues, found),
+            MulticastRouters::KIND => push(&mut self.multicast_routers, found),
+            GroupReports::KIND => push(&mut self.group_reports, found),
             InterfaceAddress::KIND => push(&mut self.addresses, found),
             Routing::KIND => push(&mut self.routing, found),
             Nexthop::KIND => push(&mut self.nexthops, found),
@@ -875,6 +886,8 @@ impl Parts {
             wireguard_peers: self.wireguard_peers,
             wireguard_prefixes: self.wireguard_prefixes,
             transmit_queues: self.transmit_queues,
+            multicast_routers: self.multicast_routers,
+            group_reports: self.group_reports,
             addresses: self.addresses,
             nexthops: self.nexthops,
             routes: self.routes,
