@@ -1,15 +1,20 @@
-"""Check what the plan of a run has booted and tested for a change, with the
-crates and the areas of the repository as they are."""
+"""Check what the plan of a run has booted and tested for a change, and which
+caches `main` fills for it, with the crates and the areas of the repository as
+they are."""
 
 import json
 import pathlib
 import re
+import tomllib
 import unittest
 
+import caches
 import plan
 
 TREE = plan.Tree(plan.ROOT)
 SECONDS = plan.Seconds(TREE.read(plan.SECONDS))
+KEPT = tomllib.loads(TREE.read(caches.CACHES))
+LINES = caches.lines_of(TREE)
 
 
 def choose(*changed, before=None, labels=()):
@@ -255,6 +260,91 @@ source = "registry"
         self.assertIn("crates/xtask", readers["docs/performance.md"])
         for path, crates in readers.items():
             self.assertNotIn(TREE.crate_of(path), crates)
+
+
+class Caches(unittest.TestCase):
+    ARCHS = {"ubuntu-24.04": "X64", "ubuntu-24.04-arm": "ARM64"}
+
+    def share(self, *changed, was=None):
+        """How much of the code is stale after a change."""
+        text = lambda path: (was or {}).get(path) or TREE.read(path)
+        return caches.stale_share(TREE, LINES, changed, text)
+
+    def made(self, event, *changed, keys=None, was=None):
+        """The builds that a run makes if these files changed since the last."""
+        if keys is None:
+            keys = [
+                f"cargo-{name}-{self.ARCHS[table['runner']]}.flake-commit"
+                for name, table in KEPT["builds"].items()
+            ]
+        text = lambda path: (was or {}).get(path) or TREE.read(path)
+        found, _ = caches.builds(TREE, keys, event, lambda commit: (list(changed), text))
+        return {it["cache"] for it in found}
+
+    def test_the_list_has_what_the_jobs_of_a_pull_request_take(self):
+        texts = [TREE.read(f".github/workflows/{name}.yml") for name in ("boots", "check")]
+        find = lambda key: set(re.findall(rf"^ +{key}: (.*)$", "".join(texts), re.M))
+        parts = {"unit-crates", "unit-services"}
+        taken = find("cache") - {"${{ inputs.arch }}", "unit-${{ matrix.part }}"}
+        self.assertEqual(set(KEPT["builds"]), taken | set(plan.SCALES) | parts)
+        others = {it for it in find("shell") if it.startswith("ci-")}
+        self.assertEqual(set(KEPT["shells"]), others | {"ci"})
+
+    def test_a_merge_replaces_the_kernels_once_half_of_the_code_is_stale(self):
+        self.assertEqual(self.made("push", "crates/abi/src/lib.rs"), {"x86_64", "aarch64"})
+        for crate in ("ext4", "net", "unit", "xtask"):
+            with self.subTest(crate):
+                self.assertEqual(self.made("push", f"crates/{crate}/src/lib.rs"), set())
+
+    def test_the_night_replaces_all_that_is_behind(self):
+        every = set(KEPT["builds"])
+        for path in ("crates/ext4/src/lib.rs", "crates/ext4/tests/all/main.rs"):
+            with self.subTest(path):
+                self.assertEqual(self.made("schedule", path), every)
+        nothing = ["crates/kernel/src/main.rs", "docs/boot.md", "nixos/run.nix"]
+        self.assertEqual(self.made("schedule", *nothing), set())
+        self.assertEqual(self.made("workflow_dispatch"), every)
+
+    def test_what_helps_nobody_is_always_replaced(self):
+        every = set(KEPT["builds"])
+        manifest = TREE.read("Cargo.toml")
+        options = {"Cargo.toml": manifest.replace("opt-level = 2", "opt-level = 1")}
+        self.assertEqual(self.made("push", keys=["cargo-lint-X64.flake-commit"]), every - {"lint"})
+        self.assertEqual(self.made("push", "flake.lock"), every)
+        self.assertEqual(self.made("push", "Cargo.toml", was=options), every)
+        command = {caches.CACHES: TREE.read(caches.CACHES).replace("--part crates", "--part all")}
+        self.assertEqual(self.made("push", caches.CACHES, was=command), {"unit-crates"})
+
+    def test_a_crate_is_stale_with_all_that_is_built_from_it(self):
+        self.assertIsNone(self.share("crates/kernel/src/main.rs"))
+        # A test is built from its crate, and nothing from a test.
+        self.assertEqual(self.share("crates/vfs/tests/all/main.rs"), 0)
+        vfs, xtask, both = (
+            self.share(*(f"crates/{name}/src/lib.rs" for name in names))
+            for names in (["vfs"], ["xtask"], ["vfs", "xtask"])
+        )
+        self.assertGreater(vfs * sum(LINES.values()), LINES["crates/vfs"])
+        self.assertAlmostEqual(both, vfs + xtask)
+
+    def test_a_new_version_is_no_reason(self):
+        manifest = TREE.read("Cargo.toml")
+        was = {"Cargo.toml": manifest.replace(plan.version(manifest), "0.0.1")}
+        self.assertIsNone(self.share("Cargo.toml", was=was))
+
+    def test_a_shell_is_made_if_there_is_none_for_its_files(self):
+        digests = {"shells": "s", "packages": "p"}
+        made = lambda keys, event="push": [
+            f"{it['shell']} {it['runner']}" for it in caches.shells(TREE, keys, event, digests)
+        ]
+        kept = ["packages-X64.p", "packages-ARM64.p"] + [
+            f"shell-{name}-{self.ARCHS[runner]}.s"
+            for name, runners in KEPT["shells"].items()
+            for runner in runners
+        ]
+        self.assertEqual(made(kept), [])
+        self.assertEqual(made(kept[1:]), ["ci-boot ubuntu-24.04"])
+        self.assertEqual(made([it for it in kept if it != "shell-ci-ARM64.s"]), ["ci ubuntu-24.04-arm"])
+        self.assertEqual(len(made(kept, "workflow_dispatch")), len(kept) - 2)
 
 
 class Passed(unittest.TestCase):
