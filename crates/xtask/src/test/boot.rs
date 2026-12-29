@@ -18,12 +18,13 @@ use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
     CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
-    KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MAIL_RESETS,
-    MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
-    NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
-    RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
+    KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST,
+    MAIL_RESETS, MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST,
+    NETWORK_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST,
+    PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST,
+    SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
+    SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST,
+    XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -250,6 +251,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (VOLUME_TEST, run_volume),
         (KEXEC_SWAP_TEST, run_swap),
         (LOGIN_TEST, run_login),
+        (MADE_DISKS_TEST, run_made_disks),
         (GROUPS_TEST, run_groups),
         (PIDS_TEST, run_pids),
         (NETWORKS_TEST, run_networks),
@@ -520,6 +522,18 @@ fn run_login(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
         boot.variant.board = Some(Board::Screen);
     }
     run_until(&boot, &options, DONE, work_dir, log).map(drop)
+}
+
+/// Has the disks go on that are made of others, one of which has the root. No
+/// kernel but the first starts a program, and none asks for a passphrase.
+fn run_made_disks(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: made disks went on under 3 kernels";
+    let options = "init=/libexec/made_disks panic=1";
+    let console = run_until(boot, options, DONE, work_dir, log)?;
+    if console.to_lowercase().contains("passphrase") {
+        return Err("somebody asks for a passphrase".to_string());
+    }
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has control groups go on with those in them.
