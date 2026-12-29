@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
 use handover::{
-    parts::{DiskFilesystem, DiskSettings, Place, SwapArea, SwapDisk},
+    parts::{DiskFilesystem, DiskPart, DiskSettings, Place, SwapArea},
     Bytes,
 };
 use vfs::{Dev, FileSystem, PAGE_SIZE};
@@ -167,7 +167,7 @@ pub(super) fn by_its_swap_area() -> TestResult {
         header: !checksum::crc32c(!0, header),
         pieces: 1,
         lost: Vec::new(),
-        disk: Some(SwapDisk {
+        disk: Some(DiskPart {
             name: Bytes(b"sdq".into()),
             disk: SDQ.encode(),
             is_disk_protected: false,
