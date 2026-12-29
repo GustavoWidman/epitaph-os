@@ -18,7 +18,9 @@ use net::{
 };
 
 use super::{
-    broadcast, group_bit,
+    broadcast,
+    data::Data,
+    group_bit,
     request::{Answer, Dump, Refused, Result},
     NetlinkSocket, Protocol, Queued, Rights, READABLE,
 };
@@ -179,7 +181,7 @@ impl queue::Listener for NetlinkSocket {
 
     fn take(&self, message: Bytes) -> bool {
         self.state.lock().push(Queued {
-            data: message,
+            data: Data::plain(message),
             group: 0,
             from: None,
         })
