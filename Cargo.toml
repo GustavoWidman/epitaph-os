@@ -127,6 +127,11 @@ vfs = { path = "crates/vfs" }
 opt-level = 2
 panic = "abort"
 
+# Every command and every job waits until xtask is compiled, which takes more than
+# twice as long with optimization. It has little to compute itself.
+[profile.dev.package.xtask]
+opt-level = 0
+
 # For `cargo xtask test --quick`. Without line tables the kernel compiles faster.
 # A backtrace of it still names the functions, but not the lines, nor what is
 # inlined into the functions.

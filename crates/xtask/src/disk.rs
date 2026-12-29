@@ -1049,10 +1049,7 @@ fn add_fixtures(tree: &mut Tree) {
     }
     let mut add = |path: &str, node| tree.insert(format!("fixtures/{path}"), node);
 
-    let random: Vec<u8> = (0..RANDOM_BYTES / 8)
-        .flat_map(|index| splitmix64(RANDOM_SEED.wrapping_add(index)).to_le_bytes())
-        .collect();
-    add("random", Node::file(0o644, random));
+    add("random", Node::file(0o644, random(RANDOM_BYTES)));
 
     // `mke2fs` makes a block of zeros a hole.
     let mut sparse = vec![0; SPARSE_BYTES as usize];
@@ -1143,6 +1140,16 @@ fn check(stats: &[Stat]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// `len` random bytes, a multiple of eight and the same each time. They are made
+/// eight at a time, as xtask is compiled without optimization.
+fn random(len: u64) -> Vec<u8> {
+    let mut data = vec![0; len as usize];
+    for (index, word) in (0..).zip(data.as_chunks_mut().0) {
+        *word = splitmix64(RANDOM_SEED.wrapping_add(index)).to_le_bytes();
+    }
+    data
 }
 
 /// `len` bytes of printable text that tell their offsets apart.
@@ -1419,9 +1426,7 @@ pub(crate) fn check_esp(work: &Path) -> Result<(), String> {
             .arg(&root),
         "read the ESP",
     )?;
-    let payload: Vec<u8> = (0..4 * MIB / 8)
-        .flat_map(|i| splitmix64(RANDOM_SEED.wrapping_add(i)).to_le_bytes())
-        .collect();
+    let payload = random(4 * MIB);
     for (name, want) in [
         (
             "loader/loader.conf",
