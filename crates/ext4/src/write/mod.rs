@@ -213,6 +213,9 @@ pub(crate) struct State {
     pub(crate) dirty_groups: BTreeMap<u32, Group>,
     journal: Option<Journal>,
     orphans: Orphans,
+    /// The files whose blocks past their end, or all of them, go in more than
+    /// one transaction. They are on the orphan list until the last.
+    cuts: BTreeSet<u32>,
     /// See [`Filesystem::is_unfinished`].
     unfinished: BTreeSet<u32>,
     above: dir::Above,
@@ -610,6 +613,7 @@ impl<S: BlockDevice> Filesystem<S> {
             dirty_groups: BTreeMap::new(),
             journal,
             orphans,
+            cuts: BTreeSet::new(),
             unfinished: BTreeSet::new(),
             above: dir::Above::new(),
             generation: (now.sec as u32) ^ now.nsec.rotate_left(16),

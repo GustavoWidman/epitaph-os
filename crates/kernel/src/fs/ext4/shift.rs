@@ -5,14 +5,15 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
+use ext4::Filesystem;
 use vfs::{Inode, Result};
 
-use super::{now, Node, Stamps, PAGE};
+use super::{now, Node, Source, Stamps, PAGE};
 use crate::process;
 
 impl Node {
     /// Takes `len` bytes at `offset` out of the file, or with `insert` puts
-    /// a hole of that size there. One transaction has all of the change.
+    /// a hole of that size there. One transaction has all of the move.
     pub(super) fn shift(&self, insert: bool, offset: u64, len: u64) -> Result<()> {
         {
             let _io = self.alone();
@@ -38,20 +39,33 @@ impl Node {
             // mapping faults, and waits for the right to change the file.
             self.write_back()?;
             let _writeback = self.writeback.lock();
-            self.shared.change(|fs| {
+            let step = |fs: &mut Filesystem<Source>| {
                 self.record_size(fs)?;
                 let raw = match insert {
                     true => fs.insert_range(self.ino, offset, len, now()),
                     false => fs.collapse(self.ino, offset, len, now()),
                 }?;
                 self.stamped(fs, raw, true, Stamps::Both);
-                self.size.store(new_size, Ordering::Release);
-                Ok(())
-            })?;
+                let goes_on = fs.is_unfinished(self.ino);
+                if !goes_on {
+                    self.size.store(new_size, Ordering::Release);
+                }
+                Ok(goes_on)
+            };
+            let moved = offset / PAGE..u64::MAX;
+            // The blocks go in several transactions if they are too many for
+            // one, and what follows moves in the last.
+            let shifted = loop {
+                let goes_on = self.shared.change(step);
+                // Before a commit gives the blocks to others.
+                self.pages.remove(moved.clone());
+                if goes_on != Ok(true) {
+                    break goes_on;
+                }
+                self.shared.next_step();
+            };
             // Before a store may go on: one to a page that is mapped but not
             // in the cache any more would be lost.
-            let moved = offset / PAGE..u64::MAX;
-            self.pages.remove(moved.clone());
             if let Some(me) = self.me.upgrade() {
                 let inode: Arc<dyn Inode> = me;
                 process::for_each_mm(|mm| {
@@ -59,6 +73,7 @@ impl Node {
                 });
             }
             self.times.lock().written = None;
+            shifted?;
         }
         self.shared.after_change();
         Ok(())

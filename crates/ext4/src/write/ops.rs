@@ -10,6 +10,7 @@ use core::slice;
 use super::dir::Place;
 use super::extent::Extent;
 use super::search::Request;
+use super::steps::Step;
 use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
 use super::{ERROR_FS, STATE_AT};
 use crate::data::{FILE_BLOCKS_MAX, LOGICAL_LIMIT};
@@ -195,7 +196,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Frees an inode that nothing names, and its blocks. When it fails the
     /// inode keeps those not freed yet, and also when the transaction has no
-    /// room for more: then it is on the orphan list and unfinished.
+    /// room for more: then it is on the orphan list and one of the `cuts`.
     fn erase_inode(&mut self, inode: &mut Inode, now: Time) -> Result<(), Error> {
         let is_dir = inode.file_type() == FileType::Directory;
         self.ready_inode(inode.ino)?;
@@ -211,7 +212,7 @@ impl<S: BlockSource> Filesystem<S> {
                 return Err(err);
             }
         }
-        self.state()?.unfinished.remove(&inode.ino);
+        self.state()?.cuts.remove(&inode.ino);
         inode.links = 0;
         inode.dtime = now.sec as u32;
         inode.size = 0;
@@ -313,7 +314,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         self.ready_inode(dir)?;
         // A file that is being cut stays on the list until that is over.
-        let leaves_list = inode.links == 0 && !self.is_unfinished(ino);
+        let leaves_list = inode.links == 0 && !self.state()?.cuts.contains(&ino);
         if leaves_list {
             self.ready_to_unorphan(&inode)?;
         }
@@ -689,9 +690,11 @@ impl<S: BlockSource> Filesystem<S> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
-        if !self.truncate_inode(&mut inode, old, size)? {
-            self.finish_steps(&mut inode)?;
+        let goes_on = self.truncate_inode(&mut inode, old, size)?;
+        if !goes_on {
+            self.finish_cut(&mut inode)?;
         }
+        self.end_step(ino, goes_on)?;
         inode.mtime = now;
         inode.ctime = now;
         self.write_inode(&inode)?;
@@ -723,7 +726,7 @@ impl<S: BlockSource> Filesystem<S> {
         if size <= old.max(inode.size) && self.has_data_blocks(inode) {
             inode.size = size;
             goes_on = self.cut_tail(inode, size.div_ceil(bs))?;
-        } else if self.is_unfinished(inode.ino) {
+        } else if self.state()?.cuts.contains(&inode.ino) {
             // The blocks that a cut left past the size are not to show.
             goes_on = self.cut_tail(inode, inode.size.div_ceil(bs))?;
         }
@@ -813,7 +816,9 @@ impl<S: BlockSource> Filesystem<S> {
     ///
     /// `NoSpace` may come after some of the holes got blocks, which they
     /// keep: the file stays whole, and a call after the next commit, which
-    /// brings back the blocks freed since the last, goes on from there.
+    /// brings back the blocks freed since the last, goes on from there. So
+    /// does a call after one that ran out of room in the transaction and
+    /// returned only the first of the runs, see [`Filesystem::is_unfinished`].
     pub fn allocate_unwritten(
         &mut self,
         ino: u32,
@@ -925,32 +930,41 @@ impl<S: BlockSource> Filesystem<S> {
         let (extents, _) = self.load_extents(inode)?;
         let mut runs = Vec::new();
         let mut new = Vec::new();
-        let last = ranges.len().saturating_sub(1);
-        let found = ranges.iter().enumerate().try_for_each(|(at, range)| {
-            let ahead = if at == last { ahead } else { 0 };
-            self.find_blocks(inode.ino, &extents, range, ahead, &mut runs, &mut new)
-        });
+        let mut step = Step::new();
+        let mut found = Ok(true);
+        for (at, range) in ranges.iter().enumerate() {
+            let ahead = if at + 1 == ranges.len() { ahead } else { 0 };
+            found = self.find_blocks(
+                (inode.ino, &extents),
+                (range, ahead),
+                &mut step,
+                (&mut runs, &mut new),
+            );
+            if found != Ok(true) {
+                break;
+            }
+        }
         // The blocks found before there were no more are the file's too.
         if let Err(err) = self.insert_extents(inode, &new) {
             self.free_extents(&new)?;
             return Err(err);
         }
         inode.blocks += total(&new) * self.sectors_per_block();
-        found.map(|()| runs)
+        self.end_step(inode.ino, found == Ok(false))?;
+        found.map(|_| runs)
     }
 
     /// Adds to `runs` where the logical blocks `range` of file `ino` live,
     /// which has `extents`, and to `new` the blocks allocated for its holes.
-    /// The `ahead` blocks behind `range` come next.
+    /// The `ahead` blocks behind `range` come next. Returns whether `step` had
+    /// room for all of `range`.
     fn find_blocks(
         &mut self,
-        ino: u32,
-        extents: &[Extent],
-        range: &Range<u64>,
-        ahead: u64,
-        runs: &mut Vec<Run>,
-        new: &mut Vec<Extent>,
-    ) -> Result<(), Error> {
+        (ino, extents): (u32, &[Extent]),
+        (range, ahead): (&Range<u64>, u64),
+        step: &mut Step,
+        (runs, new): (&mut Vec<Run>, &mut Vec<Extent>),
+    ) -> Result<bool, Error> {
         let mut block = range.start;
         while block < range.end {
             let at = extents.partition_point(|e| e.end() <= block);
@@ -985,6 +999,9 @@ impl<S: BlockSource> Filesystem<S> {
                 ahead = ahead.max(GROWTH.saturating_sub(hole_end - block));
             }
             while block < hole_end {
+                if !self.takes_more(step) {
+                    return Ok(false);
+                }
                 let (physical, len) = self.alloc_run(Request {
                     goal,
                     joins,
@@ -1009,13 +1026,15 @@ impl<S: BlockSource> Filesystem<S> {
                 joins = true;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Allocates unwritten blocks for the holes of regular file `ino` in
     /// bytes `offset..offset + len`, which read as zeros until written.
     /// Without `keep_size` the size grows to cover the range. A failure may
-    /// come after some of the holes got blocks, which they keep.
+    /// come after some of the holes got blocks, which they keep. With more
+    /// holes than the transaction has room for, the first of them get theirs
+    /// and the size stays, see [`Filesystem::is_unfinished`].
     pub fn fallocate(
         &mut self,
         ino: u32,
@@ -1028,7 +1047,7 @@ impl<S: BlockSource> Filesystem<S> {
         let (extents, _) = self.load_extents(&inode)?;
         self.has_room(&extents, &blocks)?;
         self.map_holes(&mut inode, slice::from_ref(&blocks), 0)?;
-        if !keep_size {
+        if !keep_size && !self.is_unfinished(ino) {
             inode.size = inode.size.max(offset + len);
         }
         inode.mtime = now;
@@ -1042,7 +1061,9 @@ impl<S: BlockSource> Filesystem<S> {
     /// are, and the holes of the range get unwritten ones, so that only
     /// holes, and a tree that grows, take room. Without `keep_size` the size
     /// grows to cover the range. Changes nothing when it fails. The caller
-    /// zeroes the partial blocks at the edges in the file's data.
+    /// zeroes the partial blocks at the edges in the file's data. With more
+    /// holes than the transaction has room for, the first of them get blocks
+    /// and nothing else changes, see [`Filesystem::is_unfinished`].
     pub fn zero(
         &mut self,
         ino: u32,
@@ -1057,15 +1078,24 @@ impl<S: BlockSource> Filesystem<S> {
         let bs = u64::from(self.sb.block_size);
         let whole = offset.div_ceil(bs)..(offset + len) / bs;
         let mut new = Vec::new();
-        let found = self.find_blocks(ino, &extents, &blocks, 0, &mut Vec::new(), &mut new);
-        let zeroed =
-            found.and_then(|()| self.zero_extents(&mut inode, (extents, nodes), whole, &new));
+        let found = self.find_blocks(
+            (ino, &extents),
+            (&blocks, 0),
+            &mut Step::new(),
+            (&mut Vec::new(), &mut new),
+        );
+        let is_whole = found == Ok(true);
+        let zeroed = found.and_then(|_| match is_whole {
+            true => self.zero_extents(&mut inode, (extents, nodes), whole, &new),
+            false => self.insert_extents(&mut inode, &new),
+        });
         if let Err(err) = zeroed {
             self.free_extents(&new)?;
             return Err(err);
         }
         inode.blocks += total(&new) * self.sectors_per_block();
-        if !keep_size {
+        self.end_step(ino, !is_whole)?;
+        if !keep_size && is_whole {
             inode.size = inode.size.max(offset + len);
         }
         inode.mtime = now;
@@ -1121,7 +1151,9 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Frees the blocks wholly inside bytes `offset..offset + len` of
     /// regular file `ino`, leaving a hole; the size stays. The caller
-    /// zeroes the partial blocks at the edges in the file's data.
+    /// zeroes the partial blocks at the edges in the file's data. Of more than
+    /// the transaction has room for the last ones go first, see
+    /// [`Filesystem::is_unfinished`].
     pub fn punch(&mut self, ino: u32, offset: u64, len: u64, now: Time) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;
@@ -1133,7 +1165,7 @@ impl<S: BlockSource> Filesystem<S> {
         let first = offset.div_ceil(bs);
         let end = (offset.saturating_add(len) / bs).min(LOGICAL_LIMIT);
         if first < end {
-            self.remove_extents(&mut inode, first, end)?;
+            self.punch_blocks(&mut inode, first..end)?;
         }
         inode.mtime = now;
         inode.ctime = now;
@@ -1141,16 +1173,34 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(inode)
     }
 
+    /// Frees logical blocks `range` of `inode`, or as many as the transaction
+    /// has room for.
+    fn punch_blocks(&mut self, inode: &mut Inode, range: Range<u64>) -> Result<(), Error> {
+        let map = self.load_extents(inode)?;
+        let from = self.first_with_place(&map, &range);
+        self.cut_loaded(inode, map, from..range.end, false)?;
+        self.end_step(inode.ino, from > range.start)
+    }
+
     /// Takes bytes `offset..offset + len`, whole blocks before the end, out
     /// of regular file `ino`, whose rest moves up to `offset`. The change is
-    /// part of one transaction.
+    /// part of one transaction. One that has no room for freeing all of the
+    /// blocks begins as [`Filesystem::punch`] does, see
+    /// [`Filesystem::is_unfinished`].
     pub fn collapse(&mut self, ino: u32, offset: u64, len: u64, now: Time) -> Result<Inode, Error> {
         let (mut inode, blocks) = self.load_to_shift(ino, offset, len, now)?;
         if offset.checked_add(len).is_none_or(|end| end >= inode.size) {
             return Err(Error::Invalid);
         }
-        self.cut_extents(&mut inode, blocks.start, blocks.end, true)?;
-        inode.size -= len;
+        let map = self.load_extents(&inode)?;
+        if self.first_with_place(&map, &blocks) > blocks.start {
+            self.punch_blocks(&mut inode, blocks)?;
+            self.end_step(ino, true)?;
+        } else {
+            self.cut_loaded(&mut inode, map, blocks, true)?;
+            self.end_step(ino, false)?;
+            inode.size -= len;
+        }
         inode.mtime = now;
         inode.ctime = now;
         self.write_inode(&inode)?;
@@ -1175,6 +1225,7 @@ impl<S: BlockSource> Filesystem<S> {
         let size = inode.size.checked_add(len).filter(|&size| size <= most);
         inode.size = size.ok_or(Error::FileTooBig)?;
         self.insert_hole(&mut inode, blocks.start, blocks.end - blocks.start)?;
+        self.end_step(ino, false)?;
         inode.mtime = now;
         inode.ctime = now;
         self.write_inode(&inode)?;
@@ -1308,6 +1359,7 @@ impl<S: BlockSource> Filesystem<S> {
         if inode.links != 0 {
             return Err(Error::Invalid);
         }
+        self.end_step(ino, false)?;
         self.ready_to_unorphan(&inode)?;
         let listed = inode.clone();
         match self.erase_inode(&mut inode, now) {
@@ -1315,10 +1367,10 @@ impl<S: BlockSource> Filesystem<S> {
                 self.orphan(ino)?;
                 Err(err)
             }
-            Ok(()) if self.is_unfinished(ino) => Ok(()),
+            Ok(()) if self.state()?.cuts.contains(&ino) => self.end_step(ino, true),
             erased => {
                 // One that went on the list only now failed there.
-                let listed = match self.state()?.unfinished.remove(&ino) {
+                let listed = match self.state()?.cuts.remove(&ino) {
                     true => self.load(ino)?,
                     false => listed,
                 };
@@ -1467,7 +1519,7 @@ impl<S: BlockDevice> Filesystem<S> {
         if cut.is_err() {
             inode = self.load(ino)?;
         }
-        self.state()?.unfinished.remove(&ino);
+        self.state()?.cuts.remove(&ino);
         self.unorphan(&inode)?;
         inode.dtime = 0;
         self.write_inode(&inode)?;
