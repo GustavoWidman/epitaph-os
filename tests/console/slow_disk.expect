@@ -7,9 +7,13 @@ options systemd.show_status=1 epitaph.disk-patience=3
 expect / #
 send mkdir /kept /other; mount -t ext4 /dev/vda /kept; echo kept > /kept/line
 expect / #
+# Made before, so that the disk has all of it at once: what is written takes a
+# slow machine seconds, and the disk would begin with it meanwhile.
+send yes epitaph | head -c 25165824 > /made; echo made
+expect ^made$
 send mount -t ext4 /dev/vdb /other && echo mounted
 expect ^mounted$
-send yes epitaph | head -c 25165824 > /other/file; echo written
+send cat /made > /other/file; echo written
 expect ^written$
 send systemctl reboot -f
 timeout 60
