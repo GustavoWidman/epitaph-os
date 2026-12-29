@@ -14,7 +14,7 @@ use abi::{EpollEvent, EpollFlags, Errno, OpenFlags, Signal};
 use buffer::Buffer;
 use cred::UserNs;
 use ext4::craft::{Builder, Options};
-use vfs::{FileSystem, Inode, NodeKind, OpenFile, PollEvents, Watcher};
+use vfs::{FileSystem, Inode, NodeKind, OpenFile, PollEvents, Watcher, WriteAt};
 
 use super::{
     check,
@@ -57,6 +57,7 @@ pub(super) const TESTS: &[Test] = &[
     ("memory_back_in_a_rest", back_in_a_rest),
     ("large_buffers", large_buffers),
     ("commit_waits_for_memory", commit_waits),
+    ("changes_wait_for_a_commit_without_memory", changes_wait),
     ("start_does_not_wait_for_memory", start_does_not_wait),
     ("last_process_gives_up_on_memory", last_gives_up),
 ];
@@ -591,8 +592,8 @@ impl Drop for LastOf {
 
 fn large_commit() -> Result<Changed, &'static str> {
     let mut image = Builder::new(Options {
-        blocks: 2600,
-        inodes_per_group: 1024,
+        blocks: 4096,
+        inodes_per_group: 2048,
         ..Options::default()
     });
     image.journal(1300);
@@ -660,6 +661,54 @@ fn commit_waits() -> TestResult {
         synced.map_err(|_| "an fsync failed for want of memory")
     })?;
     check(!is_over, "a commit had more than the last pages")?;
+    fs.sync().map_err(|_| "the filesystem failed")
+}
+
+/// Changes go on while there is no memory for a commit, until the transaction
+/// has half of the journal. Then they wait, and so does an `fsync` in the
+/// middle of its writeback, but a reclaim that writes files back does not.
+/// Once there is memory all of it is on the disk. In one transaction it would
+/// be more than the journal holds.
+fn changes_wait() -> TestResult {
+    const LARGE: [u8; 6] = *b"bcdefg";
+    let Changed { fs, file, .. } = &large_commit()?;
+    let file = file.clone();
+    ext4fs::COMMITS_LACK_MEMORY.store(true, Ordering::Release);
+    let root = fs.root();
+    let (made, over) = (Arc::new(AtomicUsize::new(0)), Join::new());
+    let count = made.clone();
+    let changes = over.spawn(move || {
+        LARGE.iter().try_for_each(|&name| {
+            large_change(&*root, name)?;
+            count.fetch_add(1, Ordering::Release);
+            Ok(())
+        })
+    });
+    sched::sleep(Duration::from_millis(200));
+    let some = made.load(Ordering::Acquire);
+    let writes = over.spawn(move || {
+        let written = file.write_at(WriteAt::Offset(0), &[1; 3 * PAGE_SIZE]);
+        written.map_err(|_| "no write")?;
+        file.fsync(false).map_err(|_| "an fsync failed")
+    });
+    sched::sleep(Duration::from_millis(50));
+    let (reclaimed, reclaim) = (Arc::new(AtomicBool::new(false)), Join::new());
+    let is_through = reclaimed.clone();
+    let reclaims = reclaim.spawn(move || {
+        caches::write_back_of(None);
+        is_through.store(true, Ordering::Release);
+        Ok(())
+    });
+    sched::sleep(Duration::from_millis(200));
+    let was_through = reclaimed.load(Ordering::Acquire);
+    let all = made.load(Ordering::Acquire);
+    ext4fs::COMMITS_LACK_MEMORY.store(false, Ordering::Release);
+    changes.and(writes).and(reclaims)?;
+    over.wait(2)?;
+    reclaim.wait(1)?;
+    check(some > 0, "no change went on without memory")?;
+    check(all < LARGE.len(), "changes did not wait for a commit")?;
+    check(was_through, "a reclaim waited for one who waits for memory")?;
     fs.sync().map_err(|_| "the filesystem failed")
 }
 

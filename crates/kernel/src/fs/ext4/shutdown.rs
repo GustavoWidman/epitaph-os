@@ -48,7 +48,7 @@ impl Shared {
             LastWrites::Nothing => self.go_down(),
         }
         // Their pages would hold back who writes to other filesystems.
-        let _ = self.write_back_all();
+        let _ = self.write_back_all(Without::Fails);
         Ok(())
     }
 
