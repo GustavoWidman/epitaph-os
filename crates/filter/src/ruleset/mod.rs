@@ -7,12 +7,8 @@
 //! nothing in the batch failed. Things name each other by their places in
 //! the table, so that a copy of one of them needs no change in the others.
 
-use alloc::{
-    collections::{BTreeMap, LinkedList},
-    sync::Arc,
-    vec::Vec,
-};
-use core::sync::atomic::AtomicUsize;
+use alloc::{collections::LinkedList, sync::Arc, vec::Vec};
+use core::{borrow::Borrow, sync::atomic::AtomicUsize};
 
 use abi::Errno;
 use net::pieces::Pieces;
@@ -92,6 +88,53 @@ impl Handle for Object {
     }
 }
 
+/// The places of things by their names or handles. Copies share all of it that
+/// neither changes.
+#[derive(Clone)]
+struct Directory<K>(Pieces<(K, u32)>);
+
+impl<K> Default for Directory<K> {
+    fn default() -> Directory<K> {
+        Directory(Pieces::new())
+    }
+}
+
+impl<K: Ord + Clone> Directory<K> {
+    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<u32>
+    where
+        K: Borrow<Q>,
+    {
+        let found = self.0.seek(|(one, _)| one.borrow() < key);
+        found.and_then(|(one, place)| (one.borrow() == key).then_some(*place))
+    }
+
+    /// Adds `place`, or returns the one that is there for `key`.
+    fn insert(&mut self, key: K, place: u32) -> Option<u32> {
+        let new = (key.clone(), place);
+        let is_before = |one: &(K, u32)| one.0 < key;
+        let there = self.0.insert_new(is_before, |one| one.0 == key, new);
+        there.map(|(_, place)| place)
+    }
+
+    fn remove<Q: Ord + ?Sized>(&mut self, key: &Q)
+    where
+        K: Borrow<Q>,
+    {
+        if self.get(key).is_some() {
+            self.0.take(|(one, _)| one.borrow() < key);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Those with `first` or a later key.
+    fn since(&self, first: K) -> impl Iterator<Item = &(K, u32)> {
+        self.0.split(|(one, _)| *one < first).1
+    }
+}
+
 /// How many places a piece of [`Places`] has.
 const PIECE: usize = 32;
 
@@ -101,14 +144,14 @@ pub struct Places<T> {
     /// [`PIECE`] places each, which copies share.
     things: Vec<Arc<[Option<Arc<T>>]>>,
     /// The place of each by its handle.
-    order: BTreeMap<u64, u32>,
+    order: Directory<u64>,
 }
 
 impl<T> Default for Places<T> {
     fn default() -> Places<T> {
         Places {
             things: Vec::new(),
-            order: BTreeMap::new(),
+            order: Directory::default(),
         }
     }
 }
@@ -164,8 +207,8 @@ impl<T: Handle> Places<T> {
     /// Those with the handle `first` or a later one, in the order they were
     /// made in.
     fn since(&self, first: u64) -> impl Iterator<Item = (u32, &Arc<T>)> {
-        let places = self.order.range(first..);
-        places.filter_map(|(_, &place)| Some((place, self.get(place)?)))
+        let places = self.order.since(first);
+        places.filter_map(|&(_, place)| Some((place, self.get(place)?)))
     }
 
     /// All of them in that order, for who changes them meanwhile.
@@ -278,11 +321,11 @@ pub struct Table {
     /// The last handle of something in it.
     last: u64,
     chains: Places<Chain>,
-    chain_names: BTreeMap<Name, u32>,
+    chain_names: Directory<Name>,
     sets: Places<Set>,
-    set_names: BTreeMap<Name, u32>,
+    set_names: Directory<Name>,
     objects: Places<Object>,
-    object_names: BTreeMap<(u32, Name), u32>,
+    object_names: Directory<(u32, Name)>,
 }
 
 impl Table {
@@ -306,7 +349,7 @@ impl Table {
     }
 
     pub fn find_object(&self, kind: u32, name: &[u8]) -> Option<u32> {
-        self.object_names.get(&(kind, name.into())).copied()
+        self.object_names.get(&(kind, name.into()))
     }
 
     pub fn chains(&self) -> LinkedList<(u32, Arc<Chain>)> {
@@ -342,7 +385,7 @@ impl Table {
 impl Chains for Table {
     fn find_chain(&self, name: Option<&[u8]>, _: Option<u32>) -> Result<u32> {
         let place = name.and_then(|name| self.chain_names.get(name));
-        Ok(*place.ok_or(Errno::ENOENT)?)
+        Ok(place.ok_or(Errno::ENOENT)?)
     }
 
     fn chain_name(&self, place: u32) -> Option<&[u8]> {
@@ -354,7 +397,7 @@ impl Chains for Table {
 #[derive(Clone, Default)]
 pub struct Ruleset {
     tables: Places<Table>,
-    names: BTreeMap<(u8, Name), u32>,
+    names: Directory<(u8, Name)>,
     /// The handle of the last table.
     last: u64,
     /// The serial of the last base chain.
@@ -398,11 +441,11 @@ impl Ruleset {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
+        self.names.0.is_empty()
     }
 
     fn find_table(&self, family: u8, name: &[u8]) -> Option<u32> {
-        self.names.get(&(family, name.into())).copied()
+        self.names.get(&(family, name.into()))
     }
 
     /// Takes out of the sets that rules add to what has timed out.

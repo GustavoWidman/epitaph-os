@@ -19,8 +19,8 @@ use net::{
 use super::{
     table_flag,
     write::{self, attribute as a, kind, Where, ITEM},
-    Base, Binding, Blob, Chain, Limits, Name, Object, Places, Rule, Ruleset, Table, NAME,
-    SUBSYSTEM, USERDATA,
+    Base, Binding, Blob, Chain, Directory, Limits, Name, Object, Places, Rule, Ruleset, Table,
+    NAME, SUBSYSTEM, USERDATA,
 };
 use crate::{
     context::{family, Hook, Host},
@@ -249,6 +249,10 @@ pub fn run(
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one at a time, and it only comes back"
+)]
 enum Attempt {
     Done(Outcome),
     /// The messages, which are so many, work one by one, but what they make
@@ -531,8 +535,8 @@ impl<'a> Batch<'a> {
     /// an id.
     pub fn find_set(&self, table: u32, name: Option<&[u8]>, id: Option<u32>) -> Result<u32> {
         let named = name.and_then(|name| self.table(table).set_names.get(name));
-        let made = || self.set_ids.get(&(table, id?));
-        Ok(*named.or_else(made).ok_or(Errno::ENOENT)?)
+        let made = || self.set_ids.get(&(table, id?)).copied();
+        Ok(named.or_else(made).ok_or(Errno::ENOENT)?)
     }
 
     pub fn set(&self, table: u32, place: u32) -> Result<&Arc<Set>> {
@@ -749,11 +753,11 @@ impl<'a> Batch<'a> {
             owner: owned.then_some(self.reply.port),
             last: 0,
             chains: Places::default(),
-            chain_names: BTreeMap::new(),
+            chain_names: Directory::default(),
             sets: Places::default(),
-            set_names: BTreeMap::new(),
+            set_names: Directory::default(),
             objects: Places::default(),
-            object_names: BTreeMap::new(),
+            object_names: Directory::default(),
         };
         let place = self.ruleset.tables.add(Arc::new(table));
         self.ruleset.names.insert((family, name), place);
@@ -857,7 +861,7 @@ impl<'a> Batch<'a> {
         }
         let wanted = attrs.string(name, NAME)?.ok_or(Errno::EINVAL)?;
         match self.table(table).chain_names.get(wanted) {
-            Some(&place) => Ok(place),
+            Some(place) => Ok(place),
             None => blame(Errno::ENOENT, attrs.get(name)),
         }
     }
@@ -869,7 +873,7 @@ impl<'a> Batch<'a> {
         let handle = attrs.be64(HANDLE)?;
         let old = match (handle, name) {
             (Some(_), _) => Some(self.named_chain(table, attrs, NAME, HANDLE)?),
-            (None, Some(name)) => self.table(table).chain_names.get(name).copied(),
+            (None, Some(name)) => self.table(table).chain_names.get(name),
             (None, None) if attrs.has(ID) => None,
             (None, None) => return Err(Errno::EINVAL.into()),
         };
@@ -978,7 +982,7 @@ impl<'a> Batch<'a> {
         };
         let target = self.table_mut(table);
         if let Some(name) = &renamed {
-            if target.chain_names.contains_key(name) {
+            if target.chain_names.get(name).is_some() {
                 return blame(Errno::EEXIST, attrs.get(NAME));
             }
         }
@@ -1343,7 +1347,7 @@ impl<'a> Batch<'a> {
             return Err(Errno::EINVAL.into());
         }
         let mut set = read_set(attrs, self.secret, &self.ruleset.live)?;
-        if let Some(&old) = self.table(table).set_names.get(name) {
+        if let Some(old) = self.table(table).set_names.get(name) {
             if flags & nlm::EXCL != 0 {
                 return blame(Errno::EEXIST, attrs.get(NAME));
             }
@@ -1411,7 +1415,7 @@ impl<'a> Batch<'a> {
         for number in (0..first).chain(near..=names.len()).chain(first..near) {
             let digits = format!("{number}");
             let name = [&name[..at], digits.as_bytes(), &name[at + 2..]].concat();
-            if !names.contains_key(&name[..]) {
+            if names.get(&name[..]).is_none() {
                 return Ok(name.into());
             }
         }

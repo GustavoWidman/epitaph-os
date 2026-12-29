@@ -22,7 +22,7 @@ use super::{
     batch::{object_name, read_base, read_set, userdata},
     table_flag,
     write::{self, attribute as a, kind, ITEM},
-    Base, Batch, Chain, Limits, Object, Places, Rule, Ruleset, Table, NAME, SUBSYSTEM,
+    Base, Batch, Chain, Directory, Limits, Object, Places, Rule, Ruleset, Table, NAME, SUBSYSTEM,
 };
 use crate::{
     context::{family, Host},
@@ -403,7 +403,7 @@ pub(crate) struct Reader<'a> {
 /// The handle in attribute `kind`, which nothing in `things` has.
 fn read_handle<T: super::Handle>(attrs: &Attrs, kind: u16, things: &Places<T>) -> Result<u64> {
     match attrs.be64(kind)?.ok_or(Errno::EINVAL)? {
-        handle if things.order.contains_key(&handle) => Err(Errno::EEXIST.into()),
+        handle if things.order.get(&handle).is_some() => Err(Errno::EEXIST.into()),
         handle => Ok(handle),
     }
 }
@@ -505,11 +505,11 @@ impl<'a> Reader<'a> {
             owner,
             last: 0,
             chains: Places::default(),
-            chain_names: BTreeMap::new(),
+            chain_names: Directory::default(),
             sets: Places::default(),
-            set_names: BTreeMap::new(),
+            set_names: Directory::default(),
             objects: Places::default(),
-            object_names: BTreeMap::new(),
+            object_names: Directory::default(),
         };
         let key = (family, table.name.clone());
         let place = ruleset.tables.add(Arc::new(table));
@@ -642,7 +642,7 @@ impl<'a> Reader<'a> {
         let place = self.of(family, attrs, TABLE)?;
         let table = self.batch.table(place);
         let chain = table.chain_names.get(read_name(attrs, CHAIN)?);
-        let chain = *chain.ok_or(Errno::ENOENT)?;
+        let chain = chain.ok_or(Errno::ENOENT)?;
         let handle = attrs.be64(HANDLE)?.ok_or(Errno::EINVAL)?;
         let mut rule = self.batch.build_rule(place, family, chain, attrs)?;
         rule.handle = handle;

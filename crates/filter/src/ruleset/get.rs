@@ -240,7 +240,7 @@ impl Get<'_> {
     fn chain(&self, table: &Table, kind: u16) -> Result<Arc<Chain>> {
         let name = self.attrs.string(kind, NAME)?.ok_or(Errno::EINVAL)?;
         let place = table.chain_names.get(name);
-        match place.and_then(|&place| table.chain(place)) {
+        match place.and_then(|place| table.chain(place)) {
             Some(chain) => Ok(chain.clone()),
             None => blame(Errno::ENOENT, self.attrs.get(kind)),
         }
@@ -294,7 +294,7 @@ impl Get<'_> {
                     return place.things(&table.chains, rules);
                 };
                 let chain = table.chain_names.get(name);
-                let chain = chain.and_then(|&at| table.chain(at));
+                let chain = chain.and_then(|at| table.chain(at));
                 chain.is_none_or(|chain| place.thing(&**chain, rules))
             }))
         };
@@ -333,7 +333,7 @@ impl Get<'_> {
     fn set(&self, table: &Table, kind: u16) -> Result<Arc<Set>> {
         let name = self.attrs.string(kind, NAME)?.ok_or(Errno::EINVAL)?;
         let place = table.set_names.get(name);
-        match place.and_then(|&place| table.set(place)) {
+        match place.and_then(|place| table.set(place)) {
             Some(set) => Ok(set.clone()),
             None => blame(Errno::ENOENT, self.attrs.get(kind)),
         }
@@ -368,7 +368,7 @@ impl Get<'_> {
             let table = table.filter(|table| table.handle == table_handle);
             let table = table.ok_or(Errno::ENOENT)?;
             let place = table.set_names.get(&set_name);
-            let set = place.and_then(|&place| table.set(place));
+            let set = place.and_then(|place| table.set(place));
             let set = set.filter(|set| set.handle == set_handle);
             let set = set.ok_or(Errno::ENOENT)?;
             let body = write::body(ruleset, family);
