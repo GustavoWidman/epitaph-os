@@ -1537,6 +1537,7 @@ expect ^hello-42$
 | `arch <architecture>` | Run only on `x86_64` or `aarch64` |
 | `options <text>` | Add to the kernel's command line. The script gets a boot of its own |
 | `timeout <seconds>` | Time each later `expect` may wait; 20 by default. `timeout boot` is as long as the boot may take |
+| `least <seconds>` | The next `expect` fails if its match comes sooner than that |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
 | `send <text>` | Type the text and a newline |
 | `machine <name>` | Another board of QEMU's than the usual one, on aarch64 alone and in a boot of its own: `virt-el2`, whose firmware runs at EL2, `virt-unknown`, whose tables do not say that QEMU made them, `virt-screen`, which has a screen and no `console=` on the kernel's command line, or `sbsa-ref`, with the firmware that QEMU's own tests take. It needs `kernel epitaph` |
