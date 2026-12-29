@@ -29,7 +29,7 @@ use self::system::NetText;
 pub(crate) use self::thread::state;
 use self::view::View;
 pub use self::{
-    system::{RELEASE, VERSION},
+    system::VERSION,
     text::{Key, Lines, Piece},
     view::check_options,
     watch::{mounts_changed, names_changed, swaps_changed},

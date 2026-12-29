@@ -60,9 +60,6 @@ use crate::{
     trial, unix, uring,
 };
 
-/// The release `uname` reports: the Linux whose interface programs may expect,
-/// and the version of Epitaph.
-pub const RELEASE: &str = concat!("6.18.0-epitaph-", env!("CARGO_PKG_VERSION"));
 pub const VERSION: &str = "#1 SMP Epitaph";
 
 pub(super) static ROOT: Table = Table {
@@ -976,7 +973,7 @@ static SYS_KERNEL: Table = Table {
         ("msgmnb", Entry::Control(ipc::msgmnb, ipc::set_msgmnb)),
         ("msgmni", Entry::Control(ipc::msgmni, ipc::set_msgmni)),
         ("ngroups_max", Entry::File(|| line(65536))),
-        ("osrelease", Entry::File(|| text(RELEASE))),
+        ("osrelease", Entry::File(|| text(crate::release()))),
         ("ostype", Entry::File(|| text("Linux"))),
         ("overflowgid", Entry::File(|| line(OVERFLOW_ID.into()))),
         ("overflowuid", Entry::File(|| line(OVERFLOW_ID.into()))),
@@ -1748,7 +1745,7 @@ fn loadavg() -> String {
 }
 
 fn version() -> String {
-    format!("Linux version {RELEASE} (epitaph) {VERSION}\n")
+    format!("Linux version {} (epitaph) {VERSION}\n", crate::release())
 }
 
 fn cmdline() -> String {
