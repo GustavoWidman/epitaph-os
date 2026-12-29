@@ -49,10 +49,21 @@ def listens(host, port):
         return False
 
 
+def resolves(name):
+    try:
+        socket.gethostbyname(name)
+        return True
+    except OSError:
+        return False
+
+
 def ready():
     """The services that say nothing when they are up have to take connections."""
     for host, port in [("127.0.0.1", 53), ("127.0.0.1", 11332), ("127.0.0.1", 11334), (ONE, 25), (TWO, 25), ("127.0.0.1", 993)]:
         until(f"{host}:{port}", lambda: listens(host, port))
+    # AdGuard Home reads a list that is new to it five seconds after it started.
+    # Postfix puts mail aside for minutes if it cannot find the other server.
+    until("the names", lambda: resolves("mx.two.test"))
 
 
 def message(sender, to, subject, body="Hello.\n", **headers):
