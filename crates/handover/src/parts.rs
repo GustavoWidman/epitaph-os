@@ -462,7 +462,8 @@ fields! {
         pub holder: Holder,
         /// Counted from 0.
         pub part: u32,
-        pub data: Bytes,
+        /// What programs sent to each other may be secret.
+        pub data: Payload,
     }
 
     pub struct EventFd {

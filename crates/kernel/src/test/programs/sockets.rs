@@ -11,8 +11,8 @@ use abi::OpenFlags;
 use handover::{
     parts::{
         Attribute, Descriptor, File, Holder, KeptOptions, Listening, Message, Messages, Nameless,
-        Peer, Role, Sender, SocketKind, StampOptions, To, UnixAddress, UnixOptions, UnixSocket,
-        Waiting, INITIAL,
+        Payload, Peer, Role, Sender, SocketKind, StampOptions, To, UnixAddress, UnixOptions,
+        UnixSocket, Waiting, INITIAL,
     },
     Bytes, Record,
 };
@@ -237,7 +237,7 @@ pub fn add(record: &mut Record, [peer, sender]: [u64; 2]) {
     let waiting = |socket, data: &[u8]| Waiting {
         holder: Holder::unix(socket),
         part: 0,
-        data: bytes(data),
+        data: Payload(data.to_vec()),
     };
     let own = [waiting(1, b"some and"), waiting(6, b"one")];
     record.waiting.extend(own);

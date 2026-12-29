@@ -73,9 +73,23 @@ fields! {
     }
 }
 
-/// The bytes of a key, which are wiped when they go.
+/// Bytes that are wiped when they go, as those of a key.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Payload(pub Vec<u8>);
+
+impl Payload {
+    /// Moves the bytes to memory for `capacity` of them, and wipes them where
+    /// they were.
+    pub(crate) fn grow(&mut self, capacity: usize) -> Result<(), Why> {
+        let mut grown = Vec::new();
+        grown
+            .try_reserve_exact(capacity)
+            .map_err(|_| Why::NoMemory)?;
+        grown.extend_from_slice(&self.0);
+        *self = Self(grown);
+        Ok(())
+    }
+}
 
 impl Drop for Payload {
     fn drop(&mut self) {
