@@ -228,6 +228,36 @@ fn a_process_is_told_who_it_is() {
 }
 
 #[test]
+fn a_process_is_told_what_terminal_it_is_on() {
+    let told = |settings: &str, line: &str, console: &str| {
+        let exec = exec(settings);
+        let words = unit::command_line::words(line);
+        let variables = exec.terminal_environment(&words, Some(console));
+        let texts = variables
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"));
+        exec.is_on_terminal()
+            .then(|| texts.collect::<Vec<_>>().join(" "))
+    };
+    let told_of = |settings: &str, line: &str, console: &str, text: &str| {
+        let told = told(settings, line, console);
+        assert_eq!(told.as_deref(), Some(text), "{settings}, {line}, {console}");
+    };
+    assert_eq!(told("TTYReset=yes", "", "tty0"), None);
+    told_of("TTYPath=/dev/tty7", "", "ttyS0", "TERM=linux");
+    let serial = "TERM=vt220 COLORTERM=truecolor";
+    told_of("TTYPath=/dev/ttyS0", "TERM=xterm", "tty0", serial);
+    let line = "systemd.tty.term.ttyS0=dumb systemd.tty.term.ttyS0=xterm";
+    told_of("TTYPath=/dev/ttyS0", line, "tty0", "TERM=xterm");
+    told_of("StandardOutput=tty", "", "tty0", "TERM=linux");
+    told_of("StandardInput=tty", "", "ttyS0", "TERM=vt220");
+    let line = "systemd.tty.term.console=vt100";
+    told_of("StandardInput=tty", line, "tty0", "TERM=vt100");
+    let line = "TERM=xterm COLORTERM=24bit";
+    told_of("StandardInput=tty", line, "tty0", line);
+}
+
+#[test]
 fn a_dynamic_user_is_confined() {
     let exec = exec("DynamicUser=yes\nStateDirectory=x\nRuntimeDirectory=x\nProtectSystem=no");
     let sandbox = &exec.sandbox;
