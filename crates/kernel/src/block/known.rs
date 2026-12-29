@@ -1,6 +1,6 @@
-//! The disks that the last kernel had filesystems or swap areas on. Programs
-//! know each by a name and by numbers, which it gets again, wherever it is
-//! found: by what is on it, and not by where it is.
+//! The disks that the last kernel had filesystems or swap areas on, or made
+//! other disks of. Programs know each by a name and by numbers, which it gets
+//! again, wherever it is found: by what is on it, and not by where it is.
 //!
 //! No disk ever gets another name. While drivers look for disks, those they
 //! find are held back, and get their names once all are known. One that comes
@@ -13,11 +13,11 @@ use core::{
     time::Duration,
 };
 
-use handover::parts::{DiskFilesystem, DiskSettings, SwapArea};
+use handover::parts::{DiskFilesystem, DiskPart, DiskSettings, LowerDisk, SwapArea};
 use vfs::Dev;
 
 use super::{
-    devices, introduce,
+    devices, introduce, loop_device, mapper,
     names::{names_by_probing, Identity},
     partition::{self, Extent},
     settings, whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
@@ -37,6 +37,9 @@ static IS_PROBING: AtomicBool = AtomicBool::new(true);
 struct Known {
     /// Those that nobody has found.
     disks: Vec<KnownDisk>,
+    /// Those that are found and that nothing but their first bytes tells from
+    /// others.
+    given: Vec<Given>,
     /// What drivers found, in that order.
     held_back: Vec<Found>,
 }
@@ -47,6 +50,24 @@ pub(super) struct Found {
     pub(super) kind: Kind,
     pub(super) disk: Disk,
     pub(super) is_probed: bool,
+}
+
+impl Known {
+    /// Notes that `disk` is found.
+    fn note(&mut self, disk: &KnownDisk) {
+        if disk.may_have_copies() {
+            self.given.push(Given {
+                name: disk.name().into(),
+                left: disk.left.clone(),
+            });
+        }
+    }
+}
+
+/// A disk of the last kernel that is found, for a look at those that come later.
+struct Given {
+    name: String,
+    left: Vec<Left>,
 }
 
 /// What a disk is called, and what `BLKROSET` made read-only.
@@ -85,11 +106,12 @@ impl From<Identity> for Named {
 pub(crate) struct KnownDisk {
     named: Named,
     left: Vec<Left>,
-    /// The name of a disk that it might have been, and why that is another.
-    not: Option<(String, String)>,
+    /// The names of the disks that it might have been, and why each is another.
+    not: Vec<(String, String)>,
 }
 
-/// A filesystem or a swap area that was left on a disk.
+/// A filesystem, a swap area or a part of another disk that was left on a disk.
+#[derive(Clone)]
 struct Left {
     /// 0 for the whole disk.
     partition: u32,
@@ -127,31 +149,60 @@ impl<'a> Recorded<'a> {
     /// `None` for one that is a file.
     fn area(part: &'a SwapArea) -> Option<Self> {
         let on = part.disk.as_ref()?;
-        Some(Self {
-            name: &on.name.0,
-            disk: on.disk,
-            is_disk_protected: on.is_disk_protected,
-            device: on.device,
-            is_protected: on.is_protected,
+        Some(Self::with(on, Mark::Swap(part.header)))
+    }
+
+    fn lower(disk: &'a LowerDisk) -> Self {
+        Self::with(&disk.part, Mark::First(disk.first))
+    }
+
+    fn with(on: &'a DiskPart, mark: Mark) -> Self {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let DiskPart {
+            name,
+            disk,
+            is_disk_protected,
+            partition,
+            device,
+            is_protected,
+            len,
+        } = on;
+        Self {
+            name: &name.0,
+            disk: *disk,
+            is_disk_protected: *is_disk_protected,
+            device: *device,
+            is_protected: *is_protected,
             left: Left {
-                partition: on.partition,
-                len: on.len,
-                mark: Mark::Swap(part.header),
+                partition: *partition,
+                len: *len,
+                mark,
             },
-        })
+        }
+    }
+
+    /// Whether a driver finds it. The kernel makes the others by their numbers.
+    fn is_found(&self) -> bool {
+        let major = Dev::decode(self.disk).major;
+        major != loop_device::MAJOR && major != mapper::MAJOR
     }
 }
 
 impl KnownDisk {
-    /// The disks of `filesystems` and `areas`, whose names and numbers nobody
-    /// else gets from here on.
+    /// The disks of `filesystems` and `areas` and those `below` others, whose
+    /// names and numbers nobody else gets from here on. Those that are made of
+    /// others are none of them.
     pub(crate) fn all_of(
         filesystems: &[DiskFilesystem],
         areas: &[SwapArea],
+        below: &[LowerDisk],
     ) -> Result<Vec<Self>, String> {
         let mut disks: Vec<Self> = Vec::new();
         let filesystems = filesystems.iter().map(Recorded::filesystem);
-        for part in filesystems.chain(areas.iter().filter_map(Recorded::area)) {
+        let areas = areas.iter().filter_map(Recorded::area);
+        let all = filesystems.chain(areas);
+        let all = all.chain(below.iter().map(Recorded::lower));
+        for part in all.filter(Recorded::is_found) {
             let name = String::from_utf8_lossy(part.name);
             let known = disks.iter().position(|disk| disk.name() == name);
             let at = match known {
@@ -171,7 +222,7 @@ impl KnownDisk {
                             ..identity.into()
                         },
                         left: Vec::new(),
-                        not: None,
+                        not: Vec::new(),
                     });
                     disks.len() - 1
                 }
@@ -200,6 +251,31 @@ impl KnownDisk {
 
     pub(crate) fn name(&self) -> &str {
         &self.named.identity.name
+    }
+
+    /// Whether it is known by its first bytes. Whoever copies a disk copies
+    /// those, and nobody writes them anew when the disk is used, so the name of
+    /// one says nothing.
+    fn may_have_copies(&self) -> bool {
+        let mut left = self.left.iter();
+        left.any(|left| matches!(left.mark, Mark::First(_)))
+    }
+
+    /// Notes that the disk called `name` is another one, and why.
+    fn is_not(&mut self, name: &str, why: String) {
+        self.not.push((name.into(), why));
+    }
+
+    /// Which disks are not it, for a message.
+    pub(crate) fn others(&self) -> String {
+        let mut text = String::new();
+        for (name, why) in &self.not {
+            text += if text.is_empty() { ": on " } else { ", on " };
+            text += name;
+            text += " ";
+            text += why;
+        }
+        text
     }
 }
 
@@ -235,9 +311,9 @@ impl Candidate {
         })
     }
 
-    /// Fails, with the reason, unless all that was left on `known` is here.
-    fn is(&self, known: &KnownDisk) -> Result<(), String> {
-        known.left.iter().try_for_each(|left| {
+    /// Fails, with the reason, unless all that is `left` of a disk is here.
+    fn has(&self, left: &[Left]) -> Result<(), String> {
+        left.iter().try_for_each(|left| {
             let device = match left.partition {
                 0 => self.whole.clone(),
                 number => {
@@ -254,61 +330,73 @@ impl Candidate {
 
 /// Takes the disks out of `known` that are among `candidates`, and returns for
 /// each of those which one it is. Of several with the same on them it is the
-/// one that has the name anyway.
+/// one that has the name anyway, unless that says nothing.
 pub(crate) fn recognize(
     known: &mut Vec<KnownDisk>,
     candidates: &[Option<Candidate>],
 ) -> Result<Vec<Option<KnownDisk>>, String> {
     let mut given: Vec<Option<KnownDisk>> = candidates.iter().map(|_| None).collect();
     let mut left = Vec::new();
-    for mut disk in mem::take(known) {
+    for disk in mem::take(known) {
         let named = |candidate: &Option<Candidate>| {
             candidate
                 .as_ref()
                 .is_some_and(|candidate| candidate.name == disk.name())
         };
         let at = candidates.iter().position(named);
-        match at.and_then(|at| Some((at, candidates[at].as_ref()?.is(&disk)))) {
-            Some((at, Ok(()))) => given[at] = Some(disk),
-            Some((_, Err(why))) => {
-                disk.not = Some((disk.name().into(), why));
-                left.push(disk);
-            }
+        let at = at.filter(|_| !disk.may_have_copies());
+        let has_all = |at: &usize| {
+            let candidate = candidates[*at].as_ref();
+            candidate.is_some_and(|candidate| candidate.has(&disk.left).is_ok())
+        };
+        match at.filter(has_all) {
+            Some(at) => given[at] = Some(disk),
             None => left.push(disk),
         }
     }
-    for disk in left {
-        let is_it = |(at, candidate): &(usize, &Option<Candidate>)| {
-            let is = |candidate: &Candidate| candidate.is(&disk).is_ok();
-            given[*at].is_none() && candidate.as_ref().is_some_and(is)
-        };
-        let same: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(is_it)
-            .map(|(at, _)| at)
-            .collect();
+    for mut disk in left {
+        let mut same = Vec::new();
+        for (at, candidate) in candidates.iter().enumerate() {
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            if given[at].is_some() && !disk.may_have_copies() {
+                continue;
+            }
+            match candidate.has(&disk.left) {
+                Ok(()) => same.push(at),
+                Err(why) => disk.is_not(&candidate.name, why),
+            }
+        }
         match same[..] {
             [] => known.push(disk),
-            [at] => given[at] = Some(disk),
+            [at] if given[at].is_none() => given[at] = Some(disk),
             _ => {
-                let count = same.len();
-                return Err(format!("{count} disks have what was on {}", disk.name()));
+                let names = same.iter().filter_map(|&at| candidates[at].as_ref());
+                let names: Vec<&str> = names.map(|disk| &disk.name[..]).collect();
+                return Err(cannot_tell(disk.name(), &names));
             }
         }
     }
     Ok(given)
 }
 
-/// Waits for the disks of `filesystems` and `areas`, which the last kernel
-/// left. Called before the drivers look for any.
+/// Why nobody can say which of the disks called `names` was `known`.
+fn cannot_tell(known: &str, names: &[&str]) -> String {
+    let (count, names) = (names.len(), names.join(", "));
+    format!("{count} disks have what was on {known}: {names}")
+}
+
+/// Waits for the disks of `record`, which the last kernel left. Called before
+/// the drivers look for any.
 #[cfg(not(feature = "ktest"))]
-pub(crate) fn expect(filesystems: &[DiskFilesystem], areas: &[SwapArea]) -> Result<(), String> {
-    let disks = KnownDisk::all_of(filesystems, areas)?;
+pub(crate) fn expect(record: &handover::Record) -> Result<(), String> {
+    let (filesystems, areas) = (&record.disk_filesystems, &record.swap_areas);
+    let disks = KnownDisk::all_of(filesystems, areas, &record.lower_disks)?;
     if !disks.is_empty() {
         *KNOWN.lock() = Some(Known {
             disks,
-            held_back: Vec::new(),
+            ..Known::default()
         });
     }
     Ok(())
@@ -332,14 +420,22 @@ pub(super) fn name(on: &Arc<Device>, kind: Kind, disk: Disk) -> Option<(Found, N
         return None;
     }
     if let Some(candidate) = Candidate::new(&found.disk, String::new()) {
-        let is_it = |disk: &KnownDisk| candidate.is(disk).is_ok();
+        let is_there = |given: &&Given| candidate.has(&given.left).is_ok();
+        if let Some(Given { name, .. }) = waiting.given.iter().find(is_there) {
+            let why = cannot_tell(name, &[name, "one that came later"]);
+            fail(format_args!("cannot go on with the disks: {why}"));
+        }
+        let is_it = |disk: &KnownDisk| candidate.has(&disk.left).is_ok();
         if let Some(at) = waiting.disks.iter().position(is_it) {
-            return Some((found, waiting.disks.remove(at).named));
+            let disk = waiting.disks.remove(at);
+            waiting.note(&disk);
+            return Some((found, disk.named));
         }
         let identity = kind.identity();
         for disk in &mut waiting.disks {
-            let why = candidate.is(disk).err();
-            disk.not = why.map(|why| (identity.name.clone(), why));
+            if let Err(why) = candidate.has(&disk.left) {
+                disk.is_not(&identity.name, why);
+            }
         }
         return Some((found, identity.into()));
     }
@@ -365,6 +461,7 @@ pub(crate) fn name_all() {
         let given = given.unwrap_or_else(|why| {
             fail(format_args!("cannot go on with the files: {why}"));
         });
+        given.iter().flatten().for_each(|disk| waiting.note(disk));
         let kinds: Vec<Kind> = held_back.iter().map(|found| found.kind).collect();
         let named = name_each(&kinds, given, &waiting.disks);
         held_back.into_iter().zip(named).collect::<Vec<_>>()
@@ -405,10 +502,8 @@ pub(crate) fn find(name: &[u8], device: u64) -> Result<Arc<BlockDevice>, String>
         let known = KNOWN.lock();
         let mut disks = known.iter().flat_map(|known| &known.disks);
         let missing = disks.find(|disk| disk.name().as_bytes() == name);
-        match missing.and_then(|disk| disk.not.as_ref()) {
-            Some((name, why)) => format!("no disk is it, and on {name} {why}"),
-            None => "no disk is it".into(),
-        }
+        let others = missing.map(KnownDisk::others).unwrap_or_default();
+        format!("no disk is it{others}")
     })
 }
 
@@ -421,9 +516,11 @@ pub(crate) fn all_are_found() {
 
 /// Fails, with the reason, if another kernel would not find `device` where it
 /// is on its disk, with `len` bytes at least: programs may have written another
-/// table while it was in use.
+/// table while it was in use. Nobody looks for a partition of a loop disk in a
+/// table, as the record has where it is.
 pub(crate) fn is_in_table(device: &BlockDevice, len: u64) -> Result<(), String> {
-    let Some(partition) = &device.partition else {
+    let partition = device.partition.as_ref();
+    let Some(partition) = partition.filter(|_| device.hardware().is_some()) else {
         return Ok(());
     };
     let number = partition.number;
@@ -454,20 +551,18 @@ pub(crate) fn is_in_table(device: &BlockDevice, len: u64) -> Result<(), String> 
 /// device for that of `device`, which has `len` bytes and something at rest
 /// that is known by `mark`. It finds two with the same on them, and has only
 /// the names that it gives them. `asks` is called with the name of each disk
-/// before that is read.
+/// before that is read. A disk that is made of others has its number, which no
+/// other one gets.
 pub(crate) fn is_unmistakable(
     device: &BlockDevice,
     len: u64,
     mark: Mark,
     asks: impl Fn(&str),
 ) -> Result<(), String> {
-    let number = |device: &BlockDevice| device.partition.as_ref().map(|at| at.number);
-    let mut others = devices();
-    others.retain(|other| {
-        !Arc::ptr_eq(&other.disk, &device.disk)
-            && matches!(other.disk.driver, Backend::Hardware(_))
-            && number(other) == number(device)
-    });
+    if device.hardware().is_none() {
+        return Ok(());
+    }
+    let others = beside(device);
     let is_twin = |other: &&Arc<BlockDevice>| {
         asks(&other.name);
         mark.is_on(other, len).is_ok()
@@ -478,6 +573,19 @@ pub(crate) fn is_unmistakable(
         }
         _ => Ok(()),
     }
+}
+
+/// What drivers found besides the disk of `device` that is the same partition of
+/// another disk, or another disk.
+pub(super) fn beside(device: &BlockDevice) -> Vec<Arc<BlockDevice>> {
+    let number = |device: &BlockDevice| device.partition.as_ref().map(|at| at.number);
+    let mut others = devices();
+    others.retain(|other| {
+        !Arc::ptr_eq(&other.disk, &device.disk)
+            && other.hardware().is_some()
+            && number(other) == number(device)
+    });
+    others
 }
 
 /// Whether the drivers of another kernel would lead to the name of `disk`.

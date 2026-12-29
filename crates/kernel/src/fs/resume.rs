@@ -7,28 +7,31 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use handover::{
-    parts::{DiskFilesystem, SwapArea},
+    parts::{DiskFilesystem, DiskPart},
     Record,
 };
 use vfs::{FileSystem, Inode};
 
 use super::{ext4, vfat};
 use crate::{
-    block::{self, known, BlockDevice},
+    block::{self, known, lower, BlockDevice},
     fail,
     kexec::programs::pages_to_mount,
     log,
     mm::{self, swap, PAGE_SIZE},
 };
 
-/// What tells the disk of a filesystem at rest or of a swap area from that of
-/// another one, and that of a filesystem from its own after anybody used it.
+/// What tells the disk of a filesystem at rest, of a swap area or of another
+/// disk from that of another one, and that of a filesystem from its own after
+/// anybody used it.
 #[derive(Clone, Copy)]
 pub enum Mark {
     Ext4(::ext4::Rest),
     Fat(::fat::Rest),
     /// The CRC-32C of the header, which has a random number.
     Swap(u32),
+    /// That of the first bytes of what a mapped disk or a loop disk is on.
+    First(u32),
 }
 
 impl Mark {
@@ -53,6 +56,7 @@ impl Mark {
             Self::Ext4(rest) => ext4::resume::is_left_on(device, rest),
             Self::Fat(rest) => vfat::resume::is_left_on(device, rest),
             Self::Swap(header) => swap::is_left_on(device, header),
+            Self::First(first) => lower::starts_with(device, len, first),
         }
     }
 }
@@ -106,7 +110,12 @@ pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
         (part.number, resumed)
     });
     let resumed: Vec<_> = resumed.collect();
-    record.swap_areas.iter().for_each(wait_for);
+    record.lower_disks.iter().for_each(|disk| {
+        wait_for(&disk.part, "what is made of");
+    });
+    let areas = record.swap_areas.iter();
+    let of_areas = areas.filter_map(|area| area.disk.as_ref());
+    of_areas.for_each(|part| wait_for(part, "the swap area on"));
     known::all_are_found();
     if !resumed.is_empty() {
         let took = free.saturating_sub(mm::stats().free_bytes);
@@ -121,16 +130,12 @@ pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
     resumed
 }
 
-/// Waits for the disk of `area`, unless that is a file. The machine stops if it
-/// does not come.
-fn wait_for(area: &SwapArea) {
-    if let Some(on) = &area.disk {
-        if let Err(why) = known::find(&on.name.0, on.device) {
-            let disk = name_of(&on.name.0, on.partition);
-            fail(format_args!(
-                "cannot go on with the swap area on {disk}: {why}"
-            ));
-        }
+/// Waits for the disk of `part`, which has something on it. The machine stops if
+/// it does not come, and says `what` before the name of the disk.
+fn wait_for(part: &DiskPart, what: &str) {
+    if let Err(why) = known::find(&part.name.0, part.device) {
+        let disk = name_of(&part.name.0, part.partition);
+        fail(format_args!("cannot go on with {what} {disk}: {why}"));
     }
 }
 
