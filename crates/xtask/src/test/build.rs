@@ -437,7 +437,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             bins.push("target");
         }
         if services {
-            bins.extend(["peer", "probe", "served"]);
+            bins.extend(["nfs_beside", "peer", "probe", "served"]);
         }
         if proxies {
             bins.push("origin");
@@ -488,12 +488,12 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         if let Some(init) = init {
             if services {
                 let dir = userspace_dir().join("services");
-                let mut programs = programs(&["runner", "peer", "probe", "served"]);
+                let mut programs = programs(&["runner", "nfs_beside", "peer", "probe", "served"]);
                 for script in ["lib", "last"] {
                     programs.push((script.to_string(), dir.join(script)));
                 }
                 let modules = match needs(Initramfs::Services, Some(Kernel::Linux)) {
-                    true => linux_modules::modules(target, &["fuse"])?,
+                    true => linux_modules::modules(target, &linux_modules::SERVICES)?,
                     false => Vec::new(),
                 };
                 build_services_initramfs(

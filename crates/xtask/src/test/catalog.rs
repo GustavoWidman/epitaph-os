@@ -928,7 +928,7 @@ const CAIRN_TESTS: [&str; 78] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 63] = [
+const NOT_ON_CAIRN: [(&str, &str); 64] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -995,6 +995,7 @@ const NOT_ON_CAIRN: [(&str, &str); 63] = [
         "mounted_during_unmount",
         "its own ext4 and FAT, on a disk that it suspends",
     ),
+    ("nfs_silent", "about a server; the other disk suite runs it"),
     ("nowait_sync.sh", "the block bitmaps of ext4"),
     ("partition_numbers.sh", "partitions of loop devices"),
     ("quotactl", "ext4 with its quotas off; Cairn has none"),
@@ -1399,7 +1400,7 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 11] = [
+pub(super) const OWN_BOOT: [&str; 13] = [
     NO_SCREEN,
     LAST_WORDS_TEST,
     NFS_TESTS[0],
@@ -1409,12 +1410,16 @@ pub(super) const OWN_BOOT: [&str; 11] = [
     NFS_TESTS[4],
     NFS_TESTS[5],
     NFS_TESTS[6],
+    NFS_TESTS[7],
+    NFS_TESTS[8],
     MAIL_RESETS[0],
     MAIL_RESETS[1],
 ];
 
 /// These tests use the files of a server, which is Linux on a machine beside.
-pub(super) const NFS_TESTS: [&str; 7] = [
+pub(super) const NFS_TESTS: [&str; 9] = [
+    "disk::nfs_silent",
+    "services::nfs_down",
     "user::nfs_away",
     "user::nfs_changes",
     "user::nfs_deep",
@@ -1427,9 +1432,17 @@ pub(super) const NFS_TESTS: [&str; 7] = [
 /// How much longer than others such a test may take, as the runner has it too.
 pub(super) fn nfs_waits(name: &str) -> Duration {
     Duration::from_secs(match name {
-        "user::nfs_away" | "user::nfs_losses" => 150,
+        "disk::nfs_silent" | "user::nfs_away" | "user::nfs_losses" => 150,
+        // The server is away until the machine is off, and process 1 gives its
+        // last `sync` and the unmount as long as [`nfs_options`] says.
+        "services::nfs_down" => 40,
         _ => 20,
     })
+}
+
+/// What such a test needs on the kernel's command line.
+pub(super) fn nfs_options(name: &str) -> Option<String> {
+    (name == "services::nfs_down").then(|| "epitaph.disk-patience=5".into())
 }
 
 /// The host resets the machine in the middle of these, and they go on after

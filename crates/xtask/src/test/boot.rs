@@ -1036,12 +1036,14 @@ impl Session {
                 isolated: true,
                 ..Card::default()
             }),
-            Image::User => boot.variant.cable.as_ref().map(|cable| Card {
-                // Two machines on a cable have different addresses.
-                index: matches!(cable, Cable::At(_)).into(),
-                cable: Some(cable.clone()),
-                ..Card::default()
-            }),
+            Image::User | Image::Disk | Image::Services => {
+                boot.variant.cable.as_ref().map(|cable| Card {
+                    // Two machines on a cable have different addresses.
+                    index: matches!(cable, Cable::At(_)).into(),
+                    cable: Some(cable.clone()),
+                    ..Card::default()
+                })
+            }
             _ => host
                 .as_ref()
                 .map(|host| host.card(image.card().expect("network image"))),
@@ -1359,8 +1361,10 @@ impl Session {
         let limit = scaled(boot.time_limit());
         let kernels = Kernels::of(boot);
         let mut idle = scaled(image.idle_timeout());
+        let mut shutdown = scaled(image.shutdown_timeout());
         if let Some(name) = boot.variant.alone.filter(|_| boot.has_other_beside()) {
             idle += nfs_waits(name);
+            shutdown += nfs_waits(name);
         }
         // A boot that a script has for itself never comes to the end of the
         // suite if the script ends in a reset.
@@ -1518,7 +1522,7 @@ impl Session {
                     break Ok(());
                 }
                 let since = *done_at.get_or_insert(now);
-                if now.duration_since(since) > scaled(image.shutdown_timeout()) {
+                if now.duration_since(since) > shutdown {
                     break Err(Stop::Hung(
                         "the machine did not power off after the suite ended".into(),
                     ));
