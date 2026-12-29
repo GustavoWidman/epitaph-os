@@ -148,12 +148,13 @@ const OWN: [(&str, &str); 16] = [
         "[Service]\nType=oneshot\nExecStart=/libexec/units_stay job short\n",
     ),
     ("area.swap", "[Swap]\nWhat=/area\n"),
-    // It stops if the machine restarts in order, and says so on the console.
+    // It stops if the machine restarts in order, and says so on the console
+    // after a while, in which nothing may turn the machine off.
     (
         "order.service",
         "[Unit]\nDescription=Order\n\
          [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=true\n\
-         ExecStop=sh -c '[ ! -e /run/last ] || echo \"kexec: units stopped in order before the trial ended\" > /dev/console'\n",
+         ExecStop=sh -c '[ ! -e /run/last ] || { sleep 0.5; echo \"kexec: units stopped in order before the trial ended\" > /dev/console; }'\n",
     ),
 ];
 /// Those that go on under each kernel.
@@ -222,8 +223,12 @@ fn become_manager() -> ! {
     let text = must(fs::read_to_string(UNITS), "reading the units");
     let units = text.split("== ").skip(1);
     let units = units.map(|unit| unit.split_once('\n').expect("a unit has a name"));
+    // It is still at work when the machine restarts by itself. A job that a
+    // signal ends has failed otherwise, and that would turn the machine off
+    // before the other units have stopped.
     let test = "[Unit]\nRequires=basic.target\nAfter=basic.target\nFailureAction=poweroff-force\n\
-                [Service]\nType=oneshot\nExecStart=/libexec/units_stay test\n";
+                [Service]\nType=oneshot\nSuccessExitStatus=SIGTERM\n\
+                ExecStart=/libexec/units_stay test\n";
     let others = [
         ("default.target", "[Unit]\nWants=test.service\n"),
         ("test.service", test),
