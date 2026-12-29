@@ -587,14 +587,15 @@ impl Programs {
             .try_for_each(|mm| user::leave::check(mm, is_marked))
     }
 
-    /// The keys that the record was written from, those of tunnels too. All are
-    /// wiped when they go.
+    /// The keys that the record was written from, those of tunnels and of disks
+    /// too. All are wiped when they go.
     pub fn take_keys(&mut self) -> impl Send {
         let record = &mut self.holding.record;
         (
             mem::take(&mut record.keys),
             mem::take(&mut record.wireguard_devices),
             mem::take(&mut record.wireguard_peers),
+            mem::take(&mut record.mapped_targets),
         )
     }
 

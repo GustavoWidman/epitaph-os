@@ -1,26 +1,33 @@
 //! Disks of the device mapper on their way to the next kernel.
 
 use alloc::{format, sync::Arc, vec, vec::Vec};
-use core::time::Duration;
+use core::{sync::atomic::Ordering, time::Duration};
 
+use abi::Errno;
 use handover::{
     parts::{
         CryptKey, CryptOptions, CryptTarget, DiskPart, Faults, FlakeyTarget, LowerDisk, MappedDisk,
-        MappedTable, MappedTarget, Payload, TargetKind, TargetPart,
+        MappedTable, MappedTarget, Payload, RingKey, TargetKind, TargetPart,
     },
     Bytes, Record,
 };
 use vfs::Dev;
 
-use super::{below, key, pattern, read, sealed, Below, CACHED, KEY, SECTOR};
+use super::{below, key, pattern, read, sealed, upper, write, Below, CACHED, KEY, SECTOR};
 use crate::{
     block::{
-        self,
-        mapper::{Mapped, MAJOR},
-        BlockDevice,
+        self, known,
+        lower::Looked,
+        mapper::{record, Mapped, MAJOR},
+        BlockDevice, Op,
     },
     device,
-    fs::resume::{self, OnDisks},
+    fs::{
+        rest,
+        resume::{self, OnDisks},
+    },
+    kexec::memory::scarce,
+    kprintln,
     namespace::UtsNs,
     process::leave::machine_only,
     test::{check, TestResult},
@@ -30,6 +37,11 @@ use crate::{
 /// The minor numbers of the disks, of which the first is on the second.
 const SECRET: u32 = 5;
 const VOLUME: u32 = 7;
+/// Those of one with a key from a keyring, of one whose key was wiped, and of
+/// one without any table.
+const RING: u32 = 8;
+const WIPED: u32 = 9;
+const EMPTY: u32 = 300;
 
 /// Takes all disks away that a test left.
 struct Cleared;
@@ -116,7 +128,8 @@ fn arrive(record: &Record) -> (OnDisks, Cleared) {
 
 /// A disk is made after those that it is on, whatever their numbers are, and is
 /// what it was: its table, its names, its numbers and what programs set. One
-/// that goes with its last close stays for as long as others may want it.
+/// that goes with its last close stays for as long as others may want it. What
+/// the kernel after that gets is the same again.
 pub(super) fn disks_are_made_again() -> TestResult {
     const SECTORS: usize = 64;
     let below = below(256, CACHED);
@@ -139,6 +152,11 @@ pub(super) fn disks_are_made_again() -> TestResult {
         on(number(VOLUME), 8),
         CryptKey::Bytes(Payload(key().into())),
     );
+    let ring = CryptKey::Ring(RingKey {
+        key: Payload(key()[..32].into()),
+        kind: Bytes(b"logon".into()),
+        name: Bytes(b"cryptsetup:1".into()),
+    });
     let mut record = machine_only(&UtsNs::initial());
     record.lower_disks = vec![lower(&below)];
     record.mapped_disks = vec![
@@ -155,6 +173,22 @@ pub(super) fn disks_are_made_again() -> TestResult {
             table: table(4),
             ..disk(VOLUME, b"vg-data")
         },
+        MappedDisk {
+            is_suspended: true,
+            table: table(1),
+            next: table(1),
+            ..disk(RING, b"ring")
+        },
+        MappedDisk {
+            is_suspended: true,
+            table: table(1),
+            ..disk(WIPED, b"wiped \"one\"")
+        },
+        MappedDisk {
+            sequence: 0,
+            read_ahead: 0,
+            ..disk(EMPTY, b"empty")
+        },
     ];
     record.mapped_targets = vec![
         target(SECRET, SECTORS as u64, secret),
@@ -162,6 +196,12 @@ pub(super) fn disks_are_made_again() -> TestResult {
         target(VOLUME, 8, TargetKind::Zero),
         target(VOLUME, 8, TargetKind::Error),
         target(VOLUME, 16, TargetKind::Flakey(flakey)),
+        target(RING, 64, crypt(on(ram, 0), ring)),
+        MappedTarget {
+            is_next: true,
+            ..target(RING, 8, TargetKind::Linear(on(ram, 200)))
+        },
+        target(WIPED, 64, crypt(on(ram, 64), CryptKey::Wiped(32))),
     ];
     let (held, _cleared) = arrive(&record);
 
@@ -204,6 +244,39 @@ pub(super) fn disks_are_made_again() -> TestResult {
     )?;
     check(read(&device, 144, SECTOR).is_err(), "a flakey disk works")?;
 
+    let mut left = machine_only(&UtsNs::initial());
+    record::leave(&mut left).map_err(|_| "the disks were not recorded")?;
+    check(
+        left.mapped_disks == record.mapped_disks,
+        "the disks are not as they were",
+    )?;
+    check(
+        left.mapped_targets == record.mapped_targets,
+        "the tables are not as they were",
+    )?;
+    let mut granted = 0;
+    let result = loop {
+        scarce::after(granted);
+        let result = record::leave(&mut machine_only(&UtsNs::initial()));
+        scarce::after(usize::MAX);
+        match result {
+            Err(Errno::ENOMEM) => granted += 1,
+            result => break result,
+        }
+    };
+    check(
+        result.is_ok() && granted > record.mapped_disks.len(),
+        "a disk is recorded without memory for it",
+    )?;
+    let (_, wiped) = mapped(WIPED)?;
+    check(
+        wiped.test_resume() == Err(Errno::EAGAIN),
+        "a disk goes on without its key",
+    )?;
+    let (device, ring) = mapped(RING)?;
+    ring.test_resume().map_err(|_| "a disk is not resumed")?;
+    check(device.sectors() == 8, "the next table was forgotten")?;
+
     drop(held);
     let is_gone = || block::device(Dev::new(MAJOR, SECRET)).is_none();
     check(
@@ -211,4 +284,130 @@ pub(super) fn disks_are_made_again() -> TestResult {
         "a disk outlived its last close",
     )?;
     mapped(VOLUME).map(drop)
+}
+
+fn is_told(why: &str) -> TestResult {
+    let lines = record::in_the_way().map_err(|_| "no memory for a line")?;
+    match &lines[..] {
+        [line] if line.contains(why) => Ok(()),
+        lines => {
+            kprintln!("{lines:?}, and not {why}");
+            Err("another line says why disks do not go on")
+        }
+    }
+}
+
+/// What the next kernel cannot make again is told by the name of the disk.
+pub(super) fn some_disks_cannot_go_on() -> TestResult {
+    let (disk, log) = (below(256, CACHED), below(256, CACHED));
+    let on = format!("{} 0", disk.name);
+    {
+        let line = format!("{} {}", disk.name, log.name);
+        let logged = upper(&[(0, 8, "log-writes", &line)])?;
+        let name = &logged.device.name;
+        is_told(&format!("{name} is made of a log-writes target"))?;
+    }
+    let one = upper(&[(0, 64, "linear", &on)])?;
+    check(
+        record::in_the_way().is_ok_and(|lines| lines.is_empty()),
+        "a disk on another one cannot go on",
+    )?;
+    let name = one.disk.names().0;
+    let called = format!("{} ({name})", one.device.name);
+
+    one.disk.test_suspend();
+    let is_suspended = record::suspended_in(&one.device.disk);
+    check(
+        is_suspended.as_ref() == Some(&called),
+        "a suspended disk is not told",
+    )?;
+    let pages = super::paged(&pattern(1, SECTOR))?;
+    let done = super::batch(&one.device, Op::Read, 0, &pages, SECTOR, SECTOR)?.submit();
+    is_told(&format!("{called} has requests that wait for a resume"))?;
+    check(
+        record::settle(|_| {}) == Err(Errno::EBUSY),
+        "a disk whose requests wait came to rest",
+    )?;
+    one.disk.test_resume().map_err(|_| "no resume")?;
+    done.wait().map_err(|_| "a read failed")?;
+    check(
+        record::settle(|_| {}).is_ok(),
+        "a disk without requests has some",
+    )?;
+
+    block::withdraw(&disk.entry);
+    is_told(&format!("{called} is on "))
+}
+
+/// A disk with a request on its way after some seconds keeps the next kernel
+/// from starting, and all goes on.
+pub(super) fn disks_come_to_rest() -> TestResult {
+    let disk = below(256, CACHED);
+    disk.ram
+        .bytes
+        .lock()
+        .copy_from_slice(&pattern(6, 256 * SECTOR));
+    let one = upper(&[(0, 64, "linear", &format!("{} 0", disk.name))])?;
+    let pages = super::paged(&pattern(1, SECTOR))?;
+    let look = Looked::ahead().map_err(|_| "the disks cannot be read")?;
+    disk.ram.holds.store(true, Ordering::Relaxed);
+    let done = super::batch(&one.device, Op::Read, 0, &pages, SECTOR, SECTOR)?.submit();
+    check(
+        rest::begin_after(look).err() == Some(Errno::EBUSY),
+        "a disk with a request on its way is at rest",
+    )?;
+    disk.ram.holds.store(false, Ordering::Relaxed);
+    disk.ram.release();
+    done.wait().map_err(|_| "a read failed")?;
+    let mut rest = rest::begin().map_err(|_| "a disk does not come to rest")?;
+    let lowers = rest.take_lowers();
+    let [lower] = &lowers[..] else {
+        return Err("there are more disks below others than one");
+    };
+    let is_it = known::find(b"ram", lower.part.device).is_ok_and(|device| {
+        block::lower::starts_with(&device, lower.part.len, lower.first).is_ok()
+    });
+    check(is_it, "the next kernel would not find the disk")
+}
+
+/// A disk that starts with the same as one that others are made of keeps the
+/// next kernel from starting. What was read ahead is read again only if somebody
+/// may have changed it.
+pub(super) fn disks_are_told_by_their_starts() -> TestResult {
+    let (own, other) = (below(256, CACHED), below(512, CACHED));
+    let start = pattern(7, 2 * 4096);
+    own.ram.bytes.lock()[..start.len()].copy_from_slice(&start);
+    let upper = upper(&[(0, 64, "linear", &format!("{} 0", own.name))])?;
+    let reads = || [&own, &other].map(|disk| disk.ram.reads.swap(0, Ordering::Relaxed));
+
+    let look = Looked::ahead().map_err(|_| "disks that differ are taken for each other")?;
+    check(reads() == [1, 1], "each disk is not read once")?;
+    let again = |look: &Looked| look.again(None, |_, _| {});
+    write(&upper.device, 8, &start[..SECTOR], SECTOR)?;
+    let look = again(&look).map_err(|_| "a disk is taken for another one")?;
+    check(reads() == [0, 0], "what nobody changed was read again")?;
+    write(&upper.device, 7, &start[..SECTOR], SECTOR)?;
+    let look = again(&look).map_err(|_| "a disk is taken for another one")?;
+    check(
+        reads() == [1, 0],
+        "what somebody changed was not read again",
+    )?;
+
+    let whole = block::device(super::below_dev(&other)).ok_or("no disk")?;
+    let same = own.ram.bytes.lock()[..4096].to_vec();
+    write(&whole, 0, &same, 4096)?;
+    check(
+        again(&look).err() == Some(Errno::EBUSY),
+        "two disks that start with the same are told apart",
+    )?;
+    check(
+        Looked::ahead().err() == Some(Errno::EBUSY),
+        "two disks that start with the same are told apart at once",
+    )?;
+    // One that is shorter is none that the next kernel takes.
+    let line = format!("{} 0", other.name);
+    let _longer = super::upper(&[(0, 64, "linear", &line)])?;
+    drop(upper);
+    Looked::ahead().map_err(|_| "a shorter disk is taken for a longer one")?;
+    Ok(())
 }

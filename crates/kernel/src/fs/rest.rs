@@ -12,12 +12,19 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{mem, sync::atomic::Ordering, time::Duration};
 
 use abi::Errno;
-use handover::parts::DiskFilesystem;
+use handover::parts::{DiskFilesystem, LowerDisk};
 
 use super::{caches::DIRTY, ext4, resume::Mark, vfat};
 use crate::{
-    block::{self, known, loop_device, BlockDevice},
-    kexec::memory::{bytes_of, list_of},
+    block::{
+        self, known, loop_device,
+        lower::{self, Looked},
+        mapper, BlockDevice,
+    },
+    kexec::{
+        memory::{bytes_of, list_of},
+        programs,
+    },
     log,
     mm::{swap, PAGE_SIZE},
     sched::{self, WaitQueue},
@@ -64,7 +71,7 @@ const LITTLE: usize = (32 << 20) / PAGE_SIZE;
 /// How long the disks may take for [`begin`], for which programs stand still,
 /// and one request of [`write_ahead`]. A disk that does not answer has 30 s and
 /// more until its driver gives up, or no end at all.
-const LIMIT: Duration = match cfg!(feature = "ktest") {
+pub(crate) const LIMIT: Duration = match cfg!(feature = "ktest") {
     true => Duration::from_secs(3),
     false => Duration::from_secs(10),
 };
@@ -142,12 +149,19 @@ pub struct Rest {
     frozen: Vec<Arc<Shared>>,
     /// All of them, in that order.
     parts: Vec<DiskFilesystem>,
+    /// What other disks are made of.
+    lowers: Vec<LowerDisk>,
 }
 
 impl Rest {
     /// What the next kernel needs to go on with them, for its record.
     pub fn take_parts(&mut self) -> Vec<DiskFilesystem> {
         mem::take(&mut self.parts)
+    }
+
+    /// The disks that others are made of, for the same.
+    pub fn take_lowers(&mut self) -> Vec<LowerDisk> {
+        mem::take(&mut self.lowers)
     }
 }
 
@@ -160,11 +174,18 @@ impl Drop for Rest {
     }
 }
 
-/// Brings every filesystem to rest and looks at the disks whether they are, and
-/// whether they have the swap areas that are on. No program runs. If it fails,
-/// or a disk does not answer in time, all go on, and the log says which one did
-/// not come to rest and why.
+/// [`begin_after`] for a caller that did not look at the disks.
+#[cfg(feature = "ktest")]
 pub fn begin() -> Result<Rest, Errno> {
+    begin_after(Looked::default())
+}
+
+/// Brings every filesystem to rest and looks at the disks whether they are, and
+/// whether they have the swap areas that are on. Others may be made of some,
+/// which start with what was `looked` at while programs ran, or with what they
+/// wrote since. No program runs. If it fails, or a disk does not answer in time,
+/// all go on, and the log says which one did not come to rest and why.
+pub(crate) fn begin_after(looked: Looked) -> Result<Rest, Errno> {
     let waves = upper_first()?;
     may_wait_for_disks(&waves.concat())?;
     let start = time::now();
@@ -174,7 +195,9 @@ pub fn begin() -> Result<Rest, Errno> {
             rest: Some(Rest {
                 frozen: list_of(count)?,
                 parts: list_of(count)?,
+                lowers: Vec::new(),
             }),
+            looked,
             left: Vec::new(),
             at: list_of(count)?,
             at_rest: list_of(count)?,
@@ -204,12 +227,18 @@ pub fn begin() -> Result<Rest, Errno> {
         for shared in &at {
             refused(&**shared, &why, Errno::EIO);
         }
-        if let Some((device, disk)) = asked {
-            let why = match disk {
-                Some(disk) => format!("{disk} does not answer, and may have the same on it"),
-                None => format!("does not answer in {} s", LIMIT.as_secs()),
-            };
-            refused_on(&device, &why, Errno::EIO);
+        match asked {
+            None => {}
+            Some(Asked::Disk(device, other)) => {
+                refused_on(&device, &lower::why_silent(other.as_deref()), Errno::EIO);
+            }
+            Some(Asked::Made(name)) => {
+                let limit = LIMIT.as_secs();
+                programs::refused(&format_args!(
+                    "disks: {name} has requests on their way for {limit} s"
+                ));
+                return Err(Errno::EBUSY);
+            }
         }
         return Err(Errno::EIO);
     };
@@ -223,8 +252,8 @@ pub fn begin() -> Result<Rest, Errno> {
 /// time they wait for the flushes of their disks.
 const THREADS: usize = 16;
 
-/// One attempt of [`begin`], by threads that may wait for a disk for as long
-/// as that takes, while who asked for it does not.
+/// One attempt of [`begin_after`], by threads that may wait for a disk for as
+/// long as that takes, while who asked for it does not.
 struct Trial {
     state: SpinLock<State>,
     over: WaitQueue,
@@ -233,6 +262,7 @@ struct Trial {
 struct State {
     /// Those at rest. `None` once nobody waits for the threads.
     rest: Option<Rest>,
+    looked: Looked,
     /// Those that no thread has begun with, of the ones that may come to rest
     /// at the same time.
     left: Vec<Arc<Shared>>,
@@ -240,12 +270,21 @@ struct State {
     at: Vec<Arc<Shared>>,
     /// The ones that are there, and what each disk is known by.
     at_rest: Vec<(Arc<Shared>, Mark)>,
-    /// The disk of one of those or of a swap area, which is read itself or, if
-    /// there is one, the disk with this name for whether it has the same on it.
-    asked: Option<(Arc<BlockDevice>, Option<String>)>,
+    asked: Option<Asked>,
     /// The first failure, after which no thread begins with another one.
     error: Option<Errno>,
     result: Option<Result<(), Errno>>,
+}
+
+/// What the thread waits for once the filesystems are at rest.
+enum Asked {
+    /// The disk of one of those, of a swap area or of other disks, which is read
+    /// itself or, if there is one, the disk with this name for whether it has
+    /// the same on it.
+    Disk(Arc<BlockDevice>, Option<String>),
+    /// The disk with this name, which is made of others, until its last request
+    /// ends.
+    Made(String),
 }
 
 impl Trial {
@@ -281,13 +320,24 @@ impl Trial {
             let is_there = area.check_at_rest(|disk| self.asks(device, Some(disk)));
             is_there.map_err(|why| refused_on(device, &why, Errno::EBUSY))?;
         }
+        // Nobody sends another one from here on, so what the disks below start
+        // with stays as it is found.
+        mapper::record::settle(|name| {
+            self.state.lock().asked = Some(Asked::Made(name));
+        })?;
+        let looked = mem::take(&mut self.state.lock().looked);
+        let looked = looked.again(None, |device, other| self.asks(device, other))?;
+        let lowers = looked.recorded()?;
+        if let Some(rest) = &mut self.state.lock().rest {
+            rest.lowers = lowers;
+        }
         Ok(())
     }
 
-    /// Notes what is read next, as in [`State::asked`].
-    fn asks(&self, device: &Arc<BlockDevice>, disk: Option<&str>) {
-        let asked = Some((device.clone(), disk.map(String::from)));
-        self.state.lock().asked = asked;
+    /// Notes what is read next, as in [`Asked::Disk`].
+    fn asks(&self, device: &Arc<BlockDevice>, other: Option<&str>) {
+        let asked = Asked::Disk(device.clone(), other.map(String::from));
+        self.state.lock().asked = Some(asked);
     }
 
     /// Brings to rest what is left, until something fails.
@@ -460,9 +510,16 @@ pub(super) fn part_on(device: &Arc<BlockDevice>) -> Result<DiskFilesystem, Errno
     })
 }
 
-/// Refuses a filesystem on another one that a program froze: what it writes
-/// would wait for a thaw that no program is there to make.
+/// Refuses a filesystem on another one that a program froze, or on a disk that
+/// one suspended: what it writes would wait for a thaw or a resume that no
+/// program is there to make.
 fn may_wait_for_disks(all: &[Arc<Shared>]) -> Result<(), Errno> {
+    for shared in all {
+        if let Some(name) = mapper::record::suspended_in(&shared.device().disk) {
+            let why = format!("is on {name}, which is suspended");
+            return Err(refused(&**shared, &why, Errno::EBUSY));
+        }
+    }
     for lower in all.iter().filter(|shared| shared.is_frozen()) {
         for upper in all {
             let writes = !upper.is_frozen() && !upper.is_read_only();

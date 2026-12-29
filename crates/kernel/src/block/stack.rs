@@ -3,11 +3,14 @@
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
 use abi::Errno;
-use handover::{stack::MOST_ON_EACH_OTHER, Record};
+use handover::{
+    stack::{lower_first, MOST_ON_EACH_OTHER},
+    Record, Why,
+};
 use vfs::Dev;
 
 use super::{mapper, Backend, BlockDevice, Disk};
-use crate::log;
+use crate::{kexec::programs::refused, log};
 
 /// The most mapped and loop disks on top of each other. A mapped disk sends
 /// its requests on from its caller's stack, where each takes less than 400
@@ -64,6 +67,18 @@ pub(super) fn check(own: usize, below: &[Arc<BlockDevice>]) -> Result<(), Errno>
         "Epitaph refuses to stack more than {MOST} mapped and loop disks"
     );
     Err(Errno::EMLINK)
+}
+
+/// Fails, and says why, unless the next kernel can make the disks of `record`
+/// one after the other.
+pub(crate) fn has_order(record: &Record) -> Result<(), Errno> {
+    lower_first(record).map(drop).map_err(|none| {
+        let (disk, why) = (name_in(record, none.device), none.why);
+        match why {
+            Why::NoMemory => Errno::ENOMEM,
+            why => refused(&format_args!("disks: {disk}: {why}")),
+        }
+    })
 }
 
 /// What messages call the disk with the number `device` in `record`.

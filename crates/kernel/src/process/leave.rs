@@ -17,7 +17,7 @@ use core::{
 use abi::Errno;
 use cred::{record::Leaving as UserNamespaces, Cred};
 use handover::{
-    parts::{self, DiskFilesystem, Machine, Place, Setting, Space},
+    parts::{self, DiskFilesystem, LowerDisk, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
 };
 use vfs::{FdTable, FsContext, MountNs, OpenFile};
@@ -34,7 +34,7 @@ use super::{
 use crate::{
     aio,
     arch::{CurrentArch, Debug, Registers, User, UserFrame},
-    block::settings::recorded as disk_settings,
+    block::{mapper, settings::recorded as disk_settings, stack},
     cgroup, eventfd,
     fs::{
         autofs, nameless,
@@ -311,25 +311,31 @@ impl<'a> Families<'a> {
     }
 }
 
-/// The record of `all`, on a machine whose changed
-/// settings are these and whose filesystems have these `mounts`, in which
-/// [`super::survey`] found nothing in the way. Those on disks are at rest, as `on_disks` says.
+/// The record of `all`, on a machine whose changed settings are these and whose
+/// filesystems have these `mounts`, in which [`super::survey`] found nothing in
+/// the way. Those on disks are at rest, as `on_disks` says, and others are made
+/// of the disks in `lowers`.
 pub fn programs(
     all: Everybody,
     settings: Vec<Setting>,
     mounts: &MountNs,
     on_disks: Vec<DiskFilesystem>,
+    lowers: Vec<LowerDisk>,
 ) -> Result<Holding, Errno> {
     let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
     record.disk_settings = disk_settings()?;
     consoles::leave(&mut record)?;
     record.disk_filesystems = on_disks;
+    record.lower_disks = lowers;
+    mapper::record::leave(&mut record)?;
     cgroup::record::leave(&mut record)?;
     bpf::record::leave(&mut record)?;
-    with_files(record, mounts, |places, namespaces, record| {
+    let left = with_files(record, mounts, |places, namespaces, record| {
         add(all, places, namespaces, record)
-    })
+    })?;
+    stack::has_order(left.record())?;
+    Ok(left)
 }
 
 /// The memory of programs, their open files and the segments of `shmget`, which

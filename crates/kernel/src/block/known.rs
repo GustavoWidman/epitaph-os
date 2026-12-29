@@ -13,6 +13,7 @@ use core::{
     time::Duration,
 };
 
+use abi::Errno;
 use handover::parts::{DiskFilesystem, DiskPart, DiskSettings, LowerDisk, SwapArea};
 use vfs::Dev;
 
@@ -22,7 +23,10 @@ use super::{
     partition::{self, Extent},
     settings, whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
 };
-use crate::{device::Device, fail, fs::resume::Mark, sched::WaitQueue, sync::Mutex, time};
+use crate::{
+    device::Device, fail, fs::resume::Mark, kexec::memory::bytes_of, sched::WaitQueue, sync::Mutex,
+    time,
+};
 
 /// How long a disk may take to show up, such as one on USB.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -562,12 +566,13 @@ pub(crate) fn is_unmistakable(
     if device.hardware().is_none() {
         return Ok(());
     }
-    let others = beside(device);
     let is_twin = |other: &&Arc<BlockDevice>| {
-        asks(&other.name);
-        mark.is_on(other, len).is_ok()
+        is_beside(device, other) && {
+            asks(&other.name);
+            mark.is_on(other, len).is_ok()
+        }
     };
-    match others.iter().find(is_twin) {
+    match devices().iter().find(is_twin) {
         Some(twin) if !gets_its_name_again(&device.disk) => {
             Err(format!("{} has the same on it", twin.name))
         }
@@ -575,17 +580,28 @@ pub(crate) fn is_unmistakable(
     }
 }
 
-/// What drivers found besides the disk of `device` that is the same partition of
-/// another disk, or another disk.
-pub(super) fn beside(device: &BlockDevice) -> Vec<Arc<BlockDevice>> {
+/// Whether drivers found `other`, and it is what `device` is of another disk: the
+/// same partition, or all of it.
+pub(super) fn is_beside(device: &BlockDevice, other: &BlockDevice) -> bool {
     let number = |device: &BlockDevice| device.partition.as_ref().map(|at| at.number);
-    let mut others = devices();
-    others.retain(|other| {
-        !Arc::ptr_eq(&other.disk, &device.disk)
-            && other.hardware().is_some()
-            && number(other) == number(device)
-    });
-    others
+    !Arc::ptr_eq(&other.disk, &device.disk)
+        && other.hardware().is_some()
+        && number(other) == number(device)
+}
+
+/// What a record says of `device`.
+pub(crate) fn recorded(device: &BlockDevice) -> Result<DiskPart, Errno> {
+    let partition = device.partition.as_ref().map_or(0, |at| at.number);
+    let whole = whole_of(device).ok_or(Errno::ENXIO)?;
+    Ok(DiskPart {
+        name: bytes_of(device.disk.name.as_bytes())?,
+        disk: whole.dev.encode(),
+        is_disk_protected: whole.is_protected(),
+        partition,
+        device: device.dev.encode(),
+        is_protected: partition != 0 && device.is_protected(),
+        len: device.bytes(),
+    })
 }
 
 /// Whether the drivers of another kernel would lead to the name of `disk`.

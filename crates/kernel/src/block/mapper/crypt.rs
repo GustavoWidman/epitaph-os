@@ -12,7 +12,7 @@ use ::mapper::{Key, Options, Reply, SECTOR};
 use abi::Errno;
 use aes::{Engine, Run, Xts};
 use handover::{
-    parts::{CryptKey, CryptTarget, RingKey},
+    parts::{CryptKey, CryptTarget, Payload, RingKey},
     Bytes,
 };
 use random::Secret;
@@ -29,6 +29,7 @@ use crate::{
     arch,
     block::{cache, Backend, Batch, Op, Segment},
     device::poll,
+    kexec::memory::{bytes_of, list_of},
     sync::{IrqSpinLock, Mutex},
 };
 
@@ -109,6 +110,13 @@ fn expand(key: Key<'_>) -> Result<(Arc<Xts>, Shown), Errno> {
     }
 }
 
+/// Room for a key of `len` bytes, which is wiped when it goes.
+fn key_of(len: usize) -> Result<Payload, Errno> {
+    let mut key = Payload(list_of(len)?);
+    key.0.resize(len, 0);
+    Ok(key)
+}
+
 /// The round keys of `key`, for what this CPU has.
 fn schedule(key: &[u8]) -> Result<Arc<Xts>, Errno> {
     let engine = match arch::has_aes() {
@@ -173,6 +181,45 @@ impl Crypt {
             CryptKey::Wiped(len) => (None, Shown::wiped(*len as usize)),
         };
         Crypt::of(part, record::options(*unit, *options), *first, keys, shown)
+    }
+
+    /// What the next kernel makes the same target of.
+    pub(super) fn leave(&self) -> Result<CryptTarget, Errno> {
+        let Crypt {
+            part,
+            options,
+            first,
+            keys,
+            shown,
+            pool: _,
+        } = self;
+        let shown = shown.lock();
+        let keys = keys.lock().clone();
+        let key = match (&*shown, keys) {
+            (shown, None) => CryptKey::Wiped(shown.len() as u32),
+            (Shown::Bytes(bytes), Some(_)) => {
+                let mut copy = key_of(bytes.len())?;
+                random::copy_long_key(&mut copy.0, bytes);
+                CryptKey::Bytes(copy)
+            }
+            // The keyring may have another one by that name by now, or none.
+            (Shown::Ring { len: _, kind, name }, Some(keys)) => {
+                let mut key = key_of(keys.key_len())?;
+                keys.write_key(&mut key.0);
+                CryptKey::Ring(RingKey {
+                    key,
+                    kind: bytes_of(kind.as_bytes())?,
+                    name: bytes_of(name.as_bytes())?,
+                })
+            }
+        };
+        Ok(CryptTarget {
+            part: record::leave_part(part),
+            key,
+            first: *first,
+            unit: options.unit,
+            options: record::leave_options(options),
+        })
     }
 
     pub(super) fn has_key(&self) -> bool {
