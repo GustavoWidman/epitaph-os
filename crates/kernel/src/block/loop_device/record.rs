@@ -286,6 +286,21 @@ pub(crate) struct FileOn {
     pub(crate) filesystem: Arc<dyn FileSystem>,
 }
 
+/// Whether this kernel can have a loop disk with the number of `disk`, and
+/// partitions with the names of its own. This takes no memory.
+pub(crate) fn check(disk: &LoopDisk) -> Result<(), Why> {
+    let Dev { major, minor } = Dev::decode(disk.device);
+    if major != MAJOR || minor >= MINORS {
+        return Err(Why::Value("a number that is not one of a loop disk"));
+    }
+    let is_text = |bytes: &Bytes| str::from_utf8(&bytes.0).is_ok();
+    let mut partitions = disk.file.iter().flat_map(|file| &file.partitions);
+    match partitions.all(|own| is_text(&own.label) && is_text(&own.uuid)) {
+        true => Ok(()),
+        false => Err(Why::Value("the name of a partition that is no text")),
+    }
+}
+
 /// Goes on with `disk`, and returns it open if it has a file: so its last close
 /// cannot come before that of whoever used it. What it is on is there. That is
 /// the file `on` of a filesystem unless it is a device.

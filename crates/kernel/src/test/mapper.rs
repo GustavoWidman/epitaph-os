@@ -76,6 +76,10 @@ pub const TESTS: &[Test] = &[
         names_do_not_wait_for_a_resume,
     ),
     (
+        "records_have_numbers_of_disks",
+        record::records_have_numbers_of_disks,
+    ),
+    (
         "disks_are_told_by_their_starts",
         record::disks_are_told_by_their_starts,
     ),
