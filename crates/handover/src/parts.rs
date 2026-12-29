@@ -22,6 +22,7 @@ mod routes;
 mod tcp;
 mod tun;
 mod udp;
+mod wireguard;
 
 use alloc::vec::Vec;
 
@@ -38,6 +39,7 @@ pub use routes::*;
 pub use tcp::*;
 pub use tun::*;
 pub use udp::*;
+pub use wireguard::*;
 
 use crate::{
     section::{self, Section},
@@ -141,6 +143,9 @@ sections! {
     92 MadeInterface "made interface" version 2 with the bytes of 1,
     93 BridgePort "port of a bridge" version 1,
     106 BridgeStations "stations of a bridge" version 1,
+    128 WireguardDevice "WireGuard device" version 1,
+    130 WireguardPeer "WireGuard peer" version 1,
+    131 WireguardPrefixes "WireGuard prefixes" version 1,
     66 InterfaceAddress "interface address" version 2,
     75 Routing "routing" version 2,
     70 Nexthop "nexthop" version 2,

@@ -21,8 +21,9 @@ fields! {
         pub secret: Option<[u8; 16]>,
     }
 
-    /// `lo`, a card, a [`TunDevice`](super::TunDevice) or a
-    /// [`MadeInterface`](super::MadeInterface).
+    /// `lo`, a card, a [`TunDevice`](super::TunDevice), a
+    /// [`MadeInterface`](super::MadeInterface) or a
+    /// [`WireguardDevice`](super::WireguardDevice).
     pub struct Interface {
         /// The number of its network namespace.
         pub net: u32,

@@ -48,6 +48,7 @@ mod terminals;
 mod tmpfs;
 mod tun;
 mod udp;
+mod wireguard;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many epolls may be around another.
@@ -84,6 +85,7 @@ impl Record {
         routes::check(self)?;
         namespaces::check(self)?;
         nets::check(self)?;
+        wireguard::check(self)?;
         self.check_filesystems()?;
         landlock::check(self)?;
         each(&self.credentials, |own| {

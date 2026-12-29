@@ -18,7 +18,8 @@ use crate::{
         Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter,
         Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
         TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, VirtualConsole, Waiting, Watches, X86Registers, READS,
+        VariableFile, View, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
+        WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -62,6 +63,10 @@ pub struct Record {
     /// In the order of the bridges, and of their numbers there.
     pub bridge_ports: Vec<BridgePort>,
     pub bridge_stations: Vec<BridgeStations>,
+    pub wireguard_devices: Vec<WireguardDevice>,
+    /// Those of a namespace in the order of the interfaces and of their places.
+    pub wireguard_peers: Vec<WireguardPeer>,
+    pub wireguard_prefixes: Vec<WireguardPrefixes>,
     pub addresses: Vec<InterfaceAddress>,
     /// One for each namespace that has interfaces.
     pub routing: Vec<Routing>,
@@ -217,6 +222,9 @@ impl Record {
             made_interfaces: Vec::new(),
             bridge_ports: Vec::new(),
             bridge_stations: Vec::new(),
+            wireguard_devices: Vec::new(),
+            wireguard_peers: Vec::new(),
+            wireguard_prefixes: Vec::new(),
             addresses: Vec::new(),
             routing: Vec::new(),
             nexthops: Vec::new(),
@@ -364,6 +372,9 @@ impl Record {
         all(taker, &self.made_interfaces)?;
         all(taker, &self.bridge_ports)?;
         all(taker, &self.bridge_stations)?;
+        all(taker, &self.wireguard_devices)?;
+        all(taker, &self.wireguard_peers)?;
+        all(taker, &self.wireguard_prefixes)?;
         all(taker, &self.addresses)?;
         all(taker, &self.routing)?;
         all(taker, &self.nexthops)?;
@@ -579,6 +590,9 @@ pub(crate) struct Parts {
     made_interfaces: Vec<MadeInterface>,
     bridge_ports: Vec<BridgePort>,
     bridge_stations: Vec<BridgeStations>,
+    wireguard_devices: Vec<WireguardDevice>,
+    wireguard_peers: Vec<WireguardPeer>,
+    wireguard_prefixes: Vec<WireguardPrefixes>,
     addresses: Vec<InterfaceAddress>,
     routing: Vec<Routing>,
     nexthops: Vec<Nexthop>,
@@ -696,6 +710,9 @@ impl Parts {
             MadeInterface::KIND => push(&mut self.made_interfaces, found),
             BridgePort::KIND => push(&mut self.bridge_ports, found),
             BridgeStations::KIND => push(&mut self.bridge_stations, found),
+            WireguardDevice::KIND => push(&mut self.wireguard_devices, found),
+            WireguardPeer::KIND => push(&mut self.wireguard_peers, found),
+            WireguardPrefixes::KIND => push(&mut self.wireguard_prefixes, found),
             InterfaceAddress::KIND => push(&mut self.addresses, found),
             Routing::KIND => push(&mut self.routing, found),
             Nexthop::KIND => push(&mut self.nexthops, found),
@@ -832,6 +849,9 @@ impl Parts {
             made_interfaces: self.made_interfaces,
             bridge_ports: self.bridge_ports,
             bridge_stations: self.bridge_stations,
+            wireguard_devices: self.wireguard_devices,
+            wireguard_peers: self.wireguard_peers,
+            wireguard_prefixes: self.wireguard_prefixes,
             addresses: self.addresses,
             nexthops: self.nexthops,
             routes: self.routes,

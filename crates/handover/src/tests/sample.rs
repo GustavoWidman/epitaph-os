@@ -2710,6 +2710,9 @@ fn machine_and_program() -> Record {
         made_interfaces: Vec::new(),
         bridge_ports: Vec::new(),
         bridge_stations: Vec::new(),
+        wireguard_devices: Vec::new(),
+        wireguard_peers: Vec::new(),
+        wireguard_prefixes: Vec::new(),
         addresses: addresses(),
         routing: vec![Routing {
             net: INITIAL,
@@ -3032,6 +3035,7 @@ fn with_sockets() -> Record {
     super::filters::add(&mut record);
     super::netfilter::add(&mut record);
     super::nets::add(&mut record);
+    super::wireguard::add(&mut record);
     record
 }
 

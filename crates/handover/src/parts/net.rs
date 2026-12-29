@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::{
     BridgePort, BridgeStations, Interface, InterfaceAddress, Interfaces, MadeInterface, Neighbor,
     Nexthop, PacketFilter, Route, RouteRule, Routing, Setting, TimedRoute, TrackedConnections,
-    TunDevice,
+    TunDevice, WireguardDevice, WireguardPeer, WireguardPrefixes,
 };
 use crate::wire::fields;
 
@@ -48,7 +48,8 @@ macro_rules! in_nets {
 in_nets! {
     NetNamespace Interfaces Interface TunDevice MadeInterface BridgePort
     BridgeStations InterfaceAddress Routing Nexthop Route RouteRule Neighbor
-    PacketFilter TrackedConnections
+    PacketFilter TrackedConnections WireguardDevice WireguardPeer
+    WireguardPrefixes
 }
 
 impl InNet for TimedRoute {
