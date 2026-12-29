@@ -31,7 +31,8 @@ use vfs::{Dev, NameLock, WriteErrors};
 
 use super::{
     node::Node,
-    server::{End, Patience, Server, Then, MOST_DATA},
+    server::{Body, End, Patience, Server, Then, MOST_DATA},
+    worker,
 };
 use crate::{
     cgroup::memory::Choice,
@@ -58,7 +59,7 @@ const NAMES_AT_ONCE: usize = 6;
 const MOST_DEVS: usize = 1024;
 /// The first and the longest pause before the server is asked again that said
 /// "not now".
-const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(15));
+pub const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(15));
 
 pub struct Export {
     pub server: Arc<Server>,
@@ -130,8 +131,7 @@ impl Export {
             devs: SpinLock::new(BTreeMap::new()),
             names: NameLock::new(),
             owner,
-            // Nothing changes here yet that somebody would have to save.
-            unsaved: Unsaved::new(|| {}),
+            unsaved: Unsaved::new(worker::wake),
             lost: WriteErrors::default(),
             patience,
             known: SpinLock::new(Known::default()),
@@ -237,11 +237,34 @@ impl Export {
         cred: &Cred,
         opening: Option<Opening>,
         add: impl Fn(&mut Compound),
+        read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
+    ) -> Result<core::result::Result<(T, Option<OpenId>), Status>> {
+        self.attempt(cred, opening, None, add, read)
+    }
+
+    /// [`Export::try_ask`] for a request that takes `body` along.
+    pub fn try_ask_with<T>(
+        &self,
+        cred: &Cred,
+        body: &Arc<Body>,
+        add: impl Fn(&mut Compound),
+        read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
+    ) -> Result<core::result::Result<T, Status>> {
+        let answer = self.attempt(cred, None, Some(body), add, read)?;
+        Ok(answer.map(|(value, _)| value))
+    }
+
+    fn attempt<T>(
+        &self,
+        cred: &Cred,
+        opening: Option<Opening>,
+        body: Option<&Arc<Body>>,
+        add: impl Fn(&mut Compound),
         mut read: impl FnMut(&mut Answers<'_>) -> Answer<T>,
     ) -> Result<core::result::Result<(T, Option<OpenId>), Status>> {
         let mut pause = PAUSES.0;
         loop {
-            let (record, open) = self.server.ask(&self.patience, opening, &|| {
+            let (record, open) = self.server.ask(&self.patience, opening, body, &|| {
                 let mut compound = Compound::new(credential(cred), self.server.place.minor);
                 add(&mut compound);
                 compound.finish()
@@ -265,11 +288,50 @@ impl Export {
 
     /// Has the server carry out what `add` puts into a request, and `then`
     /// called with the end of it, maybe before this returns. Waits for nothing.
-    pub fn start(&self, cred: &Cred, add: impl Fn(&mut Compound), then: Then) -> Result<()> {
+    pub fn start(&self, cred: &Cred, add: impl Fn(&mut Compound), then: Then) {
+        self.start_at(0, cred, None, add, then);
+    }
+
+    /// [`Export::start`] for a request that takes `body` along, and not before
+    /// the time `not_before`.
+    pub fn start_at(
+        &self,
+        not_before: u64,
+        cred: &Cred,
+        body: Option<Arc<Body>>,
+        add: impl Fn(&mut Compound),
+        then: Then,
+    ) {
         let mut compound = Compound::new(credential(cred), self.server.place.minor);
         add(&mut compound);
-        let request = compound.finish().map_err(|_| Errno::ENOMEM)?;
-        self.server.order(&self.patience, request, then)
+        match compound.finish() {
+            Ok(request) => {
+                let patience = &self.patience;
+                self.server.order(patience, request, body, not_before, then);
+            }
+            Err(_) => then(End::Unsent(Errno::ENOMEM)),
+        }
+    }
+
+    /// What callers are told when the server did not answer in time.
+    pub fn late(&self) -> Errno {
+        self.patience.error
+    }
+
+    /// Starts to write back whatever changed. Waits for no server.
+    pub fn write_back(&self) {
+        self.unsaved.each(|node| _ = node.start_write_back());
+    }
+
+    /// Writes back whatever changed, and waits for the server.
+    pub fn sync(&self) -> Result<()> {
+        self.unsaved.sync(|node| node.write_back(), || false)
+    }
+
+    /// Has somebody who changes pages wait while the server owes too many.
+    /// The caller holds nothing that the server could need.
+    pub fn wait_for_room(&self) -> Result<()> {
+        self.unsaved.wait_for_room(|| self.write_back())
     }
 
     /// The device number of the server's filesystem `fsid`. Files of two of them
@@ -422,12 +484,31 @@ fn read_answers<T>(record: &Record, read: impl FnOnce(&mut Answers<'_>) -> Answe
     read(&mut answers(record)?)
 }
 
-/// [`read_answers`] for a request that nobody waited for. `None` if the server
-/// did not carry it out.
-pub fn read_end<T>(end: End, read: impl FnOnce(&mut Answers<'_>) -> Answer<T>) -> Option<T> {
+/// Why a request that nobody waited for came to nothing.
+pub enum Why {
+    /// Nobody can know whether it was carried out, or it was not.
+    Again,
+    Status(Status),
+    /// It never left, for this.
+    Unsent(Errno),
+    Late,
+    Garbled,
+}
+
+/// [`read_answers`] for a request that nobody waited for.
+pub fn read_end<T>(
+    end: End,
+    read: impl FnOnce(&mut Answers<'_>) -> Answer<T>,
+) -> core::result::Result<T, Why> {
     match end {
-        End::Answer(record, _) => read_answers(&record, read).ok(),
-        _ => None,
+        End::Answer(record, _) => read_answers(&record, read).map_err(|failure| match failure {
+            Failure::Status(status) => Why::Status(status),
+            Failure::Error(_) => Why::Garbled,
+        }),
+        End::Again => Err(Why::Again),
+        End::Refused(status) => Err(Why::Status(status)),
+        End::Unsent(error) => Err(Why::Unsent(error)),
+        End::Late => Err(Why::Late),
     }
 }
 

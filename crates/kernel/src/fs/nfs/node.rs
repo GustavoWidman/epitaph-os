@@ -2,8 +2,6 @@
 //! how long that is taken for right.
 
 use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -11,32 +9,34 @@ use core::{
     any::Any,
     mem,
     ops::Range,
-    ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use abi::{Errno, OpenFlags, Statx, Timespec};
 use cred::Cred;
 use nfs::{
-    answer::{Answer, Answers},
+    answer::{Answer, Answers, Change},
     attr::{Attribute, Attributes, Bitmap, Kind, Owner, Time},
     handle::Handle,
     ops::{access, Listing, Operation, Verifier},
-    status::{Failure, Status},
+    status::Failure,
 };
 use vfs::{
-    ahead::Nearby, flags::STATX_BTIME, Access, Arrival, By, Cached, Dev, DirEntry, FileType,
-    FileUsage, Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Watcher, WriteErrors,
+    ahead::Nearby, flags::STATX_BTIME, Access, Arrival, By, Cached, Created, Dev, DirEntry,
+    FileType, FileUsage, Inode, Metadata, NewNode, NodeKind, Page, Refresh, RenameMode, SetAttr,
+    Shown, Tag, Told, Watcher, WriteAt, WriteErrors,
 };
 
 use super::{
-    mount::{bytes_of, read_found, Export},
+    mount::{bytes_of, Export},
+    names::{Children, Hidden, Names},
     open::View,
+    write::{Changing, Commits},
 };
 use crate::{
     block::pages::Lookup,
-    fs::served::{Data, Served, Sink, Unsaved},
-    process,
+    fs::served::{Data, Fill, Served, Sink, Unsaved},
+    log, process,
     sync::SpinLock,
     time,
 };
@@ -54,7 +54,7 @@ const LISTED: Bitmap = Bitmap::of(&[
     Attribute::MOUNTED_ON_FILEID,
 ]);
 /// The rights that a server is asked about.
-const ASKED: u32 = access::READ
+pub const ASKED: u32 = access::READ
     | access::LOOKUP
     | access::MODIFY
     | access::EXTEND
@@ -63,15 +63,7 @@ const ASKED: u32 = access::READ
 /// How long one reply with the names of a directory may be.
 const LIST_SIZE: u32 = 1 << 17;
 /// How many such replies a directory keeps for those who go on with its names.
-const LISTS: usize = 4;
-
-/// What a name leads to.
-struct Child {
-    /// `None` if there is no such file.
-    node: Option<Arc<Node>>,
-    /// The number of the change that the directory was at.
-    change: u64,
-}
+const PARTS: usize = 4;
 
 /// What a user may do with a file, as the server said.
 struct Rights {
@@ -86,7 +78,7 @@ struct Rights {
 
 /// Names of a directory that came in one reply. Programs take them in smaller
 /// pieces.
-struct Names {
+struct Part {
     /// The cookie that they follow.
     from: u64,
     /// The directory was at this change or a later one.
@@ -105,7 +97,7 @@ struct Named {
     name: Vec<u8>,
 }
 
-impl Names {
+impl Part {
     /// Where the names begin that follow `cookie`, if they are among these.
     fn after(&self, cookie: u64) -> Option<usize> {
         if cookie == self.from {
@@ -118,12 +110,19 @@ impl Names {
     }
 }
 
-type Children = BTreeMap<Box<[u8]>, Child>;
-
 struct State {
     attributes: Attributes,
-    /// When they were asked for, as [`Export::next_ask`] counts.
+    /// Where the file ends for writes that the server does not have yet.
+    grown: Option<u64>,
+    /// Some of these it never gets, so that nobody knows the size and the times
+    /// until it says them.
+    has_lost: bool,
+    /// When they were asked for, as [`Export::next_ask`] counts. Those that
+    /// came with a change of the kernel's own count as asked for when they
+    /// arrived.
     asked: u64,
+    /// How often others changed the file, as far as is known.
+    others: u64,
     /// How long they hold, on the clock of [`time::now`].
     until: u64,
     /// How long they are to hold when the server says the same once more.
@@ -136,6 +135,14 @@ struct State {
     listing: Verifier,
 }
 
+/// What was known of the changes of a file at some time.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    /// The number of the last one at the server.
+    change: u64,
+    others: u64,
+}
+
 pub struct Node {
     this: Weak<Node>,
     /// Its place in [`Export`].
@@ -146,11 +153,20 @@ pub struct Node {
     /// Of the filesystem of the server that it is in.
     dev: Dev,
     state: SpinLock<State>,
-    children: SpinLock<Children>,
+    /// Of a directory.
+    pub names: Names,
     /// The one that was read last comes first.
-    lists: SpinLock<[Option<Arc<Names>>; LISTS]>,
+    parts: SpinLock<[Option<Arc<Part>>; PARTS]>,
     /// Of a regular file.
     data: Option<Arc<Data>>,
+    pub changing: Changing,
+    pub commits: Commits,
+    /// How many openings there are.
+    openings: AtomicUsize,
+    /// How many of the writes that failed the kernel's log knows of.
+    logged: AtomicUsize,
+    /// The name that it has at the server while it is only open.
+    pub hidden: SpinLock<Option<Hidden>>,
     usage: FileUsage,
     tag: Tag,
     /// The server does not know it any more. No name leads to it then.
@@ -191,7 +207,7 @@ fn file_type(kind: Kind) -> FileType {
 
 /// What the server grants for the file that it found before. `None` if it does
 /// not say, which whoever has to know asks for alone.
-fn read_granted(answers: &mut Answers<'_>) -> Answer<Option<u32>> {
+pub fn read_granted(answers: &mut Answers<'_>) -> Answer<Option<u32>> {
     match answers.access() {
         Ok(access) => Ok(Some(access.granted)),
         Err(Failure::Status(_)) => Ok(None),
@@ -221,15 +237,23 @@ impl Node {
             dev: export.dev_of(attributes.fsid),
             state: SpinLock::new(State {
                 attributes: *attributes,
+                grown: None,
+                has_lost: false,
                 asked: 0,
+                others: 0,
                 until: 0,
                 age: 0,
                 rights: None,
                 listing: Verifier::default(),
             }),
-            children: SpinLock::new(BTreeMap::new()),
-            lists: SpinLock::new([const { None }; LISTS]),
+            names: Names::new(),
+            parts: SpinLock::new([const { None }; PARTS]),
             data: (file_type == FileType::Regular).then(Data::new),
+            changing: Changing::default(),
+            commits: Commits::new(),
+            openings: AtomicUsize::new(0),
+            logged: AtomicUsize::new(0),
+            hidden: SpinLock::new(None),
             usage: FileUsage::default(),
             tag: Tag::default(),
             is_gone: AtomicBool::new(false),
@@ -239,7 +263,53 @@ impl Node {
         Ok(node)
     }
 
-    fn is_dir(&self) -> bool {
+    /// The number of the file at the server.
+    pub fn number(&self) -> u64 {
+        self.state.lock().attributes.fileid
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.openings.load(Ordering::Acquire) > 0
+    }
+
+    pub fn was_opened(&self) {
+        self.openings.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn was_closed(&self) {
+        if self.openings.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.log_loss();
+            self.end_hidden();
+        }
+    }
+
+    /// Notes in the kernel's log if changes were lost and nobody who had the
+    /// file open was told.
+    fn log_loss(&self) {
+        let Some(data) = &self.data else { return };
+        let losses = data.losses();
+        let Some(error) = data.lost.unheard(&Told::default()) else {
+            return;
+        };
+        if data.lost.is_untold() && self.logged.swap(losses, Ordering::AcqRel) != losses {
+            let server = self.export.server.place.address.ip();
+            let number = self.number();
+            log!(
+                Error,
+                "nfs: {server}: changes of the file with inode number {number} are lost, \
+                 and no program was told: {error:?}"
+            );
+        }
+    }
+
+    /// A program heard of what was lost so far, so the log says nothing of it.
+    pub fn loss_was_told(&self) {
+        if let Some(data) = &self.data {
+            self.logged.store(data.losses(), Ordering::Release);
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
         self.file_type == FileType::Directory
     }
 
@@ -250,6 +320,33 @@ impl Node {
     /// Takes what the server said of the file when it was asked at `asked`. It
     /// holds the longer the longer the file has not changed.
     pub fn take(&self, new: &Attributes, asked: u64) {
+        self.accept(new, Some(asked));
+    }
+
+    /// Takes what the server said of the file with a change of the kernel's own.
+    pub fn take_own(&self, new: &Attributes) {
+        self.accept(new, None);
+    }
+
+    /// The same for `change` of a directory. If nobody else came in between, the
+    /// server grants what it did before.
+    pub fn take_after(&self, change: &Change, new: &Attributes) {
+        {
+            let mut state = self.state.lock();
+            let State {
+                attributes, rights, ..
+            } = &mut *state;
+            let is_alone = change.is_atomic
+                && (change.before, change.after) == (attributes.change, new.change);
+            let rights = rights.as_mut().filter(|_| is_alone);
+            if let Some(rights) = rights.filter(|rights| rights.changed == attributes.changed) {
+                rights.changed = new.changed;
+            }
+        }
+        self.take_own(new);
+    }
+
+    fn accept(&self, new: &Attributes, asked: Option<u64>) {
         let options = &self.export.options;
         let ages = match self.is_dir() {
             true => options.directory_ages,
@@ -259,8 +356,16 @@ impl Node {
             true => (u64::from(ages.least), u64::from(ages.most)),
             false => (0, 0),
         };
-        let old = {
+        // While changes of the kernel's own are on their way the new number is
+        // theirs.
+        let is_own = asked.is_none() || self.changing.is_sent() || self.commits.is_any();
+        let is_changing = is_own || self.changing.is_any();
+        let is_unsaved = self.data.as_ref().is_some_and(|data| !data.is_clean());
+        let (old, new) = {
             let mut state = self.state.lock();
+            // One that was asked for before a change of the kernel's own may be
+            // from before that.
+            let asked = asked.unwrap_or_else(|| self.export.next_ask());
             if asked < state.asked {
                 // Another answer overtook this one. If they do not agree nobody
                 // knows which of them is the newer one.
@@ -279,10 +384,51 @@ impl Node {
             };
             state.age = age.min(most * SECOND);
             state.until = now().saturating_add(state.age);
-            mem::replace(&mut state.attributes, *new)
+            if !is_changing && !is_unsaved {
+                (state.grown, state.has_lost) = (None, false);
+            }
+            state.others += u64::from(!is_own && state.attributes.change != new.change);
+            let mut new = *new;
+            new.size = new.size.max(state.grown.unwrap_or(0));
+            (mem::replace(&mut state.attributes, new), new)
         };
-        if old.change != new.change {
-            self.follow(&old, new);
+        if self.is_dir() {
+            self.names.saw(new.change);
+        }
+        if old.change != new.change && !is_own {
+            self.follow(&old, &new);
+        }
+    }
+
+    /// The server changed attributes for the kernel, the size to `size` if that
+    /// is one of them, and has these since: `None` if it could not say.
+    pub fn was_set(&self, size: Option<u64>, attributes: Option<Attributes>) {
+        if let Some(size) = size {
+            let mut state = self.state.lock();
+            (state.attributes.size, state.grown) = (size, None);
+        }
+        match attributes {
+            Some(attributes) => self.take_own(&attributes),
+            None => self.expire(),
+        }
+    }
+
+    /// Has the attributes asked for before they are used again.
+    pub fn expire(&self) {
+        self.state.lock().until = 0;
+    }
+
+    /// One of its names came or went, and the server has these attributes for
+    /// the file since: `None` if it is gone.
+    pub fn counts_links(&self, left: Option<Attributes>) {
+        match left {
+            Some(attributes) => self.take_own(&attributes),
+            None => {
+                let mut state = self.state.lock();
+                let links = state.attributes.links.saturating_sub(1);
+                state.attributes.links = if self.is_dir() { 0 } else { links };
+                state.until = 0;
+            }
         }
     }
 
@@ -300,10 +446,12 @@ impl Node {
         node.drop_pages(0..u64::MAX);
     }
 
-    /// The file ended at `end` for a read that was asked for at `change`.
-    pub fn ends_at(&self, end: u64, change: u64) {
+    /// The file ended at `end` for a read that was asked for at `seen`.
+    pub fn ends_at(&self, end: u64, seen: Seen) {
         let mut state = self.state.lock();
-        if state.attributes.change == change && end < state.attributes.size {
+        // What was written since goes on behind that.
+        let is_whole = state.grown.is_none();
+        if is_whole && state.attributes.change == seen.change && end < state.attributes.size {
             state.attributes.size = end;
             // Something else about it changed as well.
             state.until = 0;
@@ -312,7 +460,8 @@ impl Node {
 
     fn is_fresh(&self) -> bool {
         let state = self.state.lock();
-        state.age != 0 && now() < state.until && !self.export.doubts(state.asked)
+        let holds = state.age != 0 && now() < state.until && !state.has_lost;
+        holds && !self.export.doubts(state.asked)
     }
 
     /// Notes if the server does not know the file any more. The names that led
@@ -325,8 +474,28 @@ impl Node {
         answer
     }
 
-    pub fn change(&self) -> u64 {
-        self.state.lock().attributes.change
+    /// Whether the server did not know it any more when it was asked last.
+    pub fn is_gone(&self) -> bool {
+        self.is_gone.load(Ordering::Acquire)
+    }
+
+    pub fn seen(&self) -> Seen {
+        let state = self.state.lock();
+        Seen {
+            change: state.attributes.change,
+            others: state.others,
+        }
+    }
+
+    /// The same for contents that the server read after it was at `change`.
+    /// `None` if the file is known to be at another one by now.
+    pub fn seen_at(&self, change: u64) -> Option<Seen> {
+        Some(self.seen()).filter(|seen| seen.change == change)
+    }
+
+    /// Whether others changed the file since `seen`.
+    pub fn is_other_since(&self, seen: Seen) -> bool {
+        self.state.lock().others != seen.others
     }
 
     /// Asks for the attributes.
@@ -343,6 +512,10 @@ impl Node {
                 answers.attributes()
             },
         );
+        // One without a name is still what somebody has open.
+        if matches!(new, Err(Errno::ESTALE)) && self.is_removed() {
+            return Ok(());
+        }
         self.take(&self.heard(new)?, asked);
         Ok(())
     }
@@ -352,71 +525,6 @@ impl Node {
             true => Ok(()),
             false => self.update(),
         }
-    }
-
-    /// What is remembered of `name`, if the directory has not changed since.
-    fn remembered(&self, name: &[u8]) -> Option<Option<Arc<Node>>> {
-        let change = self.change();
-        let children = self.children.lock();
-        let child = children.get(name).filter(|child| child.change == change)?;
-        let is_gone = |node: &Arc<Node>| node.is_gone.load(Ordering::Acquire);
-        let node = child.node.clone();
-        (!node.as_ref().is_some_and(is_gone)).then_some(node)
-    }
-
-    fn find(&self, name: &[u8]) -> Result<Arc<Node>> {
-        if !self.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        self.freshen()?;
-        if let Some(found) = self.remembered(name) {
-            return found.ok_or(Errno::ENOENT);
-        }
-        // The change comes first: what is found is at least as new.
-        let change = Bitmap::of(&[Attribute::CHANGE]);
-        let asked = self.export.next_ask();
-        let cred = process::cred();
-        let answer = self.export.ask(
-            &cred,
-            |compound| {
-                compound.put(&self.handle);
-                compound.attributes(change);
-                compound.look_up(name);
-                compound.handle();
-                compound.attributes(Attributes::ALL);
-                compound.access(ASKED);
-            },
-            |answers| {
-                answers.done(Operation::PUTFH)?;
-                let change = answers.attributes()?.change;
-                let found = match answers.done(Operation::LOOKUP) {
-                    Err(Failure::Status(Status::NOENT)) => None,
-                    outcome => {
-                        outcome?;
-                        Some((read_found(answers)?, read_granted(answers)?))
-                    }
-                };
-                Ok((change, found))
-            },
-        );
-        let (change, found) = self.heard(answer)?;
-        let node = match found {
-            None => None,
-            Some((found, granted)) => {
-                let node = self.export.node(&found, asked)?;
-                if let Some(granted) = granted {
-                    node.keep_rights(&cred, granted, &found.1);
-                }
-                Some(node)
-            }
-        };
-        let child = Child {
-            node: node.clone(),
-            change,
-        };
-        let old = self.children.lock().insert(name.into(), child);
-        drop(old);
-        node.ok_or(Errno::ENOENT)
     }
 
     /// What is remembered of the rights of `cred`, if the file has not changed
@@ -462,7 +570,7 @@ impl Node {
     /// Notes what the server grants `cred`, which it said behind `attributes`.
     /// If somebody changes the file in between the rights are the newer ones,
     /// and the next attributes show that.
-    fn keep_rights(&self, cred: &Cred, granted: u32, attributes: &Attributes) {
+    pub fn keep_rights(&self, cred: &Cred, granted: u32, attributes: &Attributes) {
         let mut state = self.state.lock();
         let rights = Rights {
             uid: cred.fsuid,
@@ -512,11 +620,11 @@ impl Node {
         let mut may_keep = cookie != 0 || self.is_fresh();
         loop {
             let kept = may_keep.then(|| self.kept(at)).flatten();
-            let (names, start) = match kept {
+            let (part, start) = match kept {
                 Some(kept) => kept,
-                None => (self.names(at)?, 0),
+                None => (self.part(at)?, 0),
             };
-            for entry in &names.entries[start..] {
+            for entry in &part.entries[start..] {
                 let entry = DirEntry {
                     ino: entry.ino,
                     file_type: entry.kind.map(file_type),
@@ -528,7 +636,7 @@ impl Node {
                 }
                 at = entry.next;
             }
-            if names.is_last || names.entries.is_empty() {
+            if part.is_last || part.entries.is_empty() {
                 return Ok(());
             }
             may_keep = true;
@@ -539,18 +647,15 @@ impl Node {
 impl Node {
     /// The names that follow `cookie` if they came with others and the directory
     /// is still the same, and where they begin.
-    fn kept(&self, cookie: u64) -> Option<(Arc<Names>, usize)> {
-        let change = self.change();
-        let lists = self.lists.lock();
-        let mut same = lists
-            .iter()
-            .flatten()
-            .filter(|names| names.change == change);
-        same.find_map(|names| Some((names.clone(), names.after(cookie)?)))
+    fn kept(&self, cookie: u64) -> Option<(Arc<Part>, usize)> {
+        let change = self.seen().change;
+        let parts = self.parts.lock();
+        let mut same = parts.iter().flatten().filter(|part| part.change == change);
+        same.find_map(|part| Some((part.clone(), part.after(cookie)?)))
     }
 
     /// Has the server list the names that follow `cookie`.
-    fn names(&self, cookie: u64) -> Result<Arc<Names>> {
+    fn part(&self, cookie: u64) -> Result<Arc<Part>> {
         // It comes first: the names are at least as new.
         let (change, known) = {
             let state = self.state.lock();
@@ -588,7 +693,7 @@ impl Node {
                         name: bytes_of(entry.name),
                     });
                 }
-                Ok(Names {
+                Ok(Part {
                     from: cookie,
                     change,
                     verifier: read.verifier,
@@ -597,14 +702,14 @@ impl Node {
                 })
             },
         );
-        let names = Arc::new(self.heard(answer)?);
-        self.state.lock().listing = names.verifier;
-        let mut lists = self.lists.lock();
-        lists.rotate_right(1);
-        let old = lists[0].replace(names.clone());
-        drop(lists);
+        let part = Arc::new(self.heard(answer)?);
+        self.state.lock().listing = part.verifier;
+        let mut parts = self.parts.lock();
+        parts.rotate_right(1);
+        let old = parts[0].replace(part.clone());
+        drop(parts);
         drop(old);
-        Ok(names)
+        Ok(part)
     }
 
     /// Has the children of a directory go away, and theirs, without a call for
@@ -624,19 +729,15 @@ impl Node {
             }
             let Some(node) = gone.take() else { return };
             gone = node.next_gone.lock().take();
-            children = node.take_children();
+            children = node.names.take_all();
         }
-    }
-
-    fn take_children(&self) -> Children {
-        mem::take(&mut *self.children.lock())
     }
 
     /// Forgets the names in the directory.
     pub fn forget_names(&self) {
-        let lists = mem::replace(&mut *self.lists.lock(), [const { None }; LISTS]);
-        drop(lists);
-        Node::bury(self.take_children());
+        let parts = mem::replace(&mut *self.parts.lock(), [const { None }; PARTS]);
+        drop(parts);
+        Node::bury(self.names.take_all());
     }
 }
 
@@ -671,10 +772,22 @@ impl Served for Node {
 
     fn grows_to(&self, end: u64) {
         let mut state = self.state.lock();
-        state.attributes.size = state.attributes.size.max(end);
+        let end = state.attributes.size.max(end);
+        state.attributes.size = end;
+        state.grown = Some(end);
     }
 
-    fn touched(&self) {}
+    fn touched(&self) {
+        // The server sets its own times when it gets the bytes. Until then this
+        // is as good.
+        let now = time::timestamp();
+        let now = Time {
+            seconds: now.as_secs() as i64,
+            nanoseconds: now.subsec_nanos(),
+        };
+        let mut state = self.state.lock();
+        (state.attributes.modified, state.attributes.changed) = (now, now);
+    }
 
     fn unsaved(&self) -> &Unsaved<Node> {
         &self.export.unsaved
@@ -682,6 +795,12 @@ impl Served for Node {
 
     fn lost_by_mount(&self) -> &WriteErrors {
         &self.export.lost
+    }
+
+    /// Nobody goes on with what the server does not have.
+    fn lost_pages(self: &Arc<Self>, pages: Range<u64>) {
+        self.drop_pages(pages);
+        self.state.lock().has_lost = true;
     }
 
     fn write_limit(&self) -> Option<usize> {
@@ -715,6 +834,11 @@ impl Inode for Node {
         match how {
             _ if mask == 0 => {}
             Refresh::Never => {}
+            // Size and times are those that the server has once it has all.
+            _ if self.data.as_ref().is_some_and(|data| !data.is_clean()) => {
+                self.arc()?.write_back()?;
+                self.update()?;
+            }
             Refresh::Always => self.update()?,
             Refresh::AsNeeded => self.freshen()?,
         }
@@ -738,8 +862,16 @@ impl Inode for Node {
         self.export.agreed.write_size
     }
 
-    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
-        Err(Errno::EROFS)
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.arc()?.set(attr, None)
+    }
+
+    fn heeds_umask(&self) -> bool {
+        !self.takes_umask()
+    }
+
+    fn sheds_itself(&self) -> bool {
+        true
     }
 
     fn decides(&self, cred: &Cred, access: Access) -> Option<Result<()>> {
@@ -784,11 +916,11 @@ impl Inode for Node {
     // Who has no opening of the file gets one for each call.
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.view()?.read_at(offset, buf)
+        self.view(OpenFlags::O_RDONLY)?.read_at(offset, buf)
     }
 
     fn read_to(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
-        self.view()?.read_to(offset, len, sink)
+        self.view(OpenFlags::O_RDONLY)?.read_to(offset, len, sink)
     }
 
     fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
@@ -797,7 +929,61 @@ impl Inode for Node {
         if matches!(data.pages.get(index), Lookup::Ready(_)) {
             return Ok(());
         }
-        self.view()?.load_page(index, nearby)
+        self.view(OpenFlags::O_RDONLY)?.load_page(index, nearby)
+    }
+
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.view(OpenFlags::O_WRONLY)?.write_at(at, buf)
+    }
+
+    fn write_from(&self, at: WriteAt, len: usize, fill: Fill<'_>) -> Result<(usize, u64)> {
+        self.view(OpenFlags::O_WRONLY)?.write_from(at, len, fill)
+    }
+
+    fn fsync_told(&self, _datasync: bool, told: &Told) -> Result<()> {
+        // What a directory has is safe when the server says that it is done.
+        let Some(data) = &self.data else {
+            return Ok(());
+        };
+        self.arc()?.write_back()?;
+        data.lost.tell(told)
+    }
+
+    fn lost(&self) -> Option<&WriteErrors> {
+        self.data.as_ref().map(|data| &data.lost)
+    }
+
+    fn page_mkwrite(&self, index: u64) -> Result<()> {
+        self.view(OpenFlags::O_RDWR)?.page_mkwrite(index)
+    }
+
+    fn map_writable(&self) -> Result<()> {
+        self.data()?.map_writable();
+        Ok(())
+    }
+
+    fn unmap_writable(&self) {
+        if let Some(data) = &self.data {
+            data.unmap_writable();
+            self.write_back_soon();
+        }
+    }
+
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
+    fn page_writable(&self, index: u64) -> bool {
+        let data = self.data.as_ref();
+        data.is_some_and(|data| data.is_dirty(index))
+    }
+
+    fn page_stored(&self, index: u64) -> bool {
+        let takes = self.page_writable(index);
+        if takes {
+            self.touched();
+        }
+        takes
     }
 
     fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
@@ -847,6 +1033,48 @@ impl Inode for Node {
         Ok(self.find(name)?)
     }
 
+    fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        match node.kind {
+            NodeKind::Regular => {
+                let made = self.make_open(name, &node, OpenFlags::O_WRONLY | OpenFlags::O_EXCL)?;
+                Ok(made.inode)
+            }
+            _ => Ok(self.make(name, &node)?),
+        }
+    }
+
+    fn create_open(&self, name: &[u8], node: NewNode<'_>, flags: OpenFlags) -> Result<Created> {
+        self.make_open(name, &node, flags)
+    }
+
+    fn will_name(&self, name: &[u8]) {
+        self.names.doubt(name);
+    }
+
+    fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
+        let node = Node::of(&**inode).ok_or(Errno::EXDEV)?;
+        self.add_link(name, &node.arc()?)
+    }
+
+    fn unlink(&self, name: &[u8]) -> Result<()> {
+        self.remove(name)
+    }
+
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        self.remove(name)
+    }
+
+    fn rename(
+        &self,
+        old_name: &[u8],
+        new_dir: &Arc<dyn Inode>,
+        new_name: &[u8],
+        mode: RenameMode,
+    ) -> Result<()> {
+        let new_dir = Node::of(&**new_dir).ok_or(Errno::EXDEV)?;
+        self.move_name(old_name, new_dir, new_name, mode)
+    }
+
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
         match self.is_dir() {
             true => self.list(cookie, emit),
@@ -870,21 +1098,8 @@ impl Inode for Node {
 }
 
 impl Node {
-    fn view(&self) -> Result<Arc<View>> {
-        View::open(self.arc()?, OpenFlags::empty(), &|| None)
-    }
-
-    /// Whether `name` is remembered in the directory as one of `node`.
-    pub fn remembers(&self, name: &[u8], node: &Node) -> bool {
-        let children = self.children.lock();
-        let child = children.get(name).and_then(|child| child.node.as_ref());
-        child.is_some_and(|child| ptr::eq(&**child, node))
-    }
-
-    /// Has `name` looked up anew.
-    pub fn forget_name(&self, name: &[u8]) {
-        let gone = self.children.lock().remove(name);
-        drop(gone);
+    fn view(&self, flags: OpenFlags) -> Result<Arc<View>> {
+        View::open(self.arc()?, flags, &|| None)
     }
 
     /// The node behind `inode`, if it is one.

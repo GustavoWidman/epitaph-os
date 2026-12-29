@@ -278,13 +278,17 @@ pub fn write_back_of(account: Option<&Account>) {
     ext4::write_back_of(account);
     cairn::write_back_of(account);
     fuse::write_back_of(account);
+    nfs::write_back_of(account);
 }
 
-/// Writes back and commits every mounted filesystem, as `sync` asks. Servers
-/// get what changed without a wait for any of them.
+/// Writes back and commits every mounted filesystem, as `sync` asks. A FUSE
+/// server gets what changed without a wait for it. One of NFS is waited for, by
+/// a caller that can be killed, and after every disk has what is its own.
 pub fn sync_all() {
     fuse::write_back();
+    nfs::write_back();
     ext4::sync_all();
     cairn::sync_all();
     vfat::sync_all();
+    nfs::sync_all();
 }

@@ -59,6 +59,10 @@ pub trait Served: Inode + Sized + 'static {
     /// Failed writes of its mount.
     fn lost_by_mount(&self) -> &WriteErrors;
 
+    /// The server never took the changed `pages`. Whoever waits for them does
+    /// so until this returns.
+    fn lost_pages(self: &Arc<Self>, _pages: Range<u64>) {}
+
     /// How many bytes one request may write. `None` if there is no server.
     fn write_limit(&self) -> Option<usize>;
 
@@ -134,10 +138,14 @@ pub trait Served: Inode + Sized + 'static {
         // Started first, for a caller that ends and does not wait.
         self.start_write_back();
         let unstored = || data.unstored.load(Ordering::Acquire);
-        let mut before = unstored();
+        let forgotten = || data.forgotten.load(Ordering::Acquire);
+        let (mut before, mut seen) = (unstored(), forgotten());
         let mut is_all = false;
         loop {
             data.wait_for_spans(range.clone())?;
+            // What the server had and lost again is still the caller's.
+            let last = mem::replace(&mut seen, forgotten());
+            is_all &= last == seen;
             if !data.has_dirty(pages.clone()) {
                 return Ok(());
             }
@@ -486,7 +494,27 @@ impl<F: Served> Span<F> {
 
     /// The server took the pages, but nobody knows how much of them, as there
     /// was no memory for its answer. They count as changed again.
-    pub fn goes_again(mut self) {
+    pub fn goes_again(self) {
+        let file = self.file.clone();
+        self.back_to_changed();
+        if let Some(data) = file.contents() {
+            data.unstored.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The server took the pages and lost them again before they were safe. They
+    /// count as changed again, and go soon.
+    pub fn was_forgotten(self) {
+        let file = self.file.clone();
+        if let Some(data) = file.contents() {
+            // Before they are seen to have arrived.
+            data.forgotten.fetch_add(1, Ordering::Release);
+        }
+        self.back_to_changed();
+        file.unsaved().write_soon();
+    }
+
+    fn back_to_changed(mut self) {
         self.outcome = Ok(());
         let Some(data) = self.file.contents() else {
             return;
@@ -507,7 +535,6 @@ impl<F: Served> Span<F> {
         }
         DIRTY.fetch_add(more, Ordering::Relaxed);
         WRITING.fetch_sub(back, Ordering::Relaxed);
-        data.unstored.fetch_add(1, Ordering::Release);
         // Also wakes whoever waits for fewer, to have them written again.
         count_saved(&*self.file, back - more);
     }
@@ -519,25 +546,27 @@ impl<F: Served> Drop for Span<F> {
         let Some(data) = file.contents() else {
             return;
         };
-        let (count, was_behind) = {
+        let count = data.state.lock().writing.remove(pages.clone());
+        if let (true, Err(err)) = (count > 0, self.outcome) {
+            data.lost.record(err);
+            file.lost_by_mount().record(err);
+            *data.lost_at_close.lock() = Some(err);
+            data.losses.fetch_add(1, Ordering::Release);
+            file.lost_pages(pages.clone());
+        }
+        let was_behind = {
             let mut state = data.state.lock();
             state.spans.end(self.number);
             let is_asked = pages.is_empty();
             if is_asked {
                 data.asked.fetch_sub(1, Ordering::Release);
             }
-            let was_behind = is_asked && mem::take(&mut state.is_behind);
-            (state.writing.remove(pages.clone()), was_behind)
+            is_asked && mem::take(&mut state.is_behind)
         };
         if was_behind {
             file.unsaved().write_soon();
         }
         if count > 0 {
-            if let Err(err) = self.outcome {
-                data.lost.record(err);
-                file.lost_by_mount().record(err);
-                *data.lost_at_close.lock() = Some(err);
-            }
             WRITING.fetch_sub(count, Ordering::Relaxed);
             count_saved(&**file, count);
             let_go_if_clean(file);
