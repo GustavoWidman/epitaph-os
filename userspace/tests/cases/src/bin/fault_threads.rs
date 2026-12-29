@@ -212,26 +212,42 @@ fn beside_changes() {
 }
 
 /// Threads that each drop pages of their own, which lie between those of the
-/// others, and pages that all of them store to.
+/// others, and pages that all of them store to. One of those is dropped by all
+/// threads at the same time, the others by one thread after the other. A store
+/// through an entry that a TLB should have lost goes to memory that another
+/// page may have by then, so the words of the other threads have to stay empty
+/// in a page that only one uses.
 fn beside_each_other() {
-    const LAPS: u64 = 2000;
+    /// With four CPUs on an idle host, a CPU that is not asked for a flush
+    /// shows within 20 laps, and two threads that take the same entry out of
+    /// a table within 600, which take 0.1 s. A busy host runs the threads
+    /// side by side less often, and can need 50 ms for a lap.
+    const LENGTH: Duration = Duration::from_secs(1);
+    const LEAST: u64 = 100;
     let region = Region::anonymous(PAGES, MAP_PRIVATE);
     let threads = cpu::usable().len().min(THREADS);
     together(|of| {
         let own = |lap: u64| (lap as usize * (threads + 1) + of) % (PAGES / 8 * (threads + 1));
-        for lap in 1..=LAPS {
+        let start = Instant::now();
+        let mut lap = 0;
+        while lap < LEAST || start.elapsed() < LENGTH {
+            lap += 1;
             let (page, all) = (own(lap), threads + lap as usize % 4 * (threads + 1));
             let mine = word(&region, page, of);
             expect(mine.load(Ordering::SeqCst), 0, "a page that was dropped");
             mine.store(lap, Ordering::SeqCst);
             word(&region, all, of).store(lap, Ordering::SeqCst);
             expect(mine.load(Ordering::SeqCst), lap, "what was stored there");
+            for other in (0..threads).filter(|&other| other != of) {
+                let found = word(&region, page, other).load(Ordering::SeqCst);
+                expect(found, 0, "a word of a page that nobody else uses");
+            }
             must(region.advise(page..page + 1, MADV_DONTNEED), "madvise");
             let found = word(&region, all, of).load(Ordering::SeqCst);
             if found != 0 && found != lap {
                 fail(format!("{found} where {lap} or nothing has to be"));
             }
-            if lap % 16 == of as u64 {
+            if lap % 4 == 0 || lap % 5 == of as u64 {
                 must(region.advise(all..all + 1, MADV_DONTNEED), "madvise");
             }
         }
