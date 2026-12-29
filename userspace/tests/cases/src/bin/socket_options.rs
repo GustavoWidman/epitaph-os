@@ -1,7 +1,8 @@
 //! Linux socket options shared across families and TCP options whose
 //! values and permitted writes depend on the state of the connection.
 use cases::{
-    identity::{become_user, GROUP, USER},
+    ev::{EINVAL, ENOENT},
+    identity::{become_user, expect, GROUP, USER},
     net::*,
     unix::AF_UNIX,
 };
@@ -21,6 +22,7 @@ const SO_BINDTOIFINDEX: i32 = 62;
 const IP_TOS: i32 = 1;
 const TCP_LINGER2: i32 = 8;
 const TCP_WINDOW_CLAMP: i32 = 10;
+const TCP_CONGESTION: i32 = 13;
 const TCP_FASTOPEN: i32 = 23;
 
 // Each row gives the write, its errno (zero for success) and the value
@@ -210,6 +212,25 @@ fn tcp(fd: &impl AsRawFd, state: State) {
         ],
     );
     lengths(fd, IPPROTO_TCP, TCP_LINGER2, 4);
+    let congestion = |name: &[u8]| {
+        let set = set_opt(fd, IPPROTO_TCP, TCP_CONGESTION, name);
+        set.map_err(|error| error.raw_os_error().unwrap())
+    };
+    for (name, outcome) in [
+        (&b"reno"[..], Ok(())),
+        (b"reno\0and more than sixteen", Ok(())),
+        (b"ren", Err(ENOENT)),
+        (b"nothing", Err(ENOENT)),
+        (b"", Err(EINVAL)),
+    ] {
+        expect(congestion(name), outcome, "TCP_CONGESTION");
+    }
+    let name: [u8; 16] = get_opt(fd, IPPROTO_TCP, TCP_CONGESTION).unwrap();
+    expect(
+        &name,
+        b"reno\0\0\0\0\0\0\0\0\0\0\0\0",
+        "the congestion control",
+    );
     // How a stream marks congestion is its own.
     let rows = [(0x12, 0, 0x10), (0xff, 0, 0xfc), (0, 0, 0)];
     check(fd, IPPROTO_IP, IP_TOS, 0, &rows);
