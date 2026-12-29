@@ -37,6 +37,10 @@ use crate::{
     sched::WaitQueue,
     sync::IrqSpinLock,
 };
+pub(crate) use writer::deliver;
+pub(super) use writer::runs_low;
+#[cfg(feature = "ktest")]
+pub(crate) use writer::{LOOKS, TOLD};
 
 /// The areas in use, by number, and the order in which pages go to them.
 struct Table {

@@ -23,7 +23,7 @@ use super::{
     storage::{
         new_node, ram_device_with,
         rest::{holds, on_a_loop, Stack},
-        RamDisk,
+        vfs_in_memory, RamDisk, Spare,
     },
     Test, TestResult,
 };
@@ -40,6 +40,7 @@ use crate::{
     mm::{
         self,
         frame::{self, Purpose},
+        swap,
         user::{Access, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         PhysAddr, PAGE_SIZE,
     },
@@ -66,6 +67,8 @@ pub(super) const TESTS: &[Test] = &[
     ("start_does_not_wait_for_memory", start_does_not_wait),
     ("last_process_gives_up_on_memory", last_gives_up),
     ("reclaim_gets_files_of_loop_disks", gets_files_of_loop_disks),
+    ("writer_of_swap_rests", writer_rests),
+    ("writer_of_swap_wakes_in_time", writer_wakes_in_time),
     // After the other, which would find the time over that this one waits.
     ("reclaim_leaves_loop_disks", leaves_loop_disks),
 ];
@@ -485,6 +488,80 @@ fn back_in_a_rest() -> TestResult {
     frame::set_reclaim(caches::reclaim_at_once);
     lone.end();
     result
+}
+
+/// Runs `test` with an area of swap on, once the writer sleeps until free memory
+/// runs low.
+fn with_writer(test: fn() -> TestResult) -> TestResult {
+    let vfs = vfs_in_memory();
+    let spare = Spare::new(&vfs)?;
+    spare.on(&vfs, 1)?;
+    let result = rests().and_then(|()| test());
+    spare.off(&vfs)?;
+    result
+}
+
+/// Waits until the writer of swap sleeps.
+fn rests() -> TestResult {
+    let end = time::now() + Duration::from_secs(5);
+    while !frame::is_watched() {
+        check(time::now() < end, "the writer has no rest")?;
+        sched::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn looks() -> u64 {
+    swap::LOOKS.load(Ordering::Relaxed)
+}
+
+/// The writer of swap does not look at the free memory while there is plenty,
+/// whatever others take and give back.
+fn writer_rests() -> TestResult {
+    with_writer(|| {
+        let before = looks();
+        let end = time::now() + Duration::from_millis(100);
+        while time::now() < end {
+            let taken: Vec<_> = (0..256).map_while(|_| frame::alloc_frames(0)).collect();
+            taken.iter().for_each(|&page| frame::free_frames(page, 0));
+            sched::sleep(Duration::from_millis(1));
+        }
+        check(looks() == before, "the writer looked at plenty of memory")
+    })
+}
+
+/// Whoever takes the frame with which free memory runs low wakes the writer of
+/// swap, while the machine still has more than it keeps, and again once that has
+/// slept.
+fn writer_wakes_in_time() -> TestResult {
+    with_writer(|| (0..2).try_for_each(|_| rests().and_then(|()| wakes_writer())))
+}
+
+/// Takes memory as fast as it can until the writer is woken. When that runs is up
+/// to the host too, which may have no CPU for it just then.
+fn wakes_writer() -> TestResult {
+    const ORDER: usize = 4;
+    let told = || swap::TOLD.load(Ordering::Relaxed);
+    let mut pages = Vec::with_capacity(frame::free_pages());
+    while frame::missing(3) == 0 {
+        let row = frame::alloc_row(ORDER, Purpose::Program).ok_or("no memory")?;
+        let first = row.pfn();
+        pages.extend((first..first + (1 << ORDER)).map(PhysAddr::from_pfn));
+    }
+    let before = (told(), looks());
+    check(frame::is_watched(), "the writer woke too early")?;
+    while told() == before.0 && frame::shortage() == 0 {
+        pages.push(frame::alloc_frames(0).ok_or("no memory")?);
+    }
+    let is_in_time = told() != before.0 && frame::shortage() == 0;
+    let end = time::now() + Duration::from_secs(1);
+    while looks() == before.1 && time::now() < end {
+        sched::sleep(Duration::from_micros(100));
+    }
+    let is_awake = looks() != before.1;
+    pages.iter().for_each(|&page| frame::free_frames(page, 0));
+    check(is_in_time, "the writer is woken too late")?;
+    check(is_awake, "nobody woke the writer")
 }
 
 /// Pages that [`gives_little`] can give.

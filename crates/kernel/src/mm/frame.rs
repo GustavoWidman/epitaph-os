@@ -226,6 +226,8 @@ struct FreeLists {
     /// of them are not for programs, a quarter not for files either, and an
     /// eighth not for packets: the kernel cannot do without what it asks for.
     low: usize,
+    /// The writer of swap sleeps until free memory runs low ([`watch`]).
+    is_watched: bool,
 }
 
 /// What a page is for, which says how far it may eat into the last free
@@ -255,6 +257,7 @@ static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
     total_pages: 0,
     free_pages: 0,
     low: 0,
+    is_watched: false,
 });
 
 /// Whether there are pages for a [`Purpose::Spare`]. It changes under the lock
@@ -539,6 +542,23 @@ pub fn missing(times: usize) -> usize {
     (times * frames.low).saturating_sub(frames.free_pages)
 }
 
+/// Whether the writer of swap waits for free memory to run low.
+#[cfg(feature = "ktest")]
+pub(crate) fn is_watched() -> bool {
+    FRAMES.lock().is_watched
+}
+
+/// Whether free memory runs low, so that the writer of swap has to make room. If
+/// not, whoever takes the frame with which it does calls
+/// [`super::swap::runs_low`], once. The lock orders the two: either this sees
+/// that the frame is gone, or its taker sees that somebody waits for that.
+pub(super) fn watch() -> bool {
+    let mut frames = FRAMES.lock();
+    let runs_low = frames.runs_low();
+    frames.is_watched = !runs_low;
+    runs_low
+}
+
 /// Allocates `2^order` contiguous frames with a reference count of one.
 /// A single frame comes from this CPU's cache when it has one. When there
 /// are none, the cache gives clean pages back and the allocation tries
@@ -748,10 +768,18 @@ fn note_taken(count: isize) {
     let _ = count;
 }
 
-/// Has the thread that took frames see to it that the machine has some left.
-fn note_shortage(lists: IrqSpinLockGuard<'_, FreeLists>) {
+/// Has the thread that took frames see to it that the machine has some left, and
+/// wakes the writer of swap if it waits for this.
+fn note_shortage(mut lists: IrqSpinLockGuard<'_, FreeLists>) {
     let short = lists.free_pages < lists.low;
+    let is_awaited = lists.is_watched && lists.runs_low();
+    if is_awaited {
+        lists.is_watched = false;
+    }
     drop(lists);
+    if is_awaited {
+        super::swap::runs_low();
+    }
     if short {
         memory::owe();
     }
@@ -992,6 +1020,11 @@ impl FreeLists {
     fn set_low(&mut self) {
         self.low = (self.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
         self.note_spare();
+    }
+
+    /// Whether the machine will soon be short of memory if this goes on.
+    fn runs_low(&self) -> bool {
+        self.free_pages < 2 * self.low
     }
 
     /// Keeps [`HAS_SPARE`] right after a change.
