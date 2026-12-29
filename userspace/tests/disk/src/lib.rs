@@ -4,6 +4,7 @@
 
 pub mod automounts;
 pub mod changes;
+pub mod clocks;
 pub mod consoles;
 pub mod disciplines;
 pub mod ends;
