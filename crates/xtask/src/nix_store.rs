@@ -2,10 +2,10 @@
 //! names for a target, fetched from the binary cache, and every path they
 //! reference at run time.
 
-use std::env;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::slice;
+use std::{env, fs, slice};
 
 use crate::platform::Target;
 use crate::utils::{path_as_str, run_command, run_for_output, workspace_root};
@@ -174,15 +174,27 @@ pub(crate) fn fetch_inputs(name: &str) -> Result<Package, String> {
     })
 }
 
+/// Names a file with the store paths of packages of the flake as it is, each
+/// after its name. Nix takes minutes to find out some of them. Whoever sets it
+/// has a substituter with what the paths hold.
+const KNOWN: &str = "EPITAPH_FLAKE_PACKAGES";
+
 /// The store path of the flake's package `name`, built if the store has it
 /// not, by this machine alone.
 pub(crate) fn build(name: &str) -> Result<PathBuf, String> {
-    build_with(&[&format!(".#{name}")])
+    build_all(&[name.to_string()]).map(|paths| paths[0].clone())
 }
 
 /// The store paths of the flake's packages `names`, in that order. Nix reads
 /// its package set once for all of them.
 pub(crate) fn build_all(names: &[String]) -> Result<Vec<PathBuf>, String> {
+    let known = env::var_os(KNOWN).and_then(|list| fs::read_to_string(list).ok());
+    if let Some(paths) = known.and_then(|list| paths_of(names, &list)) {
+        match realize(&paths, &names.join(", ")) {
+            Ok(()) => return Ok(paths.into_iter().map(PathBuf::from).collect()),
+            Err(err) => eprintln!("{err}; building from the flake"),
+        }
+    }
     let names: Vec<String> = names.iter().map(|name| format!(".#{name}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let paths = built_paths(&names)?;
@@ -205,6 +217,13 @@ pub(crate) fn build_with(args: &[&str]) -> Result<PathBuf, String> {
             paths.len()
         )),
     }
+}
+
+/// The paths that `list` has for `names`, if it has all.
+fn paths_of(names: &[String], list: &str) -> Option<Vec<String>> {
+    let known: HashMap<&str, &str> = list.lines().filter_map(|it| it.split_once(' ')).collect();
+    let path = |name: &String| known.get(name.as_str()).map(|path| path.to_string());
+    names.iter().map(path).collect()
 }
 
 fn built_paths(args: &[&str]) -> Result<Vec<PathBuf>, String> {
@@ -253,4 +272,24 @@ pub(crate) fn realize(paths: &[String], what: &str) -> Result<(), String> {
             .args(paths),
         &format!("fetch {what}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_without_all_the_names_says_nothing() {
+        let list = "nixos-x86_64 /nix/store/a-nixos\nltp-tests-x86_64 /nix/store/b-ltp\n";
+        let paths = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            paths_of(&names, list)
+        };
+        let both = ["/nix/store/b-ltp", "/nix/store/a-nixos"].map(str::to_string);
+        assert_eq!(
+            paths(&["ltp-tests-x86_64", "nixos-x86_64"]),
+            Some(both.to_vec())
+        );
+        assert_eq!(paths(&["nixos-x86_64", "nixos-x86_64-mixed"]), None);
+    }
 }
