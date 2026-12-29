@@ -165,9 +165,6 @@ fn main() {
         profile("start");
         let start = Instant::now();
         let more = match name.as_str() {
-            // The pressure sample itself spans ten seconds, in addition
-            // to setup, checking triggers and removing the group.
-            "psi_cpu" => Duration::from_secs(10),
             // It sends 670 KB to the serial port. An emulated one may take
             // 40 us for a byte.
             "console_bench" => Duration::from_secs(60),
