@@ -122,7 +122,7 @@ With a snapshot of g, both trees can be walked side by side, and the answer has 
 
 `patch(fd, ranges, length, generation)` writes many ranges and the new length with one record in the log. With a generation it does so only if the file has not changed since, so a program can compute a patch without holding a lock.
 
-Programs written for Linux get there by its own calls: clone a file, write to the clone, and swap the two with `XFS_IOC_EXCHANGE_RANGE`, which Cairn implements.
+Programs written for Linux would get there by its own calls: clone a file, write to the clone, and swap the two with `XFS_IOC_EXCHANGE_RANGE`. Cairn clones files, but does not have that call.
 
 ### Moving bytes
 
