@@ -733,6 +733,21 @@ impl Flight {
         self.lose(self.una, (self.una + length).min(self.end));
     }
 
+    /// Nothing is lost after all, unless something shows it that arrives later.
+    pub fn retract(&mut self) {
+        if let Some(gaps) = &mut self.gaps {
+            gaps.lost.clear();
+        }
+        self.judged = self.una;
+    }
+
+    /// The round trip of the last thing sent of all that arrived, if it was sent
+    /// once.
+    pub fn round_trip(&self) -> Option<Duration> {
+        let newest = self.newest.filter(|newest| !newest.is_repeat);
+        newest.map(|newest| newest.rtt())
+    }
+
     /// Takes everything for lost that did not arrive.
     pub fn lose_all(&mut self) {
         if self
