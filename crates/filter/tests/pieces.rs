@@ -11,10 +11,11 @@ use std::{
 };
 
 use common::{
-    equals, expression, hook, payload, verdict, Batch, World, ACCEPT, ASKER, JUMP, ON_LOOK,
+    equals, expression, hook, ipset, payload, verdict, Batch, World, ACCEPT, ASKER, JUMP, ON_LOOK,
 };
 use filter::{
     context::family::INET,
+    ipset::Reply,
     ruleset::{self, Limits},
     set::flag,
     wire::Put,
@@ -288,4 +289,27 @@ fn a_batch_looks_before_it_takes_much_for_elements() {
     measure_set("addresses that count", flag::EVAL, 1);
     measure_set("ranges", flag::INTERVAL, 1);
     measure_set("boxes", flag::INTERVAL | flag::CONCAT, 2);
+}
+
+#[test]
+fn a_list_of_sets_looks_before_it_takes_much() {
+    const COUNT: usize = 5000;
+    let world = world();
+    for number in 0..COUNT {
+        let name = format!("set{number}");
+        let reply = world.ipset(&ipset(2, 7, name.as_bytes(), |out| {
+            out.string(3, b"hash:ip");
+            out.u8(4, 0);
+            out.u8(5, 2);
+            out.nested(0x8007, |_| {});
+        }));
+        assert!(matches!(reply, Reply::Done));
+    }
+    const FLUSH: u8 = 4;
+    const LIST: u8 = 7;
+    let all = |command| ipset(command, 7, b"", |_| {});
+    let reply = measure("all sets flushed", || world.ipset(&all(FLUSH)));
+    assert!(matches!(reply, Reply::Done));
+    let reply = measure("all sets listed", || world.ipset(&all(LIST)));
+    assert!(matches!(reply, Reply::Dump(_)));
 }
