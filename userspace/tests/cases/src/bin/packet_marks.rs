@@ -13,7 +13,8 @@ use cases::{
     identity::{expect, isolated, must, takes_capability, Done, CAP_NET_ADMIN, CAP_NET_RAW},
     namespaces::{unshare, CLONE_NEWUSER},
     net::*,
-    networks::{at_once, read_message, send_asking, Got, Machine},
+    networks::{at_once, eventually, read_message, send_asking, Got, Machine},
+    nftables::{self, count, marked, Batch, EGRESS, INGRESS, NETDEV},
     packet::*,
     raw::{call, Sys, EACCES, EPERM},
     tunnel::datagram,
@@ -23,8 +24,10 @@ const SO_DEBUG: c_int = 1;
 const SO_PRIORITY: c_int = 12;
 const SO_PEERNAME: c_int = 28;
 const SO_MARK: c_int = 36;
+const SO_RXQ_OVFL: c_int = 40;
 const SO_WIFI_STATUS: c_int = 41;
 const SO_NOFCS: c_int = 43;
+const SO_SELECT_ERR_QUEUE: c_int = 45;
 const SO_BUSY_POLL: c_int = 46;
 const SO_MAX_PACING_RATE: c_int = 47;
 const SO_BPF_EXTENSIONS: c_int = 48;
@@ -38,10 +41,12 @@ const SO_BUSY_POLL_BUDGET: c_int = 70;
 const SO_BUF_LOCK: c_int = 72;
 const SO_RCVMARK: c_int = 75;
 const SO_RCVPRIORITY: c_int = 82;
+const PACKET_STATISTICS: c_int = 6;
 
 const ENOPROTOOPT: i32 = 92;
 const EPROTONOSUPPORT: i32 = 93;
 const EOPNOTSUPP: i32 = 95;
+const ENETDOWN: i32 = 100;
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// The address of a machine and the one of a stranger to it. Only what a
@@ -54,6 +59,9 @@ fn main() {
         ("values", values),
         ("rights", rights),
         ("marks", marks),
+        ("told", told),
+        ("losses", losses),
+        ("wires", wires),
         ("paced", paced),
         ("errors", errors),
     ]);
@@ -103,7 +111,15 @@ fn values() {
         let fd = must(socket(family, kind), "a socket");
         check(&fd, SO_DEBUG, 0, &[(7, 0, 1), (0, 0, 0)]);
         check(&fd, SO_MARK, 0, &[(7, 0, 7), (-2, 0, -2), (0, 0, 0)]);
-        for name in [SO_WIFI_STATUS, SO_NOFCS, SO_PREFER_BUSY_POLL] {
+        for name in [
+            SO_RXQ_OVFL,
+            SO_WIFI_STATUS,
+            SO_NOFCS,
+            SO_SELECT_ERR_QUEUE,
+            SO_PREFER_BUSY_POLL,
+            SO_RCVMARK,
+            SO_RCVPRIORITY,
+        ] {
             check(&fd, name, 0, &[(1, 0, 1), (7, 0, 1), (0, 0, 0)]);
         }
         check(&fd, SO_INCOMING_CPU, -1, &[(1, 0, 1), (-1, 0, -1)]);
@@ -259,10 +275,26 @@ fn number(got: &Got, kind: c_int) -> Option<i32> {
 
 /// The mark and the priority of what `fd` receives next.
 fn labels(fd: &impl AsRawFd) -> (Option<i32>, Option<i32>) {
-    let ready = must(poll_one(fd, POLLIN, WAIT_MS), "poll");
-    expect(ready, POLLIN, "something to receive");
-    let got = must(read_message(fd, &mut [0; 2000], MSG_DONTWAIT), "recvmsg");
-    (number(&got, SO_MARK), number(&got, SO_PRIORITY))
+    labels_of(fd, |_| true)
+}
+
+/// Those of the next that `ours` picks. A socket for every protocol hears what
+/// the machines themselves tell their neighbours as well.
+fn labels_of(fd: &impl AsRawFd, ours: impl Fn(&[u8]) -> bool) -> (Option<i32>, Option<i32>) {
+    let mut data = [0; 2000];
+    loop {
+        let ready = must(poll_one(fd, POLLIN, WAIT_MS), "poll");
+        expect(ready, POLLIN, "something to receive");
+        let got = must(read_message(fd, &mut data, MSG_DONTWAIT), "recvmsg");
+        if ours(&data[..got.length]) {
+            return (number(&got, SO_MARK), number(&got, SO_PRIORITY));
+        }
+    }
+}
+
+/// Whether a frame is one of `protocol`.
+fn of(protocol: u16) -> impl Fn(&[u8]) -> bool {
+    move |frame| frame[12..ETH_HEADER] == protocol.to_be_bytes()
 }
 
 fn tells_labels(fd: &impl AsRawFd) {
@@ -340,6 +372,151 @@ fn refusals(sender: &OwnedFd, frame: &[u8]) {
     expect(ask((IPPROTO_IP, IP_TTL), &[0; 4]), 0, "one of IP");
 }
 
+/// A packet socket hears the mark and the priority of what passes `lo`, both
+/// ways.
+fn told() {
+    let machine = Machine::new();
+    machine.on(|| {
+        let lo = if_index("lo");
+        let watcher = bound(SOCK_RAW, ETH_P_ALL, lo);
+        let sender = bound(SOCK_RAW, ETH_P_TEST, lo);
+        set(&sender, SO_MARK, 7);
+        set(&sender, SO_PRIORITY, 5);
+        let hears = |protocol| labels_of(&watcher, of(protocol));
+        let sent = frame(ETH_P_TEST, b"hello");
+        let send = || must(send(&sender, &sent, 0), "a frame");
+        send();
+        for _ in 0..2 {
+            expect(hears(ETH_P_TEST), (None, None), "without the options");
+        }
+        tells_labels(&watcher);
+        send();
+        for _ in 0..2 {
+            expect(hears(ETH_P_TEST), (Some(7), Some(5)), "of a frame");
+        }
+
+        let receiver = must(UdpSocket::bind((HERE, 0)), "a socket");
+        let udp = must(UdpSocket::bind((HERE, 0)), "a socket");
+        set(&udp, SO_MARK, 11);
+        set(&udp, SO_PRIORITY, 2);
+        let to = must(receiver.local_addr(), "an address");
+        must(udp.send_to(b"hello", to), "a datagram");
+        for _ in 0..2 {
+            expect(hears(ETH_P_IP), (Some(11), Some(2)), "of a datagram");
+        }
+    });
+}
+
+/// How many frames a socket had no room for.
+fn losses() {
+    let machine = Machine::new();
+    machine.on(|| {
+        let lo = if_index("lo");
+        let bound_to_test = || bound(SOCK_RAW, ETH_P_TEST, lo);
+        // The sockets get a frame one after the other. The first and the last
+        // have room for all, and so tell when the one between them had its turn.
+        let (first, watcher, last) = (bound_to_test(), bound_to_test(), bound_to_test());
+        let sender = bound(SOCK_RAW, 0, lo);
+        set(&watcher, SO_RXQ_OVFL, 1);
+        set(&watcher, SO_RCVBUF, 1);
+        let sent = frame(ETH_P_TEST, &[1; 1000]);
+        let send = || {
+            must(send(&sender, &sent, 0), "a frame");
+            for roomy in [&first, &last] {
+                let came = receive(roomy, WAIT_MS, |_| true).is_some();
+                expect(came, true, "a frame");
+            }
+        };
+        (0..50).for_each(|_| send());
+        let next = || {
+            let got = read_message(&watcher, &mut [0; 2000], MSG_DONTWAIT);
+            got.map(|got| number(&got, SO_RXQ_OVFL))
+        };
+        let mut came = 0;
+        while let Ok(lost) = next() {
+            expect(lost, None, "before anything was lost");
+            came += 1;
+        }
+        let lost = 50 - came;
+        if came == 0 || lost == 0 {
+            cases::fail(format!("{came} of 50 frames came"));
+        }
+        let memory = || {
+            let words = must(
+                get_opt::<[i32; 9]>(&watcher, SOL_SOCKET, SO_MEMINFO),
+                "SO_MEMINFO",
+            );
+            words[8]
+        };
+        expect(memory(), lost, "the losses of SO_MEMINFO");
+        let statistics = || {
+            let read = get_opt::<[i32; 2]>(&watcher, SOL_PACKET, PACKET_STATISTICS);
+            must(read, "PACKET_STATISTICS")
+        };
+        expect(statistics(), [50, lost], "the statistics");
+        expect(statistics(), [0, 0], "the statistics once more");
+        // The statistics begin again, and the count of the socket does not.
+        expect(memory(), lost, "the losses of SO_MEMINFO");
+        send();
+        expect(next().ok(), Some(Some(lost)), "the losses before a frame");
+        set(&watcher, SO_RXQ_OVFL, 0);
+        send();
+        expect(next().ok(), Some(None), "without the option");
+    });
+}
+
+/// Rules of the link layer know a frame by its mark on both ends of a wire. The
+/// priority stays behind, and another machine sees neither.
+fn wires() {
+    let (machine, other) = (Machine::new(), Machine::new());
+    machine.join("one", &machine, "two");
+    machine.join("near", &other, "far");
+    Batch::of_family(NETDEV)
+        .table()
+        .counter("left")
+        .counter("came")
+        .base_on("out", EGRESS, "one")
+        .rule("out", &[marked(7), count("left")])
+        .rule("out", &[marked(8), nftables::mark(21)])
+        .base_on("in", INGRESS, "two")
+        .rule("in", &[marked(7), count("came")])
+        .load(&machine);
+    let watch = |machine: &Machine, name: &str, protocol| {
+        machine.on(|| {
+            let watcher = bound(SOCK_RAW, protocol, if_index(name));
+            tells_labels(&watcher);
+            watcher
+        })
+    };
+    let two = watch(&machine, "two", ETH_P_TEST);
+    let far = watch(&other, "far", ETH_P_TEST);
+    let mut sent = frame(ETH_P_TEST, &[1; 100]);
+    sent[..6].fill(0xff);
+    let from = |name: &str| {
+        let sender = machine.on(|| bound(SOCK_RAW, 0, if_index(name)));
+        set(&sender, SO_MARK, 7);
+        set(&sender, SO_PRIORITY, 5);
+        sender
+    };
+    let (one, near) = (from("one"), from("near"));
+    must(send(&one, &sent, 0), "a frame");
+    expect(labels(&two), (Some(7), Some(0)), "over a wire");
+    let packets = |name| nftables::packets_of_family(NETDEV, &machine, name);
+    eventually("a rule at each end", || {
+        [packets("left"), packets("came")] == [1, 1]
+    });
+    must(send(&near, &sent, 0), "a frame");
+    expect(labels(&far), (Some(0), Some(0)), "to another machine");
+
+    // The socket hears of the mark that a rule gave the frame.
+    let out = watch(&machine, "one", ETH_P_ALL);
+    set(&one, SO_MARK, 8);
+    must(send(&one, &sent, 0), "a frame");
+    expect(labels(&two), (Some(21), Some(0)), "with a rule's mark");
+    let left = labels_of(&out, of(ETH_P_TEST));
+    expect(left, (Some(21), Some(5)), "with it as it leaves");
+}
+
 fn monotonic() -> u64 {
     let mut now = [0u64; 2];
     let done = call(Sys::clock_gettime, [1, now.as_mut_ptr() as u64]);
@@ -400,4 +577,16 @@ fn errors() {
     expect(got, EPROTONOSUPPORT, "a frame with a checksum of its own");
     set(&socket, SO_NOFCS, 0);
     must(send(&socket, &sent, 0), "a frame");
+
+    for (option, want) in [(0, POLLERR), (1, POLLERR | POLLPRI)] {
+        set(&socket, SO_SELECT_ERR_QUEUE, option);
+        let quiet = must(poll_one(&socket, POLLPRI, 0), "poll");
+        expect(quiet, 0, "poll without an error");
+        machine.lower("near");
+        let told = must(poll_one(&socket, POLLPRI, WAIT_MS), "poll");
+        expect(told, want, "poll with an error");
+        let error = must(get_int(&socket, SOL_SOCKET, SO_ERROR), "SO_ERROR");
+        expect(error, ENETDOWN, "the error");
+        machine.raise("near");
+    }
 }

@@ -125,8 +125,8 @@ impl From<&KeptOptions> for Kept {
 }
 
 /// More options of `SOL_SOCKET` that Linux takes on a socket of any family.
-/// Those that say how a packet leaves are for packet sockets. Nothing follows
-/// the others: they are kept and told back.
+/// Those that say how a packet leaves, or what is told of one that came, are
+/// for packet sockets. Nothing follows the others: they are kept and told back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extra {
     /// A bit for each option that is on, by its number.
@@ -169,9 +169,13 @@ impl Extra {
     fn is_switch(option: SocketOption) -> bool {
         matches!(
             option,
-            SocketOption::SO_WIFI_STATUS
+            SocketOption::SO_RXQ_OVFL
+                | SocketOption::SO_WIFI_STATUS
                 | SocketOption::SO_NOFCS
+                | SocketOption::SO_SELECT_ERR_QUEUE
                 | SocketOption::SO_PREFER_BUSY_POLL
+                | SocketOption::SO_RCVMARK
+                | SocketOption::SO_RCVPRIORITY
         )
     }
 

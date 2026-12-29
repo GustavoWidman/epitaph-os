@@ -971,7 +971,7 @@ The IPv6 interface tests use private network namespaces. `user::ipv6_anycast` ch
 
 `user::link_down_order` watches a link with a route socket and a packet socket in one epoll set while another thread takes it down, takes its carrier or deletes it, and watches both ends of a pair on one machine when one is deleted. The message that the link is down must be there to read when the packet socket has its error, the error when the message that the link is gone is, and that message when the event of its device is.
 
-`user::packet_marks` goes through the options of `SOL_SOCKET` that packet and netlink sockets share with all others, with the values and the rights of each. It follows the mark and the priority of a frame over `lo` to the UDP socket that it is for. `fq` has to hold frames until their time and to their rate.
+`user::packet_marks` goes through the options of `SOL_SOCKET` that packet and netlink sockets share with all others, with the values and the rights of each. It follows the mark and the priority of a frame over `lo`, a pair of `veth` interfaces and into another network namespace, by what sockets there are told and what `netdev` rules count. `fq` has to hold frames until their time and to their rate.
 
 `user::native_streams` checks both directions of random TCP connections over loopback and a pair of `veth` interfaces. Each end uses a socket or one of [Epitaph's queues](native.md), with Linux taking only the socket choices. A packet socket comes and goes on loopback as the streams run. The test prints the seed on the console. In a test image, `/tests/native_streams 42 --seconds 60` runs with seed 42 for a minute. The seed decides the streams and how to serve them. Scheduling and where the kernel splits a stream may vary.
 

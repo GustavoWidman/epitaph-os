@@ -196,12 +196,18 @@ impl Hooks {
 }
 
 /// Every frame an interface receives or sends passes here, with its
-/// Ethernet header and its packet, for packet sockets to see. It runs on
-/// the packet path, in interrupt context, so it does not block.
+/// Ethernet header, its packet and its mark, for packet sockets to see. It
+/// runs on the packet path, in interrupt context, so it does not block.
 #[inline]
-pub fn tap(interface: &Interface, header: &Header, packet: &Packet, direction: Direction) {
+pub fn tap(
+    interface: &Interface,
+    header: &Header,
+    packet: &Packet,
+    mark: u32,
+    direction: Direction,
+) {
     if interface.net.packets.watched() {
-        deliver(interface, header, packet, direction, None);
+        deliver(interface, header, packet, mark, direction, None);
     }
 }
 
@@ -210,8 +216,8 @@ pub fn tap(interface: &Interface, header: &Header, packet: &Packet, direction: D
 #[inline]
 pub fn tap_from(sender: Option<&PacketSocket>, interface: &Interface, frame: &super::Frame) {
     if interface.net.packets.watched() {
-        let (header, packet) = (&frame.header, &frame.packet);
-        deliver(interface, header, packet, Direction::Outgoing, sender);
+        let (header, packet, mark) = (&frame.header, &frame.packet, frame.mark());
+        deliver(interface, header, packet, mark, Direction::Outgoing, sender);
     }
 }
 
@@ -220,6 +226,7 @@ fn deliver(
     interface: &Interface,
     header: &Header,
     packet: &Packet,
+    mark: u32,
     direction: Direction,
     sender: Option<&PacketSocket>,
 ) {
@@ -275,6 +282,9 @@ fn deliver(
                 checksum: checksum_status(interface, packet, direction),
                 network_offset: offset as u16,
                 tag: header.tag,
+                mark,
+                priority: packet.transmit.priority,
+                lost: 0,
             }
         });
     }
@@ -333,6 +343,10 @@ struct Frame {
     /// Where the packet starts in `data`.
     network_offset: u16,
     tag: Option<Tag>,
+    mark: u32,
+    priority: u32,
+    /// How many the socket had lost by then, if it was to tell so.
+    lost: u32,
 }
 
 impl Frame {
@@ -581,18 +595,23 @@ impl PacketSocket {
     }
 
     fn queue(&self, frame: impl FnOnce(Option<Duration>, bool) -> Frame) {
-        let (at, vnet) = {
+        let (at, vnet, lost) = {
             let mut state = self.state.lock();
             if state.bytes >= state.settings.receive_buffer {
                 state.dropped = state.dropped.saturating_add(1);
                 state.lost = state.lost.wrapping_add(1);
                 return;
             }
-            (state.settings.stamps.now(), state.vnet > 0)
+            let tells = state.settings.extra.is_on(SocketOption::SO_RXQ_OVFL);
+            let lost = if tells { state.lost } else { 0 };
+            (state.settings.stamps.now(), state.vnet > 0, lost)
         };
         // Copied outside the lock; CPUs that pass the check at once may
         // each queue a frame past the limit.
-        let frame = Arc::new(frame(at, vnet));
+        let frame = Arc::new(Frame {
+            lost,
+            ..frame(at, vnet)
+        });
         {
             let mut state = self.state.lock();
             state.queued = state.queued.saturating_add(1);
@@ -960,11 +979,11 @@ impl LinkSocket for PacketSocket {
         let frame = socket::wait(&self.head, timeout, nonblocking, || {
             self.take(flags & MSG_PEEK != 0)
         })?;
-        let (auxdata, stamps, prefix) = {
+        let (auxdata, Settings { stamps, extra, .. }, prefix) = {
             let mut state = self.state.lock();
-            let stamps = state.settings.stamps;
-            stamps.read(&mut state.last, frame.at);
-            (state.auxdata, stamps, state.vnet)
+            let settings = state.settings;
+            settings.stamps.read(&mut state.last, frame.at);
+            (state.auxdata, settings, state.vnet)
         };
         let copied = if prefix == 0 {
             sink(&frame.data[..frame.data.len().min(max)])?
@@ -977,6 +996,12 @@ impl LinkSocket for PacketSocket {
             data.extend_from_slice(&frame.data[..frame.data.len().min(max - prefix)]);
             sink(&data)?
         };
+        let told = |option, value| extra.is_on(option).then_some(value);
+        let told = socket::told(
+            told(SocketOption::SO_RXQ_OVFL, frame.lost),
+            told(SocketOption::SO_RCVMARK, frame.mark),
+            told(SocketOption::SO_RCVPRIORITY, frame.priority),
+        );
         let auxdata = auxdata.then(|| Control {
             level: SOL_PACKET,
             kind: PACKET_AUXDATA,
@@ -990,6 +1015,7 @@ impl LinkSocket for PacketSocket {
                 .told(frame.at)
                 .into_iter()
                 .chain(stamps.software(frame.at))
+                .chain(told)
                 .chain(auxdata)
                 .collect(),
         })
@@ -1111,6 +1137,13 @@ impl FileOps for PacketSocket {
         }
         if state.error.is_some() {
             ready = ready | PollEvents::ERR;
+            if state
+                .settings
+                .extra
+                .is_on(SocketOption::SO_SELECT_ERR_QUEUE)
+            {
+                ready = ready | PollEvents::PRI;
+            }
         }
         ready
     }
