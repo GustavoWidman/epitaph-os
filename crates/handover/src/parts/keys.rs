@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    wire::{choices, fields, Bytes, Field, Input, Output},
+    wire::{choices, fields, put_count, Bytes, Field, Input, Output},
     Why,
 };
 
@@ -107,11 +107,12 @@ impl Field for Payload {
     const LEAST: usize = Bytes::LEAST;
 
     fn put(&self, out: &mut Output) -> Result<(), Why> {
-        self.0.put(out)
+        put_count(self.0.len(), out)?;
+        out.add(&self.0)
     }
 
     fn get(input: &mut Input<'_>) -> Result<Self, Why> {
-        Vec::get(input).map(Self)
+        Bytes::get(input).map(|bytes| Self(bytes.0))
     }
 }
 
