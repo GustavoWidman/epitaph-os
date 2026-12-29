@@ -363,10 +363,8 @@ pub fn run() -> ! {
             // waits for the server's next start.
             init.stored.clear();
             init.passed.clear();
-            // What comes after them needs time before the machine resets too.
-            let half = Duration::from_secs(watchdog.unwrap_or(u32::MAX).into()) / 2;
-            let patience = Duration::from_micros(init.manager.stop_timeout()).min(half);
-            shutdown::end(action, patience, &mut init.log, &init.manager);
+            let reset = watchdog.map(|seconds| Duration::from_secs(seconds.into()));
+            shutdown::end(action, reset, &mut init.log, &init.manager);
         }
     }
 }

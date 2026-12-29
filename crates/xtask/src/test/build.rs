@@ -489,7 +489,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             if services {
                 let dir = userspace_dir().join("services");
                 let mut programs = programs(&["runner", "peer", "probe", "served"]);
-                programs.push(("lib".to_string(), dir.join("lib")));
+                for script in ["lib", "last"] {
+                    programs.push((script.to_string(), dir.join(script)));
+                }
                 let modules = match needs(Initramfs::Services, Some(Kernel::Linux)) {
                     true => linux_modules::modules(target, &["fuse"])?,
                     false => Vec::new(),

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs once the filesystems are closed, and says on the console what for.
+exec > /dev/console
+echo "last: $1"

@@ -105,6 +105,8 @@ The manager makes the units of `/etc/fstab` and of the consoles itself, and runs
 
 A boot waits for them before it loads any unit. A reload does not hold up the manager: it goes on with the units it has, so calls made in between act on the old definitions, where systemd would hold them. `daemon-reload` returns once the new units are in place. One asked for while generators run is answered by another run after that one.
 
+The programs of `systemd.shutdown`, which NixOS puts into `/etc/systemd/system-shutdown`, run at the end of a shutdown, once every process has ended and the filesystems are unmounted or read-only: all at once, each with `poweroff`, `reboot`, `halt` or `kexec` as its argument, and for 90 seconds at most. The manager does not go back to an initramfs after that, so the image of `systemd.shutdownRamfs` and what a configuration adds to it have no effect.
+
 A link to `/dev/null` or an empty file in `/run/systemd/system-generators` or `/etc/systemd/system-generators` masks the generator of that name, the built-in `systemd-fstab-generator`, `systemd-getty-generator`, `systemd-debug-generator` and `systemd-run-generator` included. On the kernel's command line `systemd.mask=`, `systemd.wants=`, `systemd.debug_shell`, `systemd.run=`, `fstab=`, `systemd.swap=` and the runlevel words such as `rescue` or `emergency` do what they do with systemd. `systemd.break=`, `systemd.mount-extra=`, `systemd.swap-extra=` and units from credentials are not read.
 
 ### Swap
