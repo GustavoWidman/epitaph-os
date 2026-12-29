@@ -4,6 +4,8 @@ mod command;
 mod font;
 /// Keyboard input and the global Linux key tables.
 pub(crate) mod keyboard;
+/// The consoles that go on under another kernel.
+pub(crate) mod record;
 /// Process-controlled foreground changes.
 pub(super) mod switch;
 /// Text, attributes and Unicode through the screen character devices.
@@ -125,7 +127,8 @@ const NO_SCREEN: Winsize = Winsize {
 };
 
 fn create(number: u32) -> Arc<Terminal> {
-    let face = font::Face::builtin();
+    let left = record::take(number);
+    let face = font::Face::left(left.as_ref()).unwrap_or_else(font::Face::builtin);
     let size = display::get().map_or(NO_SCREEN, |display| Winsize {
         ws_col: (display.width / face.width) as u16,
         ws_row: (display.height / face.height) as u16,
@@ -135,13 +138,17 @@ fn create(number: u32) -> Arc<Terminal> {
     let mut tty = Tty::new();
     tty.set_window_size(size);
     let terminal = Terminal::new(Dev::new(4, number), Line::Virtual, tty);
-    terminal.state.lock().screen = Some(Box::new(Screen {
+    let mut screen = Box::new(Screen {
         cells: screen::Terminal::new(size.ws_col.into(), size.ws_row.into(), 256),
         face,
         mode: switch::Mode::default(),
         graphics: false,
         keyboard: keymap::Keyboard::default(),
-    }));
+    });
+    if let Some(left) = &left {
+        screen.go_on_as(left);
+    }
+    terminal.state.lock().screen = Some(screen);
     Arc::new(terminal)
 }
 

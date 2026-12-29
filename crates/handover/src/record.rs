@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram, CallFilter,
-        CallLimits, Clock, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem,
+        CallLimits, Clock, Consoles, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem,
         DiskSettings, Epoll, EventFd, File, Frames, Gone, Group, GroupFile, GroupOpening,
         GroupPrograms, Groups, Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces,
         Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, Machine,
@@ -17,7 +17,8 @@ use crate::{
         Ruleset, Run, Runs, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
         Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
         TimedRoute, TimerFd, TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket,
-        Unread, UserNamespace, VariableFile, View, Waiting, Watches, X86Registers, READS,
+        Unread, UserNamespace, VariableFile, View, VirtualConsole, Waiting, Watches, X86Registers,
+        READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -31,6 +32,9 @@ pub struct Record {
     pub settings: Vec<Setting>,
     /// None if no program goes on.
     pub log: Option<Log>,
+    /// None if the kernel that wrote it keeps nothing of them.
+    pub consoles: Option<Consoles>,
+    pub virtual_consoles: Vec<VirtualConsole>,
     /// There if there are any but the root.
     pub groups: Option<Groups>,
     pub control_groups: Vec<Group>,
@@ -188,6 +192,8 @@ impl Record {
             clock,
             settings: Vec::new(),
             log: None,
+            consoles: None,
+            virtual_consoles: Vec::new(),
             groups: None,
             control_groups: Vec::new(),
             group_files: Vec::new(),
@@ -316,6 +322,8 @@ impl Record {
         taker.take(&self.clock)?;
         all(taker, &self.settings)?;
         all(taker, self.log.as_slice())?;
+        all(taker, self.consoles.as_slice())?;
+        all(taker, &self.virtual_consoles)?;
         all(taker, self.groups.as_slice())?;
         all(taker, &self.control_groups)?;
         all(taker, &self.group_files)?;
@@ -540,6 +548,8 @@ pub(crate) struct Parts {
     clocks: Vec<Clock>,
     settings: Vec<Setting>,
     logs: Vec<Log>,
+    consoles: Vec<Consoles>,
+    virtual_consoles: Vec<VirtualConsole>,
     groups: Vec<Groups>,
     control_groups: Vec<Group>,
     group_files: Vec<GroupFile>,
@@ -652,6 +662,8 @@ impl Parts {
             Clock::KIND => push(&mut self.clocks, found),
             Setting::KIND => push(&mut self.settings, found),
             Log::KIND => push(&mut self.logs, found),
+            Consoles::KIND => push(&mut self.consoles, found),
+            VirtualConsole::KIND => push(&mut self.virtual_consoles, found),
             Groups::KIND => push(&mut self.groups, found),
             Group::KIND => push(&mut self.control_groups, found),
             GroupFile::KIND => push(&mut self.group_files, found),
@@ -765,6 +777,7 @@ impl Parts {
         let clock = one(self.clocks)?.ok_or(NOT_ONCE.of(Clock::NAME))?;
         let (log, network) = (one(self.logs)?, one(self.networks)?);
         let groups = one(self.groups)?;
+        let consoles = one(self.consoles)?;
         let bpf_numbers = one(self.bpf_numbers)?;
         if bpf_numbers.is_none() && !(self.bpf_maps.is_empty() && self.bpf_programs.is_empty()) {
             return Err(NOT_ONCE.of(BpfNumbers::NAME));
@@ -781,6 +794,8 @@ impl Parts {
             clock,
             settings: self.settings,
             log,
+            consoles,
+            virtual_consoles: self.virtual_consoles,
             groups,
             control_groups: self.control_groups,
             group_files: self.group_files,

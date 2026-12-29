@@ -1,10 +1,11 @@
 //! Font ioctls use whole bytes per row and, unless requested otherwise,
 //! 32 rows per character. The renderer needs just the rows in use.
 use super::command::*;
-use super::{changed, switch, Terminal};
+use super::{changed, record, switch, Terminal};
 use crate::{display, uaccess};
 use abi::{Errno, Winsize};
 use alloc::{sync::Arc, vec, vec::Vec};
+use handover::{parts::ConsoleFont, Bytes};
 use screen::Font;
 use vfs::Result;
 
@@ -39,6 +40,24 @@ impl Face {
                 })
             })
             .clone()
+    }
+
+    pub(super) fn recorded(&self) -> Result<ConsoleFont> {
+        Ok(ConsoleFont {
+            width: self.width as u32,
+            height: self.height as u32,
+            glyphs: Bytes(record::list(&self.data)?),
+            characters: record::list(&self.map)?,
+        })
+    }
+
+    pub(super) fn again(left: &ConsoleFont) -> Face {
+        Face {
+            width: left.width as usize,
+            height: left.height as usize,
+            data: left.glyphs.0.clone(),
+            map: left.characters.clone(),
+        }
     }
 
     /// Borrow the glyph rows and resolve Unicode aliases for drawing.

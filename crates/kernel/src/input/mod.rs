@@ -5,6 +5,7 @@ use crate::{
     poll::Head,
     process::signal::Restart,
     sync::IrqSpinLock,
+    terminal::vt,
     time::{self, Instant},
     uaccess,
 };
@@ -215,8 +216,8 @@ impl Capabilities {
                 grab: None,
                 gone: false,
                 keys: BTreeMap::new(),
-                leds: 0,
-                repeat: [250, 33],
+                leds: to_evdev(vt::record::lamps()),
+                repeat: vt::keyboard::repeat(),
                 next: None,
                 axes: [0; 64],
             }),
@@ -622,6 +623,12 @@ impl FileOps for File {
     }
 }
 
+/// The evdev mask of a KD lamp mask. KD numbers Scroll, Num, Caps. evdev
+/// numbers Num, Caps, Scroll.
+fn to_evdev(leds: u8) -> u8 {
+    (leds & 1) << 2 | (leds >> 1 & 3)
+}
+
 /// Set the KD lamp mask or [delay, period] in milliseconds on every keyboard.
 pub(crate) fn configure(leds: Option<u8>, repeat: Option<[u32; 2]>) {
     for device in device::all().iter() {
@@ -633,8 +640,7 @@ pub(crate) fn configure(leds: Option<u8>, repeat: Option<[u32; 2]>) {
         }
         let mut state = input.state.lock();
         if let Some(leds) = leds {
-            // KD numbers Scroll, Num, Caps. evdev numbers Num, Caps, Scroll.
-            state.leds = (leds & 1) << 2 | (leds >> 1 & 3);
+            state.leds = to_evdev(leds);
         }
         if let Some(repeat) = repeat {
             state.repeat = repeat;

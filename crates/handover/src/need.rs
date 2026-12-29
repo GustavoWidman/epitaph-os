@@ -6,8 +6,9 @@ use core::ops::Range;
 
 use crate::{
     parts::{
-        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Kind, MemoryNode,
-        NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, WaitNow, INSTRUCTION_BYTES,
+        AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Keymap, Kind,
+        MemoryNode, NexthopWay, Object, Owner, RouteWay, Run, RunMarks, Typed, VirtualConsole,
+        WaitNow, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Bytes, Record, PAGE_SIZE,
@@ -440,6 +441,9 @@ impl Record {
         let rules = self.landlock_rules.iter();
         let rules = rules.map(|own| own.files.len() + own.ports.len());
         let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
+        let of_consoles = self.virtual_consoles.iter().map(VirtualConsole::bytes);
+        let keys = self.consoles.iter().flat_map(|all| &all.keys);
+        let of_consoles = of_consoles.chain(keys.map(Keymap::bytes));
         let requests = self.requests.iter().map(|own| 1 + own.polls.len());
         let payers: usize = self.payers.iter().map(|some| some.payers.len()).sum();
         costs.once
@@ -483,7 +487,7 @@ impl Record {
             + in_ipc
             + self.pseudo_terminals.len() as u64 * costs.terminal
             + lines.sum::<usize>() as u64 * costs.line
-            + (unread.sum::<u64>() + in_terminals) * costs.byte
+            + (unread.sum::<u64>() + in_terminals + of_consoles.sum::<usize>() as u64) * costs.byte
             + self.bytes_for_groups(costs)
             + self.bytes_for_bpf(costs)
             + payers as u64 * costs.payer
@@ -743,6 +747,8 @@ mod tests {
         let events = record.heard.iter_mut().flat_map(|own| &mut own.events);
         events.for_each(|event| event.name.0.clear());
         record.unread.clear();
+        record.consoles = None;
+        record.virtual_consoles.clear();
         for group in &mut record.control_groups {
             group.name.0.clear();
             group.directory.attributes.clear();
@@ -810,6 +816,13 @@ mod tests {
         named.pseudo_terminals = crate::tests::sample::x86().pseudo_terminals;
         assert_eq!(more(&named), 30 + 11 + 36 + 2 * 8 + 3 + 7);
         assert_eq!(count(|costs| costs.terminal = 1), 2);
+        let mut shown = record.clone();
+        shown.consoles = crate::tests::sample::x86().consoles;
+        // The symbols of 256 keys, the text of one and an accent.
+        assert_eq!(more(&shown), 512 + 4 + 12);
+        shown.virtual_consoles = crate::tests::sample::x86().virtual_consoles;
+        // Two glyphs of 4 bytes and two characters.
+        assert_eq!(more(&shown), 512 + 4 + 12 + 8 + 8);
         let lines = named.bytes_to_go_on(&Costs::of(|costs| costs.line = 1));
         assert_eq!(lines, 2 * 2);
         assert_eq!(count(|costs| costs.user_namespace = 1), 2);

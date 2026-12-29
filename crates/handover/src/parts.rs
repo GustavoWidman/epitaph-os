@@ -9,6 +9,7 @@
 //! Times are in nanoseconds of the monotonic clock, unless they say
 //! otherwise. Pages and frames are numbers and not addresses.
 
+mod consoles;
 mod disks;
 mod filters;
 mod interfaces;
@@ -23,6 +24,7 @@ mod udp;
 
 use alloc::vec::Vec;
 
+pub use consoles::*;
 pub use disks::*;
 pub use filters::*;
 pub use interfaces::*;
@@ -103,6 +105,8 @@ sections! {
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     50 Log "log" version 1,
+    55 Consoles "virtual consoles" version 1,
+    56 VirtualConsole "virtual console" version 1,
     96 Groups "control groups" version 1,
     97 Group "control group" version 1,
     98 GroupFile "file of a control group" version 1,

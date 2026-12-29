@@ -3,6 +3,7 @@
 
 mod bpf;
 mod confined;
+mod consoles;
 mod datagrams;
 mod files;
 mod filter;
@@ -127,6 +128,11 @@ pub(super) const TESTS: &[Test] = &[
     ),
     ("no_memory_for_registers", process::no_memory_for_registers),
     ("terminals_come_back", terminals::terminals_come_back),
+    (
+        "no_memory_leaves_consoles_alone",
+        consoles::no_memory_leaves_consoles_alone,
+    ),
+    ("consoles_come_back", consoles::consoles_come_back),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),

@@ -1,11 +1,15 @@
 //! Keyboard modes and lamps belong to a console. The tables that loadkeys
 //! installs apply to the whole keyboard.
 use super::command::*;
-use super::Terminal;
-use crate::{input, procfs::settings, sync::Mutex, uaccess};
+use super::{record, Terminal};
+use crate::{input, kexec::memory::list_of, procfs::settings, sync::Mutex, uaccess};
 use abi::Errno;
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use handover::{
+    parts::{KeyTable, KeyText, Keymap},
+    Bytes,
+};
 use keymap::{Action, Mode, Modifiers, Tables, K_SAK, META_BIT, META_ESCAPE};
 use vfs::Result;
 
@@ -13,11 +17,71 @@ fn layout() -> &'static Mutex<Tables> {
     static TABLES: spin::Once<Mutex<Tables>> = spin::Once::new();
     TABLES.call_once(|| Mutex::new(Tables::us()))
 }
+/// Whether a program changed the tables, or one under the last kernel.
+static IS_CHANGED: AtomicBool = AtomicBool::new(false);
 static MODIFIERS: Mutex<Modifiers> = Mutex::new(Modifiers::new());
 /// Whether Ctrl+Alt+Delete restarts the machine at once, unless it is 0: init
 /// gets a `SIGINT` then. `/proc/sys/kernel/ctrl-alt-del` shows it.
 pub(crate) static REBOOT: AtomicI32 = AtomicI32::new(1);
 static REPEAT: Mutex<[u32; 2]> = Mutex::new([250, 33]);
+
+fn change<T>(edit: impl FnOnce(&mut Tables) -> T) {
+    let mut tables = layout().lock();
+    edit(&mut tables);
+    IS_CHANGED.store(true, Ordering::Relaxed);
+}
+
+/// What the keys do, if a program changed that.
+pub(super) fn recorded() -> Result<Option<Keymap>> {
+    if !IS_CHANGED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let own = layout().lock();
+    let mut tables = list_of(own.maps().len())?;
+    for (modifiers, keys) in own.maps() {
+        tables.push(KeyTable {
+            modifiers,
+            symbols: record::list(keys)?,
+        });
+    }
+    let mut texts = list_of(own.functions.len())?;
+    for (&number, text) in &own.functions {
+        texts.push(KeyText {
+            number,
+            text: Bytes(record::list(text)?),
+        });
+    }
+    let accents = record::list(&own.accents)?;
+    Ok(Some(Keymap {
+        tables,
+        texts,
+        accents,
+    }))
+}
+
+/// Has held keys `repeat` like that, and the keys do what `left` says.
+pub(super) fn go_on(repeat: [u32; 2], left: Option<&Keymap>) {
+    *REPEAT.lock() = repeat;
+    let Some(left) = left else {
+        return;
+    };
+    change(|tables| {
+        *tables = Tables::default();
+        for table in &left.tables {
+            if let Ok(symbols) = table.symbols[..].try_into() {
+                tables.set_map(table.modifiers, symbols);
+            }
+        }
+        let texts = left.texts.iter();
+        tables.functions = texts.map(|own| (own.number, own.text.0.clone())).collect();
+        tables.accents = left.accents.clone();
+    });
+}
+
+/// How the keys of a new keyboard repeat.
+pub(crate) fn repeat() -> [u32; 2] {
+    *REPEAT.lock()
+}
 
 fn accents(cmd: u32, arg: u64) -> Result<()> {
     let unicode = cmd >= KDGKBDIACRUC;
@@ -48,7 +112,7 @@ fn accents(cmd: u32, arg: u64) -> Result<()> {
                 *out = bytes.map(u32::from);
             }
         }
-        layout().lock().accents = entries;
+        change(|tables| tables.accents = entries);
     }
     Ok(())
 }
@@ -68,6 +132,7 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
                     crate::process::require(cred::Capability::SysAdmin)?;
                 }
                 tables.set(index, value);
+                IS_CHANGED.store(true, Ordering::Relaxed);
             }
         }
         KDGKBSENT => {
@@ -89,7 +154,7 @@ fn tables(cmd: u32, arg: u64) -> Result<()> {
                 .position(|&byte| byte == 0)
                 .ok_or(Errno::EINVAL)?;
             string.truncate(len);
-            layout().lock().functions.insert(key, string);
+            change(|tables| tables.functions.insert(key, string));
         }
         KDGKBDIACR | KDSKBDIACR | KDGKBDIACRUC | KDSKBDIACRUC => accents(cmd, arg)?,
         KDKBDREP => {

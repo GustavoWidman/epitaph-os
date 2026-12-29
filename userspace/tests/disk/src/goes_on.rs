@@ -22,6 +22,7 @@ use cases::raw::{at, call, text, Sys, CWD, EBUSY, ENOMEM};
 use cases::segment;
 use cases::signals::{self, Taken};
 use cases::sys;
+use disk::consoles;
 use disk::kexec::CMD_KEXEC;
 use disk::next::{self, say, with_proc, Look, Next, INIT};
 use disk::settings;
@@ -67,10 +68,12 @@ fn go_on() -> ! {
             refuse();
             settings::refuse();
             settings::change();
+            consoles::change();
         }
         state.pass_to_next(number);
         next::look_at_count(number);
         settings::check();
+        consoles::check();
         clock.check();
         tell_zone(180);
         say(&format!("goes on under kernel {number}"));
