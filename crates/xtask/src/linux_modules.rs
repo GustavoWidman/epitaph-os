@@ -32,8 +32,8 @@ const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
 /// DHCP uses; for the xfstests boot the targets of the device mapper that lose
 /// and log writes, and the format of quota files; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets;
-/// and for the NixOS boots the mounts of autofs.
-const DISK: [&str; 54] = [
+/// and for the NixOS boots the mounts of autofs; and both ends of NFS.
+const DISK: [&str; 56] = [
     "autofs4",
     "dm_mod",
     "dm_crypt",
@@ -88,6 +88,8 @@ const DISK: [&str; 54] = [
     "wireguard",
     "tcp_diag",
     "udp_diag",
+    "nfsd",
+    "nfsv4",
 ];
 /// What the user and disk boots load for nftables and the tracking of
 /// connections.
@@ -245,6 +247,9 @@ pub(crate) const USER: [&str; 51] = [
     "nfsd",
     "nfsv4",
 ];
+
+/// What tests of the services boot load themselves.
+pub(crate) const SERVICES: [&str; 5] = ["fuse", "virtio_pci", "virtio_net", "nfsd", "nfsv4"];
 
 /// All that a boot from a disk loads, in an order that works.
 pub(crate) fn disk(target: Target) -> Vec<&'static str> {

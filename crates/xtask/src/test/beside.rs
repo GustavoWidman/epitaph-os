@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use super::boot::{Report, Session};
-use super::catalog::{Boot, Kernel};
+use super::catalog::{nfs_options, Boot, Kernel};
 use super::report::Raw;
 use crate::commands::{scaled, wait_for_serial_contains, QemuOutput};
 use crate::net::Cable;
@@ -58,6 +58,7 @@ pub(super) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         Ok(()) => {
             let mut boot = boot.clone();
             boot.variant.cable = Some(Cable::To(cable.clone()));
+            boot.variant.options = boot.variant.alone.and_then(nfs_options);
             match Session::start(&boot, work_dir) {
                 Ok(session) => session.run(&boot, work_dir, log),
                 Err(why) => failed(why),
