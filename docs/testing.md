@@ -1627,7 +1627,24 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | pull request | Everything else but what follows | The lints, the host tests of the crates that changed and of all that depend on them, and the boots of the areas that changed |
 | whole | The pull request raises the version, has the label `whole`, or changes a file that every boot hangs on, such as `flake.lock` or `check.yml`, or one that no area has. So does each run outside of a pull request | Everything |
 
-`crates/xtask/src/test/areas.toml` has the areas: paths, or a crate with all that it is built from, and the boots that a change there needs, as filters of `cargo xtask test`. A file may be in several. The file of a test has that test run on both kernels, both machines and with one CPU, as far as it is there. The kernel and every crate in it take all suites of x86_64 that end within two minutes, and on emulated aarch64 the tests of the kernel, of registers and traps, and one crash. A pull request boots no [benches](#comparing-kernels) unless it changes one. The table says why for each area.
+`crates/xtask/src/test/areas.toml` has the areas: paths, or a crate with all that it is built from, and the boots that a change there needs, as filters of `cargo xtask test`. A file may be in several. The file of a test has that test run on both kernels, both machines and with one CPU, as far as it is there. The kernel and every crate in it take all suites of x86_64 that end within two minutes, and on emulated aarch64 the tests of the kernel, of registers and traps, and one crash. The table says why for each area.
+
+Suites that take long are divided between the pull request and the whole run, which has all that is in the table:
+
+| Tests | In a pull request, if it changes what they test | Else only in a whole run | Why |
+| --- | --- | --- | --- |
+| `ktest` | On x86_64 with 4 CPUs and with one, on aarch64 with 4 | On aarch64 with one CPU | They are close to the code, and all of them take one boot |
+| `user` | On x86_64 with 4 CPUs. With one CPU for locks, interrupts, time and the scheduler. On aarch64 those of registers, signals and traps, and all of them for the code of aarch64 alone | The rest with one CPU and on aarch64 | Little of the kernel depends on the machine or has a path for one CPU, and an emulated machine takes several times as long |
+| Those that also run on Linux | The tests that change, and `user` for the modules that Linux gets | The rest on Linux | They say whether a test is right |
+| `crash` | One of each kind on x86_64 and one on aarch64. On x86_64 all of Epitaph with itself for ext4, Cairn, overlays, the block layer and its caches | The others, among them the pairs with Linux | One of a kind finds what is plainly broken. Each further seed is one more draw of the moment at which the power goes |
+| `kexec` | On x86_64. On aarch64 a few, for the code of aarch64 alone and for what one kernel leaves to the next | The rest on aarch64 | They find faults that no other test sees, and few of those depend on the machine |
+| `services`, `nixos`, `store`, `swap`, `pressure`, `firmware` | On x86_64. On aarch64 `services` for the code of aarch64 alone, and `firmware` for that of the firmware | The rest on aarch64 | They are short on the CPUs of the runner and long on emulated ones |
+| `xfstests`, `mail-epitaph` | On x86_64 for ext4, the block layer, its caches and the VFS, and `mail-epitaph` for the service manager as well | On x86_64 | Little else reaches what they test |
+| `nixos-installed-*` | On x86_64 for the loader and the installed machine | On x86_64 | They are the longest boots, and too long for an emulated machine |
+| `server-epitaph` | On x86_64 for the system and the scripts that it shares with `server`, on aarch64 a test of its own that changes | On aarch64 | It tests the system as a whole and no part of it alone |
+| [Benches](#comparing-kernels) | Those that change | On x86_64, to see that they still run | Times say nothing on a runner that others share |
+
+No whole run has `mail-epitaph::bench`. Of the other boots that run only when a filter names them, the checks have `rust` and `apps::commands`, and the nightly run has `server` on Linux.
 
 If a pull request needs more than the plan gives it, give it the label `whole` and re-run all jobs of `check`: the plan reads the labels each time that it runs, and a push after that has everything as well.
 
