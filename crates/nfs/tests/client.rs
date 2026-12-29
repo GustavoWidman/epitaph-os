@@ -940,9 +940,16 @@ impl Machine {
     /// Goes on until nothing more happens, for less than a tenth of the time
     /// until the lease has to be renewed.
     fn drain(&mut self) {
+        const STEP: u64 = SECOND / 1000;
         let end = self.now + LEASE * SECOND / 20;
         while self.now < end {
-            self.now += SECOND / 1000;
+            // With nothing under way, only time has the client do something.
+            let is_quiet = self.requests.is_empty() && self.replies.is_empty();
+            let next = match is_quiet {
+                true => self.client.next_time().unwrap_or(end).min(end),
+                false => 0,
+            };
+            self.now = next.max(self.now + STEP);
             self.poll();
             let _ = self.serve() || self.hear();
         }
