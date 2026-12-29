@@ -402,11 +402,16 @@ impl Frozen {
         let [counter] = shared::<1>();
         let pid = spawn_in(&group, || cases::supervise::count(counter));
         cases::supervise::until_counted("one that counts", counter);
-        group.set("cgroup.freeze", 1);
-        group.until_event("frozen", 1);
         let path = group.at("cgroup.events");
         let events = must(File::open(&path), &path);
         read_again(&events);
+        group.set("cgroup.freeze", 1);
+        // The file says so a moment before the news of it is out, and what comes
+        // after the last look would be news of the group later.
+        let told = poll(events.as_raw_fd(), POLLPRI, PATIENCE) & POLLPRI;
+        expect(told, POLLPRI, "news of a group that froze");
+        let is_frozen = read_again(&events).contains("frozen 1\n");
+        expect(is_frozen, true, "a group that froze");
         Self {
             counted: counter.load(std::sync::atomic::Ordering::Relaxed),
             group,
