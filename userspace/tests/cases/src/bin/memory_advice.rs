@@ -9,6 +9,7 @@ use std::os::unix::fs::FileExt;
 
 use cases::fail;
 use cases::memory::*;
+use cases::raw::{call, Sys};
 use cases::sys::{self, SIGSEGV};
 
 const MADV_NORMAL: c_int = 0;
@@ -266,7 +267,10 @@ fn populate() {
     memory.unmap(1..2);
     let result = memory.advise(0..4, MADV_POPULATE_READ);
     check("a hole", result, Err(ENOMEM));
-    check("mincore of a hole", memory.resident(), Err(ENOMEM));
+    let mut found = [7u8; 4];
+    let args = [memory.at as u64, 4 * PAGE as u64, found.as_mut_ptr() as u64];
+    check("mincore of a hole", call(Sys::mincore, args), Err(ENOMEM));
+    check("the pages before it", found, [1, 7, 7, 7]);
 }
 
 fn guards() {
