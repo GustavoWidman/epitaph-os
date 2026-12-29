@@ -64,7 +64,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 use super::{
     config::{Change, Config, Origin},
     ioctl,
-    socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
+    socket::{self, Control, LinkSocket, Received, Settings, Wishes, OVERHEAD, READABLE, WRITABLE},
 };
 use crate::{
     cgroup::memory::patiently,
@@ -861,6 +861,7 @@ impl LinkSocket for NetlinkSocket {
         length: usize,
         read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
+        _wishes: Wishes,
         flags: u32,
     ) -> Result<(), Errno> {
         if flags & MSG_OOB != 0 {
@@ -1071,7 +1072,8 @@ impl FileOps for NetlinkSocket {
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
         let flags = if file.nonblocking() { MSG_DONTWAIT } else { 0 };
-        self.send(buf.len(), &mut || Ok(Bytes::copy_from(buf)), None, flags)?;
+        let mut read = || Ok(Bytes::copy_from(buf));
+        self.send(buf.len(), &mut read, None, Wishes::default(), flags)?;
         Ok(buf.len())
     }
 

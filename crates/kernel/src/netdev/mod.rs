@@ -259,6 +259,27 @@ impl Frame {
         }
     }
 
+    /// Has the rules on its way through `net` know it by `mark` and by the
+    /// priority of its packet.
+    pub fn with_mark(mut self, mark: u32, net: &Net) -> Self {
+        let priority = self.packet.transmit.priority;
+        if (mark, priority) != (0, 0) {
+            self.filter = Some(Box::new(filter::context::Meta {
+                mark,
+                priority,
+                namespace: net.origin.inode,
+                ..Default::default()
+            }));
+        }
+        self
+    }
+
+    /// The mark that its sender or a rule of the link layer gave it.
+    #[inline]
+    pub fn mark(&self) -> u32 {
+        self.filter.as_ref().map_or(0, |meta| meta.mark)
+    }
+
     /// A software link can carry a frame across namespaces in either
     /// direction. Only the bound on recursive redirects spans that hop.
     fn enter(&mut self, net: &Net) {
@@ -278,10 +299,11 @@ impl Frame {
         }
     }
 
-    /// Forgets the bridge and the connection of a frame that goes over a wire
-    /// between two interfaces: at the far end it arrives like any other. Its
-    /// mark and the count of redirects stay.
+    /// Forgets the priority, the bridge and the connection of a frame that goes
+    /// over a wire between two interfaces: at the far end it arrives like any
+    /// other. Its mark and the count of redirects stay.
     fn scrub(&mut self) {
+        self.packet.transmit.priority = 0;
         if let Some(meta) = self.filter.as_deref_mut() {
             *meta = filter::context::Meta {
                 namespace: meta.namespace,

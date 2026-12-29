@@ -211,32 +211,20 @@ fn input(config: &config::Config, link: &Link, mut frame: Frame, ours: bool) {
 
 /// Sends a frame `sender` made, as it is, over `link`: on `lo`, straight
 /// back in.
-pub fn send_frame(
-    config: &config::Config,
-    link: &Link,
-    header: Header,
-    packet: Packet,
-    sender: &PacketSocket,
-) {
+pub fn send_frame(config: &config::Config, link: &Link, frame: Frame, sender: &PacketSocket) {
     let interface = &link.interface;
     match interface.kind {
-        Kind::Ethernet | Kind::Bare => {
-            transmit(interface, Frame::new(header, packet), Some(sender));
-        }
+        Kind::Ethernet | Kind::Bare => transmit(interface, frame, Some(sender)),
         Kind::Loopback => {
-            let direction = Direction::Outgoing;
-            packet::tap_from(Some(sender), interface, &header, &packet, direction);
+            packet::tap_from(Some(sender), interface, &frame);
             if interface.traffic.active() {
                 return super::qdisc::send(
                     interface,
-                    super::qdisc::Outgoing {
-                        frame: Frame::new(header, packet),
-                        local: None,
-                    },
+                    super::qdisc::Outgoing { frame, local: None },
                 );
             }
-            interface.count(Count::Received(packet.len()));
-            input(config, link, Frame::new(header, packet), false);
+            interface.count(Count::Received(frame.packet.len()));
+            input(config, link, frame, false);
         }
     }
 }
@@ -299,8 +287,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
         return;
     };
     let mut send = |frame: Frame| {
-        let Frame { header, packet, .. } = &frame;
-        packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
+        packet::tap_from(sender, interface, &frame);
         if interface.traffic.active() {
             return super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
         }

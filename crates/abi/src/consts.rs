@@ -928,6 +928,7 @@ constants! {
     SO_RXQ_OVFL = 40;
     SO_WIFI_STATUS = 41;
     SO_PEEK_OFF = 42;
+    SO_NOFCS = 43;
     SO_SELECT_ERR_QUEUE = 45;
     SO_BUSY_POLL = 46;
     SO_MAX_PACING_RATE = 47;

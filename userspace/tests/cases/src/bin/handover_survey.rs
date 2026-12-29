@@ -826,9 +826,10 @@ fn look_at_sockets_of_gone() {
 }
 
 /// The record has a place for the priority of a packet or netlink socket, for
-/// one, but not for how long it looks for packets.
+/// one, but not for its mark, nor for how long it looks for packets.
 fn look_at_options_of_sockets() {
     const PRIORITY: c_int = 12;
+    const MARK: c_int = 36;
     const BUSY_POLL: c_int = 46;
     const MORE: &str = "has an option that the record has no place for";
     let own = std::process::id();
@@ -837,6 +838,8 @@ fn look_at_options_of_sockets() {
         let number = socket.as_raw_fd();
         for (option, value, why) in [
             (PRIORITY, 5, None),
+            (MARK, 7, Some("has a mark")),
+            (MARK, 0, None),
             (BUSY_POLL, 50, Some(MORE)),
             (BUSY_POLL, 0, None),
         ] {

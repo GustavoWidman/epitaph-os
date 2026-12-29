@@ -491,7 +491,7 @@ impl AnySocket {
     ) -> Result {
         match self {
             AnySocket::Inet(socket) => inet::send(file, socket, &source, to, control, raw_flags),
-            AnySocket::Link(socket) => link::send(file, socket, &source, to, raw_flags),
+            AnySocket::Link(socket) => link::send(file, socket, &source, to, control, raw_flags),
             AnySocket::Unix(socket) => {
                 let to = match socket.kind() {
                     Kind::SeqPacket => None,

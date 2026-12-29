@@ -26,7 +26,7 @@ use crate::{
     netdev::{
         netlink::{NetlinkSocket, Protocol},
         packet::{PacketSocket, SOL_PACKET},
-        socket::LinkSocket,
+        socket::{LinkSocket, Wishes},
         LOOPBACK,
     },
     test::{check, TestResult},
@@ -127,7 +127,13 @@ fn send(sender: &PacketSocket, len: usize) -> TestResult {
     frame[HEADER - 2..].copy_from_slice(&PROTOCOL.to_be_bytes());
     frame.extend((0..len).map(|at| (at + len) as u8));
     let mut read = || Ok(Bytes::copy_from(&frame));
-    let sent = sender.send(frame.len(), &mut read, None, MSG_DONTWAIT);
+    let sent = sender.send(
+        frame.len(),
+        &mut read,
+        None,
+        Wishes::default(),
+        MSG_DONTWAIT,
+    );
     sent.map_err(|_| "a frame is not sent")
 }
 
