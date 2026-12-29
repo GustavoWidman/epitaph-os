@@ -90,6 +90,7 @@ pub use address::group_changed;
 pub use bridge::station_changed;
 pub use netfilter::{filter_event, filter_log, listening};
 use request::{Answer, Asker, Dump, Refused};
+pub use traffic::keep_handle;
 #[cfg(feature = "ktest")]
 pub use traffic::set_root;
 

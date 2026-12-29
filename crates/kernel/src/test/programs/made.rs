@@ -13,7 +13,7 @@ use handover::{
 };
 use net::bridge::State;
 
-use super::{machine, network::with_each_refused};
+use super::{machine, network::with_each_refused, queues::go_on_with_queues};
 use crate::{
     inet, log,
     namespace::{Net, NetNs},
@@ -215,6 +215,19 @@ pub fn made_interfaces_are_known_again() -> TestResult {
     result
 }
 
+/// Each kind keeps a discipline that somebody set.
+pub fn made_interfaces_have_their_queues_again() -> TestResult {
+    let mut record = machine();
+    let (_, interfaces) = record::recorded(&Net::INITIAL, INITIAL).map_err(|_| "no interfaces")?;
+    add(&mut record, interfaces.first().ok_or("no lo")?);
+    let made = made::go_on(&record, |_| Ok(NetNs::INITIAL));
+    let result = made
+        .map_err(|_| "no such interfaces")
+        .and_then(|()| go_on_with_queues(&ALL));
+    remove_all()?;
+    result
+}
+
 /// The stations behind it are forgotten with it, and the way to the root is by
 /// another one.
 pub fn a_bridge_forgets_a_port_that_is_gone() -> TestResult {
@@ -323,7 +336,7 @@ fn raise_ends(record: &Record) -> TestResult {
             .find(|left| left.number == end.index);
         let mut left = left.ok_or("an end is not in the record")?.clone();
         left.marks = left.marks.with(InterfaceMarks::UP);
-        net.change(|draft| draft.raise_again(&left))
+        net.change(|draft| draft.raise_again(record, &left))
             .map_err(|_| "an end does not come up")?;
         check(one.carrier() && other.carrier(), "an end lost its link")?;
     }

@@ -37,7 +37,7 @@ use crate::{
     },
     kexec::memory::{bytes_of, gather, join, list_from, list_of, make_room, push},
     namespace::Net,
-    netdev::{flags, links, neighbor},
+    netdev::{flags, links, neighbor, qdisc},
 };
 
 /// The checks of a record let those kinds of a route through that a kernel
@@ -209,7 +209,7 @@ pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), Errno> {
         let all = of_net(&record.interfaces, number);
         for (_, index) in there {
             if let Ok(at) = all.binary_search_by_key(&index, |left| left.number) {
-                draft.raise_again(&all[at])?;
+                draft.raise_again(record, &all[at])?;
             }
         }
         Ok::<_, Errno>(())
@@ -303,7 +303,7 @@ impl Draft {
     /// Has the link of `left` be up or not, with the addresses and routes that
     /// are there: it gets no others for that. A card that was up once has its
     /// queues while it is down.
-    pub fn raise_again(&mut self, left: &Left) -> Result<(), Errno> {
+    pub fn raise_again(&mut self, record: &Record, left: &Left) -> Result<(), Errno> {
         let index = left.number;
         let is_up = left.marks.contains(InterfaceMarks::UP);
         let link = self.link_mut(index)?;
@@ -312,7 +312,13 @@ impl Draft {
             false => link.flags & !flags::UP,
         };
         let interface = link.interface.clone();
-        if !left.marks.contains(InterfaceMarks::AWAITS_QUEUES) {
+        let queues = of_net(&record.transmit_queues, left.net);
+        let from = queues.partition_point(|queue| queue.interface < index);
+        let queues = &queues[from..];
+        let own = queues.partition_point(|queue| queue.interface == index);
+        if own != 0 {
+            qdisc::record::take_again(&interface, &queues[..own])?;
+        } else if !left.marks.contains(InterfaceMarks::AWAITS_QUEUES) {
             interface.attach_queues(link.queue_len)?;
         }
         let asks_routers = is_up && index != LOOPBACK && !link.conf6.disabled();

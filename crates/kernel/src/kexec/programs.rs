@@ -39,7 +39,7 @@ use crate::{
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     namespace::NetNs,
-    netdev::{config::record::routes::Paths, made::Made, wireguard},
+    netdev::{config::record::routes::Paths, made::Made, qdisc, wireguard},
     percpu,
     process::{arrive, Mm},
     sched::reschedule_if_needed,
@@ -346,17 +346,32 @@ impl Holding {
     /// namespaces with lower numbers. What waits there for a key does not go
     /// on.
     pub fn with_tunnels(mut self, net: u32, left: wireguard::record::Left) -> Result<Self, Errno> {
-        let interfaces = &mut self.record.interfaces;
-        let from = interfaces.partition_point(|at| at.net < net);
-        for (number, packets) in left.waiting {
-            let at = interfaces[from..].binary_search_by_key(&number, |at| at.number);
-            let at = from + at.map_err(|_| Errno::EAGAIN)?;
-            interfaces[at].counts.sent.dropped += packets;
-        }
+        self.count_dropped(net, &left.waiting)?;
         join(&mut self.record.wireguard_devices, left.devices)?;
         join(&mut self.record.wireguard_peers, left.peers)?;
         join(&mut self.record.wireguard_prefixes, left.prefixes)?;
         Ok(self)
+    }
+
+    /// Adds the queues that interfaces of a namespace send by, after those of
+    /// the namespaces with lower numbers. What waits there does not go on.
+    pub fn with_queues(mut self, net: u32, left: qdisc::record::Recorded) -> Result<Self, Errno> {
+        self.count_dropped(net, &left.waiting)?;
+        join(&mut self.record.transmit_queues, left.queues)?;
+        Ok(self)
+    }
+
+    /// Counts for each interface of `net`, by its number, how many more packets
+    /// it did not send.
+    fn count_dropped(&mut self, net: u32, of_each: &[(u32, u64)]) -> Result<(), Errno> {
+        let interfaces = &mut self.record.interfaces;
+        let from = interfaces.partition_point(|at| at.net < net);
+        for (number, packets) in of_each {
+            let at = interfaces[from..].binary_search_by_key(number, |at| at.number);
+            let at = from + at.map_err(|_| Errno::EAGAIN)?;
+            interfaces[at].counts.sent.dropped += packets;
+        }
+        Ok(())
     }
 
     /// Adds the packet filter of a namespace and the connections that it knows

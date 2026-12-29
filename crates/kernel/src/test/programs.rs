@@ -14,6 +14,7 @@ mod network;
 mod opened;
 mod packets;
 mod process;
+mod queues;
 mod reading;
 mod requests;
 mod settings;
@@ -173,6 +174,10 @@ pub(super) const TESTS: &[Test] = &[
         network::what_somebody_set_up_is_named,
     ),
     (
+        "queues_are_the_same_again",
+        queues::queues_are_the_same_again,
+    ),
+    (
         "connections_are_the_same_again",
         network::connections_are_the_same_again,
     ),
@@ -208,6 +213,10 @@ pub(super) const TESTS: &[Test] = &[
     (
         "made_interfaces_are_known_again",
         made::made_interfaces_are_known_again,
+    ),
+    (
+        "made_interfaces_have_their_queues_again",
+        made::made_interfaces_have_their_queues_again,
     ),
     ("a_veth_keeps_its_link", made::a_veth_keeps_its_link),
     (
