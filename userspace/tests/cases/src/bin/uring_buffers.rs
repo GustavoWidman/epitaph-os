@@ -482,6 +482,57 @@ fn vectors() {
     }
 }
 
+/// A fork parts the memory of a ring as it does any other private memory. The
+/// kernel goes on with the parent's, and the child has what was there before.
+fn forked() {
+    const JUNK: u8 = 0xAA;
+    let ring = Ring::new(8);
+    let mut buffers = Buffers::new(&ring, 1, 0, SIZE);
+    buffers.add(&[0, 1]);
+    let (reader, mut writer) = pipe();
+    let (mut from_parent, mut to_child) = pipe();
+    let (mut from_child, mut to_parent) = pipe();
+    let child = sys::spawn(|| {
+        let entry = buffers.entries as *const u64;
+        // SAFETY: the first entry is in the memory of the ring.
+        let address = unsafe { entry.read_volatile() };
+        expect(
+            address,
+            buffers.buffer(0).as_ptr() as u64,
+            "a child's entry",
+        );
+        // SAFETY: only the ring is in the page, which the child does not use.
+        unsafe { buffers.memory.at.write_bytes(JUNK, PAGE) };
+        must(to_parent.write_all(b"!"), "tell the parent");
+        must(from_parent.read_exact(&mut [0]), "wait for the parent");
+        // SAFETY: the page is mapped, and nobody else stores there.
+        let page = unsafe { std::slice::from_raw_parts(buffers.memory.at, PAGE) };
+        expect(
+            page.iter().all(|&byte| byte == JUNK),
+            true,
+            "a child's page",
+        );
+        0
+    });
+    must(from_child.read_exact(&mut [0]), "wait for the child");
+    for id in 0..3 {
+        if id == 2 {
+            buffers.add(&[id]);
+        }
+        must(writer.write_all(b"bytes"), "write");
+        let read = Sqe::new(Op::READ, 1).on(&reader).at(0, 0).select(1);
+        let done = ring.complete(read);
+        expect(
+            (done.res, done.buffer()),
+            (5, Some(id)),
+            "a read of the parent",
+        );
+        expect(&buffers.buffer(id)[..5], b"bytes", "what the parent read");
+    }
+    must(to_child.write_all(b"!"), "tell the child");
+    expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
+}
+
 fn main() {
     takes_in_order();
     until_told();
@@ -492,4 +543,5 @@ fn main() {
     limited();
     mistakes();
     vectors();
+    forked();
 }
