@@ -162,6 +162,28 @@ pub fn run(unit: &str, masked: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Starts a target and prints how many services of a slice have a control
+/// group when the answer comes.
+pub fn answered(target: &str, slice: &str) -> io::Result<()> {
+    let mut peer = Peer::connect()?;
+    let call = Message::method_call(1, ROOT, "StartUnit")
+        .interface(MANAGER)
+        .body(vec![string(target), string("replace")]);
+    let reply = peer.call(call)?;
+    let started = std::fs::read_dir(slice).map_or(0, |groups| {
+        let names = groups.flatten().map(|group| group.file_name());
+        names
+            .filter(|name| name.to_string_lossy().ends_with(".service"))
+            .count()
+    });
+    let [job @ ObjectPath(_)] = reply.body.as_slice() else {
+        return Err(io::Error::other(format!("StartUnit: {reply:?}")));
+    };
+    peer.completed(job, target)?;
+    println!("{started}");
+    Ok(())
+}
+
 pub fn denied() -> io::Result<()> {
     match UnixStream::connect(SOCKET) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),

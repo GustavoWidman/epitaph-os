@@ -45,6 +45,7 @@ fn main() -> ExitCode {
         ["bus", "transient-slice"] => bus::transient(true),
         ["bus", mode @ ("scope" | "scope-pidfd" | "attach")] => bus::scope(mode),
         ["bus", "set-properties"] => bus::set_properties(),
+        ["bus", "answered", target, slice] => bus::answered(target, slice),
         ["bus", "denied"] => bus::denied(),
         ["varlink", "subscribe", log_path] => varlink::subscribe(log_path),
         ["varlink", "denied"] => varlink::denied(),
