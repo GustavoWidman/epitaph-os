@@ -392,15 +392,14 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn can_reload(&self, unit: UnitId) -> bool {
-        match &self.units[unit].unit.body {
+        let config = &self.units[unit].unit;
+        match &config.body {
             Body::Service(service) => {
                 !service.reload.is_empty() || service.kind == Type::NotifyReload
             }
-            Body::Mount(_) => {
-                let config = &self.units[unit].unit;
-                config.source.is_some() || config.transient
-            }
-            _ => false,
+            Body::Mount(_) => config.source.is_some() || config.transient,
+            // Others can pass it on.
+            _ => !self.related(unit, &[Dep::PropagatesReloadTo]).is_empty(),
         }
     }
 
@@ -878,7 +877,9 @@ impl<F: Files> Manager<F> {
         let state = match &self.units[unit].state {
             State::Service(state) => state,
             State::Mount(_) => return self.mount_reload(unit),
-            _ => return Err(JobResult::Skipped),
+            // The jobs of the units it is passed on to are on their way.
+            _ if self.active(unit) == Active::Active => return Err(JobResult::Done),
+            _ => return Err(JobResult::Invalid),
         };
         match state.phase {
             Phase::Running | Phase::Exited => {}
