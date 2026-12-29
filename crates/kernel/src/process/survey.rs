@@ -106,7 +106,7 @@ pub fn before_rest() -> Result<String, Errno> {
 /// A server may be a program that rests before those that wait for it.
 fn look_at_servers(lines: &mut Lines<'_>) {
     lines.add_if(fuse::is_in_use(), "there is a filesystem of FUSE");
-    lines.add_if(nfs::is_in_use(), "there is a filesystem of NFS");
+    nfs::in_the_way().iter().for_each(|why| lines.add(why));
 }
 
 /// One line for each thing, and nothing if there is none. What no process has

@@ -14,9 +14,10 @@ use core::{
 
 use abi::Errno;
 use cred::Cred;
+use handover::parts::{NfsDevice, NfsMount};
 use nfs::{
     answer::{Answer, Answers},
-    attr::{Attributes, Filesystem, Fsid},
+    attr::{Attributes, Bitmap, Filesystem, Fsid},
     client::Opening,
     handle::Handle,
     opens::OpenId,
@@ -42,6 +43,7 @@ use crate::{
         next_dev,
         served::{Served, ServedFrom, Unsaved},
     },
+    kexec::memory::gather,
     process::signal,
     sched,
     sync::SpinLock,
@@ -157,6 +159,73 @@ impl Export {
         let asked = export.next_ask();
         let root = export.node(&found, asked)?;
         Ok((export, root))
+    }
+
+    /// Has it be as the last kernel `left` it, without its files.
+    pub fn go_on(mut self, left: &NfsMount) -> Arc<Export> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let NfsMount {
+            filesystem: _,
+            mounter: _,
+            net: _,
+            most_name,
+            supported,
+            exclusive,
+            devices,
+            next_file,
+            next_client: _,
+            next_hidden: _,
+            client: _,
+        } = left;
+        let shown = |size: Option<u32>| size.unwrap_or(MOST_DATA).min(MOST_DATA);
+        self.agreed.read_size = shown(self.options.read_size);
+        self.agreed.write_size = shown(self.options.write_size);
+        self.agreed.most_name = *most_name;
+        self.limits.supported = Bitmap::of_words(*supported);
+        self.limits.exclusive = Bitmap::of_words(*exclusive);
+        self.patience.is_first = false;
+        for NfsDevice { id, device } in devices {
+            let [major, minor] = *id;
+            let dev = Dev::decode(*device);
+            self.devs.lock().insert(Fsid { major, minor }, dev);
+        }
+        self.known.lock().last = next_file.saturating_sub(1);
+        Arc::new(self)
+    }
+
+    /// The part of it that is not the server's, for the next kernel. Nobody
+    /// asks for a file meanwhile.
+    pub fn leave(&self, mount: &mut NfsMount) -> Result<()> {
+        gather(&mut mount.devices, |take| {
+            for (id, dev) in self.devs.lock().iter() {
+                take(&NfsDevice {
+                    id: [id.major, id.minor],
+                    device: dev.encode(),
+                });
+            }
+        })?;
+        mount.most_name = self.agreed.most_name;
+        mount.supported = self.limits.supported.words();
+        mount.exclusive = self.limits.exclusive.words();
+        mount.next_file = self.known.lock().last + 1;
+        Ok(())
+    }
+
+    /// Has everybody find `node` by its number and its handle.
+    pub fn keep(&self, node: &Arc<Node>) {
+        let key = node.handle.as_slice().to_vec();
+        let mut known = self.known.lock();
+        known.by_handle.insert(key, Arc::downgrade(node));
+        known.by_number.insert(node.place(), Arc::downgrade(node));
+    }
+
+    /// The number of the file with this `handle`, if somebody has it.
+    pub fn number_of(&self, handle: &Handle) -> Option<u64> {
+        let node = {
+            let known = self.known.lock();
+            known.by_handle.get(handle.as_slice())?.upgrade()
+        };
+        node.map(|node| node.place())
     }
 
     fn walk(&self, path: &[u8]) -> Result<Found> {

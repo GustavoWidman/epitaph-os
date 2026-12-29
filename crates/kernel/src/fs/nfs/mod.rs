@@ -9,6 +9,7 @@ mod mount;
 mod names;
 mod node;
 mod open;
+pub mod record;
 mod rest;
 mod server;
 mod worker;
@@ -23,7 +24,7 @@ use alloc::{
 };
 use core::{
     iter,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ops::Bound,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
@@ -38,7 +39,7 @@ use nfs::{
 };
 use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, WriteErrors};
 
-pub use self::rest::{write_ahead, Rest};
+pub use self::rest::{in_the_way, write_ahead, Rest};
 use self::{
     mount::Export,
     node::Node,
@@ -69,7 +70,7 @@ static SERVERS: AtomicU64 = AtomicU64::new(0);
 /// Every export that is mounted, in the order in which they were.
 static EXPORTS: SpinLock<BTreeMap<u64, Weak<Export>>> = SpinLock::new(BTreeMap::new());
 
-struct NfsFs {
+pub struct NfsFs {
     export: Arc<Export>,
     root: Arc<Node>,
     name: &'static str,
@@ -108,12 +109,7 @@ pub fn mount(
     let (_, path) = options::split_source(source).ok_or(Errno::EINVAL)?;
     let address = options.address.ok_or(Errno::EINVAL)?;
     worker::start()?;
-    let place = Place {
-        address: SocketAddr::new(address, options.port),
-        minor: options.minor.unwrap_or(NEWEST),
-        is_reserved: options.reserved_port,
-        silence: options.silence(),
-    };
+    let place = place_of(&options, address);
     let server = Server::start(place, Net::current(), new_name())?;
     let owner = process::cred();
     let dev = super::next_dev();
@@ -126,13 +122,27 @@ pub fn mount(
     Ok(Arc::new(NfsFs {
         export,
         root,
-        name: match kind {
-            b"nfs" => "nfs",
-            _ => "nfs4",
-        },
+        name: name_of(kind),
         is_read_only: AtomicBool::new(read_only),
         is_gone: AtomicBool::new(false),
     }))
+}
+
+fn place_of(options: &Options, address: IpAddr) -> Place {
+    Place {
+        address: SocketAddr::new(address, options.port),
+        minor: options.minor.unwrap_or(NEWEST),
+        is_reserved: options.reserved_port,
+        silence: options.silence(),
+    }
+}
+
+/// The type `kind` as mounts show it.
+fn name_of(kind: &[u8]) -> &'static str {
+    match kind {
+        b"nfs" => "nfs",
+        _ => "nfs4",
+    }
 }
 
 /// Whoever may write there may count on a lock against another machine.
@@ -164,12 +174,6 @@ fn remember(export: &Arc<Export>) {
     all.retain(|_, known| known.strong_count() > 0);
     let last = all.last_key_value().map_or(0, |(&last, _)| last);
     all.insert(last + 1, Arc::downgrade(export));
-}
-
-/// Whether any export is there. Keeps none.
-pub fn is_in_use() -> bool {
-    let all = EXPORTS.lock();
-    all.values().any(|known| known.strong_count() > 0)
 }
 
 /// The exports that are mounted. Holds no lock from one to the next, and

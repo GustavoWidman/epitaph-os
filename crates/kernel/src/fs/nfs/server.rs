@@ -5,6 +5,8 @@
 //! and waits, and nobody else waits with it: neither the thread nor any other
 //! filesystem.
 
+pub mod record;
+
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, LinkedList, VecDeque},
@@ -24,7 +26,7 @@ use abi::Errno;
 use buffer::{Buffer, Bytes};
 use nfs::{
     callback,
-    client::{Ask, Begun, Client, Do, Introduction, Opening, Received, LAST_TRY},
+    client::{Ask, Begun, Client, Do, Introduction, Opening, Received, Standing, LAST_TRY},
     handle::StateId,
     locks::{LockId, LockRoom, Locking, Word},
     opens::{OpenId, Room},
@@ -229,7 +231,9 @@ struct State {
 /// The way to another kernel, which is to go on with all that the server has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pause {
-    /// There is none.
+    /// There is no thread yet, so nobody may wait for the server.
+    Before,
+    /// Nobody is on it.
     No,
     /// Nothing goes out any more, and the thread is to end the connection.
     Asked,
@@ -312,6 +316,24 @@ fn remember(server: &Arc<Server>) {
 impl Server {
     /// A server that nobody has asked for anything, with its thread.
     pub fn start(place: Place, net: NetNs, name: Vec<u8>) -> Result<Arc<Server>> {
+        let client = Client::new(now()).map_err(|_| Errno::ENOMEM)?;
+        // It is another one after each boot, which tells the server that what
+        // it has for this name is of nobody.
+        let verifier = (time::timestamp().as_nanos() as u64).to_ne_bytes();
+        let server = Server::with(client, place, net, name, verifier, 0)?;
+        server.begin()?;
+        Ok(server)
+    }
+
+    /// One that `client` stands for, still without its thread.
+    fn with(
+        client: Client,
+        place: Place,
+        net: NetNs,
+        name: Vec<u8>,
+        verifier: [u8; 8],
+        next_name: u64,
+    ) -> Result<Arc<Server>> {
         let mut calls = Vec::new();
         calls
             .try_reserve_exact(SLOTS as usize)
@@ -321,12 +343,10 @@ impl Server {
             place,
             net,
             name,
-            // It is another one after each boot, which tells the server that
-            // what it has for this name is of nobody.
-            verifier: (time::timestamp().as_nanos() as u64).to_ne_bytes(),
+            verifier,
             out: Mutex::new(Out::default()),
             state: SpinLock::new(State {
-                client: Client::new(now()).map_err(|_| Errno::ENOMEM)?,
+                client,
                 calls,
                 count: 0,
                 no_way: None,
@@ -335,20 +355,26 @@ impl Server {
                 next_due: u64::MAX,
                 is_leaving: false,
                 is_over: false,
-                pause: Pause::No,
+                pause: Pause::Before,
             }),
             bell: Arc::new(Bell {
                 waits: WaitQueue::new(),
                 has_rung: AtomicBool::new(false),
             }),
             locks: SpinLock::new(BTreeMap::new()),
-            next_name: AtomicU64::new(0),
+            next_name: AtomicU64::new(next_name),
             ends_at: AtomicU64::new(u64::MAX),
         });
-        let own = server.clone();
         remember(&server);
-        sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
         Ok(server)
+    }
+
+    /// Has its thread run, once.
+    pub fn begin(self: &Arc<Self>) -> Result<()> {
+        self.state.lock().pause = Pause::No;
+        let own = self.clone();
+        sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
+        Ok(())
     }
 
     /// What the server has yet to answer, or to be asked for, that must not get
@@ -360,6 +386,12 @@ impl Server {
         let first = under_way.find_map(Call::changes);
         // Of one that is unmounted nobody has anything any more.
         first.or_else(|| state.client.owed().filter(|_| !state.is_leaving))
+    }
+
+    /// Whether it took a file away that somebody still has open, or a lock that
+    /// he relies on.
+    pub fn has_losses(&self) -> bool {
+        self.state.lock().client.standing() == Standing::Lost
     }
 
     /// Whether nobody uses it any more.
@@ -446,6 +478,7 @@ impl Server {
         body: Option<&Arc<Body>>,
         make: &dyn Fn() -> nfs::Result<Request>,
     ) -> Result<(Record, Option<OpenId>)> {
+        debug_assert!(self.state.lock().pause != Pause::Before);
         loop {
             let request = make().map_err(|_| Errno::ENOMEM)?;
             let waiting = Arc::new(Waiting {

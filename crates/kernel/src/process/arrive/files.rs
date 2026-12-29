@@ -7,8 +7,8 @@ use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Line, LogReader, Master, Messages, Node, PollRequest, PosixQueue,
-        QueueFile, Requests, To, TunOpening, TunQueue, UnixSocket, Written,
+        self, Fifo, GroupOpening, Line, LogReader, Master, Messages, NfsLocks, Node, PollRequest,
+        PosixQueue, QueueFile, Requests, To, TunOpening, TunQueue, UnixSocket, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -111,7 +111,8 @@ impl Mapped {
             let To::Node(node) = &file.to else {
                 return Err(wrong("a file without a place"));
             };
-            let opened = at_place(node, flags_of(file), credentials, among)?;
+            let own = (mapped.file, node);
+            let opened = at_place(own, flags_of(file), credentials, among)?;
             all.insert(mapped.file, opened);
         }
         Ok(Self(all))
@@ -205,6 +206,10 @@ impl Needs<'_> {
             };
             table.and_then(lock).map_err(of("locks"))?;
         }
+        let of_servers = among
+            .served()
+            .go_on_with_locks(record, file, |number| self.tables.get(number));
+        of_servers.map_err(of(NfsLocks::NAME))?;
         for left in &record.posix_queues {
             self.tell(left, among).map_err(of(PosixQueue::NAME))?;
         }
@@ -381,7 +386,7 @@ impl Needs<'_> {
             }
             To::Node(node) => match self.mapped.get(*number) {
                 Some(file) => Ok(file),
-                None => at_place(node, flags, self.credentials, among),
+                None => at_place((*number, node), flags, self.credentials, among),
             },
             To::Written(written) => self.written(*number, written, flags, among),
             To::Pipe(end) => {
@@ -535,9 +540,9 @@ fn flags_of(left: &parts::File) -> OpenFlags {
     OpenFlags::decode(HOST_PERSONALITY, left.flags) & !OpenFlags::FASYNC
 }
 
-/// Opens what is at a place.
+/// Opens what is at the place of a file, which has this number.
 fn at_place(
-    left: &Node,
+    (number, left): (u32, &Node),
     flags: OpenFlags,
     credentials: &Numbered<Arc<Cred>>,
     among: &mut places::Arrived,
@@ -553,7 +558,13 @@ fn at_place(
         _ => return Err(wrong(NOT_OPEN)),
     };
     let opener = opener(left, credentials)?;
-    opened(OpenFile::go_on(path, ops, flags, opener, left))
+    // A server has it open already.
+    let view = among.served().view(number, |user| credentials.get(user))?;
+    let file = OpenFile::go_on(path, ops, flags, opener, left);
+    opened(file.map(|file| match view {
+        Some(view) => file.through(view),
+        None => file,
+    }))
 }
 
 fn opener(left: &Node, credentials: &Numbered<Arc<Cred>>) -> Made<Option<Arc<Cred>>> {

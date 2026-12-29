@@ -202,16 +202,7 @@ pub fn go_on(
         is_whole,
         locks,
     } = left;
-    let address = match table {
-        Some(table) => {
-            fs::watch_closes(table);
-            Arc::as_ptr(table).addr()
-        }
-        None => {
-            file.unlock_on_release(description_released);
-            Arc::as_ptr(file).addr()
-        }
-    };
+    let address = owner_of(file, table);
     let entry = Entry::of(file).map_err(|_| Why::Value("a file without locks"))?;
     let mut state = entry.locks().state.lock();
     let own = state.table(match is_whole {
@@ -244,6 +235,35 @@ pub fn go_on(
         }
     }
     Ok(())
+}
+
+/// What stands for `file`, or for the processes with `table`. From here on
+/// their locks go when that does.
+fn owner_of(file: &Arc<OpenFile>, table: Option<&Arc<FdTable>>) -> usize {
+    match table {
+        Some(table) => {
+            fs::watch_closes(table);
+            Arc::as_ptr(table).addr()
+        }
+        None => {
+            file.unlock_on_release(description_released);
+            Arc::as_ptr(file).addr()
+        }
+    }
+}
+
+/// An owner of locks on a file, by what stands for both.
+pub struct Known {
+    pub address: usize,
+    pub file: usize,
+}
+
+/// The owner whom a server knows of that has locks on `file`, or had some.
+pub fn known(file: &Arc<OpenFile>, table: Option<&Arc<FdTable>>) -> Result<Known, Why> {
+    Ok(Known {
+        address: owner_of(file, table),
+        file: key(file).map_err(|_| Why::Value("a file without locks"))?,
+    })
 }
 
 /// Gives `file` the lease that it `left`.

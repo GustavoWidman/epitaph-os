@@ -18,9 +18,9 @@ use cases::locks::{
     flock, in_the_way, record, Flock, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_RDLCK, F_SETLK,
     F_SETLKW, F_UNLCK, F_WRLCK, LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN,
 };
-use cases::namespaces::{must, umount, with_sys};
+use cases::namespaces::{must, umount};
 use cases::nfs_beside::{serve, serves, try_mount, Beside, AT};
-use cases::nfs_use::same;
+use cases::nfs_use::{look_at_survey, same};
 use cases::raw::{call, Sys, EINTR};
 use cases::supervise::{alive, pause, until};
 use cases::sys;
@@ -46,7 +46,7 @@ fn main() {
     beside.order("for name in a b c d e; do printf %0100d 0 > $name; done");
     options(&mut beside);
     must(try_mount("/", OPTIONS, 0), "mount");
-    keeps_the_kernel();
+    leaves_the_kernel();
     ranges(&mut beside);
     whole_files(&mut beside);
     waits(&mut beside);
@@ -121,17 +121,9 @@ fn options(beside: &mut Beside) {
     }
 }
 
-/// The next kernel cannot have the mount, and whoever asks is told why.
-fn keeps_the_kernel() {
-    if !is_epitaph() {
-        return;
-    }
-    let path = "/sys/kernel/epitaph_handover";
-    with_sys(|| {
-        let reasons = must(fs::read_to_string(path), path);
-        let why = "is an NFS mount, whose server knows this kernel by its session";
-        assert!(reasons.contains(why), "{reasons}");
-    });
+/// The next kernel can have the mount.
+fn leaves_the_kernel() {
+    look_at_survey(|lines| assert!(!lines.contains("NFS"), "{lines}"));
 }
 
 /// Locks of parts of a file, which split, meet and change their kind.

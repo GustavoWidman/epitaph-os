@@ -37,7 +37,9 @@ use super::{
     devpts::DevPts,
     efivars,
     ext4::Ext4Fs,
-    fuse, memory, nsfs, overlays,
+    fuse, memory,
+    nfs::{self, NfsFs},
+    nsfs, overlays,
     pseudo::{self, Huge},
     resume::Resumed,
     vfat, vfs, DEVFS, MEMFD, NEXT_MINOR,
@@ -69,6 +71,8 @@ enum Way {
     Memory(Arc<Tmpfs>),
     /// From its layers.
     Overlay(Arc<Overlay>),
+    /// From another machine, which has its files.
+    Server(Arc<NfsFs>),
     /// Made by itself.
     Made,
 }
@@ -103,6 +107,10 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         }
         Err(any) => any,
     };
+    let any = match any.downcast::<NfsFs>() {
+        Ok(served) => return Ok(Way::Server(served)),
+        Err(any) => any,
+    };
     if let Some(huge) = any.downcast_ref::<Huge>() {
         return Ok(Way::Memory(huge.tree().clone()));
     }
@@ -122,7 +130,6 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             // mounted.
             NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" | "proc" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
-            "nfs" | "nfs4" => Some("an NFS mount, whose server knows this kernel by its session"),
             "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
@@ -151,6 +158,8 @@ pub struct Filesystems {
     interfaces: Vec<(u32, Net)>,
     /// Those of `made` that have layers.
     overlays: Vec<(u32, Arc<Overlay>)>,
+    /// Those of `made` whose files a server has.
+    served: Vec<nfs::record::Numbered>,
     /// The numbers rise, those of disks come first.
     last: u32,
 }
@@ -199,6 +208,7 @@ impl Filesystems {
             processes: Vec::new(),
             interfaces: Vec::new(),
             overlays: Vec::new(),
+            served: Vec::new(),
             last: parts.last().map_or(0, |last| last.number),
         };
         if let Some(devices) = DEVFS.get() {
@@ -219,7 +229,9 @@ impl Filesystems {
         if is_internal && !is_of_queues && !is_nameless() {
             return Err(Why::Value("a file that only this kernel has"));
         }
-        let (number, is_made) = match way_of(filesystem).map_err(Why::Value)? {
+        let way = way_of(filesystem).map_err(Why::Value)?;
+        let is_elsewhere = matches!(way, Way::Server(_));
+        let (number, is_made) = match way {
             Way::Disk => {
                 let own = self.on_disks.iter().find(|(own, _)| *own == dev);
                 let own = own.ok_or(Why::Value("a disk that is not at rest"))?;
@@ -227,14 +239,15 @@ impl Filesystems {
             }
             Way::Memory(tmpfs) => (self.number_in_memory(&tmpfs), false),
             Way::Overlay(overlay) => (self.number_overlay(&overlay), false),
+            Way::Server(served) => (self.number_served(&served), false),
             Way::Made => (self.number_made(&**filesystem), true),
         };
         let number = number.map_err(|_| Why::NoMemory)?;
         Ok(Known {
             number,
             is_made,
-            keeps_numbers: !is_made || is_of_groups(filesystem),
-            is_elsewhere: false,
+            keeps_numbers: !is_made && !is_elsewhere || is_of_groups(filesystem),
+            is_elsewhere,
         })
     }
 
@@ -257,6 +270,15 @@ impl Filesystems {
         let number = self.number_made(&**overlay)?;
         if number > last {
             push(&mut self.overlays, (number, overlay.clone()))?;
+        }
+        Ok(number)
+    }
+
+    fn number_served(&mut self, served: &Arc<NfsFs>) -> Result<u32, Errno> {
+        let last = self.last;
+        let number = self.number_made(&**served)?;
+        if number > last {
+            push(&mut self.served, (number, served.clone()))?;
         }
         Ok(number)
     }
@@ -310,10 +332,10 @@ impl Filesystems {
 
     /// Adds all but those on disks to `record`, and the pages of files to
     /// `kept`. The files that are `held` go along, and among the `credentials`
-    /// those of who mounted an overlay.
+    /// those of who mounted an overlay or the files of a server.
     pub fn leave(
         self,
-        held: Held,
+        mut held: Held,
         record: &mut Record,
         kept: &mut Kept,
         credentials: &mut overlays::Credentials<'_>,
@@ -342,6 +364,8 @@ impl Filesystems {
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
         }
+        let of_servers = mem::take(&mut held.elsewhere);
+        nfs::record::leave_all(&self.served, of_servers, record, credentials)?;
         let nameless = overlays::leave_all(&self.overlays, held, record, credentials)?;
         memory::leave_all(&self.in_memory, nameless, record, kept)
     }
@@ -431,6 +455,7 @@ pub fn rule_in_the_way(pin: &Pin) -> Option<(Vec<u8>, &'static str)> {
 pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str> {
     match way_of(filesystem) {
         Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_)) => None,
+        Ok(Way::Server(_)) => Some(places::ELSEWHERE),
         Ok(Way::Made) if is_of_groups(filesystem) => None,
         Ok(Way::Made) => Some(places::MADE),
         Err(why) => Some(why),
@@ -463,6 +488,8 @@ pub struct Arrived {
     /// The numbers rise.
     made: Vec<(u32, Arc<dyn FileSystem>)>,
     overlays: overlays::Arrived,
+    /// Those of `made` whose files servers have.
+    served: nfs::record::Arrived,
     /// Those with a master, by their numbers, until who has them open does.
     terminals: BTreeMap<u32, Arc<Terminal>>,
     /// The queues of `mq_open`, by their numbers.
@@ -508,6 +535,7 @@ impl Arrived {
             in_memory,
             made: Vec::new(),
             overlays: overlays::Arrived::default(),
+            served: nfs::record::Arrived::default(),
             terminals: BTreeMap::new(),
             queues: BTreeMap::new(),
             directories: Vec::new(),
@@ -732,6 +760,16 @@ impl Arrived {
         autofs.go_on(daemon, file(daemon.file)?, mounts)
     }
 
+    /// The mounts whose files servers have.
+    pub fn served(&mut self) -> &mut nfs::record::Arrived {
+        &mut self.served
+    }
+
+    /// Has the servers of mounts be asked again, now that the network is there.
+    pub fn begin_served(&self) -> Result<(), Errno> {
+        self.served.begin()
+    }
+
     /// The pseudo-terminal with this number in the record, once.
     pub fn take_terminal(&mut self, number: u32) -> Option<Arc<Terminal>> {
         self.terminals.remove(&number)
@@ -824,12 +862,15 @@ impl Files for Arrived {
         if let Some(found) = self.overlays.inode(filesystem, inode) {
             return Some(found);
         }
+        if let Some(found) = self.served.file(filesystem, inode) {
+            return Some(found);
+        }
         let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
         is_groups.then(|| cgroup::files::with_number(inode))?
     }
 
-    fn are_elsewhere(&self, _: u32) -> bool {
-        false
+    fn are_elsewhere(&self, filesystem: u32) -> bool {
+        self.served.has(filesystem)
     }
 
     fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {
@@ -858,7 +899,9 @@ pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
         | "configfs"
         | "debugfs"
         | "tracefs"
-        | "efivarfs") => super::check_option(kind.as_bytes(), options, &Cred::root()),
+        | "efivarfs"
+        | "nfs"
+        | "nfs4") => super::check_option(kind.as_bytes(), options, &Cred::root()),
         _ => return Err(NO_KIND),
     };
     known.map_err(|_| NO_OPTIONS)
@@ -914,6 +957,14 @@ fn make(
             let files = record.variable_files.iter();
             let changed = files.filter(|file| file.filesystem == *number);
             efivars::arrived(options, dev, changed)
+        }
+        "nfs" | "nfs4" => {
+            let mut all = record.nfs_mounts.iter();
+            let left = all.find(|own| own.filesystem == *number);
+            let left = left.ok_or(Why::Value("a mount of NFS without its state"))?;
+            let mounter = arrive::credentials(record, left.mounter, &arrived.users)?;
+            let net = arrived.net(left.net)?;
+            Ok(arrived.served.make(part, record, mounter, net)? as _)
         }
         "fusectl" => Ok(fuse::control(|| dev)),
         "nsfs" => Ok(nsfs::filesystem()),

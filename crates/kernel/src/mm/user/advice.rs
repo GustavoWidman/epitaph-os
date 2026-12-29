@@ -317,14 +317,17 @@ impl AddressSpace {
         )
     }
 
-    /// Where files are mapped that `mlock` keeps in memory from the start.
+    /// Where files are mapped that `mlock` keeps in memory from the start, but
+    /// for those that a server has, who may not answer.
     pub fn locked_files(&self) -> Vec<Range<u64>> {
         let is_one = |vma: &&Vma| {
             let is_locked = vma.traits.contains(Traits::LOCKED);
             let waits = vma.traits.contains(Traits::ON_FAULT);
             let shows_file = match &vma.backing {
                 Backing::Anonymous => false,
-                Backing::Object { object, .. } => object.open_file().is_some(),
+                Backing::Object { object, .. } => {
+                    object.open_file().is_some_and(|file| file.view().is_none())
+                }
             };
             is_locked && !waits && shows_file
         };

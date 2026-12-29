@@ -96,6 +96,17 @@ fn owes(export: &Export) -> Option<&'static str> {
     }
 }
 
+/// What no kernel can go on with, a line for each mount: something is gone at
+/// its server that a program still counts on.
+pub fn in_the_way() -> Vec<String> {
+    let lost = exports().filter(|export| export.server.has_losses());
+    let line = |export: Arc<Export>| {
+        let source = export.source.escape_ascii();
+        format!("{source}: the server of this NFS mount took a file or a lock away from a program")
+    };
+    lost.map(line).collect()
+}
+
 /// Why this kernel cannot be left for now.
 fn line(export: &Export, owed: &str) -> String {
     format!(

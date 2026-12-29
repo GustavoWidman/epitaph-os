@@ -34,6 +34,17 @@ const ATTEMPTS: usize = 100;
 /// Tells the names apart that open files get when they lose theirs.
 static HIDDEN: AtomicU64 = AtomicU64::new(0);
 
+/// The number in the next one of these names, for the next kernel, which must
+/// not take one that is in use.
+pub fn next_hidden() -> u64 {
+    HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Takes no number for these names that is less than `next`.
+pub fn go_on_hiding(next: u64) {
+    HIDDEN.fetch_max(next, Ordering::Relaxed);
+}
+
 pub type Children = BTreeMap<Box<[u8]>, Child>;
 
 /// What a name leads to.

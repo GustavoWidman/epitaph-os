@@ -10,14 +10,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fail;
-use crate::namespaces::must;
+use crate::namespaces::{must, with_sys};
 use crate::raw::{call, Sys};
 use crate::sys;
+use crate::turns::is_epitaph;
 
 /// How long the attributes of a file and of a directory hold at most in these
 /// mounts, and how long a test waits for new ones.
 pub const ACTIMEO: &str = "actimeo=1";
 const SOON: Duration = Duration::from_secs(4);
+
+/// Looks at what keeps the next kernel from going on with the programs, a line
+/// for each thing. Only Epitaph says that.
+pub fn look_at_survey(look: impl FnOnce(&str)) {
+    if !is_epitaph() {
+        return;
+    }
+    let path = "/sys/kernel/epitaph_handover";
+    with_sys(|| look(&must(fs::read_to_string(path), path)));
+}
 
 /// The names in a directory in their order.
 pub fn entries(dir: &Path) -> Vec<String> {

@@ -113,7 +113,8 @@ impl<'a> Objects<'a> {
 impl Vma {
     /// The open file that it shows, if more of that has to go on than its place:
     /// others see what is stored here, or it has a lock, or it keeps the file
-    /// from being run, or it shows what the file had before it was copied.
+    /// from being run, or it shows what the file had before it was copied, or a
+    /// server has it open.
     pub fn keeps_open(&self) -> Option<&Arc<OpenFile>> {
         let Backing::Object { object, .. } = &self.backing else {
             return None;
@@ -122,7 +123,8 @@ impl Vma {
         let may_write = file.access().is_some_and(|access| access.writable());
         let is_shared = self.sharing == Sharing::Shared;
         let is_kept = is_shared || may_write || file.has_attachments();
-        (is_kept || file.maps_the_old()).then_some(file)
+        let is_other = file.maps_the_old() || file.view().is_some();
+        (is_kept || is_other).then_some(file)
     }
 }
 
