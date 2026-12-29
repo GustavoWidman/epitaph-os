@@ -167,13 +167,20 @@ impl<T> Places<T> {
         let piece = self.things.get_mut(place as usize / PIECE)?;
         Arc::make_mut(piece).get_mut(place as usize % PIECE)
     }
+
+    /// Whether a change of the thing makes a copy of it, as others have it.
+    fn is_shared(&self, place: u32) -> bool {
+        self.get(place)
+            .is_some_and(|thing| Arc::strong_count(thing) > 1)
+    }
+
+    /// How many bytes a copy of the list takes.
+    fn copied(&self) -> usize {
+        size_of_val(&self.things[..]) + self.order.0.copied()
+    }
 }
 
 impl<T: Handle> Places<T> {
-    fn len(&self) -> usize {
-        self.order.len()
-    }
-
     fn add(&mut self, value: Arc<T>) -> u32 {
         let mut things = self.things.iter().flat_map(|piece| piece.iter());
         let place = match things.position(Option::is_none) {
@@ -211,7 +218,15 @@ impl<T: Handle> Places<T> {
         places.filter_map(|&(_, place)| Some((place, self.get(place)?)))
     }
 
-    /// All of them in that order, for who changes them meanwhile.
+    /// The first with the handle `from` or a later one that `is` picks, for who
+    /// changes them meanwhile. `from` becomes the handle to go on with.
+    fn next(&self, from: &mut u64, is: impl Fn(&T) -> bool) -> Option<u32> {
+        let (place, thing) = self.since(*from).find(|(_, thing)| is(thing))?;
+        *from = thing.handle() + 1;
+        Some(place)
+    }
+
+    /// All of them in that order.
     fn in_order(&self) -> LinkedList<(u32, Arc<T>)> {
         let all = self.since(0);
         all.map(|(place, thing)| (place, thing.clone())).collect()
@@ -329,9 +344,15 @@ pub struct Table {
 }
 
 impl Table {
-    /// How many things in it have a name.
-    fn names(&self) -> usize {
-        self.chains.len() + self.sets.len() + self.objects.len()
+    /// How many bytes a copy of it takes.
+    fn copied(&self) -> usize {
+        let things = self.chains.copied() + self.sets.copied() + self.objects.copied();
+        let of_things = [&self.chain_names, &self.set_names];
+        let names = of_things
+            .map(|names| names.0.copied())
+            .iter()
+            .sum::<usize>();
+        size_of::<Table>() + things + names + self.object_names.0.copied()
     }
 
     #[inline]
@@ -360,8 +381,17 @@ impl Table {
         self.sets.in_order()
     }
 
-    pub fn objects(&self) -> LinkedList<(u32, Arc<Object>)> {
-        self.objects.in_order()
+    /// The chains with their places, in the order they were made in.
+    pub(crate) fn each_chain(&self) -> impl Iterator<Item = (u32, &Arc<Chain>)> {
+        self.chains.since(0)
+    }
+
+    pub(crate) fn each_set(&self) -> impl Iterator<Item = (u32, &Arc<Set>)> {
+        self.sets.since(0)
+    }
+
+    pub(crate) fn each_object(&self) -> impl Iterator<Item = &Arc<Object>> {
+        self.objects.since(0).map(|(_, object)| object)
     }
 
     /// What `NFTA_TABLE_USE` says.
@@ -438,6 +468,10 @@ impl Ruleset {
         let all = self.tables.in_order().into_iter();
         all.filter(|(_, table)| family == 0 || table.family == family)
             .collect()
+    }
+
+    pub(crate) fn each_table(&self) -> impl Iterator<Item = (u32, &Arc<Table>)> {
+        self.tables.since(0)
     }
 
     pub fn is_empty(&self) -> bool {

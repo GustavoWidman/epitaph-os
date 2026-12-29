@@ -10,7 +10,9 @@ use crate::{
     context::{family, Context, Hook, Query, Reject},
     data::{Registers, Verdict},
     expr::{need, Kind, Op},
+    meter::Meter,
     ruleset::{Rule, Ruleset, Table},
+    set::Set,
 };
 
 /// What packets go through in one hook, in this order.
@@ -145,6 +147,10 @@ impl RequiredBits {
     }
 }
 
+/// About what it takes to have a chain in the list of all, and once more in that
+/// of a hook.
+const EACH: usize = 256;
+
 /// A chain that packets come to from outside, for one of [`FAMILIES`].
 struct Based {
     of: usize,
@@ -206,14 +212,19 @@ impl Hooks {
         Arc::default()
     }
 
-    /// The hooks of the tables of `ruleset`, made where they stay.
-    pub fn build(ruleset: &Ruleset) -> Arc<Hooks> {
+    /// The hooks of the tables of `ruleset`, made where they stay. `needs_of`
+    /// says what a set needs, by the places of its table and of itself.
+    pub(crate) fn build(
+        ruleset: &Ruleset,
+        needs_of: impl Fn((u32, u32), &Set) -> u32,
+        meter: &Meter,
+    ) -> Result<Arc<Hooks>, Errno> {
         let mut built = Hooks::none();
         let hooks = Arc::get_mut(&mut built).expect("nobody else has them");
         let mut needs = [0; FAMILIES];
         // By priority; of two with the same one, the newer goes first.
         let mut found: BTreeMap<_, Based> = BTreeMap::new();
-        for (_, table) in ruleset.tables(0) {
+        for (at, table) in ruleset.each_table() {
             let families: &[usize] = match table.family {
                 family::IPV4 => &[V4],
                 family::IPV6 => &[V6],
@@ -226,23 +237,22 @@ impl Hooks {
             if table.is_dormant() {
                 continue;
             }
-            let chains = table.chains();
-            let mut of_table = chains
-                .iter()
+            let mut of_table = table
+                .each_chain()
                 .flat_map(|(_, chain)| chain.rules.iter())
                 .flat_map(|rule| &rule.expressions)
                 .fold(0, |all, expression| all | expression.needs());
-            for (_, object) in table.objects() {
+            for object in table.each_object() {
                 of_table |= object.state.needs();
             }
-            for (_, set) in table.sets() {
-                of_table |= set.needs();
+            for (place, set) in table.each_set() {
+                of_table |= needs_of((at, place), set);
             }
             for &of in families {
                 if matches!(of, V4 | V6 | BRIDGE) {
                     needs[of] |= of_table;
                 }
-                for (place, chain) in &chains {
+                for (place, chain) in table.each_chain() {
                     let Some(base) = &chain.base else {
                         continue;
                     };
@@ -252,6 +262,7 @@ impl Hooks {
                     if base.kind == Kind::Nat {
                         needs[of] |= need::TRACK | need::NAT;
                     }
+                    meter.take(EACH)?;
                     let order = (base.priority, Reverse(base.serial));
                     let based = Based {
                         of,
@@ -259,7 +270,7 @@ impl Hooks {
                         priority: base.priority,
                         kind: base.kind,
                         table: table.clone(),
-                        chain: *place,
+                        chain: place,
                     };
                     found.insert((order, found.len()), based);
                 }
@@ -270,7 +281,7 @@ impl Hooks {
                 let here = found
                     .values()
                     .filter(|based| based.of == of && based.hook == hook);
-                let steps = steps(of, hook, needs[of], here);
+                let steps = steps(of, hook, needs[of], here, meter)?;
                 if of == BRIDGE {
                     hooks.bridge_test[hook as usize] = RequiredBits::of(&steps);
                     let priority = match hook {
@@ -290,7 +301,7 @@ impl Hooks {
             }
         }
         hooks.needs = needs[V4] | needs[V6] | needs[BRIDGE];
-        built
+        Ok(built)
     }
 
     /// Whether packets go through something in some hook.
@@ -462,14 +473,15 @@ fn steps<'a>(
     hook: Hook,
     needs: u32,
     here: impl Iterator<Item = &'a Based>,
-) -> Pieces<Step> {
+    meter: &Meter,
+) -> Result<Pieces<Step>, Errno> {
     let mut all: BTreeMap<_, Step> = BTreeMap::new();
     let mut add = |at: i32, step: Step| {
         let is_last = matches!(step, Step::Confirm);
         all.insert((at, is_last, all.len()), step);
     };
     if matches!(hook, Hook::Ingress | Hook::Egress) && of != DEVICE {
-        return Pieces::new();
+        return Ok(Pieces::new());
     }
     if needs & need::TRACK != 0 {
         match hook {
@@ -485,6 +497,7 @@ fn steps<'a>(
     }
     let mut nat = Pieces::new();
     for based in here {
+        meter.take(EACH)?;
         let (table, chain) = (based.table.clone(), based.chain);
         let route = based.kind == Kind::Route;
         match based.kind {
@@ -506,7 +519,7 @@ fn steps<'a>(
         };
         add(at, Step::Nat(nat));
     }
-    all.into_values().collect()
+    Ok(all.into_values().collect())
 }
 
 /// Takes a packet through a chain that packets come to from outside.

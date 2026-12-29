@@ -2,7 +2,7 @@
 //! none of them.
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet, LinkedList},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, LinkedList},
     format,
     sync::Arc,
     vec::Vec,
@@ -28,19 +28,27 @@ use crate::{
     expr::{self, Build, Counter, Expression, Kind, Place, Use},
     hooks::Hooks,
     ipset::Allowance,
-    set::{flag, Element, Elements, Expiry, Fixed, Leaving, Set, Shape, View},
+    meter::Meter,
+    set::{flag, Changed, Element, Elements, Expiry, Fixed, Leaving, Set, Shape, View},
     wire::{blame, Asker, Attrs, Generic, Refused, Result},
 };
 
-/// About how many bytes it takes to copy the name of something in a table, to
-/// have a chain in a hook of each family, and to change an element of a live
-/// set.
-const NAMED: usize = 128;
-const HOOKED: usize = 512;
-const CHANGED: usize = 128;
-/// What it takes for a rule to tell of new ones next to it, or for a message to
-/// be in the list.
+/// About how many bytes it takes to copy a chain, a set or an object without
+/// the most of what is in it, which copies share.
+const COPIED: usize = 2048;
+/// What the answer to a message takes, with the id that it gives something.
+const ANSWERED: usize = 256;
+/// What it takes for a rule to tell of new ones next to it, or for a chain or a
+/// set to be on a way that is looked at.
 const TOLD: usize = 64;
+/// What an event takes in the lists, beside its message.
+const HEARD: usize = 160;
+/// What a list takes for a live set that changes, or the index of a set without
+/// what each element has in it.
+const LISTED: usize = 256;
+const INDEXED: usize = 96;
+/// Longer lists come from [`asked`], which looks for the memory of each.
+const PAGE: usize = 4096;
 
 /// `NFNL_MSG_BATCH_*`
 const BEGIN: u16 = 16;
@@ -52,8 +60,6 @@ const GENERATION: u16 = 1;
 pub const DEEPEST: usize = 16;
 /// What a change of a live set takes until the batch is whole.
 const STAGED: usize = 2 * size_of::<((u32, u32, Value, bool), Option<Arc<Element>>)>();
-/// How much a batch takes in small pieces before it asks if there is more.
-const ASKED: usize = 32 << 10;
 /// How many rules or elements go at a time.
 const STEP: usize = 32;
 /// The most that the expressions of one rule take in a message. It never gets
@@ -113,13 +119,15 @@ impl Told {
         })
     }
 
-    /// Writes the event; `after` is the handle of the rule before a new one.
+    /// Writes the event; `after` is the handle of the rule before a new one, and
+    /// `coming` how many elements the batch adds to a live set in the end.
     fn write(
         &self,
         ruleset: &Ruleset,
         writer: &mut Writer,
         header: Header,
         after: Option<u64>,
+        coming: usize,
     ) -> Option<()> {
         let place = match self {
             Told::Table(of)
@@ -144,7 +152,10 @@ impl Told {
                 };
                 write::rule(writer, header, body, &place, rule)
             }
-            Told::Set(_, place) => write::set(writer, header, body, table, table.set(*place)?),
+            Told::Set(_, place) => {
+                let set = table.set(*place)?;
+                write::set(writer, header, body, table, set, set.count() + coming)
+            }
             Told::Object(_, place) => {
                 let object = table.object(*place)?;
                 write::object(writer, header, body, table, object, false)
@@ -204,10 +215,13 @@ pub struct Batch<'a> {
     /// For what rules keep outside of the ruleset.
     allowance: Option<Allowance>,
     host: &'a dyn Host,
-    /// What it took since it last asked for memory.
-    taken: usize,
+    meter: Meter<'a>,
     /// Why whoever asked for the batch is to have no more of it.
     ends: Option<Errno>,
+    /// It comes to its end even so.
+    insists: bool,
+    /// What becomes of the live sets, once it is [sealed](Batch::seal).
+    changed: Changed,
     pub(super) secret: Secret,
 }
 
@@ -274,9 +288,6 @@ fn attempt(
 ) -> Attempt {
     let mut acks = LinkedList::new();
     let mut batch = Batch::new(ruleset, asker, host, limits, listening);
-    // The first change of a table copies the names in it.
-    let names = ruleset.tables.iter().map(|(_, table)| table.names());
-    let room = host.room(names.sum::<usize>() * NAMED);
     let mut failed = false;
     let mut ended = false;
     let mut last = 0;
@@ -298,7 +309,7 @@ fn attempt(
     for (index, message) in messages(data).enumerate() {
         let header = message.header;
         if index == 0 {
-            let result = begin(ruleset, &message).and(room.map_err(Refused::from));
+            let result = begin(ruleset, &message);
             let stop = result.is_err();
             add(&message, result, &mut failed);
             if stop {
@@ -310,13 +321,16 @@ fn attempt(
             ended = true;
             // The packet path can still grow an ipset during the batch.
             // Reserve the difference before committing live changes.
-            if !failed && batch.check().is_err() {
-                return Attempt::Senseless(last);
-            }
             let mut result = match failed {
                 true => Ok(()),
-                false => batch.seal(),
+                false => batch.check(),
             };
+            if matches!(&result, Err(refused) if refused.errno != Errno::ENOMEM) {
+                return Attempt::Senseless(last);
+            }
+            if !failed {
+                result = result.and_then(|()| batch.seal());
+            }
             let fits = failed
                 || result.is_err()
                 || host
@@ -328,6 +342,7 @@ fn attempt(
             add(&message, result, &mut failed);
             break;
         }
+        batch.takes(ANSWERED);
         let goes_on = host.breathe().map_err(Refused::from);
         let mut result = match header.kind {
             _ if goes_on.is_err() => goes_on,
@@ -500,8 +515,10 @@ impl<'a> Batch<'a> {
             limits,
             allowance,
             host,
-            taken: 0,
+            meter: Meter::new(host),
             ends: None,
+            insists: false,
+            changed: Changed::new(),
             secret,
         }
     }
@@ -567,18 +584,50 @@ impl<'a> Batch<'a> {
 
     /// Counts `bytes` of memory in small pieces. The batch ends if there is
     /// too little for more of them.
-    fn takes(&mut self, bytes: usize) {
-        self.taken += bytes;
-        if self.taken >= ASKED {
-            self.taken = 0;
-            if let Err(errno) = self.host.room(2 * ASKED) {
-                self.ends = Some(errno);
-            }
+    pub(super) fn takes(&mut self, bytes: usize) {
+        if let Err(errno) = self.meter.take(bytes) {
+            self.ends = Some(errno);
         }
     }
 
-    fn may_go_on(&self) -> Result<()> {
-        self.ends.map_or(Ok(()), |errno| Err(errno.into()))
+    /// The chain to change, a copy of it if packets have it.
+    fn chain_mut(&mut self, table: u32, place: u32) -> Option<&mut Chain> {
+        if self.table(table).chains.is_shared(place) {
+            self.takes(COPIED);
+        }
+        self.table_mut(table).chains.get_mut(place)
+    }
+
+    fn set_mut(&mut self, table: u32, place: u32) -> Option<&mut Set> {
+        if self.table(table).sets.is_shared(place) {
+            self.takes(COPIED);
+        }
+        self.table_mut(table).sets.get_mut(place)
+    }
+
+    fn object_mut(&mut self, table: u32, place: u32) -> Option<&mut Object> {
+        if self.table(table).objects.is_shared(place) {
+            self.takes(COPIED);
+        }
+        self.table_mut(table).objects.get_mut(place)
+    }
+
+    /// Makes a copy of a table that packets have, before anything in it
+    /// changes. An error if there is no memory for it.
+    fn own(&mut self, place: u32) -> Result<u32> {
+        if self.ruleset.tables.is_shared(place) {
+            self.takes(self.table(place).copied());
+            self.may_go_on()?;
+            self.table_mut(place);
+        }
+        Ok(place)
+    }
+
+    pub(super) fn may_go_on(&self) -> Result<()> {
+        match self.ends.filter(|_| !self.insists) {
+            Some(errno) => Err(errno.into()),
+            None => Ok(()),
+        }
     }
 
     fn free(&mut self, cost: usize) {
@@ -598,7 +647,7 @@ impl<'a> Batch<'a> {
         let mut writer = Writer::new(usize::MAX);
         write(&self.ruleset, &mut writer, header);
         let message = writer.into_bytes();
-        self.takes(message.len() + TOLD);
+        self.takes(message.capacity() + HEARD);
         self.events.push_back((message, self.echo));
     }
 
@@ -608,7 +657,7 @@ impl<'a> Batch<'a> {
         let mut written = None;
         self.tell(kind, flags, |ruleset, writer, header| {
             written = Some(header);
-            what.write(ruleset, writer, header, None);
+            what.write(ruleset, writer, header, None, 0);
         });
         let is_new = matches!(
             kind,
@@ -627,7 +676,7 @@ impl<'a> Batch<'a> {
 
     /// Writes the events that tell of what is new once more, as the batch
     /// leaves it.
-    fn retell(&mut self) {
+    fn retell(&mut self, meter: &Meter) -> Result<()> {
         let mut before: BTreeMap<(u32, u32), BTreeMap<u64, u64>> = BTreeMap::new();
         let mut events = self.events.iter_mut().enumerate();
         for made in core::mem::take(&mut self.made) {
@@ -636,31 +685,42 @@ impl<'a> Batch<'a> {
                 continue;
             }
             // Only a rule between others tells which one it comes after.
-            let after = match &made.what {
-                Told::Rule(of, place, _) => {
-                    let table = self.ruleset.tables.get(*of);
-                    let chain = table.and_then(|table| table.chain(*place));
-                    let between = before.entry((*of, *place)).or_insert_with(|| {
+            let mut after = None;
+            if let Told::Rule(of, place, _) = &made.what {
+                let between = match before.entry((*of, *place)) {
+                    Entry::Occupied(there) => there.into_mut(),
+                    Entry::Vacant(none) => {
+                        let table = self.ruleset.tables.get(*of);
+                        let chain = table.and_then(|table| table.chain(*place));
                         let handles = chain.iter().flat_map(|chain| chain.rules.iter());
                         let handles = handles.map(|rule| rule.handle);
                         let (next, last) = (handles.clone().skip(1), handles.clone().skip(2));
-                        let threes = handles.zip(next).zip(last);
                         let mut between = BTreeMap::new();
-                        between.extend(threes.map(|((before, rule), _)| (rule, before)));
-                        between
-                    });
-                    between.get(&made.handle).copied()
-                }
+                        for ((before, rule), _) in handles.zip(next).zip(last) {
+                            meter.take(TOLD)?;
+                            between.insert(rule, before);
+                        }
+                        none.insert(between)
+                    }
+                };
+                after = between.get(&made.handle).copied();
+            }
+            let coming = match &made.what {
+                Told::Set(of, place) => self.changed.get(&(*of, *place)),
                 _ => None,
             };
+            let coming = coming.map_or(0, |coming| coming.count);
             let mut writer = Writer::new(usize::MAX);
             let whole = made
                 .what
-                .write(&self.ruleset, &mut writer, made.header, after);
+                .write(&self.ruleset, &mut writer, made.header, after, coming);
             if let (Some(()), Some((_, event))) = (whole, event) {
-                event.0 = writer.into_bytes();
+                let message = writer.into_bytes();
+                meter.take(message.capacity().saturating_sub(event.0.capacity()))?;
+                event.0 = message;
             }
         }
+        Ok(())
     }
 
     /// Does what one message says.
@@ -708,15 +768,15 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// The table that a message names, which nobody else owns.
-    fn named_table(&self, family: u8, attrs: &Attrs, kind: u16) -> Result<u32> {
+    /// The table that a message names, which nobody else owns, to change it.
+    fn named_table(&mut self, family: u8, attrs: &Attrs, kind: u16) -> Result<u32> {
         let name = attrs.string(kind, NAME)?.ok_or(Errno::EINVAL)?;
         let Some(place) = self.ruleset.find_table(family, name) else {
             return blame(Errno::ENOENT, attrs.get(kind));
         };
         match self.table(place).owner {
             Some(owner) if owner != self.reply.port => blame(Errno::EPERM, attrs.get(kind)),
-            _ => Ok(place),
+            _ => self.own(place),
         }
     }
 
@@ -789,13 +849,16 @@ impl<'a> Batch<'a> {
         let handle = attrs.be64(a::table::HANDLE)?;
         if family == 0 || handle.is_none() && !attrs.has(a::table::NAME) {
             let name = attrs.string(a::table::NAME, NAME)?;
-            for (place, table) in self.ruleset.tables(family) {
-                let named = name.is_none_or(|name| *table.name == *name);
-                let mine = table.owner.is_none_or(|owner| owner == self.reply.port);
-                drop(table);
-                if named && mine {
-                    self.delete_table(place);
-                }
+            let port = self.reply.port;
+            let is_meant = |table: &Table| {
+                (family == 0 || table.family == family)
+                    && name.is_none_or(|name| *table.name == *name)
+                    && table.owner.is_none_or(|owner| owner == port)
+            };
+            let mut from = 0;
+            while let Some(place) = self.ruleset.tables.next(&mut from, is_meant) {
+                self.own(place)?;
+                self.delete_table(place);
             }
             return Ok(());
         }
@@ -803,13 +866,13 @@ impl<'a> Batch<'a> {
             Some(handle) => {
                 let mut all = self.ruleset.tables.iter();
                 let found = all.find(|(_, t)| t.family == family && t.handle == handle);
+                let found = found.map(|(place, table)| (place, table.owner));
+                drop(all);
                 match found {
-                    Some((_, table))
-                        if table.owner.is_some_and(|owner| owner != self.reply.port) =>
-                    {
+                    Some((_, Some(owner))) if owner != self.reply.port => {
                         return blame(Errno::EPERM, attrs.get(a::table::HANDLE));
                     }
-                    Some((place, _)) => place,
+                    Some((place, _)) => self.own(place)?,
                     None => return blame(Errno::ENOENT, attrs.get(a::table::HANDLE)),
                 }
             }
@@ -825,16 +888,20 @@ impl<'a> Batch<'a> {
 
     /// Takes out a table with everything in it.
     fn delete_table(&mut self, place: u32) {
-        for (chain, _) in self.table(place).chains() {
+        let mut from = 0;
+        while let Some(chain) = self.table(place).chains.next(&mut from, |_| true) {
             self.release(place, Release::Clear(chain));
         }
-        for (set, _) in self.table(place).sets() {
+        from = 0;
+        while let Some(set) = self.table(place).sets.next(&mut from, |_| true) {
             self.release(place, Release::Set(set));
         }
-        for (object, _) in self.table(place).objects() {
+        from = 0;
+        while let Some(object) = self.table(place).objects.next(&mut from, |_| true) {
             self.remove_object(place, object);
         }
-        for (chain, _) in self.table(place).chains() {
+        from = 0;
+        while let Some(chain) = self.table(place).chains.next(&mut from, |_| true) {
             self.remove_chain(place, chain);
         }
         self.tell_of(Told::Table(place), kind::DEL_TABLE, 0);
@@ -980,21 +1047,21 @@ impl<'a> Batch<'a> {
             (true, Some(name)) if *name != *chain.name => Some(Name::from(name)),
             _ => None,
         };
-        let target = self.table_mut(table);
         if let Some(name) = &renamed {
-            if target.chain_names.get(name).is_some() {
+            if self.table(table).chain_names.get(name).is_some() {
                 return blame(Errno::EEXIST, attrs.get(NAME));
             }
         }
-        let chain = target.chains.get_mut(place).ok_or(Errno::ENOENT)?;
+        let chain = self.chain_mut(table, place).ok_or(Errno::ENOENT)?;
         if let Some(base) = &mut chain.base {
             base.accepts = accepts.unwrap_or(base.accepts);
             base.counter = counter.or(base.counter.take());
         }
         if let Some(name) = renamed {
-            target.chain_names.remove(&chain.name);
-            target.chain_names.insert(name.clone(), place);
-            chain.name = name;
+            let old = core::mem::replace(&mut chain.name, name.clone());
+            let names = &mut self.table_mut(table).chain_names;
+            names.remove(&old);
+            names.insert(name, place);
         }
         self.tell_of(Told::Chain(table, place), kind::NEW_CHAIN, self.flags);
         Ok(())
@@ -1112,8 +1179,7 @@ impl<'a> Batch<'a> {
         if let Some(old) = replaced {
             self.remove_rule(table, chain, old);
         }
-        let of_chain = self.table_mut(table).chains.get_mut(chain);
-        let of_chain = of_chain.ok_or(Errno::ENOENT)?;
+        let of_chain = self.chain_mut(table, chain).ok_or(Errno::ENOENT)?;
         of_chain.stale = true;
         of_chain.rules.insert(at, rule.clone());
         self.touched.insert(table);
@@ -1183,6 +1249,7 @@ impl<'a> Batch<'a> {
         }
         for &used in &uses {
             self.count_use(table, used, true);
+            self.may_go_on()?;
         }
         Ok(Rule {
             handle: 0,
@@ -1196,11 +1263,10 @@ impl<'a> Batch<'a> {
 
     /// Counts one more user of something, or one less.
     fn count_use(&mut self, table: u32, used: Use, more: bool) {
-        let table = self.table_mut(table);
         let count = match used {
-            Use::Chain(place) => table.chains.get_mut(place).map(|chain| &mut chain.jumps),
-            Use::Set(place) => table.sets.get_mut(place).map(|set| &mut set.uses),
-            Use::Object(place) => table.objects.get_mut(place).map(|object| &mut object.uses),
+            Use::Chain(place) => self.chain_mut(table, place).map(|chain| &mut chain.jumps),
+            Use::Set(place) => self.set_mut(table, place).map(|set| &mut set.uses),
+            Use::Object(place) => self.object_mut(table, place).map(|object| &mut object.uses),
         };
         if let Some(count) = count {
             *count = match more {
@@ -1218,9 +1284,12 @@ impl<'a> Batch<'a> {
             if self.ends.is_none() {
                 self.ends = self.host.breathe().err();
             }
+            if self.may_go_on().is_err() {
+                return;
+            }
             match next {
                 Release::Clear(place) => {
-                    let Some(chain) = self.table_mut(table).chains.get_mut(place) else {
+                    let Some(chain) = self.chain_mut(table, place) else {
                         continue;
                     };
                     let rules = core::mem::take(&mut chain.rules);
@@ -1285,7 +1354,7 @@ impl<'a> Batch<'a> {
     }
 
     fn remove_rule(&mut self, table: u32, chain: u32, at: usize) {
-        let Some(of_chain) = self.table_mut(table).chains.get_mut(chain) else {
+        let Some(of_chain) = self.chain_mut(table, chain) else {
             return;
         };
         of_chain.stale = true;
@@ -1298,11 +1367,10 @@ impl<'a> Batch<'a> {
         use a::rule::*;
         let table = self.named_table(family, attrs, TABLE)?;
         if !attrs.has(CHAIN) {
-            for (chain, _) in self.table(table).chains() {
-                let bound = self.table(table).chain(chain).is_none_or(|c| c.bound);
-                if !bound {
-                    self.release(table, Release::Clear(chain));
-                }
+            let is_free = |chain: &Chain| !chain.bound;
+            let mut from = 0;
+            while let Some(chain) = self.table(table).chains.next(&mut from, is_free) {
+                self.release(table, Release::Clear(chain));
             }
             return Ok(());
         }
@@ -1354,8 +1422,7 @@ impl<'a> Batch<'a> {
             if flags & nlm::REPLACE != 0 {
                 return Err(Errno::EOPNOTSUPP.into());
             }
-            let of_table = self.table_mut(table).sets.get_mut(old);
-            let of_table = of_table.ok_or(Errno::ENOENT)?;
+            let of_table = self.set_mut(table, old).ok_or(Errno::ENOENT)?;
             let shape = |set: &Set| {
                 (
                     (set.flags, set.key_type, set.key_length, set.fields.clone()),
@@ -1598,22 +1665,24 @@ impl<'a> Batch<'a> {
                     flags: set.flags,
                     fields: set.fields.clone(),
                 };
-                self.host.room(fixed.boxes_with(&shape))?;
                 drop(set);
-                let target = self.table_mut(table).sets.get_mut(place);
-                let target = target.ok_or(Errno::ENOENT)?;
+                if self.table(table).sets.is_shared(place) {
+                    self.takes(COPIED);
+                }
+                let target = self.ruleset.tables.get_mut(table).expect("a table");
+                let target = target.sets.get_mut(place).ok_or(Errno::ENOENT)?;
                 let Elements::Fixed(fixed) = &mut target.elements else {
                     return Err(Errno::EINVAL.into());
                 };
                 let fixed = Arc::make_mut(fixed);
-                match fixed.add(&shape, element.clone())? {
+                match fixed.add(&shape, element.clone(), &self.meter)? {
                     crate::set::Added::New => target.stale = true,
                     crate::set::Added::Same(old) => {
                         if flags & nlm::EXCL != 0 {
                             return Err(Errno::EEXIST.into());
                         }
                         if element.timeout.load(Relaxed) != 0 {
-                            fixed.renew(&old, &element);
+                            fixed.renew(&old, &element, &self.meter)?;
                             target.stale = true;
                         }
                         return Ok(());
@@ -1670,9 +1739,13 @@ impl<'a> Batch<'a> {
                     self.remove_element(table, place, &element)?;
                 }
             }
-            let staged: LinkedList<Arc<Element>> = staged_in(&self.staged, table, place)
-                .filter_map(|(_, element)| element.clone())
-                .collect();
+            let mut staged = LinkedList::new();
+            for (_, element) in staged_in(&self.staged, table, place) {
+                if let Some(element) = element {
+                    self.meter.take(TOLD)?;
+                    staged.push_back(element.clone());
+                }
+            }
             for element in staged {
                 self.remove_element(table, place, &element)?;
             }
@@ -1705,8 +1778,7 @@ impl<'a> Batch<'a> {
             self.tell_element(table, place, &old, kind::DEL_ELEMENT);
             return Ok(());
         }
-        let target = self.table_mut(table).sets.get_mut(place);
-        let target = target.ok_or(Errno::ENOENT)?;
+        let target = self.set_mut(table, place).ok_or(Errno::ENOENT)?;
         let Elements::Fixed(fixed) = &mut target.elements else {
             return Err(Errno::EINVAL.into());
         };
@@ -1738,7 +1810,7 @@ impl<'a> Batch<'a> {
             // A quota or limit gets its new numbers; a counter stays.
             const COUNTER: u32 = 1;
             if object_kind != COUNTER {
-                if let Some(object) = self.table_mut(table).objects.get_mut(old) {
+                if let Some(object) = self.object_mut(table, old) {
                     object.state = state;
                 }
             }
@@ -1814,6 +1886,7 @@ impl<'a> Batch<'a> {
                 let mut walk = Walk {
                     table,
                     staged: &self.staged,
+                    meter: &self.meter,
                     place: Place {
                         family: table.family,
                         kind: base.kind,
@@ -1836,64 +1909,53 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Makes the ruleset that [`Batch::seal`] made ready the next one.
-    pub(super) fn commit(mut self) -> (Ruleset, LinkedList<(Vec<u8>, bool)>, Leaving) {
-        let mut leaving = Leaving::default();
-        let staged = core::mem::take(&mut self.staged);
-        // One by one, as `collect` sorts in 4 KiB on the stack.
-        let mut sets = BTreeSet::new();
-        sets.extend(staged.keys().map(|key| (key.0, key.1)));
-        for (table, place) in sets {
-            let Some(table_of) = self.ruleset.tables.get_mut(table) else {
-                continue;
-            };
-            let Some(set) = table_of.sets.get_mut(place) else {
-                continue;
-            };
-            let Elements::Live(view) = &mut set.elements else {
-                continue;
-            };
-            let changes = staged_in(&staged, table, place).map(|(key, new)| {
-                let &(_, _, key, catch_all) = key;
-                (Element::like(key, catch_all), new.as_ref())
-            });
-            view.change(changes, &mut leaving);
-        }
-        self.ruleset.hooks = Hooks::build(&self.ruleset);
-        self.retell();
-        (self.ruleset, self.events, leaving)
+    /// Makes the ruleset that [`Batch::seal`] made ready the next one. There is
+    /// memory for all of it.
+    pub(super) fn commit(self) -> (Ruleset, LinkedList<(Vec<u8>, bool)>, Leaving) {
+        (self.ruleset, self.events, Leaving::after(self.changed))
     }
 
-    /// Builds what packets run through, before anything changes that others
-    /// see: there may be no room for it.
+    /// Makes all that the ruleset takes with it, before anything changes that
+    /// others see: there may be no memory for it.
     pub(super) fn seal(&mut self) -> Result<()> {
-        let places: LinkedList<u32> = self.ruleset.tables.iter().map(|(at, _)| at).collect();
-        for place in places {
+        let mut from = 0;
+        while let Some(place) = self.ruleset.tables.next(&mut from, |_| true) {
             self.seal_table(place)?;
         }
-        // What `commit` makes.
-        let mut bytes = self.staged.len() * CHANGED;
-        for (_, table) in self.ruleset.tables.iter() {
-            bytes += table.chains.len() * HOOKED;
-            if !self.made.is_empty() {
-                let rules = table.chains.iter().map(|(_, chain)| chain.rules.len());
-                bytes += rules.sum::<usize>() * TOLD;
+        let staged = core::mem::take(&mut self.staged);
+        let mut last = None;
+        for &(table, place, ..) in staged.keys() {
+            if last.replace((table, place)) == Some((table, place)) {
+                continue;
             }
+            self.meter.take(LISTED)?;
+            let of_table = self.ruleset.tables.get_mut(table);
+            let set = of_table.and_then(|table| table.sets.get_mut(place));
+            let Some(Elements::Live(view)) = set.map(|set| &mut set.elements) else {
+                continue;
+            };
+            let changes = staged_in(&staged, table, place)
+                .map(|(&(_, _, key, catch_all), new)| (key, catch_all, new.as_ref()));
+            let coming = view.change(changes, &self.meter)?;
+            self.changed.insert((table, place), coming);
         }
-        Ok(self.host.room(bytes)?)
+        let meter = core::mem::replace(&mut self.meter, Meter::without_end());
+        self.finish(&meter)
+    }
+
+    /// Has the hooks and the events tell what the batch made.
+    fn finish(&mut self, meter: &Meter) -> Result<()> {
+        let needs_of = |place, set: &Set| match self.changed.get(&place) {
+            Some(coming) => set.needs_if(coming.tracks),
+            None => set.needs(),
+        };
+        self.ruleset.hooks = Hooks::build(&self.ruleset, needs_of, meter)?;
+        self.retell(meter)
     }
 
     /// [`Batch::seal`] for a table, where that changed.
     fn seal_table(&mut self, place: u32) -> Result<()> {
         let secret = self.secret;
-        let table = self.table(place);
-        let sets = table.sets.iter().filter(|(_, set)| set.stale);
-        let sets: LinkedList<u32> = sets.map(|(at, _)| at).collect();
-        let chains = table.chains.iter().filter(|(_, chain)| chain.stale);
-        let chains: LinkedList<u32> = chains.map(|(at, _)| at).collect();
-        if sets.is_empty() && chains.is_empty() {
-            return Ok(());
-        }
         let host = self.host;
         let lacks = |refused: Refused| {
             if refused.errno == Errno::ENOMEM {
@@ -1901,17 +1963,26 @@ impl<'a> Batch<'a> {
             }
             refused
         };
-        let table = self.table_mut(place);
-        for set in sets {
-            if let Some(set) = table.sets.get_mut(set) {
+        let mut from = 0;
+        while let Some(at) = self.table(place).sets.next(&mut from, |set| set.stale) {
+            if let Some(set) = self.table_mut(place).sets.get_mut(at) {
                 set.seal(secret).map_err(lacks)?;
+                let some = set.len().min(256);
+                self.meter.take(LISTED + some * INDEXED)?;
             }
         }
-        for chain in chains {
-            if let Some(chain) = table.chains.get_mut(chain) {
+        from = 0;
+        while let Some(at) = self
+            .table(place)
+            .chains
+            .next(&mut from, |chain| chain.stale)
+        {
+            if let Some(chain) = self.table_mut(place).chains.get_mut(at) {
                 let code = crate::hooks::compile(&chain.rules);
                 chain.code = Arc::new(code.map_err(|errno| lacks(errno.into()))?);
                 chain.stale = false;
+                let some = size_of_val(&chain.code[..]).min(PAGE);
+                self.meter.take(TOLD + some)?;
             }
         }
         Ok(())
@@ -2155,6 +2226,7 @@ pub(super) fn read_set(attrs: &Attrs, secret: Secret, live: &Arc<AtomicUsize>) -
 struct Walk<'a> {
     table: &'a Table,
     staged: &'a Staged,
+    meter: &'a Meter<'a>,
     place: Place,
     of: u32,
     /// How deep each chain and set was come to: the same or less deep there
@@ -2188,6 +2260,7 @@ impl Walk<'_> {
         if self.chains.get(&place).is_some_and(|&seen| seen >= depth) {
             return Ok(());
         }
+        self.meter.take(TOLD)?;
         self.chains.insert(place, depth);
         self.pending.push_back((place, depth + 1));
         Ok(())
@@ -2203,10 +2276,16 @@ impl Walk<'_> {
         if self.sets.get(&place).is_some_and(|&seen| seen >= depth) {
             return Ok(());
         }
+        self.meter.take(TOLD)?;
         self.sets.insert(place, depth);
         let elements = left_in(self.staged, self.of, place, set);
         let mut chains = BTreeSet::new();
-        chains.extend(elements.filter_map(|element| element.chain()));
+        for chain in elements.filter_map(|element| element.chain()) {
+            if !chains.contains(&chain) {
+                self.meter.take(TOLD)?;
+                chains.insert(chain);
+            }
+        }
         chains
             .into_iter()
             .try_for_each(|chain| self.chain(chain, depth))
@@ -2242,7 +2321,9 @@ impl Ruleset {
         };
         let limits = Limits { memory: usize::MAX };
         let mut batch = Batch::new(self, &asker, host, limits, listening);
-        for (place, table) in self.tables(0) {
+        // The socket is closed, whatever the memory.
+        batch.insists = true;
+        for (place, table) in self.each_table() {
             if table.owner != Some(port) {
                 continue;
             }
@@ -2259,6 +2340,7 @@ impl Ruleset {
         }
         // No set loses elements that keeps others, and what packets run
         // through in the tables that stay is what it was.
+        let _ = batch.finish(&Meter::without_end());
         let (ruleset, events, _) = batch.commit();
         (ruleset, events)
     }

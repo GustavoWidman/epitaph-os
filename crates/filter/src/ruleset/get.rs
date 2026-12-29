@@ -308,7 +308,7 @@ impl Get<'_> {
             let set = self.set(&table, NAME)?;
             let body = write::body(self.ruleset, table.family);
             return Ok(self.one(kind::NEW_SET, |writer, header| {
-                write::set(writer, header, body, &table, &set);
+                write::set(writer, header, body, &table, &set, set.count());
             }));
         }
         let only = match self.attrs.has(TABLE) {
@@ -323,7 +323,7 @@ impl Get<'_> {
                 }
                 let body = write::body(ruleset, table.family);
                 place.things(&table.sets, |set, _| {
-                    write::set(writer, header, body, table, set)
+                    write::set(writer, header, body, table, set, set.count())
                 })
             }))
         };

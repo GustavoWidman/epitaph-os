@@ -33,14 +33,16 @@ pub const ASKER: Asker = Asker {
 pub const LIMITS: Limits = Limits { memory: 16 << 20 };
 
 thread_local! {
-    /// How many requests for memory go well before one that does not.
+    /// How many requests for memory go well before there is none any more.
     pub static UNTIL_REFUSED: Cell<Option<usize>> = const { Cell::new(None) };
+    /// What to do when the filter looks for memory.
+    pub static ON_LOOK: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
 /// Whether there is nothing for this request, of those that the thread makes.
 pub fn is_refused() -> bool {
     let left = UNTIL_REFUSED.get();
-    UNTIL_REFUSED.set(left.and_then(|left| left.checked_sub(1)));
+    UNTIL_REFUSED.set(left.map(|left| left.saturating_sub(1)));
     left == Some(0)
 }
 
@@ -173,6 +175,9 @@ impl Host for Machine {
 
     fn room(&self, bytes: usize) -> Result<(), abi::Errno> {
         if bytes <= self.room.get() && !is_refused() {
+            if let Some(look) = ON_LOOK.get() {
+                look();
+            }
             return Ok(());
         }
         self.lacks_room();

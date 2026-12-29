@@ -322,10 +322,17 @@ pub fn rule(
     })
 }
 
-pub fn set(writer: &mut Writer, header: Header, body: Generic, table: &Table, set: &Set) -> bool {
-    let count = Some(set.count());
+/// Writes a set that has `count` elements.
+pub fn set(
+    writer: &mut Writer,
+    header: Header,
+    body: Generic,
+    table: &Table,
+    set: &Set,
+    count: usize,
+) -> bool {
     writer.message(header, &body, |out| {
-        describe_set(out, header, table, set, count);
+        describe_set(out, header, table, set, Some(count));
     })
 }
 
