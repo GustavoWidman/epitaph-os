@@ -51,9 +51,7 @@ host = [
     "crates/xtask/src/test/profile.rs",
     "crates/xtask/src/test/seconds.txt",
     "crates/xtask/src/test/soak.rs",
-    "nixos/run.nix",
     "nixos/test_*.py",
-    "tests/console/nixos-login.nix",
     "tests/journal/",
     "tests/nixos/test_*.py",
     "userspace/journal/tests/",
@@ -121,7 +119,7 @@ x86_64 = [
     "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
     "nixos-installed-confirmed", "nixos-installed-failed",
     "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
-    "xfstests", "mail-epitaph",
+    "nixos-login", "xfstests", "mail-epitaph",
 ]
 # Emulated. It boots the server that x86_64 has no need to boot twice, and not
 # the installed machines, which take ten minutes each there.
@@ -312,6 +310,7 @@ aarch64 = ["kexec::fsck", "kexec::program", "kexec::family"]
 crates = ["userspace/init"]
 paths = [
     "nixos/",
+    "!nixos/run.nix",
     "tests/nixos/",
     "userspace/console/",
     "userspace/disk-initramfs/",
@@ -321,6 +320,15 @@ x86_64 = [
     "services", "default", "nixos", "nixos-beside", "nixos-fallback",
     "nixos-mixed", "nixos-mixed-bash", "kexec::units", "mail-epitaph",
 ]
+
+# A machine of `cargo xtask run --nixos`, on which scripts log in.
+[area.login]
+paths = [
+    "crates/xtask/src/nixos.rs",
+    "nixos/run.nix",
+    "tests/console/nixos-login.nix",
+]
+x86_64 = ["nixos-login"]
 
 [area.server]
 paths = ["nixos/server.nix"]

@@ -153,6 +153,17 @@ class Choice(unittest.TestCase):
         self.assertEqual((found["aarch64"]["build"], found["aarch64"]["boots"]), ("", []))
         self.assertIn("console::no_serial", found["aarch64"]["ktest"][0]["options"])
 
+    def test_what_the_login_machine_is_made_of_boots_it(self):
+        for path in (
+            "nixos/run.nix",
+            "tests/console/journal_memory.expect",
+            "tests/console/nixos-login.nix",
+        ):
+            with self.subTest(path):
+                found = boots(choose(path))
+                self.assertEqual(list(found), ["x86_64"])
+                self.assertIn("--kernel epitaph nixos-login --cpus 4", found["x86_64"]["build"])
+
     def test_a_pull_request_has_a_few_jobs_that_boot(self):
         every = [f"crates/{path.name}/src/lib.rs" for path in (TREE.root / "crates").iterdir()]
         found = boots(choose(*every, "nixos/default.nix", "userspace/init/src/main.rs"))

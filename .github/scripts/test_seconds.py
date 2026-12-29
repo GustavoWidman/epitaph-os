@@ -60,6 +60,12 @@ class Table(unittest.TestCase):
         self.assertEqual({name: row[0] for name, row in rows.items()},
                          {"boot::user": 5, "user::nfs_away": 48})
 
+    def test_a_script_of_the_name_of_its_boot_leaves_it_its_row(self):
+        rows = seconds.table(
+            [[result("boot::nixos-login", 9), result("console::nixos-login", 1)]]
+        )
+        self.assertEqual({name: row[0] for name, row in rows.items()}, {"boot::nixos-login": 9})
+
     def test_a_boot_without_tests_of_its_name_has_its_own_time(self):
         rows = seconds.table([[result("boot::nixos-installed-hang", 200), result("kexec::pids", 9)]])
         self.assertEqual({name: row[0] for name, row in rows.items()},
