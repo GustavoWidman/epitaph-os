@@ -9,12 +9,69 @@ pub mod cut;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ext4::{BlockDevice, BlockSource, Error, FileType, Filesystem, Inode, NewNode, NodeKind, Time};
+
+/// The bytes of a disk in pages of 4 KiB, which an image and its copies share
+/// until one of them changes: a copy costs next to nothing.
+#[derive(Clone)]
+pub struct Image {
+    pages: Vec<Rc<[u8]>>,
+}
+
+const PAGE: usize = 4096;
+
+impl From<Vec<u8>> for Image {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            pages: bytes.chunks(PAGE).map(Rc::from).collect(),
+        }
+    }
+}
+
+impl Image {
+    fn len(&self) -> usize {
+        let last = self.pages.last().map_or(0, |page| page.len());
+        (self.pages.len().max(1) - 1) * PAGE + last
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.pages.concat()
+    }
+
+    /// The `len` bytes at `start`, which have to lie in one page.
+    fn get(&self, start: usize, len: usize) -> Option<&[u8]> {
+        let at = start % PAGE;
+        assert!(at + len <= PAGE, "a read of more than one page");
+        self.pages.get(start / PAGE)?.get(at..at + len)
+    }
+
+    fn put(&mut self, mut start: usize, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let page = Rc::make_mut(&mut self.pages[start / PAGE]);
+            let place = &mut page[start % PAGE..];
+            let (now, rest) = bytes.split_at(bytes.len().min(place.len()));
+            place[..now.len()].copy_from_slice(now);
+            start += now.len();
+            bytes = rest;
+        }
+    }
+
+    /// The pages that are not as in `other`, with their numbers. Two images of
+    /// one size are the same if theirs are.
+    pub fn changes(&self, other: &Image) -> Vec<(usize, Rc<[u8]>)> {
+        let both = self.pages.iter().zip(&other.pages).enumerate();
+        both.filter(|(_, (own, other))| !Rc::ptr_eq(own, other) && own != other)
+            .map(|(at, (own, _))| (at, own.clone()))
+            .collect()
+    }
+}
 
 /// One thing the device was told.
 #[derive(Clone)]
@@ -28,7 +85,7 @@ pub enum Event {
 /// disk would hold had the power gone at any point.
 #[derive(Clone)]
 pub struct Mem {
-    pub image: Rc<RefCell<Vec<u8>>>,
+    image: Rc<RefCell<Image>>,
     pub events: Rc<RefCell<Vec<Event>>>,
     /// Writes and flushes fail once `events` holds this many.
     pub fail_at: Rc<RefCell<Option<usize>>>,
@@ -41,9 +98,9 @@ pub struct Mem {
 }
 
 impl Mem {
-    pub fn new(image: Vec<u8>) -> Self {
+    pub fn new(image: impl Into<Image>) -> Self {
         Self {
-            image: Rc::new(RefCell::new(image)),
+            image: Rc::new(RefCell::new(image.into())),
             events: Rc::new(RefCell::new(Vec::new())),
             fail_at: Rc::new(RefCell::new(None)),
             fail_read: Rc::new(Cell::new(None)),
@@ -53,6 +110,11 @@ impl Mem {
     }
 
     pub fn bytes(&self) -> Vec<u8> {
+        self.image.borrow().bytes()
+    }
+
+    /// What the disk holds.
+    pub fn image(&self) -> Image {
         self.image.borrow().clone()
     }
 
@@ -85,8 +147,7 @@ impl BlockSource for Mem {
         }
         self.cold.borrow_mut().remove(&(offset / 4096));
         let image = self.image.borrow();
-        let start = offset as usize;
-        let found = image.get(start..start + len).ok_or(Error::Io)?;
+        let found = image.get(offset as usize, len).ok_or(Error::Io)?;
         let mut bytes = Vec::new();
         let room = bytes.try_reserve_exact(len);
         room.map_err(|_| Error::NoMemory)?;
@@ -130,7 +191,7 @@ impl BlockDevice for Mem {
             let mut image = self.image.borrow_mut();
             let end = start + bytes.len();
             assert!(end <= image.len(), "write past the end of the device");
-            image[start..end].copy_from_slice(bytes);
+            image.put(start, bytes);
             self.events
                 .borrow_mut()
                 .push(Event::Write(*offset, bytes.to_vec()));
@@ -202,6 +263,21 @@ impl Drop for TempFile {
     }
 }
 
+/// Writes `pages` to `file` one after the other, and leaves holes for those of
+/// zeros alone, which most of an image is.
+fn write_sparse<'a>(file: &TempFile, pages: impl Iterator<Item = &'a [u8]>) -> std::io::Result<()> {
+    let mut file = File::create(&file.0)?;
+    let mut len = 0;
+    for page in pages {
+        if page.iter().any(|&byte| byte != 0) {
+            file.seek(SeekFrom::Start(len))?;
+            file.write_all(page)?;
+        }
+        len += page.len() as u64;
+    }
+    file.set_len(len)
+}
+
 /// An image mke2fs makes: `size` bytes, with `args` added to `-q -F`.
 pub fn mkfs(size: u64, args: &[&str]) -> Vec<u8> {
     let file = TempFile::new("mkfs");
@@ -255,8 +331,17 @@ pub fn ext4_image(size: u64, extra: &[&str]) -> Vec<u8> {
 /// Runs `e2fsck -fn` on `image` and returns whether it found it clean,
 /// with what it printed.
 pub fn fsck(image: &[u8]) -> (bool, String) {
+    fsck_pages(image.chunks(PAGE))
+}
+
+/// [`fsck`], for an image in pages.
+pub fn fsck_image(image: &Image) -> (bool, String) {
+    fsck_pages(image.pages.iter().map(|page| &page[..]))
+}
+
+fn fsck_pages<'a>(pages: impl Iterator<Item = &'a [u8]>) -> (bool, String) {
     let file = TempFile::new("fsck");
-    std::fs::write(&file.0, image).expect("write the image");
+    write_sparse(&file, pages).expect("write the image");
     let out = Command::new("e2fsck")
         .args(["-fn"])
         .arg(&file.0)
