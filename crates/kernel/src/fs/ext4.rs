@@ -104,6 +104,7 @@ use super::{
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 
+mod faults;
 mod fiemap;
 mod freeze;
 mod pressure;
@@ -629,6 +630,7 @@ struct Shared {
     data: Option<DataMode>,
     /// The filesystem is shut down: reads and changes fail with `EIO`.
     is_down: AtomicBool,
+    found: faults::Found,
 }
 
 /// `committing`, held.
@@ -1018,6 +1020,7 @@ impl Shared {
         self.checkpoint_if_needed()?;
         let (commit, damage) = {
             let mut fs = self.fs.write();
+            self.tell_faults(&mut fs);
             (fs.prepare_commit(), fs.take_damage())
         };
         if let Some((group, err)) = damage {
@@ -1028,7 +1031,7 @@ impl Shared {
                 self.device.name
             );
         }
-        let Some(commit) = commit.map_err(report)? else {
+        let Some(commit) = commit.map_err(|err| self.report(err))? else {
             return Ok(false);
         };
         self.room.wake_all();
@@ -1037,7 +1040,7 @@ impl Shared {
         self.fs
             .write()
             .finish_commit(commit, written)
-            .map_err(report)?;
+            .map_err(|err| self.report(err))?;
         self.flushed_writes.fetch_max(data, Ordering::AcqRel);
         Ok(true)
     }
@@ -1096,7 +1099,7 @@ impl Shared {
             let result = change(&mut self.fs.write());
             match result {
                 Err(Error::NoSpace) => Ok(Tried::Lacks(0)),
-                result => result.map(Tried::Done).map_err(report),
+                result => result.map(Tried::Done).map_err(|err| self.report(err)),
             }
         };
         match attempt()? {
@@ -1231,7 +1234,11 @@ impl Shared {
     /// Writes the blocks the log holds to their places. The caller holds
     /// `committing`.
     fn checkpoint(&self) -> Result<(), Errno> {
-        let checkpoint = self.fs.write().prepare_checkpoint().map_err(report)?;
+        let checkpoint = self
+            .fs
+            .write()
+            .prepare_checkpoint()
+            .map_err(|err| self.report(err))?;
         let Some(checkpoint) = checkpoint else {
             return Ok(());
         };
@@ -1239,7 +1246,7 @@ impl Shared {
         self.fs
             .write()
             .finish_checkpoint(checkpoint, written)
-            .map_err(report)
+            .map_err(|err| self.report(err))
     }
 
     /// Makes `change` to the superblocks and brings them to their places at
@@ -1259,7 +1266,7 @@ impl Shared {
         self.after_change();
         let mut turn = Some(self.turn_to_commit());
         self.writable()?;
-        change(&mut self.fs.write()).map_err(report)?;
+        change(&mut self.fs.write()).map_err(|err| self.report(err))?;
         self.with_memory(Without::Waits, || {
             let mut turn = turn.take().unwrap_or_else(|| self.turn_to_commit());
             self.commit_in_turn(&mut turn, None)?;
@@ -1303,7 +1310,7 @@ impl Shared {
                 }
                 let has_none = self.orphans.lock().is_empty();
                 match has_none {
-                    true => fs.unmount().map(|()| true).map_err(report),
+                    true => self.leave_clean(&mut fs).map(|()| true),
                     false => Ok(false),
                 }
             })?;
@@ -1315,6 +1322,13 @@ impl Shared {
             }
             sched::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Commits what `fs` has, brings it to its place and marks the disk cleanly
+    /// unmounted. The caller holds `committing`.
+    fn leave_clean(&self, fs: &mut Filesystem<Source>) -> Result<(), Errno> {
+        self.tell_faults(fs);
+        fs.unmount().map_err(|err| self.report(err))
     }
 
     /// Writes back every file with dirty pages or times, and waits for the
@@ -1739,11 +1753,9 @@ impl Shared {
                 next += 1;
             }
             if let Err(err) = released {
-                log!(
-                    Error,
-                    "Epitaph ext4: freeing inode {} failed: {err}",
-                    next - 1
-                );
+                let ino = next - 1;
+                log!(Error, "Epitaph ext4: freeing inode {ino} failed: {err}");
+                self.keep_damage(ino, err);
             }
             if fs.pending_blocks() > fs.transaction_limit() {
                 return true;
@@ -1789,7 +1801,7 @@ impl Shared {
             (waits, if waits { None } else { nodes.remove(&ino) })
         };
         if waits {
-            fs.orphan(ino).map_err(report)?;
+            fs.orphan(ino).map_err(|err| self.report_of(ino, err))?;
             self.orphans.lock().insert(ino);
             return Ok(());
         }
@@ -1797,7 +1809,8 @@ impl Shared {
             self.dirty.lock().remove(&ino);
             node.forget_dirty(0..u64::MAX);
         }
-        fs.release(ino, now()).map_err(report)?;
+        fs.release(ino, now())
+            .map_err(|err| self.report_of(ino, err))?;
         // Without a node the next mount has the rest.
         if let Some(node) = unused.filter(|_| fs.is_unfinished(ino)) {
             self.free_later(fs, node);
@@ -2341,7 +2354,8 @@ pub fn mount_with(
     let _one = match mounts::find::<Shared>(&MOUNTING, &device, read_only)? {
         Found::Nothing(one) => one,
         Found::Mounted(shared) => {
-            let root = Node::get(shared.filesystem(), ROOT_INO).map_err(report)?;
+            let root = Node::get(shared.filesystem(), ROOT_INO)
+                .map_err(|err| shared.report_inode(ROOT_INO, err))?;
             return Ok(Arc::new(Ext4Fs { shared, root }));
         }
     };
@@ -2544,6 +2558,7 @@ fn share(
         resgid: AtomicU32::new(stats.reserved_for.1),
         data,
         is_down: AtomicBool::new(false),
+        found: faults::Found::new(),
     });
     shared.configure(&defaults);
     shared.configure(&options);
@@ -2567,7 +2582,7 @@ fn start(shared: Arc<Shared>) -> Result<Arc<Ext4Fs>, Errno> {
 
 /// Reads the root of the filesystem `shared` and starts its flusher.
 fn run(shared: &Arc<Shared>) -> Result<Arc<Node>, Errno> {
-    let root = Node::get(shared, ROOT_INO).map_err(report)?;
+    let root = Node::get(shared, ROOT_INO).map_err(|err| shared.report_inode(ROOT_INO, err))?;
     if root.raw().file_type() != ext4::FileType::Directory {
         log!(Error, "Epitaph ext4: the root is not a directory");
         return Err(Errno::EUCLEAN);
@@ -2789,7 +2804,9 @@ impl FileSystem for Ext4Fs {
         };
         // Until the end, so that the inode is not freed under this.
         let fs = self.shared.fs.read();
-        let raw = fs.inode_made_with(ino, generation).map_err(report)?;
+        let raw = fs
+            .inode_made_with(ino, generation)
+            .map_err(|err| self.shared.report_inode(ino, err))?;
         let raw = raw.ok_or(Errno::ESTALE)?;
         // One without a name is there for as long as somebody has it open.
         let is_open = || {
@@ -3546,7 +3563,7 @@ impl Node {
     fn xattrs(&self) -> Result<Vec<ext4::Xattr>, Errno> {
         // First, as a change may free the block that the inode names.
         let fs = self.shared.fs.read();
-        fs.xattrs(&self.raw()).map_err(report)
+        fs.xattrs(&self.raw()).map_err(|err| self.report(err))
     }
 
     /// The access control lists of the file, for a caller that holds the
@@ -3558,7 +3575,7 @@ impl Node {
             _ => return Ok(self.acls.lock().clone()),
         }
         let mut acls = Acls::default();
-        for xattr in fs.xattrs(&self.raw()).map_err(report)? {
+        for xattr in fs.xattrs(&self.raw()).map_err(|err| self.report(err))? {
             let Some(kind) = AclKind::of_xattr(&xattr.name) else {
                 continue;
             };
@@ -3605,7 +3622,7 @@ impl Node {
                 removed => removed,
             },
         };
-        stored.map_err(report)
+        stored.map_err(|err| self.report(err))
     }
 
     /// Holds off the changes to the file. `EAGAIN` for a caller that must
@@ -4377,7 +4394,7 @@ impl Node {
                 let page = Arc::new(Page::new()?);
                 let len = (raw.size as usize).min(PAGE_SIZE);
                 contents::fill(&page, 0..len, |bytes| fs.read_inline(&raw, 0, bytes))
-                    .map_err(report)?;
+                    .map_err(|err| self.report(err))?;
                 self.pages.insert(index, page);
                 if index == range.start {
                     slot = self.pages.get(index);
@@ -4438,7 +4455,7 @@ impl Node {
                             self.pages.abandon(index, &done);
                             batch.submit();
                             return match index == range.start {
-                                true => Err(report(err)),
+                                true => Err(self.report(err)),
                                 false => Ok(slot),
                             };
                         }
@@ -4632,8 +4649,11 @@ impl Node {
                 .map_err(source_error)
         };
         let mut fs = self.shared.write_as_caller();
-        fs.uninline(self.ino, now(), write).map_err(report)?;
-        let raw = fs.unlinked_inode(self.ino).map_err(report)?;
+        fs.uninline(self.ino, now(), write)
+            .map_err(|err| self.report(err))?;
+        let raw = fs
+            .unlinked_inode(self.ino)
+            .map_err(|err| self.report(err))?;
         self.changed(&fs, raw, true);
         Ok(())
     }
@@ -4798,7 +4818,7 @@ impl Node {
         }
         let fs = self.shared.fs.read();
         while at < range.end {
-            let mapping = fs.map(&raw, at).map_err(report)?;
+            let mapping = fs.map(&raw, at).map_err(|err| self.report(err))?;
             if mapping.physical.is_none() {
                 break;
             }
@@ -4842,7 +4862,7 @@ impl Node {
         let mut holes = Vec::new();
         let mut index = range.start;
         while index < range.end {
-            let (mapping, _) = fs.allocation(&raw, index).map_err(report)?;
+            let (mapping, _) = fs.allocation(&raw, index).map_err(|err| self.report(err))?;
             let len = mapping.len.clamp(1, range.end - index);
             if mapping.physical.is_none() {
                 holes.push(index..index + len);
@@ -4860,7 +4880,7 @@ impl Node {
         }
         Ok(fs
             .lookup(&self.raw(), name)
-            .map_err(report)?
+            .map_err(|err| self.report(err))?
             .map(|entry| entry.ino))
     }
 
@@ -4906,7 +4926,7 @@ impl Node {
         let (mut at, end) = (offset, offset + len as u64);
         while at < end {
             let index = at / bs;
-            let run = fs.map(&raw, index).map_err(report)?;
+            let run = fs.map(&raw, index).map_err(|err| self.report(err))?;
             let (block, len) = match run.physical {
                 // Block by block, as a direct write may have reached some.
                 None if self.any_landing() => (self.landed(index), 1),
@@ -5272,7 +5292,7 @@ impl Node {
                     return Ok(());
                 }
                 Err(Error::FileTooBig) => self.uninline()?,
-                Err(err) => return Err(report(err)),
+                Err(err) => return Err(self.report(err)),
             }
         }
         let _held = self.hold_stores(old..size);
@@ -5327,7 +5347,7 @@ impl Node {
             Err(err) => {
                 // Some blocks may be gone.
                 self.shared.refresh(&mut fs, self.ino);
-                Err(report(err))
+                Err(self.report(err))
             }
         }
     }
@@ -5442,7 +5462,9 @@ impl Inode for Node {
         if changes && old & flags & vfs::flags::IMMUTABLE != 0 {
             return Err(Errno::EPERM);
         }
-        let raw = fs.set_flags(self.ino, flags, now()).map_err(report)?;
+        let raw = fs
+            .set_flags(self.ino, flags, now())
+            .map_err(|err| self.report(err))?;
         let synchrony = raw.flags & vfs::flags::SYNCHRONOUS;
         self.stamped(&mut fs, raw, false, Stamps::Changed);
         self.synchrony.store(synchrony, Ordering::Relaxed);
@@ -5577,7 +5599,9 @@ impl Inode for Node {
                     self.keep_acls(acls);
                 }
             }
-            let raw = fs.set_attr(self.ino, change, now).map_err(report)?;
+            let raw = fs
+                .set_attr(self.ino, change, now)
+                .map_err(|err| self.report(err))?;
             let what = match attr.mtime {
                 Some(TimeSet::Now) => Stamps::Both,
                 _ => Stamps::Changed,
@@ -5632,7 +5656,7 @@ impl Inode for Node {
         let blocks = size.div_ceil(bs);
         let mut index = from / bs;
         while index < blocks {
-            let mapping = fs.map(&raw, index).map_err(report)?;
+            let mapping = fs.map(&raw, index).map_err(|err| self.report(err))?;
             let run = index..index + mapping.len.clamp(1, blocks - index);
             let data = match mapping.physical {
                 Some(_) => Some(run.clone()),
@@ -6195,14 +6219,16 @@ impl Inode for Node {
         // Never cached: a rename of this directory would have to change it.
         let find = || {
             let fs = self.shared.fs.read();
-            let entry = fs.lookup(&self.raw(), b"..").map_err(report)?;
+            let entry = fs
+                .lookup(&self.raw(), b"..")
+                .map_err(|err| self.report(err))?;
             Ok(entry.ok_or(Errno::ENOENT)?.ino)
         };
         loop {
             let ino = find()?;
             let node = Node::get(&self.shared, ino);
             if find()? == ino {
-                return Ok(node.map_err(report)?);
+                return Ok(node.map_err(|err| self.shared.report_inode(ino, err))?);
             }
         }
     }
@@ -6216,16 +6242,19 @@ impl Inode for Node {
                 None => {
                     // What is cached changes only with the directory.
                     let fs = self.shared.fs.read();
-                    let entry = fs.lookup(&self.raw(), name).map_err(report)?;
+                    let entry = fs
+                        .lookup(&self.raw(), name)
+                        .map_err(|err| self.report(err))?;
                     let ino = entry.map(|entry| entry.ino);
                     self.name(name, ino);
                     ino
                 }
             };
-            let node = Node::get(&self.shared, ino.ok_or(Errno::ENOENT)?);
+            let found = ino.ok_or(Errno::ENOENT)?;
+            let node = Node::get(&self.shared, found);
             // Without the name the number may be free, or another file's.
             if self.names.lock().get(name) == Some(&ino) {
-                return Ok(node.map_err(report)?);
+                return Ok(node.map_err(|err| self.shared.report_inode(found, err))?);
             }
         }
     }
@@ -6254,7 +6283,9 @@ impl Inode for Node {
         };
         self.shared.room_for_names()?;
         let child = self.shared.change_names(|fs| {
-            let made = fs.create(self.ino, name, new, now()).map_err(report)?;
+            let made = fs
+                .create(self.ino, name, new, now())
+                .map_err(|err| self.report(err))?;
             self.stamped(fs, made.dir, false, Stamps::Both);
             self.name(name, Some(made.inode.ino));
             let child = Node::insert_new(&self.shared, fs, made.inode);
@@ -6279,7 +6310,9 @@ impl Inode for Node {
             xattrs: &stored_acls(&node.acls),
         };
         let file = self.shared.change_names(|fs| {
-            let raw = fs.create_unnamed(self.ino, new, now()).map_err(report)?;
+            let raw = fs
+                .create_unnamed(self.ino, new, now())
+                .map_err(|err| self.report(err))?;
             let file = Node::insert_new(&self.shared, fs, raw);
             file.keep_acls(node.acls.clone());
             file.linkable.store(linkable, Ordering::Relaxed);
@@ -6303,7 +6336,9 @@ impl Inode for Node {
             if first && !target.linkable.load(Ordering::Relaxed) {
                 return Err(Errno::ENOENT);
             }
-            let linked = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
+            let linked = fs
+                .link(self.ino, name, target.ino, now())
+                .map_err(|err| self.report(err))?;
             target.stamped(&mut fs, linked.inode, false, Stamps::Changed);
             if first {
                 target.linkable.store(false, Ordering::Relaxed);
@@ -6323,7 +6358,9 @@ impl Inode for Node {
         let _changing = self.known.changing(name);
         {
             let mut fs = self.shared.fs.write();
-            let gone = fs.unlink(self.ino, name, now()).map_err(report)?;
+            let gone = fs
+                .unlink(self.ino, name, now())
+                .map_err(|err| self.report(err))?;
             let (ino, links) = (gone.inode.ino, gone.inode.links);
             self.stamped(&mut fs, gone.dir, false, Stamps::Both);
             self.shared.changed(&mut fs, gone.inode);
@@ -6343,7 +6380,9 @@ impl Inode for Node {
         let _changing = self.known.changing(name);
         {
             let mut fs = self.shared.fs.write();
-            let gone = fs.rmdir(self.ino, name, now()).map_err(report)?;
+            let gone = fs
+                .rmdir(self.ino, name, now())
+                .map_err(|err| self.report(err))?;
             let ino = gone.inode.ino;
             self.stamped(&mut fs, gone.dir, false, Stamps::Both);
             self.shared.changed(&mut fs, gone.inode);
@@ -6385,7 +6424,7 @@ impl Inode for Node {
         self.shared.change_names(|fs| {
             let renamed = fs
                 .rename(self.ino, old_name, target.ino, new_name, how, now())
-                .map_err(report)?;
+                .map_err(|err| self.report(err))?;
             // Nothing changed if both names were of one file.
             let Some(renamed) = renamed else {
                 return Ok(());
@@ -6431,7 +6470,7 @@ impl Inode for Node {
                 next: entry.next,
             })
         })
-        .map_err(report)
+        .map_err(|err| self.report(err))
     }
 
     fn listing_end(&self) -> Option<u64> {
@@ -6444,7 +6483,10 @@ impl Inode for Node {
         if raw.file_type() != ext4::FileType::Symlink {
             return Err(Errno::EINVAL);
         }
-        if let Some(target) = raw.fast_symlink(self.shared.block_size).map_err(report)? {
+        if let Some(target) = raw
+            .fast_symlink(self.shared.block_size)
+            .map_err(|err| self.report(err))?
+        {
             // The heap is asked only once the lock is let go.
             let mut short = [0; ext4::BLOCK_LEN];
             let len = target.len();
@@ -6454,7 +6496,11 @@ impl Inode for Node {
         }
         let copy = raw.clone();
         drop(raw);
-        self.shared.fs.read().read_link(&copy).map_err(report)
+        self.shared
+            .fs
+            .read()
+            .read_link(&copy)
+            .map_err(|err| self.report(err))
     }
 
     fn privileged(&self) -> bool {
@@ -6510,7 +6556,8 @@ impl Inode for Node {
                     perm: Some(perm as u16),
                     ..ext4::Attr::default()
                 };
-                fs.set_attr(self.ino, change, now).map_err(report)?;
+                fs.set_attr(self.ino, change, now)
+                    .map_err(|err| self.report(err))?;
             }
             self.shared.refresh(&mut fs, self.ino);
         }
@@ -6553,7 +6600,7 @@ impl Inode for Node {
                 Ok(()) => {}
                 Err(Error::NotFound) => return Err(Errno::ENODATA),
                 Err(Error::NameTooLong) => return Err(Errno::ERANGE),
-                Err(err) => return Err(report(err)),
+                Err(err) => return Err(self.report(err)),
             }
             self.shared.refresh(&mut fs, self.ino);
         }
@@ -6570,7 +6617,7 @@ impl Inode for Node {
             match fs.remove_xattr(self.ino, name, now()) {
                 Ok(()) => {}
                 Err(Error::NotFound) => return Err(Errno::ENODATA),
-                Err(err) => return Err(report(err)),
+                Err(err) => return Err(self.report(err)),
             }
             self.shared.refresh(&mut fs, self.ino);
         }

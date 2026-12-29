@@ -3,7 +3,7 @@
 use abi::Errno;
 use vfs::{Inode, Result};
 
-use super::{report, Node};
+use super::Node;
 use crate::{process, sched, uaccess};
 
 /// The flags of a request: `FIEMAP_FLAG_*`.
@@ -38,8 +38,9 @@ impl Node {
         let fs = self.shared.fs.read();
         let raw = self.raw();
         if xattrs || raw.is_inline() {
-            let Some((physical, length, inline)) =
-                fs.resident_extent(&raw, xattrs).map_err(report)?
+            let Some((physical, length, inline)) = fs
+                .resident_extent(&raw, xattrs)
+                .map_err(|err| self.report(err))?
             else {
                 return Ok(None);
             };
@@ -57,7 +58,8 @@ impl Node {
         let mut block = start / bs;
         let limit = end.div_ceil(bs).min(1 << 32);
         while block < limit {
-            let (mapping, unwritten) = fs.allocation(&raw, block).map_err(report)?;
+            let (mapping, unwritten) =
+                fs.allocation(&raw, block).map_err(|err| self.report(err))?;
             let next = block + mapping.len.clamp(1, limit - block);
             if let Some(physical) = mapping.physical {
                 return Ok(Some(Extent {

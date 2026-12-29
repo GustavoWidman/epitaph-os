@@ -928,7 +928,7 @@ const CAIRN_TESTS: [&str; 78] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 64] = [
+const NOT_ON_CAIRN: [(&str, &str); 65] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -956,6 +956,7 @@ const NOT_ON_CAIRN: [(&str, &str); 64] = [
     ("few_inodes", "runs out of inodes, which Cairn cannot"),
     ("file_caps.sh", "debugfs writes its attributes"),
     ("filesystem_names", "ext4 in a loop device"),
+    ("found_damage", "a damaged ext4"),
     ("freeze", "`FIFREEZE`, which Cairn does not have"),
     ("full_names.sh", "the blocks of ext4's directories"),
     (
