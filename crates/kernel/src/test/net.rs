@@ -83,7 +83,7 @@ use crate::{
     },
     smp,
     sync::IrqSpinLock,
-    time,
+    time::{self, skip},
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -741,7 +741,10 @@ fn quiet_lets_nothing_pass() -> TestResult {
     let quiet = Quiet::begin()?;
     check(shown() == before, "`lo` looks like another")?;
     check(send() == Ok(100), "the connection took no data")?;
-    sched::sleep(QUIET);
+    {
+        let _skips = skip::idle_time();
+        sched::sleep(QUIET);
+    }
     check(is_under_way(), "a segment came through")?;
     drop(quiet);
     let from = time::now();

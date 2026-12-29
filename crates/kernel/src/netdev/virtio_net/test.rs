@@ -27,7 +27,7 @@ use crate::{
     percpu, sched,
     sync::IrqSpinLock,
     test::{check, sched as sched_test, Test, TestResult},
-    time,
+    time::{self, skip},
     virtio_pci::UNASKED,
 };
 
@@ -145,7 +145,10 @@ fn silent_device() -> TestResult {
         ask(ALL_MULTICAST);
     }
     let took = time::now().saturating_duration_since(before);
-    let failed = poll(ANSWER * 2, || told() == REFUSED);
+    let failed = {
+        let _skips = skip::idle_time();
+        poll(ANSWER * 2, || told() == REFUSED)
+    };
     SILENT.store(false, Ordering::Relaxed);
     ask(PROMISCUOUS);
     let last = poll(ANSWER * 2, || told() == PROMISCUOUS);
@@ -174,8 +177,11 @@ fn rest_beside_a_silent_device() -> TestResult {
     // The first command of it is the table of the groups.
     net.set_receive_mode(false, false);
     let waits = poll(ANSWER, || ctrl.try_lock().is_none());
-    let rests = Quiet::begin().map(drop);
-    let failed = poll(ANSWER * 2, || told() == REFUSED);
+    let (rests, failed) = {
+        let _skips = skip::idle_time();
+        let rests = Quiet::begin().map(drop);
+        (rests, poll(ANSWER * 2, || told() == REFUSED))
+    };
     SILENT.store(false, Ordering::Relaxed);
     net.set_receive_mode(usual & PROMISCUOUS != 0, usual & ALL_MULTICAST != 0);
     let is_usual = poll(ANSWER, || told() == usual);
