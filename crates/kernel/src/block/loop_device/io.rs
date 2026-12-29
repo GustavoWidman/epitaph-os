@@ -83,16 +83,21 @@ impl Queue {
         }
     }
 
-    /// The caller holds the binding lock. The worker never takes it.
+    /// Whether the worker has something to do.
+    pub(super) fn is_busy(&self) -> bool {
+        self.pending.lock().active
+    }
+
+    /// The caller holds the binding lock, or nobody sends requests. The worker
+    /// never takes it.
     pub(super) fn drain(&self) {
-        self.idle
-            .wait_until(|| (!self.pending.lock().active).then_some(()));
+        self.idle.wait_until(|| (!self.is_busy()).then_some(()));
     }
 
     /// [`Queue::drain`] for a caller that has no binding lock, until
     /// `deadline`. Returns whether the worker is through.
     pub(super) fn drain_until(&self, deadline: Instant) -> bool {
-        let is_idle = || (!self.pending.lock().active).then_some(());
+        let is_idle = || (!self.is_busy()).then_some(());
         self.idle
             .wait_until_deadline(Some(deadline), is_idle)
             .is_some()

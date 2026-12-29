@@ -294,6 +294,10 @@ fn used() -> Result<Vec<Arc<BlockDevice>>, Errno> {
         if let Some(disk) = device.disk.mapped() {
             join(&mut all, disk.below())?;
         }
+        let of_loop = device.disk.loop_device();
+        if let Some(below) = of_loop.and_then(|disk| disk.device_below()) {
+            push(&mut all, below)?;
+        }
     }
     all.retain(|device| device.hardware().is_some());
     sort_by_key(&mut all, |device| device.dev.encode());

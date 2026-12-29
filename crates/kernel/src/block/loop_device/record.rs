@@ -5,18 +5,18 @@
 //! disk works from the data of its file at first, and gets the open description
 //! with those of the programs.
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::{
     loop_device::{LoopInfo64, LO_FLAGS_READ_ONLY},
-    OpenFlags, Pod,
+    Errno, OpenFlags, Pod,
 };
 use handover::{
-    parts::{LoopDevice, LoopDisk, LoopFile, LoopOn, Node, Place},
-    Bytes, Record, Why,
+    parts::{LoopDevice, LoopDisk, LoopFile, LoopOn, LoopPartition, Node, Place},
+    sort_by_key, Bytes, Record, Why,
 };
-use vfs::{Dev, FileSystem, Inode, OpenFile, Path};
+use vfs::{Dev, FileSystem, Inode, OpenFile, Path, WriteErrors};
 
 use super::{add, block, io, Backing, Binding, Data, Loop, On, DISKS, MAJOR, MINORS};
 use crate::{
@@ -24,15 +24,228 @@ use crate::{
         self,
         names::Numbers,
         partition::{self, Extent},
-        BlockFile, Media, Partition, PAGE_SECTORS,
+        BlockDevice, BlockFile, Media, Partition, PAGE_SECTORS,
     },
+    device::Device,
     exec::HOST_PERSONALITY,
+    fs::places::{self, Places},
+    kexec::{
+        memory::{bytes_of, list_of, push},
+        programs::refused,
+    },
     sync::Mutex,
 };
 
 /// The numbers of the partitions that the last kernel's loop disks have, by the
 /// minor numbers of those. `None` if it left none.
 static EXPECTED: Mutex<Option<BTreeMap<u32, Numbers>>> = Mutex::new(None);
+
+/// All disks with their minor numbers, in the order of these.
+fn all() -> Result<Vec<(u32, Arc<Device>)>, Errno> {
+    let disks = DISKS.lock();
+    let mut all = list_of(disks.len())?;
+    all.extend(disks.iter().map(|(&minor, entry)| (minor, entry.clone())));
+    Ok(all)
+}
+
+/// Why the next kernel cannot go on with the disks that are made of something, a
+/// line for each such one.
+pub(crate) fn in_the_way() -> Result<Vec<String>, Errno> {
+    let mut lines = Vec::new();
+    for (_, entry) in all()? {
+        let whole = block(&entry);
+        let backing = whole.disk.loop_device().map(|driver| driver.snapshot());
+        // One without a file has nothing that could be in the way.
+        let Some(Ok(backing)) = backing else {
+            continue;
+        };
+        if let Some(why) = backing.in_the_way() {
+            // Whoever reads a line that says what a disk is made of stops the
+            // program that made it, by this name.
+            push(&mut lines, format!("{} is made of {why}", whole.name))?;
+        }
+    }
+    Ok(lines)
+}
+
+/// The open files that disks are on, for the list of those that go on.
+pub(crate) fn files() -> Result<Vec<Arc<OpenFile>>, Errno> {
+    let mut files = Vec::new();
+    for (_, entry) in all()? {
+        let driver = block(&entry).disk.loop_device();
+        let Some(Ok(backing)) = driver.map(|driver| driver.snapshot()) else {
+            continue;
+        };
+        if let On::File(_) = &backing.on {
+            push(&mut files, backing.file()?.clone())?;
+        }
+    }
+    Ok(files)
+}
+
+/// Adds the disks to `record`. `places` has room for the devices that some are
+/// on, and `number_of` knows the [`files`]. No request is on its way, and nobody
+/// changes them.
+pub(crate) fn leave(
+    record: &mut Record,
+    places: &mut Places<'_>,
+    number_of: impl Fn(&Arc<OpenFile>) -> Result<u32, Errno>,
+) -> Result<(), Errno> {
+    for (minor, entry) in all()? {
+        let whole = block(&entry);
+        let driver = whole.disk.loop_device().ok_or(Errno::ENODEV)?;
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Loop {
+            media,
+            entry: _,
+            state,
+            // It follows from the file.
+            below: _,
+            rundown,
+        } = &**driver;
+        if rundown.load(Ordering::Acquire) {
+            let name = &whole.name;
+            return Err(refused(&format_args!("disks: {name} loses its file")));
+        }
+        // Finding a place may read from this very disk.
+        let backing = state.lock().as_ref().map(|binding| {
+            let Binding { backing, queue: _ } = binding;
+            backing.clone()
+        });
+        let file = backing.map(|backing| leave_file(whole, media, &backing, places, &number_of));
+        let left = LoopDisk {
+            device: Dev::new(MAJOR, minor).encode(),
+            // The rest of it follows from the file.
+            sequence: media.sequence.load(Ordering::Acquire),
+            read_ahead: whole.disk.read_ahead() * PAGE_SECTORS,
+            is_protected: whole.is_protected(),
+            file: file.transpose()?,
+        };
+        push(&mut record.loop_disks, left)?;
+    }
+    Ok(())
+}
+
+/// The `backing` of the disk `whole`, which has the geometry in `media`.
+fn leave_file(
+    whole: &BlockDevice,
+    media: &Media,
+    backing: &Backing,
+    places: &mut Places<'_>,
+    number_of: impl Fn(&Arc<OpenFile>) -> Result<u32, Errno>,
+) -> Result<LoopFile, Errno> {
+    if let Some(why) = backing.in_the_way() {
+        let name = &whole.name;
+        return Err(refused(&format_args!("disks: {name} is made of {why}")));
+    }
+    // Without `..`, as whoever adds a field has to see to it here.
+    let Backing {
+        file: _,
+        on,
+        below: _,
+        info,
+    } = backing;
+    let file = backing.file()?;
+    let on = match on {
+        On::File(_) => LoopOn::File(number_of(file)?),
+        On::Device(open) => {
+            let path = file.path().ok_or(Errno::ENXIO)?;
+            let exclusive = match open.exclusive {
+                true => OpenFlags::O_EXCL,
+                false => OpenFlags::empty(),
+            };
+            LoopOn::Device(LoopDevice {
+                device: open.device.dev.encode(),
+                place: places.place(path)?,
+                flags: (file.flags() | exclusive).encode(HOST_PERSONALITY),
+            })
+        }
+    };
+    Ok(LoopFile {
+        on,
+        offset: info.lo_offset,
+        size_limit: info.lo_sizelimit,
+        sectors: media.sectors.load(Ordering::Acquire),
+        block: media.block.load(Ordering::Acquire),
+        flags: info.lo_flags,
+        name: info.lo_file_name,
+        partitions: partitions_of(whole)?,
+    })
+}
+
+/// The partitions of the disk `whole`, in the order of their numbers.
+fn partitions_of(whole: &BlockDevice) -> Result<Vec<LoopPartition>, Errno> {
+    let mut all = Vec::new();
+    for device in block::devices() {
+        let Some(partition) = &device.partition else {
+            continue;
+        };
+        if !Arc::ptr_eq(&device.disk, &whole.disk) {
+            continue;
+        }
+        let Partition {
+            number,
+            label,
+            uuid,
+        } = partition;
+        let left = LoopPartition {
+            number: *number,
+            device: device.dev.encode(),
+            start: device.start,
+            sectors: device.sectors,
+            label: bytes_of(label.as_bytes())?,
+            uuid: bytes_of(uuid.as_bytes())?,
+            is_protected: device.is_protected(),
+        };
+        push(&mut all, left)?;
+    }
+    sort_by_key(&mut all, |partition| partition.number);
+    Ok(all)
+}
+
+impl Backing {
+    /// What the disk is made of that the next kernel would not find again, if it
+    /// is something like that.
+    fn in_the_way(&self) -> Option<String> {
+        let file = self.file.as_ref()?;
+        let Some(path) = file.path() else {
+            return Some("a file without a place".into());
+        };
+        if let Some(why) = file.why_not_left() {
+            return Some(why.into());
+        }
+        if let On::Device(open) = &self.on {
+            let (device, name) = (&open.device, &open.device.name);
+            let same = block::device(device.dev).filter(|same| Arc::ptr_eq(same, device));
+            if same.is_none() {
+                return Some(format!("{name}, which is gone"));
+            }
+            let why = places::in_the_way(path);
+            return why.map(|why| format!("{name}, whose file is on {why}"));
+        }
+        if let Some(why) = places::in_the_way(path) {
+            return Some(format!("a file on {why}"));
+        }
+        let filesystem = path.filesystem();
+        if !places::has_files(filesystem) {
+            let name = filesystem.name();
+            return Some(format!(
+                "a file on {name}, which is neither on a disk nor in memory"
+            ));
+        }
+        self.has_news()
+            .then(|| "a file that lost data, which no flush of the disk has told of yet".into())
+    }
+
+    /// Whether the next flush fails for data that the file lost.
+    fn has_news(&self) -> bool {
+        let On::File(data) = &self.on else {
+            return false;
+        };
+        let lost: Option<&WriteErrors> = data.inode.lost();
+        lost.is_some_and(|lost| lost.unheard(&data.told).is_some())
+    }
+}
 
 /// Has no other disk get a number that a partition of a loop disk in `record`
 /// has. Called before the drivers look for any. A record without a loop disk is

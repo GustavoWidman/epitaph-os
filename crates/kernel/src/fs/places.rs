@@ -137,6 +137,12 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     why_not.map_or(Ok(Way::Made), Err)
 }
 
+/// Whether the next kernel has the files of `filesystem` before any program has
+/// one open: from its disk or out of memory.
+pub fn has_files(filesystem: &Arc<dyn FileSystem>) -> bool {
+    matches!(way_of(filesystem), Ok(Way::Disk | Way::Memory(_)))
+}
+
 /// Whether the next kernel has the file at `path` and finds it by its number.
 fn has_numbers(path: &Path) -> bool {
     places::in_the_way(path).is_none() && why_not_watched(path.filesystem()).is_none()

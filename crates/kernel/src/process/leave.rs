@@ -34,7 +34,7 @@ use super::{
 use crate::{
     aio,
     arch::{CurrentArch, Debug, Registers, User, UserFrame},
-    block::{mapper, settings::recorded as disk_settings, stack},
+    block::{loop_device, mapper, settings::recorded as disk_settings, stack},
     cgroup, eventfd,
     fs::{
         autofs, nameless,
@@ -233,6 +233,7 @@ impl Numbers {
         };
         numbers.add(places, users, record)?;
         consoles::leave_control(files.all(), record)?;
+        loop_device::record::leave(record, places, |file| files.number_of(file))?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
         Ok(Self {

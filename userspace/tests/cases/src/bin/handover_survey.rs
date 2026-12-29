@@ -143,7 +143,8 @@ fn look_at_servers() {
     fs::remove_dir(on).unwrap();
 }
 
-/// A disk that is made of a file stands in the way for as long as it is.
+/// A disk that is made of a file that no kernel finds again stands in the way
+/// for as long as it is.
 fn look_at_disks() {
     let ask = |file: &File, request, argument: c_int| {
         // SAFETY: these requests take a number.
@@ -154,15 +155,18 @@ fn look_at_disks() {
         }
         done
     };
-    let path = "/tmp/handover-survey";
-    fs::write(path, [0; 1 << 16]).unwrap();
-    let file = File::options().read(true).write(true).open(path).unwrap();
+    let layers = Layers::new("/tmp/handover-survey");
+    layers.mount("");
+    let path = layers.at("merged/image");
+    fs::write(&path, [0; 1 << 16]).unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
     let control = File::open("/dev/loop-control").unwrap();
     let number = ask(&control, LOOP_CTL_GET_FREE, 0);
     let options = &mut File::options();
     let disk = options.read(true).write(true);
     let disk = disk.open(format!("/dev/loop{number}")).unwrap();
-    let line = format!("disks: loop{number} is made of a file or of other disks");
+    let why = "a file on overlay, which is neither on a disk nor in memory";
+    let line = format!("disks: loop{number} is made of {why}");
     let is_told = || {
         let all = fs::read_to_string(FILE).unwrap();
         all.lines().any(|one| one == line)
@@ -180,7 +184,9 @@ fn look_at_disks() {
     if is_told() {
         fail(format!("{line}, after it was"));
     }
-    fs::remove_file(path).unwrap();
+    drop(file);
+    layers.unmount();
+    fs::remove_dir_all(layers.at("")).unwrap();
 }
 
 /// Mounts that the next kernel cannot make as they are, each from a process of

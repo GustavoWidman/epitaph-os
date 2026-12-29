@@ -1,4 +1,5 @@
-//! How many disks may be made of each other.
+//! Disks that are made of each other: how many there may be, and whether all are
+//! at rest.
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
@@ -9,7 +10,7 @@ use handover::{
 };
 use vfs::Dev;
 
-use super::{mapper, Backend, BlockDevice, Disk};
+use super::{loop_device, mapper, Backend, BlockDevice, Disk};
 use crate::{kexec::programs::refused, log};
 
 /// The most mapped and loop disks on top of each other. A mapped disk sends
@@ -67,6 +68,30 @@ pub(super) fn check(own: usize, below: &[Arc<BlockDevice>]) -> Result<(), Errno>
         "Epitaph refuses to stack more than {MOST} mapped and loop disks"
     );
     Err(Errno::EMLINK)
+}
+
+/// Waits until no mapped or loop disk has a request on its way, and nobody but
+/// they themselves sends one meanwhile. `asks` hears the name of each disk before
+/// that is waited for. `EBUSY` if some wait for a resume, which nobody does.
+pub(crate) fn settle(mut asks: impl FnMut(String)) -> Result<(), Errno> {
+    loop {
+        // One that is idle may get a request from another one that is not, after
+        // it was looked at. That ends later, and counts before its disk is idle.
+        let before = done();
+        mapper::record::settle(&mut asks)?;
+        loop_device::settle(&mut asks);
+        if done() == before {
+            return Ok(());
+        }
+    }
+}
+
+/// How many requests all these disks are done with.
+fn done() -> u64 {
+    let mut disks = super::devices();
+    disks.retain(|device| device.is_whole() && made(&device.disk).is_some());
+    let done = disks.iter().map(|device| device.disk.stats.completed());
+    done.sum()
 }
 
 /// Fails, and says why, unless the next kernel can make the disks of `record`

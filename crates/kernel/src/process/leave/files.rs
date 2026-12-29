@@ -17,6 +17,7 @@ use vfs::{FdTable, OpenFile};
 
 use super::{confine::Domains, shared::Shared, views::Views, UserNamespaces};
 use crate::{
+    block::loop_device,
     epoll::{
         record::{in_order, Watched},
         Epoll,
@@ -82,7 +83,8 @@ pub struct Behind {
 
 /// The files that are open in `tables`, on their way through a socket or kept
 /// open by the mappings of `spaces`, by their requests of `io_submit`, by an
-/// autofs or as the translator, and the UNIX sockets that they lead to.
+/// autofs, as the translator or by a loop disk, and the UNIX sockets that they
+/// lead to.
 pub fn of(
     tables: &Shared<FdTable>,
     spaces: &[Arc<Mm>],
@@ -103,7 +105,7 @@ pub fn of(
     let mapped = user::leave::kept_open(spaces)?;
     let pipes = autofs::record::pipes()?;
     let all = reached.files.into_iter().chain(mapped).chain(pipes);
-    let all = all.chain(translator());
+    let all = all.chain(translator()).chain(loop_device::record::files()?);
     let files = Shared::of(all)?;
     Ok((files, Shared::of(reached.sockets.into_iter())?))
 }
