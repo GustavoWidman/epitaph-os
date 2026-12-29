@@ -439,6 +439,19 @@ impl State {
         }
     }
 
+    /// Has the connection know what its path takes. What a router said of that
+    /// ends after a while, and routes change.
+    #[cold]
+    fn ask_path(&mut self, net: &Net) {
+        if let Phase::Connected(connection) = &mut self.phase {
+            let (local, remote) = (connection.local(), connection.remote());
+            let flow = self.options.common.flow(ip::TCP, local, remote);
+            if let Ok(path) = super::path(net, flow) {
+                connection.path_takes(path.mtu);
+            }
+        }
+    }
+
     /// Has the connection know whether there is memory for more in its queues.
     /// Comes before whatever may add to them.
     #[inline]
@@ -2853,6 +2866,9 @@ impl TcpSocket {
                 // What is dropped comes again, with the data that it had.
                 self.refuse(&mut state, out)
             } else {
+                if matches!(&state.phase, Phase::Connected(own) if own.asks_path(segment)) {
+                    state.ask_path(&self.net);
+                }
                 let read_shut = state.read_shut;
                 let Some((connection, waiting)) = state.connected() else {
                     return false;

@@ -169,6 +169,9 @@ pub struct Connection {
     mss: usize,
     /// The MSS offered to the peer.
     adv_mss: u32,
+    /// The most that the peer and the program let a segment carry, options
+    /// included. Zero after a hot restart, which does not pass it on.
+    peer_mss: u16,
     /// The largest segment received.
     rcv_mss: u32,
     timestamps: bool,
@@ -305,6 +308,7 @@ impl Connection {
             fin_ahead: None,
             mss: default_mss(remote).min(advertised_mss(remote, config.mtu)),
             adv_mss: adv_mss as u32,
+            peer_mss: 0,
             rcv_mss: default_mss(remote) as u32,
             timestamps: false,
             peer_clock: PeerClock::default(),
@@ -460,6 +464,31 @@ impl Connection {
         true
     }
 
+    /// Whether the path took less than both ends do and `segment` ends a round
+    /// trip, so that it is time to look whether the path takes more again.
+    #[inline]
+    pub fn asks_path(&self, segment: &Segment) -> bool {
+        let ends = |(end, _)| segment.has(Flags::ACK) && segment.ack() >= end;
+        self.rtt_sample.is_some_and(ends) && self.is_narrow()
+    }
+
+    fn is_narrow(&self) -> bool {
+        let most = u32::from(self.peer_mss).min(self.adv_mss);
+        advertised_mss(self.remote, self.config.mtu) < most as usize
+    }
+
+    /// The path takes packets of `mtu` bytes, as far as anybody knows. More than
+    /// before counts from the next segment on.
+    pub fn path_takes(&mut self, mtu: usize) {
+        if mtu <= self.config.mtu {
+            return;
+        }
+        self.config.mtu = mtu;
+        let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
+        let most = advertised_mss(self.remote, mtu).min(self.peer_mss.into());
+        self.mss = self.mss.max(most.saturating_sub(overhead));
+    }
+
     /// Hears that the segment at `seq` did not get there. A connection that is
     /// being made ends with `error`, as on Linux. Any other goes on, as the way
     /// may come back, and `error` is why it ends if the peer never answers.
@@ -512,6 +541,7 @@ impl Connection {
                 .max_segment
                 .map_or(usize::MAX, |most| most as usize),
         );
+        self.peer_mss = peer_mss as u16;
         let mss = |most: usize| peer_mss.min(most).saturating_sub(overhead).max(1);
         self.mss = mss(advertised_mss(self.remote, self.config.mtu));
         self.rcv_mss = mss(self.adv_mss as usize) as u32;
@@ -4010,6 +4040,38 @@ mod tests {
         }
         deliver(&mut tx, &mut rx, now + Duration::from_millis(1), &sent[4..]);
         assert!(tx.loss && tx.ssthresh <= ssthresh);
+    }
+
+    #[test]
+    fn segments_grow_again_with_the_path() {
+        for max_segment in [None, Some(1200)] {
+            let (mut tx, mut rx) = connected(Config {
+                max_segment,
+                ..Config::default()
+            });
+            let first = tx.mss;
+            assert_eq!(first, max_segment.unwrap_or(1460) as usize - TIMESTAMP_LEN);
+            let sent = stream(&mut tx, 2);
+            // Nothing says that a path takes less.
+            assert!(!tx.asks_path(&answers(&mut rx, LATER, &sent)[0]));
+            assert!(tx.path_mtu(tx.snd_una, 1000));
+            assert_eq!(tx.mss, 1000 - 40 - TIMESTAMP_LEN);
+
+            let mut wire = Vec::new();
+            tx.output(LATER, &mut wire);
+            let sent: Vec<_> = wire.drain(..).map(segment).collect();
+            deliver(&mut tx, &mut rx, LATER, &sent);
+            let sent = stream_at(&mut tx, LATER, 2);
+            let all = answers(&mut rx, LATER, &sent);
+            assert!(tx.asks_path(&all[0]));
+            for (mtu, mss) in [(900, 948), (1000, 948), (1100, 1048), (9000, first)] {
+                tx.path_takes(mtu);
+                assert_eq!(tx.mss, mss, "{mtu}");
+            }
+            assert!(!tx.asks_path(&all[0]));
+            deliver(&mut tx, &mut rx, LATER, &sent);
+            assert_eq!(stream_at(&mut tx, LATER, 2)[0].len(), first);
+        }
     }
 
     #[test]
