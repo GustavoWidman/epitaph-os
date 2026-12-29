@@ -114,6 +114,10 @@ impl Traits {
     pub const SEQUENTIAL: Self = Self::bit(6);
     pub const HUGE: Self = Self::bit(7);
     pub const NO_HUGE: Self = Self::bit(8);
+    /// Private memory whose pages the kernel keeps too, as an object that is
+    /// mapped shared, so that both see all stores. A child of `fork` gets
+    /// copies of the pages.
+    pub const PINNED: Self = Self::bit(9);
     /// Nobody may change the mapping, nor take its contents.
     pub const SEALED: Self = Self::bit(10);
     /// `MAP_DROPPABLE`: the kernel may take its pages at any time, which it

@@ -37,10 +37,11 @@ pub use self::{
 use self::{
     gaps::{Gaps, LOW},
     layout::Layout,
-    object::{is_guard, shared_ref},
+    object::{copy_frame, is_guard, shared_ref},
     usage::Counts,
 };
 use super::{
+    frame,
     paging::{self, Entry as Place, Leaf, LeafTable, PageFlags, TABLE_SPAN},
     swap as swap_space,
     tlb::{self, Batch, Root, Scope},
@@ -414,8 +415,9 @@ impl AddressSpace {
     /// Shares the pages at `start`, as many as `spare` has, with the kernel,
     /// which keeps them for as long as it likes. Private memory moves to
     /// `spare`, which takes its place, so that no copy on write parts the
-    /// two; `spare` stays if that fails, for a try again. `EFAULT` unless
-    /// the program may write to all of it.
+    /// two, and stays [private](Traits::PINNED) for a child; `spare` stays if
+    /// that fails, for a try again. `EFAULT` unless the program may write to
+    /// all of it.
     pub fn share(
         &mut self,
         start: VirtAddr,
@@ -448,7 +450,7 @@ impl AddressSpace {
                 }
                 _ => private += 1,
             }
-            first.get_or_insert_with(|| (vma.protection, vma.name.clone()));
+            first.get_or_insert_with(|| (vma.protection, vma.traits, vma.name.clone()));
         }
         if private == 0 {
             shared.keep(sources);
@@ -465,7 +467,7 @@ impl AddressSpace {
             self.copy_from_user(VirtAddr::new(page), to)?;
         }
         let pages = Arc::new(spare.take().ok_or(Errno::EFAULT)?);
-        let (protection, name) = first.expect("at least one page");
+        let (protection, traits, name) = first.expect("at least one page");
         self.map(
             Placement::Fixed(VirtAddr::new(start)),
             len as usize,
@@ -477,6 +479,9 @@ impl AddressSpace {
             },
             name,
         )?;
+        // The object ends with its pages, so a stack does not grow from it.
+        let traits = traits.changed(Traits::PINNED, Traits::GROWS_DOWN);
+        self.change_traits(start..start + len, traits, self.future);
         Ok(pages)
     }
 
@@ -681,8 +686,9 @@ impl AddressSpace {
 
     /// A copy-on-write copy for `fork`. Private pages turn read-only in both
     /// address spaces and gain a reference; the first write to one copies it.
-    /// Shared pages stay shared. A mapping that is wiped comes without its
-    /// pages, so the child finds zeros.
+    /// Shared pages stay shared. Those that the kernel keeps too stay the
+    /// parent's, and the child gets copies at once. A mapping that is wiped
+    /// comes without its pages, so the child finds zeros.
     pub fn fork(&mut self) -> Result<AddressSpace, Errno> {
         let mut child = AddressSpace::with_layout(self.layout)?;
         child.vmas = self.vmas.clone();
@@ -711,8 +717,18 @@ impl AddressSpace {
                 }
                 if let Some(copy) = child.vmas.get_mut(&vma.start.as_u64()) {
                     copy.traits = copy.traits.changed(Traits::NONE, Traits::LOCK);
+                    if vma.traits.contains(Traits::PINNED) {
+                        copy.traits = copy.traits.changed(Traits::NONE, Traits::PINNED);
+                        copy.sharing = Sharing::Private;
+                        copy.backing = Backing::Anonymous;
+                        asked += copy.asked();
+                    }
                 }
                 if vma.traits.contains(Traits::WIPE_ON_FORK) {
+                    continue;
+                }
+                if vma.traits.contains(Traits::PINNED) {
+                    result = result.and_then(|()| child.copy_pinned(vma, &mut pages));
                     continue;
                 }
             }
@@ -751,6 +767,40 @@ impl AddressSpace {
         child.counts.ask(asked as i64);
         child.counts.bring(pages);
         result.map(|()| child)
+    }
+
+    /// Copies the pages of `pinned`, a mapping of the parent, for a child that
+    /// has nothing there yet.
+    fn copy_pinned(&mut self, pinned: &Vma, come: &mut Resident) -> Result<(), Errno> {
+        let Backing::Object { object, first_page } = &pinned.backing else {
+            return Ok(());
+        };
+        let flags = page_flags(
+            pinned.protection,
+            pinned.protection.contains(Protection::WRITE),
+        );
+        let mut table: Option<LeafTable> = None;
+        let places = (pinned.start.as_u64()..pinned.end.as_u64()).step_by(PAGE_SIZE);
+        for (index, place) in (*first_page..).zip(places) {
+            // `mremap` makes a mapping longer than what it shows.
+            let Ok(frame) = object.frame(index, false) else {
+                break;
+            };
+            let copy = copy_frame(frame);
+            frame::put_frames(frame);
+            let copy = copy.ok_or(Errno::ENOMEM)?;
+            let virt = VirtAddr::new(place);
+            if !table.as_ref().is_some_and(|table| table.covers(virt)) {
+                table = LeafTable::make(&self.root, virt).ok();
+            }
+            let Some(table) = &mut table else {
+                frame::put_frames(copy);
+                return Err(Errno::ENOMEM);
+            };
+            table.map(virt, copy, flags);
+            come.count(copy);
+        }
+        Ok(())
     }
 
     /// Whether mappings cover `start..end` without a hole.

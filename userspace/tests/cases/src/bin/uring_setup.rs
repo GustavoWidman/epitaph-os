@@ -11,6 +11,7 @@ use cases::identity::{expect, isolated, must};
 use cases::ipc::until;
 use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_RW};
 use cases::raw::{call, Sys, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, ENXIO, EOPNOTSUPP, EPERM};
+use cases::sys;
 use cases::uring::{
     enter, map, register, set_up, setup, sq, sqe, Arg, Op, Params, Ring, Sqe, Time,
 };
@@ -138,6 +139,20 @@ fn given_memory() {
     for round in 0..100 {
         expect(ring.run(Sqe::nop(round)), 0, "a nop");
     }
+    let bytes = || {
+        // SAFETY: the memory is mapped, and the ring has nothing to do.
+        unsafe { std::slice::from_raw_parts(memory.at, 4 * PAGE) }.to_vec()
+    };
+    let before = bytes();
+    let child = sys::spawn(|| {
+        expect(bytes() == before, true, "the ring in a child");
+        // SAFETY: only the ring is there, which the child does not use.
+        unsafe { memory.at.write_bytes(0xAA, 4 * PAGE) };
+        0
+    });
+    expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
+    expect(bytes() == before, true, "the ring after stores of a child");
+    expect(ring.run(Sqe::nop(100)), 0, "a nop after a fork");
     params.cq_off.user_addr = at(0) + 8;
     expect(refused(16, params), Some(EINVAL), "not at a page");
     params.cq_off.user_addr = 1 << 40;
