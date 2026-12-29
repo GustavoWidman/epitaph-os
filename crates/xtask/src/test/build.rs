@@ -129,7 +129,8 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Server
             | Image::ServerEpitaph
             | Image::Mail
-            | Image::MailEpitaph,
+            | Image::MailEpitaph
+            | Image::Containers,
         )
         | BootKind::Crash(_)
         | BootKind::Replay(_) => (KernelBuild::Default, Initramfs::Disk),
@@ -839,6 +840,7 @@ fn build_roots(
                         System::ServerEpitaph => Image::ServerEpitaph,
                         System::Mail => Image::Mail,
                         System::MailEpitaph => Image::MailEpitaph,
+                        System::Containers => Image::Containers,
                     };
                     let tests = files(suites.of(image), binaries);
                     nixos::build_test_disk(
@@ -1497,6 +1499,7 @@ mod tests {
             Image::NixosFallback,
             Image::ServerEpitaph,
             Image::MailEpitaph,
+            Image::Containers,
         ] {
             let kind = BootKind::Image(image);
             assert_eq!(image_path(target, kind), direct);

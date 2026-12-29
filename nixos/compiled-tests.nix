@@ -299,7 +299,7 @@ let
     } ];
   })).homes;
 
-  server = config.virtualisation.podman.enable;
+  server = config.services.headscale.enable;
   accounts = {
     nscd = 901;
     sshd = 902;

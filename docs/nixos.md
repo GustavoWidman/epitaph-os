@@ -74,6 +74,7 @@ Builds for either architecture run in Nix's sandbox with its syscall filter on. 
 | `nixos/run.nix` | Combines the modules given to `run --nixos` with `epitaph.nix` and the settings for the root disk and network. |
 | `nixos/server.nix` | What the `server` and `server-epitaph` boots add: databases, monitoring, logs, a VPN and containers. |
 | `nixos/mail.nix` | What the `mail` and `mail-epitaph` boots add: two mail servers, their filter and their names. |
+| `nixos/containers.nix` | What the `containers` boot adds: Docker, Podman and containers of NixOS. |
 | `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
 | `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
 
@@ -504,11 +505,11 @@ Two things are lost on a host that is not Linux. Checks that need a Linux progra
 
 ## The disk
 
-`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, the manager and its `agenix-decrypt` helper under `/usr/lib/epitaph` and the tests. The `nixos`, `nixos-mixed`, `nixos-mixed-bash` and `server-epitaph` test disks use compiled activation. The two systemd disks use the usual NixOS activation script.
+`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, the manager and its `agenix-decrypt` helper under `/usr/lib/epitaph` and the tests. The `nixos`, `nixos-mixed`, `nixos-mixed-bash`, `server-epitaph` and `containers` test disks use compiled activation. The two systemd disks use the usual NixOS activation script.
 
 On a machine with Nix enabled, xtask also writes the store registration of the whole closure to `/nix-path-registration`. After stage 2 starts the manager, `register-nix-paths.service` imports it with `nix-store --load-db` before the daemon socket opens, then removes the file. The system profile keeps the closure alive across garbage collection. The test machines in `nixos/configuration.nix` disable Nix and skip this step.
 
-The disk carries no kernel. Epitaph starts from its EFI system partition. For `nixos`, `nixos-fallback`, `nixos-mixed` and `server-epitaph`, xtask omits the initramfs and supplies these [kernel options](boot.md#root-filesystem-and-pid-1).
+The disk carries no kernel. Epitaph starts from its EFI system partition. For `nixos`, `nixos-fallback`, `nixos-mixed`, `server-epitaph` and `containers`, xtask omits the initramfs and supplies these [kernel options](boot.md#root-filesystem-and-pid-1).
 
 ```text
 root=LABEL=epitaph-root rw init=/usr/lib/epitaph/init -- --epitaph-activation /nix/var/nix/profiles/system/epitaph-activation

@@ -60,7 +60,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::read_bench`, `user::poll_bench`, `user::inotify_bench`, `user::random_bench`, `user::map_bench`, `user::fuse_bench`, `user::gap_bench`, `user::net_bench`, `user::request_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `rust`, `fsbench`, `hello`, `apps`, `xfstests`, `nixos-login`, `nixos-systemd`, `server` and `server-epitaph` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `rust`, `fsbench`, `hello`, `apps`, `xfstests`, `nixos-login`, `nixos-systemd`, `server`, `server-epitaph` and `containers` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 `--skip boot::swap` leaves the whole swap boot out. With `swap --skip swap::touch` the boot runs without `swap::touch`. A skipped test that others need still runs, but xtask omits it from the list and the results: the lease of a network card, one of two tests that belong together, and the host's checks after a boot. So does a test of the kernel, as only the guest knows those. A test with a machine of its own goes with its machine. A skip that matches nothing has no effect. An empty selection is an error.
 
@@ -465,6 +465,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `nixos-systemd` | Epitaph, Linux | 4 | The same system under systemd. Only on request. |
 | `server-epitaph` | Epitaph, Linux | 4 | The server under Epitaph's manager with 3 GiB, running `userspace/tests/server-epitaph`. Only on request. |
 | `server` | Epitaph, Linux | 4 | The same system under systemd as a server that watches others and runs containers, with the scripts of `userspace/tests/server`. The machine has 3 GiB. Only on request. |
+| `containers` | Epitaph | 4 | A machine with Docker, Podman and NixOS containers under Epitaph's manager, all of which go on under one kernel after another. It has 6 GiB. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `ktest` kernel, which `probe` on its command line has wait. xtask patches a faulting instruction in through the QEMU gdbstub, with the machine stopped, then sets the byte that lets the kernel's loop call it: until then no CPU runs the instructions the patch replaces, so none can resume in the middle of the new one. It checks the exception report on the console. The kernel stands still after any report of a panic or an exception, so another one fails the test as soon as its line is complete, with the calls behind it in the log. The machine has a screen, which must show the report too: xtask has QEMU take a picture and reads the text off it by the glyphs of the kernel's font. |
 
@@ -861,7 +862,7 @@ The suite aborts if a process is still there 5 seconds after `SIGKILL`, or if th
 
 These boots end in another way:
 
-- `services`, `server`, `server-epitaph` and every boot whose name starts with `nixos`, in which the service manager stops everything, or the machine crashes on purpose
+- `services`, `server`, `server-epitaph`, `containers` and every boot whose name starts with `nixos`, in which the service manager stops everything, or the machine crashes on purpose
 - `ktest` and `exception::<kind>`, which have no user space
 - `default`, which xtask stops with the shell still running
 - the first boot of each `crash` test and of `cargo xtask journal --cut`, which end in a power cut
@@ -1489,6 +1490,12 @@ Both server boots check that Vector resumes at its saved cursor through a rotati
 
 With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and comparing Epitaph's with Linux's shows what a service of either did without.
 
+### A test with real containers
+
+`nixos/containers.nix` is a machine with what somebody may run on a server: Docker with a compose project of four services, health checks and limits, PostgreSQL under `pgbench` and a Docker of its own in containers, Podman with a pod and a declared container, Docker and Podman of an ordinary user, and two containers of NixOS, one with users of its own. `userspace/tests/containers/go_on.sh`, the test `containers::go_on`, starts them all, opens connections, terminals, logs and programs in them, and has [`epitaph-next-kernel`](boot.md#the-next-kernel-under-the-units-of-a-service-manager) start the next kernel twice: once at rest, and once while each engine runs one short container after another and an image is built. No unit may stop for either.
+
+Before the first start and after each, the script sends a line over all that is open, asks each port from the machine and from another network namespace that stands for another machine, looks names up, and compares the rules of the firewall, the interfaces and what `/proc` says of the first process of each container: when it started, its control groups, capabilities, limits and mounts. It checks that no line of a log, no answer on an open connection and no request got lost, that the limits of memory, processes, CPU and devices hold, and that new containers start. At the end the containers that waited since the first kernel end, and `docker wait` and `podman wait` have to tell their exit codes. All checks run even if one fails, and the output names each that did.
+
 ### A test with mail servers
 
 A shell script `userspace/tests/mail/<name>.sh` is the test `mail::<name>`, and `mail-epitaph::<name>` in the boot with Epitaph as PID 1. `nixos/mail.nix` has two mail servers on one machine that deliver to each other, `mx.one.test` and `mx.two.test`: Postfix twice, Dovecot, Rspamd with Valkey, and AdGuard Home for the names. Their addresses are on the loopback device and come from the ranges for documentation. The first boot makes an authority, the certificates and the DKIM keys. Both boots run only when a filter names them, and [CI](#lints-and-ci) names `mail-epitaph` for changes to what it relies on.
@@ -1690,6 +1697,7 @@ Suites that take long are divided between the pull request and the whole run, wh
 | `xfstests` | On x86_64 if its script changes | On x86_64 | It takes four minutes in one piece, twice as long as a job of a pull request, and `disk`, `crash` and `user` test the same code |
 | `nixos-login` | On x86_64 for its scripts, its module and what `cargo xtask run --nixos` makes a machine of | On x86_64 | Nothing else boots such a machine, and few changes reach it |
 | `nixos-installed-*` | On x86_64 for the loader and the installed machine | On x86_64 | They are the longest boots, and too long for an emulated machine |
+| `containers` | On x86_64 if its script or its system changes | On x86_64 | It is one long test, and those of `kexec` look at each part of what it needs |
 | `server-epitaph` | On x86_64 for the system and the scripts that it shares with `server`, on aarch64 a test of its own that changes | On aarch64 | It tests the system as a whole and no part of it alone |
 | [Benches](#comparing-kernels) | Those that change | On x86_64, to see that they still run | Times say nothing on a runner that others share |
 

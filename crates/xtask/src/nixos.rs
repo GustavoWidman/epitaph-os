@@ -32,10 +32,12 @@ pub(crate) enum System {
     Mail,
     /// The mail servers, under Epitaph's service manager.
     MailEpitaph,
+    /// A machine of containers, under Epitaph's service manager.
+    Containers,
 }
 
 impl System {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Epitaph,
         Self::Mixed,
         Self::MixedBash,
@@ -44,6 +46,7 @@ impl System {
         Self::ServerEpitaph,
         Self::Mail,
         Self::MailEpitaph,
+        Self::Containers,
     ];
 
     /// The suite the tests report, and the name of the disk image.
@@ -57,6 +60,7 @@ impl System {
             Self::ServerEpitaph => "server-epitaph",
             Self::Mail => "mail",
             Self::MailEpitaph => "mail-epitaph",
+            Self::Containers => "containers",
         }
     }
 
@@ -71,6 +75,7 @@ impl System {
             Self::ServerEpitaph => "-server-epitaph",
             Self::Mail => "-mail",
             Self::MailEpitaph => "-mail-epitaph",
+            Self::Containers => "-containers",
         };
         format!("nixos-{}{suffix}", target.as_str())
     }
@@ -165,7 +170,10 @@ pub(crate) fn build_test_disk(
     };
     add_tests(&mut tree, suite.suite(), deadline, tests)?;
     let image = disk_path(target, system);
-    build_disk(compilers, &image, profile, programs, tree, None)?;
+    // For the images and layers of its containers, each of which it has in
+    // several places.
+    let size = (system == System::Containers).then_some(8 << 30);
+    build_disk(compilers, &image, profile, programs, tree, size)?;
     match system {
         // The server only has the file that its configuration names.
         System::Server | System::ServerEpitaph => Ok(()),
