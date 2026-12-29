@@ -1,31 +1,17 @@
-name: reference
+name: nightly
 
-# The same tests on Linux for aarch64, which say whether a test is right rather
-# than whether Epitaph is. The runners emulate aarch64, so they run apart from
-# the checks a pull request waits for. So does the build of the flake's package,
-# which nothing else tries before a release.
+# Everything that a pull request does not wait for: the whole of check.yml, the
+# tests on Linux for aarch64, a kernel as a release has it, and the package from
+# source. Each part runs if `main` changed what it looks at since it last passed.
+# See docs/testing.md.
 on:
-  push:
-    branches: [main]
-    paths:
-      - flake.lock
-      - flake.nix
-      - crates/xtask/**
-      - nixos/installed/package.nix
-      - userspace/**
-      # What the service manager is built from, which these tests run on Linux.
-      - crates/activation/**
-      - crates/autofs/**
-      - crates/bpf/**
-      - crates/dbus/**
-      - crates/service-script/**
-      - crates/swap/**
-      - crates/unit/**
+  schedule:
+    # 03:00 in Brasília.
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: reference-${{ github.ref }}
-  cancel-in-progress: true
+  group: nightly
 
 permissions:
   contents: read
@@ -43,7 +29,44 @@ defaults:
     shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
 
 jobs:
-  linux:
+  due:
+    name: What is due
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      check: ${{ steps.due.outputs.check }}
+      reference: ${{ steps.due.outputs.reference }}
+      release_kernel: ${{ steps.due.outputs.release_kernel }}
+      package: ${{ steps.due.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # What changed since a commit of another night.
+          fetch-depth: 0
+          filter: blob:none
+      - name: Look at the runs before this one
+        id: due
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/nightly.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')"
+
+  check:
+    needs: due
+    if: ${{ needs.due.outputs.check == 'true' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/check.yml
+
+  # The same tests on Linux for aarch64, which say whether a test is right rather
+  # than whether Epitaph is. The runners emulate aarch64.
+  reference:
+    needs: due
+    if: ${{ needs.due.outputs.reference == 'true' }}
     name: Linux for aarch64 on ${{ matrix.root }}${{ matrix.suffix }}
     runs-on: ubuntu-24.04
     # Some runners take twice the time of others.
@@ -128,18 +151,56 @@ jobs:
           EPITAPH_SHARED_HOST: "1"
         run: >-
           cargo xtask test --arch aarch64 --root ${{ matrix.root }}
-          --kernel linux --json build/test-results.json ${{ matrix.filters }}
+          --kernel linux --no-benches --json build/test-results.json ${{ matrix.filters }}
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reference-logs-${{ matrix.root }}${{ matrix.artifact }}
+          name: test-logs-linux-${{ matrix.root }}${{ matrix.artifact }}
           path: |
             build/test-logs/
             build/test-results.json
           if-no-files-found: ignore
 
+  # The kernel of a release has neither the debug assertions nor the overflow
+  # checks of the one that check.yml boots.
+  release-kernel:
+    needs: due
+    if: ${{ needs.due.outputs.release_kernel == 'true' }}
+    name: Release kernel for x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: release-kernel
+      - name: Boot the user and disk tests
+        # Ten on a common runner. Each test has a limit of its own.
+        timeout-minutes: 20
+        env:
+          EPITAPH_TIMEOUT_SCALE: "2"
+          EPITAPH_SHARED_HOST: "1"
+        run: >-
+          cargo xtask test user disk --arch x86_64 --kernel epitaph --release
+          --json build/test-results.json
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-kernel-logs
+          path: |
+            build/test-logs/
+            build/test-results.json
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save
+        with:
+          cache: release-kernel
+
+  # Nothing else tries the flake's package before a release.
   package:
+    needs: due
+    if: ${{ needs.due.outputs.package == 'true' }}
     name: Package from source for x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -150,3 +211,21 @@ jobs:
           cache: package
       - name: Build it in the sandbox of Nix
         run: nix build --keep-going --no-link --print-build-logs .#epitaph
+
+  # The table that divides the tests into jobs is refreshed by hand.
+  seconds:
+    name: How long the tests took
+    needs: [check, reference]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare them with crates/xtask/src/test/seconds.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/seconds.py compare "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"

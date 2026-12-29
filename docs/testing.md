@@ -1619,7 +1619,18 @@ The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/se
 
 A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
-No job may take more than 25 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
+No job may take more than 25 minutes, which its `timeout-minutes` enforces, and the whole should take about five.
+
+Nothing runs on `main` after a merge but a release. `.github/workflows/nightly.yml` runs at 03:00 in Brasília, in one run whose failure GitHub mails:
+
+| Part | When it is due |
+| --- | --- |
+| Everything of `check.yml` | No whole run has passed for the files of `main`, neither in a pull request nor in another night |
+| `Linux for aarch64` | The tests, xtask or the service manager changed. The tests on Linux say whether a test is right rather than whether Epitaph is |
+| `Release kernel for x86_64` | Code changed. It boots the `user` and `disk` tests with the kernel of a release, which has neither debug assertions nor overflow checks |
+| `Package from source for x86_64` | What the flake's package `epitaph` is built from changed |
+
+`.github/scripts/nightly.py` compares with the last commit for which a part passed, so one that failed comes again the next night. A run that somebody starts by hand has all parts. In its summary is how far `crates/xtask/src/test/seconds.txt` is off from what the tests took.
 
 GitHub runs 40 jobs of the repository at a time. To measure something on its runners, copy `.github/measure.yml` to `.github/workflows/measure.yml` on a branch `measure/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most.
 
@@ -1638,6 +1649,6 @@ GitHub runs 40 jobs of the repository at a time. To measure something on its run
 
 After a failure, run the failed jobs again, or merge a repair: the version has no release yet, so the next merge makes it. A run that comes late does not move `stable` back.
 
-`.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, where every run builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. Only `main` keeps builds of crates, and a branch keeps a binary cache only if it changes more of it than the files under `nixos/`, which take seconds to build: GitHub holds 10 GB for a repository, and those of a branch would push out those of `main`.
+`.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, which is the nightly one and builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. Only `main` keeps builds of crates, and a branch keeps a binary cache only if it changes more of it than the files under `nixos/`, which take seconds to build: GitHub holds 10 GB for a repository, and those of a branch would push out those of `main`.
 
 It also turns `io_uring` off on the runner. QEMU 11.1.2 waits for its descriptors through `io_uring` if the host lets it, and then its main loop can miss the first request to a disk that a kernel has just set up, until something else wakes it a second later. On GitHub's runners that made 53 of 345 starts of one kernel by another a second slower, and none of 404 without `io_uring`. On another Linux host, `sysctl kernel.io_uring_disabled=2` does the same.

@@ -57,13 +57,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     permissions:
-      actions: read
+      # It may have to start that run.
+      actions: write
       contents: read
     outputs:
       run: ${{ steps.wait.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Wait for a run of check that passed
+      - name: Wait for a whole run of check that passed
         id: wait
         env:
           GH_TOKEN: ${{ github.token }}

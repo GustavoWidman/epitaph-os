@@ -101,6 +101,7 @@ short = [
 # The host tests in Python, by the files that each looks at.
 [scripts]
 ".github/scripts/test_checked.py" = [".github/scripts/"]
+".github/scripts/test_nightly.py" = [".github/scripts/"]
 ".github/scripts/test_old_images.py" = [".github/scripts/"]
 ".github/scripts/test_plan.py" = [
     ".github/", "crates/xtask/src/test/areas.toml",
