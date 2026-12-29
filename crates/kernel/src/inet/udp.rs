@@ -929,6 +929,7 @@ impl UdpSocket {
         nonblocking: bool,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
     ) -> Result<Received, Errno> {
+        let waits = !nonblocking && !flags.dont_wait;
         let mut path_mtu = None;
         let mut take = || -> Option<Result<Option<Message>, Errno>> {
             let mut state = self.state.lock();
@@ -954,11 +955,12 @@ impl UdpSocket {
                 }
                 return Some(Ok(Some(message)));
             }
-            state.read_shut.then_some(Ok(None))
+            // Only who would wait learns that no more is read.
+            (state.read_shut && waits).then_some(Ok(None))
         };
         let message = match take() {
             Some(result) => result?,
-            None if nonblocking || flags.dont_wait => return Err(Errno::EAGAIN),
+            None if !waits => return Err(Errno::EAGAIN),
             None => {
                 let deadline = self.receive_deadline();
                 self.head
