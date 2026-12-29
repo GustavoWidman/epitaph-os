@@ -1,0 +1,16 @@
+[Unit]
+Description=Leaves processes for the end of the system
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStart=mkfifo /run/never
+# A shell on a terminal, which ignores SIGTERM and ends when it hangs up.
+ExecStart=:/bin/sh -c "setsid -c sh -c 'trap \"\" TERM; \
+    trap \"echo ended: shell > /dev/console; exit\" HUP; \
+    exec 3<> /run/never; while :; do read -r never <&3; done' < /dev/tty10 &"
+# One that somebody suspended. It ends once it goes on.
+ExecStart=:/bin/sh -c "setsid sh -c 'exec 3<> /run/never; \
+    trap \"echo ended: suspended > /dev/console; exit\" TERM; \
+    kill -STOP $$; while :; do read -r never <&3; done' &"

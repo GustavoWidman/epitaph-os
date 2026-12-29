@@ -1771,16 +1771,25 @@ fn check_console_level(output: &str) -> Raw {
 }
 
 /// Whether the units of `userspace/tests/services` that say so on the
-/// console as they stop did it in the reverse of the order they started in.
+/// console as they stop did it in the reverse of the order they started in,
+/// and whether the processes of `leftover.service` ended by themselves.
 fn check_shutdown(output: &str) -> Raw {
     let name = SHUTDOWN_TEST.to_string();
-    let said: Vec<&str> = output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("stopped: "))
-        .collect();
-    match said.as_slice() {
-        ["second", "first"] => Raw::pass(name, Duration::ZERO),
-        _ => Raw::fail(name, None, format!("the units that stopped: {said:?}")),
+    let said = |what: &str| -> Vec<&str> {
+        let lines = output.lines();
+        lines
+            .filter_map(|line| line.trim().strip_prefix(what))
+            .collect()
+    };
+    let stopped = said("stopped: ");
+    let mut ended = said("ended: ");
+    ended.sort_unstable();
+    if stopped != ["second", "first"] {
+        Raw::fail(name, None, format!("the units that stopped: {stopped:?}"))
+    } else if ended != ["shell", "suspended"] {
+        Raw::fail(name, None, format!("the processes that ended: {ended:?}"))
+    } else {
+        Raw::pass(name, Duration::ZERO)
     }
 }
 

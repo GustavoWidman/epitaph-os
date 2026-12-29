@@ -11,9 +11,10 @@ use unit::config::EmergencyAction;
 use unit::manager::SwapArea;
 use unit::mount_table;
 use unit::progress::{Progress, State};
-use unit::value::{SIGKILL, SIGTERM};
+use unit::value::{SIGCONT, SIGHUP, SIGKILL, SIGTERM};
 
 use super::log::Log;
+use super::processes::{self, Stat};
 use super::Units;
 use crate::sys;
 
@@ -40,6 +41,9 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
     for (signal, patience) in [(SIGTERM, PATIENCE), (SIGKILL, PATIENCE)] {
         if sys::kill(-1, signal).is_err() {
             break;
+        }
+        if signal == SIGTERM {
+            wake();
         }
         let deadline = Instant::now() + patience;
         while any_left() && Instant::now() < deadline {
@@ -101,6 +105,18 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
             libc::pause();
         }
     }
+}
+
+/// Has the processes hear of the `SIGTERM` that they got: one that somebody
+/// suspended goes on, and one on a terminal gets `SIGHUP` too, which a shell
+/// that waits for a command does not ignore.
+fn wake() {
+    for pid in processes::all().filter(|&pid| pid != 1) {
+        if Stat::of(pid).is_some_and(|stat| stat.has_terminal()) {
+            let _ = sys::kill(pid, SIGHUP);
+        }
+    }
+    let _ = sys::kill(-1, SIGCONT);
 }
 
 /// Reaps what has ended. Returns whether children are left.
