@@ -1730,6 +1730,18 @@ In a pull request everything is [a quick build](#quick-builds), and a whole run 
 
 The packages are evaluated from a copy of the files in their key alone, so a file that is missing there fails that job. A whole run evaluates those for x86_64 from the repository as well, and fails if it finds another path. Those for aarch64 are made from the same files.
 
-`.github/workflows/caches.yml` makes the entries, after each merge that changes something that is built. It boots nothing and runs no test. It builds the crates from nothing, so that an entry holds nothing that is not in use and no mistake of an earlier build, and `.github/actions/save` deletes the entry that a new one replaces. No other run keeps anything: GitHub holds 10 GB for a repository, and the entries of a branch would push out those of `main`.
+`.github/workflows/caches.yml` makes the entries, on `main` alone. It boots nothing and runs no test. Its first job compares what is kept with the commit, in a quarter of a minute. `.github/scripts/caches.py` says there which entries of the list in `.github/caches.toml` to make again:
+
+| Entry | After a merge that changes something that is built | At 02:00 in Brasília |
+| --- | --- | --- |
+| `cargo-x86_64`, `cargo-aarch64` | If half of the code is stale | If any crate changed |
+| The other `cargo-*` | Not at all | If any crate changed |
+| `shell-*`, `packages-*` | If there is none for the files in their keys | The same |
+
+A crate is stale if it changed since the commit at the end of the entry's key, or anything that it is built from. A pull request compiles it again although it does not touch it. The code is measured in lines, without tests and without the kernel, which each job compiles anyway. A build that is missing, or from before a change to the flake, to the options of the compiler or to the workflow, helps nobody and is made at once. A run that somebody starts by hand makes everything.
+
+Stale crates cost a pull request little. A kernel takes two and a half minutes, mostly of one CPU, and other crates compile beside it or in a few seconds before it: with all of them stale the machines of most pull requests start less than a minute later. To make both entries again takes two jobs eight minutes each. So one more crate is not worth it, and a change to `abi`, from which five sixths of the code are built, is. A replay of 193 merges and 293 runs of pull requests chose the limit: at half, a run ends 7 seconds later on average than with nothing stale. At 60% these are 12 seconds, and at 40% `main` compiles a sixth more to save one of them. The other builds have no such limit, as the lints and the host tests mostly end before the machines do. Only the night makes them again, before [the nightly run](#which-checks-a-change-needs).
+
+The crates are built from nothing, so that an entry holds nothing that is not in use and no mistake of an earlier build, and `.github/actions/save` deletes the entry that a new one replaces. No other run keeps anything: GitHub holds 10 GB for a repository, and the entries of a branch would push out those of `main`.
 
 `.github/actions/setup` also turns `io_uring` off on the runner. QEMU 11.1.2 waits for its descriptors through `io_uring` if the host lets it, and then its main loop can miss the first request to a disk that a kernel has just set up, until something else wakes it a second later. On GitHub's runners that made 53 of 345 starts of one kernel by another a second slower, and none of 404 without `io_uring`. On another Linux host, `sysctl kernel.io_uring_disabled=2` does the same.

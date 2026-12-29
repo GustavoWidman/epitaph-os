@@ -1,7 +1,9 @@
 name: caches
 
 # Builds from nothing what the jobs of a pull request begin from, and keeps it
-# for them. It boots no machine and runs no test, and nothing waits for it. See
+# for them. It boots no machine and runs no test, and nothing waits for it. The
+# job `due` says which entries are far enough behind `main`, or by any means in
+# the night. A run that somebody starts by hand makes all of them. See
 # docs/testing.md.
 on:
   push:
@@ -15,7 +17,11 @@ on:
       - toolchain/**
       - userspace/**
       - .github/actions/**
+      - .github/caches.toml
       - .github/workflows/caches.yml
+  schedule:
+    # 02:00 in Brasília, an hour before the nightly run.
+    - cron: "0 5 * * *"
   workflow_dispatch:
 
 # One that runs is not cancelled, or merges in a row would leave no build at all.
@@ -39,40 +45,46 @@ defaults:
     shell: /tmp/enter {0}
 
 jobs:
+  due:
+    name: What is behind
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      builds: ${{ steps.due.outputs.builds }}
+      shells: ${{ steps.due.outputs.shells }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # What changed since the commits that the entries are from.
+          fetch-depth: 0
+          filter: blob:none
+      - name: Compare what is kept with this commit
+        id: due
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # As in the keys of .github/actions/setup.
+          SHELLS: ${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup/shell') }}
+        run: .github/scripts/caches.py "$GITHUB_REPOSITORY"
+
   builds:
     name: ${{ matrix.cache }}
-    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
+    needs: due
+    if: ${{ needs.due.outputs.builds != '[]' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - cache: x86_64
-            runner: ubuntu-24.04-arm
-            build: cargo xtask products /tmp/products --arch x86_64 --boots-on x86_64 --quick
-          - cache: aarch64
-            runner: ubuntu-24.04-arm
-            build: cargo xtask products /tmp/products --arch aarch64 --boots-on aarch64 --quick
-          # The second kernel of a quick one is none of the seven.
-          - cache: lint
-            build: cargo xtask lint && cargo xtask lint --quick
-          - cache: unit-crates
-            shell: ci-unit
-            build: cargo xtask host --part crates --no-run
-          - cache: unit-services
-            shell: ci-unit
-            build: cargo xtask host --part services --no-run
-          - cache: rust
-            build: cargo xtask products /tmp/products rust --kernel epitaph --quick
-          - cache: translated-commands
-            build: |
-              cargo test --manifest-path userspace/translator/Cargo.toml --example vectors --locked --no-run
-              EPITAPH_TRANSLATE_APPS=1 cargo xtask products /tmp/products apps::commands --arch x86_64 --kernel epitaph --quick
+        include: ${{ fromJSON(needs.due.outputs.builds) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          shell: ${{ matrix.shell || 'ci' }}
+          shell: ${{ matrix.shell }}
       - name: Build
         run: ${{ matrix.build }}
       - uses: ./.github/actions/save
@@ -83,6 +95,8 @@ jobs:
   # the boots take from the flake.
   shells:
     name: ${{ matrix.shell }} on ${{ matrix.runner }}
+    needs: due
+    if: ${{ needs.due.outputs.shells != '[]' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
@@ -92,11 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shell: [ci, ci-boot]
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        include:
-          - shell: ci-unit
-            runner: ubuntu-24.04
+        include: ${{ fromJSON(needs.due.outputs.shells) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup

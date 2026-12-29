@@ -1,0 +1,52 @@
+# What .github/workflows/caches.yml keeps on `main` for the jobs of pull
+# requests. .github/scripts/caches.py reads this and says when each is made
+# again. See docs/testing.md.
+
+# The builds of crates, by the name that the jobs have for them. `build` runs in
+# a dev shell, `ci` if no other is given, and from nothing. A merge replaces a
+# build once `share` of the code in it is stale. Without a share only the night
+# does.
+
+# The kernels, which the machines of a pull request wait for.
+[builds.x86_64]
+runner = "ubuntu-24.04-arm"
+build = "cargo xtask products /tmp/products --arch x86_64 --boots-on x86_64 --quick"
+share = 0.5
+
+[builds.aarch64]
+runner = "ubuntu-24.04-arm"
+build = "cargo xtask products /tmp/products --arch aarch64 --boots-on aarch64 --quick"
+share = 0.5
+
+# The second kernel of a quick one is none of the seven.
+[builds.lint]
+runner = "ubuntu-24.04"
+build = "cargo xtask lint && cargo xtask lint --quick"
+
+[builds.unit-crates]
+runner = "ubuntu-24.04"
+shell = "ci-unit"
+build = "cargo xtask host --part crates --no-run"
+
+[builds.unit-services]
+runner = "ubuntu-24.04"
+shell = "ci-unit"
+build = "cargo xtask host --part services --no-run"
+
+[builds.rust]
+runner = "ubuntu-24.04"
+build = "cargo xtask products /tmp/products rust --kernel epitaph --quick"
+
+[builds.translated-commands]
+runner = "ubuntu-24.04"
+build = """
+cargo test --manifest-path userspace/translator/Cargo.toml --example vectors --locked --no-run
+EPITAPH_TRANSLATE_APPS=1 cargo xtask products /tmp/products apps::commands --arch x86_64 --kernel epitaph --quick
+"""
+
+# The dev shells, with the runners that enter them. `ci-boot` has the flake's
+# packages for the machines with it.
+[shells]
+ci = ["ubuntu-24.04", "ubuntu-24.04-arm"]
+ci-boot = ["ubuntu-24.04", "ubuntu-24.04-arm"]
+ci-unit = ["ubuntu-24.04"]
