@@ -1,8 +1,20 @@
 //! Linux rt_sigframe for an x86 CPU with FXSAVE and no XSAVE.
 use super::*;
-use abi::x86_64::{Fpstate, Ucontext};
+use abi::{
+    x86_64::{Fpstate, Ucontext},
+    SigaltStack,
+};
 const FLAGS: [u32; 7] = [0, 6, 7, 11, 2, 4, 10];
 const RED_ZONE: u64 = 128;
+
+/// Whether `sp` is on the alternate stack `stack`, if that stays in its place
+/// while a handler runs.
+fn is_on(stack: &SigaltStack, sp: u64) -> bool {
+    const SS_DISABLE: i32 = 2;
+    const SS_AUTODISARM: i32 = i32::MIN;
+    let stays = stack.ss_flags & (SS_DISABLE | SS_AUTODISARM) == 0;
+    stays && sp > stack.ss_sp && sp - stack.ss_sp <= stack.ss_size
+}
 
 pub(super) fn push(s: &mut State, d: &Delivery) -> Option<()> {
     if d.flags & SigactionFlags::SA_RESTORER.0 == 0 {
@@ -17,7 +29,7 @@ pub(super) fn push(s: &mut State, d: &Delivery) -> Option<()> {
     let uc = fp.checked_sub((size_of::<Ucontext>() + size_of::<Siginfo>()) as u64)? & !15;
     let base = uc.checked_sub(8)?;
     let info = uc + size_of::<Ucontext>() as u64;
-    if (d.stack != 0 || d.altstack.ss_flags & 1 != 0) && base <= d.altstack.ss_sp {
+    if (d.stack != 0 || is_on(&d.altstack, s.r[SP])) && base <= d.altstack.ss_sp {
         return None;
     }
     let mut f = Fpstate::zeroed();
