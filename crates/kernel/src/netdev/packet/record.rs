@@ -10,6 +10,7 @@ use core::time::Duration;
 use abi::Errno;
 use handover::{
     parts::{self, Frames, Holder, PacketMember, WaitingFrame},
+    sort_by_key,
     waiting::{Reader, Writer},
     Record, Why,
 };
@@ -30,7 +31,7 @@ use crate::{
         programs::refused,
     },
     namespace::NetNs,
-    netdev::{send_buffer::SendBuffer, socket::Settings},
+    netdev::{links, send_buffer::SendBuffer, socket::Settings},
     poll::Head,
     sched::reschedule_if_needed,
     stamp::Last,
@@ -319,20 +320,28 @@ type Numbered = [(u32, Arc<PacketSocket>)];
 /// does so as that comes up, as if it came back after it went down, but nobody
 /// is told of it.
 pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
+    each_net(record, sockets, |own| enter_net(record, own))
+}
+
+/// Sockets with what the record has of them.
+type OfNet<'a> = [(&'a parts::PacketSocket, &'a (u32, Arc<PacketSocket>))];
+
+/// Calls `visit` with those of the `sockets` of `record` that are in one
+/// namespace, for each that has some.
+fn each_net(
+    record: &Record,
+    sockets: &Numbered,
+    visit: impl Fn(&OfNet<'_>) -> Result<(), Why>,
+) -> Result<(), Why> {
     let mut all = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
     all.extend(record.packet_sockets.iter().zip(sockets));
-    handover::sort_by_key(&mut all, |(left, _)| left.net);
-    for own in all.chunk_by(|(one, _), (next, _)| one.net == next.net) {
-        enter_net(record, own)?;
-    }
-    Ok(())
+    sort_by_key(&mut all, |(left, _)| left.net);
+    all.chunk_by(|(one, _), (next, _)| one.net == next.net)
+        .try_for_each(visit)
 }
 
 /// [`enter`] for the `sockets` of one namespace.
-fn enter_net(
-    record: &Record,
-    sockets: &[(&parts::PacketSocket, &(u32, Arc<PacketSocket>))],
-) -> Result<(), Why> {
+fn enter_net(record: &Record, sockets: &OfNet<'_>) -> Result<(), Why> {
     let mut own = list_of(sockets.len()).map_err(|_| Why::NoMemory)?;
     for (left, (_, socket)) in sockets {
         let waits = left.interface != 0 && left.protocol != 0;
@@ -345,23 +354,43 @@ fn enter_net(
             filter: Filter::arrived(&Holder::packet(left.number), record)?,
         });
     }
-    handover::sort_by_key(&mut own, |hook| hook.socket.inode.ino);
+    sort_by_key(&mut own, |hook| hook.socket.inode.ino);
     let (_, (_, first)) = &sockets[0];
     let hooks = &first.net.packets;
     let more = own.len();
     let add = |hooks: &mut Vec<Hook>| {
         hooks.extend(own);
-        handover::sort_by_key(hooks, |hook| hook.socket.inode.ino);
+        sort_by_key(hooks, |hook| hook.socket.inode.ino);
     };
     let added = hooks.replace(|count| list_of(count + more), add);
     added.map_err(|_| Why::NoMemory)
 }
 
-/// Has the interfaces receive what the `sockets` asked them for. They are there
-/// but down. One that is gone receives nothing any more.
-pub fn go_on(sockets: &Numbered) {
-    for (_, socket) in sockets {
-        let is_there = |(member, _): &(Member, u32)| member.ask(&socket.net, true).is_ok();
-        socket.members.lock().retain(is_there);
-    }
+/// Has the interfaces receive what the `sockets` of `record` asked them for. They
+/// are there but down. One that is gone receives nothing any more.
+pub fn go_on(record: &Record, sockets: &Numbered) -> Result<(), Why> {
+    each_net(record, sockets, |own| {
+        for some in own.chunks(links::arrive_together(own.len())) {
+            let net = &some[0].1 .1.net;
+            let config = net.config();
+            let mut asked = Vec::new();
+            for (_, (_, socket)) in some {
+                let mut members = socket.members.lock();
+                members.retain(|(member, _)| {
+                    let is_there = config.link(member.ifindex).is_some();
+                    is_there || member.membership().is_none()
+                });
+                let members = members.iter().map(|(member, _)| member);
+                asked.extend(members.filter_map(|own| Some((own.ifindex, own.membership()?))));
+            }
+            let _ = net.change(|draft| {
+                for (index, membership) in asked {
+                    // A card may go at any time.
+                    let _ = draft.ask(index, membership, true);
+                }
+                Ok::<_, Errno>(())
+            });
+        }
+        Ok(())
+    })
 }

@@ -225,7 +225,9 @@ impl Entered {
         }
         let timers = self.waiting.timers.0.iter();
         timers.for_each(|(_, timer)| timer.go_on());
-        packet::record::go_on(&self.waiting.packet_sockets.0);
+        if let Err(why) = packet::record::go_on(record, &self.waiting.packet_sockets.0) {
+            crate::fail(format_args!("cannot go on with packet sockets: {why}"));
+        }
         // The sockets have to be there, as whoever sends to one that is not
         // gets told that there is none.
         let nets = || {

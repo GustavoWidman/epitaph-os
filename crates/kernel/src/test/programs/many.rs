@@ -1,27 +1,28 @@
 //! Many of a kind that go on. Programs rest until all of them are there, so
 //! each is to take as long as each of a few.
 //!
-//! A change of a namespace goes through all that it has, so interfaces are to
-//! go on in few of them. That tells more than their time, which is much the
-//! same either way for as many as a test can wait for. So is that of the queues
-//! of TUN devices, and nothing here looks at them.
+//! A change of a namespace goes through all that it has, so interfaces and
+//! packet sockets are to go on in few of them. That tells more than their time,
+//! which is much the same either way for as many as a test can wait for. So is
+//! that of the queues of TUN devices, and nothing here looks at them.
 
-use alloc::format;
+use alloc::{format, vec::Vec};
 use core::time::Duration;
 
 use abi::Errno;
 use cred::Cred;
 use handover::{
     parts::{
-        Host, Interface, InterfaceAddress, InterfaceMarks, Route, RouteHop, RoutePrefix, RouteRule,
-        RouteWay, RuleAction, RuleMarks, TunDevice, INITIAL,
+        Host, Interface, InterfaceAddress, InterfaceMarks, PacketMember, PacketSocket, Route,
+        RouteHop, RoutePrefix, RouteRule, RouteWay, RuleAction, RuleMarks, TunDevice, INITIAL,
     },
-    Bytes as Name, Record,
+    Bytes as Name, Record, Why,
 };
 use net::route::{protocol, scope, table, Kind};
 
 use super::{machine, tuns};
 use crate::{
+    fs::nameless,
     log,
     namespace::{Net, NetNs},
     netdev::{
@@ -29,12 +30,14 @@ use crate::{
             address_flags,
             record::{self, routes},
         },
-        known,
+        known, packet,
     },
     process::work,
     test::{check, net::wait_for_work, TestResult},
     time,
 };
+
+const PACKET_MR_MULTICAST: u16 = 0;
 
 const FEW: u32 = 100;
 const MANY: u32 = 2_000;
@@ -103,7 +106,8 @@ fn in_few_changes(net: &Net, work: impl FnOnce() -> TestResult) -> TestResult {
     check(changes <= CHANGES, "each goes on in a change of its own")
 }
 
-/// `count` TUN devices that are up, each with an address, a route and a rule.
+/// `count` TUN devices that are up, each with an address, a route, a rule and a
+/// packet socket that has it receive a group.
 fn devices(count: u32) -> Result<Record, &'static str> {
     let mut record = *machine();
     let (all, interfaces) =
@@ -113,6 +117,12 @@ fn devices(count: u32) -> Result<Record, &'static str> {
         return Err("no device");
     };
     record.all_interfaces.push(all);
+    let socket = packet::PacketSocket::opened(true, 0, 0, NetNs::INITIAL);
+    let socket = socket.map_err(|_| "no packet socket")?;
+    let recorded = socket.record(1, INITIAL, &mut record);
+    socket.close();
+    recorded.map_err(|_| "a packet socket is not in the record")?;
+    let socket = record.packet_sockets.pop().ok_or("no socket")?;
     for number in FIRST..FIRST + count {
         let name = Name(format!("tun{number}").into());
         let host = Host::V4((0x0a00_0000 + number).to_be_bytes());
@@ -126,6 +136,23 @@ fn devices(count: u32) -> Result<Record, &'static str> {
         record.tun_devices.push(TunDevice {
             interface: number,
             ..tun.clone()
+        });
+        let mut file = socket.file.clone();
+        file.inode = nameless::next() + u64::from(number);
+        let member = PacketMember {
+            interface: number,
+            kind: PACKET_MR_MULTICAST,
+            len: 6,
+            address: [1, 0, 0x5e, 0, 0, 1],
+            times: 1,
+        };
+        record.packet_sockets.push(PacketSocket {
+            number,
+            file,
+            protocol: 0x9302,
+            interface: number,
+            members: [member].into(),
+            ..socket.clone()
         });
         record.addresses.push(InterfaceAddress {
             net: INITIAL,
@@ -222,13 +249,29 @@ pub fn many_devices_go_on() -> TestResult {
             let paths = routes::go_on(&record, &net, INITIAL);
             paths.map_err(|_| "no addresses and routes")
         })?;
-        let addresses = net.config().addresses.len();
+        let sockets = record.packet_sockets.iter().map(|left| {
+            let socket = packet::PacketSocket::arrived(left, net.clone(), &record);
+            Ok((left.number, socket?))
+        });
+        let sockets = sockets.collect::<Result<Vec<_>, Why>>();
+        let sockets = sockets.map_err(|_| "a packet socket does not arrive")?;
+        in_few_changes(&net, || {
+            let entered = packet::record::enter(&record, &sockets);
+            let entered = entered.and_then(|()| packet::record::go_on(&record, &sockets));
+            entered.map_err(|_| "packet sockets do not go on")
+        })?;
+        let config = net.config();
+        let addresses = config.addresses.len();
+        let devices = config.links.iter().filter(|link| link.index() >= FIRST);
+        let has_groups = devices.map(|link| link.multicast.len()).all(|len| len == 1);
+        net.packets.clear();
         clear(&net)?;
-        drop(net);
+        drop((net, config, sockets));
         // They have to give their memory back before there are others.
         wait_for_work()?;
         check(there == count as usize + 1, "a device is not there")?;
         check(addresses == count as usize, "an address is not there")?;
+        check(has_groups, "a packet socket gets no group")?;
         Ok([("paths", paths)])
     })
 }
