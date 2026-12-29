@@ -10,6 +10,7 @@ mod nets;
 mod note;
 mod order;
 mod pages;
+mod queues;
 mod raw;
 pub mod sample;
 mod tcp;

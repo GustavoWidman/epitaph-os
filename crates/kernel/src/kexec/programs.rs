@@ -191,6 +191,8 @@ const COSTS: Costs = Costs {
     wireguard_session: 2 << 10,
     // A node in two tries of the peers and in the list of its own.
     wireguard_prefix: 768,
+    // Its counters, and where its flows go.
+    discipline: 1 << 10,
     route: 1024,
     hop: 48,
     nexthop: 512,

@@ -17,9 +17,9 @@ use crate::{
         QueueDirectory, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
         Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketFilter,
         Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
-        WireguardPrefixes, X86Registers, READS,
+        TrackedConnections, TransmitQueue, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
+        UserNamespace, VariableFile, View, VirtualConsole, Waiting, Watches, WireguardDevice,
+        WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -67,6 +67,8 @@ pub struct Record {
     /// Those of a namespace in the order of the interfaces and of their places.
     pub wireguard_peers: Vec<WireguardPeer>,
     pub wireguard_prefixes: Vec<WireguardPrefixes>,
+    /// Those of a namespace in the order of the interfaces and of their rings.
+    pub transmit_queues: Vec<TransmitQueue>,
     pub addresses: Vec<InterfaceAddress>,
     /// One for each namespace that has interfaces.
     pub routing: Vec<Routing>,
@@ -225,6 +227,7 @@ impl Record {
             wireguard_devices: Vec::new(),
             wireguard_peers: Vec::new(),
             wireguard_prefixes: Vec::new(),
+            transmit_queues: Vec::new(),
             addresses: Vec::new(),
             routing: Vec::new(),
             nexthops: Vec::new(),
@@ -375,6 +378,7 @@ impl Record {
         all(taker, &self.wireguard_devices)?;
         all(taker, &self.wireguard_peers)?;
         all(taker, &self.wireguard_prefixes)?;
+        all(taker, &self.transmit_queues)?;
         all(taker, &self.addresses)?;
         all(taker, &self.routing)?;
         all(taker, &self.nexthops)?;
@@ -593,6 +597,7 @@ pub(crate) struct Parts {
     wireguard_devices: Vec<WireguardDevice>,
     wireguard_peers: Vec<WireguardPeer>,
     wireguard_prefixes: Vec<WireguardPrefixes>,
+    transmit_queues: Vec<TransmitQueue>,
     addresses: Vec<InterfaceAddress>,
     routing: Vec<Routing>,
     nexthops: Vec<Nexthop>,
@@ -713,6 +718,7 @@ impl Parts {
             WireguardDevice::KIND => push(&mut self.wireguard_devices, found),
             WireguardPeer::KIND => push(&mut self.wireguard_peers, found),
             WireguardPrefixes::KIND => push(&mut self.wireguard_prefixes, found),
+            TransmitQueue::KIND => push(&mut self.transmit_queues, found),
             InterfaceAddress::KIND => push(&mut self.addresses, found),
             Routing::KIND => push(&mut self.routing, found),
             Nexthop::KIND => push(&mut self.nexthops, found),
@@ -852,6 +858,7 @@ impl Parts {
             wireguard_devices: self.wireguard_devices,
             wireguard_peers: self.wireguard_peers,
             wireguard_prefixes: self.wireguard_prefixes,
+            transmit_queues: self.transmit_queues,
             addresses: self.addresses,
             nexthops: self.nexthops,
             routes: self.routes,
