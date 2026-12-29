@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::{must, umount, MS_RDONLY};
-use cases::nfs_beside::{error, mount, serve, serves, try_mount, Beside, AT, BELOW, SERVER};
+use cases::nfs_beside::{
+    error, mount, numbers, serve, serves, try_mount, Beside, AT, BELOW, SERVER,
+};
 use cases::raw::{call, Sys};
 use cases::sys;
 use cases::turns::is_epitaph;
@@ -28,6 +30,8 @@ const ECONNREFUSED: i32 = 111;
 const MAGIC: i64 = 0x6969;
 /// Longer than one reply about a directory has room for.
 const MANY: usize = 3000;
+/// The lines of the file `big`, which takes several requests to read.
+const LINES: usize = 1_000_000;
 /// How long the attributes of a file and of a directory hold at most in these
 /// mounts, and how long a test waits for new ones.
 const ACTIMEO: &str = "actimeo=1";
@@ -42,9 +46,11 @@ fn main() {
         "mkdir -p d/deep/er empty many; echo hello > d/a; chmod 640 d/a; chown 1000:100 d/a
          touch -d @1000000000 d/a; ln -s a d/link; mkfifo d/pipe; mknod d/null c 1 3
          ln d/a d/again; chmod 1777 empty; i=0
-         seq 1000000 > big; cp /bin/busybox .; dd if=/dev/zero of=holes bs=1 count=1 seek=300000
+         cp /bin/busybox .; dd if=/dev/zero of=holes bs=1 count=1 seek=300000
          while [ $i -lt 3000 ]; do echo many/a_file_with_a_long_name_$i; i=$((i+1)); done | xargs touch",
     );
+    beside.order(&format!("numbers {LINES} big"));
+    let big = &numbers(LINES);
     must(fs::create_dir_all(AT), AT);
     refused();
     let version = |minor| format!("vers=4.{minor},{ACTIMEO}");
@@ -55,11 +61,11 @@ fn main() {
         another_filesystem(&mut beside);
         listed(&mut beside);
         rights();
-        contents(&mut beside);
+        contents(&mut beside, big);
         read_only();
         if minor == 2 {
             news(&mut beside);
-            restarted(&mut beside);
+            restarted(&mut beside, big);
         }
         must(umount(AT, 0), "umount");
     }
@@ -369,11 +375,6 @@ fn replaced(beside: &mut Beside) {
     beside.order("rm -r swap");
 }
 
-fn numbers(count: usize) -> Vec<u8> {
-    let lines: String = (1..=count).map(|number| format!("{number}\n")).collect();
-    lines.into_bytes()
-}
-
 fn same(what: &str, is: &[u8], wanted: &[u8]) {
     if is == wanted {
         return;
@@ -401,7 +402,7 @@ fn in_pieces(file: &File, size: usize) -> Vec<u8> {
     }
 }
 
-fn contents(beside: &mut Beside) {
+fn contents(beside: &mut Beside, big: &[u8]) {
     const O_DIRECT: i32 = if cfg!(target_arch = "x86_64") {
         0o40000
     } else {
@@ -409,15 +410,14 @@ fn contents(beside: &mut Beside) {
     };
     let at = |name: &str| format!("{AT}/{name}");
     let read = |name: &str| must(fs::read(at(name)), name);
-    let big = numbers(1_000_000);
     assert_eq!(read("d/a"), b"hello\n");
     assert_eq!(read("d/link"), b"hello\n");
-    same("all at once", &read("big"), &big);
+    same("all at once", &read("big"), big);
     let file = must(File::open(at("big")), "big");
     assert_eq!(beside.order("opened"), "big 1\n");
-    same("from memory", &in_pieces(&file, 70_001), &big);
+    same("from memory", &in_pieces(&file, 70_001), big);
     drop_caches();
-    same("in pieces", &in_pieces(&file, 70_001), &big);
+    same("in pieces", &in_pieces(&file, 70_001), big);
     drop_caches();
     // Backwards, so that nobody reads ahead.
     let mut piece = [0; 100];
@@ -435,10 +435,10 @@ fn contents(beside: &mut Beside) {
     same(
         "past the cache",
         &in_pieces(&must(direct, "O_DIRECT"), 1 << 20),
-        &big,
+        big,
     );
     drop_caches();
-    same("mapped", Mapped::new(&file, big.len()).bytes(), &big);
+    same("mapped", Mapped::new(&file, big.len()).bytes(), big);
     drop(file);
     let mut holes = vec![0; 300_000];
     holes.push(0);
@@ -450,7 +450,6 @@ fn contents(beside: &mut Beside) {
     drop_caches();
     thread::scope(|scope| {
         for part in 0..8 {
-            let big = &big;
             scope.spawn(move || {
                 let file = must(File::open(format!("{AT}/big")), "big");
                 let mut own = vec![0; big.len() / 8];
@@ -510,8 +509,7 @@ impl Drop for Mapped {
 }
 
 /// A file that is open goes on after the server went away and came back.
-fn restarted(beside: &mut Beside) {
-    let big = numbers(1_000_000);
+fn restarted(beside: &mut Beside, big: &[u8]) {
     let file = must(File::open(format!("{AT}/big")), "big");
     let mut half = vec![0; big.len() / 2];
     must(file.read_exact_at(&mut half, 0), "the first half");
@@ -522,7 +520,7 @@ fn restarted(beside: &mut Beside) {
     assert!(!reader.is_finished(), "read without a server");
     beside.order("start");
     let all = reader.join().unwrap_or_else(|_| fail("the reader failed"));
-    same("after a restart", &all, &big);
+    same("after a restart", &all, big);
 }
 
 fn read_only() {
