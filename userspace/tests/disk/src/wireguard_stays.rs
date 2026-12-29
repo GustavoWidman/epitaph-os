@@ -57,6 +57,7 @@ fn main() -> ! {
     let host = Machine::of(1);
     host.raise("lo");
     let guests = [Machine::new(), Machine::new()];
+    let all = listen();
     let controls = join(&host, &guests);
     let rests = Control::new(&host);
     add_more(&host, &rests);
@@ -66,7 +67,7 @@ fn main() -> ! {
         Child::new("that asks in the tunnel", || talks(2, &guests[1])),
     ];
     let begun = Instant::now();
-    let seen = Seen::watch();
+    let seen = Seen::watch(all);
     let replayer = must(UdpSocket::bind("127.0.0.1:0"), "a socket");
     let wait = Some(Duration::from_millis(200));
     must(replayer.set_read_timeout(wait), "SO_RCVTIMEO");
@@ -111,6 +112,11 @@ fn main() -> ! {
             let seen = must(seen.lock(), "what was seen");
             seen.starts(SILENT) > old.starts(SILENT)
         });
+        expect(
+            old.last_start.is_empty(),
+            false,
+            "whether it saw none begin",
+        );
         for (port, message) in old.last.iter().chain(&old.last_start) {
             let sent = replayer.send_to(message, ("127.0.0.1", *port));
             must(sent, "sending a message again");
@@ -352,25 +358,10 @@ const RESPONSE: u8 = 2;
 const DATA: u8 = 4;
 
 impl Seen {
-    /// Looks at all that passes `lo` from here on.
-    fn watch() -> Arc<Mutex<Seen>> {
-        const SOCK_DGRAM: i32 = 2;
-        const ETH_P_IP: u16 = 0x0800;
-        const LO: i32 = 1;
-        const PACKET_IGNORE_OUTGOING: i32 = 23;
-        const SOL_SOCKET: i32 = 1;
-        const SO_RCVBUFFORCE: i32 = 33;
-        let socket = packet::bound(SOCK_DGRAM, ETH_P_IP, LO);
-        let set = |level, option, value: i32| {
-            must(set_int(&socket, level, option, value), "setsockopt");
-        };
-        set(packet::SOL_PACKET, PACKET_IGNORE_OUTGOING, 1);
-        set(SOL_SOCKET, SO_RCVBUFFORCE, 16 << 20);
+    /// Looks at all that comes to `socket`, which [`listen`] made.
+    fn watch(mut socket: File) -> Arc<Mutex<Seen>> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let all = seen.clone();
-        let mut socket = File::from(socket);
-        // From the first time that somebody asks, each packet has its time.
-        let _ = came_at(&socket);
         thread::spawn(move || {
             let mut packet = vec![0; 70_000];
             loop {
@@ -461,6 +452,26 @@ impl Seen {
             mark: self.mark,
         }
     }
+}
+
+/// Gets all that passes `lo` from here on.
+fn listen() -> File {
+    const SOCK_DGRAM: i32 = 2;
+    const ETH_P_IP: u16 = 0x0800;
+    const LO: i32 = 1;
+    const PACKET_IGNORE_OUTGOING: i32 = 23;
+    const SOL_SOCKET: i32 = 1;
+    const SO_RCVBUFFORCE: i32 = 33;
+    let socket = packet::bound(SOCK_DGRAM, ETH_P_IP, LO);
+    let set = |level, option, value: i32| {
+        must(set_int(&socket, level, option, value), "setsockopt");
+    };
+    set(packet::SOL_PACKET, PACKET_IGNORE_OUTGOING, 1);
+    set(SOL_SOCKET, SO_RCVBUFFORCE, 16 << 20);
+    let socket = File::from(socket);
+    // From the first time that somebody asks, each packet has its time.
+    let _ = came_at(&socket);
+    socket
 }
 
 fn wall() -> Duration {
