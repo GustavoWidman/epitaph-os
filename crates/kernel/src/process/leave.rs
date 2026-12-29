@@ -57,7 +57,7 @@ use crate::{
     sched::{self, Task},
     syscall,
     syscall::bpf,
-    terminal::Terminal,
+    terminal::{vt::record as consoles, Terminal},
     time::{self, wall},
 };
 
@@ -322,6 +322,7 @@ pub fn programs(
     let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
     record.disk_settings = disk_settings()?;
+    consoles::leave(&mut record)?;
     record.disk_filesystems = on_disks;
     cgroup::record::leave(&mut record)?;
     bpf::record::leave(&mut record)?;
@@ -621,6 +622,7 @@ fn space(
 pub fn nothing(uts: &UtsNs, filesystems: Vec<DiskFilesystem>) -> Result<Holding, Errno> {
     let mut record = machine_only(uts);
     record.disk_settings = disk_settings()?;
+    consoles::leave(&mut record)?;
     record.disk_filesystems = filesystems;
     let mut kept = Kept::default();
     crate::fs::memory::leave(&mut record, &mut kept)?;

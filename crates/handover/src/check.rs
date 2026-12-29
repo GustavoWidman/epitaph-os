@@ -22,6 +22,7 @@ use crate::{
 
 mod autofs;
 mod bpf;
+mod consoles;
 mod datagrams;
 mod files;
 mod filters;
@@ -117,6 +118,7 @@ impl Record {
         log::check(self)?;
         autofs::check(self)?;
         terminals::check(self)?;
+        consoles::check(self)?;
         overlay::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
@@ -228,6 +230,7 @@ impl Record {
         self.check_filesystems()?;
         autofs::check(self)?;
         terminals::check(self)?;
+        consoles::check(self)?;
         overlay::check(self)?;
         self.check_frames(take)
     }

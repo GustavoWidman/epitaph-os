@@ -763,6 +763,58 @@ fn tables_are_in_order() {
 }
 
 #[test]
+fn consoles_are_what_a_kernel_can_have() {
+    let fails = |change: &dyn Fn(&mut Consoles, &mut Vec<VirtualConsole>), wanted: &str| {
+        let found = after(|record| {
+            let all = record.consoles.as_mut().unwrap();
+            change(all, &mut record.virtual_consoles);
+        });
+        assert_eq!(found, wanted);
+    };
+    let wanted = "virtual consoles: no such console";
+    fails(&|all, _| all.front = 0, wanted);
+    fails(&|all, _| all.front = 64, wanted);
+    fails(&|all, _| all.shows_log = 64, wanted);
+    let wanted = "virtual consoles: a key that repeats at once";
+    fails(&|all, _| all.repeat[1] = 0, wanted);
+    let keys = |change: &dyn Fn(&mut Keymap), wanted| {
+        fails(&|all, _| change(all.keys.as_mut().unwrap()), wanted);
+    };
+    let wanted = "virtual consoles: keys out of order";
+    keys(&|keys| keys.tables.push(keys.tables[0].clone()), wanted);
+    keys(&|keys| keys.texts.push(keys.texts[0].clone()), wanted);
+    let wanted = "virtual consoles: another number of keys";
+    keys(&|keys| keys.tables[0].symbols.truncate(255), wanted);
+    keys(&|keys| keys.accents = vec![[1, 2, 3]; 256], wanted);
+
+    let wanted = "virtual console: no such console";
+    fails(&|_, own| own[0].number = 0, wanted);
+    fails(&|_, own| own[1].number = 64, wanted);
+    let wanted = "virtual console: consoles out of order";
+    fails(&|_, own| own.swap(0, 1), wanted);
+    let wanted = "virtual console: no mode of a keyboard";
+    fails(&|_, own| own[0].mode = 5, wanted);
+    fails(&|_, own| own[0].meta = 5, wanted);
+    let wanted = "virtual console: a lamp that no keyboard has";
+    fails(&|_, own| own[0].locks = 8, wanted);
+    fails(&|_, own| own[0].lamps = Some(8), wanted);
+    let font = |change: &dyn Fn(&mut ConsoleFont), wanted| {
+        fails(&|_, own| change(own[1].font.as_mut().unwrap()), wanted);
+    };
+    let wanted = "virtual console: a font of another size";
+    font(&|font| font.width = 33, wanted);
+    font(&|font| font.height = 0, wanted);
+    let wanted = "virtual console: a part of a character";
+    font(&|font| font.glyphs.0.truncate(7), wanted);
+    font(&|font| font.glyphs.0.clear(), wanted);
+    let wanted = "virtual console: characters out of order";
+    font(&|font| font.characters.swap(0, 1), wanted);
+
+    let without = after(|record| record.consoles = None);
+    assert_eq!(without, "virtual console: none is in front");
+}
+
+#[test]
 fn disks_and_their_partitions_are_in_order() {
     let wanted = "settings of a disk: partitions out of order";
     for partitions in [&[0, 3][..], &[3, 1], &[3, 3]] {

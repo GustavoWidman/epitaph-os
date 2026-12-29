@@ -19,7 +19,7 @@ use spin::Once;
 use vfs::{PollEvents, Result};
 
 static SERIALIZE: Mutex<()> = Mutex::new(());
-static LOCKED: AtomicBool = AtomicBool::new(false);
+pub(super) static LOCKED: AtomicBool = AtomicBool::new(false);
 // One bit per VT_PROCESS terminal. Most process exits have no owner to check.
 static CONTROLLED: AtomicU64 = AtomicU64::new(0);
 /// Switches observed by readers of tty0/active.

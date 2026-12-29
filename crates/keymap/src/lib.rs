@@ -71,6 +71,16 @@ impl Tables {
             })
     }
 
+    /// The tables that there are, with their modifier masks in rising order.
+    pub fn maps(&self) -> impl ExactSizeIterator<Item = (u8, &[u16; 256])> {
+        self.maps.iter().map(|(&table, keys)| (table, &**keys))
+    }
+
+    /// Has `keys` as a whole table.
+    pub fn set_map(&mut self, table: u8, keys: [u16; 256]) {
+        self.maps.insert(table, Box::new(keys));
+    }
+
     /// KDSKBENT can also remove a whole table.
     pub fn set(&mut self, [table, key]: [u8; 2], value: u16) {
         if key == 0 && value == NO_MAP {

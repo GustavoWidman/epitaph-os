@@ -387,12 +387,14 @@ Rules that translate addresses go on like all others, whether `nft` or `iptables
 
 Files under `/proc/sys` have no line either, but keep their values: what somebody changed goes into the record, and the next kernel sets it before a program runs. A file that nobody changed has what the next kernel starts with, even if that is something else than under the last one. The seconds of `epitaph_watchdog` run on from what was left, and so do those of an `epitaph_trial` that nobody confirmed, while a trial of the next kernel itself is not taken as confirmed. A kernel's file lists the settings that it takes, and `reboot` fails with `EBUSY` if one that somebody changed is not among them, which the log names. If the next kernel knows a setting but not the value, it keeps its own and names both in its log. The settings of all network interfaces, `net/ipv4/ip_forward` among them, go on with the interfaces, whether somebody changed them or not. So does what `reboot` chose for Ctrl+Alt+Delete, which `kernel/ctrl-alt-del` shows. After `SYSLOG_ACTION_CONSOLE_OFF` the console stays as quiet, but `SYSLOG_ACTION_CONSOLE_ON` no longer knows the level from before.
 
+The virtual consoles keep what programs changed of them, as `loadkeys`, `kbdrate`, `setfont`, `setleds` and `kbd_mode` do: the keymap, how held keys repeat, and of each console the font, the colors, the mode of its keyboard, its locks and its lamps. The same one is in front. A program that has one open is in the way of a start, so a login that starts again there finds the keys where they were.
+
 The kernel's log goes on with its messages and their numbers. After them comes what the next kernel said before it read the record, with the time 0 until its clock runs. If there is no room for all, the oldest are gone. An opening of `/dev/kmsg` goes on with the message after the last one that it read, and gets `EPIPE` if that is gone. The reader of `/proc/kmsg` and `syslog` goes on in the middle of a line, and what somebody cleared stays hidden. What the last kernel says once the record is made, such as for how long it held the programs, is on its console alone.
 
 These begin anew, and nothing says so:
 
 - The kernel's counts: the load averages, the times of the CPUs, the interrupts and the started threads in `/proc/stat`, and what `/proc/vmstat`, `/proc/schedstat`, `/proc/diskstats`, `/proc/net/snmp` and `/proc/net/netstat` have. Those of interfaces, control groups, processes and connections go on.
-- The keymap, the repeat rate and the fonts of the virtual consoles. A unit that set them, such as `systemd-vconsole-setup.service`, has to run again.
+- What is on the screens of the virtual consoles.
 
 ### The next kernel under the units of a service manager
 

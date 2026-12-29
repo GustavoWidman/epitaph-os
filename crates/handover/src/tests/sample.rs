@@ -782,6 +782,51 @@ fn watches() -> Vec<Watches> {
     vec![of(3, 0x8000_0fff, 1, 12), of(5, 0x400_0100, 2, 7)]
 }
 
+fn consoles() -> Consoles {
+    Consoles {
+        front: 2,
+        shows_log: 1,
+        is_locked: true,
+        repeat: [200, 25],
+        keys: Some(Keymap {
+            tables: vec![KeyTable {
+                modifiers: 1,
+                symbols: (0..256).collect(),
+            }],
+            texts: vec![KeyText {
+                number: 3,
+                text: bytes(b"\x1b[[D"),
+            }],
+            accents: vec![[0x60, 0x65, 0xe8]],
+        }),
+    }
+}
+
+fn virtual_consoles() -> Vec<VirtualConsole> {
+    let console = VirtualConsole {
+        number: 1,
+        mode: 1,
+        meta: 3,
+        locks: 0x22,
+        lamps: Some(5),
+        palette: [0x55; 48],
+        font: None,
+    };
+    let font = ConsoleFont {
+        width: 9,
+        height: 2,
+        glyphs: bytes(&[0xff, 0x80, 0x81, 0, 1, 0, 2, 0]),
+        characters: vec![[0x41, 1], [0x42, 0]],
+    };
+    let other = VirtualConsole {
+        number: 63,
+        lamps: None,
+        font: Some(font),
+        ..console.clone()
+    };
+    vec![console, other]
+}
+
 /// One of the kernel's and one of a program's, of which the reader has a part.
 fn log() -> Log {
     let message = |nanos, priority, text| LogMessage {
@@ -2547,6 +2592,8 @@ fn machine_and_program() -> Record {
             },
         ],
         log: Some(log()),
+        consoles: Some(consoles()),
+        virtual_consoles: virtual_consoles(),
         groups: Some(Groups { last: 11 }),
         control_groups: control_groups(),
         group_files: vec![GroupFile {
