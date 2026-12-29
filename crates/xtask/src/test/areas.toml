@@ -177,10 +177,16 @@ linux = [
 # The kernel, or a crate that it is built from. aarch64 is emulated, and has the
 # kernel's own tests, the programs that look at registers, signals and traps, and
 # a crash, whose boots go the deepest into the stacks of the kernel, which are
-# fuller there.
+# fuller there. The code of one architecture is in no kernel of the other.
 [area.kernel]
 crates = ["crates/kernel"]
-paths = ["!crates/kernel/src/test/"]
+paths = [
+    "!crates/kernel/src/arch/aarch64/",
+    "!crates/kernel/src/arch/x86_64/",
+    "!crates/kernel/src/asm/*aarch64*",
+    "!crates/kernel/src/asm/*x86_64*",
+    "!crates/kernel/src/test/",
+]
 x86_64 = ["@short", "kexec"]
 aarch64 = [
     "ktest", "exception", "console::shell", "console::provoke_crash",
@@ -215,7 +221,16 @@ paths = [
     "crates/ptrace/",
     "crates/random/src/chacha/",
 ]
-aarch64 = ["ktest", "user", "services", "default", "exception", "kexec::fsck"]
+aarch64 = [
+    "ktest", "user", "services", "default", "exception", "kexec::fsck",
+    "console::provoke_crash", "crash::epitaph-epitaph::journal-1",
+]
+
+# Code that only x86_64 runs.
+[area.x86-64]
+paths = ["crates/kernel/src/arch/x86_64/", "crates/kernel/src/asm/*x86_64*"]
+x86_64 = ["@short", "kexec"]
+one_cpu = ["ktest"]
 
 # Locks, interrupts, time and who runs next: what one CPU alone does as well.
 [area.one-cpu]
