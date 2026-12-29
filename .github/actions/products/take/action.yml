@@ -1,0 +1,20 @@
+name: Take products
+description: >-
+  Puts what a job handed on with .github/actions/products in build/products. To
+  boot it, a job needs the dev shell `ci-boot` of .github/actions/setup, which
+  has no compiler.
+inputs:
+  name:
+    description: The name that the products were given
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: products-${{ inputs.name }}.tar.zst
+        path: ${{ runner.temp }}
+    - shell: bash
+      run: |
+        mkdir -p build/products
+        tar --extract --zstd --file "$RUNNER_TEMP/products-${{ inputs.name }}.tar.zst" --directory build/products

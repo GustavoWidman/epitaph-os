@@ -1633,9 +1633,9 @@ nix develop -c cargo xtask lint --quick
 | --- | --- |
 | `lint` | `cargo xtask lint`, with `--quick` unless the run is a [whole one](#which-checks-a-change-needs), and whether the lockfiles match the manifests |
 | `unit tests (crates)`, `unit tests (services)` | `cargo xtask host --part crates` and `--part services` |
-| `x86_64 (1/3)` and so on | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM, with the tests on Linux in a whole run or for a test that changed. `.github/workflows/boots.yml` has the steps. The `short` tests of [xfstests](#xfstests) and the [mail servers](#a-test-with-mail-servers) are among them. |
+| `x86_64 (1/3)` and so on | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM, with the tests on Linux in a whole run or for a test that changed. The `short` tests of [xfstests](#xfstests) and the [mail servers](#a-test-with-mail-servers) are among them. |
 | `aarch64 (1/7)` and so on | Epitaph on emulated `aarch64` |
-| `ktest on x86_64`, `ktest on aarch64` | The boots of the kernel with its own tests, which is built for them |
+| `ktest on x86_64`, `ktest on aarch64` | The boots of the kernel with its own tests in it |
 | `Translated shell commands on x86_64` | The host tests of the translator, `cargo test --example vectors` in `userspace/translator`, and `apps::commands` with foreign bash and coreutils |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `host tests`, `qemu tests` | Nothing: they pass when every job above that the plan asks for did, and are what the branch rules ask for |
@@ -1709,6 +1709,12 @@ GitHub runs 40 jobs of the repository at a time. To prove or measure something o
 
 After a failure, run the failed jobs again, or merge a repair: the version has no release yet, so the next merge makes it. A run that comes late does not move `stable` back.
 
+### What the jobs compile
+
+`.github/workflows/boots.yml` has the jobs that boot the machines of one architecture. `build (ktest)` compiles [the products](#products) of the boots whose kernel has its own tests in it, and `build` those of all others. Each hands them on as an artifact. The jobs that boot take it, run the `xtask` in it and have no compiler. `build` runs on an ARM runner for both architectures: that has four cores, where one for x86_64 has two with two threads each, and compiles a kernel in half the time. Machines of aarch64 boot on ARM runners as well, which emulate them faster. Those of x86_64 need the KVM of the others.
+
+In a pull request everything is [a quick build](#quick-builds), and a whole run compiles without `--quick`. So a fault of such a build alone, or one that it hides, shows in the night or before a release.
+
 `.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, which is the nightly one and builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. Only `main` keeps builds of crates, and a branch keeps a binary cache only if it changes more of it than the files under `nixos/`, which take seconds to build: GitHub holds 10 GB for a repository, and those of a branch would push out those of `main`.
 
-It also turns `io_uring` off on the runner. QEMU 11.1.2 waits for its descriptors through `io_uring` if the host lets it, and then its main loop can miss the first request to a disk that a kernel has just set up, until something else wakes it a second later. On GitHub's runners that made 53 of 345 starts of one kernel by another a second slower, and none of 404 without `io_uring`. On another Linux host, `sysctl kernel.io_uring_disabled=2` does the same.
+`.github/actions/setup` also turns `io_uring` off on the runner. QEMU 11.1.2 waits for its descriptors through `io_uring` if the host lets it, and then its main loop can miss the first request to a disk that a kernel has just set up, until something else wakes it a second later. On GitHub's runners that made 53 of 345 starts of one kernel by another a second slower, and none of 404 without `io_uring`. On another Linux host, `sysctl kernel.io_uring_disabled=2` does the same.

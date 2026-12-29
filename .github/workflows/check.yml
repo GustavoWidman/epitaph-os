@@ -136,6 +136,7 @@ jobs:
     uses: ./.github/workflows/boots.yml
     with:
       arch: x86_64
+      level: ${{ needs.plan.outputs.level }}
       boots: ${{ toJSON(fromJSON(needs.plan.outputs.boots).x86_64) }}
 
   # Emulated, and so many times slower.
@@ -145,6 +146,7 @@ jobs:
     uses: ./.github/workflows/boots.yml
     with:
       arch: aarch64
+      level: ${{ needs.plan.outputs.level }}
       boots: ${{ toJSON(fromJSON(needs.plan.outputs.boots).aarch64) }}
 
   translated-commands:
@@ -168,7 +170,9 @@ jobs:
           EPITAPH_TRANSLATE_APPS: "1"
           EPITAPH_TIMEOUT_SCALE: "2"
           EPITAPH_SHARED_HOST: "1"
-        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2
+          # Nothing, or one option.
+          QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
+        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2 $QUICK
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -198,7 +202,9 @@ jobs:
         env:
           EPITAPH_TIMEOUT_SCALE: "4"
           EPITAPH_SHARED_HOST: "1"
-        run: cargo xtask test rust --kernel epitaph --jobs 2
+          # Nothing, or one option.
+          QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
+        run: cargo xtask test rust --kernel epitaph --jobs 2 $QUICK
       - name: Lint a program for Epitaph
         run: >-
           nix develop .#epitaph --command cargo clippy --locked

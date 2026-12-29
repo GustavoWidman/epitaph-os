@@ -5,8 +5,8 @@ description: >-
   what it builds.
 inputs:
   cache:
-    description: The name of the job's builds
-    required: true
+    description: The name of the job's builds, if it builds anything
+    default: ""
   shell:
     description: The dev shell of the flake that the job works in
     default: ci
@@ -44,13 +44,13 @@ runs:
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/store
-        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
+        key: store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
         restore-keys: |
-          store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-
-          store-
+          store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-
+          store-${{ runner.arch }}-
     # `main` builds from nothing, so that what it keeps holds nothing that is
     # not in use and no mistake of an earlier build.
-    - if: github.ref != 'refs/heads/main'
+    - if: inputs.cache != '' && github.ref != 'refs/heads/main'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -59,13 +59,13 @@ runs:
           target
           userspace/init/target
           userspace/tests/target
-        key: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+        key: cargo-${{ inputs.cache }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
         # A change to the images need not change the compiler. Cargo checks the
         # Rust compiler and the inputs of each crate when it sees the build, and
         # `sources age` the C compiler.
         restore-keys: |
-          cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
-          cargo-${{ inputs.cache }}-
+          cargo-${{ inputs.cache }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
+          cargo-${{ inputs.cache }}-${{ runner.arch }}-
     - name: Enter the dev shell
       shell: bash
       run: |
@@ -75,7 +75,8 @@ runs:
           echo "extra-substituters = file://$RUNNER_TEMP/store?trusted=1&priority=10" >> ~/.config/nix/nix.conf
         fi
         nix develop --profile /tmp/shell .#${{ inputs.shell }} --command true
-    - name: Keep the builds of unchanged files
+    - if: inputs.cache != ''
+      name: Keep the builds of unchanged files
       shell: bash
       run: '"$GITHUB_ACTION_PATH/sources" age'
     - name: Let the tests use the host's CPUs

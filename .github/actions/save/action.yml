@@ -28,16 +28,16 @@ runs:
           target
           userspace/init/target
           userspace/tests/target
-        key: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+        key: cargo-${{ inputs.cache }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
     - id: store
       if: inputs.store == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/store
-        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
+        key: store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
         # The systems of a branch differ in files that take seconds to build, for
         # which the entry of `main` will do.
-        restore-keys: ${{ github.ref != 'refs/heads/main' && format('store-{0}-', hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*')) || '' }}
+        restore-keys: ${{ github.ref != 'refs/heads/main' && format('store-{0}-{1}-', runner.arch, hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*')) || '' }}
         lookup-only: true
     - if: inputs.store == 'true' && steps.store.outputs.cache-matched-key == ''
       shell: bash
@@ -49,4 +49,4 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/store
-        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
+        key: store-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
