@@ -672,6 +672,25 @@ fn a_check_asks_for_its_memory() {
     assert_eq!(result, Err(Unfit::Errno(Errno::EINTR)));
 }
 
+/// No program can ask for a set with such buckets.
+#[test]
+fn a_set_with_other_buckets_is_refused() {
+    let mut world = World::new();
+    let batch = everything(&world);
+    world.load(&batch);
+    let pieces = world.record().unwrap();
+    // The attribute with the 12 that a set has if nobody says so.
+    let own = [5, 0, 10, 0, 12];
+    let at = pieces[0].windows(5).position(|bytes| bytes == own);
+    let at = at.expect("a set") + 4;
+    for buckets in [0, 1, 13, 129, 255] {
+        let mut pieces = pieces.clone();
+        pieces[0][at] = buckets;
+        let result = World::new().resume(&pieces);
+        assert!(result.is_err(), "{buckets}");
+    }
+}
+
 /// The start of a piece, or some of its messages, is no record.
 #[test]
 fn half_a_record_is_none() {
