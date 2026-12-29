@@ -18,8 +18,9 @@ use super::processes::{self, Stat};
 use super::Units;
 use crate::sys;
 
-/// How long the last processes have to end by themselves.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// How long the last processes have to end once they were killed, and until
+/// the log says which of them the end of the system waits for.
+const SOON: Duration = Duration::from_secs(10);
 
 /// How long the console has to take the last messages.
 const LAST_WORDS: Duration = Duration::from_secs(5);
@@ -34,19 +35,28 @@ const STUCK: &str = "given up, as nothing moves any more";
 const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
 
 /// Ends every process, unmounts every filesystem and switches the machine
-/// off, or starts it again.
-pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
+/// off, or starts it again. The processes have `patience` to end by
+/// themselves.
+pub fn end(action: EmergencyAction, patience: Duration, log: &mut Log, manager: &Units) -> ! {
     // Whoever sits at a machine that gets stuck here can still restart it.
     let _ = sys::hear_ctrl_alt_del(false);
-    for (signal, patience) in [(SIGTERM, PATIENCE), (SIGKILL, PATIENCE)] {
+    for (signal, patience) in [(SIGTERM, patience), (SIGKILL, SOON)] {
         if sys::kill(-1, signal).is_err() {
             break;
         }
         if signal == SIGTERM {
             wake();
         }
-        let deadline = Instant::now() + patience;
-        while any_left() && Instant::now() < deadline {
+        let begin = Instant::now();
+        let mut said = false;
+        while any_left() && begin.elapsed() < patience {
+            if !said && begin.elapsed() >= SOON {
+                // One of them may have the console still.
+                log.free_console();
+                let text = format!("waiting for {}", names_of_left());
+                log.say(manager, None, 4, text);
+                said = true;
+            }
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -105,6 +115,18 @@ pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
             libc::pause();
         }
     }
+}
+
+/// The processes that are left, for the log.
+fn names_of_left() -> String {
+    let left = processes::all().filter(|&pid| pid != 1);
+    let left =
+        left.filter(|&pid| Stat::of(pid).and_then(|stat| stat.is_kernel_thread()) == Some(false));
+    let names = left.map(|pid| match processes::program(pid) {
+        Some(name) => format!("process {pid} ({name})"),
+        None => format!("process {pid}"),
+    });
+    names.collect::<Vec<_>>().join(", ")
 }
 
 /// Has the processes hear of the `SIGTERM` that they got: one that somebody

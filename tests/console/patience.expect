@@ -1,0 +1,14 @@
+# What is left at the end of the system has as long to end by itself as a
+# unit, and a shell on a terminal ends at once.
+boot default
+kernel epitaph
+options systemd.show_status=1
+expect / #
+send sh -c 'trap "" HUP; trap "sleep 11; echo saved > /dev/console; exit" TERM; echo ready; while :; do sleep 1; done' &
+expect ready$
+send systemctl reboot -f
+timeout 30
+expect waiting for process [0-9]+ .sh.
+expect ^saved$
+expect restarting the system$
+reset
