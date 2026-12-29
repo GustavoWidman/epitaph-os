@@ -359,6 +359,8 @@
           nixos-x86_64-mail-epitaph = tested system "x86_64" [ ./nixos/mail.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           nixos-aarch64-mail = tested system "aarch64" [ ./nixos/mail.nix ];
           nixos-aarch64-mail-epitaph = tested system "aarch64" [ ./nixos/mail.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
+          nixos-x86_64-containers = tested system "x86_64" [ ./nixos/containers.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
+          nixos-aarch64-containers = tested system "aarch64" [ ./nixos/containers.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           # The standalone commands at the start of ipset's test files,
           # before the checks that need its host scripts and reference dumps.
           ipset-tests = pkgs.runCommand "ipset-tests" { } ''

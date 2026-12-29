@@ -7,6 +7,7 @@
 test                                         x86_64 x86_64-1cpu aarch64 aarch64-1cpu linux-x86_64 linux-aarch64
 boot::apps                                        2           -       -            -            -             -
 boot::cairn                                      10           -      35            -            -             -
+boot::containers                                 15           -       -            -            -             -
 boot::debug                                       2           -       2            -            6            17
 boot::default                                     5           -       4            -            2             6
 boot::disk                                       14           -      57            -           39            53
@@ -97,6 +98,7 @@ console::watchdog_hang                           13           -      12         
 console::watchdog_off                             4           -       4            -            -             -
 console::watchdog_properties                     16           -       -            -            -             -
 console::watchdog_trial                           9           -       9            -            -             -
+containers::go_on                                93           -       -            -            -             -
 crash::epitaph-epitaph::cairn::copy_up-1         16           -      12            -            -             -
 crash::epitaph-epitaph::cairn::datasync-1        11           -       9            -            -             -
 crash::epitaph-epitaph::cairn::datasync-2        10           -       8            -            -             -

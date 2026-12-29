@@ -155,12 +155,16 @@ pub(crate) enum Image {
     Mail,
     /// The mail servers under Epitaph's manager, with the same tests.
     MailEpitaph,
+    /// A NixOS system with containers of Docker, Podman and NixOS, which go on
+    /// under one kernel after another. A service of it runs the test under
+    /// `userspace/tests/containers`. Only runs when a filter names it.
+    Containers,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -197,6 +201,7 @@ impl Image {
         Self::ServerEpitaph,
         Self::Mail,
         Self::MailEpitaph,
+        Self::Containers,
         Self::Default,
     ];
 
@@ -238,6 +243,7 @@ impl Image {
             Self::ServerEpitaph => System::ServerEpitaph.suite(),
             Self::Mail => System::Mail.suite(),
             Self::MailEpitaph => System::MailEpitaph.suite(),
+            Self::Containers => System::Containers.suite(),
             Self::Default => "default",
         }
     }
@@ -279,7 +285,8 @@ impl Image {
             | Self::Server
             | Self::ServerEpitaph
             | Self::Mail
-            | Self::MailEpitaph => Some(self.as_str()),
+            | Self::MailEpitaph
+            | Self::Containers => Some(self.as_str()),
             Self::Default | Self::NixosLogin => None,
         }
     }
@@ -299,14 +306,18 @@ impl Image {
                 | Self::ServerEpitaph
                 | Self::Mail
                 | Self::MailEpitaph
+                | Self::Containers
         )
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
         match self {
-            Self::Ktest | Self::Cairn | Self::Kexec | Self::NixosLogin | Self::NixosBeside => {
-                kernel == Kernel::Epitaph
-            }
+            Self::Ktest
+            | Self::Cairn
+            | Self::Kexec
+            | Self::NixosLogin
+            | Self::NixosBeside
+            | Self::Containers => kernel == Kernel::Epitaph,
             _ => true,
         }
     }
@@ -358,6 +369,7 @@ impl Image {
             | Self::Mail
             | Self::MailEpitaph => "2G".to_string(),
             Self::User => "1G".to_string(),
+            Self::Containers => "6G".to_string(),
             Self::Server | Self::ServerEpitaph | Self::Xfstests => "3G".to_string(),
             // On `x86_64` a part of it is above 4 GiB.
             Self::Kexec => "3G".to_string(),
@@ -379,6 +391,7 @@ impl Image {
             }
             Self::Hello => Duration::from_secs(660),
             Self::Xfstests => XFSTESTS_DEADLINE + Duration::from_secs(60),
+            Self::Containers => CONTAINERS_DEADLINE + Duration::from_secs(90),
             Self::Apps
             | Self::Server
             | Self::ServerEpitaph
@@ -412,6 +425,7 @@ impl Image {
             Self::Pressure | Self::Swap | Self::Firmware => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
             Self::Xfstests => XFSTESTS_DEADLINE,
+            Self::Containers => CONTAINERS_DEADLINE,
             Self::Apps | Self::Server | Self::ServerEpitaph | Self::Mail | Self::MailEpitaph => {
                 Duration::from_secs(60)
             }
@@ -432,6 +446,7 @@ impl Image {
             | Self::MailEpitaph => Duration::from_secs(90),
             // The script ends one of the tests after two minutes, and says so.
             Self::Xfstests => Duration::from_secs(180),
+            Self::Containers => Duration::from_secs(120),
             _ => self.test_deadline() + Duration::from_secs(5),
         }
     }
@@ -442,9 +457,11 @@ impl Image {
     pub(crate) fn shutdown_timeout(self) -> Duration {
         match self {
             // Loki takes about 40 seconds to stop on either server.
-            Self::NixosSystemd | Self::Server | Self::ServerEpitaph | Self::Mail => {
-                Duration::from_secs(60)
-            }
+            Self::NixosSystemd
+            | Self::Server
+            | Self::ServerEpitaph
+            | Self::Mail
+            | Self::Containers => Duration::from_secs(60),
             _ => Duration::from_secs(20),
         }
     }
@@ -483,6 +500,7 @@ impl Image {
             Self::ServerEpitaph => Some(nixos::disk_path(target, System::ServerEpitaph)),
             Self::Mail => Some(nixos::disk_path(target, System::Mail)),
             Self::MailEpitaph => Some(nixos::disk_path(target, System::MailEpitaph)),
+            Self::Containers => Some(nixos::disk_path(target, System::Containers)),
             Self::Ktest | Self::User | Self::Rust | Self::Nix | Self::Services | Self::Default => {
                 None
             }
@@ -543,6 +561,7 @@ impl Image {
             Self::ServerEpitaph => &["server-epitaph::fsck"],
             Self::Mail => &["mail::fsck"],
             Self::MailEpitaph => &["mail-epitaph::fsck"],
+            Self::Containers => &["containers::fsck"],
             _ => &[],
         }
     }
@@ -1077,6 +1096,8 @@ pub(crate) const SWAP_FAILED_READS: std::ops::Range<u64> = 257..513;
 
 /// How long all tests of the xfstests boot may take together.
 const XFSTESTS_DEADLINE: Duration = Duration::from_secs(1080);
+/// How long the one of the containers boot may take.
+const CONTAINERS_DEADLINE: Duration = Duration::from_secs(300);
 /// The blank disks of the xfstests boot, in the order it finds them after its
 /// root's, and their sizes in GiB: `TEST_DEV`, which keeps its filesystem from
 /// one test to the next, `SCRATCH_DEV`, which each test makes anew, and
@@ -1404,6 +1425,7 @@ impl BootKind {
                         | Image::NixosMixedBash
                         | Image::ServerEpitaph
                         | Image::MailEpitaph
+                        | Image::Containers
                 )
             )
     }
@@ -1822,6 +1844,8 @@ pub(crate) struct Suites {
     pub(crate) server_epitaph: Vec<UserTest>,
     /// The scripts of `userspace/tests/mail`.
     pub(crate) mail: Vec<UserTest>,
+    /// The script of `userspace/tests/containers`.
+    pub(crate) containers: Vec<UserTest>,
     /// The scripts of `userspace/tests/services`.
     pub(crate) services: Vec<UserTest>,
 }
@@ -1865,6 +1889,7 @@ impl Suites {
             server: suite(None, &dir.join("server"))?,
             server_epitaph: suite(None, &dir.join("server-epitaph"))?,
             mail: suite(None, &dir.join("mail"))?,
+            containers: suite(None, &dir.join("containers"))?,
             services: suite(None, &dir.join("services"))?,
         })
     }
@@ -1888,6 +1913,7 @@ impl Suites {
             Image::Server => &self.server,
             Image::ServerEpitaph => &self.server_epitaph,
             Image::Mail | Image::MailEpitaph => &self.mail,
+            Image::Containers => &self.containers,
             Image::Ktest
             | Image::Cairn
             | Image::Scsi

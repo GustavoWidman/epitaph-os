@@ -120,7 +120,7 @@ x86_64 = [
     "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
     "nixos-installed-confirmed", "nixos-installed-failed",
     "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
-    "nixos-login", "xfstests", "mail-epitaph",
+    "nixos-login", "xfstests", "mail-epitaph", "containers",
 ]
 # Emulated. It boots the server that x86_64 has no need to boot twice, and not
 # the installed machines, which take ten minutes each there.
@@ -169,6 +169,7 @@ linux = [
 "userspace/tests/server-epitaph/{}.sh" = ["server-epitaph::{}"]
 "userspace/tests/server/" = ["server-epitaph"]
 "userspace/tests/server-epitaph/" = ["server-epitaph"]
+"userspace/tests/containers/" = ["containers"]
 "userspace/tests/xfstests/" = ["xfstests"]
 "tests/console/{}.expect" = ["console::{}"]
 "tests/nixos/iptables*" = ["nixos::iptables", "nixos::iptables_batches", "nixos::iptables_random"]
@@ -363,6 +364,10 @@ x86_64 = ["nixos-login"]
 [area.server]
 paths = ["nixos/server.nix"]
 x86_64 = ["server-epitaph"]
+
+[area.containers]
+paths = ["nixos/containers.nix"]
+x86_64 = ["containers"]
 
 # A machine that has NixOS, how it starts, and what it falls back to.
 [area.installed]

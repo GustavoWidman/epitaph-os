@@ -1088,7 +1088,8 @@ impl Session {
             | Image::Server
             | Image::ServerEpitaph
             | Image::Mail
-            | Image::MailEpitaph => Some(Card {
+            | Image::MailEpitaph
+            | Image::Containers => Some(Card {
                 isolated: true,
                 ..Card::default()
             }),
