@@ -13,7 +13,8 @@ use cairn::{Device, Format, Volume, BLOCK};
 use cred::UserNs;
 use vfs::{
     ahead::Nearby, flags::STATX_DIOALIGN, Caller, Cred, FdTable, FileSystem, FsContext, Inode,
-    LastWrites, NodeKind, RenameMode, SetAttr, TimeSet, TrimRange, Vfs, WriteAt, PAGE_SIZE,
+    LastWrites, NodeKind, OpenFile, RenameMode, SetAttr, TimeSet, TrimRange, Vfs, WriteAt,
+    PAGE_SIZE,
 };
 
 use super::{
@@ -414,6 +415,22 @@ fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'st
 /// An empty volume, which is mounted.
 pub(super) fn writable() -> Result<Arc<dyn FileSystem>, &'static str> {
     Ok(mount(empty()?)?.0)
+}
+
+/// Makes `file` the disk of an empty volume.
+pub(super) fn format_in(file: &OpenFile) -> TestResult {
+    let sectors = empty()?;
+    let size = i64::from(sectors.blocks()) * BLOCK as i64;
+    let made = file.truncate(size);
+    made.map_err(|_| "the file does not get the size of a disk")?;
+    for (&at, chunk) in &sectors.0 {
+        for (sector, bytes) in (at * CHUNK..).zip(chunk.iter()) {
+            let Some(bytes) = bytes else { continue };
+            let written = file.pwrite(&bytes[..], (sector * SECTOR_SIZE) as i64);
+            written.map_err(|_| "writing the volume failed")?;
+        }
+    }
+    Ok(())
 }
 
 fn empty() -> Result<Sectors, &'static str> {

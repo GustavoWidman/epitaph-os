@@ -314,6 +314,18 @@ impl Disk {
         Ok(())
     }
 
+    /// Whether a loop disk has some of its sectors, so that what it is asked
+    /// for may be up to another filesystem.
+    pub fn is_on_a_loop(self: &Arc<Self>) -> bool {
+        let mut is_on = false;
+        // It ends at a loop disk without a file, which has been looked at.
+        let _ = self.visit(&mut |disk| {
+            is_on |= disk.loop_device().is_some();
+            Ok(())
+        });
+        is_on
+    }
+
     /// Whether the sectors of `lower` are among those that it is made of, in
     /// as many steps as it takes. A disk is not on itself.
     pub fn is_on(self: &Arc<Self>, lower: &Arc<Self>) -> Result<bool, Errno> {

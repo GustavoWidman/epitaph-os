@@ -57,7 +57,7 @@ use vfs::{
 };
 
 use super::{
-    caches::{dirty_for_disks, dirty_thresholds, make_room, DIRTY_PERIODS},
+    caches::{dirty_for_disks, dirty_thresholds, make_room, ForMemory, DIRTY_PERIODS},
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
@@ -204,6 +204,9 @@ struct Shared {
     kick: AtomicBool,
     /// Files the flusher writes back at once, without a commit.
     soon: SpinLock<BTreeSet<u64>>,
+    /// Has the flusher write everything back, without a commit, as memory is
+    /// short.
+    for_memory: ForMemory,
     flusher: sched::WaitQueue,
     /// Whether a change left the volume with so much that it needs a
     /// checkpoint, and where the thread waits that takes it.
@@ -440,6 +443,19 @@ impl Shared {
     /// writebacks others have in flight.
     fn write_back_all(&self) -> Result<(), Errno> {
         self.write_back_files(|dirty| dirty.keys().copied().collect())
+    }
+
+    /// Writes every file back that has pages charged to `account` or below it,
+    /// or any.
+    fn write_back_of(&self, account: Option<&Account>) {
+        if self.writable().is_err() {
+            return;
+        }
+        // An error is the file's next `fsync`'s to tell.
+        let _ = self.write_back_files(|dirty| {
+            let mine = dirty.iter().filter(|(_, node)| node.has_pages_of(account));
+            mine.map(|(&id, _)| id).collect()
+        });
     }
 
     /// Has the flusher write the file `id` back now.
@@ -851,12 +867,18 @@ fn flusher(shared: Arc<Shared>) {
                 {
                     return Some(true);
                 }
-                let looks = !shared.soon.lock().is_empty() || DIRTY_PERIODS.longest() != longest;
+                let looks = !shared.soon.lock().is_empty()
+                    || shared.for_memory.is_due()
+                    || DIRTY_PERIODS.longest() != longest;
                 looks.then_some(false)
             })
             .unwrap_or(false);
         if shared.stop.load(Ordering::Acquire) {
             return;
+        }
+        if shared.for_memory.is_due() {
+            shared.write_back_of(None);
+            shared.for_memory.is_done();
         }
         let soon = core::mem::take(&mut *shared.soon.lock());
         let (mut writes, mut commits) = due.take(since_boot(), longest);
@@ -1063,15 +1085,17 @@ pub(super) fn unmap_of(choice: &Choice, want: usize) -> usize {
 /// See [`super::caches::write_back_of`].
 pub(super) fn write_back_of(account: Option<&Account>) {
     for shared in mounted() {
-        if shared.writable().is_err() {
-            continue;
+        match account.is_none() && shared.device.disk.is_on_a_loop() {
+            true if shared.dirty.lock().is_empty() => {}
+            true => shared.for_memory.leave_to(&shared.flusher),
+            false => shared.write_back_of(account),
         }
-        // An error is the file's next `fsync`'s to tell.
-        let _ = shared.write_back_files(|dirty| {
-            let mine = dirty.iter().filter(|(_, node)| node.has_pages_of(account));
-            mine.map(|(&id, _)| id).collect()
-        });
     }
+}
+
+/// Whether a flusher writes files back that [`write_back_of`] left to it.
+pub(super) fn is_writing_for_memory() -> bool {
+    mounted().iter().any(|shared| shared.for_memory.is_due())
 }
 
 /// Writes back and commits every mounted volume, as `sync` asks.
@@ -1258,6 +1282,7 @@ fn start(
         truncating: AtomicUsize::new(0),
         kick: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
+        for_memory: ForMemory::default(),
         flusher: sched::WaitQueue::new(),
         is_heavy: AtomicBool::new(false),
         #[cfg(feature = "ktest")]

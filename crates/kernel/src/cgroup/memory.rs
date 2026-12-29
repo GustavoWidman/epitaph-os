@@ -50,7 +50,7 @@ use refault::{Dropped, Look, Memory, Need};
 
 use super::with_tree;
 use crate::{
-    fs::{caches, served},
+    fs::caches,
     irq, log,
     mm::{
         self, frame, swap,
@@ -1698,14 +1698,17 @@ fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>
     })
 }
 
-/// Whether memory of `short` may come free because a server takes pages of
-/// files. A server may be slow for good, so that counts only for a while: for
-/// a group up to `until`, which the first look sets, and for the machine as
-/// [`NEED`] says. For who would end a process next, and holds nothing.
-fn may_come_back(short: Short, until: &mut Option<Instant>) -> bool {
+/// Whether memory of `short` may come free because a server or a loop disk
+/// takes pages of files. Either may be slow for good, or wait for memory
+/// itself, so that counts only for a while: for a group up to `until`, which
+/// the first look sets, and for the machine as [`NEED`] says. What a loop disk
+/// took since [`caches::left_written`] returned `before` counts as well: the
+/// caller may have looked for pages too early to find it. For who would end a
+/// process next, and holds nothing.
+fn may_come_back(short: Short, until: &mut Option<Instant>, before: usize) -> bool {
     /// How long a group waits. Linux waits as long for what is being written.
     const WITHIN: Duration = Duration::from_millis(100);
-    if !served::is_writing_of(short.account()) {
+    if !caches::may_go_soon(short.account(), before) {
         return false;
     }
     let now = time::now();
@@ -1724,9 +1727,10 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
         return Room::Made;
     }
     short.count(Event::Max);
+    let written = caches::left_written();
     let need = look_at_need(short);
     // The time that servers get runs from the first round that may count.
-    let waits = need.is_some() && !busy && may_come_back(short, servers);
+    let waits = need.is_some() && !busy && may_come_back(short, servers, written);
     let is_over = need.is_some_and(|need| need.is_over) && !busy && !waits;
     let kept = need.map_or(0, |need| need.kept);
     let choice = Choice::new(short.account(), Reclaimer::Direct);
@@ -1743,7 +1747,7 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
     if let Some(room) = room {
         return room;
     }
-    if !busy && may_come_back(short, servers) {
+    if !busy && may_come_back(short, servers, written) {
         return Room::Soon;
     }
     // One that is killed needs no room, and may have broken its look off.

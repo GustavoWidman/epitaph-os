@@ -17,19 +17,23 @@ use ext4::craft::{Builder, Options};
 use vfs::{FileSystem, Inode, NodeKind, OpenFile, PollEvents, Watcher, WriteAt};
 
 use super::{
-    check,
+    cairn, check,
     process::{Gone, Lone},
     sched::Join,
-    storage::{new_node, ram_device_with, RamDisk},
+    storage::{
+        new_node, ram_device_with,
+        rest::{holds, on_a_loop, Stack},
+        RamDisk,
+    },
     Test, TestResult,
 };
 use crate::{
     block::BlockDevice,
-    cgroup::memory::{self, Holds},
+    cgroup::memory::{self, Choice, Holds, Waited},
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
     fs::{
-        caches,
+        caches, cairn as cairnfs,
         ext4::{self as ext4fs, Ext4Fs},
     },
     futex, kprintln,
@@ -61,6 +65,9 @@ pub(super) const TESTS: &[Test] = &[
     ("changes_wait_for_a_commit_without_memory", changes_wait),
     ("start_does_not_wait_for_memory", start_does_not_wait),
     ("last_process_gives_up_on_memory", last_gives_up),
+    ("reclaim_gets_files_of_loop_disks", gets_files_of_loop_disks),
+    // After the other, which would find the time over that this one waits.
+    ("reclaim_leaves_loop_disks", leaves_loop_disks),
 ];
 
 /// All memory that the kernel gets as long as it may wait for more.
@@ -591,14 +598,19 @@ impl Drop for LastOf {
     }
 }
 
-fn large_commit() -> Result<Changed, &'static str> {
+/// A filesystem whose journal has room for a few of [`large_change`].
+fn image_for_large() -> Vec<u8> {
     let mut image = Builder::new(Options {
         blocks: 4096,
         inodes_per_group: 2048,
         ..Options::default()
     });
     image.journal(1300);
-    let image = image.finish();
+    image.finish()
+}
+
+fn large_commit() -> Result<Changed, &'static str> {
+    let image = image_for_large();
     let size = image.len() as u64;
     let (device, ram) = ram_device_with(image, size, |_| ());
     let disk = LastOf(ram);
@@ -612,6 +624,11 @@ fn large_commit() -> Result<Changed, &'static str> {
         file,
         _disk: disk,
     })
+}
+
+/// Drops all that a reclaim finds without a disk.
+fn empty_caches() {
+    while caches::drop_all_unused(&Choice::all(), 1 << 20) > 0 {}
 }
 
 /// Runs `work` with the last pages alone until it is over, or for `limit`, and
@@ -787,6 +804,106 @@ fn last_gives_up() -> TestResult {
         fs.sync().map_err(|_| "a filesystem failed")?;
     }
     Ok(())
+}
+
+/// Does `work` with a filesystem on a loop disk whose file is on one that has
+/// room for [`large_change`], and waits until their memory is free.
+fn with_stack(work: impl FnOnce(&Stack) -> TestResult) -> TestResult {
+    let stack = Stack::on(image_for_large())?;
+    let disk = LastOf(stack.disk.clone());
+    let result = work(&stack);
+    drop(stack);
+    drop(disk);
+    result
+}
+
+/// A process that is short of memory does not wait for a filesystem on a loop
+/// disk, whose worker waits for memory itself: here for a commit of the
+/// filesystem that has the file of the disk.
+fn leaves_loop_disks() -> TestResult {
+    with_stack(|stack| {
+        large_change(&*stack.lower.root(), b'a')?;
+        // Its pages can only go with a commit, which flushes the loop disk.
+        let above = stack.upper.root();
+        let file = above.create(b"gone", new_node(NodeKind::Regular));
+        let file = file.map_err(|_| "no file")?;
+        let written = file.write_at(WriteAt::Offset(0), &[7; 8 * PAGE_SIZE]);
+        written.map_err(|_| "a write failed")?;
+        above.unlink(b"gone").map_err(|_| "no unlink")?;
+        drop(file);
+
+        let gone = Arc::new(Gone::default());
+        let is_through = Arc::new(AtomicBool::new(false));
+        let told = is_through.clone();
+        let lone = Lone::new(&gone, move || {
+            memory::wait_for_some(Holds::Nothing);
+            told.store(true, Ordering::Release);
+        })?;
+        let task = lone.task.clone();
+        // What a reclaim finds there would do for the commit.
+        empty_caches();
+        let is_over = is_over_without_memory(Duration::from_secs(5), move || {
+            sched::wake(&task);
+            while !is_through.load(Ordering::Acquire) {
+                sched::sleep(Duration::from_micros(100));
+            }
+            Ok(())
+        });
+        lone.end();
+        check(is_over?, "a process waited for the worker of a loop disk")?;
+        for fs in [&stack.upper, &stack.lower] {
+            fs.sync().map_err(|_| "a filesystem failed")?;
+        }
+        Ok(())
+    })
+}
+
+/// Files that changed on a loop disk go for a process that is short of memory,
+/// once the flusher of their filesystem has written them back.
+fn gets_files_of_loop_disks() -> TestResult {
+    with_stack(|stack| gets_files_of(&*stack.upper))?;
+
+    let lower = large_commit()?;
+    let volume = on_a_loop(&lower.fs, cairn::format_in, |device| {
+        let mounted = cairnfs::mount(device, b"loop".to_vec(), false);
+        mounted.map_err(|_| "the volume did not mount")
+    })?;
+    let result = gets_files_of(&*volume);
+    volume.unmounted();
+    result
+}
+
+/// Whether a process that lacks a few pages gets those of a file on `fs` that
+/// has changed.
+fn gets_files_of(fs: &dyn FileSystem) -> TestResult {
+    const SHORT: usize = 64;
+    let file = fs.root().create(b"file", new_node(NodeKind::Regular));
+    let file = file.map_err(|_| "no file")?;
+    let data = vec![7; 4 * SHORT * PAGE_SIZE];
+    let written = file.write_at(WriteAt::Offset(0), &data);
+    written.map_err(|_| "a write failed")?;
+
+    let (gone, join) = (Arc::new(Gone::default()), Join::new());
+    let ends = join.clone();
+    let lone = Lone::new(&gone, move || {
+        let waited = memory::wait_for_some(Holds::Nothing);
+        ends.end(check(
+            waited == Waited::Enough,
+            "it got none of the memory of the files",
+        ));
+    })?;
+    empty_caches();
+    let mut held = Held::new()?;
+    while frame::shortage() > SHORT {
+        let page = held.pages.pop().ok_or("the last pages are too many")?;
+        frame::free_frames(page, 0);
+    }
+    sched::wake(&lone.task);
+    let result = join.wait(1);
+    drop(held);
+    lone.end();
+    result?;
+    holds(&file, &data)
 }
 
 /// What the process of [`back_in_a_rest`] does once there is memory.

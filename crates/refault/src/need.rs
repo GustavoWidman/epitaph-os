@@ -246,11 +246,11 @@ impl Need {
         self.is_waiting = false;
     }
 
-    /// A server has pages of files on their way to it at `now`, which may go
-    /// once it took them. Returns whether whoever is short of memory waits for
-    /// that rather than end a process. A server may never answer, or take one
-    /// page after the other for good, so all of them together have
-    /// [`Need::SERVED`] each time that memory is short.
+    /// A server or a loop disk has pages of files on their way to it at `now`,
+    /// which may go once it took them. Returns whether whoever is short of
+    /// memory waits for that rather than end a process. A server may never
+    /// answer, or take one page after the other for good, so all of them
+    /// together have [`Need::SERVED`] each time that memory is short.
     pub fn waits_for_server(&mut self, now: u64) -> bool {
         let since = now.saturating_sub(self.served);
         self.served_for = match self.served {
