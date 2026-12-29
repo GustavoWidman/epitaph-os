@@ -11,7 +11,7 @@ use super::catalog::{
     userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST, TAILNET_TEST,
 };
 use crate::commands::build::{
-    build_kernel, build_loader, build_translator, helpers, service_manager, Flavor,
+    build_kernel, build_loader, build_service_manager, build_translator, helpers, Flavor,
 };
 use crate::commands::image::{assemble, loadable};
 use crate::disk::{
@@ -26,7 +26,10 @@ use crate::linux_modules::{self, FILTER, USER};
 use crate::nix_store;
 use crate::nixos::{self, System};
 use crate::platform::Target;
-use crate::utils::{build_dir, copy_file, run_command, side_by_side, workspace_root};
+use crate::products::{self, Part};
+use crate::utils::{
+    build_dir, copy_file, copy_program, run_command, run_for_output, side_by_side, workspace_root,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -213,6 +216,11 @@ fn beside(file: &Path, what: &str) -> PathBuf {
     file.with_file_name(format!("{what}-{}", name.to_string_lossy()))
 }
 
+/// The service manager of the boots, which one of the kexec boot starts.
+pub(crate) fn manager_path(target: Target) -> PathBuf {
+    test_dir(target).join("service-manager")
+}
+
 /// The kernel of another layout that the kexec boot starts as well.
 pub(crate) fn other_kernel_path(target: Target) -> PathBuf {
     build_path(target, KernelBuild::Other)
@@ -262,12 +270,90 @@ pub(crate) fn image_with_kernel(boot: &Boot, kernel: &Path, name: &str) -> Resul
     Ok(image)
 }
 
-/// Builds every image `boots` need, with kernels of the given flavor.
-pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(), String> {
+/// The targets of `boots`.
+fn targets(boots: &[Boot]) -> Vec<Target> {
     let mut targets: Vec<Target> = boots.iter().map(|boot| boot.target).collect();
     targets.sort();
     targets.dedup();
-    for target in targets {
+    targets
+}
+
+/// Makes what the compilers make for `boots`, with kernels of the given
+/// flavor, and puts together no image of it. [`build`] then finds all it asks
+/// for among the products.
+pub(crate) fn compile(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(), String> {
+    for target in targets(boots) {
+        let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
+            .iter()
+            .filter(|boot| boot.target == target)
+            .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
+        let installed = !installed.is_empty();
+        let needs = Needs::of(target, &boots, suites);
+        let mut kernels = kernels_of(&boots);
+        if installed && !kernels.contains(&KernelBuild::Default) {
+            kernels.push(KernelBuild::Default);
+        }
+        let translates = installed
+            || needs.login
+            || !needs.systems.is_empty()
+            || needs.runs_translator()
+            || needs.apps && translates_apps();
+        side_by_side(vec![
+            Box::new(|| {
+                if !kernels.is_empty() {
+                    build_loader(target)?;
+                }
+                for &kernel in &kernels {
+                    compile_kernel(target, kernel, flavor)?;
+                }
+                Ok(())
+            }),
+            Box::new(|| {
+                if installed || needs.default || needs.login {
+                    build_service_manager(target, flavor, &[])?;
+                }
+                if needs.programs() {
+                    build_programs(
+                        target,
+                        flavor,
+                        &needs.bins(suites),
+                        needs.manager,
+                        needs.journal_crash,
+                    )?;
+                }
+                Ok(())
+            }),
+            Box::new(|| {
+                if translates {
+                    build_translator(target)?;
+                }
+                if needs.runs_translator() {
+                    translator::guests(target)?;
+                }
+                if needs.runs_vectors() {
+                    translator::example(target, "vectors")?;
+                }
+                if needs.apps && translates_apps() {
+                    translator::example(target, "install")?;
+                }
+                Ok(())
+            }),
+            Box::new(|| match needs.rust {
+                true => rust_programs(target, suites).map(drop),
+                false => Ok(()),
+            }),
+            Box::new(|| match needs.systems.contains(&System::Epitaph) {
+                true => unit_reader(target),
+                false => Ok(()),
+            }),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Builds every image `boots` need, with kernels of the given flavor.
+pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(), String> {
+    for target in targets(boots) {
         fs::create_dir_all(test_dir(target))
             .map_err(|err| format!("failed to create {}: {err}", test_dir(target).display()))?;
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
@@ -285,8 +371,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         let rests = boots.iter().any(|boot| boot.variant.rests);
         let changes = boots.iter().any(|boot| boot.variant.handover.is_some());
         side_by_side(vec![
-            Box::new(|| build_roots(target, &boots, suites)),
-            Box::new(|| build_kernels(target, &epitaph, flavor, rests, changes)),
+            Box::new(|| build_roots(target, &boots, suites, flavor)),
+            Box::new(|| build_kernels(target, &kernels_of(&boots), flavor)),
         ])?;
         epitaph.sort_by_key(|&kind| image_path(target, kind));
         epitaph.dedup_by_key(|kind| image_path(target, *kind));
@@ -320,166 +406,269 @@ fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
     })
 }
 
-/// Builds the loader and every kernel that the boots of `kinds` need.
-/// If they come to rest over and over, `rests`, they all have the one that
-/// lets them. With `changes` that one takes turns with theirs.
-fn build_kernels(
-    target: Target,
-    kinds: &[BootKind],
-    flavor: Flavor,
-    rests: bool,
-    changes: bool,
-) -> Result<(), String> {
-    if kinds.is_empty() {
+/// The kernels that `boots` need. If they come to rest over and over, they all
+/// have the one that lets them. Where kernels take over from each other, that
+/// one takes turns with theirs.
+fn kernels_of(boots: &[&Boot]) -> Vec<KernelBuild> {
+    let kinds = || {
+        let epitaph = |boot: &&&Boot| boot.kernels().contains(&Kernel::Epitaph);
+        boots.iter().filter(epitaph).map(|boot| boot.kind)
+    };
+    if kinds().next().is_none() {
+        return Vec::new();
+    }
+    let rests = boots.iter().any(|boot| boot.variant.rests);
+    let changes = boots.iter().any(|boot| boot.variant.handover.is_some());
+    let kexec = kinds().any(|kind| kind == BootKind::Image(Image::Kexec));
+    let own = kinds().filter(|_| !rests || kexec);
+    let mut kernels = Vec::new();
+    for kernel in own
+        .map(|kind| parts(Kernel::Epitaph, kind).0)
+        .chain((kexec || rests || changes).then_some(KernelBuild::Other))
+    {
+        if !kernels.contains(&kernel) {
+            kernels.push(kernel);
+        }
+    }
+    kernels
+}
+
+fn compile_kernel(target: Target, kernel: KernelBuild, flavor: Flavor) -> Result<PathBuf, String> {
+    build_kernel(target, kernel.features(), flavor, kernel.linker_args())
+}
+
+/// Builds `kernels` and the loader that starts them.
+fn build_kernels(target: Target, kernels: &[KernelBuild], flavor: Flavor) -> Result<(), String> {
+    if kernels.is_empty() {
         return Ok(());
     }
     build_loader(target)?;
     let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
-    let mut built = Vec::new();
-    let kexec = kinds.contains(&BootKind::Image(Image::Kexec));
-    let other = kexec || rests || changes;
-    let own = kinds.iter().filter(|_| !rests || kexec);
-    let kernels = own.map(|&kind| parts(Kernel::Epitaph, kind).0);
-    for kernel in kernels.chain(other.then_some(KernelBuild::Other)) {
-        if !built.contains(&kernel) {
-            // Every kernel is built to the same output path, so each build is
-            // copied away before the next.
-            let file = match &package {
-                Some(package) if kernel == KernelBuild::Default => package.join("kernel.elf"),
-                _ => {
-                    build_kernel(target, kernel.features(), flavor, kernel.linker_args())?;
-                    target.kernel_output_path(flavor)
-                }
-            };
-            copy_file(&file, &build_path(target, kernel))?;
-            built.push(kernel);
-        }
+    for &kernel in kernels {
+        // Every kernel is built to the same output path, so each build is
+        // copied away before the next.
+        let file = match &package {
+            Some(package) if kernel == KernelBuild::Default => package.join("kernel.elf"),
+            _ => compile_kernel(target, kernel, flavor)?,
+        };
+        copy_file(&file, &build_path(target, kernel))?;
     }
     Ok(())
 }
 
-/// Builds the initramfs and the disks that `boots` start from, with all they
-/// hold.
-fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), String> {
-    let needs = |initramfs, kernel: Option<Kernel>| {
-        boots.iter().any(|boot| {
-            boot.kernels().into_iter().any(|k| {
-                kernel.is_none_or(|wanted| k == wanted) && parts(k, boot.kind).1 == initramfs
-            })
-        })
-    };
-    let build_default = || match needs(Initramfs::Default, None) {
-        true => build_initramfs(target).map(drop),
-        false => Ok(()),
-    };
-    let uses = |disk: PathBuf| uses(boots, target, &disk);
-    if let Some(image) = Image::NixosLogin
-        .disk_path(target)
-        .filter(|path| uses(path.clone()))
-    {
-        let module = workspace_root().join("tests/console/nixos-login.nix");
-        let profile = nixos::build_profile(target, &[module], true)?;
-        nixos::build_machine(target, profile, &image, None)?;
+/// What the initramfs and disks that the boots of a target start from hold.
+struct Needs {
+    default: bool,
+    user: bool,
+    rust: bool,
+    nix: bool,
+    services: bool,
+    disk: bool,
+    store: bool,
+    hello: bool,
+    apps: bool,
+    xfstests: bool,
+    debug: bool,
+    firmware: bool,
+    login: bool,
+    systems: Vec<System>,
+    user_tests: Vec<UserTest>,
+    replays: bool,
+    proxies: bool,
+    /// The service manager as the tests want it.
+    manager: bool,
+    journal_bench: bool,
+    journal_fences: bool,
+    journal_crash: bool,
+}
+
+impl Needs {
+    fn of(target: Target, boots: &[&Boot], suites: &Suites) -> Self {
+        let needs = |initramfs| needs(boots, initramfs, None);
+        let uses = |disk: PathBuf| uses(boots, target, &disk);
+        let journal = |name: &str| suites.nixos.iter().any(|test| test.name() == name);
+        let systems: Vec<System> = System::ALL
+            .into_iter()
+            .filter(|&system| uses(nixos::disk_path(target, system)))
+            .collect();
+        let services = needs(Initramfs::Services);
+        let is_kexec = |boot: &&Boot| boot.kind == BootKind::Image(Image::Kexec);
+        Self {
+            default: needs(Initramfs::Default),
+            user: needs(Initramfs::User),
+            rust: needs(Initramfs::Rust),
+            nix: needs(Initramfs::Nix),
+            services,
+            disk: uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
+            store: uses(store_image_path(target, "store")),
+            hello: uses(store_image_path(target, "hello")),
+            apps: uses(store_image_path(target, "apps")),
+            xfstests: uses(store_image_path(target, "xfstests")),
+            debug: uses(store_image_path(target, "debug")),
+            firmware: uses(store_image_path(target, "firmware")),
+            login: Image::NixosLogin.disk_path(target).is_some_and(uses),
+            user_tests: user_tests(boots, &suites.user),
+            replays: boots
+                .iter()
+                .any(|boot| matches!(boot.kind, BootKind::Replay(_))),
+            proxies: boots
+                .iter()
+                .any(|boot| boot.expected.iter().any(|test| test == PROXY_BENCH)),
+            manager: services || !systems.is_empty() || boots.iter().any(is_kexec),
+            systems,
+            journal_bench: journal("journal_bench"),
+            journal_fences: journal("journal_fences"),
+            journal_crash: journal("journal_crash"),
+        }
     }
-    let systems: Vec<System> = System::ALL
-        .into_iter()
-        .filter(|&system| uses(nixos::disk_path(target, system)))
-        .collect();
-    let (user, nix, disk, store, hello, apps, xfstests, debug, firmware, services) = (
-        needs(Initramfs::User, None),
-        needs(Initramfs::Nix, None),
-        uses(RootFs::Ext4.image_path(target)) || uses(RootFs::Cairn.image_path(target)),
-        uses(store_image_path(target, "store")),
-        uses(store_image_path(target, "hello")),
-        uses(store_image_path(target, "apps")),
-        uses(store_image_path(target, "xfstests")),
-        uses(store_image_path(target, "debug")),
-        uses(store_image_path(target, "firmware")),
-        needs(Initramfs::Services, None),
-    );
-    let rust = needs(Initramfs::Rust, None);
-    if rust
-        || user
-        || nix
-        || disk
-        || store
-        || hello
-        || apps
-        || xfstests
-        || debug
-        || firmware
-        || services
-        || !systems.is_empty()
-    {
+
+    /// Whether any image has a program of `userspace/tests`.
+    fn programs(&self) -> bool {
+        self.rust
+            || self.user
+            || self.nix
+            || self.disk
+            || self.store
+            || self.hello
+            || self.apps
+            || self.xfstests
+            || self.debug
+            || self.firmware
+            || self.services
+            || !self.systems.is_empty()
+    }
+
+    /// The programs of `userspace/tests` that the images have.
+    fn bins<'a>(&'a self, suites: &'a Suites) -> Vec<&'a str> {
         let mut bins = vec!["runner"];
-        let replays = boots
-            .iter()
-            .any(|boot| matches!(boot.kind, BootKind::Replay(_)));
-        let proxies = boots
-            .iter()
-            .any(|boot| boot.expected.iter().any(|test| test == PROXY_BENCH));
-        let user_tests = user_tests(boots, &suites.user);
-        if user {
+        if self.user {
             let is_applet = |test: &UserTest| matches!(test, UserTest::Applet(_));
-            if user_tests.iter().any(is_applet) {
+            if self.user_tests.iter().any(is_applet) {
                 bins.push("programs");
             }
-            bins.extend(standalone(&user_tests));
+            bins.extend(standalone(&self.user_tests));
         }
-        if replays {
+        if self.replays {
             bins.extend(REPLAY_PROGRAMS);
         }
-        if disk {
+        if self.disk {
             bins.extend(DISK_PROGRAMS);
             bins.extend(standalone(&suites.disk));
         }
-        if debug {
+        if self.debug {
             bins.push("target");
         }
-        if services {
+        if self.services {
             bins.extend(["nfs_beside", "peer", "probe", "served"]);
         }
-        if proxies {
+        if self.proxies {
             bins.push("origin");
         }
-        if !systems.is_empty() {
+        if !self.systems.is_empty() {
             bins.extend(["listening", "journal-files"]);
             bins.extend(standalone(&suites.nixos));
         }
-        let journal_bench = suites
-            .nixos
-            .iter()
-            .any(|test| test.name() == "journal_bench");
-        if journal_bench {
+        if self.journal_bench {
             bins.push("journal-bench");
         }
-        let fences = suites
-            .nixos
-            .iter()
-            .any(|test| test.name() == "journal_fences");
-        if fences {
+        if self.journal_fences {
             bins.push("journal-fences");
         }
-        let crash = suites
-            .nixos
-            .iter()
-            .any(|test| test.name() == "journal_crash");
+        bins
+    }
+
+    /// Whether a test runs programs of the other architecture that are built
+    /// for it.
+    fn runs_translator(&self) -> bool {
+        self.user_tests.iter().any(|test| {
+            let name = test.name();
+            name.starts_with("translator_")
+                && !name.starts_with("translator_vectors_")
+                && name != "translator_bench"
+        })
+    }
+
+    fn runs_vectors(&self) -> bool {
+        let is_vectors = |test: &UserTest| test.name().starts_with("translator_vectors_");
+        self.user_tests.iter().any(is_vectors)
+    }
+}
+
+/// Whether the programs of the `apps` boot are of the other architecture.
+fn translates_apps() -> bool {
+    env::var_os("EPITAPH_TRANSLATE_APPS").is_some()
+}
+
+/// Whether one of `boots` starts from `initramfs`, on `kernel` if one is given.
+fn needs(boots: &[&Boot], initramfs: Initramfs, kernel: Option<Kernel>) -> bool {
+    boots.iter().any(|boot| {
+        boot.kernels()
+            .into_iter()
+            .any(|k| kernel.is_none_or(|wanted| k == wanted) && parts(k, boot.kind).1 == initramfs)
+    })
+}
+
+/// Builds the initramfs and the disks that `boots` start from, with all they
+/// hold.
+fn build_roots(
+    target: Target,
+    boots: &[&Boot],
+    suites: &Suites,
+    flavor: Flavor,
+) -> Result<(), String> {
+    let needed = Needs::of(target, boots, suites);
+    let needs = |initramfs, kernel| needs(boots, initramfs, kernel);
+    let build_default = || match needed.default {
+        true => build_initramfs(target, flavor).map(drop),
+        false => Ok(()),
+    };
+    let uses = |disk: PathBuf| uses(boots, target, &disk);
+    if let Some(image) = Image::NixosLogin.disk_path(target).filter(|_| needed.login) {
+        let module = workspace_root().join("tests/console/nixos-login.nix");
+        let profile = nixos::build_profile(target, &[module], true)?;
+        nixos::build_machine(target, flavor, profile, &image, None)?;
+    }
+    if needed.programs() {
+        let bins = needed.bins(suites);
+        let (runs_translator, runs_vectors) = (needed.runs_translator(), needed.runs_vectors());
+        let Needs {
+            user,
+            rust,
+            nix,
+            services,
+            disk,
+            store,
+            hello,
+            apps,
+            xfstests,
+            debug,
+            firmware,
+            ref systems,
+            ref user_tests,
+            replays,
+            manager,
+            journal_bench,
+            journal_fences: fences,
+            journal_crash: crash,
+            ..
+        } = needed;
         let mut built = None;
         let mut profiles = Vec::new();
-        let is_kexec = |boot: &&Boot| boot.kind == BootKind::Image(Image::Kexec);
-        let manager = services || !systems.is_empty() || boots.iter().any(is_kexec);
         side_by_side(vec![
             Box::new(|| {
                 build_default()?;
-                built = Some(build_programs(target, &bins, manager, crash)?);
+                built = Some(build_programs(target, flavor, &bins, manager, crash)?);
                 Ok(())
             }),
             Box::new(|| {
-                profiles = nixos::profiles(target, &systems)?;
+                profiles = nixos::profiles(target, systems)?;
                 Ok(())
             }),
         ])?;
         let (binaries, init) = built.expect("the lane built the programs");
+        if let Some(init) = &init {
+            copy_file(init, &manager_path(target))?;
+        }
         let runner = binaries.join("runner");
         let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
             let file = |name: &&str| (name.to_string(), binaries.join(name));
@@ -516,7 +705,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             }
             programs.extend(helpers(&init));
             programs.push(("init".to_string(), init));
-            for (system, profile) in systems.into_iter().zip(profiles) {
+            for (&system, profile) in systems.iter().zip(profiles) {
                 let image = match system {
                     System::Epitaph => Image::Nixos,
                     System::Mixed => Image::NixosMixed,
@@ -543,7 +732,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             }
         }
         if rust {
-            let binaries = rust_programs(target)?;
+            let binaries = rust_programs(target, suites)?;
             build_test_initramfs(
                 target,
                 "rust",
@@ -555,11 +744,8 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             )?;
         }
         if user {
-            let mut tests = files(&user_tests, &binaries);
-            if user_tests
-                .iter()
-                .any(|t| t.name().starts_with("translator_vectors_"))
-            {
+            let mut tests = files(user_tests, &binaries);
+            if runs_vectors {
                 translator::vectors(target, &mut tests)?;
             }
             let bench = user_tests
@@ -593,11 +779,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 )?;
             }
             if needs(Initramfs::User, Some(Kernel::Epitaph)) {
-                if user_tests.iter().any(|t| {
-                    t.name().starts_with("translator_")
-                        && !t.name().starts_with("translator_vectors_")
-                        && t.name() != "translator_bench"
-                }) {
+                if runs_translator {
                     translator::programs(target, &mut tests)?;
                 }
                 let dynamic = user_tests.iter().any(|t| {
@@ -688,7 +870,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 "apps/setup.sh".into(),
                 userspace_dir().join("apps/lib/setup.sh"),
             )];
-            let foreign = std::env::var_os("EPITAPH_TRANSLATE_APPS").is_some();
+            let foreign = translates_apps();
             let arch = if foreign {
                 tools.push(("apps/translator".into(), build_translator(target)?));
                 tools.push((
@@ -871,7 +1053,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
 }
 
 /// Only the Rust boot needs the standard library for Epitaph.
-fn rust_programs(target: Target) -> Result<PathBuf, String> {
+fn rust_programs(target: Target, suites: &Suites) -> Result<PathBuf, String> {
     let triple = format!("{}-unknown-epitaph", target.as_str());
     let tests = userspace_dir();
     let output = tests.join("target");
@@ -891,8 +1073,39 @@ fn rust_programs(target: Target) -> Result<PathBuf, String> {
         .arg("--target-dir")
         .arg(&output)
         .args(["--target", &triple]);
-    run_command(&mut build, &format!("build the Rust tests for {triple}"))?;
-    Ok(output.join(triple).join("debug"))
+    let made = output.join(&triple).join("debug");
+    let programs: Vec<&str> = standalone(&suites.rust).collect();
+    Part::new(target, "rust", made, &programs)
+        .make(|| run_command(&mut build, &format!("build the Rust tests for {triple}")))
+}
+
+/// Adds `crates/unit/tests/nixos.rs` to the products, as the program
+/// `unit-files/nixos`. No boot starts it: it reads the unit files of a system
+/// on the host, for which the machine that boots the system has them.
+fn unit_reader(target: Target) -> Result<(), String> {
+    let made = test_dir(target).join("unit-files");
+    let part = Part::new(target, "unit-files", made.clone(), &["nixos"]);
+    let make = || {
+        let mut build = Command::new("cargo");
+        build
+            .current_dir(workspace_root())
+            .args(["test", "--locked", "-p", "unit", "--test", "nixos"])
+            .args(products::host_arguments())
+            .args(["--no-run", "--message-format=json"]);
+        let action = "build the reader of unit files";
+        let messages = run_for_output(&mut build, action)?;
+        let messages = String::from_utf8_lossy(&messages);
+        // Cargo gives the file a name of its own, and says it.
+        let file = messages
+            .lines()
+            .filter_map(|line| line.split_once(r#""executable":""#)?.1.split_once('"'))
+            .next_back();
+        let (file, _) = file.ok_or("cargo does not say where the reader of unit files is")?;
+        fs::create_dir_all(&made)
+            .map_err(|err| format!("failed to create {}: {err}", made.display()))?;
+        copy_program(Path::new(file), &made.join("nixos"))
+    };
+    part.make(make).map(drop)
 }
 
 /// The only test that needs the proxies and the origin behind them.
@@ -949,14 +1162,15 @@ const REPLAY_PROGRAMS: [&str; 2] = ["crash", "replay"];
 const FEW: usize = 8;
 
 /// The tests the user boots run. A shard packs just its tests so the
-/// command line need not list them. A few build faster as separate programs.
+/// command line need not list them. A few build faster as separate programs,
+/// but the products have the one with all of them.
 fn user_tests(boots: &[&Boot], all: &[UserTest]) -> Vec<UserTest> {
     let wanted = |test: &&UserTest| {
         let name = format!("{}::{}", Image::User.as_str(), test.name());
         boots.iter().any(|boot| boot.expected.contains(&name))
     };
     let wanted: Vec<&UserTest> = all.iter().filter(wanted).collect();
-    if wanted.len() > FEW {
+    if wanted.len() > FEW || products::in_use() {
         return wanted.into_iter().cloned().collect();
     }
     let alone = |test: &UserTest| match test {
@@ -975,16 +1189,20 @@ fn standalone(tests: &[UserTest]) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Builds the test programs and, when needed, the service manager. Returns
-/// the directory of the programs and the path of the manager.
+/// The features of the service manager that the tests run.
+const TESTED: [&str; 1] = ["init/activation-test"];
+
+/// Builds the test programs and, when needed, a service manager of `flavor`.
+/// Returns the directory of the programs and the path of the manager.
 pub(super) fn build_programs(
     target: Target,
+    flavor: Flavor,
     bins: &[&str],
     manager: bool,
     journal_crash: bool,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let tests = userspace_dir();
-    let binaries = tests
+    let made = tests
         .join("target")
         .join(target.linux_target())
         .join("release");
@@ -996,23 +1214,23 @@ pub(super) fn build_programs(
     for bin in bins {
         programs.args(["--bin", bin]);
     }
-    let tests_action = format!("build the userspace tests for {}", target.as_str());
-    if !manager {
-        run_command(&mut programs, &tests_action)?;
-        return Ok((binaries, None));
-    }
-
-    let (mut service, init) = service_manager(target);
-    service.args(["--features", "init/activation-test"]);
+    let action = format!("build the userspace tests for {}", target.as_str());
+    let part = Part::new(target, "programs", made, bins);
+    let mut features = TESTED.to_vec();
     if journal_crash {
-        service.args(["--features", "journal/crash-test"]);
+        features.push("journal/crash-test");
     }
-    let init_action = format!("build the service manager for {}", target.as_str());
+    let mut init = None;
     side_by_side(vec![
-        Box::new(|| run_command(&mut programs, &tests_action)),
-        Box::new(|| run_command(&mut service, &init_action)),
+        Box::new(|| part.make(|| run_command(&mut programs, &action)).map(drop)),
+        Box::new(|| {
+            if manager {
+                init = Some(build_service_manager(target, flavor, &features)?);
+            }
+            Ok(())
+        }),
     ])?;
-    Ok((binaries, Some(init)))
+    Ok((part.dir(), init))
 }
 
 /// The files of `tests` in the image, whose programs are in `binaries`.

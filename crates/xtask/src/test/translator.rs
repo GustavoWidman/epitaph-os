@@ -6,80 +6,92 @@ use crate::{
     initramfs::TestFile,
     nix_store::{fetch_only, Store},
     platform::Target,
+    products::Part,
     utils::{build_dir, run_command, workspace_root},
 };
 use std::{fs, path::PathBuf, process::Command};
 
 pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
-    let guests = build_dir(target).join("test/guests");
-    let source = workspace_root().join("tests/translate");
-    run_command(
-        Command::new(source.join("build")).arg(&guests),
-        "build translation inputs",
-    )?;
     files.push(TestFile::Tool(
         "translator".into(),
         build_translator(target)?,
     ));
-    for arch in ["aarch64", "x86_64"] {
-        for name in [
-            "c",
-            "rust",
-            "std",
-            "atomic",
-            "clock",
-            "rounding",
-            "signals",
-            "threads",
-            "code",
-            "alias",
-            "stack",
-            "trampoline",
-            "float",
-            "simd",
-            "files",
-            "sandboxed",
-            "fault",
-            "illegal",
-            "library",
-            "misaligned",
-            "parts",
-            "mapped",
-        ] {
-            let file = format!("{name}-{arch}");
-            files.push(TestFile::Tool(file.clone(), guests.join(file)));
-        }
-    }
-    for file in [
-        "lse-aarch64",
-        "alignment-x86_64",
-        "divide-x86_64",
-        "loops-x86_64",
-    ] {
-        files.push(TestFile::Tool(file.into(), guests.join(file)));
+    let guests = guests(target)?;
+    for file in guest_names() {
+        files.push(TestFile::Tool(file.clone(), guests.join(file)));
     }
     Ok(())
 }
 
+/// The programs that the translator runs in the tests.
+fn guest_names() -> Vec<String> {
+    const EACH: [&str; 22] = [
+        "c",
+        "rust",
+        "std",
+        "atomic",
+        "clock",
+        "rounding",
+        "signals",
+        "threads",
+        "code",
+        "alias",
+        "stack",
+        "trampoline",
+        "float",
+        "simd",
+        "files",
+        "sandboxed",
+        "fault",
+        "illegal",
+        "library",
+        "misaligned",
+        "parts",
+        "mapped",
+    ];
+    const ONE: [&str; 4] = [
+        "lse-aarch64",
+        "alignment-x86_64",
+        "divide-x86_64",
+        "loops-x86_64",
+    ];
+    let both = ["aarch64", "x86_64"].into_iter();
+    both.flat_map(|arch| EACH.map(|name| format!("{name}-{arch}")))
+        .chain(ONE.map(str::to_string))
+        .collect()
+}
+
+/// Builds the programs that the translator runs in the tests and returns
+/// their directory.
+pub(super) fn guests(target: Target) -> Result<PathBuf, String> {
+    let made = build_dir(target).join("test/guests");
+    let names = guest_names();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut build = Command::new(workspace_root().join("tests/translate/build"));
+    build.arg(&made);
+    Part::new(target, "guests", made, &names)
+        .make(|| run_command(&mut build, "build translation inputs"))
+}
+
 pub(super) fn example(target: Target, name: &str) -> Result<PathBuf, String> {
     let dir = workspace_root().join("userspace/translator");
-    run_command(
-        Command::new("cargo").current_dir(&dir).args([
-            "build",
-            "--release",
-            "--locked",
-            "--example",
-            name,
-            "--target",
-            target.linux_target(),
-        ]),
-        "build translator support program",
-    )?;
-    Ok(dir
+    let mut build = Command::new("cargo");
+    build.current_dir(&dir).args([
+        "build",
+        "--release",
+        "--locked",
+        "--example",
+        name,
+        "--target",
+        target.linux_target(),
+    ]);
+    let made = dir
         .join("target")
         .join(target.linux_target())
-        .join("release/examples")
-        .join(name))
+        .join("release/examples");
+    let built = Part::new(target, "translator-examples", made, &[name])
+        .make(|| run_command(&mut build, "build translator support program"))?;
+    Ok(built.join(name))
 }
 
 pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {

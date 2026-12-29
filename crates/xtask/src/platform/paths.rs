@@ -9,14 +9,6 @@ impl Target {
         build_dir(self).join("epitaph.img")
     }
 
-    pub(crate) fn loader_output_path(self) -> PathBuf {
-        workspace_root()
-            .join("target")
-            .join(self.loader_target())
-            .join("release")
-            .join("loader.efi")
-    }
-
     pub(crate) fn kernel_output_path(self, flavor: Flavor) -> PathBuf {
         workspace_root()
             .join(flavor.target_dir())

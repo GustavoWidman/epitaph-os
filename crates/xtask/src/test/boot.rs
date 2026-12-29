@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::beside;
 use super::build::{
-    image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, Kernels, PROXY_BENCH,
+    image_path, initramfs_path, kernel_path, manager_path, other_kernel_path, paths_of, Kernels,
+    PROXY_BENCH,
 };
 use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
@@ -36,7 +37,6 @@ use super::secrets::{self, Search};
 use super::stacks;
 use super::touched;
 use super::usb;
-use crate::commands::build::service_manager;
 use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
@@ -1901,7 +1901,7 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
     let other = load(&other_kernel_path(boot.target))?;
     let initramfs =
         initramfs_path(boot.target, boot.kernel, boot.kind).expect("a disk boot has an initramfs");
-    let (_, manager) = service_manager(boot.target);
+    let manager = manager_path(boot.target);
     let mut units = String::new();
     let dir = workspace_root().join("userspace/init/units");
     for entry in fs::read_dir(&dir)

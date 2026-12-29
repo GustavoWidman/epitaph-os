@@ -22,7 +22,8 @@ pub(crate) enum Part {
 }
 
 /// Builds `parts` for `target`, or all of them if it names none, with a
-/// kernel of `flavor`, and puts them in the directory `dir`.
+/// kernel and a service manager of `flavor`, and puts them in the directory
+/// `dir`.
 pub(crate) fn package(
     target: Target,
     parts: &[Part],
@@ -36,15 +37,14 @@ pub(crate) fn package(
     make(dir)?;
     let has = |part| parts.is_empty() || parts.contains(&part);
     if has(Part::Kernel) {
-        build_kernel(target, &[], flavor, &[])?;
-        write_loadable(&target.kernel_output_path(flavor), &dir.join("kernel.elf"))?;
+        let kernel = build_kernel(target, &[], flavor, &[])?;
+        write_loadable(&kernel, &dir.join("kernel.elf"))?;
     }
     if has(Part::Loader) {
-        build_loader(target)?;
-        copy_file(&target.loader_output_path(), &dir.join("loader.efi"))?;
+        copy_file(&build_loader(target)?, &dir.join("loader.efi"))?;
     }
     if has(Part::Init) {
-        let init = build_service_manager(target)?;
+        let init = build_service_manager(target, flavor, &[])?;
         let mut files: Vec<(String, PathBuf)> = helpers(&init);
         files.push(("init".into(), init));
         files.push(("translator".into(), build_translator(target)?));

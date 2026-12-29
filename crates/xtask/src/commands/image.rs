@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::{env, fs};
 
-use super::build::{build_kernel, build_loader, Flavor};
+use super::build::{build_kernel, build_loader, loader_path, Flavor};
 use super::package::package;
 use crate::disk::{add_esp, build_packages_disk, write_file, ROOT_LABEL};
 use crate::elf::loadable_kernel;
@@ -14,21 +14,16 @@ use crate::platform::Target;
 use crate::utils::build_dir;
 
 pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
-    let initramfs = build_initramfs(target)?;
+    let initramfs = build_initramfs(target, Flavor::Release)?;
     image_with(target, flavor, &initramfs)
 }
 
 /// Builds the image of `target` with a kernel of `flavor` that boots
 /// `initramfs`.
 pub(crate) fn image_with(target: Target, flavor: Flavor, initramfs: &Path) -> Result<(), String> {
-    build_kernel(target, &[], flavor, &[])?;
+    let kernel = build_kernel(target, &[], flavor, &[])?;
     build_loader(target)?;
-    assemble(
-        target,
-        &target.kernel_output_path(flavor),
-        Some(initramfs),
-        &target.image_path(),
-    )
+    assemble(target, &kernel, Some(initramfs), &target.image_path())
 }
 
 /// Writes a bootable image of `kernel` and `initramfs`. The loader must be
@@ -46,7 +41,8 @@ pub(crate) fn assemble(
     let loadable = build_dir.join(target.kernel_binary_name());
     write_loadable(kernel, &loadable)?;
     let surtr = surtr_path(target)?;
-    let files = [surtr.as_path(), &target.loader_output_path(), &loadable];
+    let loader = loader_path(target);
+    let files = [surtr.as_path(), &loader, &loadable];
     let mut content_bytes = 0;
     for file in files.into_iter().chain(initramfs) {
         content_bytes += fs::metadata(file)
@@ -63,7 +59,7 @@ pub(crate) fn assemble(
     )?;
     copy_into_image(
         image_path,
-        &target.loader_output_path(),
+        &loader,
         &format!("::/EFI/epitaph/{}", target.loader_binary_name()),
     )?;
     copy_into_image(

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use cpio::Device;
 
-use crate::commands::build::build_service_manager;
+use crate::commands::build::{build_service_manager, Flavor};
 use crate::commands::scaled;
 use crate::nix_store::{registration, Store};
 use crate::platform::Target;
@@ -42,9 +42,9 @@ const APPLET_DIRS: [&str; 2] = ["bin", "sbin"];
 /// Linux opens it for the first process before any devtmpfs is mounted.
 const CONSOLE: Device = Device { major: 5, minor: 1 };
 
-/// The initramfs that boots into a shell.
-pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
-    let console = console_files(&build_service_manager(target)?)?;
+/// The initramfs that boots into a shell, with a service manager of `flavor`.
+pub(crate) fn build_initramfs(target: Target, flavor: Flavor) -> Result<PathBuf, String> {
+    let console = console_files(&build_service_manager(target, flavor, &[])?)?;
     let archive = archive(
         &required_env(target.busybox_env())?,
         &overlay_dir(),

@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::platform::Target;
+use crate::products::Part;
 use crate::utils::{run_command, workspace_root};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
-    build_kernel(target, &[], Flavor::Debug, &[])
+    build_kernel(target, &[], Flavor::Debug, &[]).map(drop)
 }
 
 /// How a kernel is compiled.
@@ -31,6 +32,15 @@ impl Flavor {
         }
     }
 
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Debug => "a debug build",
+            Self::CheckHeap => "a debug build with a heap that checks itself",
+            Self::Release => "a release build",
+            Self::Profile => "a release build with a profiler",
+        }
+    }
+
     /// Profiled kernels have a directory of their own, since their flags
     /// rebuild every crate.
     pub(crate) fn target_dir(self) -> &'static str {
@@ -39,16 +49,29 @@ impl Flavor {
             Self::Profile => "target/profile",
         }
     }
+
+    /// The profile of the service manager that goes with the kernel.
+    fn service_manager(self) -> &'static str {
+        match self {
+            Self::Debug | Self::CheckHeap | Self::Release | Self::Profile => "release",
+        }
+    }
 }
 
-/// Builds the kernel with `features` into
-/// `Target::kernel_output_path(flavor)`, linked with `linker_args` as well.
+/// Builds the kernel with `features`, linked with `linker_args` as well. The
+/// next kernel of the flavor may replace the file that this returns.
 pub(crate) fn build_kernel(
     target: Target,
     features: &[&str],
     flavor: Flavor,
     linker_args: &[&str],
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
+    let name = [&["kernel"], features, &[flavor.as_str()]]
+        .concat()
+        .join("-");
+    let output = target.kernel_output_path(flavor);
+    let dir = output.parent().expect("the kernel is in a directory");
+    let kernel = Part::new(target, name, dir.to_path_buf(), &["kernel"]);
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
     command.args(["rustc", "-p", "kernel", "--bin", "kernel"]);
@@ -78,56 +101,77 @@ pub(crate) fn build_kernel(
     for argument in linker_args {
         command.args(["-C", &format!("link-arg={argument}")]);
     }
-    run_command(
-        &mut command,
-        &format!("build kernel for {}", target.as_str()),
-    )
+    let action = format!("build kernel for {}", target.as_str());
+    let dir = kernel.make(|| run_command(&mut command, &action))?;
+    Ok(dir.join("kernel"))
 }
 
-/// The command that builds the service manager and its activation
-/// helpers, and the file of the manager; [`helpers`] names the others. Its
-/// lockfile names the version of workspace crates, which releases raise, so it
-/// builds without `--locked`. A feature of the manager is `init/<feature>`.
-pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
-    let dir = workspace_root().join("userspace").join("init");
+/// The service manager and its activation helpers.
+const SERVICE_MANAGER: [&str; 3] = ["init", "agenix-decrypt", "home-activate"];
+
+/// Builds the service manager and its helpers with `features`, of which one of
+/// the manager itself is `init/<feature>`. Returns the file of the manager;
+/// [`helpers`] names the others.
+pub(crate) fn build_service_manager(
+    target: Target,
+    flavor: Flavor,
+    features: &[&str],
+) -> Result<PathBuf, String> {
     let mut command = Command::new("cargo");
     command
-        .current_dir(&dir)
-        .args(["build", "--release", "--target", target.linux_target()])
-        .args(["-p", "init", "-p", "activation"])
-        .args([
-            "--bin",
-            "init",
-            "--bin",
-            "agenix-decrypt",
-            "--bin",
-            "home-activate",
-        ]);
-    let file = dir
+        .current_dir(service_manager_dir())
+        // Its lockfile names the version of workspace crates, which releases
+        // raise, so it builds without `--locked`.
+        .args(["build", "--profile", flavor.service_manager()])
+        .args(["--target", target.linux_target()])
+        .args(["-p", "init", "-p", "activation"]);
+    for bin in SERVICE_MANAGER {
+        command.args(["--bin", bin]);
+    }
+    for feature in features {
+        command.args(["--features", feature]);
+    }
+    let action = format!("build the service manager for {}", target.as_str());
+    let part = service_manager(target, flavor, features);
+    let dir = part.make(|| run_command(&mut command, &action))?;
+    Ok(dir.join("init"))
+}
+
+fn service_manager(target: Target, flavor: Flavor, features: &[&str]) -> Part {
+    let profile = flavor.service_manager();
+    let name = [&["service-manager", profile], features].concat().join("-");
+    let made = service_manager_dir()
         .join("target")
         .join(target.linux_target())
-        .join("release")
-        .join("init");
-    (command, file)
+        .join(profile);
+    Part::new(target, name.replace('/', "-"), made, &SERVICE_MANAGER)
+}
+
+fn service_manager_dir() -> PathBuf {
+    workspace_root().join("userspace").join("init")
 }
 
 /// The programs that go beside the manager `init` in `/usr/lib/epitaph`.
 pub(crate) fn helpers(init: &Path) -> Vec<(String, PathBuf)> {
-    ["agenix-decrypt", "home-activate"]
-        .into_iter()
-        .map(|name| (name.into(), init.with_file_name(name)))
+    SERVICE_MANAGER[1..]
+        .iter()
+        .map(|name| (name.to_string(), init.with_file_name(name)))
         .collect()
 }
 
-pub(crate) fn build_service_manager(target: Target) -> Result<PathBuf, String> {
-    let (mut command, file) = service_manager(target);
-    let action = format!("build the service manager for {}", target.as_str());
-    run_command(&mut command, &action)?;
-    Ok(file)
+pub(crate) fn build_translator(target: Target) -> Result<PathBuf, String> {
+    let file = translator_file(target);
+    let made = file.parent().expect("it is in a directory").to_path_buf();
+    let part = Part::new(target, "translator", made, &["translator"]);
+    let dir = part.make(|| translator_with(target, &[]).map(drop))?;
+    Ok(dir.join("translator"))
 }
 
-pub(crate) fn build_translator(target: Target) -> Result<PathBuf, String> {
-    translator_with(target, &[])
+fn translator_file(target: Target) -> PathBuf {
+    workspace_root()
+        .join("userspace/translator/target")
+        .join(target.linux_target())
+        .join("release/translator")
 }
 
 /// Builds the translator with more arguments for cargo.
@@ -139,13 +183,25 @@ pub(crate) fn translator_with(target: Target, options: &[&str]) -> Result<PathBu
             .args(options),
         "build the translator",
     )?;
-    Ok(dir
-        .join("target")
-        .join(target.linux_target())
-        .join("release/translator"))
+    Ok(translator_file(target))
 }
 
-pub(crate) fn build_loader(target: Target) -> Result<(), String> {
+/// Where the loader is once [`build_loader`] has returned.
+pub(crate) fn loader_path(target: Target) -> PathBuf {
+    loader(target).dir().join(LOADER)
+}
+
+const LOADER: &str = "loader.efi";
+
+fn loader(target: Target) -> Part {
+    let made = workspace_root()
+        .join("target")
+        .join(target.loader_target())
+        .join("release");
+    Part::new(target, "loader", made, &[LOADER])
+}
+
+pub(crate) fn build_loader(target: Target) -> Result<PathBuf, String> {
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
     command.args([
@@ -156,8 +212,7 @@ pub(crate) fn build_loader(target: Target) -> Result<(), String> {
         "--target",
         target.loader_target(),
     ]);
-    run_command(
-        &mut command,
-        &format!("build loader for {}", target.as_str()),
-    )
+    let action = format!("build loader for {}", target.as_str());
+    let dir = loader(target).make(|| run_command(&mut command, &action))?;
+    Ok(dir.join(LOADER))
 }
