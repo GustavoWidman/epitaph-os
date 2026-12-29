@@ -21,8 +21,11 @@ const MIB: usize = 1 << 20;
 const SIZE: usize = 24 * MIB;
 /// The size of the file that is in memory when a program needs that.
 const CACHED: usize = 48 * MIB;
-/// How long the writer may take until it waits.
-const FILLING: Duration = Duration::from_secs(4);
+/// How long the writer may take until it waits, and is seen to.
+const FILLING: Duration = Duration::from_secs(6);
+/// Once the server has said nothing for a second, `MemAvailable` leaves out what
+/// waits for it, which a program that needs memory goes by.
+const STUCK: Duration = Duration::from_millis(1500);
 /// How much longer than before everything may take, which a server that has to
 /// be waited for would be far beyond.
 const SPARE: Duration = Duration::from_secs(2);
@@ -83,11 +86,12 @@ fn write_on(file: &File, written: &AtomicU64, is_enough: impl Fn() -> bool) -> u
     }
 }
 
+/// Waits until the writer has not gone on for [`STUCK`].
 fn until_stuck(written: &AtomicU64) {
     let start = Instant::now();
     loop {
         let before = written.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(STUCK);
         if before > 0 && written.load(Ordering::Relaxed) == before {
             return;
         }
