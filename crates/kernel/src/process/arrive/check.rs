@@ -11,11 +11,11 @@
 
 use handover::{
     parts::{
-        self, BridgePort, CallFilter, Credentials, Descriptors, File, Gone, Group, GroupFile,
-        Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttributes, MemoryFilesystem,
-        MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe, Process, RawSocket,
-        SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread,
-        TunDevice, UdpSocket, UnixSocket, WireguardDevice,
+        self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
+        GroupFile, Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, Names, Namespace, NetlinkSocket, PacketSocket, Pipe,
+        Process, RawSocket, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space,
+        TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -29,7 +29,11 @@ use crate::{
     inet::{errors::record::error_again, filter, record::check_attributes, Common},
     ipc,
     namespace::uts,
-    netdev::{bridge, known, netlink, socket::Settings, tun, wireguard},
+    netdev::{
+        bridge, known, netlink,
+        socket::{Extra, Settings},
+        tun, wireguard,
+    },
     pidfd, pipe,
     process::seccomp,
     sched::reschedule_if_needed,
@@ -143,7 +147,7 @@ fn check_sockets(record: &Record) -> Result<(), Error> {
         error_again(left.error).map(drop)
     })?;
     each(&record.packet_sockets, PacketSocket::NAME, |left| {
-        Settings::arrived(&left.options)?;
+        Settings::arrived(&left.options, None)?;
         error_again(left.error).map(drop)
     })?;
     each(
@@ -162,6 +166,9 @@ fn check_sockets(record: &Record) -> Result<(), Error> {
     )?;
     each(&record.socket_attributes, SocketAttributes::NAME, |own| {
         check_attributes(&own.attributes)
+    })?;
+    each(&record.further_options, FurtherOptions::NAME, |own| {
+        Extra::arrived(own).map(drop)
     })
 }
 

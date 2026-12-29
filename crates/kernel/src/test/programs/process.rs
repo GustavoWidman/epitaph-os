@@ -1134,6 +1134,14 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             again.socket_attributes == record.socket_attributes,
             "other attributes of sockets",
         ),
+        (
+            again.further_options == record.further_options,
+            "other options of sockets",
+        ),
+        (
+            again.frame_marks == record.frame_marks,
+            "other marks of frames",
+        ),
         (again.epolls == record.epolls, "other epolls"),
         (again.interests == record.interests, "other files in epolls"),
         (again.spaces == record.spaces, "another address space"),

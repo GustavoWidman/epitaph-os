@@ -6,12 +6,12 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::{
     socket::{AF_NETLINK, AF_PACKET, MSG_DONTWAIT, SOCK_DGRAM, SOCK_RAW},
-    OpenFlags,
+    OpenFlags, SocketOption,
 };
 use bpf::{Instruction, Program};
 use cred::Cred;
 use handover::{
-    parts::{Holder, NetlinkPeer, PacketMember, To},
+    parts::{FurtherOptions, FurtherSwitches, Holder, NetlinkPeer, PacketMember, To},
     Record,
 };
 use net::Bytes;
@@ -36,6 +36,7 @@ use crate::{
 const PROTOCOL: u16 = 0x9301;
 const USER: u32 = 5;
 const PACKET_ADD_MEMBERSHIP: u32 = 1;
+const PACKET_STATISTICS: u32 = 6;
 const PACKET_AUXDATA: u32 = 8;
 const PACKET_VERSION: u32 = 10;
 const PACKET_VNET_HDR: u32 = 15;
@@ -49,6 +50,8 @@ const KEPT: u32 = 100;
 const FRAMES: usize = 150;
 /// A kind of membership that asks an interface for nothing.
 const NO_KIND: u16 = 9;
+/// The priority of the frames. Each has its length as its mark.
+const PRIORITY: u32 = 5;
 
 /// Adds the sockets to `files`.
 pub fn add(files: &FdTable) -> TestResult {
@@ -84,7 +87,6 @@ fn add_packet_sockets(files: &FdTable) -> TestResult {
     let tell_times = |tells| {
         receiver.set_settings(&mut |settings| {
             settings.stamps.set(SO_TIMESTAMP, tells);
-            settings.receive_buffer = 1 << 24;
         });
     };
     tell_times(true);
@@ -105,6 +107,18 @@ fn add_packet_sockets(files: &FdTable) -> TestResult {
     address[4..8].copy_from_slice(&LOOPBACK.to_ne_bytes());
     let bound = sender.bind(&address);
     bound.map_err(|_| "a packet socket is not bound")?;
+    set_options(&*sender, &OF_SENDER)?;
+    set_options(&*receiver, &[(SocketOption::SO_RXQ_OVFL, 1)])?;
+    // It loses one, which the statistics tell once.
+    let make_room = |room| {
+        receiver.set_settings(&mut |settings| settings.receive_buffer = room);
+    };
+    make_room(0);
+    send(&sender, 0)?;
+    make_room(1 << 24);
+    let lost = receiver.option(SOL_PACKET, PACKET_STATISTICS, 8);
+    let lost = lost.map_err(|_| "no statistics")?.0;
+    check(lost[4..8] == 1u32.to_ne_bytes(), "no frame is lost")?;
     for at in 0..=FRAMES {
         send(&sender, at)?;
     }
@@ -122,6 +136,44 @@ fn add_packet_sockets(files: &FdTable) -> TestResult {
     )
 }
 
+/// What the sender has, whose values are not those of a new socket.
+const OF_SENDER: [(SocketOption, i32); 5] = [
+    (SocketOption::SO_MARK, -9),
+    (SocketOption::SO_INCOMING_CPU, 1),
+    (SocketOption::SO_BUSY_POLL_BUDGET, 65_535),
+    (SocketOption::SO_BUF_LOCK, 2),
+    (SocketOption::SO_RCVPRIORITY, 1),
+];
+
+fn set_options(socket: &dyn LinkSocket, all: &[(SocketOption, i32)]) -> TestResult {
+    for &(option, value) in all {
+        let mut done = Ok(());
+        socket.set_settings(&mut |settings| done = settings.extra.set(option, value));
+        done.map_err(|_| "a socket without an option")?;
+    }
+    socket.set_settings(&mut |settings| {
+        settings.extra.rate = 1 << 40;
+        settings.extra.departures = Some(1);
+    });
+    Ok(())
+}
+
+/// Those that [`set_options`] gives each socket, and else those of a new one.
+fn further(socket: Holder) -> FurtherOptions {
+    FurtherOptions {
+        socket,
+        switches: FurtherSwitches::default(),
+        mark: 0,
+        rate: 1 << 40,
+        departures: Some(1),
+        cpu: -1,
+        polling: 0,
+        budget: 0,
+        locks: [false; 2],
+        lost: 0,
+    }
+}
+
 /// A frame with `len` bytes behind its header.
 fn send(sender: &PacketSocket, len: usize) -> TestResult {
     let mut frame = [0; HEADER].to_vec();
@@ -132,7 +184,11 @@ fn send(sender: &PacketSocket, len: usize) -> TestResult {
         frame.len(),
         &mut read,
         None,
-        Wishes::default(),
+        Wishes {
+            mark: Some(len as u32),
+            priority: Some(PRIORITY),
+            ..Wishes::default()
+        },
         MSG_DONTWAIT,
     );
     sent.map_err(|_| "a frame is not sent")
@@ -168,6 +224,7 @@ fn add_netlink(files: &FdTable) -> TestResult {
     let bound = socket.bind(&address(PORT));
     bound.map_err(|_| "a socket of netlink is not bound")?;
     label(&*socket)?;
+    set_options(&*socket, &[(SocketOption::SO_BUSY_POLL, 50)])?;
     let connected = socket.connect(&address(PORT + 1));
     connected.map_err(|_| "a socket of netlink has no peer")?;
     for name in [NETLINK_PKTINFO, NETLINK_EXT_ACK] {
@@ -197,7 +254,18 @@ fn netlink_is_in(record: &Record) -> TestResult {
         group: GROUP,
     };
     check(socket.peer.as_ref() == Some(&peer), "another peer")?;
-    is_labeled(record, &Holder::netlink(socket.number))?;
+    let holder = Holder::netlink(socket.number);
+    is_labeled(record, &holder)?;
+    let wanted = FurtherOptions {
+        polling: 50,
+        ..further(holder.clone())
+    };
+    check(
+        record.further_options_of(&holder) == Some(&wanted),
+        "other further options of netlink",
+    )?;
+    let of_new = record.further_options_of(&Holder::netlink(new.number));
+    check(of_new.is_none(), "a new socket with further options")?;
     check(
         socket.tells_groups && socket.explains_errors && !socket.is_strict,
         "other options of netlink",
@@ -253,6 +321,31 @@ pub fn are_in(record: &Record) -> TestResult {
     let is_there = filter.is_some_and(|filter| !filter.is_locked && filter.program.len() == 1);
     check(is_there, "another filter of frames")?;
     is_labeled(record, &holder)?;
+    let marks = record.marks_in(&holder).iter().flat_map(|some| &some.marks);
+    let marks = marks.map(|one| (one.mark, one.priority, one.lost));
+    check(
+        marks.eq((1..=FRAMES).map(|len| (len as u32, PRIORITY, 1))),
+        "other marks of frames",
+    )?;
+    let of_receiver = FurtherOptions {
+        switches: FurtherSwitches::LOSSES,
+        lost: 1,
+        ..further(holder.clone())
+    };
+    let of_sender = FurtherOptions {
+        switches: FurtherSwitches::PRIORITY,
+        mark: -9i32 as u32,
+        cpu: 1,
+        budget: 65_535,
+        locks: [false, true],
+        ..further(Holder::packet(sender.number))
+    };
+    for wanted in [of_receiver, of_sender] {
+        check(
+            record.further_options_of(&wanted.socket) == Some(&wanted),
+            "other further options of a packet socket",
+        )?;
+    }
     let member = PacketMember {
         interface: LOOPBACK,
         kind: NO_KIND,
@@ -301,6 +394,10 @@ pub fn put_in_order(record: &mut Record) {
     let notices = record.notices.iter_mut().map(|some| &mut some.socket);
     let attributes = record.socket_attributes.iter_mut();
     let others = filters.chain(attributes.map(|own| &mut own.socket));
+    let options = record.further_options.iter_mut();
+    let others = others.chain(options.map(|own| &mut own.socket));
+    let marks = record.frame_marks.iter_mut();
+    let others = others.chain(marks.map(|some| &mut some.socket));
     for holder in frames.chain(notices).chain(bytes).chain(others) {
         if *holder == Holder::packet(holder.number) {
             sockets.put(&mut holder.number);
@@ -310,4 +407,7 @@ pub fn put_in_order(record: &mut Record) {
     }
     record.frames.sort_by_key(|some| some.socket.number);
     record.notices.sort_by_key(|some| some.socket.number);
+    record.frame_marks.sort_by_key(|some| some.socket.number);
+    let key = |holder: &Holder| (holder.kind, holder.number);
+    record.further_options.sort_by_key(|own| key(&own.socket));
 }
