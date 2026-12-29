@@ -24,4 +24,21 @@ fields! {
         pub is_protected: bool,
         pub protected_partitions: Vec<u32>,
     }
+
+    /// A disk or a partition of one, as far as the next kernel does not learn it
+    /// from the disk.
+    pub struct DiskPart {
+        /// The name of the disk, such as `vda`, its device number as `stat`
+        /// shows it, and whether `BLKROSET` made it read-only.
+        pub name: Bytes,
+        pub disk: u64,
+        pub is_disk_protected: bool,
+        /// The number of the partition, or 0 for the whole disk. Then the same
+        /// of that.
+        pub partition: u32,
+        pub device: u64,
+        pub is_protected: bool,
+        /// The length of the partition, or of the disk, in bytes.
+        pub len: u64,
+    }
 }

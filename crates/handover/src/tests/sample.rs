@@ -469,7 +469,7 @@ fn swap_areas() -> Vec<SwapArea> {
         lost: Vec::new(),
         disk: None,
     };
-    let disk = SwapDisk {
+    let disk = DiskPart {
         name: bytes(b"vda"),
         disk: 0xfe00,
         is_disk_protected: false,

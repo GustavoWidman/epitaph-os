@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ::swap::Entry;
 use abi::Errno;
 use handover::{
-    parts::{Owner, Place, SwapArea, SwapDisk, SwappedPages, SwappedRun},
+    parts::{DiskPart, Owner, Place, SwapArea, SwappedPages, SwappedRun},
     Record, Why,
 };
 use vfs::{Dev, Path};
@@ -123,10 +123,10 @@ impl Area {
     }
 }
 
-fn disk_of(device: &Arc<BlockDevice>) -> Result<SwapDisk, Errno> {
+fn disk_of(device: &Arc<BlockDevice>) -> Result<DiskPart, Errno> {
     let partition = device.partition.as_ref().map_or(0, |at| at.number);
     let whole = block::whole_of(device).ok_or(Errno::ENXIO)?;
-    Ok(SwapDisk {
+    Ok(DiskPart {
         name: bytes_of(device.disk.name.as_bytes())?,
         disk: whole.dev.encode(),
         is_disk_protected: whole.is_protected(),

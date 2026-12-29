@@ -3,10 +3,10 @@
 
 use alloc::vec::Vec;
 
-use super::Place;
+use super::{DiskPart, Place};
 use crate::{
     section,
-    wire::{fields, Bytes, Field},
+    wire::{fields, Field},
 };
 
 fields! {
@@ -28,23 +28,7 @@ fields! {
         /// The slots that could not be written, in rising order.
         pub lost: Vec<u32>,
         /// None if it is a file.
-        pub disk: Option<SwapDisk>,
-    }
-
-    /// The disk that an area is on.
-    pub struct SwapDisk {
-        /// Its name, such as `vda`, its device number as `stat` shows it, and
-        /// whether `BLKROSET` made it read-only.
-        pub name: Bytes,
-        pub disk: u64,
-        pub is_disk_protected: bool,
-        /// The number of the partition, or 0 for the whole disk. Then the same
-        /// of that.
-        pub partition: u32,
-        pub device: u64,
-        pub is_protected: bool,
-        /// The length of the partition, or of the disk, in bytes.
-        pub len: u64,
+        pub disk: Option<DiskPart>,
     }
 
     /// The pages of an address space that are in no frame. One may have several
