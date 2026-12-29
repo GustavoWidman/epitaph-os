@@ -60,7 +60,8 @@ fn main() {
          for name in rights reading lost killed; do echo $name > $name; done",
     );
     must(fs::create_dir_all(AT), AT);
-    mount("/", "vers=4.2");
+    // Nothing that is known gets old while a slow machine counts.
+    mount("/", "vers=4.2,actimeo=600");
     alone(&mut beside);
     crowd(&mut beside);
     past(&mut beside);
