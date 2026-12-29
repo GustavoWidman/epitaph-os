@@ -3,6 +3,7 @@
 use core::{
     slice,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use epitaph_boot::BootInfo;
@@ -48,6 +49,12 @@ fn options_in(line: &str) -> impl Iterator<Item = &str> {
 /// What follows `<key>=` the last time it is there.
 pub fn value(key: &str) -> Option<&'static str> {
     value_in(text(), key)
+}
+
+/// The whole seconds that `<key>=` says, if it says any.
+pub(crate) fn seconds(key: &str) -> Option<Duration> {
+    let seconds = value(key)?.parse::<u32>().ok()?;
+    Some(Duration::from_secs(seconds.into()))
 }
 
 pub(crate) fn value_in<'a>(line: &'a str, key: &str) -> Option<&'a str> {

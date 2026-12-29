@@ -153,7 +153,7 @@ The manager's properties say of this watchdog what systemd's say of one of a dev
 
 `RuntimeWatchdogSec=` under `[Manager]` of `system.conf` or of a drop-in replaces the seconds of the command line, or asks for the watchdog on a machine whose command line does not. PID 1 reads it at boot and at `daemon-reload`, and writes twice as often as it has to, as systemd does. Less than 10 seconds counts as 10. `off`, `0` or no time leaves the command line's, where systemd then has no watchdog. `RebootWatchdogSec=` says how long the end of a restart may take once the units have stopped, in place of twice the seconds. `epitaph.watchdog=0` on the command line turns the watchdog off whatever `system.conf` says.
 
-The clock of a virtual machine that was paused, migrated or resumed from a snapshot may jump past the deadline before PID 1 gets to run. The first look at the time that finds the deadline over therefore grants 30 seconds more, and only one after those resets the machine.
+The clock of a virtual machine that was paused, migrated or resumed from a snapshot may jump past the deadline before PID 1 gets to run. The first look at the time that finds the deadline over therefore grants 30 seconds more, or as many as `epitaph.watchdog-grace=` on the command line says, and only one after those resets the machine.
 
 ## The image of a release
 
