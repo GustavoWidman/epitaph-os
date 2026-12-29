@@ -61,7 +61,7 @@ impl Cli {
             CommandLine::Test(options) => test::run(options),
             CommandLine::Bench(options) => test::bench(options),
             CommandLine::Lint => commands::lint(),
-            CommandLine::Host { part } => commands::host(part),
+            CommandLine::Host { part, names } => commands::host(part, &names),
             CommandLine::GenAbi => gen_abi::gen_abi(),
             CommandLine::Numbers => numbers::numbers(),
         }
@@ -113,6 +113,8 @@ enum CommandLine {
         /// Run this part alone, as each machine of CI does.
         #[arg(long, value_enum)]
         part: Option<commands::HostPart>,
+        /// Run the tests of these crates and these scripts in Python alone.
+        names: Vec<String>,
     },
     #[command(
         name = "gen-abi",
