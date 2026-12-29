@@ -361,13 +361,11 @@ pub fn go_on(record: &Record, sockets: &Numbered) -> Result<(), Errno> {
 }
 
 /// Whether an interface of those that are `left` is gone from `net`, or there
-/// is one that they lack.
+/// is one that they lack. Both are in the order of their numbers.
 fn has_other_links(left: &[parts::Interface], net: &Net) -> bool {
     let config = net.config();
-    let has = |index| left.iter().any(|left| left.number == index);
-    let known = config.links.iter().filter(|link| has(link.index()));
-    let all = [config.links.iter().count(), left.len()];
-    all != [known.count(); 2]
+    let there = config.links.iter().map(|link| link.index());
+    !there.eq(left.iter().map(|left| left.number))
 }
 
 impl NetlinkSocket {
