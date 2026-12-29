@@ -1,10 +1,12 @@
 //! Has the disks that are made of others go on under one kernel after another.
 //! The root is an encrypted volume, whose passphrase nobody has any more, and
 //! programs work with files on a disk that is encrypted and made of parts of
-//! two others. Another one is suspended all the while.
+//! two others. A file there, whose name is gone, is a disk with a filesystem as
+//! well. Another one is suspended all the while.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -18,7 +20,7 @@ use cases::identity::{expect, must};
 use cases::kernel_log::KernelLog;
 use cases::namespaces::pivot_root;
 use cases::pty::{self, TIOCSCTTY};
-use cases::raw::EBUSY;
+use cases::raw::{call, Sys, EBUSY};
 use disk::next::{self, say, Next, INIT};
 use disk::random_byte;
 use disk::stay::{self, compare, make, mount, names, unmount, Child};
@@ -36,6 +38,8 @@ const STAY: &str = "stay";
 const NEW: &str = "/new";
 const OLD: &str = "/old";
 const DATA: &str = "/data";
+const LOOP: &str = "/loop";
+const MEMORY: &str = "/memory";
 const KEY: &str = "/key";
 const MOVE: u64 = 1 << 13;
 const O_DIRECT: i32 = if cfg!(target_arch = "aarch64") {
@@ -52,6 +56,16 @@ const START: usize = 4096;
 /// long each is.
 const PARTS: [u64; 2] = [2 * MIB, 4 * MIB];
 const PART: u64 = 2 * MIB;
+/// The loop disks on a file of the encrypted disk, on one in memory and on a
+/// disk. The last one is none that each kernel makes.
+const ON_DISK: &str = "/dev/loop3";
+const IN_MEMORY: &str = "/dev/loop5";
+const ON_DEVICE: &str = "/dev/loop21";
+/// Where the one in memory starts in its file.
+const OFFSET: u64 = 512;
+/// One that each kernel makes and that is taken away.
+const REMOVED: u64 = 6;
+const LOOP_CTL_REMOVE: u64 = 0x4c81;
 
 fn main() -> ! {
     let own = std::env::args().next().unwrap_or_default();
@@ -104,7 +118,9 @@ fn move_on() -> ! {
     encrypt(&stay::disk(0));
     mount(&mapped("root"), NEW, "ext4", 0, "");
     let within = |path: &str| format!("{NEW}{path}");
-    for path in [OLD, DATA, "/etc", "/nix", "/dev", "/proc", "/sys", "/run"] {
+    for path in [
+        OLD, DATA, LOOP, MEMORY, "/etc", "/nix", "/dev", "/proc", "/sys", "/run",
+    ] {
         make(&within(path));
     }
     make(&within("/libexec"));
@@ -192,6 +208,7 @@ impl Disks {
         };
         own.pair();
         own.parts();
+        own.loops();
         own.look();
         own
     }
@@ -254,6 +271,41 @@ impl Disks {
         tool("dmsetup", &["suspend", "resting"]);
     }
 
+    /// Three disks on files and on another disk, one of them below a mapped one.
+    fn loops(&self) {
+        let image = format!("{DATA}/image");
+        let file = must(File::create(&image), &image);
+        must(file.set_len(8 << 20), &image);
+        drop(file);
+        let table = "label: gpt\nstart=2048, size=10240, name=files\nstart=12288, size=2048\n";
+        tool_with("sfdisk", &["-q", &image], table);
+        tool("losetup", &["--partscan", ON_DISK, &image]);
+        let part = format!("{ON_DISK}p1");
+        tool("mkfs.ext4", &["-q", &part]);
+        mount(&part, LOOP, "ext4", 0, "");
+        must(fs::remove_file(&image), &image);
+
+        mount("none", MEMORY, "tmpfs", 0, "");
+        let image = format!("{MEMORY}/image");
+        must(fs::write(&image, bytes_from(0, 1 << 20)), &image);
+        let offset = OFFSET.to_string();
+        tool("losetup", &["--offset", &offset, IN_MEMORY, &image]);
+        create(&["above"], &format!("0 {} linear {IN_MEMORY} 0\n", MIB - 8));
+
+        let (offset, len) = ((PARTS[0] * SECTOR).to_string(), START.to_string());
+        let place = ["--offset", &offset, "--sizelimit", &len];
+        let how = ["--read-only", "--sector-size", "4096"];
+        tool(
+            "losetup",
+            &[&place[..], &how, &[ON_DEVICE, &self.last]].concat(),
+        );
+        tool("blockdev", &["--setra", "1024", ON_DEVICE]);
+
+        let control = must(File::open("/dev/loop-control"), "loop-control");
+        let ask = [control.as_raw_fd() as u64, LOOP_CTL_REMOVE, REMOVED];
+        must(call(Sys::ioctl, ask), "taking a loop disk away");
+    }
+
     /// What there is to say of all of them.
     fn describe(&self) -> Vec<(String, String)> {
         let mut all = Vec::new();
@@ -267,6 +319,10 @@ impl Disks {
             let said = tool("dmsetup", arguments);
             all.push((format!("dmsetup {arguments:?}"), sorted(&said)));
         }
+        let columns = "NAME,SIZELIMIT,OFFSET,AUTOCLEAR,RO,BACK-FILE,BACK-INO,BACK-MAJ:MIN,\
+                       MAJ:MIN,DIO,LOG-SEC";
+        let said = tool("losetup", &["--list", "--raw", "--output", columns]);
+        all.push(("losetup".into(), said));
         for path in ["/proc/partitions", "/proc/mounts"] {
             all.push((path.into(), must(fs::read_to_string(path), path)));
         }
@@ -277,21 +333,21 @@ impl Disks {
                 let path = format!("{directory}/{list}");
                 all.push((path.clone(), format!("{:?}", names(&path))));
             }
-            if !name.starts_with("dm-") {
-                continue;
-            }
-            for file in [
+            let own: &[&str] = match name.starts_with("dm-") {
+                true => &["dm/name", "dm/uuid", "dm/suspended"],
+                false if name.starts_with("loop") => &[],
+                false => continue,
+            };
+            let of_any = [
                 "dev",
                 "size",
                 "ro",
                 "diskseq",
-                "dm/name",
-                "dm/uuid",
-                "dm/suspended",
                 "queue/read_ahead_kb",
                 "queue/logical_block_size",
                 "queue/discard_max_bytes",
-            ] {
+            ];
+            for file in of_any.iter().chain(own) {
                 let path = format!("{directory}/{file}");
                 all.push((path.clone(), must(fs::read_to_string(&path), &path)));
             }
@@ -309,7 +365,19 @@ impl Disks {
     fn look(&self) {
         let patches = &mapped("patches");
         let [first, second] = PARTS.map(|at| bytes_from(at * SECTOR, START));
-        expect(read_at(patches, 0) == Ok(first), true, "a linear part");
+        expect(
+            read_at(patches, 0).as_ref() == Ok(&first),
+            true,
+            "a linear part",
+        );
+        expect(read_at(ON_DEVICE, 0) == Ok(first), true, "a loop on a disk");
+        let in_memory = Ok(bytes_from(OFFSET, START));
+        expect(read_at(IN_MEMORY, 0) == in_memory, true, "a loop in memory");
+        expect(
+            read_at(&mapped("above"), 0) == in_memory,
+            true,
+            "one above it",
+        );
         let zeros = Ok(vec![0; START]);
         expect(read_at(patches, 8) == zeros, true, "a part of zeros");
         const EIO: i32 = 5;
@@ -323,6 +391,13 @@ impl Disks {
         tool("dmsetup", &["resume", "resting"]);
         let second = bytes_from(PARTS[1] * SECTOR, START);
         expect(read_at(resting, 0) == Ok(second), true, "the other table");
+        must(unmount(LOOP, 0), "unmounting the loop disk");
+        tool("e2fsck", &["-fn", &format!("{ON_DISK}p1")]);
+        tool("dmsetup", &["remove", "above"]);
+        for disk in [ON_DISK, IN_MEMORY, ON_DEVICE] {
+            tool("losetup", &["--detach", disk]);
+        }
+        expect(tool("losetup", &["--list"]), String::new(), "loop disks");
         must(unmount(DATA, 0), "unmounting the encrypted disk");
         tool("e2fsck", &["-fn", &mapped("data")]);
         for name in ["resting", "patches", "data", "pair"] {
@@ -412,7 +487,8 @@ fn children() -> Vec<Child> {
     vec![
         Child::new("that appends to the root", appends),
         Child::new("with a deleted file", has_deleted),
-        Child::new("that never stops to write", writes),
+        Child::new("that never stops to write", || writes("/data/busy")),
+        Child::new("that writes to a loop disk", || writes("/loop/busy")),
     ]
 }
 
@@ -460,17 +536,16 @@ fn has_deleted() -> impl FnMut() {
     }
 }
 
-/// Always has a write on its way to the disk that is made of two.
-fn writes() -> impl FnMut() {
-    const PATH: &str = "/data/busy";
+/// Always has a write on its way to the disk with the file `path`.
+fn writes(path: &'static str) -> impl FnMut() {
     const LEN: usize = 64 << 10;
     const PLACES: usize = 16;
     let options = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(PATH);
-    let file = Arc::new(must(options, PATH));
+        .open(path);
+    let file = Arc::new(must(options, path));
     // How often each place was written.
     let turns = Arc::new(Mutex::new((0_usize, [None; PLACES])));
     let (writer, own) = (file.clone(), turns.clone());
@@ -478,8 +553,8 @@ fn writes() -> impl FnMut() {
         let mut turns = own.lock().expect("nobody fails with it");
         let (turn, at) = (turns.0, turns.0 % PLACES);
         let bytes = bytes_from(turn as u64, LEN);
-        must(writer.write_all_at(&bytes, (at * LEN) as u64), PATH);
-        must(writer.sync_data(), PATH);
+        must(writer.write_all_at(&bytes, (at * LEN) as u64), path);
+        must(writer.sync_data(), path);
         turns.0 += 1;
         turns.1[at] = Some(turn);
         drop(turns);
@@ -498,7 +573,7 @@ fn writes() -> impl FnMut() {
         for (at, turn) in turns.1.iter().enumerate() {
             let Some(turn) = turn else { continue };
             let mut found = vec![0; LEN];
-            must(file.read_exact_at(&mut found, (at * LEN) as u64), PATH);
+            must(file.read_exact_at(&mut found, (at * LEN) as u64), path);
             let wanted = bytes_from(*turn as u64, LEN);
             expect(found == wanted, true, "whether what was written is there");
         }
