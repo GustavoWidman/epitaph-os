@@ -1515,9 +1515,10 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Answers a call for a job. As in systemd, the job is announced before,
+    /// and what other units have to say comes later: the call may have loaded
+    /// hundreds of them.
     fn job_reply(&mut self, client: u64, result: Result<JobId, Refusal>) {
-        // systemd flushes the anchor's JobNew before the method
-        // reply. Other new jobs are announced afterwards.
         let at = self
             .actions
             .iter()
@@ -1525,7 +1526,31 @@ impl<F: Files> Manager<F> {
                 |action| matches!(action, Action::JobNew { id, .. } if result.as_ref() != Ok(id)),
             )
             .unwrap_or(self.actions.len());
-        self.actions.insert(at, Action::JobReply { client, result });
+        let jobs = self.actions.split_off(at);
+        let mut before = std::mem::take(&mut self.actions);
+        let mut others = Vec::new();
+        if let Some(job) = result.as_ref().ok().and_then(|id| self.jobs.get(id)) {
+            let ended: Vec<UnitId> = before
+                .iter()
+                .filter_map(|action| match action {
+                    Action::JobRemoved { unit, .. } => Some(*unit),
+                    _ => None,
+                })
+                .collect();
+            // Transient units are those that the call made, and the end of a
+            // job comes after the change of its unit.
+            let can_wait = |unit: UnitId| {
+                unit != job.unit && !ended.contains(&unit) && !self.transient.contains(&unit)
+            };
+            (others, before) = before.into_iter().partition(|action| match action {
+                Action::UnitNew(name) => self.find(name).is_some_and(can_wait),
+                Action::UnitChanged(unit) => can_wait(*unit),
+                _ => false,
+            });
+        }
+        self.actions = before;
+        self.actions.push(Action::JobReply { client, result });
+        self.actions.extend(others.into_iter().chain(jobs));
     }
 
     /// Lets every deadline that has passed take effect.
