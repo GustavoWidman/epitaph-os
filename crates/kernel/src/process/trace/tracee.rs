@@ -116,6 +116,7 @@ fn stand(
         let mut state = trace.state.lock();
         state.standing = None;
         trace.standing.store(false, Ordering::Release);
+        trace.stepped.store(false, Ordering::Relaxed);
         let registers = state.registers.take().expect("the thread left them");
         (registers, state.answer.take())
     };
