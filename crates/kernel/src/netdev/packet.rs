@@ -33,6 +33,7 @@ use abi::{
     Errno, Ioctl,
 };
 use cred::{Capability, UserNs};
+use handover::sort_by_key;
 use net::{
     bytes::Checksum,
     charge, vnet,
@@ -162,6 +163,12 @@ impl Hooks {
         let room = |count| Ok::<_, Infallible>(Vec::with_capacity(count));
         let Ok(result) = self.replace(room, change);
         result
+    }
+
+    /// Lets go of all sockets at once, none of which gets a frame any more.
+    #[cfg(feature = "ktest")]
+    pub fn clear(&self) {
+        self.change_anyway(Vec::clear);
     }
 
     fn replace<T, E>(
@@ -663,13 +670,20 @@ impl PacketSocket {
 /// Takes sockets off a link that went down, which tells them, and puts them
 /// back on one that came up. It runs under the configuration's writer lock.
 pub(super) fn links_changed(net: &Net, config: &Config, changes: &LinkedList<Change>) {
+    let published = &net.packets.published;
+    if published.get().is_none_or(|hooks| hooks.is_empty()) {
+        return;
+    }
+    let links = changes.iter().filter_map(|change| match change {
+        Change::Link(index) => Some(*index),
+        Change::Closed(link) | Change::DelLink(link) => Some(link.index()),
+        _ => None,
+    });
+    // There may be as many of them as sockets.
+    let mut links: Vec<u32> = links.collect();
+    sort_by_key(&mut links, |index| *index);
     let changed = |hook: &Hook| {
-        let about = |change: &Change| match change {
-            Change::Link(index) => *index == hook.ifindex,
-            Change::Closed(link) | Change::DelLink(link) => link.index() == hook.ifindex,
-            _ => false,
-        };
-        if !changes.iter().any(about) {
+        if links.binary_search(&hook.ifindex).is_err() {
             return false;
         }
         match config.link(hook.ifindex).is_some_and(Link::is_up) {
@@ -677,8 +691,10 @@ pub(super) fn links_changed(net: &Net, config: &Config, changes: &LinkedList<Cha
             false => hook.active(),
         }
     };
-    let hooks = net.packets.published.get();
-    if !hooks.is_some_and(|hooks| hooks.iter().any(changed)) {
+    if !published
+        .get()
+        .is_some_and(|hooks| hooks.iter().any(changed))
+    {
         return;
     }
     let down = net.packets.change_anyway(|hooks| {
