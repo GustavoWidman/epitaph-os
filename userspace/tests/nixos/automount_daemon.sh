@@ -37,23 +37,28 @@ for at in $shown/source $shown/scratch $path; do
     if mounted $at; then told "a look at $at mounts it"; fi
 done
 for at in $hidden/source $shown/source $path; do
-    [ "$(cat $at/file)" = inside ] || told "$at/file is missing"
+    [ -f $at/file ] || told "$at/file is missing"
+done
+exec 4< $hidden/source/file 5< $shown/source/file 6< $path/file
+for at in $hidden/source $shown/source $path; do
+    [ "$(cat $at/file)" = inside ] || told "$at has another file"
     mounted $at || told "$at is not mounted"
 done
 [ "$(ls $hidden)" = source ] || told "other names show: $(ls $hidden)"
 if stat $hidden/none 2> /dev/null; then told "a name that no map has is there"; fi
 if ls $shown/broken/ 2> /dev/null; then told "a mount that fails is there"; fi
 if mkdir $hidden/own 2> /dev/null; then told "somebody else makes a name"; fi
+exec 4<&- 5<&- 6<&-
 
 # Several come to one name at once.
 for visitor in 1 2 3 4; do
     touch $hidden/scratch/$visitor &
 done
 wait
+exec 3< $hidden/scratch/1
 [ "$(ls $hidden/scratch | wc -l)" = 4 ] || told "not all got the same mount"
 
 # What nobody uses goes, and comes back.
-exec 3< $hidden/scratch/1
 gone $hidden/source
 gone $shown/source
 gone $path
