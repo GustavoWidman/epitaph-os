@@ -1,7 +1,10 @@
 //! Time as the stack sees it: nanoseconds of a monotonic clock that the
 //! caller reads.
 
-use core::{ops::Add, time::Duration};
+use core::{
+    ops::{Add, Sub},
+    time::Duration,
+};
 
 /// An instant of the caller's monotonic clock, in nanoseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,5 +40,15 @@ impl Add<Duration> for Instant {
     fn add(self, duration: Duration) -> Instant {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         Instant(self.0.saturating_add(nanos))
+    }
+}
+
+impl Sub<Duration> for Instant {
+    type Output = Instant;
+
+    /// Not before the clock began.
+    fn sub(self, duration: Duration) -> Instant {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        Instant(self.0.saturating_sub(nanos))
     }
 }

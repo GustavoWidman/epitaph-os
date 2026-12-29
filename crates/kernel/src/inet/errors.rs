@@ -117,6 +117,20 @@ impl Verdict {
     }
 }
 
+/// Whether the message of `header` is of a router that knows no way for what it
+/// got, as RFC 6069 lists them.
+pub fn has_no_way(header: &Header, v6: bool) -> bool {
+    use icmp::{v4, v6};
+    let (kind, code) = (header.kind, header.code);
+    match v6 {
+        true => kind == v6::DEST_UNREACHABLE && code == v6::NO_ROUTE,
+        false => {
+            kind == v4::DEST_UNREACHABLE
+                && matches!(code, v4::NET_UNREACHABLE | v4::HOST_UNREACHABLE)
+        }
+    }
+}
+
 /// The number that a message of `header` has for a program: the MTU of the
 /// link that a datagram was too big for, where in it the problem is, or the
 /// better router.

@@ -471,6 +471,20 @@ impl Connection {
         Events::NONE
     }
 
+    /// Hears that a router got the segment at `seq` and knows no way for it. So
+    /// it was not lost as the network is full, and the next try need not wait
+    /// longer than the last: RFC 6069.
+    pub fn try_sooner(&mut self, seq: Seq) {
+        let is_repeated = self.retries > 0 && self.backoff > 0 && !self.probes_then;
+        if !self.state.synchronized() || seq != self.snd_una || !is_repeated {
+            return;
+        }
+        let late = self.rto();
+        self.backoff -= 1;
+        let sooner = late - self.rto();
+        self.rto_at = self.rto_at.map(|at| at - sooner);
+    }
+
     /// Why the connection ends when the peer does not answer.
     fn silence(&self) -> Error {
         self.error.unwrap_or(Error::TimedOut)
@@ -1197,8 +1211,7 @@ impl Connection {
         let is_syn = self.state == State::SynSent;
         let limit = match self.state {
             State::SynSent => self.config.syn_retries.saturating_add(STEADY_SYNS),
-            State::SynReceived => SYNACK_RETRIES,
-            _ => MAX_RETRIES,
+            _ => SYNACK_RETRIES,
         };
         // A peer that shut its window over data on its way is alive as long as
         // it answers.
@@ -1207,6 +1220,9 @@ impl Connection {
             now.since(self.stats.last_ack_received) > 2 * MAX_RTO
         } else if self.orphaned {
             self.retries > 1 && self.is_given_up(now)
+        } else if self.state.synchronized() {
+            // By the time, as the tries may come faster than they do alone.
+            now.since(self.repeats_since) >= patience(MIN_RTO, MAX_RETRIES)
         } else {
             // The setting says how often a SYN goes out again if each waits
             // twice as long as the last, and with that for how long.
@@ -3847,6 +3863,41 @@ mod tests {
             assert_eq!(time.as_secs(), seconds, "{timeout}");
             assert_eq!(error, Some(Error::TimedOut));
         }
+    }
+
+    #[test]
+    fn a_router_without_a_way_has_the_next_try_come_sooner() {
+        let start = Instant(0);
+        let (mut tx, _) = connected(Config::default());
+        tx.sample_rtt(start, Duration::from_millis(1));
+        tx.sack = false;
+        stream(&mut tx, 2);
+        let una = tx.snd_una;
+        let first = tx.deadline().unwrap();
+        tx.try_sooner(una);
+        assert_eq!(tx.deadline(), Some(first));
+        let rto = first.since(start);
+        tx.on_timer(first, &mut Vec::new());
+        assert_eq!(tx.rto_at, Some(first + 2 * rto));
+        // Only of the one that was sent again.
+        tx.try_sooner(una + tx.mss);
+        assert_eq!(tx.rto_at, Some(first + 2 * rto));
+        tx.try_sooner(una);
+        tx.try_sooner(una);
+        assert_eq!(tx.rto_at, Some(first + rto));
+
+        // However many tries that makes, it lasts as long as without.
+        let mut now = first;
+        let mut tries = 0;
+        while tx.state != State::Closed {
+            now = tx.deadline().expect("a timer while it is open");
+            tx.on_timer(now, &mut Vec::new());
+            tx.try_sooner(una);
+            tries += 1;
+        }
+        assert!((924..930).contains(&now.since(start).as_secs()), "{now:?}");
+        assert!(tries > 1000, "{tries}");
+        assert_eq!(tx.error(), Some(Error::TimedOut));
     }
 
     #[test]

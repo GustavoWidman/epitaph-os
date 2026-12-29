@@ -169,7 +169,8 @@ fn returned(net: &Net, quoted: &Quoted, verdict: Verdict, report: &Report, out: 
         }
         ip::TCP if !verdict.too_big && verdict.error != Errno::EPROTO => {
             let key = (local, super::scoped(remote, report.arrival.index));
-            super::tcp::failed(key, quoted.sequence(), verdict.error, out)
+            let has_no_way = errors::has_no_way(&report.header, family == Family::V6);
+            super::tcp::failed(key, quoted.sequence(), verdict.error, has_no_way, out)
         }
         ip::ICMP | ip::ICMPV6 => {
             if let Some(socket) = pinged(net, quoted) {
