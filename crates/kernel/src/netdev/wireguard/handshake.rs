@@ -46,8 +46,10 @@ pub fn initiate(peer: &Arc<Peer>) {
     };
     let mut message = initiation.write();
     shaking.signer.sign(&mut message, inet::now());
-    drop(shaking);
+    // The peer's own handshake may end as soon as others get the lock, and
+    // ends the timer of this one.
     peer.initiated();
+    drop(shaking);
     peer.post_handshake(&message);
 }
 
