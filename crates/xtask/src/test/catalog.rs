@@ -1123,6 +1123,7 @@ pub(super) const CONFINED_TEST: &str = "kexec::confined";
 pub(super) const NAMESPACES_TEST: &str = "kexec::namespaces";
 pub(super) const OVERLAYS_TEST: &str = "kexec::overlays";
 pub(super) const CONTAINER_TEST: &str = "kexec::container";
+pub(super) const TAILNET_TEST: &str = "kexec::tailnet";
 pub(super) const UNITS_TEST: &str = "kexec::units";
 /// The tests of the kexec boot that need another machine than the one the others
 /// look at, so each has a boot of its own.
@@ -1152,6 +1153,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     NAMESPACES_TEST,
     OVERLAYS_TEST,
     CONTAINER_TEST,
+    TAILNET_TEST,
     UNITS_TEST,
 ];
 
