@@ -19,7 +19,7 @@
 //! `MEMORY_TYPE_INTERRUPT_TABLES`, and the next kernel goes on with them.
 
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use epitaph_boot::{map::is_all, MEMORY_TYPE_INTERRUPT_TABLES};
 use spin::Once;
@@ -29,6 +29,7 @@ use super::{
     timer,
 };
 use crate::{
+    arch::{CurrentArch, Platform},
     irq::Msi,
     log,
     mm::{self, frame, paging::map_mmio, PhysAddr},
@@ -147,7 +148,6 @@ pub(super) fn init_lpis(gicd_typer: u32, its_bases: &[u64], gicr: usize) {
             // SAFETY: the table is this long, and only the redistributors
             // read it.
             unsafe { table.to_virt().as_ptr::<u8>().write_bytes(0, len) };
-            fence(Ordering::SeqCst);
             ID_BITS.store(id_bits, Ordering::Relaxed);
             Some(table)
         }
@@ -451,7 +451,6 @@ pub(super) fn allocate_msi(
                 .add((lpi - FIRST_LPI) as usize)
                 .write_volatile(LPI_PRIORITY | LPI_RES1 | LPI_ENABLE)
         };
-        fence(Ordering::SeqCst);
         its.command([
             0x0a | u64::from(device_id) << 32,
             u64::from(event) | u64::from(lpi) << 32,
@@ -493,7 +492,6 @@ impl Its {
             // SAFETY: the slot is one 32-byte command inside the queue.
             unsafe { ((slot + index * 8) as *mut u64).write_volatile(word) };
         }
-        fence(Ordering::SeqCst);
         let next = (offset + 32) % QUEUE_SIZE;
         write64(self.mmio + GITS_CWRITER, next as u64);
         while read64(self.mmio + GITS_CREADR) as usize % QUEUE_SIZE != next {
@@ -506,7 +504,10 @@ fn read32(address: usize) -> u32 {
     unsafe { mmio::read::<u32>(address) }
 }
 
+/// Writes a register. The GIC sees what was written to its tables and to the
+/// command queue before.
 fn write32(address: usize, value: u32) {
+    CurrentArch::io_barrier();
     unsafe { mmio::write::<u32>(address, value) };
 }
 
@@ -514,6 +515,8 @@ fn read64(address: usize) -> u64 {
     unsafe { mmio::read::<u64>(address) }
 }
 
+/// The same for one of 64 bits.
 fn write64(address: usize, value: u64) {
+    CurrentArch::io_barrier();
     unsafe { mmio::write::<u64>(address, value) };
 }
