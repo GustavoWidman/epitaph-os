@@ -54,7 +54,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: ${{ inputs.arch }}
-          kernel: ${{ inputs.level != 'whole' && inputs.arch || '' }}
+          kernel: ${{ inputs.level != 'whole' && format('{0}{1}', inputs.arch, matrix.key == '-kexec' && matrix.key || '') || '' }}
       - name: Compile what the machines need
         env:
           # The names of files that a pull request adds are in here.

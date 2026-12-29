@@ -59,6 +59,17 @@ runner = "ubuntu-24.04-arm"
 build = "env -u CI cargo xtask products /tmp/products console::shell ktest --arch aarch64 --kernel epitaph --quick"
 lines = 200
 
+# The second one of the `kexec` boot, which cargo compiles in another directory.
+[kernels.x86_64-kexec]
+runner = "ubuntu-24.04-arm"
+build = "env -u CI cargo xtask products /tmp/products kexec --share second-kernel --arch x86_64 --kernel epitaph --quick"
+lines = 200
+
+[kernels.aarch64-kexec]
+runner = "ubuntu-24.04-arm"
+build = "env -u CI cargo xtask products /tmp/products kexec --share second-kernel --arch aarch64 --kernel epitaph --quick"
+lines = 200
+
 # The dev shells, with the runners that enter them. `ci-boot` has the flake's
 # packages for the machines with it.
 [shells]
