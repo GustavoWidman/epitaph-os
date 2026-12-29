@@ -151,6 +151,10 @@ name = "units_stay"
 path = "src/units_stay.rs"
 
 [[bin]]
+name = "moments_pass"
+path = "src/moments_pass.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"
 

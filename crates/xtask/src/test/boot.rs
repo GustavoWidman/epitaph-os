@@ -19,11 +19,11 @@ use super::catalog::{
     CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
     KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MAIL_RESETS,
-    MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NO_SCREEN,
-    OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
-    SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
-    TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
+    MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
+    NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
+    RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -265,6 +265,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (CONTAINER_TEST, run_container),
         (TAILNET_TEST, run_tailnet),
         (UNITS_TEST, run_units),
+        (MOMENTS_TEST, run_moments),
         (SECRETS_TEST, run_secrets),
     ];
     let run = runs
@@ -626,6 +627,13 @@ fn run_confined(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> 
 fn run_units(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: units stopped in order before the trial ended";
     let options = "init=/libexec/units_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has programs hold for a moment what no kernel takes over.
+fn run_moments(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: nothing stopped for what ended by itself";
+    let options = "init=/libexec/moments_pass panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
