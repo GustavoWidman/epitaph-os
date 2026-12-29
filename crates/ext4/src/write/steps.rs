@@ -199,6 +199,13 @@ impl<S: BlockSource> Filesystem<S> {
         step.begins() || self.pending_blocks() <= self.most_blocks()
     }
 
+    /// Whether the log has room for a transaction with `blocks` more, which
+    /// are of the map of one file.
+    pub(super) fn has_place_for_map(&self, blocks: usize) -> bool {
+        let has_journal = self.running_sequence().is_some();
+        !has_journal || self.pending_blocks() + blocks <= 7 * self.transaction_limit() / 2
+    }
+
     /// Records whether the change of file `ino` just made is only a part of
     /// what was asked for.
     pub(super) fn end_step(&mut self, ino: u32, goes_on: bool) -> Result<(), Error> {

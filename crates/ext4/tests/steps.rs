@@ -418,6 +418,50 @@ fn a_large_range_is_taken_out_in_steps() {
     assert_eq!(fs.inode(ino).unwrap().size, size);
 }
 
+/// `image` with the smallest journal there is.
+fn with_small_journal(image: &[u8]) -> Vec<u8> {
+    let file = TempFile::new("journal");
+    file.fill(image);
+    for args in [["-O", "^has_journal"], ["-J", "size=1"]] {
+        let out = Command::new("tune2fs").args(args).arg(&file.0).output();
+        let out = out.expect("tune2fs runs (it ships in the dev shell)");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "tune2fs: {text}");
+    }
+    std::fs::read(&file.0).unwrap()
+}
+
+/// A change in the middle of a file whose map has more blocks than the journal
+/// is refused, and the filesystem goes on. A cut writes only the end of the
+/// map.
+#[test]
+fn a_map_larger_than_the_journal_is_refused() {
+    let features = format!("{FEATURES},extent,metadata_csum");
+    let args = ["-b", "1024", "-I", "256", "-J", "size=32", "-O", &features];
+    let mut fs = mount(mkfs(160 << 20, &args));
+    let free = free_blocks(&fs);
+    let ino = create(&mut fs, b"many");
+    let blocks: Vec<_> = (0..80_000).map(|at| 2 * at..2 * at + 1).collect();
+    fs.allocate_ranges(ino, &blocks, 0).unwrap();
+    fs.written(ino, 0, 0, 160_000 * BLOCK, None).unwrap();
+    fs.unmount().unwrap();
+    let mut fs = mount(with_small_journal(&contents(fs.source())));
+    let refused = fs.fallocate(ino, 5 * BLOCK, BLOCK, true, at(3));
+    assert_eq!(refused.map(drop), Err(Error::NoSpace));
+    fs.commit().unwrap();
+    create(&mut fs, b"other");
+    fs.commit().unwrap();
+    while {
+        fs.truncate(ino, 90_000 * BLOCK, at(4)).unwrap();
+        fs.commit().unwrap();
+        fs.is_unfinished(ino)
+    } {}
+    assert_eq!(fs.inode(ino).unwrap().size, 90_000 * BLOCK);
+    assert!(free_blocks(&fs) < free);
+    fs.unmount().unwrap();
+    assert_clean(&contents(fs.source()));
+}
+
 /// A file with every other block of its first ones is freed extent by extent,
 /// through several leaves of its tree.
 #[test]

@@ -408,6 +408,13 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::FileTooBig);
         }
         old.sort_unstable();
+        // Those that the transaction has already take no more room in it.
+        let changed = &self.state()?.txn.blocks;
+        let is_new = |block: &&u64| !changed.contains_key(block);
+        let new = needed - old.len().min(needed) + old.iter().take(needed).filter(is_new).count();
+        if new > 0 && !self.has_place_for_map(new) {
+            return Err(Error::NoSpace);
+        }
         let goal = old
             .first()
             .copied()
