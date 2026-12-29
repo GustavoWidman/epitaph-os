@@ -6,15 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fs::{self, DirEntry, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::Path;
-use std::thread::sleep;
-use std::time::{Duration, Instant};
 
-use cases::fail;
 use cases::identity::{expect, must};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, EAGAIN, EBUSY};
@@ -31,8 +27,6 @@ const KERNELS: u32 = 6;
 const WAIT: &str = "wait";
 /// An empty FAT volume, but for the zeros at its end.
 const EMPTY: &str = "/etc/kexec-volume";
-/// The sizes of the disks, a line each, of which the second gets the volume.
-const DISKS: &str = "/etc/kexec-disks";
 const VOLUME: &str = "/boot";
 const DIRECTORY: &str = "/boot/EFI/Linux";
 const OPTIONS: &str = "uid=5,gid=6,umask=027,shortname=winnt,quiet";
@@ -80,7 +74,7 @@ fn mount_all() -> String {
     mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
     mount("proc", "/proc", "proc", bare, "");
     mount("sysfs", "/sys", "sysfs", bare, "");
-    let disk = second_disk();
+    let disk = stay::disk(1);
     let volume = must(fs::read(EMPTY), EMPTY);
     let mut device = must(OpenOptions::new().write(true).open(&disk), &disk);
     must(device.write_all(&volume), "writing a volume");
@@ -89,28 +83,6 @@ fn mount_all() -> String {
     mount(&disk, VOLUME, "vfat", NOSUID | NODEV, OPTIONS);
     make(DIRECTORY);
     disk
-}
-
-/// The path of the second disk, which its size tells from the others.
-fn second_disk() -> String {
-    let sizes = must(fs::read_to_string(DISKS), DISKS);
-    let wanted = sizes.lines().nth(1).expect("there are four disks");
-    let is_it = |entry: &DirEntry| {
-        let size = fs::read_to_string(entry.path().join("size"));
-        size.is_ok_and(|size| size.trim() == wanted)
-    };
-    let start = Instant::now();
-    loop {
-        let disks = must(fs::read_dir("/sys/block"), "listing the disks");
-        if let Some(disk) = disks.flatten().find(is_it) {
-            let path = Path::new("/dev").join(disk.file_name());
-            return path.display().to_string();
-        }
-        if start.elapsed() > Duration::from_secs(30) {
-            fail("a disk takes too long");
-        }
-        sleep(Duration::from_millis(20));
-    }
 }
 
 /// All that `stat` says of the file at `path` but for when it was read, of which
