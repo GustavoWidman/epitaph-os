@@ -87,6 +87,8 @@ The file `tree` has the git tree of all files that the repository does not ignor
 
 `--quick` saves time at the compiler. The kernel is compiled with cargo's profile `quick`, which is `dev` without line tables. A panic still says its file and line, and a backtrace names the functions, but not the lines in them, nor the functions that are inlined into them. The service manager is compiled without link-time optimization, its own crate in a fifth of the time. The optimization level and the checks of both are those of a build without `--quick`. A test that fails with `--quick` alone says something about such a build, and one that measures times says nothing about a release.
 
+The kernel is also compiled incrementally: rustc keeps what it knows of the kernel in `target/<target>/quick/incremental`, and the next build compiles again what changed. It then splits the crate into more parts and inlines less between them. The kernel is 7% larger, and the emulated machines of aarch64 take 2 to 4% longer. On x86_64 with KVM no difference shows.
+
 The kernel's package has the version 0.0.0, as cargo compiles a crate again when its version changes. `crates/kernel/src/main.rs` takes the version of the project from the manifest of the workspace, so a new version alone compiles that file alone. `console::version` checks that the log, `uname` and `/proc` have it.
 
 ## Soak testing
