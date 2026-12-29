@@ -184,28 +184,24 @@ impl Terminal {
     }
 
     /// It in the form that the next kernel reads, with the number `number`.
-    /// `None` for a virtual one.
-    pub fn recorded(&self, number: u32) -> Option<Result<handover::parts::Terminal, Errno>> {
+    pub fn recorded(&self, number: u32) -> Result<handover::parts::Terminal, Errno> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Terminal {
             dev,
-            line,
+            // The device number says which.
+            line: _,
             state,
             // Who waits there, which is nobody.
             side: _,
             // Each file says whether it is from before the last one.
             hangups: _,
         } = self;
-        match line {
-            Line::Serial | Line::Host(_) | Line::Pty(_) => {}
-            Line::Virtual => return None,
-        }
         let copied = copied(state, |state, waiting| {
             let State {
                 tty,
                 session,
                 exclusive,
-                // Only a virtual one has it.
+                // Only a virtual one has it, and `vt::record` sees to it.
                 screen: _,
                 // `recorded_with_master` has them.
                 ends: _,
@@ -218,10 +214,9 @@ impl Terminal {
                 ..tty.recorded(waiting)?
             })
         });
-        Some(copied.and_then(|(mut terminal, waiting)| {
-            waiting.put_into(&mut terminal)?;
-            Ok(terminal)
-        }))
+        let (mut terminal, waiting) = copied?;
+        waiting.put_into(&mut terminal)?;
+        Ok(terminal)
     }
 
     /// Goes on as the terminal that the last kernel recorded as `left`. Says

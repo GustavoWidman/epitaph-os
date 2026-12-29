@@ -15,6 +15,7 @@ use crate::{
 use abi::{Errno, Signal};
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use handover::parts::{ConsoleController, ConsoleMode};
 use spin::Once;
 use vfs::{PollEvents, Result};
 
@@ -74,6 +75,88 @@ pub(super) struct Mode {
     pending: Option<u32>,
 }
 
+impl Mode {
+    /// Whether a process has a say in when the console leaves the front.
+    pub(super) fn is_controlled(&self) -> bool {
+        self.settings.control == Control::Process
+    }
+}
+
+/// What a program set on `terminal` with `VT_SETMODE`, or None if nobody did.
+pub(super) fn recorded(terminal: &Terminal) -> Option<ConsoleMode> {
+    let Mode {
+        settings,
+        owner,
+        pending,
+    } = terminal.state.lock().screen.as_ref()?.mode.clone();
+    let VtMode {
+        control,
+        wait,
+        release,
+        acquire,
+    } = settings;
+    let owner = owner.upgrade().filter(|owner| lives(owner));
+    let controller = match (control, owner) {
+        (Control::Automatic, _) if (wait, release, acquire) == (0, 0, 0) => return None,
+        (Control::Automatic, _) => None,
+        (Control::Process, Some(owner)) => Some(ConsoleController {
+            pid: owner.pid(),
+            pending,
+        }),
+        // The console is as nobody has changed it, or about to be.
+        (Control::Process, None) => return None,
+    };
+    Some(ConsoleMode {
+        number: terminal.dev.minor,
+        wait,
+        release,
+        acquire,
+        controller,
+    })
+}
+
+/// Sets what a program of the last kernel had set.
+pub(super) fn go_on(left: &ConsoleMode) {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let ConsoleMode {
+        number,
+        wait,
+        release,
+        acquire,
+        controller,
+    } = left;
+    let Ok(terminal) = get(*number) else {
+        return;
+    };
+    let _guard = SERIALIZE.lock();
+    let owner = controller.as_ref().and_then(|by| process::find(by.pid));
+    let control = match owner {
+        Some(_) => Control::Process,
+        None => Control::Automatic,
+    };
+    if control == Control::Process {
+        CONTROLLED.fetch_or(1 << *number, Ordering::Release);
+    }
+    let mode = Mode {
+        settings: VtMode {
+            control,
+            wait: *wait,
+            release: *release,
+            acquire: *acquire,
+        },
+        owner: owner.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        pending: controller.as_ref().and_then(|by| by.pending),
+    };
+    let mut state = terminal.state.lock();
+    if let Some(screen) = &mut state.screen {
+        screen.mode = mode;
+    }
+}
+
+fn lives(process: &Process) -> bool {
+    matches!(process.life(), Life::Running | Life::Stopped(_))
+}
+
 fn head() -> &'static Arc<Head> {
     static HEAD: Once<Arc<Head>> = Once::new();
     HEAD.call_once(|| Arc::new(Head::new()))
@@ -130,7 +213,7 @@ fn notify(mode: &Mode, number: u16) -> bool {
     let Some(owner) = mode.owner.upgrade() else {
         return false;
     };
-    if !matches!(owner.life(), Life::Running | Life::Stopped(_)) {
+    if !lives(&owner) {
         return false;
     }
     let number = u32::from(number);

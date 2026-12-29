@@ -56,7 +56,7 @@ pub fn terminals_come_back() -> TestResult {
         check(instance.recorded(FILESYSTEM) == left, "another devpts")?;
         for (own, more) in record.terminals.iter().zip(&record.pseudo_terminals) {
             let terminal = &terminals[&own.number];
-            let again = terminal.recorded(own.number).ok_or("a virtual one")?;
+            let again = terminal.recorded(own.number);
             check(again.as_ref() == Ok(own), "another terminal")?;
             let again = terminal.recorded_with_master(own.number, FILESYSTEM);
             check(again == Some(Ok(more.clone())), "another master")?;
@@ -102,7 +102,7 @@ fn instance(
 fn typed() -> Result<(Left, Left), &'static str> {
     let instance = instance(&devpts(), &[], &mut BTreeMap::new())?;
     let number = instance.number().map_err(|_| "no number is free")?;
-    let new = pty::arrived(number).recorded(1).ok_or("a virtual one")?;
+    let new = pty::arrived(number).recorded(1);
     let new = new.map_err(|_| "it cannot be left")?;
     let with = |lines: Vec<Bytes>, editing: &[u8]| Left {
         window: [24, 80, 0, 0],

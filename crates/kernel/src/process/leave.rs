@@ -232,6 +232,7 @@ impl Numbers {
             queues: &queues,
         };
         numbers.add(places, users, record)?;
+        consoles::leave_control(files.all(), record)?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
         Ok(Self {

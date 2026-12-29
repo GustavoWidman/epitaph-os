@@ -56,7 +56,7 @@ use crate::{
     sched::reschedule_if_needed,
     signalfd::SignalFd,
     syscall::bpf,
-    terminal::{job, pty::MasterFile, TerminalFile},
+    terminal::{pty::MasterFile, vt::record as consoles, TerminalFile},
     timerfd::TimerFd,
     unix::{self, record::Reached},
 };
@@ -156,6 +156,9 @@ pub fn report() -> Result<String, Errno> {
     };
     look_at_servers(&mut lines);
     fs::rest::in_the_way().iter().for_each(|why| lines.add(why));
+    lines.about = About::Part("virtual consoles");
+    consoles::in_graphics_mode()
+        .for_each(|number| lines.add(format_args!("tty{number} is in graphics mode")));
     lines.about = About::Part("disks");
     block::made_disks()
         .iter()
@@ -310,8 +313,6 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         process.times_the_gone(),
         "it has a timer on the CPU time of something that is gone",
     );
-    let is_virtual = job::of(process).is_some_and(|terminal| terminal.is_virtual());
-    lines.add_if(is_virtual, "its terminal is a virtual one");
 }
 
 /// What `process` has itself that may keep it from coming to rest.
@@ -657,11 +658,6 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 /// What the record has no place for in an open file, whose name is as seen from
 /// `top`. It is one of a program whose root is `root`.
 fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<String> {
-    if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
-        if on_terminal.terminal().is_virtual() {
-            return Some("is on a virtual terminal".into());
-        }
-    }
     if let Some(inotify) = file.ops_as::<Inotify>() {
         return inotify.why_not_left();
     }

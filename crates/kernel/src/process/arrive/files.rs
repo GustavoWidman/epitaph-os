@@ -47,7 +47,7 @@ use crate::{
     sigio,
     signalfd::SignalFd,
     syscall::{aio::Poll, bpf},
-    terminal::{console, pty::MasterFile, Terminal, TerminalFile},
+    terminal::{console, pty::MasterFile, vt, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix,
 };
@@ -62,7 +62,10 @@ impl Terminals {
         let line = |left: &parts::Terminal| {
             let terminal = match left.is_pseudo() {
                 true => among.take_terminal(left.number),
-                false => console::line(Dev::decode(left.device)),
+                false => match left.console() {
+                    Some(number) => vt::get(number).ok(),
+                    None => console::line(Dev::decode(left.device)),
+                },
             };
             terminal.ok_or(wrong("a line that is not there"))
         };

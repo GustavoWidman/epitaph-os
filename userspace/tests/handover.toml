@@ -22,7 +22,6 @@ refused = [
     "leads to anon_inode:[landlock-ruleset]",
     "leads to anon_inode:[queue]",
     "leads to anon_inode:seccomp notify",
-    "is on a virtual terminal",
 
     # Sockets.
     "leads to a UDP socket that has a datagram that waits for the rest of it",
@@ -53,7 +52,6 @@ refused = [
     "it is of another architecture",
     "it chose how its CPU speculates",
     "a supervisor answers for its calls",
-    "its terminal is a virtual one",
 
     # What the machine has.
     "files: there is a filesystem of FUSE",

@@ -211,7 +211,6 @@ pub(crate) fn subscribe() -> klog::Cursor {
 }
 
 /// Where the messages go on that come from here on.
-#[cfg(feature = "ktest")]
 pub(crate) fn end() -> klog::Cursor {
     LOG.lock().end()
 }

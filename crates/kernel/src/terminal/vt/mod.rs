@@ -14,7 +14,10 @@ use super::{Line, News, State, Terminal, TerminalFile};
 use crate::{
     device::{self, What},
     display::{self, Display},
-    fs::text::Text,
+    fs::{
+        text::Text,
+        written::{Arriving, Left, Written},
+    },
     sched,
     sync::{IrqSpinLock, Mutex},
 };
@@ -86,7 +89,7 @@ pub(crate) fn active() -> u32 {
 }
 
 /// Lazily allocate one terminal and publish its screen devices.
-pub(super) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
+pub(crate) fn get(number: u32) -> Result<Arc<Terminal>, Errno> {
     let number = if number == 0 { active() } else { number };
     if let Some(Some(tty)) = TERMINALS.lock().get(number as usize) {
         return Ok(tty.clone());
@@ -126,28 +129,33 @@ const NO_SCREEN: Winsize = Winsize {
     ws_ypixel: 0,
 };
 
+/// How many lines a console keeps of those that have scrolled out of sight.
+pub(crate) const HISTORY: usize = handover::parts::Screen::HISTORY;
+
 fn create(number: u32) -> Arc<Terminal> {
     let left = record::take(number);
     let face = font::Face::left(left.as_ref()).unwrap_or_else(font::Face::builtin);
-    let size = display::get().map_or(NO_SCREEN, |display| Winsize {
-        ws_col: (display.width / face.width) as u16,
-        ws_row: (display.height / face.height) as u16,
-        ws_xpixel: display.width as u16,
-        ws_ypixel: display.height as u16,
-    });
-    let mut tty = Tty::new();
-    tty.set_window_size(size);
-    let terminal = Terminal::new(Dev::new(4, number), Line::Virtual, tty);
+    let [columns, rows] = record::whole_size(&face);
     let mut screen = Box::new(Screen {
-        cells: screen::Terminal::new(size.ws_col.into(), size.ws_row.into(), 256),
+        cells: screen::Terminal::new(columns, rows, HISTORY),
         face,
         mode: switch::Mode::default(),
         graphics: false,
         keyboard: keymap::Keyboard::default(),
     });
-    if let Some(left) = &left {
+    if let Some(left) = left {
         screen.go_on_as(left);
     }
+    let mut tty = Tty::new();
+    tty.set_window_size(match display::get() {
+        Some(display) => Winsize {
+            ws_xpixel: display.width as u16,
+            ws_ypixel: display.height as u16,
+            ..screen.window()
+        },
+        None => screen.window(),
+    });
+    let terminal = Terminal::new(Dev::new(4, number), Line::Virtual, tty);
     terminal.state.lock().screen = Some(screen);
     Arc::new(terminal)
 }
@@ -210,7 +218,7 @@ fn draw(mut display: Display) {
         sched::reschedule_if_needed();
         WORK.wait_until(|| DIRTY.swap(false, Ordering::AcqRel).then_some(()));
         let Ok(terminal) = get(0) else { continue };
-        if let Some(cursor) = &mut cursor {
+        if let Some(cursor) = cursor.as_mut().and_then(record::next_message) {
             let destination =
                 get(REDIRECT.load(Ordering::Acquire)).unwrap_or_else(|_| terminal.clone());
             if drain_log(cursor, &destination) {
@@ -287,6 +295,42 @@ impl Foreground {
             text: Text::new(cred),
         }
     }
+
+    /// One that somebody had open under the last kernel.
+    pub(crate) fn go_on(arriving: Arriving<'_>) -> Self {
+        let Arriving {
+            left,
+            unread,
+            opener,
+            namespaces: _,
+            groups: _,
+            net: _,
+            takes_none: _,
+        } = arriving;
+        let last = switch::GENERATION.load(Ordering::Acquire);
+        Self {
+            seen: AtomicU32::new(last.wrapping_sub(left.has_news.into())),
+            text: Text::arrived(opener, left, unread),
+        }
+    }
+
+    fn has_news(&self) -> bool {
+        switch::GENERATION.load(Ordering::Acquire) != self.seen.load(Ordering::Acquire)
+    }
+}
+
+impl Written for Foreground {
+    fn why_not_left(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn leave(&self) -> vfs::Result<Left> {
+        Ok(Left {
+            reading: self.text.leave()?,
+            has_news: self.has_news(),
+            ..Left::default()
+        })
+    }
 }
 
 impl vfs::FileOps for Foreground {
@@ -322,10 +366,9 @@ impl vfs::FileOps for Foreground {
     fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
         use vfs::PollEvents as Events;
         let ready = Events::IN | Events::OUT | Events::RDNORM | Events::WRNORM;
-        if switch::GENERATION.load(Ordering::Acquire) == self.seen.load(Ordering::Acquire) {
-            ready
-        } else {
-            ready | Events::PRI | Events::ERR
+        match self.has_news() {
+            true => ready | Events::PRI | Events::ERR,
+            false => ready,
         }
     }
 }
