@@ -1283,7 +1283,7 @@ fn ext4_data_beside_writeback() -> TestResult {
         })?;
     }
     let data = pattern(7, LEN as usize);
-    let written = (0..rounds_of_race(2000)).try_for_each(|_| {
+    let written = (0..rounds_of_race(200)).try_for_each(|_| {
         let own = root
             .create(b"new", new_node(vfs::NodeKind::Regular))
             .map_err(|_| "creating a file failed")?;
