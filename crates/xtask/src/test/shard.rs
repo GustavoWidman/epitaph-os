@@ -202,14 +202,21 @@ fn divide(boots: &[Boot], seconds: &Seconds, count: u32, jobs: usize) -> Owners 
         })
         .collect();
 
-    let takes = || {
-        families
-            .iter()
-            .flat_map(|(_, parts)| parts)
-            .flat_map(|it| &it.1)
+    // What a boot takes of one machine and of a second one.
+    let of_both = |place: usize, takes: Duration| match boots[place].halves() {
+        2 => [takes, Duration::ZERO],
+        _ if jobs == 1 => [takes, Duration::ZERO],
+        _ => [takes, takes / 2],
     };
-    let largest = takes().max().copied().unwrap_or_default();
-    let goal = (takes().sum::<Duration>() / (jobs as u32 * count)).max(largest);
+    let takes = || {
+        let parts = families
+            .iter()
+            .flat_map(|(places, parts)| parts.iter().map(move |part| (places, &part.1)));
+        parts.flat_map(|(places, takes)| places.iter().zip(takes))
+    };
+    let largest = takes().map(|(_, one)| *one).max().unwrap_or_default();
+    let all = takes().flat_map(|(&place, one)| of_both(place, *one));
+    let goal = (all.sum::<Duration>() / (jobs as u32 * count)).max(largest);
 
     // Tests that run one after another in a machine, by the family.
     let mut chains: Vec<(usize, Vec<Duration>, Vec<String>)> = Vec::new();
@@ -248,19 +255,22 @@ fn divide(boots: &[Boot], seconds: &Seconds, count: u32, jobs: usize) -> Owners 
     for (family, chain, names) in chains {
         // When the boots of the chain end, and what the machines have then.
         let after = |shard: usize| {
-            let mut machines = shards[shard].clone();
+            let mut ends = shards[shard].clone();
             let mut end = Duration::ZERO;
-            for &takes in &chain {
-                machines.sort_unstable();
-                machines[0] += takes;
-                end = end.max(machines[0]);
+            for (&place, &takes) in families[family].0.iter().zip(&chain) {
+                ends.sort_unstable();
+                // Others fill the time until there is room for both.
+                for (own, takes) in ends.iter_mut().zip(of_both(place, takes)) {
+                    *own += takes;
+                    end = end.max(*own);
+                }
             }
-            (end, machines)
+            (end, ends)
         };
         let free = (0..shards.len()).filter(|&shard| !has[shard][family]);
         let best = free.min_by_key(|&shard| {
-            let (end, machines) = after(shard);
-            (end, machines.iter().sum::<Duration>())
+            let (end, ends) = after(shard);
+            (end, ends.iter().sum::<Duration>())
         });
         // A family is in no more machines than there are shards.
         let best = best.expect("every shard has the boot already");
@@ -446,9 +456,10 @@ mod tests {
             boots.retain(|boot| boot.kernel == Kernel::Epitaph && boot.target == target);
             let owners = divide(&boots, &seconds, 6, jobs);
             let mut shards = [Duration::ZERO; 6];
-            for place in 0..boots.len() {
+            for (place, boot) in boots.iter().enumerate() {
                 for (name, takes) in parts(&boots, &[place], &seconds) {
-                    shards[owners[&(place, name)] as usize - 1] += takes[0];
+                    let of_all = takes[0] * boot.halves() as u32 / 2;
+                    shards[owners[&(place, name)] as usize - 1] += of_all;
                 }
             }
             let mean = shards.iter().sum::<Duration>() / 6;
