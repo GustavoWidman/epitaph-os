@@ -805,11 +805,22 @@ pub fn told(
 pub fn send_with(
     socket: &UdpSocket,
     to: SocketAddr,
+    which: (i32, i32),
+    asked: &[u8],
+    data: &[u8],
+) -> std::io::Result<()> {
+    send_asking(socket, Some(Addr::new(to)), which, asked, data)
+}
+
+/// The same on a socket of any family, to where it is bound or connected
+/// without an address.
+pub fn send_asking(
+    socket: &impl AsRawFd,
+    mut to: Option<Addr>,
     (level, kind): (i32, i32),
     asked: &[u8],
     data: &[u8],
 ) -> std::io::Result<()> {
-    let mut to = Addr::new(to);
     let mut vector = Iovec {
         base: data.as_ptr() as *mut c_void,
         len: data.len(),
@@ -824,7 +835,7 @@ pub fn send_with(
         whole[..piece.len()].copy_from_slice(piece);
         *word = u64::from_ne_bytes(whole);
     }
-    let mut header = MsgHdr::new(&mut vector, Some(&mut to));
+    let mut header = MsgHdr::new(&mut vector, to.as_mut());
     header.control = control.as_mut_ptr().cast::<c_void>();
     header.controllen = bytes.len().next_multiple_of(8) as u32;
     // SAFETY: the header names buffers of the lengths it gives.

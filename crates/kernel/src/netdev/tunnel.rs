@@ -692,7 +692,7 @@ impl Tunnel {
     /// Sends `frame`, or the packet in it, to the other end; `None` if it
     /// cannot.
     fn wrap(&self, port: &Port, frame: Frame) -> Option<()> {
-        let mark = frame.filter.as_ref().map_or(0, |meta| meta.mark);
+        let mark = frame.mark();
         let Frame {
             header: link,
             mut packet,
@@ -1182,17 +1182,11 @@ pub fn receive(port: &Arc<Port>, datagram: &Datagram, gre: Option<&tunnel::Gre>,
     let frame = fits
         .then(|| tunnel.take_out(port, &settings, datagram, gre))
         .flatten();
-    let Some(mut frame) = frame else {
+    let Some(frame) = frame else {
         return port.count(Count::ReceiveError);
     };
-    if meta.mark != 0 {
-        // Another namespace does not take it over.
-        frame.filter = Some(alloc::boxed::Box::new(Meta {
-            mark: meta.mark,
-            namespace: tunnel.net.origin.inode,
-            ..Meta::default()
-        }));
-    }
+    // Another namespace does not take the mark over.
+    let frame = frame.with_mark(meta.mark, &tunnel.net);
     backlog::receive_as(port, frame, !tunnel.flavor.carries_frames());
 }
 

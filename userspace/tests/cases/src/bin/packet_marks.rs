@@ -1,38 +1,62 @@
-//! The options of `SOL_SOCKET` that a packet and a netlink socket take as every
-//! other one does: which values they have, and who may set them.
+//! The options of `SOL_SOCKET` that a packet socket takes as every other one
+//! does: which values they have, who may set them, and what the mark, the
+//! priority, the rate and the time of a frame do on its way. Most of them are
+//! the same on a netlink socket, which only keeps them.
 
 use std::ffi::{c_int, c_void};
-use std::os::fd::AsRawFd;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use cases::{
     ev::EINVAL,
-    identity::{
-        become_user, expect, isolated, must, takes_capability, Done, CAP_NET_ADMIN, GROUP, USER,
-    },
+    identity::{expect, isolated, must, takes_capability, Done, CAP_NET_ADMIN, CAP_NET_RAW},
+    namespaces::{unshare, CLONE_NEWUSER},
     net::*,
-    networks::at_once,
+    networks::{at_once, read_message, send_asking, Got, Machine},
     packet::*,
-    raw::{EACCES, EPERM},
+    raw::{call, Sys, EACCES, EPERM},
+    tunnel::datagram,
 };
 
 const SO_DEBUG: c_int = 1;
+const SO_PRIORITY: c_int = 12;
 const SO_PEERNAME: c_int = 28;
+const SO_MARK: c_int = 36;
 const SO_WIFI_STATUS: c_int = 41;
+const SO_NOFCS: c_int = 43;
 const SO_BUSY_POLL: c_int = 46;
+const SO_MAX_PACING_RATE: c_int = 47;
 const SO_BPF_EXTENSIONS: c_int = 48;
 const SO_INCOMING_CPU: c_int = 49;
 const SO_CNX_ADVICE: c_int = 53;
 const SO_MEMINFO: c_int = 55;
 const SO_ZEROCOPY: c_int = 60;
+const SO_TXTIME: c_int = 61;
 const SO_PREFER_BUSY_POLL: c_int = 69;
 const SO_BUSY_POLL_BUDGET: c_int = 70;
 const SO_BUF_LOCK: c_int = 72;
+const SO_RCVMARK: c_int = 75;
+const SO_RCVPRIORITY: c_int = 82;
 
 const ENOPROTOOPT: i32 = 92;
+const EPROTONOSUPPORT: i32 = 93;
 const EOPNOTSUPP: i32 = 95;
 
+const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The address of a machine and the one of a stranger to it. Only what a
+/// machine routes to itself may have one of `127.0.0.0/8`.
+const HOST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const STRANGER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+
 fn main() {
-    at_once(&[("values", values), ("rights", rights)]);
+    at_once(&[
+        ("values", values),
+        ("rights", rights),
+        ("marks", marks),
+        ("paced", paced),
+        ("errors", errors),
+    ]);
 }
 
 fn code<T>(result: std::io::Result<T>) -> i32 {
@@ -78,7 +102,8 @@ fn values() {
     for (family, kind) in all {
         let fd = must(socket(family, kind), "a socket");
         check(&fd, SO_DEBUG, 0, &[(7, 0, 1), (0, 0, 0)]);
-        for name in [SO_WIFI_STATUS, SO_PREFER_BUSY_POLL] {
+        check(&fd, SO_MARK, 0, &[(7, 0, 7), (-2, 0, -2), (0, 0, 0)]);
+        for name in [SO_WIFI_STATUS, SO_NOFCS, SO_PREFER_BUSY_POLL] {
             check(&fd, name, 0, &[(1, 0, 1), (7, 0, 1), (0, 0, 0)]);
         }
         check(&fd, SO_INCOMING_CPU, -1, &[(1, 0, 1), (-1, 0, -1)]);
@@ -120,6 +145,8 @@ fn values() {
         let words = [word(0), word(1), word(2), word(3), word(8)];
         expect(words, [0, 60_000, 0, 60_000, 0], "SO_MEMINFO");
 
+        rates(&fd);
+        times(&fd);
         let mut peer = [0; 12];
         let want = match family {
             AF_PACKET => Err(ENOTCONN),
@@ -129,9 +156,41 @@ fn values() {
     }
 }
 
+/// The rate has 32 or 64 bits, to write and to read.
+fn rates(fd: &OwnedFd) {
+    let read = || {
+        let long = must(get_opt::<u64>(fd, SOL_SOCKET, SO_MAX_PACING_RATE), "a rate");
+        let short = must(get_int(fd, SOL_SOCKET, SO_MAX_PACING_RATE), "a rate");
+        (long, short as u32)
+    };
+    expect(read(), (u64::MAX, u32::MAX), "the rate at first");
+    set(fd, SO_MAX_PACING_RATE, 5000);
+    expect(read(), (5000, 5000), "a short rate");
+    let long = 7u64 << 32;
+    let done = set_opt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &long);
+    must(done, "a long rate");
+    expect(read(), (long, u32::MAX), "a long rate");
+    set(fd, SO_MAX_PACING_RATE, -1);
+    expect(read(), (u64::MAX, u32::MAX), "no rate");
+}
+
+fn times(fd: &OwnedFd) {
+    const MONOTONIC: u32 = 1;
+    let set = |value: &[u32]| {
+        let bytes: Vec<u8> = value.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        code(set_opt(fd, SOL_SOCKET, SO_TXTIME, &bytes[..]))
+    };
+    expect(set(&[MONOTONIC]), EINVAL, "half of SO_TXTIME");
+    expect(set(&[MONOTONIC, 4]), EINVAL, "an unknown flag of SO_TXTIME");
+    expect(set(&[MONOTONIC, 3]), 0, "SO_TXTIME");
+    let got = must(get_opt::<[u32; 2]>(fd, SOL_SOCKET, SO_TXTIME), "SO_TXTIME");
+    expect(got, [MONOTONIC, 3], "SO_TXTIME");
+}
+
 /// Who may set what on a socket that somebody else opened.
 fn rights() {
     let packet = bound(SOCK_RAW, ETH_P_IP, if_index("lo"));
+    let netlink = must(socket(AF_NETLINK, SOCK_RAW), "a netlink socket");
     let done = |result: std::io::Result<()>| -> Done {
         match code(result) {
             0 => Ok(0),
@@ -139,8 +198,29 @@ fn rights() {
         }
     };
     let option = |fd, name, value| done(set_int(fd, SOL_SOCKET, name, value));
+    let frame = frame(ETH_P_IP, &datagram((HERE, 9), (HERE, 9), b""));
+    let message = |kind, value: i32| {
+        let asked = value.to_ne_bytes();
+        done(send_asking(
+            &packet,
+            None,
+            (SOL_SOCKET, kind),
+            &asked,
+            &frame,
+        ))
+    };
+    let both = &[CAP_NET_RAW, CAP_NET_ADMIN][..];
     let admin = &[CAP_NET_ADMIN][..];
     for case in [
+        ("a mark", both, EPERM, &|| option(&packet, SO_MARK, 7)),
+        ("no mark", both, EPERM, &|| option(&packet, SO_MARK, 0)),
+        ("a mark of a netlink socket", both, EPERM, &|| {
+            option(&netlink, SO_MARK, 7)
+        }),
+        ("the mark of a frame", both, EPERM, &|| message(SO_MARK, 7)),
+        ("a high priority of a frame", both, EPERM, &|| {
+            message(SO_PRIORITY, 7)
+        }),
         ("SO_DEBUG", admin, EACCES, &|| option(&packet, SO_DEBUG, 1)),
         ("SO_PREFER_BUSY_POLL", admin, EPERM, &|| {
             option(&packet, SO_PREFER_BUSY_POLL, 1)
@@ -148,13 +228,176 @@ fn rights() {
         ("SO_BUSY_POLL_BUDGET", admin, EPERM, &|| {
             option(&packet, SO_BUSY_POLL_BUDGET, 1)
         }),
-    ] as [(_, _, _, &dyn Fn() -> Done); 3]
+    ] as [(_, _, _, &dyn Fn() -> Done); 8]
     {
         takes_capability(case, || {});
     }
+    // Whoever is root of a user namespace is nobody to a network outside.
     isolated(|| {
-        become_user(USER, GROUP, &[GROUP]);
+        must(unshare(CLONE_NEWUSER), "unshare");
+        expect(
+            option(&packet, SO_MARK, 7),
+            Err(EPERM),
+            "a mark from inside",
+        );
+        expect(
+            message(SO_MARK, 7),
+            Err(EPERM),
+            "a frame's mark from inside",
+        );
         expect(option(&packet, SO_DEBUG, 0), Ok(0), "no SO_DEBUG");
         expect(option(&packet, SO_BUSY_POLL, 9), Ok(0), "SO_BUSY_POLL");
+        expect(message(SO_PRIORITY, 6), Ok(0), "a low priority");
     });
+}
+
+/// The number in the control message `kind` of `SOL_SOCKET`.
+fn number(got: &Got, kind: c_int) -> Option<i32> {
+    let data = got.told(SOL_SOCKET, kind)?;
+    Some(i32::from_ne_bytes(data.try_into().expect("an int")))
+}
+
+/// The mark and the priority of what `fd` receives next.
+fn labels(fd: &impl AsRawFd) -> (Option<i32>, Option<i32>) {
+    let ready = must(poll_one(fd, POLLIN, WAIT_MS), "poll");
+    expect(ready, POLLIN, "something to receive");
+    let got = must(read_message(fd, &mut [0; 2000], MSG_DONTWAIT), "recvmsg");
+    (number(&got, SO_MARK), number(&got, SO_PRIORITY))
+}
+
+fn tells_labels(fd: &impl AsRawFd) {
+    set(fd, SO_RCVMARK, 1);
+    set(fd, SO_RCVPRIORITY, 1);
+}
+
+/// What a frame has of its socket and of its control messages, as the socket
+/// that it is for hears.
+fn marks() {
+    let machine = Machine::new();
+    machine.address("lo", "192.0.2.1/32");
+    machine.on(|| {
+        let receiver = must(UdpSocket::bind((HOST, 0)), "a socket");
+        tells_labels(&receiver);
+        let to = must(receiver.local_addr(), "an address");
+        let packet = datagram((STRANGER, 9), (HOST, to.port()), b"hello");
+        let lo = if_index("lo");
+        for kind in [SOCK_RAW, SOCK_DGRAM] {
+            let sender = bound(kind, ETH_P_IP, lo);
+            let address = SockaddrLl {
+                family: AF_PACKET as u16,
+                protocol: ETH_P_IP.to_be(),
+                ifindex: lo,
+                halen: 6,
+                ..Default::default()
+            };
+            let sent = match kind {
+                SOCK_RAW => frame(ETH_P_IP, &packet),
+                _ => packet.clone(),
+            };
+            let plain = || must(send_to_raw(&sender, &sent, &address), "a frame");
+            plain();
+            expect(labels(&receiver), (Some(0), Some(0)), "no mark");
+            set(&sender, SO_MARK, 7);
+            set(&sender, SO_PRIORITY, 5);
+            plain();
+            expect(labels(&receiver), (Some(7), Some(5)), "the socket's");
+            if kind == SOCK_DGRAM {
+                continue;
+            }
+            for (name, value, want) in [
+                (SO_MARK, 9, (9, 5)),
+                (SO_MARK, 0, (0, 5)),
+                (SO_PRIORITY, 3, (7, 3)),
+            ] {
+                let asked = i32::to_ne_bytes(value);
+                let done = send_asking(&sender, None, (SOL_SOCKET, name), &asked, &sent);
+                must(done, "a frame with a wish");
+                let want = (Some(want.0), Some(want.1));
+                expect(labels(&receiver), want, "what the frame asked for");
+            }
+            plain();
+            expect(labels(&receiver), (Some(7), Some(5)), "the socket's again");
+            refusals(&sender, &sent);
+            expect(labels(&receiver), (Some(7), Some(5)), "with another level");
+        }
+    });
+}
+
+/// Control messages that no frame leaves with, and one that is for others.
+fn refusals(sender: &OwnedFd, frame: &[u8]) {
+    let ask = |which, asked: &[u8]| code(send_asking(sender, None, which, asked, frame));
+    for (kind, length) in [
+        (SO_MARK, 2),
+        (SO_MARK, 8),
+        (SO_PRIORITY, 8),
+        // Without SO_TXTIME.
+        (SO_TXTIME, 8),
+        (SO_DEBUG + 1000, 4),
+    ] {
+        let what = format!("{length} bytes of the control message {kind}");
+        expect(ask((SOL_SOCKET, kind), &[0; 8][..length]), EINVAL, &what);
+    }
+    expect(ask((IPPROTO_IP, IP_TTL), &[0; 4]), 0, "one of IP");
+}
+
+fn monotonic() -> u64 {
+    let mut now = [0u64; 2];
+    let done = call(Sys::clock_gettime, [1, now.as_mut_ptr() as u64]);
+    must(done, "clock_gettime");
+    now[0] * 1_000_000_000 + now[1]
+}
+
+/// `fq` holds a frame until its time, and has those of a socket with a rate
+/// keep to that.
+fn paced() {
+    const RATE: u64 = 50_000;
+    const LENGTH: usize = 1000;
+    let machine = Machine::new();
+    machine.queue("lo", "fq");
+    machine.on(|| {
+        let lo = if_index("lo");
+        let watcher = bound(SOCK_RAW, ETH_P_TEST, lo);
+        let sender = bound(SOCK_RAW, 0, lo);
+        let sent = frame(ETH_P_TEST, &[1; LENGTH - ETH_HEADER]);
+        let comes = || {
+            let came = receive(&watcher, WAIT_MS, |got| got == sent);
+            came.unwrap_or_else(|| cases::fail("a frame did not come"));
+        };
+        let done = set_opt(&sender, SOL_SOCKET, SO_TXTIME, &[1u32, 0]);
+        must(done, "SO_TXTIME");
+        let at = monotonic() + 50_000_000;
+        let which = (SOL_SOCKET, SO_TXTIME);
+        let done = send_asking(&sender, None, which, &at.to_ne_bytes(), &sent);
+        must(done, "a frame for later");
+        comes();
+        if monotonic() < at {
+            cases::fail("a frame came before its time");
+        }
+
+        let done = set_opt(&sender, SOL_SOCKET, SO_MAX_PACING_RATE, &RATE);
+        must(done, "a rate");
+        let start = Instant::now();
+        for _ in 0..21 {
+            must(send(&sender, &sent, 0), "a frame");
+        }
+        (0..21).for_each(|_| comes());
+        let took = start.elapsed();
+        // Twenty of them wait for the one before.
+        if took < Duration::from_millis(390) {
+            cases::fail(format!("21 frames took {took:?}"));
+        }
+    });
+}
+
+fn errors() {
+    let (machine, other) = (Machine::new(), Machine::new());
+    machine.join("near", &other, "far");
+    let socket = machine.on(|| bound(SOCK_RAW, ETH_P_TEST, if_index("near")));
+    let mut sent = frame(ETH_P_TEST, &[1; 100]);
+    sent[..6].fill(0xff);
+    set(&socket, SO_NOFCS, 1);
+    let got = code(send(&socket, &sent, 0));
+    expect(got, EPROTONOSUPPORT, "a frame with a checksum of its own");
+    set(&socket, SO_NOFCS, 0);
+    must(send(&socket, &sent, 0), "a frame");
 }

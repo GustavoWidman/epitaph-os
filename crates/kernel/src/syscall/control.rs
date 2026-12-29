@@ -80,6 +80,17 @@ fn wish(net: &Net, kind: u32, data: &[u8], wishes: &mut Wishes) -> Result<()> {
     Ok(())
 }
 
+/// What the control messages that `given` has ask of a frame that a packet
+/// socket sends in `net`.
+pub(super) fn wishes(net: &Net, given: super::net::Control) -> Result<Wishes> {
+    let mut wishes = Wishes::default();
+    read(given, |level, kind, data| match level {
+        _ if level == SocketOption::SOL_SOCKET.0 => wish(net, kind, data, &mut wishes),
+        _ => Ok(()),
+    })?;
+    Ok(wishes)
+}
+
 /// What the control messages that `given` has ask of a datagram that a socket
 /// of `family` sends in `net`.
 pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Result<Asked> {

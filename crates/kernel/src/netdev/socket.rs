@@ -125,11 +125,18 @@ impl From<&KeptOptions> for Kept {
 }
 
 /// More options of `SOL_SOCKET` that Linux takes on a socket of any family.
-/// Nothing follows them here: they are kept and told back.
+/// Those that say how a packet leaves are for packet sockets. Nothing follows
+/// the others: they are kept and told back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extra {
     /// A bit for each option that is on, by its number.
     on: u128,
+    /// `SO_MARK`, for the rules on the way of a packet.
+    pub mark: u32,
+    /// `SO_MAX_PACING_RATE`, in bytes per second.
+    pub rate: u64,
+    /// The flags of `SO_TXTIME`, once a packet may say when it leaves.
+    pub departures: Option<u32>,
     /// `SO_INCOMING_CPU`, below zero for none.
     cpu: i32,
     /// `SO_BUSY_POLL`, in microseconds.
@@ -144,6 +151,9 @@ impl Default for Extra {
     fn default() -> Extra {
         Extra {
             on: 0,
+            mark: 0,
+            rate: u64::MAX,
+            departures: None,
             cpu: -1,
             polling: 0,
             budget: 0,
@@ -159,12 +169,14 @@ impl Extra {
     fn is_switch(option: SocketOption) -> bool {
         matches!(
             option,
-            SocketOption::SO_WIFI_STATUS | SocketOption::SO_PREFER_BUSY_POLL
+            SocketOption::SO_WIFI_STATUS
+                | SocketOption::SO_NOFCS
+                | SocketOption::SO_PREFER_BUSY_POLL
         )
     }
 
     /// Whether `option`, one of those that are on or off, is on.
-    fn is_on(&self, option: SocketOption) -> bool {
+    pub fn is_on(&self, option: SocketOption) -> bool {
         self.on >> option.0 & 1 != 0
     }
 
@@ -172,6 +184,7 @@ impl Extra {
     /// the caller to check.
     pub fn set(&mut self, option: SocketOption, value: i32) -> Result<(), Errno> {
         match option {
+            SocketOption::SO_MARK => self.mark = value as u32,
             SocketOption::SO_INCOMING_CPU => self.cpu = value,
             SocketOption::SO_BUSY_POLL if value >= 0 => self.polling = value,
             SocketOption::SO_BUSY_POLL_BUDGET if u16::try_from(value).is_ok() => {
@@ -195,6 +208,7 @@ impl Extra {
     /// What reading `option` gives, if it is one of these with an `int`.
     pub fn get(&self, option: SocketOption) -> Option<i32> {
         Some(match option {
+            SocketOption::SO_MARK => self.mark as i32,
             SocketOption::SO_INCOMING_CPU => self.cpu,
             SocketOption::SO_BUSY_POLL => self.polling,
             SocketOption::SO_BUF_LOCK => self.locks,
@@ -250,10 +264,14 @@ impl Default for Settings {
 impl Settings {
     /// What the record has no place for in them.
     pub fn why_not_kept(&self) -> Option<&'static str> {
+        let Extra { mark, locks, .. } = self.extra;
+        if mark != 0 {
+            return Some("has a mark");
+        }
         // No buffer has another size than the one that it was given last, so
         // nothing follows from its lock.
         let plain = Extra {
-            locks: self.extra.locks,
+            locks,
             ..Extra::default()
         };
         (self.extra != plain).then_some("has an option that the record has no place for")
@@ -408,12 +426,13 @@ pub trait LinkSocket: FileOps {
     fn peer_address(&self) -> Result<Vec<u8>, Errno>;
 
     /// Sends the `length` bytes `read` gives to `to`, or where the socket
-    /// is bound or connected.
+    /// is bound or connected, as `wishes` say if it has packets.
     fn send(
         &self,
         length: usize,
         read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
+        wishes: Wishes,
         flags: u32,
     ) -> Result<(), Errno>;
 

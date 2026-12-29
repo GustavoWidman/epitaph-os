@@ -13,9 +13,10 @@ use super::{
     event::open,
     filter,
     inet::{
-        buffer_size, int, read_int, read_timeval, timeval, Sink, Source, SO_RCVTIMEO, SO_SNDTIMEO,
+        buffer_size, departures_bytes, int, may_mark, rate_bytes, read_departures, read_int,
+        read_rate, read_timeval, timeval, Sink, Source, SO_RCVTIMEO, SO_SNDTIMEO,
     },
-    net::{low_water, Name, OptionRoom},
+    net::{low_water, Control, Name, OptionRoom},
     Result,
 };
 use crate::{
@@ -23,7 +24,7 @@ use crate::{
     netdev::{
         netlink::NetlinkSocket,
         packet::{PacketSocket, PACKET_HDRLEN, SOL_PACKET},
-        socket::{Extra, LinkSocket, Received},
+        socket::{Extra, LinkSocket, Received, Wishes},
     },
     process::capable,
     stamp::Stamps,
@@ -128,6 +129,8 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
             SocketOption::SO_ACCEPTCONN => int(0),
             SocketOption::SO_RCVLOWAT => int(settings.low_water.into()),
             SocketOption::SO_SNDLOWAT => int(1),
+            SocketOption::SO_MAX_PACING_RATE => rate_bytes(settings.extra.rate, room)?,
+            SocketOption::SO_TXTIME => departures_bytes(settings.extra.departures),
             SocketOption::SO_BPF_EXTENSIONS => int(BPF_EXTENSIONS),
             SocketOption::SO_ZEROCOPY => int(0),
             SocketOption::SO_MEMINFO => socket.memory().map(u32::to_ne_bytes).concat(),
@@ -199,6 +202,14 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
                 let on = read_int(value, length)? != 0;
                 socket.set_settings(&mut |settings| settings.pass_cred = on);
             }
+            SocketOption::SO_MAX_PACING_RATE => {
+                let rate = read_rate(value, length)?;
+                socket.set_settings(&mut |settings| settings.extra.rate = rate);
+            }
+            SocketOption::SO_TXTIME => {
+                let flags = read_departures(value, length)?;
+                socket.set_settings(&mut |settings| settings.extra.departures = Some(flags));
+            }
             // It asks for another route, of which these have none.
             SocketOption::SO_CNX_ADVICE => {}
             SocketOption::SO_ZEROCOPY => return Err(Errno::EOPNOTSUPP),
@@ -211,6 +222,10 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
 /// Sets an option of [`Extra`] if the caller may.
 fn set_extra(socket: &Socket, option: SocketOption, value: i32) -> Result<()> {
     let is_reserved = match option {
+        SocketOption::SO_MARK => {
+            may_mark(socket.net())?;
+            false
+        }
         SocketOption::SO_PREFER_BUSY_POLL => value != 0,
         SocketOption::SO_BUSY_POLL_BUDGET => value > socket.settings().extra.budget(),
         _ => false,
@@ -229,11 +244,16 @@ pub fn send(
     socket: &Socket,
     source: &Source,
     to: Option<&Name>,
+    control: Control,
     mut flags: u32,
 ) -> Result {
     if file.nonblocking() {
         flags |= MSG_DONTWAIT;
     }
+    let wishes = match socket.domain() {
+        AF_PACKET => control::wishes(socket.net(), control)?,
+        _ => Wishes::default(),
+    };
     let length = source.len();
     let mut read = || {
         if length > MAX_MESSAGE {
@@ -241,7 +261,8 @@ pub fn send(
         }
         source.gather(0, length)
     };
-    socket.send(length, &mut read, to.map(|name| &name[..]), flags)?;
+    let to = to.map(|name| &name[..]);
+    socket.send(length, &mut read, to, wishes, flags)?;
     Ok(length as u64)
 }
 

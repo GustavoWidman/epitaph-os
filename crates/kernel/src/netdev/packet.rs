@@ -30,7 +30,7 @@ use core::{
 
 use abi::{
     socket::{AF_PACKET, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOCK_RAW},
-    Errno, Ioctl,
+    Errno, Ioctl, SocketOption,
 };
 use cred::{Capability, UserNs};
 use handover::sort_by_key;
@@ -46,7 +46,7 @@ use super::{
     config::{Change, Config, Link, Membership},
     ethernet as link_layer, ioctl,
     send_buffer::SendBuffer,
-    socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
+    socket::{self, Control, LinkSocket, Received, Settings, Wishes, OVERHEAD, READABLE, WRITABLE},
     Direction, Interface, Kind,
 };
 use crate::{
@@ -200,20 +200,18 @@ impl Hooks {
 /// the packet path, in interrupt context, so it does not block.
 #[inline]
 pub fn tap(interface: &Interface, header: &Header, packet: &Packet, direction: Direction) {
-    tap_from(None, interface, header, packet, direction);
+    if interface.net.packets.watched() {
+        deliver(interface, header, packet, direction, None);
+    }
 }
 
-/// `tap` for a frame `sender` made, which does not see it itself.
+/// `tap` for a frame that leaves. If `sender` made it, that does not see it
+/// itself.
 #[inline]
-pub fn tap_from(
-    sender: Option<&PacketSocket>,
-    interface: &Interface,
-    header: &Header,
-    packet: &Packet,
-    direction: Direction,
-) {
+pub fn tap_from(sender: Option<&PacketSocket>, interface: &Interface, frame: &super::Frame) {
     if interface.net.packets.watched() {
-        deliver(interface, header, packet, direction, sender);
+        let (header, packet) = (&frame.header, &frame.packet);
+        deliver(interface, header, packet, Direction::Outgoing, sender);
     }
 }
 
@@ -834,6 +832,7 @@ impl LinkSocket for PacketSocket {
         length: usize,
         read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
+        wishes: Wishes,
         flags: u32,
     ) -> Result<(), Errno> {
         let (protocol, ifindex, dst) = match to {
@@ -857,6 +856,17 @@ impl LinkSocket for PacketSocket {
         if !link.is_up() {
             return Err(Errno::ENETDOWN);
         }
+        let (Settings { kept, extra, .. }, prefix) = {
+            let state = self.state.lock();
+            (state.settings, state.vnet)
+        };
+        if wishes.departure.is_some() && extra.departures.is_none() {
+            return Err(Errno::EINVAL);
+        }
+        // No card here takes the checksum of a frame from its sender.
+        if extra.is_on(SocketOption::SO_NOFCS) {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
         let ethernet = link.interface.kind == Kind::Ethernet;
         let header_len = match self.raw {
             true => link.interface.kind.header_len(),
@@ -865,7 +875,6 @@ impl LinkSocket for PacketSocket {
         // Of a whole header at least, or of something to put one before.
         let shortest = header_len.max(1);
         let longest = link.mtu + header_len;
-        let prefix = self.state.lock().vnet;
         if (prefix == 0 && length > longest + VLAN_TAG)
             || length > 65_535 + header_len + VLAN_TAG + prefix
         {
@@ -924,7 +933,12 @@ impl LinkSocket for PacketSocket {
         if may_wait {
             packet.charge = Some(self.buffer.charge(charge::size_of(data.len())));
         }
-        link_layer::send_frame(&config, link, header, packet, self);
+        packet.transmit.rate = extra.rate;
+        packet.transmit.departure = wishes.departure.unwrap_or(0);
+        packet.transmit.priority = wishes.priority.unwrap_or(kept.priority);
+        let mark = wishes.mark.unwrap_or(extra.mark);
+        let frame = super::Frame::new(header, packet).with_mark(mark, &self.net);
+        link_layer::send_frame(&config, link, frame, self);
         Ok(())
     }
 
@@ -1081,7 +1095,8 @@ impl FileOps for PacketSocket {
             true => MSG_DONTWAIT,
             false => 0,
         };
-        self.send(buf.len(), &mut || Ok(Bytes::copy_from(buf)), None, flags)?;
+        let mut read = || Ok(Bytes::copy_from(buf));
+        self.send(buf.len(), &mut read, None, Wishes::default(), flags)?;
         Ok(buf.len())
     }
 
