@@ -153,6 +153,8 @@ fn vlan() {
         let mut all = vec![(LD_H_ABS, 12, ETH_P_TEST.into())];
         all.extend(loads);
         must(attach(&fd, &every(&all, ALL)), "SO_ATTACH_FILTER");
+        // What the link says of itself may have come before the filter.
+        while next(&fd, 0).is_some() {}
         fd
     };
     let tagged = watch(&[
