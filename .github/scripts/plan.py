@@ -54,9 +54,9 @@ HOST_TESTED = (".", "userspace/init")
 BOOTED = ("kernel", "loader")
 # What the part `services` of the host tests has a test for, beside scripts.
 SERVICES = ("init", "service-script", "vfs")
-# Machines at once on a runner. Each has four CPUs, as many as the runner. A
-# fourth emulated one makes each of them take up to twice as long, so that all
-# together are over no sooner.
+# Machines at once on a runner. Each has four CPUs, as many as the runner. With
+# a fourth emulated one a job ends an eighth sooner, but each takes up to a sixth
+# longer, which its tests have to spare in their limits.
 MACHINES = {"x86_64": 4, "aarch64": 3}
 # For how many seconds a job has them run, and the most jobs that boot. GitHub
 # runs 40 jobs at once for all that an account has, so beyond these the jobs

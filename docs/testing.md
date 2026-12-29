@@ -1675,7 +1675,7 @@ If a pull request needs more than the plan gives it, give it the label `whole` a
 
 A new directory needs an area or a place in one of the lists: `test_plan.py` fails for a file that has none, and until then a change to it is a whole run. A host test of xtask fails if a filter of the table names nothing, or if a boot of the catalog is in no whole run.
 
-The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. A job runs four machines at once, or three that are emulated, since a fourth of those slows down the others by as much as it does. The boots of the kernel with its own tests have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
+The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 150 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. A job runs four machines at once, or three that are emulated. With a fourth of those the job ends an eighth sooner, but each takes up to a sixth longer, which its tests have to spare in their limits. The boots of the kernel with its own tests have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
 
 A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
