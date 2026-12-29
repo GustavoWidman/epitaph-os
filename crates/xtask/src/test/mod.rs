@@ -38,7 +38,6 @@ mod usb;
 mod vt;
 
 use std::cmp::Reverse;
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Condvar, Mutex};
@@ -556,34 +555,72 @@ struct Runner<'a> {
     jobs: usize,
 }
 
-/// Room for a number of machines.
-struct Room {
-    free: Mutex<usize>,
+/// The boots that are left, and the room for them.
+struct Queue<'a> {
+    state: Mutex<Waiting<'a>>,
     more: Condvar,
+    /// All the room, in [halves](Boot::halves) of a machine.
+    room: usize,
 }
 
-/// Room that a boot has until this goes.
-struct Taken<'a> {
-    room: &'a Room,
-    machines: usize,
+struct Waiting<'a> {
+    /// Each with its place among all boots.
+    boots: Vec<(usize, &'a Boot<'a>)>,
+    free: usize,
 }
 
-impl Room {
-    fn take(&self, machines: usize) -> Taken<'_> {
-        let free = self.free.lock().unwrap();
-        let mut free = self.more.wait_while(free, |free| *free < machines).unwrap();
-        *free -= machines;
-        Taken {
-            room: self,
-            machines,
+/// The room that a boot has until this goes.
+struct Taken<'q, 'a> {
+    queue: &'q Queue<'a>,
+    halves: usize,
+}
+
+impl<'a> Queue<'a> {
+    /// One that hands out `boots` in their order, for `jobs` machines at once.
+    fn new(boots: Vec<(usize, &'a Boot<'a>)>, jobs: usize) -> Self {
+        let room = 2 * jobs;
+        let state = Waiting { boots, free: room };
+        Self {
+            state: Mutex::new(state),
+            more: Condvar::new(),
+            room,
         }
+    }
+
+    /// The room of `boot`, which is all if it needs more.
+    fn halves(&self, boot: &Boot) -> usize {
+        boot.halves().min(self.room)
+    }
+
+    /// Waits until there is room for one of the boots that are left. One with
+    /// another machine beside it lets those behind it go first while there is
+    /// only room for them.
+    fn next(&self) -> Option<(usize, &'a Boot<'a>, Taken<'_, 'a>)> {
+        let mut state = self.state.lock().unwrap();
+        while !state.boots.is_empty() {
+            let free = state.free;
+            let mut boots = state.boots.iter();
+            if let Some(at) = boots.position(|(_, boot)| self.halves(boot) <= free) {
+                let (place, boot) = state.boots.remove(at);
+                let halves = self.halves(boot);
+                state.free -= halves;
+                let taken = Taken {
+                    queue: self,
+                    halves,
+                };
+                return Some((place, boot, taken));
+            }
+            state = self.more.wait(state).unwrap();
+        }
+        None
     }
 }
 
-impl Drop for Taken<'_> {
+impl Drop for Taken<'_, '_> {
     fn drop(&mut self) {
-        *self.room.free.lock().unwrap() += self.machines;
-        self.room.more.notify_one();
+        self.queue.state.lock().unwrap().free += self.halves;
+        // There may be room for two now, or nothing left to wait for.
+        self.queue.more.notify_all();
     }
 }
 
@@ -595,38 +632,28 @@ impl Runner<'_> {
         let mut queue: Vec<(usize, &Boot)> = boots.iter().enumerate().collect();
         // One that takes long and starts last would run on alone at the end.
         let seconds = Seconds::load();
-        queue.sort_by_key(|(_, boot)| Reverse(seconds.of(boot)));
-        let queue = Mutex::new(VecDeque::from(queue));
-        let room = Room {
-            free: Mutex::new(self.jobs),
-            more: Condvar::new(),
-        };
+        queue.sort_by_key(|(_, boot)| Reverse(seconds.of(boot) * boot.halves() as u32));
+        let queue = Queue::new(queue, self.jobs);
         let (tx, rx) = mpsc::channel();
         let mut found: Vec<Vec<Entry>> = boots.iter().map(|_| Vec::new()).collect();
         thread::scope(|scope| {
             for _ in 0..self.jobs {
                 let tx = tx.clone();
-                let (queue, room) = (&queue, &room);
-                scope.spawn(move || loop {
-                    let mut left = queue.lock().unwrap();
-                    let Some((place, boot)) = left.pop_front() else {
-                        break;
-                    };
-                    // Those behind it wait for the queue, so that they do not
-                    // take the room of a boot that needs more.
-                    let _room = room.take(boot.machines().min(self.jobs));
-                    drop(left);
-                    let log = self.logs.join(format!("{}{suffix}.log", boot.id()));
-                    let run = self.runs.join(boot.id());
-                    let report = boot::run(boot, &run, &log);
-                    if !self.options.keep {
-                        let _ = fs::remove_dir_all(run);
+                let queue = &queue;
+                scope.spawn(move || {
+                    while let Some((place, boot, _room)) = queue.next() {
+                        let log = self.logs.join(format!("{}{suffix}.log", boot.id()));
+                        let run = self.runs.join(boot.id());
+                        let report = boot::run(boot, &run, &log);
+                        if !self.options.keep {
+                            let _ = fs::remove_dir_all(run);
+                        }
+                        let taken = self
+                            .options
+                            .profile
+                            .then(|| profile::take(boot, &log, &self.profiles));
+                        let _ = tx.send((place, log, report, taken));
                     }
-                    let taken = self
-                        .options
-                        .profile
-                        .then(|| profile::take(boot, &log, &self.profiles));
-                    let _ = tx.send((place, log, report, taken));
                 });
             }
             drop(tx);
@@ -1003,6 +1030,38 @@ mod tests {
             shared: vec![],
             variant: catalog::Variant::default(),
         }
+    }
+
+    #[test]
+    fn a_boot_that_fits_goes_ahead_of_one_with_another_beside_it() {
+        let one = disk_boot(catalog::Image::Disk, &["disk::reads"]);
+        let mut two = one.clone();
+        two.variant.alone = Some(catalog::NFS_TESTS[0]);
+        let queue = |boots: &[&'static str], jobs| {
+            let boots = boots.iter().enumerate();
+            let boots = boots.map(|(at, own)| (at, if *own == "two" { &two } else { &one }));
+            Queue::new(boots.collect(), jobs)
+        };
+        let all = queue(&["one", "two", "two", "one", "two"], 3);
+        let next = || all.next().map(|(at, _, room)| (at, room));
+        let (first, second) = (next().unwrap(), next().unwrap());
+        assert_eq!((first.0, second.0), (0, 1));
+        // There is room for one alone.
+        drop(first);
+        let third = next().unwrap();
+        assert_eq!(third.0, 2);
+        drop(second);
+        // And for one with a machine beside it, but the other comes first.
+        let fourth = next().unwrap();
+        assert_eq!(fourth.0, 3);
+        drop(third);
+        assert_eq!(next().unwrap().0, 4);
+        assert!(next().is_none());
+
+        // One that needs more than there is has all of it.
+        let all = queue(&["two", "one"], 1);
+        let places = [(); 3].map(|()| all.next().map(|(at, ..)| at));
+        assert_eq!(places, [Some(0), Some(1), None]);
     }
 
     #[test]
