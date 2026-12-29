@@ -1,0 +1,184 @@
+//! Looks for secrets in the memory of a machine. The machine makes them itself
+//! and tells of each with every bit turned, so that what it says is none.
+
+use std::collections::HashMap;
+
+/// What a line of the console starts with that tells of a secret: its name and
+/// its bytes in hexadecimal come next.
+const TELLS: &str = "kexec: secret ";
+/// The bytes that are looked for at once. As few of a secret are found too, and
+/// nobody has them by chance.
+const PART: usize = 8;
+
+/// How a secret lies in memory that is not written out.
+const BYTES: &str = "its bytes";
+
+/// A secret as it may lie in memory.
+pub(super) struct Secret {
+    name: String,
+    form: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// The secrets that a machine has told of on its `console`, each as its bytes
+/// and written out.
+pub(super) fn told(console: &str) -> Vec<Secret> {
+    let lines = console.lines().filter_map(|line| line.split_once(TELLS));
+    let secrets = lines.filter_map(|(_, told)| {
+        let (name, turned) = told.trim_end().split_once(' ')?;
+        let (digits, []) = turned.as_bytes().as_chunks::<2>() else {
+            return None;
+        };
+        let byte = |digits: &[u8; 2]| {
+            let digits = std::str::from_utf8(digits).ok()?;
+            u8::from_str_radix(digits, 16).ok().map(|byte| !byte)
+        };
+        let bytes: Vec<u8> = digits.iter().map(byte).collect::<Option<_>>()?;
+        let written: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let secret = |form, bytes| Secret {
+            name: name.to_string(),
+            form,
+            bytes,
+        };
+        Some([
+            secret(BYTES, bytes),
+            secret("its digits", written.into_bytes()),
+        ])
+    });
+    secrets.flatten().collect()
+}
+
+/// A part of a secret that lies in memory, as long as it goes on there.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    at: u64,
+    len: usize,
+    /// Which secret, and from which of its bytes on.
+    secret: usize,
+    from: usize,
+}
+
+/// A search for `secrets` in all that is shown to it.
+pub(super) struct Search<'a> {
+    secrets: &'a [Secret],
+    /// Which secret each part is of, and where it is there.
+    parts: HashMap<u64, (usize, usize)>,
+    /// Which first two bytes a part has, as nearly all of the memory has others.
+    starts: Vec<bool>,
+    found: Vec<Found>,
+}
+
+impl<'a> Search<'a> {
+    pub(super) fn new(secrets: &'a [Secret]) -> Self {
+        let mut parts = HashMap::new();
+        let mut starts = vec![false; 1 << 16];
+        for (secret, it) in secrets.iter().enumerate() {
+            for (number, part) in it.bytes.as_chunks::<PART>().0.iter().enumerate() {
+                let part = u64::from_le_bytes(*part);
+                starts[usize::from(part as u16)] = true;
+                parts.insert(part, (secret, number * PART));
+            }
+        }
+        Self {
+            secrets,
+            parts,
+            starts,
+            found: Vec::new(),
+        }
+    }
+
+    /// Goes through `memory`, which is at the address `base`.
+    pub(super) fn go_through(&mut self, base: u64, memory: &[u8]) {
+        for (at, part) in memory.array_windows::<PART>().enumerate() {
+            let part = u64::from_le_bytes(*part);
+            if !self.starts[usize::from(part as u16)] {
+                continue;
+            }
+            let Some(&(secret, from)) = self.parts.get(&part) else {
+                continue;
+            };
+            let at = base + at as u64;
+            let last = self.found.iter_mut().rev().find(|it| it.secret == secret);
+            match last {
+                Some(it) if it.at + it.len as u64 == at && it.from + it.len == from => {
+                    it.len += PART;
+                }
+                _ => self.found.push(Found {
+                    at,
+                    len: PART,
+                    secret,
+                    from,
+                }),
+            }
+        }
+    }
+
+    /// The secrets from the number `first` on that do not lie there as a whole.
+    pub(super) fn missing(&self, first: usize) -> Vec<String> {
+        let is_there = |secret: usize| {
+            let whole = self.secrets[secret].bytes.len();
+            let mut found = self.found.iter();
+            found.any(|it| it.secret == secret && it.len == whole)
+        };
+        (first..self.secrets.len())
+            .filter(|&it| self.secrets[it].form == BYTES && !is_there(it))
+            .map(|it| format!("{} is not found", self.secrets[it].name))
+            .collect()
+    }
+
+    /// Where a part of any secret lies.
+    pub(super) fn left(&self) -> Vec<String> {
+        let says = |it: &Found| {
+            let secret = &self.secrets[it.secret];
+            format!(
+                "{} is at {:#x}, {} from {} on: {} of {}",
+                secret.name,
+                it.at,
+                secret.form,
+                it.from,
+                it.len,
+                secret.bytes.len()
+            )
+        };
+        self.found.iter().map(says).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONSOLE: &str = "kexec: secret key ffeeddccbbaa99887766554433221100\r\n\
+                           kexec: secret key f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\r\n";
+
+    /// Which are missing, but for the first one, and which are left.
+    fn search(memory: &[u8]) -> [Vec<String>; 2] {
+        let secrets = told(CONSOLE);
+        let mut search = Search::new(&secrets);
+        search.go_through(0x1000, memory);
+        [search.missing(2), search.left()]
+    }
+
+    #[test]
+    fn finds_what_it_was_told_of() {
+        let first: Vec<u8> = (0..16).map(|it| it * 0x11).collect();
+        let last: Vec<u8> = (0..16).rev().collect();
+        let zeros = [0; 5];
+        assert_eq!(search(&zeros), [vec!["key is not found"], vec![]]);
+        let [missing, left] = search(&last[..15]);
+        assert_eq!(missing, ["key is not found"]);
+        assert_eq!(left, ["key is at 0x1000, its bytes from 0 on: 8 of 16"]);
+        let digits = b"0f0e0d0c0b0a09080706050403020100";
+        let memory = [&zeros, &first[8..], &digits[..], &last[..]].concat();
+        let [missing, left] = search(&memory);
+        assert_eq!(missing, [""; 0]);
+        assert_eq!(
+            left,
+            [
+                "key is at 0x1005, its bytes from 8 on: 8 of 16",
+                "key is at 0x100d, its digits from 0 on: 32 of 32",
+                "key is at 0x102d, its bytes from 0 on: 16 of 16",
+            ]
+        );
+    }
+}

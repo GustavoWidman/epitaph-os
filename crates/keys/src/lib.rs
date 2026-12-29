@@ -98,6 +98,8 @@ struct State {
     /// How many keys there may be, those gone and not cleared away with
     /// them, before the next sweep.
     sweep_at: usize,
+    /// Whether no key takes a payload any more.
+    is_over: bool,
 }
 
 struct OfUser {
@@ -161,6 +163,7 @@ impl Keys {
                 made: 0,
                 next_sweep: 0,
                 sweep_at: 64,
+                is_over: false,
             }),
             limits: Limits {
                 keys: AtomicU32::new(200),
@@ -207,6 +210,16 @@ impl Keys {
             let _ = self.enter(cred, &mut new, now, random).own_thread();
         }
         new
+    }
+
+    /// Wipes every payload where it is, for the end of the kernel. The keys are
+    /// there still, with zeroes in them, and take no other payload.
+    pub fn forget(&self) {
+        let mut state = self.state.lock();
+        state.is_over = true;
+        for key in state.keys() {
+            random::wipe(&mut key.body.lock().payload);
+        }
     }
 
     fn delay(&self) -> i64 {

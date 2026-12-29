@@ -19,18 +19,20 @@ use super::catalog::{
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
     MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
     NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
-    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
-    TIMERS_TEST, UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::far_end::{self, FarEnd, Serve};
 use super::flood;
 use super::hang;
 use super::host_console::{self, HostConsole, LAST_WORDS_TEST};
+use super::memory;
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
+use super::secrets::{self, Search};
 use super::stacks;
 use super::touched;
 use super::usb;
@@ -255,6 +257,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (CONTAINER_TEST, run_container),
         (TAILNET_TEST, run_tailnet),
         (UNITS_TEST, run_units),
+        (SECRETS_TEST, run_secrets),
     ];
     let run = runs
         .iter()
@@ -402,6 +405,59 @@ fn run_disks_again(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), Strin
     ];
     let mut filesystems = filesystems.into_iter();
     filesystems.try_for_each(|(device, start)| disk::fsck_at(&image(device), start * MIB))
+}
+
+/// Has a machine start one kernel after another with secrets that it is given,
+/// and looks for them in all of its memory.
+fn run_secrets(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    /// What the machine says, and whether it has the secrets then that it told
+    /// of since the last look. It has none that it had before.
+    const LOOKS: [(&str, bool); 4] = [
+        ("kexec: kernel 1 has secrets", true),
+        ("kexec: kernel 2 has none", false),
+        ("kexec: kernel 2 has secrets", true),
+        ("kexec: kernel 3 has none", false),
+    ];
+    /// Each look goes through all of it.
+    const MEMORY: &str = "512M";
+    let mut boot = boot.clone();
+    boot.variant.options = Some("init=/libexec/secrets panic=1".to_string());
+    boot.variant.memory = Some(MEMORY);
+    let mut machine = Session::start(&boot, work_dir)?;
+    let (mut console, mut stderr) = (Vec::new(), String::new());
+    let (mut seen, mut wrong) = (0, Vec::new());
+    let result = LOOKS.iter().try_for_each(|(says, has)| {
+        machine.wait_for(&boot, says, &mut console, &mut stderr)?;
+        let known = secrets::told(&String::from_utf8_lossy(&console));
+        let mut search = Search::new(&known);
+        memory::look(
+            &machine.monitor,
+            boot.target,
+            MEMORY,
+            work_dir,
+            |at, piece| {
+                search.go_through(at, piece);
+            },
+        )?;
+        let found = match has {
+            true => search.missing(seen),
+            false => search.left(),
+        };
+        seen = known.len();
+        wrong.extend(found.iter().map(|it| format!("{says}: {it}")));
+        let told = machine.stdin.write_all(b"\n");
+        told.map_err(|err| format!("no word to the machine: {err}"))
+    });
+    let _ = machine.child.kill();
+    let _ = machine.child.wait();
+    let text = String::from_utf8_lossy(&console);
+    fs::write(log, format!("{text}{stderr}\n{}\n", wrong.join("\n")))
+        .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
+    result?;
+    match wrong.is_empty() {
+        true => Ok(()),
+        false => Err(wrong.join("\n")),
+    }
 }
 
 /// Has the files of an initramfs go on under one kernel after another. The
