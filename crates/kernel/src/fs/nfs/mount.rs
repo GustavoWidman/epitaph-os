@@ -64,6 +64,8 @@ pub const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::
 
 pub struct Export {
     pub server: Arc<Server>,
+    /// The server and the path, as they were given.
+    pub source: Vec<u8>,
     pub options: Options,
     pub agreed: Agreed,
     pub limits: Filesystem,
@@ -105,14 +107,14 @@ pub fn read_found(answers: &mut Answers<'_>) -> Answer<Found> {
 }
 
 impl Export {
-    /// Finds the directory that `path` names at `server`.
-    pub fn find(
+    /// One of `server` that nobody has asked for yet.
+    pub fn new(
         server: Arc<Server>,
         options: Options,
-        path: &[u8],
+        source: Vec<u8>,
         dev: Dev,
         owner: Arc<Cred>,
-    ) -> Result<(Arc<Export>, Arc<Node>)> {
+    ) -> Export {
         let patience = Patience {
             limit: options.limit(),
             error: options.recovery.error().unwrap_or(Errno::EIO),
@@ -124,8 +126,9 @@ impl Export {
             write_size: MOST_DATA,
             most_name: 255,
         };
-        let mut export = Export {
+        Export {
             server,
+            source,
             options,
             agreed,
             limits: Filesystem::default(),
@@ -141,12 +144,16 @@ impl Export {
             asks: AtomicU64::new(0),
             doubted: AtomicU64::new(0),
             clock: Clock::new(),
-        };
-        let found = export.walk(path)?;
-        export.devs.lock().insert(found.1.fsid, dev);
-        export.agree(&found.0)?;
-        export.patience.is_first = false;
-        let export = Arc::new(export);
+        }
+    }
+
+    /// Finds the directory that `path` names at the server.
+    pub fn find(mut self, path: &[u8]) -> Result<(Arc<Export>, Arc<Node>)> {
+        let found = self.walk(path)?;
+        self.devs.lock().insert(found.1.fsid, self.dev);
+        self.agree(&found.0)?;
+        self.patience.is_first = false;
+        let export = Arc::new(self);
         let asked = export.next_ask();
         let root = export.node(&found, asked)?;
         Ok((export, root))
