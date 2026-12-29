@@ -18,8 +18,12 @@ THIRD, FORGER = "198.51.100.7", "198.51.100.66"
 
 
 def explain(kind, error, trace):
-    """What the services said last goes before why the test failed."""
-    subprocess.run(["journalctl", "--no-pager", "-n", "40", "-o", "cat", "-u", "postfix", "-u", "dovecot", "-u", "rspamd", "-u", "postfix-two"])
+    """What each service said last goes before why the test failed."""
+    # Postfix, which says why mail waits, is nearest to the end: the summary of
+    # a run has the last twenty lines of a test.
+    for unit in ["rspamd", "dovecot", "postfix-two", "postfix"]:
+        print(f"The last lines of {unit}:", flush=True)
+        subprocess.run(["journalctl", "--no-pager", "-n", "20", "-o", "cat", "-u", unit])
     sys.__excepthook__(kind, error, trace)
 
 
