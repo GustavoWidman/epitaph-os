@@ -54,17 +54,17 @@ const PYTHON: [&str; 8] = [
     "apps/run/test_run.py",
 ];
 
-/// Runs the tests of `part`, or all of them. With `names` it runs those of these
-/// crates and these scripts alone.
-pub(crate) fn host(part: Option<HostPart>, names: &[String]) -> Result<(), String> {
+/// Runs the tests of `part`, or all of them, or builds them alone if `no_run`.
+/// With `names` it runs those of these crates and these scripts alone.
+pub(crate) fn host(part: Option<HostPart>, names: &[String], no_run: bool) -> Result<(), String> {
     let mut lanes: Vec<Lane> = Vec::new();
     if part != Some(HostPart::Services) {
         if let Some(packages) = packages(names)? {
-            lanes.push(Box::new(move || crates(&packages)));
+            lanes.push(Box::new(move || crates(&packages, no_run)));
         }
     }
     if part != Some(HostPart::Crates) {
-        lanes.extend(services(names));
+        lanes.extend(services(names, no_run));
     }
     side_by_side(lanes)
 }
@@ -96,7 +96,7 @@ fn packages(names: &[String]) -> Result<Option<Vec<String>>, String> {
 
 /// Runs as many test programs at once as there are CPUs, where cargo would run
 /// one after the other.
-fn crates(packages: &[String]) -> Result<(), String> {
+fn crates(packages: &[String], no_run: bool) -> Result<(), String> {
     let all: Vec<&str> = packages.iter().map(String::as_str).collect();
     let action = "build the tests of the crates";
     let build = ["--no-run", "--message-format=json-render-diagnostics"];
@@ -104,6 +104,9 @@ fn crates(packages: &[String]) -> Result<(), String> {
     let mut programs = Program::listed(&String::from_utf8_lossy(&built));
     if programs.is_empty() {
         return Err("cargo names no test program".into());
+    }
+    if no_run {
+        return Ok(());
     }
     // Without one cargo has no examples to run, and fails.
     let has_library = programs.iter().any(|program| program.is_library);
@@ -127,7 +130,7 @@ fn crates(packages: &[String]) -> Result<(), String> {
     if has_library {
         let docs = [&["--doc"], &all[..]].concat();
         lanes.push(Box::new(move || {
-            cargo_test("examples in the documentation", &docs)
+            cargo_test("examples in the documentation", &docs, false)
         }));
     }
     side_by_side(lanes)
@@ -182,15 +185,15 @@ impl Program {
     }
 }
 
-fn services(names: &[String]) -> Vec<Lane<'_>> {
+fn services(names: &[String], no_run: bool) -> Vec<Lane<'_>> {
     let mut lanes: Vec<Lane> = Vec::new();
     if is_named(names, SCRIPTS) {
-        lanes.push(Box::new(|| {
-            cargo_test("tests of the service scripts", &["-p", SCRIPTS])
+        lanes.push(Box::new(move || {
+            cargo_test("tests of the service scripts", &["-p", SCRIPTS], no_run)
         }));
     }
     if is_named(names, UNPACKER) || is_named(names, MANAGER) {
-        lanes.push(Box::new(|| {
+        lanes.push(Box::new(move || {
             initramfs(Target::X86_64)?;
             let options = [
                 "-p",
@@ -201,32 +204,37 @@ fn services(names: &[String]) -> Vec<Lane<'_>> {
                 "--exact",
                 UNPACKS,
             ];
-            cargo_test(UNPACKS, &options)
+            cargo_test(UNPACKS, &options, no_run)
         }));
     }
     if is_named(names, MANAGER) {
-        lanes.push(Box::new(|| {
+        lanes.push(Box::new(move || {
             // A workspace of its own, which `--workspace` leaves out.
             let mut command = Command::new("cargo");
             command
                 .current_dir(workspace_root().join("userspace/init"))
-                .args(["test", "--locked"]);
+                .args(["test", "--locked"])
+                .args(no_run.then_some("--no-run"));
             run_command(&mut command, "tests of the service manager")
         }));
     }
-    lanes.push(Box::new(|| {
-        for script in PYTHON.iter().filter(|script| is_named(names, script)) {
-            let mut command = Command::new("python3");
-            command.current_dir(workspace_root()).arg(script);
-            run_command(&mut command, script)?;
-        }
-        Ok(())
-    }));
+    if !no_run {
+        lanes.push(Box::new(|| {
+            for script in PYTHON.iter().filter(|script| is_named(names, script)) {
+                let mut command = Command::new("python3");
+                command.current_dir(workspace_root()).arg(script);
+                run_command(&mut command, script)?;
+            }
+            Ok(())
+        }));
+    }
     lanes
 }
 
-fn cargo_test(action: &str, options: &[&str]) -> Result<(), String> {
-    run_command(&mut test(options), action)
+fn cargo_test(action: &str, options: &[&str], no_run: bool) -> Result<(), String> {
+    let no_run: &[&str] = if no_run { &["--no-run"] } else { &[] };
+    // What follows a `--` goes to the tests.
+    run_command(&mut test(&[no_run, options].concat()), action)
 }
 
 fn test(options: &[&str]) -> Command {
