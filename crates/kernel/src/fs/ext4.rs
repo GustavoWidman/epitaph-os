@@ -291,14 +291,16 @@ fn source_error(errno: Errno) -> Error {
     }
 }
 
-/// The errno a crate error becomes: damaged metadata is `EUCLEAN`, as
-/// Linux reports it.
+/// The errno a crate error becomes: damaged metadata is `EUCLEAN` and a wrong
+/// checksum `EBADMSG`, as on Linux, whose mount tells of any damage to the
+/// group descriptors alike.
 fn errno(err: Error) -> Errno {
     match err {
         Error::Io => Errno::EIO,
         Error::NoMemory => Errno::ENOMEM,
         Error::WouldWait => Errno::EAGAIN,
-        Error::Corrupt(_) | Error::Checksum(_) => Errno::EUCLEAN,
+        Error::Corrupt(_) | Error::Checksum("group descriptor") => Errno::EUCLEAN,
+        Error::Checksum(_) => Errno::EBADMSG,
         Error::Unsupported(_) => Errno::EOPNOTSUPP,
         Error::NotDir => Errno::ENOTDIR,
         Error::NameTooLong => Errno::ENAMETOOLONG,

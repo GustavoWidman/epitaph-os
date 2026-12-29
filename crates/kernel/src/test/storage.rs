@@ -2615,8 +2615,8 @@ impl<'a> ext4::BlockSource for ImageSource<'a> {
 }
 
 /// Damaged metadata, a directory block, an extent tree's root in an inode
-/// and the superblock, fails the call that meets it with `EUCLEAN` or
-/// `EINVAL`, and the rest of the filesystem still reads.
+/// and the superblock, fails the call that meets it with `EBADMSG`, `EUCLEAN`
+/// or `EINVAL`, and the rest of the filesystem still reads.
 fn ext4_corrupt_metadata() -> TestResult {
     let clean = image();
 
@@ -2634,8 +2634,8 @@ fn ext4_corrupt_metadata() -> TestResult {
     for i in 0..HTREE_ENTRIES {
         match dir.lookup(format!("name-{i}").as_bytes()) {
             Ok(_) => {}
-            Err(Errno::EUCLEAN) => failed += 1,
-            Err(_) => return Err("a damaged directory block failed otherwise than EUCLEAN"),
+            Err(Errno::EBADMSG) => failed += 1,
+            Err(_) => return Err("a damaged directory block failed otherwise than EBADMSG"),
         }
     }
     check(failed > 0, "a damaged directory block passed its checksum")?;

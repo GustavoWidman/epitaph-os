@@ -23,6 +23,7 @@ const ROOT: &str = "/found-damage";
 const BLOCK: u64 = 4096;
 const EXT4_IOC_SHUTDOWN: c_ulong = 0x8004_587d;
 const NOLOGFLUSH: u32 = 2;
+const EBADMSG: i32 = 74;
 const ESTALE: i32 = 116;
 /// Where an inode has the time of its last change of data.
 const MTIME_AT: u64 = 0x10;
@@ -108,9 +109,9 @@ fn make() -> u64 {
 
 /// Has the mounted filesystem run into the damage.
 fn find() {
-    if fs::metadata(path("damaged")).is_ok() {
-        fail("an inode with a wrong checksum is read");
-    }
+    let found = fs::metadata(path("damaged")).map(drop);
+    let found = found.map_err(|err| err.raw_os_error());
+    expect(found, Err(Some(EBADMSG)), "stat of a damaged inode");
 }
 
 /// Checks that the superblock tells of `inode`, and that `e2fsck` listens.
