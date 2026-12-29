@@ -42,7 +42,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
 | `--cpus N` | all | Run only the boots whose machine has N CPUs, and give that many to a boot that runs only on request |
 | `--root` | both | `initramfs` or `disk`: run only the boots whose root filesystem is one. Every boot is in one half of the suite |
-| `--jobs N` | CPU count | QEMU instances at once |
+| `--jobs N` | CPU count | Machines at once. A test with a second machine beside its own, which has half the CPUs, counts as one and a half, and a boot that has room starts before one that waits for more |
 | `--accel` | `auto` | Which machines run on the host's own CPUs: `auto` takes those the host can run, `native` fails where it cannot, `emulated` takes none |
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `sata`, `nvme`, `nvme-4k` or `usb` instead |
 | `--json PATH` | none | Write every result as JSON |

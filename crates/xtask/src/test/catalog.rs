@@ -1739,6 +1739,12 @@ impl Boot<'_> {
         1 + usize::from(self.has_other_beside())
     }
 
+    /// What it takes of the room on the host, in halves of a machine. The one
+    /// beside another has half as many CPUs.
+    pub(super) fn halves(&self) -> usize {
+        2 + usize::from(self.has_other_beside())
+    }
+
     /// Whether it reports tests that only the guest knows of. A script with
     /// options of its own checks what its boot reports.
     pub(crate) fn reports_unknown(&self) -> bool {
