@@ -47,7 +47,8 @@ use crate::{
         timer::{self, Expiry, TimerKey},
     },
     sync::{IrqSpinLock, Mutex},
-    time, uaccess,
+    time::{self, skip},
+    uaccess,
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -741,6 +742,7 @@ fn start_does_not_wait() -> TestResult {
 /// second filesystem at once. While another process is there it waits. What was
 /// not written is there once there is memory.
 fn last_gives_up() -> TestResult {
+    let _skips = skip::idle_time();
     let all = [large_commit()?, large_commit()?];
     let of = |at: usize| all[at].fs.clone();
     let gone = Arc::new(Gone::default());

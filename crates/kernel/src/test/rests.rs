@@ -30,7 +30,7 @@ use crate::{
     sched::{self, Group, Place, WaitQueue},
     sync::Mutex,
     syscall,
-    time::{self, Instant},
+    time::{self, skip, Instant},
     unix::{Ancillary, Flags, Kind, Socket},
 };
 
@@ -173,6 +173,7 @@ fn all_come_and_go_on() -> TestResult {
 
 /// It sleeps where nothing but what it waits for ends that. The others go on.
 fn one_that_does_not_come() -> TestResult {
+    let _skips = skip::idle_time();
     static WAITS: WaitQueue = WaitQueue::new();
     with(2, |programs| {
         let shared = programs.shared.clone();
