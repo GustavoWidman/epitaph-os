@@ -57,6 +57,7 @@ use crate::{
 
 mod autofs;
 mod bpf;
+mod cairn;
 mod files;
 mod fuse;
 mod groups;
@@ -77,6 +78,7 @@ mod tmpfs;
 
 pub use autofs::*;
 pub use bpf::*;
+pub use cairn::*;
 pub use files::*;
 pub use fuse::*;
 pub use groups::*;
@@ -144,6 +146,7 @@ sections! {
     149 MappedDisk "mapped disk" version 1,
     150 MappedTarget "target of a mapped disk" version 1,
     32 DiskFilesystem "disk filesystem" version 3,
+    163 CairnVolume "cairn volume" version 1,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 3,
     38 MountedFilesystem "mounted filesystem" version 3,
@@ -1260,7 +1263,9 @@ fields! {
         /// What the disk is known by. For ext4 it is the CRC-32C of the
         /// superblock without its last four bytes, and the sequence of the
         /// journal's next transaction. For FAT it is that sum of the boot
-        /// sector, and of the first table.
+        /// sector, and of the first table. For Cairn it is that of the
+        /// superblock without its sum, 0, and the generation in its
+        /// [`CairnVolume`].
         pub superblock: u32,
         pub sequence: u32,
         pub is_read_only: bool,
@@ -1273,7 +1278,7 @@ fields! {
         /// default.
         pub source: Bytes,
         pub options: Bytes,
-        /// In the order of their numbers.
+        /// In the order of their numbers. Of ext4 alone.
         pub unnamed: Vec<UnnamedFile>,
         /// Of a FAT volume alone, and of each.
         pub fat: Option<FatVolume>,

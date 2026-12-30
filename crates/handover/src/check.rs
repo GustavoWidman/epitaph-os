@@ -22,6 +22,7 @@ use crate::{
 
 mod autofs;
 mod bpf;
+mod cairn;
 mod consoles;
 mod datagrams;
 mod disks;
@@ -314,6 +315,7 @@ impl Record {
         }
         rising(&self.disk_filesystems, |filesystem| filesystem.number)?;
         self.check_disks()?;
+        cairn::check(self)?;
         // A number is one filesystem's, whichever kind that is.
         each(&self.memory_filesystems, |filesystem| {
             let number = filesystem.number;

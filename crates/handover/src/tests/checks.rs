@@ -184,6 +184,7 @@ fn files_go_on_without_a_program() {
             objects: all.objects,
             runs: all.runs,
             disk_filesystems: all.disk_filesystems,
+            cairn_volumes: all.cairn_volumes,
             memory_filesystems: all.memory_filesystems,
             memory_inodes: all.memory_inodes,
             memory_names: all.memory_names,
@@ -2512,7 +2513,7 @@ fn watches_are_of_an_instance() {
         ("watches: a filesystem that is mounted nowhere", |record| {
             let mut other = record.disk_filesystems[0].clone();
             (other.number, other.device) = (4, other.device + 1);
-            record.disk_filesystems.push(other);
+            record.disk_filesystems.insert(1, other);
             watch(record).filesystem = 4
         }),
         ("watches: watches out of order", |record| {

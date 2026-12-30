@@ -1,4 +1,5 @@
 mod bitmap;
+mod cairn;
 mod checks;
 mod damage;
 mod disks;

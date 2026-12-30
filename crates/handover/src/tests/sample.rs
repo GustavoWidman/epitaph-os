@@ -3126,6 +3126,7 @@ fn machine_and_program() -> Record {
         mapped_disks: Vec::new(),
         mapped_targets: Vec::new(),
         disk_filesystems: vec![disk_filesystem()],
+        cairn_volumes: Vec::new(),
         memory_filesystems: vec![filesystem],
         memory_inodes,
         memory_names,
@@ -3286,6 +3287,7 @@ fn with_sockets() -> Record {
     super::multicast::add(&mut record);
     super::nfs::add(&mut record);
     super::disks::add(&mut record);
+    super::cairn::add(&mut record);
     add_holder(&mut record);
     super::rings::add(&mut record);
     super::native::add(&mut record);

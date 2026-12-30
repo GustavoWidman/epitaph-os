@@ -5,25 +5,25 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, ApartTree, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram,
-        BridgePort, BridgeStations, CallFilter, CallLimits, Clock, ConsoleControl, Consoles,
-        Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd,
-        File, FrameMarks, Frames, FurtherOptions, FuseConnection, FuseFiles, FuseOpens, Gone,
-        Group, GroupFile, GroupOpening, GroupPrograms, GroupReports, Groups, Handlers, Handles,
-        Heard, Interests, Interface, InterfaceAddress, Interfaces, IoRing, Ipc, KernelFilesystem,
-        Key, Keyrings, Layer, Lease, Locks, Log, LogReader, LoopDisk, LowerDisk, Machine,
-        MadeInterface, MappedDisk, MappedFile, MappedTarget, MemoryAttributes, MemoryFilesystem,
-        MemoryInodes, MemoryNames, MessageQueue, Messages, Mount, MountedFilesystem,
-        MulticastRouters, NamedFile, Namespace, NativeQueue, Neighbor, NetNamespace, NetlinkSocket,
-        Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens, Notices, Object,
-        Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, PosixQueue,
-        Process, ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents, RawSocket, Requests,
-        Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment,
-        SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes,
-        SocketFilter, Space, SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal,
-        Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue, TreeHolder, TunDevice,
-        TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View, ViewTime,
-        VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer, WireguardPrefixes,
-        X86Registers, READS,
+        BridgePort, BridgeStations, CairnVolume, CallFilter, CallLimits, Clock, ConsoleControl,
+        Consoles, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll,
+        EventFd, File, FrameMarks, Frames, FurtherOptions, FuseConnection, FuseFiles, FuseOpens,
+        Gone, Group, GroupFile, GroupOpening, GroupPrograms, GroupReports, Groups, Handlers,
+        Handles, Heard, Interests, Interface, InterfaceAddress, Interfaces, IoRing, Ipc,
+        KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log, LogReader, LoopDisk, LowerDisk,
+        Machine, MadeInterface, MappedDisk, MappedFile, MappedTarget, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue, Messages, Mount,
+        MountedFilesystem, MulticastRouters, NamedFile, Namespace, NativeQueue, Neighbor,
+        NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount,
+        NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket,
+        Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory,
+        QueueEvents, RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs,
+        Screen, ScreenText, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram,
+        Setting, SocketAttributes, SocketFilter, Space, SwapArea, SwappedPages, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
+        TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
+        UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
+        WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -197,6 +197,8 @@ pub struct Record {
     /// By their disks.
     pub mapped_targets: Vec<MappedTarget>,
     pub disk_filesystems: Vec<DiskFilesystem>,
+    /// Of those, by their numbers.
+    pub cairn_volumes: Vec<CairnVolume>,
     pub memory_filesystems: Vec<MemoryFilesystem>,
     pub memory_inodes: Vec<MemoryInodes>,
     pub memory_names: Vec<MemoryNames>,
@@ -412,6 +414,7 @@ impl Record {
             mapped_disks: Vec::new(),
             mapped_targets: Vec::new(),
             disk_filesystems: Vec::new(),
+            cairn_volumes: Vec::new(),
             memory_filesystems: Vec::new(),
             memory_inodes: Vec::new(),
             memory_names: Vec::new(),
@@ -475,6 +478,7 @@ impl Record {
         all(taker, &self.mapped_disks)?;
         all(taker, &self.mapped_targets)?;
         all(taker, &self.disk_filesystems)?;
+        all(taker, &self.cairn_volumes)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
         all(taker, &self.mounted_filesystems)?;
@@ -842,6 +846,7 @@ pub(crate) struct Parts {
     mapped_disks: Vec<MappedDisk>,
     mapped_targets: Vec<MappedTarget>,
     disk_filesystems: Vec<DiskFilesystem>,
+    cairn_volumes: Vec<CairnVolume>,
     memory_filesystems: Vec<MemoryFilesystem>,
     memory_inodes: Vec<MemoryInodes>,
     memory_names: Vec<MemoryNames>,
@@ -991,6 +996,7 @@ impl Parts {
             MappedDisk::KIND => found.read_into(&mut self.mapped_disks),
             MappedTarget::KIND => found.read_into(&mut self.mapped_targets),
             DiskFilesystem::KIND => found.read_into(&mut self.disk_filesystems),
+            CairnVolume::KIND => found.read_into(&mut self.cairn_volumes),
             MemoryFilesystem::KIND => found.read_into(&mut self.memory_filesystems),
             MemoryInodes::KIND => found.read_into(&mut self.memory_inodes),
             MemoryNames::KIND => found.read_into(&mut self.memory_names),
@@ -1159,6 +1165,7 @@ impl Parts {
             mapped_disks: self.mapped_disks,
             mapped_targets: self.mapped_targets,
             disk_filesystems: self.disk_filesystems,
+            cairn_volumes: self.cairn_volumes,
             memory_filesystems: self.memory_filesystems,
             memory_inodes: self.memory_inodes,
             memory_names: self.memory_names,
