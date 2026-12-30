@@ -532,6 +532,20 @@ impl Tree {
         first.is_some_and(|(_, slot)| slot.is_empty())
     }
 
+    /// The first blocks of nodes that the next checkpoint gives up.
+    pub fn obsolete(&self) -> &[u32] {
+        &self.obsolete
+    }
+
+    /// How many bytes [`save`](Self::save) takes at most, with what comes
+    /// before it to join leaves: a node, a list of the lowest branches, and what
+    /// there is to know of each leaf that changed.
+    pub fn memory_to_save(&self) -> usize {
+        const EACH: usize = 4 * size_of::<Wanted>();
+        let branches = Self::above(self.slots.len());
+        NODE + branches * 2 * size_of::<(Key, Pointer)>() + self.changed * EACH
+    }
+
     /// Takes the leaves without items out of the index. A first one gives its
     /// place to the next, as keys below all others need one.
     pub fn tidy(&mut self) {
@@ -540,11 +554,14 @@ impl Tree {
             return;
         }
         let first = Key::default();
-        let slots = self.slots.iter();
-        let empty = slots.filter(|(&key, slot)| key != first && slot.is_empty());
-        let empty: Vec<Key> = empty.map(|(&key, _)| key).collect();
-        for key in empty {
+        let mut last = first;
+        loop {
+            let mut behind = self.slots.range((Excluded(last), Unbounded));
+            let Some((&key, _)) = behind.find(|(_, slot)| slot.is_empty()) else {
+                break;
+            };
             self.forget(key);
+            last = key;
         }
         if self.slots.len() < 2 || !self.has_empty_first() {
             return;

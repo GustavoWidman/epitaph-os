@@ -511,6 +511,53 @@ impl Space {
         Ok(())
     }
 
+    /// How many bytes [`save`](Self::save) takes at most after places for up to
+    /// `nodes` nodes, and for the `obsolete` ones to be [retired](Self::retire).
+    pub fn memory_to_save(&self, nodes: usize, obsolete: &[u32]) -> usize {
+        const COPY: usize = size_of::<(usize, Vec<u8>)>() + BLOCK + 64;
+        let all = self.maps.len() * PAGES;
+        let mut copied = vec![0u64; all.div_ceil(64)];
+        let page = |block| {
+            let (group, byte, _) = Self::location(block);
+            group * PAGES + byte / BLOCK
+        };
+        let gone = obsolete.iter().map(|&block| (block, tree::NODE_BLOCKS));
+        for (block, count) in (self.retired.iter().chain(&self.held).copied()).chain(gone) {
+            for page in page(block)..=page(block + count - 1) {
+                copied[page / 64] |= 1 << (page % 64);
+            }
+        }
+        // As `place` finds them. It takes no page that is not here if a trim
+        // gives some back before.
+        let from = self.nodes.min(self.end - 1) - BASE;
+        let (first, skipped) = (page(BASE + from), from as usize / 8 % BLOCK);
+        let mut found = 0;
+        for i in 0..all {
+            if found >= nodes {
+                break;
+            }
+            let page = (first + i) % all;
+            let bytes = &self.page(page)[if i == 0 { skipped } else { 0 }..];
+            let new: u32 = bytes.iter().map(|&byte| places(byte.into())).sum();
+            if new != 0 {
+                copied[page / 64] |= 1 << (page % 64);
+                found += new as usize;
+            }
+        }
+        // The rest of the first page is the last place to look.
+        if found < nodes {
+            copied[first / 64] |= 1 << (first % 64);
+        }
+        for page in self.originals.keys() {
+            copied[page / 64] &= !(1 << (page % 64));
+        }
+        let copies: u32 = copied.iter().map(|pages| pages.count_ones()).sum();
+        let runs = self.retired.len() + obsolete.len();
+        // The list of runs may move while it grows. An index page is made in a
+        // buffer.
+        copies as usize * COPY + 3 * runs * size_of::<(u32, u32)>() + BLOCK
+    }
+
     /// Writes the bitmaps of a new root. What it sets free comes with
     /// [`free_saved`](Self::free_saved) once it is durable.
     pub fn save(&mut self, disk: &mut impl Device, header: &mut Vec<u8>) -> Result<()> {
