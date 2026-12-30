@@ -62,6 +62,7 @@ impl Slot {
 }
 
 const _: () = assert!(size_of::<Option<Slot>>() == 16);
+const _: () = assert!(size_of::<PageMap<Slot>>() == 24);
 
 /// A page being read: ready once `done` is, if the read succeeded and the
 /// page has the checksum that was asked for.
