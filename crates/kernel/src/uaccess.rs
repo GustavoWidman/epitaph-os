@@ -26,7 +26,7 @@ use crate::{
         user::{Access, Fault},
         VirtAddr, PAGE_SIZE, USER_END,
     },
-    process,
+    process::{self, FaultFrom},
 };
 
 /// What an architecture routine returns: the bytes it did not copy and,
@@ -94,7 +94,12 @@ fn resolve_current(access: Access, resolve: Resolve) -> impl FnMut(VirtAddr) -> 
                     if !memory::settle_later() {
                         break Err(Fault::OutOfMemory);
                     }
-                    match mm.fault(process::current().thread(), address, access) {
+                    match mm.fault(
+                        process::current().thread(),
+                        address,
+                        access,
+                        FaultFrom::Kernel,
+                    ) {
                         Err(Fault::OutOfMemory) if memory::wait_a_little(&mut until) => {}
                         resolved => break resolved,
                     }

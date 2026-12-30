@@ -20,7 +20,7 @@ use crate::{
     fs::vfs,
     locks,
     mm::{asked, PAGE_SIZE},
-    process::{self, current, file, file_for_call, with_files},
+    process::{self, current, file, file_for_call, file_to_use, pass_gate, with_files},
     sched,
     sigio::{self, Owner},
     uaccess,
@@ -210,7 +210,7 @@ pub fn newfstatat(personality: Personality, dirfd: i32, path: u64, buf: u64, fla
 }
 
 pub fn fstat(personality: Personality, fd: i32, buf: u64) -> Result {
-    stat_open(personality, &*file(fd)?, buf)
+    stat_open(personality, &*file_to_use(fd)?, buf)
 }
 
 fn stat_open(personality: Personality, file: &OpenFile, buf: u64) -> Result {
@@ -224,7 +224,7 @@ fn stat_open(personality: Personality, file: &OpenFile, buf: u64) -> Result {
 /// may have no path to look up, such as a pipe.
 fn descriptor_itself(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Option<Arc<OpenFile>>> {
     if path.is_empty() && flags.0 & AtFlags::AT_EMPTY_PATH.0 != 0 && dirfd != AT_FDCWD {
-        Ok(Some(file(dirfd)?))
+        Ok(Some(file_to_use(dirfd)?))
     } else {
         Ok(None)
     }
@@ -379,7 +379,7 @@ pub fn fchroot(fd: i32, flags: u32) -> Result {
         fs.use_failfs(true);
         return Ok(0);
     }
-    let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
+    let to = file_to_use(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
     with_caller(|caller| caller.fs.chroot(caller.cred, to))?;
     Ok(0)
 }
@@ -389,7 +389,7 @@ pub fn fchdir(fd: i32) -> Result {
         current().thread().fs().use_failfs(false);
         return Ok(0);
     }
-    let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
+    let to = file_to_use(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
     with_caller(|caller| caller.fs.chdir(caller.cred, to))?;
     Ok(0)
 }
@@ -415,6 +415,9 @@ pub fn faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
 }
 
 pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
+    if is_about_a_lock(FcntlCmd(cmd)) {
+        pass_gate(&[fd]);
+    }
     with_files(|files| control(files, personality, fd, cmd, arg))
 }
 
@@ -430,6 +433,20 @@ fn is_of_descriptor(command: FcntlCmd) -> bool {
             | FcntlCmd::F_SETFD
             | FcntlCmd::F_GETFL
             | FcntlCmd::F_CREATED_QUERY
+    )
+}
+
+/// Whether `command` is one for locks on a part of a file, which a server may
+/// keep.
+fn is_about_a_lock(command: FcntlCmd) -> bool {
+    matches!(
+        command,
+        FcntlCmd::F_GETLK
+            | FcntlCmd::F_SETLK
+            | FcntlCmd::F_SETLKW
+            | FcntlCmd::F_OFD_GETLK
+            | FcntlCmd::F_OFD_SETLK
+            | FcntlCmd::F_OFD_SETLKW
     )
 }
 
@@ -502,12 +519,7 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
             file.set_status_flags(flags);
             Ok(0)
         }
-        command @ (FcntlCmd::F_GETLK
-        | FcntlCmd::F_SETLK
-        | FcntlCmd::F_SETLKW
-        | FcntlCmd::F_OFD_GETLK
-        | FcntlCmd::F_OFD_SETLK
-        | FcntlCmd::F_OFD_SETLKW) => {
+        command if is_about_a_lock(command) => {
             let flock: Flock = uaccess::read(arg)?;
             if let Some(answer) = locks::fcntl(files, fd, command, &flock)? {
                 uaccess::write(arg, &answer)?;
@@ -561,7 +573,7 @@ pub fn flock(fd: i32, operation: u32) -> Result {
     if operation & FlockOp::LOCK_MAND.0 != 0 {
         return Ok(0);
     }
-    locks::flock(&*file(fd)?, operation)
+    locks::flock(&*file_to_use(fd)?, operation)
 }
 
 /// The kinds of owner `F_SETOWN_EX` takes.

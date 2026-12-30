@@ -45,6 +45,7 @@ pub(super) const TESTS: &[Test] = &[
     ("one_that_does_not_come", one_that_does_not_come),
     ("one_that_ends_is_missed", one_that_ends_is_missed),
     ("one_that_waits_for_a_server", one_that_waits_for_a_server),
+    ("one_whose_server_rests", one_whose_server_rests),
     ("one_that_is_stopped", one_that_is_stopped),
     ("one_that_goes_through", one_that_goes_through),
     ("one_whose_peer_closes", one_whose_peer_closes),
@@ -282,6 +283,26 @@ fn one_that_waits_for_a_server() -> TestResult {
         join.wait(1)?;
         check(freeze.is_ok(), "they do not rest")?;
         soon("the call failed", || is_answered.load(Ordering::Acquire))
+    })
+}
+
+/// A server that rests answers nobody. Whoever waits for it does not come, and
+/// the others do not stand still for long.
+fn one_whose_server_rests() -> TestResult {
+    with(1, |programs| {
+        let server = Arc::new(Played::new()?);
+        let (shared, asked) = (programs.shared.clone(), server.clone());
+        programs.add(move || {
+            let _ = asked.ask();
+            rests(&shared);
+        })?;
+        soon("nobody asks", || server.is_asked())?;
+        let start = time::now();
+        let freeze = programs.freeze().map(drop);
+        let took = since(start);
+        server.answer(server.read()?)?;
+        check(freeze == Err(Errno::EDEADLK), "another reason")?;
+        check(took < Duration::from_millis(500), "all wait for the server")
     })
 }
 

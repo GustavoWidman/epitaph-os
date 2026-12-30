@@ -136,6 +136,22 @@ pub(crate) fn may_make_again(frame: &TrapFrame) -> bool {
     })
 }
 
+/// Whether the call in `frame` has done nothing yet when it looks up a path or
+/// a descriptor, however often. One of these may have done a part of its work.
+pub(crate) fn begins_at_gate(frame: &TrapFrame) -> bool {
+    let number = frame.syscall_number();
+    if number & abi::native::CALL != 0 {
+        return false;
+    }
+    let call = HOST_PERSONALITY.decode_syscall(number, frame.syscall_args());
+    call.is_ok_and(|call| {
+        !matches!(
+            call.sysno,
+            Sysno::io_uring_enter | Sysno::io_submit | Sysno::sendmmsg
+        )
+    })
+}
+
 /// Makes the call in `frame` again, which nothing but a rest of all programs
 /// interrupted. The program does not see that, and neither does a filter or a
 /// tracer, which let the call through before.

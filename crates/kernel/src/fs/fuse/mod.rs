@@ -9,6 +9,7 @@ mod connection;
 mod control;
 mod data;
 mod device;
+pub mod gate;
 mod ioctl;
 mod lock;
 mod names;
@@ -325,6 +326,10 @@ impl FileSystem for FuseFs {
 
     fn dev(&self) -> Dev {
         self.shared.dev
+    }
+
+    fn is_served_here(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &'static str {

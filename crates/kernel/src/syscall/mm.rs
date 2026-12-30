@@ -91,7 +91,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     }
     let file = match flags.contains(MapFlags::MAP_ANONYMOUS) {
         true => None,
-        false => Some(process::file(fd)?),
+        false => Some(process::file_to_use(fd)?),
     };
     if len == 0 {
         return Err(Errno::EINVAL);

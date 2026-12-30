@@ -37,7 +37,9 @@ use crate::{
     block::{lower::Looked, mapper, Shutdown},
     console, device, fatal,
     fs::{
-        self, nfs,
+        self,
+        fuse::gate::{self, Gate},
+        nfs,
         rest::{self, Rest},
     },
     inet, kprintln, log,
@@ -46,7 +48,7 @@ use crate::{
     netdev::{config, made, qdisc, quiet::Quiet, tun, wireguard},
     percpu::{self, CpuSet},
     power,
-    process::{self, leave::Everybody, rest::Freeze},
+    process::{self, leave::Everybody, rest::Freeze, Process},
     procfs::settings,
     sched,
     sync::IrqSpinLock,
@@ -182,15 +184,17 @@ pub fn start() -> Errno {
     // For tests that have all programs rest over and over, whatever they are at.
     #[cfg(feature = "handover")]
     if cmdline::value("epitaph.handover") == Some("rest") {
-        // Who waits for a server of a FUSE filesystem may hold what others
-        // wait for.
-        let is_apart = crate::fs::fuse::is_in_use;
-        if is_apart() {
-            return Errno::EAGAIN;
+        let mut still = Still::default();
+        let rested = have_programs_rest(&mut still, &[]);
+        let in_the_way = core::mem::take(&mut still.in_the_way);
+        drop(still);
+        for line in in_the_way.lines() {
+            log!(Info, "Epitaph puts off a rest: {line}");
         }
-        return match Freeze::begin(process::current().task()) {
-            Ok(_) => Errno::ECANCELED,
-            Err(_) if is_apart() => Errno::EAGAIN,
+        return match rested {
+            Ok(()) => Errno::ECANCELED,
+            // A server that never answers keeps whoever waits for it.
+            Err(_) if !in_the_way.is_empty() => Errno::EAGAIN,
             Err(why) => why,
         };
     }
@@ -326,6 +330,7 @@ struct Still {
     clock: Option<wall::Held>,
     swap: Option<swap::record::Held>,
     programs: Option<Freeze>,
+    gate: Option<Gate>,
     held_from: Option<Instant>,
     /// Lines for the log, which come once all this goes on.
     in_the_way: String,
@@ -360,25 +365,9 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     bpf::record::try_programs()?;
     let starts = Looked::ahead()?;
     let carriers = process::carriers::all()?;
+    have_programs_rest(still, &carriers)?;
     let current = process::current();
-    still.held_from = Some(time::now());
-    // Everybody else sees to that before a rest.
-    if !process::rest::finish_transfers(current.thread(), &|| false) {
-        return Err(Errno::EINTR);
-    }
-    let freeze = Freeze::begin_before(&carriers, current.task())?;
-    let freeze = still.programs.insert(freeze);
-    if !carriers.is_empty() {
-        let us = freeze.lasts().as_micros();
-        let count = carriers.len();
-        log!(
-            Info,
-            "Epitaph has its programs at rest after {us} us, but for {count} that carry packets"
-        );
-        // A server may be behind them, and nobody who rests gives it more to do.
-        still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?);
-        freeze.have_all_rest(current.task())?;
-    }
+    let freeze = still.programs.as_ref().ok_or(Errno::EINVAL)?;
     still.swap = Some(swap::record::Held::begin());
     let rested = freeze.lasts().as_micros();
     // This holds what programs have open, and one that ran and closed something
@@ -403,6 +392,67 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let (on_disks, lowers) = (rest.take_parts(), rest.take_lowers());
     let programs = process::leave::programs(everybody, changed, mounts, on_disks, lowers)?;
     with_the_rest(programs, network)
+}
+
+/// Has all programs rest, the `carriers` of packets after all others. `EBUSY` if
+/// they do not get there, with a line for each `in_the_way` if servers of FUSE
+/// are the reason. Never inlined, for the same reason as [`with_the_rest`].
+#[inline(never)]
+fn have_programs_rest(still: &mut Still, carriers: &[Arc<Process>]) -> Result<(), Errno> {
+    let mut is_second = false;
+    loop {
+        // The first server may come once the first try has begun.
+        if still.gate.is_none() {
+            still.gate = Gate::close();
+        }
+        if let Some(gate) = &still.gate {
+            gate.drain(&mut still.in_the_way)?;
+        }
+        let tried = try_to_rest(still, carriers);
+        if tried != Err(Errno::EDEADLK) {
+            return tried;
+        }
+        if is_second {
+            still.in_the_way.push_str(&gate::who_owes());
+            return Err(Errno::EBUSY);
+        }
+        // Somebody was between two requests of a call when the servers had
+        // nothing to do, or came to a page from within the kernel.
+        still.programs = None;
+        still.servers = None;
+        log!(
+            Info,
+            "Epitaph has its programs go on, for a server of FUSE that got something to do"
+        );
+        is_second = true;
+    }
+}
+
+/// `EDEADLK` if a server of FUSE has something to do once programs rest.
+fn try_to_rest(still: &mut Still, carriers: &[Arc<Process>]) -> Result<(), Errno> {
+    let current = process::current();
+    still.held_from = Some(time::now());
+    // Everybody else sees to that before a rest.
+    if !process::rest::finish_transfers(current.thread(), &|| false) {
+        return Err(Errno::EINTR);
+    }
+    let freeze = Freeze::begin_before(carriers, current.task())?;
+    let freeze = still.programs.insert(freeze);
+    if !carriers.is_empty() {
+        let us = freeze.lasts().as_micros();
+        let count = carriers.len();
+        log!(
+            Info,
+            "Epitaph has its programs at rest after {us} us, but for {count} that carry packets"
+        );
+        // A server may be behind them, and nobody who rests gives it more to do.
+        still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?);
+        freeze.have_all_rest(current.task())?;
+    }
+    match gate::are_done() {
+        true => Ok(()),
+        false => Err(Errno::EDEADLK),
+    }
 }
 
 /// Adds to `programs` what is not theirs, such as the interfaces. Never inlined,

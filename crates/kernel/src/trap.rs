@@ -14,7 +14,7 @@ use crate::{
     process::{
         self, rseq,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
-        trace, work,
+        trace, work, FaultFrom,
     },
     profile::{self, Work},
     sched,
@@ -34,7 +34,9 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
         memory::within_limits(|| {
             profile::measure(Work::PAGE_FAULT, || {
                 process::with_thread(|thread| {
-                    process::with_mm(|mm| mm.fault(thread, VirtAddr::new(address), access))
+                    process::with_mm(|mm| {
+                        mm.fault(thread, VirtAddr::new(address), access, FaultFrom::User)
+                    })
                 })
             })
         })

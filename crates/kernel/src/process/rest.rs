@@ -30,6 +30,7 @@ use abi::Errno;
 use super::{following, signal, work, Life, Pid, Process, Restart, Thread};
 use crate::{
     arch::UserFrame,
+    fs::fuse,
     kexec::memory::{make_room, push},
     log,
     sched::{self, Switches, Task, WaitQueue},
@@ -45,6 +46,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// How long all that are missing may sleep in the kernel without a switch.
 /// Nothing ends such a wait soon, and everybody else stands still for them.
 const STUCK: Duration = Duration::from_secs(1);
+/// The same while a server of FUSE has something to do. It rests, so whoever
+/// waits for it does not come.
+const STUCK_AT_SERVER: Duration = Duration::from_millis(100);
 
 /// The time between two walks over all threads, unless the last one comes in
 /// before.
@@ -297,7 +301,8 @@ struct Walk {
 impl Freeze {
     /// Has all threads rest but for the calling `task`. `EBUSY` if one does
     /// not come, which the log names, or `EAGAIN` if all that do not come stand
-    /// still for a tracer, which may rest itself. `ENOMEM` if there is no
+    /// still for a tracer, which may rest itself. `EDEADLK` if they wait for a
+    /// server of FUSE, which may rest as well. `ENOMEM` if there is no
     /// memory for the list, and `EINTR` if the caller is killed. Then all go
     /// on.
     ///
@@ -368,8 +373,13 @@ impl Freeze {
             if !walk.all_sleep || walk.missing == 0 || walk.sign != quiet.0 {
                 quiet = (walk.sign, now);
             }
-            let is_stuck = now.saturating_duration_since(quiet.1) >= STUCK;
-            if is_stuck || now.saturating_duration_since(from) >= PATIENCE {
+            let is_quiet_for = now.saturating_duration_since(quiet.1);
+            let is_late = now.saturating_duration_since(from) >= PATIENCE;
+            if (is_quiet_for >= STUCK_AT_SERVER || is_late) && !fuse::gate::are_done() {
+                self.give_up(&"a thread waits for a server that rests");
+                return Err(Errno::EDEADLK);
+            }
+            if is_quiet_for >= STUCK || is_late {
                 let are_traced = name_missing(later, task)?;
                 self.give_up(&"a thread does not come to rest");
                 return Err(match are_traced {

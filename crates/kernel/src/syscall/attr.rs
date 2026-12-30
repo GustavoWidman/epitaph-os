@@ -18,7 +18,7 @@ use crate::{
     fs::{nameless, vfs},
     mm::PAGE_SIZE,
     pidfd::PidFd,
-    process::{self, file},
+    process::{self, file, file_to_use, pass_gate},
     uaccess,
 };
 
@@ -29,6 +29,7 @@ const UTIME_OMIT: i64 = (1 << 30) - 2;
 /// a name too. `EOPNOTSUPP` for another file without one, whose attributes
 /// are nobody's to change.
 fn location(fd: i32) -> Result<Path> {
+    pass_gate(&[fd]);
     let file = super::fs::opened(fd)?;
     let named = file.path().cloned();
     let location = named.or_else(|| nameless::location(&file));
@@ -346,7 +347,7 @@ pub fn truncate(path: u64, size: i64) -> Result {
 }
 
 pub fn ftruncate(fd: i32, size: i64) -> Result {
-    truncate_file(&*file(fd)?, size)
+    truncate_file(&*file_to_use(fd)?, size)
 }
 
 pub(crate) fn truncate_file(file: &OpenFile, size: i64) -> Result {
@@ -383,7 +384,7 @@ pub(super) fn unmap_truncated(location: &Path, size: u64) {
 /// its metadata, durable. A file whose data lives in memory has nothing
 /// to write.
 pub fn fsync(fd: i32, datasync: bool) -> Result {
-    sync_file(&*file(fd)?, datasync)
+    sync_file(&*file_to_use(fd)?, datasync)
 }
 
 pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
@@ -404,7 +405,7 @@ pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
 
 /// `syncfs`: makes everything the filesystem of `fd` holds durable.
 pub fn syncfs(fd: i32) -> Result {
-    let file = file(fd)?;
+    let file = file_to_use(fd)?;
     if file.is_path_only() {
         return Err(Errno::EBADF);
     }
@@ -420,7 +421,7 @@ const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 /// file's data durable. One that does not has the dirty pages of the range
 /// written without a wait, and the waits are for pages on their way.
 pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
-    sync_range(&*file(fd)?, offset, len, flags)
+    sync_range(&*file_to_use(fd)?, offset, len, flags)
 }
 
 pub(crate) fn sync_range(file: &OpenFile, offset: i64, len: i64, flags: u32) -> Result {
@@ -461,7 +462,7 @@ pub(crate) fn sync_range(file: &OpenFile, offset: i64, len: i64, flags: u32) -> 
 /// `fallocate`: room for a range of a regular file, a hole punched in it,
 /// or a range zeroed, as the file's filesystem supports.
 pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
-    allocate(&*file(fd)?, mode, offset, len)
+    allocate(&*file_to_use(fd)?, mode, offset, len)
 }
 
 pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Result {
@@ -575,7 +576,7 @@ pub fn statfs(path: u64, buf: u64) -> Result {
 }
 
 pub fn fstatfs(fd: i32, buf: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_to_use(fd)?;
     let location = file.path().cloned().or_else(|| nameless::location(&file));
     let stats = match location {
         Some(path) => statfs_of(&path)?,
@@ -602,7 +603,7 @@ const POSIX_FADV_NOREUSE: u32 = 5;
 /// `fadvise64`: advice about the use of a file's range, of which only that
 /// it will be needed soon changes anything. A pipe fails as on Linux.
 pub fn fadvise64(fd: i32, offset: i64, len: i64, advice: u32) -> Result {
-    advise_file(&*file(fd)?, offset, len, advice)
+    advise_file(&*file_to_use(fd)?, offset, len, advice)
 }
 
 pub(crate) fn advise_file(file: &OpenFile, offset: i64, len: i64, advice: u32) -> Result {
@@ -677,7 +678,7 @@ pub fn cachestat(fd: i32, range: u64, out: u64, flags: u32) -> Result {
 
 /// `readahead`: starts to read a range of a file into memory.
 pub fn readahead(fd: i32, offset: i64, count: u64) -> Result {
-    let file = file(fd)?;
+    let file = file_to_use(fd)?;
     if !file.access().is_some_and(|access| access.readable()) {
         return Err(Errno::EBADF);
     }
@@ -733,7 +734,10 @@ impl XattrTarget {
                 };
                 locate(&path, flags).map(Some)
             }
-            XattrTarget::Fd(fd) => Ok(xattr_location(&*super::fs::opened(fd)?)),
+            XattrTarget::Fd(fd) => {
+                pass_gate(&[fd]);
+                Ok(xattr_location(&*super::fs::opened(fd)?))
+            }
             XattrTarget::At { dirfd, path, flags } => {
                 let flags = AtFlags(flags);
                 if flags.intersects(!(AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH)) {

@@ -149,6 +149,14 @@ impl Missing {
         matches!(self.need, Need::Next(_))
     }
 
+    /// The file that it is of.
+    pub fn file(&self) -> Option<&vfs::Path> {
+        match &self.from {
+            From::Object(object, _) => object.file(),
+            From::Swap(_) => None,
+        }
+    }
+
     /// Reads the page in, or readies it for stores, sleeping if it must.
     /// Never called under a lock.
     pub fn resolve(&self) -> Result<(), Fault> {
