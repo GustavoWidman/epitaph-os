@@ -238,7 +238,11 @@ impl Served {
             What::Connection(Connection { socket, .. }) | What::Listener { socket, .. } => {
                 socket.head().watch(place, bell, TcpSocket::NEWS)
             }
-            What::Watched { head, .. } => head.watch(place, bell, PollEvents(u32::MAX)),
+            What::Watched { head, .. } => {
+                // Others that watch the file have to hear as well.
+                let all = PollEvents(!PollEvents::SHARED.0);
+                head.watch(place, bell, all)
+            }
         }
     }
 
