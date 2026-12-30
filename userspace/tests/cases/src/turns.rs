@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::fd::AsRawFd,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use epitaph::{Event, Names, Op, Queue};
@@ -44,12 +44,19 @@ impl Turns {
     /// Does what there is to do and returns the next thing that happened, if
     /// something does within `patience`.
     pub fn next_within(&mut self, patience: Duration) -> Option<Event> {
-        if self.events.is_empty() {
+        let until = Instant::now() + patience;
+        let mut left = patience;
+        while self.events.is_empty() {
             let mut events = [Event::default(); 32];
             // SAFETY: what the ops name is the caller's until they are done.
-            let count = unsafe { self.queue.turn(&self.ops, &mut events, Some(patience)) };
+            let count = unsafe { self.queue.turn(&self.ops, &mut events, Some(left)) };
             self.ops.clear();
             self.events.extend(&events[..must(count, "a turn")]);
+            // The start of another kernel ends a turn before its time.
+            left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
         }
         self.events.pop_front()
     }
