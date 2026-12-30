@@ -40,6 +40,12 @@ fn settings(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+/// What the last line with `key` says, which counts for systemd-boot.
+fn setting<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let (_, value) = settings(text).filter(|(name, _)| *name == key).last()?;
+    Some(value)
+}
+
 /// The name of an entry's file as its id and the tries that are left:
 /// `x+1-2.conf` is the entry `x.conf`, with one try left after two.
 fn id(file: &str) -> Option<(String, Option<u32>)> {
@@ -120,7 +126,7 @@ impl Kernel {
 /// that depends on more than those two, as on the order of the menu.
 pub fn default<'a>(config: &str, entries: &'a [Entry]) -> Result<&'a Entry, String> {
     for (key, needs_try) in [("preferred", true), ("default", false)] {
-        let Some((_, glob)) = settings(config).filter(|(name, _)| *name == key).last() else {
+        let Some(glob) = setting(config, key) else {
             continue;
         };
         if glob.starts_with('@') {
@@ -144,4 +150,13 @@ pub fn default<'a>(config: &str, entries: &'a [Entry]) -> Result<&'a Entry, Stri
         }
     }
     Err("loader.conf names no boot entry that is there, refusing to guess.".to_string())
+}
+
+/// The entry that `config` prefers and that systemd-boot passes over, as it has
+/// no try left.
+pub fn spent<'a>(config: &str, entries: &'a [Entry]) -> Option<&'a Entry> {
+    let glob = setting(config, "preferred")?.to_lowercase();
+    entries
+        .iter()
+        .find(|entry| entry.tries == Some(0) && pattern::matches(&glob, &entry.id))
 }

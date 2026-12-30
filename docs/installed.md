@@ -135,6 +135,8 @@ That NixOS stays until another takes its place, even if its generation goes, by 
 
 `epitaph-next-kernel start` starts the kernel of the same entry [under the running services](nixos.md#a-new-kernel-under-the-running-services). That counts as the end of one boot, in order, and the start of another. The new kernel has its own deadline, and `epitaph-confirm.service` starts again, runs its checks and confirms it. Until then the tool refuses another change. If the checks do not pass, the service manager restarts the machine before the deadline, and if the kernel panics, it resets after five seconds. In both cases the firmware starts the same entry once more, which takes the try, and NixOS after that. The kernel of before does not come back.
 
+Both commands need an entry with a try left, and each switch gives one to the entry that it installs. With `boot.epitaph.restarts = 0` a confirmed boot has none left, so they work after a switch and refuse until the next.
+
 ### A boot that fails
 
 The kernel resets the machine when the deadline passes, [as in a boot on trial](boot.md#a-boot-on-trial). That covers a program, a driver or a CPU that hangs. A panic resets it after five seconds.
