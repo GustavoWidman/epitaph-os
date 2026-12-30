@@ -7,8 +7,9 @@
 #   packages digest
 #     Prints a digest of all that they are made from.
 #   packages keep <directory>
-#     Builds them. Writes as a binary cache what cache.nixos.org has not of them
-#     and of the flake's inputs, and to `paths` the name and store path of each.
+#     Builds them. Writes as a binary cache what cache.nixos.org has not of them,
+#     of the flake's inputs and of the systems of the `nixos-installed` boots, and
+#     to `paths` the name and store path of each.
 #   packages path <name>
 #     Prints the store path of one, which `cargo xtask` also takes from the file
 #     that $EPITAPH_FLAKE_PACKAGES names. Builds it if it is not there.
@@ -31,6 +32,28 @@ sources=(
 actions=.github/actions
 arch=$(uname -m)
 
+# Builds the systems of the `nixos-installed` boots, and prints the store paths of
+# all that they are made from. The boots have the programs of a run in them, for
+# which empty files stand in here, as only the last steps of a system depend on
+# them. The files of these systems are not in the key: most of it stays the same
+# when they change, and a run builds the rest itself.
+installed() {
+  local files programs system all
+  files=$(mktemp -d)
+  programs=$files/epitaph-1.2.3
+  mkdir -p "$programs/lib/epitaph"
+  touch "$programs"/{kernel.elf,loader.efi,lib/epitaph/init,initrd}
+  programs=$(nix-store --add "$programs")
+  system=$(nix build --no-link --print-out-paths --impure --file tests/nixos/installed.nix \
+    --argstr target "$arch-linux" --argstr package "$programs" \
+    --argstr release "$programs" --argstr initrd "$programs" systems)
+  all=$files/outputs
+  nix-store --query --requisites "$(nix path-info --derivation "$system")" |
+    grep '\.drv$' | xargs nix-store --query --outputs | sort --unique > "$all"
+  # What came whole from a cache left most of its own sources there.
+  comm -23 "$all" <(xargs nix-store --check-validity --print-invalid < "$all" | sort)
+}
+
 case "${1:-}" in
   digest)
     git ls-files --stage -- "${sources[@]}" "$actions/setup/packages" "$actions/save/unpublished" |
@@ -51,6 +74,10 @@ case "${1:-}" in
         path=$(nix build --no-eval-cache --no-link --print-out-paths "path:$0#$1")
         echo "$1 $path"' "$flake" > "$flake/paths"
     mapfile -t built < <(cut -d ' ' -f 2 "$flake/paths")
+    if [[ $arch == x86_64 ]]; then
+      installed > "$flake/installed"
+      mapfile -t -O "${#built[@]}" built < "$flake/installed"
+    fi
     "$actions/save/unpublished" "$kept" "${inputs[@]}" "${built[@]}"
     cp "$flake/paths" "$kept/paths"
     ;;
@@ -78,7 +105,7 @@ case "${1:-}" in
     }
     ;;
   *)
-    sed -n '7,16s/^# \{0,1\}//p' "$0" >&2
+    sed -n '7,17s/^# \{0,1\}//p' "$0" >&2
     exit 64
     ;;
 esac
