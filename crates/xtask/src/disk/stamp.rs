@@ -1,8 +1,8 @@
 //! What a test disk was made of, so that a run takes the one that is there if
-//! it would make the same.
+//! it would make the same, or puts only the programs that changed into it.
 //!
 //! Every boot gets a copy, so an image stays what it was. The file beside it
-//! has a hash of all that went into it, which is written after the image and
+//! has hashes of all that went into it, which are written after the image and
 //! removed before another one is made: an image that was cut off has none.
 //! Nobody waits until the host's disk has an image, so one of an earlier start
 //! of the host counts as lost.
@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
+use cpio::Device;
 use sha2::{Digest, Sha256};
 
 use super::{write_file, Size};
@@ -30,9 +31,28 @@ pub(crate) fn make_once(
     esp: &[(&Path, &str)],
     make: impl FnOnce(Tree, Size) -> Result<(), String>,
 ) -> Result<(), String> {
-    static MAKER: OnceLock<Option<String>> = OnceLock::new();
-    let maker = MAKER.get_or_init(maker).as_deref();
-    make_once_by(maker, image, tree, size, esp, make)
+    make_once_by(known_maker(), image, tree, size, esp, make, None)
+}
+
+/// As [`make_once`]. If the image that is there differs from the wanted one only
+/// in what some of its [programs](is_program) hold, `replace` puts those into
+/// it. They are a small part of an image, and change the most.
+pub(crate) fn make_or_replace(
+    image: &Path,
+    tree: Tree,
+    size: Size,
+    make: impl FnOnce(Tree, Size) -> Result<(), String>,
+    replace: Replace,
+) -> Result<(), String> {
+    make_once_by(known_maker(), image, tree, size, &[], make, Some(replace))
+}
+
+/// Puts files in place of those of the same paths in an image.
+type Replace<'a> = &'a dyn Fn(&[(&str, &Node)]) -> Result<(), String>;
+
+/// The programs of the tests, as their images have them.
+fn is_program(path: &str) -> bool {
+    path == "init" || path.starts_with("tests/") || path.starts_with("libexec/")
 }
 
 /// Without a `maker` there is no telling what made the image, or when.
@@ -43,36 +63,74 @@ fn make_once_by(
     size: Size,
     esp: &[(&Path, &str)],
     make: impl FnOnce(Tree, Size) -> Result<(), String>,
+    replace: Option<Replace>,
 ) -> Result<(), String> {
-    let hash = maker
-        .map(|maker| hash(maker, &tree, &size, esp))
+    let hashes = maker
+        .map(|maker| Hashes::of(maker, &tree, &size, esp))
         .transpose()?;
-    let expected = || hash.as_deref().and_then(|hash| text(hash, image));
+    let expected = || hashes.as_ref().and_then(|hashes| hashes.text(image));
     let stamp = image.with_extension("stamp");
     let said = fs::read_to_string(&stamp).ok();
-    if said.is_some() && said == expected() {
+    let wanted = expected();
+    if said.is_some() && said == wanted {
         eprintln!("unchanged: {}", image.display());
         return Ok(());
     }
+    let changed = replace.and_then(|replace| {
+        let paths = changed_programs(said.as_deref()?, wanted.as_deref()?)?;
+        Some((replace, paths))
+    });
     match fs::remove_file(&stamp) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
             return Err(format!("failed to remove {}: {err}", stamp.display()));
         }
         _ => {}
     }
-    make(tree, size)?;
+    match changed {
+        Some((replace, paths)) => {
+            let files: Vec<(&str, &Node)> = paths
+                .iter()
+                .filter_map(|path| Some((*path, tree.get(*path)?)))
+                .collect();
+            replace(&files)?;
+            eprintln!("{} programs changed: {}", files.len(), image.display());
+        }
+        None => make(tree, size)?,
+    }
     match expected() {
         Some(text) => write_file(&stamp, text.as_bytes()),
         None => Ok(()),
     }
 }
 
-/// What the stamp of `image` has if that is as it was when it was made. Who
-/// writes to an image makes it another one.
-fn text(hash: &str, image: &Path) -> Option<String> {
-    let image = fs::metadata(image).ok()?;
-    let (len, seconds, nanos) = (image.len(), image.mtime(), image.mtime_nsec());
-    Some(format!("{hash} {len} {seconds}.{nanos:09}\n"))
+/// The programs that `wanted` has with other hashes than `said`, both the text
+/// of a stamp, if that is all they differ in.
+fn changed_programs<'a>(said: &str, wanted: &'a str) -> Option<Vec<&'a str>> {
+    let (mut said, mut wanted) = (said.lines(), wanted.lines());
+    if said.next()? != wanted.next()? {
+        return None;
+    }
+    let mut changed = Vec::new();
+    loop {
+        match (said.next(), wanted.next()) {
+            (None, None) => return Some(changed),
+            (Some(said), Some(wanted)) => {
+                let ((old, path), (new, same)) = (said.split_once(' ')?, wanted.split_once(' ')?);
+                if path != same {
+                    return None;
+                }
+                if old != new {
+                    changed.push(same);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn known_maker() -> Option<&'static str> {
+    static MAKER: OnceLock<Option<String>> = OnceLock::new();
+    MAKER.get_or_init(maker).as_deref()
 }
 
 /// The program that makes the images, the tools that it does so with, and the
@@ -96,39 +154,70 @@ fn maker() -> Option<String> {
     Some(format!("{program} {} {start}", tools.display()))
 }
 
-fn hash(maker: &str, tree: &Tree, size: &Size, esp: &[(&Path, &str)]) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    // With its length, so that no two lists of parts are the same bytes.
-    let mut add = |part: &[u8]| {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part);
-    };
-    add(maker.as_bytes());
-    let Size { inodes, fs_bytes } = size;
-    add(format!("{inodes} {fs_bytes}").as_bytes());
-    for (path, node) in tree {
-        add(path.as_bytes());
-        match node {
-            Node::Directory { permissions } => add(format!("directory {permissions:o}").as_bytes()),
-            Node::File { permissions, data } => {
-                add(format!("file {permissions:o}").as_bytes());
-                add(data);
-            }
-            Node::Symlink { target } => add(format!("link {target}").as_bytes()),
-            Node::CharDevice {
-                permissions,
-                device,
-            } => {
-                add(format!("device {permissions:o} {}:{}", device.major, device.minor).as_bytes());
+/// Of all that goes into an image.
+struct Hashes {
+    /// The paths of the programs and what each holds.
+    programs: Vec<(String, String)>,
+    /// All else, with the modes of the programs.
+    rest: String,
+}
+
+impl Hashes {
+    fn of(maker: &str, tree: &Tree, size: &Size, esp: &[(&Path, &str)]) -> Result<Self, String> {
+        let mut hash = Sha256::new();
+        let mut programs = Vec::new();
+        // With its length, so that no two lists of parts are the same bytes.
+        let mut add = |part: &[u8]| {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        };
+        add(maker.as_bytes());
+        let Size { inodes, fs_bytes } = size;
+        add(format!("{inodes} {fs_bytes}").as_bytes());
+        for (path, node) in tree {
+            add(path.as_bytes());
+            match node {
+                Node::Directory { permissions } => {
+                    add(format!("directory {permissions:o}").as_bytes());
+                }
+                Node::File { permissions, data } if is_program(path) => {
+                    add(format!("program {permissions:o}").as_bytes());
+                    programs.push((path.clone(), hex(Sha256::digest(data))));
+                }
+                Node::File { permissions, data } => {
+                    add(format!("file {permissions:o}").as_bytes());
+                    add(data);
+                }
+                Node::Symlink { target } => add(format!("link {target}").as_bytes()),
+                Node::CharDevice {
+                    permissions,
+                    device,
+                } => {
+                    let Device { major, minor } = device;
+                    add(format!("device {permissions:o} {major}:{minor}").as_bytes());
+                }
             }
         }
+        for (source, path) in esp {
+            add(path.as_bytes());
+            add(b"on the ESP");
+            add(&read(source)?);
+        }
+        let rest = hex(hash.finalize());
+        Ok(Self { programs, rest })
     }
-    for (source, path) in esp {
-        add(path.as_bytes());
-        add(b"on the ESP");
-        add(&read(source)?);
+
+    /// What the stamp of `image` has if that is as it was when it was made. Who
+    /// writes to an image makes it another one.
+    fn text(&self, image: &Path) -> Option<String> {
+        let image = fs::metadata(image).ok()?;
+        let (len, seconds, nanos) = (image.len(), image.mtime(), image.mtime_nsec());
+        let mut text = format!("{} {len} {seconds}.{nanos:09}\n", self.rest);
+        for (path, hash) in &self.programs {
+            text += &format!("{hash} {path}\n");
+        }
+        Some(text)
     }
-    Ok(hex(hash.finalize()))
 }
 
 fn hex(hash: impl AsRef<[u8]>) -> String {
@@ -143,7 +232,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::disk::{fsck, write_disk, MIB};
+    use crate::disk::{
+        debugfs, file_of, filesystem, fsck, replace_files, write_disk, GPT_BYTES, MIB,
+    };
 
     fn size() -> Size {
         Size {
@@ -175,11 +266,11 @@ mod tests {
         fn is_made(&self, maker: &str, tree: Tree, size: Size, esp: &[(&Path, &str)]) -> bool {
             let image = self.0.join("disk.img");
             let mut is_made = false;
-            make_once_by(Some(maker), &image, tree, size, esp, |_, _| {
+            let make = |_, _| {
                 is_made = true;
                 write_file(&image, b"an image")
-            })
-            .unwrap();
+            };
+            make_once_by(Some(maker), &image, tree, size, esp, make, None).unwrap();
             is_made
         }
     }
@@ -219,6 +310,65 @@ mod tests {
         assert_eq!(second[0], first[0]);
         assert_ne!(second[1], first[1]);
         assert_eq!(run(["a program", "another one"]), second);
+    }
+
+    /// The first image is made, and another that differs in its programs is the
+    /// same file with those in it.
+    #[test]
+    fn programs_that_changed_go_into_the_image_that_is_there() {
+        let images = Images::new("replaced");
+        let image = images.0.join("disk.img");
+        let zeros = [vec![1; 5000], vec![0; 9000]].concat();
+        let run = |edit: &dyn Fn(&mut Tree)| {
+            let mut tree = tree();
+            tree.insert("init".into(), Node::file(0o755, "the runner"));
+            tree.insert("etc".into(), Node::directory(0o755));
+            tree.insert("etc/file".into(), Node::file(0o644, "a file"));
+            edit(&mut tree);
+            let mut is_made = false;
+            let make = |tree: Tree, size: Size| {
+                is_made = true;
+                write_disk(&image, &tree, &size).map(drop)
+            };
+            let replace = |files: &[(&str, &Node)]| replace_files(&image, files);
+            make_or_replace(&image, tree, size(), make, &replace).unwrap();
+            fsck(&image).unwrap();
+            is_made
+        };
+        let program = |data: &[u8]| Node::file(0o755, data);
+        let holds = |path: &str, data: &[u8]| {
+            let partition = images.0.join("partition");
+            let whole = fs::read(&image).unwrap();
+            write_file(&partition, &whole[GPT_BYTES as usize..]).unwrap();
+            // debugfs copies a whole block of a file that is in its inode.
+            let found = file_of(&partition, path, &images.0.join("copy")).unwrap();
+            assert!(found.starts_with(data), "{path}");
+            let commands = format!("stat {path}\n");
+            let stat = debugfs(&filesystem(&image).unwrap(), false, &commands).unwrap();
+            let size = format!("Size: {}\n", data.len());
+            for part in ["Mode:  0755", "User:     0   Group:     0", &size] {
+                assert!(stat.contains(part), "{part} of {stat}");
+            }
+        };
+        assert!(run(&|_| {}));
+        let edit = |tree: &mut Tree| {
+            tree.insert("init".into(), program(b"another runner"));
+            tree.insert("libexec/program".into(), program(&zeros));
+        };
+        assert!(!run(&edit));
+        holds("/init", b"another runner");
+        holds("/libexec/program", &zeros);
+        assert!(!run(&edit));
+        // What is no program, and a program more or with another mode, takes
+        // a new image.
+        let other: [&dyn Fn(&mut Tree); 3] = [
+            &|tree| drop(tree.insert("etc/file".into(), Node::file(0o644, "b file"))),
+            &|tree| drop(tree.insert("libexec/more".into(), program(b"more"))),
+            &|tree| drop(tree.insert("init".into(), Node::file(0o700, "the runner"))),
+        ];
+        for edit in other {
+            assert!(run(edit));
+        }
     }
 
     #[test]
@@ -295,9 +445,8 @@ mod tests {
         let is_made = |maker| images.is_made(maker, tree(), size(), &[]);
         assert!(is_made("maker"));
         let image = images.0.join("disk.img");
-        let cut = make_once_by(Some("another"), &image, tree(), size(), &[], |_, _| {
-            Err("the maker was killed".into())
-        });
+        let killed = |_, _| Err("the maker was killed".into());
+        let cut = make_once_by(Some("another"), &image, tree(), size(), &[], killed, None);
         assert!(cut.is_err());
         // The file is still the first one, but nobody can tell.
         assert!(is_made("maker"));
@@ -324,11 +473,11 @@ mod tests {
         let image = images.0.join("disk.img");
         for _ in 0..2 {
             let mut is_made = false;
-            make_once_by(None, &image, tree(), size(), &[], |_, _| {
+            let make = |_, _| {
                 is_made = true;
                 write_file(&image, b"an image")
-            })
-            .unwrap();
+            };
+            make_once_by(None, &image, tree(), size(), &[], make, None).unwrap();
             assert!(is_made);
         }
     }

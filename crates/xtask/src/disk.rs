@@ -20,7 +20,7 @@ mod stamp;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write as _};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Output, Stdio};
 use std::slice;
@@ -30,6 +30,7 @@ use std::time::Duration;
 use regex::Regex;
 
 pub(crate) use self::stamp::make_once;
+use self::stamp::make_or_replace;
 use crate::image::{write_gpt, Partition};
 use crate::initramfs::{packages_root, test_root, TestFile};
 use crate::nix_store::{closure, registration, Store};
@@ -258,10 +259,18 @@ pub(crate) fn build_disk(
     tree.insert("etc/fixtures/disk".into(), Node::file(0o644, disk));
     let hashes = hashes(&tree)?;
     tree.insert("etc/fixtures/md5".into(), Node::file(0o644, hashes));
-    make_once(&image, tree, size, &[], |tree, size| match root {
-        RootFs::Ext4 => write_fixtures_disk(target, &image, tree, &size),
-        RootFs::Cairn => cairn::write_disk(&image, &tree, &size),
-    })?;
+    match root {
+        RootFs::Ext4 => make_or_replace(
+            &image,
+            tree,
+            size,
+            |tree, size| write_fixtures_disk(target, &image, tree, &size),
+            &|files| replace_files(&image, files),
+        )?,
+        RootFs::Cairn => make_once(&image, tree, size, &[], |tree, size| {
+            cairn::write_disk(&image, &tree, &size)
+        })?,
+    }
     Ok(image)
 }
 
@@ -352,10 +361,16 @@ pub(crate) fn build_store_disk(
     // alongside its filesystem image. Leave an inode for each of them.
     let room = if suite == "apps" { ROOM } else { STORE_ROOM };
     let size = Size::of(&tree, room, None)?;
-    make_once(&image, tree, size, &[], |tree, size| {
-        let fs = write_disk(&image, &tree, &size)?;
-        e2fsck(&fs, "-fn", &[0])
-    })?;
+    make_or_replace(
+        &image,
+        tree,
+        size,
+        |tree, size| {
+            let fs = write_disk(&image, &tree, &size)?;
+            e2fsck(&fs, "-fn", &[0])
+        },
+        &|files| replace_files(&image, files),
+    )?;
     Ok(image)
 }
 
@@ -869,6 +884,33 @@ pub(crate) fn set_etc(image: &Path, scratch: &Path, files: &[(&str, &[u8])]) -> 
         debugfs(&fs, true, &(written + &tail))?;
     }
     Ok(())
+}
+
+/// Puts `files`, by their paths, in place of the files that the ext4 filesystem
+/// on the disk at `image` has there.
+fn replace_files(image: &Path, files: &[(&str, &Node)]) -> Result<(), String> {
+    let fs = filesystem(image)?;
+    let staged = image.with_extension("staged");
+    for (path, node) in files {
+        let Node::File { permissions, data } = node else {
+            return Err(format!("/{path} is no file"));
+        };
+        let _ = fs::remove_file(&staged);
+        write_file(&staged, data)?;
+        // `write` takes the mode from the file.
+        fs::set_permissions(&staged, fs::Permissions::from_mode(*permissions))
+            .map_err(|err| format!("failed to set the mode of {}: {err}", staged.display()))?;
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let source = path_as_str(&staged)?;
+        let tail = lost_tail(path, data);
+        debugfs(
+            &fs,
+            true,
+            &format!("cd /{dir}\nrm {name}\nwrite {source} {name}\n{tail}"),
+        )?;
+    }
+    let _ = fs::remove_file(&staged);
+    e2fsck(&fs, "-fn", &[0])
 }
 
 /// Gives the filesystem on the disk at `image`, the copy that a boot gets,
