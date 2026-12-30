@@ -675,7 +675,8 @@ impl<'a> Batch<'a> {
     }
 
     /// Writes the events that tell of what is new once more, as the batch
-    /// leaves it.
+    /// leaves it. Never inlined, as making the hooks before it goes deep.
+    #[inline(never)]
     fn retell(&mut self, meter: &Meter) -> Result<()> {
         let mut before: BTreeMap<(u32, u32), BTreeMap<u64, u64>> = BTreeMap::new();
         let mut events = self.events.iter_mut().enumerate();
