@@ -1,8 +1,9 @@
 # How many seconds each test takes on a runner of GitHub, beside the machines of
 # the other tests. `--shard` and the plan of a run divide the tests by it. The
 # row of a boot, as `boot::user`, is for its start and its end, and for those of
-# its tests together that take less than two seconds. A test that is not here
-# counts as one of those, so nobody has to add it.
+# its tests together that take less than two seconds. A test with a boot of its
+# own has the seconds of that boot. A test that is not here counts as a short
+# one, so nobody has to add it.
 # `.github/scripts/seconds.py RUN` writes this file from the results of a run.
 test                                         x86_64 x86_64-1cpu aarch64 aarch64-1cpu linux-x86_64 linux-aarch64
 boot::apps                                        2           -       -            -            -             -

@@ -35,8 +35,9 @@ HEAD = """\
 # How many seconds each test takes on a runner of GitHub, beside the machines of
 # the other tests. `--shard` and the plan of a run divide the tests by it. The
 # row of a boot, as `boot::user`, is for its start and its end, and for those of
-# its tests together that take less than two seconds. A test that is not here
-# counts as one of those, so nobody has to add it.
+# its tests together that take less than two seconds. A test with a boot of its
+# own has the seconds of that boot. A test that is not here counts as a short
+# one, so nobody has to add it.
 # `.github/scripts/seconds.py RUN` writes this file from the results of a run.
 """
 
@@ -48,6 +49,21 @@ def column(result):
 
 def has_failed(result):
     return result["outcome"] not in ("pass", "xfail", "skip")
+
+
+def alone(names):
+    """The boot of each test that has one for itself, which bears its name. That
+    of a suite may be the name of a test elsewhere, and a script of the console
+    has it from the boot that it is in."""
+    suites = {name.split("::")[0] for name in names}
+    boots = {name: f"boot::{name.partition('::')[2]}" for name in names}
+    return {
+        name: boot
+        for name, boot in boots.items()
+        if boot in names
+        and not name.startswith(("boot::", "console::"))
+        and boot.removeprefix("boot::") not in suites
+    }
 
 
 def seconds_of(files):
@@ -62,7 +78,7 @@ def seconds_of(files):
                 key = (result["name"], column(result))
                 into = failed if has_failed(result) else took
                 into.setdefault(key, []).append(result["duration_ms"] / 1000)
-        names = {name for name, _ in [*took, *failed]}
+        elsewhere = alone({name for name, _ in [*took, *failed]})
         for (name, where), all_of_it in took.items():
             suite, _, test = name.partition("::")
             tests = [
@@ -70,8 +86,7 @@ def seconds_of(files):
                 for (other, its), seconds in {**failed, **took}.items()
                 if its == where
                 and other.startswith(f"{test}::")
-                # That one has a boot of its own.
-                and f"boot::{other.split('::', 1)[1]}" not in names
+                and other not in elsewhere
             ]
             if suite == "boot" and tests:
                 all_of_it = [max(0, statistics.median(all_of_it) - sum(tests))]
@@ -84,16 +99,12 @@ def table(files):
     seconds = seconds_of(files)
     names = {name for name, _ in seconds}
     suites = {name.split("::")[0] for name in names} - {"boot"}
-    # No boot has the name of a script of the console, which may have that of one.
-    tests = {
-        name.split("::", 1)[1] for name in names if not name.startswith(("boot::", "console::"))
+    boots = alone(names)
+    rows = {
+        # A boot that is for a test alone has no row but that of the test.
+        name: [seconds.get((boots.get(name, name), it)) for it in COLUMNS]
+        for name in names - set(boots.values()) - {f"boot::{suite}" for suite in suites}
     }
-    rows = {}
-    for name in names:
-        suite, _, rest = name.partition("::")
-        # A boot that is for a test alone says nothing that the test does not.
-        if suite != "boot" or rest not in suites and rest not in tests:
-            rows[name] = [seconds.get((name, it)) for it in COLUMNS]
     longs = {
         name: row
         for name, row in rows.items()
