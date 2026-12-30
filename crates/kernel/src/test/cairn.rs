@@ -89,12 +89,15 @@ pub(super) const TESTS: &[Test] = &[
     ("direct_beside_a_read", direct_beside_a_read),
     ("short_of_memory", cairn_short_of_memory),
     ("synced_without_a_page", synced_without_a_page),
+    ("logged_without_a_checkpoint", logged_without_a_checkpoint),
+    ("unmounted_with_a_full_log", unmounted_with_a_full_log),
 ];
 
 /// The log takes the first 256 MiB of any volume. Of the rest there is
 /// this much.
 const DATA_BLOCKS: u32 = 4096;
 const LOG_BLOCKS: u32 = 65538;
+const LOG_SECTORS: u64 = LOG_BLOCKS as u64 * (BLOCK as u64 / SECTOR_SIZE);
 
 type Sector = [u8; SECTOR_SIZE as usize];
 
@@ -124,8 +127,10 @@ impl Sectors {
         for (at, piece) in (sector..).zip(data.chunks(SECTOR_SIZE as usize)) {
             let chunk = self.0.entry(at / CHUNK);
             let chunk = chunk.or_insert_with(|| Arc::new([const { None }; CHUNK as usize]));
-            let sector = Arc::new(piece.try_into().unwrap());
-            Arc::make_mut(chunk)[(at % CHUNK) as usize] = Some(sector);
+            // A test may fill the log with nothing.
+            let is_none = at < LOG_SECTORS && piece.iter().all(|&byte| byte == 0);
+            let sector = (!is_none).then(|| Arc::new(piece.try_into().unwrap()));
+            Arc::make_mut(chunk)[(at % CHUNK) as usize] = sector;
         }
     }
 
@@ -3213,6 +3218,128 @@ fn synced_without_a_page() -> TestResult {
     let mut volume = open(disk.durable.lock().clone())?;
     let are_there = (0..=2 * NAMES).all(|i| named(&mut volume, &name(i)).is_ok());
     check(are_there, "the disk lacks a name")
+}
+
+/// While this is there no checkpoint finds memory.
+struct NoCheckpoints;
+
+impl NoCheckpoints {
+    fn begin() -> Self {
+        cairnfs::CHECKPOINTS_LACK_MEMORY.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for NoCheckpoints {
+    fn drop(&mut self) {
+        cairnfs::CHECKPOINTS_LACK_MEMORY.store(false, Ordering::Release);
+    }
+}
+
+/// Without memory for a checkpoint, `fsync`, `sync`, a change to read-only and
+/// an unmount leave everything in the log. The next mount has it from there,
+/// and takes the checkpoint once there is memory.
+fn logged_without_a_checkpoint() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let data = pattern(5, 40 * PAGE_SIZE + 5);
+    file(&root, b"gone", &data)?;
+    fs.sync().map_err(|_| "no first sync")?;
+    fs.take_checkpoint().map_err(|_| "no first checkpoint")?;
+    let lacks_memory = NoCheckpoints::begin();
+    file(&root, b"synced", &data)?;
+    check(
+        fs.take_checkpoint() == Err(Errno::ENOMEM),
+        "a checkpoint did without memory",
+    )?;
+    fs.always_holds_much(true);
+    let synced = root.lookup(b"synced").map_err(|_| "a file is missing")?;
+    synced.fsync(false).map_err(|_| "an fsync failed")?;
+    let of_fsync = contents(&mut open(disk.durable.lock().clone())?, &[b"synced"])?;
+    root.unlink(b"gone").map_err(|_| "a file stays")?;
+    fs.sync().map_err(|_| "a sync failed")?;
+    let of_sync = named(&mut open(disk.durable.lock().clone())?, b"gone");
+    file(&root, b"turned", &data)?;
+    fs.remount(true)
+        .map_err(|_| "the volume did not become read-only")?;
+    let of_turn = contents(&mut open(disk.durable.lock().clone())?, &[b"turned"])?;
+    fs.remount(false)
+        .map_err(|_| "the volume takes no changes")?;
+    file(&root, b"unmounted", &data)?;
+    fs.unmounted();
+    let left = disk.durable.lock().clone();
+    let mut volume = open(left.clone())?;
+    let of_unmount = contents(&mut volume, &[b"unmounted"])?;
+    check(
+        [of_fsync, of_turn, of_unmount]
+            .iter()
+            .all(|read| *read == data)
+            && of_sync == Err(cairn::Error::Missing),
+        "the log lacks what was made durable",
+    )?;
+    check(volume.logged() > 0, "somebody took a checkpoint")?;
+
+    let (fs, disk) = mount(left)?;
+    let root = fs.root();
+    for name in [&b"synced"[..], b"turned", b"unmounted"] {
+        let file = root.lookup(name).map_err(|_| "a file is missing")?;
+        check(reads(&file, &data), "a file differs after the mount")?;
+    }
+    drop(lacks_memory);
+    fs.take_checkpoint()
+        .map_err(|_| "no checkpoint with memory")?;
+    fs.unmounted();
+    let volume = open(disk.durable.lock().clone())?;
+    check(volume.logged() == 0, "the log has changes all the same")
+}
+
+/// With a full log and no memory for a checkpoint, changes fail and leave the
+/// volume as it is, and nobody waits. An unmount waits longer than for anything
+/// else for the memory that writing the files back takes then.
+fn unmounted_with_a_full_log() -> TestResult {
+    // Goes to the log each time.
+    const SIZE: usize = 15 * PAGE_SIZE;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let db = file(&root, b"db", &[0; SIZE])?;
+    fs.sync().map_err(|_| "no first sync")?;
+    fs.take_checkpoint().map_err(|_| "no first checkpoint")?;
+    let lacks_memory = NoCheckpoints::begin();
+    let overwrite = |data: &[u8]| {
+        let written = db.write_at(WriteAt::Offset(0), data);
+        written.map(drop).map_err(|_| "a write failed")
+    };
+    let mut rounds = 0;
+    let full = loop {
+        overwrite(&[0; SIZE])?;
+        if let Err(err) = fs.write_back() {
+            break err;
+        }
+        rounds += 1;
+        check(rounds < 3000, "the log takes everything")?;
+    };
+    check(full == Errno::ENOMEM, "a full log is another error")?;
+    let data = pattern(6, SIZE);
+    overwrite(&data)?;
+    let made = root.create(b"name", new_node(NodeKind::Regular));
+    check(
+        made.err() == Some(Errno::ENOMEM) && db.fsync(false) == Err(Errno::ENOMEM),
+        "a change went to a full log",
+    )?;
+    let join = Join::new();
+    join.spawn(move || {
+        sched::sleep(Duration::from_millis(1200));
+        drop(lacks_memory);
+        Ok(())
+    })?;
+    fs.unmounted();
+    join.wait(1)?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"db"])? == data
+            && named(&mut volume, b"name") == Err(cairn::Error::Missing),
+        "the disk differs after memory came back",
+    )
 }
 
 /// What `work` comes to when no page is left for anybody, and whether there was

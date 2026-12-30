@@ -16,12 +16,17 @@ struct Disk {
     reads: usize,
     /// A block that reads fail for until it is written.
     unreadable: Option<u32>,
+    /// Whether there is no memory for a checkpoint.
+    lacks_memory: bool,
 }
 impl Device for Disk {
     type Block = HeapBlock;
 
     fn blocks(&self) -> u32 {
         self.capacity.unwrap_or(BASE + 32768)
+    }
+    fn has_memory(&mut self, _: usize) -> bool {
+        !self.lacks_memory
     }
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
         self.reads += 1;
@@ -1142,6 +1147,70 @@ fn a_volume_keeps_its_length() -> Result<()> {
             fs.lookup(ROOT, &[&name[..], b" in the log"].concat())?;
         }
     }
+    Ok(())
+}
+
+/// Without memory for a checkpoint the log takes the changes until it has as
+/// many as it may. Then they fail before anything changes, whoever tries, and
+/// what is there can still be made durable. The first change that finds memory
+/// takes the checkpoint.
+#[test]
+fn changes_go_to_the_log_without_memory_for_a_checkpoint() -> Result<()> {
+    const PIECE: usize = 60 << 10;
+    const FILES: usize = 100;
+    let mut fs = format_disk(Disk::default())?;
+    let gone = fs.file(ROOT, b"gone", &[1; 2 * BLOCK])?;
+    let ids: Vec<u64> = (0..FILES)
+        .map(|i| fs.file(ROOT, format!("{i}").as_bytes(), b""))
+        .collect::<Result<_>>()?;
+    fs.checkpoint()?;
+    let saved = fs.checkpoint_generation;
+    fs.disk.lacks_memory = true;
+    assert!(matches!(fs.begin_checkpoint(), Err(Error::Memory)));
+    assert!(!fs.has_failed());
+    // Each piece takes the place of an older one, so there is room for it.
+    let mut last = vec![0; FILES];
+    let mut count = 0;
+    let refused = loop {
+        let value = (count / FILES + 1) as u8;
+        match fs.write(ids[count % FILES], 0, &vec![value; PIECE]) {
+            Ok(()) => last[count % FILES] = value,
+            Err(err) => break err,
+        }
+        count += 1;
+        if count % 50 == 0 {
+            fs.log()?;
+        }
+    };
+    assert_eq!(refused, Error::Memory);
+    let most = MOST_LOGGED..MOST_LOGGED + (1 << 20);
+    assert!(most.contains(&fs.logged()), "{} bytes", fs.logged());
+    let (before, usage) = (fs.logged(), fs.usage());
+    assert_eq!(fs.file(ROOT, b"new", b"some"), Err(Error::Memory));
+    assert_eq!(fs.remove(ROOT, b"gone"), Err(Error::Memory));
+    assert_eq!(fs.write(gone, 5, b"a byte"), Err(Error::Memory));
+    assert_eq!(fs.checkpoint(), Err(Error::Memory));
+    assert_eq!((fs.logged(), fs.usage().free), (before, usage.free));
+    assert!(!fs.has_failed());
+    fs.fsync(gone)?;
+    assert_eq!(fs.checkpoint_generation, saved);
+    let whole = |fs: &mut Volume<Disk>| {
+        for (&id, &value) in ids.iter().zip(&last) {
+            check(fs, id, &vec![value; PIECE]);
+        }
+        check(fs, gone, &[1; 2 * BLOCK]);
+    };
+    // Nobody took a checkpoint, and the next mount finds all of it.
+    let mut disk = fs.disk.clone();
+    disk.lacks_memory = false;
+    whole(&mut mount(disk)?);
+
+    fs.disk.lacks_memory = false;
+    fs.file(ROOT, b"new", b"some")?;
+    assert!(fs.checkpoint_generation > saved && fs.logged() < BLOCK);
+    fs.checkpoint()?;
+    whole(&mut fs);
+    whole(&mut mount(fs.disk)?);
     Ok(())
 }
 

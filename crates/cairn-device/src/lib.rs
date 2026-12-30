@@ -45,6 +45,12 @@ pub trait Device {
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
 
+    /// Whether there is memory for `bytes` more, in many pieces, for a
+    /// checkpoint that can be taken later as well.
+    fn has_memory(&mut self, _bytes: usize) -> bool {
+        true
+    }
+
     /// Starts to tell the device that the blocks of `runs`, each a first
     /// block and a count, have nothing worth keeping. They may read as
     /// anything from then on. A device that has no use for that ignores it.
@@ -134,7 +140,8 @@ pub enum Error {
     Invalid,
     /// A size past what the format has room for.
     TooLarge,
-    /// The tree would take more memory than it may.
+    /// The tree would take more memory than it may, or there is none for a
+    /// checkpoint. Nothing has changed.
     Memory,
     NotEmpty,
     /// Leaves of the tree that are not in memory are needed first. Nothing

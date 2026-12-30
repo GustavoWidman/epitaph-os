@@ -76,6 +76,8 @@ mod shutdown;
 mod trim;
 mod volume;
 
+#[cfg(feature = "ktest")]
+pub(crate) use disk::CHECKPOINTS_LACK_MEMORY;
 use disk::{Disk, Writes};
 use node::{Node, Stamps};
 use volume::{Shelf, Writer};
@@ -99,6 +101,9 @@ const ROUNDS: usize = 4;
 /// inode to let go of it: the kernel holds one for a moment while it writes
 /// files back or reclaims memory, a program for as long as it likes.
 const ORPHAN_WAIT: Duration = Duration::from_secs(1);
+/// How long an unmount waits for the memory that writing files back takes, as
+/// what they have is lost after it.
+const MEMORY_WAIT: Duration = Duration::from_secs(30);
 /// With this many blocks free and nothing promised, a change of names need
 /// not ask for room first.
 const PLENTY: u64 = 4096;
@@ -291,7 +296,7 @@ impl Shared {
         if self.writes.failed() {
             return Err(Errno::EIO);
         }
-        self.save_if(|| self.volume.holds_too_much())?;
+        self.save_if_possible(|| self.volume.holds_too_much())?;
         self.shrink_orphans();
         let _one = self.committing.lock();
         if is_done() {
@@ -330,6 +335,16 @@ impl Shared {
         volume.end_checkpoint(&saving).map_err(report)?;
         self.saved_now(&volume);
         Ok(())
+    }
+
+    /// [`save_if`](Self::save_if) for who commits after it. Without memory the
+    /// checkpoint is left to the next one that asks, as the log makes changes
+    /// durable too.
+    fn save_if_possible(&self, is_time: impl Fn() -> bool) -> Result<(), Errno> {
+        match self.save_if(is_time) {
+            Err(Errno::ENOMEM) => Ok(()),
+            result => result,
+        }
     }
 
     /// Has the log take all changes of `volume` and flushes it, without the
@@ -397,7 +412,8 @@ impl Shared {
             let age = time::now().saturating_duration_since(*self.saved.lock());
             age >= CHECKPOINT_INTERVAL
         };
-        self.save_if(is_old).and_then(|()| self.commit(None))
+        self.save_if_possible(is_old)?;
+        self.commit(None)
     }
 
     /// Writes everything out and takes a checkpoint, once nothing changes the
@@ -405,37 +421,59 @@ impl Shared {
     /// for who keeps unlinked inodes or truncates a large file, and leaves
     /// those for the next mount, or with `wait_for_all` fails with `EBUSY`. A
     /// file that cannot be written back keeps nothing else from the disk; its
-    /// error comes at the end.
+    /// error comes at the end. One that lacks memory for that has longer to find
+    /// some, unless the volume stays mounted and it can be written back later.
+    /// Without memory for a checkpoint the log has all changes, and the next
+    /// mount takes them from there.
     fn close(&self, wait_for_all: bool) -> Result<(), Errno> {
-        let give_up = time::now() + ORPHAN_WAIT;
+        let began = time::now();
         let mut written = Ok(());
         loop {
-            written = written.and(self.write_back_all());
+            let last = self.write_back_all();
+            let lacks_memory = last == Err(Errno::ENOMEM);
+            if !lacks_memory {
+                written = written.and(last);
+            }
             self.send_unsent()?;
             self.shrink_orphans();
             {
                 let _one = self.committing.lock();
                 self.reap();
-                let over = time::now() >= give_up;
+                let patience = match lacks_memory && !wait_for_all {
+                    true => MEMORY_WAIT,
+                    false => ORPHAN_WAIT,
+                };
+                let over = time::now().saturating_duration_since(began) >= patience;
                 // One who changes the volume still may leave an orphan.
                 let mut volume = self.volume.write_anyway();
-                let is_idle =
-                    self.orphans.lock().is_empty() && self.truncating.load(Ordering::Acquire) == 0;
+                let is_idle = !lacks_memory
+                    && self.orphans.lock().is_empty()
+                    && self.truncating.load(Ordering::Acquire) == 0;
                 if is_idle || (over && !wait_for_all) {
-                    if !volume.is_saved() {
-                        volume.checkpoint().map_err(report)?;
+                    let saved = match volume.is_saved() {
+                        true => Ok(()),
+                        false => volume.checkpoint(),
+                    };
+                    if saved == Err(Error::Memory) {
+                        self.make_durable(volume)?;
+                    } else {
+                        saved.map_err(report)?;
+                        self.saved_now(&volume);
+                        drop(volume);
+                        // Nobody waits for the second superblock otherwise.
+                        self.writes.flush()?;
                     }
-                    self.saved_now(&volume);
-                    drop(volume);
-                    // Nobody waits for the second superblock otherwise.
-                    self.writes.flush()?;
-                    return written;
+                    return written.and(last);
                 }
                 if over {
-                    return Err(Errno::EBUSY);
+                    return Err(match lacks_memory {
+                        true => Errno::ENOMEM,
+                        false => Errno::EBUSY,
+                    });
                 }
             }
-            sched::sleep(Duration::from_millis(1));
+            // Each look for memory is a reclaim.
+            sched::sleep(Duration::from_millis(if lacks_memory { 10 } else { 1 }));
         }
     }
 
@@ -1333,6 +1371,11 @@ impl CairnFs {
     /// than `bytes`.
     pub(crate) fn limit_leaves(&self, bytes: usize) {
         self.shared.volume.limit_leaves(bytes);
+    }
+
+    /// Has everybody who may take a checkpoint find that it is time for one.
+    pub(crate) fn always_holds_much(&self, always: bool) {
+        self.shared.volume.always_holds_much(always);
     }
 
     /// Takes a checkpoint, as the threads of the volume do.

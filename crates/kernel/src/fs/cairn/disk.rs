@@ -20,7 +20,11 @@ use vfs::{Page, PAGE_SIZE};
 use crate::{
     block::{cache, Batch, BlockDevice, Completion, Op},
     log,
-    mm::{self, contents, Row},
+    mm::{
+        self, asked, contents,
+        frame::{self, Purpose},
+        Row,
+    },
     sched::{self, WaitQueue},
     sync::SpinLock,
 };
@@ -48,6 +52,10 @@ const UNFLUSHED: usize = 8 << 20;
 /// How long to wait between two looks for the last page while another thread
 /// has it.
 const LOOK: Duration = Duration::from_millis(1);
+
+/// Has every checkpoint find no memory.
+#[cfg(feature = "ktest")]
+pub(crate) static CHECKPOINTS_LACK_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// The least pages that [`Writes::blocks`] gives when memory is short, unless
 /// nobody wants as many. The volume takes no fewer at a time.
@@ -466,6 +474,16 @@ impl Device for Disk {
 
     fn blocks(&self) -> u32 {
         u32::try_from(self.0.device.bytes() / cairn::BLOCK as u64).unwrap_or(u32::MAX)
+    }
+
+    /// A large checkpoint leaves some pages for the small things that nobody
+    /// can do without, its writes among them.
+    fn has_memory(&mut self, bytes: usize) -> bool {
+        #[cfg(feature = "ktest")]
+        if CHECKPOINTS_LACK_MEMORY.load(Ordering::Relaxed) {
+            return false;
+        }
+        bytes <= asked::PROMISED || frame::has_frames(bytes.div_ceil(PAGE_SIZE), Purpose::Contents)
     }
 
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> cairn::Result<()> {

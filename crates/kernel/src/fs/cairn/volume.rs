@@ -167,6 +167,8 @@ pub(super) struct Shelf {
     held: AtomicUsize,
     logged: AtomicUsize,
     unsent: AtomicUsize,
+    #[cfg(feature = "ktest")]
+    always_holds_much: AtomicBool,
     /// Whether the volume takes no more changes.
     failed: AtomicBool,
     /// The room promised to dirty pages that have no blocks yet, so that a
@@ -188,6 +190,8 @@ impl Shelf {
             held: AtomicUsize::new(volume.held()),
             logged: AtomicUsize::new(volume.logged()),
             unsent: AtomicUsize::new(volume.unsent()),
+            #[cfg(feature = "ktest")]
+            always_holds_much: AtomicBool::new(false),
             failed: AtomicBool::new(volume.has_failed()),
             writes: volume.device().0.clone(),
             reading: SpinLock::new(BTreeSet::new()),
@@ -416,6 +420,12 @@ impl Shelf {
         self.write_anyway().at_once = (bytes / 8 / Wanted::BYTES).max(2);
     }
 
+    /// Says that it is time for a checkpoint, whatever the volume holds.
+    #[cfg(feature = "ktest")]
+    pub(super) fn always_holds_much(&self, always: bool) {
+        self.always_holds_much.store(always, Ordering::Release);
+    }
+
     /// Bytes of its leaves that are in memory, and of those that could go.
     #[cfg(feature = "ktest")]
     pub(super) fn leaves(&self) -> (usize, usize) {
@@ -462,6 +472,10 @@ impl Shelf {
     /// Whether the volume holds more in memory than so many times its share,
     /// or in the log than so many sixteenths of the most.
     fn holds(&self, times: usize, sixteenths: usize) -> bool {
+        #[cfg(feature = "ktest")]
+        if self.always_holds_much.load(Ordering::Acquire) {
+            return true;
+        }
         let share = (mm::stats().total_bytes / 64) as usize;
         self.held.load(Ordering::Acquire) > times * share.clamp(LEAST_HELD, MOST_HELD)
             || self.logged.load(Ordering::Acquire) > MOST_LOGGED / 16 * sixteenths

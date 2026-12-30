@@ -239,21 +239,20 @@ impl<B: Block> Pending<B> {
         RECORD_OVERHEAD + self.items.len() + self.data_len
     }
 
-    /// Adds the slices to `parts` that make its part of the record.
-    fn encode<'a>(&'a self, parts: &mut Vec<&'a [u8]>) {
+    /// The slices that make its part of the record.
+    fn parts(&self) -> impl Iterator<Item = &[u8]> {
         let mut start = 0;
-        for part in &self.blocks {
-            if start != part.at {
-                parts.push(&self.items[start..part.at]);
-            }
-            parts.push(&part.block.bytes()[..part.len]);
+        let blocks = self.blocks.iter().flat_map(move |part| {
+            let items = &self.items[start..part.at];
             start = part.at;
-        }
-        parts.push(&self.items[start..]);
+            [items, &part.block.bytes()[..part.len]]
+        });
+        let last = self.blocks.last().map_or(0, |part| part.at);
+        blocks.chain([&self.items[last..]])
     }
 
     /// The CRC-32C of what has the CRC-32C `sum` with the bytes of
-    /// [`encode`](Self::encode) after it. Whole blocks are not read again.
+    /// [`parts`](Self::parts) after it. Whole blocks are not read again.
     fn sum(&self, mut sum: u32) -> u32 {
         let mut start = 0;
         for part in &self.blocks {
@@ -277,12 +276,15 @@ impl<B: Block> Pending<B> {
 
 /// Writes `parts`, which are whole sectors together, to the log from the
 /// offset `at` of the ring on.
-fn write_ring(disk: &mut impl Device, mut at: u32, parts: &[&[u8]]) -> Result<()> {
+fn write_ring<'a>(
+    disk: &mut impl Device,
+    mut at: u32,
+    parts: impl Iterator<Item = &'a [u8]>,
+) -> Result<()> {
     let room = |at: u32| PIECE.min((LOG - at) as usize * SECTOR);
-    let mut piece = Vec::with_capacity(parts.len());
+    let mut piece = Vec::new();
     let mut left = room(at);
-    for part in parts {
-        let mut part = *part;
+    for mut part in parts {
         while !part.is_empty() {
             let (first, rest) = part.split_at(part.len().min(left));
             piece.push(first);
@@ -892,6 +894,8 @@ impl<D: Device> Volume<D> {
                     );
                     self.fetch(&absent)?;
                 }
+                // The change waits for a checkpoint that had no memory.
+                Err(Error::Memory) if self.logged() >= MOST_LOGGED => self.checkpoint()?,
                 result => {
                     #[cfg(test)]
                     self.calm();
@@ -1076,9 +1080,19 @@ impl<D: Device> Volume<D> {
             self.cancel_allocations(&changes)?;
             return Err(err);
         }
+        // The last checkpoint found no memory, and the log has to have room for
+        // all that comes before the next. `attempt` takes that now.
+        if self.logged() >= MOST_LOGGED {
+            self.cancel_allocations(&changes)?;
+            return Err(Error::Memory);
+        }
         self.commit(|fs| fs.apply(changes, false))?;
         if self.logged() >= MOST_LOGGED {
-            self.checkpoint()?;
+            match self.checkpoint() {
+                // The change is made, and the next one tries again.
+                Err(Error::Memory) => {}
+                result => result?,
+            }
         }
         Ok(())
     }
@@ -1104,15 +1118,13 @@ impl<D: Device> Volume<D> {
         header[..4].copy_from_slice(&(size as u32).to_le_bytes());
         header[4..12].copy_from_slice(&generation.to_le_bytes());
         header[12..].copy_from_slice(&self.chain.to_le_bytes());
-        let mut parts = Vec::with_capacity(2 * self.pending.blocks.len() + 4);
-        parts.push(&header[..]);
-        self.pending.encode(&mut parts);
         let sum = self.pending.sum(crc(&header));
-        debug_assert_eq!(sum, parts.iter().fold(0, |sum, part| crc_on(sum, part)));
+        debug_assert_eq!(sum, self.pending.parts().fold(crc(&header), crc_on));
         let bytes = sum.to_le_bytes();
-        parts.push(&bytes);
-        parts.push(&[0; SECTOR][..size.next_multiple_of(SECTOR) - size]);
-        write_ring(&mut self.disk, (self.head + self.used) % LOG, &parts)?;
+        let rest = &[0; SECTOR][..size.next_multiple_of(SECTOR) - size];
+        let parts = [&header[..]].into_iter().chain(self.pending.parts());
+        let parts = parts.chain([&bytes[..], rest]);
+        write_ring(&mut self.disk, (self.head + self.used) % LOG, parts)?;
         self.chain = sum;
         self.pending.clear();
         self.generation += 1;
@@ -1253,6 +1265,14 @@ impl<D: Device> Volume<D> {
         self.finish_checkpoint()
     }
 
+    /// How many bytes of memory a checkpoint takes at most until it is over, of
+    /// which it then keeps some for the next: a copy of every bitmap that it
+    /// changes, and lists of what it writes and sets free.
+    pub fn memory_to_save(&self) -> usize {
+        let nodes = self.tree.written(0, 0);
+        self.tree.memory_to_save() + self.space.memory_to_save(nodes, self.tree.obsolete())
+    }
+
     /// Ends the checkpoint under way, if there is one, and writes what nobody
     /// else is writing of it.
     fn finish_checkpoint(&mut self) -> Result<()> {
@@ -1272,9 +1292,19 @@ impl<D: Device> Volume<D> {
     /// Until then no blocks come back, and nobody should call
     /// [`log`](Self::log) or [`fsync`](Self::fsync): what needs either ends the
     /// checkpoint first and waits for the device with the volume.
+    ///
+    /// Fails with [`Error::Memory`] before it changes anything if the device
+    /// has not [enough](Self::memory_to_save). The log makes changes durable
+    /// all the same, up to [`MOST_LOGGED`] bytes. After that every change
+    /// tries a checkpoint first, and fails with that error as long as this
+    /// does.
     pub fn begin_checkpoint(&mut self) -> Result<Arc<Saving<D::Block>>> {
         self.writable()?;
         self.finish_checkpoint()?;
+        let bytes = self.memory_to_save();
+        if !self.disk.has_memory(bytes) {
+            return Err(Error::Memory);
+        }
         self.tree.tidy();
         // One that cannot be read is not joined with another, and whoever
         // needs it hears of that. The second round has the leaves behind
