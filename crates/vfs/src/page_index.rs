@@ -190,7 +190,7 @@ impl PageSet {
     }
 
     /// The first page of the set at `from` or after it.
-    fn first(&self, from: u64) -> Option<u64> {
+    pub fn first(&self, from: u64) -> Option<u64> {
         let key = from / WORD;
         self.words.range(key..).find_map(|(&at, &word)| {
             let bits = match at == key {
@@ -233,10 +233,9 @@ fn lowest(word: u64, count: usize) -> u64 {
 /// next word starts.
 fn word_part(at: u64, end: u64) -> (u64, u64, u64) {
     let key = at / WORD;
-    let next = ((key + 1) * WORD).min(end);
-    let count = next - at;
+    let count = (end - at).min(WORD - at % WORD);
     let mask = (u64::MAX >> (WORD - count)) << (at % WORD);
-    (key, mask, next)
+    (key, mask, at + count)
 }
 
 /// How many neighbouring pages one node of a [`PageMap`] stands for. It takes
