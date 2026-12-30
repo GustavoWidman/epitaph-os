@@ -449,6 +449,15 @@ fn heard() {
     drop(make("d/file"));
     let wanted = ["ATTRIB", "DELETE_SELF", "IGNORED"];
     hears("not open", &|| remove("d/file"), None, &wanted);
+    let over = || {
+        make("d/other");
+        must(fs::rename(at("d/other"), at("d/file")), "rename");
+    };
+    make("d/file");
+    hears("not open, by another one", &over, None, &wanted);
+    let file = make("d/file");
+    let wanted = ["ATTRIB", "CLOSE_WRITE"];
+    hears("open, by another one", &over, Some(file), &wanted);
     let file = make("d/file");
     hears("open", &|| remove("d/file"), Some(file), &["CLOSE_WRITE"]);
     // Of two names one gets another one in its place, and one just goes.

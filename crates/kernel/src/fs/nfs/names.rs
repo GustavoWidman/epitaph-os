@@ -516,13 +516,17 @@ impl Node {
             (Some(moved), Some(target)) => Arc::ptr_eq(moved, target),
             _ => false,
         };
-        if let Some(target) = target.as_ref().filter(|_| !is_same) {
-            new_dir.hide(new, target)?;
-        }
+        let target = target.filter(|_| !is_same);
+        let is_hidden = match &target {
+            Some(target) => new_dir.hide(new, target)?,
+            None => false,
+        };
         self.rename_at_server(old, new_dir, new)?;
-        if let Some(target) = target.filter(|_| !is_same) {
-            // How many names it has left only the server knows.
-            target.expire();
+        match target {
+            // It has as many names as before.
+            Some(target) if is_hidden => target.expire(),
+            Some(target) => target.counts_links(None),
+            None => {}
         }
         Ok(())
     }

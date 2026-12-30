@@ -455,7 +455,7 @@ impl Node {
     }
 
     /// One of its names came or went, and the server has these attributes for
-    /// the file since: `None` if it is gone.
+    /// the file since: `None` if it is gone, or if nobody asked for them.
     pub fn counts_links(&self, left: Option<Attributes>) {
         match left {
             Some(attributes) => self.take_own(&attributes),
