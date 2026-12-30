@@ -90,9 +90,16 @@ fn others() {
     check("a file", name(&mapped, 0, 1, "mine"), Err(EBADF));
 
     let memory = Region::anonymous(3, MAP_PRIVATE);
+    let around = c"around".as_ptr() as u64;
     memory.unmap(1..2);
-    check("a hole", name(&memory, 0, 3, "around"), Err(ENOMEM));
-    check_shown("a hole", &memory, &[(1, "[anon:around]"); 2]);
+    // The heap could grow into the hole, so nothing uses it until that is full.
+    let named = set(memory.at as u64, 3 * LEN, around);
+    let fixed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    let filled = map_at(memory.page(1), 1, PROT_RW, fixed, -1, 0);
+    must(filled, "memory for the hole");
+    check("a hole", named, Err(ENOMEM));
+    let parts = [(1, "[anon:around]"), (1, ""), (1, "[anon:around]")];
+    check_shown("a hole", &memory, &parts);
 }
 
 fn refused() {
