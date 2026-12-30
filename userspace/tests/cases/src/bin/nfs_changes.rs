@@ -18,6 +18,7 @@ use cases::nfs_beside::{error, numbers, serve, serves, try_mount, Beside, AT, BE
 use cases::nfs_use::{as_user, drop_caches, entries, in_pieces, same, soon, Mapped, ACTIMEO};
 use cases::raw::{call, Sys};
 use cases::turns::is_epitaph;
+use cases::watches::{shown, Inotify, IN_ALL_EVENTS};
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
@@ -58,6 +59,7 @@ fn main() {
         mapped(&mut beside);
         named(&mut beside);
         still_open(&mut beside);
+        heard();
         attributes(&mut beside);
         by_turns(&mut beside);
         by_many(&mut beside);
@@ -420,6 +422,47 @@ fn still_open(beside: &mut Beside) {
     soon("the end of the names of files that were open", || {
         names(beside).trim() == "0"
     });
+}
+
+/// What a watch hears of a file whose names go. One that is open gets another
+/// name at the server in place of the last one here, so it has none less.
+fn heard() {
+    let events = Inotify::open();
+    let make = |name: &str| must(File::create(at(name)), name);
+    let remove = |name: &str| must(fs::remove_file(at(name)), name);
+    let hears = |what: &str, lose: &dyn Fn(), file: Option<File>, wanted: &[&str]| {
+        let watch = events.add(&at("d/file"), IN_ALL_EVENTS);
+        lose();
+        drop(file);
+        let wanted: Vec<String> = wanted
+            .iter()
+            .map(|event| format!("file: {event}"))
+            .collect();
+        let heard = shown(&events.events(), &[(watch, "file")]);
+        assert_eq!(heard, wanted.join("\n"), "{what}");
+        // One that is over is there no more.
+        let left = events.remove(watch).is_ok();
+        assert_eq!(left, !heard.contains("IGNORED"), "{what}");
+        events.events();
+    };
+
+    drop(make("d/file"));
+    let wanted = ["ATTRIB", "DELETE_SELF", "IGNORED"];
+    hears("not open", &|| remove("d/file"), None, &wanted);
+    let file = make("d/file");
+    hears("open", &|| remove("d/file"), Some(file), &["CLOSE_WRITE"]);
+    // Of two names one gets another one in its place, and one just goes.
+    for names in [["d/file", "d/second"], ["d/second", "d/file"]] {
+        let file = make("d/file");
+        must(fs::hard_link(at("d/file"), at("d/second")), "link");
+        let lose = || names.iter().for_each(|name| remove(name));
+        hears(
+            &names.join(", "),
+            &lose,
+            Some(file),
+            &["ATTRIB", "CLOSE_WRITE"],
+        );
+    }
 }
 
 fn attributes(beside: &mut Beside) {

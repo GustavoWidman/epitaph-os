@@ -1539,6 +1539,14 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// [`unlink`](Self::unlink) for who tells of it: whether the file has a
+    /// name less. It has as many as before where a server would take it away
+    /// with its last one, so that the filesystem gives it another name for as
+    /// long as somebody has it open.
+    fn take_name(&self, name: &[u8]) -> Result<bool> {
+        self.unlink(name).map(|()| true)
+    }
+
     /// Removes the empty directory entry `name`.
     fn rmdir(&self, _name: &[u8]) -> Result<()> {
         Err(Errno::ENOTDIR)

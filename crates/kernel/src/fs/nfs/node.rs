@@ -1099,11 +1099,15 @@ impl Inode for Node {
     }
 
     fn unlink(&self, name: &[u8]) -> Result<()> {
+        self.remove(name).map(drop)
+    }
+
+    fn take_name(&self, name: &[u8]) -> Result<bool> {
         self.remove(name)
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
-        self.remove(name)
+        self.remove(name).map(drop)
     }
 
     fn rename(

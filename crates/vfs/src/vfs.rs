@@ -1070,8 +1070,10 @@ impl Vfs {
                 if remove_dir {
                     parent.dir.inode().rmdir(&name)?;
                 } else {
-                    parent.dir.inode().unlink(&name)?;
-                    notify::tell(WatchMask::IN_ATTRIB, || Happened::to(&**gone));
+                    let has_less = parent.dir.inode().take_name(&name)?;
+                    if has_less {
+                        notify::tell(WatchMask::IN_ATTRIB, || Happened::to(&**gone));
+                    }
                 }
                 parent.dir.dentry.detach(&child.dentry);
             }

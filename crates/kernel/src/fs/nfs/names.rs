@@ -397,15 +397,17 @@ impl Node {
         Ok(())
     }
 
-    pub fn remove(&self, name: &[u8]) -> Result<()> {
+    /// Has `name` go. Returns whether what had it has a name less, as a file
+    /// that is open gets another one.
+    pub fn remove(&self, name: &[u8]) -> Result<bool> {
         self.check_dir()?;
         let node = self.names.last(name);
         if let Some(node) = &node {
             if self.hide(name, node)? {
-                return Ok(());
+                return Ok(false);
             }
         }
-        self.remove_at_server(name, node)
+        self.remove_at_server(name, node).map(|()| true)
     }
 
     fn remove_at_server(&self, name: &[u8], node: Option<Arc<Node>>) -> Result<()> {

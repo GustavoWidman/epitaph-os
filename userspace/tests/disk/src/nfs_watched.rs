@@ -283,7 +283,7 @@ impl Own {
     fn has_unread(&self, left: &Left) {
         let wanted = "quiet: OPEN\nquiet: MODIFY\nquiet: CLOSE_WRITE\n\
                       removed: ATTRIB\nremoved: DELETE_SELF\nremoved: IGNORED\n\
-                      hidden: ATTRIB\nalone: ATTRIB\nalone: CLOSE_WRITE";
+                      alone: CLOSE_WRITE";
         let shown = self.shown(&left.names());
         expect(shown, wanted.to_owned(), "what nobody had read");
     }
