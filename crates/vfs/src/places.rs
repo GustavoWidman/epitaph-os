@@ -9,7 +9,7 @@ mod leave;
 pub use arrive::{Arrived, Files, Mounts, Trees, NO_FILESYSTEM};
 pub use gone::Gone;
 pub use leave::{
-    in_the_way, rule_in_the_way, Held, HeldFiles, Know, Known, Leaving, ELSEWHERE, MADE,
+    in_the_way, rule_in_the_way, Held, HeldFiles, Know, Known, Leaving, LAYER_ELSEWHERE, MADE,
 };
 
 use handover::Why;
