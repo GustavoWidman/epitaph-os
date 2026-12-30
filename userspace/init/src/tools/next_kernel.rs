@@ -115,6 +115,9 @@ struct Found {
     problems: Vec<String>,
     /// The same, for as long as units are in the middle of their work.
     at_work: Vec<String>,
+    /// Whether something that these name can end. A problem with the kernel to
+    /// start names nothing like that, and says itself what helps.
+    has_to_end: bool,
 }
 
 impl Found {
@@ -135,6 +138,7 @@ impl Found {
             problems.extend(is_of_these_units(next).err());
             problems.extend(next.files().err());
         }
+        let of_the_kernel = problems.len();
         let survey = survey()?;
         moments.look(&survey, Instant::now());
         let units = units()?;
@@ -165,6 +169,7 @@ impl Found {
         blocked.brief.retain(|whose, _| stays(whose));
         let meminfo = fs::read_to_string(MEMINFO).unwrap_or_default();
         problems.extend(has_no_room(&swaps, &plan.stop, &meminfo));
+        let has_to_end = problems.len() > of_the_kernel || !at_work.is_empty();
         Ok(Self {
             next,
             blocked,
@@ -172,6 +177,7 @@ impl Found {
             plan,
             problems,
             at_work,
+            has_to_end,
         })
     }
 
@@ -190,10 +196,13 @@ impl Found {
         if problems.is_empty() {
             return Ok(());
         }
-        let ways = "End what is named here, or restart the machine with `systemctl reboot`.";
         let why = told("as these stand in the way", &problems);
+        let ways = match self.has_to_end {
+            true => "\nEnd what is named here, or restart the machine with `systemctl reboot`.",
+            false => "",
+        };
         Err(format!(
-            "another kernel cannot start under these programs, {why}\n{ways}"
+            "another kernel cannot start under these programs, {why}{ways}"
         ))
     }
 }

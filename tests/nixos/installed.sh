@@ -671,6 +671,8 @@ case $step in
         to newer boot
         for how in look start; do
             refused 'and the units that run are of ' epitaph-next-kernel $how
+            # Nothing has to end for that.
+            if grep 'End what is named here' /tmp/said; then exit 1; fi
         done
         to newer switch
         remember
@@ -679,6 +681,7 @@ case $step in
         until pgrep -x sleep -a | grep -q ' 1000$'; do sleep 0.1; done
         for how in look start; do
             refused '^ *session-.*\.scope: ' epitaph-next-kernel $how
+            grep 'End what is named here' /tmp/said
         done
         pkill -f '^sleep 1000$'
         wait $! || :
