@@ -2,7 +2,7 @@ name: nightly
 
 # Everything that a pull request does not wait for: the whole of check.yml, the
 # tests on Linux for aarch64, a kernel as a release has it, and the package from
-# source. Each part runs if `main` changed what it looks at since it last passed.
+# source. Each part runs if `main` changed what it looks at since it last ended.
 # See docs/testing.md.
 on:
   schedule:
@@ -42,6 +42,7 @@ jobs:
       reference: ${{ steps.due.outputs.reference }}
       release_kernel: ${{ steps.due.outputs.release_kernel }}
       package: ${{ steps.due.outputs.package }}
+      failed: ${{ steps.due.outputs.failed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,7 +54,22 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/nightly.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')"
+        run: .github/scripts/nightly.py "$GITHUB_REPOSITORY"
+
+  # A night without these parts would look as if they passed.
+  failed:
+    name: What still fails
+    needs: due
+    if: ${{ needs.due.outputs.failed != '' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          FAILED: ${{ needs.due.outputs.failed }}
+        run: |
+          echo "::error::Not run again, as no file that they look at has changed since they failed: $FAILED"
+          exit 1
 
   check:
     needs: due

@@ -80,12 +80,12 @@ def whole(repository, run):
     return ends[0] if ends and ends[0] != "skipped" else None
 
 
-def passed(repository, tree):
-    """The whole run that passed for a tree, if there is one. The rest of a
-    nightly run says nothing of a release."""
+def passed(repository, trees):
+    """The whole run that passed for one of these trees, if there is one. The
+    rest of a nightly run says nothing of a release."""
     for workflow, query in ((CHECK, "status=success"), (NIGHTLY, "branch=main")):
         for run in runs(repository, workflow, query):
-            has_tree = (run["head_commit"] or {}).get("tree_id") == tree
+            has_tree = (run["head_commit"] or {}).get("tree_id") in trees
             if has_tree and whole(repository, run) == "success":
                 return run
     return None
@@ -95,7 +95,7 @@ def find(repository, commit, tree, before):
     """The run that passed for the tree, None while one may still pass, or False
     if there is none to wait for. `before` has the runs of the commit that were
     there when this started one, if it has."""
-    run = passed(repository, tree)
+    run = passed(repository, {tree})
     if run:
         return run
     own = runs_of(repository, commit)

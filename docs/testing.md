@@ -1734,12 +1734,12 @@ Nothing runs on `main` after a merge but [the caches](#what-the-jobs-compile) an
 
 | Part | When it is due |
 | --- | --- |
-| Everything of `check.yml` | No whole run has passed for the files of `main`, neither in a pull request nor in another night |
+| Everything of `check.yml` | Anything but documents changed, and no whole run of a pull request has passed for the same files |
 | `Linux for aarch64` | The tests, xtask or the service manager changed. The tests on Linux say whether a test is right rather than whether Epitaph is |
 | `Release kernel for x86_64` | Code changed. It boots the `user` and `disk` tests with the kernel of a release, which has neither debug assertions nor overflow checks |
 | `Package from source for x86_64` | What the flake's package `epitaph` is built from changed |
 
-`.github/scripts/nightly.py` compares with the last commit for which a part passed, so one that failed comes again the next night. A run that somebody starts by hand has all parts. In its summary is how far `crates/xtask/src/test/seconds.txt` is off from what the tests took, also if some of them failed.
+`.github/scripts/nightly.py` compares with the commits for which a part ended in the last two weeks. One that failed is not run again for the same files: a second run would say the same, or hide a test that fails now and then. Until a change makes it due, the job `What still fails` ends each night red and names the run in which it failed. `gh run rerun <run> --failed` runs the failed jobs of that one again, and if they pass, so has the part. A run that somebody starts by hand has all parts. In its summary is how far `crates/xtask/src/test/seconds.txt` is off from what the tests took, also if some of them failed.
 
 GitHub runs 40 jobs of the repository at a time. To prove or measure something on its runners, copy `.github/proof.yml` to `.github/workflows/proof.yml` on a branch `proof/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most. Once the results are written down, delete the runs and the branch: GitHub lists a workflow under its name for as long as one of its runs is there.
 
