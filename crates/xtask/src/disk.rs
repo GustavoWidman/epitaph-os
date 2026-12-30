@@ -10,18 +10,18 @@
 //! `disk` the bytes of the disk and of its partition. MD5 is the fastest
 //! hash busybox has, about a second for the 100 MiB fixture under TCG.
 //!
-//! `mke2fs -d` takes the files from an archive; `debugfs` then sets what the
-//! archive does not hold (an owner, an mtime with nanoseconds, `user.*`
-//! extended attributes) and `e2fsck -D` indexes the large directory.
+//! `mke2fs -d` takes the files from an archive on its stdin; `debugfs` then
+//! sets what the archive does not hold (an owner, an mtime with nanoseconds,
+//! `user.*` extended attributes) and `e2fsck -D` indexes the large directory.
 
 mod cairn;
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write as _};
+use std::io::{self, BufWriter, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{ChildStdin, Command, Output, Stdio};
 use std::slice;
 use std::thread;
 use std::time::Duration;
@@ -39,6 +39,8 @@ pub(crate) const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
 const GPT_BYTES: u64 = MIB;
 const BLOCK_SIZE: u64 = 4096;
+/// What `mke2fs` gets of an archive at once.
+const ARCHIVE_BUFFER: usize = 1 << 20;
 /// The GUID of a disk with a root partition, and of the ESP beside it. Random
 /// ones would make each build of a disk another one.
 const DISK_GUID: &str = "2d9a7c61-8e14-4f0b-a3d5-7b60c2e9f418";
@@ -437,23 +439,27 @@ fn make_filesystem(
     tree: &Tree,
     options: &[&str],
 ) -> Result<String, String> {
-    let archive = image.with_extension("cpio");
-    File::create(&archive)
-        .and_then(|file| write_archive(tree, BufWriter::new(file)))
-        .map_err(|err| format!("failed to write {}: {err}", archive.display()))?;
-    run_command(
-        unsynced("mke2fs")
-            .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
-            .args(["-O", FEATURES])
-            .args(options)
-            .args(["-E", &format!("offset={offset},root_owner=0:0"), "-d"])
-            .arg(&archive)
-            .arg(image)
-            .arg(format!("{}k", bytes / 1024)),
-        &format!("make the ext4 filesystem of {}", image.display()),
-    )?;
-    fs::remove_file(&archive)
-        .map_err(|err| format!("failed to remove {}: {err}", archive.display()))?;
+    let mut command = unsynced("mke2fs");
+    command
+        .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
+        .args(["-O", FEATURES])
+        .args(options)
+        .args(["-E", &format!("offset={offset},root_owner=0:0")])
+        .args(["-d", "-"])
+        .arg(image)
+        .arg(format!("{}k", bytes / 1024));
+    // The archive is as large as all files together, and nobody else reads it.
+    let output = run_with_input(&mut command, |input| {
+        write_archive(tree, BufWriter::with_capacity(ARCHIVE_BUFFER, input))?.flush()
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "mke2fs of {} failed with {}: {}",
+            image.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let fs = format!("{}?offset={offset}", path_as_str(image)?);
     debugfs(&fs, true, &lost_tails(tree))?;
     Ok(fs)
@@ -1178,7 +1184,9 @@ fn hashes(tree: &Tree) -> Result<String, String> {
         let Some(Node::File { data, .. }) = tree.get(path) else {
             return Err(format!("/{path} is no fixture"));
         };
-        let output = run_with_input(&mut Command::new("md5sum"), data)?;
+        let output = run_with_input(&mut Command::new("md5sum"), |mut input| {
+            input.write_all(data)
+        })?;
         let text = String::from_utf8_lossy(&output.stdout);
         let hash = text.split_whitespace().next();
         let hash = hash.filter(|_| output.status.success());
@@ -1297,7 +1305,9 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
     if write {
         command.arg("-w");
     }
-    let output = run_with_input(command.args(["-f", "-", fs]), commands.as_bytes())?;
+    let output = run_with_input(command.args(["-f", "-", fs]), |mut input| {
+        input.write_all(commands.as_bytes())
+    })?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let errors: Vec<&str> = stderr
         .lines()
@@ -1318,8 +1328,12 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Runs `command` with `input` on its stdin and collects what it prints.
-fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Output, String> {
+/// Runs `command` with what `send` writes to its stdin and collects what it
+/// prints. If it fails, that says why it did not read all of its input.
+fn run_with_input(
+    command: &mut Command,
+    send: impl FnOnce(ChildStdin) -> io::Result<()> + Send,
+) -> Result<Output, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::piped())
@@ -1327,16 +1341,18 @@ fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Output, String>
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("failed to start {name}: {err}"))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdin = child.stdin.take().expect("piped stdin");
     // From a thread of its own: a child that prints as it reads would fill
     // its pipe and wait.
     let (sent, output) = thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
+        let writer = scope.spawn(move || send(stdin));
         let output = child.wait_with_output();
         (writer.join().expect("the writer does not panic"), output)
     });
     let output = output.map_err(|err| format!("failed to wait for {name}: {err}"))?;
-    sent.map_err(|err| format!("failed to write to {name}: {err}"))?;
+    if output.status.success() {
+        sent.map_err(|err| format!("failed to write to {name}: {err}"))?;
+    }
     Ok(output)
 }
 
