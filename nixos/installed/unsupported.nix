@@ -6,8 +6,8 @@
 let
   types = [
     "auto" "cairn" "cgroup2" "configfs" "debugfs" "devpts" "devtmpfs" "ext4"
-    "fuse" "hugetlbfs" "mqueue" "overlay" "proc" "ramfs" "rclone" "sshfs" "sysfs"
-    "tmpfs" "tracefs" "vfat"
+    "fuse" "hugetlbfs" "mqueue" "nfs" "nfs4" "overlay" "proc" "ramfs" "rclone" "sshfs"
+    "sysfs" "tmpfs" "tracefs" "vfat"
   ];
   # A program serves the files of the types fuse.*, and those of rclone and sshfs.
   isKnown = type: lib.elem type types || lib.hasPrefix "fuse." type;
