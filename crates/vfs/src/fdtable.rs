@@ -372,6 +372,32 @@ impl FdTable {
         found.map(|fd| fd as i32)
     }
 
+    /// Runs `what` on the files of the first `count` descriptors from `first`
+    /// on that are in use, and returns the next one after those. No file has
+    /// another reference for that, so whoever closes one meanwhile lets go of it
+    /// himself. `what` opens and closes nothing, and does not sleep.
+    pub fn look_at(
+        &self,
+        first: usize,
+        count: usize,
+        mut what: impl FnMut(&OpenFile),
+    ) -> Option<usize> {
+        let table = self.inner.lock();
+        let mut open = table.open.within(first, usize::MAX);
+        for fd in open.by_ref().take(count) {
+            if let Some(place) = self.place(fd) {
+                place
+                    .0
+                    .lock()
+                    .file
+                    .as_deref()
+                    .into_iter()
+                    .for_each(&mut what);
+            }
+        }
+        open.next()
+    }
+
     /// How many descriptors there are up to the last that is in use.
     pub fn reach(&self) -> usize {
         self.inner.lock().open.all().last().map_or(0, |fd| fd + 1)
