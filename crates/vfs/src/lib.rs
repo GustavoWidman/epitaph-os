@@ -83,7 +83,9 @@ pub use self::lock::{
 };
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{nothing, MountNs, NewMount, NOTHING};
-pub use self::names::{init as init_names, Known};
+pub use self::names::{
+    bucket_count as name_buckets, forget_idle as forget_idle_names, init as init_names, Known,
+};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet, CHUNK as PAGES_PER_NODE};
 pub use self::path::{Changing, FsContext, Path, PeerGroups, Running, Swapping};

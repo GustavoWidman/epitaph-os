@@ -11,7 +11,9 @@
 //! where it pushes out the next in turn. The one that makes room goes on to
 //! its own second bucket and is a guest there. Guests make room before
 //! others, and are gone then, so names that nobody asks for any more leave a
-//! table that is full. A bucket has a mark, [`SENT`], once it has sent an
+//! table that is full. When memory is short a hand goes over the buckets
+//! ([`forget_idle`]) and takes out what no walk asked for since it came by
+//! last. A bucket has a mark, [`SENT`], once it has sent an
 //! entry away, and only then is a name also looked for in its second.
 //!
 //! A directory takes part if its inode has a [`Known`], and then tells of
@@ -45,7 +47,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use lock::Mutex;
 use spin::Once;
@@ -98,6 +100,24 @@ pub(crate) fn forget_all() {
     for bucket in TABLE.get().into_iter().flatten() {
         let out = bucket.evict(&mut bucket.held.lock(), None, |_| true);
         drop(out);
+    }
+}
+
+/// How many buckets the table has.
+pub fn bucket_count() -> usize {
+    TABLE.get().map_or(0, |table| table.len())
+}
+
+/// Lets go of what the next `count` buckets have that no walk came to since
+/// this went over them last. Drops dentries, so the caller has no lock that
+/// this takes.
+pub fn forget_idle(count: usize) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if let Some(table) = TABLE.get() {
+        let first = NEXT.fetch_add(count, Ordering::Relaxed);
+        for more in 0..count.min(table.len()) {
+            drop(table[first.wrapping_add(more) % table.len()].evict_idle());
+        }
     }
 }
 
@@ -714,17 +734,18 @@ struct Bucket {
     /// Counts changes of the names whose first bucket this is, and has
     /// [`SENT`].
     changes: AtomicU64,
-    held: Mutex<Held>,
+    /// What each way is the entry of, `None` also for a name of no file.
+    held: Mutex<Dentries>,
+    /// The way whose turn to make room was last. Changes under the lock.
+    next: AtomicU8,
+    /// A bit for each way whose entry a walk came to since [`forget_idle`] went
+    /// over the bucket.
+    used: AtomicU8,
     ways: [Way; WAYS],
 }
 
-#[derive(Default)]
-struct Held {
-    /// What each way is the entry of, `None` also for a name of no file.
-    dentries: Dentries,
-    /// The way whose turn to make room was last.
-    next: u8,
-}
+/// What a walk reads of a bucket first is in one line.
+const _: () = assert!(size_of::<Bucket>() == 64 + WAYS * size_of::<Way>());
 
 type Dentries = [Option<Arc<Dentry>>; WAYS];
 
@@ -738,11 +759,45 @@ impl Bucket {
                 continue;
             }
             if let Some((about, count)) = self.ways[way].read(dir.dentry, name) {
+                self.note_used(way);
                 let bucket = self;
                 return Some((about, Place { bucket, way, count }));
             }
         }
         None
+    }
+
+    /// Notes that a walk came to `way`. Most of the time that is known, and
+    /// the line stays with every CPU that has it.
+    #[inline(always)]
+    fn note_used(&self, way: usize) {
+        if self.used.load(Ordering::Relaxed) >> way & 1 == 0 {
+            self.used.fetch_or(1 << way, Ordering::Relaxed);
+        }
+    }
+
+    /// Takes out the entries that no walk came to since the last call, and
+    /// returns their dentries, to be dropped without the lock.
+    fn evict_idle(&self) -> Dentries {
+        if self.tags.load(Ordering::Relaxed) == 0 {
+            return Dentries::default();
+        }
+        let mut held = self.held.lock();
+        let used = self.used.swap(0, Ordering::Relaxed);
+        core::array::from_fn(|way| match used >> way & 1 {
+            0 => self.take(way, &mut held),
+            _ => None,
+        })
+    }
+
+    /// Takes out what is in `way`.
+    fn take(&self, way: usize, held: &mut Dentries) -> Option<Arc<Dentry>> {
+        if self.tag(way) == 0 {
+            return None;
+        }
+        self.ways[way].write(None);
+        self.set_tag(way, 0);
+        held[way].take()
     }
 
     /// The [`Name::tag`] of what is in `way`, 0 without an entry.
@@ -762,7 +817,7 @@ impl Bucket {
     /// without the lock.
     fn evict(
         &self,
-        held: &mut Held,
+        held: &mut Dentries,
         tag: Option<u16>,
         wanted: impl Fn(&Entry) -> bool,
     ) -> Dentries {
@@ -775,9 +830,7 @@ impl Bucket {
             if !way.entry().is_some_and(|entry| wanted(&entry)) {
                 return None;
             }
-            way.write(None);
-            self.set_tag(at, 0);
-            held.dentries[at].take()
+            self.take(at, held)
         })
     }
 
@@ -796,15 +849,15 @@ impl Bucket {
     }
 
     /// The way for a new entry: one that is free, else that of a guest, else
-    /// the next in turn.
-    fn make_room(&self, held: &mut Held) -> usize {
-        let next = usize::from(held.next);
+    /// the next in turn. The caller has the lock.
+    fn make_room(&self) -> usize {
+        let next = usize::from(self.next.load(Ordering::Relaxed));
         let in_turn = || (1..=WAYS).map(|more| (next + more) % WAYS);
         let way = in_turn()
             .find(|&way| self.tag(way) == 0)
             .or_else(|| in_turn().find(|&way| self.ways[way].has_guest()))
             .unwrap_or((next + 1) % WAYS);
-        held.next = way as u8;
+        self.next.store(way as u8, Ordering::Relaxed);
         way
     }
 
@@ -813,13 +866,14 @@ impl Bucket {
     fn put(
         &self,
         way: usize,
-        held: &mut Held,
+        held: &mut Dentries,
         (entry, tag): (&Entry, u16),
         dentry: Option<Arc<Dentry>>,
     ) -> Option<Arc<Dentry>> {
         self.ways[way].write(Some(entry));
         self.set_tag(way, tag);
-        core::mem::replace(&mut held.dentries[way], dentry)
+        self.used.fetch_and(!(1 << way), Ordering::Relaxed);
+        core::mem::replace(&mut held[way], dentry)
     }
 }
 
@@ -841,7 +895,7 @@ impl Place {
         if !self.current() {
             return None;
         }
-        held.dentries[self.way].clone()
+        held[self.way].clone()
     }
 }
 
@@ -929,7 +983,7 @@ fn note(homes: &Homes, before: u64, dir: Spot, name: &Name, found: Option<&Arc<D
         let same = (0..WAYS)
             .filter(|&way| bucket.tag(way) == name.tag())
             .find(|&way| bucket.ways[way].entry().as_ref().is_some_and(is_same));
-        let way = same.unwrap_or_else(|| bucket.make_room(&mut held));
+        let way = same.unwrap_or_else(|| bucket.make_room());
         let tag = bucket.tag(way);
         let leaves = tag != 0 && same.is_none() && !bucket.ways[way].has_guest();
         let out = leaves.then(|| bucket.ways[way].entry()).flatten();
@@ -957,7 +1011,7 @@ fn send(homes: &Homes, entry: Entry, tag: u16, dentry: Option<Arc<Dentry>>) -> O
         guest: true,
         ..entry
     };
-    let way = bucket.make_room(&mut held);
+    let way = bucket.make_room();
     bucket.put(way, &mut held, (&guest, tag), dentry)
 }
 
@@ -1263,6 +1317,44 @@ mod tests {
                 assert_eq!(other(hash, second, len), at);
             }
         }
+    }
+
+    /// What no walk came to since the hand did goes, with its dentry.
+    #[test]
+    fn what_nobody_asks_for_goes() {
+        let table: &'static [Bucket] = Vec::leak(Vec::from([Bucket::default()]));
+        let bucket = &table[0];
+        let dentry = Dentry::root(directory(0o755));
+        let dir = Spot::of(&dentry).unwrap();
+        let names = [b"one", b"two"].map(|name| Name::new(name).unwrap());
+        let holders = Arc::strong_count(&dentry);
+        for name in &names {
+            note(&name.homes(table, dir.inode), 0, dir, name, Some(&dentry));
+        }
+        assert!(find(table, dir, &names[0]).is_some());
+        let gone = bucket.evict_idle();
+        assert_eq!(gone.iter().flatten().count(), 1);
+        drop(gone);
+        assert_eq!(Arc::strong_count(&dentry), holders + 1);
+        assert!(find(table, dir, &names[1]).is_none());
+        // The look above was the last at the first name.
+        let gone = bucket.evict_idle();
+        assert_eq!(gone.iter().flatten().count(), 1);
+        assert!(find(table, dir, &names[0]).is_none());
+        // One that takes the place of a name in use is not used for that.
+        for name in &names {
+            note(&name.homes(table, dir.inode), 0, dir, name, Some(&dentry));
+            find(table, dir, name).unwrap();
+        }
+        note(&names[0].homes(table, dir.inode), 0, dir, &names[0], None);
+        let gone = bucket.evict_idle();
+        assert_eq!(
+            gone.iter().flatten().count(),
+            0,
+            "a name of no file has none"
+        );
+        assert!(find(table, dir, &names[0]).is_none());
+        assert!(find(table, dir, &names[1]).is_some());
     }
 
     #[test]
