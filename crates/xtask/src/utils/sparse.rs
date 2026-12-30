@@ -29,10 +29,14 @@ pub(crate) fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to set the mode of {}: {err}", to.display()))
 }
 
-/// `std::fs::copy` clones a file here.
+/// `std::fs::copy` clones a file here, but only to where there is none: it
+/// writes all of `from` into a file that is there.
 #[cfg(target_os = "macos")]
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::copy(from, to).map(drop)
+    match std::fs::remove_file(to) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => std::fs::copy(from, to).map(drop),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -111,6 +115,32 @@ mod tests {
         let held = |file: &std::fs::Metadata| file.blocks() * 512;
         let (copied, original) = (path.metadata().unwrap(), from.metadata().unwrap());
         assert!(held(&copied) <= held(&original) + (1 << 20));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Where the host's disk has the first byte of the file at `path`.
+    #[cfg(target_os = "macos")]
+    fn place(path: &Path) -> i64 {
+        let file = File::open(path).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: a structure of numbers.
+        let mut place: libc::log2phys = unsafe { std::mem::zeroed() };
+        place.l2p_contigbytes = 1;
+        // SAFETY: the structure is the one that this command takes.
+        let found = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &raw mut place) };
+        assert_eq!(found, 0, "{}", io::Error::last_os_error());
+        place.l2p_devoffset
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_shares_its_blocks_also_where_a_file_was() {
+        let (dir, _) = sparse("clone");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::write(&to, vec![3; 2 * CHUNK]).unwrap();
+        assert_ne!(place(&from), place(&to));
+        copy_file(&from, &to).unwrap();
+        assert_eq!(place(&from), place(&to));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
