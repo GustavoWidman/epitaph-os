@@ -13,10 +13,14 @@
 //! the table of processes, and who leaves the list counts as a change of it. So
 //! if a walk over the table finds everybody in the list, and nothing changed in
 //! it since before the walk, then no thread runs.
+//!
+//! Some may rest [after all others](Freeze::begin_before), as those need them to
+//! get there. The walk that has them rest as well goes to everybody again, so
+//! it finds who came meanwhile.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
-    mem,
+    iter, mem,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -250,7 +254,8 @@ pub(super) fn has_been() -> bool {
     ROUND.load(Ordering::Relaxed) != 0
 }
 
-/// All programs rest until it is dropped, but for the thread that made it.
+/// All programs rest until it is dropped, but for the thread that made it, and
+/// for those that rest later until [`Freeze::have_all_rest`].
 pub struct Freeze {
     began: Instant,
     /// [`List::changes`] once all were there.
@@ -278,7 +283,12 @@ impl Freeze {
     ///
     /// Only one thread at a time may ask.
     pub fn begin(task: &Arc<Task>) -> Result<Freeze, Errno> {
-        let caller = task.user().ok_or(Errno::ESRCH)?;
+        Self::begin_before(&[], task)
+    }
+
+    /// The same, but the processes in `later` go on for now, and so does
+    /// whoever they start from the time that all others rest.
+    pub fn begin_before(later: &[Arc<Process>], task: &Arc<Task>) -> Result<Freeze, Errno> {
         {
             let mut list = LIST.lock();
             assert!(list.round.is_none(), "two freeze all programs at once");
@@ -291,32 +301,47 @@ impl Freeze {
             changes: 0,
             orphans: None,
         };
-        let mut quiet = (0, freeze.began);
+        freeze.wait_for_all_but(later, task)?;
+        Ok(freeze)
+    }
+
+    /// Has those rest as well that went on after [`Freeze::begin_before`], which
+    /// had the same `task`. Fails as [`Freeze::begin`] does.
+    pub fn have_all_rest(&mut self, task: &Arc<Task>) -> Result<(), Errno> {
+        // Theirs may be left by now.
+        self.orphans = None;
+        self.wait_for_all_but(&[], task)
+    }
+
+    fn wait_for_all_but(&mut self, later: &[Arc<Process>], task: &Arc<Task>) -> Result<(), Errno> {
+        let caller = task.user().ok_or(Errno::ESRCH)?;
+        let from = time::now();
+        let mut quiet = (0, from);
         loop {
             let changes = LIST.lock().changes;
-            let walk = walk(task);
+            let walk = walk(later, task);
             if LIST.lock().lacks_memory {
-                freeze.give_up(&"no memory for the list of those that rest");
+                self.give_up(&"no memory for the list of those that rest");
                 return Err(Errno::ENOMEM);
             }
             if walk.missing == 0 && LIST.lock().changes == changes {
-                freeze.changes = changes;
-                freeze.orphans = work::hold_orphans(freeze.began + PATIENCE);
-                if freeze.orphans.is_none() {
-                    freeze.give_up(&"the work of a thread that has ended is not over");
+                self.changes = changes;
+                self.orphans = work::hold_orphans(from + PATIENCE);
+                if self.orphans.is_none() {
+                    self.give_up(&"the work of a thread that has ended is not over");
                     return Err(Errno::EBUSY);
                 }
-                return Ok(freeze);
+                return Ok(());
             }
             if signal::is_killed(caller) {
-                freeze.give_up(&"the thread that asked ends");
+                self.give_up(&"the thread that asked ends");
                 return Err(Errno::EINTR);
             }
             // Whoever is to wait rests, and all rest until this is over.
             let is_hopeless = walk.missing != 0 && walk.missing == walk.waiting;
             if is_hopeless && LIST.lock().changes == changes {
-                name_missing(task)?;
-                freeze.give_up(&NEEDS_A_WAIT);
+                name_missing(later, task)?;
+                self.give_up(&NEEDS_A_WAIT);
                 return Err(Errno::EBUSY);
             }
             let now = time::now();
@@ -324,9 +349,9 @@ impl Freeze {
                 quiet = (walk.sign, now);
             }
             let is_stuck = now.saturating_duration_since(quiet.1) >= STUCK;
-            if is_stuck || freeze.lasts() >= PATIENCE {
-                let are_traced = name_missing(task)?;
-                freeze.give_up(&"a thread does not come to rest");
+            if is_stuck || now.saturating_duration_since(from) >= PATIENCE {
+                let are_traced = name_missing(later, task)?;
+                self.give_up(&"a thread does not come to rest");
                 return Err(match are_traced {
                     true => Errno::EAGAIN,
                     false => Errno::EBUSY,
@@ -407,18 +432,28 @@ impl Process {
     }
 }
 
-/// Goes to every process, marks those that have no mark yet and wakes their
-/// threads, and looks who is not in the list but for the calling `task`.
-fn walk(task: &Arc<Task>) -> Walk {
+/// All processes but those that rest `later`.
+fn all_but(later: &[Arc<Process>]) -> impl Iterator<Item = Arc<Process>> + '_ {
+    let mut last = 0;
+    let all = iter::from_fn(move || {
+        let process = following(last)?;
+        last = process.pid();
+        Some(process)
+    });
+    all.filter(|process| !later.iter().any(|other| Arc::ptr_eq(other, process)))
+}
+
+/// Goes to every process but those that rest `later`, marks those that have no
+/// mark yet and wakes their threads, and looks who is not in the list but for
+/// the calling `task`.
+fn walk(later: &[Arc<Process>], task: &Arc<Task>) -> Walk {
     let mut found = Walk {
         missing: 0,
         sign: 0,
         all_sleep: true,
         waiting: 0,
     };
-    let mut last = 0;
-    while let Some(process) = following(last) {
-        last = process.pid();
+    for process in all_but(later) {
         let is_new = process.membership().hold();
         process.with_threads(|threads| {
             for other in threads.iter().filter(|other| !Arc::ptr_eq(other, task)) {
@@ -450,17 +485,16 @@ fn walk(task: &Arc<Task>) -> Walk {
     found
 }
 
-/// Has the log name those that are not in the list, but for the calling
-/// `task`, and reports whether each of them stands still for a tracer.
-fn name_missing(task: &Arc<Task>) -> Result<bool, Errno> {
+/// Has the log name those that are not in the list, but for the calling `task`
+/// and those that rest `later`, and reports whether each of them stands still
+/// for a tracer.
+fn name_missing(later: &[Arc<Process>], task: &Arc<Task>) -> Result<bool, Errno> {
     let mut missing = Vec::new();
     let mut are_traced = true;
-    let mut last = 0;
-    while let Some(process) = following(last) {
-        last = process.pid();
+    for process in all_but(later) {
         if process.is_between() {
             are_traced = false;
-            log!(Error, "Epitaph waits for the end of {last}");
+            log!(Error, "Epitaph waits for the end of {}", process.pid());
         }
         process.with_threads(|threads| {
             for other in threads.iter().filter(|other| !Arc::ptr_eq(other, task)) {

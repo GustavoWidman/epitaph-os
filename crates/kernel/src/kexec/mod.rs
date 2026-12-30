@@ -359,12 +359,24 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     }
     bpf::record::try_programs()?;
     let starts = Looked::ahead()?;
+    let carriers = process::carriers::all()?;
     let current = process::current();
     still.held_from = Some(time::now());
     // Everybody else sees to that before a rest.
     process::work::finish_transfers();
-    let freeze = Freeze::begin(current.task())?;
+    let freeze = Freeze::begin_before(&carriers, current.task())?;
     let freeze = still.programs.insert(freeze);
+    if !carriers.is_empty() {
+        let us = freeze.lasts().as_micros();
+        let count = carriers.len();
+        log!(
+            Info,
+            "Epitaph has its programs at rest after {us} us, but for {count} that carry packets"
+        );
+        // A server may be behind them, and nobody who rests gives it more to do.
+        still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?);
+        freeze.have_all_rest(current.task())?;
+    }
     still.swap = Some(swap::record::Held::begin());
     let rested = freeze.lasts().as_micros();
     // This holds what programs have open, and one that ran and closed something
@@ -376,7 +388,10 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         "Epitaph has its programs at rest after {rested} us, and nothing in the way after {looked} us"
     );
     // As long as there is a way to them.
-    still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?);
+    match &still.servers {
+        Some(servers) => servers.check(&mut still.in_the_way)?,
+        None => still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?),
+    }
     let rest = still.files.insert(rest::begin_after(starts)?);
     still.clock = Some(wall::hold());
     let quiet = still.network.insert(quiet_network()?);

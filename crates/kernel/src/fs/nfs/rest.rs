@@ -7,11 +7,12 @@
 //! do.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::time::Duration;
+use core::{any::Any, time::Duration};
 
 use abi::Errno;
+use vfs::Path;
 
-use super::{exports, server, server::Server, worker, Export};
+use super::{exports, server, server::Server, worker, Export, NfsFs};
 use crate::{
     kexec::{
         memory::{list_of, push},
@@ -156,6 +157,17 @@ impl<'a> Rounds<'a> {
     }
 }
 
+/// Whether anything may be on its way to a server.
+pub fn is_in_use() -> bool {
+    server::all().next().is_some()
+}
+
+/// Whether what is at `path` is on a server.
+pub fn has(path: &Path) -> bool {
+    let filesystem: &dyn Any = &**path.filesystem();
+    filesystem.is::<NfsFs>()
+}
+
 /// The servers at rest. Dropped, it has them go on.
 #[derive(Default)]
 pub struct Rest(Vec<Arc<Server>>);
@@ -178,6 +190,29 @@ impl Rest {
             log!(Info, "Epitaph has its NFS servers at rest after {ms} ms");
         }
         Ok(rest)
+    }
+
+    /// Whether the servers still owe nothing and pause, after programs ran since
+    /// [`Rest::begin`]. `EBUSY` if not, with a line for each `in_the_way`.
+    pub fn check(&self, in_the_way: &mut String) -> Result<(), Errno> {
+        for export in exports() {
+            if let Some(owed) = owes(&export) {
+                *in_the_way += &(line(&export, owed) + "\n");
+            }
+        }
+        for server in server::all() {
+            let is_held = self.0.iter().any(|own| Arc::ptr_eq(own, &server));
+            if !is_held || !server.is_paused() || server.owes().is_some() {
+                let address = server.place.address.ip();
+                *in_the_way += &format!(
+                    "files: the NFS server {address} got something to do while it was to rest\n"
+                );
+            }
+        }
+        match in_the_way.is_empty() {
+            true => Ok(()),
+            false => Err(Errno::EBUSY),
+        }
     }
 
     /// Has those pause that owe nothing any more. Returns whether all of them

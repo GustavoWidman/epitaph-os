@@ -40,7 +40,7 @@ use super::{
 use crate::{
     fs::nsfs,
     irq,
-    namespace::{Namespace, Net, NetNs},
+    namespace::{self, Namespace, Net, NetNs},
     poll::Head,
     process::{cred, signal::Restart},
     sync::{IrqSpinLock, Mutex, Published},
@@ -426,6 +426,16 @@ fn tun_of(port: &Port) -> Result<&Tun, Errno> {
     }
 }
 
+/// Whether a program carries the packets of any device, in whatever namespace.
+pub fn is_any_in_use() -> Result<bool, Errno> {
+    let is_carried = |net: &NetNs| {
+        let config = net.config();
+        let mut ports = config.links.iter().map(|link| &link.interface.port);
+        ports.any(|port| tun_of(port).is_ok_and(|tun| tun.count_queues().0 != 0))
+    };
+    Ok(namespace::net::all()?.iter().any(is_carried))
+}
+
 /// An opening of `/dev/net/tun`.
 pub struct TunFile {
     net: NetNs,
@@ -444,6 +454,13 @@ impl TunFile {
             }),
             index: AtomicU32::new(0),
         }
+    }
+
+    /// Whether the kernel has a program carry packets by this one.
+    pub fn takes_packets(&self) -> bool {
+        self.queue
+            .port()
+            .is_some_and(|(_, number)| number.is_some())
     }
 
     fn port(&self) -> Result<Arc<Port>, Errno> {
