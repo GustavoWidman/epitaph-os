@@ -230,11 +230,12 @@ fn look_at_mounts() {
         "debugfs",
         "tracefs",
         "fusectl",
+        "rpc_pipefs",
     ] {
         with_mount(kind, 0, |place| sees(place, kind, None));
     }
 
-    let other = "configfs with other owners or permissions";
+    let other = "a filesystem whose owner or permissions were changed";
     with_mount("configfs", 0, |place| {
         sees(place, "configfs", None);
         in_first(|| mode(place, 0o700));

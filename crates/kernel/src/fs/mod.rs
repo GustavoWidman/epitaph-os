@@ -469,7 +469,7 @@ pub fn next_dev() -> Dev {
 /// not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
-        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
+        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" | b"rpc_pipefs" => {
             pseudo::mount(name, options, &process::cred())?
         }
         b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options, &process::cred())?,
@@ -496,7 +496,9 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
 /// Checks a single option as fsconfig receives it from `cred`.
 pub fn check_option(kind: &[u8], text: &[u8], cred: &Cred) -> vfs::Result<()> {
     match kind {
-        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => pseudo::check(kind, text, cred),
+        b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" | b"rpc_pipefs" => {
+            pseudo::check(kind, text, cred)
+        }
         b"autofs" => ::autofs::options::check(text),
         b"cairn" => cairn::check_options(text),
         b"ext4" => ext4::MountOptions::parse(text).map(drop),
@@ -540,7 +542,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 19] = [
+pub const TYPES: [&str; 20] = [
     "autofs",
     "configfs",
     "debugfs",
@@ -560,6 +562,7 @@ pub const TYPES: [&str; 19] = [
     "fusectl",
     "nfs",
     "nfs4",
+    "rpc_pipefs",
 ];
 
 /// What `name`, the type of a filesystem, names after a dot, for the types
