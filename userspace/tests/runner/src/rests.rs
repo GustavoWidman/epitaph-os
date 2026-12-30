@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const LINUX_REBOOT_CMD_KEXEC: i32 = 0x4558_4543;
 /// What the kernel says once all programs rested and went on.
 const ECANCELED: i32 = 125;
-/// What it says while a server of a FUSE filesystem runs, for which others may
+/// What it says if a server of a FUSE filesystem owes an answer, for which others
 /// wait, and if a thread stands still for a tracer that rests.
 const EAGAIN: i32 = 11;
 /// From the end of one rest to the next, in turn. The last one is as long as
