@@ -29,6 +29,28 @@ pub(crate) fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to set the mode of {}: {err}", to.display()))
 }
 
+/// Has the file `to` hold what `from` does, with its mode, and writes nothing
+/// for it where the host's filesystem allows that. Both names may be of one file
+/// then, so nobody may write into either. Whoever has another file for one of the
+/// names puts it in place of the old, as compilers and this function do.
+pub(crate) fn share_file(from: &Path, to: &Path) -> Result<(), String> {
+    share(from, to).or_else(|_| copy_program(from, to))
+}
+
+/// ext4 has no clones. Elsewhere a clone is as cheap.
+#[cfg(target_os = "linux")]
+fn share(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::remove_file(to) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => std::fs::hard_link(from, to),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn share(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// `std::fs::copy` clones a file here, but only to where there is none: it
 /// writes all of `from` into a file that is there.
 #[cfg(target_os = "macos")]
@@ -141,6 +163,24 @@ mod tests {
         assert_ne!(place(&from), place(&to));
         copy_file(&from, &to).unwrap();
         assert_eq!(place(&from), place(&to));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_file_stays_when_another_takes_the_place_of_the_first() {
+        let dir = std::env::temp_dir().join(format!("xtask-share-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to, next) = (dir.join("from"), dir.join("to"), dir.join("next"));
+        std::fs::write(&from, "first").unwrap();
+        std::fs::write(&to, "older").unwrap();
+        share_file(&from, &to).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(from.metadata().unwrap().ino(), to.metadata().unwrap().ino());
+        std::fs::write(&next, "second").unwrap();
+        std::fs::rename(&next, &from).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"first");
+        share_file(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"second");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

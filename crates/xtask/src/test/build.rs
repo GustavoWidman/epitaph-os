@@ -30,7 +30,7 @@ use crate::nixos::{self, System};
 use crate::platform::Target;
 use crate::products::{self, Part};
 use crate::utils::{
-    build_dir, copy_file, copy_program, run_command, run_for_output, side_by_side,
+    build_dir, copy_file, copy_program, run_command, run_for_output, share_file, side_by_side,
     side_by_side_up_to, workspace_root, Lane,
 };
 
@@ -518,13 +518,13 @@ fn build_kernels(target: Target, kernels: &[KernelBuild], flavor: Flavor) -> Res
     build_loader(target)?;
     let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
     each_kernel(kernels, |kernel| {
-        // Those of one directory are built to the same output path, so each
-        // build is copied away before the next.
+        // Those of one directory are built to the same output path, where the
+        // next build puts a file of its own.
         let file = match &package {
             Some(package) if kernel == KernelBuild::Default => package.join("kernel.elf"),
             _ => compile_kernel(target, kernel, flavor)?,
         };
-        copy_file(&file, &build_path(target, kernel))
+        share_file(&file, &build_path(target, kernel))
     })
 }
 

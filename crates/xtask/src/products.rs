@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::{env, fs, process};
 
 use crate::platform::Target;
-use crate::utils::{copy_program, run_command, side_by_side, workspace_root};
+use crate::utils::{run_command, share_file, side_by_side, workspace_root};
 
 /// The file of the directory that names the tree the products are of. The
 /// last to be written, so that a directory without it is not complete.
@@ -119,7 +119,7 @@ impl Part {
         let dir = self.within(products);
         create(&dir)?;
         for file in &self.files {
-            copy_program(&self.made.join(file), &dir.join(file))?;
+            share_file(&self.made.join(file), &dir.join(file))?;
         }
         Ok(())
     }
@@ -196,7 +196,7 @@ pub(crate) fn fill(
     }
     side_by_side(vec![
         Box::new(make),
-        Box::new(|| copy_program(&this_program(boots_on)?, &dir.join(XTASK))),
+        Box::new(|| share_file(&this_program(boots_on)?, &dir.join(XTASK))),
     ])?;
     let after = tree()?;
     if after != before {
