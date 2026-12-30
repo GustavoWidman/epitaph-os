@@ -32,6 +32,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn"
+version = "0.0.0"
+dependencies = [
+ "cairn-device",
+ "checksum",
+ "crc32c",
+]
+
+[[package]]
 name = "cairn-check"
 version = "0.0.0"
 dependencies = [
@@ -51,15 +60,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-tools"
+version = "0.0.0"
+dependencies = [
+ "cairn",
+ "cairn-check",
+ "cairn-device",
+ "cpio",
+]
+
+[[package]]
 name = "cases"
 version = "0.1.0"
 dependencies = [
  "abi",
  "buffer",
+ "cairn",
+ "cairn-tools",
  "epitaph",
  "fuse",
  "nfs",
 ]
+
+[[package]]
+name = "checksum"
+version = "0.0.0"
+
+[[package]]
+name = "cpio"
+version = "0.0.0"
 
 [[package]]
 name = "crc32c"
@@ -171,6 +200,8 @@ name = "programs"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "cairn",
+ "cairn-tools",
  "cases",
  "epitaph",
  "fuse",

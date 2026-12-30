@@ -53,7 +53,7 @@ pub(super) fn mount(device: Arc<BlockDevice>) -> Result<Arc<Ext4Fs>, &'static st
     ext4fs::mount(device, b"ram".to_vec(), false).map_err(|_| "the image did not mount read-write")
 }
 
-pub(super) fn begin() -> Result<rest::Rest, &'static str> {
+pub(in crate::test) fn begin() -> Result<rest::Rest, &'static str> {
     rest::begin().map_err(|_| "the filesystems did not come to rest")
 }
 
@@ -103,11 +103,11 @@ pub(in crate::test) fn holds(file: &Arc<dyn Inode>, data: &[u8]) -> TestResult {
 /// What `mount` makes of a loop disk whose file is on `lower` and has what
 /// `fill` writes. The disk lets go of the file with its last user.
 pub(in crate::test) fn on_a_loop<T>(
-    lower: &Arc<Ext4Fs>,
+    lower: Arc<dyn FileSystem>,
     fill: impl FnOnce(&OpenFile) -> TestResult,
     mount: impl FnOnce(Arc<BlockDevice>) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
-    let vfs = Vfs::new(lower.clone(), Arc::new(crate::dev::Devices));
+    let vfs = Vfs::new(lower, Arc::new(crate::dev::Devices));
     let file: Arc<OpenFile> = file_map::create_in(&vfs, b"")?;
     fill(&file)?;
     let is_free =
@@ -126,6 +126,24 @@ pub(in crate::test) fn on_a_loop<T>(
     mount(device)
 }
 
+type Lower = (Arc<Ext4Fs>, Arc<RamDisk>, Arc<Device>);
+
+/// An ext4 filesystem on a disk that has `image`, and a name.
+fn lower_on(image: Vec<u8>) -> Result<Lower, &'static str> {
+    let (device, disk) = ram_device(image, 128);
+    let entry = block::publish(None, device.clone());
+    Ok((mount(device)?, disk, entry))
+}
+
+/// The same with room for the file of a loop disk.
+pub(in crate::test) fn lower() -> Result<Lower, &'static str> {
+    let image = Builder::new(Options {
+        blocks: 1536,
+        ..Options::default()
+    });
+    lower_on(image.finish())
+}
+
 /// An ext4 filesystem on a loop disk whose file is on another ext4 filesystem.
 pub(in crate::test) struct Stack {
     pub(in crate::test) upper: Arc<Ext4Fs>,
@@ -136,19 +154,16 @@ pub(in crate::test) struct Stack {
 
 impl Stack {
     pub(in crate::test) fn new() -> Result<Self, &'static str> {
-        let image = Builder::new(Options {
-            blocks: 1536,
-            ..Options::default()
-        });
-        Self::on(image.finish())
+        Self::above(lower()?)
     }
 
     /// With `image` for the disk of the lower one.
     pub(in crate::test) fn on(image: Vec<u8>) -> Result<Self, &'static str> {
-        let (device, disk) = ram_device(image, 128);
-        let entry = block::publish(None, device.clone());
-        let lower = mount(device)?;
-        let upper = Self::on_a_loop(&lower)?;
+        Self::above(lower_on(image)?)
+    }
+
+    fn above((lower, disk, entry): Lower) -> Result<Self, &'static str> {
+        let upper = Self::upper_on(lower.clone())?;
         Ok(Self {
             upper,
             lower,
@@ -157,7 +172,10 @@ impl Stack {
         })
     }
 
-    fn on_a_loop(lower: &Arc<Ext4Fs>) -> Result<Arc<Ext4Fs>, &'static str> {
+    /// An ext4 filesystem on a loop disk whose file is on `lower`.
+    pub(in crate::test) fn upper_on(
+        lower: Arc<dyn FileSystem>,
+    ) -> Result<Arc<Ext4Fs>, &'static str> {
         let written = |file: &OpenFile| match file.pwrite(&writable_image(), 0) {
             Ok(_) => Ok(()),
             Err(_) => Err("writing the image failed"),
@@ -433,7 +451,7 @@ pub(super) fn with_a_direct_write_that_nobody_waits_for() -> TestResult {
         "its time is not that of the call",
     )?;
     rest::write_ahead().map_err(|_| "writing ahead failed")?;
-    let parts = begin()?.take_parts();
+    let parts = begin()?.take_parts().filesystems;
     check(parts[0].is_frozen, "the freeze of a program is over")?;
     let after = found(ram.bytes.lock().clone())?;
     let content = [&old[..PAGE_SIZE], &new, &old[3 * PAGE_SIZE..]].concat();

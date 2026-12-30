@@ -20,8 +20,8 @@ use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
     parts::{
-        Interface, Interfaces, KeptResult, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
-        INSTRUCTION_BYTES,
+        DiskKind, Interface, Interfaces, KeptResult, NetNamespace, Network, Payer, Run, RunMarks,
+        TunDevice, INSTRUCTION_BYTES,
     },
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
@@ -317,17 +317,28 @@ const UNNAMED_FILE: u64 = 2048;
 /// The number of a file on a FAT volume, whose node of the tree may be half
 /// empty.
 const NUMBERED_FILE: u64 = 64;
+/// What a volume of Cairn has in memory of the leaves of its tree while it
+/// finds its files without a name.
+const LEAVES: u64 = 2 << 20;
+/// The bitmaps of such a volume for each MiB of its disk.
+const BITMAPS_FOR_MIB: u64 = 32;
 
 /// How many pages a kernel takes to go on with the filesystems in `record`,
 /// which has been read, and to make the disks between them.
 pub fn pages_to_mount(record: &Record) -> u64 {
     let bytes = record.disk_filesystems.iter().map(|part| {
-        let of_disk = part.len.div_ceil(1 << 20) * FOR_MIB;
-        // The table is one block, which may be twice as long.
-        let of_volume = part.fat.as_ref().map_or(0, |fat| {
-            2 * u64::from(fat.table) + fat.files.len() as u64 * NUMBERED_FILE
-        });
-        FILESYSTEM + of_disk + of_volume + part.unnamed.len() as u64 * UNNAMED_FILE
+        let mib = part.len.div_ceil(1 << 20);
+        let own = match part.kind(&record.cairn_volumes) {
+            DiskKind::Ext4 => mib * FOR_MIB + part.unnamed.len() as u64 * UNNAMED_FILE,
+            // The table is one block, which may be twice as long.
+            DiskKind::Fat(fat) => 2 * u64::from(fat.table) + fat.files.len() as u64 * NUMBERED_FILE,
+            // The nodes of its index may be half empty.
+            DiskKind::Cairn(volume) => {
+                let files = volume.unnamed.len() as u64;
+                LEAVES + mib * BITMAPS_FOR_MIB + 2 * volume.index + files * UNNAMED_FILE
+            }
+        };
+        FILESYSTEM + own
     });
     let costs = costs();
     let of_disks = record.bytes_for_disks(&costs);

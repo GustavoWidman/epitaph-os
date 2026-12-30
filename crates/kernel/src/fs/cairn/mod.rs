@@ -34,9 +34,9 @@
 //! flusher frees it once nothing holds it, and a mount for writing frees
 //! those that a crash left.
 //!
-//! The order of the locks: a file's `io`, `walking`, a file's `writeback`,
-//! `committing`, the volume, then the spinlocks. `trimming` comes before the
-//! volume, and nobody takes it with another lock held.
+//! The order of the locks: `at_work`, a file's `io`, `walking`, a file's
+//! `writeback`, `committing`, the volume, then the spinlocks. `trimming` comes
+//! before the volume, and nobody takes it with another lock held.
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -67,13 +67,15 @@ use crate::{
     block::{filled::Filled, pages::Pages, BlockDevice, BlockFile},
     cgroup::memory::{Account, Choice, ForAll},
     log, sched,
-    sync::{Mutex, SpinLock, SpinLockGuard},
+    sync::{Mutex, RwLock, SpinLock, SpinLockGuard},
     time::{self, Instant},
 };
 
 mod disk;
 mod file;
 mod node;
+pub mod rest;
+pub mod resume;
 mod shutdown;
 mod trim;
 mod volume;
@@ -231,6 +233,11 @@ struct Shared {
     #[cfg(feature = "ktest")]
     dropped_between: AtomicUsize,
     saver: sched::WaitQueue,
+    /// Whether the disk has everything and is to stay as it is, for another
+    /// kernel. The two threads look at it, each with `at_work` for as long as it
+    /// may use the disk. No program runs meanwhile.
+    is_at_rest: AtomicBool,
+    at_work: RwLock<()>,
     stop: AtomicBool,
     /// The mounts of it in the tree.
     mounts: Mounts<Shared>,
@@ -903,6 +910,14 @@ fn flusher(shared: Arc<Shared>) {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
+        let at_work = shared.at_work.read();
+        if shared.is_at_rest.load(Ordering::Acquire) {
+            drop(at_work);
+            if !shared.wait_out_rest(&shared.flusher) {
+                return;
+            }
+            continue;
+        }
         if shared.for_memory.is_due() {
             shared.write_back_of(None);
             shared.for_memory.is_done();
@@ -956,6 +971,14 @@ fn saver(shared: Arc<Shared>) {
         });
         if shared.stop.load(Ordering::Acquire) {
             return;
+        }
+        let at_work = shared.at_work.read();
+        if shared.is_at_rest.load(Ordering::Acquire) {
+            drop(at_work);
+            if !shared.wait_out_rest(&shared.saver) {
+                return;
+            }
+            continue;
         }
         if shared.writable().is_err() {
             continue;
@@ -1271,7 +1294,12 @@ pub fn mount(
     let claim = BlockFile::open(device, true)?;
     let _for_all = ForAll::begin();
     let volume = open(&claim.device, read_only)?;
-    start(volume, claim, source, read_only)
+    start(share(volume, claim, source, read_only))
+}
+
+/// See [`mounts::is_read_only_on`].
+pub(super) fn is_read_only_on(device: &Arc<BlockDevice>) -> Option<bool> {
+    mounts::is_read_only_on::<Shared>(device)
 }
 
 /// Opens the volume on `device` for [`mount`]. Its own function, so that its
@@ -1321,15 +1349,10 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
     Ok(volume)
 }
 
-/// Wraps the opened `volume` for [`mount`] and starts its threads.
+/// Wraps the opened `volume` for whoever has it mounted.
 #[inline(never)]
-fn start(
-    volume: Volume<Disk>,
-    claim: BlockFile,
-    source: Vec<u8>,
-    read_only: bool,
-) -> Result<Arc<CairnFs>, Errno> {
-    let shared = Arc::new(Shared {
+fn share(volume: Volume<Disk>, claim: BlockFile, source: Vec<u8>, read_only: bool) -> Arc<Shared> {
+    Arc::new(Shared {
         writes: volume.device().0.clone(),
         uuid: volume.uuid(),
         durable: AtomicU64::new(volume.generation()),
@@ -1364,10 +1387,16 @@ fn start(
         #[cfg(feature = "ktest")]
         dropped_between: AtomicUsize::new(0),
         saver: sched::WaitQueue::new(),
+        is_at_rest: AtomicBool::new(false),
+        at_work: RwLock::new(()),
         stop: AtomicBool::new(false),
         mounts: Mounts::new(claim),
         name_lock: NameLock::new(),
-    });
+    })
+}
+
+/// The first mount of what [`share`] made, whose threads start here.
+fn start(shared: Arc<Shared>) -> Result<Arc<CairnFs>, Errno> {
     let root = Node::get(&shared, cairn::ROOT)?;
     let (first, second) = (shared.clone(), shared.clone());
     let started = sched::spawn("cairn-flush", move || flusher(first))

@@ -972,7 +972,7 @@ fn gets_files_of_loop_disks() -> TestResult {
     with_stack(|stack| gets_files_of(&*stack.upper))?;
 
     let lower = large_commit()?;
-    let volume = on_a_loop(&lower.fs, cairn::format_in, |device| {
+    let volume = on_a_loop(lower.fs.clone(), cairn::format_in, |device| {
         let mounted = cairnfs::mount(device, b"loop".to_vec(), false);
         mounted.map_err(|_| "the volume did not mount")
     })?;

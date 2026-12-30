@@ -14,7 +14,7 @@ use core::{
 };
 
 use abi::Errno;
-use handover::parts::{DiskFilesystem, DiskPart, DiskSettings, LowerDisk, SwapArea};
+use handover::parts::{CairnVolume, DiskFilesystem, DiskPart, DiskSettings, LowerDisk, SwapArea};
 use vfs::Dev;
 
 use super::{
@@ -137,7 +137,7 @@ struct Recorded<'a> {
 }
 
 impl<'a> Recorded<'a> {
-    fn filesystem(part: &'a DiskFilesystem) -> Self {
+    fn filesystem(part: &'a DiskFilesystem, volumes: &[CairnVolume]) -> Self {
         Self {
             name: &part.disk.0,
             disk: part.disk_device,
@@ -147,7 +147,7 @@ impl<'a> Recorded<'a> {
             left: Left {
                 partition: part.partition,
                 len: part.len,
-                mark: Mark::of(part),
+                mark: Mark::of(part, volumes),
             },
         }
     }
@@ -195,16 +195,18 @@ impl<'a> Recorded<'a> {
 }
 
 impl KnownDisk {
-    /// The disks of `filesystems` and `areas` and those `below` others, whose
-    /// names and numbers nobody else gets from here on. Those that are made of
-    /// others are none of them.
+    /// The disks of `filesystems`, of which some are `volumes` of Cairn, of
+    /// `areas` and those `below` others, whose names and numbers nobody else
+    /// gets from here on. Those that are made of others are none of them.
     pub(crate) fn all_of(
         filesystems: &[DiskFilesystem],
+        volumes: &[CairnVolume],
         areas: &[SwapArea],
         below: &[LowerDisk],
     ) -> Result<Vec<Self>, String> {
         let mut disks: Vec<Self> = Vec::new();
-        let filesystems = filesystems.iter().map(Recorded::filesystem);
+        let filesystems = filesystems.iter();
+        let filesystems = filesystems.map(|part| Recorded::filesystem(part, volumes));
         let areas = areas.iter().filter_map(Recorded::area);
         let all = filesystems.chain(areas);
         let all = all.chain(below.iter().map(Recorded::lower));
@@ -442,8 +444,12 @@ fn cannot_tell(known: &str, names: &[&str]) -> String {
 /// the drivers look for any.
 #[cfg(not(feature = "ktest"))]
 pub(crate) fn expect(record: &handover::Record) -> Result<(), String> {
-    let (filesystems, areas) = (&record.disk_filesystems, &record.swap_areas);
-    let disks = KnownDisk::all_of(filesystems, areas, &record.lower_disks)?;
+    let disks = KnownDisk::all_of(
+        &record.disk_filesystems,
+        &record.cairn_volumes,
+        &record.swap_areas,
+        &record.lower_disks,
+    )?;
     if !disks.is_empty() {
         *KNOWN.lock() = Some(Known {
             disks,

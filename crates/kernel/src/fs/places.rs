@@ -34,6 +34,7 @@ use vfs::{
 
 use super::{
     autofs::Autofs,
+    cairn::CairnFs,
     devpts::DevPts,
     efivars,
     ext4::Ext4Fs,
@@ -137,7 +138,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     if let Some(huge) = any.downcast_ref::<Huge>() {
         return Ok(Way::Memory(huge.tree().clone()));
     }
-    if any.is::<Ext4Fs>() || filesystem.name() == vfat::NAME {
+    if any.is::<Ext4Fs>() || any.is::<CairnFs>() || filesystem.name() == vfat::NAME {
         return Ok(Way::Disk);
     }
     let why_not = if let Some(sys) = any.downcast_ref::<SysFs>() {

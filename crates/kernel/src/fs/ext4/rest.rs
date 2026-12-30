@@ -15,10 +15,7 @@ use handover::parts::{DiskFilesystem, UnnamedFile};
 use super::{mounted, report, resume, Shared, Without, ROOT_INO};
 use crate::{
     block::BlockDevice,
-    fs::{
-        rest::{part_on, CanRest},
-        resume::Mark,
-    },
+    fs::rest::{part_on, CanRest, Left},
     kexec::memory::{bytes_of, list_of},
 };
 
@@ -76,14 +73,14 @@ impl CanRest for Shared {
         self.thaw()
     }
 
-    fn leave(&self, is_frozen: bool) -> Result<(DiskFilesystem, Mark), String> {
+    fn leave(&self, is_frozen: bool) -> Result<Left, String> {
         let checked = self.fs.read().check_rest().map_err(report);
         let known = checked.map_err(|_| "is not at rest on its disk")?;
         let part = self.part(known, is_frozen);
         let part = part.map_err(|err| format!("has no place in a record: {err:?}"))?;
         // As the next kernel will. It could not go back.
         resume::open(&self.device, &part)?;
-        Ok((part, Mark::Ext4(known)))
+        Ok(part.into())
     }
 }
 

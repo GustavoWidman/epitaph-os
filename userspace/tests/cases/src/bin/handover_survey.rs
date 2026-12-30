@@ -9,10 +9,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+use cairn::{Format, Volume};
+use cairn_tools::Image;
 use cases::{
     aio::{Context, Iocb, POLL},
     autofs::mount_autofs,
@@ -156,28 +159,95 @@ fn look_at_servers() {
     must(fs::remove_dir(&on), "the end of a mount");
 }
 
+fn ask_disk(file: &File, request: c_ulong, argument: c_int) -> c_int {
+    // SAFETY: these requests take a number.
+    let done = unsafe { ioctl(file.as_raw_fd(), request, c_ulong::from(argument as u32)) };
+    if done < 0 {
+        let why = std::io::Error::last_os_error();
+        fail(format!("{request:#x} of a loop disk: {why}"));
+    }
+    done
+}
+
+/// The number of a loop disk that nobody uses, and the disk.
+fn free_disk() -> (c_int, File) {
+    let control = File::open("/dev/loop-control").unwrap();
+    let number = ask_disk(&control, LOOP_CTL_GET_FREE, 0);
+    let options = &mut File::options();
+    let disk = options.read(true).write(true);
+    (number, disk.open(format!("/dev/loop{number}")).unwrap())
+}
+
+/// A volume of Cairn on a loop disk goes on, with a file that has no name, until
+/// somebody shuts it down.
+fn look_at_volume() {
+    const PLACE: &str = "/tmp/handover-cairn";
+    const IMAGE: &str = "/tmp/handover-cairn.img";
+    const EXT4_IOC_SHUTDOWN: c_ulong = 0x8004_587d;
+    const NO_LOG_FLUSH: u32 = 2;
+    let image = File::options();
+    let image = { image }
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(IMAGE);
+    let image = must(image, IMAGE);
+    must(image.set_len(320 << 20), IMAGE);
+    let format = Format {
+        uuid: [1; 16],
+        label: b"survey",
+        secret: [0; 16],
+        now: 0,
+    };
+    let whole = must(Image::open(Path::new(IMAGE), 0, None, true), IMAGE);
+    if let Err(why) = Volume::format(whole.unsynced(), &format) {
+        fail(format!("a volume: {why:?}"));
+    }
+    let (number, disk) = free_disk();
+    ask_disk(&disk, LOOP_SET_FD, image.as_raw_fd());
+    let told = || {
+        let all = fs::read_to_string(FILE).unwrap();
+        let name = format!(": loop{number}: ");
+        let of_mount = format!("{PLACE}, ");
+        let is_of_it = |line: &&str| line.contains(&name) || line.contains(&of_mount);
+        let own: Vec<_> = all.lines().filter(is_of_it).map(String::from).collect();
+        own
+    };
+
+    must(fs::create_dir(PLACE), PLACE);
+    let device = format!("/dev/loop{number}");
+    must(mount(&device, PLACE, "cairn", 0), PLACE);
+    let path = format!("{PLACE}/gone");
+    let mut file = must(File::create(&path), &path);
+    must(file.write_all(b"stays"), &path);
+    must(fs::remove_file(&path), &path);
+    assert_eq!(told(), [""; 0]);
+
+    let root = must(File::open(PLACE), PLACE);
+    let how: *const u32 = &NO_LOG_FLUSH;
+    // SAFETY: the request reads one number.
+    let done = unsafe { ioctl(root.as_raw_fd(), EXT4_IOC_SHUTDOWN, how) };
+    assert_eq!(done, 0, "EXT4_IOC_SHUTDOWN");
+    let why = format!("files: loop{number}: is shut down until its next mount");
+    assert_eq!(told(), [why]);
+    drop((file, root));
+    must(umount(PLACE, 0), PLACE);
+    assert_eq!(told(), [""; 0]);
+
+    ask_disk(&disk, LOOP_CLR_FD, 0);
+    must(fs::remove_dir(PLACE), PLACE);
+    must(fs::remove_file(IMAGE), IMAGE);
+}
+
 /// A disk that is made of a file that no kernel finds again stands in the way
 /// for as long as it is.
 fn look_at_disks() {
-    let ask = |file: &File, request, argument: c_int| {
-        // SAFETY: these requests take a number.
-        let done = unsafe { ioctl(file.as_raw_fd(), request, c_ulong::from(argument as u32)) };
-        if done < 0 {
-            let why = std::io::Error::last_os_error();
-            fail(format!("{request:#x} of a loop disk: {why}"));
-        }
-        done
-    };
     let layers = Layers::new("/tmp/handover-survey");
     layers.mount("");
     let path = layers.at("merged/image");
     fs::write(&path, [0; 1 << 16]).unwrap();
     let file = File::options().read(true).write(true).open(&path).unwrap();
-    let control = File::open("/dev/loop-control").unwrap();
-    let number = ask(&control, LOOP_CTL_GET_FREE, 0);
-    let options = &mut File::options();
-    let disk = options.read(true).write(true);
-    let disk = disk.open(format!("/dev/loop{number}")).unwrap();
+    let (number, disk) = free_disk();
     let why = "a file on overlay, which is neither on a disk nor in memory";
     let line = format!("disks: loop{number} is made of {why}");
     let is_told = || {
@@ -187,9 +257,9 @@ fn look_at_disks() {
     if is_told() {
         fail(format!("{line}, before it is"));
     }
-    ask(&disk, LOOP_SET_FD, file.as_raw_fd());
+    ask_disk(&disk, LOOP_SET_FD, file.as_raw_fd());
     let while_it_is = is_told();
-    ask(&disk, LOOP_CLR_FD, 0);
+    ask_disk(&disk, LOOP_CLR_FD, 0);
     drop(disk);
     if !while_it_is {
         fail(format!("the survey does not say that {line}"));
@@ -743,7 +813,7 @@ fn compare() -> Result<(), String> {
         let (place, kind) = (fields[1], fields[2]);
         let goes_on = match kind {
             _ if place == "/" => true,
-            "ext4" | "tmpfs" | "devtmpfs" | "ramfs" | "hugetlbfs" => true,
+            "ext4" | "cairn" | "tmpfs" | "devtmpfs" | "ramfs" | "hugetlbfs" => true,
             "proc" | "sysfs" | "debugfs" | "tracefs" | "fusectl" => true,
             // Of these it depends on what is in them.
             "cgroup2" | "devpts" | "mqueue" | "configfs" | "efivarfs" => continue,
@@ -1703,6 +1773,7 @@ fn main() {
         look_at_network();
         look_at_tunnels();
         look_at_disks();
+        look_at_volume();
         look_at_servers();
         look_at_mounts();
         look_at_autofs();

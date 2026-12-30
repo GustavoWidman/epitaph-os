@@ -35,7 +35,7 @@ use crate::{
     cgroup::ROOT,
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
-    fs::nsfs,
+    fs::{nsfs, rest::Parts},
     inet::{
         tcp::{Data, SendFlags, TcpSocket},
         Family, Owner,
@@ -487,7 +487,7 @@ pub(super) fn left(lone: &Lone, vfs: &Vfs) -> Result<Holding, Errno> {
         processes: vec![lone.process.clone()],
         threads: vec![thread],
     };
-    leave::programs(all, Vec::new(), vfs.mounts(), Vec::new(), Vec::new())
+    leave::programs(all, Vec::new(), vfs.mounts(), Parts::default(), Vec::new())
 }
 
 /// The names of the machine are those of a namespace that only a file leads to.
@@ -1589,7 +1589,7 @@ fn leaves_family(
             processes: processes.to_vec(),
             threads: threads.iter().map(leaving).collect(),
         };
-        leave::programs(all, Vec::new(), vfs.mounts(), Vec::new(), Vec::new())
+        leave::programs(all, Vec::new(), vfs.mounts(), Parts::default(), Vec::new())
     };
     let first = again().map_err(|_| "they cannot be kept again")?;
     is_same(&first, record)?;

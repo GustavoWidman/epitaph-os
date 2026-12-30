@@ -12,9 +12,12 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{mem, sync::atomic::Ordering, time::Duration};
 
 use abi::Errno;
-use handover::parts::{DiskFilesystem, LowerDisk};
+use handover::{
+    parts::{CairnVolume, DiskFilesystem, LowerDisk},
+    Record,
+};
 
-use super::{caches::DIRTY, ext4, resume::Mark, vfat};
+use super::{caches::DIRTY, cairn, ext4, resume::Mark, vfat};
 use crate::{
     block::{
         self, known, loop_device,
@@ -55,10 +58,63 @@ pub(super) trait CanRest: Send + Sync {
 
     fn thaw(&self) -> Result<(), Errno>;
 
-    /// What the next kernel needs to go on with it, and what its disk is known
-    /// by. Fails, with the reason, if that is not at rest, or if the next
-    /// kernel would not take it. A program froze it if it `is_frozen`.
-    fn leave(&self, is_frozen: bool) -> Result<(DiskFilesystem, Mark), String>;
+    /// What the next kernel needs to go on with it. Fails, with the reason, if
+    /// its disk is not at rest, or if the next kernel would not take it. A
+    /// program froze it if it `is_frozen`.
+    fn leave(&self, is_frozen: bool) -> Result<Left, String>;
+}
+
+/// What a record says of one filesystem, whose number comes later.
+pub(super) struct Left {
+    pub part: DiskFilesystem,
+    /// Of a volume of Cairn.
+    pub volume: Option<CairnVolume>,
+}
+
+impl Left {
+    /// What its disk is known by.
+    fn mark(&self) -> Mark {
+        Mark::of(&self.part, self.volume.as_slice())
+    }
+}
+
+impl From<DiskFilesystem> for Left {
+    fn from(part: DiskFilesystem) -> Self {
+        Self { part, volume: None }
+    }
+}
+
+/// What a record says of all of them.
+#[derive(Default)]
+pub struct Parts {
+    pub filesystems: Vec<DiskFilesystem>,
+    pub volumes: Vec<CairnVolume>,
+}
+
+impl Parts {
+    fn with_room_for(count: usize) -> Result<Self, Errno> {
+        Ok(Self {
+            filesystems: list_of(count)?,
+            volumes: list_of(count)?,
+        })
+    }
+
+    /// Adds what one of them `left`, for which there is room.
+    fn add(&mut self, left: Left) {
+        let number = self.filesystems.len() as u32 + 1;
+        let Left { mut part, volume } = left;
+        part.number = number;
+        self.filesystems.push(part);
+        self.volumes.extend(volume.map(|volume| CairnVolume {
+            filesystem: number,
+            ..volume
+        }));
+    }
+
+    pub fn leave(self, record: &mut Record) {
+        record.disk_filesystems = self.filesystems;
+        record.cairn_volumes = self.volumes;
+    }
 }
 
 type Shared = dyn CanRest;
@@ -148,14 +204,14 @@ pub struct Rest {
     /// froze.
     frozen: Vec<Arc<Shared>>,
     /// All of them, in that order.
-    parts: Vec<DiskFilesystem>,
+    parts: Parts,
     /// What other disks are made of.
     lowers: Vec<LowerDisk>,
 }
 
 impl Rest {
     /// What the next kernel needs to go on with them, for its record.
-    pub fn take_parts(&mut self) -> Vec<DiskFilesystem> {
+    pub fn take_parts(&mut self) -> Parts {
         mem::take(&mut self.parts)
     }
 
@@ -194,7 +250,7 @@ pub(crate) fn begin_after(looked: Looked) -> Result<Rest, Errno> {
         state: SpinLock::new(State {
             rest: Some(Rest {
                 frozen: list_of(count)?,
-                parts: list_of(count)?,
+                parts: Parts::with_room_for(count)?,
                 lowers: Vec::new(),
             }),
             looked,
@@ -382,16 +438,15 @@ impl Trial {
         };
         // What was lost on the way there counts as well.
         may_rest(&**shared)?;
-        let left = shared.leave(is_frozen).and_then(|(part, known)| {
-            known::is_in_table(shared.device(), part.len)?;
-            Ok((part, known))
+        let left = shared.leave(is_frozen).and_then(|left| {
+            known::is_in_table(shared.device(), left.part.len)?;
+            Ok(left)
         });
-        let (mut part, known) = left.map_err(|why| refused(&**shared, &why, Errno::EIO))?;
+        let left = left.map_err(|why| refused(&**shared, &why, Errno::EIO))?;
         let state = &mut *self.state.lock();
         if let Some(rest) = &mut state.rest {
-            state.at_rest.push((shared.clone(), known));
-            part.number = rest.parts.len() as u32 + 1;
-            rest.parts.push(part);
+            state.at_rest.push((shared.clone(), left.mark()));
+            rest.parts.add(left);
         }
         Ok(())
     }
@@ -444,7 +499,8 @@ fn may_rest(shared: &Shared) -> Result<(), Errno> {
 
 /// The filesystems that have their disks.
 fn in_use() -> Vec<Arc<Shared>> {
-    ext4::rest::in_use().chain(vfat::rest::in_use()).collect()
+    let all = ext4::rest::in_use().chain(vfat::rest::in_use());
+    all.chain(cairn::rest::in_use()).collect()
 }
 
 /// Every filesystem, each after all that lie on it through a loop disk or a

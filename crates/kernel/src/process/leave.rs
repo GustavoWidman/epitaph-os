@@ -17,7 +17,7 @@ use core::{
 use abi::Errno;
 use cred::{record::Leaving as UserNamespaces, Cred};
 use handover::{
-    parts::{self, DiskFilesystem, LowerDisk, Machine, Place, Setting, Space},
+    parts::{self, LowerDisk, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
 };
 use vfs::{places::Held, FdTable, FsContext, MountNs, OpenFile};
@@ -39,6 +39,7 @@ use crate::{
     fs::{
         autofs, nameless,
         places::{Filesystems, Places},
+        rest::Parts,
     },
     inet::tcp,
     ipc::{
@@ -403,7 +404,7 @@ pub fn programs(
     all: Everybody,
     settings: Vec<Setting>,
     mounts: &MountNs,
-    on_disks: Vec<DiskFilesystem>,
+    on_disks: Parts,
     lowers: Vec<LowerDisk>,
 ) -> Result<Holding, Errno> {
     let record = without_programs(settings, on_disks, lowers)?;
@@ -420,14 +421,14 @@ pub fn programs(
 #[inline(never)]
 fn without_programs(
     settings: Vec<Setting>,
-    on_disks: Vec<DiskFilesystem>,
+    on_disks: Parts,
     lowers: Vec<LowerDisk>,
 ) -> Result<Box<Record>, Errno> {
     let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
     record.disk_settings = disk_settings()?;
     consoles::leave(&mut record)?;
-    record.disk_filesystems = on_disks;
+    on_disks.leave(&mut record);
     record.lower_disks = lowers;
     mapper::record::leave(&mut record)?;
     cgroup::record::leave(&mut record)?;
@@ -788,11 +789,11 @@ fn space(
 /// What a machine without a program leaves, whose names are in `uts`: its
 /// `filesystems` on disks and those in memory.
 #[cfg(feature = "handover")]
-pub fn nothing(uts: &UtsNs, filesystems: Vec<DiskFilesystem>) -> Result<Holding, Errno> {
+pub fn nothing(uts: &UtsNs, filesystems: Parts) -> Result<Holding, Errno> {
     let mut record = machine_only(uts);
     record.disk_settings = disk_settings()?;
     consoles::leave(&mut record)?;
-    record.disk_filesystems = filesystems;
+    filesystems.leave(&mut record);
     let mut kept = Kept::default();
     crate::fs::memory::leave(&mut record, &mut kept)?;
     Holding::new(record, kept, Default::default())
