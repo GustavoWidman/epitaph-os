@@ -18,6 +18,7 @@ mod notify;
 mod open;
 mod poll;
 mod read;
+pub mod record;
 mod worker;
 mod write;
 mod xattr;
@@ -42,7 +43,7 @@ use ::fuse::{
     MAGIC,
 };
 use abi::Errno;
-use cred::Cred;
+use cred::{Cred, UserNs};
 use vfs::{
     Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, PollEvents, WriteErrors, PAGE_SIZE,
 };
@@ -95,7 +96,7 @@ pub struct Shared {
 }
 
 /// One mount of a filesystem.
-struct FuseFs {
+pub struct FuseFs {
     shared: Arc<Shared>,
     is_gone: AtomicBool,
 }
@@ -123,7 +124,8 @@ pub fn mount(
     let fd = options.fd.ok_or(Errno::EINVAL)?;
     let file = process::file(fd as i32).map_err(|_| Errno::EINVAL)?;
     let device = file.ops_as::<Device>().ok_or(Errno::EINVAL)?;
-    let rules = rules_of(options, &cred, disk.is_some())?;
+    options.root_mode.ok_or(Errno::EINVAL)?;
+    let rules = rules_of(options, &cred.user_ns, disk.is_some())?;
     if device.opener != cred.user_ns {
         return Err(Errno::EINVAL);
     }
@@ -144,13 +146,12 @@ pub fn mount(
     Ok(Arc::new(mounted))
 }
 
-/// `EINVAL` if one is missing that a mount cannot do without.
-fn rules_of(options: Options, cred: &Cred, is_block: bool) -> Result<Rules> {
+/// What `options` say to a filesystem of `owner`: `EINVAL` without whose it is.
+fn rules_of(options: Options, owner: &UserNs, is_block: bool) -> Result<Rules> {
     let (user, group) = options.user_id.zip(options.group_id).ok_or(Errno::EINVAL)?;
-    options.root_mode.ok_or(Errno::EINVAL)?;
     Ok(Rules {
-        user: cred.user_ns.global_uid(user).ok_or(Errno::EINVAL)?,
-        group: cred.user_ns.global_gid(group).ok_or(Errno::EINVAL)?,
+        user: owner.global_uid(user).ok_or(Errno::EINVAL)?,
+        group: owner.global_gid(group).ok_or(Errno::EINVAL)?,
         block_size: match is_block {
             true => options.block_size,
             false => PAGE_SIZE as u32,
@@ -295,6 +296,11 @@ impl Shared {
 }
 
 impl FuseFs {
+    /// Whether it is of the type `fuseblk`.
+    pub fn is_on_disk(&self) -> bool {
+        self.shared.is_block
+    }
+
     fn let_go(&self) {
         if self.is_gone.swap(true, Ordering::AcqRel) {
             return;

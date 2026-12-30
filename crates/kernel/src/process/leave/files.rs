@@ -25,7 +25,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        autofs, nfs,
+        autofs, fuse, nfs,
         nsfs::{self, NsFile},
         places::Places,
         written::{self, OfGroup, Written},
@@ -489,6 +489,7 @@ impl Numbers<'_> {
             push(&mut record.descriptors, table)?;
         }
         nfs::record::leave_open(self.files, self.tables, self.credentials, places, record)?;
+        fuse::record::leave_open(self.files, users, number_of, record)?;
         locks::record::leave(self.files, self.tables, record)
     }
 

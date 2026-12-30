@@ -22,7 +22,7 @@ use super::{
     open::View,
     READABLE, WRITABLE,
 };
-use crate::{poll::Head, sched, sync::SpinLock};
+use crate::{poll::Head, sync::SpinLock};
 
 /// Every event that a server can tell of.
 const ANY: PollEvents = PollEvents(0x27ff);
@@ -61,8 +61,22 @@ impl Watches {
         }
     }
 
+    /// The number of the last one that anybody watched.
+    pub fn last(&self) -> u64 {
+        self.last.load(Ordering::Relaxed)
+    }
+
+    /// Has no other get a number up to `last`.
+    pub fn go_on_after(&self, last: u64) {
+        self.last.fetch_max(last, Ordering::Relaxed);
+    }
+
     fn add(&self) -> Arc<Watch> {
-        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        self.add_as(self.last.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// The open file that the server knows as `number`.
+    pub fn add_as(&self, number: u64) -> Arc<Watch> {
         let watch = Arc::new(Watch {
             number,
             head: Arc::new(Head::new()),
@@ -89,7 +103,7 @@ impl View {
             return ALWAYS_READY;
         }
         let watch = self.watch();
-        let may_wait = sched::may_wait();
+        let may_wait = connection.may_wait();
         let calls = !may_wait || watch.head.is_watched();
         let request = Request::poll(
             self.node.id,
@@ -113,6 +127,10 @@ impl View {
 }
 
 impl Watch {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     /// What the server said to who asked before and could not wait. If there
     /// is nothing, asks with `request`, and calls those who watch once there
     /// is.

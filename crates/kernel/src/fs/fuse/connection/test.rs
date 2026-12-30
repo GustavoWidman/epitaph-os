@@ -30,6 +30,7 @@ use crate::{
             device::{Device, Link},
             node::Node,
             open::View,
+            record::add_bad,
             worker,
         },
         served::{dirty_pages, Served},
@@ -51,6 +52,7 @@ pub(crate) const TESTS: &[Test] = &[
         "a_sync_waits_for_what_others_send",
         a_sync_waits_for_what_others_send,
     ),
+    ("finds_what_was_replaced", finds_what_was_replaced),
 ];
 
 const REGULAR: u32 = 0o100644;
@@ -382,6 +384,51 @@ fn a_sync_waits_for_what_others_send() -> TestResult {
         round(Err(Failure::Unstored))
     });
     sched::set_affinity(&sched::current(), CpuSet::ALL);
+    connection.abort(false);
+    result
+}
+
+/// Files that serve nothing any more are found through names alone, each once,
+/// though two directories lead to one of them and two others to each other.
+/// Another look finds the same.
+fn finds_what_was_replaced() -> TestResult {
+    let (connection, _) = connect()?;
+    let directory = |node| {
+        let attr = Attributes {
+            mode: 0o040755,
+            nlink: 2,
+            ..Attributes::default()
+        };
+        let entry = Entry {
+            node,
+            generation: 0,
+            entry_valid: 0,
+            attr_valid: 0,
+            attr,
+        };
+        Node::new(&connection, &entry)
+    };
+    let [top, other, first, second, shared, good] = [2, 3, 4, 5, 6, 7].map(directory);
+    let bad = [&first, &second, &shared];
+    bad.iter().for_each(|node| node.go_bad());
+    top.names.lead_to(b"first", &first);
+    top.names.lead_to(b"good", &good);
+    first.names.lead_to(b"second", &second);
+    second.names.lead_to(b"first", &first);
+    second.names.lead_to(b"shared", &shared);
+    other.names.lead_to(b"shared", &shared);
+    let mut result = Ok(());
+    for _ in 0..2 {
+        let mut nodes = vec![top.clone(), other.clone()];
+        let found = add_bad(&mut nodes).map_err(|_| "no memory");
+        let count = |node: &Arc<Node>| nodes.iter().filter(|own| Arc::ptr_eq(own, node)).count();
+        let each_once = nodes.len() == 5 && bad.iter().all(|node| count(node) == 1);
+        result = result
+            .and(found)
+            .and(check(each_once, "not each of them once"));
+    }
+    // They hold each other.
+    drop(second.names.take_all());
     connection.abort(false);
     result
 }

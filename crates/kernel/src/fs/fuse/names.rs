@@ -104,6 +104,29 @@ impl Names {
         self.is_removed.load(Ordering::Acquire)
     }
 
+    /// The directory lost its name.
+    pub fn was_removed(&self) {
+        self.is_removed.store(true, Ordering::Release);
+    }
+
+    /// Calls `visit` with each file behind a name that serves nothing any more.
+    pub fn each_bad(&self, visit: &mut dyn FnMut(&Arc<Node>)) {
+        let children = self.children.lock();
+        let nodes = children.values().filter_map(|child| child.node.as_ref());
+        nodes.filter(|node| node.is_bad()).for_each(visit);
+    }
+
+    /// Has `name` lead to `node`, wherever that is already.
+    #[cfg(feature = "ktest")]
+    pub fn lead_to(&self, name: &[u8], node: &Arc<Node>) {
+        let child = Child {
+            node: Some(node.clone()),
+            until: 0,
+            epoch: 0,
+        };
+        self.children.lock().insert(name.into(), child);
+    }
+
     /// Whether a listing should bring lookups because somebody will want
     /// them. Asked once for each time that somebody did.
     pub fn takes_advice(&self) -> bool {

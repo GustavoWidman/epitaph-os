@@ -22,7 +22,7 @@ use nfs::{
     locks::{KnownLocks, LockId},
     opens::{KnownOpen, OpenId},
 };
-use vfs::{places::HeldFiles, Dev, FdTable, Inode, OpenFile};
+use vfs::{Dev, FdTable, Inode, OpenFile};
 
 use super::{
     lock::Held,
@@ -240,15 +240,15 @@ fn in_pieces<T: Clone, S>(
 }
 
 /// Adds the `mounts` to `record`, whose numbers rise, with those of their files
-/// that somebody has: `held` are all that have a place somewhere. What is open
-/// there is in the record by now.
+/// that somebody has: `held` are all that have a place somewhere, in the order
+/// of the numbers of their filesystems. What is open there is in the record by
+/// now.
 pub fn leave_all(
     mounts: &[Numbered],
-    mut held: HeldFiles,
+    held: &[(u32, Arc<dyn Inode>)],
     record: &mut Record,
     credentials: &mut Credentials<'_>,
 ) -> Result<()> {
-    sort_by_key(&mut held, |(filesystem, _)| *filesystem);
     for (number, mount) in mounts {
         let start = held.partition_point(|(own, _)| own < number);
         let own = &held[start..held.partition_point(|(own, _)| own <= number)];

@@ -80,6 +80,17 @@ impl Device {
         }
     }
 
+    /// One that somebody within `opener` opened under the last kernel, and what
+    /// it is connected to.
+    pub fn arrived(opener: UserNs, starts_first: bool, link: Option<Link>) -> Device {
+        let device = Device::of(opener);
+        device.starts_first.store(starts_first, Ordering::Relaxed);
+        if let Some(link) = link {
+            device.link.call_once(|| link);
+        }
+        device
+    }
+
     pub fn link(&self) -> Option<&Link> {
         self.link.get()
     }
