@@ -62,3 +62,20 @@ listens() {
     done
     fail "iperf3 in $1: '$found'"
 }
+# Fails unless a `conntrack -E` that writes to the file `heard` tells of a new
+# connection at once, and not only when a timer looks for those that timed out.
+# The command `$@` makes one. A busy machine may need more than one try.
+told_at_once() {
+    local try before n
+    for try in 1 2 3; do
+        sleep 1.5
+        before=$(grep -c NEW heard)
+        for n in $(seq 6); do
+            "$@" > /dev/null || fail "no answer to: $*"
+            sleep 0.2
+            [ $(($(grep -c NEW heard) - before)) -ge "$n" ] || continue 2
+        done
+        return 0
+    done
+    fail "a new connection is told late: $(tail -n 3 heard)"
+}
