@@ -30,6 +30,8 @@ LONG = 2
 # What `compare` tells of: a difference of so many seconds that is also so large a
 # part of the greater number.
 FAR = (5, 1 / 3)
+# How many of them, the largest differences.
+SHOWN = 20
 TOGETHER = ("ktest",)
 HEAD = """\
 # How many seconds each test takes on a runner of GitHub, beside the machines of
@@ -189,8 +191,10 @@ def compared(old, new):
             if abs(was - is_) >= max(FAR[0], FAR[1] * max(was, is_))
         ]
     if far:
+        shown = [line for _, line in sorted(far, key=lambda it: (-it[0], it[1]))[:SHOWN]]
+        lines += ["", f"{len(far)} tests are far off, among them:"]
         lines += ["", "| Test | Machine | In the table | in this run |", "| --- | --- | --- | --- |"]
-        lines += [line for _, line in sorted(far, key=lambda it: (-it[0], it[1]))]
+        lines += shown
     return "\n".join(lines) + "\n"
 
 
