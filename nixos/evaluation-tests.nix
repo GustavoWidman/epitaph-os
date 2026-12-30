@@ -249,6 +249,19 @@ let
       ("boot.epitaph.compiled.agenix.createIdentities: /etc/age/unlisted is not in age.identityPaths. "
         + "Add it there so that agenix decrypts with it.")
     ];
+    testTailscalePort = let
+      opened = module: lib.elem 41641 (extendModules {
+        modules = [ { services.tailscale.enable = true; } module ];
+      }).config.networking.firewall.allowedUDPPorts;
+    in {
+      expr = map opened [
+        { }
+        { networking.nftables.enable = lib.mkForce false; }
+        { services.tailscale.openFirewall = false; }
+        { services.tailscale.enable = lib.mkForce false; }
+      ];
+      expected = [ true false false false ];
+    };
     testAfterBootOrder = let
       script = (extendModules {
         modules = [
