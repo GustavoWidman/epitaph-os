@@ -354,7 +354,7 @@ case $step in
         ssh-keygen -q -t ed25519 -N "" -f $test/key
         install -D -m 600 $test/key.pub /root/.ssh/authorized_keys
         with=one
-        ! grep -qx strict /etc/installed-life || with=strict
+        ! grep -Eqx 'strict|waits' /etc/installed-life || with=$(cat /etc/installed-life)
         to $with switch
         test "$(cat /etc/test-generation)" = $with
         # Nothing is known of the firmware yet, so NixOS stays the default.
@@ -492,7 +492,7 @@ case $step in
         away poweroff
         ;;
 
-    # The life in which a boot fails before anyone confirmed it, again and again.
+    # The life in which boots end at once, after one that was confirmed.
     good)
         # A boot that was confirmed before is no reason to start Epitaph again
         # after one that was not.
@@ -528,9 +528,16 @@ case $step in
     panics)
         started linux panics
         answered
-        to waits boot
-        next waits
+        next stays
         ;;
+    stays)
+        # NixOS stays until the next switch.
+        started linux panics
+        next end
+        away poweroff
+        ;;
+
+    # The life whose first boots come up in part, before one was ever confirmed.
     waits)
         started linux waits
         answered
@@ -540,12 +547,8 @@ case $step in
     unmounted)
         started linux unmounted
         answered
-        next stays
-        ;;
-    stays)
-        # NixOS stays until the next switch.
-        started linux unmounted
-        rm /var/lib/epitaph/counts
+        # It is still not known whether the firmware counts.
+        test ! -e /var/lib/epitaph/counts
         to one boot
         # systemd-boot cannot rename a read-only file, and starts it all the
         # same, as with a firmware that cannot rename.

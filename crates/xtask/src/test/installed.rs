@@ -100,9 +100,12 @@ pub(crate) enum Life {
     /// Its boots of Epitaph are confirmed, and it stays there when one crashes
     /// or loses sshd after that.
     Confirmed,
-    /// Boots of Epitaph fail before anyone confirms them, and each has to lead
-    /// back to NixOS.
+    /// After a boot of Epitaph that was confirmed come some that end at once,
+    /// and each has to lead back to NixOS.
     Failed,
+    /// Its first boots of Epitaph come up in part only, and each has to lead
+    /// back to NixOS.
+    Stuck,
     /// Its configuration leaves Epitaph and comes back, and gets another
     /// release.
     Leave,
@@ -114,9 +117,10 @@ pub(crate) enum Life {
 }
 
 impl Life {
-    pub(crate) const ALL: [Life; 5] = [
+    pub(crate) const ALL: [Life; 6] = [
         Life::Confirmed,
         Life::Failed,
+        Life::Stuck,
         Life::Leave,
         Life::Hang,
         Life::Onward,
@@ -126,6 +130,7 @@ impl Life {
         match self {
             Life::Confirmed => "nixos-installed-confirmed",
             Life::Failed => "nixos-installed-failed",
+            Life::Stuck => "nixos-installed-stuck",
             Life::Leave => "nixos-installed-leave",
             Life::Hang => "nixos-installed-hang",
             Life::Onward => "nixos-installed-onward",
@@ -137,6 +142,7 @@ impl Life {
         match self {
             Life::Confirmed => "first",
             Life::Failed => "good",
+            Life::Stuck => "waits",
             Life::Leave => "leave",
             Life::Hang => "strict",
             Life::Onward => "onward",
@@ -146,7 +152,7 @@ impl Life {
     /// Whether the firmware starts systemd-boot and not surtr, as on a machine
     /// that has no other boot loader than that of NixOS.
     fn has_systemd_boot(self) -> bool {
-        matches!(self, Life::Failed | Life::Hang)
+        matches!(self, Life::Failed | Life::Stuck | Life::Hang)
     }
 
     /// The boots in order. Only the boot loader and the state of the machine say
@@ -177,13 +183,16 @@ impl Life {
                 End::Shutdown("twice"),
                 End::Failure("a kernel that panics", "Epitaph panic: a crash", 20),
                 End::Shutdown("panics"),
+                End::Shutdown("stays"),
+            ],
+            Life::Stuck => &[
+                End::Shutdown("install"),
                 End::Failure("a target that never comes", "epitaph-root: mounted", 30),
                 End::Shutdown("waits"),
                 // What systemd says before that may be lost, as sulogin first
                 // throws away what a serial line has not sent yet.
                 End::Failure("a mount that fails", "the root account is locked", 40),
                 End::Shutdown("unmounted"),
-                End::Shutdown("stays"),
                 End::Shutdown("uncounted"),
                 End::Shutdown("back"),
             ],
