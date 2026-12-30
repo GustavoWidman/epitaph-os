@@ -23,15 +23,17 @@ const PAUSES_MS: [u64; 6] = [1, 7, 0, 3, 12, 30];
 /// many of them one call wakes, go by the order in which equals began to wait
 /// or came to a CPU, move a file's position while another program copies from
 /// it, have a thread wait for so long in the kernel that no rest begins, close
-/// the descriptor that another thread waits on, or look at how a tracer, a
-/// supervisor or a translator sees the calls of a program.
-const APART: [&str; 30] = [
+/// the descriptor that another thread waits on, look at how a tracer, a
+/// supervisor or a translator sees the calls of a program, or at what a server
+/// of FUSE has not got yet, which gets all that changed before a rest.
+const APART: [&str; 31] = [
     "cgroup_cpu",
     "cgroup_cpu_max",
     "core_pipe",
     "core_socket",
     "epoll_exclusive",
     "fork_leftovers",
+    "fuse_left",
     "futex_pi",
     "futex_pi_rank",
     "futex_wake_op",

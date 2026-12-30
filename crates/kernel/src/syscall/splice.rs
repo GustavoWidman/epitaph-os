@@ -22,7 +22,7 @@ use crate::{
     inet::tcp::{packets::Packets, TcpSocket},
     mm::asked,
     pipe::{self, Claim},
-    process::{file, signal},
+    process::{file, pass_gate, signal},
     uaccess,
 };
 
@@ -377,6 +377,7 @@ pub fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flag
     if len == 0 {
         return Ok(0);
     }
+    pass_gate(&[fd_in, fd_out]);
     let (input, output) = (file(fd_in)?, file(fd_out)?);
     check_splice((&input, off_in != 0), (&output, off_out != 0), flags)?;
     let mut in_offset = Offset::read(off_in)?;
@@ -577,6 +578,7 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
 }
 
 pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
+    pass_gate(&[in_fd, out_fd]);
     let (input, output) = (file(in_fd)?, file(out_fd)?);
     readable(&input)?;
     writable(&output)?;
@@ -639,6 +641,7 @@ pub fn copy_file_range(
     if flags != 0 {
         return Err(Errno::EINVAL);
     }
+    pass_gate(&[fd_in, fd_out]);
     let (input, output) = (file(fd_in)?, file(fd_out)?);
     check_copy(&input, &output)?;
     if input.ops().is_some() || output.ops().is_some() {

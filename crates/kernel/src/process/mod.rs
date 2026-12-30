@@ -104,6 +104,7 @@ use crate::{
     aio,
     arch::{TrapFrame, UserContext},
     cgroup::memory::{self, Choice, Preference},
+    fs::fuse,
     futex,
     ipc::sem::{self, Undo},
     mm::{
@@ -1224,6 +1225,14 @@ pub struct Mm {
     pub aio: aio::Contexts,
 }
 
+/// Where a thread was when it came to a page that is not there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultFrom {
+    User,
+    /// It may hold locks, and has begun something.
+    Kernel,
+}
+
 impl Mm {
     pub fn new(space: AddressSpace, owner: UserNs) -> Arc<Mm> {
         let mm = Arc::new(Mm {
@@ -1325,7 +1334,7 @@ impl Mm {
     /// `f`'s result as it was. Pages that a program may need after those
     /// that `f` mapped are read ahead, and `f` does not wait for them.
     pub fn with_faults<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> R {
-        let result = self.with_reads(|| {
+        let result = self.with_reads(FaultFrom::Kernel, || {
             let mut space = self.alone();
             let result = f(&mut space);
             let (missing, remains) = (space.take_missing(), space.take_remains());
@@ -1376,6 +1385,7 @@ impl Mm {
     /// cannot be.
     fn with_reads<R>(
         &self,
+        from: FaultFrom,
         mut f: impl FnMut() -> (R, Option<Missing>),
     ) -> (R, Result<bool, Fault>) {
         let mut has_read = false;
@@ -1386,10 +1396,18 @@ impl Mm {
             };
             match missing {
                 Some(next) if next.is_next() => {
-                    let _ = read(&next);
+                    // Nobody waits for it.
+                    if !next.file().is_some_and(vfs::gate::is_before) {
+                        let _ = read(&next);
+                    }
                     return (result, Ok(has_read));
                 }
                 Some(missing) => {
+                    if vfs::gate::is_closed() && from == FaultFrom::User {
+                        if let Some(path) = missing.file() {
+                            fuse::gate::wait_for_page(path);
+                        }
+                    }
                     if let Err(why) = read(&missing) {
                         return (result, Err(why));
                     }
@@ -1402,9 +1420,15 @@ impl Mm {
     }
 
     /// Resolves the fault of `thread`, the caller, at `address`, and counts
-    /// it.
-    pub fn fault(&self, thread: &Thread, address: VirtAddr, access: Access) -> Result<(), Fault> {
-        let (resolved, read) = self.with_reads(|| self.resolve(address, access));
+    /// it. One that comes `from` user mode may rest here.
+    pub fn fault(
+        &self,
+        thread: &Thread,
+        address: VirtAddr,
+        access: Access,
+        from: FaultFrom,
+    ) -> Result<(), Fault> {
+        let (resolved, read) = self.with_reads(from, || self.resolve(address, access));
         let has_read = read?;
         resolved?;
         thread.faults.count(has_read);
@@ -1795,7 +1819,7 @@ pub struct Thread {
     /// Another thread's `execve` ends this one.
     exit_requested: AtomicBool,
     /// It is a kernel thread that works for the process, whose number it has.
-    is_helper: bool,
+    pub is_helper: bool,
     /// When the first timer on each clock of its own time is due.
     cpu_next: cputime::Next,
     /// Something holds the thread in the kernel for as long as a freeze of
@@ -2332,9 +2356,36 @@ pub fn file(fd: i32) -> Result<Arc<OpenFile>, abi::Errno> {
     with_files(|files| files.get(fd))
 }
 
-/// [`file`] for the length of the call that the thread makes.
+/// Has a call wait that is about to use the files open as `fds`, and has done
+/// nothing yet: see [`vfs::gate`].
+#[inline]
+pub fn pass_gate(fds: &[i32]) {
+    if vfs::gate::is_closed() {
+        pass_closed_gate(fds);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn pass_closed_gate(fds: &[i32]) {
+    for &fd in fds {
+        // The thread rests there, and then nobody else may have the file.
+        let path = file(fd).ok().and_then(|file| file.path().cloned());
+        path.iter().for_each(vfs::gate::pass);
+    }
+}
+
+/// [`file`] for a call that has done nothing yet, which passes the gate.
+#[inline]
+pub fn file_to_use(fd: i32) -> Result<Arc<OpenFile>, abi::Errno> {
+    pass_gate(&[fd]);
+    file(fd)
+}
+
+/// [`file_to_use`] for the length of the call that the thread makes.
 #[inline]
 pub fn file_for_call(fd: i32) -> Result<ForCall, abi::Errno> {
+    pass_gate(&[fd]);
     with_resources(|own| own.files.as_ref().expect("thread has exited").for_call(fd))
 }
 

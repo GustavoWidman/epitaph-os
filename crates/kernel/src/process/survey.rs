@@ -120,6 +120,9 @@ fn look_at_disks(lines: &mut Lines<'_>) -> Result<(), Errno> {
 /// A server may be a program that rests before those that wait for it.
 fn look_at_servers(lines: &mut Lines<'_>) {
     lines.add_if(fuse::is_in_use(), "there is a filesystem of FUSE");
+    fuse::gate::in_the_way()
+        .iter()
+        .for_each(|why| lines.add(why));
     nfs::in_the_way().iter().for_each(|why| lines.add(why));
 }
 

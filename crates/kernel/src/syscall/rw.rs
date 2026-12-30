@@ -13,7 +13,7 @@ use super::{between_steps, Result};
 use crate::{
     cgroup::memory,
     mm::asked,
-    process::{self, file, file_for_call, signal},
+    process::{self, file_for_call, file_to_use, signal},
     sched, uaccess,
 };
 
@@ -279,7 +279,7 @@ fn positional(fd: i32, offset: i64) -> Result<(Arc<OpenFile>, Option<i64>)> {
     if offset < 0 {
         return Err(Errno::EINVAL);
     }
-    let file = file(fd)?;
+    let file = file_to_use(fd)?;
     if file.has_offsets() || file.is_path_only() {
         return Ok((file, Some(offset)));
     }
@@ -293,7 +293,7 @@ fn positional(fd: i32, offset: i64) -> Result<(Arc<OpenFile>, Option<i64>)> {
 /// The file `fd` is and where `preadv2` or `pwritev2` at `offset` goes.
 fn either(fd: i32, offset: i64) -> Result<(Arc<OpenFile>, Option<i64>)> {
     match offset {
-        -1 => Ok((file(fd)?, None)),
+        -1 => Ok((file_to_use(fd)?, None)),
         offset => positional(fd, offset),
     }
 }
