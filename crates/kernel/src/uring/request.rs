@@ -101,6 +101,13 @@ impl Pending {
         self.places[at as usize].take()
     }
 
+    /// The place of the first request that `is_meant`, from the place `from`
+    /// on.
+    pub fn first_from(&self, from: usize, is_meant: impl Fn(&Request) -> bool) -> Option<usize> {
+        let mut places = self.places.iter().enumerate().skip(from);
+        places.find_map(|(at, one)| one.as_deref().is_some_and(&is_meant).then_some(at))
+    }
+
     /// The requests with this user data, or all of them.
     pub fn named(&self, user_data: Option<u64>) -> impl Iterator<Item = &Arc<Request>> {
         let named = user_data.map(|name| self.names.range((name, 0)..=(name, u32::MAX)));
@@ -114,12 +121,18 @@ impl Pending {
     }
 }
 
-/// What a request waits for.
+/// What a request waits for. No operation gets from a page or a worker to a
+/// wait for its file: only one on a file with offsets waits for a page, and a
+/// worker ends what it is given or leaves it to the disk. All the same each
+/// wait says what it is for, as a thread rests only after some of them
+/// ([`Request::ends_by_itself`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Waits {
-    /// Nothing yet, or something that calls it: a file, a page, a futex.
+    /// Nothing yet, or something that calls it: a file, a futex.
     Call,
+    /// A page of its file, which calls it as well.
+    Page,
     Disk,
     Timer,
     Worker,
@@ -328,6 +341,20 @@ impl Request {
         self.waits.load(Ordering::Acquire) == waits as u8
     }
 
+    /// Whether it is over soon without a program or another machine doing
+    /// anything, but for a server of files: a disk or a page is on its way, or
+    /// a worker is at it that waits for nothing else.
+    pub(super) fn ends_by_itself(&self) -> bool {
+        match self.waits.load(Ordering::Acquire) {
+            waits if waits == Waits::Page as u8 || waits == Waits::Disk as u8 => true,
+            waits if waits == Waits::Worker as u8 => {
+                let number = self.ticket.load(Ordering::Acquire);
+                number != NO_TICKET && Ticket::of(number).is_of(Class::Bounded)
+            }
+            _ => false,
+        }
+    }
+
     fn set_waits(&self, waits: Waits) {
         self.waits.store(waits as u8, Ordering::Release);
     }
@@ -385,16 +412,20 @@ impl Request {
             };
             match flow {
                 Flow::Done(outcome) => return self.conclude(body, outcome),
-                Flow::Ready(events) => match self.watch(&mut body, events) {
-                    // What came before it began to watch called nobody.
-                    Some(true) => continue,
-                    Some(false) => {}
-                    None => return self.hand_in(body, Class::Unbounded),
-                },
+                Flow::Ready(events) => {
+                    self.set_waits(Waits::Call);
+                    match self.watch(&mut body, events) {
+                        // What came before it began to watch called nobody.
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return self.hand_in(body, Class::Unbounded),
+                    }
+                }
                 Flow::Arrival(offset) => {
                     let watcher: Arc<dyn Watcher> = self.clone();
                     let path = body.file.as_ref().and_then(|file| file.path());
                     let path = path.expect("a file with pages has a path");
+                    self.set_waits(Waits::Page);
                     match path.inode().arrival(offset as u64, &watcher) {
                         Arrival::Here if found != Some(offset) => {
                             found = Some(offset);
@@ -422,6 +453,7 @@ impl Request {
                     self.arm(deadline);
                 }
                 Flow::Enlist => {
+                    self.set_waits(Waits::Call);
                     let watcher: Arc<dyn Watcher> = self.clone();
                     match body.action.enlist(watcher) {
                         None => {}
@@ -772,6 +804,10 @@ impl Work for Request {
     /// while it is left.
     fn is_transfer(&self) -> bool {
         self.waits_for(Waits::Disk)
+    }
+
+    fn comes_before_rest(&self) -> bool {
+        self.ends_by_itself()
     }
 }
 

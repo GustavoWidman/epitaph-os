@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EAGAIN, EINVAL};
 use cases::sys;
-use cases::uring::{enter, register, setup, sqe, Arg, Op, Ring, Sqe, Time, Vector};
+use cases::uring::{brief, enter, register, setup, sqe, Arg, Op, Params, Ring, Sqe, Time, Vector};
 use disk::device::{while_busy, Aligned, O_DIRECT};
 use disk::{random_byte, RANDOM_BYTES, RANDOM_PATH};
 
@@ -367,6 +367,69 @@ fn ends_unasked() {
     }
 }
 
+/// A thread that runs its program with reads under way has the result of each
+/// once, those that are linked in their order, also if it left more of them
+/// untaken than the ring holds. With `--rests` it comes to rest amid them, and a
+/// ring that keeps its work until the thread asks has to let go of it for that.
+fn runs_meanwhile() {
+    const RUNS: Duration = Duration::from_millis(20);
+    let deferred = setup::SINGLE_ISSUER | setup::DEFER_TASKRUN;
+    let mut bufs: Vec<Aligned> = (0..2 * DEPTH).map(|_| Aligned::new(BLOCK)).collect();
+    for (open, flags, how) in [
+        (O_DIRECT, deferred, 0),
+        (O_DIRECT, deferred, sqe::IO_LINK),
+        (O_DIRECT, deferred, sqe::ASYNC),
+        (O_DIRECT, 0, sqe::IO_LINK),
+        (O_DIRECT, 0, sqe::ASYNC),
+        (0, deferred, 0),
+        (0, deferred, sqe::ASYNC),
+        (0, 0, sqe::IO_LINK),
+    ] {
+        let file = random(open);
+        let mut params = Params::flags(flags | setup::CQSIZE);
+        params.cq_entries = DEPTH as u32;
+        let ring = must(Ring::create(DEPTH as u32, params), "a small ring");
+        drop_caches();
+        for (group, bufs) in (0u64..).zip(bufs.chunks_mut(DEPTH)) {
+            let numbers = group * DEPTH as u64..;
+            let reads: Vec<Sqe> = numbers
+                .zip(bufs)
+                .map(|(at, buf)| {
+                    buf.fill(0);
+                    let read = Sqe::new(Op::READ, at).on(&file).into(buf);
+                    read.off(place(at)).with(how)
+                })
+                .collect();
+            ring.start(&reads);
+        }
+        let start = Instant::now();
+        while start.elapsed() < RUNS {
+            std::hint::spin_loop();
+        }
+        let ends: Vec<_> = ring.collect(2 * DEPTH).iter().map(brief).collect();
+        ring.expect_none("one more result than there were reads");
+        let numbers = |group: usize| {
+            let numbers = ends.iter().map(|end| end.0);
+            let its = numbers.filter(move |&at| at as usize / DEPTH == group);
+            its.collect::<Vec<_>>()
+        };
+        for group in 0..2 {
+            let mut numbers = numbers(group);
+            if how != sqe::IO_LINK {
+                numbers.sort_unstable();
+            }
+            let first = (group * DEPTH) as u64;
+            let all: Vec<u64> = (first..first + DEPTH as u64).collect();
+            expect(numbers, all, "the results of a group");
+        }
+        for (at, res) in ends {
+            expect(res, BLOCK as i32, "a read while the program ran");
+            let is_right = is_right(&bufs[at as usize], place(at));
+            expect(is_right, true, "what was read while the program ran");
+        }
+    }
+}
+
 /// A wait for more than there will be ends with what there is by then.
 fn waits_for_more() {
     let file = random(O_DIRECT);
@@ -409,5 +472,6 @@ fn main() {
     unwaited_syncs();
     ends();
     ends_unasked();
+    runs_meanwhile();
     waits_for_more();
 }

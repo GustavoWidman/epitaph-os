@@ -60,6 +60,12 @@ pub trait Work: Send + Sync {
     fn is_transfer(&self) -> bool {
         false
     }
+
+    /// Whether its thread sees to it before it rests, as it does to what a disk
+    /// works on. That stays as it is while the work is left.
+    fn comes_before_rest(&self) -> bool {
+        self.is_transfer()
+    }
 }
 
 /// Where work is that is left.
