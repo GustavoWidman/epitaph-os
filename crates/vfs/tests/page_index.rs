@@ -145,10 +145,18 @@ fn a_union_counts_shared_pages_once() {
 
 #[test]
 fn a_map_holds_what_was_inserted() {
+    // Of small files, whose map goes from one form to another and back.
+    for pages in [1, 2, 5, 18, 40, 300] {
+        check_map_of(pages);
+    }
+}
+
+/// Changes a map of the first `pages` indexes and its model alike.
+fn check_map_of(pages: u64) {
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     let (mut map, mut model) = (PageMap::new(), BTreeMap::new());
     for round in 0..20_000 {
-        let index = random.below(300);
+        let index = random.below(pages);
         match random.below(9) {
             8 => {
                 let mut wanted = model.get(&index).copied().filter(|value| value % 2 == 0);

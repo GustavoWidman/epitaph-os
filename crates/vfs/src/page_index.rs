@@ -5,11 +5,8 @@
 //! tree node stands for 64 pages of a set and 16 of a map, and walking a run
 //! searches the tree once per node instead of once per page.
 
-use alloc::{
-    boxed::Box,
-    collections::{btree_map::Entry, BTreeMap},
-};
-use core::ops::Range;
+use alloc::{boxed::Box, collections::BTreeMap};
+use core::{mem, ops::Range, slice};
 
 const WORD: u64 = u64::BITS as u64;
 
@@ -244,12 +241,100 @@ pub const CHUNK: usize = 16;
 
 type Chunk<T> = [Option<T>; CHUNK];
 
-/// A map from page indexes to values.
+fn new_chunk<T>() -> Box<Chunk<T>> {
+    Box::new([const { None }; CHUNK])
+}
+
+/// A map from page indexes to values. Most files are small, so it takes no
+/// memory of its own for a value at index 0 alone, and one node for those of
+/// the first [`CHUNK`] indexes.
 #[derive(Debug)]
 pub struct PageMap<T> {
-    /// No chunk is empty.
-    chunks: BTreeMap<u64, Box<Chunk<T>>>,
+    values: Values<T>,
     len: usize,
+}
+
+/// What a [`PageMap`] has.
+#[derive(Debug)]
+enum Values<T> {
+    /// Nothing but what is at index 0.
+    First(Option<T>),
+    /// What is in the first chunk. Only [`PageMap::get_if`] leaves one that is
+    /// empty, here or below.
+    Few(Box<Chunk<T>>),
+    /// The chunks by number. The map itself would make every file larger.
+    #[allow(clippy::box_collection)]
+    Many(Box<BTreeMap<u64, Box<Chunk<T>>>>),
+}
+
+impl<T> Values<T> {
+    /// What is at the first indexes of the chunk `key`. There is nothing at
+    /// those that it does not reach.
+    fn chunk(&self, key: u64) -> Option<&[Option<T>]> {
+        match self {
+            Values::First(value) if key == 0 => Some(slice::from_ref(value)),
+            Values::Few(chunk) if key == 0 => Some(&chunk[..]),
+            Values::Many(chunks) => chunks.get(&key).map(|chunk| &chunk[..]),
+            _ => None,
+        }
+    }
+
+    fn chunk_mut(&mut self, key: u64) -> Option<&mut [Option<T>]> {
+        match self {
+            Values::Many(chunks) => chunks.get_mut(&key).map(|chunk| &mut chunk[..]),
+            values => values.next_chunk_mut(key).map(|(_, chunk)| chunk),
+        }
+    }
+
+    /// The first chunk from `key` on, and its key.
+    fn next_chunk_mut(&mut self, key: u64) -> Option<(u64, &mut [Option<T>])> {
+        match self {
+            Values::First(value) if key == 0 => Some((0, slice::from_mut(value))),
+            Values::Few(chunk) if key == 0 => Some((0, &mut chunk[..])),
+            Values::Many(chunks) => {
+                let (&key, chunk) = chunks.range_mut(key..).next()?;
+                Some((key, &mut chunk[..]))
+            }
+            _ => None,
+        }
+    }
+
+    /// The whole chunk `key`, for a value that is about to go there. One at
+    /// index 0 goes to a chunk of its own if it was in none.
+    fn chunk_to_fill(&mut self, key: u64) -> &mut Chunk<T> {
+        if let Values::First(value) = self {
+            *self = match value.take() {
+                None if key != 0 => Values::Many(Box::default()),
+                first => {
+                    let mut chunk = new_chunk();
+                    chunk[0] = first;
+                    Values::Few(chunk)
+                }
+            };
+        }
+        if key != 0 && matches!(self, Values::Few(_)) {
+            let few = mem::replace(self, Values::Many(Box::default()));
+            if let (Values::Few(chunk), Values::Many(chunks)) = (few, &mut *self) {
+                chunks.insert(0, chunk);
+            }
+        }
+        match self {
+            Values::Few(chunk) => chunk,
+            Values::Many(chunks) => chunks.entry(key).or_insert_with(new_chunk),
+            Values::First(_) => unreachable!("it has made way for a chunk"),
+        }
+    }
+
+    /// Drops the chunk `key`, which has nothing.
+    fn drop_chunk(&mut self, key: u64) {
+        if let Values::Many(chunks) = self {
+            chunks.remove(&key);
+            if !chunks.is_empty() {
+                return;
+            }
+        }
+        *self = Values::First(None);
+    }
 }
 
 impl<T> Default for PageMap<T> {
@@ -266,7 +351,7 @@ fn place(index: u64) -> (u64, usize) {
 impl<T> PageMap<T> {
     pub const fn new() -> PageMap<T> {
         PageMap {
-            chunks: BTreeMap::new(),
+            values: Values::First(None),
             len: 0,
         }
     }
@@ -281,37 +366,32 @@ impl<T> PageMap<T> {
 
     pub fn get(&self, index: u64) -> Option<&T> {
         let (key, at) = place(index);
-        self.chunks.get(&key)?[at].as_ref()
+        self.values.chunk(key)?.get(at)?.as_ref()
     }
 
     pub fn get_mut(&mut self, index: u64) -> Option<&mut T> {
         let (key, at) = place(index);
-        self.chunks.get_mut(&key)?[at].as_mut()
+        self.values.chunk_mut(key)?.get_mut(at)?.as_mut()
     }
 
-    /// The value at `index`, which goes if `keep` refuses it.
+    /// The value at `index`, which goes if `keep` refuses it. The node it was
+    /// in stays, though it may be empty.
     pub fn get_if(&mut self, index: u64, keep: impl FnOnce(&mut T) -> bool) -> Option<&mut T> {
         let (key, at) = place(index);
-        let Entry::Occupied(mut chunk) = self.chunks.entry(key) else {
-            return None;
-        };
-        if keep(chunk.get_mut()[at].as_mut()?) {
-            return chunk.into_mut()[at].as_mut();
+        let slot = self.values.chunk_mut(key)?.get_mut(at)?;
+        if !keep(slot.as_mut()?) {
+            *slot = None;
+            self.len -= 1;
         }
-        chunk.get_mut()[at] = None;
-        self.len -= 1;
-        if chunk.get().iter().all(Option::is_none) {
-            chunk.remove();
-        }
-        None
+        slot.as_mut()
     }
 
     /// What is at `index` and at the indexes after it, as far as the one search
     /// for `index` reaches, which is 16 of them at most.
     pub fn near_mut(&mut self, index: u64) -> impl Iterator<Item = Option<&mut T>> {
         let (key, at) = place(index);
-        let chunk = self.chunks.get_mut(&key);
-        let mut values = chunk.map(|chunk| chunk[at..].iter_mut());
+        let chunk = self.values.chunk_mut(key);
+        let mut values = chunk.and_then(|chunk| Some(chunk.get_mut(at..)?.iter_mut()));
         (at..CHUNK).map(move |_| values.as_mut()?.next()?.as_mut())
     }
 
@@ -319,14 +399,14 @@ impl<T> PageMap<T> {
     /// did.
     pub fn insert(&mut self, index: u64, value: T) -> bool {
         let (key, at) = place(index);
-        let chunk = self
-            .chunks
-            .entry(key)
-            .or_insert_with(|| Box::new([const { None }; CHUNK]));
-        if chunk[at].is_some() {
+        let slot = match &mut self.values {
+            Values::First(first) if index == 0 => first,
+            values => &mut values.chunk_to_fill(key)[at],
+        };
+        if slot.is_some() {
             return false;
         }
-        chunk[at] = Some(value);
+        *slot = Some(value);
         self.len += 1;
         true
     }
@@ -334,10 +414,10 @@ impl<T> PageMap<T> {
     /// Takes the value at `index` out. Allocates nothing.
     pub fn remove(&mut self, index: u64) -> Option<T> {
         let (key, at) = place(index);
-        let chunk = self.chunks.get_mut(&key)?;
-        let value = chunk[at].take()?;
+        let chunk = self.values.chunk_mut(key)?;
+        let value = chunk.get_mut(at)?.take()?;
         if chunk.iter().all(Option::is_none) {
-            self.chunks.remove(&key);
+            self.values.drop_chunk(key);
         }
         self.len -= 1;
         Some(value)
@@ -345,11 +425,19 @@ impl<T> PageMap<T> {
 
     /// The values at the indexes of `range`, in order.
     pub fn range(&self, range: Range<u64>) -> impl Iterator<Item = (u64, &T)> {
-        let chunks = range.start / CHUNK as u64..range.end.div_ceil(CHUNK as u64);
-        let chunks = chunks.start..chunks.end.max(chunks.start);
-        self.chunks
-            .range(chunks)
-            .flat_map(|(&key, chunk)| (key * CHUNK as u64..).zip(chunk.iter()))
+        let keys = range.start / CHUNK as u64..range.end.div_ceil(CHUNK as u64);
+        let keys = keys.start..keys.end.max(keys.start);
+        let (first, chunks) = match &self.values {
+            Values::Many(chunks) => (None, Some(chunks.range(keys))),
+            values => (values.chunk(0), None),
+        };
+        let chunks = chunks.into_iter().flatten();
+        let chunks = chunks.map(|(&key, chunk)| (key, &chunk[..]));
+        first
+            .map(|chunk| (0, chunk))
+            .into_iter()
+            .chain(chunks)
+            .flat_map(|(key, chunk)| (key * CHUNK as u64..).zip(chunk))
             .filter(move |(index, _)| range.contains(index))
             .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
     }
@@ -357,7 +445,7 @@ impl<T> PageMap<T> {
     /// Drops the values at the indexes of `range` that `keep` refuses.
     pub fn retain(&mut self, range: Range<u64>, mut keep: impl FnMut(u64, &mut T) -> bool) {
         let mut next = range.start / CHUNK as u64;
-        while let Some((&key, chunk)) = self.chunks.range_mut(next..).next() {
+        while let Some((key, chunk)) = self.values.next_chunk_mut(next) {
             let first = key * CHUNK as u64;
             if first >= range.end {
                 break;
@@ -372,7 +460,7 @@ impl<T> PageMap<T> {
                 }
             }
             if chunk.iter().all(Option::is_none) {
-                self.chunks.remove(&key);
+                self.values.drop_chunk(key);
             }
             next = key + 1;
         }
