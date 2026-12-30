@@ -122,7 +122,8 @@ x86_64 = [
     "debug", "firmware", "services", "nixos", "nixos-beside", "nixos-fallback",
     "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
     "nixos-installed-confirmed", "nixos-installed-failed",
-    "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
+    "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
+    "nixos-installed-onward",
     "nixos-login", "xfstests", "mail-epitaph", "containers",
 ]
 # Emulated. It boots the server that x86_64 has no need to boot twice, and not
@@ -388,7 +389,8 @@ paths = [
 ]
 x86_64 = [
     "nixos-installed-confirmed", "nixos-installed-failed",
-    "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
+    "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
+    "nixos-installed-onward",
 ]
 
 # The machines of which the module names what Epitaph lacks. Only the build of
