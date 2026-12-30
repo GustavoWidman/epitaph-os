@@ -121,7 +121,8 @@ pub trait MemoryObject: Send + Sync {
         None
     }
 
-    /// The pages, if they are the ring of a context of `io_setup`.
+    /// The pages, if they are the ring of a context of `io_setup` or of an
+    /// `io_uring`.
     fn ring(&self) -> Option<&KernelPages> {
         None
     }
@@ -345,13 +346,37 @@ pub struct KernelPages {
     frames: Vec<PhysAddr>,
     /// Those that others have too are charged with them.
     charge: Charge,
-    /// The objects of a program that the pages came from. They go on counting
-    /// as mapped, so that nobody seals a file that the kernel writes to.
-    sources: Option<DropInTask<Vec<Arc<dyn MemoryObject>>>>,
+    /// What a program had there before, in order. Its objects go on counting as
+    /// mapped, so that nobody seals a file that the kernel writes to.
+    sources: Option<DropInTask<Vec<Source>>>,
     is_ring: bool,
     /// The vDSO that they are a copy of, for time namespaces.
     copied_from: Option<Arc<dyn MemoryObject>>,
     serial: Serial,
+}
+
+/// Pages in a row of an object.
+pub(super) struct Source {
+    object: Arc<dyn MemoryObject>,
+    first: u64,
+    count: u64,
+}
+
+impl Source {
+    /// Adds page `index` of `object` to those in `sources`.
+    pub(super) fn add(sources: &mut Vec<Source>, object: &Arc<dyn MemoryObject>, index: u64) {
+        let follows = |last: &&mut Source| {
+            Arc::ptr_eq(&last.object, object) && last.first + last.count == index
+        };
+        match sources.last_mut().filter(follows) {
+            Some(last) => last.count += 1,
+            None => sources.push(Source {
+                object: object.clone(),
+                first: index,
+                count: 1,
+            }),
+        }
+    }
 }
 
 impl KernelPages {
@@ -365,8 +390,9 @@ impl KernelPages {
         Some(pages)
     }
 
-    /// `count` zeroed pages for the ring of a context of `io_setup`. Each notes
-    /// who pays for it, as those of programs do, for the next kernel.
+    /// `count` zeroed pages for the ring of a context of `io_setup` or of an
+    /// `io_uring`. Each notes who pays for it, as those of programs do, for the
+    /// next kernel.
     pub fn new_ring(count: usize) -> Option<KernelPages> {
         let mut pages = KernelPages::arrived_ring(Vec::new());
         for _ in 0..count {
@@ -404,7 +430,7 @@ impl KernelPages {
     }
 
     /// Keeps the objects that the pages came from.
-    pub(super) fn keep(&mut self, sources: Vec<Arc<dyn MemoryObject>>) {
+    pub(super) fn keep(&mut self, sources: Vec<Source>) {
         self.sources = Some(sources.into());
     }
 

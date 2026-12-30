@@ -22,7 +22,7 @@ pub(super) struct Area(Arc<KernelPages>);
 impl Area {
     /// `pages` zeroed pages.
     pub fn new(pages: usize) -> Result<Area, Errno> {
-        let pages = KernelPages::new(pages).ok_or(Errno::ENOMEM)?;
+        let pages = KernelPages::new_ring(pages).ok_or(Errno::ENOMEM)?;
         Ok(Area(Arc::new(pages)))
     }
 
@@ -37,7 +37,7 @@ impl Area {
         for at in 0..pages as u64 {
             uaccess::read::<u8>(address.wrapping_add(at * page))?;
         }
-        let mut spare = Some(KernelPages::new(pages).ok_or(Errno::ENOMEM)?);
+        let mut spare = Some(KernelPages::new_ring(pages).ok_or(Errno::ENOMEM)?);
         let mm = current().thread().mm();
         // Pages may go to swap again after the reads above.
         mm.with_faults(|space| space.share(VirtAddr::new(address), &mut spare))
