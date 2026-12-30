@@ -1715,7 +1715,7 @@ enum Room {
 fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>) -> Room {
     sched::memory_stall(|| {
         let began = time::now().as_nanos();
-        let room = room_for(short, pages, busy, servers);
+        let room = room_for(short, pages, busy, servers, began);
         // One that may hold something gets less than there is.
         if !busy && short.is_for_need() {
             let got = matches!(room, Room::Made);
@@ -1730,9 +1730,9 @@ fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>
 /// itself, so that counts only for a while: for a group up to `until`, which
 /// the first look sets, and for the machine as [`NEED`] says. What a loop disk
 /// took since [`caches::left_written`] returned `before` counts as well: the
-/// caller may have looked for pages too early to find it. For who would end a
-/// process next, and holds nothing.
-fn may_come_back(short: Short, until: &mut Option<Instant>, before: usize) -> bool {
+/// caller, whose round began at `began`, may have looked for pages too early to
+/// find it. For who would end a process next, and holds nothing.
+fn may_come_back(short: Short, until: &mut Option<Instant>, before: usize, began: u64) -> bool {
     /// How long a group waits. Linux waits as long for what is being written.
     const WITHIN: Duration = Duration::from_millis(100);
     if !caches::may_go_soon(short.account(), before) {
@@ -1740,14 +1740,20 @@ fn may_come_back(short: Short, until: &mut Option<Instant>, before: usize) -> bo
     }
     let now = time::now();
     match short {
-        Short::Machine => NEED.lock().waits_for_server(now.as_nanos()),
+        Short::Machine => NEED.lock().waits_for_server(began, now.as_nanos()),
         Short::Group(_) => now < *until.get_or_insert(now + WITHIN),
     }
 }
 
 /// One round: goes through what is protected less and less until something
 /// went, or else ends a process.
-fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>) -> Room {
+fn room_for(
+    short: Short,
+    pages: u64,
+    busy: bool,
+    servers: &mut Option<Instant>,
+    began: u64,
+) -> Room {
     let areas = swap::opened();
     short.empty_stocks();
     if short.excess(pages) == 0 {
@@ -1757,7 +1763,7 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
     let written = caches::left_written();
     let need = look_at_need(short);
     // The time that servers get runs from the first round that may count.
-    let waits = need.is_some() && !busy && may_come_back(short, servers, written);
+    let waits = need.is_some() && !busy && may_come_back(short, servers, written, began);
     let is_over = need.is_some_and(|need| need.is_over) && !busy && !waits;
     let kept = need.map_or(0, |need| need.kept);
     let choice = Choice::new(short.account(), Reclaimer::Direct);
@@ -1774,7 +1780,7 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
     if let Some(room) = room {
         return room;
     }
-    if !busy && may_come_back(short, servers, written) {
+    if !busy && may_come_back(short, servers, written, began) {
         return Room::Soon;
     }
     // One that is killed needs no room, and may have broken its look off.

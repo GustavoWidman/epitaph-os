@@ -392,7 +392,7 @@ fn beside_server(ms: u64, is_stuck: bool, begins: u64, files: impl Fn(u64) -> u6
         let programs = now / (5 * MS);
         let counts = [at as u32 * 10, at as u32 * 4];
         let look = need.look(now, memory(files(at), programs), counts);
-        let waits = at >= begins && need.waits_for_server(now);
+        let waits = at >= begins && need.waits_for_server(now, now);
         if look.is_over && !waits {
             return Some(at);
         }
@@ -433,7 +433,7 @@ fn a_server_has_its_time_again_after_an_end_or_a_pause() {
     let mut now = 5000 * MS;
     let last = |need: &mut Need, now: &mut u64| {
         let from = *now;
-        while need.waits_for_server(*now) {
+        while need.waits_for_server(*now, *now) {
             *now += 10 * MS;
             assert!(*now < from + 10_000 * MS);
         }
@@ -445,6 +445,32 @@ fn a_server_has_its_time_again_after_an_end_or_a_pause() {
     assert_eq!(last(&mut need, &mut now), 1500);
     need.end();
     assert_eq!(last(&mut need, &mut now), 1500);
+}
+
+/// A look at all of memory may take longer than the pause after which servers
+/// have their time again.
+#[test]
+fn a_server_that_never_answers_ends_when_looks_take_long() {
+    for look_takes in [10, 400, 1100, 5000] {
+        let mut need = Need::new();
+        let mut now = 5000 * MS;
+        let mut rounds = 0;
+        loop {
+            let began = now;
+            // Once when the round begins, and once when it found nothing.
+            let _ = need.waits_for_server(began, now);
+            now += look_takes * MS;
+            if !need.waits_for_server(began, now) {
+                break;
+            }
+            now += MS;
+            rounds += 1;
+            assert!(rounds < 200, "rounds of {look_takes} ms go on for ever");
+        }
+        let most = 1510u64.div_ceil(look_takes).max(3);
+        assert!((2..=most).contains(&rounds), "{look_takes}: {rounds}");
+        assert!(now >= 6500 * MS, "{look_takes}: over too early");
+    }
 }
 
 #[test]
