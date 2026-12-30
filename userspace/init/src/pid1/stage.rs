@@ -106,25 +106,31 @@ fn build(plan: &mut Plan) -> io::Result<()> {
             .map_err(|error| named(&link.path, error))?;
     }
 
-    let mut text = String::new();
-    table.read_to_string(&mut text)?;
-    let places = text.lines().filter_map(|line| line.split(' ').nth(4));
-    let mounts: Vec<String> = places
-        .filter_map(|place| {
-            let place = mount_table::unescape(place);
-            let seen = below(&place, STAGE)?;
-            Some(if seen.is_empty() { "/" } else { seen }.to_string())
+    let mut text = Vec::new();
+    table.read_to_end(&mut text)?;
+    let mounts: Vec<(String, bool)> = mount_table::all(&text)
+        .filter_map(|mounted| {
+            let seen = below(&mounted.place, STAGE)?;
+            let seen = if seen.is_empty() { "/" } else { seen };
+            Some((seen.to_string(), mounted.is_autofs()))
         })
         .collect();
-    let mounts: Vec<&str> = mounts.iter().map(String::as_str).collect();
     for entry in &plan.entries {
-        let is_there = entry.is_outside() || mounts.contains(&entry.path.as_str());
+        let is_there = entry.is_outside() || mounts.iter().any(|(path, _)| *path == entry.path);
         if entry.state == State::Mounted && !is_there {
             let error = io::Error::other("the mount is not there");
             return Err(named(&entry.path, error));
         }
     }
-    for (path, change) in plan.changes(&mounts) {
+    // Whoever goes to an automount while somebody else's visit mounts it waits
+    // for that, also to change its flags. What is mounted there already has a
+    // line of its own.
+    let to_change: Vec<&str> = mounts
+        .iter()
+        .filter(|(_, is_autofs)| !is_autofs)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    for (path, change) in plan.changes(&to_change) {
         let mut attributes = Attributes::default();
         for (on, bit) in [
             (change.read_only, ns::ATTR_RDONLY),

@@ -136,16 +136,21 @@ fn common<'a>(
     same
 }
 
+/// Every mount in the table `text`, also the automounts.
+pub fn all(text: &[u8]) -> impl Iterator<Item = Mounted> + '_ {
+    lines(text).filter_map(parse)
+}
+
 /// Whether nothing is mounted at `place` but an autofs, by the table `text`.
 pub fn only_waits(text: &[u8], place: &str) -> bool {
-    let here = lines(text).filter_map(parse).filter(|it| it.place == place);
+    let here = all(text).filter(|it| it.place == place);
     let mut waits = here.map(|mounted| mounted.is_autofs()).peekable();
     waits.peek().is_some() && waits.all(|it| it)
 }
 
 impl Mounted {
     /// It is no mount of its own, but waits for one.
-    fn is_autofs(&self) -> bool {
+    pub fn is_autofs(&self) -> bool {
         self.kind == "autofs"
     }
 }
