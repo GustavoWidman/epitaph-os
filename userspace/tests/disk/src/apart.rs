@@ -183,7 +183,9 @@ impl ApartTrees {
     pub fn end(self) {
         let Self { kept, busy, .. } = self;
         busy.look();
-        busy.end();
+        // Its children have the files that it got from here, which keep the
+        // mounts in use.
+        busy.end_with_group();
         let [made, file, owned] = kept.map(|(_, tree)| tree);
         must(attach(number(&made), PLACE), "move_mount");
         let read = fs::read_to_string(format!("{PLACE}/file"));
@@ -195,12 +197,12 @@ impl ApartTrees {
         // Whoever closes it takes nothing away any more.
         drop(made);
         must(fs::metadata(format!("{PLACE}/file")), "its file");
-        must(unmount(PLACE, 0), PLACE);
+        must(unmount(PLACE, 0), "unmounting the filesystem");
         must(attach(number(&owned), PLACE), "move_mount");
         let owner = must(fs::metadata(format!("{PLACE}/file")), PLACE).uid();
         expect(owner >= 10_000, true, "another owner");
         drop(owned);
-        must(unmount(PLACE, 0), PLACE);
+        must(unmount(PLACE, 0), "unmounting the one with other owners");
         let place = format!("{FROM}/place");
         must(fs::write(&place, ""), &place);
         must(attach(number(&file), &place), "move_mount");
@@ -261,6 +263,7 @@ fn put_somewhere(name: &str, tree: OwnedFd, tells: bool) {
 /// them, wherever a start finds them. Each look finds that all did more.
 fn never_rests() -> impl FnMut() {
     static DONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    must(call(Sys::setpgid, [0, 0]), "setpgid");
     must(unshare(CLONE_NEWNS), "unshare");
     mount("none", "/", "", MS_PRIVATE | MS_REC, "");
     let turns: [fn(); 3] = [
