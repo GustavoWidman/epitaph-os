@@ -50,10 +50,12 @@ boot::user                                       74          70     126         
 boot::xfstests                                    3           -       -            -            -             -
 cairn::access_times                               3           -       3            -            -             -
 cairn::big_dir                                    0           -       2            -            -             -
+cairn::cached_files                               2           -      13            -            -             -
 cairn::cgroup_cache                               0           -       4            -            -             -
 cairn::cgroup_protection                          1           -       5            -            -             -
 cairn::direct_holes                               0           -       4            -            -             -
 cairn::dirty_periods                              8           -       8            -            -             -
+cairn::files_give_way                             3           -      13            -            -             -
 cairn::full_disk                                  2           -      10            -            -             -
 cairn::listings_beside_changes                    1           -       7            -            -             -
 cairn::listings_while_removing                    0           -       9            -            -             -
@@ -161,6 +163,7 @@ disk::bench_syncs_beside_stream                   6           -       -         
 disk::big_dir                                     0           -       2            -            1             5
 disk::block_maps                                  -           -       -            -            -             3
 disk::block_sizes                                11           -       8            -           17            15
+disk::cached_files                                1           -      26            -            1             -
 disk::cgroup_cache                                0           -       4            -            1             3
 disk::cgroup_protection                           1           -       6            -            1             4
 disk::copied_ranges                               -           -       -            -            -             3
@@ -173,6 +176,7 @@ disk::disk_line                                   2           -      20         
 disk::few_inodes                                  1           -       5            -            3            10
 disk::file_caps                                   -           -       -            -            -             3
 disk::file_ends                                   -           -       -            -            -             2
+disk::files_give_way                              1           -      28            -            2             -
 disk::filesystem_names                            3           -       5            -            7            12
 disk::fitrim                                      -           -       -            -            -             3
 disk::found_damage                                0           -       2            -            2             -
@@ -257,6 +261,7 @@ kexec::bpf                                        6           -      13         
 kexec::confined                                   6           -      15            -            -             -
 kexec::container                                  6           -      19            -            -             -
 kexec::damage                                     6           -       4            -            -             -
+kexec::databases                                 28           -       -            -            -             -
 kexec::disks_again                                6           -       8            -            -             -
 kexec::event_loop                                13           -      32            -            -             -
 kexec::family                                    14           -      34            -            -             -
@@ -274,6 +279,7 @@ kexec::namespaces                                 6           -      17         
 kexec::network                                   43           -     205            -            -             -
 kexec::networks                                   7           -      17            -            -             -
 kexec::nfs                                       38           -      60            -            -             -
+kexec::nfs_carried                               33           -       -            -            -             -
 kexec::nfs_watched                               22           -      49            -            -             -
 kexec::opened                                    16           -      99            -            -             -
 kexec::overlays                                  12           -      21            -            -             -
@@ -282,6 +288,7 @@ kexec::pids                                       6           -      22         
 kexec::pipeline                                  17           -      25            -            -             -
 kexec::program                                   11           -      47            -            -             -
 kexec::queues                                    20           -      27            -            -             -
+kexec::rings                                     16           -       -            -            -             -
 kexec::secrets                                   25           -      15            -            -             -
 kexec::sockets                                   15           -      33            -            -             -
 kexec::swap                                      59           -      74            -            -             -
@@ -588,6 +595,7 @@ user::fuse_model                                  0           0       6         
 user::fuse_order                                  2           2       3            3            5             4
 user::fuse_owed                                   4           4       4            4           15             9
 user::fuse_pages                                  0           5       5            2            0             -
+user::fuse_rests                                  2           2      13           10            3             -
 user::futex_places                                -           -       -            -            -             3
 user::handover_survey                             0           0       2            2            0             -
 user::ip_tunnels                                  1           1       7            7            1            22
