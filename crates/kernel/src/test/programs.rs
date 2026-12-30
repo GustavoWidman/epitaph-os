@@ -253,6 +253,10 @@ pub(super) const TESTS: &[Test] = &[
         "a_filter_is_left_as_it_was_seen",
         filter::a_filter_is_left_as_it_was_seen,
     ),
+    (
+        "a_filter_looks_while_something_times_out",
+        filter::a_filter_looks_while_something_times_out,
+    ),
 ];
 
 fn machine() -> Box<Record> {

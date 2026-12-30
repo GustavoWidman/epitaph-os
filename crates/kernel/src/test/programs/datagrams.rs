@@ -225,7 +225,7 @@ fn send(socket: &UdpSocket, len: usize) -> TestResult {
 }
 
 /// As the last file of the socket does.
-fn close(socket: &Arc<UdpSocket>) -> TestResult {
+pub(super) fn close(socket: &Arc<UdpSocket>) -> TestResult {
     let file = vfs::OpenFile::anonymous(socket.clone(), OpenFlags::O_RDWR);
     drop(file.map_err(|_| "a file does not open")?);
     Ok(())
