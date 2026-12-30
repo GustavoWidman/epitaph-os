@@ -7,7 +7,7 @@
 //! list of the process's threads, so signals and `/proc` pass them by, but
 //! what they use counts as the process's.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     ops::Range,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -420,8 +420,8 @@ fn start_thread(
 /// The user side of a kernel thread of `process`. It is never inlined, so that
 /// what it is built from is not in the frame of the caller.
 #[inline(never)]
-fn new_thread(process: &Arc<Process>, name: &str) -> Thread {
-    let thread = Thread::new(
+fn new_thread(process: &Arc<Process>, name: &str) -> Box<Thread> {
+    let thread = Box::new(Thread::new(
         process.pid(),
         process.clone(),
         current().thread().cred(),
@@ -429,7 +429,7 @@ fn new_thread(process: &Arc<Process>, name: &str) -> Thread {
         Resources::default(),
         ThreadSignals::new(u64::MAX, NO_ALTSTACK),
         CurrentArch::new_user_context(),
-    );
+    ));
     thread.set_comm(name.as_bytes());
     thread
 }

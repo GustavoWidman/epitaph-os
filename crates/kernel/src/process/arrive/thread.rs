@@ -1,6 +1,6 @@
 //! What a thread has to itself, but for its registers.
 
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use ::cred::{CapSet, Cred, Securebits};
@@ -43,7 +43,7 @@ pub fn made(
     cred: Arc<Cred>,
     resources: Resources,
     context: UserContext,
-) -> Made<Thread> {
+) -> Made<Box<Thread>> {
     // Without `..`, as whoever adds a field has to see to it here.
     let parts::Thread {
         tid,
@@ -95,7 +95,7 @@ pub fn made(
     signals.saved_mask = blocked_before.map(|blocked| blocked & !UNBLOCKABLE);
     signals.pending = pending(waiting, &cred)?;
     let counted = Counted::thread(cred.uid);
-    let mut thread = Thread::new(
+    let mut thread = Box::new(Thread::new(
         *tid,
         process.clone(),
         cred,
@@ -103,7 +103,7 @@ pub fn made(
         resources,
         signals,
         context,
-    );
+    ));
     let events = usage(used).events;
     thread.started = Instant::from_nanos(*started);
     thread.login = SpinLock::new(Login {

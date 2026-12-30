@@ -1,4 +1,4 @@
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use core::{
     array,
     cell::UnsafeCell,
@@ -261,7 +261,6 @@ impl Task {
         stack: KernelStack,
         entry: extern "C" fn(usize) -> !,
         arg: usize,
-        user: Option<Thread>,
     ) -> Self {
         let top = stack.top();
         let below_frame = (top - size_of::<TrapFrame>()) & !15;
@@ -310,8 +309,14 @@ impl Task {
             closing: IrqSpinLock::new(None),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             traced: crate::kcov::Traced::new(),
-            user,
+            user: None,
         }
+    }
+
+    /// Gives a new task its user side.
+    #[inline(never)]
+    pub(super) fn set_user(&mut self, thread: Box<Thread>) {
+        self.user = Some(*thread);
     }
 
     /// The thread that booted `cpu`, which keeps its boot stack.

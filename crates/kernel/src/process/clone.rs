@@ -1,7 +1,7 @@
 //! `clone`: new threads and processes. `fork`, `vfork`, `posix_spawn` and
 //! `pthread_create` all arrive here.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{ptrace::TraceEvent, CloneFlags, Errno, OpenFlags, Signal};
@@ -415,15 +415,19 @@ struct Made {
     vfork: Option<Arc<Completion>>,
 }
 
-/// Makes the thread that the caller's `thread` asks for. It is never inlined, so
-/// that the thread and its registers are not in the frame of `clone`.
+/// What the thread starts with that the caller's `thread` asks for, from its own
+/// or from `args`. It is never inlined, so that the thread and its registers are
+/// in no frame that is still there when the task is made.
 #[inline(never)]
-fn new_thread(
-    frame: &TrapFrame,
+fn copy_thread(
     args: &CloneArgs,
     thread: &Thread,
-    parts: Parts,
-) -> Result<Made, Errno> {
+    tid: Pid,
+    process: Arc<Process>,
+    cred: Arc<Cred>,
+    counted: Counted,
+    resources: Resources,
+) -> Box<Thread> {
     let (mask, altstack) = thread.with_signals(|signals| (signals.mask, signals.altstack));
     // A thread on its own stack starts without the caller's alternate
     // signal stack; a forked or vforked child keeps it.
@@ -434,15 +438,15 @@ fn new_thread(
     if args.has(CloneFlags::CLONE_SETTLS) {
         CurrentArch::set_context_tls(&mut context, args.tls);
     }
-    let child = Thread::new(
-        parts.tid,
-        parts.process.clone(),
-        parts.cred,
-        Some(parts.counted),
-        parts.resources,
+    let child = Box::new(Thread::new(
+        tid,
+        process,
+        cred,
+        Some(counted),
+        resources,
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,
-    );
+    ));
     if let Some(context) = thread.io_context.get() {
         let priority = context.load(Ordering::Relaxed);
         if args.has(CloneFlags::CLONE_IO) {
@@ -476,6 +480,26 @@ fn new_thread(
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }
+    child
+}
+
+/// Makes the thread that the caller's `thread` asks for.
+#[inline(never)]
+fn new_thread(
+    frame: &TrapFrame,
+    args: &CloneArgs,
+    thread: &Thread,
+    parts: Parts,
+) -> Result<Made, Errno> {
+    let child = copy_thread(
+        args,
+        thread,
+        parts.tid,
+        parts.process.clone(),
+        parts.cred,
+        parts.counted,
+        parts.resources,
+    );
     let vfork = args.has(CloneFlags::CLONE_VFORK).then(Completion::new);
     *child.vfork.lock() = vfork.clone();
 
