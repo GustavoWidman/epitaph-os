@@ -1730,7 +1730,7 @@ A pull request also has to raise the workspace version in `Cargo.toml` and `Carg
 
 No job may take more than 25 minutes, which its `timeout-minutes` enforces, and the whole should take about five.
 
-Nothing runs on `main` after a merge but [the caches](#what-the-jobs-compile) and a release. `.github/workflows/nightly.yml` runs at 03:00 in Brasília, in one run whose failure GitHub mails:
+Nothing runs on `main` after a merge but [the caches](#what-the-jobs-compile) and a release. `.github/workflows/nightly.yml` runs in the night, in one run whose failure GitHub mails:
 
 | Part | When it is due |
 | --- | --- |
@@ -1777,7 +1777,7 @@ The packages are evaluated from a copy of the files in their key alone, so a fil
 
 `.github/workflows/caches.yml` makes the entries, on `main` alone. It boots nothing and runs no test. Its first job compares what is kept with the commit, in a quarter of a minute. `.github/scripts/caches.py` says there which entries of the list in `.github/caches.toml` to make again:
 
-| Entry | After a merge that changes something that is built | At 02:00 in Brasília |
+| Entry | After a merge that changes something that is built | In the night |
 | --- | --- | --- |
 | `cargo-x86_64`, `cargo-aarch64` | If half of the code is stale | If any crate changed |
 | The other `cargo-*` | Not at all | If any crate changed |

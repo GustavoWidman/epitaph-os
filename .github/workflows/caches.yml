@@ -20,8 +20,9 @@ on:
       - .github/caches.toml
       - .github/workflows/caches.yml
   schedule:
-    # 02:00 in Brasília, an hour before the nightly run.
-    - cron: "0 5 * * *"
+    # 20:07 in Brasília, an hour before the nightly run. GitHub starts it hours
+    # later, see nightly.yml.
+    - cron: "7 23 * * *"
   workflow_dispatch:
 
 # One that runs is not cancelled, or merges in a row would leave no build at all.
