@@ -44,6 +44,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    cell::Cell,
     fmt,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
@@ -570,6 +571,10 @@ impl Attached {
         }
     }
 
+    fn nth(&self, at: usize) -> Option<Weak<Ring>> {
+        self.rings.lock().get(at).cloned()
+    }
+
     /// Takes the rings that are still there from the thread, which is done
     /// with all of them.
     fn detach(&self) -> Vec<Arc<Ring>> {
@@ -577,6 +582,125 @@ impl Attached {
         drop(registered);
         let rings = core::mem::take(&mut *self.rings.lock());
         rings.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+/// Waits until what it gets returns a value.
+pub type Wait<'a> = &'a dyn Fn(&dyn Fn() -> Option<()>);
+
+/// Has the transfers of the calling thread end, with whatever else [ends by
+/// itself](request::Request::ends_by_itself) and the requests linked to it, or
+/// gives up once it `is_over`. The results are in the rings then: also in one
+/// made with `IORING_SETUP_DEFER_TASKRUN`, whose thread did not ask for them.
+/// `wait` hears of the latter.
+pub fn finish_transfers(is_over: &dyn Fn() -> bool, wait: Wait<'_>) {
+    let current = current();
+    let mut at = 0;
+    while let Some(ring) = current.thread().rings.nth(at) {
+        at += 1;
+        let ring = ring.upgrade();
+        if ring.is_some_and(|ring| ring.finish_transfers_of(current.task(), is_over, wait)) {
+            // The work that is left for a thread is that of all its rings.
+            at = 0;
+        }
+    }
+}
+
+impl Ring {
+    /// Does what was left for the calling thread and has to be done before that
+    /// rests. The rest stays, as a program that asks for nothing yet may still
+    /// take a timeout back. It is among `others` until [`Ring::put_back`].
+    /// Returns whether there was anything to do.
+    fn do_before_rest(&self, others: &mut Left) -> bool {
+        let had_any = work::run();
+        if !self.has(IORING_SETUP_DEFER_TASKRUN) || !self.is_issuer() {
+            return had_any;
+        }
+        let work = {
+            let mut left = self.left.lock();
+            others.is_urgent |= core::mem::take(&mut left.is_urgent);
+            core::mem::take(&mut left.work)
+        };
+        let mut first = work::Works::new();
+        for one in work {
+            match one.comes_before_rest() {
+                true => first.push(one),
+                false => others.work.push(one),
+            }
+        }
+        let has_any = !first.is_empty();
+        work::run_each(first, work::By::Owner);
+        had_any || has_any
+    }
+
+    /// Leaves `others` for `owner` again, before what came since.
+    fn put_back(&self, others: Left, owner: &Arc<Task>) {
+        let Left {
+            mut work,
+            is_urgent,
+            ..
+        } = others;
+        if !self.has(IORING_SETUP_DEFER_TASKRUN) || !self.is_issuer() {
+            return;
+        }
+        if self.has(IORING_SETUP_TASKRUN_FLAG) {
+            self.lower(IORING_SQ_TASKRUN);
+        }
+        let mut left = self.left.lock();
+        if left.is_closed {
+            drop(left);
+            return work.for_each(|work| work::leave(owner, work));
+        }
+        for one in core::mem::take(&mut left.work) {
+            work.push(one);
+        }
+        let has_any = !work.is_empty();
+        left.work = work;
+        left.is_urgent = has_any && (left.is_urgent || is_urgent);
+        drop(left);
+        if has_any {
+            if self.has(IORING_SETUP_TASKRUN_FLAG) {
+                self.raise(IORING_SQ_TASKRUN);
+            }
+            // Whoever looked meanwhile found nothing.
+            if self.is_watched.load(Ordering::SeqCst) {
+                self.head.echo(PollEvents::IN | PollEvents::RDNORM);
+            }
+        }
+    }
+
+    /// As [`finish_transfers`], for this ring and `owner`, the calling thread.
+    /// Returns whether there was anything to do.
+    fn finish_transfers_of(
+        &self,
+        owner: &Arc<Task>,
+        is_over: &dyn Fn() -> bool,
+        wait: Wait<'_>,
+    ) -> bool {
+        let is_meant = |request: &request::Request| {
+            Arc::ptr_eq(request.owner(), owner) && request.ends_by_itself()
+        };
+        // Those before it are over, so that all looks together take no longer
+        // than the list is.
+        let first = Cell::new(0);
+        let is_under_way = || {
+            let pending = self.pending.lock();
+            let next = pending.first_from(first.get(), is_meant);
+            // One that was linked to another may have got a place before that.
+            let next = next.or_else(|| pending.first_from(0, is_meant));
+            first.set(next.unwrap_or(0));
+            next.is_some()
+        };
+        let has_work = || work::is_left() || self.is_issuer() && !self.left.lock().work.is_empty();
+        let mut had_any = false;
+        let mut others = Left::default();
+        while !is_over() && (has_work() || is_under_way()) {
+            had_any |= self.do_before_rest(&mut others) | is_under_way();
+            let ready = || (is_over() || has_work() || !is_under_way()).then_some(());
+            self.while_told_of_all(|| wait(&ready));
+        }
+        self.put_back(others, owner);
+        had_any
     }
 }
 

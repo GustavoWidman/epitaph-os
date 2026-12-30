@@ -887,6 +887,10 @@ impl Work for Next {
         self.ring.let_go(self.count);
     }
 
+    fn comes_before_rest(&self) -> bool {
+        true
+    }
+
     fn place(&self) -> Pin<&work::Place> {
         // SAFETY: each is made in an `Arc`, which it never leaves.
         unsafe { Pin::new_unchecked(&self.place) }

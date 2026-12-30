@@ -35,6 +35,7 @@ use crate::{
     sched::{self, Switches, Task, WaitQueue},
     sync::IrqSpinLock,
     time::{self, Instant},
+    uring,
 };
 
 /// How long threads may take. One that is in the middle of a call finishes
@@ -173,13 +174,30 @@ pub fn is_due(thread: &Thread) -> bool {
 pub fn stand(thread: &Thread, goes_on: GoesOn) {
     let process = thread.process();
     // A disk may still write to its program, or needs it to say that it is done.
-    work::finish_transfers();
+    if !finish_transfers(thread, &|| !is_due(thread)) {
+        return;
+    }
     let entry = Entry::new(thread.tid(), goes_on);
     let is_over = || {
         let ends = matches!(process.life(), Life::Exiting(_)) || signal::is_to_end(thread);
         (ends || !is_due(thread) || !entry.is_of_now()).then_some(())
     };
     process.resumed.wait_until(is_over);
+}
+
+/// Waits until no disk needs the calling `thread` or writes to its program.
+/// Returns whether that is so: a server of files may take long, and the thread
+/// waits for one no longer than until it `is_over` or the process ends.
+pub fn finish_transfers(thread: &Thread, is_over: &dyn Fn() -> bool) -> bool {
+    let process = thread.process();
+    let ends = || matches!(process.life(), Life::Exiting(_)) || signal::is_to_end(thread);
+    let is_over = || ends() || is_over();
+    uring::finish_transfers(&is_over, &|ready| process.resumed.wait_until(ready));
+    if is_over() {
+        return false;
+    }
+    work::finish_transfers();
+    true
 }
 
 /// Runs `wait`, which waits for as long as the calling `thread` has no use for

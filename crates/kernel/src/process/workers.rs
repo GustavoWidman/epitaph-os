@@ -108,6 +108,10 @@ impl Ticket {
         self.0
     }
 
+    pub fn is_of(self, class: Class) -> bool {
+        self.place().0 == class as usize
+    }
+
     /// The index of its class, and its place among the jobs of that.
     fn place(self) -> (usize, u64) {
         let classes = CLASSES as u64;

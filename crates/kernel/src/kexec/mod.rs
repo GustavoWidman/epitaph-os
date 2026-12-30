@@ -363,7 +363,9 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let current = process::current();
     still.held_from = Some(time::now());
     // Everybody else sees to that before a rest.
-    process::work::finish_transfers();
+    if !process::rest::finish_transfers(current.thread(), &|| false) {
+        return Err(Errno::EINTR);
+    }
     let freeze = Freeze::begin_before(&carriers, current.task())?;
     let freeze = still.programs.insert(freeze);
     if !carriers.is_empty() {

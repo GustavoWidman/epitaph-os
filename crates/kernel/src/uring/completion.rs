@@ -358,6 +358,18 @@ impl Ring {
         deadline: Option<Instant>,
         ready: impl Fn() -> Option<()>,
     ) -> Result<Option<()>> {
+        let block = || poll::block(deadline, Some(Restart::Never), &ready);
+        self.while_waiter(until, least, || work::through(block))
+    }
+
+    /// Runs `wait`, and wakes the calling thread meanwhile at each result and
+    /// for all work.
+    pub(super) fn while_told_of_all(&self, wait: impl FnOnce()) {
+        self.while_waiter(self.completions.posted(), 0, wait);
+    }
+
+    /// Runs `wait` with the calling thread among those that wait for results.
+    fn while_waiter<R>(&self, until: u32, least: u32, wait: impl FnOnce() -> R) -> R {
         let waiter = Waiter {
             task: sched::current(),
             until,
@@ -373,7 +385,7 @@ impl Ring {
                 .store(waiters.len() as u32, Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
-        let result = work::through(|| poll::block(deadline, Some(Restart::Never), &ready));
+        let result = wait();
         let mut waiters = self.completions.waiters.lock();
         waiters.remove(place);
         self.completions
