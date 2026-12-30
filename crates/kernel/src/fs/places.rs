@@ -101,6 +101,11 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             if overlay.mounter().domain.is_some() {
                 return Err("an overlay that somebody within a Landlock domain mounted");
             }
+            let is_elsewhere =
+                |layer: &Path| matches!(way_of(layer.filesystem()), Ok(Way::Server(_)));
+            if overlay.layers().any(is_elsewhere) {
+                return Err(places::LAYER_ELSEWHERE);
+            }
             let is_there = overlay.layers().all(has_numbers);
             let why = "an overlay with a layer that the next kernel cannot have";
             return is_there.then_some(Way::Overlay(overlay)).ok_or(why);
@@ -462,8 +467,7 @@ pub fn rule_in_the_way(pin: &Pin) -> Option<(Vec<u8>, &'static str)> {
 /// Why the next kernel cannot watch files of `filesystem`, if it cannot.
 pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str> {
     match way_of(filesystem) {
-        Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_)) => None,
-        Ok(Way::Server(_)) => Some(places::ELSEWHERE),
+        Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_) | Way::Server(_)) => None,
         Ok(Way::Made) if is_of_groups(filesystem) => None,
         Ok(Way::Made) => Some(places::MADE),
         Err(why) => Some(why),

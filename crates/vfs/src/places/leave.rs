@@ -42,8 +42,9 @@ pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> 
 
 /// Why the next kernel does not find a file by its number.
 pub const MADE: &str = "a filesystem whose files the kernel makes itself";
-/// The same where only the places in a record are found so.
-pub const ELSEWHERE: &str = "a filesystem whose files another machine has";
+/// Why the next kernel does not make a filesystem with such a
+/// [layer](FileSystem::layer).
+pub const LAYER_ELSEWHERE: &str = "an overlay with a layer whose files another machine has";
 
 /// Files, each with the number of its filesystem.
 pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
@@ -54,7 +55,7 @@ pub struct Held {
     /// Files that no name leads to, in filesystems of their own.
     pub nameless: HeldFiles,
     /// All that have a place in filesystems of [other machines]
-    /// (Known::is_elsewhere).
+    /// (Known::is_elsewhere), and those that somebody has there without one.
     pub elsewhere: HeldFiles,
     /// The filesystems with [layers](FileSystem::layer), and the number of the
     /// mount that each of these is in.
@@ -147,6 +148,8 @@ pub struct Leaving<'a> {
     layered: BTreeMap<*const (), Layered>,
     /// Files of those that somebody has without a place.
     in_layers: HeldFiles,
+    /// The same in filesystems of [other machines](Known::is_elsewhere).
+    elsewhere: HeldFiles,
     stock: Stock,
 }
 
@@ -170,6 +173,7 @@ impl<'a> Leaving<'a> {
             ids: BTreeMap::new(),
             layered: BTreeMap::new(),
             in_layers: HeldFiles::new(),
+            elsewhere: HeldFiles::new(),
             stock: Stock::default(),
         }
     }
@@ -227,7 +231,11 @@ impl<'a> Leaving<'a> {
         let mut mounts = Vec::new();
         while let Some(Path { mount, .. }) = filesystem.layer(mounts.len()) {
             self.add_mount(mount, None)?;
-            push(&mut mounts, self.ids[&mount.id])?;
+            let number = self.ids[&mount.id];
+            if self.is_elsewhere(number) {
+                return Err(Why::Value(LAYER_ELSEWHERE));
+            }
+            push(&mut mounts, number)?;
         }
         let known = (self.know)(filesystem, false)?;
         if !mounts.is_empty() {
@@ -242,20 +250,26 @@ impl<'a> Leaving<'a> {
         Ok(known)
     }
 
+    /// Whether another machine has the files of the mount with this `number`.
+    fn is_elsewhere(&self, number: u32) -> bool {
+        let mounted = self.mounts[number as usize - 1].mounted;
+        self.mounted[mounted as usize - 1].1.is_elsewhere
+    }
+
     /// The number of `filesystem` for who has its file `inode` without a place,
-    /// if the next kernel finds its files by their numbers.
+    /// if the next kernel finds that file by its number.
     pub fn number_of(
         &mut self,
         filesystem: &Arc<dyn FileSystem>,
         inode: &Arc<dyn Inode>,
     ) -> Result<u32, Why> {
         let known = self.known(filesystem)?;
+        if known.is_elsewhere {
+            push(&mut self.elsewhere, (known.number, inode.clone()))?;
+            return Ok(known.number);
+        }
         if !known.keeps_numbers {
-            return Err(Why::Value(if known.is_elsewhere {
-                ELSEWHERE
-            } else {
-                MADE
-            }));
+            return Err(Why::Value(MADE));
         }
         if filesystem.layer(0).is_some() {
             push(&mut self.in_layers, (known.number, inode.clone()))?;
@@ -280,6 +294,7 @@ impl<'a> Leaving<'a> {
         }
         let mut held = Held {
             in_layers: self.in_layers,
+            elsewhere: self.elsewhere,
             ..Held::default()
         };
         for (dentry, part) in &self.files {

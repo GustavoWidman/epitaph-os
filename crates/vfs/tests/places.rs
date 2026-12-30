@@ -903,8 +903,8 @@ impl Files for Remote {
     }
 }
 
-/// All files that have a place are held, with a name or not, and those of a
-/// machine that says nothing are there again.
+/// All files that have a place are held, with a name or not, and one that
+/// somebody only watches. Those of a machine that says nothing are there again.
 #[test]
 fn files_of_another_machine_go_on_without_a_question_to_it() {
     let machine = Arc::new(Machine::default());
@@ -939,15 +939,19 @@ fn files_of_another_machine_go_on_without_a_question_to_it() {
     let mut leaving = Leaving::new(&mut know);
     leaving.add_tree(mounts, INITIAL).unwrap();
     let places = [&kept, &gone].map(|path| leaving.place(path).unwrap());
-    let number = leaving.number_of(kept.filesystem(), kept.inode());
-    assert_eq!(number, Err(Why::Value(vfs::places::ELSEWHERE)));
+    let watched: Arc<dyn Inode> = Remote {
+        at: machine.clone(),
+        number: 1,
+    }
+    .file(5);
+    assert_eq!(leaving.number_of(kept.filesystem(), &watched), Ok(1));
     let mut record = empty_record();
     let mut users = LeavingUsers::default();
     let held = leaving.finish(&mut record, &mut users, 77).unwrap();
     assert!(held.nameless.is_empty());
     let held = held.elsewhere.iter();
     let held: Vec<_> = held.map(|(of, file)| (*of, file.kept_number())).collect();
-    assert_eq!(held, [(1, 1), (1, 2), (1, 3), (1, 4)]);
+    assert_eq!(held, [(1, 5), (1, 1), (1, 2), (1, 3), (1, 4)]);
 
     record.user_namespaces = users.record().unwrap();
     let users = Users::of(&record.user_namespaces).unwrap();
@@ -1031,6 +1035,45 @@ impl Files for SameAgain {
     fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
         None
     }
+}
+
+/// The next kernel finds only those files of another machine that the record
+/// has, and an overlay asks for others.
+#[test]
+fn no_filesystem_goes_on_with_a_layer_of_another_machine() {
+    let mut kernel = Kernel::new();
+    kernel.directories(&["/a", "/b"]);
+    kernel.mount("/a", 7, MountFlags::default());
+    let remote = Arc::new(Remote {
+        at: Arc::default(),
+        number: 1,
+    });
+    let (mounts, flags) = (&kernel.world.mounts, MountFlags::default());
+    mounts.mount(&kernel.at("/b"), remote, flags).unwrap();
+    let layer = |path: &str| {
+        let own = mounts.layer(&kernel.at(path), &vfs::Cred::root());
+        own.unwrap()
+    };
+    let number_with = |layers: &[&str]| {
+        let filesystem: Arc<dyn FileSystem> = Arc::new(Layers {
+            root: kernel.world.tmpfs(9),
+            layers: layers.iter().map(|path| layer(path)).collect(),
+        });
+        let mut know = |filesystem: &Arc<dyn FileSystem>, _: bool| {
+            let is_elsewhere = filesystem.name() == "remote";
+            Ok(Known {
+                number: 1,
+                is_made: false,
+                keeps_numbers: !is_elsewhere,
+                is_elsewhere,
+            })
+        };
+        Leaving::new(&mut know).known(&filesystem).map(drop)
+    };
+    assert_eq!(number_with(&["/a"]), Ok(()));
+    let refused = Err(Why::Value(vfs::places::LAYER_ELSEWHERE));
+    assert_eq!(number_with(&["/b"]), refused);
+    assert_eq!(number_with(&["/a", "/b"]), refused);
 }
 
 /// Those below come first, and what somebody has of the filesystem on them is
