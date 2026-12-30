@@ -2,11 +2,13 @@
 //! The root is an encrypted volume, whose passphrase nobody has any more, and
 //! programs work with files on a disk that is encrypted and made of parts of
 //! two others. A file there, whose name is gone, is a disk with a filesystem as
-//! well. Another one is suspended all the while.
+//! well. Another one is suspended all the while. Two more are on files that only
+//! mounts in no namespace show, and one of them has a filesystem that is mounted
+//! in no namespace either.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -23,6 +25,7 @@ use cases::kernel_log::KernelLog;
 use cases::namespaces::pivot_root;
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{call, Sys, EBUSY};
+use disk::apart;
 use disk::next::{self, say, Next, INIT};
 use disk::random_byte;
 use disk::stay::{self, compare, make, mount, names, unmount, Child};
@@ -63,6 +66,11 @@ const PART: u64 = 2 * MIB;
 const ON_DISK: &str = "/dev/loop3";
 const IN_MEMORY: &str = "/dev/loop5";
 const ON_DEVICE: &str = "/dev/loop21";
+/// Those on files that a tree of mounts shows which is in no namespace. The last
+/// kernel has the tree of the second one no more.
+const IN_TREE: &str = "/dev/loop2";
+const OUT_OF_TREE: &str = "/dev/loop4";
+const LOOP_SET_FD: u64 = 0x4c00;
 /// Where the one in memory starts in its file.
 const OFFSET: u64 = 512;
 /// One that each kernel makes and that is taken away.
@@ -176,7 +184,7 @@ fn goes_on() -> ! {
         next::look_at_count(number);
         compare(&before, &disks.describe());
         children.iter().for_each(Child::look);
-        disks.look();
+        disks.look(number);
         say(&format!("made disks go on under kernel {number}"));
     }
     children.into_iter().for_each(Child::end);
@@ -199,20 +207,85 @@ struct Disks {
     /// Whose only partition the second half of the pair is on.
     second: String,
     last: String,
+    apart: Option<Apart>,
+}
+
+/// Two trees of mounts that are in no namespace.
+struct Apart {
+    /// Shows the file that a loop disk is on.
+    below: OwnedFd,
+    /// Has the filesystem on that disk.
+    above: OwnedFd,
+}
+
+impl Apart {
+    fn new() -> Self {
+        let writable = |path: &str| {
+            let file = OpenOptions::new().read(true).write(true).open(path);
+            must(file, path)
+        };
+        let on_file = |tree: &OwnedFd, name: &str| {
+            let file = writable(&apart::within(tree, "apart"));
+            let disk = writable(name);
+            let [disk_fd, file_fd] = [&disk, &file].map(|open| open.as_raw_fd() as u64);
+            must(call(Sys::ioctl, [disk_fd, LOOP_SET_FD, file_fd]), name);
+        };
+        let image = format!("{DATA}/apart");
+        let file = must(File::create(&image), &image);
+        must(file.set_len(4 << 20), &image);
+        let below = apart::copy(DATA, false);
+        on_file(&below, IN_TREE);
+        tool("mkfs.ext4", &["-q", IN_TREE]);
+        let above = apart::made("ext4", &[("source", IN_TREE)]);
+        must(fs::write(apart::within(&above, "lines"), ""), "a file");
+
+        let image = format!("{MEMORY}/apart");
+        must(fs::write(&image, bytes_from(0, START)), &image);
+        on_file(&apart::copy(MEMORY, false), OUT_OF_TREE);
+        Self { below, above }
+    }
+
+    fn look(&self, kernels: u32) {
+        let path = apart::within(&self.above, "lines");
+        let line = |at| format!("under kernel {at}\n");
+        let lines: String = (0..kernels).map(line).collect();
+        expect(must(fs::read_to_string(&path), &path), lines, "its lines");
+        let file = OpenOptions::new().append(true).open(&path);
+        must(must(file, &path).write_all(line(kernels).as_bytes()), &path);
+        let path = apart::within(&self.below, "apart");
+        let len = must(fs::metadata(&path), &path).len();
+        expect(len, 4 << 20, "the file of a loop disk");
+        let first = Ok(bytes_from(0, START));
+        expect(
+            read_at(OUT_OF_TREE, 0) == first,
+            true,
+            "one whose tree is gone",
+        );
+    }
+
+    fn end(self) {
+        drop(self.above);
+        tool("e2fsck", &["-fn", IN_TREE]);
+        for disk in [IN_TREE, OUT_OF_TREE] {
+            tool("losetup", &["--detach", disk]);
+        }
+    }
 }
 
 impl Disks {
     fn new() -> Self {
-        let own = Self {
+        let mut own = Self {
             root: stay::disk(0),
             first: stay::disk(1),
             second: stay::disk(2),
             last: stay::disk(3),
+            apart: None,
         };
         own.pair();
         own.parts();
         own.loops();
-        own.look();
+        own.apart = Some(Apart::new());
+        own.look(0);
         own
     }
 
@@ -365,7 +438,8 @@ impl Disks {
     }
 
     /// Reads what the disks have that no program works with.
-    fn look(&self) {
+    fn look(&self, kernels: u32) {
+        self.apart.iter().for_each(|apart| apart.look(kernels));
         let patches = &mapped("patches");
         let [first, second] = PARTS.map(|at| bytes_from(at * SECTOR, START));
         expect(
@@ -389,7 +463,8 @@ impl Disks {
     }
 
     /// The suspended disk goes on with its other table, and all of them end.
-    fn end(self) {
+    fn end(mut self) {
+        self.apart.take().into_iter().for_each(Apart::end);
         let resting = &mapped("resting");
         tool("dmsetup", &["resume", "resting"]);
         let second = bytes_from(PARTS[1] * SECTOR, START);
