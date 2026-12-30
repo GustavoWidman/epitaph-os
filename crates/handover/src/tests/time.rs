@@ -97,8 +97,8 @@ fn a_copy_is_of_a_vdso() {
         (of_none, |record| record.objects[7].len = 0x1000),
         ("object: a copy with pages of its own", |record| {
             let mut runs = record.runs.iter_mut();
-            let own = runs.rfind(|runs| matches!(runs.owner, Owner::Object(_)));
-            own.expect("the pages of an object").owner = Owner::Object(8)
+            let behind = runs.find(|runs| matches!(runs.owner, Owner::Object(9..)));
+            behind.expect("the pages of an object").owner = Owner::Object(8)
         }),
     ]);
 }

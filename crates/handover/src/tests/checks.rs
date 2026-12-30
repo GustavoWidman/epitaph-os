@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 62] = [
+    let of_a_program: [fn(&mut Record); 63] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -224,6 +224,7 @@ fn files_go_on_without_a_program() {
         |record| record.native_queues = sample::x86().native_queues,
         |record| record.handles = sample::x86().handles,
         |record| record.queue_events = sample::x86().queue_events,
+        |record| record.io_rings = sample::x86().io_rings,
         |record| record.timers = sample::x86().timers,
         |record| record.gone = sample::x86().gone,
         |record| record.unix_sockets = sample::x86().unix_sockets,
@@ -301,6 +302,13 @@ fn mappings_do_not_meet() {
     assert_eq!(mapping(|at| at.end += 1), part);
     let far = "address space: a mapping past the end of all pages";
     assert_eq!(mapping(|at| at.first_page = u64::MAX), far);
+    let ring = "address space: the mark of a ring on what is none";
+    for at in [2, 4, 6] {
+        let marked = after(|record| record.spaces[0].mappings[at].marks = Marks::OF_RING);
+        assert_eq!(marked, ring);
+    }
+    let private = after(|record| record.spaces[0].mappings[5].is_shared = false);
+    assert_eq!(private, ring);
 }
 
 #[test]
@@ -1264,6 +1272,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.packet_filter.clear();
             record.tracked_connections.clear();
             super::native::remove(record);
+            super::rings::remove(record);
             record.log_readers.clear();
             record.group_openings.clear();
             record.mapped_files.clear();
@@ -3307,7 +3316,7 @@ fn a_mapped_file_is_open_at_its_place() {
     let reads = after(|record| {
         record.mapped_files[0].takes_stores = false;
         record.files[19].flags = 0o100_000;
-        record.spaces[1].mappings[5].protection = Protection::READ;
+        record.spaces[1].mappings[6].protection = Protection::READ;
     });
     assert_eq!(reads, "fits");
 }
@@ -4750,7 +4759,7 @@ fn an_object_of_ipc_is_in_one_table() {
             record.segments.remove(0);
         }),
         ("address space: a segment that it does not show", |record| {
-            let log = &mut record.spaces[1].mappings[5];
+            let log = &mut record.spaces[1].mappings[6];
             log.name = Name::Segment(1);
         }),
         ("semaphore set: no such permissions", |record| {

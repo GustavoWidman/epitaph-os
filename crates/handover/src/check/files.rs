@@ -155,8 +155,8 @@ fn check_file(record: &Record, file: &File) -> Checked {
         To::Epoll(number) => exists(&record.epolls, |at| at.number, *number, NO_EPOLL),
         // Whoever has it is looked for with the serial numbers.
         To::PidFd(_) => Ok(()),
-        // Each has one file, which is looked for with the queues.
-        To::NativeQueue(_) => Ok(()),
+        // Each has one file, which is looked for with the queues and the rings.
+        To::NativeQueue(_) | To::IoRing(_) => Ok(()),
         // Each has one file, which is looked for with the sockets.
         To::Unix(_)
         | To::UdpSocket(_)
@@ -279,6 +279,7 @@ pub(super) fn is_node(record: &Record, number: u32) -> Checked {
         | To::Signals(_)
         | To::Epoll(_)
         | To::NativeQueue(_)
+        | To::IoRing(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
         | To::UdpSocket(_)
@@ -306,6 +307,7 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::Signals(_)
         | To::Epoll(_)
         | To::NativeQueue(_)
+        | To::IoRing(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
         | To::UdpSocket(_)
@@ -410,6 +412,7 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         | To::Signals(_)
         | To::Epoll(_)
         | To::NativeQueue(_)
+        | To::IoRing(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
         | To::UdpSocket(_)

@@ -74,6 +74,11 @@ pub struct Costs {
     pub place: u64,
     pub served: u64,
     pub queue_event: u64,
+    /// A ring of `io_uring` without its pages, one of those, and a result that
+    /// found no place there.
+    pub io_ring: u64,
+    pub ring_page: u64,
+    pub kept_result: u64,
     /// A file that `inotify` watches.
     pub watch: u64,
     /// An event that it heard, but for the bytes of the name in there.
@@ -472,6 +477,10 @@ impl Record {
             last.map_or(0, |last| u64::from(last.block) + 1)
         });
         let queue_events: usize = self.queue_events.iter().map(|some| some.events.len()).sum();
+        let ring_pages = self.io_rings.iter();
+        let ring_pages =
+            ring_pages.map(|own| u64::from(own.shared.pages) + u64::from(own.requests.pages));
+        let kept_results: usize = self.io_rings.iter().map(|own| own.kept.len()).sum();
         let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
         let connections = || self.tcp_connections.iter();
         let sent = connections().map(|at| {
@@ -627,6 +636,9 @@ impl Record {
             + handles().count() as u64 * costs.place
             + served.count() as u64 * costs.served
             + queue_events as u64 * costs.queue_event
+            + self.io_rings.len() as u64 * costs.io_ring
+            + ring_pages.sum::<u64>() * costs.ring_page
+            + kept_results as u64 * costs.kept_result
             + watches as u64 * costs.watch
             + events.sum::<u64>()
             + of_keys.sum::<u64>()
@@ -818,6 +830,9 @@ impl Costs {
             place: 0,
             served: 0,
             queue_event: 0,
+            io_ring: 0,
+            ring_page: 0,
+            kept_result: 0,
             watch: 0,
             event: 0,
             descriptor: 0,

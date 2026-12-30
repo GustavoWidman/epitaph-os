@@ -21,6 +21,7 @@ mod net;
 mod netfilter;
 mod queues;
 mod raw;
+mod rings;
 mod routes;
 mod tcp;
 mod tun;
@@ -41,6 +42,7 @@ pub use net::*;
 pub use netfilter::*;
 pub use queues::*;
 pub use raw::*;
+pub use rings::*;
 pub use routes::*;
 pub use tcp::*;
 pub use tun::*;
@@ -175,7 +177,7 @@ sections! {
     68 RouteRule "rule for routes" version 2,
     69 Neighbor "neighbor" version 2,
     3 Object "object" version 6 with the bytes of 4,
-    4 Space "address space" version 6 with the bytes of 5,
+    4 Space "address space" version 7 with the bytes of 5,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
     139 SwappedPages "pages in swap" version 1,
@@ -195,6 +197,7 @@ sections! {
     91 TunQueue "tun queue" version 2,
     20 Epoll "epoll" version 1,
     152 NativeQueue "queue of connections" version 1,
+    158 IoRing "ring of io_uring" version 1,
     121 Ruleset "Landlock ruleset" version 1,
     122 Rules "Landlock rules" version 1,
     123 Layer "Landlock layer" version 1,
@@ -203,7 +206,7 @@ sections! {
     87 NetlinkSocket "netlink socket" version 2,
     81 PacketFilter "packet filter" version 2,
     82 TrackedConnections "tracked connections" version 2,
-    7 File "file" version 23 with the bytes of 22,
+    7 File "file" version 24 with the bytes of 22,
     148 LoopDisk "loop disk" version 1,
     157 TreeHolder "holder of a tree of mounts" version 1,
     13 Handlers "signal handlers" version 1,
@@ -1383,8 +1386,8 @@ choices! {
         /// is in none of the runs is zeroes, and nobody may store to it if this
         /// says no.
         3 => Memory(bool),
-        /// The ring of a context of `io_setup`, all of whose pages are there. A
-        /// program may map it longer than the context lasts.
+        /// The ring of a context of `io_setup` or memory of an `io_uring`, all of
+        /// whose pages are there. A program may map it longer than either lasts.
         4 => Ring,
         /// The copy for time namespaces of the vDSO that is the object with this
         /// number, which comes before it. It has no pages in the record, as the
@@ -1424,6 +1427,7 @@ choices! {
         37 => Fifo(Fifo),
         38 => Namespace(NamespaceFile),
         39 => NativeQueue(u32),
+        40 => IoRing(u32),
     }
 
     pub enum Host {
@@ -1618,6 +1622,10 @@ bits! {
         DROPPABLE = 1 << 10,
         GROWS_DOWN = 1 << 11,
         NO_RESERVE = 1 << 12,
+        /// Private memory that an `io_uring` has its ring in. It is an object
+        /// that is mapped as shared, so that the kernel and the program see the
+        /// same, and a child of `fork` gets a copy.
+        OF_RING = 1 << 13,
     }
 
     /// The options of a socket that are on or off.
