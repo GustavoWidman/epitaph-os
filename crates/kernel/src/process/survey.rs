@@ -467,10 +467,20 @@ fn look_at_machine(namespaces: &Namespaces, seen: &mut Seen, lines: &mut Lines<'
 /// Those of a namespace that the next kernel cannot make again, with the first
 /// thread that is in it or has its file.
 fn look_at_mounts(mounts: &Arc<MountNs>, seen: &mut Seen, lines: &mut Lines<'_>) {
+    look_at_tree(mounts, || mounts.root(), seen, lines);
+}
+
+/// The same with the names as seen from `top`.
+fn look_at_tree(
+    mounts: &Arc<MountNs>,
+    top: impl FnOnce() -> Path,
+    seen: &mut Seen,
+    lines: &mut Lines<'_>,
+) {
     if !seen.trees.insert(mounts.serial()) {
         return;
     }
-    let top = &mounts.root();
+    let top = &top();
     let mut others = Vec::new();
     let mut kept = Vec::new();
     let mut ipcs = Vec::new();
@@ -638,11 +648,17 @@ fn look_through(
     }
 }
 
-/// The same as [`look_at_mounts`] and [`look_at_ipc`] for the namespace that
-/// `file` keeps, and [`look_at_domain`] for those whose credentials it has.
+/// The same as [`look_at_mounts`] and [`look_at_ipc`] for the namespace or the
+/// tree of mounts that `file` keeps, and [`look_at_domain`] for those whose
+/// credentials it has.
 fn look_at_kept(file: &OpenFile, seen: &mut Seen, lines: &mut Lines<'_>) {
     for cred in files::credentials(file) {
         look_at_domain(cred.domain.as_ref(), seen, lines);
+    }
+    // Another thread may put the tree somewhere meanwhile, and its mounts are
+    // seen from there then.
+    if let Some((tree, path)) = file.tree().zip(file.path()) {
+        look_at_tree(tree, || path.clone(), seen, lines);
     }
     if let Some(own) = file.ops_as::<NsFile>() {
         match own.namespace() {

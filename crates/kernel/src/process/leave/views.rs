@@ -6,7 +6,7 @@ use core::any::Any;
 
 use abi::Errno;
 use handover::{
-    parts::{self, Kind, View, ViewTime, INITIAL},
+    parts::{self, ApartTree, Kind, TreeHolder, View, ViewTime, INITIAL},
     sort_by_key, Record,
 };
 use vfs::{MountNs, OpenFile, Path};
@@ -52,6 +52,9 @@ pub struct Views {
     nets: Vec<NetNs>,
     /// The same as of the names. Their numbers come after those of the network.
     times: Shared<TimeNs>,
+    /// The trees of mounts that are in no namespace, each with the number of the
+    /// file that it goes with. Their numbers come after those of time.
+    apart: Vec<(u32, Arc<MountNs>)>,
     /// Those whose files are open or mounted, and those that a `proc` shows.
     kept: Vec<Namespace>,
 }
@@ -79,6 +82,13 @@ impl Views {
             }
         }
         mounted_in(first, &mut kept)?;
+        let mut apart = Vec::new();
+        for (number, file) in files.all() {
+            if let Some(tree) = file.tree() {
+                mounted_in(tree, &mut kept)?;
+                push(&mut apart, (number, tree.clone()))?;
+            }
+        }
         let mounts = all.list().iter().map(|own| own.mounts.clone());
         let mounts = Shared::of(
             mounts
@@ -166,13 +176,16 @@ impl Views {
             ipcs,
             nets,
             times,
+            apart,
             kept,
         })
     }
 
-    /// Adds all mounts of each, before anybody has a place in one.
+    /// Adds all mounts of each, and those that are in none, before anybody has a
+    /// place in one.
     pub fn add_trees(&self, places: &mut Places<'_>) -> Result<(), Errno> {
-        let mut all = self.trees();
+        let apart = self.apart().map(|(number, _, tree)| (number, tree));
+        let mut all = self.trees().chain(apart);
         all.try_for_each(|(number, mounts)| places.add_tree(mounts, number))
     }
 
@@ -275,6 +288,13 @@ impl Views {
             true => Ok(INITIAL),
             false => Ok(self.before_times() + self.times.number_of(own)?),
         }
+    }
+
+    /// The number of each tree that is in no namespace, and that of its file.
+    fn apart(&self) -> impl Iterator<Item = (u32, u32, &Arc<MountNs>)> {
+        let first = self.before_times() + self.times.len() as u32 + 1;
+        let all = (first..).zip(&self.apart);
+        all.map(|(number, (file, tree))| (number, *file, tree))
     }
 
     /// Whether nobody but the namespaces here names others from one of `all`
@@ -441,6 +461,12 @@ impl Views {
             push(&mut namespaces, namespace)?;
         }
         record.namespaces = namespaces;
+        for (number, file, tree) in self.apart() {
+            let owner = users.number_of(tree.owner())?;
+            push(&mut record.apart_trees, ApartTree { number, owner })?;
+            let tree = number;
+            push(&mut record.tree_holders, TreeHolder { file, tree })?;
+        }
         make_room(&mut record.views, self.all.len())?;
         for (number, own) in self.all.all() {
             // Without `..`, as whoever adds a field has to see to it here.

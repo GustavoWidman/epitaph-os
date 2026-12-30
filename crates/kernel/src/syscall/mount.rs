@@ -469,7 +469,7 @@ fn open_mounts(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Resul
                 }
                 _ => mounts.copy_apart(&found, recursive)?,
             };
-            (copy, Some(tree as _))
+            (copy, Some(tree))
         }
         None => (found, None),
     };

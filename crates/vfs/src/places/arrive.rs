@@ -45,7 +45,7 @@ pub trait Files {
 }
 
 /// The namespaces of mounts: the first one, and the others in the order of
-/// their numbers.
+/// their numbers, with the trees that are in none.
 pub struct Trees {
     first: Arc<MountNs>,
     others: Vec<(u32, Arc<MountNs>)>,
@@ -114,6 +114,10 @@ impl Arrived {
                 let own = first.next_arrived(left.inode, users.get(left.owner)?, left.maker);
                 asked::push(&mut others, (left.number, own)).map_err(no_memory)?;
             }
+        }
+        for left in &record.apart_trees {
+            let own = first.apart_again(users.get(left.owner)?);
+            asked::push(&mut others, (left.number, own)).map_err(no_memory)?;
         }
         let mut names = Names {
             trees: Trees { first, others },

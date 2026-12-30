@@ -26,8 +26,9 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Listing, Metadata, Refresh, Result,
-    RunSink, SetAttr, SleepyMutex, TimeSet, Told, WatchPlace, WriteAt, WriteErrors, PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Listing, Metadata, MountNs, Refresh,
+    Result, RunSink, SetAttr, SleepyMutex, TimeSet, Told, WatchPlace, WriteAt, WriteErrors,
+    PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -541,10 +542,10 @@ impl Whence {
 }
 
 enum Io {
-    /// `O_PATH`: the description only names a location, and may keep what
-    /// that is in.
+    /// `O_PATH`: the description only names a location, and may keep the tree
+    /// of mounts that is in no namespace and has that.
     Path {
-        _with: Option<Arc<dyn Any + Send + Sync>>,
+        tree: Option<Arc<MountNs>>,
     },
     /// Data and directory entries come from the inode of the path.
     Inode(AccessMode),
@@ -736,7 +737,7 @@ impl OpenFile {
     }
 
     pub(crate) fn open_path(path: Path, flags: OpenFlags) -> OpenFile {
-        OpenFile::new(Some(path), Io::Path { _with: None }, flags)
+        OpenFile::new(Some(path), Io::Path { tree: None }, flags)
     }
 
     pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> Result<OpenFile> {
@@ -812,10 +813,11 @@ impl OpenFile {
         Ok(Arc::new(file.with_rights(rights)))
     }
 
-    /// A description of `path` that only names it, and that keeps `with`, if
-    /// it is in that alone, for as long as it is there.
-    pub fn naming(path: Path, with: Option<Arc<dyn Any + Send + Sync>>) -> Arc<OpenFile> {
-        let io = Io::Path { _with: with };
+    /// A description of `path` that only names it, and that keeps the `tree` of
+    /// mounts, if it is in one that is in no namespace, for as long as it is
+    /// there.
+    pub fn naming(path: Path, tree: Option<Arc<MountNs>>) -> Arc<OpenFile> {
+        let io = Io::Path { tree };
         Arc::new(OpenFile::new(Some(path), io, OpenFlags::O_PATH))
     }
 

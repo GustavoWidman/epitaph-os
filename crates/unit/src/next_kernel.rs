@@ -59,8 +59,9 @@ const PASSING: [&str; 2] = [
 ];
 
 /// In the lines about what a program has only for a moment: a tree of mounts
-/// before it is at its place, as whoever starts a container makes one, and a
-/// file or a list of the kernel that is read in several pieces.
+/// before it is at its place, under a kernel that does not hand over any, a
+/// filesystem before it is mounted, as whoever starts a container has some, and
+/// a file or a list of the kernel that is read in several pieces.
 const BRIEF: [&str; 4] = [
     ", on a tree of mounts that is in no place",
     " leads to anon_inode:[fscontext]",

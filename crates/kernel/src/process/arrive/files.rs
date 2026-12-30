@@ -393,9 +393,16 @@ impl Needs<'_> {
                 let opener = opener(node, self.credentials)?;
                 opened(OpenFile::go_on(path, Some(queue), flags, opener, node))
             }
-            To::Node(node) => match self.mapped.get(*number) {
-                Some(file) => Ok(file),
-                None => at_place((*number, node), flags, self.credentials, among),
+            To::Node(node) => match (self.mapped.get(*number), self.tree_of(*number)) {
+                (Some(file), _) => Ok(file),
+                (None, None) => at_place((*number, node), flags, self.credentials, among),
+                (None, Some(tree)) => {
+                    let tree = among.with_number(tree)?;
+                    let path = among.path(&node.place)?;
+                    let opener = opener(node, self.credentials)?;
+                    let file = OpenFile::go_on(path, None, flags, opener, node);
+                    opened(file.and_then(|file| file.with_tree(tree)))
+                }
             },
             To::Written(written) => self.written(*number, written, flags, among),
             To::Pipe(end) => {
@@ -439,6 +446,13 @@ impl Needs<'_> {
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;
         Ok(file)
+    }
+
+    /// The number of the tree of mounts that goes with the file `number`.
+    fn tree_of(&self, number: u32) -> Option<u32> {
+        let all = &self.record.tree_holders;
+        let at = all.binary_search_by_key(&number, |holder| holder.file);
+        Some(all[at.ok()?].tree)
     }
 
     fn on_fifo(
