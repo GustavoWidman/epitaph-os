@@ -1448,8 +1448,8 @@ pub mod fuzz {
         }
     }
 
-    pub fn parse_log_changes(body: &[u8]) -> Result<()> {
-        changes(body).map(|_| ())
+    pub fn parse_log_changes(volume: &mut Volume<impl Device>, body: &[u8]) -> Result<()> {
+        volume.changes(body).map(drop)
     }
 
     pub fn load_map_index(disk: &mut impl Device, root_link: &[u8; 8]) -> Result<()> {

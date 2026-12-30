@@ -5,9 +5,16 @@ use cairn::{Volume, BLOCK, ROOT, SECTOR};
 use cairn_fuzz::{format, walk_and_read, SparseDisk, BASE, LOG, LOG_START, MAGIC, SUPER};
 use crc32c::crc32c;
 use libfuzzer_sys::fuzz_target;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 const CAP: u32 = BASE + 128;
+
+thread_local! {
+    /// The decoder reads nothing of the volume and leaves it as it is.
+    static VOLUME: RefCell<Volume<SparseDisk>> =
+        RefCell::new(format(SparseDisk::new(CAP)).unwrap());
+}
 
 fn base_disk(populated: bool, wrapped: bool) -> SparseDisk {
     static EMPTY: OnceLock<SparseDisk> = OnceLock::new();
@@ -82,7 +89,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // Always exercise the low-level change-list decoder on raw bytes.
-    let _ = parse_log_changes(rest);
+    let _ = VOLUME.with_borrow_mut(|volume| parse_log_changes(volume, rest));
     if flags & 0x01 != 0 {
         return;
     }
