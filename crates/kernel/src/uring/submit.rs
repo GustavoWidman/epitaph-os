@@ -26,7 +26,7 @@ use super::{
 use crate::{
     namespace::Clock,
     process::{
-        acting_as, current,
+        acting_as, current, pass_gate_first,
         signal::{self, Restart, Timeouts},
         work::{self, Attending, By, Work},
     },
@@ -163,6 +163,7 @@ pub fn io_uring_enter(
     if flags & !ENTER_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
+    pass_gate_first();
     let _attending = Attending::new();
     let (_file, ring) = find(fd, flags & IORING_ENTER_REGISTERED_RING != 0)?;
     if !ring.is_enabled.load(Ordering::Acquire) {

@@ -64,6 +64,8 @@ pub fn recorded(
         // What follows from the rest, and from those of the thread.
         identity: _,
         holds_numbers: _,
+        // The next kernel finds out anew.
+        comes_to_gate: _,
         cred: _,
         counted: _,
         // `first_of` has these.
