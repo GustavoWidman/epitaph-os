@@ -162,6 +162,22 @@ impl Child {
         must(call(Sys::kill, [self.pid as u64, 9]), "kill");
         expect(sys::term_signal(sys::wait(self.pid)), Some(9), self.name);
     }
+
+    /// Ends it with the process group that it leads, and waits until all of that
+    /// is gone. The caller is the first process, whose children the others are
+    /// once this one has ended.
+    pub fn end_with_group(self) {
+        let group = -i64::from(self.pid) as u64;
+        must(call(Sys::kill, [group, 9]), "kill");
+        expect(sys::term_signal(sys::wait(self.pid)), Some(9), self.name);
+        loop {
+            match call(Sys::wait4, [group, 0, 0, 0]) {
+                Ok(_) | Err(sys::EINTR) => {}
+                Err(sys::ECHILD) => return,
+                Err(why) => fail(format!("waiting for those {}: {why}", self.name)),
+            }
+        }
+    }
 }
 
 /// Names all that differs before it fails, as each try takes long.
