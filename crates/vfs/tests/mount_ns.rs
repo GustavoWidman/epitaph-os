@@ -867,28 +867,56 @@ fn a_mount_that_many_hear_of_leaves_no_trace_without_memory() {
     assert_eq!(shows(0), 5);
 }
 
-/// All of it happens under the lock that every mount of the machine takes.
+/// All of it happens under the lock that every mount of the machine takes. As
+/// many mounts go in one large tree as in all the small ones, so that both
+/// take about as long and look at as much memory.
 #[test]
 fn the_time_to_unmount_grows_with_the_mounts_and_not_their_square() {
-    let time = |peers: usize| {
-        let world = world();
-        let first = Seat::first(&world);
-        first.mount("/a", 2).unwrap();
-        first.set("/a", Propagation::Shared);
-        first.mount("/sub", 3).unwrap();
-        for peer in 0..peers {
-            let place = format!("/sub/peer{peer}");
-            world.mkdir(&place).unwrap();
-            first.bind("/a", &place).unwrap();
+    const MOUNTS: usize = 64_000;
+    let time = |trees: usize| {
+        let worlds: Vec<World> = (0..trees).map(|_| world()).collect();
+        let seats: Vec<Seat> = worlds
+            .iter()
+            .map(|world| with_peers_in_sub(world, MOUNTS / trees))
+            .collect();
+        let start = own_time();
+        for seat in &seats {
+            seat.unmount("/sub").unwrap();
         }
-        let start = std::time::Instant::now();
-        first.unmount("/sub").unwrap();
-        start.elapsed()
+        own_time() - start
     };
-    let shortest = |peers| (0..3).map(|_| time(peers)).min().unwrap();
-    let (few, many) = (shortest(2_000), shortest(32_000));
-    // 16 times the mounts would take 256 times as long by their square.
-    assert!(many < few * 64, "{few:?} became {many:?}");
+    let shortest = |trees| (0..3).map(|_| time(trees)).min().unwrap();
+    let (small, large) = (shortest(500), shortest(1));
+    // Memory that is slower than the caches makes it twice as long. A look at
+    // all of its group for each mount that leaves it makes it 70 times.
+    assert!(large < small * 12, "{small:?} became {large:?}");
+}
+
+/// A tree with a mount in `/sub` that has `count` others below it, all of them
+/// in one group.
+fn with_peers_in_sub(world: &World, count: usize) -> Seat<'_> {
+    let first = Seat::first(world);
+    first.mount("/a", 2).unwrap();
+    first.set("/a", Propagation::Shared);
+    first.mount("/sub", 3).unwrap();
+    for peer in 0..count {
+        let place = format!("/sub/peer{peer}");
+        world.mkdir(&place).unwrap();
+        first.bind("/a", &place).unwrap();
+    }
+    first
+}
+
+/// How long this thread was on a CPU.
+fn own_time() -> Duration {
+    extern "C" {
+        fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
+    }
+    const OF_THREAD: i32 = if cfg!(target_os = "macos") { 16 } else { 3 };
+    let mut time = [0; 2];
+    // SAFETY: the time has the two words of a `timespec`.
+    assert_eq!(unsafe { clock_gettime(OF_THREAD, &mut time) }, 0);
+    Duration::new(time[0] as u64, time[1] as u32)
 }
 
 /// A tree with a mount on each of `count` directories in `/sub`.
