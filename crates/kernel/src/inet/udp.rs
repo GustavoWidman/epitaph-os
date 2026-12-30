@@ -207,6 +207,30 @@ struct Outgoing {
     data: Bytes,
 }
 
+/// What became of the data of a send.
+enum Prepared<'a> {
+    /// Its datagram is to be delivered.
+    Leaves(Built<'a>),
+    /// It is part of a datagram that waits for more.
+    Waits,
+    /// The send buffer has no room for it.
+    NoRoom,
+}
+
+/// A datagram that is about to leave.
+struct Built<'a> {
+    queue: Queue<'a>,
+    /// What the error queue gets once it has left, if the socket asked.
+    left: Option<Left>,
+}
+
+/// That a datagram left, for the error queue.
+struct Left {
+    data: Vec<u8>,
+    at: Duration,
+    stamps: Stamps,
+}
+
 struct State {
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -648,6 +672,25 @@ impl UdpSocket {
         asked: &Asked,
         more: bool,
     ) -> Result<bool, Errno> {
+        match self.prepare(data, to, asked, more)? {
+            Prepared::Leaves(built) => self.deliver_built(built)?,
+            Prepared::Waits => {}
+            Prepared::NoRoom => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Makes the datagram of [`Self::try_send`], or adds to the one that waits.
+    /// It is never inlined, so that what it works the route out with is off the
+    /// stack when the datagram leaves.
+    #[inline(never)]
+    fn prepare(
+        &self,
+        data: &mut Bytes,
+        to: Option<SocketAddr>,
+        asked: &Asked,
+        more: bool,
+    ) -> Result<Prepared<'_>, Errno> {
         let mut state = self.autobound()?;
         if let Some(error) = state.errors.pending.take() {
             return Err(error);
@@ -736,22 +779,42 @@ impl UdpSocket {
         let most = state.options.send_space();
         if is_first && self.net.may_wait(&outgoing.path) && !self.buffer.has_room(most) {
             *data = mem::take(&mut outgoing.data);
-            return Ok(false);
+            return Ok(Prepared::NoRoom);
         }
         if more || state.cork {
             state.pending = Some(outgoing);
-        } else {
-            self.transmit(outgoing, state)?;
+            return Ok(Prepared::Waits);
         }
-        Ok(true)
+        self.build(outgoing, state).map(Prepared::Leaves)
     }
 
-    /// Release the socket before building and delivering the datagram.
+    /// Builds the datagram and delivers it, without the lock of the socket.
     fn transmit(
         &self,
         outgoing: Outgoing,
-        mut state: IrqSpinLockGuard<'_, State>,
+        state: IrqSpinLockGuard<'_, State>,
     ) -> Result<(), Errno> {
+        let built = self.build(outgoing, state)?;
+        self.deliver_built(built)
+    }
+
+    /// Delivers a datagram, and notes when it left if the socket asked for that.
+    fn deliver_built(&self, built: Built) -> Result<(), Errno> {
+        let Built { queue, left } = built;
+        queue.send()?;
+        if let Some(Left { data, at, stamps }) = left {
+            self.sent(data, at, stamps);
+        }
+        Ok(())
+    }
+
+    /// Releases the socket and builds the packet of a datagram.
+    #[inline(never)]
+    fn build(
+        &self,
+        outgoing: Outgoing,
+        mut state: IrqSpinLockGuard<'_, State>,
+    ) -> Result<Built<'_>, Errno> {
         let Outgoing {
             src,
             dst,
@@ -841,7 +904,7 @@ impl UdpSocket {
             };
             packet.charge = Some(self.buffer.charge(cost));
         }
-        let sent = options.stamps.transmit().then(|| {
+        let left = options.stamps.transmit().then(|| {
             let data = if options.stamps.only_time() {
                 Vec::new()
             } else {
@@ -858,14 +921,14 @@ impl UdpSocket {
                 };
                 net::View::new(header, &packet).copy(usize::MAX)
             };
-            (data, time::realtime())
+            Left {
+                data,
+                at: time::realtime(),
+                stamps: options.stamps,
+            }
         });
         out.send_from(packet, sender);
-        out.send()?;
-        if let Some((data, at)) = sent {
-            self.sent(data, at, options.stamps);
-        }
-        Ok(())
+        Ok(Built { queue: out, left })
     }
 
     /// The error of a datagram for `dst` that is `too_long`, which goes on the
