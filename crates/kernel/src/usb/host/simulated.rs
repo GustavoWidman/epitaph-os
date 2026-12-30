@@ -308,7 +308,9 @@ struct Controller {
     interrupt: bool,
     /// How many commands to stop an endpoint come before it has started.
     late_starts: usize,
-    slots: [Option<Slot>; SLOTS + 1],
+    /// On the heap: they take 9 KiB, and the stack that a controller is made
+    /// on can hold several copies of it.
+    slots: Vec<Option<Slot>>,
     /// What each port's register said when the driver last wrote to it.
     ports: [u32; PORTS],
     gadgets: [Option<Gadget>; PORTS],
@@ -653,7 +655,7 @@ impl Machine {
             events: 0,
             interrupt: false,
             late_starts: 0,
-            slots: [const { None }; SLOTS + 1],
+            slots: (0..=SLOTS).map(|_| None).collect(),
             ports: [0; PORTS],
             gadgets: [const { None }; PORTS],
         };
