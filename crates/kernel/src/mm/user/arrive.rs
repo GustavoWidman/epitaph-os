@@ -9,7 +9,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use ::swap::Entry;
-use abi::{Errno, OpenFlags, ProtFlags};
+use abi::{native::BLOCK, Errno, OpenFlags, ProtFlags};
 use cgroup::memory::Kind;
 use handover::{
     copied_frames,
@@ -37,6 +37,7 @@ use crate::{
         paging::{LeafTable, PageFlags},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
+    native::pool::{self, Pool},
     sched::reschedule_if_needed,
     vdso,
 };
@@ -157,6 +158,7 @@ enum One {
     Memory(Arc<SharedAnonymous>),
     Ring(Arc<KernelPages>),
     File(Arc<FileObject>),
+    Pool(Arc<Pool>),
 }
 
 impl Objects {
@@ -165,7 +167,9 @@ impl Objects {
     pub fn vdsos(&self) -> impl Iterator<Item = (Arc<KeptPages>, Option<Arc<KernelPages>>)> + '_ {
         self.0.iter().filter_map(|(number, object)| match object {
             One::Vdso(pages) => Some((pages.clone(), self.copy_of(*number))),
-            One::VdsoInTime(..) | One::Memory(_) | One::Ring(_) | One::File(_) => None,
+            One::VdsoInTime(..) | One::Memory(_) | One::Ring(_) | One::File(_) | One::Pool(_) => {
+                None
+            }
         })
     }
 
@@ -178,16 +182,28 @@ impl Objects {
 
     /// The ring of `io_setup` with this number.
     pub fn ring(&self, number: u32) -> Option<Arc<KernelPages>> {
-        let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
-        match &self.0[at.ok()?].1 {
+        match self.find(number)? {
             One::Ring(ring) => Some(ring.clone()),
-            One::Vdso(_) | One::VdsoInTime(..) | One::Memory(_) | One::File(_) => None,
+            _ => None,
         }
     }
 
-    fn get(&self, number: u32) -> Result<Arc<dyn MemoryObject>, Errno> {
+    /// The memory of a queue with this number.
+    pub fn pool(&self, number: u32) -> Option<Arc<Pool>> {
+        match self.find(number)? {
+            One::Pool(pool) => Some(pool.clone()),
+            _ => None,
+        }
+    }
+
+    fn find(&self, number: u32) -> Option<&One> {
         let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
-        Ok(match &self.0[at.map_err(|_| Errno::EINVAL)?].1 {
+        Some(&self.0[at.ok()?].1)
+    }
+
+    fn get(&self, number: u32) -> Result<Arc<dyn MemoryObject>, Errno> {
+        Ok(match self.find(number).ok_or(Errno::EINVAL)? {
+            One::Pool(pool) => pool.clone(),
             One::Vdso(pages) => pages.clone(),
             One::VdsoInTime(_, copy) => copy.clone(),
             One::Memory(memory) => memory.clone(),
@@ -246,6 +262,21 @@ pub fn objects(
                 }
                 One::Ring(Arc::new(KernelPages::arrived_ring(frames)))
             }
+            Contents::Pool(_) => {
+                for frame in runs().flatten().flat_map(frames_of) {
+                    own(frame, Kind::Shared);
+                    reschedule_if_needed();
+                }
+                // Each run has whole blocks.
+                let lent = runs().flatten().flat_map(|run| {
+                    let frames = frames_of(run).enumerate().step_by(pool::PAGES as usize);
+                    frames.map(|(within, frame)| {
+                        let page = run.page + within as u64;
+                        ((page / pool::PAGES) as u32, frame)
+                    })
+                });
+                One::Pool(Pool::arrived((object.len / BLOCK as u64) as usize, lent)?)
+            }
             Contents::File(place) => {
                 let mapped = &record.mapped_files;
                 let through = mapped.binary_search_by_key(&object.number, |own| own.object);
@@ -272,7 +303,6 @@ pub fn objects(
                 let copy = vdso::copy_for_time(pages).ok_or(Errno::ENOMEM)?;
                 One::VdsoInTime(*vdso, Arc::new(copy))
             }
-            Contents::Pool(_) => return Err(Errno::EINVAL),
         };
         objects.push((object.number, made));
     }

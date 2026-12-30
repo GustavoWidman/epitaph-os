@@ -58,6 +58,8 @@ pub enum GoesOn {
     ToUser(Option<Restart>),
     /// The wait for the child that it made with `vfork`.
     WithChild(Pid),
+    /// Its call, which returns this under another kernel.
+    InCall(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -193,11 +195,11 @@ pub(super) fn wait_apart(thread: &Thread, goes_on: GoesOn, wait: impl Fn()) {
 
 /// Has the calling thread rest where it waited, if that is all that interrupted
 /// the wait, and reports whether the wait goes on. For a call that cannot be
-/// made again and does not go on under another kernel.
-pub fn stand_here(thread: &Thread) -> bool {
+/// made again: under another kernel it returns `result`.
+pub fn stand_here(thread: &Thread, result: u64) -> bool {
     match thread.take_restart() {
-        Some(rested @ Restart::Rested(_)) => {
-            stand(thread, GoesOn::ToUser(Some(rested)));
+        Some(Restart::Rested(_)) => {
+            stand(thread, GoesOn::InCall(result));
             true
         }
         other => {

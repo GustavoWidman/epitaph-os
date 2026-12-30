@@ -1,15 +1,19 @@
 //! The tables of descriptors, the files behind them, and the terminals, pipes
 //! and the like behind those.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 
 use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Line, LogReader, LoopDisk, Master, Messages, NfsLocks, Node,
-        PollRequest, PosixQueue, QueueFile, Requests, To, TunOpening, TunQueue, UnixSocket,
-        Written,
+        self, Fifo, GroupOpening, Handle, Handles, Line, LogReader, LoopDisk, Master, Messages,
+        NativeQueue, NfsLocks, Node, PollRequest, PosixQueue, QueueFile, Requests, Serves, To,
+        TunOpening, TunQueue, UnixSocket, WatchedFile, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -37,6 +41,11 @@ use crate::{
     kexec::memory::{make_room, push},
     locks,
     log::kmsg::Kmsg,
+    mm::user::arrive::Objects,
+    native::{
+        queue::{record::connection_again, Queue},
+        served::What,
+    },
     netdev::{
         netlink::NetlinkSocket,
         packet::{self, PacketSocket},
@@ -197,6 +206,7 @@ impl Needs<'_> {
                 .map_err(of("descriptors"))?;
         }
         self.watch(&files).map_err(of("interests"))?;
+        self.serve(&files).map_err(of(Handles::NAME))?;
         for thread in &record.threads {
             let process = record
                 .processes
@@ -332,17 +342,71 @@ impl Needs<'_> {
             let epoll = self.behind.epolls.get(*epoll)?;
             for left in interests {
                 let file = files.get(left.file)?;
-                let head = if file.is_ops::<SignalFd>() {
-                    self.signals_of(left.signals_of)
-                } else {
-                    let head = file.poll_head();
-                    head.ok_or(wrong("a file that nobody can wait for"))?
-                };
+                let head = self.head_of(&file, left.signals_of)?;
                 epoll.go_on_with(left, &file, head)?;
                 reschedule_if_needed();
             }
         }
         Ok(())
+    }
+
+    /// Has the queues of connections serve what they did, some of it by
+    /// `files`, and say what their programs have yet to hear.
+    fn serve(&self, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
+        let queues = &self.behind.native_queues;
+        for left in &self.record.handles {
+            let queue = queues.get(left.queue)?;
+            for Handle { uses, serves } in &left.handles {
+                let what = serves.as_ref().map(|serves| self.served(serves, files));
+                queue.go_on_with(*uses, what.transpose()?)?;
+                reschedule_if_needed();
+            }
+        }
+        for left in &self.record.queue_events {
+            queues.get(left.queue)?.go_on_to_say(&left.events);
+        }
+        queues.0.iter().for_each(|(_, queue)| queue.go_on());
+        Ok(())
+    }
+
+    fn served(&self, left: &Serves, files: &Numbered<Arc<OpenFile>>) -> Made<What> {
+        Ok(match left {
+            Serves::Connection(left) => {
+                let file = match left.file {
+                    0 => None,
+                    number => Some(files.get(number)?),
+                };
+                let socket = self.behind.tcp_sockets.get(left.socket)?;
+                What::Connection(connection_again(left, socket, file)?)
+            }
+            Serves::Listener(file) => {
+                let file = files.get(*file)?;
+                What::Listener {
+                    socket: file.ops_as().ok_or(wrong("a listener that is no socket"))?,
+                    _file: file,
+                }
+            }
+            Serves::Watched(WatchedFile { file: 0, .. }) => What::Watched {
+                file: Weak::new(),
+                head: Arc::new(Head::new()),
+            },
+            Serves::Watched(WatchedFile { file, signals_of }) => {
+                let file = files.get(*file)?;
+                What::Watched {
+                    head: self.head_of(&file, *signals_of)?,
+                    file: Arc::downgrade(&file),
+                }
+            }
+        })
+    }
+
+    /// What calls once `file` is ready, which is for the signals of process
+    /// `signals_of` if it is a signalfd.
+    fn head_of(&self, file: &OpenFile, signals_of: Pid) -> Made<Arc<dyn PollHead>> {
+        match file.is_ops::<SignalFd>() {
+            true => Ok(self.signals_of(signals_of)),
+            false => (file.poll_head()).ok_or(wrong("a file that nobody can wait for")),
+        }
     }
 
     /// What calls for the signals of process `pid`, or never if that is gone.
@@ -424,7 +488,9 @@ impl Needs<'_> {
                 without_place(self.behind.netlink_sockets.get(*number)?, flags)
             }
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
-            To::NativeQueue(_) => return Err(wrong("a queue of connections")),
+            To::NativeQueue(number) => {
+                without_place(self.behind.native_queues.get(*number)?, flags)
+            }
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
             To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
@@ -709,6 +775,7 @@ pub struct Behind {
     netlink_sockets: Numbered<Arc<NetlinkSocket>>,
     tuns: Numbered<Arc<TunFile>>,
     epolls: Numbered<Arc<Epoll>>,
+    native_queues: Numbered<Arc<Queue>>,
     unix: Numbered<Arc<unix::Socket>>,
     bpf: bpf::record::Arrived,
 }
@@ -720,6 +787,7 @@ impl Behind {
         credentials: &Numbered<Arc<Cred>>,
         domains: &Domains,
         views: &Views,
+        objects: &Objects,
     ) -> Result<Self, Error> {
         // A socket looks for the programs of its control group.
         let bpf = bpf::record::Arrived::of(record)?;
@@ -793,6 +861,14 @@ impl Behind {
             |left| left.number,
             |left| Ok(Epoll::arrived(left)),
         );
+        let native_queues = Numbered::of(
+            &record.native_queues,
+            |left| left.number,
+            |left| {
+                let pool = objects.pool(left.pool);
+                Queue::arrived(left, pool.ok_or(wrong("one without its memory"))?)
+            },
+        );
         Ok(Self {
             tcp_sockets: tcp_sockets.map_err(of("tcp socket"))?,
             udp_sockets: udp_sockets.map_err(of("udp socket"))?,
@@ -804,6 +880,7 @@ impl Behind {
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
             epolls: epolls.map_err(of("epoll"))?,
+            native_queues: native_queues.map_err(of(NativeQueue::NAME))?,
             unix: unix_sockets(record, targets, domains, views).map_err(of(UnixSocket::NAME))?,
             bpf,
         })

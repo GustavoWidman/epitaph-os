@@ -89,8 +89,8 @@ impl Leaving {
     }
 
     /// What it goes on with, in `room` for the registers of one thread unless
-    /// they are here. If that is what it had in `clone`, that returns the number
-    /// of the child.
+    /// they are here. If that is what it had in a call that does not go on,
+    /// that returns what it would have: `clone` the number of the child.
     fn registers<'a>(&'a mut self, room: &'a mut Vec<Registers>) -> Result<&'a Registers, Errno> {
         let own = match self.registers.is_empty() {
             true => {
@@ -101,8 +101,10 @@ impl Leaving {
             false => &mut self.registers,
         };
         let registers = own.last_mut().ok_or(Errno::ESRCH)?;
-        if let GoesOn::WithChild(child) = self.goes_on {
-            registers.frame.set_return(child as u64);
+        match self.goes_on {
+            GoesOn::ToUser(_) => {}
+            GoesOn::WithChild(child) => registers.frame.set_return(child as u64),
+            GoesOn::InCall(result) => registers.frame.set_return(result),
         }
         Ok(registers)
     }

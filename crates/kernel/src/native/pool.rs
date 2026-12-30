@@ -6,18 +6,20 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    num::NonZeroU32,
     ops::Range,
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use abi::native::BLOCK;
-use buffer::{Block, Buffer, Home, Tail};
+use abi::{native::BLOCK, Errno};
+use buffer::{Block, Buffer, Home, Share, Tail};
 use cgroup::memory::Kind;
 use vfs::Serial;
 
 use crate::{
     cgroup::memory,
+    kexec::memory::{list_of, make_room, push},
     mm::{
         frame::{self, Purpose},
         user::{Fault, MemoryObject},
@@ -28,7 +30,7 @@ use crate::{
 };
 
 const ORDER: usize = (BLOCK / PAGE_SIZE).ilog2() as usize;
-const PAGES: u64 = 1 << ORDER;
+pub const PAGES: u64 = 1 << ORDER;
 const TAILS: usize = 8;
 /// How many blocks nobody needs stay for who needs them next.
 const SPARE: usize = 8;
@@ -72,21 +74,61 @@ struct Free {
 impl Pool {
     /// A pool that may have up to `blocks` of them.
     pub fn new(blocks: usize) -> Arc<Pool> {
+        Pool::with(Free::up_to(blocks))
+    }
+
+    /// A pool that may have up to `blocks` of them and has `some` already,
+    /// whose first frames these are, by their places, which rise. It takes over
+    /// the frames. Programs have something of each of these blocks, and
+    /// [`Pool::lend_again`] says how much.
+    pub fn arrived(
+        blocks: usize,
+        some: impl Iterator<Item = (u32, PhysAddr)>,
+    ) -> Result<Arc<Pool>, Errno> {
+        let mut free = Free::up_to(blocks);
+        for (index, first) in some {
+            for gap in free.rows.len() as u32..index {
+                push(&mut free.rows, 0)?;
+                push(&mut free.empty, gap)?;
+            }
+            push(&mut free.rows, first.as_u64())?;
+            push(&mut free.blocks, block_again(first, index)?)?;
+        }
+        let room = free.rows.len() - free.blocks.len();
+        make_room(&mut free.blocks, room)?;
+        Ok(Pool::with(free))
+    }
+
+    fn with(free: Free) -> Arc<Pool> {
         Arc::new_cyclic(|me| Pool {
             me: me.clone(),
-            most: blocks,
-            free: Apart(IrqSpinLock::new(Free {
-                most: blocks,
-                rows: Vec::new(),
-                blocks: Vec::new(),
-                least: 0,
-                empty: Vec::new(),
-            })),
+            most: free.most,
+            free: Apart(IrqSpinLock::new(free)),
             tails: [const { Apart(IrqSpinLock::new(None)) }; TAILS],
             is_short: AtomicBool::new(false),
             is_closed: AtomicBool::new(false),
             serial: Serial::new(),
         })
+    }
+
+    /// Shares of all blocks of a pool that has [arrived](Pool::arrived), in
+    /// their order. Each counts as many as `counts` says of that block.
+    pub fn lend_again(
+        self: &Arc<Self>,
+        counts: impl ExactSizeIterator<Item = NonZeroU32>,
+    ) -> Result<Vec<Share>, Errno> {
+        let mut blocks = list_of(counts.len())?;
+        let mut shares = list_of(counts.len())?;
+        {
+            let mut free = self.free.0.lock();
+            if free.blocks.len() != counts.len() {
+                return Err(Errno::EINVAL);
+            }
+            blocks.append(&mut free.blocks);
+        }
+        let lent = blocks.into_iter().zip(counts);
+        shares.extend(lent.map(|(block, count)| block.lent(self.clone(), count)));
+        Ok(shares)
     }
 
     pub fn len(&self) -> usize {
@@ -228,6 +270,17 @@ impl Pool {
 }
 
 impl Free {
+    /// None of up to `most` blocks.
+    fn up_to(most: usize) -> Free {
+        Free {
+            most,
+            rows: Vec::new(),
+            blocks: Vec::new(),
+            least: 0,
+            empty: Vec::new(),
+        }
+    }
+
     /// How many blocks have memory.
     fn made(&self) -> usize {
         self.rows.len() - self.empty.len()
@@ -295,6 +348,16 @@ fn make(index: u32) -> Option<(PhysAddr, Block)> {
     Some((first, block))
 }
 
+/// Block `index`, whose memory at `first` is that of one of the last kernel's.
+fn block_again(first: PhysAddr, index: u32) -> Result<Block, Errno> {
+    let data = NonNull::new(first.to_virt().as_ptr::<u8>()).ok_or(Errno::EFAULT)?;
+    // SAFETY: the frames are in a row and full of bytes, zeroes or what the
+    // last kernel put there. The pool has the only reference to them that is
+    // not of a program's mapping, until the block is gone, and programs only
+    // get to read them.
+    Ok(unsafe { Block::new(data, BLOCK as u32, index) })
+}
+
 fn put_row(first: PhysAddr) {
     for page in 0..PAGES {
         frame::put_frames(PhysAddr::new(first.as_u64() + page * PAGE_SIZE as u64));
@@ -310,6 +373,10 @@ impl Home for Pool {
 impl MemoryObject for Pool {
     fn serial(&self) -> u64 {
         self.serial.get()
+    }
+
+    fn pool(&self) -> Option<&Pool> {
+        Some(self)
     }
 
     fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {

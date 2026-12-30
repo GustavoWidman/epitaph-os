@@ -19,7 +19,7 @@ pub fn goes_on(
     is_behind: impl FnOnce(i32) -> bool,
 ) -> Result<GoesOn, Errno> {
     Ok(match goes_on {
-        rest::GoesOn::ToUser(None) => GoesOn::InUserMode,
+        rest::GoesOn::ToUser(None) | rest::GoesOn::InCall(_) => GoesOn::InUserMode,
         rest::GoesOn::ToUser(Some(restart)) => GoesOn::InCall(call(restart)?),
         // The child runs another program, or has ended.
         rest::GoesOn::WithChild(child) if !is_behind(child) => GoesOn::InUserMode,

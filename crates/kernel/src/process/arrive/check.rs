@@ -12,10 +12,11 @@
 use handover::{
     parts::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
-        GroupFile, Interests, Interface, KernelFilesystem, Kind, LoopDisk, Machine, MappedDisk,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace, NetlinkSocket,
-        PacketSocket, Pipe, Process, RawSocket, SemaphoreWait, SentDatagram, SocketAttributes,
-        SocketFilter, Space, TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
+        GroupFile, Handles, Interests, Interface, KernelFilesystem, Kind, LoopDisk, Machine,
+        MappedDisk, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace,
+        NativeQueue, NetlinkSocket, Object, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
+        SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread, TunDevice,
+        UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -30,6 +31,7 @@ use crate::{
     inet::{errors::record::error_again, filter, record::check_attributes, Common},
     ipc,
     namespace::uts,
+    native::queue::record as native,
     netdev::{
         bridge, known, netlink,
         socket::{Extra, Settings},
@@ -72,6 +74,9 @@ pub fn check(record: &Record) -> Result<(), Error> {
         let mut all = left.interests.iter();
         all.try_for_each(|left| epoll::record::descriptor(left).map(drop))
     })?;
+    each(&record.objects, Object::NAME, native::check_memory)?;
+    each(&record.native_queues, NativeQueue::NAME, native::check)?;
+    each(&record.handles, Handles::NAME, native::check_handles)?;
     check_files(record)?;
     check_sockets(record)?;
     let Machine {

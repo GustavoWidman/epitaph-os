@@ -50,6 +50,7 @@ use crate::{
         user::{Backing, Sharing, Vma, VmaName},
     },
     namespace::{self, Namespace, Namespaces, Net},
+    native::queue as native,
     netdev::{config, netlink::NetlinkSocket, packet::PacketSocket, tun::TunFile},
     pidfd::PidFd,
     pipe,
@@ -603,10 +604,36 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
         look_at_kept(&file, seen, lines);
+        if let Some(queue) = file.ops_as::<native::Queue>() {
+            look_at_served(&queue, number, seen, lines);
+        }
         if file.is_ops::<unix::Socket>() {
             let whose = format_args!("descriptor {number}");
             look_through(file, &whose, &top, root.as_ref(), seen, lines);
         }
+    }
+}
+
+/// The connections of the queue behind descriptor `number`, which need not have
+/// one of their own, and whose files they are.
+fn look_at_served(queue: &native::Queue, number: i32, seen: &mut Seen, lines: &mut Lines<'_>) {
+    let (mut sockets, mut files) = (Vec::new(), Vec::new());
+    let found = queue.add_connections(&mut sockets);
+    if found.and_then(|()| queue.add_files(&mut files)).is_err() {
+        lines.add(format_args!(
+            "descriptor {number} leads to more connections than there is memory for"
+        ));
+    }
+    for file in &files {
+        look_at_kept(file, seen, lines);
+    }
+    sockets.extend(files.iter().filter_map(|file| file.ops_as()));
+    sockets.sort_unstable_by_key(Arc::as_ptr);
+    sockets.dedup_by(|one, next| Arc::ptr_eq(one, next));
+    for why in sockets.iter().filter_map(|socket| socket.why_not_kept()) {
+        lines.add(format_args!(
+            "descriptor {number} leads to a connection that {why}"
+        ));
     }
 }
 
@@ -758,7 +785,8 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<RawSocket>()
         || file.is_ops::<PacketSocket>()
         || file.is_ops::<NetlinkSocket>()
-        || file.is_ops::<Epoll>();
+        || file.is_ops::<Epoll>()
+        || file.is_ops::<native::Queue>();
     (has_place || bpf::record::behind(file).is_some()) && file.path().is_none()
 }
 
@@ -888,7 +916,11 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
             return (*sharing == Sharing::Shared).then_some("is mapped as shared")
         }
     };
-    if object.memory().is_some() || object.kept().is_some() || object.ring().is_some() {
+    let has_place = object.memory().is_some()
+        || object.kept().is_some()
+        || object.ring().is_some()
+        || object.pool().is_some();
+    if has_place {
         return None;
     }
     let (Some(place), Some(_)) = (object.file(), object.open_file()) else {
