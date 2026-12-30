@@ -5,7 +5,7 @@
 //! part of a rule and sets without a name have the names that the kernel gave
 //! them.
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Arc};
 use core::{
     fmt::Display,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -414,7 +414,10 @@ fn read_name<'m>(attrs: &Attrs<'m>, kind: u16) -> Result<&'m [u8]> {
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(host: &'a dyn Host, limits: Limits) -> Reader<'a> {
+    /// One that has read nothing. It is large, so it is on the heap, and nothing
+    /// of it is on the stack of those that read with it.
+    #[inline(never)]
+    pub fn new(host: &'a dyn Host, limits: Limits) -> Box<Reader<'a>> {
         let nobody = Asker {
             port: 0,
             pid: 0,
@@ -422,13 +425,13 @@ impl<'a> Reader<'a> {
         };
         let mut batch = Batch::new(&Ruleset::default(), &nobody, host, limits, false);
         batch.limits.memory = usize::MAX;
-        Reader {
+        Box::new(Reader {
             batch,
             generation: None,
             last: 0,
             hooked: 0,
             lasts: BTreeMap::new(),
-        }
+        })
     }
 
     pub fn take(&mut self, message: &Message) -> core::result::Result<(), Errno> {
@@ -449,7 +452,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The ruleset, once all messages were taken.
-    pub fn end(mut self) -> crate::record::Result<Ruleset> {
+    #[inline(never)]
+    pub fn end(mut self: Box<Self>) -> crate::record::Result<Ruleset> {
         let Some(generation) = self.generation else {
             return because("there is no ruleset".into());
         };

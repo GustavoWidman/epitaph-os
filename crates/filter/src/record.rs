@@ -189,6 +189,8 @@ pub fn read<'p>(
     make(pieces, &making, limits)
 }
 
+/// Never inlined, as a ruleset is written after it is made, and both go deep.
+#[inline(never)]
 fn make<'p>(
     pieces: impl IntoIterator<Item = &'p [u8]>,
     making: &Making,
