@@ -46,6 +46,7 @@ pub(crate) fn lint(quick: bool) -> Result<(), String> {
     let userspace = root.join("userspace");
     let (tests, init) = (userspace.join("tests"), userspace.join("init"));
     let translator = userspace.join("translator");
+    let fuzz = root.join("crates/cairn/fuzz");
     let lints = Lints {
         quick,
         failed: Mutex::default(),
@@ -71,6 +72,7 @@ pub(crate) fn lint(quick: bool) -> Result<(), String> {
                 ("the Rust target tests", &tests.join("rust")),
                 ("the service manager", &init),
                 ("the translator", &translator),
+                ("the fuzz targets", &fuzz),
             ] {
                 lints.run(
                     format!("format of {what}"),
@@ -92,6 +94,13 @@ pub(crate) fn lint(quick: bool) -> Result<(), String> {
                     "--all-targets",
                     "--locked",
                 ],
+            );
+            // With what is there of the crates that both have.
+            let built = format!("--target-dir={}", root.join("target").display());
+            lints.clippy(
+                "the fuzz targets",
+                &fuzz,
+                &["--no-default-features", "--all-targets", &built, "--locked"],
             );
             lints.kernels(Target::X86_64, "target");
             Ok(())
