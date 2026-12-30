@@ -558,9 +558,8 @@ impl Attached {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        let lives = |ring: &Weak<Ring>| ring.strong_count() > 0;
-        !self.rings.lock().iter().any(lives) && self.registered.lock().iter().all(Option::is_none)
+    pub fn has_registered(&self) -> bool {
+        self.registered.lock().iter().any(Option::is_some)
     }
 
     fn remember(&self, ring: &Arc<Ring>) {

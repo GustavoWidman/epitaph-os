@@ -6,7 +6,7 @@
 //! as the submission returns.
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
-use core::{cell::Cell, pin::Pin, sync::atomic::Ordering, time::Duration};
+use core::{cell::Cell, pin::Pin, ptr::NonNull, sync::atomic::Ordering, time::Duration};
 
 use abi::{uring::*, Errno, Pod, Timespec};
 use cred::Cred;
@@ -27,7 +27,7 @@ use crate::{
     namespace::Clock,
     process::{
         acting_as, current,
-        signal::{self, Restart},
+        signal::{self, Restart, Timeouts},
         work::{self, Attending, By, Work},
     },
     sched::{self, Task},
@@ -243,8 +243,10 @@ impl Ring {
         // each of its waits ends.
         let is_timed = argument.ts != 0 || argument.min_wait_usec != 0;
         let began = is_timed.then(signal::began);
+        let ring = NonNull::from(self).addr();
         let timeouts = signal::left().and_then(|left| left.timeouts);
-        let timeouts = timeouts.unwrap_or_else(|| self.ended_timeouts());
+        let timeouts = timeouts.filter(|known| known.ring == ring);
+        let timeouts = timeouts.map_or_else(|| self.ended_timeouts(), |known| known.ended);
         signal::forget_left();
         let after = |time| began.map(|began| began + time);
         let deadline = match argument.ts {
@@ -271,7 +273,10 @@ impl Ring {
         });
         signal::keep(|left| {
             left.began = began;
-            left.timeouts = Some(timeouts);
+            left.timeouts = Some(Timeouts {
+                ring,
+                ended: timeouts,
+            });
         });
         result
     }

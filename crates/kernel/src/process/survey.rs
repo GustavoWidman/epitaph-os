@@ -60,6 +60,7 @@ use crate::{
     terminal::{pty::MasterFile, vt::record as consoles, TerminalFile},
     timerfd::TimerFd,
     unix::{self, record::Reached},
+    uring,
 };
 
 /// What processes and threads have themselves and what else may keep them from
@@ -306,9 +307,9 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         tellers: _,
         reaped: _,
         ended: _,
-        // They work for rings, which get a line.
+        // They work for rings, whose requests get a line.
         helpers: _,
-        workers: _,
+        workers,
         pollers: _,
     } = &**process;
     let Controls {
@@ -324,6 +325,8 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         process.times_the_gone(),
         "it has a timer on the CPU time of something that is gone",
     );
+    let has_chosen = workers.get().is_some_and(|workers| workers.are_chosen());
+    lines.add_if(has_chosen, "it chose the workers of its io_uring");
 }
 
 /// What `process` has itself that may keep it from coming to rest.
@@ -355,7 +358,6 @@ fn keeps_thread(thread: &Thread) -> impl Iterator<Item = &'static str> {
     let all = [
         (thread.trace().is_attached(), "it is traced"),
         (thread.is_supervised(), "a supervisor answers for its calls"),
-        (!thread.rings.is_empty(), "it uses io_uring"),
         (thread.is_translated(), "it is of another architecture"),
     ];
     those_there(all)
@@ -399,7 +401,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         seccomp: _,
         trace: _,
         resources: _,
-        rings: _,
+        rings,
         translation: _,
         store_bypass,
         branches,
@@ -431,6 +433,10 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
     lines.add_if(
         !store_bypass.is_default() || !branches.is_default(),
         "it chose how its CPU speculates",
+    );
+    lines.add_if(
+        rings.has_registered(),
+        "it registered an io_uring for itself",
     );
 }
 
@@ -714,6 +720,10 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<String> {
     if let Some(inotify) = file.ops_as::<Inotify>() {
         return inotify.why_not_left();
+    }
+    if let Some(ring) = uring::record::of(file) {
+        let why = uring::record::in_the_way(&ring)?;
+        return Some(format!("leads to an io_uring {why}"));
     }
     if let Some(why) = file.ops_as::<Queue>().and_then(|own| own.why_not_left()) {
         return Some(format!("leads to {why}"));
