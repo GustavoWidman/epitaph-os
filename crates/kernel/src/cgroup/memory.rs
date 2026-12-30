@@ -87,6 +87,9 @@ pub struct Owner {
     claims: AtomicBool,
     /// Where the look for its pages to send to swap goes on.
     pub hand: swap::Hand,
+    /// The place of the file, among those of its filesystem, that gave the
+    /// account's last pages back.
+    pub files: AtomicU64,
 }
 
 impl Owner {
@@ -166,6 +169,7 @@ pub fn open(group: Id, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
         loose: Loose::new(),
         claims: AtomicBool::new(false),
         hand: swap::Hand::default(),
+        files: AtomicU64::new(0),
     };
     let account = Account::new(owner, above, percpu::all().count());
     loop {
@@ -2027,7 +2031,11 @@ fn reclaim(
         }
         return taken as u64;
     };
-    let unused = || caches::reclaim_of(choice, want) as u64;
+    // A group without files would have it pass those of all others.
+    let unused = || match short.files() {
+        0 => 0,
+        _ => caches::reclaim_of(choice, want) as u64,
+    };
     let mapped = || match caches::unmap_of(&choice.ahead(), want) {
         0 => 0,
         _ => unused(),
