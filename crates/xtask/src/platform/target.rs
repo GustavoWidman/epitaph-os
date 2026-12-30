@@ -115,6 +115,14 @@ impl Target {
         }
     }
 
+    /// The programs with rings of `io_uring`, for the disk.
+    pub(crate) fn databases_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_DATABASES_X86_64",
+            Self::Aarch64 => "EPITAPH_DATABASES_AARCH64",
+        }
+    }
+
     /// The variable that lists what the store image's disk holds.
     pub(crate) fn store_programs_env(self) -> &'static str {
         match self {

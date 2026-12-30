@@ -127,6 +127,8 @@
         containerTools = storePaths (p: [ p.crun ]);
         # A network of Tailscale and its control server, for `kexec::tailnet`.
         tailnetTools = storePaths (p: [ p.tailscale p.headscale ]);
+        # Programs that use `io_uring`, for `kexec::databases`.
+        databaseTools = storePaths (p: [ p.postgresql p.nodejs ]);
         # What the store image's disk holds, likewise: nix, what its tests
         # build with, programs that isolate others with namespaces, and a
         # tunnel and what measures it.
@@ -331,6 +333,8 @@
           export EPITAPH_CONTAINERS_AARCH64="${containerTools "aarch64-linux"}"
           export EPITAPH_TAILNET_X86_64="${tailnetTools "x86_64-linux"}"
           export EPITAPH_TAILNET_AARCH64="${tailnetTools "aarch64-linux"}"
+          export EPITAPH_DATABASES_X86_64="${databaseTools "x86_64-linux"}"
+          export EPITAPH_DATABASES_AARCH64="${databaseTools "aarch64-linux"}"
           export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"

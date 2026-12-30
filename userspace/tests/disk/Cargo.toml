@@ -191,5 +191,9 @@ name = "container_stays"
 path = "src/container_stays.rs"
 
 [[bin]]
+name = "databases_stay"
+path = "src/databases_stay.rs"
+
+[[bin]]
 name = "tailnet_stays"
 path = "src/tailnet_stays.rs"
