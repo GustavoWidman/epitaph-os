@@ -60,7 +60,7 @@ use super::{
     caches::{
         dirty_for_disks, dirty_thresholds, make_room, ForMemory, Inodes, Share, DIRTY_PERIODS,
     },
-    clock::{self, Clock, Clocked, Forgettable, HasPages, Table},
+    clock::{self, Clock, Clocked, Forgettable, HasPages, Pieces, Table},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 use crate::{
@@ -1084,11 +1084,12 @@ pub(super) fn inodes() -> Inodes {
 
 /// See [`super::ext4::forget_idle`].
 pub(super) fn forget_idle(choice: &Choice, share: &Share) -> usize {
+    static FORGOTTEN: Pieces = Pieces::new();
     let forget = |shared: &Arc<Shared>| {
         let visits = share.of(shared.nodes.lock().len());
         shared.clock.forget(&shared.nodes, choice, visits)
     };
-    mounted().iter().map(forget).sum::<usize>() / NODES_PER_PAGE
+    FORGOTTEN.pages(mounted().iter().map(forget).sum(), NODES_PER_PAGE)
 }
 
 /// See [`super::ext4::forget_unused`].

@@ -19,7 +19,7 @@ use crate::{
     cgroup::memory::{Choice, Reclaimer},
     fs::{
         caches,
-        clock::{forget_any, Clock, Forgettable, HasPages, Table},
+        clock::{forget_any, Clock, Forgettable, HasPages, Pieces, Table},
         served,
     },
     log,
@@ -36,6 +36,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_of_a_few_files", pages_of_a_few_files),
     ("files_from_the_hand_on", files_from_the_hand_on),
     ("inodes_in_turn", inodes_in_turn),
+    ("pieces_of_a_page", pieces_of_a_page),
     ("nothing_goes_but_stuck_pages", nothing_goes_but_stuck_pages),
 ];
 
@@ -314,6 +315,16 @@ fn inodes_in_turn() -> TestResult {
     check(
         forget_any(&files, 10) == 1 && is_there(FULL) && !is_there(HELD),
         "one that nobody holds is left",
+    )
+}
+
+/// Looks that free less than a page each add up to all that went.
+fn pieces_of_a_page() -> TestResult {
+    let gone = Pieces::new();
+    let pages = [3, 0, 1, 3, 3, 9, 1].map(|count| gone.pages(count, 4));
+    check(
+        pages == [0, 0, 1, 0, 1, 2, 1],
+        "the pages are not those that the pieces filled",
     )
 }
 

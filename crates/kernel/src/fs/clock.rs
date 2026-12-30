@@ -8,7 +8,7 @@ use alloc::{
 };
 use core::{
     ops::Bound,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -558,6 +558,23 @@ impl Clock {
             sched::reschedule_if_needed();
         }
         (dropped, false)
+    }
+}
+
+/// Counts the pages of what goes in smaller pieces. Many looks for memory free
+/// less than a page each, and each would count for nothing by itself.
+pub(crate) struct Pieces(AtomicUsize);
+
+impl Pieces {
+    pub(crate) const fn new() -> Pieces {
+        Pieces(AtomicUsize::new(0))
+    }
+
+    /// How many pages are full with `count` more pieces, of which `per_page`
+    /// take one.
+    pub(crate) fn pages(&self, count: usize, per_page: usize) -> usize {
+        let before = self.0.fetch_add(count, Ordering::Relaxed);
+        (before + count) / per_page - before / per_page
     }
 }
 
