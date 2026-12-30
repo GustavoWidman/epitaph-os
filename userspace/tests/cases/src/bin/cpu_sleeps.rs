@@ -101,14 +101,16 @@ fn interrupted() {
 /// A child sleeps on the clock of its parent. A stop in the middle does not
 /// make the sleep begin anew.
 fn stopped() {
+    // Long, as the host may take the CPU from this thread at any point, and
+    // that counts too.
+    let half = millis(200);
     let id = clock_of(std::process::id() as i32);
-    let begun = clock(id);
-    let child = sys::spawn(|| match sleep(id, 0, millis(100), None) {
+    let child = sys::spawn(|| match sleep(id, 0, half * 2, None) {
         Ok(0) => 0,
         _ => 1,
     });
     until_asleep(child);
-    compute(millis(70));
+    compute(half);
     let status = |options| {
         let mut status = 0;
         // SAFETY: the pointer is to the status.
@@ -120,22 +122,19 @@ fn stopped() {
     unsafe { sys::kill(child, SIGSTOP) };
     let stopped = Some(SIGSTOP << 8 | 0x7f);
     expect(status(WUNTRACED), stopped, "the child stops");
+    let anew = clock(id) + half * 2;
     // SAFETY: as before.
     unsafe { sys::kill(child, SIGCONT) };
-    until_asleep(child);
-    compute(millis(70));
-    let mut end = None;
-    until("the end of the child's sleep", || {
-        end = status(WNOHANG);
-        end.is_some()
-    });
-    expect(end.and_then(sys::exit_code), Some(0), "the child");
-    let spent = clock(id) - begun;
-    expect(
-        spent < millis(170),
-        true,
-        "the child goes on with its sleep",
-    );
+    // The sleep ends at a tick that finds this thread on its CPU.
+    let ended = loop {
+        let ended = status(WNOHANG);
+        expect(clock(id) < anew, true, "the child goes on with its sleep");
+        if let Some(ended) = ended {
+            break ended;
+        }
+        compute(millis(1));
+    };
+    expect(sys::exit_code(ended), Some(0), "the child");
 }
 
 fn main() {
