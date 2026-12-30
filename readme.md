@@ -214,8 +214,8 @@ remove it again.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
   on disks whose logical sectors fit them. it refuses encryption and casefold, and mounts
   filesystems with quota, `meta_bg` or verity read-only. xfs, btrfs and zfs aren't there.
-- **nfs keeps its locks to itself.** it speaks 4.1 and 4.2 with `sec=sys`, and a lock on a file of
-  the server holds on this machine only.
+- **nfs is 4.1 and 4.2 with `sec=sys`.** kerberos, access control lists, extended attributes and
+  `fallocate` on a server's files are missing, and so is every version before 4.1.
 - **the firewall has no flowtables.** `nfnetlink_queue`, connection helpers (so active ftp) and all of
   `iptables-legacy` are missing too. [docs/architecture.md](docs/architecture.md#the-packet-filter) has
   the whole list.
