@@ -331,13 +331,13 @@ A program that has read part of a file such as `/proc/<pid>/smaps` reads the res
 
 The bytes that wait in pipes are copied into the record and out of it again. One process with 64 MiB in 64 pipes stood still for 5.8 s on that host, and for 1.7 s with nothing in pipes. These are medians of 5 starts each, which took from 3.9 to 10.1 s and from 1.2 to 2.8 s. On an Apple M6 under HVF it was 0.76 s and 0.26 s. The copies go to memory that the machine may not have used before, and a virtual machine gets such memory from its host only at the first store: for 400 MiB that took from 4.6 to 19.9 s on the x86_64 host.
 
-Connections of TCP are in the record as well, with copies of their bytes. This is what they cost on an x86_64 host without other work, of optimized kernels under KVM with 4 CPUs and 3 GiB of memory. The last kernel held the programs in each of 106 starts, 100 of which it gave up once the record was there, and no packet passed in each of the 6 others until the next kernel let the network go on:
+Connections of TCP are in the record as well, with copies of their bytes. This is what they cost on a Ryzen 7 5800U without other work, of optimized kernels under KVM with 4 CPUs and 3 GiB of memory. For each row, the last kernel held the programs in 180 starts, 170 of which it gave up once the record was there, and no packet passed in each of the 10 others until the next kernel let the network go on:
 
 | Connections | Programs held, median | Longest | No packet passed, median | Longest |
 | --- | --- | --- | --- | --- |
-| 16 ends with 5 MiB | 15 ms | 39 ms | 0.27 s | 0.29 s |
-| 10,000 more that are idle, with both ends in the machine | 240 ms | 1.25 s | 1.45 s | 1.68 s |
-| 64 MiB more that no program has read yet | 49 ms | 1.79 s | 1.72 s | 2.64 s |
+| 16 ends with 5 MiB | 8 ms | 10 ms | 0.31 s | 1.32 s |
+| 10,000 more that are idle, with both ends in the machine | 167 ms | 181 ms | 0.54 s | 1.58 s |
+| 64 MiB more that no program has read yet | 48 ms | 52 ms | 0.40 s | 1.41 s |
 
 The keys of `add_key` go on with whoever has them: a session, a user, a process or a thread. A key keeps its serial number, its owner and permissions, the time of its end and its place in each keyring, and says as before that it was revoked or that nobody could make it. A key that nobody has does not go on. Each counts against its user's quota again, also where that is lower by then than what the user has.
 
