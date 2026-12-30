@@ -393,6 +393,15 @@ x86_64 = [
     "nixos-installed-onward",
 ]
 
+# How the service manager starts another kernel under its services.
+[area.onward]
+paths = [
+    "userspace/init/src/pid1/perform.rs",
+    "userspace/init/src/tools/kexec.rs",
+    "userspace/init/src/tools/next_kernel.rs",
+]
+x86_64 = ["nixos-installed-onward"]
+
 # The machines of which the module names what Epitaph lacks. Only the build of
 # this boot looks at them.
 [area.unsupported]

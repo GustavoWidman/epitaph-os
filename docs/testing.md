@@ -1716,7 +1716,7 @@ Suites that take long are divided between the pull request and the whole run, wh
 | `mail-epitaph` | On x86_64 for ext4, the block layer, its caches, the VFS and the service manager | On x86_64 | Little else reaches what it tests |
 | `xfstests` | On x86_64 if its script changes | On x86_64 | It takes five minutes, and `disk`, `crash` and `user` test the same code |
 | `nixos-login` | On x86_64 for its scripts, its module and what `cargo xtask run --nixos` makes a machine of | On x86_64 | Nothing else boots such a machine, and few changes reach it |
-| `nixos-installed-*` | On x86_64 for the loader and the installed machine | On x86_64 | They are the longest boots, and too long for an emulated machine |
+| `nixos-installed-*` | On x86_64 for the loader and the installed machine, and `nixos-installed-onward` for how the service manager starts another kernel | On x86_64 | They are the longest boots, and too long for an emulated machine |
 | `containers` | On x86_64 if its script or its system changes | On x86_64 | It is one long test, and those of `kexec` look at each part of what it needs |
 | `server-epitaph` | On x86_64 for the system and the scripts that it shares with `server`, on aarch64 a test of its own that changes | On aarch64 | It tests the system as a whole and no part of it alone |
 | [Benches](#comparing-kernels) | Those that change | On x86_64, to see that they still run | Times say nothing on a runner that others share |
