@@ -287,11 +287,11 @@ pub fn go_on(
     }
     let stats = &out.net.inet.stats;
     datagram.packet.transmit.priority = meta.priority;
-    let Datagram { dst, packet, .. } = datagram;
+    let Datagram { dst, packet, .. } = &mut datagram;
     stats.count(v6, Stat::OutForwarded);
-    if let Some(packet) = leave(config, &path, dst, packet, cuts6, meta, out) {
+    if leave(config, &path, *dst, packet, cuts6, meta, out).is_err() {
         // The rules made it longer, or its headers leave no room for data.
-        if let Ok(datagram) = ip::parse(packet) {
+        if let Ok(datagram) = ip::parse(datagram.packet) {
             icmp::error(&datagram, Error::TooBig(mtu), entrance.link.index(), out);
         }
     }
@@ -410,9 +410,9 @@ fn redirect_v6(config: &Config, link: &Link, datagram: &Datagram, src: Ipv6Addr,
     }
     let mac: Option<Mac> = neighbor::known(net, link.index(), target.into());
     let quote = datagram.packet.to_wire();
-    let packet = ndp::redirect(local, src, target, dst, mac, &quote);
+    let mut packet = ndp::redirect(local, src, target, dst, mac, &quote);
     count_output(net, &packet);
-    if let Some((mac, packet)) = neighbor::resolve(&link.interface, src.into(), packet, 0) {
+    if let Some(mac) = neighbor::resolve(&link.interface, src.into(), &mut packet, 0) {
         netdev::ethernet::send(&link.interface, mac, packet);
     }
 }

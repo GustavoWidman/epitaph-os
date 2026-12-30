@@ -44,6 +44,7 @@ pub mod udp;
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -1326,7 +1327,7 @@ impl<'a> Queue<'a> {
     pub fn send_from(&mut self, mut packet: Packet, sender: Sender) {
         packet.transmit = sender.transmit;
         if self.entries.capacity() == 0 {
-            self.entries = core::mem::take(&mut *SPARE[percpu::this().id].lock());
+            self.entries = mem::take(&mut *SPARE[percpu::this().id].lock());
         }
         self.entries.push_back(Entry::Send(packet, sender));
         self.count += 1;
@@ -1365,24 +1366,25 @@ impl<'a> Queue<'a> {
         let _held = (own > 1).then(netdev::doorbell::hold);
         let mut result = Ok(());
         loop {
-            while let Some((packet, sender, mut meta)) = self.answers.pop() {
-                let config = config.get_or_insert_with(|| self.net.config());
-                output(config, packet, sender, &mut meta, &mut self);
+            if !self.answers.is_empty() {
+                self.answer(config.get_or_insert_with(|| self.net.config()));
             }
-            let (packet, sender) = match self.entries.pop_front() {
-                Some(Entry::Send(packet, sender)) => (packet, sender),
-                Some(Entry::Pass(turn)) => {
+            let Some(mut entry) = self.entries.pop_front() else {
+                break;
+            };
+            let (packet, sender) = match entry {
+                Entry::Send(ref mut packet, ref sender) => (packet, sender),
+                Entry::Pass(turn) => {
                     turn.pass(&mut self);
                     continue;
                 }
-                Some(Entry::GoOn(waiting, decision)) => {
+                Entry::GoOn(waiting, decision) => {
                     let config = config.get_or_insert_with(|| self.net.config());
                     irq::with_room(|| {
                         netfilter::queue::go_on(config, *waiting, decision, &mut self);
                     });
                     continue;
                 }
-                None => break,
             };
             let config = config.get_or_insert_with(|| self.net.config());
             // An acknowledgement gives the other end nothing to do.
@@ -1404,10 +1406,19 @@ impl<'a> Queue<'a> {
         if self.entries.capacity() <= SPARE_ROOM {
             let mut spare = SPARE[percpu::this().id].lock();
             if spare.capacity() < self.entries.capacity() {
-                *spare = core::mem::take(&mut self.entries);
+                *spare = mem::take(&mut self.entries);
             }
         }
         result
+    }
+
+    /// Sends what rules answered the packets with that they rejected.
+    #[cold]
+    #[inline(never)]
+    fn answer(&mut self, config: &Config) {
+        while let Some((mut packet, sender, mut meta)) = self.answers.pop() {
+            output(config, &mut packet, &sender, &mut meta, self);
+        }
     }
 }
 
@@ -1556,14 +1567,18 @@ fn count_request(net: &Net, packet: &Packet, local: bool) {
     }
 }
 
-/// Sends `packet`, which this machine made, along its route: back in through
-/// `lo` when it is for this machine, else out its interface. False when a
-/// rule keeps it.
+/// Takes `packet`, which this machine made, and sends it along its route: back
+/// in through `lo` when it is for this machine, else out its interface. False
+/// when a rule keeps it.
+///
+/// The packet is a few hundred bytes. From here to its frame each function
+/// passes it on by reference, as each would have room for a copy on the stack
+/// for as long as the device sends.
 #[inline]
 fn output(
     config: &Config,
-    packet: Packet,
-    sender: Sender,
+    packet: &mut Packet,
+    sender: &Sender,
     meta: &mut Meta,
     out: &mut Queue,
 ) -> bool {
@@ -1573,7 +1588,7 @@ fn output(
     let filtered = !sender.checked && out.is_filtered_leaving();
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
-        if !sender.lets_out(&packet, LOOPBACK) {
+        if !sender.lets_out(packet, LOOPBACK) {
             return false;
         }
         loopback(
@@ -1586,14 +1601,14 @@ fn output(
         );
         return true;
     }
-    count_request(out.net, &packet, false);
-    let Some(dst) = packet_destination(&packet) else {
+    count_request(out.net, packet, false);
+    let Some(dst) = packet_destination(packet) else {
         return true;
     };
     let v6 = dst.is_ipv6();
     let mut flow = Flow::to(dst);
     if !config.routes.by_destination(dst.is_ipv6()) {
-        let Some(whole) = ip::flow(&packet) else {
+        let Some(whole) = ip::flow(packet) else {
             return true;
         };
         flow = whole;
@@ -1602,14 +1617,14 @@ fn output(
         spread(out.net, &mut flow);
     }
     flow.oif = sender.device;
-    let Some(path) = path_out(config, &flow, &sender, out) else {
+    let Some(path) = path_out(config, &flow, sender, out) else {
         out.net.inet.stats.count(v6, Stat::OutNoRoutes);
         return true;
     };
     if filtered {
         return output_filtered(config, packet, sender, path, meta, out);
     }
-    if !sender.lets_out(&packet, path.oif) {
+    if !sender.lets_out(packet, path.oif) {
         return false;
     }
     leave_whole(config, &path, dst, packet, sender, meta, out);
@@ -1632,32 +1647,58 @@ fn path_out(config: &Config, flow: &Flow, sender: &Sender, out: &Queue) -> Optio
 }
 
 /// [`output`] through the hooks, for a packet that has a route.
+#[inline(never)]
 fn output_filtered(
     config: &Config,
-    packet: Packet,
-    sender: Sender,
+    packet: &mut Packet,
+    sender: &Sender,
     path: config::Path,
     meta: &mut Meta,
     out: &mut Queue,
 ) -> bool {
-    match ip::parse(packet) {
-        Ok(datagram) => send_filtered(config, datagram, sender, path, meta, None, out),
+    match ip::parse(mem::take(packet)) {
+        Ok(mut datagram) => send_filtered(config, &mut datagram, sender, path, meta, None, out),
         Err(_) => true,
     }
 }
 
 /// Takes a packet of this machine through the hooks, or through what is left
-/// of them once a program `let_go` of it, and out. One that rules change may
-/// take another route.
+/// of them once a program `let_go` of it, and out. False when a rule keeps it.
 fn send_filtered(
     config: &Config,
-    mut datagram: Datagram,
-    sender: Sender,
+    datagram: &mut Datagram,
+    sender: &Sender,
     mut path: config::Path,
+    meta: &mut Meta,
+    let_go: Option<LetGo>,
+    out: &mut Queue,
+) -> bool {
+    let passage = pass_leaving(config, datagram, sender, &mut path, meta, let_go, out);
+    if !passage.goes_on() {
+        return matches!(passage, Passage::Taken);
+    }
+    let packet = &mut datagram.packet;
+    if !sender.lets_out(packet, path.oif) {
+        return false;
+    }
+    packet.transmit.priority = meta.priority;
+    leave_whole(config, &path, datagram.dst, packet, sender, meta, out);
+    true
+}
+
+/// What the hooks say of a packet of this machine. One that rules change may
+/// take another route, which is its `path` then. It is never inlined, as the
+/// rules are done when the packet leaves.
+#[inline(never)]
+fn pass_leaving(
+    config: &Config,
+    datagram: &mut Datagram,
+    sender: &Sender,
+    path: &mut config::Path,
     meta: &mut Meta,
     mut let_go: Option<LetGo>,
     out: &mut Queue,
-) -> bool {
+) -> Passage {
     let v6 = datagram.dst.is_ipv6();
     for hook in [Hook::Output, Hook::Postrouting] {
         if !comes_to(hook, &let_go) || let_go.is_none() && !out.is_filtered(hook, v6) {
@@ -1672,36 +1713,22 @@ fn send_filtered(
             groups: sender.groups.as_deref().unwrap_or_default(),
             sender: sender.socket,
         };
-        let next = || Next::Send(Box::new((sender.clone(), path)));
+        let next = || Next::Send(Box::new((sender.clone(), *path)));
         let let_go = let_go.take();
-        match out.pass(config, crossing, &mut datagram, meta, let_go, &next) {
-            Passage::Stopped => return false,
-            Passage::Taken => return true,
+        match out.pass(config, crossing, datagram, meta, let_go, &next) {
             Passage::Elsewhere if hook == Hook::Output => {
-                let flow = out.flow_again(&datagram, meta, &sender);
-                let Some(other) = path_out(config, &flow, &sender, out) else {
+                let flow = out.flow_again(datagram, meta, sender);
+                let Some(other) = path_out(config, &flow, sender, out) else {
                     out.net.inet.stats.count(v6, Stat::OutNoRoutes);
-                    return false;
+                    return Passage::Stopped;
                 };
-                path = other;
+                *path = other;
             }
             Passage::On | Passage::Elsewhere => {}
+            over => return over,
         }
     }
-    if !sender.lets_out(&datagram.packet, path.oif) {
-        return false;
-    }
-    datagram.packet.transmit.priority = meta.priority;
-    leave_whole(
-        config,
-        &path,
-        datagram.dst,
-        datagram.packet,
-        sender,
-        meta,
-        out,
-    );
-    true
+    Passage::On
 }
 
 /// [`leave`] for a packet of this machine, whose sender hears of it when the
@@ -1711,8 +1738,8 @@ fn leave_whole(
     config: &Config,
     path: &config::Path,
     dst: IpAddr,
-    packet: Packet,
-    sender: Sender,
+    packet: &mut Packet,
+    sender: &Sender,
     meta: &mut Meta,
     out: &mut Queue,
 ) {
@@ -1723,59 +1750,73 @@ fn leave_whole(
             !sender.suppress_loop
         };
         if looping {
-            if let Some(link) = config.link(path.oif) {
-                let entrance = Entrance {
-                    link,
-                    ethernet: None,
-                    host: false,
-                    kind: None,
-                };
-                irq::with_room(|| {
-                    input(
-                        config,
-                        packet.clone(),
-                        entrance,
-                        &mut Meta {
-                            mark: meta.mark,
-                            priority: meta.priority,
-                            ..Meta::default()
-                        },
-                        out,
-                    )
-                });
-            }
+            loop_to_groups(config, path.oif, packet, meta, out);
         }
         if packet.front().get(if dst.is_ipv6() { 7 } else { 8 }) == Some(&0) {
             return;
         }
     }
     let cuts6 = match sender.cuts6 {
-        1.. if ip::packet_size(&packet) <= path.mtu => usize::MAX,
+        1.. if ip::packet_size(packet) <= path.mtu => usize::MAX,
         cuts6 => cuts6,
     };
-    if let Some(packet) = leave(config, path, dst, packet, cuts6, meta, out) {
-        let quoted = net::icmp::Quoted::parse(packet.front());
-        if let Some(quoted) = quoted {
-            icmp::too_big(&quoted, packet.front(), path.mtu, path.oif, out);
-        }
+    if leave(config, path, dst, packet, cuts6, meta, out).is_err() {
+        say_too_big(packet, path, out);
     }
 }
 
-/// Sends `packet`, of this machine or forwarded, over the interface of
-/// `path`; gives it back when it is too big and cannot be cut. One of IPv6
-/// may be only if `cuts6` says how short its fragments have to be, which it
-/// then is for a wider path too.
+/// Brings a copy of `packet`, which leaves for a group by the interface `oif`,
+/// to the sockets of this machine that are in the group.
+#[inline(never)]
+fn loop_to_groups(config: &Config, oif: u32, packet: &Packet, meta: &Meta, out: &mut Queue) {
+    let Some(link) = config.link(oif) else {
+        return;
+    };
+    let entrance = Entrance {
+        link,
+        ethernet: None,
+        host: false,
+        kind: None,
+    };
+    irq::with_room(|| {
+        let mut meta = Meta {
+            mark: meta.mark,
+            priority: meta.priority,
+            ..Meta::default()
+        };
+        input(config, packet.clone(), entrance, &mut meta, out);
+    });
+}
+
+/// Tells the sender of `packet`, on this machine, what its `path` takes.
+#[cold]
+#[inline(never)]
+fn say_too_big(packet: &Packet, path: &config::Path, out: &mut Queue) {
+    if let Some(quoted) = net::icmp::Quoted::parse(packet.front()) {
+        icmp::too_big(&quoted, packet.front(), path.mtu, path.oif, out);
+    }
+}
+
+/// A packet that is too big for its path and cannot be cut.
+struct TooBig;
+
+/// Takes `packet`, of this machine or forwarded, and sends it over the interface
+/// of `path`; leaves it to the caller when it is too big and cannot be cut. One
+/// of IPv6 may be only if `cuts6` says how short its fragments have to be, which
+/// it then is for a wider path too.
 #[inline]
 fn leave(
     config: &Config,
     path: &config::Path,
     dst: IpAddr,
-    packet: Packet,
+    packet: &mut Packet,
     cuts6: usize,
     meta: &mut Meta,
     out: &mut Queue,
-) -> Option<Packet> {
-    let link = config.link(path.oif)?;
+) -> Result<(), TooBig> {
+    let Some(link) = config.link(path.oif) else {
+        return Ok(());
+    };
     count_transmit(
         out.net,
         dst,
@@ -1784,70 +1825,55 @@ fn leave(
     );
     if link.interface.kind == Kind::Loopback {
         loopback(config, packet, path.is_local(), false, meta, out);
-        return None;
+        return Ok(());
     }
     let v6 = dst.is_ipv6();
     let mtu = match cuts6 {
         1.. if v6 => path.mtu.min(cuts6),
         _ => path.mtu,
     };
-    if ip::packet_size(&packet) <= mtu {
-        let mut packet = packet;
+    if ip::packet_size(packet) <= mtu {
         packet.tx_queue = meta.queue;
         netdev::ethernet::output(link, path, dst, packet, meta.mark);
-        return None;
+        return Ok(());
     }
-    let stats = &out.net.inet.stats;
     let cuts = if v6 {
         cuts6 != 0
     } else {
-        ip::may_fragment(&packet)
+        ip::may_fragment(packet)
     };
-    let fragments = match cuts {
-        true => fragments(packet, mtu),
-        false => Err(Box::new(packet)),
-    };
-    let fragments = match fragments {
-        Ok(fragments) => fragments,
-        Err(packet) => {
-            stats.count(v6, Stat::FragmentationFailed);
-            return Some(*packet);
-        }
+    let stats = &out.net.inet.stats;
+    let Some(fragments) = cuts.then(|| fragments(packet, mtu)).flatten() else {
+        stats.count(v6, Stat::FragmentationFailed);
+        return Err(TooBig);
     };
     stats.count(v6, Stat::Fragmented);
     stats.add(v6, Stat::FragmentsMade, fragments.len());
     for mut fragment in fragments {
         fragment.tx_queue = meta.queue;
-        netdev::ethernet::output(link, path, dst, fragment, meta.mark);
+        netdev::ethernet::output(link, path, dst, &mut fragment, meta.mark);
     }
-    None
+    Ok(())
 }
 
-/// The fragments of `packet` for a path of `mtu`, or the packet if its
-/// headers leave no room for data or it is broken. A super-segment is cut
-/// into its segments first.
+/// The fragments of `packet` for a path of `mtu`, unless its headers leave no
+/// room for data or it is broken. A super-segment is cut into its segments
+/// first.
 #[cold]
-fn fragments(mut packet: Packet, mtu: usize) -> Result<Vec<Packet>, Box<Packet>> {
-    if let Some(mss) = packet.gso {
-        let Ok(segments) = net::gso::segment(&packet, usize::from(mss)) else {
-            return Err(Box::new(packet));
-        };
-        let cut = segments.into_iter().map(|segment| fragments(segment, mtu));
-        let Ok(cut) = cut.collect::<Result<Vec<_>, _>>() else {
-            return Err(Box::new(packet));
-        };
-        let mut fragments = cut.concat();
-        packet.leave_charge_to(&mut fragments);
-        return Ok(fragments);
-    }
-    if packet.checksum == Checksum::Missing && net::gso::finish_checksum(&mut packet).is_err() {
-        return Err(Box::new(packet));
-    }
-    let Ok(mut fragments) = frag::fragment(&packet, mtu, fragment_id(&packet)) else {
-        return Err(Box::new(packet));
+#[inline(never)]
+fn fragments(packet: &mut Packet, mtu: usize) -> Option<Vec<Packet>> {
+    let mut fragments = if let Some(mss) = packet.gso {
+        let mut segments = net::gso::segment(packet, usize::from(mss)).ok()?;
+        let cut = segments.iter_mut().map(|segment| fragments(segment, mtu));
+        cut.collect::<Option<Vec<_>>>()?.concat()
+    } else {
+        if packet.checksum == Checksum::Missing {
+            net::gso::finish_checksum(packet).ok()?;
+        }
+        frag::fragment(packet, mtu, fragment_id(packet)).ok()?
     };
     packet.leave_charge_to(&mut fragments);
-    Ok(fragments)
+    Some(fragments)
 }
 
 /// An id for the fragments of `packet`, which no other machine can guess:
@@ -1873,13 +1899,14 @@ pub fn next_id() -> u16 {
     ids.next()
 }
 
-/// Hands `packet` back to the input path through `lo`, which counts it as
-/// sent and received. A packet whose route is known to be `local` needs no
-/// other, and what the filter knows of it stays with it.
-#[inline]
+/// Takes `packet` and hands it back to the input path through `lo`, which counts
+/// it as sent and received. A packet whose route is known to be `local` needs no
+/// other, and what the filter knows of it stays with it. It is never inlined, as
+/// what goes to a card needs none of its stack.
+#[inline(never)]
 fn loopback(
     config: &Config,
-    packet: Packet,
+    packet: &mut Packet,
     local: bool,
     direct: bool,
     meta: &mut Meta,
@@ -1896,27 +1923,23 @@ fn loopback(
 
 /// Only configured loopback links need to save the hook state with the frame.
 #[cold]
-fn schedule_loopback(lo: &Link, packet: Packet, local: bool, direct: bool, meta: &mut Meta) {
-    let header = Header::new(
-        Mac::ZERO,
-        Mac::ZERO,
-        netdev::ethernet::ethertype_of(&packet),
-    );
+fn schedule_loopback(lo: &Link, packet: &mut Packet, local: bool, direct: bool, meta: &mut Meta) {
+    let header = Header::new(Mac::ZERO, Mac::ZERO, netdev::ethernet::ethertype_of(packet));
     let context = netdev::qdisc::Local {
         local,
         direct,
-        meta: core::mem::take(meta),
+        meta: mem::take(meta),
     };
     netdev::qdisc::send(
         &lo.interface,
         netdev::qdisc::Outgoing {
-            frame: netdev::Frame::new(header, packet),
+            frame: netdev::Frame::new(header, mem::take(packet)),
             local: Some(context),
         },
     );
 }
 
-pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qdisc::Local) {
+pub(crate) fn resume_loopback(net: &Net, mut packet: Packet, mut context: netdev::qdisc::Local) {
     let config = net.config();
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_open()) else {
         return;
@@ -1925,7 +1948,7 @@ pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qd
     loopback_input(
         &config,
         lo,
-        packet,
+        &mut packet,
         context.local,
         context.direct,
         &mut context.meta,
@@ -1938,7 +1961,7 @@ pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qd
 fn loopback_input(
     config: &Config,
     lo: &Link,
-    mut packet: Packet,
+    packet: &mut Packet,
     local: bool,
     direct: bool,
     meta: &mut Meta,
@@ -1946,22 +1969,22 @@ fn loopback_input(
 ) {
     if direct {
         // One record supplies both the interface and IP output totals.
-        count_request(out.net, &packet, true);
+        count_request(out.net, packet, true);
         crate::irq::count::local();
     } else {
         crate::irq::count::receive();
         lo.interface.count(Count::Received(packet.len()));
     }
     if out.net.packets.watched() {
-        let kind = netdev::ethernet::ethertype_of(&packet);
+        let kind = netdev::ethernet::ethertype_of(packet);
         let header = Header::new(Mac::ZERO, Mac::ZERO, kind);
         let tap = |packet: &Packet, direction| {
             netdev::packet::tap(&lo.interface, &header, packet, meta.mark, direction);
         };
-        tap(&packet, Direction::Outgoing);
+        tap(packet, Direction::Outgoing);
         // It arrived, before anybody can read that it did.
         packet.charge = None;
-        tap(&packet, Direction::Host);
+        tap(packet, Direction::Host);
     }
     let entrance = Entrance {
         link: lo,
@@ -1971,7 +1994,7 @@ fn loopback_input(
     };
     // What comes of a packet at its socket would stand on top of the call
     // that sent it.
-    irq::with_room(|| input(config, packet, entrance, meta, out));
+    irq::with_room(|| input(config, mem::take(packet), entrance, meta, out));
 }
 
 /// How a packet comes in.

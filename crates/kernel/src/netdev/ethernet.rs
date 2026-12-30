@@ -15,6 +15,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::Ordering,
     time::Duration,
@@ -229,18 +230,16 @@ pub fn send_frame(config: &config::Config, link: &Link, frame: Frame, sender: &P
     }
 }
 
-/// Sends `packet` to `dst` over Ethernet `link`, as `path` says. Whatever sees
-/// it from there on knows it by `mark`.
-pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet, mark: u32) {
+/// Takes `packet` and sends it to `dst` over Ethernet `link`, as `path` says.
+/// Whatever sees it from there on knows it by `mark`.
+pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: &mut Packet, mark: u32) {
     let interface = &link.interface;
     if packet.gso.is_none() && packet.len() > link.mtu {
         interface.count(Count::SendError);
         return;
     }
-    if interface.kind == Kind::Bare {
-        return send_marked(interface, Mac::ZERO, packet, mark);
-    }
     let mac = match dst {
+        _ if interface.kind == Kind::Bare => Mac::ZERO,
         _ if path.kind == RouteKind::Broadcast => Mac::BROADCAST,
         IpAddr::V4(v4) if v4.is_multicast() => Mac::ipv4_multicast(v4),
         IpAddr::V6(v6) if v6.is_multicast() => Mac::ipv6_multicast(v6),
@@ -250,11 +249,12 @@ pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet, mark: u32) 
                 // Nobody is asked. As with Linux's `NUD_NOARP`, a frame has
                 // the link's own MAC unless somebody set the neighbor's.
                 let set = neighbor::known(&interface.net, interface.index, next_hop);
-                return send_marked(interface, set.unwrap_or(interface.mac), packet, mark);
-            }
-            match neighbor::resolve(interface, next_hop, packet, mark) {
-                Some((mac, packet)) => return send_marked(interface, mac, packet, mark),
-                None => return,
+                set.unwrap_or(interface.mac)
+            } else {
+                let Some(mac) = neighbor::resolve(interface, next_hop, packet, mark) else {
+                    return;
+                };
+                mac
             }
         }
     };
@@ -270,15 +270,16 @@ pub fn ethertype_of(packet: &Packet) -> u16 {
 }
 
 /// Sends the IP packet `packet` to `dst` on `interface`.
-pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
-    send_marked(interface, dst, packet, 0);
+pub fn send(interface: &Interface, dst: Mac, mut packet: Packet) {
+    send_marked(interface, dst, &mut packet, 0);
 }
 
-/// [`send`] for a packet that is known by `mark` from there on. Only one with
-/// a mark needs memory for that: rules find its priority in the packet.
-pub fn send_marked(interface: &Interface, dst: Mac, packet: Packet, mark: u32) {
-    let header = Header::new(dst, interface.mac, ethertype_of(&packet));
-    let mut frame = Frame::new(header, packet);
+/// [`send`] for a packet that it takes, and that is known by `mark` from there
+/// on. Only one with a mark needs memory for that: rules find its priority in
+/// the packet.
+pub fn send_marked(interface: &Interface, dst: Mac, packet: &mut Packet, mark: u32) {
+    let header = Header::new(dst, interface.mac, ethertype_of(packet));
+    let mut frame = Frame::new(header, mem::take(packet));
     if mark != 0 {
         frame.set_mark(mark, &interface.net);
     }
@@ -695,7 +696,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
                 target,
                 target_mac: dst.is_multicast().then_some(interface.mac),
             };
-            let packet = advert.packet(sender, destination);
+            let mut packet = advert.packet(sender, destination);
             inet::count_output(net, &packet);
             if src.is_unspecified() {
                 send(interface, Mac::ipv6_multicast(ndp::ALL_NODES), packet);
@@ -704,9 +705,8 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             match source {
                 Some(mac) => send(interface, mac, packet),
                 None => {
-                    if let Some((mac, packet)) =
-                        neighbor::resolve(interface, IpAddr::V6(src), packet, 0)
-                    {
+                    let src = IpAddr::V6(src);
+                    if let Some(mac) = neighbor::resolve(interface, src, &mut packet, 0) {
                         send(interface, mac, packet);
                     }
                 }

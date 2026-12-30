@@ -327,6 +327,13 @@ pub struct Packet {
 // It is moved from hand to hand on its way.
 const _: () = assert!(size_of::<Packet>() <= 248);
 
+/// Nothing at all, which stays where a packet was that went on.
+impl Default for Packet {
+    fn default() -> Packet {
+        Packet::new(&[], Payload::new(), Checksum::Unchecked)
+    }
+}
+
 /// A copy takes nothing of the send buffer: one packet was sent.
 impl Clone for Packet {
     fn clone(&self) -> Packet {
