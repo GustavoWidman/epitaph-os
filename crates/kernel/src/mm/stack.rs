@@ -21,10 +21,9 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-/// The size of every task's kernel stack, in pages: 20 KiB. The deepest that
-/// the tests bring one is 16 KiB, in a released kernel, where a socket sends;
-/// nine in ten stay below 12 KiB. An interrupt adds the registers it saves and
-/// no more.
+/// The size of every task's kernel stack, in pages: 20 KiB. The tests that start
+/// the next kernel fail if the thread that does so leaves less than 8 KiB. An
+/// interrupt adds the registers it saves and no more.
 pub const TASK_STACK_PAGES: usize = 5;
 /// The size of the stacks of the few kernel threads that go deepest, such as
 /// the one that finishes the boot.
