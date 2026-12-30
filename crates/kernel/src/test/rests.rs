@@ -44,6 +44,8 @@ pub(super) const TESTS: &[Test] = &[
     ("one_between_its_end", one_between_its_end),
     ("one_that_others_hold", one_that_others_hold),
     ("one_that_starts_others", one_that_starts_others),
+    ("one_that_rests_later", one_that_rests_later),
+    ("one_that_never_rests_later", one_that_never_rests_later),
     ("one_without_time", one_without_time),
     ("no_memory_for_the_list", no_memory_for_the_list),
 ];
@@ -469,6 +471,79 @@ fn rests_while_it_starts(end: Instant) -> Result<bool, &'static str> {
         }
     })?;
     Ok(met)
+}
+
+/// It goes on while all others rest, and starts another one then, which goes on
+/// as well. Both rest in the end, and not before.
+fn one_that_rests_later() -> TestResult {
+    with(2, |programs| {
+        let started = Arc::new(AtomicU32::new(0));
+        let may_start = Arc::new(AtomicBool::new(false));
+        let (shared, count) = (programs.shared.clone(), started.clone());
+        let asked = may_start.clone();
+        programs.add(move || {
+            let mut child = None;
+            let current = current();
+            while !shared.is_over.load(Ordering::Acquire) {
+                if rest::is_due(current.thread()) {
+                    rest::stand(current.thread(), GoesOn::ToUser(None));
+                    shared.rests.fetch_add(1, Ordering::AcqRel);
+                } else if asked.swap(false, Ordering::AcqRel) {
+                    let others = shared.clone();
+                    child = lone(move || rests(&others)).ok();
+                    child.iter().for_each(|child| sched::wake(&child.task));
+                    count.fetch_add(1, Ordering::Release);
+                } else {
+                    sched::sleep_until(time::now() + MOMENT);
+                }
+            }
+            child.into_iter().for_each(Lone::end);
+        })?;
+        let later = [programs.all[2].process.clone()];
+        let freeze = Freeze::begin_before(&later, &programs.asks.task);
+        let mut freeze = freeze.map_err(|_| "the others do not rest")?;
+        let rests = |freeze: &Freeze, at: usize| {
+            let tid = programs.all[at].thread().tid();
+            freeze.goes_on(tid).is_some()
+        };
+        let all = [0, 1, 2].map(|at| rests(&freeze, at));
+        check(all == [true, true, false], "another one rests")?;
+        may_start.store(true, Ordering::Release);
+        soon("it stands still", || started.load(Ordering::Acquire) == 1)?;
+        let is_due = rest::is_due(programs.all[2].thread());
+        check(!is_due, "it is to rest already")?;
+        let all_rest = freeze.have_all_rest(&programs.asks.task);
+        all_rest.map_err(|_| "they do not rest")?;
+        check(rests(&freeze, 2), "one is not there")?;
+        sched::sleep_until(time::now() + 5 * MOMENT);
+        check(freeze.is_whole(), "one still ran")?;
+        drop(freeze);
+        // With the one that came.
+        soon("not all go on", || {
+            programs.shared.rests.load(Ordering::Acquire) >= 4
+        })
+    })
+}
+
+/// It waits for something when all others rest, and all go on.
+fn one_that_never_rests_later() -> TestResult {
+    let _skips = skip::idle_time();
+    static WAITS: WaitQueue = WaitQueue::new();
+    with(2, |programs| {
+        let shared = programs.shared.clone();
+        programs.add(move || {
+            WAITS.wait_until(|| shared.is_over.load(Ordering::Acquire).then_some(()));
+        })?;
+        let later = [programs.all[2].process.clone()];
+        let freeze = Freeze::begin_before(&later, &programs.asks.task);
+        let result = freeze.map(|mut freeze| freeze.have_all_rest(&programs.asks.task));
+        let gone_on = programs.have_gone_on(1, 1);
+        programs.shared.is_over.store(true, Ordering::Release);
+        WAITS.wake_all();
+        check(result.is_ok(), "the others wait for it")?;
+        check(result == Ok(Err(Errno::EBUSY)), "all rest without one")?;
+        gone_on
+    })
 }
 
 /// Its group has a millisecond in each second, and it is far beyond that. It

@@ -39,7 +39,7 @@ use nfs::{
 };
 use vfs::{Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, WriteErrors};
 
-pub use self::rest::{in_the_way, write_ahead, Rest};
+pub use self::rest::{has, in_the_way, is_in_use, write_ahead, Rest};
 use self::{
     mount::Export,
     node::Node,
