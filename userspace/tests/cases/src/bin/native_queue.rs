@@ -36,6 +36,7 @@ fn main() {
     waits();
     wakes();
     watches();
+    several_watch();
     is_watched();
     refuses();
     is_read_only();
@@ -182,6 +183,30 @@ fn watches() {
     expect(refused, Err(Error(1)), "a file that is always ready");
     let refused = turns.queue.watch(turns.queue.fd());
     expect(refused, Err(Error(EINVAL as i32)), "a queue in itself");
+}
+
+/// All queues that watch a file hear of it, and so does who reads it.
+fn several_watch() {
+    let (mut reader, mut writer) = pipe();
+    let mut both = [(); 2].map(|()| Turns::new(1 << 20));
+    let handles = both
+        .each_ref()
+        .map(|turns| must(turns.queue.watch(reader.as_raw_fd()), "watch"));
+    let mut expect_all = |what: &str| {
+        for (turns, handle) in both.iter_mut().zip(handles) {
+            expect(turns.expect(READY, what).handle, handle, what);
+            turns.expect_silence(what);
+        }
+    };
+    must(writer.write_all(b"x"), "write");
+    expect_all("a pipe that two watch");
+    must(reader.read_exact(&mut [0; 1]), "read");
+    thread::scope(|scope| {
+        let read = scope.spawn(|| must(reader.read_exact(&mut [0; 1]), "read"));
+        thread::sleep(Duration::from_millis(50));
+        must(writer.write_all(b"x"), "write");
+        expect(read.join().is_ok(), true, "a read of what two watch");
+    });
 }
 
 /// `poll` and `epoll` say when a turn would find something.
