@@ -35,8 +35,9 @@ impl Node {
             // Pages go by their place in the file, and leave the cache and
             // the mappings for it. Clean ones stay so: a store through a
             // mapping faults, and waits for the right to change the file.
+            let changes = self.to_change()?;
             self.write_back()?;
-            let _writeback = self.writeback.lock();
+            let _writeback = changes.writeback.lock();
             let step = |fs: &mut Filesystem<Source>| {
                 self.record_size(fs)?;
                 let raw = match insert {

@@ -153,7 +153,7 @@ impl Shared {
         sched::io_wait(|| {
             pressure.waiting.wait_until(|| {
                 let is_over = !self.throttles()
-                    || node.unsaved.lock().dirty.is_empty()
+                    || !node.has_dirty()
                     || pressure.rounds.load(Ordering::Acquire) != rounds
                     || !pressure.runs.load(Ordering::SeqCst)
                     || is_killed();

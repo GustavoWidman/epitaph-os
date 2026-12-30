@@ -77,6 +77,12 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_mapped_pages", ext4_mapped_pages),
     ("ext4_stores_in_order", ext4_stores_in_order),
     ("ext4_stores_beside_writeback", ext4_stores_beside_writeback),
+    (
+        "ext4_first_store_beside_truncate",
+        ext4_first_store_beside_truncate,
+    ),
+    ("ext4_first_change_late", ext4_first_change_late),
+    ("ext4_first_write_is_direct", ext4_first_write_is_direct),
     ("ext4_data_beside_writeback", ext4_data_beside_writeback),
     ("ext4_failing_disk", ext4_failing_disk),
     ("ext4_read_only", ext4_read_only),
@@ -1364,6 +1370,177 @@ fn ext4_sync_finds_each_write() -> TestResult {
     is_over.store(true, Ordering::Relaxed);
     join.wait(1)?;
     written
+}
+
+/// A disk with a file `file` that nobody wrote to since the filesystem was
+/// mounted.
+struct OldFile {
+    device: Arc<BlockDevice>,
+    driver: Arc<Holding>,
+    fs: Arc<dyn FileSystem>,
+}
+
+/// One of `pages` pages.
+fn with_an_old_file(pages: u64) -> Result<OldFile, &'static str> {
+    let image = writable_image();
+    let size = image.len() as u64;
+    let driver = Holding::before(image);
+    let device = driver.device(size);
+    let fs = again(&device)?;
+    let data = vec![1; pages as usize * PAGE_SIZE];
+    fs.root()
+        .create(b"file", new_node(vfs::NodeKind::Regular))
+        .and_then(|file| file.write_at(vfs::WriteAt::Offset(0), &data))
+        .map_err(|_| "writing a file failed")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.unmounted();
+    let fs = again(&device)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    Ok(OldFile { device, driver, fs })
+}
+
+/// Mounts the disk `device`, which may have been mounted before.
+fn again(device: &Arc<BlockDevice>) -> Result<Arc<dyn FileSystem>, &'static str> {
+    let fs = ext4fs::mount(device.clone(), b"ram".to_vec(), false);
+    fs.map_err(|_| "the image did not mount read-write")
+        .map(|fs| fs as Arc<dyn FileSystem>)
+}
+
+/// The first store to a file comes through a mapping, and a writeback after
+/// it, while a truncate to nothing is about to free the blocks: neither has a
+/// page on its way to them.
+fn ext4_first_store_beside_truncate() -> TestResult {
+    const PAGES: u64 = 8;
+    let OldFile { driver, fs, .. } = with_an_old_file(PAGES)?;
+    let file = fs.root().lookup(b"file").map_err(|_| "no file")?;
+    file.map_writable().map_err(|_| "mapping failed")?;
+    file.load_page(0, Nearby::Unknown)
+        .map_err(|_| "the page did not load")?;
+    let stores = {
+        let file = file.clone();
+        Other::start(move || {
+            // The page may be past the end by then.
+            let _ = file.page_mkwrite(0);
+            Ok(())
+        })?
+    };
+    let syncs = {
+        let file = file.clone();
+        Other::start(move || file.fsync(true).map_err(|_| "fdatasync failed"))?
+    };
+    // How many writes were on their way, once it came there.
+    let found = Arc::new(IrqSpinLock::new(None));
+    let hook = {
+        let (stores, syncs) = (stores.clone(), syncs.clone());
+        let (driver, found) = (driver.clone(), found.clone());
+        move |point| {
+            if point != ext4fs::pause::Point::Cut {
+                return;
+            }
+            driver.holds.store(true, Ordering::Relaxed);
+            stores.work();
+            syncs.work();
+            *found.lock() = Some(driver.held.lock().len());
+            driver.holds.store(false, Ordering::Relaxed);
+            while !driver.held.lock().is_empty() {
+                driver.let_go();
+            }
+        }
+    };
+    let cut = with_pauses(hook, || {
+        file.setattr(&vfs::SetAttr {
+            size: Some(0),
+            ..vfs::SetAttr::default()
+        })
+    });
+    stores.end()?;
+    syncs.end()?;
+    file.unmap_writable();
+    cut.map_err(|_| "the truncate failed")?;
+    let found = found.lock().ok_or("the truncate came by nowhere")?;
+    check(found == 0, "a page went to blocks that a truncate frees")?;
+    let after = file.metadata();
+    check(
+        after.size == 0 && after.blocks == 0,
+        "a file cut to nothing has something",
+    )?;
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// The first write to a file and the first store through a mapping wait for
+/// memory that comes late, and fail with nothing changed when it does not come.
+fn ext4_first_change_late() -> TestResult {
+    const PAGES: u64 = 2;
+    use ext4fs::pause::REFUSALS;
+    let change = |file: &dyn Inode, is_mapped| match is_mapped {
+        false => file
+            .write_at(vfs::WriteAt::Offset(0), &[2; PAGE_SIZE])
+            .map(drop),
+        true => {
+            file.map_writable()?;
+            let loaded = file.load_page(0, Nearby::Unknown);
+            let stored = loaded.and_then(|()| file.page_mkwrite(0));
+            file.unmap_writable();
+            stored
+        }
+    };
+    for is_mapped in [false, true] {
+        let fs = with_an_old_file(PAGES)?.fs;
+        let file = fs.root().lookup(b"file").map_err(|_| "no file")?;
+        let dirty = || {
+            let cached = file.cached(0..PAGES).map_err(|_| "no count of pages")?;
+            Ok::<_, &'static str>(cached.dirty)
+        };
+        REFUSALS.store(usize::MAX, Ordering::Relaxed);
+        let without = change(&*file, is_mapped);
+        REFUSALS.store(3, Ordering::Relaxed);
+        let before = dirty();
+        let late = change(&*file, is_mapped);
+        let left = REFUSALS.swap(0, Ordering::Relaxed);
+        check(without == Err(Errno::ENOMEM), "a change without memory")?;
+        check(before? == 0, "a change that failed left a dirty page")?;
+        check(late.is_ok(), "a change did not wait for memory")?;
+        check(left == 0, "the file had what it needs before")?;
+        check(dirty()? == 1, "a change left no dirty page")?;
+        fs.sync().map_err(|_| "sync failed")?;
+        check(dirty()? == 0, "a page is dirty after a sync")?;
+        fs.unmounted();
+    }
+    Ok(())
+}
+
+/// A direct write that nobody waits for gives the disk its time too, when it
+/// is the first write to the file.
+fn ext4_first_write_is_direct() -> TestResult {
+    let OldFile { device, fs, .. } = with_an_old_file(2)?;
+    let file = fs.root().lookup(b"file").map_err(|_| "no file")?;
+    let before = file.metadata().mtime;
+    sched::sleep(Duration::from_millis(20));
+    let started = file.start_direct_write(0, PAGE_SIZE, &mut |buffer| {
+        buffer.fill(3);
+        Ok(())
+    });
+    let started = started.map_err(|_| "a direct write failed")?;
+    let started = started.ok_or("no direct write to blocks that are there")?;
+    started
+        .finish(&mut |_| Ok(0))
+        .map_err(|_| "a direct write failed")?;
+    let after = file.metadata().mtime;
+    check(before != after, "a direct write left the time as it was")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    drop(file);
+    fs.unmounted();
+    let fs = again(&device)?;
+    let file = fs.root().lookup(b"file").map_err(|_| "no file")?;
+    check(file.metadata().mtime == after, "the disk has another time")?;
+    let mut byte = [0];
+    file.read_at(0, &mut byte).map_err(|_| "reading failed")?;
+    check(byte == [3], "the disk has other data")?;
+    drop(file);
+    fs.unmounted();
+    Ok(())
 }
 
 /// Whether the first `len` bytes of `file` have no hole.
