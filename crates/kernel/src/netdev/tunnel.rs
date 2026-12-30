@@ -1182,11 +1182,11 @@ pub fn receive(port: &Arc<Port>, datagram: &Datagram, gre: Option<&tunnel::Gre>,
     let frame = fits
         .then(|| tunnel.take_out(port, &settings, datagram, gre))
         .flatten();
-    let Some(frame) = frame else {
+    let Some(mut frame) = frame else {
         return port.count(Count::ReceiveError);
     };
     // Another namespace does not take the mark over.
-    let frame = frame.with_mark(meta.mark, &tunnel.net);
+    frame.set_mark(meta.mark, &tunnel.net);
     backlog::receive_as(port, frame, !tunnel.flavor.carries_frames());
 }
 

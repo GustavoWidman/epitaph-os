@@ -956,7 +956,8 @@ impl LinkSocket for PacketSocket {
         packet.transmit.departure = wishes.departure.unwrap_or(0);
         packet.transmit.priority = wishes.priority.unwrap_or(kept.priority);
         let mark = wishes.mark.unwrap_or(extra.mark);
-        let frame = super::Frame::new(header, packet).with_mark(mark, &self.net);
+        let mut frame = super::Frame::new(header, packet);
+        frame.set_mark(mark, &self.net);
         link_layer::send_frame(&config, link, frame, self);
         Ok(())
     }

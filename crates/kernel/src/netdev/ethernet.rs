@@ -10,7 +10,10 @@
 //! frame. What the card cannot do for a packet, its checksum or cutting a
 //! TCP super-segment, is done here.
 
-use alloc::sync::{Arc, Weak};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::Ordering,
@@ -44,7 +47,7 @@ use super::{
     },
     doorbell, flags, neighbor,
     packet::{self, PacketSocket},
-    Count, Direction, Frame, Interface, Kind, Offloads, Port,
+    Count, Device, Direction, Frame, Interface, Kind, Offloads, Port,
 };
 use crate::{
     inet::{self, netfilter::frame as filter},
@@ -218,10 +221,7 @@ pub fn send_frame(config: &config::Config, link: &Link, frame: Frame, sender: &P
         Kind::Loopback => {
             packet::tap_from(Some(sender), interface, &frame);
             if interface.traffic.active() {
-                return super::qdisc::send(
-                    interface,
-                    super::qdisc::Outgoing { frame, local: None },
-                );
+                return schedule(interface, frame);
             }
             interface.count(Count::Received(frame.packet.len()));
             input(config, link, frame, false);
@@ -280,7 +280,7 @@ pub fn send_marked(interface: &Interface, dst: Mac, packet: Packet, mark: u32) {
     let header = Header::new(dst, interface.mac, ethertype_of(&packet));
     let mut frame = Frame::new(header, packet);
     if mark != 0 {
-        frame = frame.with_mark(mark, &interface.net);
+        frame.set_mark(mark, &interface.net);
     }
     transmit(interface, frame, None);
 }
@@ -288,22 +288,13 @@ pub fn send_marked(interface: &Interface, dst: Mac, packet: Packet, mark: u32) {
 /// Hands `frame` to the device of `interface`, with what the device cannot
 /// do for it done: a super-segment cut, a missing checksum computed. The
 /// packet sockets see it, except `sender`, who made it.
-pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocket>) {
-    let mut frame = frame;
+pub fn transmit(interface: &Interface, mut frame: Frame, sender: Option<&PacketSocket>) {
     frame.enter(&interface.net);
     if !filter::outgoing(interface, &mut frame) {
         return;
     }
-    let Some(device) = interface.device() else {
+    let Some(device) = interface.device().map(Arc::as_ref) else {
         return;
-    };
-    let mut send = |frame: Frame| {
-        packet::tap_from(sender, interface, &frame);
-        if interface.traffic.active() {
-            return super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
-        }
-        interface.count_frame(Count::Sent(interface.length_of(&frame)));
-        device.transmit(frame);
     };
     let mut offloads = device.offloads();
     if interface.traffic.active() {
@@ -315,11 +306,48 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
     let fits = offloads.long || frame.packet.payload.pieces().len() <= PIECES;
     let whole = !has_to_sum(&frame.packet, offloads) && cut(&frame, offloads).is_none();
     if fits && (whole || frame.packet.checksum != Checksum::Missing) {
-        return send(frame);
+        return hand_over(interface, device, frame, sender);
     }
+    finish_and_transmit(interface, device, frame, offloads, sender);
+}
+
+/// The rest of [`transmit`] for a frame that `device` does not take as it is.
+/// It is never inlined, as most frames need none of its stack.
+#[inline(never)]
+fn finish_and_transmit(
+    interface: &Interface,
+    device: &dyn Device,
+    frame: Frame,
+    offloads: Offloads,
+    sender: Option<&PacketSocket>,
+) {
+    let mut send = |frame| hand_over(interface, device, frame, sender);
     if finish(frame, offloads, &mut send).is_err() {
         interface.count(Count::SendError);
     }
+}
+
+/// Gives `device` a frame that it takes as it is, or the discipline of its
+/// `interface`.
+#[inline]
+fn hand_over(
+    interface: &Interface,
+    device: &dyn Device,
+    frame: Frame,
+    sender: Option<&PacketSocket>,
+) {
+    packet::tap_from(sender, interface, &frame);
+    if interface.traffic.active() {
+        return schedule(interface, frame);
+    }
+    interface.count_frame(Count::Sent(interface.length_of(&frame)));
+    device.transmit(frame);
+}
+
+/// Has the discipline of `interface` say when `frame` leaves.
+#[inline(never)]
+fn schedule(interface: &Interface, frame: Frame) {
+    super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
 }
 
 /// Hands `send` the frame, or the frames it is cut into, that a device with
@@ -330,34 +358,53 @@ pub fn finish(
     offloads: Offloads,
     send: &mut impl FnMut(Frame),
 ) -> Result<(), Malformed> {
-    let mut finish = |mut frame: Frame| {
-        if has_to_sum(&frame.packet, offloads) {
-            gso::finish_checksum(&mut frame.packet)?;
-        }
-        if !offloads.long {
-            frame.packet.payload.gather();
-        }
-        send(frame);
-        Ok(())
-    };
     let pieces = frame.packet.payload.pieces().len();
-    let mut packets = match (cut(&frame, offloads), frame.packet.gso) {
+    let packets = match (cut(&frame, offloads), frame.packet.gso) {
         (Some(mss), _) => gso::segment(&frame.packet, usize::from(mss))?,
         (None, Some(mss)) if pieces > PIECES && !offloads.long => {
             gso::shorten(&frame.packet, usize::from(mss))?
         }
-        _ => return finish(frame),
+        _ => {
+            finish_one(&mut frame, offloads)?;
+            send(frame);
+            return Ok(());
+        }
     };
+    finish_each(frame, packets, offloads, send)
+}
+
+/// [`finish`] for the `packets` that `frame` is cut into.
+#[inline(never)]
+fn finish_each(
+    mut frame: Frame,
+    mut packets: Vec<Packet>,
+    offloads: Offloads,
+    send: &mut impl FnMut(Frame),
+) -> Result<(), Malformed> {
     frame.packet.leave_charge_to(&mut packets);
     // The card finds all of them at once.
     let _held = doorbell::hold();
     for packet in packets {
-        finish(Frame {
+        let mut frame = Frame {
             header: frame.header,
             packet,
             hooks: frame.hooks,
             filter: frame.filter.clone(),
-        })?;
+        };
+        finish_one(&mut frame, offloads)?;
+        send(frame);
+    }
+    Ok(())
+}
+
+/// [`finish`] for a frame that is short enough, but for sending it.
+#[inline(never)]
+fn finish_one(frame: &mut Frame, offloads: Offloads) -> Result<(), Malformed> {
+    if has_to_sum(&frame.packet, offloads) {
+        gso::finish_checksum(&mut frame.packet)?;
+    }
+    if !offloads.long {
+        frame.packet.payload.gather();
     }
     Ok(())
 }
