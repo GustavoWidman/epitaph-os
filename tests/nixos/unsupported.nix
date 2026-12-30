@@ -29,7 +29,9 @@ let
     xfs = [ (on "/home" (disk part "xfs" { })) ''"/home", as it has no xfs'' ];
     xfs-nofail = [ (on "/home" (disk part "xfs" { options = [ "nofail" ]; })) ];
     xfs-noauto = [ (on "/home" (disk part "xfs" { options = [ "noauto" ]; })) ];
-    nfs = [ (on "/net" (disk "host:/x" "nfs" { })) ''"/net", as it has no nfs'' ];
+    nfs = [ (on "/net" (disk "host:/x" "nfs" { })) ];
+    nfs4 = [ (on "/net" (disk "host:/x" "nfs4" { options = [ "x-systemd.automount" ]; })) ];
+    cifs = [ (on "/net" (disk "//host/x" "cifs" { })) ''"/net", as it has no cifs'' ];
     sshfs = [ (on "/net" (disk "user@host:/x" "sshfs" { })) ];
     fuse = [ (on "/net" (disk "remote:x" "fuse.rclone" { })) ];
     data-lvm = [ (on "/data" (disk "/dev/mapper/vg-data" "ext4" { })) "on Epitaph sets up LVM, RAID or LUKS volumes at boot" ];
