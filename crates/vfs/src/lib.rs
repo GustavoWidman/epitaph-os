@@ -28,6 +28,7 @@ pub mod dirty;
 mod fdtable;
 mod file;
 pub mod flags;
+pub mod gate;
 mod hold;
 mod hooks;
 mod idmap;

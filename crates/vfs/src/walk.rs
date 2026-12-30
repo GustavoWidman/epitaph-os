@@ -10,8 +10,8 @@ use abi::resolve::*;
 use crate::names::{self, Goal, Reached, Rest};
 use crate::path::{FsContext, Path};
 use crate::{
-    shared_dirs, Access, Cred, Errno, FileType, MountFlags, Result, Way, MAX_SYMLINKS, NAME_MAX,
-    PATH_MAX,
+    gate, shared_dirs, Access, Cred, Errno, FileType, MountFlags, Result, Way, MAX_SYMLINKS,
+    NAME_MAX, PATH_MAX,
 };
 
 /// The last component of a path, which each call treats its own way.
@@ -115,7 +115,10 @@ impl End {
     fn file(path: Path, wants_dir: bool) -> Result<End> {
         match wants_dir && !path.is_dir() {
             true => Err(Errno::ENOTDIR),
-            false => Ok(End::At(path)),
+            false => {
+                gate::pass(&path);
+                Ok(End::At(path))
+            }
         }
     }
 }
@@ -423,6 +426,7 @@ impl<'a> Walk<'a> {
                 };
             }
             *gone = text.len() - after.len();
+            gate::pass(&dir);
             let child = self.step(&dir, name, self.visit(role, after))?;
             // After the last name of a target the walk goes on along what
             // led to the link.
@@ -455,6 +459,7 @@ impl<'a> Walk<'a> {
                 }
             }
         };
+        gate::pass(&dir);
         Ok(End::Before(Parent {
             dir,
             last,

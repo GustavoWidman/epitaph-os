@@ -255,6 +255,11 @@ impl FileSystem for Overlay {
         self.layers().nth(at)
     }
 
+    fn is_served_here(&self) -> bool {
+        let mut layers = self.layers();
+        layers.any(|layer| layer.filesystem().is_served_here())
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
