@@ -144,6 +144,10 @@ pub(crate) fn build_kernel(target: Target, flavor: Flavor) -> Result<PathBuf, St
 /// compiled again whenever a function that it inlined changes.
 const QUICK_INLINING: &str = "llvm-args=-import-instr-limit=10";
 
+/// Has the linker compress the line tables of a kernel, which are most of its
+/// file and which only `llvm-symbolizer` and debuggers read.
+const COMPRESSED_TABLES: &str = "link-arg=--compress-debug-sections=zlib";
+
 /// The setting of cargo that gives the crates of a kernel one more option for
 /// the code, beside those in `.cargo/config.toml`.
 fn rustflags(target: Target, option: &str) -> String {
@@ -193,6 +197,9 @@ pub(crate) fn build_kernel_with(
         command.args(["--features", &features.join(",")]);
     }
     command.arg("--");
+    if flavor.has_line_tables() {
+        command.args(["-C", COMPRESSED_TABLES]);
+    }
     for argument in linker_args {
         command.args(["-C", &format!("link-arg={argument}")]);
     }
