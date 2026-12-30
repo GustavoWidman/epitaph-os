@@ -707,4 +707,5 @@ user::wireguard                                   5           5       6         
 user::wireguard_bench                             8           9       -            -            9             -
 user::wireguard_changes                           2           1       5           20            3             5
 user::wireguard_crowd                             1           1       2            3            6             9
-xfstests::check                                 318           -       -            -            -             -
+xfstests::even                                  126           -       -            -            -             -
+xfstests::odd                                   134           -       -            -            -             -

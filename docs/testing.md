@@ -1169,18 +1169,19 @@ can be checked on its own. Unknown names fail the run.
 
 ### xfstests
 
-`xfstests::check` runs [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git),
-the tests that Linux's filesystem developers share, on ext4. It has a boot of
-its own, `xfstests`, which runs only when it is named: a machine with 3 GiB of
-memory, a small ext4 root with the suite and its tools from nixpkgs, and three
-blank virtio disks that sparse files on the host hold. The suite keeps one
-filesystem on the first (`TEST_DEV`, 6 GiB), makes a new one on the second for
-most tests (`SCRATCH_DEV`, 8 GiB) and logs writes to the third
+`xfstests::odd` and `xfstests::even` run [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git),
+the tests that Linux's filesystem developers share, on ext4: those with an odd
+number and those with an even one, which take about as long, so that two jobs
+can share them. The boot `xfstests` has both and runs only when it is named: a
+machine with 3 GiB of memory, a small ext4 root with the suite and its tools
+from nixpkgs, and three blank virtio disks that sparse files on the host hold.
+The suite keeps one filesystem on the first (`TEST_DEV`, 6 GiB), makes a new one
+on the second for most tests (`SCRATCH_DEV`, 8 GiB) and logs writes to the third
 (`LOGWRITES_DEV`, 4 GiB).
 
 nixpkgs builds the suite without liburing, and its programs then say that the
 kernel has no `io_uring`. `userspace/tests/xfstests/uring.nix` builds the three
-that use it, `feature`, `fsx` and `uring_read_fault`, and `check.sh` puts them in
+that use it, `feature`, `fsx` and `uring_read_fault`, and `lib/half` puts them in
 the place of the suite's own.
 
 ```sh
@@ -1711,7 +1712,7 @@ Suites that take long are divided between the pull request and the whole run, wh
 | `kexec` | On x86_64. On aarch64 a few, for the code of aarch64 alone and for what one kernel leaves to the next | The rest on aarch64 | They find faults that no other test sees, and few of those depend on the machine |
 | `services`, `nixos`, `store`, `swap`, `pressure`, `firmware` | On x86_64. On aarch64 `services` for the code of aarch64 alone, and `firmware` for that of the firmware | The rest on aarch64 | They are short on the CPUs of the runner and long on emulated ones |
 | `mail-epitaph` | On x86_64 for ext4, the block layer, its caches, the VFS and the service manager | On x86_64 | Little else reaches what it tests |
-| `xfstests` | On x86_64 if its script changes | On x86_64 | It takes four minutes in one piece, twice as long as a job of a pull request, and `disk`, `crash` and `user` test the same code |
+| `xfstests` | On x86_64 if its script changes | On x86_64 | It takes five minutes, and `disk`, `crash` and `user` test the same code |
 | `nixos-login` | On x86_64 for its scripts, its module and what `cargo xtask run --nixos` makes a machine of | On x86_64 | Nothing else boots such a machine, and few changes reach it |
 | `nixos-installed-*` | On x86_64 for the loader and the installed machine | On x86_64 | They are the longest boots, and too long for an emulated machine |
 | `containers` | On x86_64 if its script or its system changes | On x86_64 | It is one long test, and those of `kexec` look at each part of what it needs |
@@ -1724,7 +1725,7 @@ If a pull request needs more than the plan gives it, give it the label `whole` a
 
 A new directory needs an area or a place in one of the lists: `test_plan.py` fails for a file that has none, and until then a change to it is a whole run. A host test of xtask fails if a filter of the table names nothing, or if a boot of the catalog is in no whole run.
 
-The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 120 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time. A job runs four machines at once, or three that are emulated. With a fourth of those the job ends an eighth sooner, but each takes up to a sixth longer, which its tests have to spare in their limits. The boots of the kernel with its own tests have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
+The plan divides the boots into jobs by the seconds in `crates/xtask/src/test/seconds.txt`: of 120 s in a pull request, but no more than eight, as GitHub runs 40 jobs of the account at a time, and of 260 s in a whole run. A test that takes longer than that has a job of its own. A job runs four machines at once, or three that are emulated. With a fourth of those the job ends an eighth sooner, but each takes up to a sixth longer, which its tests have to spare in their limits. The boots of the kernel with its own tests have a job for themselves. `python3 .github/scripts/plan.py` prints what a pull request of the files in the working tree would run, compared with `origin/main` or with the branch that follows it.
 
 A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 

@@ -62,7 +62,7 @@ MACHINES = {"x86_64": 4, "aarch64": 3}
 # For how many seconds a job has them run, and the most jobs that boot. GitHub
 # runs 40 jobs at once for all that an account has, so beyond these the jobs
 # take longer.
-LIMITS = {DOCUMENTS: 150, PULL_REQUEST: 120, WHOLE: 240}
+LIMITS = {DOCUMENTS: 150, PULL_REQUEST: 120, WHOLE: 260}
 MOST = {DOCUMENTS: 8, PULL_REQUEST: 8, WHOLE: 16}
 # For a filter that no test in the table of seconds has.
 NEW = 2

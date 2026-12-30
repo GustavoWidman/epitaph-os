@@ -273,7 +273,7 @@ paths = [
 x86_64 = ["crash::epitaph-epitaph"]
 
 # What stores mail reads and writes files as few tests do. The other large suite
-# for files, `xfstests`, is one test of four minutes, so only a whole run has it.
+# for files, `xfstests`, takes five minutes, so only a whole run has it.
 [area.files]
 paths = [
     "crates/ext4/",
