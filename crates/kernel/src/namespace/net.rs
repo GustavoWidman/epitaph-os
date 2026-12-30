@@ -13,7 +13,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    mem,
+    mem::{self, MaybeUninit},
     ops::Deref,
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
@@ -62,9 +62,42 @@ pub struct Stack {
     work_place: work::Place,
 }
 
+/// Writes what `make` returns to `at`. Never inlined, so that the values that go
+/// to one place after the other are not all in the frame of the caller.
+///
+/// # Safety
+///
+/// `at` is valid for a write, and nothing is lost there.
+#[inline(never)]
+unsafe fn put<T>(at: *mut T, make: impl FnOnce() -> T) {
+    // SAFETY: the caller promises it.
+    unsafe { at.write(make()) }
+}
+
+/// Makes a `Stack` in `$place`, one field after the other. It has to name each.
+macro_rules! make_in {
+    ($place:ident, $($field:ident: $value:expr,)*) => {{
+        let _names_every_field = |Stack { $($field: _),* }: &Stack| ();
+        let at: *mut Stack = $place.as_mut_ptr();
+        // SAFETY: the place is there for a `Stack`, and has nothing yet.
+        $(unsafe { put(&raw mut (*at).$field, || $value) };)*
+    }};
+}
+
 impl Stack {
-    fn new(origin: Origin) -> Stack {
-        Stack {
+    /// The one that the system starts with.
+    fn first() -> Stack {
+        let mut stack = MaybeUninit::uninit();
+        let origin = Origin::initial(INITIAL);
+        Stack::make(&mut stack, origin, inet::Tables::of_first);
+        // SAFETY: it is made.
+        unsafe { stack.assume_init() }
+    }
+
+    /// Makes one in `place`, as it is too large for the stack of a thread.
+    fn make(place: &mut MaybeUninit<Stack>, origin: Origin, inet: fn() -> inet::Tables) {
+        make_in! {
+            place,
             origin: origin.into(),
             holds: Arc::new(AtomicUsize::new(1)),
             numbers: IrqSpinLock::default(),
@@ -72,7 +105,7 @@ impl Stack {
             neighbors: Once::new(),
             packets: packet::Hooks::default(),
             netlink: netlink::Sockets::default(),
-            inet: inet::Tables::default(),
+            inet: inet(),
             netfilter: Netfilter::default(),
             unix: unix::Sockets::default(),
             settings: settings::Before::default(),
@@ -80,11 +113,13 @@ impl Stack {
         }
     }
 
-    /// One on the heap. It is never inlined, so that the stack is not in the
-    /// frame of the caller.
-    #[inline(never)]
+    /// One on the heap.
     fn shared(origin: Origin) -> Arc<Stack> {
-        Arc::new(Stack::new(origin))
+        let mut stack = Arc::new_uninit();
+        let place = Arc::get_mut(&mut stack).expect("nobody else has it");
+        Stack::make(place, origin, inet::Tables::default);
+        // SAFETY: it is made.
+        unsafe { stack.assume_init() }
     }
 }
 
@@ -264,10 +299,7 @@ impl Deref for Net {
         static STACK: Once<Stack> = Once::new();
         match &self.0 {
             Some(stack) => stack,
-            None => STACK.call_once(|| Stack {
-                inet: inet::Tables::of_first(),
-                ..Stack::new(Origin::initial(INITIAL))
-            }),
+            None => STACK.call_once(Stack::first),
         }
     }
 }
