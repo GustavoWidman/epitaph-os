@@ -1,9 +1,14 @@
 //! The packet filter that a kernel leaves to the next one.
 
-use alloc::{vec, vec::Vec};
-use core::net::{IpAddr, Ipv4Addr};
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 
 use abi::Errno;
+use buffer::Bytes as Contents;
 use filter::{
     conntrack::{netlink::request as request_about, tuple, Conn},
     ruleset::run_batch,
@@ -15,16 +20,18 @@ use handover::{
 };
 use net::netlink::messages;
 
-use super::network::with_each_refused;
+use super::{datagrams, network::with_each_refused};
 use crate::{
     inet::netfilter::{
-        limits,
+        limits, pause,
         record::{check as check_connections, in_the_way, recorded},
         Machine,
     },
-    inet::now,
-    namespace::Net,
+    inet::{now, udp::UdpSocket, Asked, Family, Owner},
+    namespace::{Net, NetNs},
+    sched,
     test::{check, TestResult},
+    time::{self, skip},
 };
 
 /// `NFNL_SUBSYS_NFTABLES`
@@ -33,6 +40,8 @@ const BEGIN: u16 = 16;
 const END: u16 = 17;
 const NEW_TABLE: u16 = SUBSYSTEM;
 const DEL_TABLE: u16 = SUBSYSTEM | 2;
+const NEW_CHAIN: u16 = SUBSYSTEM | 3;
+const NEW_RULE: u16 = SUBSYSTEM | 6;
 const NEW_SET: u16 = SUBSYSTEM | 9;
 const NEW_ELEMENT: u16 = SUBSYSTEM | 12;
 /// `NFPROTO_INET`
@@ -168,6 +177,169 @@ fn connect(number: u32) -> TestResult {
     let machine = Machine::of(net, &config);
     let result = request_about(&net.netfilter.space, &ASKER, &message, &machine);
     check(matches!(result, Ok(Answer::Done)), "no connection is made")
+}
+
+/// The timer that takes away what timed out runs only while something can, and
+/// the first packet or change that brings such a thing starts it.
+pub fn a_filter_looks_while_something_times_out() -> TestResult {
+    let net = &Net::INITIAL;
+    let _skips = skip::idle_time();
+    rests_within(Duration::from_secs(17))?;
+    check(net.netfilter.space.count() == 0, "there are connections")?;
+    let table_of_rules = [
+        message(NEW_TABLE, INET, 0, &[table()]),
+        chain(),
+        tracking_rule(),
+        timed_set(),
+    ];
+    change(&table_of_rules)?;
+    let result = looks_for_each();
+    net.netfilter.space.forget(now(), |_| true);
+    change(&[message(DEL_TABLE, INET, 0, &[table()])])?;
+    result
+}
+
+fn looks_for_each() -> TestResult {
+    let filter = &Net::INITIAL.netfilter;
+    // Rules alone have nothing that times out.
+    check(!filter.is_sweeping(), "the timer runs for rules alone")?;
+    // Twice, as the timer ends after each.
+    for _ in 0..2 {
+        change(&[timed_element()])?;
+        check(filter.is_sweeping(), "an element starts no timer")?;
+        rests_within(Duration::from_secs(20))?;
+        check(!filter.ruleset().is_timed(), "an element is left")?;
+        send()?;
+        check(filter.space.count() == 1, "nobody tracks a connection")?;
+        check(filter.is_sweeping(), "a connection starts no timer")?;
+        // It has 30 seconds, and the timer comes 16 later at most.
+        rests_within(Duration::from_secs(50))?;
+        check(filter.space.count() == 0, "a connection is left")?;
+    }
+    comes_more_often_for_many()?;
+    change(&[timed_element()])?;
+    let result = one_comes_as_it_ends();
+    pause::set(None);
+    result
+}
+
+/// A connection that comes after the timer looked, and finds it running, has it
+/// go on.
+fn one_comes_as_it_ends() -> TestResult {
+    let net = &Net::INITIAL;
+    pause::set(Some(Box::new(|| {
+        let _ = connect(1);
+        net.netfilter.sweep(net);
+    })));
+    let end = time::now() + Duration::from_secs(20);
+    while net.netfilter.space.count() == 0 {
+        check(time::now() < end, "the timer never ends")?;
+        sched::sleep(Duration::from_millis(100));
+    }
+    // Until the timer that brought it is through.
+    sched::sleep(Duration::from_millis(100));
+    let goes_on = net.netfilter.is_sweeping();
+    net.netfilter.space.forget(now(), |_| true);
+    check(goes_on, "a connection is forgotten as the timer ends")?;
+    rests_within(Duration::from_secs(2))
+}
+
+/// One look at a few connections is enough for a while, and many get one at a
+/// part of them each second.
+fn comes_more_often_for_many() -> TestResult {
+    let net = &Net::INITIAL;
+    let runs_in = |seconds| {
+        let before = pause::RUNS.load(Ordering::Relaxed);
+        sched::sleep(Duration::from_secs(seconds));
+        pause::RUNS.load(Ordering::Relaxed) - before
+    };
+    connect(0)?;
+    net.netfilter.sweep(net);
+    // Until the first look, which comes soon.
+    sched::sleep(Duration::from_secs(2));
+    let for_one = runs_in(64);
+    (1..2000).try_for_each(connect)?;
+    // Until the next one, which finds many.
+    sched::sleep(Duration::from_secs(17));
+    let for_many = runs_in(8);
+    net.netfilter.space.forget(now(), |_| true);
+    check((3..=4).contains(&for_one), "not every 16 seconds for one")?;
+    check((7..=8).contains(&for_many), "not every second for many")?;
+    rests_within(Duration::from_secs(2))
+}
+
+fn rests_within(limit: Duration) -> TestResult {
+    let end = time::now() + limit;
+    while Net::INITIAL.netfilter.is_sweeping() {
+        check(time::now() < end, "the timer goes on")?;
+        sched::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// A chain that packets of this machine go through.
+fn chain() -> Vec<u8> {
+    const OUTPUT: u32 = 3;
+    let word = |kind, value: u32| attribute(kind, &value.to_be_bytes());
+    let hook = [word(1, OUTPUT), word(2, 0)].concat();
+    let attributes = [
+        table(),
+        attribute(3, b"out\0"),
+        attribute(4, &hook),
+        attribute(7, b"filter\0"),
+    ];
+    message(NEW_CHAIN, INET, 0, &attributes)
+}
+
+/// A rule that asks for the state of a connection, so that there are some.
+fn tracking_rule() -> Vec<u8> {
+    let word = |kind, value: u32| attribute(kind, &value.to_be_bytes());
+    // `NFT_CT_STATE` into a register.
+    let state = [word(1, 1), word(2, 0)].concat();
+    let expression = [attribute(1, b"ct\0"), attribute(2, &state)].concat();
+    let attributes = [
+        table(),
+        attribute(2, b"out\0"),
+        attribute(4, &attribute(1, &expression)),
+    ];
+    message(NEW_RULE, INET, 0, &attributes)
+}
+
+/// A set that rules may add to and whose elements may time out.
+fn timed_set() -> Vec<u8> {
+    const TIMEOUT_AND_EVAL: u32 = 0x30;
+    let word = |kind, value: u32| attribute(kind, &value.to_be_bytes());
+    let attributes = [
+        table(),
+        attribute(2, b"timed\0"),
+        word(3, TIMEOUT_AND_EVAL),
+        word(4, 0),
+        word(5, 4),
+        word(10, 1),
+    ];
+    message(NEW_SET, INET, 0, &attributes)
+}
+
+/// An element that goes after three seconds.
+fn timed_element() -> Vec<u8> {
+    let key = attribute(1, &attribute(1, &7_u32.to_be_bytes()));
+    let timeout = attribute(4, &3000_u64.to_be_bytes());
+    let element = attribute(1, &[key, timeout].concat());
+    let attributes = [table(), attribute(2, b"timed\0"), attribute(3, &element)];
+    message(NEW_ELEMENT, INET, 0, &attributes)
+}
+
+/// Sends a datagram to this machine, where nobody takes it.
+fn send() -> TestResult {
+    let owner = Owner { uid: 0, gid: 0 };
+    let socket = UdpSocket::opened(Family::V4, owner, NetNs::INITIAL, Default::default(), None);
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    socket.bind(any).map_err(|_| "no port")?;
+    let to = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    let asked = Asked::default();
+    let sent = socket.send(Contents::copy_from(b"?"), Some(to), &asked, false, true);
+    datagrams::close(&socket)?;
+    check(sent == Ok(1), "a datagram is not sent")
 }
 
 fn look() -> TestResult {

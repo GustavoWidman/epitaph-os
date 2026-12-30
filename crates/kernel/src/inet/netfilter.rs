@@ -94,8 +94,14 @@ pub fn limits(net: &Net) -> Limits {
     Limits { memory }
 }
 
-/// How often a part of what timed out is taken away.
+/// How often a share of what timed out is taken away, while there is much that
+/// does.
 const SWEEP: Duration = Duration::from_secs(1);
+/// After how many such shares all had their turn.
+const SHARES: u32 = 16;
+/// Of no more than so many connections and addresses all have their turn
+/// at once. The timer then comes again when the last one would have had it.
+const FEW: usize = 1024;
 /// The hooks of a packet that leaves this machine, of either family.
 const LEAVING: u32 = {
     let hooks = Hook::Output.bit() | Hook::Postrouting.bit();
@@ -198,7 +204,7 @@ impl Netfilter {
         let loses = old.hooks.loses(hooks);
         self.published.lock().publish(Arc::new(ruleset));
         self.active.store(active, Ordering::Release);
-        if active != 0 {
+        if self.is_timed() {
             self.sweep(net);
         }
         gone(old);
@@ -209,7 +215,25 @@ impl Netfilter {
         }
     }
 
-    /// Starts the timer that takes away what timed out.
+    /// Whether anything goes once its time is over.
+    fn is_timed(&self) -> bool {
+        self.space.count() != 0 || self.ipsets.timed() != 0 || self.ruleset().is_timed()
+    }
+
+    /// Whether little enough times out to look at all of it at once.
+    fn has_few(&self) -> bool {
+        self.space.count() + self.ipsets.timed() <= FEW
+    }
+
+    /// Whether the timer of [`Netfilter::sweep`] runs.
+    #[cfg(feature = "ktest")]
+    pub fn is_sweeping(&self) -> bool {
+        self.sweeping.load(Ordering::Acquire)
+    }
+
+    /// Starts the timer that takes away what timed out. It runs until there is
+    /// nothing left that does, and whoever adds the first such thing after that
+    /// starts it again.
     pub fn sweep(&self, net: &Net) {
         if self.ended.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
             return;
@@ -247,37 +271,85 @@ fn gone(ruleset: Arc<Ruleset>) {
     }
 }
 
+/// Has something happen between the last two looks of [`Sweep`], for a test.
+#[cfg(feature = "ktest")]
+pub mod pause {
+    use alloc::boxed::Box;
+    use core::sync::atomic::AtomicUsize;
+
+    use crate::sync::IrqSpinLock;
+
+    /// How often the timer came.
+    pub static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    type Event = Box<dyn FnOnce() + Send>;
+
+    static EVENT: IrqSpinLock<Option<Event>> = IrqSpinLock::new(None);
+
+    /// Has `event` run on the interrupt of the next timer that finds nothing
+    /// left, or no event at all.
+    pub fn set(event: Option<Event>) {
+        let old = core::mem::replace(&mut *EVENT.lock(), event);
+        drop(old);
+    }
+
+    pub(super) fn rests() {
+        let event = EVENT.lock().take();
+        if let Some(event) = event {
+            event();
+        }
+    }
+}
+
 /// The timer of a namespace's filter.
 struct Sweep {
     net: Net,
     turn: AtomicU32,
 }
 
+impl Sweep {
+    /// Takes out what timed out of one share of the tables, or of all. A
+    /// set that rules add to is looked at as a whole, once in all the turns, as
+    /// one that is full takes out itself what timed out.
+    fn take_out(&self) {
+        let filter = &self.net.netfilter;
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed) % SHARES;
+        let has_few = filter.has_few();
+        let shares = if has_few { 0..SHARES } else { turn..turn + 1 };
+        for share in shares {
+            filter.space.sweep(now(), share as usize);
+            filter.ipsets.sweep(now(), share as usize);
+        }
+        if has_few || turn == 0 {
+            filter.ruleset().sweep(now());
+        }
+    }
+}
+
 impl Expiry for Sweep {
     fn expire(self: Arc<Self>, _: TimerKey) {
         let filter = &self.net.netfilter;
+        #[cfg(feature = "ktest")]
+        pause::RUNS.fetch_add(1, Ordering::Relaxed);
         {
             let _sweeper = filter.sweeper.lock();
             if !filter.rests.load(Ordering::Acquire) {
-                let turn = self.turn.fetch_add(1, Ordering::Relaxed);
-                filter.space.sweep(now(), turn as usize);
-                filter.ruleset().sweep(now());
-                filter.ipsets.sweep(now(), turn as usize);
+                self.take_out();
                 tell(&self.net);
             }
         }
-        let is_idle = || {
-            filter.active.load(Ordering::Relaxed) == 0
-                && filter.space.count() == 0
-                && filter.ipsets.timed() == 0
-        };
-        if !is_idle() && !filter.ended.load(Ordering::Relaxed) {
-            timer::arm(time::now() + SWEEP, self);
+        if filter.is_timed() && !filter.ended.load(Ordering::Relaxed) {
+            let shares = if filter.has_few() { SHARES } else { 1 };
+            timer::arm(time::now() + SWEEP * shares, self);
             return;
         }
-        // Rules that came since the look above found the timer running.
+        #[cfg(feature = "ktest")]
+        pause::rests();
+        // What came since the look above found the timer running. Both sides
+        // swap the same flag, so either this sees what came, or whoever added
+        // it sees that the timer does not run.
         filter.sweeping.swap(false, Ordering::AcqRel);
-        if !is_idle() {
+        if filter.is_timed() {
             filter.sweep(&self.net);
         }
     }
@@ -623,6 +695,10 @@ impl context::Host for Machine<'_> {
             ip::UDP => udp::socket_for(self.net, local, remote, device),
             _ => None,
         }
+    }
+
+    fn must_sweep(&self) {
+        self.net.netfilter.sweep(self.net);
     }
 
     fn arp_reply(&self, device: u32, message: &net::wire::arp::Message) {
