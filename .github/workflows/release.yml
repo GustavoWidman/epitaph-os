@@ -72,26 +72,22 @@ jobs:
           run=$(.github/scripts/checked.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')")
           echo "run=$run" | tee -a "$GITHUB_OUTPUT"
 
-  package:
-    name: Package for ${{ matrix.arch }}
+  # Each architecture has jobs of its own, so that its machines boot as soon as
+  # its package is there.
+  package-x86_64:
+    name: Package for x86_64
     needs: checked
     if: ${{ needs.checked.outputs.run != '' }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
-    strategy:
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
+    env:
+      ARCH: x86_64
     outputs:
-      x86_64: ${{ steps.build.outputs.x86_64 }}
-      aarch64: ${{ steps.build.outputs.aarch64 }}
-    steps:
+      path: ${{ steps.build.outputs.path }}
+    steps: &package
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
         with:
@@ -110,14 +106,10 @@ jobs:
           printf '%s\n' "NIKS3_BIN=$NIKS3_BIN" "NIKS3_AUTH_TOKEN_SCRIPT=$NIKS3_AUTH_TOKEN_SCRIPT" >> "$GITHUB_ENV"
       - name: Build the package
         id: build
-        env:
-          ARCH: ${{ matrix.arch }}
         run: |
           nix build .#epitaph --print-build-logs
-          echo "$ARCH=$(readlink result)" >> "$GITHUB_OUTPUT"
+          echo "path=$(readlink result)" >> "$GITHUB_OUTPUT"
       - name: Pack the archive
-        env:
-          ARCH: ${{ matrix.arch }}
         run: |
           mkdir dist
           tar --create --dereference --hard-dereference --sort=name --owner=0 --group=0 \
@@ -127,47 +119,58 @@ jobs:
           sha256sum "epitaph-$ARCH.tar.gz" > "epitaph-$ARCH.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.arch }}
+          name: release-${{ env.ARCH }}
           path: dist/
       - name: Upload the package
-        env:
-          ARCH: ${{ matrix.arch }}
         run: .github/scripts/cache.sh upload "$ARCH-linux" "$(readlink result)"
+
+  package-aarch64:
+    name: Package for aarch64
+    needs: checked
+    if: ${{ needs.checked.outputs.run != '' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARCH: aarch64
+    outputs:
+      path: ${{ steps.build.outputs.path }}
+    steps: *package
 
   # The machine that the `nixos-installed` boots of check.yml take through its
   # lives with a kernel for debugging, here with what a machine downloads.
-  boot:
-    name: Boots on ${{ matrix.arch }} (${{ matrix.tests }})
-    needs: package
-    # aarch64 is emulated on both, and faster on its own kind.
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+  boot-x86_64:
+    name: Boots on x86_64 (${{ matrix.tests }})
+    needs: package-x86_64
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
-        # No more than two at a time: with four emulated machines on a runner,
-        # systemd gives up on the disk of /boot after its 90 s. An installed
-        # machine's initramfs mounts its root, and in the crash test the
-        # kernel does, which replays the journal.
+        # An installed machine's initramfs mounts its root, and in the crash
+        # test the kernel does, which replays the journal.
         tests:
           - nixos-installed-confirmed nixos-installed-failed
-          - nixos-installed-leave nixos-installed-hang
-          - nixos-installed-onward
+          - nixos-installed-stuck nixos-installed-leave
+          - nixos-installed-hang nixos-installed-onward
           - crash::epitaph-epitaph::journal-1
-    defaults:
+    defaults: &shell
       run:
         # A dev shell of the flake, from .github/actions/setup.
         shell: /tmp/enter {0}
-    steps:
+    env:
+      ARCH: x86_64
+      BUILT: ${{ needs.package-x86_64.outputs.path }}
+      EPITAPH_TIMEOUT_SCALE: "2"
+    steps: &boot
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           packages: "true"
       - name: Fetch the package that the module gives a machine, and build nothing
         env:
-          SYSTEM: ${{ matrix.arch }}-linux
-          BUILT: ${{ needs.package.outputs[matrix.arch] }}
           MACHINE: |
             let
               flake = builtins.getFlake
@@ -176,7 +179,7 @@ jobs:
             (flake.inputs.nixpkgs.lib.nixosSystem {
               modules = [
                 flake.nixosModules.default
-                { nixpkgs.hostPlatform = builtins.getEnv "SYSTEM"; }
+                { nixpkgs.hostPlatform = "${builtins.getEnv "ARCH"}-linux"; }
               ];
             }).config.boot.epitaph.package
         run: |
@@ -189,10 +192,7 @@ jobs:
         timeout-minutes: 50
         env:
           EPITAPH_PACKAGE: package
-          # AArch64 is emulated, and so many times slower.
-          EPITAPH_TIMEOUT_SCALE: ${{ matrix.arch == 'aarch64' && 6 || 2 }}
           EPITAPH_SHARED_HOST: "1"
-          ARCH: ${{ matrix.arch }}
           TESTS: ${{ matrix.tests }}
         run: |
           read -ra tests <<< "$TESTS"
@@ -201,30 +201,50 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: boot-logs-${{ matrix.arch }}-${{ strategy.job-index }}
+          name: boot-logs-${{ env.ARCH }}-${{ strategy.job-index }}
           path: build/test-logs/
           if-no-files-found: ignore
 
+  # Emulated, which is faster on a runner of its own kind. Each machine has one
+  # for itself, and takes up to 16 minutes there.
+  boot-aarch64:
+    name: Boots on aarch64 (${{ matrix.tests }})
+    needs: package-aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - nixos-installed-confirmed
+          - nixos-installed-failed
+          - nixos-installed-stuck
+          - nixos-installed-leave
+          - nixos-installed-hang
+          - nixos-installed-onward
+          - crash::epitaph-epitaph::journal-1
+    defaults: *shell
+    env:
+      ARCH: aarch64
+      BUILT: ${{ needs.package-aarch64.outputs.path }}
+      # An emulated machine is so many times slower.
+      EPITAPH_TIMEOUT_SCALE: "6"
+    steps: *boot
+
   # The disk that `nix run` starts, made from the archive and started as a
   # person does it, beside the longer boots.
-  image:
-    name: Image for ${{ matrix.arch }}
-    needs: package
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+  image-x86_64:
+    name: Image for x86_64
+    needs: package-x86_64
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       actions: read
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-    defaults:
-      run:
-        shell: /tmp/enter {0}
+    defaults: *shell
     env:
-      ARCH: ${{ matrix.arch }}
-    steps:
+      ARCH: x86_64
+    steps: &image
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
@@ -251,13 +271,26 @@ jobs:
         run: apps/run/boot.py dist "$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-image-${{ matrix.arch }}
+          name: release-image-${{ env.ARCH }}
           path: dist/
           compression-level: 0
 
+  image-aarch64:
+    name: Image for aarch64
+    needs: package-aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    defaults: *shell
+    env:
+      ARCH: aarch64
+    steps: *image
+
   publish:
     name: Tag and release
-    needs: [version, boot, image]
+    needs: [version, boot-x86_64, boot-aarch64, image-x86_64, image-aarch64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -302,7 +335,7 @@ jobs:
 
   stable:
     name: Move stable
-    needs: [version, package, publish]
+    needs: [version, package-x86_64, package-aarch64, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -328,8 +361,8 @@ jobs:
           NIKS3_BIN: ${{ steps.cache.outputs.binary-dir }}/niks3
           NIKS3_AUTH_TOKEN_SCRIPT: ${{ steps.cache.outputs.auth-token-script }}
           TAG: ${{ needs.version.outputs.tag }}
-          X86_64: ${{ needs.package.outputs.x86_64 }}
-          AARCH64: ${{ needs.package.outputs.aarch64 }}
+          X86_64: ${{ needs.package-x86_64.outputs.path }}
+          AARCH64: ${{ needs.package-aarch64.outputs.path }}
         run: |
           # A run that is repeated late.
           if git merge-base --is-ancestor "$GITHUB_SHA" origin/stable; then
