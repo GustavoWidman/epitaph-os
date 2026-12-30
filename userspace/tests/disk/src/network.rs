@@ -705,17 +705,22 @@ fn go_on() -> ! {
             closes.look();
             kept.note();
         }
-        // Its process has none of the connections that come next.
-        let timed = [timed(&mut words), datagrams::timed(&mut words)];
+        // Their processes have none of the connections that come next.
+        let mut timed = || [timed(&mut words), datagrams::timed(&mut words)];
+        let (going_on, given_up) = (timed(), (number == REFUSING + 1).then(timed));
         let moments = with_proc(|| Moments::new(&mut moments_rng));
-        if number == REFUSING + 1 {
+        let given_up = given_up.map(|all| {
+            Timed::begin(&all);
             for _ in 0..REFUSED_WITH_ALL {
                 start_next(Err(ECANCELED));
             }
-        }
+            (all, now())
+        });
         // They wait by the time that this returns.
         let short_address = netlink_sockets::with_a_short_address(number);
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[0].take_asleep()));
+        // Last, as all that comes before takes long on a slow machine.
+        Timed::begin(&going_on);
         let busy = start_next(Ok(0));
         let after = now();
         next::look_at_count(number);
@@ -732,7 +737,12 @@ fn go_on() -> ! {
         asking.look();
         tunnel.look();
         closes.look();
-        timed.into_iter().for_each(|one| one.end(after));
+        going_on.into_iter().for_each(|one| one.end(after));
+        if let Some((all, at)) = given_up {
+            for one in all {
+                one.end_after(at);
+            }
+        }
         words.free(used);
         say(&format!(
             "sockets go on under kernel {number}, after {busy} times no"

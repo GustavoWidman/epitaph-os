@@ -326,7 +326,7 @@ fn go_on() -> ! {
         let before = with_proc(shown);
         let timed = timed(&mut words);
         // By then the signal of each has come, and that of one is ignored.
-        thread::sleep(Duration::from_millis(100));
+        Timed::begin(&timed);
         periodic.iter_mut().for_each(Periodic::look);
         thread::sleep(Duration::from_millis(200));
         let overruns: Vec<_> = periodic.iter().map(|one| overrun(one.id)).collect();

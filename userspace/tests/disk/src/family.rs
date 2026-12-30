@@ -468,8 +468,8 @@ fn go_on() -> ! {
     for number in 1..=KERNELS {
         next.load(number);
         let timed = timed(&mut words);
-        // They wait by the time that the next kernel starts.
-        thread::sleep(Duration::from_millis(300));
+        // The others wait by then too.
+        Timed::begin(&timed);
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[0].take_asleep()));
         let before = now();
         match number % 2 {
