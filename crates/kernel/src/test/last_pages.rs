@@ -14,7 +14,7 @@ use abi::{EpollEvent, EpollFlags, Errno, OpenFlags, Signal};
 use buffer::Buffer;
 use cred::UserNs;
 use ext4::craft::{Builder, Options};
-use vfs::{FileSystem, Inode, NodeKind, OpenFile, PollEvents, Watcher, WriteAt};
+use vfs::{FileSystem, Inode, NodeKind, OpenFile, Page, PollEvents, Watcher, WriteAt};
 
 use super::{
     cairn, check,
@@ -28,7 +28,7 @@ use super::{
     Test, TestResult,
 };
 use crate::{
-    block::BlockDevice,
+    block::{filled::Filled, pages::Pages, BlockDevice},
     cgroup::memory::{self, Choice, Holds, Waited},
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
@@ -62,6 +62,7 @@ pub(super) const TESTS: &[Test] = &[
     ("reclaims_that_give_little_rest", few_reclaims),
     ("memory_back_in_a_rest", back_in_a_rest),
     ("large_buffers", large_buffers),
+    ("files_are_noted_without_memory", files_are_noted),
     ("commit_waits_for_memory", commit_waits),
     ("changes_wait_for_a_commit_without_memory", changes_wait),
     ("start_does_not_wait_for_memory", start_does_not_wait),
@@ -749,6 +750,31 @@ fn is_over_without_memory(
     let is_over = state.load(Ordering::Acquire) == 2;
     drop(held);
     join.wait(1).map(|()| is_over)
+}
+
+/// The first page of a file comes when only the last pages are left, and
+/// reclaim still knows of the file: to note it takes memory of its own.
+fn files_are_noted() -> TestResult {
+    const FILES: u64 = 64;
+    // Each is far from the others, so that none is noted beside another.
+    const APART: u64 = 1 << 16;
+    let filled = Arc::<Filled>::default();
+    let mut files = Vec::new();
+    for number in 0..FILES {
+        let page = Page::new().map_err(|_| "no memory for a page")?;
+        files.push((Pages::of_file(&filled, number * APART), Arc::new(page)));
+    }
+    let is_over = is_over_without_memory(Duration::from_secs(2), move || {
+        for (pages, page) in &files {
+            check(pages.insert(0, page.clone()), "a slot was taken")?;
+        }
+        let is_known = |(pages, _): &(Pages, Arc<Page>)| pages.is_known();
+        check(
+            files.iter().all(is_known),
+            "reclaim does not know of a file with a page",
+        )
+    })?;
+    check(is_over, "a page waited for memory")
 }
 
 /// An `fsync` whose commit takes more than the last pages waits until there is

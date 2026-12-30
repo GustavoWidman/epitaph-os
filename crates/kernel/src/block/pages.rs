@@ -17,13 +17,13 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem,
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use abi::Errno;
 use vfs::{Page, PageMap, RunSink, PAGE_SIZE};
 
-use super::{cache::page_address, Completion};
+use super::{cache::page_address, filled::Filled, Completion};
 use crate::{
     cgroup::memory::{self, is_charged_to, Account, Choice, Looks, Payers},
     mm::{contents, frame, PhysAddr},
@@ -228,6 +228,31 @@ impl PageList {
     }
 }
 
+/// What [`Pages::leave_if_empty`] calls between its look and what it does.
+#[cfg(feature = "ktest")]
+static AS_ONE_LEAVES: IrqSpinLock<Option<fn()>> = IrqSpinLock::new(None);
+
+#[cfg(feature = "ktest")]
+pub fn set_as_one_leaves(hook: Option<fn()>) {
+    *AS_ONE_LEAVES.lock() = hook;
+}
+
+#[cfg(feature = "ktest")]
+fn as_one_leaves() {
+    let hook = *AS_ONE_LEAVES.lock();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Where a filesystem has it that a file has pages.
+struct Home {
+    of: Arc<Filled>,
+    number: u64,
+    /// Whether it says so of this file. Changes under the lock of the slots.
+    is_noted: AtomicBool,
+}
+
 pub struct Pages {
     slots: IrqSpinLock<PageMap<Slot>>,
     /// Where reclaim's sweep goes on from.
@@ -239,6 +264,7 @@ pub struct Pages {
     mapped_turn: AtomicU64,
     /// The control groups the pages are charged to, for pages of a file.
     payers: Option<Payers>,
+    home: Option<Home>,
     /// Pages may turn out to be wrong once they are read.
     checked: bool,
 }
@@ -251,32 +277,97 @@ impl Default for Pages {
 
 impl Pages {
     pub const fn new() -> Pages {
-        Pages::charged_to(None)
-    }
-
-    const fn charged_to(payers: Option<Payers>) -> Pages {
         Pages {
             slots: IrqSpinLock::new(PageMap::new()),
             hand: AtomicU64::new(0),
             mapped_hand: AtomicU64::new(0),
             mapped_turn: AtomicU64::new(0),
-            payers,
+            payers: None,
+            home: None,
             checked: false,
         }
     }
 
     /// The pages of a file, each of which is charged to the control group
-    /// of the process that brings it into memory.
-    pub fn of_file() -> Pages {
-        Pages::charged_to(Some(Payers::default()))
+    /// of the process that brings it into memory. The file is `number` in
+    /// `filled` while it has some.
+    pub fn of_file(filled: &Arc<Filled>, number: u64) -> Pages {
+        let mut pages = Pages::new();
+        pages.payers = Some(Payers::default());
+        pages.home = Some(Home {
+            of: filled.clone(),
+            number,
+            is_noted: AtomicBool::new(false),
+        });
+        pages
     }
 
     /// The pages of a file whose filesystem has checksums of them, which
     /// [`Pages::begin_checked`] is told. Who finds a page read checks it.
-    pub fn of_checked_file() -> Pages {
-        let mut pages = Pages::of_file();
+    pub fn of_checked_file(filled: &Arc<Filled>, number: u64) -> Pages {
+        let mut pages = Pages::of_file(filled, number);
         pages.checked = true;
         pages
+    }
+
+    /// Puts `slot` in the empty slot at `index`; `false` if it is taken.
+    fn fill(&self, slots: &mut PageMap<Slot>, index: u64, slot: Slot) -> bool {
+        let is_new = slots.insert(index, slot);
+        self.note_in(slots);
+        is_new
+    }
+
+    /// Has the filesystem know that the file has something. The caller holds
+    /// the lock of the slots, which are `_slots`.
+    fn note_in(&self, _slots: &mut PageMap<Slot>) {
+        if let Some(home) = &self.home {
+            if !home.is_noted.load(Ordering::Relaxed) {
+                home.of.add(home.number);
+                home.is_noted.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Has the filesystem know that the file has something beside pages that
+    /// could go.
+    pub fn note_filled(&self) {
+        self.note_in(&mut self.slots.lock());
+    }
+
+    /// Notes the file once more, which was out of the filesystem's list for a
+    /// while: a look meanwhile took its number for one of no file.
+    pub fn note_again(&self) {
+        let mut slots = self.slots.lock();
+        if let Some(home) = &self.home {
+            home.is_noted.store(false, Ordering::Relaxed);
+            self.note_in(&mut slots);
+        }
+    }
+
+    /// Whether the filesystem knows of the pages, if there are some.
+    #[cfg(feature = "ktest")]
+    pub fn is_known(&self) -> bool {
+        let slots = self.slots.lock();
+        let is_noted = |home: &Home| home.of.has(home.number);
+        slots.is_empty() || self.home.as_ref().is_none_or(is_noted)
+    }
+
+    /// Has the filesystem forget that the file has pages if it has none, and
+    /// the caller knows that it has nothing else. Waits for no lock: a file that
+    /// stays noted is only looked at once more.
+    pub fn leave_if_empty(&self) {
+        let (Some(home), Some(slots)) = (&self.home, self.slots.try_lock()) else {
+            return;
+        };
+        if !slots.is_empty() {
+            return;
+        }
+        #[cfg(feature = "ktest")]
+        as_one_leaves();
+        if home.of.try_remove(home.number) {
+            home.is_noted.store(false, Ordering::Relaxed);
+        }
+        drop(slots);
     }
 
     /// Charges `page`, which is new.
@@ -458,7 +549,7 @@ impl Pages {
         if slot.is_some() {
             return Err(found(slot));
         }
-        slots.insert(index, Slot::Loading(load));
+        self.fill(&mut slots, index, Slot::Loading(load));
         if self.payers.is_some() {
             memory::file_page_read(self.key(index));
         }
@@ -469,7 +560,8 @@ impl Pages {
     /// `index`; `false` if the slot is taken.
     pub fn insert(&self, index: u64, page: Arc<Page>) -> bool {
         self.charge(&page);
-        self.slots.lock().insert(index, Slot::Ready(page, true))
+        let mut slots = self.slots.lock();
+        self.fill(&mut slots, index, Slot::Ready(page, true))
     }
 
     /// Whether the cache holds any page of `range`, ready or being read.
@@ -620,7 +712,7 @@ impl Pages {
         self.charge(page);
         let mut slots = self.slots.lock();
         if settled(&mut slots, index).is_none() {
-            slots.insert(index, Slot::Ready(page.clone(), false));
+            self.fill(&mut slots, index, Slot::Ready(page.clone(), false));
             return;
         }
         drop(slots);
@@ -667,7 +759,7 @@ impl Pages {
 
     /// How many pages a look goes over before it lets go of the lock, which
     /// masks interrupts.
-    const AT_ONCE: usize = 1024;
+    pub const AT_ONCE: usize = 1024;
 
     /// The sweep of [`Pages::reclaim`] from the hand to the end of the file,
     /// for as long as `visits` are left, each of which is one page looked at,
@@ -821,17 +913,27 @@ impl Pages {
     /// A step of [`Pages::reclaim_of`], for a caller that lets go of a lock
     /// between two: at most [`Pages::AT_ONCE`] of the `visits` that are left,
     /// each of which is one page looked at. Twice the length of the file goes
-    /// around it as often as a whole reclaim does.
+    /// around it as often as a whole reclaim does. Without `waits` it takes
+    /// all of them if somebody has the lock.
     pub fn reclaim_step(
         &self,
         choice: &Choice,
         want: usize,
         visits: &mut usize,
+        waits: bool,
         keep: &dyn Fn(u64) -> bool,
     ) -> usize {
+        let slots = match waits {
+            true => Some(self.slots.lock()),
+            false => self.slots.try_lock(),
+        };
+        let Some(mut slots) = slots else {
+            *visits = 0;
+            return 0;
+        };
         let mut now = Self::AT_ONCE.min(*visits);
         let later = *visits - now;
-        let dropped = self.sweep(&mut self.slots.lock(), want, &mut now, choice, keep);
+        let dropped = self.sweep(&mut slots, want, &mut now, choice, keep);
         *visits = later + now;
         dropped
     }

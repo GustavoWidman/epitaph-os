@@ -25,7 +25,7 @@ use super::{
 use crate::{
     block::pages::{Lookup, Pages},
     cgroup::memory::{Account, Choice},
-    fs::clock::InMemory,
+    fs::clock::HasPages,
     process,
 };
 
@@ -293,7 +293,7 @@ pub trait Served: Inode + Sized + 'static {
     }
 }
 
-impl<F: Served> InMemory for F {
+impl<F: Served> HasPages for F {
     fn pages(&self) -> &Pages {
         let data = self.contents();
         &data.expect("a file with pages is a regular one").pages
