@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::commands::build::{build_service_manager, build_translator, helpers, Compilers};
-use crate::disk::{add_swap, write_disk, Size, MIB};
+use crate::disk::{add_swap, make_once, write_disk, Size, MIB};
 use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
 use crate::platform::Target;
@@ -172,13 +172,16 @@ pub(crate) fn build_test_disk(
     let image = disk_path(target, system);
     // For the images and layers of its containers, each of which it has in
     // several places.
-    let size = (system == System::Containers).then_some(8 << 30);
-    build_disk(compilers, &image, profile, programs, tree, size)?;
-    match system {
-        // The server only has the file that its configuration names.
-        System::Server | System::ServerEpitaph => Ok(()),
-        _ => add_swap(&image),
-    }
+    let disk_size = (system == System::Containers).then_some(8 << 30);
+    let (tree, size) = root_of(compilers, profile, programs, tree, disk_size)?;
+    make_once(&image, tree, size, &[], |tree, size| {
+        write_disk(&image, &tree, &size)?;
+        match system {
+            // The server only has the file that its configuration names.
+            System::Server | System::ServerEpitaph => Ok(()),
+            _ => add_swap(&image),
+        }
+    })
 }
 
 /// Build a fresh system without the test service or its programs. Resolve
@@ -232,6 +235,8 @@ pub(crate) fn prebuilt(path: &Path) -> Result<PathBuf, String> {
     Ok(profile)
 }
 
+/// Builds the disk of a machine whose store path is `profile`. One that ran
+/// wrote to its disk and gets a new one.
 pub(crate) fn build_machine(
     compilers: &Compilers,
     profile: PathBuf,
@@ -241,17 +246,21 @@ pub(crate) fn build_machine(
     let init = build_service_manager(compilers, &[])?;
     let mut programs = helpers(&init);
     programs.push(("init".into(), init));
-    build_disk(compilers, image, profile, &programs, Tree::new(), disk_size)
+    let (tree, size) = root_of(compilers, profile, &programs, Tree::new(), disk_size)?;
+    make_once(image, tree, size, &[], |tree, size| {
+        write_disk(image, &tree, &size).map(drop)
+    })
 }
 
-fn build_disk(
+/// The files of a machine whose store path is `profile`, beside those in `tree`,
+/// and the size of its disk.
+fn root_of(
     compilers: &Compilers,
-    image: &Path,
     profile: PathBuf,
     programs: &[(String, PathBuf)],
     mut tree: Tree,
     disk_size: Option<u64>,
-) -> Result<(), String> {
+) -> Result<(Tree, Size), String> {
     for (name, permissions) in DIRECTORIES {
         tree.insert(name.to_string(), Node::directory(permissions));
     }
@@ -312,7 +321,7 @@ fn build_disk(
         ROOM
     };
     let size = Size::of(&tree, room, disk_size)?;
-    write_disk(image, &tree, &size).map(drop)
+    Ok((tree, size))
 }
 
 #[cfg(test)]

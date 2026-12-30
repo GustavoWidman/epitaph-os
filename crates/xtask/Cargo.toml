@@ -18,3 +18,4 @@ net = { path = "../net" }
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 rustc-demangle = "0.1"
 screen.workspace = true
+sha2 = "0.11"

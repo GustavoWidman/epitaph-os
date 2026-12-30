@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::{env, fs};
 
 use crate::commands::{package, Compilers, Part};
-use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
+use crate::disk::{add_esp, make_once, write_disk, write_file, Size, MIB};
 use crate::image::surtr_path;
 use crate::initramfs::build_disk_initramfs;
 use crate::linux_modules;
@@ -158,7 +158,7 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
     );
 
     let image = disk_path(target);
-    write_disk(&image, &tree, &Size::of(&tree, ROOM, None)?)?;
+    let size = Size::of(&tree, ROOM, None)?;
     let params = fs::read_to_string(first.join("kernel-params"))
         .map_err(|err| format!("failed to read the kernel's parameters: {err}"))?;
     let entry = dir.join("plain.conf");
@@ -173,16 +173,19 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
     let program = target.boot_binary_name().to_lowercase();
     let systemd_boot = first.join(format!("systemd/lib/systemd/boot/efi/systemd-{program}"));
     copy(&systemd_boot, &systemd_boot_path(target))?;
-    add_esp(
-        &image,
-        &[
-            (&surtr_path(target)?, &removable(target)),
-            (&kernel, "/EFI/plain/linux"),
-            (&initramfs, "/EFI/plain/initrd"),
-            (&entry, "/loader/entries/plain.conf"),
-            (&loader, "/loader/loader.conf"),
-        ],
-    )
+    let (surtr, removable) = (surtr_path(target)?, removable(target));
+    let esp: [(&Path, &str); 5] = [
+        (&surtr, &removable),
+        (&kernel, "/EFI/plain/linux"),
+        (&initramfs, "/EFI/plain/initrd"),
+        (&entry, "/loader/entries/plain.conf"),
+        (&loader, "/loader/loader.conf"),
+    ];
+    make_once(&image, tree, size, &esp, |tree, size| {
+        write_disk(&image, &tree, &size)?;
+        drop(tree);
+        add_esp(&image, &esp)
+    })
 }
 
 /// Copies `from` with the files that links in it name, writable also if they
