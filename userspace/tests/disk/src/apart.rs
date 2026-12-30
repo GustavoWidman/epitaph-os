@@ -63,21 +63,19 @@ fn number(file: &OwnedFd) -> u64 {
     file.as_raw_fd() as u64
 }
 
-/// A filesystem with one file that is mounted nowhere.
-fn made() -> OwnedFd {
-    let context = own(must(fsopen("tmpfs"), "fsopen"));
-    must(set(number(&context), "size", Some("1m")), "fsconfig");
-    must(command(number(&context), CREATE), "fsconfig");
-    let made = own(must(
-        fsmount(number(&context), MOUNT_ATTR_NOSUID),
-        "fsmount",
-    ));
-    must(fs::write(within(&made, "file"), "made"), "a file of it");
-    made
+/// A filesystem of this `kind` that is mounted nowhere.
+pub fn made(kind: &str, options: &[(&str, &str)]) -> OwnedFd {
+    let context = own(must(fsopen(kind), "fsopen"));
+    for (key, value) in options {
+        must(set(number(&context), key, Some(value)), key);
+    }
+    must(command(number(&context), CREATE), kind);
+    let made = fsmount(number(&context), MOUNT_ATTR_NOSUID);
+    own(must(made, "fsmount"))
 }
 
 /// The path of the file `name` in the directory that is open as `file`.
-fn within(file: &OwnedFd, name: &str) -> String {
+pub fn within(file: &OwnedFd, name: &str) -> String {
     format!("/proc/self/fd/{}/{name}", file.as_raw_fd())
 }
 
@@ -124,9 +122,11 @@ impl ApartTrees {
         mount(FROM, HEARS, "", BIND, "");
         mount("none", HEARS, "", SLAVE, "");
         const SOCK_DGRAM: i32 = 2;
+        let made = made("tmpfs", &[("size", "1m")]);
+        must(fs::write(within(&made, "file"), "made"), "a file of it");
         let own = Self {
             kept: [
-                ("a filesystem", made()),
+                ("a filesystem", made),
                 ("a file", copy(&format!("{FROM}/file"), false)),
                 ("one with other owners", own(owned(mapped, &owners()))),
             ],
