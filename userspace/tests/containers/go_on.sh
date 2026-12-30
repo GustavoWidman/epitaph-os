@@ -373,17 +373,20 @@ start_at_work() {
     jobs+=($!)
     churn "a user" visitor podman run --rm tools:latest true &
     jobs+=($!)
-    # Short steps, as each has a tree of mounts that is in no place until its end.
-    { echo 'FROM tools:latest'; for i in {1..8}; do echo "RUN sleep 0.5; echo built $i > /x"; done; } |
-        docker build -q --no-cache -t built - > $run/build 2>&1 &
+    # Its step has a tree of mounts that is in no namespace until its end.
+    docker build -q --no-cache -t built - > $run/build 2>&1 <<'EOF' &
+FROM tools:latest
+RUN for i in $(seq 60); do sleep 0.25; echo "built $i"; done > /x
+EOF
     jobs+=($!)
-    sleep 2
+    sleep 3
     start
+    check "a build in the middle of its step" '^$' cat $run/build
     sleep 1
     rm $run/churn
     wait "${jobs[@]}"
     check "those that came and went" '^none$' none_of . churned
-    check "an image that was built meanwhile" 'built 8' docker run --rm built cat /x
+    check "an image that was built meanwhile" 'built 60' docker run --rm built cat /x
 }
 
 # Most of them end only by force, for which the machine waits when it stops.
