@@ -58,7 +58,23 @@ class Table(unittest.TestCase):
               result("user::nfs_away", 48)]]
         )
         self.assertEqual({name: row[0] for name, row in rows.items()},
-                         {"boot::user": 5, "user::nfs_away": 48})
+                         {"boot::user": 5, "user::nfs_away": 49})
+
+    def test_a_short_test_has_the_seconds_of_a_long_boot_of_its_own(self):
+        rows = seconds.table(
+            [[result("boot::services", 5), result("boot::nfs_down", 12),
+              result("services::nfs_down", 0.5)]]
+        )
+        self.assertEqual({name: row[0] for name, row in rows.items()},
+                         {"boot::services": 5, "services::nfs_down": 12})
+
+    def test_a_test_of_the_name_of_a_suite_has_no_boot_of_its_own(self):
+        rows = seconds.table(
+            [[result("boot::services", 9), result("services::swap", 4), result("boot::swap", 7),
+              result("swap::a", 3)]]
+        )
+        self.assertEqual({name: row[0] for name, row in rows.items()},
+                         {"boot::services": 5, "services::swap": 4, "boot::swap": 4, "swap::a": 3})
 
     def test_a_script_of_the_name_of_its_boot_leaves_it_its_row(self):
         rows = seconds.table(
