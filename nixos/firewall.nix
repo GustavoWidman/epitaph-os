@@ -108,6 +108,10 @@ in
       # nixpkgs checks the file with nft and the Linux Kernel Library.
       checkRuleset = lib.mkDefault pkgs.stdenv.buildPlatform.isLinux;
     };
+    # tailscaled opens its port with a rule of iptables, which decides nothing
+    # beside a table of nftables that drops what it does not list.
+    services.tailscale.openFirewall =
+      lib.mkIf (nft.enable && config.services.tailscale.port != 0) (lib.mkDefault true);
     assertions = lib.optionals compiled.strict (map (name: {
       assertion = cfg.${name} == "";
       message = "Compiled activation cannot run networking.firewall.${name}. Use networking.firewall.extraInputRules, extraForwardRules, extraReversePathFilterRules or networking.nftables.tables instead.";
