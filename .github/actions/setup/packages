@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The packages of the flake that go into the machines of this runner's
 # architecture: the NixOS systems, and tests that a C compiler builds. Nix takes
-# two minutes to evaluate one of the systems, and few changes make it another.
+# half a minute or more to evaluate the largest of the systems, and few changes
+# make it another.
 #
 #   packages digest
 #     Prints a digest of all that they are made from.
@@ -76,7 +77,7 @@ case "${1:-}" in
     }
     ;;
   *)
-    sed -n '6,16s/^# \{0,1\}//p' "$0" >&2
+    sed -n '7,16s/^# \{0,1\}//p' "$0" >&2
     exit 64
     ;;
 esac

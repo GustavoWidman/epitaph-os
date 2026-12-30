@@ -38,15 +38,23 @@
         { _module.args.bashAccounts = bashAccounts; }
       ] ++ nixpkgs.lib.optional (!bashAccounts) ./nixos/legacy-binsh-tests.nix;
       homeTests = [ home-manager.nixosModules.home-manager ./nixos/home-tests.nix ./nixos/switch-tests.nix ];
+      # The system of a test machine. nixos/test_evaluation.py asks Nix for the
+      # tests beside it, which no build evaluates.
       tested = system: arch: modules:
-        (nixos {
-          inherit system;
-          target = "${arch}-linux";
-          modules = [
-            ./nixos/configuration.nix
-            ./nixos/tests.nix
-          ] ++ modules;
-        }).config.system.build.toplevel;
+        let
+          machine = nixos {
+            inherit system;
+            target = "${arch}-linux";
+            modules = [
+              ./nixos/configuration.nix
+              ./nixos/tests.nix
+            ] ++ modules;
+          };
+          asked = machine.extendModules { modules = [ ./nixos/evaluation-tests.nix ]; };
+        in
+        machine.config.system.build.toplevel // {
+          inherit (asked.config.system.build) evaluationTests;
+        };
     in
     {
       lib = { inherit nixos; };

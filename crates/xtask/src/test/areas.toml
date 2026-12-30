@@ -109,6 +109,9 @@ short = [
 ".github/scripts/test_seconds.py" = [".github/scripts/"]
 "apps/run/test_run.py" = ["apps/run/"]
 "nixos/test_cached.py" = ["nixos/", "tests/nixos/"]
+"nixos/test_evaluation.py" = [
+    "nixos/", "tests/nixos/", "userspace/init/pam.c", "userspace/init/units/",
+]
 "nixos/test_restarts.py" = ["nixos/", "tests/nixos/", "userspace/init/"]
 
 # What a whole run boots, by the machine and the kernel.

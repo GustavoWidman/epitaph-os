@@ -105,6 +105,23 @@ class Choice(unittest.TestCase):
         self.assertLessEqual({"ext4", "xtask"}, set(tested["crates"]))
         self.assertIn(".github/scripts/test_checked.py", tested["services"])
 
+    def test_what_the_modules_say_is_checked_for_all_that_nix_reads_of_them(self):
+        script = "nixos/test_evaluation.py"
+        for path in (
+            "nixos/home.nix", "nixos/installed/default.nix", "nixos/evaluation-tests.nix", script,
+            "nixos/activation.py", "tests/nixos/beside.nix", "tests/nixos/test_activation.py",
+            "userspace/init/pam.c", "userspace/init/units/epitaph-next-kernel.service",
+        ):
+            with self.subTest(path):
+                self.assertIn(script, names(choose(path))["services"])
+        # A whole run and a night have all.
+        for path in ("flake.lock", "flake.nix"):
+            self.assertEqual(names(choose(path))["services"], [])
+            self.assertEqual(choose(path).level, plan.WHOLE)
+            self.assertIn(script, choose(path).scripts)
+        self.assertIn(script, plan.choose(TREE, [], None, False).scripts)
+        self.assertNotIn(script, names(choose("crates/ext4/src/lib.rs")).get("services", []))
+
     def test_a_crate_has_all_tested_that_is_built_from_it(self):
         chosen = choose("crates/unit/src/lib.rs")
         self.assertIn("unit", names(chosen)["crates"])

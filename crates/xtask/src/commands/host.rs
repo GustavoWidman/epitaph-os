@@ -38,12 +38,14 @@ const UNPACKER: &str = "vfs";
 /// them that starts last would run on alone.
 const LONGEST: [&str; 4] = ["cairn", "ext4 failures", "handover", "nfs client"];
 
-/// What looks at NixOS systems from outside: a comparison of the units of two
+/// What looks at NixOS systems from outside: what the modules say of
+/// configurations that no machine boots, a comparison of the units of two
 /// versions of the modules, and a look for packages that the binary cache does
 /// not have. Then which run of the checks a release believes, which images it
 /// deletes, which checks a change needs and which a night, how long the tests of
 /// a run took, and what `nix run` keeps of the images that it downloads.
-const PYTHON: [&str; 8] = [
+const PYTHON: [&str; 9] = [
+    "nixos/test_evaluation.py",
     "nixos/test_restarts.py",
     "nixos/test_cached.py",
     ".github/scripts/test_checked.py",
