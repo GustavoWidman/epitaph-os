@@ -5,8 +5,8 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::{Deref, RangeInclusive};
-use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::{mem, ptr};
 
 use cred::{Capability, Cred, NsCount, NsKind, UserNs};
 use lock::Mutex;
@@ -58,6 +58,32 @@ pub struct MountNs {
 struct Family(Mutex<Vec<Weak<MountNs>>>);
 
 impl Family {
+    /// Those that are gone go only once there is no room, and there is room for
+    /// as many more then as are left: each costs the same, however many there
+    /// are. The room for many is not made with the lock held.
+    fn add(&self, ns: &Arc<MountNs>) {
+        let mut room = Vec::new();
+        let mut all = self.0.lock();
+        if all.len() == all.capacity() {
+            all.retain(|one| one.strong_count() != 0);
+            loop {
+                let wanted = 2 * all.len().max(2);
+                if all.capacity() >= wanted {
+                    break;
+                }
+                if room.capacity() >= wanted {
+                    room.append(&mut all);
+                    mem::swap(&mut *all, &mut room);
+                    break;
+                }
+                drop(all);
+                room = Vec::with_capacity(wanted);
+                all = self.0.lock();
+            }
+        }
+        all.push(Arc::downgrade(ns));
+    }
+
     fn all(&self) -> Vec<Arc<MountNs>> {
         self.0.lock().iter().filter_map(Weak::upgrade).collect()
     }
@@ -226,9 +252,7 @@ impl MountNs {
             is_left: false,
             counted,
         });
-        let mut all = family.0.lock();
-        all.retain(|one| one.strong_count() != 0);
-        all.push(Arc::downgrade(&ns));
+        family.add(&ns);
         ns
     }
 
@@ -1474,5 +1498,56 @@ mod tests {
             done.send(()).unwrap();
         });
         is_done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// One that nobody has yet, beside `first`.
+    fn beside(first: &MountNs) -> Arc<MountNs> {
+        MountNs::new(&first.family, 0, first.owner().clone(), None)
+    }
+
+    fn serials(all: &[Arc<MountNs>]) -> Vec<u64> {
+        let mut serials: Vec<_> = all.iter().map(|ns| ns.serial()).collect();
+        serials.sort_unstable();
+        serials
+    }
+
+    #[test]
+    fn a_family_forgets_those_that_are_gone() {
+        let first = MountNs::initial(Arc::new(Nothing));
+        for _ in 0..1000 {
+            drop(beside(&first));
+        }
+        assert!(first.family.0.lock().len() <= 4);
+        let mut live = std::vec![first.clone()];
+        for _ in 0..100 {
+            live.push(beside(&first));
+            for _ in 0..20 {
+                drop(beside(&first));
+            }
+        }
+        assert_eq!(serials(&first.family.all()), serials(&live));
+        assert!(first.family.0.lock().len() <= 2 * live.len());
+    }
+
+    /// While one makes room for more, others come.
+    #[test]
+    fn a_family_keeps_those_that_come_at_once() {
+        let first = MountNs::initial(Arc::new(Nothing));
+        let come = || {
+            let make = |at| {
+                let ns = beside(&first);
+                (at % 4 == 0).then_some(ns)
+            };
+            (0..2000).filter_map(make).collect::<Vec<_>>()
+        };
+        let mut live = std::vec![first.clone()];
+        thread::scope(|scope| {
+            let all: Vec<_> = (0..8).map(|_| scope.spawn(come)).collect();
+            for one in all {
+                live.extend(one.join().unwrap());
+            }
+        });
+        assert_eq!(serials(&first.family.all()), serials(&live));
+        assert!(first.family.0.lock().len() <= 2 * live.len());
     }
 }
