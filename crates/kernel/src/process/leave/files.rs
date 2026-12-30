@@ -1,7 +1,7 @@
 //! The tables of descriptors, the files behind them with their locks, and the
 //! terminals, pipes and the like behind those.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::iter;
 
 use abi::Errno;
@@ -38,7 +38,7 @@ use crate::{
     inotify::Inotify,
     ipc::mqueue::{self, Queue},
     kexec::{
-        memory::{bytes_of, join, list_of, make_room, push},
+        memory::{boxed, bytes_of, join, list_of, make_room, push},
         programs::refused,
     },
     locks,
@@ -127,7 +127,7 @@ impl Behind {
         files: &Shared<OpenFile>,
         unix: Shared<unix::Socket>,
         processes: &[Arc<Process>],
-    ) -> Result<Self, Errno> {
+    ) -> Result<Box<Self>, Errno> {
         let all = || files.all().map(|(_, file)| file);
         let on_terminals = all().filter_map(|file| {
             let on_terminal = file.ops_as::<TerminalFile>()?;
@@ -138,7 +138,7 @@ impl Behind {
             Some(master.terminal().clone())
         });
         let of_processes = processes.iter().filter_map(|process| job::of(process));
-        Ok(Self {
+        boxed(Self {
             terminals: Shared::of(on_terminals.chain(of_masters).chain(of_processes))?,
             pipes: Shared::of(all().filter_map(|file| pipe::record::behind(file)))?,
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
@@ -176,7 +176,8 @@ impl Behind {
         Ok(all)
     }
 
-    /// Adds all to `record`, which `files` lead to.
+    /// Adds all to `record`, which `files` lead to. Each kind has a function that
+    /// is never inlined, as recording a socket needs much of the stack.
     fn add(
         &self,
         numbers: &Numbers<'_>,
@@ -191,6 +192,32 @@ impl Behind {
             views,
             ..
         } = *numbers;
+        self.add_terminals(places, record)?;
+        self.add_pipes(files, record)?;
+        for (number, eventfd) in self.eventfds.all() {
+            push(&mut record.eventfds, eventfd.recorded(number))?;
+        }
+        for (number, timerfd) in self.timerfds.all() {
+            push(&mut record.timerfds, timerfd.recorded(number))?;
+        }
+        self.add_tcp(views, record)?;
+        self.add_udp(views, record)?;
+        self.add_others(credentials, views, record)?;
+        for (number, epoll) in self.epolls.all() {
+            push(&mut record.epolls, epoll.recorded(number))?;
+            add_interests(number, epoll, files, processes, &mut record.interests)?;
+        }
+        unix::record::add(
+            &unix::record::Numbers::of(files, &self.unix, domains, views)?,
+            places,
+            record,
+        )?;
+        record.sort_waiting();
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn add_terminals(&self, places: &mut Places<'_>, record: &mut Record) -> Result<(), Errno> {
         for (number, terminal) in self.terminals.all() {
             push(&mut record.terminals, terminal.recorded(number)?)?;
             if terminal.is_virtual() {
@@ -204,6 +231,11 @@ impl Behind {
                 push(&mut record.pseudo_terminals, recorded?)?;
             }
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn add_pipes(&self, files: &Shared<OpenFile>, record: &mut Record) -> Result<(), Errno> {
         let mut ends = list_of(self.pipes.len())?;
         ends.resize(self.pipes.len(), Ends::default());
         for (_, file) in files.all() {
@@ -215,12 +247,12 @@ impl Behind {
             let recorded = pipe.recorded(number, ends, &mut record.waiting)?;
             push(&mut record.pipes, recorded)?;
         }
-        for (number, eventfd) in self.eventfds.all() {
-            push(&mut record.eventfds, eventfd.recorded(number))?;
-        }
-        for (number, timerfd) in self.timerfds.all() {
-            push(&mut record.timerfds, timerfd.recorded(number))?;
-        }
+        Ok(())
+    }
+
+    /// Adds the TCP sockets and the connections without one.
+    #[inline(never)]
+    fn add_tcp(&self, views: &Views, record: &mut Record) -> Result<(), Errno> {
         let mut places_at = PlacesAt(Vec::new());
         for (number, socket) in self.tcp_sockets.all() {
             let net = views.number_of_net(&socket.net)?;
@@ -233,6 +265,11 @@ impl Behind {
             let closed = net.inet.connections.recorded_closed(number)?;
             join(&mut record.tcp_closed, closed)?;
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn add_udp(&self, views: &Views, record: &mut Record) -> Result<(), Errno> {
         let mut places_at = PlacesAt(Vec::new());
         for (number, socket) in self.udp_sockets.all() {
             let net = views.number_of_net(&socket.net)?;
@@ -240,6 +277,17 @@ impl Behind {
             socket.record(number, net, places, record)?;
             reschedule_if_needed();
         }
+        Ok(())
+    }
+
+    /// Adds the sockets of other protocols, and the tunnels.
+    #[inline(never)]
+    fn add_others(
+        &self,
+        credentials: &Shared<Cred>,
+        views: &Views,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
         let mut places_at = PlacesAt(Vec::new());
         for (number, socket) in self.raw_sockets.all() {
             let net = views.number_of_net(&socket.net)?;
@@ -262,16 +310,6 @@ impl Behind {
             tun.record(number, |net| views.number_of_net(net), record)?;
             reschedule_if_needed();
         }
-        for (number, epoll) in self.epolls.all() {
-            push(&mut record.epolls, epoll.recorded(number))?;
-            add_interests(number, epoll, files, processes, &mut record.interests)?;
-        }
-        unix::record::add(
-            &unix::record::Numbers::of(files, &self.unix, domains, views)?,
-            places,
-            record,
-        )?;
-        record.sort_waiting();
         Ok(())
     }
 }
