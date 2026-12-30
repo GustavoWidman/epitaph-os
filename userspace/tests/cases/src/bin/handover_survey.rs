@@ -37,7 +37,7 @@ use cases::{
     packet_queues::{self, Queue},
     pty,
     raw::{at, call, text, Sys, CWD},
-    served::{self, open_device, Setup},
+    served::{Answer, Hook, Server, Setup, S_IFREG},
     supervise::put_down,
     sys, timers,
     trace::{own_tid, ptrace, wait_status, SEIZE, WALL},
@@ -47,6 +47,7 @@ use cases::{
     uring::{register, set_up, setup, BufferRing, Op, Params, Ring, Sqe, Time},
     watches::{Inotify, IN_ATTRIB},
 };
+use fuse::proto::{flags, Opcode};
 
 const FILE: &str = "/sys/kernel/epitaph_handover";
 /// One that a child in a user namespace of its own opens.
@@ -57,6 +58,7 @@ const DEVICES: u32 = 6;
 const LINK_CREATE: u64 = 28;
 const ATTACH: u64 = 8;
 const LOCK_EX: u64 = 2;
+const LOCK_UN: u64 = 8;
 /// `IPPROTO_ICMP`
 const ICMP: i32 = 1;
 const MSG_MORE: u64 = 0x8000;
@@ -114,34 +116,44 @@ fn lines_with(pid: u32, thread: &str) -> Vec<String> {
         .collect()
 }
 
-/// So does a filesystem of FUSE, which has a line of its own besides that of
-/// its mount.
+/// A filesystem of FUSE goes on with its server and the files that are open on
+/// it, but not with one that the server has locked for a program.
 fn look_at_servers() {
-    let line = "files: there is a filesystem of FUSE";
-    let is_told = || {
-        let all = fs::read_to_string(FILE).unwrap();
-        all.lines().any(|one| one == line)
+    let setup = Setup {
+        flags: flags::FLOCK_LOCKS,
+        ..Setup::default()
     };
-    let on = "/tmp/handover-served";
-    fs::create_dir(on).unwrap();
-    let before = is_told();
-    let device = open_device();
-    // Once this goes on, the session of `tests/nixos/installed.sh` that a next
-    // kernel is refused for needs something else that does not.
-    let opened = format!("descriptor {} leads to /dev/fuse", device.as_raw_fd());
-    let own = lines(std::process::id());
-    if !own.contains(&opened) {
-        fail(format!("the survey says {own:?}, and not that {opened}"));
-    }
-    must(served::mount(&device, on, &Setup::default()), "a mount");
-    let while_it_is = is_told();
-    must(umount(on, 0), "umount");
-    drop(device);
-    let after = is_told();
-    if (before, while_it_is, after) != (false, true, false) {
-        fail(format!("{line}: {before}, {while_it_is}, {after}"));
-    }
-    fs::remove_dir(on).unwrap();
+    let locks: Hook = Box::new(|call, _| {
+        let is_lock = call.is(Opcode::Setlk) || call.is(Opcode::Setlkw);
+        is_lock.then(|| Answer::Ok(Vec::new()))
+    });
+    let server = Server::start("/tmp/handover-served", setup, locks);
+    server.tree().put("file", S_IFREG | 0o644, b"some");
+    let place = server.at("file");
+    let file = must(File::open(&place), "a file at the server");
+    let lock = |how| {
+        let done = call(Sys::flock, [file.as_raw_fd() as u64, how]);
+        must(done, "a lock at the server");
+    };
+    let look = |wanted: &[String], when: &str| {
+        let mut own = lines(std::process::id());
+        own.retain(|line| line.contains("/dev/fuse") || line.contains(&server.on));
+        if own != wanted {
+            fail(format!("{when} the survey says {own:?}, not {wanted:?}"));
+        }
+    };
+    look(&[], "of an open file");
+    lock(LOCK_EX);
+    let number = file.as_raw_fd();
+    let why = "a file that its server has locks on";
+    let line = format!("descriptor {number} leads to {place}, on {why}");
+    look(&[line], "of one with a lock");
+    lock(LOCK_UN);
+    look(&[], "of one without a lock again");
+    drop(file);
+    let on = server.on.clone();
+    server.end();
+    must(fs::remove_dir(&on), "the end of a mount");
 }
 
 /// A disk that is made of a file that no kernel finds again stands in the way

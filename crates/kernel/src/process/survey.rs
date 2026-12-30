@@ -119,7 +119,6 @@ fn look_at_disks(lines: &mut Lines<'_>) -> Result<(), Errno> {
 
 /// A server may be a program that rests before those that wait for it.
 fn look_at_servers(lines: &mut Lines<'_>) {
-    lines.add_if(fuse::is_in_use(), "there is a filesystem of FUSE");
     fuse::gate::in_the_way()
         .iter()
         .for_each(|why| lines.add(why));
@@ -771,6 +770,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
             || file.is_ops::<MasterFile>()
             || file.is_ops::<TunFile>()
             || file.is_ops::<Queue>()
+            || file.is_ops::<fuse::Device>()
             || rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {
@@ -781,7 +781,10 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         }
         _ => return Some(format!("leads to {}", name())),
     };
-    let why = fs::places::in_the_way(path).or_else(|| file.why_not_left())?;
+    let is_locked = fuse::record::view_of(file).is_some_and(|view| view.is_locked());
+    let why = fs::places::in_the_way(path)
+        .or_else(|| file.why_not_left())
+        .or(is_locked.then_some(fuse::record::LOCKED))?;
     Some(format!("leads to {}, on {why}", name()))
 }
 

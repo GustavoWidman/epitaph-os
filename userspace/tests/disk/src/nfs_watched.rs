@@ -69,7 +69,7 @@ const UNITS: [&str; 2] = ["watched.path", "listens.service"];
 const READS: [(u32, [u16; 2]); 2] = [(43, [1, 1]), (44, [1, 2])];
 const EOPNOTSUPP: i32 = 95;
 /// Where the survey tells of an overlay on files of the server.
-const LAYER: &str = "an overlay with a layer whose files another machine has";
+const LAYER: &str = "an overlay with a layer whose files a server has";
 /// How long the attributes of a file hold.
 const ACTIMEO: Duration = Duration::from_secs(1);
 

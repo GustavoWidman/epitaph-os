@@ -31,7 +31,8 @@ pub struct Known {
     pub is_made: bool,
     /// Its files have the same numbers under the next kernel.
     pub keeps_numbers: bool,
-    /// Another machine has its files, and a look at a name would wait for that.
+    /// A server has its files, on another machine or a program here, and a look
+    /// at a name would wait for that.
     /// The next kernel finds every one by a number that the record has.
     pub is_elsewhere: bool,
 }
@@ -44,7 +45,7 @@ pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> 
 pub const MADE: &str = "a filesystem whose files the kernel makes itself";
 /// Why the next kernel does not make a filesystem with such a
 /// [layer](FileSystem::layer).
-pub const LAYER_ELSEWHERE: &str = "an overlay with a layer whose files another machine has";
+pub const LAYER_ELSEWHERE: &str = "an overlay with a layer whose files a server has";
 
 /// Files, each with the number of its filesystem.
 pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
@@ -54,8 +55,8 @@ pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
 pub struct Held {
     /// Files that no name leads to, in filesystems of their own.
     pub nameless: HeldFiles,
-    /// All that have a place in filesystems of [other machines]
-    /// (Known::is_elsewhere), and those that somebody has there without one.
+    /// All that have a place in filesystems of [servers](Known::is_elsewhere),
+    /// and those that somebody has there without one.
     pub elsewhere: HeldFiles,
     /// The filesystems with [layers](FileSystem::layer), and the number of the
     /// mount that each of these is in.
@@ -148,7 +149,7 @@ pub struct Leaving<'a> {
     layered: BTreeMap<*const (), Layered>,
     /// Files of those that somebody has without a place.
     in_layers: HeldFiles,
-    /// The same in filesystems of [other machines](Known::is_elsewhere).
+    /// The same in filesystems of [servers](Known::is_elsewhere).
     elsewhere: HeldFiles,
     stock: Stock,
 }
@@ -250,7 +251,7 @@ impl<'a> Leaving<'a> {
         Ok(known)
     }
 
-    /// Whether another machine has the files of the mount with this `number`.
+    /// Whether a server has the files of the mount with this `number`.
     fn is_elsewhere(&self, number: u32) -> bool {
         let mounted = self.mounts[number as usize - 1].mounted;
         self.mounted[mounted as usize - 1].1.is_elsewhere

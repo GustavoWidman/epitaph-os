@@ -1,7 +1,10 @@
 //! The files and directories of a server that the kernel remembers: what it
 //! knows of each, for how long, and who may do what with them.
 
+mod record;
+
 use alloc::{
+    collections::BTreeSet,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -58,6 +61,8 @@ const OWN: u32 = STATX_SIZE | STATX_MTIME | STATX_CTIME;
 pub struct Node {
     this: Weak<Node>,
     pub connection: Arc<Connection>,
+    /// The number that a record has it by.
+    place: u64,
     /// What the server calls it, and which of those that had the number.
     pub id: u64,
     generation: u64,
@@ -66,10 +71,15 @@ pub struct Node {
     /// The server says something else of it than when it was found: it
     /// serves nothing any more.
     is_bad: AtomicBool,
+    /// Is in the list that [`add_bad`](super::record::add_bad) makes.
+    is_in_list: AtomicBool,
     /// Of a directory.
     pub names: Names,
     /// Of a regular file.
     pub data: Option<Arc<Data>>,
+    /// Who has locks of the file at the server, for one that keeps those: the
+    /// tables of descriptors, as [`own_table`] has them.
+    pub lockers: SpinLock<BTreeSet<u64>>,
     usage: FileUsage,
     tag: Tag,
     /// The next one of those that go away together with a directory.
@@ -124,11 +134,17 @@ fn timespec(time: Time) -> Timespec {
 
 impl Node {
     pub fn new(connection: &Arc<Connection>, entry: &Entry) -> Arc<Node> {
+        Node::with(connection, connection.next_place(), entry)
+    }
+
+    /// The node of `entry` that a record has by the number `place`.
+    pub(super) fn with(connection: &Arc<Connection>, place: u64, entry: &Entry) -> Arc<Node> {
         // The answers were checked for a type that exists.
         let file_type = FileType::from_mode(entry.attr.mode).unwrap_or(FileType::Regular);
         Arc::new_cyclic(|this| Node {
             this: this.clone(),
             connection: connection.clone(),
+            place,
             id: entry.node,
             generation: entry.generation,
             file_type,
@@ -146,8 +162,10 @@ impl Node {
                 ticket: (entry.node != ROOT).then(Ticket::default),
             }),
             is_bad: AtomicBool::new(false),
+            is_in_list: AtomicBool::new(false),
             names: Names::new(),
             data: (file_type == FileType::Regular).then(Data::new),
+            lockers: SpinLock::new(BTreeSet::new()),
             usage: FileUsage::default(),
             tag: Tag::default(),
             next_gone: SpinLock::new(None),
@@ -986,6 +1004,10 @@ impl Inode for Node {
 
     fn decides(&self, cred: &Cred, access: Access) -> Option<Result<()>> {
         Some(self.may_use(cred, access))
+    }
+
+    fn kept_number(&self) -> u64 {
+        self.place
     }
 
     fn heeds_sticky(&self) -> bool {

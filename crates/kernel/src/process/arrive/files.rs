@@ -666,14 +666,19 @@ fn at_place(
         _ if flags.contains(OpenFlags::O_PATH) => None,
         FileType::Regular | FileType::Directory => None,
         FileType::CharDevice => {
-            let ops = dev::opened_before(path.metadata().rdev);
+            let device = among.of_programs().device(number);
+            let ops = device.map(|device| device as Arc<dyn FileOps>);
+            let ops = ops.or_else(|| dev::opened_before(path.metadata().rdev));
             Some(ops.ok_or(wrong("no such device"))?)
         }
         _ => return Err(wrong(NOT_OPEN)),
     };
     let opener = opener(left, credentials)?;
     // A server has it open already.
-    let view = among.served().view(number, |user| credentials.get(user))?;
+    let view = match among.of_programs().view(number) {
+        None => among.served().view(number, |user| credentials.get(user))?,
+        view => view,
+    };
     let file = OpenFile::go_on(path, ops, flags, opener, left);
     opened(file.map(|file| match view {
         Some(view) => file.through(view),

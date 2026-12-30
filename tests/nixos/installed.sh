@@ -677,7 +677,7 @@ case $step in
         to newer switch
         remember
         # A session with a file that no kernel takes from another.
-        admin 'exec sleep 1000 3< /dev/fuse' &
+        admin 'exec sleep 1000 3< /dev/disk/by-label/epitaph-root' &
         until pgrep -x sleep -a | grep -q ' 1000$'; do sleep 0.1; done
         for how in look start; do
             refused '^ *session-.*\.scope: ' epitaph-next-kernel $how
@@ -698,7 +698,7 @@ case $step in
         slow=/run/systemd/system/slow.service
         cat > $slow <<EOF
 [Service]
-ExecStart=$BASH -c 'exec $sleep infinity 3< /dev/fuse'
+ExecStart=$BASH -c 'exec $sleep infinity 3< /dev/disk/by-label/epitaph-root'
 ExecStop=$sleep 5
 EOF
         systemctl daemon-reload

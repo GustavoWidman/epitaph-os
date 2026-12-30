@@ -9,7 +9,7 @@ use alloc::{
 use core::{
     any::Any,
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ::fuse::{
@@ -22,6 +22,7 @@ use ::fuse::{
 };
 use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
+use handover::parts::FuseOpen;
 use spin::Once;
 use vfs::{
     ahead::Nearby, notify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
@@ -60,6 +61,8 @@ pub struct View {
     /// Who took a lock of the whole file through it, for servers that keep
     /// those; 0 if nobody did.
     pub flock_owner: AtomicU64,
+    /// The server has locks that go with this open file.
+    pub(super) has_locks: AtomicBool,
     /// Who waits for events of it, once somebody has.
     pub watch: Once<Arc<Watch>>,
 }
@@ -136,8 +139,42 @@ impl View {
             said,
             is_emptied,
             flock_owner: AtomicU64::new(0),
+            has_locks: AtomicBool::new(false),
             watch: Once::new(),
         })
+    }
+
+    /// The open file with the number `file` as a record has it.
+    pub fn recorded(&self, file: u32) -> FuseOpen {
+        FuseOpen {
+            file,
+            of: self.node.place(),
+            handle: self.handle,
+            flags: self.flags,
+            said: self.said,
+            is_emptied: self.is_emptied,
+            watch: self.watch.get().map(|watch| watch.number()),
+        }
+    }
+
+    /// Of `node`, which the server has open since the last kernel.
+    pub fn arrived(node: &Arc<Node>, left: &FuseOpen) -> Arc<View> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let FuseOpen {
+            file: _,
+            of: _,
+            handle,
+            flags,
+            said,
+            is_emptied,
+            watch,
+        } = *left;
+        let view = View::new(node.clone(), handle, flags, said, is_emptied);
+        if let Some(number) = watch {
+            let watches = &node.connection.watches;
+            view.watch.call_once(|| watches.add_as(number));
+        }
+        view
     }
 
     /// The open file behind `inode`, if it is one.
@@ -329,6 +366,14 @@ impl Inode for View {
         self.node.statx_fields(mask, stat);
     }
 
+    fn kept_number(&self) -> u64 {
+        self.node.kept_number()
+    }
+
+    fn goes_on(&self) -> bool {
+        true
+    }
+
     fn identity(&self) -> Identity {
         self.node.identity()
     }
@@ -443,6 +488,8 @@ impl Inode for View {
             Some(Errno::ENOSPC) => return Err(Errno::ENOSPC),
             Some(_) => return Err(Errno::EIO),
         }
+        // The server lets go of all that the table has locked.
+        node.lockers.lock().remove(&table);
         let owner = node.connection.lock_owner(table);
         let request = Request::flush(node.id, self.handle(), owner);
         let answer = node.connection.ask_at_close(request, !is_short);

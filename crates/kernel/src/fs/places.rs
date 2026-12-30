@@ -16,11 +16,11 @@ use abi::Errno;
 use cred::{record, Cred};
 use handover::{
     parts::{
-        self, Devpts, KernelFilesystem, Kind, NamedFile, Place, Shows, CONTROL_GROUPS, INITIAL,
-        OVERLAY, VARIABLES,
+        self, Devpts, FuseConnection, KernelFilesystem, Kind, NamedFile, Place, Shows,
+        CONTROL_GROUPS, INITIAL, OVERLAY, VARIABLES,
     },
     section::Section,
-    Error, Record, Why,
+    sort_by_key, Error, Record, Why,
 };
 use landlock::{Object, Pin};
 use overlay::Overlay;
@@ -37,7 +37,8 @@ use super::{
     devpts::DevPts,
     efivars,
     ext4::Ext4Fs,
-    fuse, memory,
+    fuse::{self, FuseFs},
+    memory,
     nfs::{self, NfsFs},
     nsfs, overlays,
     pseudo::{self, Huge},
@@ -73,8 +74,18 @@ enum Way {
     Overlay(Arc<Overlay>),
     /// From another machine, which has its files.
     Server(Arc<NfsFs>),
+    /// From a program, which has its files.
+    Program(Arc<FuseFs>),
     /// Made by itself.
     Made,
+}
+
+impl Way {
+    /// Whether the kernel has to ask somebody for the files, whom the next one
+    /// cannot ask before its programs run.
+    fn is_elsewhere(&self) -> bool {
+        matches!(self, Self::Server(_) | Self::Program(_))
+    }
 }
 
 /// Why the next kernel cannot have the mount at `path`, or what that shows, if
@@ -102,7 +113,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
                 return Err("an overlay that somebody within a Landlock domain mounted");
             }
             let is_elsewhere =
-                |layer: &Path| matches!(way_of(layer.filesystem()), Ok(Way::Server(_)));
+                |layer: &Path| way_of(layer.filesystem()).is_ok_and(|way| way.is_elsewhere());
             if overlay.layers().any(is_elsewhere) {
                 return Err(places::LAYER_ELSEWHERE);
             }
@@ -114,6 +125,13 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     };
     let any = match any.downcast::<NfsFs>() {
         Ok(served) => return Ok(Way::Server(served)),
+        Err(any) => any,
+    };
+    let any = match any.downcast::<FuseFs>() {
+        Ok(served) if served.is_on_disk() => {
+            return Err("a filesystem of a disk that a program serves");
+        }
+        Ok(served) => return Ok(Way::Program(served)),
         Err(any) => any,
     };
     if let Some(huge) = any.downcast_ref::<Huge>() {
@@ -173,6 +191,8 @@ pub struct Filesystems {
     overlays: Vec<(u32, Arc<Overlay>)>,
     /// Those of `made` whose files a server has.
     served: Vec<nfs::record::Numbered>,
+    /// Those of `made` whose files a program has.
+    of_programs: Vec<fuse::record::Numbered>,
     /// The numbers rise, those of disks come first.
     last: u32,
 }
@@ -222,6 +242,7 @@ impl Filesystems {
             interfaces: Vec::new(),
             overlays: Vec::new(),
             served: Vec::new(),
+            of_programs: Vec::new(),
             last: parts.last().map_or(0, |last| last.number),
         };
         if let Some(devices) = DEVFS.get() {
@@ -243,7 +264,7 @@ impl Filesystems {
             return Err(Why::Value("a file that only this kernel has"));
         }
         let way = way_of(filesystem).map_err(Why::Value)?;
-        let is_elsewhere = matches!(way, Way::Server(_));
+        let is_elsewhere = way.is_elsewhere();
         let (number, is_made) = match way {
             Way::Disk => {
                 let own = self.on_disks.iter().find(|(own, _)| *own == dev);
@@ -253,6 +274,7 @@ impl Filesystems {
             Way::Memory(tmpfs) => (self.number_in_memory(&tmpfs), false),
             Way::Overlay(overlay) => (self.number_overlay(&overlay), false),
             Way::Server(served) => (self.number_served(&served), false),
+            Way::Program(served) => (self.number_of_program(&served), false),
             Way::Made => (self.number_made(&**filesystem), true),
         };
         let number = number.map_err(|_| Why::NoMemory)?;
@@ -292,6 +314,15 @@ impl Filesystems {
         let number = self.number_made(&**served)?;
         if number > last {
             push(&mut self.served, (number, served.clone()))?;
+        }
+        Ok(number)
+    }
+
+    fn number_of_program(&mut self, served: &Arc<FuseFs>) -> Result<u32, Errno> {
+        let last = self.last;
+        let number = self.number_made(&**served)?;
+        if number > last {
+            push(&mut self.of_programs, (number, served.clone()))?;
         }
         Ok(number)
     }
@@ -377,8 +408,10 @@ impl Filesystems {
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
         }
-        let of_servers = mem::take(&mut held.elsewhere);
-        nfs::record::leave_all(&self.served, of_servers, record, credentials)?;
+        let mut elsewhere = mem::take(&mut held.elsewhere);
+        sort_by_key(&mut elsewhere, |(filesystem, _)| *filesystem);
+        nfs::record::leave_all(&self.served, &elsewhere, record, credentials)?;
+        fuse::record::leave_all(&self.of_programs, &elsewhere, record)?;
         let nameless = overlays::leave_all(&self.overlays, held, record, credentials)?;
         memory::leave_all(&self.in_memory, nameless, record, kept)
     }
@@ -467,7 +500,8 @@ pub fn rule_in_the_way(pin: &Pin) -> Option<(Vec<u8>, &'static str)> {
 /// Why the next kernel cannot watch files of `filesystem`, if it cannot.
 pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str> {
     match way_of(filesystem) {
-        Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_) | Way::Server(_)) => None,
+        Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_)) => None,
+        Ok(Way::Server(_) | Way::Program(_)) => None,
         Ok(Way::Made) if is_of_groups(filesystem) => None,
         Ok(Way::Made) => Some(places::MADE),
         Err(why) => Some(why),
@@ -502,6 +536,8 @@ pub struct Arrived {
     overlays: overlays::Arrived,
     /// Those of `made` whose files servers have.
     served: nfs::record::Arrived,
+    /// Those of `made` whose files programs have.
+    of_programs: fuse::record::Arrived,
     /// Those with a master, by their numbers, until who has them open does.
     terminals: BTreeMap<u32, Arc<Terminal>>,
     /// The queues of `mq_open`, by their numbers.
@@ -544,6 +580,7 @@ impl Arrived {
             made: Vec::new(),
             overlays: overlays::Arrived::default(),
             served: nfs::record::Arrived::default(),
+            of_programs: fuse::record::Arrived::default(),
             terminals: BTreeMap::new(),
             queues: BTreeMap::new(),
             directories: Vec::new(),
@@ -700,6 +737,12 @@ impl Arrived {
             part: "overlay",
             why,
         })?;
+        let pids = |number| self.pids(number);
+        let of_programs = fuse::record::Arrived::of(record, &kinds, &users, pids);
+        self.of_programs = of_programs.map_err(|why| Error {
+            part: FuseConnection::NAME,
+            why,
+        })?;
         for part in kinds.iter().filter(|part| part.kind.0 != OVERLAY) {
             let made = make(part, record, self);
             let made = made.map_err(|why| Error {
@@ -773,8 +816,15 @@ impl Arrived {
         &mut self.served
     }
 
-    /// Has the servers of mounts be asked again, now that the network is there.
+    /// The filesystems whose files programs have.
+    pub fn of_programs(&mut self) -> &mut fuse::record::Arrived {
+        &mut self.of_programs
+    }
+
+    /// Has the servers of mounts be asked again, now that the network and all
+    /// programs are there.
     pub fn begin_served(&self) -> Result<(), Errno> {
+        self.of_programs.begin();
         self.served.begin()
     }
 
@@ -842,6 +892,8 @@ impl Files for Arrived {
             disk.mount()
         } else if let Some(memory) = self.in_memory.with_number(number) {
             Some(Huge::of(memory.filesystem().clone()))
+        } else if let Some(served) = self.of_programs.filesystem(number) {
+            Some(served)
         } else {
             let made = self.made_with(number).cloned();
             made.or_else(|| self.overlays.made(number))
@@ -872,12 +924,15 @@ impl Files for Arrived {
         if let Some(found) = self.served.file(filesystem, inode) {
             return Some(found);
         }
+        if let Some(found) = self.of_programs.file(filesystem, inode) {
+            return Some(found);
+        }
         let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
         is_groups.then(|| cgroup::files::with_number(inode))?
     }
 
     fn are_elsewhere(&self, filesystem: u32) -> bool {
-        self.served.has(filesystem)
+        self.served.has(filesystem) || self.of_programs.has(filesystem)
     }
 
     fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {
@@ -900,6 +955,7 @@ pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
         // Its layers have a part of their own.
         kind if kind.as_bytes() == OVERLAY => Ok(()),
         "autofs" => ::autofs::options::Shown::parse(options).map(drop),
+        "fuse" => fuse::check_options(options, false),
         kind @ ("proc"
         | "devpts"
         | cgroup::files::NAME
@@ -973,6 +1029,10 @@ fn make(
             let mounter = arrive::credentials(record, left.mounter, &arrived.users)?;
             let net = arrived.net(left.net)?;
             Ok(arrived.served.make(part, record, mounter, net)? as _)
+        }
+        "fuse" => {
+            let served = arrived.of_programs.filesystem(*number);
+            Ok(served.ok_or(Why::Value("a filesystem of FUSE without its connection"))?)
         }
         "fusectl" => Ok(fuse::control(|| dev)),
         "nsfs" => Ok(nsfs::filesystem()),

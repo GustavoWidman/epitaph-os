@@ -7,12 +7,12 @@ refused = [
     # Open files.
     "leads to a file, on a filesystem that the next kernel cannot make again",
     "leads to a file, on an overlay with a layer that the next kernel cannot have",
+    "leads to a file, on an overlay with a layer whose files a server has",
     "leads to a file, half read from another root",
     "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, on an autofs of another mount namespace",
     "leads to a file, on the message queues of an IPC namespace that nobody is in",
     "leads to a message queue that tells a thread of messages",
-    "leads to /dev/fuse",
     "leads to anon_inode:[fanotify]",
     "leads to anon_inode:bpf_link",
     "leads to anon_inode:[fscontext]",
@@ -52,14 +52,13 @@ refused = [
     "a supervisor answers for its calls",
 
     # What the machine has.
-    "files: there is a filesystem of FUSE",
     "a mount of type autofs, is an autofs of another mount namespace",
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
     "a mount of type devtmpfs, is a mount in the directory of a process",
-    "a mount of type fuse, is a filesystem that the next kernel cannot make again",
     "a mount of type mqueue, is the message queues of an IPC namespace that nobody is in",
     "a mount of type overlay, is an overlay that somebody within a Landlock domain mounted",
     "a mount of type overlay, is an overlay with a layer that the next kernel cannot have",
+    "a mount of type overlay, is an overlay with a layer whose files a server has",
     "a mount of type sysfs, is a sysfs of a network namespace that is gone",
 
     # More of it than a record takes.
@@ -138,6 +137,11 @@ may_fail = [
     # A `sendfile` that waits goes on from where another process has moved the
     # position of the file meanwhile.
     "user::splice_shared",
+    # A server of FUSE gets all that programs changed before a change, and this
+    # looks at what it has not got yet.
+    "user::fuse_left",
+    # The next kernel asks for pages again, and this counts how often.
+    "user::fuse_pages",
     # What a line holds whose output is stopped is lost with its kernel.
     "user::serial_output",
     # Whoever waits on a word looks at it again after a change, and the file

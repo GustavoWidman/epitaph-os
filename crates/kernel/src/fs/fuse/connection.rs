@@ -9,6 +9,7 @@
 //! copies, never to who made the request. So a request can end at any time,
 //! also while the server is stuck in the middle of a copy.
 
+mod record;
 #[cfg(feature = "ktest")]
 pub(crate) mod test;
 
@@ -203,6 +204,11 @@ pub struct Connection {
     /// It has no mount any more, and ends once the server has what it does not
     /// have yet.
     is_saving: AtomicBool,
+    /// It comes from the last kernel, and its server does not run yet, so that
+    /// nobody may wait for that.
+    is_arriving: AtomicBool,
+    /// The number that a record has the next node by.
+    next_place: AtomicU64,
 }
 
 impl Connection {
@@ -218,11 +224,28 @@ impl Connection {
         let mut key = [0; 16];
         random::fill(&mut key);
         let word = |at: usize| u32::from_ne_bytes([key[at], key[at + 1], key[at + 2], key[at + 3]]);
+        let key = [word(0), word(4), word(8), word(12)];
         let mut queue = Queue::new();
         let device = queue.open_device();
         let connection = Connection {
-            queue: SpinLock::new(queue),
             readers,
+            disk: Mutex::new(disk),
+            ..Connection::with_queue(rules, owner, pids, queue, key)
+        };
+        (Arc::new(connection), device)
+    }
+
+    /// A connection with `queue` that nobody has yet.
+    fn with_queue(
+        rules: Rules,
+        owner: UserNs,
+        pids: PidNs,
+        queue: Queue<Arc<Call>>,
+        key: [u32; 4],
+    ) -> Connection {
+        Connection {
+            queue: SpinLock::new(queue),
+            readers: Arc::new(Head::new()),
             senders: Head::new(),
             session: Once::new(),
             lacks: AtomicU64::new(0),
@@ -233,17 +256,18 @@ impl Connection {
             epoch: AtomicU64::new(0),
             watches: Watches::new(),
             changes: AtomicU64::new(1),
-            key: [word(0), word(4), word(8), word(12)],
+            key,
             nodes: SpinLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
             unsaved: Unsaved::new(worker::wake, ServedFrom::Here),
             lost: WriteErrors::default(),
             clock: Clock::new(),
-            disk: Mutex::new(disk),
+            disk: Mutex::new(None),
             is_unmounted: AtomicBool::new(false),
             is_saving: AtomicBool::new(false),
-        };
-        (Arc::new(connection), device)
+            is_arriving: AtomicBool::new(false),
+            next_place: AtomicU64::new(1),
+        }
     }
 
     pub fn readers(&self) -> &Arc<Head> {
@@ -348,6 +372,16 @@ impl Connection {
     /// Whether the server takes privileges from files that change.
     pub fn sheds_privileges(&self) -> bool {
         self.has(flags::HANDLE_KILLPRIV | flags::HANDLE_KILLPRIV_V2)
+    }
+
+    /// Whether the caller may wait for the server.
+    pub fn may_wait(&self) -> bool {
+        sched::may_wait() && !self.is_arriving.load(Ordering::Relaxed)
+    }
+
+    /// The number that a record has a new node by. None is used twice.
+    pub fn next_place(&self) -> u64 {
+        self.next_place.fetch_add(1, Ordering::Relaxed)
     }
 
     fn wait_until_ready(&self) -> Result<()> {
@@ -559,7 +593,7 @@ impl Connection {
         span: Option<Span<Node>>,
         prepare: impl FnOnce() -> Result<()>,
     ) -> Result<Bytes> {
-        if !sched::may_wait() {
+        if !self.may_wait() {
             return Err(Errno::EAGAIN);
         }
         let ids = self.ids()?;

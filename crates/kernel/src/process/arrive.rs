@@ -276,7 +276,7 @@ impl Entered {
         consoles::go_on(record);
         // The first thing that they do is to connect.
         if let Err(why) = files.begin_served() {
-            crate::fail(format_args!("cannot go on with NFS servers: {why:?}"));
+            crate::fail(format_args!("cannot go on with servers of files: {why:?}"));
         }
     }
 }
