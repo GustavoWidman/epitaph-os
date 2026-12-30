@@ -882,7 +882,7 @@ fn names_every_page_once() -> TestResult {
             }
             Contents::Vdso(_) | Contents::Ring => object.len / PAGE,
             // The next kernel makes the copy for time namespaces again.
-            Contents::VdsoInTime(_) => 0,
+            Contents::VdsoInTime(_) | Contents::Pool(_) => 0,
             // The file has all but its hole.
             Contents::Memory(_) => FILE_PAGES - 1,
         };

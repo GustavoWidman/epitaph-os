@@ -323,6 +323,8 @@ fn only_an_open_connection_has_a_file() {
     let orphan = after(|record| {
         record.tcp_connections[0].stage = TcpStage::Orphan;
         record.files.retain(|file| file.to != To::TcpSocket(3));
+        record.handles.clear();
+        record.queue_events.clear();
     });
     assert_eq!(orphan, "fits");
 }

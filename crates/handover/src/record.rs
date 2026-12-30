@@ -8,21 +8,21 @@ use crate::{
         BridgePort, BridgeStations, CallFilter, CallLimits, Clock, ConsoleControl, Consoles,
         Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd,
         File, FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening,
-        GroupPrograms, GroupReports, Groups, Handlers, Heard, Interests, Interface,
+        GroupPrograms, GroupReports, Groups, Handlers, Handles, Heard, Interests, Interface,
         InterfaceAddress, Interfaces, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks,
         Log, LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
         MappedTarget, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue,
-        Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, Neighbor,
-        NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks, NfsMount,
-        NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter, PacketSocket,
-        Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory,
-        RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen,
-        ScreenText, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
-        SocketAttributes, SocketFilter, Space, SwapArea, SwappedPages, TcpClosed, TcpConnection,
-        TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue,
-        TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace,
-        VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice,
-        WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, NativeQueue,
+        Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
+        NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
+        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
+        QueueDirectory, QueueEvents, RawSocket, Requests, Route, RouteRule, Routing, Rules,
+        Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet, SemaphoreUndo,
+        SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, SwapArea,
+        SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
+        TrackedConnections, TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket,
+        Unread, UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
+        WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -117,6 +117,8 @@ pub struct Record {
     /// By their sockets, and those of one in their order.
     pub notices: Vec<Notices>,
     pub epolls: Vec<Epoll>,
+    /// Those of the calls of Epitaph's own.
+    pub native_queues: Vec<NativeQueue>,
     pub rulesets: Vec<Ruleset>,
     pub landlock_rules: Vec<Rules>,
     pub layers: Vec<Layer>,
@@ -127,6 +129,9 @@ pub struct Record {
     /// In the order of the files.
     pub tree_holders: Vec<TreeHolder>,
     pub interests: Vec<Interests>,
+    /// By the numbers of their queues, as their events.
+    pub handles: Vec<Handles>,
+    pub queue_events: Vec<QueueEvents>,
     /// By their sockets, and then in order.
     pub messages: Vec<Messages>,
     /// The same.
@@ -325,6 +330,7 @@ impl Record {
             tracked_connections: Vec::new(),
             notices: Vec::new(),
             epolls: Vec::new(),
+            native_queues: Vec::new(),
             rulesets: Vec::new(),
             landlock_rules: Vec::new(),
             layers: Vec::new(),
@@ -333,6 +339,8 @@ impl Record {
             loop_disks: Vec::new(),
             tree_holders: Vec::new(),
             interests: Vec::new(),
+            handles: Vec::new(),
+            queue_events: Vec::new(),
             messages: Vec::new(),
             datagrams: Vec::new(),
             sent_datagrams: Vec::new(),
@@ -496,6 +504,7 @@ impl Record {
         all(taker, &self.packet_sockets)?;
         all(taker, &self.tun_queues)?;
         all(taker, &self.epolls)?;
+        all(taker, &self.native_queues)?;
         all(taker, &self.rulesets)?;
         all(taker, &self.landlock_rules)?;
         all(taker, &self.layers)?;
@@ -541,6 +550,8 @@ impl Record {
         all(taker, &self.timers)?;
         all(taker, &self.gone)?;
         all(taker, &self.interests)?;
+        all(taker, &self.handles)?;
+        all(taker, &self.queue_events)?;
         all(taker, &self.messages)?;
         all(taker, &self.datagrams)?;
         all(taker, &self.sent_datagrams)?;
@@ -741,6 +752,7 @@ pub(crate) struct Parts {
     tracked_connections: Vec<TrackedConnections>,
     notices: Vec<Notices>,
     epolls: Vec<Epoll>,
+    native_queues: Vec<NativeQueue>,
     rulesets: Vec<Ruleset>,
     landlock_rules: Vec<Rules>,
     layers: Vec<Layer>,
@@ -749,6 +761,8 @@ pub(crate) struct Parts {
     loop_disks: Vec<LoopDisk>,
     tree_holders: Vec<TreeHolder>,
     interests: Vec<Interests>,
+    handles: Vec<Handles>,
+    queue_events: Vec<QueueEvents>,
     messages: Vec<Messages>,
     datagrams: Vec<Datagrams>,
     sent_datagrams: Vec<SentDatagram>,
@@ -883,6 +897,7 @@ impl Parts {
             TrackedConnections::KIND => found.read_into(&mut self.tracked_connections),
             Notices::KIND => found.read_into(&mut self.notices),
             Epoll::KIND => found.read_into(&mut self.epolls),
+            NativeQueue::KIND => found.read_into(&mut self.native_queues),
             Ruleset::KIND => found.read_into(&mut self.rulesets),
             Rules::KIND => found.read_into(&mut self.landlock_rules),
             Layer::KIND => found.read_into(&mut self.layers),
@@ -891,6 +906,8 @@ impl Parts {
             LoopDisk::KIND => found.read_into(&mut self.loop_disks),
             TreeHolder::KIND => found.read_into(&mut self.tree_holders),
             Interests::KIND => found.read_into(&mut self.interests),
+            Handles::KIND => found.read_into(&mut self.handles),
+            QueueEvents::KIND => found.read_into(&mut self.queue_events),
             Messages::KIND => found.read_into(&mut self.messages),
             Datagrams::KIND => found.read_into(&mut self.datagrams),
             SentDatagram::KIND => found.read_into(&mut self.sent_datagrams),
@@ -1044,6 +1061,7 @@ impl Parts {
             tracked_connections: self.tracked_connections,
             notices: self.notices,
             epolls: self.epolls,
+            native_queues: self.native_queues,
             rulesets: self.rulesets,
             landlock_rules: self.landlock_rules,
             layers: self.layers,
@@ -1052,6 +1070,8 @@ impl Parts {
             loop_disks: self.loop_disks,
             tree_holders: self.tree_holders,
             interests: self.interests,
+            handles: self.handles,
+            queue_events: self.queue_events,
             messages: self.messages,
             datagrams: self.datagrams,
             sent_datagrams: self.sent_datagrams,

@@ -205,7 +205,10 @@ impl<'a> Tree<'a> {
                 Contents::File(_)
                 | Contents::Vdso(_)
                 | Contents::VdsoInTime(_)
-                | Contents::Ring => return Err(Why::Value("an object that is no file in memory")),
+                | Contents::Ring
+                | Contents::Pool(_) => {
+                    return Err(Why::Value("an object that is no file in memory"))
+                }
             }
             all.push(number);
         }

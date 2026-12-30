@@ -87,6 +87,7 @@ fn check_opened(record: &Record, files: &Files<'_>, file: &File) -> Checked {
         | To::PacketSocket(_)
         | To::NetlinkSocket(_)
         | To::Epoll(_)
+        | To::NativeQueue(_)
         | To::PidFd(_)
         | To::Unix(_)
         | To::Watcher(_)

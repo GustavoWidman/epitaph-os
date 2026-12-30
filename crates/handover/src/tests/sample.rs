@@ -3031,6 +3031,7 @@ fn machine_and_program() -> Record {
                 user: 1000,
             },
         ],
+        native_queues: Vec::new(),
         rulesets: rulesets(),
         landlock_rules: rules(),
         layers: layers(),
@@ -3038,6 +3039,8 @@ fn machine_and_program() -> Record {
         files: files(),
         loop_disks: Vec::new(),
         interests: interests(),
+        handles: Vec::new(),
+        queue_events: Vec::new(),
         messages: messages(),
         datagrams: Vec::new(),
         sent_datagrams: Vec::new(),
@@ -3274,6 +3277,7 @@ fn with_sockets() -> Record {
     super::nfs::add(&mut record);
     super::disks::add(&mut record);
     add_holder(&mut record);
+    super::native::add(&mut record);
     record
 }
 

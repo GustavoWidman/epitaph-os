@@ -16,6 +16,7 @@ mod interfaces;
 mod links;
 mod made;
 mod multicast;
+mod native;
 mod net;
 mod netfilter;
 mod queues;
@@ -35,6 +36,7 @@ pub use interfaces::*;
 pub use links::*;
 pub use made::*;
 pub use multicast::*;
+pub use native::*;
 pub use net::*;
 pub use netfilter::*;
 pub use queues::*;
@@ -172,7 +174,7 @@ sections! {
     76 TimedRoute "timed route" version 3,
     68 RouteRule "rule for routes" version 2,
     69 Neighbor "neighbor" version 2,
-    3 Object "object" version 5 with the bytes of 4,
+    3 Object "object" version 6 with the bytes of 4,
     4 Space "address space" version 6 with the bytes of 5,
     5 Runs "pages" version 2,
     99 Payers "who pays for pages" version 1,
@@ -192,6 +194,7 @@ sections! {
     86 PacketSocket "packet socket" version 2,
     91 TunQueue "tun queue" version 2,
     20 Epoll "epoll" version 1,
+    152 NativeQueue "queue of connections" version 1,
     121 Ruleset "Landlock ruleset" version 1,
     122 Rules "Landlock rules" version 1,
     123 Layer "Landlock layer" version 1,
@@ -200,7 +203,7 @@ sections! {
     87 NetlinkSocket "netlink socket" version 2,
     81 PacketFilter "packet filter" version 2,
     82 TrackedConnections "tracked connections" version 2,
-    7 File "file" version 22,
+    7 File "file" version 23 with the bytes of 22,
     148 LoopDisk "loop disk" version 1,
     157 TreeHolder "holder of a tree of mounts" version 1,
     13 Handlers "signal handlers" version 1,
@@ -237,6 +240,8 @@ sections! {
     23 ProcessTimer "timer" version 1,
     28 Gone "something that is gone" version 5,
     29 Interests "interests" version 1,
+    153 Handles "handles of a queue" version 1,
+    154 QueueEvents "events of a queue" version 1,
     30 Messages "messages" version 1,
     78 Datagrams "datagrams" version 1,
     80 SentDatagram "sent datagram" version 1,
@@ -1385,6 +1390,9 @@ choices! {
         /// number, which comes before it. It has no pages in the record, as the
         /// next kernel makes it from those of the other one.
         5 => VdsoInTime(u32),
+        /// What a queue lends its program, which may map it longer than the
+        /// queue lasts.
+        6 => Pool(Pool),
     }
 
     /// What an open file leads to.
@@ -1415,6 +1423,7 @@ choices! {
         36 => BpfMap(u32),
         37 => Fifo(Fifo),
         38 => Namespace(NamespaceFile),
+        39 => NativeQueue(u32),
     }
 
     pub enum Host {

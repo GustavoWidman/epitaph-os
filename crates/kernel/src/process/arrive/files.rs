@@ -424,6 +424,7 @@ impl Needs<'_> {
                 without_place(self.behind.netlink_sockets.get(*number)?, flags)
             }
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
+            To::NativeQueue(_) => return Err(wrong("a queue of connections")),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
             To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
@@ -659,6 +660,7 @@ fn node_of(to: &To) -> Option<&Node> {
         | To::TimerFd(_)
         | To::Signals(_)
         | To::Epoll(_)
+        | To::NativeQueue(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
         | To::UdpSocket(_)

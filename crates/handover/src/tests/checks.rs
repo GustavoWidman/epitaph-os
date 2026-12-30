@@ -210,7 +210,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 59] = [
+    let of_a_program: [fn(&mut Record); 62] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -221,6 +221,9 @@ fn files_go_on_without_a_program() {
         |record| record.waiting = sample::x86().waiting,
         |record| record.epolls = sample::x86().epolls,
         |record| record.interests = sample::x86().interests,
+        |record| record.native_queues = sample::x86().native_queues,
+        |record| record.handles = sample::x86().handles,
+        |record| record.queue_events = sample::x86().queue_events,
         |record| record.timers = sample::x86().timers,
         |record| record.gone = sample::x86().gone,
         |record| record.unix_sockets = sample::x86().unix_sockets,
@@ -1260,6 +1263,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.autofs[0].requests.clear();
             record.packet_filter.clear();
             record.tracked_connections.clear();
+            super::native::remove(record);
             record.log_readers.clear();
             record.group_openings.clear();
             record.mapped_files.clear();
@@ -2737,9 +2741,9 @@ fn requests_wait_for_what_is_there() {
         }),
         ("requests of io_setup: two at one address", |record| {
             let mut ring = record.objects[5].clone();
-            ring.number = 9;
+            ring.number = 99;
             record.objects.push(ring);
-            let owner = Owner::Object(9);
+            let owner = Owner::Object(99);
             let runs = record.runs[6].runs.iter().cloned();
             let runs = runs.map(|run| Run {
                 frame: run.frame + 1,
@@ -2748,7 +2752,7 @@ fn requests_wait_for_what_is_there() {
             let runs = runs.collect();
             record.runs.push(Runs { owner, runs });
             let mut other = own(record).clone();
-            other.ring = 9;
+            other.ring = 99;
             record.requests.push(other);
         }),
         ("object: a ring that is not whole", |record| {
@@ -2759,7 +2763,7 @@ fn requests_wait_for_what_is_there() {
         }),
         ("object: a ring that is not whole", |record| {
             record.objects[5].len = 0;
-            record.runs.pop();
+            record.runs.remove(6);
         }),
         (
             "memory inodes: an object that is no file in memory",
