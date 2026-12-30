@@ -492,17 +492,7 @@ impl AnySocket {
         match self {
             AnySocket::Inet(socket) => inet::send(file, socket, &source, to, control, raw_flags),
             AnySocket::Link(socket) => link::send(file, socket, &source, to, control, raw_flags),
-            AnySocket::Unix(socket) => {
-                let to = match socket.kind() {
-                    Kind::SeqPacket => None,
-                    _ => to.map(|name| address_in(name)).transpose()?,
-                };
-                let ancillary = read_control(control)?;
-                let length = source.len().min(CHUNK);
-                memory::wait_for_room(length)?;
-                let data = source.gather(0, length)?;
-                send(file, socket, data, ancillary, to, raw_flags)
-            }
+            AnySocket::Unix(socket) => send_local(file, socket, &source, to, control, raw_flags),
         }
     }
 
@@ -979,6 +969,28 @@ fn flags(raw: u32) -> Result<Flags> {
         no_signal: raw & MSG_NOSIGNAL != 0,
         wait_all: raw & MSG_WAITALL != 0,
     })
+}
+
+/// [`AnySocket::send`] to a socket of this machine. Never inlined, as the others
+/// go through the network, which needs the room on the stack.
+#[inline(never)]
+fn send_local(
+    file: &OpenFile,
+    socket: &Socket,
+    source: &Source,
+    to: Option<&Name>,
+    control: Control,
+    raw_flags: u32,
+) -> Result {
+    let to = match socket.kind() {
+        Kind::SeqPacket => None,
+        _ => to.map(|name| address_in(name)).transpose()?,
+    };
+    let ancillary = read_control(control)?;
+    let length = source.len().min(CHUNK);
+    memory::wait_for_room(length)?;
+    let data = source.gather(0, length)?;
+    send(file, socket, data, ancillary, to, raw_flags)
 }
 
 /// One message to send: its bytes gathered from user memory.

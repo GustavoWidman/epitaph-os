@@ -1849,6 +1849,62 @@ pub fn send(
 ) -> Result {
     let flags = flags(socket, raw_flags)?;
     let nonblocking = file.nonblocking() || flags.dont_wait;
+    let result = match socket {
+        // It has its peer, and takes no controls.
+        Socket::Tcp(tcp) => send_stream(tcp, source, &flags, nonblocking),
+        _ => send_datagram(socket, source, to, asks, (&flags, nonblocking)),
+    };
+    if result == Err(Errno::EPIPE) && !flags.no_signal {
+        crate::unix::raise_sigpipe();
+    }
+    Ok(result? as u64)
+}
+
+/// [`send`] on a connection. Apart from the other, which has addresses and
+/// controls on the stack, as sending a segment goes deep.
+#[inline(never)]
+fn send_stream(
+    tcp: &TcpSocket,
+    source: &Source,
+    flags: &Flags,
+    nonblocking: bool,
+) -> Result<usize> {
+    let total = source.len();
+    let mut send_flags = tcp::SendFlags {
+        urgent: flags.urgent,
+        dont_wait: flags.dont_wait,
+        more: flags.more,
+        whole: false,
+        after: signal::has_moved() > 0,
+    };
+    let mut cursor = source.cursor();
+    let gather = &mut |buffer: &mut Buffer, length: usize| cursor.append(buffer, length);
+    let mut done = 0;
+    loop {
+        let take = (total - done).min(CHUNK);
+        match tcp.send_with(take, gather, send_flags, nonblocking) {
+            Ok(sent) => {
+                done += sent;
+                send_flags.after = true;
+                if done == total || sent < take || between_steps().is_err() {
+                    return Ok(done);
+                }
+            }
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => return Ok(done),
+        }
+    }
+}
+
+/// [`send`] of one datagram.
+#[inline(never)]
+fn send_datagram(
+    socket: &Socket,
+    source: &Source,
+    to: Option<&Name>,
+    asks: super::net::Control,
+    (flags, nonblocking): (&Flags, bool),
+) -> Result<usize> {
     let total = source.len();
     if let (Socket::Udp(_), Some(name)) = (socket, to) {
         process::with_cred(|cred| match &cred.domain {
@@ -1863,7 +1919,6 @@ pub fn send(
     let to = if pending { None } else { to };
     let mut asked = match socket {
         _ if pending || asks.length == 0 => Asked::default(),
-        Socket::Tcp(_) => Asked::default(),
         _ => control::asked(socket.net(), socket.family(), asks)?,
     };
     if asked.wishes.departure.is_some() && common(socket).txtime.is_none() {
@@ -1871,7 +1926,6 @@ pub fn send(
     }
     let to = match to {
         None => None,
-        Some(_) if matches!(socket, Socket::Tcp(_)) => None,
         Some(to) => match Argument::of(to)?.target(socket.family(), true)? {
             Target::Address(address) => {
                 let to = peer(socket, address)?;
@@ -1885,33 +1939,9 @@ pub fn send(
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
     };
-    let result = match socket {
-        Socket::Tcp(tcp) => {
-            let mut send_flags = tcp::SendFlags {
-                urgent: flags.urgent,
-                dont_wait: flags.dont_wait,
-                more: flags.more,
-                whole: false,
-                after: signal::has_moved() > 0,
-            };
-            let mut cursor = source.cursor();
-            let gather = &mut |buffer: &mut Buffer, length: usize| cursor.append(buffer, length);
-            let mut done = 0;
-            loop {
-                let take = (total - done).min(CHUNK);
-                match tcp.send_with(take, gather, send_flags, nonblocking) {
-                    Ok(sent) => {
-                        done += sent;
-                        send_flags.after = true;
-                        if done == total || sent < take || between_steps().is_err() {
-                            break Ok(done);
-                        }
-                    }
-                    Err(err) if done == 0 => break Err(err),
-                    Err(_) => break Ok(done),
-                }
-            }
-        }
+    match socket {
+        // The caller has it.
+        Socket::Tcp(_) => Err(Errno::EOPNOTSUPP),
         Socket::Udp(udp) => {
             let length = datagram(socket, total)?;
             let data = source.gather(0, length).inspect_err(|_| udp.discard())?;
@@ -1921,11 +1951,7 @@ pub fn send(
             let length = datagram(socket, total)?;
             raw.send(&source.gather(0, length)?, to, &asked, nonblocking)
         }
-    };
-    if result == Err(Errno::EPIPE) && !flags.no_signal {
-        crate::unix::raise_sigpipe();
     }
-    Ok(result? as u64)
 }
 
 /// How many of the `total` bytes of a datagram `socket` has to look at. IPv4
