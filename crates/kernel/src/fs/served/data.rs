@@ -45,10 +45,6 @@ pub(super) static WRITING: AtomicUsize = AtomicUsize::new(0);
 /// who reclaims memory for the allocator may let go of pages but of no node.
 static FILES: SpinLock<BTreeMap<u64, Arc<Data>>> = SpinLock::new(BTreeMap::new());
 
-/// How many times somebody asked whether a page has to stay.
-#[cfg(feature = "ktest")]
-pub static LOOKS: AtomicUsize = AtomicUsize::new(0);
-
 /// Those that have pages.
 fn filled() -> &'static Arc<Filled> {
     static FILLED: Once<Arc<Filled>> = Once::new();
@@ -121,8 +117,6 @@ impl State {
     }
 
     pub fn keeps(&self, index: u64) -> bool {
-        #[cfg(feature = "ktest")]
-        LOOKS.fetch_add(1, Ordering::Relaxed);
         self.dirty.contains(index) || self.writing.contains(index)
     }
 }

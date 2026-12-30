@@ -215,12 +215,15 @@ fn look_at(all: &Everything, choice: &Choice, want: usize, mut visits: usize) ->
 /// known of files, each in proportion to how much there is of it. Returns about
 /// how many went, 0 only if nothing could. Waits for spin locks only.
 pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
-    /// Whether nothing was left after the last call. Then what there is has to
-    /// stay, most likely still, and each page is looked at only once.
-    static IS_BARE: AtomicBool = AtomicBool::new(false);
-    let dropped = match IS_BARE.load(Ordering::Relaxed) {
+    /// How much there was when nothing of it could go, and 0 once something
+    /// did. For as long as there is no more than that, it has to stay most
+    /// likely still, and each page is looked at only once.
+    static STAYED: AtomicUsize = AtomicUsize::new(0);
+    let all = Everything::now();
+    let there = all.count();
+    let dropped = match there <= STAYED.load(Ordering::Relaxed) {
         true => drop_the_rest(choice, want),
-        false => match look_at_all(choice, want) {
+        false => match look_at_all(&all, choice, want) {
             dropped if dropped >= want => dropped,
             // The looks pass over what is locked, and others that look at the
             // same time take a part of each turn. What this says of nothing has
@@ -230,7 +233,8 @@ pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
         },
     };
     if dropped > 0 || !choice.may_deepen() {
-        IS_BARE.store(dropped == 0, Ordering::Relaxed);
+        let stays = if dropped == 0 { there } else { 0 };
+        STAYED.store(stays, Ordering::Relaxed);
     }
     #[cfg(feature = "ktest")]
     if dropped == 0 {
@@ -240,14 +244,13 @@ pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
 }
 
 /// The looks of [`drop_all_unused`] at everything in proportion.
-fn look_at_all(choice: &Choice, want: usize) -> usize {
-    let all = Everything::now();
+fn look_at_all(all: &Everything, choice: &Choice, want: usize) -> usize {
     // What was noted before says nothing of these looks.
     choice.found_used();
-    let mut dropped = look_at(&all, choice, want, all.count());
+    let mut dropped = look_at(all, choice, want, all.count());
     // What was used lately goes the second time.
     if dropped < want && choice.found_used() {
-        dropped += look_at(&all, choice, want - dropped, all.count());
+        dropped += look_at(all, choice, want - dropped, all.count());
     }
     dropped
 }

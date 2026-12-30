@@ -34,14 +34,14 @@ use crate::{
         self,
         cache::{page_address, store, Cache},
         loop_device::carry_out,
-        pages::{Look, Lookup, Pages},
+        pages::{self, Look, Lookup, Pages},
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
     cgroup::memory::{self, Choice, Reclaimer},
     dev, device,
     dma::Shared,
-    fs::{self, caches, ext4 as ext4fs},
+    fs::{self, caches, ext4 as ext4fs, served},
     log,
     mm::{self, frame, PhysAddr},
     pci::Function,
@@ -89,6 +89,7 @@ pub(super) const TESTS: &[Test] = &[
     ("names_give_inodes_back", names_give_inodes_back),
     ("names_of_directories_go", names_of_directories_go),
     ("inodes_go_after_nothing_did", inodes_go_after_nothing_did),
+    ("a_first_look_is_short", a_first_look_is_short),
     ("inodes_go_before_programs", inodes_go_before_programs),
     ("ext4_unmount_beside_a_look", ext4_unmount_beside_a_look),
     ("ext4_room_beside_others", ext4_room_beside_others),
@@ -2058,6 +2059,44 @@ fn inodes_go_after_nothing_did() -> TestResult {
     check(
         caches::inodes().all <= before,
         "inodes that nobody uses stay",
+    )
+}
+
+/// A look that wants a page ends once inodes nobody uses gave one, and does
+/// not go over all the pages that have to stay, though the last look, with
+/// less in memory, found nothing.
+fn a_first_look_is_short() -> TestResult {
+    const FILES: usize = 200;
+    const PAGES: u64 = 4096;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    while caches::drop_all_unused(&Choice::all(), 1024) > 0 {}
+    let many = fs
+        .root()
+        .lookup(b"many")
+        .map_err(|_| "no directory is there")?;
+    for number in 0..FILES {
+        many.lookup(format!("name-{number}").as_bytes())
+            .map_err(|_| "a file is not there")?;
+    }
+    drop(many);
+    while ext4fs::reclaim(&Choice::all(), usize::MAX) > 0 {}
+    let file = served::Data::new();
+    for index in 0..PAGES {
+        let page = Page::new().map_err(|_| "no memory for a page")?;
+        file.pages.insert(index, Arc::new(page));
+    }
+    file.have_stuck(0..PAGES);
+    let before = pages::LOOKS.load(Ordering::Relaxed);
+    let dropped = caches::drop_all_unused(&Choice::all(), 1);
+    let looks = pages::LOOKS.load(Ordering::Relaxed) - before;
+    file.forget();
+    log!(Info, "{looks} looks for {dropped} pages");
+    check(dropped > 0, "nothing went")?;
+    check(
+        looks <= PAGES / 4,
+        "a look for one page went over many that stay",
     )
 }
 

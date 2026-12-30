@@ -600,6 +600,8 @@ fn forget_some<K: Number, N: Forgettable>(
     });
     gone.extend(picked.map(|(_, file)| file));
     drop(files);
+    #[cfg(feature = "ktest")]
+    crate::block::pages::LOOKS.fetch_add(step.seen as u64, Ordering::Relaxed);
     step.forgotten = gone.len();
     step.next = end.map(Into::into);
     Some(step)
