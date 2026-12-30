@@ -191,7 +191,8 @@ pub(in crate::inet) fn go_on(
         }
         Next::Send(sent) => {
             let (sender, path) = *sent;
-            inet::send_filtered(config, datagram, sender, path, &mut meta, let_go, out);
+            let mut datagram = datagram;
+            inet::send_filtered(config, &mut datagram, &sender, path, &mut meta, let_go, out);
         }
         Next::Bridge(held) => {
             let Some(header) = ethernet else {

@@ -16,6 +16,7 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
+    mem,
     net::IpAddr,
     ops::Bound,
     sync::atomic::{AtomicU64, Ordering},
@@ -191,9 +192,9 @@ struct Pending {
 
 impl Pending {
     /// Sends it to the neighbor, which has `mac`; `None` if it cannot.
-    fn go_on(self, interface: &Interface, mac: Mac) -> Option<()> {
+    fn go_on(mut self, interface: &Interface, mac: Mac) -> Option<()> {
         let Some((mut header, meta)) = self.bridge else {
-            super::ethernet::send_marked(interface, mac, self.packet, self.mark);
+            super::ethernet::send_marked(interface, mac, &mut self.packet, self.mark);
             return Some(());
         };
         let config = interface.net.config();
@@ -227,41 +228,54 @@ pub fn resolve_bridge(interface: &Interface, addr: IpAddr, frame: super::Frame) 
         mark: 0,
         bridge: Some((frame.header, frame.filter?)),
     };
-    resolve_pending(interface, addr, pending).map(|(mac, _)| mac)
-}
-
-/// Sends `packet` to the neighbor `addr` on `interface`: gives it back with
-/// the neighbor's MAC when that is known, else holds it, with its `mark`,
-/// while the neighbor resolves.
-pub fn resolve(
-    interface: &Interface,
-    addr: IpAddr,
-    packet: Packet,
-    mark: u32,
-) -> Option<(Mac, Packet)> {
-    let pending = Pending {
-        packet,
-        mark,
-        bridge: None,
-    };
-    resolve_pending(interface, addr, pending).map(|(mac, pending)| (mac, pending.packet))
-}
-
-fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Option<(Mac, Pending)> {
     let key = Key {
         ifindex: interface.index,
         addr,
     };
+    next_hop(interface, key).or_else(|| ask(interface, key, pending).map(|(mac, _)| mac))
+}
+
+/// The MAC of the neighbor `addr` on `interface`, to send `packet` to. When
+/// that is not known, takes the packet and holds it, with its `mark`, while the
+/// neighbor resolves.
+pub fn resolve(interface: &Interface, addr: IpAddr, packet: &mut Packet, mark: u32) -> Option<Mac> {
+    let key = Key {
+        ifindex: interface.index,
+        addr,
+    };
+    next_hop(interface, key).or_else(|| resolve_slowly(interface, key, packet, mark))
+}
+
+/// [`resolve`] for a neighbor that is no [`next_hop`]. It is never inlined, so
+/// that whoever sends the packet has no second one on its stack.
+#[inline(never)]
+fn resolve_slowly(interface: &Interface, key: Key, packet: &mut Packet, mark: u32) -> Option<Mac> {
+    let pending = Pending {
+        packet: mem::take(packet),
+        mark,
+        bridge: None,
+    };
+    let (mac, pending) = ask(interface, key, pending)?;
+    *packet = pending.packet;
+    Some(mac)
+}
+
+/// The MAC of a neighbor that this CPU sent to a moment ago.
+fn next_hop(interface: &Interface, key: Key) -> Option<Mac> {
+    let neighbors = interface.net.neighbors();
+    let generation = neighbors.generation.load(Ordering::Acquire);
+    let next = neighbors.next[percpu::this().id].lock();
+    let hit = next.hops.iter().flatten().find(|hop| hop.key == key);
+    let hit = hit.filter(|hop| hop.generation == generation && inet::now() < hop.until);
+    hit.map(|hop| hop.mac)
+}
+
+/// Asks the cache for the MAC of a neighbor and gives `packet` back with it, or
+/// leaves the packet there while the neighbor resolves.
+fn ask(interface: &Interface, key: Key, packet: Pending) -> Option<(Mac, Pending)> {
     let now = inet::now();
     let neighbors = interface.net.neighbors();
     let generation = neighbors.generation.load(Ordering::Acquire);
-    {
-        let next = neighbors.next[percpu::this().id].lock();
-        let hit = next.hops.iter().flatten().find(|hop| hop.key == key);
-        if let Some(hop) = hit.filter(|hop| hop.generation == generation && now < hop.until) {
-            return Some((hop.mac, packet));
-        }
-    }
     let index = shard_of(key);
     let bytes = packet.packet.len();
     let result = {
@@ -294,7 +308,7 @@ fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Opti
             }
             // The question is a send within the one that waits for the answer,
             // which is more than a task deep in a system call has room for.
-            irq::with_room(|| super::ethernet::solicit(interface, addr, None));
+            irq::with_room(|| super::ethernet::solicit(interface, key.addr, None));
             None
         }
         Resolve::Dropped(_) => {
