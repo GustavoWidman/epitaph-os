@@ -302,6 +302,18 @@ fn write_ring(disk: &mut impl Device, mut at: u32, parts: &[&[u8]]) -> Result<()
     Ok(())
 }
 
+/// Zeros for `count` pieces of `size` bytes to read at once, or for one if
+/// there is no memory for all of them.
+fn room(count: usize, size: usize) -> Result<Vec<u8>> {
+    let some = |count: usize| {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(count * size).ok()?;
+        bytes.resize(count * size, 0);
+        Some(bytes)
+    };
+    some(count).or_else(|| some(1)).ok_or(Error::Memory)
+}
+
 struct Super {
     /// How long the volume is. The device may be longer.
     blocks: u32,

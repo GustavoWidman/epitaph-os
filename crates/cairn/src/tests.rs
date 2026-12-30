@@ -1145,6 +1145,27 @@ fn a_volume_keeps_its_length() -> Result<()> {
     Ok(())
 }
 
+/// The bitmaps of a volume come in a few large reads, not one by one.
+#[test]
+fn a_mount_reads_many_bitmaps_at_once() -> Result<()> {
+    const GROUPS: usize = 70;
+    let mut fs = format_disk(Disk {
+        capacity: Some(GROUPS as u32 * (1 << 18)),
+        ..Disk::default()
+    })?;
+    let id = fs.file(ROOT, b"file", b"content")?;
+    fs.checkpoint()?;
+    fs.disk.reads = 0;
+    let mut fs = Volume::mount(fs.disk)?;
+    // One for the pages above, as many as needed for eight bitmaps of each
+    // group, and a few for the superblocks, the log and the tree.
+    let most = 1 + (GROUPS * 8).div_ceil(256) + 8;
+    assert!(fs.disk.reads <= most, "{} reads", fs.disk.reads);
+    fs.load_all()?;
+    check(&mut fs, id, b"content");
+    Ok(())
+}
+
 #[test]
 fn nonzero_log_padding_ignored() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;

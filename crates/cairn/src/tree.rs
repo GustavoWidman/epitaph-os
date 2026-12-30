@@ -701,9 +701,9 @@ impl Tree {
     }
 
     /// Reads the nodes above the leaves, [`READ`] of them at once where a
-    /// level has so many, and learns from them where the leaves are. A root
-    /// that is a leaf comes too. Stops with [`Error::Memory`] when the index
-    /// would take more than `most`.
+    /// level has so many and there is memory for that, and learns from them
+    /// where the leaves are. A root that is a leaf comes too. Stops with
+    /// [`Error::Memory`] when the index would take more than `most`.
     pub fn load(
         &mut self,
         disk: &mut impl Device,
@@ -721,8 +721,15 @@ impl Tree {
         check(root)?;
         let mut bytes = Vec::new();
         while !todo.is_empty() {
-            let nodes = todo.split_off(todo.len().saturating_sub(READ));
-            bytes.resize(nodes.len() * NODE, 0);
+            let wanted = todo.len().min(READ);
+            if bytes.len() < wanted * NODE {
+                match room(wanted, NODE) {
+                    Ok(more) if more.len() > bytes.len() => bytes = more,
+                    Err(err) if bytes.is_empty() => return Err(err),
+                    _ => {}
+                }
+            }
+            let nodes = todo.split_off(todo.len() - wanted.min(bytes.len() / NODE));
             let places = nodes.iter().map(|(ptr, ..)| ptr.0);
             let mut places: Vec<_> = places.zip(bytes.chunks_mut(NODE)).collect();
             disk.read_each(&mut places)?;
@@ -764,14 +771,11 @@ impl Tree {
     /// Reads the leaves that are `wanted`, or the first of them if there is no
     /// memory for all, and says of each how that went.
     pub fn read(&mut self, disk: &mut impl Device, mut wanted: &[Wanted]) -> Vec<Result<()>> {
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(wanted.len() * NODE).is_err() {
-            wanted = &wanted[..1];
-            if bytes.try_reserve_exact(NODE).is_err() {
-                return vec![Err(Error::Memory)];
-            }
-        }
-        bytes.resize(wanted.len() * NODE, 0);
+        let mut bytes = match room(wanted.len(), NODE) {
+            Ok(bytes) => bytes,
+            Err(err) => return vec![Err(err)],
+        };
+        wanted = &wanted[..bytes.len() / NODE];
         let nodes = bytes.chunks_mut(NODE);
         let mut places: Vec<_> = wanted.iter().map(Wanted::block).zip(nodes).collect();
         // One that fails is no reason to go without the others.
