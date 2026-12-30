@@ -9,8 +9,10 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cases::fail;
 use cases::identity::{expect, isolated};
 use cases::ipc::until_asleep;
+use cases::landlock::open_path;
 use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW};
 use cases::namespaces::{inside, must};
 use cases::raw::*;
@@ -120,6 +122,8 @@ fn kept() {
     server.end();
 
     let server = self::server(0, fopen::KEEP_CACHE, &data);
+    // A file that is only a name goes out of memory whenever the kernel likes.
+    let named = open_path(&server.at("file"));
     for _ in 0..2 {
         expect(
             must(fs::read(server.at("file")), "read") == data,
@@ -128,6 +132,7 @@ fn kept() {
         );
         server.tree().at("file").data[5] ^= 1;
     }
+    drop(named);
     server.end();
 }
 
@@ -174,8 +179,8 @@ fn written_through() {
 /// With one, writes wait in memory and reach the server together, no later
 /// than `fsync` returns.
 fn written_back() {
-    let mut want = noise(10_000);
-    let mut change = || {
+    let change = || {
+        let mut want = noise(10_000);
         let server = server(flags::WRITEBACK_CACHE, 0, &noise(10_000));
         let mut file = open(&server);
         for i in 0..1000usize {
@@ -183,21 +188,31 @@ fn written_back() {
             must(file.write_all(&bytes), "a write");
             want[i * 7..][..7].copy_from_slice(&bytes);
         }
-        (server, file)
+        (server, file, want)
     };
-    let (mut server, mut file) = change();
-    // All mounts write what is old at the same time, and what another one
-    // changed before may be so old just now. Not again for five seconds then.
-    if server.count(Opcode::Write) != 0 {
+    let mut left = 5;
+    let (server, file, writes) = loop {
+        let (server, file, want) = change();
+        let early = server.count(Opcode::Write);
+        must(file.sync_all(), "fsync");
+        expect(held(&server) == want, true, "what the server has");
+        let writes = server.calls(Opcode::Write);
+        // All mounts write what is old at the same time, and what another one
+        // changed before may be so old just now. A rest of all programs has
+        // the kernel write as well.
+        if (early, sizes(&writes)) == (0, vec![(0, 8192)]) {
+            break (server, file, writes);
+        }
+        left -= 1;
+        if left == 0 {
+            fail(format!(
+                "{early} writes before fsync of {:?}",
+                sizes(&writes)
+            ));
+        }
         drop(file);
         server.end();
-        (server, file) = change();
-    }
-    expect(server.count(Opcode::Write), 0, "writes before anyone waits");
-    must(file.sync_all(), "fsync");
-    expect(held(&server) == want, true, "what the server has");
-    let writes = server.calls(Opcode::Write);
-    expect(sizes(&writes), vec![(0, 8192)], "the writes");
+    };
     let is_cache = |call: &Call| call.head::<WriteIn>().write_flags & WRITE_CACHE != 0;
     expect(
         writes.iter().all(is_cache),
@@ -304,24 +319,26 @@ fn refused() {
     const FILES: usize = 150;
     let server = server(flags::WRITEBACK_CACHE, 0, b"");
     let name = |i: usize| format!("file{i}");
-    let write = |i| {
-        let id = server.tree().put(&name(i), S_IFREG | 0o600, b"");
-        let path = server.at(&name(i));
-        let mut file = must(OpenOptions::new().write(true).open(path), "open");
-        must(file.write_all(b"changed"), "a write");
-        (id, file)
-    };
-    let files: Vec<(u64, File)> = (0..FILES).map(write).collect();
+    let put = |i| server.tree().put(&name(i), S_IFREG | 0o600, b"");
+    let ids: Vec<u64> = (0..FILES).map(put).collect();
     // The kernel goes through the files in an order of its own, so there is a
     // refused one early and late.
     let is_refused = |i: usize| i.is_multiple_of(10);
     let refused = (0..FILES).filter(|&i| is_refused(i));
-    let refused: Vec<u64> = refused.map(|i| files[i].0).collect();
+    let refused: Vec<u64> = refused.map(|i| ids[i]).collect();
+    // From the start, as the kernel may write as soon as something changed.
     server.set_hook(Box::new(move |call, _| {
         let changes = call.is(Opcode::Write) || call.is(Opcode::Setattr);
         (changes && refused.contains(&call.header.nodeid)).then_some(Answer::Fail(ENOSPC))
     }));
-    let syncfs = || call(Sys::syncfs, [files[0].1.as_raw_fd() as u64]);
+    let write = |i| {
+        let path = server.at(&name(i));
+        let mut file = must(OpenOptions::new().write(true).open(path), "open");
+        must(file.write_all(b"changed"), "a write");
+        file
+    };
+    let files: Vec<File> = (0..FILES).map(write).collect();
+    let syncfs = || call(Sys::syncfs, [files[0].as_raw_fd() as u64]);
     let first = syncfs();
     // Linux starts to write and does not wait for the server.
     let has = |i| server.tree().at(&name(i)).data == b"changed";
