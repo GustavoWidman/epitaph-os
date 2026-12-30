@@ -1135,6 +1135,8 @@ pub(super) const MEMORY_FILES_TEST: &str = "kexec::memory_files";
 pub(super) const MOUNTS_TEST: &str = "kexec::mounts";
 pub(super) const NETWORK_TEST: &str = "kexec::network";
 pub(super) const OPENED_TEST: &str = "kexec::opened";
+/// The same with the root in a Cairn volume.
+pub(super) const KEXEC_CAIRN_TEST: &str = "kexec::cairn";
 pub(super) const VOLUME_TEST: &str = "kexec::volume";
 pub(super) const KEXEC_SWAP_TEST: &str = "kexec::swap";
 pub(super) const LOGIN_TEST: &str = "kexec::login";
@@ -1180,6 +1182,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     MOUNTS_TEST,
     NETWORK_TEST,
     OPENED_TEST,
+    KEXEC_CAIRN_TEST,
     VOLUME_TEST,
     KEXEC_SWAP_TEST,
     LOGIN_TEST,
@@ -1695,10 +1698,29 @@ impl Boot<'_> {
         }
     }
 
+    /// What the partition of its data disk holds.
+    pub(super) fn root_fs(&self) -> RootFs {
+        match self.variant.alone {
+            Some(KEXEC_CAIRN_TEST) => RootFs::Cairn,
+            _ => self.kind.root_fs(),
+        }
+    }
+
+    /// The data disk that a boot of an image gets a copy of.
+    pub(super) fn disk_path(&self) -> Option<PathBuf> {
+        match (self.kind, self.variant.alone) {
+            (BootKind::Image(_), Some(KEXEC_CAIRN_TEST)) => {
+                Some(RootFs::Cairn.image_path(self.target))
+            }
+            (BootKind::Image(image), _) => image.disk_path(self.target),
+            _ => None,
+        }
+    }
+
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(&self) -> bool {
         match self.kind {
-            BootKind::Image(image) => image.disk_path(self.target).is_some(),
+            BootKind::Image(_) => self.disk_path().is_some(),
             BootKind::Exception(_) => false,
             BootKind::Crash(_) | BootKind::Replay(_) | BootKind::Installed(_) => true,
         }

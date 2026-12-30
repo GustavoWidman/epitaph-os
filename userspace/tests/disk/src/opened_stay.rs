@@ -51,7 +51,7 @@ epitaph::native!();
 const KERNELS: u32 = 6;
 /// Has this program do nothing but wait.
 const WAIT: &str = "wait";
-/// What the root is on.
+/// What the root is on, which is ext4 or Cairn.
 const DISK: &str = "/dev/vda1";
 /// A place on the disk, and one in memory.
 const PLACES: [&str; 2] = ["/disk/opened", "/run/opened"];
@@ -147,7 +147,7 @@ fn mount_all() {
     mount("sysfs", "/sys", "sysfs", bare, "");
     mount("cgroup2", "/sys/fs/cgroup", "cgroup2", bare, "");
     mount("run", "/run", "tmpfs", NOSUID | NODEV, "");
-    mount(DISK, "/disk", "ext4", 0, "");
+    mount(DISK, "/disk", &kind_of_root(), 0, "");
     ptys::mount_first();
     queues::mount_first();
     PLACES.into_iter().for_each(make);
@@ -158,6 +158,15 @@ fn mount_all() {
     // Who waits for a lease does so until its holder lets go.
     let path = "/proc/sys/fs/lease-break-time";
     must(fs::write(path, "1000"), path);
+}
+
+fn kind_of_root() -> String {
+    const MOUNTS: &str = "/proc/mounts";
+    let mounts = must(fs::read_to_string(MOUNTS), MOUNTS);
+    let mounts = mounts.lines().map(|line| line.split(' '));
+    let mut kinds =
+        mounts.filter_map(|mut words| (words.nth(1) == Some("/")).then(|| words.next()));
+    kinds.next_back().flatten().expect("a root").to_string()
 }
 
 fn signals(all: &[c_int]) {

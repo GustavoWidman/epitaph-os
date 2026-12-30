@@ -446,7 +446,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
 /// Whether one of `boots` starts from a copy of `disk`.
 fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
     boots.iter().any(|boot| match boot.kind {
-        BootKind::Image(image) => image.disk_path(target).as_deref() == Some(disk),
+        BootKind::Image(_) => boot.disk_path().as_deref() == Some(disk),
         BootKind::Crash(crash) => disk == crash.root.image_path(target),
         BootKind::Replay(_) => Image::Xfstests.disk_path(target).as_deref() == Some(disk),
         BootKind::Exception(_) | BootKind::Installed(_) => false,
