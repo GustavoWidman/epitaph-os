@@ -1289,6 +1289,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "pipeline",
     "event_loop",
     "queue_stays",
+    "rings_stay",
     "timers",
     "pidfds",
     "sockets",
