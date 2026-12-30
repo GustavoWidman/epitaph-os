@@ -12,6 +12,8 @@ const FANOUT: usize = BLOCK / 8;
 /// A shorter run than asked for is taken once a whole group has nothing
 /// better than this many blocks or more to offer.
 const ENOUGH: u32 = 16;
+/// How many bitmaps or index pages a mount reads at once.
+const READ: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct Link {
@@ -30,17 +32,6 @@ impl Link {
     fn encode(self, out: &mut Vec<u8>) {
         out.extend(self.block.to_le_bytes());
         out.extend(self.sum.to_le_bytes());
-    }
-
-    fn load(self, disk: &mut impl Device, home: u32, page: &mut [u8]) -> Result<()> {
-        if self.block != home && self.block != home + 1 {
-            return Err(Error::Corrupt);
-        }
-        disk.read(self.block, page)?;
-        if crc(page) != self.sum {
-            return Err(Error::Corrupt);
-        }
-        Ok(())
     }
 
     fn save(&mut self, disk: &mut impl Device, home: u32, page: &[u8]) -> Result<()> {
@@ -583,34 +574,47 @@ impl Space {
         Ok(())
     }
 
+    /// Reads the bitmaps, [`READ`] of them at once if there is memory for that,
+    /// after the pages above them that say where they are.
     pub fn load(&mut self, disk: &mut impl Device, header: &mut &[u8]) -> Result<()> {
         self.levels.last_mut().unwrap().links[0] = Link::read(header)?;
-        let mut buf = vec![0; BLOCK];
+        let mut buf = room(self.levels[0].links.len().min(READ), BLOCK)?;
+        let at_once = buf.len() / BLOCK;
         for depth in (0..self.levels.len()).rev() {
             let (below, level) = self.levels.split_at_mut(depth);
             let level = &level[0];
-            for (i, link) in level.links.iter().enumerate() {
-                if let Some(children) = below.last_mut() {
-                    link.load(disk, level.home(i), &mut buf)?;
-                    let mut input = &buf[..];
+            for (first, links) in (0..).step_by(at_once).zip(level.links.chunks(at_once)) {
+                let mut places = Vec::with_capacity(links.len());
+                for ((i, link), page) in (first..).zip(links).zip(buf.chunks_mut(BLOCK)) {
+                    let home = level.home(i);
+                    if link.block != home && link.block != home + 1 {
+                        return Err(Error::Corrupt);
+                    }
+                    places.push((link.block, page));
+                }
+                disk.read_each(&mut places)?;
+                for ((i, link), (_, got)) in (first..).zip(links).zip(&places) {
+                    if crc(got) != link.sum {
+                        return Err(Error::Corrupt);
+                    }
+                    let Some(children) = below.last_mut() else {
+                        let page = &mut self.maps[i / PAGES][i % PAGES * BLOCK..][..BLOCK];
+                        // `Space::new` sets bits only for non-reserved blocks
+                        // within the volume.
+                        let mut bytes = got.iter().zip(page.iter());
+                        if bytes.any(|(&got, &allowed)| got & !allowed != 0) {
+                            return Err(Error::Corrupt);
+                        }
+                        page.copy_from_slice(got);
+                        continue;
+                    };
+                    let mut input = &got[..];
                     for child in children.links[i * FANOUT..].iter_mut().take(FANOUT) {
                         *child = Link::read(&mut input)?;
                     }
                     if input.iter().any(|&v| v != 0) {
                         return Err(Error::Corrupt);
                     }
-                } else {
-                    let page = &mut self.maps[i / PAGES][i % PAGES * BLOCK..][..BLOCK];
-                    link.load(disk, level.home(i), &mut buf)?;
-                    // `Space::new` sets bits only for non-reserved blocks within the volume.
-                    if buf
-                        .iter()
-                        .zip(page.iter())
-                        .any(|(&got, &allowed)| got & !allowed != 0)
-                    {
-                        return Err(Error::Corrupt);
-                    }
-                    page.copy_from_slice(&buf);
                 }
             }
         }

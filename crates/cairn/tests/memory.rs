@@ -1,0 +1,104 @@
+//! What memory a volume takes. An allocation that cannot fail and finds none
+//! ends the test, as it would end the kernel.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ptr;
+
+use cairn::{Device, Format, HeapBlock, Result, Volume, ROOT};
+
+const SECTOR: usize = 512;
+const FORMAT: Format = Format {
+    uuid: [7; 16],
+    label: b"",
+    secret: [3; 16],
+    now: 1,
+};
+
+thread_local! {
+    /// Whether this is the memory of the device.
+    static IS_DEVICE: Cell<bool> = const { Cell::new(false) };
+    /// There is no memory for more bytes than these in one piece.
+    static LONGEST: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+struct Limited;
+
+// SAFETY: all of it is the system's, or null.
+unsafe impl GlobalAlloc for Limited {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() > LONGEST.get() && !IS_DEVICE.get() {
+            return ptr::null_mut();
+        }
+        // SAFETY: the caller's promise.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, start: *mut u8, layout: Layout) {
+        // SAFETY: the caller's promise.
+        unsafe { System.dealloc(start, layout) }
+    }
+}
+
+#[global_allocator]
+static MEMORY: Limited = Limited;
+
+/// A disk whose memory has no limit.
+struct Disk {
+    blocks: u32,
+    sectors: BTreeMap<u64, [u8; SECTOR]>,
+}
+
+impl Device for Disk {
+    type Block = HeapBlock;
+
+    fn blocks(&self) -> u32 {
+        self.blocks
+    }
+
+    fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()> {
+        for (at, part) in (sector..).zip(data.as_chunks_mut().0) {
+            *part = self.sectors.get(&at).copied().unwrap_or([0; SECTOR]);
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        IS_DEVICE.set(true);
+        self.sectors
+            .extend((sector..).zip(data.as_chunks().0.iter().copied()));
+        IS_DEVICE.set(false);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A volume of 100 GiB with `files` that a checkpoint has.
+fn with_files(files: usize) -> Volume<Disk> {
+    let disk = Disk {
+        blocks: 100 << 18,
+        sectors: BTreeMap::new(),
+    };
+    let mut fs = Volume::format(disk, &FORMAT).unwrap();
+    for i in 0..files {
+        let name = format!("{i:06}");
+        fs.file(ROOT, name.as_bytes(), &[1; 4000]).unwrap();
+    }
+    fs.checkpoint().unwrap();
+    fs
+}
+
+/// A mount reads much at once, but goes on with a piece at a time.
+#[test]
+fn a_mount_needs_no_long_buffer() {
+    let disk = with_files(10_000).into_device();
+    LONGEST.set(40 << 10);
+    let mounted = Volume::mount(disk);
+    LONGEST.set(usize::MAX);
+    let mut fs = mounted.unwrap();
+    assert!(fs.look(|fs| fs.lookup(ROOT, b"009999")).is_ok());
+}
