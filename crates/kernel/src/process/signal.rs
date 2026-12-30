@@ -11,6 +11,7 @@
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -202,9 +203,16 @@ pub struct Left {
     /// When it began, for one that has more than one deadline or looks at the
     /// time only in between.
     pub began: Option<Instant>,
-    /// For `io_uring_enter`, which ends with the first timeout of its ring:
-    /// how many had ended when it began.
-    pub timeouts: Option<u64>,
+    /// For `io_uring_enter`, which ends with the first timeout of its ring.
+    pub timeouts: Option<Timeouts>,
+}
+
+/// How many timeouts of a ring had ended when a call began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    /// The address of the ring, which may be gone.
+    pub ring: NonZeroUsize,
+    pub ended: u64,
 }
 
 /// How much room a receiver has for the sender's name and for control

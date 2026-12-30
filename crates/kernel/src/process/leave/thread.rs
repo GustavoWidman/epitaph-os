@@ -17,6 +17,7 @@ use crate::{
         Thread, ThreadSignals,
     },
     sched::Task,
+    uring,
 };
 
 /// The thread that is `leaving`. `is_behind` says of a child whether its parent
@@ -121,7 +122,9 @@ pub fn recorded(
     Ok(parts::Thread {
         tid: thread.tid(),
         process: process.pid(),
-        goes_on: call::goes_on(leaving.goes_on, is_behind)?,
+        goes_on: call::goes_on(leaving.goes_on, is_behind, |known| {
+            uring::record::has_ended(&numbers.io_rings, known)
+        })?,
         resumes: resumes.map(call::resume).transpose()?,
         credentials: numbers.credentials.number_of(&thread.own_cred())?,
         view: numbers.views.number_of(thread)?,

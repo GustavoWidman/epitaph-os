@@ -81,7 +81,7 @@ pub struct Behind {
     tuns: Shared<TunFile>,
     epolls: Shared<Epoll>,
     native_queues: Shared<native::Queue>,
-    io_rings: Shared<uring::Ring>,
+    pub io_rings: Shared<uring::Ring>,
     unix: Shared<unix::Socket>,
 }
 

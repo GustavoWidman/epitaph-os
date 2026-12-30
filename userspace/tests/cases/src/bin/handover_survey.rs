@@ -23,7 +23,7 @@ use cases::{
     identity::expect,
     ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
     landlock::{add_beneath, open_path, Rules, SIGNAL, TRUNCATE},
-    memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
+    memory::{self, Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     mqueue::{event, notify, open_with, unlink, CREAT, THREAD},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
@@ -44,6 +44,7 @@ use cases::{
     tunnel::{Tunnel, IFF_NO_PI, IFF_TAP},
     turns::is_epitaph,
     unix::{pair, receive_files, send_files},
+    uring::{register, set_up, setup, BufferRing, Op, Params, Ring, Sqe, Time},
     watches::{Inotify, IN_ATTRIB},
 };
 
@@ -910,6 +911,148 @@ fn look_at_requests() {
 /// A packet filter goes on, also with rules that need the connections that the
 /// kernel tracks, or that translate addresses. What stands in the way of one is
 /// told with the first process, as no process has it for itself.
+fn look_at_rings() {
+    let own = std::process::id();
+    let expect = |wanted: Option<&str>, when: &str| {
+        let mut found = lines(own);
+        found.retain(|line| line.contains("io_uring"));
+        let is_so = match wanted {
+            Some(wanted) => found.len() == 1 && found[0].ends_with(wanted),
+            None => found.is_empty(),
+        };
+        if !is_so {
+            fail(format!("{when}: {found:?} and not {wanted:?}"));
+        }
+    };
+    let registers = |op, argument: u64, count, why: &str| {
+        let ring = Ring::new(4);
+        must(ring.register(op, argument, count), why);
+        expect(Some(&format!("leads to an io_uring {why}")), why);
+    };
+
+    let ring = Ring::new(4);
+    ring.start(&[Sqe::nop(1), Sqe::nop(2)]);
+    ring.push(Sqe::nop(3));
+    expect(None, "a ring with entries and results");
+    let (reader, _writer) = std::io::pipe().unwrap();
+    const READABLE: u32 = 1;
+    let time = Time::of(Duration::from_secs(1000));
+    for (sqe, name) in [
+        (
+            Sqe::new(Op::POLL_ADD, 4).on(&reader).op_flags(READABLE),
+            "POLL_ADD",
+        ),
+        (Sqe::new(Op::TIMEOUT, 4).at(time.address(), 1), "TIMEOUT"),
+        (Sqe::new(Op::READ, 4).on(&reader).into(&mut [0; 1]), "READ"),
+    ] {
+        let ring = Ring::new(4);
+        ring.start(&[sqe]);
+        let why = format!("leads to an io_uring with a request of {name} that waits");
+        expect(Some(&why), name);
+        ring.start(&[Sqe::new(Op::ASYNC_CANCEL, 5).at(4, 0)]);
+        ring.collect(2);
+        expect(None, "once the request is over");
+    }
+
+    let polls = Ring::with(4, setup::SQPOLL);
+    let why = "with a thread that submits for its program";
+    expect(Some(&format!("leads to an io_uring {why}")), why);
+    drop(polls);
+    let file = [reader.as_raw_fd()];
+    let files = file.as_ptr() as u64;
+    registers(register::FILES, files, 1, "with registered files");
+    let events = must(call(Sys::eventfd2, [0, 0]), "eventfd2") as i32;
+    let event = &raw const events as u64;
+    registers(register::EVENTFD, event, 1, "with an eventfd");
+    cases::supervise::close(events);
+    let page = Region::anonymous(1, MAP_PRIVATE);
+    let vector = [page.at as u64, PAGE as u64];
+    let vector = vector.as_ptr() as u64;
+    registers(register::BUFFERS, vector, 1, "with registered buffers");
+    let group = BufferRing {
+        ring_addr: page.at as u64,
+        ring_entries: 4,
+        ..BufferRing::default()
+    };
+    let group = &raw const group as u64;
+    let why = "with buffers for it to choose from";
+    registers(register::PBUF_RING, group, 1, why);
+    registers(register::PERSONALITY, 0, 0, "with registered credentials");
+    // Of nothing but `IORING_REGISTER_PROBE`.
+    let limit = [register::PROBE << 16, 0, 0, 0];
+    let ring = Ring::with(4, setup::R_DISABLED);
+    let limit = ring.register(register::RESTRICTIONS, limit.as_ptr() as u64, 1);
+    must(limit, "restrict a ring");
+    expect(Some("leads to an io_uring with restrictions"), "restricted");
+    drop(ring);
+    look_at_memory_of_rings(&expect);
+    look_at_users_of_rings(&expect);
+}
+
+/// Rings in memory that their program gave them.
+fn look_at_memory_of_rings(expect: &dyn Fn(Option<&str>, &str)) {
+    const MADV_REMOVE: i32 = 9;
+    let in_memory = |memory: &Region| {
+        let mut params = Params::flags(setup::NO_MMAP | setup::NO_SQARRAY);
+        params.cq_off.user_addr = memory.page(1) as u64;
+        params.sq_off.user_addr = memory.page(3) as u64;
+        must(set_up(16, &mut params), "a ring in given memory")
+    };
+    for sharing in [MAP_PRIVATE, MAP_SHARED] {
+        let memory = Region::anonymous(4, sharing);
+        let ring = in_memory(&memory);
+        expect(None, "a ring in memory of its program");
+        drop(ring);
+    }
+    let memory = Region::anonymous(4, MAP_SHARED);
+    let ring = in_memory(&memory);
+    must(memory.advise(3..4, MADV_REMOVE), "MADV_REMOVE");
+    let why = "leads to an io_uring whose memory its program gave back";
+    expect(Some(why), "MADV_REMOVE");
+    drop((ring, memory));
+    let file = memory::file(4);
+    let memory = Region::map(4, PROT_RW, MAP_SHARED, file.as_raw_fd()).unwrap();
+    let ring = in_memory(&memory);
+    let why = "leads to an io_uring whose memory is a file";
+    expect(Some(why), "a ring in a file");
+    drop(ring);
+}
+
+/// What a thread and a process set besides their rings.
+fn look_at_users_of_rings(expect: &dyn Fn(Option<&str>, &str)) {
+    let ring = Ring::new(4);
+    // The first slot that is free.
+    let mut slot = [u32::MAX.into(), ring.as_raw_fd() as u64];
+    let address = slot.as_mut_ptr() as u64;
+    must(
+        ring.register(register::RING_FDS, address, 1),
+        "register a ring",
+    );
+    let line = "it registered an io_uring for itself";
+    expect(Some(line), "with a registered ring");
+    // The call left the number of the slot there.
+    slot[1] = 0;
+    let address = slot.as_mut_ptr() as u64;
+    let given_back = ring.register(register::UNREGISTER_RING_FDS, address, 1);
+    must(given_back, "give a ring back");
+    expect(None, "without a registered ring");
+
+    let mut limits = [1u32, 0];
+    let address = limits.as_mut_ptr() as u64;
+    let set = || {
+        must(
+            ring.register(register::IOWQ_MAX_WORKERS, address, 2),
+            "limit the workers",
+        )
+    };
+    set();
+    let line = "it chose the workers of its io_uring";
+    expect(Some(line), "with limited workers");
+    // The call left the old limit there.
+    set();
+    expect(None, "with as many workers as before");
+}
+
 fn look_at_filter() {
     const NEW: u32 = 1 << 3;
     const HOOK: (&str, u32, i32) = ("filter", nftables::INPUT, 0);
@@ -1544,6 +1687,7 @@ fn main() {
         look_at_bpf();
         look_at_sockets_of_gone();
         look_at_requests();
+        look_at_rings();
         look_at_network();
         look_at_tunnels();
         look_at_disks();

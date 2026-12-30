@@ -16,7 +16,7 @@ refused = [
     "leads to anon_inode:[fanotify]",
     "leads to anon_inode:bpf_link",
     "leads to anon_inode:[fscontext]",
-    "leads to anon_inode:[io_uring]",
+    "leads to an io_uring *",
     "leads to anon_inode:[landlock-ruleset]",
     "leads to anon_inode:seccomp notify",
 
@@ -45,7 +45,8 @@ refused = [
     "it is traced",
     "it has yet to collect a thread that it traced",
     "it stands still for a tracer",
-    "it uses io_uring",
+    "it registered an io_uring for itself",
+    "it chose the workers of its io_uring",
     "it is of another architecture",
     "it chose how its CPU speculates",
     "a supervisor answers for its calls",

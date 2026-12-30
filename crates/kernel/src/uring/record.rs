@@ -4,7 +4,7 @@
 //! before a program rests, and a ring with any other request stays with this
 //! kernel, as does one that has more than its memory.
 
-use alloc::sync::Arc;
+use alloc::{format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{uring::IORING_SETUP_SQPOLL, Errno};
@@ -25,7 +25,7 @@ use crate::{
         user::{KernelPages, MemoryObject},
         PAGE_SIZE,
     },
-    process::{leave::shared::Shared, work, Thread},
+    process::{leave::shared::Shared, signal::Timeouts, work, Thread},
     sched::{reschedule_if_needed, Task},
     sync::IrqSpinLock,
 };
@@ -60,6 +60,28 @@ pub fn leave(
         reschedule_if_needed();
     }
     Ok(())
+}
+
+/// Whether another timeout has ended in the ring of `known`, which is one of
+/// `rings` unless it is closed.
+pub fn has_ended(rings: &Shared<Ring>, known: Timeouts) -> bool {
+    let number = rings.number_at(known.ring.get());
+    let ring = number.map(|number| &rings.list()[number as usize - 1]);
+    ring.is_some_and(|ring| ring.ended_timeouts() != known.ended)
+}
+
+/// What the record has no place for in `ring`, whose program may run. What ends
+/// before that rests is not in the way.
+pub fn in_the_way(ring: &Ring) -> Option<String> {
+    let waits = {
+        let pending = ring.pending.lock();
+        let mut waiting = pending.named(None).filter(|one| !one.ends_by_itself());
+        waiting.next().map(|request| request.op())
+    };
+    if let Some(op) = waits {
+        return Some(format!("with a request of {op:?} that waits"));
+    }
+    ring.why_not_left().map(String::from)
 }
 
 /// Whether this kernel can go on with what the last one `left`.
@@ -107,28 +129,29 @@ impl Ring {
     /// What the record has no place for in it.
     pub fn why_not_left(&self) -> Option<&'static str> {
         let of_memory = |area: &Area| place_of(area.pages()).err();
-        self.keeps()
+        self.has_more()
             .or_else(|| of_memory(&self.rings))
             .or_else(|| of_memory(&self.sqes))
     }
 
-    /// The same, but for its memory.
-    fn keeps(&self) -> Option<&'static str> {
+    /// What it has besides its memory and its requests.
+    fn has_more(&self) -> Option<&'static str> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Self {
             layout: _,
             rings: _,
             sqes: _,
-            submissions,
+            // See `Ring::is_at_work`.
+            submissions: _,
+            pending: _,
+            unfinished: _,
+            is_draining: _,
+            left: _,
             completions,
             // Those who wait there make their calls again.
             head: _,
             is_watched: _,
-            pending,
-            unfinished,
             drain: _,
-            is_draining,
-            left,
             files,
             buffers,
             groups,
@@ -178,13 +201,19 @@ impl Ring {
         if completions.kept() > IoRing::MOST {
             return Some("with more results than a record has room for");
         }
-        let is_submitted_to = submissions.lock().is_busy();
-        let has_pending = pending.lock().len() > 0;
-        let has_left = !left.lock().work.is_empty();
-        let has_more =
-            unfinished.load(Ordering::Acquire) > 0 || is_draining.load(Ordering::Acquire);
-        (is_submitted_to || has_pending || has_left || has_more)
-            .then_some("with a request that is not over")
+        None
+    }
+
+    /// Whether there is a request that is not over.
+    fn is_at_work(&self) -> bool {
+        let is_submitted_to = self.submissions.lock().is_busy();
+        let has_pending = self.pending.lock().len() > 0;
+        let has_left = !self.left.lock().work.is_empty();
+        is_submitted_to
+            || has_pending
+            || has_left
+            || self.unfinished.load(Ordering::Acquire) > 0
+            || self.is_draining.load(Ordering::Acquire)
     }
 
     pub fn recorded(
@@ -192,6 +221,9 @@ impl Ring {
         number: u32,
         object: impl Fn(&dyn MemoryObject) -> Option<u32>,
     ) -> Result<IoRing, Errno> {
+        if self.is_at_work() {
+            return Err(refused(&"an io_uring with a request that is not over"));
+        }
         if let Some(why) = self.why_not_left() {
             return Err(refused(&format_args!("an io_uring {why}")));
         }

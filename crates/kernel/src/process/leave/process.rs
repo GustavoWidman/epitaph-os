@@ -8,7 +8,7 @@ use handover::parts;
 
 use super::{thread::used, Families, Numbers, UserNamespaces};
 use crate::{
-    kexec::memory::list_of,
+    kexec::{memory::list_of, programs::refused},
     mm::PAGE_SIZE,
     process::{
         cred::Login,
@@ -54,7 +54,7 @@ pub fn recorded(
         // The survey found none.
         membership,
         helpers: _,
-        workers: _,
+        workers,
         pollers: _,
         // `Families` has looked.
         mother: _,
@@ -87,6 +87,10 @@ pub fn recorded(
         exception,
         dumped,
     } = controls;
+    // At one for a ring that all have closed, which no line is about.
+    if workers.get().is_some_and(|workers| workers.are_at_work()) {
+        return Err(refused(&"an io_uring with a request that is not over"));
+    }
     let Group { pgid, sid } = *group.lock();
     let [virtual_timer, prof_timer] = process.recorded_cpu_timers();
     let timers = [process.recorded_alarm(), virtual_timer, prof_timer];

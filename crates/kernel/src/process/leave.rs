@@ -168,6 +168,7 @@ struct Numbers {
     places: Shared<FsContext>,
     tables: Shared<FdTable>,
     terminals: Shared<Terminal>,
+    io_rings: Shared<uring::Ring>,
     /// Those of the I/O of threads.
     priorities: Shared<AtomicU16>,
     undos: Shared<Undo>,
@@ -226,6 +227,11 @@ impl Numbers {
             segments,
             queues: _,
         } = *reached;
+        let files::Behind {
+            terminals,
+            io_rings,
+            ..
+        } = *behind;
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         consoles::leave_control(files.all(), record)?;
@@ -241,7 +247,8 @@ impl Numbers {
             handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
             places: Shared::of(threads().filter_map(Thread::live_fs))?,
             tables,
-            terminals: behind.terminals,
+            terminals,
+            io_rings,
             priorities: Shared::of(
                 threads().filter_map(|thread| thread.io_context.get().cloned()),
             )?,

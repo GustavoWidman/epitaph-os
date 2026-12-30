@@ -183,12 +183,17 @@ pub enum Withdrawal {
     Unknown,
 }
 
+/// The most workers of each class at once, unless the program says otherwise.
+fn limits_at_first() -> [u32; CLASSES] {
+    let cpus = percpu::online().iter().count() as u32;
+    [4 * cpus, UNBOUNDED_LIMIT, 4 * cpus]
+}
+
 impl Workers {
     pub(super) fn new() -> Workers {
-        let cpus = percpu::online().iter().count() as u32;
         Workers {
             state: IrqSpinLock::new(State::default()),
-            limits: [4 * cpus, UNBOUNDED_LIMIT, 4 * cpus].map(AtomicU32::new),
+            limits: limits_at_first().map(AtomicU32::new),
             cpus: AtomicU64::new(CpuSet::ALL.0),
             come: [const { WaitQueue::new() }; CLASSES],
             gone: WaitQueue::new(),
@@ -313,6 +318,13 @@ impl Workers {
     /// Whether one of them is at a job.
     pub fn are_at_work(&self) -> bool {
         !self.state.lock().running.is_empty()
+    }
+
+    /// Whether the program said how many there may be, or on which CPUs.
+    pub fn are_chosen(&self) -> bool {
+        let limits = self.limits.each_ref();
+        limits.map(|limit| limit.load(Ordering::Relaxed)) != limits_at_first()
+            || self.cpus.load(Ordering::Relaxed) != CpuSet::ALL.0
     }
 
     /// Has the workers, and those to come, run on `cpus`.
