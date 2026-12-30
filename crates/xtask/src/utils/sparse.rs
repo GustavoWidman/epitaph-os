@@ -1,16 +1,21 @@
 //! Copies of disk images, whose files are mostly holes.
 
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 const CHUNK: usize = 1 << 20;
 
 /// Copies the file `from` to `to`. A host filesystem that lets two files
-/// share their blocks copies nothing, and another only what is no hole.
+/// share their blocks copies nothing, and another only what is neither a hole
+/// nor zeros.
 pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
     copy(from, to).map_err(|err| {
         format!(
@@ -51,33 +56,48 @@ fn share(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// `std::fs::copy` clones a file here, but only to where there is none: it
-/// writes all of `from` into a file that is there.
-#[cfg(target_os = "macos")]
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    // Whoever has the old file open keeps it, and macOS clones only to where
+    // there is none.
     match std::fs::remove_file(to) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => std::fs::copy(from, to).map(drop),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    if clone(from, to).is_ok() {
+        return Ok(());
+    }
+    let from = File::open(from)?;
+    let len = from.metadata()?.len();
+    copy_data(&from, 0..len, &File::create(to)?)
+}
+
+/// Fails where the two files would be on different filesystems too.
+#[cfg(target_os = "macos")]
+fn clone(from: &Path, to: &Path) -> io::Result<()> {
+    let path = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (path(from)?, path(to)?);
+    // SAFETY: both are strings that end with a zero.
+    match unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    let from = File::open(from)?;
-    let to = File::create(to)?;
+fn clone(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (File::open(from)?, File::create(to)?);
     // SAFETY: no pointers.
-    if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
-        return Ok(());
+    match unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
-    let len = from.metadata()?.len();
-    copy_data(&from, 0..len, &to)
 }
 
 /// Makes `to`, an empty file, hold the bytes of `from` in `range`, with
-/// holes where `from` has them.
+/// holes where `from` has them or long runs of zeros.
 pub(crate) fn copy_data(from: &File, range: Range<u64>, to: &File) -> io::Result<()> {
     to.set_len(range.end - range.start)?;
-    let mut chunk = vec![0; CHUNK];
+    let (mut chunk, zeros) = (vec![0; CHUNK], vec![0; CHUNK]);
     let mut at = range.start;
     while let Some(data) = next_data(from, at)?.filter(|data| data.start < range.end) {
         at = data.start.max(range.start);
@@ -85,7 +105,9 @@ pub(crate) fn copy_data(from: &File, range: Range<u64>, to: &File) -> io::Result
         while at < end {
             let len = CHUNK.min((end - at) as usize);
             from.read_exact_at(&mut chunk[..len], at)?;
-            to.write_all_at(&chunk[..len], at - range.start)?;
+            if chunk[..len] != zeros[..len] {
+                to.write_all_at(&chunk[..len], at - range.start)?;
+            }
             at += len as u64;
         }
     }
@@ -181,6 +203,22 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"first");
         share_file(&from, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zeros_become_holes() {
+        let (dir, _) = sparse("zeros");
+        let (from, to) = (dir.join("zeros"), dir.join("to"));
+        // APFS has no holes in files of up to 16 MiB.
+        let mut data = vec![0; 20 * CHUNK + 5];
+        data[9] = 1;
+        std::fs::write(&from, &data).unwrap();
+        let file = File::create(&to).unwrap();
+        copy_data(&File::open(&from).unwrap(), 0..data.len() as u64, &file).unwrap();
+        file.sync_all().unwrap();
+        assert!(std::fs::read(&to).unwrap() == data);
+        assert!(file.metadata().unwrap().blocks() * 512 <= 2 * CHUNK as u64);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
