@@ -1312,7 +1312,9 @@ pub(super) fn wait_for_work() -> TestResult {
         work::Place::new(),
     ));
     work::orphan(marker.clone());
-    let deadline = time::now() + Duration::from_secs(2);
+    // Only work that is stuck takes longer. An emulated machine needs 2 s to
+    // take 2000 interfaces down.
+    let deadline = time::now() + Duration::from_secs(10);
     marker
         .1
         .wait_until_deadline(Some(deadline), || {
