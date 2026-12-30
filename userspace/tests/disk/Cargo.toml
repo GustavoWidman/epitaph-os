@@ -143,6 +143,10 @@ name = "nfs_stays"
 path = "src/nfs_stays.rs"
 
 [[bin]]
+name = "nfs_watched"
+path = "src/nfs_watched.rs"
+
+[[bin]]
 name = "pids_stay"
 path = "src/pids_stay.rs"
 

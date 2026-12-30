@@ -114,8 +114,12 @@
           storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.ethtool p.cacert ]) system;
         translatedPrograms = storePaths (p: [ p.bash p.coreutils ]);
         # Tools for mounting, checking and encrypting images in the disk
-        # boot, and `free` for the swap boot.
-        diskTools = storePaths (p: [ p.util-linux p.e2fsprogs p.procps p.cryptsetup p.lvm2.bin ]);
+        # boot, `free` for the swap boot, and `inotifywait` for
+        # `kexec::nfs_watched`.
+        diskTools = storePaths (p: [
+          p.util-linux p.e2fsprogs p.procps p.cryptsetup p.lvm2.bin
+          p.inotify-tools
+        ]);
         # What a packet filter is set up with, likewise, for that disk.
         filterTools = storePaths (p: [ p.nftables p.iptables p.ipset ]);
         # What runs a container, likewise, for `kexec::container`, whose disk

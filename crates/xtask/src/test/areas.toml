@@ -352,7 +352,7 @@ paths = [
 x86_64 = [
     "services", "default", "nixos", "nixos-beside", "nixos-fallback",
     "nixos-mixed", "nixos-mixed-bash", "kexec::units", "kexec::moments",
-    "mail-epitaph",
+    "kexec::nfs_watched", "mail-epitaph",
 ]
 
 # A machine of `cargo xtask run --nixos`, on which scripts log in.
