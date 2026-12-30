@@ -568,7 +568,7 @@ fn each_comes_after_what_it_is_on() {
     let mut all = order.clone();
     all.sort_unstable();
     all.dedup();
-    assert_eq!(all.len(), 3 + 3 + 2);
+    assert_eq!(all.len(), 3 + 3 + 3);
     let order = devices(&record, &order);
     let place = |device| order.iter().position(|own| *own == device).unwrap();
     for (lower, upper) in [
