@@ -6,7 +6,8 @@
 //! it has of that. The machine mounts more of the server under a later kernel,
 //! and one kernel starts while there is no server, which is back afterwards and
 //! has forgotten everything. With a write on its way to a server that says
-//! nothing, none starts.
+//! nothing, none starts, nor with a read by `io_uring` that takes long, whose
+//! program then goes on without an answer.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -15,8 +16,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{chown, fchown, FileExt, MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,9 @@ use cases::locks::{flock, record, F_OFD_SETLK, F_SETLK, F_WRLCK, LOCK_EX, LOCK_N
 use cases::nfs_beside::{
     numbers, serve, serves, try_mount_of, Beside, AT, BELOW, SERVER, SLOW_PORT,
 };
-use cases::nfs_use::{entries, same, soon, Mapped};
+use cases::nfs_use::{entries, look_at_survey, same, soon, Mapped};
 use cases::raw::{call, Sys, EACCES, EAGAIN, EBUSY, ECANCELED, EIO};
+use cases::uring::{brief, enter, setup, Op, Ring, Sqe};
 use cases::{fail, sys};
 use disk::next::{self, is_emulated, say, Next};
 use disk::stay::{self, compare, make, mount, unmount, Child, NODEV, NOEXEC, NOSUID};
@@ -50,6 +52,8 @@ const WAITING: u32 = 6;
 const SLOW: [(u32, &str); 2] = [(JOINED, "slow 50 50"), (REFUSING, "slow 1 300")];
 /// Where the other mount is.
 const AGAIN: &str = "/tmp/again";
+/// A file that nobody reads but for requests of `io_uring`.
+const ASKED: &str = "asked";
 /// Has this program do nothing but wait.
 const WAIT: &str = "wait";
 /// How many lines the files have that the server's machine made.
@@ -124,7 +128,10 @@ fn main() -> ! {
                     !opened.contains("much") && !opened.contains("written")
                 });
             }
-            WAITING => silent(&mut beside, &first),
+            WAITING => {
+                silent(&mut beside, &first);
+                asks(&mut beside);
+            }
             _ => {}
         }
         if let Some((_, slow)) = SLOW.iter().find(|(own, _)| *own == number) {
@@ -185,7 +192,7 @@ fn join(at: &str, port: u16) {
 /// Has the server's machine make the files that the programs use, and puts this
 /// program there.
 fn prepare(beside: &mut Beside) {
-    for name in ["locked", "mapped"] {
+    for name in ["locked", "mapped", ASKED] {
         beside.order(&format!("numbers {LINES} {name}"));
     }
     beside.order(&format!(
@@ -256,6 +263,93 @@ fn silent(beside: &mut Beside, file: &File) {
         let begun = Instant::now();
         expect(next::reboot(), Err(EIO), "a start with a write on its way");
         say(&format!("that was refused after {:?}", begun.elapsed()));
+    });
+}
+
+/// Has requests of rings read a file there, which takes the server seconds.
+/// They are over by themselves, so nothing is said to be in the way, but a
+/// start is given up. Then the thread that asked goes on, and the one that
+/// waits for a result waits on. Each has its result once the server answers.
+///
+/// A server that owes something and says nothing at all would keep programs
+/// from resting. So it answers a read that began before those of the rings.
+fn asks(beside: &mut Beside) {
+    let path = format!("{AGAIN}/{ASKED}");
+    let file = must(File::open(&path), &path);
+    let text = numbers(LINES);
+    let ask = |ring: &Ring, piece: usize, buffer: &mut [u8]| {
+        let read = Sqe::new(Op::READ, piece as u64).on(&file).into(buffer);
+        ring.start(&[read.off((piece * PAGE) as u64)]);
+    };
+    let has = |ring: &Ring, piece: usize, buffer: &[u8]| {
+        let result = brief(&ring.wait());
+        expect(result, (piece as u64, PAGE as i32), "a read by a ring");
+        same("what a ring read", buffer, &text[piece * PAGE..][..PAGE]);
+        expect(ring.peek(), None, "another result");
+    };
+    let (turns, is_over) = (AtomicU64::new(0), AtomicBool::new(false));
+    let (has_waited, have_asked) = (AtomicBool::new(false), Barrier::new(3));
+    let long = Duration::from_secs(4);
+    beside.order(&format!("slow {0} {0}", long.as_millis()));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut buffer = [0; PAGE];
+            must(file.read_exact_at(&mut buffer, 50 * PAGE as u64), "read");
+            same("a read before", &buffer, &text[50 * PAGE..][..PAGE]);
+        });
+        // The rest is what the start may take to get to the server.
+        thread::sleep(long * 3 / 4);
+        scope.spawn(|| {
+            let deferring = setup::SINGLE_ISSUER | setup::DEFER_TASKRUN;
+            let rings = [Ring::new(2), Ring::with(2, deferring)];
+            let mut buffers = [[0; PAGE]; 2];
+            for (piece, ring) in rings.iter().enumerate() {
+                ask(ring, piece, &mut buffers[piece]);
+            }
+            have_asked.wait();
+            while !is_over.load(Ordering::Acquire) {
+                let ready = [&rings[0], &rings[1]].map(Ring::ready);
+                expect(ready, [0; 2], "results without an answer");
+                turns.fetch_add(1, Ordering::Release);
+                thread::sleep(Duration::from_millis(1));
+            }
+            for (piece, ring) in rings.iter().enumerate() {
+                has(ring, piece, &buffers[piece]);
+            }
+        });
+        scope.spawn(|| {
+            let (ring, mut buffer) = (Ring::new(2), [0; PAGE]);
+            ask(&ring, 2, &mut buffer);
+            have_asked.wait();
+            must(ring.enter(0, 1, enter::GETEVENTS), "io_uring_enter");
+            has_waited.store(true, Ordering::Release);
+            has(&ring, 2, &buffer);
+        });
+        have_asked.wait();
+        thread::sleep(Duration::from_millis(100));
+        look_at_survey(|lines| expect(lines, "", "what is in the way"));
+        let begun = Instant::now();
+        expect(
+            next::reboot(),
+            Err(EBUSY),
+            "a start with reads on their way",
+        );
+        let (took, before) = (begun.elapsed(), turns.load(Ordering::Acquire));
+        soon("a program that goes on", || {
+            turns.load(Ordering::Acquire) > before + 10
+        });
+        let waits = !has_waited.load(Ordering::Acquire);
+        expect(waits, true, "whether the other one waits on");
+        is_over.store(true, Ordering::Release);
+        say(&format!(
+            "that was refused after {took:?}, with three reads"
+        ));
+    });
+    beside.order("slow 1 1");
+    drop(file);
+    // Nobody waits for the end of an opening.
+    soon("the end of a file that rings read", || {
+        !beside.order("opened").contains(ASKED)
     });
 }
 
