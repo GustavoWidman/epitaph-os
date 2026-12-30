@@ -171,7 +171,16 @@ fn main() -> ! {
         let names = entries(Path::new(AT));
         !names.iter().any(|name| name.starts_with(".nfs"))
     });
-    expect(beside.order("opened"), String::new(), "what is open");
+    // Nobody waits for the end of an opening.
+    let mut opened = String::new();
+    soon("the end of all that was open", || {
+        let still = beside.order("opened");
+        if still != opened {
+            say(&format!("the server still has open: {still:?}"));
+        }
+        opened = still;
+        opened.is_empty()
+    });
     for at in [AT, AGAIN] {
         must(unmount(at, 0), at);
     }
