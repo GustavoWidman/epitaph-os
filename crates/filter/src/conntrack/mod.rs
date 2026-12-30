@@ -48,6 +48,11 @@ use zone::{change, Zone};
 
 /// The parts of the table, each with a lock.
 pub const PARTS: usize = 256;
+/// Of how many shares of the table [`Space::sweep`] looks at one.
+const SHARES: usize = 16;
+/// A full table that has no more than so many is looked at as a whole by a packet that
+/// finds no room.
+const FEW: usize = 1024;
 /// The events that wait for the kernel to tell them, at most.
 const MOST_EVENTS: usize = 4096;
 /// After this time of packets both ways UDP counts as a stream.
@@ -127,6 +132,8 @@ pub struct Space {
     waiting: AtomicBool,
     /// When the table was last full in the log.
     complained: AtomicU64,
+    /// When a packet last had all of a full table looked at.
+    looked: AtomicU64,
 }
 
 impl Space {
@@ -266,7 +273,6 @@ impl Space {
     /// Forgets those that are past their time, in one of 16 shares of the
     /// table at a call.
     pub fn sweep(&self, now: Instant, share: usize) {
-        const SHARES: usize = 16;
         if self.count() == 0 {
             return;
         }
@@ -535,7 +541,8 @@ impl Space {
     }
 
     /// Sees to it that another connection fits: one that nobody answered
-    /// goes when there are too many.
+    /// goes when there are too many. The timer may come to those past their time
+    /// only after many seconds, so in a table of few a packet looks for them.
     fn make_room(&self, tuple: &Tuple, host: &dyn Host, now: Instant) -> bool {
         const TRIED: usize = 8;
         let max = self.settings.get(Setting::Max) as usize;
@@ -560,6 +567,9 @@ impl Space {
                 return true;
             }
         }
+        if self.count() <= FEW && self.looks_at_all(now) && self.count() < max {
+            return true;
+        }
         self.statistics.own().dropped.fetch_add(1, Relaxed);
         let last = self.complained.load(Relaxed);
         if now.nanos().saturating_sub(last) > 5_000_000_000 || last == 0 {
@@ -570,6 +580,23 @@ impl Space {
             );
         }
         false
+    }
+
+    /// Forgets all that are past their time, once a second at most. Returns
+    /// whether it did.
+    fn looks_at_all(&self, now: Instant) -> bool {
+        const PAUSE: u64 = 1_000_000_000;
+        let last = self.looked.load(Relaxed);
+        let is_soon = last != 0 && now.nanos().saturating_sub(last) < PAUSE;
+        let looks = !is_soon
+            && self
+                .looked
+                .compare_exchange(last, now.nanos(), Relaxed, Relaxed)
+                .is_ok();
+        if looks {
+            (0..SHARES).for_each(|share| self.sweep(now, share));
+        }
+        looks
     }
 
     /// The connection that an error of ICMP is about.

@@ -492,6 +492,50 @@ fn a_full_table_drops_new_connections() {
     }
 }
 
+/// Whether a timer comes or not, and with one look at the table in a second.
+#[test]
+fn a_connection_that_timed_out_makes_room_in_a_full_table() {
+    use filter::conntrack::settings::Setting;
+    const MOST: u16 = 40;
+    let world = masquerading(family::INET);
+    let allow = |most: u16| world.space.settings.set(Setting::Max, most.into());
+    let wait = |millis| world.machine.wait(Duration::from_millis(millis));
+    let ask = |port: u16| {
+        let mut packet = datagram(udp(client(port), server(53), b"?"));
+        world.forward(&mut packet, &INSIDE, &OUTSIDE);
+    };
+    let comes_in = |port: u16| {
+        ask(port);
+        let is_there = world.space.all().any(|conn| conn.original.sport == port);
+        // It has no answer, so it would give way to any other.
+        world.space.forget(Host::now(&world.machine), |conn| {
+            conn.original.sport == port
+        });
+        is_there
+    };
+    allow(MOST);
+    for port in 1..=MOST {
+        ask(port);
+        back(&world, udp(server(53), (ROUTER.into(), port), b"!"));
+    }
+    // With this they have 120 seconds each, half a second apart, and none
+    // gives way before.
+    wait(3000);
+    for port in 1..=MOST {
+        ask(port);
+        wait(500);
+    }
+    assert!(!comes_in(1000));
+    wait(120_100 - 500 * u64::from(MOST));
+    assert!(comes_in(1001));
+    allow(MOST - 1);
+    wait(500);
+    assert!(!comes_in(1002), "a second look within a second");
+    wait(500);
+    assert!(comes_in(1003));
+    assert_eq!(usize::from(MOST) - 3, world.space.count());
+}
+
 /// `struct xt_tcp` for a range of ports to go to.
 fn xt_tcp(first: u16, last: u16) -> Vec<u8> {
     let mut info = Vec::new();
