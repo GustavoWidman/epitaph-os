@@ -72,7 +72,7 @@ const SPARE_INTERRUPT_STACK: usize = 16 << 10;
 /// The same of the stack, of 20 KiB, of a thread that starts the next kernel.
 /// How much of it an optimized kernel takes differs with what the compiler
 /// inlines.
-const SPARE_LEAVING_STACK: usize = 4 << 10;
+const SPARE_LEAVING_STACK: usize = 8 << 10;
 
 /// Console lines after which the boot cannot go on. A user process the
 /// kernel kills is not one: tests kill their own children on purpose, and
