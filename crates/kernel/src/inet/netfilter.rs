@@ -269,7 +269,7 @@ impl Expiry for Sweep {
         let is_idle = || {
             filter.active.load(Ordering::Relaxed) == 0
                 && filter.space.count() == 0
-                && !filter.ipsets.timed()
+                && filter.ipsets.timed() == 0
         };
         if !is_idle() && !filter.ended.load(Ordering::Relaxed) {
             timer::arm(time::now() + SWEEP, self);

@@ -259,7 +259,7 @@ pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), String> {
     if let Some(ruleset) = rules {
         filter.publish(net, filter.ruleset(), ruleset);
     }
-    if filter.ipsets.timed() || filter.space.count() != 0 {
+    if filter.ipsets.timed() != 0 || filter.space.count() != 0 {
         filter.sweep(net);
     }
     Ok(())

@@ -280,7 +280,7 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
             let config = net.config();
             let machine = Machine::of(net, &config);
             let reply = filter.ipsets.request(port, message, &machine, limits(net));
-            if filter.ipsets.timed() {
+            if filter.ipsets.timed() != 0 {
                 filter.sweep(net);
             }
             if matches!(reply, ipset::Reply::Done | ipset::Reply::Error(_)) {

@@ -30,6 +30,7 @@ use net::{
 };
 
 use crate::{
+    context::Host,
     data::{Data, Value},
     expr::{need, Expression},
     lock::Lock,
@@ -155,6 +156,11 @@ impl Element {
         self.expressions
             .iter()
             .any(|one| one.needs() & need::TRACK != 0)
+    }
+
+    /// Whether it goes once its time is over.
+    fn is_timed(&self) -> bool {
+        self.timeout.load(Relaxed) != 0
     }
 
     /// Whether another element says the same about its key.
@@ -354,6 +360,8 @@ struct Live {
     catch_all: Lock<Vec<Arc<Element>>>,
     count: AtomicUsize,
     tracking: AtomicUsize,
+    /// How many elements time out. One that does not never will.
+    timed: AtomicUsize,
     /// What the elements of all such sets of a ruleset count for.
     cost: Arc<AtomicUsize>,
 }
@@ -1014,19 +1022,24 @@ impl Shape {
 }
 
 impl Live {
-    /// Counts an element that came in.
-    fn hold(&self, element: &Element) {
+    /// Counts an element that came in, and returns whether it is the only one
+    /// that times out.
+    fn hold(&self, element: &Element) -> bool {
         if element.tracks() {
             self.tracking.fetch_add(1, Relaxed);
         }
         self.count.fetch_add(1, Relaxed);
         self.cost.fetch_add(element.cost(), Relaxed);
+        element.is_timed() && self.timed.fetch_add(1, Relaxed) == 0
     }
 
     /// Counts an element no more.
     fn let_go(&self, element: &Element) {
         if element.tracks() && element.until.load(Relaxed) == u64::MAX {
             self.tracking.fetch_sub(1, Relaxed);
+        }
+        if element.is_timed() {
+            self.timed.fetch_sub(1, Relaxed);
         }
         self.count.fetch_sub(1, Relaxed);
         self.cost.fetch_sub(element.cost(), Relaxed);
@@ -1069,6 +1082,9 @@ impl Live {
 
     /// Takes out what has timed out.
     fn sweep(&self, now: Instant) {
+        if self.timed.load(Relaxed) == 0 {
+            return;
+        }
         let stays = |element: &Arc<Element>| {
             let stays = !element.is_expired(now);
             if !stays {
@@ -1091,6 +1107,7 @@ impl View {
             catch_all: Lock::default(),
             count: AtomicUsize::new(0),
             tracking: AtomicUsize::new(0),
+            timed: AtomicUsize::new(0),
             cost,
         };
         View {
@@ -1155,12 +1172,13 @@ impl View {
 
     /// The element with `key`, or the one that `make` makes unless there
     /// are `most`; whether it was there. One that the next ruleset has
-    /// counts as well.
+    /// counts as well. The `host` hears of the first that times out.
     pub fn get_or_add(
         &self,
         key: &Value,
         now: Instant,
         most: usize,
+        host: &dyn Host,
         make: impl FnOnce() -> Arc<Element>,
     ) -> Option<(Arc<Element>, bool)> {
         let live = &*self.live;
@@ -1188,7 +1206,11 @@ impl View {
         old.iter().for_each(|old| live.let_go(old));
         let element = make();
         part.insert(hash, element.clone());
-        live.hold(&element);
+        let is_first = live.hold(&element);
+        drop(part);
+        if is_first {
+            host.must_sweep();
+        }
         Some((element, false))
     }
 
@@ -1265,6 +1287,11 @@ impl View {
             place.part += 1;
             place.from = Unbounded;
         }
+    }
+
+    /// Whether elements time out.
+    pub fn is_timed(&self) -> bool {
+        self.live.timed.load(Relaxed) != 0
     }
 
     /// Takes out what has timed out.

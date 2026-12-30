@@ -593,25 +593,30 @@ impl Space {
         }
         let now = context.host.now();
         match self.insert(conn, now) {
-            Ok(()) => true,
+            Ok(is_first) => {
+                if is_first {
+                    context.host.must_sweep();
+                }
+                true
+            }
             Err(taken) => self.clash(context, taken),
         }
     }
 
     /// Puts a connection in the table under both its tuples, unless another
-    /// one has either, which comes back.
-    fn insert(&self, conn: &Arc<Conn>, now: Instant) -> Result<(), Entry> {
+    /// one has either, which comes back. Returns whether it is the only one there.
+    fn insert(&self, conn: &Arc<Conn>, now: Instant) -> Result<bool, Entry> {
         let hashes = [false, true].map(|reply| self.hash(conn.tuple(reply), conn.zone.of(reply)));
         let (Some((first, a)), Some((second, b))) = (self.part(hashes[0]), self.part(hashes[1]))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let place = |reply: bool| {
             let conn = conn.clone();
             Place::new(hashes[usize::from(reply)], Entry { conn, reply })
         };
         let places = [place(false), place(true)];
-        let wanted = loop {
+        let (wanted, before) = loop {
             // The part with the lower number comes first, so that two CPUs never
             // wait for each other.
             let mut low = if first <= second { a } else { b }.lock();
@@ -646,8 +651,7 @@ impl Space {
                 part.put(place);
                 wanted[usize::from(index != first)] = part.wants();
             }
-            self.count.fetch_add(1, Relaxed);
-            break wanted;
+            break (wanted, self.count.fetch_add(1, Relaxed));
         };
         for (part, size) in [a, b].into_iter().zip(wanted) {
             grow(part, size);
@@ -660,7 +664,7 @@ impl Space {
             changes |= change::MARK;
         }
         self.tell(Event::New, changes, conn, now);
-        Ok(())
+        Ok(before == 0)
     }
 
     /// Puts a connection that the kernel before had in the table there again,

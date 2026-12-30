@@ -356,7 +356,9 @@ impl Expression for Dynset {
             .filter(|&time| time != 0)
             .unwrap_or(set.timeout);
         let timeout = timeout.saturating_mul(1_000_000);
-        let made = live.get_or_add(&key, now, most, || self.make(registers, now, timeout));
+        let made = live.get_or_add(&key, now, most, context.host, || {
+            self.make(registers, now, timeout)
+        });
         let Some((element, old)) = made else {
             return match self.inverted {
                 true => Verdict::Continue,

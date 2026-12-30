@@ -7,11 +7,12 @@ use common::{
     OUTSIDE,
 };
 use filter::{
+    context::Host,
     hooks::Outcome,
     ipset::Reply,
     wire::{Attrs, Generic, Put},
 };
-use net::netlink::{messages, Writer};
+use net::netlink::{flags, messages, Writer};
 use std::time::Duration;
 
 fn status(reply: Reply) -> i32 {
@@ -157,6 +158,114 @@ fn network_exceptions_and_expiry() {
     assert_eq!(ip(&world, 11, b"n", 0x0aff0012), 0);
     world.machine.wait(Duration::from_secs(6));
     assert_eq!(ip(&world, 11, b"n", 0x0a000012), 0);
+}
+
+/// Makes a set whose elements stay unless they say how long.
+fn create_timed(world: &World, name: &[u8]) {
+    let req = ipset(2, 7, name, |o| {
+        o.string(3, b"hash:ip");
+        o.u8(4, 0);
+        o.u8(5, 2);
+        o.nested(0x8007, |d| d.be32(0x4006, 0));
+    });
+    assert_eq!(status(world.ipset(&req)), 0);
+}
+
+/// Adds an address that goes after so many seconds, or stays with none.
+fn ip_for(world: &World, name: &[u8], addr: u32, seconds: u32) {
+    let mut req = ipset(9, 7, name, |o| {
+        o.nested(0x8007, |d| {
+            ipset_addr(d, 1, addr);
+            d.be32(0x4006, seconds);
+        })
+    });
+    // Without `NLM_F_EXCL` it takes the place of the one there is.
+    req[6..8].copy_from_slice(&flags::REQUEST.to_ne_bytes());
+    assert_eq!(status(world.ipset(&req)), 0);
+}
+
+#[test]
+fn only_elements_that_time_out_need_a_sweep() {
+    let world = World::new();
+    let timed = || world.machine.ipsets.timed() != 0;
+    create_timed(&world, b"a");
+    create_timed(&world, b"b");
+    ip_for(&world, b"a", 1, 0);
+    assert!(!timed());
+    ip_for(&world, b"a", 2, 5);
+    assert!(timed());
+    // The same one again, but for good.
+    ip_for(&world, b"a", 2, 0);
+    assert!(!timed());
+    ip_for(&world, b"a", 2, 5);
+    ip_for(&world, b"b", 2, 9);
+    assert_eq!(ip(&world, 10, b"a", 2), 0);
+    assert!(timed());
+    world.machine.wait(Duration::from_secs(10));
+    for turn in 0..16 {
+        world.machine.ipsets.sweep(world.machine.now(), turn);
+    }
+    assert!(!timed());
+    ip_for(&world, b"b", 3, 9);
+    assert!(timed());
+    let destroy = ipset(3, 7, b"b", |_| {});
+    assert_eq!(status(world.ipset(&destroy)), 0);
+    assert!(!timed());
+    assert_eq!(world.machine.sweeps.get(), 0);
+}
+
+#[test]
+fn a_member_of_a_list_may_time_out() {
+    let world = World::new();
+    create(&world, b"s", b"hash:ip", 0);
+    let list = ipset(2, 7, b"all", |o| {
+        o.string(3, b"list:set");
+        o.u8(4, 3);
+        o.u8(5, 0);
+        o.nested(0x8007, |d| d.be32(0x4006, 0));
+    });
+    assert_eq!(status(world.ipset(&list)), 0);
+    // The later ones take the place of the one before.
+    for seconds in [0, 5, 7, 0, 5] {
+        let mut request = ipset(9, 7, b"all", |o| {
+            o.nested(0x8007, |d| {
+                d.string(18, b"s");
+                d.be32(0x4006, seconds);
+            })
+        });
+        request[6..8].copy_from_slice(&flags::REQUEST.to_ne_bytes());
+        assert_eq!(status(world.ipset(&request)), 0);
+        assert_eq!(world.machine.ipsets.timed(), usize::from(seconds != 0));
+    }
+    world.machine.wait(Duration::from_secs(6));
+    for turn in 0..16 {
+        world.machine.ipsets.sweep(world.machine.now(), turn);
+    }
+    assert_eq!(world.machine.ipsets.timed(), 0);
+}
+
+#[test]
+fn the_first_address_that_a_rule_adds_starts_the_sweep() {
+    for (seconds, sweeps) in [(0u32, 0), (5, 1)] {
+        let mut world = World::new();
+        create_timed(&world, b"s");
+        // Adds the source to the first set, and takes nothing out.
+        let mut info = [0, 0, 1, 2, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        info[12..].copy_from_slice(&seconds.to_ne_bytes());
+        world.load(
+            &Batch::new(2)
+                .table()
+                .base("f", "filter", (hook::FORWARD, 0), ACCEPT)
+                .rule("f", &[extension("target", "SET", 2, &info)])
+                .end(),
+        );
+        for _ in 0..2 {
+            assert_eq!(fate(&world), Outcome::Accept);
+        }
+        assert_eq!(ip(&world, 11, b"s", 0x0a000005), 0);
+        assert_eq!(world.machine.ipsets.timed(), usize::from(seconds != 0));
+        assert_eq!(world.machine.sweeps.get(), sweeps);
+    }
 }
 
 fn fate(world: &World) -> Outcome {

@@ -345,6 +345,9 @@ impl Set {
                 }
                 self.budget.change(old, e.cost(), self.limit)?;
                 state.cost = state.cost - old + e.cost();
+                let member = found.map(|i| state.members[i].clone());
+                let replaced = member.as_ref().map(|member| &member.1);
+                self.count_timed(&mut state, replaced, Some(&e));
                 if let Some(i) = found {
                     let named = state.members[i].0.clone();
                     state.members[i] = Arc::new((named, e));
