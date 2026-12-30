@@ -296,6 +296,7 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         // What follows from the above.
         identity: _,
         holds_numbers: _,
+        comes_to_gate: _,
         cred: _,
         counted: _,
         serial: _,

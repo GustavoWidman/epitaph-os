@@ -195,13 +195,15 @@ impl Ring {
 
     /// [`Ring::file`], where `files` are those of the calling thread.
     pub(super) fn file_among(&self, files: &FdTable, fd: i32, is_fixed: bool) -> Result<FileRef> {
-        match is_fixed {
+        let file = match is_fixed {
             true => {
                 let found = self.files.lock().get(fd as u32);
-                found.map(FileRef::Registered).ok_or(Errno::EBADF)
+                FileRef::Registered(found.ok_or(Errno::EBADF)?)
             }
-            false => files.get(fd).map(FileRef::Own),
-        }
+            false => FileRef::Own(files.get(fd)?),
+        };
+        process::passes_gate_with(&file);
+        Ok(file)
     }
 
     /// [`Ring::install_with`] for a file that is there.

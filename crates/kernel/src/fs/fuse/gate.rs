@@ -233,20 +233,38 @@ fn has_device(files: &FdTable, is_it: impl Fn(&Device) -> bool) -> bool {
 }
 
 /// Has a thread wait that is at the beginning of a call. One that writes a core
-/// dump shows a call that is over.
+/// dump shows a call that is over, and so may one that does what a ring has left
+/// for it, which never waits.
 fn wait_in_call() {
     let task = sched::current();
     let Some(thread) = task.user() else {
         return;
     };
-    if coredump::goes_on(thread) {
-        return;
+    // What a call did before it came here would be done twice.
+    let begins = || {
+        let frame = thread.process().frame_of_sleeping(&task);
+        frame.is_some_and(|frame| syscall::begins_at_gate(&frame))
+    };
+    match sched::may_wait() && !coredump::goes_on(thread) && begins() {
+        true => wait_to_begin(thread),
+        false => thread.process().comes_to_gate(),
     }
-    // What this one did before it came here would be done twice.
-    let frame = thread.process().frame_of_sleeping(&task);
-    if !frame.is_some_and(|frame| syscall::begins_at_gate(&frame)) {
-        return;
+}
+
+/// Has a thread wait at the very beginning of a call that would pass the gate
+/// later, if its process did so before. One that makes such calls without end
+/// would keep its server busy.
+#[cold]
+pub fn wait_first() {
+    let task = sched::current();
+    let user = task.user();
+    if let Some(thread) = user.filter(|thread| thread.process().came_to_gate()) {
+        wait_to_begin(thread);
     }
+}
+
+/// Has a thread wait that makes its call again under another kernel.
+fn wait_to_begin(thread: &Thread) {
     let left = signal::left().unwrap_or_default();
     let again = Restart::Rested(Rested {
         like: Like::Always,

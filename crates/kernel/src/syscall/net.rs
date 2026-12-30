@@ -33,7 +33,7 @@ use crate::{
     netdev::socket::Kept,
     pidfd::{self, Known, PidFd},
     process::{
-        self, current,
+        self, current, pass_gate_first,
         signal::{self, Room},
     },
     stamp::Stamps,
@@ -1152,6 +1152,7 @@ pub fn sendmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
 }
 
 pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
+    pass_gate_first();
     let (file, socket) = socket_of(fd)?;
     let mut sent = 0;
     // What the first one sent before a rest.

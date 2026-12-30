@@ -607,6 +607,9 @@ pub struct Process {
     personality: AtomicU8,
     /// Whether its image makes calls of Epitaph's own too.
     is_native: AtomicBool,
+    /// Whether it came to the closed gate of [`vfs::gate`] in the middle of a
+    /// call, so that the next one of its kind waits before it begins.
+    comes_to_gate: AtomicBool,
     rlimits: Limits,
     /// Shared with other processes only through `CLONE_SIGHAND` without
     /// `CLONE_THREAD`.
@@ -764,6 +767,7 @@ impl Process {
             cred: cred::Slot::new(cred).into(),
             personality: AtomicU8::new(personality as u8),
             is_native: AtomicBool::new(is_native),
+            comes_to_gate: AtomicBool::new(false),
             rlimits: Limits::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Row::new()),
@@ -1025,6 +1029,15 @@ impl Process {
     /// The process whose thread traces this one's first thread.
     fn tracer(&self) -> Option<Arc<Process>> {
         self.state.lock().tracer.as_ref()?.upgrade()
+    }
+
+    /// It passed the closed gate in the middle of a call.
+    pub fn comes_to_gate(&self) {
+        self.comes_to_gate.store(true, Ordering::Relaxed);
+    }
+
+    pub fn came_to_gate(&self) -> bool {
+        self.comes_to_gate.load(Ordering::Relaxed)
     }
 
     /// How the process as a whole ends, once that is settled.
@@ -2413,6 +2426,25 @@ fn pass_closed_gate(fds: &[i32]) {
         // The thread rests there, and then nobody else may have the file.
         let path = file(fd).ok().and_then(|file| file.path().cloned());
         path.iter().for_each(vfs::gate::pass);
+    }
+}
+
+/// Has a call wait at its beginning that comes to files one after another, and
+/// passes the gate at each as it may have done something by then. Only one of
+/// a process waits that came to a server's files so before.
+#[inline]
+pub fn pass_gate_first() {
+    if vfs::gate::is_closed() {
+        fuse::gate::wait_first();
+    }
+}
+
+/// Notes that the calling process uses `file` in the middle of such a call, or
+/// after it.
+#[inline]
+pub fn passes_gate_with(file: &OpenFile) {
+    if vfs::gate::is_closed() && file.path().is_some_and(vfs::gate::is_before) {
+        current().process().comes_to_gate();
     }
 }
 

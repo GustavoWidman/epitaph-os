@@ -30,7 +30,7 @@ use crate::{
     eventfd::EventFd,
     poll::ALWAYS,
     process::{
-        capable, current,
+        capable, current, pass_gate_first, passes_gate_with,
         signal::{self, Restart},
         slack,
         work::{self, By, Expected, Work},
@@ -66,6 +66,7 @@ pub fn io_submit(id: u64, count: i64, iocbs: u64) -> Result {
     if count < 0 {
         return Err(Errno::EINVAL);
     }
+    pass_gate_first();
     let context = current().thread().mm().aio.get(id)?;
     let count = (count as u64).min(context.slots().into());
     for at in 0..count {
@@ -275,6 +276,7 @@ fn submit(context: &Arc<Context>, address: u64) -> Result<()> {
     };
     let files = current().thread().files();
     let file = files.get(iocb.aio_fildes as i32)?;
+    passes_gate_with(&file);
     if iocb.aio_flags & IOCB_FLAG_RESFD != 0 {
         let signal = files.get(iocb.aio_resfd as i32)?.ops_as::<EventFd>();
         reply.signal = Some(signal.ok_or(Errno::EINVAL)?);
