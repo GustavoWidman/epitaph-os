@@ -20,11 +20,11 @@ use super::catalog::{
     FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
     KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST,
     MAIL_RESETS, MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST,
-    NETWORK_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST,
-    PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST,
-    SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
-    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST,
-    WIREGUARD_TEST, XFSTESTS_DISKS,
+    NETWORK_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST,
+    PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, SCREEN_PANIC, SECRETS_TEST,
+    SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
+    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST,
+    VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -258,6 +258,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (NETWORKS_TEST, run_networks),
         (WIREGUARD_TEST, run_wireguard),
         (KEXEC_NFS_TEST, run_nfs),
+        (NFS_WATCHED_TEST, run_nfs_watched),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
         (FILTER_TEST, run_filter),
@@ -576,11 +577,29 @@ fn run_wireguard(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String>
 /// Has programs go on with files that the machine beside serves.
 fn run_nfs(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: files of a server went on under 6 kernels";
-    const INIT: &str = "init=/libexec/nfs_stays";
-    let server = Beside::start(boot, &format!("{INIT} serves"), work_dir, log)?;
+    run_beside("nfs_stays", boot, DONE, work_dir, log)
+}
+
+/// Has units and a program watch files that the machine beside serves.
+fn run_nfs_watched(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: watches on files of a server went on under 6 kernels";
+    run_beside("nfs_watched", boot, DONE, work_dir, log)
+}
+
+/// As [`run_until`] with `program` as the first process, which serves files
+/// on another machine meanwhile.
+fn run_beside(
+    program: &str,
+    boot: &Boot,
+    last: &str,
+    work_dir: &Path,
+    log: &Path,
+) -> Result<(), String> {
+    let init = format!("init=/libexec/{program}");
+    let server = Beside::start(boot, &format!("{init} serves"), work_dir, log)?;
     let mut boot = boot.clone();
     boot.variant.cable = Some(server.cable());
-    let result = run_until(&boot, &format!("{INIT} panic=1"), DONE, work_dir, log);
+    let result = run_until(&boot, &format!("{init} panic=1"), last, work_dir, log);
     server.end(log);
     result.map(drop)
 }

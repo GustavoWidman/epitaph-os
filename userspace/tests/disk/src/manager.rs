@@ -109,7 +109,7 @@ pub fn is_active(name: &str) -> bool {
 }
 
 /// Waits until `is_so`, with `what` it waits for.
-pub fn until(what: &str, is_so: impl Fn() -> bool) {
+pub fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     let start = Instant::now();
     while !is_so() {
         let is_late = start.elapsed() > Duration::from_secs(40);
