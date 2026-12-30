@@ -15,11 +15,11 @@ difference to its first parent. The outputs:
 level   `documents`, `pull request` or `whole`
 jobs    the ids of the jobs that the run needs
 host    the parts of the host tests, each with the names of its tests
-boots   for each architecture `builds`, the jobs that compile, with the options
-        of `cargo xtask products`: one for the boots whose kernel has its own
-        tests in it, and one for the others, or two if one of those changes to
-        a second kernel. `ktest` has the job of the first and `boots` those that
-        share the others, with the options of `cargo xtask test`
+boots   for each architecture `boots`, the jobs that boot, with the options of
+        `cargo xtask test`, and `builds`, the one that compiles for them, or two
+        if a boot changes to a second kernel, with those of `cargo xtask
+        products`. `ktest` and `ktest_builds` have the same for the boots whose
+        kernel has its own tests in it
 
 `passed` looks at the results of the jobs in NEEDS, the `needs` of a job, and
 fails unless each one that the plan asks for has passed. `filters` prints what
@@ -570,7 +570,7 @@ def matrix(tree, plan, seconds):
             boots |= seconds.of(runs["epitaph"], alone, skip, benches, 1)
             return options(arch, wanted, one_cpu, skip, benches), boots
 
-        found = archs[arch] = {"builds": [], "boots": [], "ktest": []}
+        found = archs[arch] = {"builds": [], "boots": [], "ktest_builds": [], "ktest": []}
         ktest = {
             "epitaph": [
                 name
@@ -584,7 +584,7 @@ def matrix(tree, plan, seconds):
         if ktest["epitaph"]:
             chosen, boots = part("ktest", ktest, alone, [])
             found["ktest"].append(entry(arch, f"ktest on {arch}", scale, "-ktest", chosen, boots, 1))
-            found["builds"].append(build("ktest", chosen))
+            found["ktest_builds"].append(build("ktest", chosen))
         rest = wanted | {"epitaph": [name for name in wanted["epitaph"] if name not in own]}
         if any(rest.values()):
             alone = one_cpu and [name for name in one_cpu if name not in own]

@@ -44,12 +44,13 @@ jobs:
   # each: it takes twice as long for a kernel, whatever the kernel is for.
   build:
     name: ${{ matrix.name }}
+    if: ${{ fromJSON(inputs.boots).builds[0] != null }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     strategy:
       matrix:
         include: ${{ fromJSON(inputs.boots).builds }}
-    steps:
+    steps: &build
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
@@ -66,6 +67,17 @@ jobs:
       - uses: ./.github/actions/products
         with:
           name: ${{ inputs.arch }}${{ matrix.key }}
+
+  # Apart, as only the boots of this kernel wait for it.
+  build-ktest:
+    name: ${{ matrix.name }}
+    if: ${{ fromJSON(inputs.boots).ktest_builds[0] != null }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.boots).ktest_builds }}
+    steps: *build
 
   boot:
     name: ${{ matrix.name }}
@@ -125,7 +137,7 @@ jobs:
   # The kernel with its own tests in it.
   ktest:
     name: ${{ matrix.name }}
-    needs: build
+    needs: build-ktest
     if: ${{ fromJSON(inputs.boots).ktest[0] != null }}
     runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 25
