@@ -3,7 +3,8 @@
 `install SYSTEM` runs after NixOS's own installer. It gives each generation
 that has an entry one of Epitaph, and has the machine start SYSTEM's next.
 `confirm` and `stop` run on Epitaph, once the boot is good and as it ends.
-`seen` runs on NixOS once its boot is good. `status` runs on both.
+`seen` runs on NixOS once its boot is good, and `left` once a switch there took
+this module away. `status` runs on both.
 
 An entry is armed with one try. systemd-boot takes that away, by renaming
 the entry, before it starts the kernel, and passes over an entry without
@@ -80,6 +81,11 @@ class Machine:
             return self.path(f"/sys/firmware/efi/efivars/{name}").read_bytes()[4:]
         except OSError:
             return None
+
+    def once(self):
+        """The entry that starts next and only then, or an empty string."""
+        value = self.variable(f"LoaderEntryOneShot-{LOADER}") or b""
+        return value.decode("utf-16-le", "replace").rstrip("\0")
 
     def free(self):
         room = os.statvfs(self.esp)
@@ -308,6 +314,16 @@ def current(machine):
         return None
     number = re.fullmatch(r"(?:.*/)?system-(\d+)-link", link)
     return int(number[1]) if number else None
+
+
+def is_left(machine):
+    """Whether the system profile is at a system without a half for Epitaph."""
+    link = machine.path(PROFILE)
+    try:
+        system = os.readlink(link.parent / os.readlink(link))
+    except OSError:
+        return False
+    return not machine.path(f"{system}/epitaph-boot.json").exists()
 
 
 def installed(machine):
@@ -554,7 +570,9 @@ def confirm(machine, restarts=RESTARTS):
     if machine.read("counts") is None and "epitaph.kexec" not in options(machine):
         counted = all(tries(path) == 0 for path in paths)
         machine.write("counts", "yes" if counted else "no")
-        if counted and machine.read("chosen") == entry:
+        if is_left(machine):
+            say("the last switch was to a system without Epitaph, so NixOS starts next.")
+        elif counted and machine.read("chosen") == entry:
             select(machine, preferred=entry)
     if machine.read("counts") is None:
         say("whether this machine counts boots is not known yet, as the firmware did not start this one.")
@@ -596,6 +614,17 @@ def seen(machine):
     say(f"if a boot of Epitaph fails, the machine returns to {own[system].get('title', system)}")
 
 
+def left(machine):
+    """A switch on NixOS stopped the service that a system with Epitaph has. If
+    the new one has no half for it, its installer has just made NixOS the
+    default, but it knows nothing of an entry that is to start once."""
+    chosen = machine.read("chosen")
+    if chosen and machine.once() == chosen and is_left(machine):
+        if not machine.set_oneshot(""):
+            raise Problem(f"cannot take back that {chosen} starts next")
+        say(f"{chosen} does not start next any more, as this system has no Epitaph")
+
+
 def status(machine):
     own, conf = installed(machine), settings(machine)
     chosen = machine.read("chosen")
@@ -609,8 +638,7 @@ def status(machine):
         runs = own.get(system, {}).get("title", "NixOS")
         failed = not left
     title = next((l.removeprefix("title ") for p in paths for l in p.read_text().splitlines()), chosen)
-    once = (machine.variable(f"LoaderEntryOneShot-{LOADER}") or b"").decode("utf-16-le", "replace")
-    if chosen and once.rstrip("\0") == chosen:
+    if chosen and machine.once() == chosen:
         outcome = "starts next, once"
     elif failed:
         outcome = "its boot failed, and it starts again after the next switch"
@@ -635,7 +663,7 @@ def main(arguments):
         if action == "install":
             install(machine, *rest)
         else:
-            actions = {"confirm": confirm, "stop": stop, "seen": seen, "status": status}
+            actions = {"confirm": confirm, "stop": stop, "seen": seen, "left": left, "status": status}
             actions[action](machine, *map(int, rest))
     except (Problem, OSError) as error:
         say(error)

@@ -71,6 +71,12 @@ class Machine(entries.Machine):
         link.parent.mkdir(parents=True, exist_ok=True)
         link.unlink(missing_ok=True)
         link.symlink_to(f"system-{number}-link")
+        generation = link.with_name(f"system-{number}-link")
+        if not generation.is_symlink() and number <= len(self.generations):
+            generation.symlink_to(self.generations[number - 1])
+
+    def once(self):
+        return self.oneshot or super().once()
 
     def nixos(self, system):
         """NixOS's installer, which knows nothing of Epitaph."""
@@ -253,6 +259,39 @@ class Entries(unittest.TestCase):
         for _ in range(3):
             self.assertNixos(machine.start(), "one")
         self.assertIsNone(machine.read("counts"))
+
+    def test_a_switch_back_takes_the_first_start_along(self):
+        machine = self.machine
+        plain = machine.generation("plain", epitaph=False)
+        machine.switch(machine.generation("one"))
+        entry = machine.oneshot
+        # It also stops for a `test` of the other system, which changes nothing.
+        machine.profile(2)
+        entries.left(machine)
+        self.assertEqual(machine.oneshot, entry)
+        machine.profile(1)
+        machine.nixos(plain)
+        entries.left(machine)
+        self.assertNixos(machine.start(), "plain")
+        # An entry that somebody else chose stays.
+        machine.oneshot = "memtest.conf"
+        entries.left(machine)
+        self.assertEqual(machine.oneshot, "memtest.conf")
+
+    def test_a_first_start_after_a_switch_back_is_the_only_one(self):
+        machine = self.machine
+        plain = machine.generation("plain", epitaph=False)
+        machine.switch(machine.generation("one"))
+        entry = machine.oneshot
+        # With `boot` no service runs that would hear of it.
+        machine.profile(1)
+        machine.nixos(plain)
+        self.assertEqual(machine.start(), entry)
+        entries.confirm(machine)
+        self.assertEqual(machine.read("counts"), "yes")
+        self.assertNotIn("preferred", entries.settings(machine))
+        entries.stop(machine)
+        self.assertNixos(machine.start(), "plain")
 
     def test_firmware_that_does_not_rename(self):
         machine = self.machine
@@ -747,10 +786,11 @@ class Entries(unittest.TestCase):
         variable = directory / f"LoaderEntryOneShot-{entries.LOADER}"
         machine.booted(machine.generation("one"))
         machine.switch("/nix/store/one")
+        entry, machine.oneshot = machine.oneshot, None
         self.assertEqual(outcome(), "is not selected")
         # The boot loader takes the name with or without the zero at its end.
         for end in ("", "\0"):
-            variable.write_bytes(b"\7\0\0\0" + (machine.oneshot + end).encode("utf-16-le"))
+            variable.write_bytes(b"\7\0\0\0" + (entry + end).encode("utf-16-le"))
             self.assertEqual(outcome(), "starts next, once")
         variable.write_bytes(b"\7\0\0\0" + "nixos-one.conf".encode("utf-16-le"))
         self.assertEqual(outcome(), "is not selected")

@@ -452,6 +452,21 @@ in
       '';
     };
 
+    # A switch to a generation without this module stops it. A shutdown does
+    # not: the service is in conflict with none and requires no mount.
+    systemd.services.epitaph-left = {
+      description = "Take back the start of Epitaph when a switch leaves it";
+      wantedBy = [ "multi-user.target" ];
+      unitConfig.DefaultDependencies = false;
+      restartIfChanged = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${pkgs.coreutils}/bin/true";
+        ExecStop = "${entries} ${efi} left";
+      };
+    };
+
     boot.loader.systemd-boot.extraInstallCommands = lib.mkAfter ''
       ${entries} ${efi} install "$1"
     '';
