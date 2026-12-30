@@ -612,6 +612,13 @@ impl Path {
 }
 
 impl Config {
+    /// One like it to change. Never inlined, as it is on the stack before it is
+    /// on the heap.
+    #[inline(never)]
+    fn copied(&self) -> Box<Config> {
+        Box::new(self.clone())
+    }
+
     fn room_for_address(&self, link: &Link) -> bool {
         let max = link.conf6.get(V6::MaxAddresses);
         max == 0
@@ -2819,7 +2826,7 @@ impl Net {
                 return LinkedList::new();
             };
             let mut draft = Draft {
-                config: Box::new(Config::clone(current)),
+                config: current.copied(),
                 steps: LinkedList::new(),
                 dirty: false,
                 effects: LinkedList::new(),
@@ -2828,56 +2835,8 @@ impl Net {
             if !edit(&mut draft) || draft.steps.is_empty() && !draft.dirty {
                 return LinkedList::new();
             }
-            draft.config.generation += 1;
+            let addresses = self.look_over(&mut draft);
             let deadline = draft.config.next_deadline();
-            let routes = |step: &Step| {
-                use Change::*;
-                match step {
-                    Step::Tell(change) => matches!(
-                        **change,
-                        NewRoute(_) | DelRoute(_) | NewRule(..) | DelRule(..)
-                    ),
-                    Step::Sweep => true,
-                }
-            };
-            if draft.steps.iter().any(routes) {
-                inet::routes_changed(self);
-            }
-            let mut addresses = false;
-            for step in &draft.steps {
-                let Step::Tell(change) = step else {
-                    continue;
-                };
-                match &**change {
-                    Change::Appeared(_) | Change::DelLink(_) => draft.config.link_changes += 1,
-                    Change::NewAddress(_) | Change::DelAddress(_) => {
-                        draft.config.address_changes += 1;
-                    }
-                    _ => {}
-                }
-                addresses |= matches!(
-                    **change,
-                    Change::Link(_) | Change::DelLink(_) | Change::DelAddress(_)
-                );
-                // A new IPv6 address also changes its solicited-node filter.
-                let index = match &**change {
-                    Change::NewAddress(address) | Change::DelAddress(address) => address.ifindex,
-                    Change::Link(index) => *index,
-                    Change::DelLink(link) => {
-                        self.inet.groups.forget(self, link.index());
-                        continue;
-                    }
-                    _ => continue,
-                };
-                let told = |effect: &Effect| matches!(effect, Effect::ReceiveMode(card) if card.index == index);
-                let Some(link) = draft.config.link(index) else {
-                    continue;
-                };
-                if matches!(link.interface.what(), What::Card) && !draft.effects.iter().any(told) {
-                    let card = link.interface.clone();
-                    draft.effects.push_back(Effect::ReceiveMode(card));
-                }
-            }
             self.advance(&mut published, draft.config, Some((draft.steps, origin)));
             (draft.effects, deadline, addresses)
         };
@@ -2889,6 +2848,62 @@ impl Net {
             inet::netfilter::addresses_changed(self);
         }
         effects
+    }
+
+    /// Counts what `draft` changes and adds the effects that follow from that.
+    /// Returns whether an interface changed or an address went.
+    #[inline(never)]
+    fn look_over(&self, draft: &mut Draft) -> bool {
+        draft.config.generation += 1;
+        let routes = |step: &Step| {
+            use Change::*;
+            match step {
+                Step::Tell(change) => matches!(
+                    **change,
+                    NewRoute(_) | DelRoute(_) | NewRule(..) | DelRule(..)
+                ),
+                Step::Sweep => true,
+            }
+        };
+        if draft.steps.iter().any(routes) {
+            inet::routes_changed(self);
+        }
+        let mut addresses = false;
+        for step in &draft.steps {
+            let Step::Tell(change) = step else {
+                continue;
+            };
+            match &**change {
+                Change::Appeared(_) | Change::DelLink(_) => draft.config.link_changes += 1,
+                Change::NewAddress(_) | Change::DelAddress(_) => {
+                    draft.config.address_changes += 1;
+                }
+                _ => {}
+            }
+            addresses |= matches!(
+                **change,
+                Change::Link(_) | Change::DelLink(_) | Change::DelAddress(_)
+            );
+            // A new IPv6 address also changes its solicited-node filter.
+            let index = match &**change {
+                Change::NewAddress(address) | Change::DelAddress(address) => address.ifindex,
+                Change::Link(index) => *index,
+                Change::DelLink(link) => {
+                    self.inet.groups.forget(self, link.index());
+                    continue;
+                }
+                _ => continue,
+            };
+            let told = |effect: &Effect| matches!(effect, Effect::ReceiveMode(card) if card.index == index);
+            let Some(link) = draft.config.link(index) else {
+                continue;
+            };
+            if matches!(link.interface.what(), What::Card) && !draft.effects.iter().any(told) {
+                let card = link.interface.clone();
+                draft.effects.push_back(Effect::ReceiveMode(card));
+            }
+        }
+        addresses
     }
 
     /// Makes one step of the sweeps of `config`, publishes it, and tells what
@@ -2922,10 +2937,7 @@ impl Net {
     fn sweep_on(&self) {
         let mut published = self.config.published.lock();
         if self.config.is_sweeping.load(Ordering::Acquire) {
-            if let Some(config) = published
-                .current()
-                .map(|config| Box::new(Config::clone(config)))
-            {
+            if let Some(config) = published.current().map(|config| config.copied()) {
                 self.advance(&mut published, config, None);
             }
         }
@@ -2956,7 +2968,7 @@ impl Net {
         let Some(current) = published.current() else {
             return;
         };
-        let mut config = Box::new(Config::clone(current));
+        let mut config = current.copied();
         let is_closed = begin(&mut config);
         config.links.edit(0, |link| {
             let mark = match is_closed(link) {
@@ -3010,10 +3022,7 @@ impl Net {
     /// the configuration, such as its carrier.
     pub(super) fn link_changed(&self, index: u32) {
         let mut published = self.config.published.lock();
-        if let Some(config) = published
-            .current()
-            .map(|config| Box::new(Config::clone(config)))
-        {
+        if let Some(config) = published.current().map(|config| config.copied()) {
             let probes = config.addresses_of(index).any(|a| a.dad.is_some());
             let cut = (config.link(index)).is_some_and(|link| !link.interface.carrier());
             let by = |nexthop: &Nexthop| nexthop.oif() == Some(index);
