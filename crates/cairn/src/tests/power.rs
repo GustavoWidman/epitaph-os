@@ -657,6 +657,8 @@ struct Setup {
     resume: bool,
     /// Checkpoints go on beside other operations.
     in_steps: bool,
+    /// Somebody else goes on with the volume at rest now and then.
+    hands_over: bool,
 }
 
 /// What a run saw: operations beside a checkpoint, those of them that waited
@@ -747,6 +749,7 @@ fn setups(in_steps: bool) -> [(u32, Setup); 3] {
         wrap,
         resume,
         in_steps,
+        ..Setup::default()
     };
     [
         (600, setup(false, false)),
@@ -825,6 +828,19 @@ fn run_objects(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen>
             _ => Op::Checkpoint,
         };
         step(&mut fs, name, op)?;
+        if setup.hands_over && done % 5 == 0 {
+            step(&mut fs, name, Op::Checkpoint)?;
+            // Now and then the second superblock is not durable yet.
+            if fs.disk.rng.below(2) == 0 {
+                fs.disk.flush()?;
+            }
+            let (rest, held) = (fs.check_rest()?, orphans(&fs));
+            let told = fs.disk.queue.len();
+            fs = Volume::resume(fs.into_device(), rest, &held, usize::MAX).unwrap();
+            assert_eq!(fs.disk.queue.len(), told);
+            fs.load_all()?;
+            assert!(state(&mut fs)? == *fs.disk.states.last().unwrap());
+        }
         if setup.resume && done % 13 == 0 {
             let mut disk = fs.into_device();
             disk.stable = disk.torn()?;
@@ -927,6 +943,20 @@ fn links_holes_and_orphans_under_power_cuts() -> Result<()> {
             ..Setup::default()
         };
         run_objects(seed, 1200, setup, 200)?;
+    }
+    Ok(())
+}
+
+/// Another one takes the volume at rest again and again, with its files that
+/// have no name, and power fails at any request before and after that.
+#[test]
+fn power_cuts_around_a_hand_over() -> Result<()> {
+    let setup = Setup {
+        hands_over: true,
+        ..Setup::default()
+    };
+    for (seed, wrap) in [(11, false), (12, true)] {
+        run_objects(seed, 2048, Setup { wrap, ..setup }, 200)?;
     }
     Ok(())
 }

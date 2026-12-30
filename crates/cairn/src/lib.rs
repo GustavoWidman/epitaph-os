@@ -22,6 +22,8 @@ mod leaf;
 mod names;
 mod pages;
 pub use names::Entry;
+mod rest;
+pub use rest::{NoResume, Rest};
 mod saving;
 pub use saving::Saving;
 mod space;
@@ -317,6 +319,8 @@ fn room(count: usize, size: usize) -> Result<Vec<u8>> {
 }
 
 struct Super {
+    /// The CRC-32C of the rest, which has random bits.
+    sum: u32,
     /// How long the volume is. The device may be longer.
     blocks: u32,
     generation: u64,
@@ -346,7 +350,8 @@ impl Super {
         // Of a good one this comes first, as a feature can change what the
         // rest means.
         let (sum, rest) = rest.split_at(4);
-        if sum != crc(&buf[..SUPER_SIZE]).to_le_bytes() {
+        let own = crc(&buf[..SUPER_SIZE]);
+        if sum != own.to_le_bytes() {
             return Err(Error::Corrupt);
         }
         let unknown = u32le(&mut &buf[FEATURES_AT..])? & !FEATURES;
@@ -374,6 +379,7 @@ impl Super {
             return Err(Error::Corrupt);
         }
         Ok(Self {
+            sum: own,
             blocks,
             generation,
             next,
@@ -811,12 +817,20 @@ impl<D: Device> Volume<D> {
     /// Mounts a volume whose index takes no more memory than
     /// [`most_memory`](Self::most_memory), or fails with [`Error::Memory`].
     pub fn mount_within(mut disk: D, most_memory: usize) -> Result<Self> {
-        let (slot, is_double, header) = Self::superblock(&mut disk)?;
+        let found = Self::superblock(&mut disk)?;
+        let mut fs = Self::load(disk, &found, most_memory)?;
+        fs.replay()?;
+        Ok(fs)
+    }
+
+    /// The volume with this superblock, as the last checkpoint left it.
+    fn load(disk: D, found: &(u32, bool, Super), most_memory: usize) -> Result<Self> {
+        let (slot, is_double, header) = found;
         let mut fs = Self::empty(disk, header.blocks)?;
         fs.generation = header.generation;
         fs.checkpoint_generation = header.generation;
-        fs.slot = slot;
-        fs.is_double = is_double;
+        fs.slot = *slot;
+        fs.is_double = *is_double;
         fs.next = header.next;
         fs.head = header.head;
         fs.uuid = header.uuid;
@@ -826,7 +840,6 @@ impl<D: Device> Volume<D> {
         fs.most_memory = most_memory;
         fs.tree
             .load(&mut fs.disk, &fs.space, header.root, most_memory)?;
-        fs.replay()?;
         Ok(fs)
     }
 
@@ -1159,44 +1172,63 @@ impl<D: Device> Volume<D> {
         Ok(changes)
     }
 
+    /// Reads the record that follows `chain` and has this `generation` from the
+    /// offset `at` of the ring, where the log has room for `left` sectors more,
+    /// and returns the size and the checksum of it if there is one.
+    fn read_record(
+        disk: &mut D,
+        record: &mut Vec<u8>,
+        (at, left): (u32, u32),
+        generation: u64,
+        chain: u32,
+    ) -> Result<Option<(usize, u32)>> {
+        record.resize(record.len().max(SECTOR), 0);
+        disk.read_sectors(LOG_START + u64::from(at), &mut record[..SECTOR])?;
+        let mut input = &record[..];
+        let size = u32le(&mut input)? as usize;
+        if size < RECORD_OVERHEAD
+            || size > left as usize * SECTOR
+            || u64le(&mut input)? != generation
+            || u32le(&mut input)? != chain
+        {
+            return Ok(None);
+        }
+        let sectors = size.div_ceil(SECTOR) as u32;
+        record.resize(sectors as usize * SECTOR, 0);
+        let split = (LOG - at).min(sectors) as usize * SECTOR;
+        if split > SECTOR {
+            disk.read_sectors(LOG_START + u64::from(at) + 1, &mut record[SECTOR..split])?;
+        }
+        if split < record.len() {
+            disk.read_sectors(LOG_START, &mut record[split..])?;
+        }
+        let sum = crc(&record[..size - 4]);
+        let is_whole = sum == u32le(&mut &record[size - 4..])?;
+        Ok(is_whole.then_some((size, sum)))
+    }
+
     fn replay(&mut self) -> Result<()> {
-        let mut record = vec![0; SECTOR];
+        let mut record = Vec::new();
         while self.used < LOG {
-            let at = (self.head + self.used) % LOG;
-            self.disk
-                .read_sectors(LOG_START + u64::from(at), &mut record[..SECTOR])?;
-            let mut input = &record[..];
-            let size = u32le(&mut input)? as usize;
-            if size < RECORD_OVERHEAD
-                || size > (LOG - self.used) as usize * SECTOR
-                || u64le(&mut input)? != self.next_generation()?
-                || u32le(&mut input)? != self.chain
-            {
+            let place = ((self.head + self.used) % LOG, LOG - self.used);
+            let generation = self.next_generation()?;
+            let found =
+                Self::read_record(&mut self.disk, &mut record, place, generation, self.chain)?;
+            let Some((size, sum)) = found else {
                 break;
-            }
-            let sectors = size.div_ceil(SECTOR) as u32;
-            record.resize(sectors as usize * SECTOR, 0);
-            let split = (LOG - at).min(sectors) as usize * SECTOR;
-            if split > SECTOR {
-                self.disk
-                    .read_sectors(LOG_START + u64::from(at) + 1, &mut record[SECTOR..split])?;
-            }
-            if split < record.len() {
-                self.disk.read_sectors(LOG_START, &mut record[split..])?;
-            }
-            let sum = crc(&record[..size - 4]);
-            if sum != u32le(&mut &record[size - 4..])? {
-                break;
-            }
+            };
             let changes = self.changes(&record[RECORD_HEADER..size - 4])?;
             for Change { key, value, .. } in &changes.0 {
                 if key.1 == NEW && !self.valid_data(value.as_deref().ok_or(Error::Corrupt)?)? {
+                    // It is the next record for whoever looks only at the log,
+                    // until there is another checkpoint.
+                    self.is_double = false;
                     return Ok(());
                 }
             }
             self.attempt(|fs| fs.tree.need_for(&changes))?;
             self.apply(changes, true)?;
-            self.used += sectors;
+            self.used += size.div_ceil(SECTOR) as u32;
             self.chain = sum;
             self.generation += 1;
         }

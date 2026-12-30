@@ -610,7 +610,7 @@ impl<D: Device> Volume<D> {
 
     /// The objects without a name, and the files that are being truncated,
     /// each of these with the size it is to have.
-    fn orphans(&self) -> Result<Vec<(u64, Option<usize>)>> {
+    pub(super) fn orphans(&self) -> Result<Vec<(u64, Option<usize>)>> {
         let items = self.tree.range(Key(0, ORPHAN, 0), Key(0, ORPHAN, u64::MAX));
         items
             .map(|item| {

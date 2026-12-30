@@ -830,7 +830,7 @@ fn overwrites_of_new_blocks_take_a_checkpoint() -> Result<()> {
 }
 
 /// A file with as many extents of one block each as fill some leaves.
-fn sparse(fs: &mut Volume<Disk>, name: &[u8]) -> Result<u64> {
+pub(super) fn sparse(fs: &mut Volume<Disk>, name: &[u8]) -> Result<u64> {
     let id = fs.file(ROOT, name, b"")?;
     for i in 0..2500 {
         fs.write(id, 2 * i * BLOCK, &[1])?;
