@@ -494,7 +494,11 @@ impl DerefMut for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use core::num::NonZeroU32;
+    use std::{
+        sync::{Arc, Mutex},
+        thread,
+    };
 
     /// Sizes around the one from which the bytes are apart from the header.
     const SIZES: [usize; 6] = [
@@ -597,6 +601,32 @@ mod tests {
         buffer[1] = b'B';
         assert_eq!((&buffer[..], buffer.room()), (&b"aBc"[..], 7));
         assert_eq!(buffer.freeze().as_slice(), b"aBc");
+    }
+
+    #[test]
+    fn a_lent_block_goes_home_after_the_last_share() {
+        struct Blocks(Mutex<Vec<u32>>);
+        impl Home for Blocks {
+            fn take_back(self: Arc<Self>, block: Block) {
+                self.0.lock().unwrap().push(block.index());
+            }
+        }
+        let mut memory = data(4096);
+        let bytes = NonNull::new(memory.as_mut_ptr()).unwrap();
+        // SAFETY: they are initialized, and stay as they are to the end.
+        let block = unsafe { Block::new(bytes, 4096, 7) };
+        let home = Arc::new(Blocks(Mutex::default()));
+        let share = block.lent(home.clone(), NonZeroU32::new(3).unwrap());
+        // SAFETY: there are two more, and nobody writes to the block.
+        let some = unsafe { share.another().bytes(10..20) };
+        assert_eq!(some.as_slice(), &data(4096)[10..20]);
+        let of_block = Arc::as_ptr(&home).cast();
+        assert_eq!(some.place_in(of_block), Some((7, 10)));
+        // SAFETY: there is one more.
+        drop((some, unsafe { share.another() }));
+        assert!(home.0.lock().unwrap().is_empty());
+        drop(share);
+        assert_eq!(*home.0.lock().unwrap(), [7]);
     }
 
     #[test]
