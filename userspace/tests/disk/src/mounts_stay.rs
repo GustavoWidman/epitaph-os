@@ -125,7 +125,9 @@ fn mount_all() {
 /// Mounts those that the kernel makes itself and that have hardly a file.
 fn mount_empty(flags: u64) {
     const HUGE: &str = "/dev/hugepages";
+    const PIPES: &str = "/var/lib/nfs/rpc_pipefs";
     make(HUGE);
+    make(PIPES);
     make("/dev/mqueue");
     for (path, kind, options) in [
         ("/sys/kernel/debug", "debugfs", "mode=711,gid=5"),
@@ -135,6 +137,7 @@ fn mount_empty(flags: u64) {
         ("/sys/firmware/efi/efivars", "efivarfs", "gid=5"),
         ("/dev/mqueue", "mqueue", ""),
         (HUGE, "hugetlbfs", "size=64M,mode=1770,nr_inodes=9"),
+        (PIPES, "rpc_pipefs", ""),
     ] {
         mount(kind, path, kind, flags, options);
     }

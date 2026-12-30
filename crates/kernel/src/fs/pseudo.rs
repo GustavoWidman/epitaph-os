@@ -1,5 +1,6 @@
-//! The kernel's configuration, debugging and tracing directories, and
-//! hugetlbfs on a machine with one huge page size but no reserved pages.
+//! The kernel's configuration, debugging and tracing directories, the one of
+//! programs that help the client of NFS, and hugetlbfs on a machine with one
+//! huge page size but no reserved pages.
 
 use alloc::{string::String, sync::Arc};
 use core::{any::Any, fmt::Write};
@@ -55,6 +56,11 @@ fn pages(value: &str) -> Result<u64> {
     })
 }
 
+/// Whether a filesystem of `kind` has options.
+fn has_options(kind: &[u8]) -> bool {
+    !matches!(kind, b"configfs" | b"rpc_pipefs")
+}
+
 impl Options {
     fn parse(kind: &[u8], options: &[u8], cred: &Cred) -> Result<Self> {
         let mut out = Self::default();
@@ -67,7 +73,7 @@ impl Options {
                 u32::try_from(id).map_err(|_| Errno::EINVAL)
             };
             match key {
-                _ if kind == b"configfs" => return Err(Errno::EINVAL),
+                _ if !has_options(kind) => return Err(Errno::EINVAL),
                 "mode" => {
                     let mode = u32::from_str_radix(value, 8).map_err(|_| Errno::EINVAL)?;
                     out.root.perm = Some(mode & if huge { 0o1777 } else { 0o7777 });
@@ -111,8 +117,9 @@ pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
         return Some("a filesystem that the next kernel cannot make again");
     };
     // The options of the others say it of their roots.
-    if filesystem.name == "configfs" && !filesystem.root.own.are_new(0o755, 0, 0) {
-        return Some("configfs with other owners or permissions");
+    let is_said = has_options(filesystem.name.as_bytes());
+    if !is_said && !filesystem.root.own.are_new(filesystem.perm, 0, 0) {
+        return Some("a filesystem whose owner or permissions were changed");
     }
     let are_new = filesystem.root.debugs.as_ref().is_none_or(Debugs::are_new);
     (!are_new).then_some("files of debugfs with other owners or permissions")
@@ -130,11 +137,13 @@ fn single(
     static CONFIG: Once<Arc<Empty>> = Once::new();
     static DEBUG: Once<Arc<Empty>> = Once::new();
     static TRACE: Once<Arc<Empty>> = Once::new();
+    static PIPES: Once<Arc<Empty>> = Once::new();
     let options = Options::parse(kind, text, cred)?;
     let (slot, name, magic, perm) = match kind {
         b"configfs" => (&CONFIG, "configfs", 0x62656570, 0o755),
         b"debugfs" => (&DEBUG, "debugfs", 0x64626720, 0o700),
         b"tracefs" => (&TRACE, "tracefs", 0x74726163, 0o700),
+        b"rpc_pipefs" => (&PIPES, "rpc_pipefs", 0x67596969, 0o555),
         _ => return Err(Errno::ENODEV),
     };
     let fs = slot.call_once(|| {
@@ -142,6 +151,7 @@ fn single(
             dev: dev(),
             name,
             magic,
+            perm,
             root: Arc::new(Root {
                 own: Attributes::new(perm, 0, 0),
                 debugs: (name == "debugfs").then(Debugs::default),
@@ -224,6 +234,8 @@ struct Empty {
     dev: Dev,
     name: &'static str,
     magic: i64,
+    /// The permissions of its root when it is new.
+    perm: u32,
     root: Arc<Root>,
 }
 
@@ -266,10 +278,10 @@ impl FileSystem for Empty {
     }
 
     fn options(&self) -> String {
-        if self.name == "configfs" {
-            String::new()
+        if has_options(self.name.as_bytes()) {
+            ownership(self.root.metadata(), self.perm)
         } else {
-            ownership(self.root.metadata(), 0o700)
+            String::new()
         }
     }
 

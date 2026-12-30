@@ -130,7 +130,9 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             // mounted.
             NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" | "proc" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
-            "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
+            "configfs" | "debugfs" | "rpc_pipefs" | "tracefs" => {
+                pseudo::why_not_left(&**filesystem)
+            }
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
     };
@@ -902,7 +904,8 @@ pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
         | "tracefs"
         | "efivarfs"
         | "nfs"
-        | "nfs4") => super::check_option(kind.as_bytes(), options, &Cred::root()),
+        | "nfs4"
+        | "rpc_pipefs") => super::check_option(kind.as_bytes(), options, &Cred::root()),
         _ => return Err(NO_KIND),
     };
     known.map_err(|_| NO_OPTIONS)
@@ -953,7 +956,7 @@ fn make(
             cgroup::files::arrived(dev, options, group)
         }
         "autofs" => Autofs::arrived(dev, options, *number, record).map(|made| made as _),
-        "configfs" | "debugfs" | "tracefs" => pseudo::arrived(kind, options, dev),
+        "configfs" | "debugfs" | "rpc_pipefs" | "tracefs" => pseudo::arrived(kind, options, dev),
         "efivarfs" => {
             let files = record.variable_files.iter();
             let changed = files.filter(|file| file.filesystem == *number);
