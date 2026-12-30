@@ -261,7 +261,7 @@ impl Frame {
 
     /// Has the rules on its way through `net` know it by `mark` and by the
     /// priority of its packet.
-    pub fn with_mark(mut self, mark: u32, net: &Net) -> Self {
+    pub fn set_mark(&mut self, mark: u32, net: &Net) {
         let priority = self.packet.transmit.priority;
         if (mark, priority) != (0, 0) {
             self.filter = Some(Box::new(filter::context::Meta {
@@ -271,7 +271,6 @@ impl Frame {
                 ..Default::default()
             }));
         }
-        self
     }
 
     /// The mark that its sender or a rule of the link layer gave it.
