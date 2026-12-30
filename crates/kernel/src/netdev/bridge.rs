@@ -520,7 +520,9 @@ pub struct Bridge {
     /// interface: it follows the ports no more.
     pub chosen_mac: AtomicBool,
     pub chosen_mtu: AtomicBool,
-    stations: [IrqSpinLock<Stations>; SHARDS],
+    /// [`SHARDS`] of them, apart from the rest, as whoever makes a bridge has no
+    /// room for all on its stack.
+    stations: Box<[IrqSpinLock<Stations>]>,
     /// How many of them were learned.
     known: AtomicUsize,
     /// Somebody looks at every frame on the bridge.
@@ -1244,7 +1246,7 @@ pub fn port(chosen: bool) -> Arc<Port> {
         layout: Published::new(),
         chosen_mac: AtomicBool::new(chosen),
         chosen_mtu: AtomicBool::new(false),
-        stations: core::array::from_fn(|_| IrqSpinLock::default()),
+        stations: (0..SHARDS).map(|_| IrqSpinLock::default()).collect(),
         promiscuous: AtomicBool::new(false),
         known: AtomicUsize::new(0),
         learned: AtomicUsize::new(0),
