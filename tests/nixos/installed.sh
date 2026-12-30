@@ -359,6 +359,15 @@ case $step in
         test "$(cat /etc/test-generation)" = $with
         # Nothing is known of the firmware yet, so NixOS stays the default.
         fails grep preferred /boot/loader/loader.conf
+        # Epitaph starts once, unless the machine goes back before that.
+        once=/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+        test -e $once
+        if grep -qx first /etc/installed-life; then
+            to plain switch
+            test ! -e $once
+            to $with switch
+            test -e $once
+        fi
         ls $entries/epitaph-*+1*.conf
         next "$(cat /etc/installed-life)"
         ;;
