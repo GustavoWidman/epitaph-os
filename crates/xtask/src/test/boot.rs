@@ -18,14 +18,14 @@ use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
     CONTAINER_TEST, DAMAGE_TEST, DATABASES_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST,
     FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART,
-    KEXEC_DISKS, KEXEC_FUSE_TEST, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST,
-    LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST, MEMORY_FILES_TEST, MOMENTS_TEST,
-    MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST, NFS_SILENT_TEST,
-    NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST,
-    PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST,
-    SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
-    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST,
-    WIREGUARD_TEST, XFSTESTS_DISKS,
+    KEXEC_CAIRN_TEST, KEXEC_DISKS, KEXEC_FUSE_TEST, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND,
+    KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST, MEMORY_FILES_TEST,
+    MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST,
+    NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST,
+    PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST, SCREEN_PANIC,
+    SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
+    TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -198,7 +198,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         BootKind::Image(_) if boot.has_other_beside() && boot.variant.cable.is_none() => {
             return beside::run(boot, work_dir, log);
         }
-        BootKind::Image(image) => {
+        BootKind::Image(_) => {
             let mut report = match Session::start(boot, work_dir) {
                 Ok(session) => session.run(boot, work_dir, log),
                 Err(reason) => Report {
@@ -207,7 +207,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                     interrupted: false,
                 },
             };
-            if !report.interrupted && image.disk_path(boot.target).is_some() {
+            if !report.interrupted && boot.disk_path().is_some() {
                 report.results.extend(check_disk(boot, work_dir));
             }
             return report;
@@ -251,6 +251,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (MOUNTS_TEST, run_mounts),
         (NETWORK_TEST, run_network),
         (OPENED_TEST, run_opened),
+        (KEXEC_CAIRN_TEST, run_opened),
         (VOLUME_TEST, run_volume),
         (KEXEC_SWAP_TEST, run_swap),
         (LOGIN_TEST, run_login),
@@ -358,7 +359,7 @@ fn run_rings(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: rings went on under 6 kernels";
     let options = "init=/libexec/rings_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// The same with timers of `timer_create`.
@@ -498,7 +499,7 @@ fn run_mounts(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: the mounts went on under 6 kernels";
     let options = "init=/libexec/mounts_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has programs with sockets of TCP go on under one kernel after another.
@@ -508,12 +509,12 @@ fn run_network(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
-/// Has programs go on with files that they have open.
+/// Has programs go on with files that they have open, on whatever the root is.
 fn run_opened(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: files stayed open under 6 kernels";
     let options = "init=/libexec/opened_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has programs go on with files of a FAT volume.
@@ -523,7 +524,7 @@ fn run_volume(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     run_until(boot, options, DONE, work_dir, log)?;
     let volume = work_dir.join(format!("{}.img", DiskDevice::Nvme.as_str()));
     disk::fsck_volume(&volume)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has programs go on with pages in swap.
@@ -531,7 +532,7 @@ fn run_swap(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: pages in swap went on under 6 kernels";
     let options = "init=/libexec/swap_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has somebody who is logged in on a virtual console go on. What the kernel
@@ -557,7 +558,7 @@ fn run_made_disks(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String
     if console.to_lowercase().contains("passphrase") {
         return Err("somebody asks for a passphrase".to_string());
     }
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has control groups go on with those in them.
@@ -565,7 +566,7 @@ fn run_groups(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: groups went on under 6 kernels";
     let options = "init=/libexec/groups_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has programs go on in PID namespaces.
@@ -652,7 +653,7 @@ fn run_filter(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: the packet filter went on under 7 kernels";
     let options = "init=/libexec/filter_stays panic=1";
     run_with(flood::flood, boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// As [`run_until`], with another machine at the end of the cable of the first
@@ -682,7 +683,7 @@ fn run_bpf(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: BPF programs went on under 6 kernels";
     let options = "init=/libexec/bpf_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has programs go on with their keys and filters.
@@ -718,7 +719,7 @@ fn run_overlays(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> 
     const DONE: &str = "kexec: overlays went on under 6 kernels";
     let options = "init=/libexec/overlays_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has filesystems go on that programs serve, with their servers.
@@ -733,7 +734,7 @@ fn run_container(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String>
     const DONE: &str = "kexec: a container went on under 6 kernels";
     let options = "init=/libexec/container_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Has the daemons of Tailscale go on, with a connection through their tunnel.
@@ -748,7 +749,7 @@ fn run_databases(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String>
     const DONE: &str = "kexec: databases went on under 6 kernels";
     let options = "init=/libexec/databases_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// The same with MariaDB.
@@ -756,7 +757,7 @@ fn run_mariadb(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: MariaDB went on under 6 kernels";
     let options = "init=/libexec/mariadb_stays panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
-    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+    boot.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what
@@ -971,7 +972,7 @@ impl Session {
         if let Some(kind) = boot.variant.disks {
             disks = kind.make(boot.target, work_dir)?;
         }
-        if let Some(made) = image.disk_path(boot.target) {
+        if let Some(made) = boot.disk_path() {
             let disk = copy_disk(boot, &made, work_dir)?;
             let mut etc = image.etc(&boot.expected);
             etc.push(("logical-block", format!("{}\n", boot.disk.logical_block())));
@@ -985,7 +986,7 @@ impl Session {
                 .iter()
                 .map(|(name, text)| (*name, text.as_bytes()))
                 .collect();
-            boot.kind.root_fs().set_etc(&disk, work_dir, &etc)?;
+            boot.root_fs().set_etc(&disk, work_dir, &etc)?;
             if image == Image::Kexec {
                 set_next_kernels(boot, &disk, work_dir)?;
             }
@@ -1238,6 +1239,10 @@ impl Session {
                 && boot.target == crate::platform::Target::X86_64
             {
                 format!("root=PARTUUID={ROOT_PARTUUID}")
+            } else if boot.root_fs() != boot.kind.root_fs() {
+                // busybox finds the labels of what it knows alone.
+                let kind = boot.root_fs().as_str();
+                format!("root=PARTUUID={ROOT_PARTUUID} rootfstype={kind}")
             } else {
                 root_option(kernel, boot.disk)
             }
@@ -1309,7 +1314,7 @@ impl Session {
                  /usr/lib/epitaph/boot /nix/var/nix/profiles/system",
             );
         } else if boot.kind.starts_on_root(kernel) {
-            if boot.kind.root_fs() == RootFs::Cairn {
+            if boot.root_fs() == RootFs::Cairn {
                 options.push_str(" rootfstype=cairn");
             }
             options.push_str(" rw init=/init");
@@ -1858,7 +1863,7 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
         return Vec::new();
     };
     let disk = work_dir.join(DISK);
-    let root = boot.kind.root_fs();
+    let root = boot.root_fs();
     image
         .host_checks()
         .iter()
@@ -2026,7 +2031,7 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
     disk::make_small(&small, 7 << 20)?;
     let volume = work_dir.join("volume.img");
     disk::make_volume(&volume, 14 << 20)?;
-    disk::set_etc(
+    boot.root_fs().set_etc(
         disk,
         work_dir,
         &[
