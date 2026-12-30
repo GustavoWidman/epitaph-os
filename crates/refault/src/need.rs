@@ -107,6 +107,9 @@ impl Need {
     /// nobody waits for one before that starts over.
     const SERVED: u64 = 1500 * MS;
     const UNSERVED: u64 = 1000 * MS;
+    /// How many rounds that is at least, however long one takes: a machine that
+    /// stands still in one of them has the servers wait as well.
+    const ROUNDS: u64 = 3;
     /// How long it takes until it shows whether pages come back: many go at
     /// once, and each has to be read again.
     const COUNTED: u64 = 500 * MS;
@@ -248,15 +251,17 @@ impl Need {
 
     /// A server or a loop disk has pages of files on their way to it at `now`,
     /// which may go once it took them. Returns whether whoever is short of
-    /// memory waits for that rather than end a process. A server may never
-    /// answer, or take one page after the other for good, so all of them
-    /// together have [`Need::SERVED`] each time that memory is short.
-    pub fn waits_for_server(&mut self, now: u64) -> bool {
+    /// memory waits for that rather than end a process, in a round of looks for
+    /// memory that began at `began`. A server may never answer, or take one page
+    /// after the other for good, so all of them together have [`Need::SERVED`]
+    /// each time that memory is short.
+    pub fn waits_for_server(&mut self, began: u64, now: u64) -> bool {
         let since = now.saturating_sub(self.served);
         self.served_for = match self.served {
             0 => 0,
-            _ if since > Self::UNSERVED => 0,
-            _ => self.served_for + since.min(Self::APART),
+            // A round may take longer than that, and is part of the wait.
+            served if began.saturating_sub(served) > Self::UNSERVED => 0,
+            _ => self.served_for + since.min(Self::SERVED / Self::ROUNDS),
         };
         self.served = now.max(1);
         self.served_for < Self::SERVED
