@@ -730,10 +730,9 @@ impl Tree {
         nodes.first().map(|node| node.1).ok_or(Error::Corrupt)
     }
 
-    /// Reads the nodes above the leaves, [`READ`] of them at once where a
-    /// level has so many and there is memory for that, and learns from them
-    /// where the leaves are. A root that is a leaf comes too. Stops with
-    /// [`Error::Memory`] when the index would take more than `most`.
+    /// Reads the nodes above the leaves and learns from them where the leaves
+    /// are. A root that is a leaf comes too. Stops with [`Error::Memory`] when
+    /// the index would take more than `most`.
     pub fn load(
         &mut self,
         disk: &mut impl Device,
@@ -741,61 +740,52 @@ impl Tree {
         root: Pointer,
         most: usize,
     ) -> Result<()> {
-        let mut todo = vec![(root, Key::default(), None, None)];
         let mut seen = alloc::collections::BTreeSet::new();
-        // Nodes start at multiples of their size.
-        let mut check = |ptr: Pointer| match space.validate_node(ptr.0) {
-            Ok(()) if !seen.insert(ptr.0) => Err(Error::Corrupt),
-            result => result,
-        };
-        check(root)?;
-        let mut bytes = Vec::new();
-        while !todo.is_empty() {
-            let wanted = todo.len().min(READ);
-            if bytes.len() < wanted * NODE {
-                match room(wanted, NODE) {
-                    Ok(more) if more.len() > bytes.len() => bytes = more,
-                    Err(err) if bytes.is_empty() => return Err(err),
-                    _ => {}
-                }
+        read_above(disk, space, root, |found| {
+            let ptr = match found {
+                Above::Branch(ptr) | Above::Leaf(_, ptr, _) => ptr,
+            };
+            if !seen.insert(ptr.0) {
+                return Err(Error::Corrupt);
             }
-            let nodes = todo.split_off(todo.len() - wanted.min(bytes.len() / NODE));
-            let places = nodes.iter().map(|(ptr, ..)| ptr.0);
-            let mut places: Vec<_> = places.zip(bytes.chunks_mut(NODE)).collect();
-            disk.read_each(&mut places)?;
-            for ((ptr, low, high, expected), (_, node)) in nodes.into_iter().zip(&places) {
-                let mut add = |key: Key, ptr: Pointer, leaf: Option<Leaf>| {
-                    let slot = Slot {
-                        saved: Some(ptr),
-                        leaf: leaf.map(Box::new),
-                        used: AtomicBool::new(true),
-                    };
-                    self.memory += slot.memory();
-                    self.clean += slot.clean();
-                    match self.slots.insert(key, slot) {
-                        Some(_) => Err(Error::Corrupt),
-                        None if Self::index_of(self.slots.len()) > most => Err(Error::Memory),
-                        None => Ok(()),
-                    }
-                };
-                match parse(node, ptr, low, high, expected, space.end())? {
-                    Node::Leaf(leaf) => add(low, ptr, Some(leaf))?,
-                    Node::Branch(level, children) => {
-                        self.obsolete.push(ptr.0);
-                        let mut upper = high;
-                        for (key, child) in children.into_iter().rev() {
-                            check(child)?;
-                            match level {
-                                1 => add(key, child, None)?,
-                                _ => todo.push((child, key, upper, Some(level - 1))),
-                            }
-                            upper = Some(key);
-                        }
-                    }
-                }
+            let Above::Leaf(key, _, leaf) = found else {
+                self.obsolete.push(ptr.0);
+                return Ok(());
+            };
+            let slot = Slot {
+                saved: Some(ptr),
+                leaf: leaf.map(Box::new),
+                used: AtomicBool::new(true),
+            };
+            self.memory += slot.memory();
+            self.clean += slot.clean();
+            match self.slots.insert(key, slot) {
+                Some(_) => Err(Error::Corrupt),
+                None if Self::index_of(self.slots.len()) > most => Err(Error::Memory),
+                None => Ok(()),
             }
+        })
+    }
+
+    /// Fails unless the disk has good nodes from `root` down to the leaves, and
+    /// every leaf where this tree has it, without a change since. The leaves
+    /// themselves are not read.
+    pub fn check_saved(&self, disk: &mut impl Device, space: &Space, root: Pointer) -> Result<()> {
+        let mut left = self.slots.len();
+        read_above(disk, space, root, |found| {
+            if let Above::Leaf(key, ptr, _) = found {
+                let own = self.slots.get(&key).and_then(|slot| slot.saved);
+                if own != Some(ptr) {
+                    return Err(Error::Corrupt);
+                }
+                left -= 1;
+            }
+            Ok(())
+        })?;
+        match left {
+            0 => Ok(()),
+            _ => Err(Error::Corrupt),
         }
-        Ok(())
     }
 
     /// Reads the leaves that are `wanted`, or the first of them if there is no
@@ -868,6 +858,61 @@ impl Tree {
         let clean = self.slots.values().map(Slot::clean).sum::<usize>();
         (self.memory, self.clean) == (memory, clean)
     }
+}
+
+/// What [`read_above`] comes to.
+enum Above {
+    Branch(Pointer),
+    /// A leaf with the first key of its range. It is in memory only if it is the
+    /// root.
+    Leaf(Key, Pointer, Option<Leaf>),
+}
+
+/// Reads the nodes above the leaves from `root` on, [`READ`] of them at once
+/// where a level has so many and there is memory for that, and gives each of
+/// them and every leaf to `each`.
+fn read_above(
+    disk: &mut impl Device,
+    space: &Space,
+    root: Pointer,
+    mut each: impl FnMut(Above) -> Result<()>,
+) -> Result<()> {
+    let mut todo = vec![(root, Key::default(), None, None)];
+    // Nodes start at multiples of their size.
+    space.validate_node(root.0)?;
+    let mut bytes = Vec::new();
+    while !todo.is_empty() {
+        let wanted = todo.len().min(READ);
+        if bytes.len() < wanted * NODE {
+            match room(wanted, NODE) {
+                Ok(more) if more.len() > bytes.len() => bytes = more,
+                Err(err) if bytes.is_empty() => return Err(err),
+                _ => {}
+            }
+        }
+        let nodes = todo.split_off(todo.len() - wanted.min(bytes.len() / NODE));
+        let places = nodes.iter().map(|(ptr, ..)| ptr.0);
+        let mut places: Vec<_> = places.zip(bytes.chunks_mut(NODE)).collect();
+        disk.read_each(&mut places)?;
+        for ((ptr, low, high, expected), (_, node)) in nodes.into_iter().zip(&places) {
+            match parse(node, ptr, low, high, expected, space.end())? {
+                Node::Leaf(leaf) => each(Above::Leaf(low, ptr, Some(leaf)))?,
+                Node::Branch(level, children) => {
+                    each(Above::Branch(ptr))?;
+                    let mut upper = high;
+                    for (key, child) in children.into_iter().rev() {
+                        space.validate_node(child.0)?;
+                        match level {
+                            1 => each(Above::Leaf(key, child, None))?,
+                            _ => todo.push((child, key, upper, Some(level - 1))),
+                        }
+                        upper = Some(key);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) enum Node {

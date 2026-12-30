@@ -885,6 +885,7 @@ mod damage;
 mod leaves;
 mod objects;
 pub mod power;
+mod rest;
 mod steps;
 mod trim;
 

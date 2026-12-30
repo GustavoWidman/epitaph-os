@@ -56,6 +56,35 @@ impl Level {
             BASE + (self.first - 1 + i as u32) * GROUP + 16
         }
     }
+
+    /// Reads the pages that the links of this level say, as many at once as
+    /// `buf` has blocks, and gives those that are good to `each`.
+    fn read(
+        &self,
+        disk: &mut impl Device,
+        buf: &mut [u8],
+        mut each: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let at_once = buf.len() / BLOCK;
+        for (first, links) in (0..).step_by(at_once).zip(self.links.chunks(at_once)) {
+            let mut places = Vec::with_capacity(links.len());
+            for ((i, link), page) in (first..).zip(links).zip(buf.chunks_mut(BLOCK)) {
+                let home = self.home(i);
+                if link.block != home && link.block != home + 1 {
+                    return Err(Error::Corrupt);
+                }
+                places.push((link.block, page));
+            }
+            disk.read_each(&mut places)?;
+            for ((i, link), (_, got)) in (first..).zip(links).zip(&places) {
+                if crc(got) != link.sum {
+                    return Err(Error::Corrupt);
+                }
+                each(i, got)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Space {
@@ -625,47 +654,52 @@ impl Space {
     /// after the pages above them that say where they are.
     pub fn load(&mut self, disk: &mut impl Device, header: &mut &[u8]) -> Result<()> {
         self.levels.last_mut().unwrap().links[0] = Link::read(header)?;
-        let mut buf = room(self.levels[0].links.len().min(READ), BLOCK)?;
-        let at_once = buf.len() / BLOCK;
+        let mut buf = self.room_to_read()?;
         for depth in (0..self.levels.len()).rev() {
             let (below, level) = self.levels.split_at_mut(depth);
-            let level = &level[0];
-            for (first, links) in (0..).step_by(at_once).zip(level.links.chunks(at_once)) {
-                let mut places = Vec::with_capacity(links.len());
-                for ((i, link), page) in (first..).zip(links).zip(buf.chunks_mut(BLOCK)) {
-                    let home = level.home(i);
-                    if link.block != home && link.block != home + 1 {
+            level[0].read(disk, &mut buf, |i, got| {
+                let Some(children) = below.last_mut() else {
+                    let page = &mut self.maps[i / PAGES][i % PAGES * BLOCK..][..BLOCK];
+                    // `Space::new` sets bits only for non-reserved blocks
+                    // within the volume.
+                    let mut bytes = got.iter().zip(page.iter());
+                    if bytes.any(|(&got, &allowed)| got & !allowed != 0) {
                         return Err(Error::Corrupt);
                     }
-                    places.push((link.block, page));
+                    page.copy_from_slice(got);
+                    return Ok(());
+                };
+                let mut input = got;
+                for child in children.links[i * FANOUT..].iter_mut().take(FANOUT) {
+                    *child = Link::read(&mut input)?;
                 }
-                disk.read_each(&mut places)?;
-                for ((i, link), (_, got)) in (first..).zip(links).zip(&places) {
-                    if crc(got) != link.sum {
-                        return Err(Error::Corrupt);
-                    }
-                    let Some(children) = below.last_mut() else {
-                        let page = &mut self.maps[i / PAGES][i % PAGES * BLOCK..][..BLOCK];
-                        // `Space::new` sets bits only for non-reserved blocks
-                        // within the volume.
-                        let mut bytes = got.iter().zip(page.iter());
-                        if bytes.any(|(&got, &allowed)| got & !allowed != 0) {
-                            return Err(Error::Corrupt);
-                        }
-                        page.copy_from_slice(got);
-                        continue;
-                    };
-                    let mut input = &got[..];
-                    for child in children.links[i * FANOUT..].iter_mut().take(FANOUT) {
-                        *child = Link::read(&mut input)?;
-                    }
-                    if input.iter().any(|&v| v != 0) {
-                        return Err(Error::Corrupt);
-                    }
+                match input.iter().any(|&v| v != 0) {
+                    true => Err(Error::Corrupt),
+                    false => Ok(()),
                 }
-            }
+            })?;
         }
         self.count();
         Ok(())
+    }
+
+    fn room_to_read(&self) -> Result<Vec<u8>> {
+        room(self.levels[0].links.len().min(READ), BLOCK)
+    }
+
+    /// Fails unless `header` is that of the bitmaps as [`save`](Self::save)
+    /// wrote them last, or [`load`](Self::load) read them, and the disk still
+    /// has all of these.
+    pub fn check_saved(&self, disk: &mut impl Device, mut header: &[u8]) -> Result<()> {
+        let (own, saved) = (
+            self.levels.last().unwrap().links[0],
+            Link::read(&mut header)?,
+        );
+        if (own.block, own.sum) != (saved.block, saved.sum) {
+            return Err(Error::Corrupt);
+        }
+        let mut buf = self.room_to_read()?;
+        let mut levels = self.levels.iter();
+        levels.try_for_each(|level| level.read(disk, &mut buf, |_, _| Ok(())))
     }
 }
