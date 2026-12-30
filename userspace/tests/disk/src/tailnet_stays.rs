@@ -9,23 +9,21 @@
 //! each other, and asks the control server who is there.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Output, Stdio};
-use std::thread::{self, sleep};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command};
+use std::thread;
 
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::networks::{eventually, Machine};
+use disk::daemons::{ask, runs, start, until, PATIENCE};
 use disk::next::{self, say, Next};
 use disk::stay::{compare, make, mount, NODEV, NOEXEC, NOSUID};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
-/// How long anything here may take.
-const PATIENCE: Duration = Duration::from_secs(60);
 const CARD: &str = "eth0";
 const PROGRAMS: &str = "/nix/profile/tailnet";
 const NFT: &str = "/nix/profile/filter/nft";
@@ -271,49 +269,6 @@ impl Way {
     }
 }
 
-/// Tries until it works, with `what` to wait for.
-fn until<T>(what: &str, mut attempt: impl FnMut() -> Result<T, String>) -> T {
-    let end = Instant::now() + PATIENCE;
-    loop {
-        match attempt() {
-            Ok(value) => return value,
-            Err(why) if Instant::now() > end => fail(format!("no {what}: {why}\n{}", logs())),
-            Err(_) => sleep(Duration::from_millis(50)),
-        }
-    }
-}
-
-fn log_of(name: &str) -> String {
-    format!("/run/{name}.log")
-}
-
-/// The end of what each daemon said.
-fn logs() -> String {
-    let mut all = String::new();
-    for name in ["headscale", "kernel", "peer"] {
-        let text = fs::read_to_string(log_of(name)).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        let end = &lines[lines.len().saturating_sub(25)..];
-        all += &format!("== {name}\n{}\n", end.join("\n"));
-    }
-    all
-}
-
-/// What `program` prints, or what it said if it fails.
-fn ask(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program).args(args).output();
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = output.map_err(|why| format!("{program}: {why}"))?;
-    let [out, err] = [stdout, stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
-    match status.success() {
-        true => Ok(out),
-        false => Err(format!("{program} {args:?}: {status}\n{out}{err}")),
-    }
-}
-
 /// The value of the first `name` in the JSON `text`, without its quotes.
 fn value(text: &str, name: &str) -> Result<String, String> {
     let name = format!("\"{name}\":");
@@ -380,12 +335,9 @@ impl Tailnet {
     }
 
     fn starts(&mut self, name: &'static str, program: &str, args: &[&str]) {
-        let log = log_of(name);
-        let file = || must(File::options().create(true).append(true).open(&log), &log);
         let mut command = Command::new(program);
         command.args(args).env("TS_DEBUG_USE_DERP_HTTP", "true");
-        command.stdin(Stdio::null()).stdout(file()).stderr(file());
-        self.0.insert(name, must(command.spawn(), program));
+        self.0.insert(name, start(name, &mut command));
     }
 
     fn tailscale(&self, name: &str, args: &[&str]) -> Result<String, String> {
@@ -404,10 +356,7 @@ impl Tailnet {
     /// All run, know the way to each other and are known to the server.
     fn is_whole(&mut self) {
         for (name, child) in &mut self.0 {
-            let ended = must(child.try_wait(), name);
-            if let Some(status) = ended {
-                fail(format!("{name} has ended: {status}\n{}", logs()));
-            }
+            runs(name, child);
         }
         for (from, to, port) in [("kernel", "peer", 41642), ("peer", "kernel", 41641)] {
             let to = self.address(to).to_string();
