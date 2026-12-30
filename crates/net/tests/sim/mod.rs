@@ -247,7 +247,7 @@ impl Host {
         for connection in self.connections.values_mut() {
             let parts = parts_of(connection, now);
             let memory = connection.memory();
-            let made = Connection::from_parts(parts.clone());
+            let made = Connection::from_parts(&mut parts.clone());
             *connection = made.unwrap_or_else(|wrong| panic!("{wrong}: {parts:#?}"));
             assert_eq!(parts_of(connection, now), parts);
             assert_eq!(connection.memory(), memory);
@@ -511,8 +511,8 @@ impl Net {
         self.now = quiet + pause;
         let now = self.now;
         let mut out = Vec::new();
-        for (key, parts) in parts {
-            let mut made = Connection::from_parts(parts).unwrap();
+        for (key, mut parts) in parts {
+            let mut made = Connection::from_parts(&mut parts).unwrap();
             made.resume(quiet, now, &mut out);
             self.host(a).connections.insert(key, made);
         }

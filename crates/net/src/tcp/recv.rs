@@ -68,7 +68,7 @@ pub fn kept(before: Option<&Bytes>, piece: &Bytes, after: Option<&Bytes>) -> usi
 }
 
 /// What a [`ReceiveQueue`] has.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReceiveParts {
     /// What is in order, for the program to read.
     pub ready: Vec<Bytes>,

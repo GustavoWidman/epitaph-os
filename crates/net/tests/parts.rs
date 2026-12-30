@@ -271,7 +271,7 @@ fn whatever_a_peer_does() {
                 *seen.entry(what).or_insert(0) += usize::from(is_so);
             }
             *seen.entry(format!("{state:?}")).or_insert(0) += 1;
-            let made = Connection::from_parts(parts.clone())
+            let made = Connection::from_parts(&mut parts.clone())
                 .unwrap_or_else(|wrong| panic!("seed {seed}, step {step}: {wrong}: {parts:#?}"));
             assert_eq!(parts_of(&made, wild.now), parts);
             wild.connection = made;
@@ -648,7 +648,7 @@ fn each_part_wrong() {
             for given in 0..25 {
                 let mut parts = sample.clone();
                 let name = change(&mut parts, index, given);
-                let wrong = match Connection::from_parts(parts.clone()) {
+                let wrong = match Connection::from_parts(&mut parts.clone()) {
                     Ok(connection) => {
                         go_on(&parts, connection, seed as u64);
                         false
@@ -683,7 +683,7 @@ fn damaged_parts() {
             for _ in 0..=rng.below(3) {
                 change(&mut parts, rng.below(numbers as u64) as usize, rng.next());
             }
-            match Connection::from_parts(parts.clone()) {
+            match Connection::from_parts(&mut parts.clone()) {
                 Ok(connection) => {
                     assert_eq!(parts_of(&connection, parts.at), parts);
                     go_on(&parts, connection, rng.next());

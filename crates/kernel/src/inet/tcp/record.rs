@@ -420,7 +420,9 @@ fn leave(mut parts: Vec<Parts>, around: Around, record: &mut Record) -> Result<(
 #[inline(never)]
 pub fn check(record: &Record) -> Result<(), Errno> {
     for left in &record.tcp_connections {
-        made_again(left, record).map(drop).map_err(errno_of)?;
+        if let Err(why) = made_again(left, record) {
+            return Err(errno_of(why));
+        }
         reschedule_if_needed();
     }
     for left in &record.tcp_closed {
@@ -440,12 +442,27 @@ fn errno_of(why: Why) -> Errno {
     }
 }
 
-/// The connection `left`, with the bytes in `record`.
+/// The connection `left`, with the bytes in `record`. What it is made of is as
+/// large as itself, and in a list until then, as in [`leave`].
 #[inline(never)]
 fn made_again(left: &TcpConnection, record: &Record) -> Result<Connection, Why> {
+    match listed(left, record)?.first_mut() {
+        Some(parts) => Connection::from_parts(parts).map_err(|wrong| Why::Value(wrong.0)),
+        None => Err(Why::Value("no parts")),
+    }
+}
+
+/// What the connection `left` consists of, as the only one in a list.
+#[inline(never)]
+fn listed(left: &TcpConnection, record: &Record) -> Result<Vec<Parts>, Why> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(1).map_err(|_| Why::NoMemory)?;
     let mut bytes = record.waiting_in(&handover::parts::Holder::connection(left.socket));
-    let parts = connection::parts_again(left, Queues::arrived(left, &mut bytes)?)?;
-    Connection::from_parts(parts).map_err(|wrong| Why::Value(wrong.0))
+    list.push(connection::parts_again(
+        left,
+        Queues::arrived(left, &mut bytes)?,
+    )?);
+    Ok(list)
 }
 
 fn connection_of(record: &Record, socket: u32) -> Result<&TcpConnection, Why> {

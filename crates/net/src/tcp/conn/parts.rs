@@ -1,7 +1,7 @@
 //! [`Connection`] as its parts, and back.
 
 use alloc::vec::Vec;
-use core::{net::SocketAddr, time::Duration};
+use core::{mem, net::SocketAddr, time::Duration};
 
 use super::{
     advertised_mss, Acks, Connection, Probe, Stats, Undo, CORK_TIMEOUT, MAX_RTO, TIMESTAMP_LEN,
@@ -21,6 +21,13 @@ use crate::{
     time::Instant,
     wire::tcp::MAX_WINDOW_SCALE,
 };
+
+/// What a [`Connection`] has of lists.
+struct Queues {
+    send: SendQueue,
+    receive: ReceiveQueue,
+    flight: Flight,
+}
 
 /// Lists the fields that both have as they are.
 macro_rules! parts {
@@ -62,23 +69,44 @@ macro_rules! parts {
             }
 
             /// The connection that consisted of `parts`, to go on as if nothing
-            /// had been.
-            pub fn from_parts(parts: Parts) -> Result<Connection, Wrong> {
-                let next = parts.rcv_nxt;
+            /// had been. It takes the lists out of them.
+            pub fn from_parts(parts: &mut Parts) -> Result<Connection, Wrong> {
+                let queues = Queues {
+                    send: SendQueue::from_vec(mem::take(&mut parts.send))?,
+                    receive: {
+                        let receive = mem::take(&mut parts.receive);
+                        ReceiveQueue::from_parts(receive, parts.rcv_nxt)?
+                    },
+                    flight: Flight::from_parts(mem::take(&mut parts.flight), parts.at)?,
+                };
+                Connection::from_rest(parts, queues)
+            }
+
+            /// The connection with these `queues`, and the rest of `parts`. It
+            /// is never inlined, as a connection takes much of a small stack,
+            /// which making the queues needs too.
+            #[inline(never)]
+            fn from_rest(parts: &Parts, queues: Queues) -> Result<Connection, Wrong> {
                 let Parts {
                     at,
                     $($name,)*
+                    // The queues are made of these.
+                    send: _,
+                    receive: _,
+                    flight: _,
+                } = *parts;
+                let Queues {
                     send,
                     receive,
                     flight,
-                } = parts;
+                } = queues;
                 let connection = Connection {
                     $($name,)*
                     is_short: false,
                     peer_mss: 0,
-                    send: SendQueue::from_vec(send)?,
-                    receive: ReceiveQueue::from_parts(receive, next)?,
-                    flight: Flight::from_parts(flight, at)?,
+                    send,
+                    receive,
+                    flight,
                 };
                 connection.check(at)?;
                 Ok(connection)
