@@ -21,20 +21,22 @@ use super::{
     check, rounds_of_race,
     sched::Join,
     storage::{new_node, pattern, ram_device_with, short_of_memory},
-    Test, TestResult,
+    MostMemory, Test, TestResult,
 };
 use crate::{
     block::{Backend, BlockDevice, Driver, Op, Request, SECTOR_SIZE},
     dev,
     fs::cairn as cairnfs,
     mm::{
-        contents,
+        self, contents,
+        frame::{self, Purpose},
         user::{
             Access, AddressSpace, Backing, Fault, FileObject, Placement, Protection, Sharing,
             VmaName,
         },
         PhysAddr, VirtAddr,
     },
+    percpu::{self, CpuSet},
     process::Mm,
     sched,
     sync::IrqSpinLock,
@@ -86,6 +88,7 @@ pub(super) const TESTS: &[Test] = &[
     ("units_beside_others", units_beside_others),
     ("direct_beside_a_read", direct_beside_a_read),
     ("short_of_memory", cairn_short_of_memory),
+    ("synced_without_a_page", synced_without_a_page),
 ];
 
 /// The log takes the first 256 MiB of any volume. Of the rest there is
@@ -206,7 +209,13 @@ struct Fragile {
     /// What a power cut could have left at each request, while it is asked
     /// for.
     cuts: IrqSpinLock<Option<Cuts>>,
+    /// Where writes go while there is no memory for `written`, and flushes do
+    /// nothing.
+    aside: IrqSpinLock<Option<Aside>>,
 }
+
+/// The bytes of writes, and for each its first sector and how many it has.
+type Aside = (Vec<(u64, usize)>, Vec<u8>);
 
 /// The disk after power cuts.
 #[derive(Default)]
@@ -325,6 +334,20 @@ impl Fragile {
     }
 
     fn serve(&self, request: &Request) {
+        if let Some((places, bytes)) = &mut *self.aside.lock() {
+            let segments = request.segments.iter();
+            for segment in segments.filter(|_| request.op == Op::Write) {
+                let memory = PhysAddr::new(segment.phys).to_virt().as_ptr::<u8>();
+                // SAFETY: as below.
+                let some = unsafe { core::slice::from_raw_parts(memory, segment.len as usize) };
+                assert!(bytes.capacity() - bytes.len() >= some.len() && places.len() < 100);
+                bytes.extend_from_slice(some);
+            }
+            if request.op == Op::Write {
+                places.push((request.sector, (request.sectors * SECTOR_SIZE) as usize));
+            }
+            return;
+        }
         if request.op == Op::Flush {
             let written = self.written.lock().clone();
             *self.durable.lock() = written;
@@ -3157,4 +3180,60 @@ fn cairn_short_of_memory() -> TestResult {
             && named(&mut volume, b"gone") == Err(cairn::Error::Missing),
         "the disk differs from what was synced",
     )
+}
+
+/// With no page left at all, names go to the log a page at a time, by one that
+/// the volume keeps for that. The volume is good afterwards, and so is what the
+/// disk got.
+fn synced_without_a_page() -> TestResult {
+    const NAMES: usize = 200;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let name = |i: usize| format!("{i:0>100}").into_bytes();
+    let make = |i| root.create(&name(i), new_node(NodeKind::Regular)).map(drop);
+    // The heap has the small objects then that a sync takes.
+    (0..NAMES).try_for_each(make).map_err(|_| "no names")?;
+    fs.sync().map_err(|_| "no first sync")?;
+    (NAMES..2 * NAMES)
+        .try_for_each(make)
+        .map_err(|_| "no names")?;
+    *disk.aside.lock() = Some((Vec::with_capacity(100), Vec::with_capacity(1 << 20)));
+    let (synced, has_page) = without_a_page(|| fs.sync());
+    let (places, bytes) = disk.aside.lock().take().ok_or("nothing was set aside")?;
+    let mut rest = &bytes[..];
+    for (sector, len) in places {
+        let (data, after) = rest.split_at(len);
+        disk.written.lock().put(sector, data);
+        rest = after;
+    }
+    check(!has_page, "a page was left")?;
+    synced.map_err(|_| "a sync failed for want of a page")?;
+    make(2 * NAMES).map_err(|_| "the volume takes no more changes")?;
+    fs.sync().map_err(|_| "the volume failed")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    let are_there = (0..=2 * NAMES).all(|i| named(&mut volume, &name(i)).is_ok());
+    check(are_there, "the disk lacks a name")
+}
+
+/// What `work` comes to when no page is left for anybody, and whether there was
+/// one all the same. It should take no more than small objects.
+fn without_a_page<T>(work: impl FnOnce() -> T) -> (T, bool) {
+    let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
+    let _most = MostMemory::take();
+    // The caches of the other CPUs have some.
+    sched::set_affinity(&sched::current(), CpuSet(1 << percpu::this().id));
+    while let Some(page) = frame::alloc_frame(Purpose::Contents) {
+        held.push(page);
+    }
+    while let Some(page) = frame::alloc_row(0, Purpose::Urgent) {
+        held.push(page);
+    }
+    let done = work();
+    let left = frame::alloc_row(0, Purpose::Urgent);
+    let has_page = left.is_some();
+    for page in held.into_iter().chain(left) {
+        frame::free_frames(page, 0);
+    }
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    (done, has_page)
 }

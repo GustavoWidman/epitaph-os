@@ -1223,7 +1223,7 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
         );
         return Err(Errno::EINVAL);
     }
-    let disk = Disk(Writes::new(device.clone()));
+    let disk = Disk(Writes::new(device.clone())?);
     let mut volume = Volume::mount_within(disk, volume::memory_to_mount()).map_err(|err| {
         let name = &device.name;
         match err {
