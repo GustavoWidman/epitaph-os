@@ -3,7 +3,7 @@
 //! Every structure is a row of numbers with its padding spelled out, so it
 //! is read and written field by field.
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 pub const MAJOR: u32 = 7;
 pub const MINOR: u32 = 45;
@@ -250,6 +250,21 @@ macro_rules! opcodes {
             /// The bit that stands for the request in a set of them.
             pub const fn bit(self) -> u64 {
                 1 << self as u32
+            }
+
+            /// The name as the protocol writes it, such as `COPY_FILE_RANGE`.
+            pub fn name(self) -> String {
+                let own = match self {
+                    $(Self::$name => stringify!($name),)*
+                };
+                let mut name = String::new();
+                for (at, letter) in own.char_indices() {
+                    if at > 0 && letter.is_ascii_uppercase() {
+                        name.push('_');
+                    }
+                    name.push(letter.to_ascii_uppercase());
+                }
+                name
             }
         }
 

@@ -260,6 +260,16 @@ pub struct Queue<T> {
     orphans: usize,
     devices: BTreeSet<u32>,
     next_device: u32,
+    /// How often the server took something or was done with it.
+    heard: u64,
+}
+
+/// What a server has yet to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owed {
+    pub opcode: Opcode,
+    /// When the request was sent, in nanoseconds, if it waits for an answer.
+    pub since: Option<u64>,
 }
 
 impl<T: Clone> Default for Queue<T> {
@@ -286,6 +296,7 @@ impl<T: Clone> Queue<T> {
             orphans: 0,
             devices: BTreeSet::new(),
             next_device: 0,
+            heard: 0,
         }
     }
 
@@ -337,6 +348,30 @@ impl<T: Clone> Queue<T> {
 
     pub fn is_dead(&self) -> bool {
         matches!(self.state, State::Dead { .. })
+    }
+
+    /// What the server owes for longest, if it owes anything.
+    pub fn owes(&self) -> Option<Owed> {
+        if self.is_dead() {
+            return None;
+        }
+        let answer = self.entries.values().next().map(|entry| Owed {
+            opcode: entry.opcode,
+            since: Some(entry.sent_at),
+        });
+        answer.or_else(|| {
+            let is_left = !self.forgets.is_empty();
+            is_left.then_some(Owed {
+                opcode: Opcode::Forget,
+                since: None,
+            })
+        })
+    }
+
+    /// Two counts, of what the server was given and of what it did. While they
+    /// stay the same, nothing moves.
+    pub fn moves(&self) -> (u64, u64) {
+        (self.last, self.heard)
     }
 
     /// The number of requests that are not over.
@@ -508,6 +543,12 @@ impl<T: Clone> Queue<T> {
 
     /// Takes the next message for a reader with room for `room` bytes.
     pub fn take(&mut self, room: usize) -> Result<Option<Taken<T>>, Errno> {
+        let taken = self.take_next(room)?;
+        self.heard += u64::from(taken.is_some());
+        Ok(taken)
+    }
+
+    fn take_next(&mut self, room: usize) -> Result<Option<Taken<T>>, Errno> {
         let largest = InHeader::SIZE + WriteIn::SIZE + self.session.max_write as usize;
         if room < largest.max(MIN_READ) {
             return Err(Errno::EINVAL);
@@ -789,6 +830,7 @@ impl<T: Clone> Queue<T> {
     /// Takes a request out of the queue, wherever it is.
     fn end(&mut self, key: u64, outcome: Result<(), Errno>) -> Option<Ended<T>> {
         let entry = self.entries.remove(&key)?;
+        self.heard += 1;
         self.interrupts.remove(&key);
         if let Stage::Pending(place) = entry.stage {
             self.pending.remove(&place);
@@ -1005,6 +1047,41 @@ mod tests {
         }
         assert_eq!(queue.reply(other, unique, 0, 80), Err(Errno::ENOENT));
         assert!(queue.reply(device, unique, 0, 80).is_ok());
+    }
+
+    #[test]
+    fn what_a_server_owes() {
+        let (mut queue, device) = queue();
+        assert_eq!(queue.owes(), None);
+        let mut last = queue.moves();
+        let mut moves = |queue: &Queue<u32>| {
+            let has_moved = queue.moves() != last;
+            last = queue.moves();
+            has_moved
+        };
+        queue.put(1, CALL);
+        assert!(moves(&queue));
+        let owed = queue.owes().unwrap();
+        assert_eq!((owed.opcode, owed.since), (Opcode::Statfs, Some(0)));
+        let unique = queue.read(device);
+        assert!(moves(&queue));
+        // A reader that finds nothing does nothing.
+        assert_eq!(queue.take(ROOM), Ok(None));
+        assert!(!moves(&queue) && queue.owes().is_some());
+        assert!(queue.reply(device, unique, -5, 0).is_ok());
+        assert!(moves(&queue));
+        assert_eq!(queue.owes(), None);
+
+        queue.forget(Ticket::default(), Forget::default());
+        let forget = queue.owes().unwrap();
+        assert_eq!((forget.opcode, forget.since), (Opcode::Forget, None));
+        assert!(matches!(queue.take(ROOM), Ok(Some(Taken::Message(_)))));
+        assert!(moves(&queue));
+        assert_eq!(queue.owes(), None);
+
+        queue.put(2, CALL);
+        queue.abort(false);
+        assert_eq!(queue.owes(), None);
     }
 
     #[test]
