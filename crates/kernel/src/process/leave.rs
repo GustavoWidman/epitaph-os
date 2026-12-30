@@ -20,7 +20,7 @@ use handover::{
     parts::{self, DiskFilesystem, LowerDisk, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
 };
-use vfs::{FdTable, FsContext, MountNs, OpenFile};
+use vfs::{places::Held, FdTable, FsContext, MountNs, OpenFile};
 
 use self::{confine::Domains, shared::Shared, views::Views};
 use super::{
@@ -53,6 +53,7 @@ use crate::{
     },
     mm::{swap::record::Leaving as InSwap, user},
     namespace::{self, UtsNs},
+    pidfd::Target,
     random,
     sched::{self, Task},
     syscall,
@@ -187,6 +188,97 @@ impl Numbers {
         users: &mut UserNamespaces,
         record: &mut Record,
     ) -> Result<Box<Self>, Errno> {
+        let reached = Reached::of(all, places, record)?;
+        let numbers = files::Numbers {
+            files: &reached.files,
+            tables: &reached.tables,
+            behind: &reached.behind,
+            credentials: &reached.credentials,
+            domains: &reached.domains,
+            processes: &all.processes,
+            views: &reached.views,
+            named: &reached.named,
+            queues: &reached.queues,
+        };
+        numbers.add(places, users, record)?;
+        Self::after_files(reached, all, places, record)
+    }
+
+    /// Those of `all`, whose files are in `record` and have `reached` the rest.
+    #[inline(never)]
+    fn after_files(
+        reached: Box<Reached>,
+        all: &Everybody,
+        places: &mut Places<'_>,
+        record: &mut Record,
+    ) -> Result<Box<Self>, Errno> {
+        let Reached {
+            spaces,
+            files,
+            views,
+            credentials,
+            domains,
+            tables,
+            behind,
+            named: _,
+            undos,
+            segments,
+            queues: _,
+        } = *reached;
+        let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
+        let processes = || all.processes.iter();
+        consoles::leave_control(files.all(), record)?;
+        loop_device::record::leave(record, places, |file| files.number_of(file))?;
+        let (sent, timers) = Sent::with_timers(&all.processes)?;
+        record.timers = timers;
+        boxed(Self {
+            spaces,
+            files,
+            views,
+            credentials,
+            domains,
+            handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
+            places: Shared::of(threads().filter_map(Thread::live_fs))?,
+            tables,
+            terminals: behind.terminals,
+            priorities: Shared::of(
+                threads().filter_map(|thread| thread.io_context.get().cloned()),
+            )?,
+            undos,
+            segments,
+            limits: seccomp::record::Leaving::of(threads())?,
+            sent,
+        })
+    }
+}
+
+/// The files of threads and processes, and what has a number before those are
+/// recorded.
+struct Reached {
+    spaces: Shared<Mm>,
+    files: Shared<OpenFile>,
+    views: Views,
+    credentials: Shared<Cred>,
+    domains: Domains,
+    tables: Shared<FdTable>,
+    behind: Box<files::Behind>,
+    /// Whom files name by a serial number.
+    named: Vec<Target>,
+    undos: Shared<Undo>,
+    segments: Segments,
+    /// Those of `mq_open`.
+    queues: mqueue::record::Numbers,
+}
+
+impl Reached {
+    /// Those of `all`, on the heap. Never inlined, as recording the files goes
+    /// deep.
+    #[inline(never)]
+    fn of(
+        all: &Everybody,
+        places: &mut Places<'_>,
+        record: &mut Record,
+    ) -> Result<Box<Self>, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
@@ -224,39 +316,18 @@ impl Numbers {
         if let Some(file) = translator() {
             record.machine.translator = files.number_of(&file)?;
         }
-        let numbers = files::Numbers {
-            files: &files,
-            tables: &tables,
-            behind: &behind,
-            credentials: &credentials,
-            domains: &domains,
-            processes: &all.processes,
-            views: &views,
-            named: &named,
-            queues: &queues,
-        };
-        numbers.add(places, users, record)?;
-        consoles::leave_control(files.all(), record)?;
-        loop_device::record::leave(record, places, |file| files.number_of(file))?;
-        let (sent, timers) = Sent::with_timers(&all.processes)?;
-        record.timers = timers;
         boxed(Self {
             spaces,
             files,
             views,
             credentials,
             domains,
-            handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
-            places: Shared::of(threads().filter_map(Thread::live_fs))?,
             tables,
-            terminals: behind.terminals,
-            priorities: Shared::of(
-                threads().filter_map(|thread| thread.io_context.get().cloned()),
-            )?,
+            behind,
+            named,
             undos,
             segments,
-            limits: seccomp::record::Leaving::of(threads())?,
-            sent,
+            queues,
         })
     }
 }
@@ -372,11 +443,29 @@ pub fn with_files(
     let mut places = Places::of(mounts, &mut know)?;
     let mut namespaces = UserNamespaces::default();
     let (spaces, files, segments) = add(&mut places, &mut namespaces, &mut record)?;
-    let mut kept = Kept::default();
     let known = (&files, segments);
-    let shown = show(&spaces, known, &mut places, &mut record, &mut kept)?;
-    let mut in_swap = InSwap::of(&mut places, &mut record)?;
-    let held = places.finish(mounts, &mut record, &mut namespaces)?;
+    let around = show(&spaces, known, places, mounts, &mut namespaces, &mut record)?;
+    with_memory(record, spaces, &files, around, filesystems, namespaces)
+}
+
+/// Adds the memory of `spaces`, and what they and `files` have `around` them.
+/// Never inlined, so that nothing of it lies on the stack while the programs
+/// are recorded, which goes deep.
+#[inline(never)]
+fn with_memory(
+    mut record: Box<Record>,
+    spaces: Vec<Arc<Mm>>,
+    files: &Shared<OpenFile>,
+    around: Box<Around<'_>>,
+    filesystems: Filesystems,
+    mut namespaces: UserNamespaces,
+) -> Result<Holding, Errno> {
+    let Around {
+        shown,
+        mut kept,
+        mut in_swap,
+        held,
+    } = *around;
     let mut mounters = Vec::new();
     filesystems.leave(held, &mut record, &mut kept, &mut |cred, record| {
         with_credentials(cred, &mut mounters, &mut namespaces, record)
@@ -409,21 +498,39 @@ fn with_credentials(
     Ok(number)
 }
 
+/// What the memory of programs has to do with besides them.
+struct Around<'a> {
+    shown: Shown<'a>,
+    kept: Kept,
+    in_swap: InSwap,
+    held: Held,
+}
+
 /// Adds what the memory of `spaces` shows, with the requests of `io_submit` in
-/// it. Never inlined, as the files of `add` need the stack.
+/// it, and after that no other `places`. What it finds is on the heap, and this
+/// is never inlined, as the files of `add` need the stack.
 #[inline(never)]
 fn show<'a>(
     spaces: &[Arc<Mm>],
     known: (&'a Shared<OpenFile>, Segments),
-    places: &mut Places<'_>,
+    mut places: Places<'_>,
+    mounts: &MountNs,
+    namespaces: &mut UserNamespaces,
     record: &mut Record,
-    kept: &mut Kept,
-) -> Result<Shown<'a>, Errno> {
+) -> Result<Box<Around<'a>>, Errno> {
     let files = known.0;
-    let shown = Shown::by(spaces, known, places, record, kept)?;
+    let mut kept = Kept::default();
+    let shown = Shown::by(spaces, known, &mut places, record, &mut kept)?;
     let ring = |ring: &_| shown.objects.ring(ring);
     aio::record::leave(spaces, files, ring, record)?;
-    Ok(shown)
+    let in_swap = InSwap::of(&mut places, record)?;
+    let held = places.finish(mounts, record, namespaces)?;
+    boxed(Around {
+        shown,
+        kept,
+        in_swap,
+        held,
+    })
 }
 
 /// Adds `all` to `record`, but for the memory that they have.
