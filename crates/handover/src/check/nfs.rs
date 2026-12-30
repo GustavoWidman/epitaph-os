@@ -1,6 +1,6 @@
 //! Whether mounts of NFS are whole: each has what its server knows it by, its
-//! files have one handle each, and every regular file that is open is open at
-//! the server, for as much at least.
+//! files have one handle each, also those that are only watched, and every
+//! regular file that is open is open at the server, for as much at least.
 
 use alloc::vec::Vec;
 
@@ -16,7 +16,7 @@ use crate::{
     parts::{
         Credentials, File, FileTime, KernelFilesystem, NamedFile, NfsBackSlot, NfsClient, NfsFile,
         NfsFiles, NfsLockOwner, NfsLockedThrough, NfsLocks, NfsMount, NfsOpen, NfsOpening,
-        NfsOpens, NfsSession, To, NFS,
+        NfsOpens, NfsSession, To, Watches, NFS,
     },
     section::Section,
     Error, Record, Why,
@@ -55,13 +55,19 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.nfs_mounts, |own| check_mount(record, own))?;
     let all = All::of(record)?;
     all.check_files().map_err(|why| why.of(NfsFiles::NAME))?;
-    each(&record.named_files, |file: &NamedFile| {
-        let filesystem = filesystem_of(record, file.mounted)?;
+    let is_there = |filesystem, inode: Option<u64>| {
         let is_there = |number| all.file(filesystem, number).is_some();
-        match find_mount(record, filesystem).is_err() || file.inode.is_some_and(is_there) {
+        match find_mount(record, filesystem).is_err() || inode.is_some_and(is_there) {
             true => Ok(()),
             false => Err("no such file of a mount of NFS"),
         }
+    };
+    each(&record.named_files, |file: &NamedFile| {
+        is_there(filesystem_of(record, file.mounted)?, file.inode)
+    })?;
+    each(&record.watches, |own: &Watches| {
+        let mut watches = own.watches.iter();
+        watches.try_for_each(|watch| is_there(watch.filesystem, Some(watch.inode)))
     })?;
     all.check_opens().map_err(|why| why.of(NfsOpens::NAME))?;
     all.check_owners().map_err(|why| why.of(NfsLocks::NAME))?;

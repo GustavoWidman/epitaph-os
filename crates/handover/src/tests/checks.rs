@@ -2268,7 +2268,7 @@ fn whatever_is_named_in_memory_is_there() {
 #[test]
 fn an_instance_watches_a_file_once() {
     let again = |record: &mut Record| {
-        let [first, second] = &mut record.watches[..] else {
+        let [first, second, ..] = &mut record.watches[..] else {
             panic!("two parts");
         };
         let (first, second) = (&first.watches[0], &mut second.watches[0]);
@@ -3926,7 +3926,7 @@ fn of_layers(record: &mut Record, at: usize) -> &mut OverlayFile {
 
 #[test]
 fn an_overlay_has_its_layers() {
-    let cases: [(&str, Damage); 31] = [
+    let cases: [(&str, Damage); 32] = [
         (
             "kernel filesystem: an overlay without its state",
             |record| record.overlays.clear(),
@@ -4017,6 +4017,14 @@ fn an_overlay_has_its_layers() {
             |record| {
                 record.mounts[7].mounted = 3;
                 record.mounts[7].root = 4;
+            },
+        ),
+        // Of NFS, where only the files are found that the record has.
+        (
+            "overlay: a layer whose files are not found again",
+            |record| {
+                record.mounts[7].mounted = 40;
+                record.mounts[7].root = 60;
             },
         ),
         ("overlay: an overlay before its layers", |record| {

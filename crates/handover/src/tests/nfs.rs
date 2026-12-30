@@ -109,7 +109,8 @@ fn mount(filesystem: u32) -> NfsMount {
 
 /// Gives `record` a mount in no tree with a directory and two files. One of
 /// them is open twice, with locks of a program and of an open file. The other
-/// lost its name, and an owner has no locks on it any more.
+/// lost its name, and an owner has no locks on it any more. An instance of
+/// `inotify` watches the first one.
 pub fn add(record: &mut Record) {
     let filesystem = FILESYSTEM;
     record.kernel_filesystems.push(KernelFilesystem {
@@ -188,6 +189,16 @@ pub fn add(record: &mut Record) {
         opened(open + 4, 0o10_000_000, first + 1),
     ];
     record.files.extend(files);
+
+    record.watches.push(Watches {
+        file: 21,
+        watches: vec![Watch {
+            descriptor: 7,
+            mask: 0xfff,
+            filesystem,
+            inode: DATA,
+        }],
+    });
 
     record.nfs_mounts.push(mount(filesystem));
     let gone = NfsFile {
@@ -277,6 +288,9 @@ pub fn take_away(record: &mut Record) {
     record
         .kernel_filesystems
         .retain(|own| own.number != FILESYSTEM);
+    record
+        .watches
+        .retain(|own| own.watches[0].filesystem != FILESYSTEM);
     record.nfs_mounts.clear();
     record.nfs_files.clear();
     record.nfs_opens.clear();
@@ -429,6 +443,21 @@ fn a_file_has_one_handle() {
     );
     let named = after(|record| record.named_files.last_mut().unwrap().inode = Some(8));
     assert_eq!(named, "named file: no such file of a mount of NFS");
+}
+
+/// Nothing else may lead to a file that somebody watches.
+#[test]
+fn a_file_that_is_watched_is_there() {
+    let watch = |record: &mut Record, inode| {
+        record.watches.last_mut().unwrap().watches[0].inode = inode;
+    };
+    let alone = after(|record| {
+        files(record).push(file(5, 1));
+        watch(record, 5);
+    });
+    assert_eq!(alone, "fits");
+    let missing = after(|record| watch(record, 5));
+    assert_eq!(missing, "watches: no such file of a mount of NFS");
 }
 
 fn opens(record: &mut Record) -> &mut NfsOpens {

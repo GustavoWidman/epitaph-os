@@ -211,7 +211,7 @@ sections! {
     15 Descriptors "descriptors" version 1,
     42 Locks "locks" version 2 with the bytes of 1,
     43 Lease "lease" version 1,
-    44 Watches "watches" version 1,
+    44 Watches "watches" version 2 with the bytes of 1,
     45 Heard "events of watches" version 1,
     46 Unread "unread text" version 1,
     47 MappedFile "mapped file" version 1,

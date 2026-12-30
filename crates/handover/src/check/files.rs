@@ -4,7 +4,7 @@
 
 use super::{
     each, exists, find, list_of,
-    mounts::{inode_at, is_file_of, keeps_numbers},
+    mounts::{has_file_again, inode_at, is_file_of},
     namespaces, nets, sort_by_key, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE, NO_OBJECT,
     NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
 };
@@ -335,7 +335,7 @@ fn check_watches(record: &Record, own: &Watches) -> Checked {
         if watch.mask & !(EVENTS | WAYS) != 0 {
             return Err("no such events");
         }
-        if !keeps_numbers(record, watch.filesystem) {
+        if !has_file_again(record, watch.filesystem) {
             return Err("no such filesystem");
         }
         let mut mounted = record.mounted_filesystems.iter();
