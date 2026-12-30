@@ -17,10 +17,11 @@
 set -euo pipefail
 
 # All that Nix reads for them. `keep` evaluates a copy that has nothing else, so
-# it fails if something is missing here. What is left out of tests/nixos goes into
-# no package, but into the disk of the `nixos-installed` boots and the unit tests.
+# it fails if something is missing here. What is left out goes into no package, but
+# into the host tests and the disk of the `nixos-installed` boots.
 sources=(
   flake.nix flake.lock nixos tests/nixos
+  ':!nixos/evaluation-tests.nix' ':!nixos/test_*.py'
   ':!tests/nixos/installed.nix' ':!tests/nixos/installed.sh'
   ':!tests/nixos/unsupported.nix' ':!tests/nixos/test_entries.py'
   userspace/init/pam.c userspace/init/units
