@@ -29,10 +29,18 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use abi::WatchMask;
 use lock::Mutex;
 
+use crate::cpus::Count;
 use crate::inode::{same_inode, same_object};
 use crate::names;
 use crate::notify::{self, Happened, Place};
 use crate::{FileType, Handle, Inode, Result, SleepyGuard, SleepyMutex};
+
+static LIVE: Count = Count::new();
+
+/// How many dentries there are, of all filesystems.
+pub fn dentries() -> usize {
+    LIVE.get()
+}
 
 pub(crate) struct Dentry {
     inode: Arc<dyn Inode>,
@@ -114,6 +122,7 @@ impl Dentry {
     ) -> Arc<Dentry> {
         let file_type = inode.metadata().file_type;
         let awaits_visitors = inode.awaits_visitors();
+        LIVE.add(1);
         Arc::new(Dentry {
             file_type,
             number: match file_type {
@@ -494,6 +503,7 @@ impl Dentry {
 
 impl Drop for Dentry {
     fn drop(&mut self) {
+        LIVE.add(-1);
         let this: *const Dentry = self;
         let mut next = self.leave(this);
         notify::released(&*self.inode);

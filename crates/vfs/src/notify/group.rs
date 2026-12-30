@@ -23,7 +23,7 @@ use abi::{
 use lock::Mutex;
 use spin::Once;
 
-use super::{address, with, After, Happened, Identity, Place, Registry, Share, BATCH};
+use super::{address, with, After, Happened, Held, Identity, Place, Registry, Share, BATCH};
 use crate::{pause, Dev, Errno, FileSystem, FileType, Handle, Inode, Path, Result};
 
 /// The limits under `/proc/sys/fs/fanotify`.
@@ -157,7 +157,7 @@ impl Slots {
 
 /// What a mark keeps of what it is on.
 enum Hold {
-    Inode(Arc<dyn Inode>),
+    Inode(Held),
     /// The inode may leave memory, and the mark goes with it.
     Evictable(Weak<dyn Inode>),
     Nothing,
@@ -246,7 +246,7 @@ impl GroupMark {
 
     fn inode(&self) -> Option<Arc<dyn Inode>> {
         match &self.hold {
-            Hold::Inode(inode) => Some(inode.clone()),
+            Hold::Inode(inode) => Some(Arc::clone(inode)),
             Hold::Evictable(inode) => inode.upgrade(),
             Hold::Nothing => None,
         }
@@ -1161,7 +1161,7 @@ impl Group {
             }
             let change = |mark: &mut GroupMark| {
                 if !evictable && mark.is_evictable {
-                    mark.hold = Hold::Inode(path.inode().clone());
+                    mark.hold = Hold::Inode(Held::new(path.inode().clone()));
                     mark.is_evictable = false;
                 }
                 if ignores {
@@ -1210,7 +1210,7 @@ impl Group {
             Extent::File if evictable && inode.tag().is_some() => {
                 Hold::Evictable(Arc::downgrade(inode))
             }
-            Extent::File => Hold::Inode(inode.clone()),
+            Extent::File => Hold::Inode(Held::new(inode.clone())),
             _ => Hold::Nothing,
         };
         if let (Object::Inode(identity), None) = (object, inode.tag()) {

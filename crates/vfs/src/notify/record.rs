@@ -15,7 +15,7 @@ use handover::{
     Bytes, Record, Why,
 };
 
-use super::{with, Event, Identity, Instance, Mark, Queue, State, COOKIE, KEPT};
+use super::{with, Event, Held, Identity, Instance, Mark, Queue, State, COOKIE, KEPT};
 use crate::{pause, FileSystem, Inode, NAME_MAX};
 
 /// A file with the filesystem that it is in.
@@ -83,7 +83,7 @@ impl Instance {
                 for (place, (&wd, &identity)) in some.iter_mut().zip(rest) {
                     let mark = registry.mark(identity, &self.queue);
                     let filesystem = mark.filesystem.clone();
-                    *place = Some((wd, mark.mask, filesystem, mark.inode.clone()));
+                    *place = Some((wd, mark.mask, filesystem, Arc::clone(&mark.inode)));
                 }
             });
             for (wd, mask, filesystem, inode) in some.iter_mut().filter_map(Option::take) {
@@ -240,7 +240,7 @@ impl Instance {
                 queue: self.queue.clone(),
                 wd: descriptor,
                 mask: WatchMask(mask) & KEPT,
-                inode,
+                inode: Held::new(inode),
                 filesystem: Arc::downgrade(&filesystem),
                 dev: filesystem.dev(),
             };

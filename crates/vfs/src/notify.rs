@@ -28,7 +28,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
-use core::ops::Bound;
+use core::ops::{Bound, Deref};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use abi::{InotifyEvent, Pod, WatchMask};
@@ -198,13 +198,45 @@ struct User {
     memory: Arc<AtomicUsize>,
 }
 
+/// How many inodes watches hold in memory. One with two watches counts twice.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`HELD`].
+pub fn held_inodes() -> usize {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// An inode that stays in memory for a watch.
+struct Held(Arc<dyn Inode>);
+
+impl Held {
+    fn new(inode: Arc<dyn Inode>) -> Held {
+        HELD.fetch_add(1, Ordering::Relaxed);
+        Held(inode)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Deref for Held {
+    type Target = Arc<dyn Inode>;
+
+    fn deref(&self) -> &Arc<dyn Inode> {
+        &self.0
+    }
+}
+
 /// One watch.
 struct Mark {
     queue: Arc<Queue>,
     wd: i32,
     /// [`KEPT`] bits.
     mask: WatchMask,
-    inode: Arc<dyn Inode>,
+    inode: Held,
     /// The filesystem the inode was reached in.
     filesystem: Weak<dyn FileSystem>,
     dev: Dev,
@@ -380,7 +412,7 @@ impl Registry {
         }
         self.user(mark.queue.user).watches += 1;
         mark.queue.state.lock().watches.insert(mark.wd, identity);
-        let inode = mark.inode.clone();
+        let inode = Arc::clone(&mark.inode);
         self.marks.entry(identity).or_default().push(mark);
         self.note(identity, &*inode);
     }
@@ -413,7 +445,7 @@ impl Registry {
         if self.marks.get(&identity).is_some_and(Vec::is_empty) {
             self.marks.remove(&identity);
         }
-        self.note(identity, &*first.inode);
+        self.note(identity, &**first.inode);
         for mark in &gone {
             if mark.inode.tag().is_none() {
                 identity.slot().fetch_sub(1, Ordering::Relaxed);
@@ -921,7 +953,7 @@ impl Instance {
                 queue: self.queue.clone(),
                 wd,
                 mask: wanted,
-                inode: path.inode().clone(),
+                inode: Held::new(path.inode().clone()),
                 filesystem: Arc::downgrade(filesystem),
                 dev: filesystem.dev(),
             };
@@ -993,7 +1025,7 @@ impl Instance {
                     .map(|(&wd, &identity)| {
                         let index = registry.index(identity, &self.queue);
                         let mark = &registry.marks[&identity][index];
-                        (wd, mark.mask, mark.dev, mark.inode.clone())
+                        (wd, mark.mask, mark.dev, Arc::clone(&mark.inode))
                     })
                     .collect()
             });
