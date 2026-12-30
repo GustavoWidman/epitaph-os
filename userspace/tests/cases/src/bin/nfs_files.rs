@@ -19,6 +19,7 @@ use cases::nfs_beside::{
 use cases::nfs_use::{as_user, drop_caches, entries, in_pieces, same, soon, ACTIMEO};
 use cases::raw::{call, Sys};
 use cases::turns::is_epitaph;
+use cases::uring::{Op, Ring, Sqe};
 
 const ENOENT: i32 = 2;
 const EACCES: i32 = 13;
@@ -59,6 +60,7 @@ fn main() {
         contents(&mut beside, big);
         read_only();
         if minor == 2 {
+            by_ring(big);
             news(&mut beside);
             restarted(&mut beside, big);
         }
@@ -447,6 +449,21 @@ fn restarted(beside: &mut Beside, big: &[u8]) {
     beside.order("start");
     let all = reader.join().unwrap_or_else(|_| fail("the reader failed"));
     same("after a restart", &all, big);
+}
+
+/// Reads by `io_uring` what is in memory, once right away and once after the
+/// server has to be asked again whether the file is as old as that.
+fn by_ring(big: &[u8]) {
+    let path = format!("{AT}/big");
+    let file = must(File::open(&path), &path);
+    let ring = Ring::new(4);
+    for wait in [0, 0, 1500] {
+        thread::sleep(Duration::from_millis(wait));
+        let mut is = [0; 6000];
+        let read = Sqe::new(Op::READ, 1).on(&file).into(&mut is);
+        assert_eq!(ring.run(read), 6000, "a read after {wait} ms");
+        same("what a ring read", &is, &big[..6000]);
+    }
 }
 
 fn read_only() {

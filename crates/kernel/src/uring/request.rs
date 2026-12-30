@@ -371,6 +371,8 @@ impl Request {
     /// Makes the request, or first waits for what `flow` says, until it is
     /// over or somebody else will go on. The caller has it and is its thread.
     pub(super) fn go_on(self: &Arc<Self>, mut body: Body, mut flow: Option<Flow>) {
+        // Of the last page that was there although a try found it missing.
+        let mut found = None;
         loop {
             // What comes from here on calls again.
             let state = self.state.fetch_and(!CALLED, Ordering::AcqRel);
@@ -394,9 +396,16 @@ impl Request {
                     let path = body.file.as_ref().and_then(|file| file.path());
                     let path = path.expect("a file with pages has a path");
                     match path.inode().arrival(offset as u64, &watcher) {
-                        Arrival::Here => continue,
+                        Arrival::Here if found != Some(offset) => {
+                            found = Some(offset);
+                            continue;
+                        }
                         Arrival::Coming => {}
-                        Arrival::Unknown => return self.hand_in(body, Class::Bounded),
+                        // If the page is here, a try would wait for something
+                        // else: a server may have to say how old the file is.
+                        Arrival::Here | Arrival::Unknown => {
+                            return self.hand_in(body, Class::Bounded);
+                        }
                     }
                 }
                 Flow::Direct(direct) => {
