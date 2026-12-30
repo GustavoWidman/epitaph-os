@@ -18,7 +18,6 @@ refused = [
     "leads to anon_inode:[fscontext]",
     "leads to anon_inode:[io_uring]",
     "leads to anon_inode:[landlock-ruleset]",
-    "leads to anon_inode:[queue]",
     "leads to anon_inode:seccomp notify",
 
     # Sockets.
@@ -154,4 +153,8 @@ may_fail = [
     "user::table_memory",
     # The kernel that waits for its turn is in memory, and so is less free.
     "user::map_texts",
+    "user::native_losses",
+    # A change ends the wait of a `turn` before its time. So it does in the one
+    # before this.
+    "user::native_queue",
 ]
