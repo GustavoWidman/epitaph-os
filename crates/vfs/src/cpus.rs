@@ -6,7 +6,7 @@
 //! What turns out to be used that much has a place for each CPU instead.
 
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use spin::Once;
 
@@ -43,6 +43,31 @@ impl<T> Deref for Apart<T> {
 
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+
+/// How many there are of something that comes and goes on any CPU. Each
+/// counts in its own place, so only the sum says anything.
+pub(crate) struct Count([Apart<AtomicI64>; Count::PLACES]);
+
+impl Count {
+    const PLACES: usize = 64;
+
+    pub const fn new() -> Count {
+        Count([const { Apart(AtomicI64::new(0)) }; Count::PLACES])
+    }
+
+    /// Counts `more`, or fewer if negative.
+    #[inline]
+    pub fn add(&self, more: i64) {
+        let place = &self.0[here().unwrap_or(0) % Count::PLACES];
+        place.fetch_add(more, Ordering::Relaxed);
+    }
+
+    /// About how many there are, as others go on counting.
+    pub fn get(&self) -> usize {
+        let places = self.0.iter().map(|place| place.load(Ordering::Relaxed));
+        places.sum::<i64>().max(0) as usize
     }
 }
 
