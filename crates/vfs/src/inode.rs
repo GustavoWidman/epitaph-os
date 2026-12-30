@@ -1789,6 +1789,12 @@ pub trait FileSystem: Any + Send + Sync {
         None
     }
 
+    /// Whether a program on this machine serves it, or part of it: see
+    /// [`gate`](crate::gate).
+    fn is_served_here(&self) -> bool {
+        false
+    }
+
     /// The `st_dev` of every inode in this filesystem.
     fn dev(&self) -> Dev;
 
