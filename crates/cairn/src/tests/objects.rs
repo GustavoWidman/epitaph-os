@@ -176,6 +176,47 @@ fn files_in_use_outlive_their_names_until_a_crash() -> Result<()> {
     Ok(())
 }
 
+/// Who has a directory open that is removed keeps all of it but its name, and
+/// nothing gets a name in there any more.
+#[test]
+fn directories_in_use_outlive_their_names_until_a_crash() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    fs.checkpoint()?;
+    let free = fs.usage().free;
+    let gone = fs.mkdir(ROOT, b"gone")?;
+    fs.set_attribute(gone, b"user.note", Some(b"stays"))?;
+    let file = fs.file(gone, b"file", b"text")?;
+    assert_eq!(fs.unlink(ROOT, b"gone", true), Err(Error::NotEmpty));
+    fs.rename(gone, b"file", ROOT, b"file", 0)?;
+    fs.unlink(ROOT, b"gone", true)?;
+    let replaced = fs.mkdir(ROOT, b"replaced")?;
+    fs.mkdir(ROOT, b"other")?;
+    fs.rename(ROOT, b"other", ROOT, b"replaced", RENAME_KEEP)?;
+    for id in [gone, replaced] {
+        assert_eq!(fs.inode(id)?.links, 0);
+        assert_eq!(fs.list(id, 0)?.count(), 0);
+        assert_eq!(fs.mkdir(id, b"new"), Err(Error::Missing));
+        assert_eq!(fs.link(file, id, b"new"), Err(Error::Missing));
+        let moved = fs.rename(ROOT, b"file", id, b"new", 0);
+        assert_eq!(moved, Err(Error::Missing));
+    }
+    assert_eq!(fs.attribute(gone, b"user.note")?, b"stays");
+    fs.fsync(ROOT)?;
+    clean(&mut fs.disk);
+    fs.checkpoint()?;
+    clean(&mut fs.disk);
+
+    fs.release(replaced)?;
+    let mut fs = mount(fs.disk)?;
+    assert_eq!(fs.release_orphans()?, 2);
+    fs.remove(ROOT, b"replaced")?;
+    fs.remove(ROOT, b"file")?;
+    fs.checkpoint()?;
+    clean(&mut fs.disk);
+    assert_eq!(mount(fs.disk)?.usage().free, free);
+    Ok(())
+}
+
 /// Items of files without a name come before all others. When the last one
 /// goes, the leaf after theirs can be too full to join.
 #[test]

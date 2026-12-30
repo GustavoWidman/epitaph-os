@@ -289,6 +289,25 @@ fn an_object_without_a_name_is_an_orphan() {
 }
 
 #[test]
+fn a_directory_without_a_name_is_an_orphan() {
+    let with = |links: u32, more: Option<Item>| {
+        let mut t = vec![
+            (0, 7, 2, Vec::new()),
+            (1, 1, 0, inode(0, 0)),
+            (2, 1, 0, linked(0, links, 0)),
+        ];
+        t.extend(more);
+        t
+    };
+    let image = |items| image(items, FREE | 3 << 24);
+    let report = check(&mut image(with(0, None)));
+    assert!(report.is_clean(), "{report:?}");
+    expect(image(with(2, None)), "inode 2", "wrong link count 2");
+    let named = (2, 2, hash(b"y"), name(b'y').3);
+    expect(image(with(0, Some(named))), "inode 2", "wrong link count 0");
+}
+
+#[test]
 fn a_file_that_is_being_truncated_has_the_size_to_come() {
     let with = |goal: u64, links: u32| {
         let mut t = tree();
