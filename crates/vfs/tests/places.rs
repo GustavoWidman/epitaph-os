@@ -11,7 +11,9 @@ use abi::{OpenFlags, Seals};
 use common::*;
 use cred::record::{Arrived as Users, Leaving as LeavingUsers};
 use cred::{IdKind, NsKind, UserNs};
-use handover::parts::{KernelFilesystem, Kind, NamedFile, Namespace, Node, Place, Shows, INITIAL};
+use handover::parts::{
+    ApartTree, KernelFilesystem, Kind, NamedFile, Namespace, Node, Place, Shows, INITIAL,
+};
 use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
@@ -184,6 +186,8 @@ struct Kernel {
     world: World,
     /// The namespaces that were made from the first one.
     others: Vec<Arc<MountNs>>,
+    /// Trees that are in none.
+    apart: Vec<Arc<MountNs>>,
     made: Arc<Making>,
     filesystems: Vec<Arc<Tmpfs>>,
     internal: Path,
@@ -201,6 +205,7 @@ impl Kernel {
             filesystems: vec![root, internal.clone()],
             internal: Vfs::detached(internal),
             others: Vec::new(),
+            apart: Vec::new(),
             world: World {
                 clock,
                 special,
@@ -290,8 +295,8 @@ impl Kernel {
         };
         let mut leaving = Leaving::new(&mut know);
         leaving.add_tree(&self.world.mounts, INITIAL)?;
-        for (number, other) in (1..).zip(&self.others) {
-            leaving.add_tree(other, number)?;
+        for (number, tree) in (1..).zip(self.others.iter().chain(&self.apart)) {
+            leaving.add_tree(tree, number)?;
         }
         let places = paths.iter().map(|path| leaving.place(path));
         let places = places.collect::<Result<Vec<_>, _>>()?;
@@ -313,6 +318,10 @@ impl Kernel {
                 kind: Kind::Mounts,
             });
         }
+        for (number, tree) in (self.others.len() as u32 + 1..).zip(&self.apart) {
+            let owner = users.number_of(tree.owner()).unwrap();
+            record.apart_trees.push(ApartTree { number, owner });
+        }
         record.user_namespaces = users.record().unwrap();
         record.machine.next_namespace = u64::MAX;
         assert!(held.nameless.iter().all(|(of, _)| *of != MADE));
@@ -332,7 +341,7 @@ impl Kernel {
         let mut bytes = Vec::new();
         let (_, sum) = record.write(Buffer(&mut bytes)).unwrap();
         let record = Record::read(std::iter::once(&bytes[..]), sum).unwrap();
-        if self.others.is_empty() {
+        if self.others.is_empty() && self.apart.is_empty() {
             assert_eq!(record.check_without_programs(&mut |_| true), Ok(()));
         }
         Ok((record, places))
@@ -384,9 +393,11 @@ impl Kernel {
         };
         let users = Users::of(&record.user_namespaces)?;
         let mut arrived = Arrived::build(&mut record, &mut next, &users)?;
+        let with_number = |number| arrived.with_number(number).unwrap().clone();
         let others = record.namespaces.iter();
-        let others = others.map(|left| arrived.with_number(left.number).unwrap().clone());
-        let others = others.collect();
+        let others = others.map(|left| with_number(left.number)).collect();
+        let apart = record.apart_trees.iter();
+        let apart = apart.map(|left| with_number(left.number)).collect();
         if let Some((number, id)) = kept {
             assert_eq!(arrived.internal_mount(number), Some(id));
             assert_eq!(arrived.internal_mount(u32::MAX), None);
@@ -414,6 +425,7 @@ impl Kernel {
             made: next.made.clone(),
             internal: next.internal.clone(),
             others,
+            apart,
             world: World {
                 clock: clock.clone(),
                 special,
@@ -1299,7 +1311,7 @@ fn every_namespace_has_its_tree() {
     owner.count(NsKind::Mount, 7).unwrap();
 }
 
-/// A tree that only a descriptor holds has no place in a record.
+/// A tree that only a descriptor holds, and whose descriptor nobody has told of.
 #[test]
 fn a_tree_of_nobody_is_refused() {
     let kernel = a_few_mounts();
@@ -1310,6 +1322,115 @@ fn a_tree_of_nobody_is_refused() {
         .unwrap();
     let wanted = Why::Value("a mount of a namespace that nobody is in");
     assert_eq!(kernel.leave(&[&root]).unwrap_err(), wanted);
+}
+
+/// The trees that `open_tree` with `OPEN_TREE_CLONE` and `fsmount` make go with
+/// their descriptors. They still hear of the same changes once `move_mount` puts
+/// them somewhere, and not before.
+#[test]
+fn a_tree_goes_with_its_descriptor() {
+    let mut kernel = a_few_mounts();
+    kernel.directories(&["/a/new", "/e", "/f", "/g"]);
+    kernel.set("/a", Propagation::Shared);
+    kernel.bind("/a", "/e");
+    kernel.set("/e", Propagation::Slave);
+    let made = kernel.world.tmpfs(31);
+    kernel.filesystems.push(made.clone());
+    let with = NewMount {
+        flags: MountFlags::NOSUID,
+        owner: lesser(),
+        ..NewMount::default()
+    };
+    let mounts = &kernel.world.mounts;
+    let trees = [
+        mounts.copy_apart(&kernel.at("/a"), true).unwrap(),
+        mounts.copy_apart(&kernel.at("/e"), false).unwrap(),
+        mounts.mount_apart(made, with),
+        mounts.copy_apart(&kernel.at("/a"), true).unwrap(),
+    ];
+    let files = trees.map(|(path, tree)| OpenFile::naming(path, Some(tree)));
+    // This one is in the first namespace by now.
+    let moved = files[3].path().unwrap();
+    assert!(files[3].tree().is_some());
+    mounts.move_mount(moved, &kernel.at("/f")).unwrap();
+    assert!(files[3].tree().is_none());
+    kernel.apart = files
+        .iter()
+        .filter_map(|file| file.tree().cloned())
+        .collect();
+    assert_eq!(kernel.apart.len(), 3);
+    let all = |kernel: &Kernel| -> Vec<Vec<Seen>> {
+        let apart = kernel.apart.iter().map(|tree| seen_in(tree));
+        std::iter::once(kernel.mounts()).chain(apart).collect()
+    };
+
+    let paths = files.each_ref().map(|file| file.path().unwrap());
+    let (record, places) = kernel.leave(&paths).unwrap();
+    let (mut next, paths) = kernel.next_from(record.clone(), &places);
+    assert_eq!(all(&next), all(&kernel));
+    let (again, _) = next.leave(&paths.iter().collect::<Vec<_>>()).unwrap();
+    assert_eq!(again.mounts, record.mounts);
+    assert_eq!(again.apart_trees, record.apart_trees);
+    let mut trees = std::mem::take(&mut next.apart).into_iter();
+    let there = [0, 1, 2, 3].map(|at| {
+        let left = files[at].recorded(places[at].clone(), 0).unwrap();
+        let flags = files[at].flags();
+        let there = OpenFile::go_on(paths[at].clone(), None, flags, None, &left).unwrap();
+        match trees.next() {
+            Some(tree) => there.with_tree(tree).unwrap(),
+            None => there,
+        }
+    });
+    drop(paths);
+
+    next.mount("/a/new", 32, MountFlags::default());
+    let is_new = |path: &str| next.at(path).dev().minor == 32;
+    assert!(is_new("/a/new") && is_new("/e/new") && is_new("/f/new"));
+    let mounts = &next.world.mounts;
+    for (file, to) in there.iter().zip(["/b", "/c", "/g"]) {
+        let at = file.path().unwrap();
+        assert_eq!(at.mount_id(), at.parent_mount_id());
+        assert!(!file
+            .tree()
+            .unwrap()
+            .mount_roots()
+            .iter()
+            .any(|root| root.dev().minor == 32));
+        mounts.move_mount(at, &next.at(to)).unwrap();
+        assert!(file.tree().is_none());
+    }
+    // The second only hears of the first, wherever that is.
+    next.directories(&["/a/later"]);
+    next.mount("/b/later", 33, MountFlags::default());
+    let minor = |path: &str| next.at(path).dev().minor;
+    let all = ["/a/later", "/b/later", "/c/later", "/e/later", "/f/later"];
+    assert_eq!(all.map(minor), [33; 5]);
+}
+
+/// Once its descriptor is closed nobody has a tree any more, but for who is in
+/// one of its mounts.
+#[test]
+fn a_tree_ends_with_its_descriptor() {
+    let mut kernel = a_few_mounts();
+    let (root, tree) = kernel
+        .world
+        .mounts
+        .copy_apart(&kernel.at("/a"), true)
+        .unwrap();
+    kernel.apart.push(tree);
+    let (mut next, mut paths) = kernel.next(&[&root]);
+    let (path, tree) = (paths.remove(0), next.apart.remove(0));
+    let left = OpenFile::naming(path.clone(), None);
+    let left = left.recorded(Place { mount: 1, file: 1 }, 0).unwrap();
+    let again = || OpenFile::go_on(path.clone(), None, OpenFlags::O_PATH, None, &left);
+    let file = again().unwrap().with_tree(tree.clone()).unwrap();
+    let ends = Arc::downgrade(&tree);
+    let reads = OpenFile::go_on(next.at("/c"), None, RDONLY, None, &left).unwrap();
+    assert_eq!(reads.with_tree(tree).err(), Some(Errno::EINVAL));
+    drop(file);
+    assert!(ends.upgrade().is_none());
+    // As under any kernel it goes on alone.
+    go_on(&next, &[&path]);
 }
 
 /// `..` from a directory that was moved out of what a mount shows leads
@@ -2002,11 +2123,6 @@ fn some_open_files_are_refused() {
     let kernel = a_few_mounts();
     let whole = OpenFile::naming(kernel.at("/c"), None);
     assert_eq!(whole.why_not_left(), None);
-    let naming = OpenFile::naming(kernel.at("/c"), Some(Arc::new(())));
-    let wanted = "a tree of mounts that is in no place";
-    assert_eq!(naming.why_not_left(), Some(wanted));
-    let place = Place { mount: 1, file: 1 };
-    assert_eq!(naming.recorded(place.clone(), 0), Err(Why::Value(wanted)));
 
     let elsewhere = Kernel::on(Arc::new(Lossy {
         has_views: true,
@@ -2015,5 +2131,6 @@ fn some_open_files_are_refused() {
     let file = elsewhere.open_directory("/disk");
     let wanted = "a file whose data is elsewhere";
     assert_eq!(file.why_not_left(), Some(wanted));
+    let place = Place { mount: 1, file: 1 };
     assert_eq!(file.recorded(place, 0), Err(Why::Value(wanted)));
 }

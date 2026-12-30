@@ -22,6 +22,7 @@ use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT, EOVERFLOW, ESRCH};
 use cases::{fail, sys};
+use disk::apart::{self, ApartTrees};
 use disk::automounts::Automounts;
 use disk::next::{self, say, Next};
 use disk::stay::{
@@ -64,7 +65,7 @@ fn main() {
 fn mount_all() {
     let bare = NOSUID | NODEV | NOEXEC;
     for directory in [
-        "/sys", "/run", "/disk", "/copy", "/slave", "/alone", "/wait",
+        "/sys", "/run", "/disk", "/copy", "/slave", "/alone", "/wait", "/apart",
     ] {
         make(directory);
     }
@@ -283,6 +284,15 @@ fn children() -> Vec<Child> {
             mount("proc", "/alone/lost/on", "proc", 0, "");
             enter("/alone/lost/one");
             must(unmount("/alone/lost", DETACH), "detaching a mount");
+        }),
+        child("in a tree of mounts that a descriptor has", || {
+            let tree = apart::copy("/run/some", true);
+            must(call(Sys::fchdir, [tree.as_raw_fd() as u64]), "fchdir");
+            std::mem::forget(tree);
+        }),
+        child("in a tree of mounts that nobody has", || {
+            let tree = apart::copy("/run/some", false);
+            must(call(Sys::fchdir, [tree.as_raw_fd() as u64]), "fchdir");
         }),
         child("in the lower one of two", || {
             must(unmount("/alone/twice", 0), "unmounting the upper one");
@@ -678,21 +688,25 @@ fn go_on() -> ! {
     let terminal = must(pty::open("/dev/tty", READ_WRITE), "/dev/tty");
     let children = children();
     let mut automounts = Automounts::mount();
+    let mut trees = ApartTrees::make(MAPPED[1].0);
     let mut last = 0;
     for number in 1..=KERNELS {
         next.load(number);
         let waiting = automounts.visit(number);
-        let before = describe(&children);
+        let all = || [describe(&children), trees.describe()].concat();
+        let before = all();
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
-        compare(&before, &describe(&children));
+        compare(&before, &all());
         children.iter().for_each(Child::look);
         automounts.answer(waiting);
         last = use_mounts(number, last);
         use_owners(number);
+        trees.use_them(number);
         say(&format!("the mounts go on under kernel {number}"));
     }
     drop(automounts);
+    trees.end();
     children.into_iter().for_each(Child::end);
     hang_up(terminal);
     let left = MAPPED.map(|(_, mapped)| mapped);

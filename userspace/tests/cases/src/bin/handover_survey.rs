@@ -482,6 +482,26 @@ fn look_at_kept_namespaces() {
     drop(mounts);
     assert_eq!(told(&one), in_the_way, "one on its way");
     drop((one, other));
+    // The same mount in a tree that is in no namespace, by its name there.
+    let tree = sent_by(|| {
+        const OPEN_TREE_CLONE: u64 = 1;
+        const AT_RECURSIVE: u64 = 0x8000;
+        must(unshare(CLONE_NEWNS), "new mounts");
+        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+        must(mount("tmpfs", PLACE, "tmpfs", 0), "a tmpfs");
+        let inner = format!("{PLACE}/inner");
+        must(fs::create_dir(&inner), &inner);
+        let options = format!("fd={},minproto=5,maxproto=5,direct", sys::pipe_pair().1);
+        must(mount_autofs(&inner, &options), "an autofs");
+        let flags = OPEN_TREE_CLONE | AT_RECURSIVE;
+        let tree = call(Sys::open_tree, [CWD, at(&text(PLACE)), flags]);
+        let tree = must(tree, "open_tree") as i32;
+        // SAFETY: it is new, and nobody else has it.
+        unsafe { OwnedFd::from_raw_fd(tree) }
+    });
+    let wanted = "/inner, of type autofs, is an autofs of a mount namespace that is gone";
+    assert_eq!(told(&tree), [wanted], "a tree of mounts");
+    drop(tree);
     // A service that has passed on its listener and ended.
     let listener = sent_by(|| {
         must(unshare(CLONE_NEWNS), "new mounts");

@@ -8,7 +8,6 @@ refused = [
     "leads to a file, on a filesystem that the next kernel cannot make again",
     "leads to a file, on an overlay with a layer that the next kernel cannot have",
     "leads to a file, half read from another root",
-    "leads to a file, on a tree of mounts that is in no place",
     "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, on an autofs of another mount namespace",
     "leads to a file, on the message queues of an IPC namespace that nobody is in",

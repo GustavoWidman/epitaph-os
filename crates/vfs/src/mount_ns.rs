@@ -294,6 +294,17 @@ impl MountNs {
         MountNs::new(&self.family, inode, owner, Some(counted))
     }
 
+    /// The same of a tree that only a descriptor holds.
+    pub(crate) fn apart_again(&self, owner: UserNs) -> Arc<MountNs> {
+        MountNs::new(&self.family, 0, owner, None)
+    }
+
+    /// Whether it still has its tree, which `move_mount` takes from one that only
+    /// a descriptor holds.
+    pub fn has_mounts(&self) -> bool {
+        !self.mounts.lock().is_empty()
+    }
+
     /// The mount that has no other below it.
     pub(crate) fn bottom(&self) -> Arc<Mount> {
         let root = self.root.get().and_then(Weak::upgrade);

@@ -12,20 +12,38 @@ use handover::{
 use landlock::Fs;
 
 use super::{Io, OpenFile};
-use crate::{same_object, AccessMode, Errno, FileOps, Inode, Listing, Path, Told, WriteErrors};
+use crate::{
+    same_object, AccessMode, Errno, FileOps, Inode, Listing, MountNs, Path, Told, WriteErrors,
+};
 
 impl OpenFile {
     /// Why another kernel cannot have the description again, if it cannot.
     /// This leaves out whom it signals, what it has locked, and what a file
     /// with operations of its own keeps behind those.
     pub fn why_not_left(&self) -> Option<&'static str> {
-        if matches!(self.io, Io::Path { _with: Some(_) }) {
-            return Some("a tree of mounts that is in no place");
-        }
         let is_lost = |view: &Arc<dyn Inode>| !view.goes_on();
         let is_elsewhere =
             self.view.as_ref().is_some_and(is_lost) || self.is_from_below().is_none();
         is_elsewhere.then_some("a file whose data is elsewhere")
+    }
+
+    /// The tree of mounts that ends with the description, unless `move_mount` has
+    /// put it into a namespace.
+    pub fn tree(&self) -> Option<&Arc<MountNs>> {
+        match &self.io {
+            Io::Path { tree } => tree.as_ref().filter(|tree| tree.has_mounts()),
+            _ => None,
+        }
+    }
+
+    /// The description, which keeps the `tree` again. `EINVAL` for one that does
+    /// more than to name a place.
+    pub fn with_tree(mut self, tree: Arc<MountNs>) -> Result<OpenFile, Errno> {
+        match &mut self.io {
+            Io::Path { tree: own } => *own = Some(tree),
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(self)
     }
 
     /// Whether its data were copied since it was opened. `None` if they went
@@ -57,7 +75,8 @@ impl OpenFile {
         // Without `..`, as whoever adds a field has to see to it here.
         let OpenFile {
             path,
-            // These follow from the flags and from what is at the place.
+            // Follows from the flags and from what is at the place. Whoever asks
+            // for the record has the tree.
             io: _,
             flags: _,
             offset,
@@ -135,7 +154,7 @@ impl OpenFile {
             errors: _,
         } = left;
         let io = match flags.contains(OpenFlags::O_PATH) {
-            true => Io::Path { _with: None },
+            true => Io::Path { tree: None },
             false => {
                 let access = AccessMode::from_flags(flags)?;
                 ops.map_or(Io::Inode(access), |ops| Io::Ops(access, ops))
