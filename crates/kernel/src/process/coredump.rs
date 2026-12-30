@@ -273,7 +273,7 @@ impl Standing {
 
 /// Whether the calling `thread` writes a core dump that nothing has cut
 /// short, so that no signal interrupts what it waits for.
-pub(super) fn goes_on(thread: &Thread) -> bool {
+pub fn goes_on(thread: &Thread) -> bool {
     let state = thread.process().state.lock();
     state.dump_writer == Some(thread.tid())
         && state.dump.as_ref().is_some_and(|dump| dump.goes_on())

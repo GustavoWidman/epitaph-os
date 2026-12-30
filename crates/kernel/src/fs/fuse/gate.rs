@@ -23,7 +23,7 @@ use vfs::{gate, FdTable, Path};
 use super::{connections, each_connection, Connection, Device};
 use crate::{
     process::{
-        self,
+        self, coredump,
         rest::{self, GoesOn},
         signal::{self, Like, Restart, Rested},
         Thread,
@@ -232,12 +232,16 @@ fn has_device(files: &FdTable, is_it: impl Fn(&Device) -> bool) -> bool {
     has
 }
 
-/// Has a thread wait that is at the beginning of a call.
+/// Has a thread wait that is at the beginning of a call. One that writes a core
+/// dump shows a call that is over.
 fn wait_in_call() {
     let task = sched::current();
     let Some(thread) = task.user() else {
         return;
     };
+    if coredump::goes_on(thread) {
+        return;
+    }
     // What this one did before it came here would be done twice.
     let frame = thread.process().frame_of_sleeping(&task);
     if !frame.is_some_and(|frame| syscall::begins_at_gate(&frame)) {
