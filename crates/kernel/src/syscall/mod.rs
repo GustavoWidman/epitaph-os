@@ -137,19 +137,18 @@ pub(crate) fn may_make_again(frame: &TrapFrame) -> bool {
 }
 
 /// Whether the call in `frame` has done nothing yet when it looks up a path or
-/// a descriptor, however often. One of these may have done a part of its work.
+/// a descriptor, however often, and may be made again from there: see
+/// [`may_make_again`]. One of these may have done a part of its work, as `bind`
+/// has that looks up the socket it made.
 pub(crate) fn begins_at_gate(frame: &TrapFrame) -> bool {
-    let number = frame.syscall_number();
-    if number & abi::native::CALL != 0 {
-        return false;
-    }
-    let call = HOST_PERSONALITY.decode_syscall(number, frame.syscall_args());
-    call.is_ok_and(|call| {
-        !matches!(
-            call.sysno,
-            Sysno::io_uring_enter | Sysno::io_submit | Sysno::sendmmsg
-        )
-    })
+    let call = HOST_PERSONALITY.decode_syscall(frame.syscall_number(), frame.syscall_args());
+    may_make_again(frame)
+        && call.is_ok_and(|call| {
+            !matches!(
+                call.sysno,
+                Sysno::bind | Sysno::io_uring_enter | Sysno::io_submit | Sysno::sendmmsg
+            )
+        })
 }
 
 /// Whether the call in `frame` changes nothing but what it says to its caller,
