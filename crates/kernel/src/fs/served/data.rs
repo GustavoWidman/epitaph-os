@@ -11,6 +11,7 @@ use core::{
 };
 
 use abi::Errno;
+use spin::Once;
 use vfs::{
     ahead::{Faults, Marks, Reads},
     spans::Spans,
@@ -20,11 +21,12 @@ use vfs::{
 use super::turns::{wait_for_changes, Turns};
 use crate::{
     block::{
+        filled::Filled,
         pages::{Lookup, Pages},
         Completion,
     },
     cgroup::memory::{self, Account, Choice},
-    fs::clock,
+    fs::clock::{Clock, HasPages, Table},
     mm::contents,
     poll::Head,
     process::signal,
@@ -39,9 +41,23 @@ pub const PAGE: u64 = PAGE_SIZE as u64;
 /// their way there.
 pub(super) static DIRTY: AtomicUsize = AtomicUsize::new(0);
 pub(super) static WRITING: AtomicUsize = AtomicUsize::new(0);
-/// The contents of every file, by address. It is apart from the nodes, as who
-/// reclaims memory for the allocator may let go of pages but of no node.
+/// The contents of every file, by their numbers. It is apart from the nodes, as
+/// who reclaims memory for the allocator may let go of pages but of no node.
 static FILES: SpinLock<BTreeMap<u64, Arc<Data>>> = SpinLock::new(BTreeMap::new());
+
+/// Those that have pages.
+fn filled() -> &'static Arc<Filled> {
+    static FILLED: Once<Arc<Filled>> = Once::new();
+    FILLED.call_once(Arc::default)
+}
+
+/// The files, for reclaim.
+fn table() -> Table<'static, u64, Data> {
+    Table {
+        files: &FILES,
+        filled: filled(),
+    }
+}
 
 pub fn dirty_pages() -> usize {
     DIRTY.load(Ordering::Relaxed)
@@ -53,6 +69,8 @@ pub fn writeback_pages() -> usize {
 
 /// The contents of one regular file.
 pub struct Data {
+    /// No other file ever has it.
+    number: u64,
     pub pages: Pages,
     pub reads: SpinLock<Reads>,
     pub faults: SpinLock<(Marks, Faults)>,
@@ -157,8 +175,11 @@ impl Data {
     /// The contents of a new file, which are known here until
     /// [`Data::forget`].
     pub fn new() -> Arc<Data> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let data = Arc::new(Data {
-            pages: Pages::of_file(),
+            number,
+            pages: Pages::of_file(filled(), number),
             reads: SpinLock::new(Reads::default()),
             faults: SpinLock::new(Default::default()),
             turns: Turns::new(),
@@ -174,17 +195,13 @@ impl Data {
             was_mapped: AtomicBool::new(false),
             runs: AtomicBool::new(false),
         });
-        FILES.lock().insert(data.address() as u64, data.clone());
+        FILES.lock().insert(number, data.clone());
         data
     }
 
-    fn address(self: &Arc<Self>) -> usize {
-        Arc::as_ptr(self).addr()
-    }
-
     /// The file has no node any more.
-    pub fn forget(self: &Arc<Self>) {
-        let known = FILES.lock().remove(&(self.address() as u64));
+    pub fn forget(&self) {
+        let known = FILES.lock().remove(&self.number);
         drop(known);
     }
 
@@ -378,48 +395,46 @@ impl Data {
     }
 }
 
+impl HasPages for Data {
+    fn pages(&self) -> &Pages {
+        &self.pages
+    }
+
+    fn is_unsaved(&self, index: u64) -> bool {
+        self.state.lock().keeps(index)
+    }
+
+    fn may_be_unsaved(&self, index: u64) -> bool {
+        let state = self.state.try_lock();
+        state.is_none_or(|state| state.keeps(index))
+    }
+}
+
 /// Drops up to about `want` pages of `choice` that servers have and nobody
 /// maps. Waits for no lock and allocates nothing, so it may run where an
 /// allocation failed.
 pub fn reclaim(choice: &Choice, want: usize) -> usize {
-    let Some(files) = FILES.try_lock() else {
-        return 0;
-    };
-    let mut dropped = 0;
-    for data in files.values() {
-        if dropped >= want {
-            break;
-        }
-        let keep = |index| data.state.try_lock().is_none_or(|state| state.keeps(index));
-        dropped += data.pages.reclaim(choice, want - dropped, &keep);
-    }
-    dropped
+    table().reclaim(choice, want, false)
 }
 
 /// Drops up to `want` pages of `choice` that servers have, nobody maps and
-/// nobody used since the last sweep, for as long as `visits` are left. Waits
-/// for no lock and allocates nothing.
-pub fn sweep(choice: &Choice, want: usize, visits: &mut usize) -> usize {
-    static FROM: AtomicU64 = AtomicU64::new(0);
-    clock::sweep(&FROM, &FILES, want, visits, |data, want, visits| {
-        let keep = |index| data.state.try_lock().is_none_or(|state| state.keeps(index));
-        data.pages.sweep_on(choice, want, visits, &keep)
-    })
+/// nobody used since the last sweep, for as long as `visits` are left. Returns
+/// how many, and whether it came to the last file. Waits for no lock and
+/// allocates nothing.
+pub fn sweep(choice: &Choice, want: usize, visits: &mut usize) -> (usize, bool) {
+    static CLOCK: Clock = Clock::new();
+    CLOCK.sweep(&table(), choice, want, visits)
 }
 
 /// [`reclaim`], but waits for spin locks.
 pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
-    let mut dropped = 0;
-    for data in FILES.lock().values() {
-        if dropped >= want {
-            break;
-        }
-        if data.pages.has_of(choice.account()) {
-            let keep = |index| data.state.lock().keeps(index);
-            dropped += data.pages.reclaim_of(choice, want - dropped, &keep);
-        }
-    }
-    dropped
+    table().reclaim(choice, want, true)
+}
+
+/// See [`crate::fs::ext4::unknown`].
+#[cfg(feature = "ktest")]
+pub fn unknown() -> usize {
+    table().unknown()
 }
 
 /// Whether a page that is charged to `account` or below it, or any, is on its

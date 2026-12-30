@@ -23,6 +23,7 @@ use vfs::{
 };
 
 use super::{
+    super::clock::{self, forget_names},
     disk::Disk,
     errno,
     file::{Promised, Unsaved, UNIT},
@@ -35,7 +36,7 @@ use crate::{
     },
     cgroup::memory::{Account, Choice, ForAll},
     sched,
-    sync::{Mutex, RwLock, SpinLock, SpinLockGuard, WriteGuard},
+    sync::{Mutex, RwLock, SpinLock, WriteGuard},
     time,
 };
 
@@ -106,7 +107,7 @@ pub(super) struct Node {
     runs: AtomicBool,
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
-    names: SpinLock<Names>,
+    pub(super) names: SpinLock<Names>,
     known: Known,
     tag: Tag,
     /// Serializes the changes to the file's data and size.
@@ -132,18 +133,11 @@ pub(super) struct Node {
 }
 
 /// What a directory was asked for; see [`Node::names`].
-type Names = BTreeMap<Vec<u8>, Option<u64>>;
+type Names = clock::Names<u64>;
 
 /// The most names a directory keeps, so that a program that asks for ever
 /// more of them does not fill memory.
 const MAX_NAMES: usize = 1 << 16;
-
-/// Forgets `names`, and returns about how many pages that frees.
-fn forget(mut names: SpinLockGuard<'_, Names>) -> usize {
-    let gone = core::mem::take(&mut *names);
-    drop(names);
-    (gone.len() * size_of::<(Vec<u8>, Option<u64>)>()).div_ceil(PAGE_SIZE)
-}
 
 fn timespec(time: i64) -> Timespec {
     Timespec {
@@ -240,7 +234,7 @@ impl Node {
             times: SpinLock::new(times),
             blocks: AtomicU64::new(blocks as u64),
             read_until: AtomicI64::new(0),
-            pages: Pages::of_checked_file(),
+            pages: Pages::of_checked_file(&shared.filled, id),
             unsaved: SpinLock::new(Unsaved::default()),
             lost: WriteErrors::default(),
             promised: SpinLock::new(Promised::default()),
@@ -279,10 +273,6 @@ impl Node {
         self.raw.lock().links != 0
     }
 
-    pub(super) fn has_no_pages(&self) -> bool {
-        self.pages.is_empty()
-    }
-
     pub(super) fn page_count(&self) -> usize {
         self.pages.len()
     }
@@ -294,17 +284,12 @@ impl Node {
     /// Drops every clean page no one holds or maps and the names; returns
     /// about how many pages that frees.
     pub(super) fn drop_clean(&self) -> usize {
-        self.reclaim_of(&Choice::all(), usize::MAX) + forget(self.names.lock())
+        self.reclaim_of(&Choice::all(), usize::MAX) + forget_names(self.names.lock())
     }
 
     /// Drops every page, of a file that nothing holds any more.
     pub(super) fn forget_pages(&self) {
         self.pages.forget_all();
-    }
-
-    /// Forgets the names, unless somebody has their lock.
-    pub(super) fn try_forget_names(&self) -> usize {
-        self.names.try_lock().map_or(0, forget)
     }
 
     /// The size programs see.
@@ -439,6 +424,7 @@ impl Node {
             false => Names::new(),
         };
         names.insert(name.to_vec(), id);
+        self.pages.note_filled();
         drop(names);
         drop(gone);
     }
@@ -677,7 +663,7 @@ impl Node {
             let node = self.shared.nodes.lock().remove(&id);
             if let Some(node) = node {
                 node.raw.lock().links = 0;
-                forget(node.names.lock());
+                forget_names(node.names.lock());
             }
         }
         Ok(())

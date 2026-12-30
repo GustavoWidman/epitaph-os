@@ -90,14 +90,50 @@ pub(super) fn make_room(pages: usize) {
     sweep(&choice, pages.clamp(LEAST_ROOM, MOST_ROOM));
 }
 
+/// Drops up to `want` clean pages of files of `choice` that no one maps and
+/// that were not used since the last sweep came by, for as long as `visits` are
+/// left, and returns how many. Goes on where the last one ended, over one
+/// filesystem after the other. Never waits for a lock.
+fn sweep_files(choice: &Choice, want: usize, visits: &mut usize) -> usize {
+    type Sweep = fn(usize, &Choice, usize, &mut usize) -> Option<(usize, bool)>;
+    const ALL: [Sweep; 3] = [ext4::sweep, cairn::sweep, |nth, choice, want, visits| {
+        (nth == 0).then(|| served::sweep(choice, want, visits))
+    }];
+    /// The filesystem it goes on with: which of `ALL` has it, and the number
+    /// it has there.
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let at = AT.load(Ordering::Relaxed);
+    let (mut kind, mut nth) = ((at >> 32) as usize, at as u32 as usize);
+    let mut dropped = 0;
+    let mut ends = 0;
+    // Once around, and the rest of the one it began with.
+    while dropped < want && *visits > 0 && ends <= ALL.len() {
+        match ALL[kind](nth, choice, want - dropped, visits) {
+            Some((gone, is_over)) => {
+                dropped += gone;
+                nth += usize::from(is_over);
+                if !is_over {
+                    break;
+                }
+            }
+            None => {
+                (kind, nth) = ((kind + 1) % ALL.len(), 0);
+                ends += 1;
+            }
+        }
+    }
+    AT.store((kind as u64) << 32 | nth as u64, Ordering::Relaxed);
+    dropped
+}
+
 /// Drops up to `want` clean pages of `choice` that no one maps and that were
-/// not used since the last sweep came by. Looks at some for each that it
-/// wants, from where that one ended, and returns how many it dropped.
+/// not used since the last sweep came by, and of the disks. Looks at some for
+/// each that it wants, from where that one ended, and returns how many it
+/// dropped.
 fn sweep(choice: &Choice, want: usize) -> usize {
     let mut visits = want.saturating_mul(VISITS);
-    let mut dropped = ext4::sweep(choice, want, &mut visits);
-    dropped += cairn::sweep(choice, want.saturating_sub(dropped), &mut visits);
-    dropped + served::sweep(choice, want.saturating_sub(dropped), &mut visits)
+    let dropped = sweep_files(choice, want, &mut visits);
+    dropped + ext4::reclaim_disks(choice, want.saturating_sub(dropped))
 }
 
 /// Drops up to about `want` pages for a machine short of memory of what
@@ -109,7 +145,22 @@ pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
         return dropped;
     }
     super::forget_names();
-    dropped + forget_unused(want - dropped)
+    let dropped = dropped + forget_unused(want - dropped);
+    #[cfg(feature = "ktest")]
+    if dropped == 0 {
+        check_all_are_known();
+    }
+    dropped
+}
+
+/// Panics if a file has pages that no look for memory finds.
+#[cfg(feature = "ktest")]
+pub fn check_all_are_known() {
+    let unknown = ext4::unknown() + cairn::unknown() + served::unknown();
+    assert!(
+        unknown == 0,
+        "reclaim does not know of {unknown} files with pages"
+    );
 }
 
 /// [`drop_all_unused`] at a bounded cost. Where programs map most of the

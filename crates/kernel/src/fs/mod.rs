@@ -5,7 +5,7 @@ pub mod attributes;
 pub mod autofs;
 pub mod caches;
 pub mod cairn;
-mod clock;
+pub(crate) mod clock;
 pub mod devpts;
 pub(crate) mod disk;
 mod efivars;

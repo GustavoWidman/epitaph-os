@@ -57,12 +57,14 @@ use vfs::{
 };
 
 use super::{
-    caches::{dirty_for_disks, dirty_thresholds, make_room, ForMemory, Inodes, DIRTY_PERIODS},
-    clock::{Clock, Clocked, InMemory},
+    caches::{
+        dirty_for_disks, dirty_thresholds, make_room, ForMemory, Inodes, DIRTY_PERIODS,
+    },
+    clock::{Clock, Clocked, HasPages, Table},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 use crate::{
-    block::{pages::Pages, BlockDevice, BlockFile},
+    block::{filled::Filled, pages::Pages, BlockDevice, BlockFile},
     cgroup::memory::{Account, Choice, ForAll},
     log, sched,
     sync::{Mutex, SpinLock, SpinLockGuard},
@@ -172,6 +174,8 @@ struct Shared {
     /// the volume to change it until the file is gone. Its lock comes after
     /// that of `nodes`.
     leaving: SpinLock<Option<Arc<Node>>>,
+    /// Those of `nodes` that have something that can go without them.
+    filled: Arc<Filled>,
     clock: Clock,
     /// The device name `mount` was given, for `/proc/mounts`.
     source: Vec<u8>,
@@ -699,7 +703,7 @@ impl Shared {
                 // It waits for the room that others leave.
                 Err(Error::Full) => {
                     self.orphans.lock().insert(node.id);
-                    self.nodes.lock().insert(node.id, node);
+                    self.list_again(&node);
                 }
                 Err(err) => log!(
                     Error,
@@ -743,6 +747,13 @@ impl Shared {
         Some(node)
     }
 
+    /// Puts `node`, which did not go, back in `nodes`.
+    fn list_again(&self, node: &Arc<Node>) {
+        let mut nodes = self.nodes.lock();
+        node.pages.note_again();
+        nodes.insert(node.id, node.clone());
+    }
+
     /// `node` is not in `nodes` any more, and in [`leaving`](Self::leaving)
     /// before others see that.
     fn leaves(&self, nodes: SpinLockGuard<'_, BTreeMap<u64, Arc<Node>>>, node: Option<&Arc<Node>>) {
@@ -771,7 +782,13 @@ impl Shared {
     fn reclaim_between(&self) {
         if self.reclaims_between.load(Ordering::Acquire) {
             let of = |node: &Arc<Node>| node.reclaim_of(&Choice::all(), usize::MAX);
-            let dropped = self.nodes_of(None).iter().map(of).sum();
+            let mut dropped = 0;
+            self.table().each_of(None, |node| {
+                dropped += of(&node);
+                true
+            });
+            let leaving = self.leaving.lock().clone();
+            dropped += leaving.as_ref().map_or(0, of);
             self.dropped_between.fetch_add(dropped, Ordering::Relaxed);
         }
     }
@@ -783,7 +800,7 @@ impl Shared {
             return;
         };
         if failed {
-            self.nodes.lock().insert(node.id, node.clone());
+            self.list_again(&node);
             self.has_left();
             return;
         }
@@ -802,48 +819,47 @@ impl Shared {
         }
     }
 
-    /// Drops up to `want` clean pages no one holds or maps, then the names
-    /// that directories were asked for. Takes no lock it would wait for and
-    /// allocates nothing; see [`reclaim`]. The lock of the volume is not for
-    /// here, as it takes a spin lock to let go of it. So leaves of the tree
-    /// go later, if there is not enough of the rest.
-    fn reclaim(&self, choice: &Choice, want: usize) -> usize {
-        let Some(nodes) = self.nodes.try_lock() else {
-            return 0;
-        };
-        let mut dropped = 0;
-        for node in nodes.values() {
-            if dropped >= want {
-                return dropped;
-            }
-            dropped += node.reclaim(choice, want - dropped);
+    /// The files in memory, for reclaim.
+    fn table(&self) -> Table<'_, u64, Node> {
+        Table {
+            files: &self.nodes,
+            filled: &self.filled,
         }
+    }
+
+    /// Drops up to `want` clean pages of `choice` that no one holds or maps,
+    /// then the names that directories were asked for. Without `waits` it takes
+    /// no lock it would wait for and allocates nothing; see [`reclaim`]. The
+    /// lock of the volume is not for here, as it takes a spin lock to let go of
+    /// it. So leaves of the tree go later, if there is not enough of the rest.
+    fn reclaim(&self, choice: &Choice, want: usize, waits: bool) -> usize {
+        let mut dropped = self.table().reclaim(choice, want, waits);
         if dropped < want {
-            let leaving = self.leaving.try_lock();
-            let node = leaving.as_ref().and_then(|leaving| leaving.as_ref());
-            dropped += node.map_or(0, |node| node.reclaim(choice, want - dropped));
+            dropped += self.reclaim_leaving(choice, want - dropped, waits);
         }
-        for node in nodes.values() {
-            if dropped >= want {
-                break;
-            }
-            dropped += node.try_forget_names();
+        if choice.account().is_none() && dropped < want {
+            let left = want - dropped;
+            dropped += self.table().forget_names(left, waits, |node| &node.names);
         }
-        if dropped < want {
+        if choice.account().is_none() && dropped < want {
             self.volume.ask(want - dropped);
         }
         dropped
     }
 
-    /// The files that may have pages charged to `account` or below it, or
-    /// all that have any.
-    fn nodes_of(&self, account: Option<&Account>) -> Vec<Arc<Node>> {
-        let nodes = self.nodes.lock();
-        let leaving = self.leaving.lock();
-        let all = nodes.values().chain(leaving.iter());
-        all.filter(|node| node.has_pages_of(account))
-            .cloned()
-            .collect()
+    /// [`Shared::reclaim`] of the file that leaves.
+    fn reclaim_leaving(&self, choice: &Choice, want: usize, waits: bool) -> usize {
+        match waits {
+            true => {
+                let leaving = self.leaving.lock().clone();
+                leaving.map_or(0, |node| node.reclaim_of(choice, want))
+            }
+            false => {
+                let leaving = self.leaving.try_lock();
+                let node = leaving.as_ref().and_then(|leaving| leaving.as_ref());
+                node.map_or(0, |node| node.reclaim(choice, want))
+            }
+        }
     }
 
     /// Forgets up to `want` inodes that nothing holds and that have no page
@@ -861,7 +877,7 @@ impl Shared {
                     seen += 1;
                     next = id.checked_add(1);
                 });
-                let unused = looked_at.filter(|(_, node)| node.is_unused() && node.has_no_pages());
+                let unused = looked_at.filter(|(_, node)| node.is_unused() && node.pages.is_empty());
                 let unused: Vec<u64> = unused.map(|(&id, _)| id).collect();
                 if seen < AT_ONCE {
                     next = None;
@@ -988,7 +1004,7 @@ fn mounted() -> Vec<Arc<Shared>> {
     MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
-impl InMemory for Node {
+impl HasPages for Node {
     fn pages(&self) -> &Pages {
         &self.pages
     }
@@ -1001,6 +1017,14 @@ impl InMemory for Node {
         let unsaved = self.unsaved.try_lock();
         unsaved.is_none_or(|unsaved| unsaved.contains(index))
     }
+
+    fn leave_if_empty(&self) {
+        // Held until then: who adds a name notes the file under the lock.
+        let names = self.names.try_lock();
+        if names.as_ref().is_some_and(|names| names.is_empty()) {
+            self.pages.leave_if_empty();
+        }
+    }
 }
 
 impl Clocked for Shared {
@@ -1012,7 +1036,7 @@ impl Clocked for Shared {
         any: bool,
     ) -> (usize, bool) {
         self.clock
-            .drop_mapped(&self.nodes, choice, want, visits, any)
+            .drop_mapped(&self.table(), choice, want, visits, any)
     }
 }
 
@@ -1023,23 +1047,16 @@ pub(super) fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
         .map(|shared| shared as Arc<dyn Clocked>)
 }
 
-/// Drops up to `want` clean pages that no one maps and that were not used
-/// since the last sweep, for as long as `visits` are left. Never waits for a
-/// lock and allocates nothing.
-pub(super) fn sweep(choice: &Choice, want: usize, visits: &mut usize) -> usize {
-    let Some(mounted) = MOUNTED.try_lock() else {
-        return 0;
-    };
-    let mut dropped = 0;
-    for shared in mounted.iter().filter_map(Weak::upgrade) {
-        if dropped >= want || *visits == 0 {
-            break;
-        }
-        dropped += shared
-            .clock
-            .sweep(&shared.nodes, choice, want - dropped, visits);
-    }
-    dropped
+/// See [`super::ext4::sweep`].
+pub(super) fn sweep(
+    nth: usize,
+    choice: &Choice,
+    want: usize,
+    visits: &mut usize,
+) -> Option<(usize, bool)> {
+    let mounted = MOUNTED.try_lock()?;
+    let shared = mounted.iter().filter_map(Weak::upgrade).nth(nth)?;
+    Some(shared.clock.sweep(&shared.table(), choice, want, visits))
 }
 
 /// Drops up to about `want` clean cache pages no one maps, from every mounted
@@ -1054,25 +1071,16 @@ pub(super) fn reclaim(choice: &Choice, want: usize) -> usize {
         if dropped >= want {
             break;
         }
-        dropped += shared.reclaim(choice, want - dropped);
+        dropped += shared.reclaim(choice, want - dropped, false);
     }
     dropped
 }
 
 /// See [`super::caches::reclaim_of`].
 pub(super) fn reclaim_of(choice: &Choice, want: usize) -> usize {
-    let account = choice.account();
     let mut dropped = 0;
     for shared in mounted() {
-        for node in shared.nodes_of(account) {
-            if dropped >= want {
-                return dropped;
-            }
-            dropped += node.reclaim_of(choice, want - dropped);
-        }
-    }
-    if account.is_none() && dropped < want {
-        dropped += reclaim(choice, want - dropped);
+        dropped += shared.reclaim(choice, want.saturating_sub(dropped), true);
     }
     dropped
 }
@@ -1107,6 +1115,15 @@ pub(super) fn forget_unused(want: usize) -> usize {
     freed
 }
 
+/// See [`super::ext4::unknown`].
+#[cfg(feature = "ktest")]
+pub(super) fn unknown() -> usize {
+    mounted()
+        .iter()
+        .map(|shared| shared.table().unknown())
+        .sum()
+}
+
 /// About how many bytes of the trees could go when memory is short.
 pub(super) fn reclaimable() -> usize {
     volume::reclaimable()
@@ -1121,12 +1138,10 @@ pub(super) fn held_data() -> usize {
 pub(super) fn unmap_of(choice: &Choice, want: usize) -> usize {
     let mut unmapped = 0;
     for shared in mounted() {
-        for node in shared.nodes_of(choice.account()) {
-            if unmapped >= want {
-                return unmapped;
-            }
-            unmapped += node.unmap_of(choice, want - unmapped);
-        }
+        shared.table().each_of(choice.account(), |node| {
+            unmapped += node.unmap_of(choice, want.saturating_sub(unmapped));
+            unmapped < want
+        });
     }
     unmapped
 }
@@ -1321,6 +1336,7 @@ fn start(
         device: claim.device.clone(),
         nodes: SpinLock::new(BTreeMap::new()),
         leaving: SpinLock::new(None),
+        filled: Arc::default(),
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),

@@ -17,6 +17,7 @@ mod buffer;
 pub use buffer::{Bounce, Submitted};
 pub mod cache;
 mod file;
+pub mod filled;
 pub(crate) mod known;
 pub mod loop_device;
 pub(crate) mod lower;
