@@ -16,15 +16,15 @@ use super::build::{
 };
 use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
-    CONTAINER_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST, FAR_END_TEST,
-    FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
-    KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST,
-    MAIL_RESETS, MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST,
-    NETWORK_TEST, NFS_CARRIED_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST,
-    PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST,
-    SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
-    TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
+    CONTAINER_TEST, DAMAGE_TEST, DATABASES_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST,
+    FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART,
+    KEXEC_DISKS, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST,
+    MADE_DISKS_TEST, MAIL_RESETS, MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST,
+    NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST,
+    OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST,
+    RINGS_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -270,6 +270,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (OVERLAYS_TEST, run_overlays),
         (CONTAINER_TEST, run_container),
         (TAILNET_TEST, run_tailnet),
+        (DATABASES_TEST, run_databases),
         (UNITS_TEST, run_units),
         (MOMENTS_TEST, run_moments),
         (SECRETS_TEST, run_secrets),
@@ -723,6 +724,14 @@ fn run_tailnet(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: Tailscale went on under 6 kernels";
     let options = "init=/libexec/tailnet_stays panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has programs with rings of `io_uring` go on, and their files on the disk.
+fn run_databases(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: databases went on under 6 kernels";
+    let options = "init=/libexec/databases_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what

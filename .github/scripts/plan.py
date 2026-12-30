@@ -589,6 +589,8 @@ def matrix(tree, plan, seconds):
         if any(rest.values()):
             alone = one_cpu and [name for name in one_cpu if name not in own]
             others = [name for name in own if name.startswith("console::")]
+            if not is_whole:
+                others += [name for name in table["named"] if name not in rest["epitaph"]]
             chosen, boots = part("boots", rest, alone, others)
             if any(name.split("::")[0] == "kexec" for name, _ in boots):
                 found["builds"].append(build("", [*chosen, "--share rest"]))

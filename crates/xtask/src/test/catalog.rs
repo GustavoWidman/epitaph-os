@@ -1153,6 +1153,7 @@ pub(super) const NAMESPACES_TEST: &str = "kexec::namespaces";
 pub(super) const OVERLAYS_TEST: &str = "kexec::overlays";
 pub(super) const CONTAINER_TEST: &str = "kexec::container";
 pub(super) const TAILNET_TEST: &str = "kexec::tailnet";
+pub(super) const DATABASES_TEST: &str = "kexec::databases";
 pub(super) const UNITS_TEST: &str = "kexec::units";
 pub(super) const MOMENTS_TEST: &str = "kexec::moments";
 pub(super) const SECRETS_TEST: &str = "kexec::secrets";
@@ -1194,6 +1195,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     OVERLAYS_TEST,
     CONTAINER_TEST,
     TAILNET_TEST,
+    DATABASES_TEST,
     UNITS_TEST,
     MOMENTS_TEST,
     SECRETS_TEST,

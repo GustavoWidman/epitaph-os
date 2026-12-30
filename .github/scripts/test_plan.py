@@ -190,6 +190,25 @@ class Choice(unittest.TestCase):
         self.assertNotIn("kexec", options_of(found["aarch64"]))
         self.assertEqual([it["key"] for it in found["aarch64"]["builds"]], [""])
 
+    def test_a_test_that_has_to_be_named_is_in_no_other_plan(self):
+        test = "kexec::databases"
+        self.assertIn(test, TREE.areas["named"])
+        for path, has in {
+            "crates/kernel/src/sched/mod.rs": False,
+            "userspace/tests/disk/src/timers.rs": False,
+            "crates/kernel/src/uring/mod.rs": True,
+            "crates/kernel/src/process/rest.rs": True,
+            "crates/handover/src/lib.rs": True,
+        }.items():
+            with self.subTest(path):
+                options = options_of(boots(choose(path))["x86_64"])
+                self.assertIn(" kexec ", options)
+                self.assertEqual(f" {test}" in options.replace(f"--skip {test}", ""), has)
+                self.assertEqual(f"--skip {test}" in options, not has)
+        # A pull request without the suite has nothing to leave out.
+        self.assertNotIn(test, options_of(boots(choose("crates/kernel/src/uring/mod.rs"))["aarch64"]))
+        self.assertNotIn(test, options_of(boots(plan.choose(TREE, [], None, False))["x86_64"]))
+
     def test_a_changed_test_runs_wherever_it_can(self):
         found = boots(choose("userspace/tests/cases/src/bin/rseq.rs"))
         native = found["x86_64"]["boots"]

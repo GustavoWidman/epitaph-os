@@ -80,6 +80,10 @@ everything = [
 # Tests that no run of the checks has.
 never = ["mail-epitaph::bench"]
 
+# Tests that a pull request has only if an area or a file names them, and not by
+# the suite that they are in. A whole run has them all.
+named = ["kexec::databases"]
+
 # What `@short` stands for below: the suites of x86_64 that take less than two
 # minutes, with a crash of each kind. The machines there have the CPUs of the
 # runner, so all of these cost less than one long suite does emulated, and a
@@ -338,6 +342,19 @@ paths = [
 ]
 x86_64 = ["kexec"]
 aarch64 = ["kexec::fsck", "kexec::program", "kexec::family"]
+
+# Rings of `io_uring` that programs go on with, as those of nixpkgs use them.
+[area.databases]
+paths = [
+    "crates/handover/",
+    "crates/kernel/src/kexec/",
+    "crates/kernel/src/process/rest.rs",
+    "crates/kernel/src/uring/",
+    "crates/uring/",
+    "userspace/tests/disk/src/daemons.rs",
+    "userspace/tests/disk/src/databases_stay*",
+]
+x86_64 = ["kexec::databases"]
 
 # The service manager, what NixOS gives it, and all that it is built from.
 [area.manager]
