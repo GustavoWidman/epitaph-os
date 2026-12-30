@@ -113,6 +113,14 @@ pub fn keeps_numbers(record: &Record, number: u32) -> bool {
         || is_disk_or_memory(record, number)
 }
 
+/// Whether the next kernel finds a file of the filesystem that has no place in
+/// the record, by its inode number or among the [files of
+/// NFS](crate::parts::NfsFiles).
+pub fn has_file_again(record: &Record, number: u32) -> bool {
+    let made = find(&record.kernel_filesystems, |at| at.number, number);
+    keeps_numbers(record, number) || made.is_some_and(is_nfs)
+}
+
 /// Whether the kernel makes the files of the filesystem itself. Those of an
 /// overlay are in its layers, and those of NFS at a server.
 fn is_made(record: &Record, number: u32) -> bool {
