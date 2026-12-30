@@ -7,6 +7,7 @@ pub mod automounts;
 pub mod changes;
 pub mod clocks;
 pub mod consoles;
+pub mod daemons;
 pub mod disciplines;
 pub mod ends;
 pub mod manager;
