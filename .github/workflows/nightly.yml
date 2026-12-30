@@ -6,8 +6,10 @@ name: nightly
 # See docs/testing.md.
 on:
   schedule:
-    # 03:00 in Brasília.
-    - cron: "0 6 * * *"
+    # 21:07 in Brasília. GitHub starts a scheduled run when it has room, mostly
+    # six to ten hours later, which is the early morning. Pull requests need the
+    # machines by day.
+    - cron: "7 0 * * *"
   workflow_dispatch:
 
 concurrency:
