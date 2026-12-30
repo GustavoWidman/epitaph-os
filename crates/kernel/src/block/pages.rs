@@ -228,6 +228,10 @@ impl PageList {
     }
 }
 
+/// At how many pages and inodes those who want memory looked.
+#[cfg(feature = "ktest")]
+pub static LOOKS: AtomicU64 = AtomicU64::new(0);
+
 /// What [`Pages::leave_if_empty`] calls between its look and what it does.
 #[cfg(feature = "ktest")]
 static AS_ONE_LEAVES: IrqSpinLock<Option<fn()>> = IrqSpinLock::new(None);
@@ -1113,6 +1117,8 @@ fn drop_if_unused(
     choice: &Choice,
     keep: &dyn Fn(u64) -> bool,
 ) -> bool {
+    #[cfg(feature = "ktest")]
+    LOOKS.fetch_add(1, Ordering::Relaxed);
     let Some(Slot::Ready(page, used)) = settled(slots, index) else {
         return false;
     };

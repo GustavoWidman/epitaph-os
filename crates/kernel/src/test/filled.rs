@@ -329,10 +329,9 @@ fn nothing_goes_but_stuck_pages() -> TestResult {
     file.have_stuck(0..PAGES);
     let choice = Choice::new(None, Reclaimer::Direct);
     let look = || {
-        let before = served::LOOKS.load(Ordering::Relaxed);
+        let before = pages::LOOKS.load(Ordering::Relaxed);
         let dropped = caches::drop_all_unused(&choice, 1024);
-        let looks = served::LOOKS.load(Ordering::Relaxed) - before;
-        (dropped, looks as u64)
+        (dropped, pages::LOOKS.load(Ordering::Relaxed) - before)
     };
     // What other tests left goes first.
     let ends = (0..1000).any(|_| look().0 == 0);
