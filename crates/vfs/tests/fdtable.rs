@@ -80,6 +80,33 @@ fn freed_descriptors_below_the_open_ones_come_back_first() {
 }
 
 #[test]
+fn a_look_at_the_files_keeps_none_open() {
+    let world = world();
+    let table = &world.files;
+    let null = world.open("/null", RDWR, 0).unwrap();
+    for fd in [1, 63, 64, 300] {
+        table.dup2(null, fd).unwrap();
+    }
+    for count in 1..=6 {
+        let (mut seen, mut next) = (0, Some(0));
+        while let Some(first) = next {
+            let before = seen;
+            next = table.look_at(first, count, |file| {
+                assert!(file.path().is_some());
+                seen += 1;
+            });
+            assert!((1..=count).contains(&(seen - before)));
+        }
+        assert_eq!(seen, 5);
+    }
+    assert_eq!(table.look_at(301, 1, |_| unreachable!()), None);
+    let _reserved = table.reserve().unwrap();
+    assert_eq!(table.look_at(2, 1, |_| unreachable!()), Some(63));
+    table.close_range(0, u32::MAX, false).unwrap();
+    assert_eq!(releases(&world), 1);
+}
+
+#[test]
 fn dup_shares_the_open_file_description() {
     let world = world();
     let fd = world.open("/f", RDONLY, 0).unwrap();
