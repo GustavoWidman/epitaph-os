@@ -10,9 +10,9 @@ use crate::{
     order::sort_by_key,
     parts::{
         Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, DiskSettings, FatVolume,
-        File, GoesOn, Gone, Handlers, Host, Interest, Interests, Life, Mapping, News, Object,
-        Owner, Phase, Pipe, Place, PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting,
-        Space, TcpConnection, TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock,
+        File, GoesOn, Gone, Handlers, Host, Interest, Interests, Life, Mapping, Marks, News,
+        Object, Owner, Phase, Pipe, Place, PortShare, Process, ProcessTimer, Run, RunMarks, Runs,
+        Setting, Space, TcpConnection, TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock,
         TimerTells, To, Worker,
     },
     record::place_of,
@@ -47,6 +47,7 @@ mod overlay;
 mod queues;
 mod raw;
 mod requests;
+mod rings;
 mod routes;
 mod screens;
 mod seccomp;
@@ -134,6 +135,7 @@ impl Record {
         mounts::check_holders(self)?;
         requests::check(self)?;
         native::check(self)?;
+        rings::check(self)?;
         log::check(self)?;
         autofs::check(self)?;
         terminals::check(self)?;
@@ -240,6 +242,7 @@ impl Record {
             && self.epolls.is_empty()
             && self.interests.is_empty()
             && self.native_queues.is_empty()
+            && self.io_rings.is_empty()
             && self.handles.is_empty()
             && self.queue_events.is_empty()
             && self.timers.is_empty()
@@ -354,6 +357,7 @@ impl Record {
             | To::Signals(_)
             | To::Epoll(_)
             | To::NativeQueue(_)
+            | To::IoRing(_)
             | To::PidFd(_)
             | To::Unix(_)
             | To::Watcher(_)
@@ -438,12 +442,19 @@ impl Record {
             }
             free = end;
             if mapping.object != 0 {
-                exists(&self.objects, |at| at.number, mapping.object, NO_OBJECT)?;
+                let object = find(&self.objects, |at| at.number, mapping.object);
+                let object = object.ok_or(NO_OBJECT)?;
+                let is_ring = mapping.is_shared && object.contents == Contents::Ring;
+                if mapping.marks.contains(Marks::OF_RING) && !is_ring {
+                    return Err("the mark of a ring on what is none");
+                }
                 let pages = (end - start) / PAGE;
                 let last = mapping.first_page.checked_add(pages);
                 last.ok_or("a mapping past the end of all pages")?;
             } else if mapping.is_shared {
                 return Err("a shared mapping of nothing");
+            } else if mapping.marks.contains(Marks::OF_RING) {
+                return Err("the mark of a ring on what is none");
             }
         }
         Ok(())

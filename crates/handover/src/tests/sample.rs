@@ -375,6 +375,12 @@ fn space() -> Space {
                 ..mapping(0x6100_0000, 0x6100_2000, RW)
             },
             Mapping {
+                marks: Marks::OF_RING,
+                object: 6,
+                is_shared: true,
+                ..mapping(0x6180_0000, 0x6180_2000, RW)
+            },
+            Mapping {
                 object: 2,
                 name: Name::Vvar,
                 ..mapping(0x6fff_e000, 0x6fff_f000, Protection::READ)
@@ -417,8 +423,8 @@ fn other_space() -> Space {
         name: Name::Segment(1),
         ..mapping(0x6300_0000, 0x6300_2000, Protection::READ)
     };
-    other.mappings.insert(5, shared);
-    other.mappings.insert(6, attached);
+    other.mappings.insert(6, shared);
+    other.mappings.insert(7, attached);
     other
 }
 
@@ -3032,6 +3038,7 @@ fn machine_and_program() -> Record {
             },
         ],
         native_queues: Vec::new(),
+        io_rings: Vec::new(),
         rulesets: rulesets(),
         landlock_rules: rules(),
         layers: layers(),
@@ -3277,6 +3284,7 @@ fn with_sockets() -> Record {
     super::nfs::add(&mut record);
     super::disks::add(&mut record);
     add_holder(&mut record);
+    super::rings::add(&mut record);
     super::native::add(&mut record);
     record
 }

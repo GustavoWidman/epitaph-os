@@ -20,7 +20,7 @@ use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
     parts::{
-        Interface, Interfaces, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
+        Interface, Interfaces, KeptResult, NetNamespace, Network, Payer, Run, RunMarks, TunDevice,
         INSTRUCTION_BYTES,
     },
     section::{Sink, Sum},
@@ -101,6 +101,11 @@ const COSTS: Costs = Costs {
     served: 256,
     // They are in one block, which may be twice as long.
     queue_event: 2 * size_of::<abi::native::Event>() as u64,
+    // With its file.
+    io_ring: 2048,
+    // Its place in a list, which may be twice as long.
+    ring_page: 2 * size_of::<PhysAddr>() as u64,
+    kept_result: 2 * size_of::<KeptResult>() as u64,
     // The same as for one of TCP.
     datagram_socket: 2560,
     // With its hook, of which there may be two lists.

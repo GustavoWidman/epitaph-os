@@ -828,7 +828,7 @@ fn in_order(mut record: Box<Record>) -> Box<Record> {
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
-            To::NativeQueue(_) => {}
+            To::NativeQueue(_) | To::IoRing(_) => {}
             To::Line(_)
             | To::Master(_)
             | To::Queue(_)
@@ -1027,6 +1027,7 @@ fn by_name(mut record: Box<Record>) -> Box<Record> {
             | To::Signals(_)
             | To::Epoll(_)
             | To::NativeQueue(_)
+            | To::IoRing(_)
             | To::PidFd(_)
             | To::TcpSocket(_)
             | To::UdpSocket(_)

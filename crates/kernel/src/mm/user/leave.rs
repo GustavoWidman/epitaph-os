@@ -627,7 +627,7 @@ fn mapping(vma: &Vma, objects: &Objects<'_>) -> Result<Mapping, Errno> {
     })
 }
 
-pub(super) const MARKS: [(Traits, Marks); 13] = [
+pub(super) const MARKS: [(Traits, Marks); 14] = [
     (Traits::DONT_FORK, Marks::DONT_FORK),
     (Traits::WIPE_ON_FORK, Marks::WIPE_ON_FORK),
     (Traits::DONT_DUMP, Marks::DONT_DUMP),
@@ -641,6 +641,7 @@ pub(super) const MARKS: [(Traits, Marks); 13] = [
     (Traits::DROPPABLE, Marks::DROPPABLE),
     (Traits::GROWS_DOWN, Marks::GROWS_DOWN),
     (Traits::NO_RESERVE, Marks::NO_RESERVE),
+    (Traits::PINNED, Marks::OF_RING),
 ];
 
 /// Fails for one that [`MARKS`] does not have, which a program would miss.

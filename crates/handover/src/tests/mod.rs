@@ -16,6 +16,7 @@ mod order;
 mod pages;
 mod queues;
 mod raw;
+mod rings;
 pub mod sample;
 mod tcp;
 mod time;

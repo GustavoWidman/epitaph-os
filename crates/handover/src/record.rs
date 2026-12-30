@@ -9,8 +9,8 @@ use crate::{
         Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll, EventFd,
         File, FrameMarks, Frames, FurtherOptions, Gone, Group, GroupFile, GroupOpening,
         GroupPrograms, GroupReports, Groups, Handlers, Handles, Heard, Interests, Interface,
-        InterfaceAddress, Interfaces, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks,
-        Log, LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
+        InterfaceAddress, Interfaces, IoRing, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease,
+        Locks, Log, LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
         MappedTarget, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue,
         Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, NativeQueue,
         Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
@@ -119,6 +119,7 @@ pub struct Record {
     pub epolls: Vec<Epoll>,
     /// Those of the calls of Epitaph's own.
     pub native_queues: Vec<NativeQueue>,
+    pub io_rings: Vec<IoRing>,
     pub rulesets: Vec<Ruleset>,
     pub landlock_rules: Vec<Rules>,
     pub layers: Vec<Layer>,
@@ -237,6 +238,21 @@ impl Record {
         of_owner.map(|runs| &runs.runs[..])
     }
 
+    /// The pages of `owner` from the run with page `first` on, or from the next
+    /// one if that is not there. They have to be in order.
+    pub(crate) fn runs_from(&self, owner: Owner, first: u64) -> impl Iterator<Item = &Run> {
+        let place = place_of(&owner);
+        let is_before = move |run: &Run| run.page + u64::from(run.count) <= first;
+        let at = self.runs.partition_point(|runs| {
+            let own = place_of(&runs.owner);
+            own < place || own == place && runs.runs.last().is_none_or(is_before)
+        });
+        let from_there = self.runs[at..].iter();
+        let of_owner = from_there.take_while(move |runs| runs.owner == owner);
+        let of_owner = of_owner.flat_map(|runs| &runs.runs);
+        of_owner.skip_while(move |run| is_before(run))
+    }
+
     /// The pages of the address space `number` that are in swap.
     pub fn swapped_of(&self, number: u32) -> &[SwappedPages] {
         let all = &self.swapped_pages;
@@ -331,6 +347,7 @@ impl Record {
             notices: Vec::new(),
             epolls: Vec::new(),
             native_queues: Vec::new(),
+            io_rings: Vec::new(),
             rulesets: Vec::new(),
             landlock_rules: Vec::new(),
             layers: Vec::new(),
@@ -505,6 +522,7 @@ impl Record {
         all(taker, &self.tun_queues)?;
         all(taker, &self.epolls)?;
         all(taker, &self.native_queues)?;
+        all(taker, &self.io_rings)?;
         all(taker, &self.rulesets)?;
         all(taker, &self.landlock_rules)?;
         all(taker, &self.layers)?;
@@ -753,6 +771,7 @@ pub(crate) struct Parts {
     notices: Vec<Notices>,
     epolls: Vec<Epoll>,
     native_queues: Vec<NativeQueue>,
+    io_rings: Vec<IoRing>,
     rulesets: Vec<Ruleset>,
     landlock_rules: Vec<Rules>,
     layers: Vec<Layer>,
@@ -898,6 +917,7 @@ impl Parts {
             Notices::KIND => found.read_into(&mut self.notices),
             Epoll::KIND => found.read_into(&mut self.epolls),
             NativeQueue::KIND => found.read_into(&mut self.native_queues),
+            IoRing::KIND => found.read_into(&mut self.io_rings),
             Ruleset::KIND => found.read_into(&mut self.rulesets),
             Rules::KIND => found.read_into(&mut self.landlock_rules),
             Layer::KIND => found.read_into(&mut self.layers),
@@ -1062,6 +1082,7 @@ impl Parts {
             notices: self.notices,
             epolls: self.epolls,
             native_queues: self.native_queues,
+            io_rings: self.io_rings,
             rulesets: self.rulesets,
             landlock_rules: self.landlock_rules,
             layers: self.layers,
