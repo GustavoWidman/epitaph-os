@@ -1599,6 +1599,14 @@ fn is_disturbed(thread: &Thread) -> bool {
         || deliverable(thread)
 }
 
+/// [`pending`], but for a rest of all programs: for a wait that goes on through
+/// that, as whoever it is for would take the rest for a signal.
+pub(crate) fn is_interrupted() -> bool {
+    with_thread(|thread| {
+        thread.work.has_any() || is_disturbed(thread) && !coredump::goes_on(thread)
+    })
+}
+
 /// When a call that ends with `restart` gives up: at `deadline`, unless the
 /// kernel makes it again after a rest.
 pub fn deadline_of(restart: Restart, deadline: Option<Instant>) -> Option<Instant> {

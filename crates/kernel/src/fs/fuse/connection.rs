@@ -623,7 +623,7 @@ impl Connection {
 
     /// Waits for the answer to `call`, which `task`, the caller, made. The
     /// server hears of a signal, and goes on or not. Only the end of the
-    /// caller ends the wait.
+    /// caller ends the wait. Of a rest of all programs the server hears nothing.
     /// If it `stays`, the server gets the request nevertheless.
     fn wait_for(
         &self,
@@ -653,11 +653,11 @@ impl Connection {
                 sched::sleep_until_woken(None, || task.is_woken());
                 continue;
             }
-            if !is_interrupted && signal::pending() {
+            if !is_interrupted && signal::is_interrupted() {
                 is_interrupted = true;
                 self.change(|queue| queue.interrupt(key));
             }
-            let has_news = || gives_up() || !is_interrupted && signal::pending();
+            let has_news = || gives_up() || !is_interrupted && signal::is_interrupted();
             sched::sleep_until_woken(None, || task.is_woken() || has_news());
         }
     }

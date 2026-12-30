@@ -16,11 +16,14 @@ use super::{
     check,
     last_pages::space_with_a_word,
     process::{Gone, Lone},
-    rounds_of_race, Test, TestResult,
+    rounds_of_race,
+    sched::Join,
+    Test, TestResult,
 };
 use crate::{
     arch::{TrapFrame, UserFrame as _},
     exec::HOST_PERSONALITY,
+    fs::fuse::test::Played,
     kexec::memory::scarce,
     namespace::PidNs,
     process::{
@@ -41,6 +44,7 @@ pub(super) const TESTS: &[Test] = &[
     ("all_come_and_go_on", all_come_and_go_on),
     ("one_that_does_not_come", one_that_does_not_come),
     ("one_that_ends_is_missed", one_that_ends_is_missed),
+    ("one_that_waits_for_a_server", one_that_waits_for_a_server),
     ("one_that_is_stopped", one_that_is_stopped),
     ("one_that_goes_through", one_that_goes_through),
     ("one_whose_peer_closes", one_whose_peer_closes),
@@ -244,6 +248,40 @@ fn one_with_a_worker() -> TestResult {
         check(!job.1.load(Ordering::Acquire), "a worker is to rest")?;
         drop(freeze);
         programs.have_gone_on(1, 0)
+    })
+}
+
+/// One in the middle of a call waits for the answer of a server of FUSE. That is
+/// not told to give up, as it is for a signal, and the program rests once it
+/// has the answer.
+fn one_that_waits_for_a_server() -> TestResult {
+    with(1, |programs| {
+        let server = Arc::new(Played::new()?);
+        let is_answered = Arc::new(AtomicBool::new(false));
+        let (shared, asked, answered) =
+            (programs.shared.clone(), server.clone(), is_answered.clone());
+        programs.add(move || {
+            answered.store(asked.ask().is_ok(), Ordering::Release);
+            rests(&shared);
+        })?;
+        soon("nobody asks", || server.is_asked())?;
+        let unique = server.read()?;
+        let asks = programs.all[1].task.clone();
+        let join = Join::new();
+        let played = server.clone();
+        join.spawn(move || {
+            let is_held = || asks.user().is_some_and(rest::is_due);
+            let held = soon("it does not hear of the rest", is_held);
+            sched::sleep(20 * MOMENT);
+            let is_told = played.is_asked();
+            played.answer(unique)?;
+            held?;
+            check(!is_told, "the server hears of the rest")
+        })?;
+        let freeze = programs.freeze().map(drop);
+        join.wait(1)?;
+        check(freeze.is_ok(), "they do not rest")?;
+        soon("the call failed", || is_answered.load(Ordering::Acquire))
     })
 }
 
