@@ -125,6 +125,15 @@ fn a_set_empties_over_an_open_range() {
 }
 
 #[test]
+fn a_set_holds_the_last_pages_there_are() {
+    let mut set = PageSet::new();
+    assert_eq!(set.insert(u64::MAX - 2..u64::MAX), 2);
+    assert_eq!(pages(&set), [u64::MAX - 2, u64::MAX - 1]);
+    assert_eq!(set.remove(u64::MAX - 1..u64::MAX), 1);
+    assert_eq!(set.first(0), Some(u64::MAX - 2));
+}
+
+#[test]
 fn a_union_counts_shared_pages_once() {
     let (mut one, mut other) = (PageSet::new(), PageSet::new());
     one.insert(0..70);
