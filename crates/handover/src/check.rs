@@ -38,6 +38,7 @@ mod made;
 mod mounts;
 mod multicast;
 mod namespaces;
+mod native;
 mod netfilter;
 mod nets;
 mod nfs;
@@ -132,6 +133,7 @@ impl Record {
         disks::check(self)?;
         mounts::check_holders(self)?;
         requests::check(self)?;
+        native::check(self)?;
         log::check(self)?;
         autofs::check(self)?;
         terminals::check(self)?;
@@ -237,6 +239,9 @@ impl Record {
             && self.waiting.is_empty()
             && self.epolls.is_empty()
             && self.interests.is_empty()
+            && self.native_queues.is_empty()
+            && self.handles.is_empty()
+            && self.queue_events.is_empty()
             && self.timers.is_empty()
             && self.gone.is_empty()
             && self.rulesets.is_empty()
@@ -321,7 +326,7 @@ impl Record {
             Contents::File(_) if object.len != 0 => Err("a length that is the file's"),
             Contents::File(place) => is_there(place),
             Contents::VdsoInTime(other) => self.check_copy(object, *other),
-            Contents::Vdso(_) | Contents::Memory(_) | Contents::Ring => Ok(()),
+            Contents::Vdso(_) | Contents::Memory(_) | Contents::Ring | Contents::Pool(_) => Ok(()),
         })?;
         each(&self.spaces, |space| {
             space.executable.iter().try_for_each(is_there)
@@ -348,6 +353,7 @@ impl Record {
             | To::NetlinkSocket(_)
             | To::Signals(_)
             | To::Epoll(_)
+            | To::NativeQueue(_)
             | To::PidFd(_)
             | To::Unix(_)
             | To::Watcher(_)
@@ -674,18 +680,21 @@ impl Record {
         }
     }
 
-    /// Each has the one file that it was made with, unless its connection is
-    /// there without a program.
+    /// Each has the one file that it was made with, or a queue serves it
+    /// without one, unless its connection is there without a program.
     fn check_files_of_sockets(&self) -> Result<(), Error> {
         let is_open = |socket: &&TcpSocket| {
             let own = find(&self.tcp_connections, |at| at.socket, socket.number);
             own.is_none_or(|own| own.stage == TcpStage::Open)
         };
-        let mut numbers = list_of(self.files.len()).map_err(|why| why.of(File::NAME))?;
+        let served = self.served_connections().filter(|served| served.file == 0);
+        let count = self.files.len() + served.clone().count();
+        let mut numbers = list_of(count).map_err(|why| why.of(File::NAME))?;
         numbers.extend(self.files.iter().filter_map(|file| match file.to {
             To::TcpSocket(number) => Some(number),
             _ => None,
         }));
+        numbers.extend(served.map(|served| served.socket));
         sort_by_key(&mut numbers, |number| *number);
         match numbers
             .iter()

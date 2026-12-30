@@ -272,6 +272,7 @@ pub fn objects(
                 let copy = vdso::copy_for_time(pages).ok_or(Errno::ENOMEM)?;
                 One::VdsoInTime(*vdso, Arc::new(copy))
             }
+            Contents::Pool(_) => return Err(Errno::EINVAL),
         };
         objects.push((object.number, made));
     }

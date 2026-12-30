@@ -39,6 +39,7 @@ use crate::{
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     namespace::NetNs,
+    native,
     netdev::{config::record::routes::Paths, made::Made, qdisc, wireguard},
     percpu,
     process::{arrive, Mm},
@@ -90,6 +91,16 @@ const COSTS: Costs = Costs {
     pipe_page: PAGE + 32,
     // With its place in the epoll, at the file, and among those who wait.
     interest: 512,
+    // With its memory's lists of what each CPU fills.
+    native_queue: 4096,
+    // Its header, and its place in lists that may be twice as long.
+    block: 192,
+    // The same, and its number among those that are free.
+    place: 2 * (native::queue::PLACE_BYTES + size_of::<u32>()) as u64,
+    // Its bell.
+    served: 256,
+    // They are in one block, which may be twice as long.
+    queue_event: 2 * size_of::<abi::native::Event>() as u64,
     // The same as for one of TCP.
     datagram_socket: 2560,
     // With its hook, of which there may be two lists.

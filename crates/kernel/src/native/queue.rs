@@ -78,6 +78,9 @@ struct Slot {
     served: Option<Served>,
 }
 
+/// The bytes that a place takes.
+pub const PLACE_BYTES: usize = size_of::<Slot>();
+
 #[derive(Default)]
 struct State {
     slots: Vec<Slot>,

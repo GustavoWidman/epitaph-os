@@ -66,6 +66,14 @@ pub struct Costs {
     pub pipe_page: u64,
     /// A file that an epoll watches.
     pub interest: u64,
+    /// A queue of the calls of Epitaph's own, a block of its memory that
+    /// something is lent of or that comes before one, a place for something to
+    /// serve, what has one, and an event that waits.
+    pub native_queue: u64,
+    pub block: u64,
+    pub place: u64,
+    pub served: u64,
+    pub queue_event: u64,
     /// A file that `inotify` watches.
     pub watch: u64,
     /// An event that it heard, but for the bytes of the name in there.
@@ -457,6 +465,13 @@ impl Record {
         let on_their_way = self.messages.iter().flat_map(|some| &some.messages);
         let on_their_way: usize = on_their_way.map(|message| message.files.len()).sum();
         let interests: usize = self.interests.iter().map(|some| some.interests.len()).sum();
+        let handles = || self.handles.iter().flat_map(|some| &some.handles);
+        let served = handles().filter(|handle| handle.serves.is_some());
+        let blocks = self.native_queues.iter().map(|own| {
+            let last = own.lent.last();
+            last.map_or(0, |last| u64::from(last.block) + 1)
+        });
+        let queue_events: usize = self.queue_events.iter().map(|some| some.events.len()).sum();
         let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
         let connections = || self.tcp_connections.iter();
         let sent = connections().map(|at| {
@@ -607,6 +622,11 @@ impl Record {
             + queues.sum::<u64>()
             + pipe_pages.sum::<u64>() * costs.pipe_page
             + interests as u64 * costs.interest
+            + self.native_queues.len() as u64 * costs.native_queue
+            + blocks.sum::<u64>() * costs.block
+            + handles().count() as u64 * costs.place
+            + served.count() as u64 * costs.served
+            + queue_events as u64 * costs.queue_event
             + watches as u64 * costs.watch
             + events.sum::<u64>()
             + of_keys.sum::<u64>()
@@ -793,6 +813,11 @@ impl Costs {
             buffer_byte: 0,
             pipe_page: 0,
             interest: 0,
+            native_queue: 0,
+            block: 0,
+            place: 0,
+            served: 0,
+            queue_event: 0,
             watch: 0,
             event: 0,
             descriptor: 0,
