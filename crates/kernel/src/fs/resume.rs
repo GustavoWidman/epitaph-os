@@ -13,13 +13,13 @@ use alloc::{
 };
 
 use handover::{
-    parts::{DiskFilesystem, DiskPart, LoopDisk, LoopOn},
+    parts::{CairnVolume, DiskFilesystem, DiskKind, DiskPart, LoopDisk, LoopOn},
     stack::{inode_of_file, lower_first, Step},
     Record,
 };
 use vfs::{FileSystem, Inode};
 
-use super::{ext4, memory, vfat};
+use super::{cairn, ext4, memory, vfat};
 use crate::{
     block::{
         self, known,
@@ -39,6 +39,7 @@ use crate::{
 pub enum Mark {
     Ext4(::ext4::Rest),
     Fat(::fat::Rest),
+    Cairn(::cairn::Rest),
     /// The CRC-32C of the header, which has a random number.
     Swap(u32),
     /// That of the first bytes of what a mapped disk or a loop disk is on.
@@ -46,16 +47,18 @@ pub enum Mark {
 }
 
 impl Mark {
-    pub fn of(part: &DiskFilesystem) -> Self {
-        match part.fat {
-            None => Self::Ext4(::ext4::Rest {
+    /// That of the filesystem `part` of a record with these `volumes`.
+    pub fn of(part: &DiskFilesystem, volumes: &[CairnVolume]) -> Self {
+        match part.kind(volumes) {
+            DiskKind::Ext4 => Self::Ext4(::ext4::Rest {
                 superblock: part.superblock,
                 sequence: part.sequence,
             }),
-            Some(_) => Self::Fat(::fat::Rest {
+            DiskKind::Fat(_) => Self::Fat(::fat::Rest {
                 boot: part.superblock,
                 table: part.sequence,
             }),
+            DiskKind::Cairn(volume) => Self::Cairn(cairn::resume::rest_of(part, volume)),
         }
     }
 
@@ -66,6 +69,7 @@ impl Mark {
         match self {
             Self::Ext4(rest) => ext4::resume::is_left_on(device, rest),
             Self::Fat(rest) => vfat::resume::is_left_on(device, rest),
+            Self::Cairn(rest) => cairn::resume::is_left_on(device, rest),
             Self::Swap(header) => swap::is_left_on(device, header),
             Self::First(first) => {
                 lower::is_left(lower::Start::ask(device.clone(), len).wait(), first)
@@ -79,13 +83,19 @@ impl Mark {
 pub enum Resumed {
     Ext4(ext4::resume::Resumed),
     Fat(vfat::resume::Resumed),
+    Cairn(cairn::resume::Resumed),
 }
 
 impl Resumed {
-    fn new(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Self, String> {
-        match part.fat {
-            None => ext4::resume::one(device, part).map(Self::Ext4),
-            Some(_) => vfat::resume::one(device, part).map(Self::Fat),
+    fn new(
+        device: Arc<BlockDevice>,
+        part: &DiskFilesystem,
+        volumes: &[CairnVolume],
+    ) -> Result<Self, String> {
+        match part.kind(volumes) {
+            DiskKind::Ext4 => ext4::resume::one(device, part).map(Self::Ext4),
+            DiskKind::Fat(_) => vfat::resume::one(device, part).map(Self::Fat),
+            DiskKind::Cairn(volume) => cairn::resume::one(device, part, volume).map(Self::Cairn),
         }
     }
 
@@ -94,6 +104,7 @@ impl Resumed {
         match self {
             Self::Ext4(own) => own.mount(),
             Self::Fat(own) => own.mount(),
+            Self::Cairn(own) => own.mount(),
         }
     }
 
@@ -102,6 +113,7 @@ impl Resumed {
         match self {
             Self::Ext4(own) => own.inode(number),
             Self::Fat(own) => own.inode(number),
+            Self::Cairn(own) => own.inode(number),
         }
     }
 }
@@ -146,7 +158,7 @@ pub fn all(record: &Record, order: Vec<Step>, in_memory: &memory::Arrived) -> On
         match step {
             Step::Filesystem(at) => {
                 let part = &record.disk_filesystems[at];
-                let own = filesystem(part);
+                let own = filesystem(part, &record.cairn_volumes);
                 resumed.filesystems.push((part.number, own));
             }
             Step::Mapped(at) => {
@@ -210,9 +222,9 @@ fn file_of(
     found.map(Some).ok_or_else(|| "its file is gone".into())
 }
 
-fn filesystem(part: &DiskFilesystem) -> Resumed {
+fn filesystem(part: &DiskFilesystem, volumes: &[CairnVolume]) -> Resumed {
     let device = known::find(&part.disk.0, part.device);
-    let resumed = device.and_then(|device| Resumed::new(device, part));
+    let resumed = device.and_then(|device| Resumed::new(device, part, volumes));
     resumed.unwrap_or_else(|why| {
         let disk = name_of(&part.disk.0, part.partition);
         fail(format_args!("cannot go on with the files of {disk}: {why}"))

@@ -151,15 +151,17 @@ pub(super) fn mount() -> Vfs {
         .last()
         != Some("rw");
     let device = find(root);
+    // One that the last kernel left is as programs have it. Only its mount is as
+    // the command line says.
+    let left = match of_ext4 {
+        Some(_) => ext4::is_read_only_on(&device),
+        None => cairn::is_read_only_on(&device),
+    };
+    let is_read_only = left.unwrap_or(read_only);
     let source = format!("/dev/{}", device.name).into_bytes();
     let mounted: Result<Arc<dyn FileSystem>, _> = match of_ext4 {
-        None => cairn::mount(device, source, read_only).map(|fs| fs as _),
-        Some(options) => {
-            // One that the last kernel left is as programs have it. Only its
-            // mount is as the command line says.
-            let read_only = ext4::is_read_only_on(&device).unwrap_or(read_only);
-            ext4::mount_with(device, source, read_only, options).map(|fs| fs as _)
-        }
+        None => cairn::mount(device, source, is_read_only).map(|fs| fs as _),
+        Some(options) => ext4::mount_with(device, source, is_read_only, options).map(|fs| fs as _),
     };
     let fs = mounted.unwrap_or_else(|err| fail(format_args!("cannot mount root={root}: {err:?}")));
     let vfs = Vfs::new(fs, Arc::new(dev::Devices));

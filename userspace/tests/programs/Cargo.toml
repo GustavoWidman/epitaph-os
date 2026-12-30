@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 abi = { path = "../../../crates/abi" }
+cairn = { path = "../../../crates/cairn" }
+cairn-tools = { path = "../../cairn" }
 cases = { path = "../cases" }
 epitaph = { path = "../../epitaph" }
 fuse = { path = "../../../crates/fuse" }

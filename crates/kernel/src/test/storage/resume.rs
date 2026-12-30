@@ -31,7 +31,7 @@ pub(super) struct Left {
 
 /// Brings the filesystem on `disk` to rest, and has it go on.
 pub(super) fn leave(disk: &RamDisk) -> Result<Left, &'static str> {
-    let mut parts = begin()?.take_parts();
+    let mut parts = begin()?.take_parts().filesystems;
     let part = parts.pop().ok_or("no filesystem is in the record")?;
     check(parts.is_empty(), "there are more filesystems than one")?;
     Ok(Left {

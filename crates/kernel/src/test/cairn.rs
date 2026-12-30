@@ -43,6 +43,8 @@ use crate::{
     time,
 };
 
+mod rest;
+
 pub(super) const TESTS: &[Test] = &[
     ("read_write", read_write),
     ("unlinked_while_open", unlinked_while_open),
@@ -91,6 +93,22 @@ pub(super) const TESTS: &[Test] = &[
     ("synced_without_a_page", synced_without_a_page),
     ("logged_without_a_checkpoint", logged_without_a_checkpoint),
     ("unmounted_with_a_full_log", unmounted_with_a_full_log),
+    ("resumes_with_open_files", rest::with_open_files),
+    (
+        "resumes_with_a_removed_directory",
+        rest::with_a_removed_directory,
+    ),
+    ("resumes_as_it_was_mounted", rest::as_it_was_mounted),
+    ("resumes_ten_times_in_a_row", rest::ten_times_in_a_row),
+    ("resumes_no_other_volume", rest::no_other_volume),
+    ("rests_without_a_change", rest::nothing_changes_at_rest),
+    ("rests_not_with_everything", rest::what_stands_in_the_way),
+    ("rests_not_without_memory", rest::without_memory),
+    (
+        "rests_not_on_a_silent_disk",
+        rest::with_a_disk_that_is_silent,
+    ),
+    ("rests_with_a_loop_disk", rest::on_and_below_a_loop_disk),
 ];
 
 /// The log takes the first 256 MiB of any volume. Of the rest there is
@@ -109,7 +127,7 @@ type Chunk = [Option<Arc<Sector>>; CHUNK as usize];
 
 /// The sectors of a disk that are not zero, in chunks. A copy shares them, as
 /// each flush makes one.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Sectors(BTreeMap<u64, Arc<Chunk>>);
 
 impl Sectors {
@@ -207,6 +225,8 @@ struct Fragile {
     /// Whether reads wait there too, with what they found.
     holds_reads: AtomicBool,
     held: IrqSpinLock<Vec<Request>>,
+    /// How many requests came that were no reads.
+    changes: AtomicUsize,
     /// Whether anything was written to what a discard under way has.
     clashed: AtomicBool,
     /// How many discards have waited.
@@ -265,6 +285,9 @@ impl Cuts {
 impl Driver for Fragile {
     fn submit(&self, requests: Vec<Request>) {
         for request in requests {
+            if request.op != Op::Read {
+                self.changes.fetch_add(1, Ordering::Relaxed);
+            }
             let is_to_place = request.op == Op::Write
                 && request.sector >= u64::from(LOG_BLOCKS) * BLOCK as u64 / SECTOR_SIZE;
             if is_to_place && self.exhausts_memory.swap(false, Ordering::AcqRel) {

@@ -273,6 +273,14 @@ impl Node {
         self.raw.lock().links != 0
     }
 
+    pub(super) fn is_linkable(&self) -> bool {
+        self.linkable.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_linkable(&self, linkable: bool) {
+        self.linkable.store(linkable, Ordering::Relaxed);
+    }
+
     pub(super) fn page_count(&self) -> usize {
         self.pages.len()
     }
@@ -1317,7 +1325,7 @@ impl Inode for Node {
 
     fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> vfs::Result<Arc<dyn Inode>> {
         let made = self.make(None, node)?;
-        made.linkable.store(linkable, Ordering::Relaxed);
+        made.set_linkable(linkable);
         self.shared.after_change();
         Ok(made)
     }
@@ -1330,13 +1338,13 @@ impl Inode for Node {
         {
             let mut volume = self.shared.to_change()?;
             let first = !target.is_named();
-            if first && !target.linkable.load(Ordering::Relaxed) {
+            if first && !target.is_linkable() {
                 return Err(Errno::ENOENT);
             }
             volume.link(target.id, self.id, name).map_err(report)?;
             target.stamped(&mut volume, false, Stamps::Changed);
             if first {
-                target.linkable.store(false, Ordering::Relaxed);
+                target.set_linkable(false);
                 self.shared.orphans.lock().remove(&target.id);
             }
             self.stamped(&mut volume, false, Stamps::Both);

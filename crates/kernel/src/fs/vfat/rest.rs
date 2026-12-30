@@ -19,10 +19,7 @@ use vfs::Inode;
 use super::{errno, resume, OnDisk, Volume, MOUNTED};
 use crate::{
     block::BlockDevice,
-    fs::{
-        rest::{part_on, CanRest},
-        resume::Mark,
-    },
+    fs::rest::{part_on, CanRest, Left},
     kexec::memory::{bytes_of, list_of},
 };
 
@@ -79,7 +76,7 @@ impl CanRest for Volume {
         Ok(())
     }
 
-    fn leave(&self, _: bool) -> Result<(DiskFilesystem, Mark), String> {
+    fn leave(&self, _: bool) -> Result<Left, String> {
         let known = self.root.shared.state.lock().fs.check_rest();
         let known = known.map_err(|_| "is not at rest on its disk")?;
         let part = self.part(known);
@@ -94,7 +91,7 @@ impl CanRest for Volume {
         // From the disk, and as the next kernel will. It could not go back.
         self.device.cache.drop_unused();
         resume::open(&self.device, &part)?;
-        Ok((part, Mark::Fat(known)))
+        Ok(part.into())
     }
 }
 

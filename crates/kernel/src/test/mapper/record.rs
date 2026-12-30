@@ -458,7 +458,7 @@ pub(super) fn slow_disks_are_read_at_once() -> TestResult {
         let device = block::device(super::below_dev(disk)).ok_or("no disk")?;
         candidates.push(Candidate::new(&device.disk, name.into()));
     }
-    let known = KnownDisk::all_of(&[], &[], &lowers);
+    let known = KnownDisk::all_of(&[], &[], &[], &lowers);
     let mut known = known.map_err(|_| "no such disks")?;
     let mut given = Vec::new();
     while_slow(&mut || {
