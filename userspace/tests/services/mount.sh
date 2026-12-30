@@ -80,11 +80,14 @@ until grep -q " $2 fuse" /proc/self/mounts; do sleep 0.05; done
 SH
 chmod +x /bin/mount.fuse.epitaph
 ln -s mount.fuse.epitaph /bin/mount.epitaph
+# The kernel knows this type, but not the options without the server's address.
+ln -s mount.fuse.epitaph /bin/mount.nfs4
 unit=/run/systemd/system/run-helped.mount
-# helped <what> <type>
+# helped <what> <type> [setting]: starts more often than the usual limit allows.
 helped() {
     rm -f /run/helper
-    printf '%s\n' '[Mount]' "What=$1" Where=/run/helped "Type=$2" "$3" > $unit
+    printf '%s\n' '[Unit]' StartLimitIntervalSec=0 \
+        '[Mount]' "What=$1" Where=/run/helped "Type=$2" "$3" > $unit
     systemctl daemon-reload
 }
 # An automount point lets nobody by but the manager's process group, so `mount`
@@ -96,7 +99,7 @@ group_in() {
     sed 's/.*) //' "$1" | cut -d ' ' -f 3
 }
 systemctl set-environment MANAGERS_OWN=them
-for type in fuse.epitaph epitaph; do
+for type in fuse.epitaph epitaph nfs4; do
     helped files $type
     systemctl start run-helped.mount || fail "a mount of the type $type did not start"
     echo text > /run/helped/file
@@ -129,7 +132,7 @@ nobody_hangs && fail "no program is left to stop"
 in_managers_group "a mount that hangs"
 systemctl stop run-helped.mount
 until_ nobody_hangs
-rm /bin/mount.epitaph /bin/mount.fuse.epitaph
+rm /bin/mount.epitaph /bin/mount.nfs4 /bin/mount.fuse.epitaph
 
 helped /dev/null ext5
 systemctl start run-helped.mount 2> /dev/null && fail "a type that nobody knows was mounted"
