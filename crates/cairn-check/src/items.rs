@@ -359,7 +359,7 @@ impl State {
             };
             // The root has one link and no name.
             let names = count.checked_sub(u32::from(id == 1));
-            if names != Some(links.len() as u32) || (kind == 0 && count != 1) {
+            if names != Some(links.len() as u32) || (kind == 0 && count > 1) {
                 report.errors.push(format!(
                     "{at}: inode {id} wrong link count {count} with {} names",
                     links.len()

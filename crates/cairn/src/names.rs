@@ -290,7 +290,12 @@ impl<D: Device> Volume<D> {
     }
 
     fn check_name(&self, parent: u64, name: &[u8]) -> Result<()> {
-        if self.inode(parent)?.kind != Kind::Directory
+        let parent = self.inode(parent)?;
+        // A directory that is in use without a name gets nothing in it.
+        if parent.links == 0 {
+            return Err(Error::Missing);
+        }
+        if parent.kind != Kind::Directory
             || name.is_empty()
             || name.len() > 255
             || matches!(name, b"." | b"..")
@@ -505,7 +510,7 @@ impl<D: Device> Volume<D> {
     ) -> Result<()> {
         let mut inode = self.inode(id)?;
         inode.links = inode.links.checked_sub(1).ok_or(Error::Corrupt)?;
-        if inode.links == 0 && !(keep && inode.kind != Kind::Directory) {
+        if inode.links == 0 && !keep {
             return self.delete_object(id, changes);
         }
         let gone = self.parent_slot(id, parent, name)?;

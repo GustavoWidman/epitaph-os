@@ -624,8 +624,7 @@ impl Node {
 
     /// Has `change` take a name from the inode `id`, which is `raw`. If it is
     /// the last, the inode goes with it, or becomes an orphan if somebody uses
-    /// it or it is large, which `change` is told. A directory without a name
-    /// has nothing in it, so it always goes.
+    /// it or it is large, which `change` is told.
     fn losing_a_name(
         &self,
         volume: &mut Volume<Disk>,
@@ -638,7 +637,6 @@ impl Node {
             self.shared.refresh(volume, id);
             return Ok(());
         }
-        let is_directory = raw.kind == Kind::Directory;
         let is_large = volume.is_large(id);
         let (in_use, unused) = match is_large {
             // It stays like one in use. The next commit frees it in parts,
@@ -651,18 +649,16 @@ impl Node {
             }
             false => self.shared.take_unused(id),
         };
-        let changed = change(volume, in_use && !is_directory);
+        let changed = change(volume, in_use);
         self.shared.taken(unused, changed.is_err());
         changed.map_err(report)?;
-        if in_use && !is_directory {
+        if in_use {
             // The next commit frees it if nothing holds it by then.
             self.shared.orphans.lock().insert(id);
-            self.shared.refresh(volume, id);
-        } else if in_use {
-            // Who holds it finds an empty directory without a name.
-            let node = self.shared.nodes.lock().remove(&id);
+            let node = self.shared.nodes.lock().get(&id).cloned();
             if let Some(node) = node {
-                node.raw.lock().links = 0;
+                node.stamped(volume, false, Stamps::Changed);
+                // Of a directory, which is empty.
                 forget_names(node.names.lock());
             }
         }
