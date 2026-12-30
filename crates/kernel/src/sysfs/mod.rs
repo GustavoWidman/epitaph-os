@@ -14,7 +14,7 @@ mod net;
 mod usb;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::{any::Any, cell::Cell};
+use core::any::Any;
 
 use abi::{Errno, Timespec};
 use places::At;
@@ -115,6 +115,35 @@ enum Content {
         perm: u32,
         size: u64,
     },
+}
+
+/// What [`Node::entries`] finds.
+struct Entries<'a> {
+    tree: &'a Arc<Tree>,
+    /// The only name that somebody asks for, if not for all.
+    wanted: Option<&'a str>,
+    all: BTreeMap<String, Node>,
+}
+
+impl Entries<'_> {
+    /// Several may be of one name, of which the first counts.
+    fn add(&mut self, name: &str, thing: &Thing, path: String, content: Content) {
+        self.all.entry(name.into()).or_insert_with(|| Node {
+            tree: self.tree.clone(),
+            thing: thing.clone(),
+            path,
+            content,
+        });
+    }
+
+    fn wants(&self, name: &str) -> bool {
+        self.wanted.is_none_or(|wanted| wanted == name)
+    }
+
+    /// The first of a name is all that a lookup asks for.
+    fn is_done(&self) -> bool {
+        self.wanted.is_some() && !self.all.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -224,32 +253,37 @@ impl Node {
         if !matches!(self.content, Content::Dir) {
             return Err(Errno::ENOTDIR);
         }
-        let at = &self.path[..];
-        let mut entries: BTreeMap<String, Node> = BTreeMap::new();
-        let found = Cell::new(false);
-        let mut add = |name: &str, thing: &Thing, path: String, content: Content| {
-            let node = Node {
-                tree: self.tree.clone(),
-                thing: thing.clone(),
-                path,
-                content,
-            };
-            // Several may be in one directory, which comes first.
-            entries.entry(name.into()).or_insert(node);
-            found.set(true);
+        let mut entries = Entries {
+            tree: &self.tree,
+            wanted,
+            all: BTreeMap::new(),
         };
-        // The first of a name is all that a lookup asks for.
-        let is_done = || wanted.is_some() && found.get();
-        let is_wanted = |name: &str| wanted.is_none_or(|wanted| wanted == name);
+        self.add_files(&mut entries)?;
+        if !entries.is_done() {
+            self.add_links(&mut entries)?;
+        }
+        let has_devices = matches!(self.thing, Thing::Machine) || self.path.is_empty();
+        if !entries.is_done() && has_devices {
+            self.add_devices(&mut entries)?;
+        }
+        Ok(entries.all)
+    }
+
+    /// Adds the files to `entries`, and the directories on the way to some.
+    /// Like the other two it is never inlined, as each needs much of the stack.
+    #[inline(never)]
+    fn add_files(&self, entries: &mut Entries<'_>) -> Result<()> {
+        let at = &self.path[..];
         self.with_files(at, |files| {
             for files in files {
-                if is_done() {
+                if entries.is_done() {
                     break;
                 }
                 if files.directory() == at {
+                    let wanted = entries.wanted;
                     let mut file = |name: &str, perm, size| {
                         let content = Content::File { perm, size };
-                        add(name, &self.thing, join(at, name), content);
+                        entries.add(name, &self.thing, join(at, name), content);
                     };
                     match wanted {
                         None => files.list(&mut file),
@@ -260,18 +294,21 @@ impl Node {
                         }
                     }
                 } else if let Some((name, _)) = entry_towards(at, files.directory()) {
-                    if is_wanted(name) {
-                        add(name, &self.thing, join(at, name), Content::Dir);
+                    if entries.wants(name) {
+                        entries.add(name, &self.thing, join(at, name), Content::Dir);
                     }
                 }
             }
-        })?;
-        if is_done() {
-            return Ok(entries);
-        }
+        })
+    }
+
+    /// Adds the links to `entries`, and the directories without files.
+    #[inline(never)]
+    fn add_links(&self, entries: &mut Entries<'_>) -> Result<()> {
+        let at = &self.path[..];
         let (links, directories) = match &self.thing {
             Thing::Machine => (
-                machine::links(at, wanted, &self.tree.net),
+                machine::links(at, entries.wanted, &self.tree.net),
                 machine::directories(at),
             ),
             Thing::Device(device) => (device::links(device, at), Vec::new()),
@@ -280,23 +317,31 @@ impl Node {
                 (net::links(&link, at), net::directories(&link, at))
             }
         };
-        for (name, to) in links.into_iter().filter(|(name, _)| is_wanted(name)) {
-            add(&name, &self.thing, join(at, &name), Content::Link(to));
+        for (name, to) in links {
+            if entries.wants(&name) {
+                entries.add(&name, &self.thing, join(at, &name), Content::Link(to));
+            }
         }
-        for name in directories.iter().filter(|name| is_wanted(name)) {
-            add(name, &self.thing, join(at, name), Content::Dir);
+        for name in directories {
+            if entries.wants(&name) {
+                entries.add(&name, &self.thing, join(at, &name), Content::Dir);
+            }
         }
-        if is_done() || !matches!(self.thing, Thing::Machine) && !at.is_empty() {
-            return Ok(entries);
-        }
-        // The devices that are below, and the directories on the way there.
-        let here = join(&self.place()?, at);
+        Ok(())
+    }
+
+    /// Adds the devices below to `entries`, and the directories on the way to
+    /// others.
+    #[inline(never)]
+    fn add_devices(&self, entries: &mut Entries<'_>) -> Result<()> {
+        let here = join(&self.place()?, &self.path);
         if !here.is_empty() && !here.starts_with("devices") {
-            return Ok(entries);
+            return Ok(());
         }
+        let wanted = entries.wanted;
         let mut ways = Vec::new();
         let mut below = |name: &str, thing: Option<Thing>| match thing {
-            Some(thing) => add(name, &thing, String::new(), Content::Dir),
+            Some(thing) => entries.add(name, &thing, String::new(), Content::Dir),
             None if ways.last().is_some_and(|last| last == name) => {}
             None => ways.push(String::from(name)),
         };
@@ -330,9 +375,9 @@ impl Node {
             }
         }
         for name in ways {
-            add(&name, &Thing::Machine, join(&here, &name), Content::Dir);
+            entries.add(&name, &Thing::Machine, join(&here, &name), Content::Dir);
         }
-        Ok(entries)
+        Ok(())
     }
 
     fn file_type(&self) -> FileType {
