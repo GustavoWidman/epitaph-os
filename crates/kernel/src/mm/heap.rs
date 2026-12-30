@@ -526,6 +526,14 @@ pub const fn shared_size<T>() -> usize {
     2 * size_of::<usize>() + size_of::<T>() + PAYER
 }
 
+/// How many bytes of slabs each `Arc<T>` takes, with its part of what they
+/// leave over.
+pub fn slab_share<T>() -> usize {
+    let class = usize::from(CLASS_OF_STEPS[shared_size::<T>().div_ceil(STEP)]);
+    let slab = PAGE_SIZE << SLAB_ORDERS[class];
+    slab / (slab / SIZE_CLASSES[class])
+}
+
 /// Where `object` of `class` keeps the number of the account that pays for
 /// it, or 0. It is of no meaning while the object is free.
 #[inline(always)]

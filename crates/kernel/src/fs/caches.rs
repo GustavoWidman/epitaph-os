@@ -3,7 +3,10 @@
 //! go when memory runs low.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::{
+    iter::Sum,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 
 use vfs::{
     dirty::{Limits, Periods, Thresholds},
@@ -13,7 +16,10 @@ use vfs::{
 use super::{cairn, clock::Clocked, ext4, fuse, nfs, served, vfat};
 use crate::{
     cgroup::memory::{Account, Choice, Reclaimer},
-    mm,
+    mm::{
+        self,
+        tally::{self, Use},
+    },
     sched::WaitQueue,
     time,
 };
@@ -237,15 +243,107 @@ pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
     )
 }
 
-/// How many pages filesystems keep of what they have on their disks besides
-/// files, and could give back.
-pub fn reclaimable_pages() -> usize {
-    cairn::reclaimable() / PAGE_SIZE
+/// The inodes of files on disks that are in memory.
+#[derive(Clone, Copy, Default)]
+pub struct Inodes {
+    pub all: usize,
+    /// Those that the disk does not have as they are.
+    dirty: usize,
+    /// Of all of them.
+    bytes: usize,
+}
+
+impl Inodes {
+    /// `all` nodes of the type `T`, of which `dirty` have yet to be written.
+    pub(super) fn of<T>(all: usize, dirty: usize) -> Inodes {
+        Inodes {
+            all,
+            dirty,
+            bytes: all * mm::slab_share::<T>(),
+        }
+    }
+
+    /// At least how many of them nothing needs, when files have `names` in
+    /// use: each counts as one that holds an inode here, so files elsewhere
+    /// and what the table of names keeps make this less than it is.
+    pub(crate) fn unused_beside(&self, names: usize) -> usize {
+        self.all.saturating_sub(self.dirty + names)
+    }
+
+    /// See [`Self::unused_beside`].
+    pub fn unused(&self) -> usize {
+        self.unused_beside(vfs::dentries() + vfs::notify::held_inodes())
+    }
+
+    /// How many pages of slabs the unused ones take.
+    fn unused_pages(&self) -> usize {
+        match self.all {
+            0 => 0,
+            all => self.unused() * (self.bytes / all) / PAGE_SIZE,
+        }
+    }
+}
+
+impl Sum for Inodes {
+    fn sum<I: Iterator<Item = Inodes>>(each: I) -> Inodes {
+        each.fold(Inodes::default(), |sum, more| Inodes {
+            all: sum.all + more.all,
+            dirty: sum.dirty + more.dirty,
+            bytes: sum.bytes + more.bytes,
+        })
+    }
+}
+
+/// See [`Inodes`].
+pub fn inodes() -> Inodes {
+    [ext4::inodes(), cairn::inodes()].into_iter().sum()
+}
+
+/// What filesystems know of their disks besides the pages of files, and could
+/// read again, in pages.
+#[derive(Clone, Copy)]
+pub struct Known {
+    /// Inodes, which are in the heap's slabs.
+    inodes: u64,
+    /// Leaves of trees, which are among its larger buffers.
+    trees: u64,
+    /// Pages of the disks themselves, which `Buffers` has.
+    buffers: u64,
+}
+
+impl Known {
+    pub fn now() -> Known {
+        Known {
+            inodes: inodes().unused_pages() as u64,
+            trees: (cairn::reclaimable() / PAGE_SIZE) as u64,
+            buffers: ext4::buffers() as u64,
+        }
+    }
+
+    /// All that could go.
+    pub fn all(&self) -> u64 {
+        self.reclaimable() + self.buffers
+    }
+
+    /// What `SReclaimable` says.
+    pub fn reclaimable(&self) -> u64 {
+        self.inodes + self.trees
+    }
+
+    /// What `SUnreclaim` says.
+    pub fn slabs_that_stay(&self) -> u64 {
+        tally::pages(Use::Slabs).saturating_sub(self.inodes)
+    }
+
+    /// What `VmallocUsed` says.
+    pub fn buffers_that_stay(&self) -> u64 {
+        tally::pages(Use::Buffers).saturating_sub(self.trees) + held_pages() as u64
+    }
 }
 
 /// How many pages filesystems hold for the disk that are neither those of
 /// files nor in the heap's counts.
-pub fn held_pages() -> usize {
+fn held_pages() -> usize {
     cairn::held_data() / PAGE_SIZE
 }
 

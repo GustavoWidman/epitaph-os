@@ -216,8 +216,8 @@ const MEMORY: &[File<()>] = &[
         use ::cgroup::memory::Kind;
         let stats = mm::stats();
         let size = mm::PAGE_SIZE as u64;
-        let slabs = tally::pages(Use::Slabs) * size;
-        let reclaimable = caches::reclaimable_pages() as u64 * size;
+        let known = caches::Known::now();
+        let (reclaimable, stays) = (known.reclaimable() * size, known.slabs_that_stay() * size);
         let shared = memory::in_use(Kind::Shared);
         let buffers: usize = crate::block::devices()
             .iter()
@@ -237,9 +237,9 @@ const MEMORY: &[File<()>] = &[
             ),
             ("AnonPages", memory::in_use(Kind::Private) * size),
             ("Shmem", shared * size),
-            ("Slab", slabs + reclaimable),
+            ("Slab", stays + reclaimable),
             ("SReclaimable", reclaimable),
-            ("SUnreclaim", slabs),
+            ("SUnreclaim", stays),
             ("KernelStack", tally::pages(Use::Stacks) * size),
             ("PageTables", tally::pages(Use::Tables) * size),
         ] {

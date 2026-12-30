@@ -40,7 +40,7 @@ use crate::{
     cgroup::memory::{self, Choice},
     dev, device,
     dma::Shared,
-    fs::{self, ext4 as ext4fs},
+    fs::{self, caches, ext4 as ext4fs},
     mm::{self, frame, PhysAddr},
     pci::Function,
     percpu::{self, CpuSet},
@@ -83,6 +83,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_sync_beside_commits", ext4_sync_beside_commits),
     ("ext4_syncs_in_one_step", ext4_syncs_in_one_step),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
+    ("ext4_inodes_that_could_go", ext4_inodes_that_could_go),
     ("ext4_unmount_beside_a_look", ext4_unmount_beside_a_look),
     ("ext4_room_beside_others", ext4_room_beside_others),
     ("ext4_inode_beside_others", ext4_inode_beside_others),
@@ -1949,6 +1950,43 @@ fn ext4_unlinked_while_open() -> TestResult {
         after.free_blocks == before.free_blocks && after.free_files == before.free_files,
         "the last reference went and the file's space did not come back",
     )
+}
+
+/// An inode in memory does not count as one that could go while the disk does
+/// not have what was written to its file, and does once it has.
+fn ext4_inodes_that_could_go() -> TestResult {
+    const FILES: usize = 8;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    let could_go = || caches::inodes().unused_beside(0);
+    // The flusher may come by between the writes and the look.
+    for _ in 0..3 {
+        let before = could_go();
+        for number in 0..FILES as u8 {
+            let file = root
+                .create(&[b'a' + number], new_node(vfs::NodeKind::Regular))
+                .map_err(|_| "creating a file failed")?;
+            file.write_at(vfs::WriteAt::Offset(0), b"new")
+                .map_err(|_| "writing failed")?;
+        }
+        let dirty = could_go();
+        fs.sync().map_err(|_| "sync failed")?;
+        check(
+            could_go() == before + FILES,
+            "inodes that nothing needs do not count",
+        )?;
+        if dirty == before {
+            return Ok(());
+        }
+        for number in 0..FILES as u8 {
+            root.unlink(&[b'a' + number]).map_err(|_| "unlink failed")?;
+        }
+        fs.sync().map_err(|_| "sync failed")?;
+    }
+    Err("an inode counts as one that could go though its file is dirty")
 }
 
 /// Runs `work` with `hook` at the points where a search for room can lose to

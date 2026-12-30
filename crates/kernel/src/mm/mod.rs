@@ -28,7 +28,7 @@ pub use cache::with_bytes;
 pub use cache::{drain_if_asked, empty_bytes, CpuCaches};
 #[cfg(feature = "ktest")]
 pub(crate) use heap::{alloc_at_hand, object_if_left, slabs, Slabs, SLAB_SIZES};
-pub use heap::{bytes_taken, shared_size, zeroes_if_spare};
+pub use heap::{bytes_taken, shared_size, slab_share, zeroes_if_spare};
 use left::Left;
 pub(crate) use report::Report;
 pub use row::{kept_page, Row};
