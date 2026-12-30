@@ -56,8 +56,14 @@ options $(cat /proc/cmdline)" > /boot/loader/entries/next.conf
     docker run -d --name six --network six --ip6 fd00:7::7 tools:latest httpd -f -p 80 -h /bin
     docker run -d --name crashes --restart always tools:latest sleep 100000
     docker run -d --name waited tools:latest sh -c 'until [ -e /go ]; do sleep 0.1; done; exit 7'
-    docker run -d --name hungry --memory 32m tools:latest \
-        sh -c 'until [ -e /go ]; do sleep 0.1; done; dd if=/dev/zero bs=100M count=1 of=/dev/null'
+    # It outlives what is killed in it, as Docker hears of that and of the end of
+    # a container in two ways and may hear of the end first.
+    docker run -d --name hungry --memory 32m tools:latest sh -c '
+        until [ -e /go ]; do sleep 0.1; done
+        dd if=/dev/zero bs=100M count=1 of=/dev/null
+        code=$?
+        until [ -e /end ]; do sleep 0.1; done
+        exit $code'
     # Programs of the machine's store.
     local store="--volume /nix/store:/nix/store:ro --volume /etc/passwd:/etc/passwd:ro"
     store+=" --env PATH=$(cat $files/tools)"
@@ -334,6 +340,11 @@ ends() {
     done
     check "docker wait" '^7$' cat $run/waited
     check "podman wait" '^7$' cat $run/pwaited
+    for i in {1..100}; do
+        if [ "$(docker inspect -f '{{.State.OOMKilled}}' hungry)" = true ]; then break; fi
+        sleep 0.1
+    done
+    docker exec hungry touch /end
     check "a lack of memory" '^137 true$' timeout 20 sh -c \
         'docker wait hungry > /dev/null; docker inspect -f "{{.State.ExitCode}} {{.State.OOMKilled}}" hungry'
     note
