@@ -3,6 +3,7 @@
 
 use alloc::{boxed::Box, sync::Arc};
 use core::{
+    num::NonZeroU32,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -83,6 +84,19 @@ impl Block {
             next: 0,
             spare: SPARE,
         }
+    }
+
+    /// A share of the block, which counts as `count` of them. The block goes to
+    /// `home` after all of these.
+    pub fn lent(self, home: Arc<dyn Home>, count: NonZeroU32) -> Share {
+        let mut head = self.0;
+        core::mem::forget(self);
+        // SAFETY: the head was the block's alone.
+        unsafe {
+            head.as_mut().home = Some(home);
+            *head.as_mut().header.shares.get_mut() = count.get();
+        }
+        Share(head.cast())
     }
 
     /// # Safety
