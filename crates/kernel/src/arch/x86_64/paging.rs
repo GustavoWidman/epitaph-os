@@ -127,8 +127,10 @@ impl Paging for X86_64 {
         }
     }
 
-    /// Loading CR3 drops what is under its tag. Global translations go when
-    /// they are turned off, with all others.
+    /// Loading CR3 drops what is under its tag. Global translations go with
+    /// all others whenever they are turned on or off. They are off until
+    /// `init_kernel_address_space`, and by then the heap has used addresses
+    /// again: for the record of the last kernel.
     fn flush_all(entries: Entries, _reach: Reach) {
         match entries {
             Entries::User(_) => unsafe {
@@ -137,7 +139,7 @@ impl Paging for X86_64 {
             Entries::Kernel => {
                 let cr4 = read_cr4();
                 unsafe {
-                    write_cr4(cr4 & !CR4_PGE);
+                    write_cr4(cr4 ^ CR4_PGE);
                     write_cr4(cr4);
                 }
             }
