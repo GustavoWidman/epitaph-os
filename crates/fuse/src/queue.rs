@@ -272,6 +272,31 @@ pub struct Owed {
     pub since: Option<u64>,
 }
 
+/// What a queue goes on with under another kernel: its server owes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtRest {
+    pub life: Life,
+    /// What was agreed on last, which holds only for one that serves or did.
+    pub session: Session,
+    /// The numbers of the last request and of the next device.
+    pub last: u64,
+    pub next_device: u32,
+    /// Whether the server knows interrupts.
+    pub interrupting: bool,
+}
+
+/// How far the connection of a queue has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life {
+    Serves,
+    /// The answer to `INIT` was none the kernel can work with.
+    Refused,
+    /// `told` is whether readers hear that somebody ended it.
+    Over {
+        told: bool,
+    },
+}
+
 impl<T: Clone> Default for Queue<T> {
     fn default() -> Self {
         Queue::new()
@@ -297,6 +322,43 @@ impl<T: Clone> Queue<T> {
             devices: BTreeSet::new(),
             next_device: 0,
             heard: 0,
+        }
+    }
+
+    /// What another kernel needs to go on. Nothing if the server has anything
+    /// left to do.
+    pub fn at_rest(&self) -> Option<AtRest> {
+        let life = match self.state {
+            State::Starting => return None,
+            State::Ready => Life::Serves,
+            State::Refused => Life::Refused,
+            State::Dead { told } => Life::Over { told },
+        };
+        let is_idle = self.entries.is_empty() && self.forgets.is_empty();
+        is_idle.then_some(AtRest {
+            life,
+            session: self.session,
+            last: self.last,
+            next_device: self.next_device,
+            interrupting: self.interrupting,
+        })
+    }
+
+    /// The queue that another kernel left, with the numbers of the `devices`
+    /// that are open.
+    pub fn go_on(left: &AtRest, devices: impl Iterator<Item = u32>) -> Queue<T> {
+        Queue {
+            state: match left.life {
+                Life::Serves => State::Ready,
+                Life::Refused => State::Refused,
+                Life::Over { told } => State::Dead { told },
+            },
+            session: left.session,
+            last: left.last,
+            interrupting: left.interrupting,
+            devices: devices.collect(),
+            next_device: left.next_device,
+            ..Queue::new()
         }
     }
 
@@ -973,6 +1035,87 @@ mod tests {
             what,
             orphan,
             outcome: outcome.map_err(Failure::Error),
+        }
+    }
+
+    fn go_on(left: &AtRest, devices: &[u32]) -> Queue<u32> {
+        Queue::go_on(left, devices.iter().copied())
+    }
+
+    #[test]
+    fn another_kernel_goes_on_with_what_was_agreed() {
+        let (mut queue, first) = queue();
+        let second = queue.open_device();
+        queue.close_device(first);
+        // The server does not know interrupts.
+        let key = queue.put(1, CALL);
+        let unique = queue.read(second);
+        queue.interrupt(key);
+        queue.interrupted();
+        queue
+            .reply(second, unique | INTERRUPT_BIT, -(Errno::ENOSYS as i32), 0)
+            .unwrap();
+        queue
+            .reply(second, unique, -(Errno::EIO as i32), 0)
+            .unwrap();
+        queue.set_max_background(3);
+        queue.set_congestion_threshold(2);
+        let left = queue.at_rest().unwrap();
+        assert_eq!(left.life, Life::Serves);
+        let mut next = go_on(&left, &[second]);
+        assert_eq!(next.at_rest(), Some(left));
+        assert_eq!(next.ready(false), Ok(true));
+        let limits = (next.max_background(), next.congestion_threshold());
+        assert_eq!(limits, (3, 2));
+        // No number stands for two requests, nor for two devices.
+        assert!(next.put(2, CALL) > key);
+        assert!(next.open_device() > second);
+        let key = next.entries.keys().next().copied().unwrap();
+        let unique = next.read(second);
+        next.interrupt(key);
+        assert_eq!(next.interrupted(), None);
+        next.reply(second, unique, 0, 80).unwrap();
+        next.check();
+    }
+
+    #[test]
+    fn no_kernel_goes_on_with_what_a_server_owes() {
+        let mut starting = Queue::<u32>::new();
+        starting.open_device();
+        assert_eq!(starting.at_rest(), None);
+        let (mut queue, device) = queue();
+        let key = queue.put(1, CALL);
+        assert_eq!(queue.at_rest(), None);
+        let unique = queue.read(device);
+        assert_eq!(queue.at_rest(), None);
+        queue.reply(device, unique, 0, 80).unwrap();
+        assert_eq!(queue.at_rest(), None);
+        queue.finish(key, Ok(())).unwrap();
+        assert!(queue.at_rest().is_some());
+        let (nodeid, nlookup) = (2, 1);
+        queue.forget(Ticket::default(), Forget { nodeid, nlookup });
+        assert_eq!(queue.at_rest(), None);
+        assert!(matches!(queue.take(ROOM), Ok(Some(Taken::Message(_)))));
+        assert!(queue.at_rest().is_some());
+    }
+
+    #[test]
+    fn what_is_over_stays_over() {
+        let mut refused = Queue::<u32>::new();
+        let device = refused.open_device();
+        refused.start(Err(Errno::EIO));
+        let left = refused.at_rest().unwrap();
+        assert_eq!(left.life, Life::Refused);
+        let next = go_on(&left, &[device]);
+        assert_eq!(next.ready(false), Err(Errno::ECONNREFUSED));
+        for told in [false, true] {
+            let (mut queue, _) = queue();
+            queue.abort(told);
+            let left = queue.at_rest().unwrap();
+            let mut next = go_on(&left, &[]);
+            assert_eq!(next.ready(false), Err(Errno::ENOTCONN));
+            assert_eq!(next.take(ROOM), queue.take(ROOM));
+            assert_eq!(next.at_rest(), Some(left));
         }
     }
 
