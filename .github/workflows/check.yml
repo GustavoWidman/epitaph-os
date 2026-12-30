@@ -109,7 +109,7 @@ jobs:
     if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'unit') }}
     runs-on: ubuntu-24.04
     # `main` builds the tests of the crates from nothing, for eight minutes, and
-    # runs them for six.
+    # runs them for four.
     timeout-minutes: 20
     strategy:
       fail-fast: false
