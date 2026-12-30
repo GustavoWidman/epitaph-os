@@ -93,6 +93,57 @@ fn comes(within: Duration, is_so: impl Fn() -> bool) -> bool {
     true
 }
 
+/// A server that a test plays, for others to wait for.
+pub(crate) struct Played {
+    connection: Arc<Connection>,
+    device: Device,
+    number: u32,
+}
+
+impl Played {
+    pub(crate) fn new() -> Result<Self, &'static str> {
+        let (connection, number) = connect()?;
+        let device = Device::of(UserNs::INITIAL);
+        device.connect(Link {
+            connection: connection.clone(),
+            device: number,
+            shared: Weak::new(),
+        });
+        Ok(Self {
+            connection,
+            device,
+            number,
+        })
+    }
+
+    /// Asks it for something, and waits for the answer.
+    pub(crate) fn ask(&self) -> Result<(), Errno> {
+        let request = Request::read(2, ReadIn::default());
+        self.connection.ask(request).map(drop)
+    }
+
+    /// Whether it has something to read.
+    pub(crate) fn is_asked(&self) -> bool {
+        self.connection.with(|queue| queue.is_readable())
+    }
+
+    /// Reads a request, and returns the number to answer it by.
+    pub(crate) fn read(&self) -> Result<u64, &'static str> {
+        read_next(&self.connection, self.number).map(|(_, unique)| unique)
+    }
+
+    pub(crate) fn answer(&self, unique: u64) -> TestResult {
+        let written = answer(&self.device, unique, &[]);
+        written.map(drop).map_err(|_| "it cannot answer")
+    }
+}
+
+impl Drop for Played {
+    fn drop(&mut self) {
+        self.connection.abort(false);
+    }
+}
+
 /// A file of one page, which changed.
 fn changed_file(connection: &Arc<Connection>) -> Result<Arc<Node>, &'static str> {
     let attr = Attributes {
