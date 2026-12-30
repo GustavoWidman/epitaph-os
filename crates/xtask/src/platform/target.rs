@@ -123,6 +123,14 @@ impl Target {
         }
     }
 
+    /// The programs of MariaDB, for the disk.
+    pub(crate) fn mariadb_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_MARIADB_X86_64",
+            Self::Aarch64 => "EPITAPH_MARIADB_AARCH64",
+        }
+    }
+
     /// The variable that lists what the store image's disk holds.
     pub(crate) fn store_programs_env(self) -> &'static str {
         match self {

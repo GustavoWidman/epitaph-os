@@ -22,7 +22,7 @@ const LOGS: &str = "/run";
 /// How many kernels databases go on under.
 const KERNELS: u32 = 6;
 /// Where the programs of databases are.
-const DATABASES: &str = "/nix/profile/databases";
+const DATABASES: [&str; 2] = ["/nix/profile/databases", "/nix/profile/mariadb"];
 /// Who runs them, as no server of databases runs as root.
 const USER: u32 = 70;
 const SURVEY: &str = "/sys/kernel/epitaph_handover";
@@ -47,8 +47,9 @@ pub fn prepare(directory: &str) {
 /// The program `name` of a database as its user in `directory`. A link in
 /// another directory than its own would send it looking for its files there.
 pub fn database(name: &str, directory: &str) -> Command {
-    let link = format!("{DATABASES}/{name}");
-    let path: PathBuf = must(fs::canonicalize(&link), &link);
+    let links = DATABASES.map(|programs| format!("{programs}/{name}"));
+    let path: Option<PathBuf> = links.iter().find_map(|link| fs::canonicalize(link).ok());
+    let path = path.unwrap_or_else(|| fail(format!("the disk has no {name}")));
     let mut command = Command::new(path);
     command.uid(USER).gid(USER).current_dir(directory);
     command.env("HOME", directory).env("PATH", "/bin");

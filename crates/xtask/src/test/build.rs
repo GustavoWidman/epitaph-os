@@ -9,7 +9,7 @@ use std::process::Command;
 
 use super::catalog::{
     userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST, DATABASES_TEST,
-    TAILNET_TEST,
+    MARIADB_TEST, TAILNET_TEST,
 };
 use super::installed::Life;
 use crate::commands::build::{
@@ -972,6 +972,7 @@ fn build_roots(
                 (CONTAINER_TEST, target.containers_env(), "container"),
                 (TAILNET_TEST, target.tailnet_env(), "tailnet"),
                 (DATABASES_TEST, target.databases_env(), "databases"),
+                (MARIADB_TEST, target.mariadb_env(), "mariadb"),
             ];
             tools.retain(|(test, ..)| {
                 let expects = |boot: &&Boot| boot.expected.iter().any(|own| own == test);
@@ -1320,6 +1321,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "container_stays",
     "tailnet_stays",
     "databases_stay",
+    "mariadb_stays",
     "units_stay",
     "moments_pass",
     "secrets",

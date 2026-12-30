@@ -191,6 +191,10 @@ name = "container_stays"
 path = "src/container_stays.rs"
 
 [[bin]]
+name = "mariadb_stays"
+path = "src/mariadb_stays.rs"
+
+[[bin]]
 name = "databases_stay"
 path = "src/databases_stay.rs"
 
