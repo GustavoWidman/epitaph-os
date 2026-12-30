@@ -15,9 +15,10 @@ use std::time::{Duration, Instant, SystemTime};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE, MAP_SHARED};
+use cases::mount_fds::{close, fsopen};
 use cases::namespaces::{enter, put, unshare, CLONE_NEWTIME};
 use cases::pty::{self, TIOCGSID, TIOCSCTTY};
-use cases::raw::{at, call, text, Sys, CWD, EBUSY, ENOMEM};
+use cases::raw::{call, Sys, EBUSY, ENOMEM};
 #[cfg(target_arch = "x86_64")]
 use cases::segment;
 use cases::signals::{self, Taken};
@@ -181,16 +182,13 @@ fn squeeze() {
     }
 }
 
-/// With mounts that nothing leads to but a descriptor it cannot go on, and all
+/// While it sets up a filesystem that is not mounted yet it cannot go on, and all
 /// stays as it is.
 fn refuse() {
-    const OPEN_TREE_CLONE: u64 = 1;
-    let root = text("/");
-    let tree = call(Sys::open_tree, [CWD, at(&root), OPEN_TREE_CLONE]);
-    let tree = must(tree, "open_tree");
+    let context = must(fsopen("tmpfs"), "fsopen");
     let result = next_kernel(&mut Registers::new(0));
-    expect(result, -i64::from(EBUSY), "leaving with a tree of mounts");
-    must(call(Sys::close, [tree]), "close");
+    expect(result, -i64::from(EBUSY), "leaving with a new filesystem");
+    close(context);
 }
 
 /// What the program has, in each place where it can have something.
