@@ -1308,6 +1308,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "networks_stay",
     "wireguard_stays",
     "nfs_stays",
+    "fuse_stays",
     "nfs_watched",
     "nfs_carried",
     "nfs_hangs",

@@ -943,10 +943,20 @@ impl Server {
 /// Mounts a filesystem on the new directory `on` whose server is a process of
 /// its own, which `fill` puts files in first. Only that process has the
 /// device.
-pub fn spawn(on: &str, setup: Setup, fill: impl FnOnce(&mut Tree), mut hook: Hook) -> sys::Pid {
+pub fn spawn(on: &str, setup: Setup, fill: impl FnOnce(&mut Tree), hook: Hook) -> sys::Pid {
     must(std::fs::create_dir_all(on), on);
     let device = open_device();
     must(mount(&device, on, &setup), "a mount");
+    spawn_for(device, setup, fill, hook)
+}
+
+/// The server of [`spawn`] for a filesystem that is mounted by now.
+pub fn spawn_for(
+    device: File,
+    setup: Setup,
+    fill: impl FnOnce(&mut Tree),
+    mut hook: Hook,
+) -> sys::Pid {
     sys::spawn(|| {
         crate::supervise::end_with_parent();
         let mut room = room(&setup);

@@ -1154,6 +1154,7 @@ pub(super) const BPF_TEST: &str = "kexec::bpf";
 pub(super) const CONFINED_TEST: &str = "kexec::confined";
 pub(super) const NAMESPACES_TEST: &str = "kexec::namespaces";
 pub(super) const OVERLAYS_TEST: &str = "kexec::overlays";
+pub(super) const KEXEC_FUSE_TEST: &str = "kexec::fuse";
 pub(super) const CONTAINER_TEST: &str = "kexec::container";
 pub(super) const TAILNET_TEST: &str = "kexec::tailnet";
 pub(super) const DATABASES_TEST: &str = "kexec::databases";
@@ -1198,6 +1199,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     CONFINED_TEST,
     NAMESPACES_TEST,
     OVERLAYS_TEST,
+    KEXEC_FUSE_TEST,
     CONTAINER_TEST,
     TAILNET_TEST,
     DATABASES_TEST,

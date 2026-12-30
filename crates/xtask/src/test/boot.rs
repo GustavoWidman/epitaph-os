@@ -18,9 +18,9 @@ use super::catalog::{
     nfs_waits, Boot, BootKind, Image, Kernel, BPF_TEST, CONFINED_TEST, CONSOLE_TEST,
     CONTAINER_TEST, DAMAGE_TEST, DATABASES_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST,
     FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART,
-    KEXEC_DISKS, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST,
-    MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST, MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST,
-    NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST, NFS_SILENT_TEST,
+    KEXEC_DISKS, KEXEC_FUSE_TEST, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST,
+    LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST, MEMORY_FILES_TEST, MOMENTS_TEST,
+    MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST, NFS_SILENT_TEST,
     NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST,
     PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST,
     SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
@@ -270,6 +270,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (CONFINED_TEST, run_confined),
         (NAMESPACES_TEST, run_namespaces),
         (OVERLAYS_TEST, run_overlays),
+        (KEXEC_FUSE_TEST, run_fuse),
         (CONTAINER_TEST, run_container),
         (TAILNET_TEST, run_tailnet),
         (DATABASES_TEST, run_databases),
@@ -720,6 +721,13 @@ fn run_overlays(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> 
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
+/// Has filesystems go on that programs serve, with their servers.
+fn run_fuse(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: files of programs went on under 4 kernels";
+    let options = "init=/libexec/fuse_stays panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
 /// Has a container go on with its image on the disk.
 fn run_container(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: a container went on under 6 kernels";
@@ -856,7 +864,7 @@ fn run_with_firmware(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                 results: vec![Raw::fail(boot.name(), None, reason)],
                 tail: None,
                 interrupted: false,
-            }
+            };
         }
     };
     let mut first = boot.clone();
