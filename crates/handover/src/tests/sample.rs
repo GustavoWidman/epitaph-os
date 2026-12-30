@@ -3215,6 +3215,9 @@ fn machine_and_program() -> Record {
         nfs_files: vec![],
         nfs_opens: vec![],
         nfs_locks: vec![],
+        fuse_connections: vec![],
+        fuse_files: vec![],
+        fuse_opens: vec![],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
         requests: vec![requests()],
@@ -3286,6 +3289,7 @@ fn with_sockets() -> Record {
     add_holder(&mut record);
     super::rings::add(&mut record);
     super::native::add(&mut record);
+    super::fuse::add(&mut record);
     record
 }
 

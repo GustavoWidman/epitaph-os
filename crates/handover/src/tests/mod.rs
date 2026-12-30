@@ -4,6 +4,7 @@ mod damage;
 mod disks;
 mod examples;
 mod filters;
+mod fuse;
 mod links;
 mod made;
 mod multicast;
@@ -33,6 +34,12 @@ use crate::{
     section::{Section, Sink, Sum, MOST_BYTES},
     Error, Record, Why,
 };
+
+/// Takes what servers have from `record`, for who adds other files and mounts.
+fn without_served(record: &mut Record) {
+    fuse::take_away(record);
+    nfs::take_away(record);
+}
 
 /// Everything in one piece.
 #[derive(Default)]

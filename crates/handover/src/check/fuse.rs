@@ -1,0 +1,338 @@
+//! Whether filesystems of FUSE are whole: each has its connection with devices
+//! that somebody reads, its files are there, also those that are only watched,
+//! and each that is open is open at the server.
+
+use alloc::vec::Vec;
+
+use super::{
+    each, find, list_of,
+    mounts::{filesystem_of, inode_at},
+    namespaces, rising, Checked, NO_FILE,
+};
+use crate::{
+    order::sort_by_key,
+    parts::{
+        File, FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseOpen, FuseOpens,
+        FuseSession, KernelFilesystem, Kind, NamedFile, To, Watches, FUSE,
+    },
+    section::Section,
+    Error, Record, Why,
+};
+
+/// `S_IFMT` and what it is of the kinds that are open at a server.
+const KIND: u32 = 0o170_000;
+const REGULAR: u32 = 0o100_000;
+const DIRECTORY: u32 = 0o040_000;
+const KINDS: [u32; 7] = [
+    0o010_000, 0o020_000, DIRECTORY, 0o060_000, REGULAR, 0o120_000, 0o140_000,
+];
+/// `O_PATH`.
+const PATH: u32 = 0o10_000_000;
+const SECOND: u32 = 1_000_000_000;
+
+const NO_CONNECTION: &str = "no such connection";
+const NOT_OPEN: &str = "a file that is not open at the server";
+const TWICE: &str = "a number that is there twice";
+
+pub fn check(record: &Record) -> Result<(), Error> {
+    rising(&record.fuse_connections, |own| own.number)?;
+    let all = All::of(record)?;
+    all.check_filesystems()?;
+    each(&record.fuse_connections, |own| all.check_connection(own))?;
+    all.check_files().map_err(|why| why.of(FuseFiles::NAME))?;
+    each(&record.named_files, |file: &NamedFile| {
+        all.is_there(filesystem_of(record, file.mounted)?, file.inode)
+    })?;
+    each(&record.watches, |own: &Watches| {
+        let mut watches = own.watches.iter();
+        watches.try_for_each(|watch| all.is_there(watch.filesystem, Some(watch.inode)))
+    })?;
+    all.check_opens().map_err(|why| why.of(FuseOpens::NAME))?;
+    each(&record.fuse_connections, |own| all.check_life(own))?;
+    each(&record.files, |file| all.check_opened(file))
+}
+
+pub fn is_fuse(at: &KernelFilesystem) -> bool {
+    at.kind.0 == FUSE
+}
+
+/// What all connections have, each behind the number of that.
+struct All<'a> {
+    record: &'a Record,
+    /// The numbers of the filesystems that have one, in their order.
+    served: Vec<(u32, u64)>,
+    files: Vec<(u64, &'a FuseFile)>,
+    opens: Vec<(u64, &'a FuseOpen)>,
+    devices: Vec<(u64, &'a FuseDevice)>,
+}
+
+/// The things of all sections, each with the number of its connection.
+fn joined<'a, S: Section, T>(
+    sections: &'a [S],
+    of: impl Fn(&'a S) -> (u64, &'a [T]),
+) -> Result<Vec<(u64, &'a T)>, Error> {
+    let count = sections.iter().map(|section| of(section).1.len()).sum();
+    let mut all = list_of(count).map_err(|why| why.of(S::NAME))?;
+    for (connection, some) in sections.iter().map(of) {
+        all.extend(some.iter().map(|one| (connection, one)));
+    }
+    Ok(all)
+}
+
+/// Whether the things of each connection are in the order of `key`, each once.
+fn in_order<T, K: Ord>(all: &[(u64, &T)], key: impl Fn(&T) -> K) -> bool {
+    let key = |(at, one): &(u64, &T)| (*at, key(one));
+    all.is_sorted_by(|one, next| key(one) < key(next))
+}
+
+/// Whether no two of `keys` are the same, which has them sorted.
+fn is_once<K: Ord + Copy>(keys: &mut [K]) -> bool {
+    sort_by_key(keys, |key| *key);
+    keys.is_sorted_by(|one, next| one < next)
+}
+
+impl<'a> All<'a> {
+    fn of(record: &'a Record) -> Result<Self, Error> {
+        let all = &record.fuse_connections;
+        let mut served = list_of(all.len()).map_err(|why| why.of(FuseConnection::NAME))?;
+        let with_one = all.iter().filter(|own| own.filesystem != 0);
+        served.extend(with_one.map(|own| (own.filesystem, own.number)));
+        sort_by_key(&mut served, |own| *own);
+        let opens = &record.fuse_opens;
+        Ok(Self {
+            record,
+            served,
+            files: joined(&record.fuse_files, |own| (own.connection, &own.files))?,
+            opens: joined(opens, |own| (own.connection, &own.opens))?,
+            devices: joined(opens, |own| (own.connection, &own.devices))?,
+        })
+    }
+
+    fn connection(&self, number: u64) -> Result<&'a FuseConnection, &'static str> {
+        let all = &self.record.fuse_connections;
+        find(all, |own| own.number, number).ok_or(NO_CONNECTION)
+    }
+
+    /// The number of the connection that `filesystem` has.
+    fn connection_of(&self, filesystem: u32) -> Option<u64> {
+        let at = self.served.binary_search_by_key(&filesystem, |own| own.0);
+        Some(self.served[at.ok()?].1)
+    }
+
+    fn file(&self, connection: u64, number: u64) -> Option<&'a FuseFile> {
+        let wanted = (connection, number);
+        let all = &self.files;
+        let at = all.binary_search_by_key(&wanted, |(own, file)| (*own, file.number));
+        Some(all[at.ok()?].1)
+    }
+
+    fn open(&self, connection: u64, file: u32) -> Option<&'a FuseOpen> {
+        let wanted = (connection, file);
+        let all = &self.opens;
+        let at = all.binary_search_by_key(&wanted, |(own, open)| (*own, open.file));
+        Some(all[at.ok()?].1)
+    }
+
+    fn check_filesystems(&self) -> Result<(), Error> {
+        if !self.served.is_sorted_by(|one, next| one.0 < next.0) {
+            return Err(Why::Value("two connections of one filesystem").of(FuseConnection::NAME));
+        }
+        each(&self.record.kernel_filesystems, |at| {
+            match is_fuse(at) && self.connection_of(at.number).is_none() {
+                true => Err("a filesystem of FUSE without its connection"),
+                false => Ok(()),
+            }
+        })
+    }
+
+    fn check_connection(&self, own: &FuseConnection) -> Checked {
+        let filesystems = &self.record.kernel_filesystems;
+        let at = find(filesystems, |at| at.number, own.filesystem);
+        if own.filesystem != 0 && !at.is_some_and(is_fuse) {
+            return Err("no such filesystem");
+        }
+        let is_right = |kind: &Kind| matches!(kind, Kind::Numbers(_));
+        namespaces::exists(self.record, own.users)?;
+        namespaces::is_of_kind(self.record, own.pids, is_right)?;
+        if own
+            .session
+            .as_ref()
+            .is_some_and(|session| !is_agreed(session))
+        {
+            return Err("nothing that a server can agree on");
+        }
+        // The others have the numbers of interrupts.
+        if !own.last_request.is_multiple_of(2) {
+            return Err("no number of a request");
+        }
+        Ok(())
+    }
+
+    /// Whether a connection that goes on has a server, whose devices are in
+    /// their order.
+    fn check_life(&self, own: &FuseConnection) -> Checked {
+        let first = self.devices.partition_point(|(of, _)| *of < own.number);
+        let has_devices = (self.devices.get(first)).is_some_and(|(of, _)| *of == own.number);
+        let is_whole = match own.life {
+            FuseLife::Serves => own.session.is_some(),
+            FuseLife::Refused => own.session.is_none(),
+            FuseLife::Over(_) => return Ok(()),
+        };
+        match (is_whole, own.filesystem, has_devices) {
+            (false, ..) => Err("another life than its server agreed on"),
+            (_, 0, _) => Err("a connection that serves nothing"),
+            (_, _, false) => Err("a connection that nobody serves"),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_files(&self) -> Result<(), Why> {
+        if !in_order(&self.files, |file| file.number) {
+            return Err(Why::Value("files out of order"));
+        }
+        let mut ids = list_of(self.files.len())?;
+        for (connection, file) in &self.files {
+            self.connection(*connection).map_err(Why::Value)?;
+            check_file(file).map_err(Why::Value)?;
+            if !file.is_stale {
+                ids.push((*connection, file.id));
+            }
+        }
+        if !is_once(&mut ids) {
+            return Err(Why::Value("two files with one name at the server"));
+        }
+        let is_root = |file: &FuseFile| file.id == FuseFile::ROOT && !file.is_stale;
+        let has_root = |own: &(u32, u64)| self.file(own.1, FuseFile::ROOT).is_some_and(is_root);
+        match self.served.iter().all(has_root) {
+            true => Ok(()),
+            false => Err(Why::Value("a filesystem without its root")),
+        }
+    }
+
+    /// Whether `inode` is there, if `filesystem` is one of these.
+    fn is_there(&self, filesystem: u32, inode: Option<u64>) -> Checked {
+        let Some(connection) = self.connection_of(filesystem) else {
+            return Ok(());
+        };
+        match inode.is_some_and(|number| self.file(connection, number).is_some()) {
+            true => Ok(()),
+            false => Err("no such file of FUSE"),
+        }
+    }
+
+    fn check_opens(&self) -> Result<(), Why> {
+        let in_order = in_order(&self.opens, |open| open.file)
+            && in_order(&self.devices, |device| device.file);
+        if !in_order {
+            return Err(Why::Value("open files out of order"));
+        }
+        let mut watches = list_of(self.opens.len())?;
+        for (connection, open) in &self.opens {
+            self.check_open(*connection, open).map_err(Why::Value)?;
+            watches.extend(open.watch.map(|watch| (*connection, watch)));
+        }
+        let mut numbers = list_of(self.devices.len())?;
+        for (connection, device) in &self.devices {
+            self.check_device(*connection, device).map_err(Why::Value)?;
+            if *connection != 0 {
+                numbers.push((*connection, device.number));
+            }
+        }
+        let mut files = list_of(self.devices.len())?;
+        files.extend(self.devices.iter().map(|(_, device)| device.file));
+        match is_once(&mut watches) && is_once(&mut numbers) && is_once(&mut files) {
+            true => Ok(()),
+            false => Err(Why::Value(TWICE)),
+        }
+    }
+
+    fn check_open(&self, connection: u64, open: &FuseOpen) -> Checked {
+        let own = self.connection(connection)?;
+        let file = self.file(connection, open.of).ok_or(NO_FILE)?;
+        if open
+            .watch
+            .is_some_and(|watch| !(1..=own.last_watch).contains(&watch))
+        {
+            return Err("a number that is still free");
+        }
+        let at = find(&self.record.files, |at| at.number, open.file).ok_or(NO_FILE)?;
+        match self.at(at)? == Some((connection, open.of)) && is_opened(file) {
+            true => Ok(()),
+            false => Err("another file than the one that is open"),
+        }
+    }
+
+    fn check_device(&self, connection: u64, device: &FuseDevice) -> Checked {
+        namespaces::exists(self.record, device.opener)?;
+        let is_node = |at: &File| matches!(at.to, To::Node(_)) && at.flags & PATH == 0;
+        let at = find(&self.record.files, |at| at.number, device.file).ok_or(NO_FILE)?;
+        if !is_node(at) {
+            return Err("a file that is no device");
+        }
+        match connection {
+            0 if device.number == 0 => Ok(()),
+            0 => Err("a number without a connection"),
+            _ if device.number < self.connection(connection)?.next_device => Ok(()),
+            _ => Err("a number that is still free"),
+        }
+    }
+
+    /// The connection and the number of the file, if it is on FUSE and stands for
+    /// more than its place.
+    fn at(&self, file: &File) -> Result<Option<(u64, u64)>, &'static str> {
+        let To::Node(node) = &file.to else {
+            return Ok(None);
+        };
+        if self.served.is_empty() || file.flags & PATH != 0 {
+            return Ok(None);
+        }
+        // One that the kernel makes itself has no number.
+        let Ok((filesystem, inode)) = inode_at(self.record, &node.place) else {
+            return Ok(None);
+        };
+        let connection = self.connection_of(filesystem);
+        Ok(connection.map(|connection| (connection, inode)))
+    }
+
+    /// Whether `file` is open at the server if it is of a kind that is.
+    fn check_opened(&self, file: &File) -> Checked {
+        let Some((connection, number)) = self.at(file)? else {
+            return Ok(());
+        };
+        let own = self.file(connection, number).ok_or(NO_FILE)?;
+        match !is_opened(own) || self.open(connection, file.number).is_some() {
+            true => Ok(()),
+            false => Err(NOT_OPEN),
+        }
+    }
+}
+
+/// Whether the kernel can do what the session says. By some of it others are
+/// divided.
+fn is_agreed(session: &FuseSession) -> bool {
+    (1..=SECOND).contains(&session.time_step) && session.max_pages != 0 && session.max_write != 0
+}
+
+fn check_file(file: &FuseFile) -> Checked {
+    if file.number == 0 {
+        return Err("a file without a number");
+    }
+    let attributes = &file.attributes;
+    if !KINDS.contains(&(attributes.mode & KIND)) {
+        return Err("no such type");
+    }
+    if attributes.size > i64::MAX as u64 {
+        return Err("no such size");
+    }
+    let (accessed, modified) = (&attributes.accessed, &attributes.modified);
+    let times = [accessed, modified, &attributes.changed];
+    match times.iter().all(|time| time.nanos < SECOND) {
+        true => Ok(()),
+        false => Err("no such time"),
+    }
+}
+
+/// Whether a file of this kind is open at the server if it is open here.
+fn is_opened(file: &FuseFile) -> bool {
+    matches!(file.attributes.mode & KIND, REGULAR | DIRECTORY)
+}

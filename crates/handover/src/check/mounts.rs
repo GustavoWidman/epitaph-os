@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 use core::iter;
 
 use super::{
-    each, find, groups, list_of,
+    each, find,
+    fuse::is_fuse,
+    groups, list_of,
     namespaces::{self, ByInode, Of},
     nfs::is_nfs,
     overlay::is_overlay,
@@ -113,19 +115,24 @@ pub fn keeps_numbers(record: &Record, number: u32) -> bool {
         || is_disk_or_memory(record, number)
 }
 
+/// Whether a server has the files of the filesystem, and the record those that
+/// somebody has.
+fn is_served(at: &KernelFilesystem) -> bool {
+    is_nfs(at) || is_fuse(at)
+}
+
 /// Whether the next kernel finds a file of the filesystem that has no place in
-/// the record, by its inode number or among the [files of
-/// NFS](crate::parts::NfsFiles).
+/// the record, by its inode number or among the files of a server.
 pub fn has_file_again(record: &Record, number: u32) -> bool {
     let made = find(&record.kernel_filesystems, |at| at.number, number);
-    keeps_numbers(record, number) || made.is_some_and(is_nfs)
+    keeps_numbers(record, number) || made.is_some_and(is_served)
 }
 
 /// Whether the kernel makes the files of the filesystem itself. Those of an
-/// overlay are in its layers, and those of NFS at a server.
+/// overlay are in its layers, and others at a server.
 fn is_made(record: &Record, number: u32) -> bool {
     let made = find(&record.kernel_filesystems, |at| at.number, number);
-    made.is_some_and(|at| !is_overlay(at) && !is_nfs(at))
+    made.is_some_and(|at| !is_overlay(at) && !is_served(at))
 }
 
 fn mounted(record: &Record, number: u32) -> Result<&MountedFilesystem, &'static str> {

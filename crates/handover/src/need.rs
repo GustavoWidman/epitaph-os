@@ -171,6 +171,11 @@ pub struct Costs {
     pub nfs_file: u64,
     pub nfs_open: u64,
     pub nfs_owner: u64,
+    /// The connection to a server of FUSE with its filesystem, a file of one that
+    /// the kernel knows, and an open file or device.
+    pub fuse_connection: u64,
+    pub fuse_file: u64,
+    pub fuse_open: u64,
     /// A control group, but for the bytes of its name.
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
@@ -279,6 +284,7 @@ impl Record {
             + of_autofs.sum::<u64>()
             + self.bytes_for_overlays(costs)
             + self.bytes_for_nfs(costs)
+            + self.bytes_for_fuse(costs)
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
     }
@@ -312,6 +318,16 @@ impl Record {
             + files.sum::<u64>()
             + opens.sum::<usize>() as u64 * costs.nfs_open
             + owners.sum::<usize>() as u64 * costs.nfs_owner
+    }
+
+    /// The bytes that a kernel takes to go on with its servers of FUSE.
+    fn bytes_for_fuse(&self, costs: &Costs) -> u64 {
+        let files = self.fuse_files.iter().map(|all| all.files.len());
+        let opens = self.fuse_opens.iter();
+        let opens = opens.map(|all| all.opens.len() + all.devices.len());
+        self.fuse_connections.len() as u64 * costs.fuse_connection
+            + files.sum::<usize>() as u64 * costs.fuse_file
+            + opens.sum::<usize>() as u64 * costs.fuse_open
     }
 
     /// The bytes that a kernel takes to make the disks that are made of files and
@@ -881,6 +897,9 @@ impl Costs {
             nfs_file: 0,
             nfs_open: 0,
             nfs_owner: 0,
+            fuse_connection: 0,
+            fuse_file: 0,
+            fuse_open: 0,
             control_group: 0,
             payer: 0,
             swap_area: 0,
@@ -1208,6 +1227,9 @@ mod tests {
         assert_eq!(count(|costs| costs.nfs_file = 1), 3);
         assert_eq!(count(|costs| costs.nfs_open = 1), 2);
         assert_eq!(count(|costs| costs.nfs_owner = 1), 3);
+        assert_eq!(count(|costs| costs.fuse_connection = 1), 2);
+        assert_eq!(count(|costs| costs.fuse_file = 1), 3);
+        assert_eq!(count(|costs| costs.fuse_open = 1), 8);
         // Two of a file, and one of the memory that programs share.
         assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));

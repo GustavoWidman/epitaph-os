@@ -196,6 +196,12 @@ const COSTS: Costs = Costs {
     // The table of them is of a power of two. With who has it open.
     nfs_open: 1024,
     nfs_owner: 1024,
+    // With its filesystem, and its places in lists and trees.
+    fuse_connection: 4096,
+    // With its attributes, its place in two trees, its pages' tree and the
+    // memory of its last message to the server.
+    fuse_file: 4096,
+    fuse_open: 1024,
     // Its directory, its account, its pressure and its place in the tree, with
     // what it has for each CPU.
     control_group: 4096 + GROUP_ON_CPU,

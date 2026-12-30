@@ -58,6 +58,7 @@ use crate::{
 mod autofs;
 mod bpf;
 mod files;
+mod fuse;
 mod groups;
 mod ipc;
 mod keys;
@@ -77,6 +78,7 @@ mod tmpfs;
 pub use autofs::*;
 pub use bpf::*;
 pub use files::*;
+pub use fuse::*;
 pub use groups::*;
 pub use ipc::*;
 pub use keys::*;
@@ -231,6 +233,9 @@ sections! {
     145 NfsFiles "files of NFS" version 1,
     146 NfsOpens "opens of NFS" version 1,
     147 NfsLocks "locks of NFS" version 1,
+    159 FuseConnection "connection of FUSE" version 1,
+    160 FuseFiles "files of FUSE" version 1,
+    161 FuseOpens "opens of FUSE" version 1,
     9 Process "process" version 7,
     142 ConsoleControl "control of virtual consoles" version 1,
     107 CallFilter "seccomp filter" version 1,

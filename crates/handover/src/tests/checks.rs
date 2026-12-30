@@ -1253,6 +1253,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             without_sockets(record);
             record.nfs_opens.clear();
             record.nfs_locks.clear();
+            super::fuse::take_away(record);
             record.locks.clear();
             record.leases.clear();
             record.watches.clear();
@@ -1808,7 +1809,7 @@ fn mounts_make_a_tree() {
                 is_gone: false,
                 ..record.named_files[9].clone()
             };
-            super::nfs::take_away(record);
+            super::without_served(record);
             record.named_files.push(file);
             record.mounts[2].place = Some(Place { mount: 2, file: 19 });
         }),
@@ -4102,7 +4103,7 @@ fn an_overlay_may_have_layers_below_alone() {
 /// Adds an overlay with the number `filesystem` whose only layers are the root
 /// of the last one and `/srv`.
 fn add_overlay(record: &mut Record, filesystem: u32) {
-    super::nfs::take_away(record);
+    super::without_served(record);
     let mut last = record.kernel_filesystems.iter().rev();
     let last = last.find(|own| own.kind.0 == OVERLAY).unwrap().clone();
     let mut below = record.mounted_filesystems.iter();
@@ -4341,7 +4342,7 @@ fn files_of_an_overlay_stand_for_others() {
 
 /// Opens the file of the overlay that has a copy, on the one that this is of.
 fn open_below(record: &mut Record) {
-    super::nfs::take_away(record);
+    super::without_served(record);
     let mount = Mount {
         number: 11,
         id: 40,
