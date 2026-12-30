@@ -28,13 +28,11 @@ fn map_levels(blocks: u32) -> Vec<u32> {
 
 impl Prefix {
     pub(super) fn checkpoint(&mut self, scan: &mut Scan<'_, impl Device>) -> bool {
-        let blocks = scan.disk.blocks();
-        if blocks < FIRST + 22 {
+        let most = scan.disk.blocks();
+        if most < FIRST + 22 {
             scan.report.errors.push("block 0: volume too small".into());
             return false;
         }
-        let levels = map_levels(blocks);
-        let root_home = FIRST + (levels[1..].iter().sum::<u32>() - 1) * GROUP + 16;
         let mut best: Option<[u8; BLOCK]> = None;
         let mut bad = Vec::new();
         for slot in 0..2 {
@@ -59,6 +57,15 @@ impl Prefix {
                 ));
                 return false;
             }
+            let blocks = word(&b[28..]);
+            if !(FIRST + 22..=most).contains(&blocks) {
+                bad.push(format!(
+                    "superblock {slot}: invalid length of {blocks} blocks, and the device has {most}"
+                ));
+                continue;
+            }
+            let levels = map_levels(blocks);
+            let root_home = FIRST + (levels[1..].iter().sum::<u32>() - 1) * GROUP + 16;
             let generation = long(&b[8..]);
             let root = Pointer::decode(&b[32..]);
             let before = bad.len();
@@ -76,7 +83,6 @@ impl Prefix {
                 (generation > 0, "generation"),
                 (long(&b[16..]) >= 2, "object counter"),
                 (word(&b[24..]) < RING, "log head"),
-                (word(&b[28..]) == blocks, "device length"),
                 (Self::root_valid(root, blocks, generation), "root pointer"),
                 (
                     (root_home..=root_home + 1).contains(&word(&b[48..])),
@@ -109,7 +115,7 @@ impl Prefix {
         scan.report.interrupted.append(&mut bad);
         self.head = word(&b[24..]);
         let state = &mut self.state;
-        state.end = blocks;
+        state.end = word(&b[28..]);
         state.next = long(&b[16..]);
         state.secret = [long(&b[136..]), long(&b[144..])];
         state.node(scan, Pointer::decode(&b[32..]), (0, 0, 0), None, None);

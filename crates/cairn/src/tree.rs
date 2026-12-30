@@ -741,7 +741,7 @@ impl Tree {
                         None => Ok(()),
                     }
                 };
-                match parse(node, ptr, low, high, expected, disk.blocks())? {
+                match parse(node, ptr, low, high, expected, space.end())? {
                     Node::Leaf(leaf) => add(low, ptr, Some(leaf))?,
                     Node::Branch(level, children) => {
                         self.obsolete.push(ptr.0);

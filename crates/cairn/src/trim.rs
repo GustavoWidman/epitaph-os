@@ -66,7 +66,7 @@ impl<D: Device> Volume<D> {
         granularity: u64,
     ) -> Result<Option<Trimming>> {
         let blocks = |bytes: u64| bytes / BLOCK as u64;
-        let end = u64::from(self.disk.blocks());
+        let end = u64::from(self.space.end());
         let (first, count) = (blocks(start), blocks(len));
         if blocks(shortest) > u64::from(REGION) || first >= end || count == 0 {
             return Err(Error::Invalid);

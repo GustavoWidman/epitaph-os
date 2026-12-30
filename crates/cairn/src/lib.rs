@@ -45,6 +45,8 @@ const LOG: u32 = 65536 * SECTORS;
 /// third.
 pub const MOST_LOGGED: usize = LOG as usize / 3 * SECTOR;
 const BASE: u32 = 2 + LOG / SECTORS;
+/// No volume is shorter.
+const LEAST_BLOCKS: u32 = BASE + 2 * space::MAP + tree::NODE_BLOCKS;
 /// Bytes of the name of a volume.
 pub const LABEL: usize = 64;
 /// Where a superblock says which [`FEATURES`] its volume uses.
@@ -301,6 +303,8 @@ fn write_ring(disk: &mut impl Device, mut at: u32, parts: &[&[u8]]) -> Result<()
 }
 
 struct Super {
+    /// How long the volume is. The device may be longer.
+    blocks: u32,
     generation: u64,
     next: u64,
     head: u32,
@@ -312,7 +316,8 @@ struct Super {
 }
 
 impl Super {
-    fn parse(buf: &[u8], blocks: u32) -> Result<Self> {
+    /// The superblock in `buf` of a device with `most` blocks.
+    fn parse(buf: &[u8], most: u32) -> Result<Self> {
         if buf.len() != BLOCK {
             return Err(Error::Corrupt);
         }
@@ -337,8 +342,12 @@ impl Super {
         let generation = u64le(&mut bytes)?;
         let next = u64le(&mut bytes)?;
         let head = u32le(&mut bytes)?;
-        if generation == 0 || next <= ROOT || head >= LOG || u32le(&mut bytes)? != blocks {
+        let blocks = u32le(&mut bytes)?;
+        if generation == 0 || next <= ROOT || head >= LOG || blocks < LEAST_BLOCKS {
             return Err(Error::Corrupt);
+        }
+        if blocks > most {
+            return Err(Error::Short(blocks));
         }
         let root = Pointer::decode(&mut bytes)?;
         root.validate(blocks, generation)?;
@@ -351,6 +360,7 @@ impl Super {
             return Err(Error::Corrupt);
         }
         Ok(Self {
+            blocks,
             generation,
             next,
             head,
@@ -627,9 +637,10 @@ pub struct Volume<D: Device> {
 }
 
 impl<D: Device> Volume<D> {
-    fn empty(disk: D) -> Result<Self> {
+    /// A volume of `blocks` blocks, which the device has or more.
+    fn empty(disk: D, blocks: u32) -> Result<Self> {
         Ok(Self {
-            space: Space::new(disk.blocks())?,
+            space: Space::new(blocks)?,
             disk,
             tree: Tree::default(),
             pages: Pages::default(),
@@ -664,7 +675,8 @@ impl<D: Device> Volume<D> {
         if label.len() > LABEL || label.contains(&0) {
             return Err(Error::Invalid);
         }
-        let mut fs = Self::empty(disk)?;
+        let blocks = disk.blocks();
+        let mut fs = Self::empty(disk, blocks)?;
         fs.uuid = format.uuid;
         fs.label[..label.len()].copy_from_slice(label);
         fs.secret = format.secret;
@@ -750,10 +762,10 @@ impl<D: Device> Volume<D> {
     /// nothing has been used again: a block that a root sets free gets new
     /// data only after the superblock of that root is durable.
     fn superblock(disk: &mut D) -> Result<(u32, bool, Super)> {
-        if disk.blocks() < BASE + 2 * space::MAP + tree::NODE_BLOCKS {
+        let blocks = disk.blocks();
+        if blocks < 2 {
             return Err(Error::Corrupt);
         }
-        let blocks = disk.blocks();
         let mut read = |slot| {
             let mut buf = vec![0; BLOCK];
             disk.read(slot, &mut buf)?;
@@ -773,6 +785,7 @@ impl<D: Device> Volume<D> {
             (Err(_), Ok((second, _))) => Ok((1, false, second)),
             (Err(Error::Io), _) | (_, Err(Error::Io)) => Err(Error::Io),
             (Err(Error::Version), _) | (_, Err(Error::Version)) => Err(Error::Version),
+            (Err(err @ Error::Short(_)), _) | (_, Err(err @ Error::Short(_))) => Err(err),
             _ => Err(Error::Corrupt),
         }
     }
@@ -785,7 +798,7 @@ impl<D: Device> Volume<D> {
     /// [`most_memory`](Self::most_memory), or fails with [`Error::Memory`].
     pub fn mount_within(mut disk: D, most_memory: usize) -> Result<Self> {
         let (slot, is_double, header) = Self::superblock(&mut disk)?;
-        let mut fs = Self::empty(disk)?;
+        let mut fs = Self::empty(disk, header.blocks)?;
         fs.generation = header.generation;
         fs.checkpoint_generation = header.generation;
         fs.slot = slot;
@@ -1309,7 +1322,7 @@ impl<D: Device> Volume<D> {
         header.extend(generation.to_le_bytes());
         header.extend(self.next.to_le_bytes());
         header.extend(head.to_le_bytes());
-        header.extend(self.disk.blocks().to_le_bytes());
+        header.extend(self.space.end().to_le_bytes());
         root.encode(&mut header);
         self.space.save(&mut self.disk, &mut header)?;
         header.extend(self.uuid);

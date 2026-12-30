@@ -174,7 +174,7 @@ Without two of them, a sector that goes bad would take the volume along: the sup
 | 8 | 64 | Positive checkpoint generation |
 | 16 | 64 | Next unused object number, at least 2 |
 | 24 | 32 | First log sector relative to sector 16, below 524,288 |
-| 28 | 32 | Device length in blocks |
+| 28 | 32 | Length of the volume in blocks, no more than the device has |
 | 32 | 128 | Tree pointer |
 | 48 | 64 | Free-space index link |
 | 56 | 128 | UUID |
@@ -284,7 +284,7 @@ What is missing:
 - **Unwritten extents.** `fallocate` cannot promise blocks that have no data yet. The library functions that use it write zeros where a filesystem says so.
 - **Attributes above 4 KiB.** Linux allows 64 KiB. ext4 has the limit of a block for all of a file's attributes together.
 - **Disks with 4 KiB logical sectors.** The log needs sectors of 512 bytes.
-- **Growing a volume.** The superblock has the length of the device, and a mount refuses any other.
+- **Growing a volume.** A volume is as long as the device was when it was made, which its superblock says. On a longer device it stays that long, and on a shorter one it cannot be mounted.
 - **A tree of more than some 40 times the memory.** A mount reads the levels above the leaves, and each leaf comes when somebody needs it. The leaves in memory [come and go](architecture.md#cairn), but some 100 bytes stay for each: where it is and its first key. No process or control group is charged for either. An empty file takes some 0.3 KiB of a leaf, one of 1,000 bytes 1.5 KiB and one of 4,000 bytes 5.5 KiB; a larger file needs its extents only, some 1.2 KiB for each 1 MiB in one piece. So what stays is 1 to 35 bytes for a file. For all volumes together it may take a quarter of memory. After that new names and data that grows a file fail with `ENOSPC`, while removals and overwrites work. A mount fails with `ENOMEM` once it would take half.
 - **Quotas**, compression, clones and snapshots.
 
