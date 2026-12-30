@@ -384,15 +384,22 @@ pub fn user_stack() -> Result<KernelStack, MapError> {
 /// Makes a task with a user side, which starts once it is passed to
 /// `wake`. `body` runs in the kernel on the new task, on `stack`. Of `cpus`,
 /// it gets those that the calling task may ask for, until [`grant`] says
-/// otherwise.
+/// otherwise. The `thread` is several KiB, which the caller is to have built in
+/// a function that has returned.
 pub fn new_user_task(
     name: &'static str,
     stack: KernelStack,
-    thread: Thread,
+    thread: Box<Thread>,
     cpus: CpuSet,
     body: impl FnOnce() -> Next + Send + 'static,
 ) -> Arc<Task> {
-    new_task(name, stack, Some(thread), cpus, Box::new(body))
+    let mut task = bare_task(name, stack, Box::new(body));
+    let new = Arc::get_mut(&mut task).expect("nobody else has the task");
+    new.set_user(thread);
+    let parent = current();
+    task.inherit(&parent);
+    task.store_cpus(cpus, parent.granted());
+    task
 }
 
 fn spawn_task(
@@ -418,50 +425,23 @@ fn new_kernel_task(
         body();
         exit as Next
     });
-    new_threadless_task(name, stack, cpus, body)
+    let task = bare_task(name, stack, body);
+    task.store_cpus(cpus, CpuSet::ALL);
+    task
 }
 
-/// Not part of its callers, whose stack would have the room for a [`Thread`]
-/// for as long as they run.
+/// A task without a user side. It is never inlined: the compiler may build the
+/// task on the stack and move it to where it stays, and the room for that,
+/// several KiB, is taken only for as long as this runs.
 #[inline(never)]
-fn new_threadless_task(
-    name: &'static str,
-    stack: KernelStack,
-    cpus: CpuSet,
-    body: Body,
-) -> Arc<Task> {
-    new_task(name, stack, None, cpus, body)
-}
-
-/// Not part of its callers, which go on to wake the task and to call each other.
-/// The compiler may build the task on the stack and move it to where it stays,
-/// and the room for that, several KiB, is taken only for as long as this runs.
-#[inline(never)]
-fn new_task(
-    name: &'static str,
-    stack: KernelStack,
-    thread: Option<Thread>,
-    cpus: CpuSet,
-    body: Body,
-) -> Arc<Task> {
-    let task = Arc::new(Task::new(
+fn bare_task(name: &'static str, stack: KernelStack, body: Body) -> Arc<Task> {
+    Arc::new(Task::new(
         name,
         percpu::this().id,
         stack,
         kernel_thread_entry,
         Box::into_raw(Box::new(body)) as usize,
-        thread,
-    ));
-    let granted = match task.user() {
-        Some(_) => {
-            let parent = current();
-            task.inherit(&parent);
-            parent.granted()
-        }
-        None => CpuSet::ALL,
-    };
-    task.store_cpus(cpus, granted);
-    task
+    ))
 }
 
 extern "C" fn kernel_thread_entry(body: usize) -> ! {

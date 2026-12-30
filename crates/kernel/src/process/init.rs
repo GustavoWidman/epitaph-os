@@ -349,7 +349,7 @@ fn thread_of(
     stack: KernelStack,
     body: impl FnOnce() -> sched::Next + Send + 'static,
 ) -> Arc<Task> {
-    let thread = Thread::new(
+    let thread = Box::new(Thread::new(
         tid,
         process.clone(),
         process.cred(),
@@ -357,7 +357,7 @@ fn thread_of(
         resources,
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
-    );
+    ));
     sched::new_user_task("init", stack, thread, CpuSet::ALL, body)
 }
 
