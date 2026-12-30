@@ -212,9 +212,13 @@ impl Space {
         for reply in [false, true] {
             let hash = self.hash(conn.tuple(reply), conn.zone.of(reply));
             if let Some((_, part)) = self.part(hash) {
-                part.lock().remove(hash, |entry| {
+                let mut places = part.lock();
+                places.remove(hash, |entry| {
                     entry.reply == reply && Arc::ptr_eq(&entry.conn, conn)
                 });
+                let wanted = places.wants();
+                drop(places);
+                grow(part, wanted);
             }
         }
         self.count.fetch_sub(1, Relaxed);
