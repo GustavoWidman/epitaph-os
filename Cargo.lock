@@ -2462,6 +2462,7 @@ name = "uring"
 version = "0.0.0"
 dependencies = [
  "abi",
+ "handover",
 ]
 
 [[package]]

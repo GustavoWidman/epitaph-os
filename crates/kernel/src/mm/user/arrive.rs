@@ -13,7 +13,9 @@ use abi::{native::BLOCK, Errno, OpenFlags, ProtFlags};
 use cgroup::memory::Kind;
 use handover::{
     copied_frames,
-    parts::{Contents, Mapping, Marks, Name, Owner, Place, Run, RunMarks, Space, SwappedRun},
+    parts::{
+        Contents, Mapping, Marks, Name, Owner, Place, RingMemory, Run, RunMarks, Space, SwappedRun,
+    },
     Record,
 };
 use vfs::{OpenFile, Path, Serial};
@@ -22,7 +24,7 @@ use super::{
     file::FileObject,
     layout::{Layout, STACK_LIMIT},
     leave::MARKS,
-    object::{guard_page, shared_ref, zero_page, KernelPages, SharedAnonymous},
+    object::{guard_page, shared_ref, zero_page, KernelPages, SharedAnonymous, Source},
     page_flags, AddressSpace, Backing, Counts, Fault, Image, MemoryObject, Protection, Resident,
     Sharing, Traits, Vma, VmaName,
 };
@@ -186,6 +188,29 @@ impl Objects {
             One::Ring(ring) => Some(ring.clone()),
             _ => None,
         }
+    }
+
+    /// The pages of an `io_uring` in `memory`, which are all there.
+    pub fn pages_of(&self, memory: &RingMemory) -> Result<Arc<KernelPages>, Errno> {
+        let RingMemory {
+            object,
+            first_page,
+            pages: count,
+        } = *memory;
+        if let Some(ring) = self.ring(object) {
+            if first_page == 0 && ring.len() == count as usize {
+                return Ok(ring);
+            }
+        }
+        let object = self.get(object)?;
+        let mut pages = KernelPages::none();
+        let mut sources = Vec::new();
+        for index in first_page..first_page + u64::from(count) {
+            pages.push(object.frame(index, true).map_err(|_| Errno::ENOMEM)?);
+            Source::add(&mut sources, &object, index);
+        }
+        pages.keep(sources);
+        Ok(Arc::new(pages))
     }
 
     /// The memory of a queue with this number.

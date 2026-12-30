@@ -6,19 +6,21 @@
 //! posted, for another ring or to say that a file or a buffer is free again,
 //! is kept only as long as a submission would be taken.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     pin::pin,
     sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::{uring::*, Errno};
+use handover::{parts::KeptResult, Why};
 use line::{Line, Place};
 use uring::setup::{at, unread};
 use vfs::PollEvents;
 
 use super::{Result, Ring, Room, User};
 use crate::{
+    kexec::memory::list_of,
     poll,
     process::{signal::Restart, work},
     sched::{self, Task},
@@ -86,6 +88,59 @@ impl Completions {
             waiters: IrqSpinLock::new(Line::new()),
             waiting: AtomicU32::new(0),
         }
+    }
+
+    /// Those of the last kernel, of whose results the next has the index `tail`
+    /// and `kept` found no place.
+    pub fn arrived(user: &Arc<User>, tail: u32, kept: &[KeptResult]) -> Result<Completions, Why> {
+        let mut overflow = VecDeque::new();
+        let room = overflow.try_reserve_exact(kept.len());
+        room.map_err(|_| Why::NoMemory)?;
+        overflow.extend(kept.iter().map(|kept| {
+            // Without `..`, as whoever adds a field has to see to it here.
+            let KeptResult {
+                user_data,
+                result,
+                flags,
+            } = *kept;
+            Completion {
+                user_data,
+                res: result,
+                flags,
+            }
+        }));
+        Ok(Completions {
+            is_overflown: AtomicBool::new(!overflow.is_empty()),
+            tail: AtomicU32::new(tail),
+            state: IrqSpinLock::new(State {
+                tail,
+                room: Room::insisted(user, overflow.len() as u64 * SIZE),
+                overflow,
+            }),
+            ..Completions::new(user)
+        })
+    }
+
+    /// The index of the next result, and those that found no place. How many
+    /// there were counts only for a timeout, or for who waits.
+    pub fn recorded(&self) -> Result<(u32, Vec<KeptResult>), Errno> {
+        let mut kept = list_of(self.kept())?;
+        let state = self.state.lock();
+        // Some may have come since.
+        if state.overflow.len() > kept.capacity() {
+            return Err(Errno::EAGAIN);
+        }
+        kept.extend(state.overflow.iter().map(|entry| KeptResult {
+            user_data: entry.user_data,
+            result: entry.res,
+            flags: entry.flags,
+        }));
+        Ok((state.tail, kept))
+    }
+
+    /// How many results found no place.
+    pub fn kept(&self) -> usize {
+        self.state.lock().overflow.len()
     }
 
     pub fn has_overflown(&self) -> bool {

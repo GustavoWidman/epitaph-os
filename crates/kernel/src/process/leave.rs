@@ -60,6 +60,7 @@ use crate::{
     syscall::bpf,
     terminal::{vt::record as consoles, Terminal},
     time::{self, wall},
+    uring,
 };
 
 /// How long a thread may take to fall asleep once it is said to rest.
@@ -507,8 +508,9 @@ struct Around<'a> {
 }
 
 /// Adds what the memory of `spaces` shows, with the requests of `io_submit` in
-/// it, and after that no other `places`. What it finds is on the heap, and this
-/// is never inlined, as the files of `add` need the stack.
+/// it and the rings of `io_uring`, and after that no other `places`. What it
+/// finds is on the heap, and this is never inlined, as the files of `add` need
+/// the stack.
 #[inline(never)]
 fn show<'a>(
     spaces: &[Arc<Mm>],
@@ -521,8 +523,8 @@ fn show<'a>(
     let files = known.0;
     let mut kept = Kept::default();
     let shown = Shown::by(spaces, known, &mut places, record, &mut kept)?;
-    let ring = |ring: &_| shown.objects.ring(ring);
-    aio::record::leave(spaces, files, ring, record)?;
+    aio::record::leave(spaces, files, |ring| shown.objects.ring(ring), record)?;
+    uring::record::leave(files, |memory| shown.objects.ring(memory), record)?;
     let in_swap = InSwap::of(&mut places, record)?;
     let held = places.finish(mounts, record, namespaces)?;
     boxed(Around {

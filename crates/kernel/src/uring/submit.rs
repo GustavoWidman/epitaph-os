@@ -54,6 +54,19 @@ pub(super) struct Submissions {
 }
 
 impl Submissions {
+    /// The state of a queue whose entries before `head` are done with.
+    pub fn arrived(head: u32) -> Submissions {
+        Submissions {
+            head,
+            shown: head,
+            busy: 0,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy > 0
+    }
+
     /// The index of the next entry to take.
     pub fn head(&self) -> u32 {
         self.head

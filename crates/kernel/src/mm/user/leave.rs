@@ -16,7 +16,7 @@ use vfs::{OpenFile, Path};
 
 use super::{
     layout::Layout,
-    object::{is_guard, zero_page, KernelPages, SharedAnonymous},
+    object::{is_guard, zero_page, SharedAnonymous},
     AddressSpace, Backing, Image, MemoryObject, Sharing, Traits, Vma, VmaName,
 };
 use crate::{
@@ -40,7 +40,7 @@ use crate::{
     },
     process::{leave::shared::Shared, Mm},
     sched::reschedule_if_needed,
-    vdso,
+    uring, vdso,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -100,9 +100,10 @@ impl<'a> Objects<'a> {
         }
     }
 
-    /// The number of a `ring` of `io_setup`.
-    pub fn ring(&self, ring: &KernelPages) -> Option<u32> {
-        self.number_of(ring, Sharing::Shared)
+    /// The number of a ring of `io_setup`, or of what an `io_uring` has its
+    /// memory in.
+    pub fn ring(&self, object: &dyn MemoryObject) -> Option<u32> {
+        self.number_of(object, Sharing::Shared)
     }
 
     /// The number of what a mapping shows.
@@ -160,7 +161,7 @@ pub fn objects<'a>(
 ) -> Result<Objects<'a>, Errno> {
     let pools = pools_of(known.0, record)?;
     let mut objects = Objects::new(known);
-    for (object, sharing) in mapped(spaces, &pools)? {
+    for (object, sharing) in mapped(spaces, objects.files, &pools)? {
         let object = &*object;
         if objects.number_of(object, sharing).is_some() {
             continue;
@@ -293,14 +294,24 @@ fn keep_lent(pool: &Pool, lent: &[LentBlock], owner: &Owner, kept: &mut Kept) ->
 /// What a mapping shows, and whether others see what is stored there.
 type Seen = (Arc<dyn MemoryObject>, Sharing);
 
-/// What the mappings show, the rings of `io_setup` and the `pools`, whose
-/// programs may have unmapped them, and the vDSO that a copy for time
-/// namespaces is of. By [`MemoryObject::serial`], and many of them more than
-/// once.
-fn mapped(spaces: &[Arc<Mm>], pools: &[(Arc<Pool>, usize)]) -> Result<Vec<Seen>, Errno> {
+/// What the mappings show, the rings of `io_setup`, the memory of the
+/// `io_uring`s among `files` and the `pools`, whose programs may have unmapped
+/// them, and the vDSO that a copy for time namespaces is of. By
+/// [`MemoryObject::serial`], and many of them more than once.
+fn mapped(
+    spaces: &[Arc<Mm>],
+    files: &Shared<OpenFile>,
+    pools: &[(Arc<Pool>, usize)],
+) -> Result<Vec<Seen>, Errno> {
     let mut all: Vec<Seen> = list_of(pools.len())?;
     for (pool, _) in pools {
         all.push((pool.clone(), Sharing::Shared));
+    }
+    for memory in files
+        .all()
+        .flat_map(|(_, file)| uring::record::memory_of(file))
+    {
+        push(&mut all, (memory, Sharing::Shared))?;
     }
     for mm in spaces {
         make_room(&mut all, mm.with(|space| space.vmas.len()))?;

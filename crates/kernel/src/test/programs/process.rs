@@ -27,7 +27,8 @@ use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
     by_use, check_found, confined, copy_of, datagrams, each_request_fails, ipc, leaves_alone,
-    machine, name_at, of_programs, packets, page, pages_in, room, sockets, Before, Next, Program,
+    machine, name_at, of_programs, packets, page, pages_in, rings, room, sockets, Before, Next,
+    Program,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
@@ -91,6 +92,7 @@ fn files(program: &Program) -> Result<FdTable, &'static str> {
     add_sockets(&files)?;
     datagrams::add(&files)?;
     packets::add(&files)?;
+    rings::add(&files)?;
     Ok(files)
 }
 
@@ -828,7 +830,9 @@ fn in_order(mut record: Box<Record>) -> Box<Record> {
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
-            To::NativeQueue(_) | To::IoRing(_) => {}
+            To::NativeQueue(_) => {}
+            // There is one.
+            To::IoRing(_) => {}
             To::Line(_)
             | To::Master(_)
             | To::Queue(_)
@@ -1145,6 +1149,7 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             again.frame_marks == record.frame_marks,
             "other marks of frames",
         ),
+        (again.io_rings == record.io_rings, "other rings"),
         (again.epolls == record.epolls, "other epolls"),
         (again.interests == record.interests, "other files in epolls"),
         (again.spaces == record.spaces, "another address space"),

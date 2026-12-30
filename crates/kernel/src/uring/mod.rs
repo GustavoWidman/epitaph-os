@@ -29,6 +29,7 @@ mod completion;
 mod memory;
 mod ops;
 mod poller;
+pub mod record;
 mod register;
 mod request;
 mod resources;
@@ -85,7 +86,7 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-type Result<T = u64> = core::result::Result<T, Errno>;
+type Result<T = u64, E = Errno> = core::result::Result<T, E>;
 
 /// The part of the memory that all rings, their requests and results, and the
 /// requests of AIO may take together.
