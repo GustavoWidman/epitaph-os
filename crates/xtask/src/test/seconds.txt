@@ -274,12 +274,14 @@ kexec::namespaces                                 6           -      17         
 kexec::network                                   43           -     205            -            -             -
 kexec::networks                                   7           -      17            -            -             -
 kexec::nfs                                       38           -      60            -            -             -
+kexec::nfs_watched                               22           -      49            -            -             -
 kexec::opened                                    16           -      99            -            -             -
 kexec::overlays                                  12           -      21            -            -             -
 kexec::pidfds                                     7           -      12            -            -             -
 kexec::pids                                       6           -      22            -            -             -
 kexec::pipeline                                  17           -      25            -            -             -
 kexec::program                                   11           -      47            -            -             -
+kexec::queues                                    20           -      27            -            -             -
 kexec::secrets                                   25           -      15            -            -             -
 kexec::sockets                                   15           -      33            -            -             -
 kexec::swap                                      59           -      74            -            -             -
