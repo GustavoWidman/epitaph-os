@@ -58,9 +58,9 @@ use vfs::{
 
 use super::{
     caches::{
-        dirty_for_disks, dirty_thresholds, make_room, ForMemory, Inodes, DIRTY_PERIODS,
+        dirty_for_disks, dirty_thresholds, make_room, ForMemory, Inodes, Share, DIRTY_PERIODS,
     },
-    clock::{Clock, Clocked, HasPages, Table},
+    clock::{self, Clock, Clocked, Forgettable, HasPages, Table},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 use crate::{
@@ -862,33 +862,6 @@ impl Shared {
         }
     }
 
-    /// Forgets up to `want` inodes that nothing holds and that have no page
-    /// in memory, and returns how many. [`Node::get`] reads them again.
-    fn forget_unused(&self, want: usize) -> usize {
-        /// How many it looks at before others may have the lock.
-        const AT_ONCE: usize = 1024;
-        let mut forgotten = 0;
-        let mut next = Some(0);
-        while let Some(first) = next.filter(|_| forgotten < want) {
-            let unused: Vec<Arc<Node>> = {
-                let mut nodes = self.nodes.lock();
-                let mut seen = 0;
-                let looked_at = nodes.range(first..).take(AT_ONCE).inspect(|(id, _)| {
-                    seen += 1;
-                    next = id.checked_add(1);
-                });
-                let unused = looked_at.filter(|(_, node)| node.is_unused() && node.pages.is_empty());
-                let unused: Vec<u64> = unused.map(|(&id, _)| id).collect();
-                if seen < AT_ONCE {
-                    next = None;
-                }
-                unused.iter().filter_map(|id| nodes.remove(id)).collect()
-            };
-            forgotten += unused.len();
-        }
-        forgotten
-    }
-
     /// Has both threads of the volume end.
     fn stop_threads(&self) {
         self.stop.store(true, Ordering::Release);
@@ -999,6 +972,9 @@ fn saver(shared: Arc<Shared>) {
     }
 }
 
+/// How many inodes one page of memory has.
+const NODES_PER_PAGE: usize = PAGE_SIZE / size_of::<Node>();
+
 /// The mounted volumes.
 fn mounted() -> Vec<Arc<Shared>> {
     MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
@@ -1024,6 +1000,16 @@ impl HasPages for Node {
         if names.as_ref().is_some_and(|names| names.is_empty()) {
             self.pages.leave_if_empty();
         }
+    }
+}
+
+impl Forgettable for Node {
+    fn is_unused(self: &Arc<Node>) -> bool {
+        Arc::strong_count(self) == 1 && self.id != cairn::ROOT && self.is_named()
+    }
+
+    fn was_used(&self) -> &AtomicBool {
+        &self.was_used
     }
 }
 
@@ -1096,23 +1082,37 @@ pub(super) fn inodes() -> Inodes {
     each.sum()
 }
 
-/// See [`super::caches::forget_unused`].
+/// See [`super::ext4::forget_idle`].
+pub(super) fn forget_idle(choice: &Choice, share: &Share) -> usize {
+    let forget = |shared: &Arc<Shared>| {
+        let visits = share.of(shared.nodes.lock().len());
+        shared.clock.forget(&shared.nodes, choice, visits)
+    };
+    mounted().iter().map(forget).sum::<usize>() / NODES_PER_PAGE
+}
+
+/// See [`super::ext4::forget_unused`].
 pub(super) fn forget_unused(want: usize) -> usize {
-    let per_page = PAGE as usize / size_of::<Node>();
+    let want = want.saturating_mul(NODES_PER_PAGE);
     let mut forgotten = 0;
     for shared in mounted() {
-        let left = want.saturating_mul(per_page).saturating_sub(forgotten);
-        forgotten += shared.forget_unused(left);
+        forgotten += clock::forget_any(&shared.nodes, want.saturating_sub(forgotten));
     }
-    let mut freed = forgotten.div_ceil(per_page);
-    // One leaf has what it takes to find some 25 files, so they go last.
+    forgotten.div_ceil(NODES_PER_PAGE)
+}
+
+/// Drops about `want` pages of leaves of the trees that the disks have too,
+/// and returns how many. One leaf has what it takes to find some 25 files, so
+/// they go last.
+pub(super) fn drop_leaves(want: usize) -> usize {
+    let mut dropped = 0;
     for shared in mounted() {
-        if freed >= want {
+        if dropped >= want {
             break;
         }
-        freed += shared.volume.try_drop_leaves(want - freed);
+        dropped += shared.volume.try_drop_leaves(want - dropped);
     }
-    freed
+    dropped
 }
 
 /// See [`super::ext4::unknown`].

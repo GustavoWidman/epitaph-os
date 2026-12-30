@@ -99,10 +99,10 @@ use crate::{
 
 use super::{
     caches::{
-        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, ForMemory, Inodes, DIRTY,
-        DIRTY_PERIODS, WRITING,
+        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, ForMemory, Inodes, Share,
+        DIRTY, DIRTY_PERIODS, WRITING,
     },
-    clock::{self, forget_names, Clock, Clocked, HasPages, Table},
+    clock::{self, forget_names, Clock, Clocked, Forgettable, HasPages, Table},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 
@@ -1893,34 +1893,6 @@ impl Shared {
         }
         dropped
     }
-
-    /// Forgets up to `want` inodes that nothing holds and that have no page
-    /// in memory, and returns how many. [`Node::get`] reads them again.
-    fn forget_unused(&self, want: usize) -> usize {
-        /// How many it looks at before others may have the lock.
-        const AT_ONCE: usize = 1024;
-        let mut forgotten = 0;
-        let mut next = Some(0);
-        while let Some(first) = next.filter(|_| forgotten < want) {
-            let unused: Vec<Arc<Node>> = {
-                let mut nodes = self.nodes.lock();
-                let mut seen = 0;
-                let looked_at = nodes.range(first..).take(AT_ONCE).inspect(|(ino, _)| {
-                    seen += 1;
-                    next = ino.checked_add(1);
-                });
-                let unused =
-                    looked_at.filter(|(_, node)| node.is_unused() && node.pages.is_empty());
-                let unused: Vec<u32> = unused.map(|(&ino, _)| ino).collect();
-                if seen < AT_ONCE {
-                    next = None;
-                }
-                unused.iter().filter_map(|ino| nodes.remove(ino)).collect()
-            };
-            forgotten += unused.len();
-        }
-        forgotten
-    }
 }
 
 impl OnDisk for Shared {
@@ -2186,6 +2158,9 @@ pub fn reclaim(choice: &Choice, want: usize) -> usize {
     dropped
 }
 
+/// How many inodes one page of memory has.
+const NODES_PER_PAGE: usize = PAGE_SIZE / size_of::<Node>();
+
 /// The mounted filesystems.
 fn mounted() -> Vec<Arc<Shared>> {
     MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
@@ -2237,16 +2212,14 @@ pub(super) fn sweep(
     Some(shared.clock.sweep(&shared.table(), choice, want, visits))
 }
 
-/// Drops up to `want` clean pages of the disks themselves. Waits for spin locks
-/// only.
-pub(super) fn reclaim_disks(choice: &Choice, want: usize) -> usize {
-    let Some(mounted) = MOUNTED.try_lock() else {
-        return 0;
-    };
+/// The same for the pages of the disks themselves, for the part of `share` that
+/// is theirs. Waits for spin locks only.
+pub(super) fn sweep_disks(choice: &Choice, want: usize, share: &Share) -> usize {
     let mut dropped = 0;
-    for shared in mounted.iter().filter_map(Weak::upgrade) {
+    for shared in mounted() {
+        let cache = &shared.device.cache;
         let left = want.saturating_sub(dropped);
-        dropped += shared.device.cache.reclaim(choice, left);
+        dropped += cache.sweep_on(choice, left, &mut share.of(cache.len()));
     }
     dropped
 }
@@ -2278,16 +2251,26 @@ pub(super) fn inodes() -> Inodes {
     each.sum()
 }
 
-/// Forgets about `want` pages' worth of inodes that nothing holds, and
-/// returns how many pages that may free.
-pub fn forget_unused(want: usize) -> usize {
-    let per_page = PAGE as usize / size_of::<Node>();
+/// Forgets the inodes that nothing holds or used lately, among the part of
+/// `share` that is theirs, and returns how many pages they took. Waits for
+/// spin locks only.
+pub(super) fn forget_idle(choice: &Choice, share: &Share) -> usize {
+    let forget = |shared: &Arc<Shared>| {
+        let visits = share.of(shared.nodes.lock().len());
+        shared.clock.forget(&shared.nodes, choice, visits)
+    };
+    mounted().iter().map(forget).sum::<usize>() / NODES_PER_PAGE
+}
+
+/// Forgets about `want` pages' worth of inodes that nothing holds, and returns
+/// how many pages that may free.
+pub(super) fn forget_unused(want: usize) -> usize {
+    let want = want.saturating_mul(NODES_PER_PAGE);
     let mut forgotten = 0;
     for shared in mounted() {
-        let left = want.saturating_mul(per_page).saturating_sub(forgotten);
-        forgotten += shared.forget_unused(left);
+        forgotten += clock::forget_any(&shared.nodes, want.saturating_sub(forgotten));
     }
-    forgotten.div_ceil(per_page)
+    forgotten.div_ceil(NODES_PER_PAGE)
 }
 
 /// How many files have pages that reclaim does not know of.
@@ -2297,6 +2280,16 @@ pub(super) fn unknown() -> usize {
         .iter()
         .map(|shared| shared.table().unknown())
         .sum()
+}
+
+/// How many names all directories keep that they were asked for.
+#[cfg(feature = "ktest")]
+pub fn names_kept() -> usize {
+    let of_one = |shared: &Arc<Shared>| -> usize {
+        let nodes: Vec<Arc<Node>> = shared.nodes.lock().values().cloned().collect();
+        nodes.iter().map(|node| node.names.lock().len()).sum()
+    };
+    mounted().iter().map(of_one).sum()
 }
 
 /// Unmaps up to about `want` clean file pages of `choice` from every address
@@ -3388,6 +3381,8 @@ struct Node {
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
     names: SpinLock<Names>,
+    /// See [`Forgettable::was_used`].
+    was_used: AtomicBool,
     known: Known,
     tag: Tag,
     /// Serializes the changes to the file's data and size, and holds them
@@ -3452,6 +3447,21 @@ impl HasPages for Node {
     }
 }
 
+impl Forgettable for Node {
+    /// One whose data was lost stays until somebody has heard of it, who may
+    /// still open the file.
+    fn is_unused(self: &Arc<Node>) -> bool {
+        Arc::strong_count(self) == 1
+            && self.ino != ROOT_INO
+            && !self.lost.is_untold()
+            && self.raw.lock().links != 0
+    }
+
+    fn was_used(&self) -> &AtomicBool {
+        &self.was_used
+    }
+}
+
 impl Node {
     /// Whether the file has few blocks, on the disk and in memory.
     fn is_small(&self) -> bool {
@@ -3461,6 +3471,7 @@ impl Node {
     /// Inode `ino`, the one already in use if there is one.
     fn get(shared: &Arc<Shared>, ino: u32) -> Result<Arc<Node>, Error> {
         if let Some(node) = shared.nodes.lock().get(&ino) {
+            node.was_used.store(true, Ordering::Relaxed);
             return Ok(node.clone());
         }
         let fs = shared.fs.read();
@@ -3526,6 +3537,7 @@ impl Node {
             marks: Marks::default(),
             runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
+            was_used: AtomicBool::new(false),
             known: Known::default(),
             tag: Tag::default(),
             io: RwLock::new(()),
@@ -3561,16 +3573,6 @@ impl Node {
         self.pages.note_filled();
         drop(names);
         drop(gone);
-    }
-
-    /// Whether nothing but the filesystem's list, which is locked, holds the
-    /// node, and nothing needs it there. One whose data was lost stays until
-    /// somebody has heard of it, who may still open the file.
-    fn is_unused(self: &Arc<Node>) -> bool {
-        Arc::strong_count(self) == 1
-            && self.ino != ROOT_INO
-            && !self.lost.is_untold()
-            && self.raw.lock().links != 0
     }
 
     fn raw(&self) -> ext4::Inode {

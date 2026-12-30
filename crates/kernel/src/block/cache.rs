@@ -7,7 +7,11 @@
 //! rows of neighbours, as its map keeps them.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{mem, ops::Range};
+use core::{
+    mem,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use abi::Errno;
 use vfs::{ahead::SharedReads, Page, PAGES_PER_NODE, PAGE_SIZE};
@@ -45,6 +49,8 @@ struct Written {
 
 pub struct Cache {
     shards: [Pages; SHARDS],
+    /// The shard where the next sweep goes on.
+    hand: AtomicUsize,
 }
 
 impl Default for Cache {
@@ -72,6 +78,7 @@ impl Cache {
     pub fn new() -> Cache {
         Cache {
             shards: core::array::from_fn(|_| Pages::new()),
+            hand: AtomicUsize::new(0),
         }
     }
 
@@ -464,6 +471,30 @@ impl Cache {
             }
             dropped += shard.reclaim(choice, want - dropped, &|_| false);
         }
+        dropped
+    }
+
+    /// Drops up to `want` pages that no one holds or maps and that were not
+    /// used since the last sweep came by, from where that ended, for as long as
+    /// `visits` are left, each of which is one page looked at. Waits for no
+    /// lock. `choice` is one for the machine.
+    pub fn sweep_on(&self, choice: &Choice, want: usize, visits: &mut usize) -> usize {
+        let mut dropped = 0;
+        let mut at = self.hand.load(Ordering::Relaxed);
+        for _ in 0..=SHARDS {
+            let mut is_over = false;
+            while !is_over && dropped < want && *visits > 0 {
+                let gone;
+                (gone, is_over) =
+                    self.shards[at].sweep_on(choice, want - dropped, visits, &|_| false);
+                dropped += gone;
+            }
+            if !is_over {
+                break;
+            }
+            at = (at + 1) % SHARDS;
+        }
+        self.hand.store(at, Ordering::Relaxed);
         dropped
     }
 

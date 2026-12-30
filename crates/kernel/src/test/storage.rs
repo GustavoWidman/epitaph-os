@@ -26,7 +26,8 @@ use vfs::{
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
 use super::{
-    check, mm::in_single_frames, rounds_of_race, sched::Join, MostMemory, Test, TestResult,
+    check, mm::in_single_frames, process::as_root, rounds_of_race, sched::Join, MostMemory, Test,
+    TestResult,
 };
 use crate::{
     block::{
@@ -37,10 +38,11 @@ use crate::{
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
-    cgroup::memory::{self, Choice},
+    cgroup::memory::{self, Choice, Reclaimer},
     dev, device,
     dma::Shared,
     fs::{self, caches, ext4 as ext4fs},
+    log,
     mm::{self, frame, PhysAddr},
     pci::Function,
     percpu::{self, CpuSet},
@@ -84,6 +86,10 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_syncs_in_one_step", ext4_syncs_in_one_step),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_inodes_that_could_go", ext4_inodes_that_could_go),
+    ("names_give_inodes_back", names_give_inodes_back),
+    ("names_of_directories_go", names_of_directories_go),
+    ("inodes_go_after_nothing_did", inodes_go_after_nothing_did),
+    ("inodes_go_before_programs", inodes_go_before_programs),
     ("ext4_unmount_beside_a_look", ext4_unmount_beside_a_look),
     ("ext4_room_beside_others", ext4_room_beside_others),
     ("ext4_inode_beside_others", ext4_inode_beside_others),
@@ -1987,6 +1993,125 @@ fn ext4_inodes_that_could_go() -> TestResult {
         fs.sync().map_err(|_| "sync failed")?;
     }
     Err("an inode counts as one that could go though its file is dirty")
+}
+
+/// The table of names holds the inodes of files that somebody looked up. Looks
+/// for memory take those of names that nobody asks for any more, and leave the
+/// one that a walk comes to between two of them.
+fn names_give_inodes_back() -> TestResult {
+    // As many as the image has.
+    const FILES: usize = 200;
+    const TURNS: usize = 4;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let name = |number| format!("/many/name-{number}").into_bytes();
+    // Only a start that comes to its programs has made it by itself.
+    vfs::init_names(1 << 20);
+    let vfs = Vfs::new(fs, Arc::new(dev::Devices));
+    let look_up = |number| {
+        let found = |caller: &Caller| {
+            vfs.lookup(caller, abi::AT_FDCWD, &name(number), abi::AtFlags::empty())
+        };
+        as_root(&vfs, found)
+            .map(drop)
+            .map_err(|_| "a file is not there")
+    };
+    (0..FILES).try_for_each(look_up)?;
+    let before = caches::inodes().all;
+    for _ in 0..TURNS {
+        look_up(0)?;
+        caches::look_at_everything();
+    }
+    let gone = before.saturating_sub(caches::inodes().all);
+    log!(Info, "{gone} of {FILES} inodes went");
+    check(gone + 1 >= FILES, "names nobody asks for hold inodes")?;
+    check(gone < FILES, "the inode of a name in use went")
+}
+
+/// Inodes that nobody uses go for a machine that is short of memory, also if
+/// nothing else is left and the last look found nothing at all.
+fn inodes_go_after_nothing_did() -> TestResult {
+    const FILES: usize = 200;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let drop_all = || while caches::drop_all_unused(&Choice::all(), 1024) > 0 {};
+    drop_all();
+    let before = caches::inodes().all;
+    let many = fs
+        .root()
+        .lookup(b"many")
+        .map_err(|_| "no directory is there")?;
+    for number in 0..FILES {
+        many.lookup(format!("name-{number}").as_bytes())
+            .map_err(|_| "a file is not there")?;
+    }
+    drop(many);
+    // A look that finds pages or names is not one that found nothing.
+    while ext4fs::reclaim(&Choice::all(), usize::MAX) > 0 {}
+    check(
+        caches::inodes().all >= before + FILES,
+        "the inodes went with the pages",
+    )?;
+    drop_all();
+    check(
+        caches::inodes().all <= before,
+        "inodes that nobody uses stay",
+    )
+}
+
+/// A directory keeps the names it was asked for, and has no pages. An
+/// allocation that finds no memory takes the names nonetheless.
+fn names_of_directories_go() -> TestResult {
+    const FILES: usize = 200;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let many = fs
+        .root()
+        .lookup(b"many")
+        .map_err(|_| "no directory is there")?;
+    // The second time after all that the directory had went.
+    for _ in 0..2 {
+        for number in 0..FILES {
+            many.lookup(format!("name-{number}").as_bytes())
+                .map_err(|_| "a file is not there")?;
+        }
+        check(ext4fs::names_kept() >= FILES, "nobody keeps the names")?;
+        while caches::reclaim(usize::MAX) > 0 {}
+        check(ext4fs::names_kept() == 0, "names of a directory stay")?;
+    }
+    Ok(())
+}
+
+/// Memory of programs goes to swap when [`caches::drop_unused`] finds too
+/// little. So it does find the inodes that nobody needs, though all were used
+/// a moment ago and the last look at everything was not long before.
+fn inodes_go_before_programs() -> TestResult {
+    const FILES: usize = 200;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let many = fs
+        .root()
+        .lookup(b"many")
+        .map_err(|_| "no directory is there")?;
+    let choice = Choice::new(None, Reclaimer::Direct);
+    // Whatever else there is goes, and a look at everything that finds nothing
+    // is the last one for a while.
+    while caches::drop_unused(&choice, usize::MAX) > 0 {}
+    for turn in 0..8 {
+        for number in 0..FILES {
+            many.lookup(format!("name-{number}").as_bytes())
+                .map_err(|_| "a file is not there")?;
+        }
+        if caches::drop_unused(&choice, 1) == 0 {
+            log!(Info, "nothing went in turn {turn}");
+            return Err("a look finds none of the inodes that nobody needs");
+        }
+    }
+    Ok(())
 }
 
 /// Runs `work` with `hook` at the points where a search for room can lose to

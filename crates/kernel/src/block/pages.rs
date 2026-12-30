@@ -1122,6 +1122,7 @@ fn drop_if_unused(
     }
     if core::mem::take(used) {
         choice.count(frame, Looks::AGED);
+        choice.note_used();
         return false;
     }
     if Arc::strong_count(page) != 1 || is_mapped(page) || keep(index) {

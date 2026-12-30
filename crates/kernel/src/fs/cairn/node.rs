@@ -108,6 +108,10 @@ pub(super) struct Node {
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
     pub(super) names: SpinLock<Names>,
+    /// See [`Forgettable::was_used`].
+    ///
+    /// [`Forgettable::was_used`]: crate::fs::clock::Forgettable::was_used
+    pub(super) was_used: AtomicBool,
     known: Known,
     tag: Tag,
     /// Serializes the changes to the file's data and size.
@@ -178,6 +182,7 @@ impl Node {
     /// Inode `id`, the one already in use if there is one.
     pub(super) fn get(shared: &Arc<Shared>, id: u64) -> Result<Arc<Node>, Errno> {
         if let Some(node) = shared.nodes.lock().get(&id) {
+            node.was_used.store(true, Ordering::Relaxed);
             return Ok(node.clone());
         }
         shared
@@ -247,6 +252,7 @@ impl Node {
             marks: Marks::default(),
             runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
+            was_used: AtomicBool::new(false),
             known: Known::default(),
             tag: Tag::default(),
             io: RwLock::new(()),
@@ -260,12 +266,6 @@ impl Node {
         });
         nodes.insert(id, node.clone());
         Ok(node)
-    }
-
-    /// Whether nothing but the filesystem's list, which is locked, holds the
-    /// node, and nothing needs it there.
-    pub(super) fn is_unused(self: &Arc<Node>) -> bool {
-        Arc::strong_count(self) == 1 && self.id != cairn::ROOT && self.is_named()
     }
 
     /// Whether some directory has the object, or it is the root.
