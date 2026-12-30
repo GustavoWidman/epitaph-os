@@ -25,11 +25,13 @@ spent() { cut -d')' -f2 /proc/1/stat | { read -r _ _ _ _ _ _ _ _ _ _ _ user syst
 helpers() { pgrep -c -P 1 -x "$(cat /proc/1/comm)" || true; }
 disk=
 client=
+# udev reads the disk once it is resumed, and nobody can remove it meanwhile.
 trap '[ -z "$client" ] || kill $client 2> /dev/null || true
     dmsetup resume asked-slow 2> /dev/null || true
     wait
     umount $directory 2> /dev/null || true
-    dmsetup remove asked-slow 2> /dev/null || true
+    udevadm settle || true
+    dmsetup remove --retry asked-slow 2> /dev/null || true
     [ -z "$disk" ] || losetup -d "$disk"
     systemctl stop asked-waits.service 2> /dev/null || true
     systemctl reset-failed asked-waits.service 2> /dev/null || true
