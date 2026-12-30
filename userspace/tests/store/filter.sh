@@ -120,11 +120,12 @@ is "its count" "$($router conntrack -C)" "$($router conntrack -L 2> /dev/null | 
 $router conntrack -D -p icmp > /dev/null 2>&1 || fail "conntrack -D"
 ! $router grep icmp /proc/net/nf_conntrack || fail "a deleted connection stayed"
 $router conntrack -F 2> /dev/null
-$router timeout 10 conntrack -E -p icmp > heard 2> /dev/null &
+$router timeout 60 conntrack -E -p icmp > heard 2> /dev/null &
 monitor=$!
 until grep -q "NEW.*src=10.83.1.2 dst=10.83.2.2 type=8 .*UNREPLIED" heard; do
     $left ping -c 1 -W 1 10.83.2.2 > /dev/null
 done
+told_at_once $left ping -c 1 -W 5 10.83.2.2
 kill $monitor
 
 # The rules apart from address translation, then all of them.

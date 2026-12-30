@@ -10,24 +10,13 @@ $fabric nft 'add rule bridge stateful across ip protocol icmp drop'
 $west ping -c 1 -W 2 -s 3000 10.84.0.3 >/dev/null || fail "fragmented echo"
 is "assembled request and reply" "$($fabric nft list chain bridge stateful across | grep -c 'packets 1 ')" 2
 
-# Whoever listens hears at once of connections that only the bridge sees, and
-# not up to a second later. A busy machine may need more than one try.
+# Connections that only the bridge sees are told of at once too.
 $fabric timeout 60 conntrack -E -e NEW -p icmp > heard 2> /dev/null &
 until grep -q NEW heard; do
     crosses || fail "an echo is lost"
     sleep 0.05
 done
-hears_at_once() {
-    local before n
-    sleep 1.5
-    before=$(grep -c NEW heard)
-    for n in $(seq 6); do
-        crosses || fail "an echo is lost"
-        sleep 0.2
-        [ $(($(grep -c NEW heard) - before)) -ge "$n" ] || return 1
-    done
-}
-hears_at_once || hears_at_once || hears_at_once || fail "a new connection is told late"
+told_at_once crosses
 kill $!
 $fabric nft flush ruleset
 

@@ -1355,6 +1355,9 @@ impl<'a> Queue<'a> {
     pub fn flush(self) {
         if !self.entries.is_empty() || !self.answers.is_empty() {
             let _ = self.send();
+        } else if self.rules.is_some() {
+            // One that was only sent on, or that nobody answered.
+            netfilter::tell(self.net);
         }
     }
 
