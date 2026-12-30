@@ -53,7 +53,10 @@ pub(crate) fn removable(target: Target) -> String {
     format!("/EFI/BOOT/{}", target.boot_binary_name())
 }
 
-pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
+/// Builds the disk. With `checks_all`, also fails if the module takes or refuses
+/// another machine than it should, which takes Nix half a minute to evaluate and
+/// is the same for every boot.
+pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), String> {
     let target = compilers.target;
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
@@ -104,12 +107,14 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
         &initrd,
     ];
     let systems = nix_store::build_with(&[&arguments[..], &["systems"]].concat())?;
-    for (generation, reason) in REFUSED {
-        refuses(&arguments, generation, reason)?;
-    }
-    names_the_unsupported(&arguments)?;
-    for claim in ["packages", "restarts", "zram"] {
-        evaluates(&arguments, claim)?;
+    if checks_all {
+        for (generation, reason) in REFUSED {
+            refuses(&arguments, generation, reason)?;
+        }
+        names_the_unsupported(&arguments)?;
+        for claim in ["packages", "restarts", "zram"] {
+            evaluates(&arguments, claim)?;
+        }
     }
 
     let mut tree = Tree::new();

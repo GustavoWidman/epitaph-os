@@ -388,6 +388,12 @@ x86_64 = [
     "nixos-installed-hang", "nixos-installed-leave", "nixos-installed-onward",
 ]
 
+# The machines of which the module names what Epitaph lacks. Only the build of
+# this boot looks at them.
+[area.unsupported]
+paths = ["tests/nixos/unsupported.nix"]
+x86_64 = ["nixos-installed-confirmed"]
+
 # What Linux has beside its own programs, which its kernel comes without.
 [area.linux]
 paths = ["crates/xtask/src/linux_modules.rs", "userspace/tests/linux-cc.nix"]

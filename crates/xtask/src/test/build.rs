@@ -10,6 +10,7 @@ use std::process::Command;
 use super::catalog::{
     userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST, TAILNET_TEST,
 };
+use super::installed::Life;
 use crate::commands::build::{
     build_kernel_with, build_loader, build_service_manager, build_translator, helpers, Compilers,
     Flavor, Made,
@@ -402,7 +403,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .filter(|boot| boot.target == target)
             .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
         if !installed.is_empty() {
-            installed::build(&Compilers::only(target, flavor, INSTALLED.to_vec()))?;
+            let compilers = Compilers::only(target, flavor, INSTALLED.to_vec());
+            // The others may be in other jobs of the same run.
+            let confirmed = BootKind::Installed(Life::Confirmed);
+            let checks_all = installed.iter().any(|boot| boot.kind == confirmed);
+            installed::build(&compilers, checks_all)?;
         }
         let mut epitaph: Vec<BootKind> = boots
             .iter()
