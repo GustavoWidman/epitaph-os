@@ -4,8 +4,9 @@
 //! e2fsprogs end with an fsync, also where they only read. It writes out all of
 //! an image that the host's disk does not have yet, which is a GiB for one that
 //! was just made. That only matters if the host itself goes down, and nobody
-//! reads the images of the tests after that: each run makes them anew, and each
-//! boot gets a copy of its own. So all of e2fsprogs runs with [`unsynced`].
+//! reads the images of the tests after that: a run makes those anew that are
+//! from an earlier start of the host, as `disk::make_once` says, and each boot
+//! gets a copy of its own. So all of e2fsprogs runs with [`unsynced`].
 //!
 //! An image is synced once, with [`sync`], by
 //!

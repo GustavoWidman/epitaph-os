@@ -2809,6 +2809,7 @@ dependencies = [
  "regex",
  "rustc-demangle",
  "screen",
+ "sha2",
 ]
 
 [[package]]

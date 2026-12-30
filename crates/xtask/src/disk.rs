@@ -15,6 +15,7 @@
 //! `user.*` extended attributes) and `e2fsck -D` indexes the large directory.
 
 mod cairn;
+mod stamp;
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -28,6 +29,7 @@ use std::time::Duration;
 
 use regex::Regex;
 
+pub(crate) use self::stamp::make_once;
 use crate::image::{write_gpt, Partition};
 use crate::initramfs::{packages_root, test_root, TestFile};
 use crate::nix_store::{closure, registration, Store};
@@ -256,11 +258,22 @@ pub(crate) fn build_disk(
     tree.insert("etc/fixtures/disk".into(), Node::file(0o644, disk));
     let hashes = hashes(&tree)?;
     tree.insert("etc/fixtures/md5".into(), Node::file(0o644, hashes));
-    if root == RootFs::Cairn {
-        cairn::write_disk(&image, &tree, &size)?;
-        return Ok(image);
-    }
-    let fs = write_disk(&image, &tree, &size)?;
+    make_once(&image, tree, size, &[], |tree, size| match root {
+        RootFs::Ext4 => write_fixtures_disk(target, &image, tree, &size),
+        RootFs::Cairn => cairn::write_disk(&image, &tree, &size),
+    })?;
+    Ok(image)
+}
+
+/// Makes the disk at `image` with `tree` and what the archive of that does not
+/// have of the fixtures.
+fn write_fixtures_disk(
+    target: Target,
+    image: &Path,
+    tree: Tree,
+    size: &Size,
+) -> Result<(), String> {
+    let fs = write_disk(image, &tree, size)?;
     drop(tree);
 
     debugfs(&fs, true, &edits())?;
@@ -282,8 +295,7 @@ pub(crate) fn build_disk(
         &format!("cd /etc/fixtures\nwrite {} stat\n", path_as_str(&staged)?),
     )?;
     let _ = fs::remove_file(&staged);
-    e2fsck(&fs, "-fn", &[0])?;
-    Ok(image)
+    e2fsck(&fs, "-fn", &[0])
 }
 
 /// Free space on the disk of `cargo xtask run --with`. The host keeps no
@@ -340,8 +352,10 @@ pub(crate) fn build_store_disk(
     // alongside its filesystem image. Leave an inode for each of them.
     let room = if suite == "apps" { ROOM } else { STORE_ROOM };
     let size = Size::of(&tree, room, None)?;
-    let fs = write_disk(&image, &tree, &size)?;
-    e2fsck(&fs, "-fn", &[0])?;
+    make_once(&image, tree, size, &[], |tree, size| {
+        let fs = write_disk(&image, &tree, &size)?;
+        e2fsck(&fs, "-fn", &[0])
+    })?;
     Ok(image)
 }
 
