@@ -18,7 +18,7 @@ use crate::{
     data::Chains,
     expr::{Counter, Expression, Kind, Op, Use},
     hooks::Hooks,
-    set::Set,
+    set::{Elements, Set, View},
     wire::Result,
 };
 
@@ -484,13 +484,21 @@ impl Ruleset {
 
     /// Takes out of the sets that rules add to what has timed out.
     pub fn sweep(&self, now: net::Instant) {
-        for (_, table) in self.tables.iter() {
-            for (_, set) in table.sets.iter() {
-                if let crate::set::Elements::Live(live) = &set.elements {
-                    live.sweep(now);
-                }
-            }
-        }
+        self.live_sets().for_each(|live| live.sweep(now));
+    }
+
+    /// Whether [`Ruleset::sweep`] has anything to take out, now or later.
+    pub fn is_timed(&self) -> bool {
+        self.live_sets().any(View::is_timed)
+    }
+
+    /// The elements of the sets that rules add to.
+    fn live_sets(&self) -> impl Iterator<Item = &View> {
+        let sets = self.tables.iter().flat_map(|(_, table)| table.sets.iter());
+        sets.filter_map(|(_, set)| match &set.elements {
+            Elements::Live(live) => Some(live),
+            Elements::Fixed(_) => None,
+        })
     }
 
     /// Whether a table belongs to the socket with `port`.

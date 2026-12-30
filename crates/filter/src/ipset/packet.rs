@@ -191,8 +191,10 @@ impl Slot {
                 mac: mac.into(),
                 flags: 0,
             };
-            set.change(element, add, options.flags & flag::EXIST != 0, now)
-                .ok()?;
+            let changed = set.change(element, add, options.flags & flag::EXIST != 0, now);
+            if changed.ok()? {
+                ctx.host.must_sweep();
+            }
             return Some(Skb::default());
         }
         let cache = c.timeout.is_none()

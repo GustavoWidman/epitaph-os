@@ -105,6 +105,8 @@ pub struct Machine {
     pub room: Cell<usize>,
     /// There was no memory for something.
     pub is_short: Cell<bool>,
+    /// How often packets had something begin that times out.
+    pub sweeps: Cell<usize>,
 }
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -127,6 +129,7 @@ impl Machine {
             steps: Cell::new(usize::MAX),
             room: Cell::new(usize::MAX),
             is_short: Cell::default(),
+            sweeps: Cell::default(),
         }
     }
 
@@ -186,6 +189,10 @@ impl Host for Machine {
 
     fn lacks_room(&self) {
         self.is_short.set(true);
+    }
+
+    fn must_sweep(&self) {
+        self.sweeps.set(self.sweeps.get() + 1);
     }
 
     fn recent(&self) -> Option<&filter::recent::Lists> {

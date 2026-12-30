@@ -11,7 +11,7 @@ use common::{
     OUTSIDE, RETURN, ROUTER, RST, SYN,
 };
 use filter::{
-    context::{family, Hook, Meta, Reject, Socket, State, Whole},
+    context::{family, Hook, Host, Meta, Reject, Socket, State, Whole},
     hooks::Outcome,
     wire::Put,
 };
@@ -457,6 +457,23 @@ fn connections_have_states_and_end() {
     }
     assert_eq!(world.space.count(), 0);
     assert_eq!(state(question(), &INSIDE, &OUTSIDE), State::New);
+}
+
+#[test]
+fn the_first_connection_starts_the_sweep() {
+    let world = masquerading(family::INET);
+    assert_eq!(world.machine.sweeps.get(), 0);
+    for round in 1..=2 {
+        for port in 1000..1003 {
+            out(&world, udp(client(port), server(53), b"?"));
+            assert_eq!(world.machine.sweeps.get(), round);
+        }
+        world.machine.wait(Duration::from_secs(31));
+        for share in 0..16 {
+            world.space.sweep(Host::now(&world.machine), share);
+        }
+        assert_eq!(world.space.count(), 0);
+    }
 }
 
 #[test]

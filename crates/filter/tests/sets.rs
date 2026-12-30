@@ -192,7 +192,9 @@ fn a_ruleset_keeps_its_elements_until_no_packet_goes_through_it() {
     };
     let add = |view: &View, byte| {
         let key = Value::new(&[byte]).unwrap();
-        let made = view.get_or_add(&key, now, 16, || Arc::new(Element::new(key)));
+        let made = view.get_or_add(&key, now, 16, &world.machine, || {
+            Arc::new(Element::new(key))
+        });
         made.unwrap().1
     };
     assert!(add(first, 4));
@@ -310,6 +312,75 @@ fn dynset_uses_the_set_timeout_for_zero() {
         assert_eq!(contains(&world, 1), operation == 1);
         world.machine.wait(Duration::from_secs(3));
         assert!(!contains(&world, 1));
+    }
+}
+
+#[test]
+fn the_first_timed_element_starts_the_sweep() {
+    use common::{datagram, expression, hook, load, udp, ACCEPT, INSIDE, OUTSIDE};
+    for bits in [0, flag::TIMEOUT] {
+        let mut world = World::new();
+        let mut batch = Batch::new(family::IPV4);
+        set(&mut batch, bits | flag::EVAL, |_| {});
+        let update = expression("dynset", |out| {
+            out.string(1, b"s");
+            out.be32(3, 1);
+            out.be32(4, 1);
+            if bits != 0 {
+                out.be64(6, 3000);
+            }
+        });
+        batch
+            .base("f", "filter", (hook::FORWARD, 0), ACCEPT)
+            .rule("f", &[load(1, &[1]), update.clone()])
+            .rule("f", &[load(1, &[2]), update]);
+        world.load(&batch.end());
+        assert!(!world.ruleset.is_timed());
+        let is_timed = bits != 0;
+        for round in 1..=2 {
+            for _ in 0..2 {
+                let mut packet = datagram(udp(
+                    ([10, 0, 0, 5].into(), 1000),
+                    ([192, 0, 2, 1].into(), 53),
+                    b"?",
+                ));
+                world.forward(&mut packet, &INSIDE, &OUTSIDE);
+            }
+            assert_eq!(current(&world).count(), 2);
+            assert_eq!(world.ruleset.is_timed(), is_timed);
+            let sweeps = if is_timed { round } else { 0 };
+            assert_eq!(world.machine.sweeps.get(), sweeps);
+            world.machine.wait(Duration::from_secs(4));
+            world.ruleset.sweep(world.machine.now());
+            assert!(!world.ruleset.is_timed());
+        }
+    }
+}
+
+#[test]
+fn elements_of_a_batch_are_known_to_time_out() {
+    let mut world = World::new();
+    let mut batch = timed(0, 4);
+    elements(&mut batch, 12, flags::CREATE, |out| {
+        out.nested(1, |out| {
+            key(out, 1);
+            out.be64(4, 0);
+        });
+    });
+    world.load(&batch.end());
+    assert!(!world.ruleset.is_timed());
+    for catch_all in [false, true] {
+        for kind in [12, 14] {
+            let mut batch = Batch::new(family::IPV4);
+            elements(&mut batch, kind, flags::CREATE, |out| {
+                out.nested(1, |out| match catch_all {
+                    true => out.be32(3, element::CATCH_ALL),
+                    false => key(out, 2),
+                });
+            });
+            world.load(&batch.end());
+            assert_eq!(world.ruleset.is_timed(), kind == 12);
+        }
     }
 }
 

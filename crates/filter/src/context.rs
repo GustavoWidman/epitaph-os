@@ -258,6 +258,14 @@ pub trait Host {
     /// There was no memory for a list of [`asked`]. As after an error of
     /// [`Host::room`], the same may work later.
     fn lacks_room(&self) {}
+    /// Something came with a packet that goes once its time is over, and nothing
+    /// like it was there: a connection, or an element of a set. From now on
+    /// somebody has to call [`Space::sweep`], [`Ruleset::sweep`] and
+    /// [`Sets::sweep`] from time to time, until nothing is left that times out.
+    ///
+    /// [`Ruleset::sweep`]: crate::ruleset::Ruleset::sweep
+    /// [`Sets::sweep`]: crate::ipset::Sets::sweep
+    fn must_sweep(&self) {}
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
     /// A complete IPv4 datagram at the bridge tracking step, if this

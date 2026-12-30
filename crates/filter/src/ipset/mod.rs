@@ -283,6 +283,7 @@ fn expires(now: u64, seconds: u32) -> u64 {
 #[derive(Default)]
 struct Budget {
     used: AtomicUsize,
+    /// How many elements time out.
     timed: AtomicUsize,
 }
 
@@ -367,6 +368,8 @@ impl Drop for Charge {
 #[derive(Default)]
 struct State {
     count: u32,
+    /// How many of them time out.
+    timed: usize,
     cost: usize,
     prefixes: BTreeMap<Prefix, usize>,
     members: Pieces<Arc<(Named, Element)>>,
@@ -384,12 +387,9 @@ struct Set {
 
 impl Drop for Set {
     fn drop(&mut self) {
-        self.budget
-            .used
-            .fetch_sub(self.state.get_mut().cost, Relaxed);
-        if self.config.timeout.is_some() {
-            self.budget.timed.fetch_sub(1, Relaxed);
-        }
+        let state = self.state.get_mut();
+        self.budget.used.fetch_sub(state.cost, Relaxed);
+        self.budget.timed.fetch_sub(state.timed, Relaxed);
     }
 }
 
@@ -411,9 +411,6 @@ impl Set {
         };
         let cost = 2048 + parts * 64 + cpus * 192;
         budget.change(0, cost, limit)?;
-        if config.timeout.is_some() {
-            budget.timed.fetch_add(1, Relaxed);
-        }
         Ok(Arc::new(Set {
             config,
             secret,
@@ -454,6 +451,26 @@ impl Set {
         state.count += 1;
         state.cost += e.cost();
         self.budget.used.fetch_add(e.cost(), Relaxed);
+        self.count_timed(state, None, Some(e));
+    }
+
+    /// Counts `new`, if it times out, in the place of `old`. Returns whether
+    /// nothing else in the namespace's sets does.
+    fn count_timed(&self, state: &mut State, old: Option<&Element>, new: Option<&Element>) -> bool {
+        let is_timed = |e: Option<&Element>| e.is_some_and(|e| e.expires != 0);
+        let timed = &self.budget.timed;
+        match (is_timed(old), is_timed(new)) {
+            (false, true) => {
+                state.timed += 1;
+                timed.fetch_add(1, Relaxed) == 0
+            }
+            (true, false) => {
+                state.timed -= 1;
+                timed.fetch_sub(1, Relaxed);
+                false
+            }
+            _ => false,
+        }
     }
 
     fn forget(&self, state: &mut State, e: &Element) {
@@ -466,6 +483,7 @@ impl Set {
         state.count -= 1;
         state.cost -= e.cost();
         self.budget.used.fetch_sub(e.cost(), Relaxed);
+        self.count_timed(state, Some(e), None);
     }
 
     fn purge(&self, now: u64, flush: bool) {
@@ -503,7 +521,9 @@ impl Set {
         }
     }
 
-    fn change(&self, element: Element, add: bool, exist: bool, now: u64) -> Result<()> {
+    /// Adds an element or takes it out. Returns whether it is the only one in the
+    /// namespace's sets that times out.
+    fn change(&self, element: Element, add: bool, exist: bool, now: u64) -> Result<bool> {
         let key = element.key;
         let hash = key.hash(self.secret);
         let mut state = self.state.lock();
@@ -518,7 +538,7 @@ impl Set {
                 && element.mac.load(Relaxed) != 0
                 && element.mac.load(Relaxed) != old.mac.load(Relaxed)
             {
-                return if exist { Ok(()) } else { Err(EXIST) };
+                return if exist { Ok(false) } else { Err(EXIST) };
             }
             if add && !old.expired(now) {
                 if let (Some(a), Some(b)) = (&element.extra, &old.extra) {
@@ -539,7 +559,11 @@ impl Set {
                 map.compact();
                 self.generation.fetch_add(1, Release);
             }
-            return if found || exist { Ok(()) } else { Err(EXIST) };
+            return if found || exist {
+                Ok(false)
+            } else {
+                Err(EXIST)
+            };
         }
         if old.is_none() && state.count >= self.config.max {
             if self.config.flags & FORCE == 0 {
@@ -569,6 +593,7 @@ impl Set {
             }
             return Err(error);
         }
+        let is_first = self.count_timed(&mut state, old.as_ref(), Some(&element));
         if let Some(e) = old {
             if let Some(n) = state.prefixes.get_mut(&e.key.prefix) {
                 *n -= 1;
@@ -590,7 +615,7 @@ impl Set {
         }
         map.insert(hash, element);
         self.generation.fetch_add(1, Release);
-        Ok(())
+        Ok(is_first)
     }
 }
 
@@ -685,15 +710,15 @@ impl Sets {
             .find(|entry| entry.name.as_ref() == name)
             .map(|entry| entry.slot.clone())
     }
-    /// Whether the namespace needs the expiry timer.
-    pub fn timed(&self) -> bool {
-        self.budget.timed.load(Relaxed) != 0
+    /// How many elements time out, which [`Sets::sweep`] then takes out.
+    pub fn timed(&self) -> usize {
+        self.budget.timed.load(Relaxed)
     }
 
     /// A sixteenth of each timed table per tick. Lookups always check the
     /// exact deadline, even before this returns the space.
     pub fn sweep(&self, now: net::Instant, turn: usize) {
-        if !self.timed() {
+        if self.timed() == 0 {
             return;
         }
         let count = self.slots.lock().len();
