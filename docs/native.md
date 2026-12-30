@@ -32,7 +32,7 @@ What arrives lies in memory of the queue that the program can read. The kernel l
 | --- | --- |
 | `queue(bytes, place)` | Makes a queue that holds up to `bytes` of what arrived, between 1 MiB and 1 GiB, maps its memory, writes a `Place` with the address and the length, and returns a descriptor. It is closed on `execve`. |
 | `attach(queue, fd, how)` | Serves what `fd` names and returns its handle. With `how` 0 that is a TCP socket that is connected or listens. The queue keeps it open, so the descriptor can be closed. One queue at a time serves a connection, and `EBUSY` says that one does. With `WATCH` it is anything that `poll` takes, which the queue does not keep open: the program closes the handle, as nothing says when the file is gone. |
-| `turn(queue, ops, op_count, events, event_count, patience)` | Carries out the ops in order, writes events and returns how many. If there are none, it waits for up to `patience` nanoseconds, or without an end if that is negative. A signal ends the wait with 0. There has to be room for at least 32 events (`FEWEST_EVENTS`), or for none to carry out ops without waiting. |
+| `turn(queue, ops, op_count, events, event_count, patience)` | Carries out the ops in order, writes events and returns how many. If there are none, it waits for up to `patience` nanoseconds, or without an end if that is negative. A signal ends the wait with 0, and so does the start of a [next kernel](boot.md#programs-that-go-on-under-the-next-kernel), once each. There has to be room for at least 32 events (`FEWEST_EVENTS`), or for none to carry out ops without waiting. |
 | `descriptor(queue, handle)` | A new Linux descriptor of a connection or a listener, for `getsockopt` and the like. The queue goes on to serve it. |
 
 A handle names one thing for as long as the queue serves it. Its low 20 bits, `INDEX`, are a small number that no other handle has at the same time, so a program can keep its connections in a table. The bits above change when the number is used again.
@@ -47,7 +47,7 @@ What an event lends is the program's until it gives it back with `RELEASE` or `G
 
 A queue without memory leaves what arrives in the sockets, and goes on once the program gives something back. A program that waits for one client before it releases what another sent needs a queue that has room for all such clients.
 
-The mapping stays when the descriptor is closed, until it is unmapped, and does not go along when the descriptor is sent to another process.
+The mapping stays when the descriptor is closed, until it is unmapped, but what was lent need not be there any more. It does not go along when the descriptor is sent to another process.
 
 ### Ops
 
@@ -168,6 +168,7 @@ At 64 KiB and above the origin's CPU is the limit. All of this is between socket
 - `pool.rs` is the memory of a queue: blocks of 64 KiB that a buffer of the `buffer` crate can be made in (`buffer::Block`). Only the thread that takes a turn adds memory, which its control group is charged for. Blocks that nobody needs for a few seconds go back. The last two are for the queue alone, which copies to them what arrived elsewhere: that may be at the head of a connection whose later bytes fill the others. A program that sends lent bytes on while the queue is down to those two has them copied, so that a slow reader does not keep them. Pieces that find no memory go back to the socket. The mapping can be read and never written to, by `mprotect`, a debugger or a call that writes to user memory.
 - `served.rs` is how a queue hears of things. Each handle has a bell, a watcher on the readiness head of its file, which puts itself in the queue's gate once, until the queue looks. A turn looks only at what rang.
 - `queue.rs` has the handles, the ops and the events. `State::lent` counts for each block how much of it the program has, so a program can give back only what it was lent.
+- `queue/record.rs` writes down a queue for the next kernel and makes it again there: its handles, what the program has of each block, and the events that no turn has written. Only blocks of which the program has something are copied.
 - `inet/tcp/turns.rs` is the side of the socket: it hands out what arrived as shared slices and takes slices to send.
 
 Two connected sockets of one machine exchange buffers without segments ([architecture.md](architecture.md#tcpip-with-interfaces)). Whoever writes to a connection that a queue serves at the other end copies its bytes straight into that queue's memory, whatever call it makes, so they are copied once on their way in. What comes from a network card, or passes a packet filter first, is copied into the queue's memory when the queue looks at it.
