@@ -4,7 +4,7 @@
 //! to say where it is in a record.
 
 use alloc::vec::Vec;
-use core::{num::Wrapping, time::Duration};
+use core::{mem, num::Wrapping, time::Duration};
 
 use handover::{
     parts::{
@@ -266,6 +266,7 @@ fn settings_again(left: &TcpSettings) -> Config {
     }
 }
 
+#[inline(never)]
 fn flight(parts: FlightParts) -> Result<TcpFlight, Why> {
     let FlightParts {
         una,
@@ -425,15 +426,48 @@ fn again<L, T>(left: &[L], each: impl FnMut(&L) -> T) -> Result<Vec<T>, Why> {
 /// Adds the section of the connection in `from`, if there is one, to `all`, and
 /// returns its bytes, which go elsewhere. It takes and leaves it where it lies,
 /// as a connection is large for the stack of the thread that leaves this kernel.
-#[inline(never)]
 pub fn recorded(
     from: &mut Vec<Parts>,
     around: Around,
     all: &mut Vec<TcpConnection>,
 ) -> Result<Option<Queues>, Why> {
-    let Some(parts) = from.pop() else {
+    let Some(parts) = from.last_mut() else {
         return Ok(None);
     };
+    let flight = flight(mem::take(&mut parts.flight))?;
+    let ahead = mem::take(&mut parts.receive.ahead);
+    let mut pieces = list(ahead.len())?;
+    let mut past_gap = list(ahead.len())?;
+    for (start, bytes) in ahead {
+        pieces.push(TcpPiece {
+            start: start.0,
+            len: short(bytes.len())?,
+        });
+        past_gap.push(bytes);
+    }
+    make_room(all, 1).map_err(|_| Why::NoMemory)?;
+    let queues = Queues {
+        to_send: mem::take(&mut parts.send),
+        to_read: mem::take(&mut parts.receive.ready),
+        ahead: past_gap,
+    };
+    put(parts, around, (flight, pieces), &queues, all)?;
+    from.clear();
+    Ok(Some(queues))
+}
+
+/// Adds the section of the connection that consists of `parts` to `all`, which
+/// has room. The lists of the section come in, and the bytes in `queues`.
+///
+/// It needs much of the stack itself, so it calls nothing that does as well.
+#[inline(never)]
+fn put(
+    parts: &Parts,
+    around: Around,
+    (flight, pieces): (TcpFlight, Vec<TcpPiece>),
+    queues: &Queues,
+    all: &mut Vec<TcpConnection>,
+) -> Result<(), Why> {
     let Around {
         socket,
         stage,
@@ -511,16 +545,17 @@ pub fn recorded(
         orphaned,
         is_seen,
         stats,
-        send,
-        receive,
-        flight: own_flight,
-    } = parts;
-    let ReceiveParts {
-        ready,
-        ahead,
-        dropped,
-        latest,
-    } = receive;
+        // [`recorded`] took these.
+        send: _,
+        flight: _,
+        receive:
+            ReceiveParts {
+                ready: _,
+                ahead: _,
+                dropped,
+                latest,
+            },
+    } = *parts;
     let Undo {
         cwnd: undo_window,
         ssthresh: undo_threshold,
@@ -554,16 +589,7 @@ pub fn recorded(
         last_ack_received,
     } = stats;
     let len = |pieces: &[Bytes]| short(pieces.iter().map(Bytes::len).sum());
-    let (queued, to_read) = (len(&send)?, len(&ready)?);
-    let mut pieces = list(ahead.len())?;
-    let mut past_gap = list(ahead.len())?;
-    for (start, bytes) in ahead {
-        pieces.push(TcpPiece {
-            start: start.0,
-            len: short(bytes.len())?,
-        });
-        past_gap.push(bytes);
-    }
+    let (queued, to_read) = (len(&queues.to_send)?, len(&queues.to_read)?);
     let marks = marks([
         (true, others),
         (orphaned, TcpMarks::IS_LEFT),
@@ -580,7 +606,6 @@ pub fn recorded(
         (owed, TcpMarks::OWES_ANSWER),
         (takes_turns, TcpMarks::TAKES_TURNS),
     ]);
-    make_room(all, 1).map_err(|_| Why::NoMemory)?;
     all.push(TcpConnection {
         socket,
         stage,
@@ -631,7 +656,7 @@ pub fn recorded(
             timestamp_offset: ts_offset,
             peer_clock: clock(peer_clock),
         },
-        flight: flight(own_flight)?,
+        flight,
         pace: TcpPace {
             window: cwnd as u64,
             threshold: (ssthresh != usize::MAX).then_some(ssthresh as u64),
@@ -689,11 +714,7 @@ pub fn recorded(
             last: [last_data_sent, last_data_received, last_ack_received].map(time),
         },
     });
-    Ok(Some(Queues {
-        to_send: send,
-        to_read: ready,
-        ahead: past_gap,
-    }))
+    Ok(())
 }
 
 /// What the connection `left` consists of, with the bytes of `queues`.

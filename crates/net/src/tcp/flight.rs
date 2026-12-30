@@ -119,7 +119,7 @@ pub struct Flight {
 }
 
 /// What a [`Flight`] has. The meaning of each is there.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlightParts {
     pub una: Seq,
     pub end: Seq,
