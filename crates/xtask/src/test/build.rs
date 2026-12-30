@@ -1305,6 +1305,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "wireguard_stays",
     "nfs_stays",
     "nfs_watched",
+    "nfs_carried",
     "pids_stay",
     "interfaces",
     "far_end",
