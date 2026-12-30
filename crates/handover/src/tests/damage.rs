@@ -96,13 +96,21 @@ struct Seen {
     passed: usize,
 }
 
+/// The sections of a record, each with its head.
+fn sections(mut record: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let len = u64::from_le_bytes(record.get(8..16)?.try_into().unwrap()) as usize;
+        let (section, rest) = record.split_at(16 + len);
+        record = rest;
+        Some(section)
+    })
+}
+
 /// `record` as a kernel writes it that has read it: without the sections that
 /// may be left out, and each of the others in its newest version.
-fn rewritten(mut record: &[u8]) -> Vec<u8> {
-    let mut rewritten = Vec::new();
-    while !record.is_empty() {
-        let len = u64::from_le_bytes(record[8..16].try_into().unwrap()) as usize;
-        let (section, rest) = record.split_at(16 + len);
+fn rewritten(record: &[u8]) -> Vec<u8> {
+    let mut rewritten = Vec::with_capacity(record.len());
+    for section in sections(record) {
         if section[6] != 0 {
             let kind = u32::from_le_bytes(section[..4].try_into().unwrap());
             let reads = READS.iter().find(|reads| reads.kind == kind).unwrap();
@@ -110,9 +118,18 @@ fn rewritten(mut record: &[u8]) -> Vec<u8> {
             rewritten.extend_from_slice(&reads.newest.to_le_bytes());
             rewritten.extend_from_slice(&section[6..]);
         }
-        record = rest;
     }
     rewritten
+}
+
+/// Takes what is the start of these bytes, and leaves the rest.
+struct Same<'a>(&'a [u8]);
+
+impl Sink for Same<'_> {
+    fn add(&mut self, bytes: &[u8]) -> Result<(), Why> {
+        self.0 = self.0.strip_prefix(bytes).expect("read as something else");
+        Ok(())
+    }
 }
 
 fn try_to_read(bytes: &[u8], seen: &mut Seen) {
@@ -125,16 +142,16 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
     let passed = matches!(checked, Ok(Ok(())));
     assert!(record == parse(bytes), "the pieces make a difference");
     if let Ok(record) = record {
-        assert!(
-            written(&record).0 == rewritten(bytes),
-            "read as something else"
-        );
+        let rewritten = rewritten(bytes);
+        let (left, _) = record.write(Same(&rewritten)).unwrap();
+        assert!(left.0.is_empty(), "a part of it is lost");
         seen.read += 1;
         seen.passed += usize::from(passed);
     }
 }
 
-fn cut_off_anywhere(mut record: Record) {
+/// Without the sections that a record may lack.
+fn least(mut record: Record) -> Vec<u8> {
     record.disk_settings.clear();
     record.lower_disks.clear();
     record.mapped_disks.clear();
@@ -169,9 +186,18 @@ fn cut_off_anywhere(mut record: Record) {
     record.mounts.clear();
     record.swap_areas.clear();
     record.next_numbers = None;
-    let (bytes, _) = written(&record);
+    written(&record).0
+}
+
+/// Every start of the record but for those that `known` has as well.
+fn cut_off_anywhere(record: Record, known: &[u8]) {
+    let bytes = least(record);
+    let same = bytes
+        .iter()
+        .zip(known)
+        .take_while(|(byte, known)| byte == known);
     let mut seen = Seen::default();
-    for end in 0..bytes.len() {
+    for end in same.count()..bytes.len() {
         try_to_read(&bytes[..end], &mut seen);
     }
     // Only what ends where a section does is a record, and the registers are
@@ -179,10 +205,22 @@ fn cut_off_anywhere(mut record: Record) {
     assert_eq!(seen.passed, 0);
 }
 
-fn any_byte_changed(record: &Record) {
+/// Changes the bytes of the sections that `known` does not have: every one of
+/// `parts`, from the one with the number `part` on.
+fn any_byte_changed(record: &Record, known: &[u8], part: usize, parts: usize) {
     let (mut bytes, _) = written(record);
+    let mut places = Vec::new();
+    let mut start = 0;
+    for section in sections(&bytes) {
+        let end = start + section.len();
+        if !sections(known).any(|known| known == section) {
+            places.extend(start..end);
+        }
+        start = end;
+    }
+    let places: Vec<_> = places.into_iter().skip(part).step_by(parts).collect();
     let mut seen = Seen::default();
-    for at in 0..bytes.len() {
+    for &at in &places {
         let byte = bytes[at];
         let mut others = vec![byte ^ 1, byte ^ 0x80, 0, 0xff];
         others.sort_unstable();
@@ -195,8 +233,18 @@ fn any_byte_changed(record: &Record) {
         bytes[at] = byte;
     }
     // Most bytes are values, of which any will do.
-    assert!(seen.read > bytes.len());
+    assert!(seen.read > places.len());
     assert!(seen.passed < seen.read);
+}
+
+fn any_byte_of_x86_changed(part: usize) {
+    any_byte_changed(&sample::x86(), &[], part, 4);
+}
+
+/// Its registers. The other sections are those of x86.
+fn any_byte_of_aarch64_alone_changed() {
+    let (x86, _) = written(&sample::x86());
+    any_byte_changed(&sample::aarch64(), &x86, 0, 1);
 }
 
 fn random_damage(record: &Record, seed: u64) {
@@ -241,10 +289,13 @@ macro_rules! damaged {
 }
 
 damaged! {
-    x86_records_cut_off: cut_off_anywhere(sample::x86());
-    aarch64_records_cut_off: cut_off_anywhere(sample::aarch64());
-    x86_records_with_a_changed_byte: any_byte_changed(&sample::x86());
-    aarch64_records_with_a_changed_byte: any_byte_changed(&sample::aarch64());
+    x86_records_cut_off: cut_off_anywhere(sample::x86(), &[]);
+    aarch64_records_cut_off: cut_off_anywhere(sample::aarch64(), &least(sample::x86()));
+    x86_records_with_a_changed_byte: any_byte_of_x86_changed(0);
+    x86_records_with_another_changed_byte: any_byte_of_x86_changed(1);
+    x86_records_with_a_third_changed_byte: any_byte_of_x86_changed(2);
+    x86_records_with_a_fourth_changed_byte: any_byte_of_x86_changed(3);
+    aarch64_records_with_a_changed_byte: any_byte_of_aarch64_alone_changed();
     x86_records_with_random_damage: random_damage(&sample::x86(), 0x5EED_0280);
     more_x86_records_with_random_damage: random_damage(&sample::x86(), 0x5EED_0281);
     aarch64_records_with_random_damage: random_damage(&sample::aarch64(), 0x5EED_0282);
