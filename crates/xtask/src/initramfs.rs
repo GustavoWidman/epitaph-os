@@ -20,7 +20,7 @@ use crate::commands::scaled;
 use crate::nix_store::{registration, Store};
 use crate::platform::Target;
 use crate::tree::{add_store_path, link_target, read, read_dir, write_archive, Node, Tree};
-use crate::utils::{build_dir, path_as_str, required_env, workspace_root};
+use crate::utils::{build_dir, hold, path_as_str, required_env, workspace_root};
 
 const SKELETON: [(&str, u32); 10] = [
     ("bin", 0o755),
@@ -388,14 +388,13 @@ pub(crate) fn add_files(
         writer.append(&entry).map_err(|err| fails(&err))?;
     }
     let archive = writer.finish().map_err(|err| fails(&err))?;
-    fs::write(path, archive).map_err(|err| format!("failed to write {}: {err}", path.display()))
+    hold(path, &archive)
 }
 
 fn write(target: Target, path: PathBuf, archive: Vec<u8>) -> Result<PathBuf, String> {
     fs::create_dir_all(build_dir(target))
         .map_err(|err| format!("failed to create {}: {err}", build_dir(target).display()))?;
-    fs::write(&path, archive)
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    hold(&path, &archive)?;
     Ok(path)
 }
 
