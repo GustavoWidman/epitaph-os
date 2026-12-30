@@ -140,12 +140,20 @@ class Table(unittest.TestCase):
         new = {"user::a": [14, 13] + [None] * 4, "user::new": [30] + [None] * 5, "user::b": [99] + [None] * 5}
         lines = seconds.compared(old, new).splitlines()
         self.assertEqual(lines[2:4], ["| x86_64 | 106 | 143 |", "| x86_64-1cpu | 8 | 13 |"])
-        self.assertEqual(lines[7:], [
+        self.assertEqual(lines[5], "3 tests are far off, among them:")
+        self.assertEqual(lines[9:], [
             "| user::new | x86_64 | 0 | 30 |",
             "| user::gone | x86_64 | 6 | 0 |",
             "| user::a | x86_64-1cpu | 8 | 13 |",
         ])
         self.assertEqual(len(seconds.compared(old, old).splitlines()), 4)
+
+    def test_only_the_largest_differences_show(self):
+        new = {f"user::{took}": [took] + [None] * 5 for took in range(10, 50)}
+        lines = seconds.compared({}, new).splitlines()
+        self.assertEqual(lines[4], "40 tests are far off, among them:")
+        self.assertEqual((lines[8], lines[-1]),
+                         ("| user::49 | x86_64 | 0 | 49 |", "| user::30 | x86_64 | 0 | 30 |"))
 
     def test_a_table_is_read_as_it_was_written(self):
         rows = {"boot::user": [1, 2, 3, 4, 5, None], "user::a": [None, None, 7, None, None, 8]}
