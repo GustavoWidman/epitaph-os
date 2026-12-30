@@ -1,6 +1,6 @@
 //! The kernel that `systemctl kexec` starts.
 
-use unit::entries::{default, Entry, Kernel};
+use unit::entries::{default, spent, Entry, Kernel};
 
 const EPITAPH: &str = "title Epitaph (NixOS)\nversion 3\nsort-key epitaph\n\
     linux /EFI/epitaph/aa-loader.efi\n\
@@ -27,6 +27,24 @@ fn an_entry_is_preferred_while_it_has_tries() {
     assert_eq!(started("epitaph-one.conf"), "epitaph-one.conf");
     assert_eq!(started("epitaph-one+0-1.conf"), "nixos-1.conf");
     assert_eq!(started("epitaph-two+1.conf"), "nixos-1.conf");
+}
+
+#[test]
+fn a_preferred_entry_without_a_try_is_passed_over() {
+    let passed_over = |config, name| {
+        let files = [(name, EPITAPH), ("nixos-1+0.conf", NIXOS)];
+        let entries = files.map(|(name, text)| Entry::parse(name, text).unwrap());
+        spent(config, &entries).map(|entry| entry.id.clone())
+    };
+    let one = Some("epitaph-one.conf".to_string());
+    assert_eq!(passed_over(CONFIG, "Epitaph-One+0-1.conf"), one);
+    assert_eq!(passed_over(CONFIG, "epitaph-one+1-1.conf"), None);
+    assert_eq!(passed_over(CONFIG, "epitaph-one.conf"), None);
+    assert_eq!(passed_over(CONFIG, "epitaph-two+0-1.conf"), None);
+    assert_eq!(
+        passed_over("default epitaph-*", "epitaph-one+0-1.conf"),
+        None
+    );
 }
 
 #[test]

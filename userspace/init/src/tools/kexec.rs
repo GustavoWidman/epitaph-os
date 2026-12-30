@@ -72,9 +72,19 @@ pub fn find_default() -> Result<Next, String> {
         }
     }
     let entry = entries::default(&config, &found)?;
+    let options = entry.kernel(ARCH).map_err(|problem| {
+        let Some(spent) = entries::spent(&config, &found) else {
+            return problem;
+        };
+        format!(
+            "{problem}\nThe entry {} would come first, but it has no try left. On an installed \
+             machine, nixos-rebuild switch gives it one.",
+            spent.id
+        )
+    })?;
     Ok(Next {
         entry: entry.id.clone(),
-        options: entry.kernel(ARCH)?,
+        options,
         partition,
     })
 }
