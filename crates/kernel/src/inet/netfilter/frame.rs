@@ -355,6 +355,8 @@ impl Path<'_> {
             (None, Some(behind)) => rules.hooks.bridge(&mut context, behind),
             (None, None) => rules.hooks.frame(self.family, &mut context),
         };
+        // A frame that only crosses a bridge gets to no queue that would.
+        super::tell(net);
         if let (Outcome::Queue(_), Some(held)) = (outcome, held) {
             let mut out = Queue::new(net);
             let next = || Next::Bridge(Box::new(held.clone()));
