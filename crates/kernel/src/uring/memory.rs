@@ -44,6 +44,11 @@ impl Area {
             .map(Area)
     }
 
+    /// The one whose `pages` the last kernel left.
+    pub fn arrived(pages: Arc<KernelPages>) -> Area {
+        Area(pages)
+    }
+
     pub fn pages(&self) -> &Arc<KernelPages> {
         &self.0
     }

@@ -2,7 +2,7 @@
 //! of it lies in the memory that the program and the kernel share, and which
 //! flags go together.
 
-use abi::{uring::*, Errno};
+use abi::{uring::*, Errno, Pod};
 
 /// The most submission entries a ring has.
 pub const MAX_ENTRIES: u32 = 32768;
@@ -88,6 +88,22 @@ impl Layout {
             sq_entries,
             cq_entries,
         })
+    }
+
+    /// The one with these flags and sizes, if [`Layout::new`] makes any such.
+    pub fn again(flags: u32, sq_entries: u32, cq_entries: u32) -> Option<Layout> {
+        let params = Params {
+            flags: flags | IORING_SETUP_CQSIZE,
+            cq_entries,
+            ..Params::zeroed()
+        };
+        let layout = Layout {
+            flags,
+            ..Layout::new(sq_entries, &params).ok()?
+        };
+        // Neither was made to fit.
+        let is_same = (layout.sq_entries, layout.cq_entries) == (sq_entries, cq_entries);
+        is_same.then_some(layout)
     }
 
     fn has(&self, flag: u32) -> bool {
@@ -227,7 +243,8 @@ pub fn unread(head: u32, tail: u32, entries: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abi::Pod;
+    use crate::entry;
+    use handover::{parts::IoRing, section::Section};
 
     fn asked(flags: u32, cq_entries: u32) -> Params {
         Params {
@@ -273,6 +290,63 @@ mod tests {
         let mut reserved = asked(0, 0);
         reserved.resv[1] = 1;
         assert_eq!(sizes(8, reserved), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_layout_comes_back() {
+        for flags in [0, IORING_SETUP_CQSIZE, IORING_SETUP_CLAMP] {
+            let layout = Layout::new(5, &asked(flags, 100)).unwrap();
+            let again = Layout::again(flags, layout.sq_entries, layout.cq_entries);
+            assert_eq!(again, Some(layout));
+        }
+        let clamp = IORING_SETUP_CLAMP;
+        for (flags, sq_entries, cq_entries) in [
+            (0, 0, 8),
+            (0, 5, 16),
+            (0, 8, 15),
+            (0, 8, 4),
+            (clamp, 65536, 65536),
+            (clamp, 8, 131_072),
+            (1 << 31, 8, 16),
+            (IORING_SETUP_DEFER_TASKRUN, 8, 16),
+        ] {
+            assert_eq!(Layout::again(flags, sq_entries, cq_entries), None);
+        }
+    }
+
+    /// A program that goes on with the next kernel goes on with all of this,
+    /// so whoever changes it raises the version of the section.
+    #[test]
+    fn the_next_kernel_has_the_same_rings() {
+        let operations = Op::ALL.iter().filter(|(_, op)| entry::rules(*op).is_some());
+        let operations = operations.fold(0, |all, (_, op)| all | 1_u64 << *op as u32);
+        let sizes = [0, IORING_SETUP_SQE128 | IORING_SETUP_CQE32].map(|flags| {
+            let layout = Layout::new(8, &asked(flags, 0)).unwrap();
+            (layout.sqe_size(), layout.cqe_size(), layout.array())
+        });
+        let words = [
+            at::SQ_HEAD,
+            at::SQ_TAIL,
+            at::CQ_HEAD,
+            at::CQ_TAIL,
+            at::SQ_MASK,
+            at::SQ_ENTRIES,
+            at::CQ_MASK,
+            at::CQ_ENTRIES,
+            at::SQ_FLAGS,
+            at::SQ_DROPPED,
+            at::CQ_FLAGS,
+            at::CQ_OVERFLOW,
+            at::CQES,
+        ];
+        assert_eq!(IoRing::VERSION, 1);
+        assert_eq!(
+            (FLAGS, FEATURES, operations),
+            (0x9_ffff, 0x2_ffff, 0xfbff_ffff_ffff_ffff)
+        );
+        assert_eq!(sizes, [(64, 16, Some(640)), (128, 32, Some(896))]);
+        let wanted = [0, 64, 128, 192, 256, 260, 264, 268, 320, 324, 328, 332, 384];
+        assert_eq!(words, wanted);
     }
 
     /// No entry crosses a page, and no two parts share a byte.

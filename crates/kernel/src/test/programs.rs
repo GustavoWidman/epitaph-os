@@ -18,6 +18,7 @@ mod process;
 mod queues;
 mod reading;
 mod requests;
+mod rings;
 mod settings;
 mod sockets;
 mod swapped;
@@ -107,6 +108,7 @@ pub(super) const TESTS: &[Test] = &[
         "a_ready_file_ends_a_request",
         requests::a_ready_file_ends_a_request,
     ),
+    ("rings_come_back", rings::rings_come_back),
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),
@@ -560,6 +562,11 @@ fn by_use(mut record: Box<Record>) -> Box<Record> {
     for mapping in mappings.flat_map(|space| &mut space.mappings) {
         if mapping.object != 0 {
             mapping.object = place_of(mapping.object);
+        }
+    }
+    for ring in &mut record.io_rings {
+        for memory in [&mut ring.shared, &mut ring.requests] {
+            memory.object = place_of(memory.object);
         }
     }
     for object in &mut record.objects {

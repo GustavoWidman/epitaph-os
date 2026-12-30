@@ -64,6 +64,7 @@ use crate::{
         self,
         record::{Reached, Seen},
     },
+    uring,
 };
 
 /// What the files lead to.
@@ -80,6 +81,7 @@ pub struct Behind {
     tuns: Shared<TunFile>,
     epolls: Shared<Epoll>,
     native_queues: Shared<native::Queue>,
+    io_rings: Shared<uring::Ring>,
     unix: Shared<unix::Socket>,
 }
 
@@ -163,6 +165,7 @@ impl Behind {
             tuns: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             native_queues,
+            io_rings: Shared::of(all().filter_map(|file| uring::record::of(file)))?,
             unix,
         })
     }
@@ -577,6 +580,8 @@ impl Numbers<'_> {
             To::Epoll(self.behind.epolls.number_of(&epoll)?)
         } else if let Some(queue) = native_queue(file) {
             To::NativeQueue(self.behind.native_queues.number_of(&queue)?)
+        } else if let Some(ring) = uring::record::of(file) {
+            To::IoRing(self.behind.io_rings.number_of(&ring)?)
         } else if let Some(pidfd) = file.ops_as::<PidFd>() {
             To::PidFd(pidfd.serial())
         } else if let Some(socket) = file.ops_as::<unix::Socket>() {

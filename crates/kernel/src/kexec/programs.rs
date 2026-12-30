@@ -44,6 +44,7 @@ use crate::{
     percpu,
     process::{arrive, Mm},
     sched::reschedule_if_needed,
+    uring,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -101,8 +102,8 @@ const COSTS: Costs = Costs {
     served: 256,
     // They are in one block, which may be twice as long.
     queue_event: 2 * size_of::<abi::native::Event>() as u64,
-    // With its file.
-    io_ring: 2048,
+    // The heap has up to a quarter more room than was asked for.
+    io_ring: 2 * uring::record::BYTES as u64,
     // Its place in a list, which may be twice as long.
     ring_page: 2 * size_of::<PhysAddr>() as u64,
     kept_result: 2 * size_of::<KeptResult>() as u64,

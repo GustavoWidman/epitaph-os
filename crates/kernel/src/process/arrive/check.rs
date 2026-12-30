@@ -12,8 +12,8 @@
 use handover::{
     parts::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
-        GroupFile, Handles, Interests, Interface, KernelFilesystem, Kind, LoopDisk, Machine,
-        MappedDisk, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace,
+        GroupFile, Handles, Interests, Interface, IoRing, KernelFilesystem, Kind, LoopDisk,
+        Machine, MappedDisk, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace,
         NativeQueue, NetlinkSocket, Object, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
         SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread, TunDevice,
         UdpSocket, UnixSocket, WireguardDevice,
@@ -41,7 +41,7 @@ use crate::{
     process::seccomp,
     sched::reschedule_if_needed,
     timerfd::TimerFd,
-    unix,
+    unix, uring,
 };
 
 /// Fails unless each value in `record`, which fits together, is one that this
@@ -77,6 +77,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.objects, Object::NAME, native::check_memory)?;
     each(&record.native_queues, NativeQueue::NAME, native::check)?;
     each(&record.handles, Handles::NAME, native::check_handles)?;
+    each(&record.io_rings, IoRing::NAME, uring::record::check)?;
     check_files(record)?;
     check_sockets(record)?;
     let Machine {

@@ -11,9 +11,9 @@ use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Handle, Handles, Line, LogReader, LoopDisk, Master, Messages,
-        NativeQueue, NfsLocks, Node, PollRequest, PosixQueue, QueueFile, Requests, Serves, To,
-        TunOpening, TunQueue, UnixSocket, WatchedFile, Written,
+        self, Fifo, GroupOpening, Handle, Handles, IoRing, Line, LogReader, LoopDisk, Master,
+        Messages, NativeQueue, NfsLocks, Node, PollRequest, PosixQueue, QueueFile, Requests,
+        Serves, To, TunOpening, TunQueue, UnixSocket, WatchedFile, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -62,6 +62,7 @@ use crate::{
     terminal::{console, pty::MasterFile, vt, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix,
+    uring::Ring,
 };
 
 /// The terminals of a record.
@@ -205,6 +206,7 @@ impl Needs<'_> {
                 .and_then(|table| fill(&table, left, &files))
                 .map_err(of("descriptors"))?;
         }
+        self.find_submitters().map_err(of(IoRing::NAME))?;
         self.watch(&files).map_err(of("interests"))?;
         self.serve(&files).map_err(of(Handles::NAME))?;
         for thread in &record.threads {
@@ -263,6 +265,27 @@ impl Needs<'_> {
         self.polls(&files).map_err(of(Requests::NAME))
     }
 
+    /// Has the rings of `io_uring` know who alone may submit to them.
+    fn find_submitters(&self) -> Made<()> {
+        let left = || self.record.io_rings.iter().filter(|left| left.issuer != 0);
+        if left().next().is_none() {
+            return Ok(());
+        }
+        let threads = self.threads_by_id();
+        for left in left() {
+            let thread = threads.get(&left.issuer).ok_or(wrong("no such thread"))?;
+            let ring = self.behind.io_rings.get(left.number)?;
+            ring.is_submitted_to_by(thread);
+        }
+        Ok(())
+    }
+
+    fn threads_by_id(&self) -> BTreeMap<Pid, &Arc<Task>> {
+        let threads = self.threads.iter();
+        let threads = threads.filter_map(|task| Some((task.user()?.tid(), task)));
+        threads.collect()
+    }
+
     /// The requests that wait for `files`, each in its context.
     fn polls(&self, files: &Numbered<Arc<OpenFile>>) -> Made<Vec<Arc<Poll>>> {
         let mut polls = Vec::new();
@@ -273,9 +296,7 @@ impl Needs<'_> {
         if left().next().is_none() {
             return Ok(polls);
         }
-        let threads = self.threads.iter();
-        let threads = threads.filter_map(|task| Some((task.user()?.tid(), task)));
-        let threads: BTreeMap<Pid, &Arc<Task>> = threads.collect();
+        let threads = self.threads_by_id();
         for (ring, left) in left() {
             // Without `..`, as whoever adds a field has to see to it here.
             let PollRequest {
@@ -491,7 +512,9 @@ impl Needs<'_> {
             To::NativeQueue(number) => {
                 without_place(self.behind.native_queues.get(*number)?, flags)
             }
-            To::IoRing(_) => return Err(wrong("a ring of io_uring")),
+            To::IoRing(number) => {
+                without_place(self.behind.io_rings.get(*number)?.into_ops(), flags)
+            }
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
             To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
@@ -778,6 +801,7 @@ pub struct Behind {
     tuns: Numbered<Arc<TunFile>>,
     epolls: Numbered<Arc<Epoll>>,
     native_queues: Numbered<Arc<Queue>>,
+    io_rings: Numbered<Arc<Ring>>,
     unix: Numbered<Arc<unix::Socket>>,
     bpf: bpf::record::Arrived,
 }
@@ -871,6 +895,18 @@ impl Behind {
                 Queue::arrived(left, pool.ok_or(wrong("one without its memory"))?)
             },
         );
+        let io_rings = Numbered::of(
+            &record.io_rings,
+            |left| left.number,
+            |left| {
+                let pages_of = |memory| {
+                    let pages = objects.pages_of(memory);
+                    pages.map_err(|_| wrong("one without its memory"))
+                };
+                let (memory, entries) = (pages_of(&left.shared)?, pages_of(&left.requests)?);
+                Ring::arrived(left, memory, entries)
+            },
+        );
         Ok(Self {
             tcp_sockets: tcp_sockets.map_err(of("tcp socket"))?,
             udp_sockets: udp_sockets.map_err(of("udp socket"))?,
@@ -883,6 +919,7 @@ impl Behind {
             timerfds: timerfds.map_err(of("timerfd"))?,
             epolls: epolls.map_err(of("epoll"))?,
             native_queues: native_queues.map_err(of(NativeQueue::NAME))?,
+            io_rings: io_rings.map_err(of(IoRing::NAME))?,
             unix: unix_sockets(record, targets, domains, views).map_err(of(UnixSocket::NAME))?,
             bpf,
         })

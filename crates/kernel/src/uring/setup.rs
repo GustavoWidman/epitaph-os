@@ -6,7 +6,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use abi::{uring::*, Errno, OpenFlags};
+use abi::{uring::*, Errno, OpenFlags, Personality};
 use cred::Capability;
 use uring::setup::{at, Layout};
 use vfs::OpenFile;
@@ -20,7 +20,7 @@ use super::{
     Left, Result, Ring, RingFile, Room, Stock, User,
 };
 use crate::{
-    mm::{user::KernelPages, PAGE_SIZE},
+    mm::user::KernelPages,
     percpu::{self, CpuSet, MAX_CPUS},
     poll::Head,
     process::{self, capable, cred, current},
@@ -74,9 +74,8 @@ impl Ring {
     fn new(layout: Layout, params: &Params) -> Result<Arc<Ring>> {
         let is_own = layout.flags & IORING_SETUP_NO_MMAP != 0;
         let (ring_pages, sqe_pages) = (layout.ring_pages(), layout.sqe_pages());
-        let pages = (ring_pages + sqe_pages) as u64;
         let user = User::of_caller();
-        let room = Room::take(&user, pages * PAGE_SIZE as u64 + size_of::<Ring>() as u64)?;
+        let room = Room::take(&user, Ring::bytes(ring_pages + sqe_pages))?;
         let (rings, sqes) = match is_own {
             true => (
                 Area::of_user(params.cq_off.user_addr, ring_pages)?,
@@ -112,13 +111,39 @@ impl Ring {
             // What made the poller may have been allowed more.
             Some((poller, false)) => (Some(poller), Some(current().thread().cred())),
         };
-        let ring = Arc::new(Ring {
-            abi: current().thread().personality(),
+        let personality = current().thread().personality();
+        let mut ring = Ring::bare(personality, layout, (rings, sqes), &user, room);
+        ring.is_enabled = AtomicBool::new(is_enabled);
+        ring.issuer = IrqSpinLock::new(issuer);
+        ring.poller = poller;
+        ring.cred = cred.map(Into::into);
+        let ring = Arc::new(ring);
+        if let Some(poller) = &ring.poller {
+            let patience = match params.sq_thread_idle {
+                0 => PATIENCE,
+                patience => patience,
+            };
+            poller.add(&ring, patience);
+        }
+        Ok(ring)
+    }
+
+    /// The ring with this memory of which `user` has nothing else yet, and which
+    /// nobody may submit to.
+    pub(super) fn bare(
+        abi: Personality,
+        layout: Layout,
+        (rings, sqes): (Area, Area),
+        user: &Arc<User>,
+        room: Room,
+    ) -> Ring {
+        Ring {
+            abi,
             layout,
             rings,
             sqes,
             submissions: IrqSpinLock::new(Default::default()),
-            completions: Completions::new(&user),
+            completions: Completions::new(user),
             head: Arc::new(Head::new()),
             is_watched: AtomicBool::new(false),
             pending: IrqSpinLock::new(Default::default()),
@@ -133,25 +158,17 @@ impl Ring {
             has_listeners: AtomicBool::new(false),
             limits: IrqSpinLock::new(None),
             counted: IrqSpinLock::new(Default::default()),
-            is_enabled: AtomicBool::new(is_enabled),
+            is_enabled: AtomicBool::new(false),
             is_restricted: AtomicBool::new(false),
             personalities: IrqSpinLock::new(BTreeMap::new()).into(),
-            issuer: IrqSpinLock::new(issuer),
-            poller,
-            cred: cred.map(Into::into),
+            issuer: IrqSpinLock::new(Weak::new()),
+            poller: None,
+            cred: None,
             is_closed: AtomicBool::new(false),
-            stock: Stock::new(&user),
-            user,
+            stock: Stock::new(user),
+            user: user.clone(),
             _room: room,
-        });
-        if let Some(poller) = &ring.poller {
-            let patience = match params.sq_thread_idle {
-                0 => PATIENCE,
-                patience => patience,
-            };
-            poller.add(&ring, patience);
         }
-        Ok(ring)
     }
 }
 

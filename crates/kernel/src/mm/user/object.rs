@@ -434,6 +434,16 @@ impl KernelPages {
         self.sources = Some(sources.into());
     }
 
+    /// The object that has these pages in a row, and the first of them there:
+    /// what a program had before, or these themselves.
+    pub(crate) fn place(self: &Arc<Self>) -> Option<(Arc<dyn MemoryObject>, u64)> {
+        match self.sources.as_deref().map(Vec::as_slice) {
+            None => self.is_ring.then(|| (self.clone() as _, 0)),
+            Some([own]) => Some((own.object.clone(), own.first)),
+            Some(_) => None,
+        }
+    }
+
     /// How many pages there are.
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
