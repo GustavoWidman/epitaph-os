@@ -150,6 +150,14 @@ fn after(change: impl FnOnce(&mut Record)) -> alloc::string::String {
 
 type Change = fn(&mut Record);
 
+/// The file of the last queue.
+fn last_file(record: &mut Record) -> &mut File {
+    let mut files = record.files.iter_mut();
+    files
+        .rfind(|file| matches!(file.to, To::NativeQueue(_)))
+        .unwrap()
+}
+
 fn look(cases: &[(&str, Change)]) {
     for (at, (wanted, change)) in cases.iter().enumerate() {
         assert_eq!(after(change), *wanted, "case {at}");
@@ -271,14 +279,11 @@ fn a_queue_has_one_file() {
     let wanted = "file: not one file for each queue";
     look(&[
         (wanted, |record| {
-            record.files.pop();
+            let number = last_file(record).number;
+            record.files.retain(|file| file.number != number);
         }),
-        (wanted, |record| {
-            record.files.last_mut().unwrap().to = To::NativeQueue(1)
-        }),
-        (wanted, |record| {
-            record.files.last_mut().unwrap().to = To::NativeQueue(3)
-        }),
+        (wanted, |record| last_file(record).to = To::NativeQueue(1)),
+        (wanted, |record| last_file(record).to = To::NativeQueue(3)),
     ]);
 }
 
@@ -345,7 +350,7 @@ fn a_handle_names_what_is_there() {
             })
         }),
         ("handles of a queue: a queue in a circle", |record| {
-            let file = record.files.last().unwrap().number;
+            let file = last_file(record).number;
             *serves(record, 4) = Serves::Watched(WatchedFile {
                 file,
                 signals_of: 0,

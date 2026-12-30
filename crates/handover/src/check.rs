@@ -27,6 +27,7 @@ mod datagrams;
 mod disks;
 mod files;
 mod filters;
+mod fuse;
 mod groups;
 mod interfaces;
 mod ipc;
@@ -143,6 +144,7 @@ impl Record {
         screens::check(self)?;
         overlay::check(self)?;
         nfs::check(self)?;
+        fuse::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
         once::check(self)?;
@@ -200,6 +202,9 @@ impl Record {
             && self.locks.is_empty()
             && self.nfs_opens.is_empty()
             && self.nfs_locks.is_empty()
+            && self.fuse_connections.is_empty()
+            && self.fuse_files.is_empty()
+            && self.fuse_opens.is_empty()
             && self.leases.is_empty()
             && self.watches.is_empty()
             && self.heard.is_empty()
@@ -276,6 +281,7 @@ impl Record {
         consoles::check(self)?;
         overlay::check(self)?;
         nfs::check(self)?;
+        fuse::check(self)?;
         self.check_frames(take)
     }
 
