@@ -173,7 +173,7 @@ pub fn attach(mount: &OwnedFd, path: &str) -> io::Result<()> {
 }
 
 /// Changes the mount at `path`. `EINVAL` if there is none. That of an
-/// automount is no visit: a service would wait for every one of the machine.
+/// automount is no visit, but waits if somebody else's is under way.
 pub fn change(path: &str, attributes: Attributes) -> io::Result<()> {
     let path = c_string(path);
     // SAFETY: the structure is the kernel's and outlives the call, as the

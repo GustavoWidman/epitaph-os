@@ -128,6 +128,34 @@ said=$(as_service 'ReadOnlyPaths=/run/refused' 'echo ran')
 same "a service whose place cannot be mounted" "$said" "status 226"
 systemctl stop run-refused.automount
 
+# A mount that takes long keeps only its visitors waiting. A service with mounts
+# of its own starts meanwhile, and its rules hold on the mounts around that one.
+cat > /bin/mount.epitaph <<'SH'
+#!/bin/sh
+touch /run/begun
+until [ -e /run/go ]; do sleep 0.05; done
+mount -t tmpfs none "$2"
+SH
+chmod +x /bin/mount.epitaph
+mkdir /run/before /run/after /run/open
+mount -t tmpfs none /run/before
+made slow '' Type=epitaph
+mount -t tmpfs none /run/after
+ls /run/slow > /dev/null &
+visitor=$!
+until_ test -e /run/begun
+said=$(as_service 'ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/run/open' 'writes /run /run/before /run/after /run/open /tmp')
+same "a service beside a mount that takes long" "$said" "/run/open /tmp"
+mounted /run/slow && fail "the mount did not take long"
+touch /run/go
+wait $visitor || fail "the visitor does not get the mount"
+mounted /run/slow || fail "it is not mounted in the end"
+systemctl stop run-slow.automount
+umount /run/before /run/after
+rm -r /run/before /run/after /run/open /run/begun /run/go /bin/mount.epitaph
+
 # Somebody else unmounts it.
 made lost '' ''
 umount /run/lost
@@ -138,5 +166,6 @@ property run-lost.automount ActiveState inactive
 rm -r /run/source /run/systemd/system/run-program.*
 rm /run/systemd/system/run-many.* /run/systemd/system/run-poor.* \
     /run/systemd/system/run-near.* /run/systemd/system/run-lost.* \
-    /run/systemd/system/run-barred.* /run/systemd/system/run-refused.*
+    /run/systemd/system/run-barred.* /run/systemd/system/run-refused.* \
+    /run/systemd/system/run-slow.*
 systemctl daemon-reload
