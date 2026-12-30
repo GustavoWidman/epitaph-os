@@ -22,6 +22,7 @@ use cases::net::{get_opt, set_int};
 use cases::networks::{eventually, eventually_or, Machine, IFLA_NET_NS_FD};
 use cases::packet;
 use cases::raw::{call, Sys, EBUSY, ECANCELED};
+use cases::sys::Pid;
 use cases::wireguard::{allow_all, device, endpoint, peer, Control, Key, Shown, PORT};
 use disk::next::{self, say, Next};
 use disk::stay::{self, mount, Child, NODEV, NOEXEC, NOSUID};
@@ -104,6 +105,8 @@ fn main() -> ! {
         eventually("a handshake that nobody answers", || {
             must(seen.lock(), "what was seen").starts(SILENT) != 0
         });
+        // Those of UDP begin anew with each kernel.
+        say_lost("before", number, &children);
         let old = marks.up_to_now(&seen);
         let before = shown();
         let left = wall();
@@ -129,6 +132,7 @@ fn main() -> ! {
         let answer = replayer.recv(&mut [0; 200]);
         expect(answer.is_err(), true, "whether what is old has no answer");
         children.iter().for_each(Child::look);
+        say_lost("under", number, &children);
         let now = marks.up_to_now(&seen);
         let handshakes =
             |seen: &Seen| [PORT, PORT + 1].map(|port| (seen.starts(port), seen.answers(port)));
@@ -339,6 +343,64 @@ fn dropped(name: &str) -> u64 {
     let (_, counts) = line.split_once(':').expect("counts");
     let count = counts.split_whitespace().nth(11).expect("the count");
     must(count.parse(), "a number")
+}
+
+/// Says what each machine lost and where, for whoever reads why datagrams of
+/// the tunnel did not come: at a socket of UDP without room, at an interface or
+/// a line of WireGuard, or before the network took it from its device.
+fn say_lost(when: &str, kernel: u32, guests: &[Child]) {
+    let guests = guests.iter().map(|guest| (guest.name, guest.pid));
+    for (name, pid) in [("outside", 1)].into_iter().chain(guests) {
+        let lost = lost(pid);
+        if !lost.is_empty() {
+            let lost = lost.join(", ");
+            say(&format!(
+                "lost {when} kernel {kernel}, the one {name}: {lost}"
+            ));
+        }
+    }
+}
+
+/// The counts of losses that are not zero where the process `pid` is.
+fn lost(pid: Pid) -> Vec<String> {
+    let read = |name: &str| {
+        let path = format!("/proc/{pid}/net/{name}");
+        must(fs::read_to_string(&path), &path)
+    };
+    let mut all = Vec::new();
+    let mut add = |what: String, count: u64| {
+        if count != 0 {
+            all.push(format!("{what} {count}"));
+        }
+    };
+    let snmp = read("snmp");
+    let mut udp = snmp.lines().filter_map(|line| line.strip_prefix("Udp: "));
+    let (names, counts) = udp.next().zip(udp.next()).expect("the counts of UDP");
+    for (name, count) in names.split(' ').zip(counts.split(' ')) {
+        if name.ends_with("Errors") {
+            add(format!("Udp {name}"), must(count.parse(), name));
+        }
+    }
+    for line in read("dev").lines().skip(2) {
+        let (name, counts) = line.split_once(':').expect("an interface");
+        let counts: Vec<&str> = counts.split_whitespace().collect();
+        for (what, at) in [
+            ("receive errors", 2),
+            ("receive drops", 3),
+            ("send errors", 10),
+            ("send drops", 11),
+        ] {
+            let count = must(counts[at].parse(), name);
+            add(format!("{} {what}", name.trim()), count);
+        }
+    }
+    let full = |line: &str| {
+        let count = line.split(' ').nth(1).expect("the drops of a CPU");
+        must(u64::from_str_radix(count, 16), "a number")
+    };
+    let backlog = read("softnet_stat").lines().map(full).sum();
+    add("full backlogs".into(), backlog);
+    all
 }
 
 /// What passed between the sockets of the interfaces.
