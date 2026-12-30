@@ -3,7 +3,7 @@
 use abi::Errno;
 use vfs::{Inode, Result};
 
-use super::Node;
+use super::{Changes, Node};
 use crate::{process, sched, uaccess};
 
 /// The flags of a request: `FIEMAP_FLAG_*`.
@@ -69,7 +69,8 @@ impl Node {
                     flags: if unwritten { UNWRITTEN } else { 0 },
                 }));
             }
-            if let Some(run) = self.delayed.lock().runs(block..next).next() {
+            let promised = |changes: &Changes| changes.delayed.lock().runs(block..next).next();
+            if let Some(run) = self.changes().and_then(promised) {
                 return Ok(Some(Extent {
                     logical: run.start * bs,
                     physical: 0,
