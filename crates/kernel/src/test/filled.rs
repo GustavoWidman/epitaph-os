@@ -1,9 +1,10 @@
 //! How reclaim finds the files that have pages, and which inodes it lets go.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
+    cell::RefCell,
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -28,6 +29,7 @@ pub(super) const TESTS: &[Test] = &[
     ("first_page_as_a_look_goes_on", first_page_as_a_look_goes_on),
     ("back_in_the_list", back_in_the_list),
     ("pages_of_a_few_files", pages_of_a_few_files),
+    ("files_from_the_hand_on", files_from_the_hand_on),
     ("inodes_in_turn", inodes_in_turn),
 ];
 
@@ -225,6 +227,47 @@ fn pages_of_a_few_files() -> TestResult {
         table.reclaim(&Choice::all(), 1, true) == 1,
         "the page of the only file with one did not go",
     )
+}
+
+/// A turn over the files with pages begins with the one that gave the last
+/// ones, comes to each once, and ends where it began.
+fn files_from_the_hand_on() -> TestResult {
+    let filled = Arc::<Filled>::default();
+    let files = SpinLock::new(BTreeMap::new());
+    // Each is known by how many pages it has.
+    for (number, pages) in [(10, 1), (50, 2), (90, 3)] {
+        let file = File::new(&filled, number);
+        for index in 0..pages {
+            file.pages.insert(index, new_page()?);
+        }
+        files.lock().insert(number, file);
+    }
+    let table = Table {
+        files: &files,
+        filled: &filled,
+    };
+    let hand = AtomicU64::new(0);
+    // Which ones it comes to for `want`, when only the one with `gives` pages
+    // gives one.
+    let turn = |want: usize, gives: usize| {
+        let seen = RefCell::new(Vec::new());
+        let looks = |file: &File| {
+            seen.borrow_mut().push(file.pages.len());
+            1
+        };
+        table.take_from_all(&hand, want, true, looks, |file, _, visits| {
+            *visits = 0;
+            usize::from(file.pages.len() == gives)
+        });
+        seen.into_inner()
+    };
+    check(turn(1, 2) == [1, 2], "a turn did not begin with the first")?;
+    check(turn(1, 3) == [2, 3], "a turn did not go on from the hand")?;
+    check(
+        turn(2, 1) == [3, 1, 2],
+        "a turn did not go around, or not only once",
+    )?;
+    check(turn(1, 0) == [1, 2, 3], "a turn did not come to all")
 }
 
 /// Inodes go in the order of their numbers, but for those that somebody holds

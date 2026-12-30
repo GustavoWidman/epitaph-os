@@ -203,21 +203,25 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
         (dropped, is_over)
     }
 
-    /// Goes once over all files that have something: takes `looks` at each,
-    /// which `take` counts down, until `want` pages went. Returns how many
-    /// did. Without `waits` it takes no lock it would wait for, and passes
+    /// Goes once over all files that have something, from the one at `hand` on:
+    /// takes `looks` at each, which `take` counts down, until `want` pages
+    /// went, and leaves the hand at the last that had some. Returns how many
+    /// went. Without `waits` it takes no lock it would wait for, and passes
     /// over what is locked. No file is held between two looks: one that is
     /// removed then would count as in use, and its blocks come back too late
     /// for a writer that waits for them.
-    fn take_from_all(
+    pub(crate) fn take_from_all(
         &self,
+        hand: &AtomicU64,
         want: usize,
         waits: bool,
         looks: impl Fn(&N) -> usize,
         take: impl Fn(&N, usize, &mut usize) -> usize,
     ) -> usize {
+        let first = hand.load(Ordering::Relaxed);
         let mut dropped = 0;
-        let mut place = 0;
+        let mut place = first;
+        let mut is_around = false;
         // The looks left at the file there, once it came to it.
         let mut visits = None;
         loop {
@@ -229,8 +233,13 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
                 if dropped >= want {
                     return dropped;
                 }
-                let Some(next) = self.filled.next(place, waits) else {
-                    return dropped;
+                let next = self.filled.next(place, waits);
+                let Some(next) = next.filter(|&next| !is_around || next < first) else {
+                    if is_around || first == 0 {
+                        return dropped;
+                    }
+                    (place, visits, is_around) = (0, None, true);
+                    continue;
                 };
                 if next != place {
                     (place, visits) = (next, None);
@@ -241,7 +250,11 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
                 if let Some(file) = file {
                     let before = rest;
                     if rest > 0 {
-                        dropped += take(file, want - dropped, &mut rest);
+                        let gone = take(file, want - dropped, &mut rest);
+                        if gone > 0 {
+                            hand.store(place, Ordering::Relaxed);
+                        }
+                        dropped += gone;
                     }
                     left = left.saturating_sub(before - rest);
                     if rest == 0 {
@@ -259,8 +272,10 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
     }
 
     /// Drops up to `want` clean pages of `choice` that no one holds or maps, of
-    /// every file that has some, and returns how many. Without `waits` it takes
-    /// no lock it would wait for and allocates nothing.
+    /// every file that has some, and returns how many. A group goes on with the
+    /// file that gave its last ones, and so does not pass those of others each
+    /// time. Without `waits` it takes no lock it would wait for and allocates
+    /// nothing.
     pub(crate) fn reclaim(&self, choice: &Choice, want: usize, waits: bool) -> usize {
         let looks = |file: &N| {
             choice.found_used();
@@ -269,7 +284,9 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
                 false => 0,
             }
         };
-        self.take_from_all(want, waits, looks, |file, want, visits| {
+        let start = AtomicU64::new(0);
+        let hand = choice.account().map_or(&start, |group| &group.owner.files);
+        self.take_from_all(hand, want, waits, looks, |file, want, visits| {
             let keep = |index| match waits {
                 true => file.is_unsaved(index),
                 false => file.may_be_unsaved(index),
@@ -299,6 +316,7 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
         names: impl Fn(&N) -> &SpinLock<Names<K>>,
     ) -> usize {
         self.take_from_all(
+            &AtomicU64::new(0),
             want,
             waits,
             |_| 1,
