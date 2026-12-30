@@ -501,7 +501,8 @@ fn with_writer(test: fn() -> TestResult) -> TestResult {
     result
 }
 
-/// Waits until the writer of swap sleeps.
+/// Waits until the writer of swap sleeps, or is about to: it looks once more
+/// after it asked to be woken.
 fn rests() -> TestResult {
     let end = time::now() + Duration::from_secs(5);
     while !frame::is_watched() {
@@ -526,7 +527,11 @@ fn writer_rests() -> TestResult {
             taken.iter().for_each(|&page| frame::free_frames(page, 0));
             sched::sleep(Duration::from_millis(1));
         }
-        check(looks() == before, "the writer looked at plenty of memory")
+        // The last look before it sleeps may be yet to come.
+        check(
+            looks() <= before + 1,
+            "the writer looked at plenty of memory",
+        )
     })
 }
 
