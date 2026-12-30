@@ -48,7 +48,7 @@ use crate::{
     },
     kexec::{
         kept::Kept,
-        memory::{gather, list_of, make_room, push},
+        memory::{boxed, gather, list_of, make_room, push},
         programs::{refused, Holding},
     },
     mm::{swap::record::Leaving as InSwap, user},
@@ -176,13 +176,15 @@ struct Numbers {
 
 impl Numbers {
     /// Adds the files of `all` to `record`, with their terminals and locks, and
-    /// the timers, as those are read before any signal.
+    /// the timers, as those are read before any signal. The numbers are on the
+    /// heap, and this is never inlined, as recording the threads goes deep.
+    #[inline(never)]
     fn of(
         all: &Everybody,
         places: &mut Places<'_>,
         users: &mut UserNamespaces,
         record: &mut Record,
-    ) -> Result<Self, Errno> {
+    ) -> Result<Box<Self>, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
@@ -236,7 +238,7 @@ impl Numbers {
         loop_device::record::leave(record, places, |file| files.number_of(file))?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
-        Ok(Self {
+        boxed(Self {
             spaces,
             files,
             views,
@@ -323,6 +325,23 @@ pub fn programs(
     on_disks: Vec<DiskFilesystem>,
     lowers: Vec<LowerDisk>,
 ) -> Result<Holding, Errno> {
+    let record = without_programs(settings, on_disks, lowers)?;
+    let left = with_files(record, mounts, |places, namespaces, record| {
+        add(all, places, namespaces, record)
+    })?;
+    stack::has_order(left.record())?;
+    Ok(left)
+}
+
+/// What the record has before anything of a program: the machine, its disks, the
+/// control groups and the programs of `bpf`. Never inlined, as recording the
+/// programs goes deep.
+#[inline(never)]
+fn without_programs(
+    settings: Vec<Setting>,
+    on_disks: Vec<DiskFilesystem>,
+    lowers: Vec<LowerDisk>,
+) -> Result<Box<Record>, Errno> {
     let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
     record.disk_settings = disk_settings()?;
@@ -332,11 +351,7 @@ pub fn programs(
     mapper::record::leave(&mut record)?;
     cgroup::record::leave(&mut record)?;
     bpf::record::leave(&mut record)?;
-    let left = with_files(record, mounts, |places, namespaces, record| {
-        add(all, places, namespaces, record)
-    })?;
-    stack::has_order(left.record())?;
-    Ok(left)
+    Ok(record)
 }
 
 /// The memory of programs, their open files and the segments of `shmget`, which
@@ -422,7 +437,8 @@ fn add(
 ) -> Result<Added, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
     let numbers = Numbers::of(&all, places, namespaces, record)?;
-    add_numbered(&all, &numbers, places, namespaces, record)?;
+    add_shared(&all, &numbers, places, namespaces, record)?;
+    add_processes(&all, &numbers, namespaces, record)?;
     let Everybody { processes, threads } = all;
     add_registers(threads, record)?;
     drop(processes);
@@ -433,13 +449,13 @@ fn add(
         files,
         segments,
         ..
-    } = numbers;
+    } = *numbers;
     Ok((spaces.into_all(), files, segments))
 }
 
-/// Adds the processes and threads of `all`, and what they share.
+/// Adds what the processes and threads of `all` share.
 #[inline(never)]
-fn add_numbered(
+fn add_shared(
     all: &Everybody,
     numbers: &Numbers,
     places: &mut Places<'_>,
@@ -480,6 +496,17 @@ fn add_numbered(
         record.keys.push(key.recorded(number_of)?);
         sched::reschedule_if_needed();
     }
+    Ok(())
+}
+
+/// Adds the processes and threads of `all`.
+#[inline(never)]
+fn add_processes(
+    all: &Everybody,
+    numbers: &Numbers,
+    namespaces: &mut UserNamespaces,
+    record: &mut Record,
+) -> Result<(), Errno> {
     let families = Families::of(&all.processes, &all.threads)?;
     for process in &all.processes {
         // It reads the timers before it looks for signals. One that runs out
@@ -490,12 +517,24 @@ fn add_numbered(
         sched::reschedule_if_needed();
     }
     for leaving in &all.threads {
-        let recorded = thread::recorded(leaving, numbers, |child| families.is_behind(child))?;
-        push(&mut record.threads, recorded)?;
+        add_thread(leaving, numbers, &families, record)?;
         sched::reschedule_if_needed();
     }
     numbers.sent.send_the_rest_again(&mut record.timers);
     Ok(())
+}
+
+/// Adds the thread that is `leaving`. Never inlined, so that nothing of it is on
+/// the stack while a process is recorded.
+#[inline(never)]
+fn add_thread(
+    leaving: &Leaving,
+    numbers: &Numbers,
+    families: &Families,
+    record: &mut Record,
+) -> Result<(), Errno> {
+    let recorded = thread::recorded(leaving, numbers, |child| families.is_behind(child))?;
+    push(&mut record.threads, recorded)
 }
 
 #[inline(never)]
