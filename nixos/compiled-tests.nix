@@ -27,6 +27,10 @@ let
   late = { system.activationScripts.myPrerequisite = "echo prepare"; };
   # What compiles the activation, on small configurations.
   tests = [ "test_accounts" "test_tmpfiles" "test_sysctl" "test_agenix" "test_snippets" "test_activation" ];
+  # Copies the compiler itself to the directory `nixos`.
+  compiler = lib.concatMapStrings (name: ''
+    cp ${./. + "/${name}.py"} nixos/${name}.py
+  '') (import ./activation-modules.nix);
   dependencyError = "Compiled activation snippet 'users' depends on 'myPrerequisite' "
     + "(declared in ordering.nix), which compiled activation can't run before it. "
     + "Drop the dependency or provide its result before activation.";
@@ -362,17 +366,18 @@ in
       nativeBuildInputs = with pkgs.buildPackages; [ python3 openssl jq shfmt ];
       spec = config.system.build.epitaphActivation.spec;
     } ''
+      mkdir nixos
+      ${compiler}
       # Use the real compiler inputs, adding one late mount at a time.
       check() {
         jq --arg mount "$1" '.strict = true | .mountPoints += [$mount]' "$spec" > late.json
-        if python3 ${./.}/activation.py late.json result 2>error; then
+        if python3 nixos/activation.py late.json result 2>error; then
           echo "unexpected success for mount $1"
           exit 1
         fi
         grep -F "Home Manager for reader: target $2 would be hidden by later mount $1." error |
           grep -F boot.epitaph.compiled.homeManagerServices
       }
-      cd "$TMPDIR"
       check /home /home/reader
       check /home/reader/.local/state/home-manager /home/reader/.local/state/home-manager/gcroots/current-home
       check /home/reader/.local/state/nix /home/reader/.local/state/nix/profiles/home-manager
@@ -383,9 +388,7 @@ in
       nativeBuildInputs = with pkgs.buildPackages; [ python3 shfmt ];
     } ''
       mkdir nixos
-      ${lib.concatMapStrings (name: ''
-        cp ${./. + "/${name}.py"} nixos/${name}.py
-      '') (import ./activation-modules.nix)}
+      ${compiler}
       ${lib.concatMapStrings (name: ''
         cp ${../tests/nixos + "/${name}.py"} ${name}.py
       '') tests}
