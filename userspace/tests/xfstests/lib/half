@@ -1,4 +1,6 @@
-# The tests that Linux's filesystem developers share, on ext4. The words in
+#!/bin/sh
+# half odd|even: the tests that Linux's filesystem developers share, on ext4, as
+# far as their number is an odd or an even one. The words in
 # /etc/test-xfstests, if any, go to their `check` instead of the quick group:
 # names such as generic/001, or `-g auto`. Those left out are in
 # /libexec/xfstests/exclude, unless one is named. The word `short` alone stands
@@ -9,6 +11,10 @@ exec 2>&1
 PATH=/libexec/xfstests:/nix/profile/bin:/bin:/sbin
 HOME=/root
 export PATH HOME
+case $1 in
+odd) others='[02468]' ;;
+even) others='[13579]' ;;
+esac
 say() { echo "xfstests: $*" > /dev/console; }
 fail() { echo "$*"; exit 1; }
 
@@ -21,15 +27,17 @@ chmod 1777 /var/tmp
 mountpoint -q /dev/shm || mount -t tmpfs none /dev/shm
 [ -e /etc/mtab ] || ln -s /proc/self/mounts /etc/mtab
 [ -e /bin/bash ] || ln -s /nix/profile/bin/bash /bin/bash
+# What the other half left, if it ran in this machine.
+rm -rf /xfstests/run /xfstests/status /xfstests/stuck
 # The users that the tests become.
-cat >> /etc/passwd <<'USERS'
+grep -q '^fsgqa:' /etc/passwd || cat >> /etc/passwd <<'USERS'
 daemon:x:1:1:daemon:/:/bin/false
 bin:x:2:2:bin:/:/bin/false
 fsgqa:x:2000:2000:fsgqa:/tmp:/bin/bash
 123456-fsgqa:x:2001:2001:fsgqa:/tmp:/bin/bash
 fsgqa2:x:2002:2002:fsgqa:/tmp:/bin/bash
 USERS
-cat >> /etc/group <<'GROUPS'
+grep -q '^fsgqa:' /etc/group || cat >> /etc/group <<'GROUPS'
 daemon:x:1:
 bin:x:2:
 fsgqa:x:2000:
@@ -90,6 +98,9 @@ esac
 # `check` writes beside itself.
 suite=$(readlink -f /nix/profile/bin/xfstests-check)
 suite=${suite%/bin/*}/lib/xfstests
+# shellcheck disable=SC2086 # A pattern.
+(cd "$suite/tests" && printf '%s\n' */[0-9]*$others) > /xfstests/others
+set -- -E /xfstests/others "$@"
 mkdir /xfstests/run
 ln -s "$suite"/* /xfstests/run
 # nixpkgs builds the suite without liburing. The programs that use it are built

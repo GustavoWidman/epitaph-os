@@ -1837,7 +1837,7 @@ pub(crate) struct Suites {
     pub(crate) hello: Vec<UserTest>,
     /// The scripts of `userspace/tests/apps`.
     pub(crate) apps: Vec<UserTest>,
-    /// The script of `userspace/tests/xfstests`.
+    /// The scripts of `userspace/tests/xfstests`.
     pub(crate) xfstests: Vec<UserTest>,
     /// The scripts of `userspace/tests/debug`.
     pub(crate) debug: Vec<UserTest>,
