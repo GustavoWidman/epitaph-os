@@ -1,7 +1,7 @@
 //! Has `epitaph-next-kernel start` have one kernel after another start while
-//! programs have something open for a moment that no kernel takes over: a tree
-//! of mounts that is in no place, as whoever starts a container makes one. No
-//! unit may stop for it, whether the look before the start finds it or only the
+//! programs have something open for a moment that no kernel takes over: a
+//! filesystem that `fsopen` has begun, as whoever starts a container mounts some.
+//! No unit may stop for it, whether the look before the start finds it or only the
 //! kernel does, with all programs at rest. A unit that always has another one is
 //! named, and nothing starts. One that keeps its own stops and is back.
 
@@ -15,20 +15,23 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys};
+use cases::mount_fds::fsopen;
+use cases::raw::{call, Sys};
 use cases::sys;
 use disk::manager::{self, is_over, look, run, seen, systemctl, until, NEXT, SURVEY};
 use disk::next::{say, Next};
 use disk::objects::O_NONBLOCK;
 
-/// Has `holds.service` open a tree.
+/// Has `holds.service` begin a filesystem.
 const OPEN: &str = "/run/open";
+/// What the file that leads to it is called.
+const FILE: &str = "anon_inode:[fscontext]";
 /// There while it has one.
 const OPENED: &str = "/run/opened";
 /// Has it close that.
 const CLOSE: &str = "/run/close";
-/// There until the next look of a change has seen that nothing is open. The tree
-/// is there after that look and before the start.
+/// There until the next look of a change has seen that nothing is open. The
+/// filesystem is there after that look and before the start.
 const OPEN_LATE: &str = "/run/open-late";
 /// Stands before `systemctl`. A change asks for all units right after each look
 /// at what is in the way, so what is open then was seen once.
@@ -59,7 +62,7 @@ const OWN: [(&str, &str); 3] = [
         "[Service]\nType=notify\nExecStart=/libexec/moments_pass keep\n",
     ),
 ];
-/// How many trees the last one has.
+/// How many filesystems the last one has.
 const KEPT: u32 = 3;
 /// For how long a change waits for those to be over that come and go.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -76,7 +79,7 @@ fn main() -> ! {
         Some("hold") => hold(),
         Some("loop") => again_and_again(),
         Some("keep") => {
-            let _trees: Vec<_> = (0..KEPT).map(|_| tree()).collect();
+            let _begun: Vec<_> = (0..KEPT).map(|_| filesystem()).collect();
             manager::tell(b"READY=1");
             stay()
         }
@@ -91,15 +94,11 @@ fn stay() -> ! {
     }
 }
 
-/// A tree of mounts that only this leads to.
-fn tree() -> OwnedFd {
-    const CWD: u64 = -100_i64 as u64;
-    const OPEN_TREE_CLONE: u64 = 1;
-    let root = text("/");
-    let tree = call(Sys::open_tree, [CWD, at(&root), OPEN_TREE_CLONE]);
-    let tree = must(tree, "open_tree") as i32;
+/// One that is not mounted yet, and that only this leads to.
+fn filesystem() -> OwnedFd {
+    let context = must(fsopen("tmpfs"), "fsopen") as i32;
     // SAFETY: it is new, and nobody else has it.
-    unsafe { OwnedFd::from_raw_fd(tree) }
+    unsafe { OwnedFd::from_raw_fd(context) }
 }
 
 fn exists(path: &str) -> bool {
@@ -110,7 +109,7 @@ fn write(path: &str) {
     must(fs::write(path, ""), path);
 }
 
-/// Has a tree from when somebody asks until somebody has seen it.
+/// Has a filesystem from when somebody asks until somebody has seen it.
 fn hold() -> ! {
     let wait_for = |path| {
         while !exists(path) {
@@ -120,15 +119,15 @@ fn hold() -> ! {
     };
     loop {
         wait_for(OPEN);
-        let tree = tree();
+        let begun = filesystem();
         write(OPENED);
         wait_for(CLOSE);
-        drop(tree);
+        drop(begun);
         must(fs::remove_file(OPENED), OPENED);
     }
 }
 
-/// Has one process after another open a tree, and the last one there until the
+/// Has one process after another begin a filesystem, and the last one there until the
 /// next has its own.
 fn again_and_again() -> ! {
     let mut last = None;
@@ -140,7 +139,7 @@ fn again_and_again() -> ! {
         // SAFETY: the program has one thread.
         let child = match unsafe { sys::fork() } {
             0 => {
-                let _tree = tree();
+                let _begun = filesystem();
                 must(opened.write_all(&[1]), "a pipe");
                 stay()
             }
@@ -173,7 +172,7 @@ fn test() -> ! {
     let before = seen("holds.service");
     let opens = || {
         write(OPEN);
-        until("a tree is open", || exists(OPENED));
+        until("a filesystem has begun", || exists(OPENED));
         let survey = must(fs::read_to_string(SURVEY), SURVEY);
         expect(
             survey.lines().count(),
@@ -204,9 +203,9 @@ fn test() -> ! {
     let told = starts();
     is_untouched(&told, &before);
     let said = messages(&mut log);
-    let is_late = said.lines().any(|line| {
-        line.contains("Epitaph cannot leave its programs: ") && line.contains("in no place")
-    });
+    let is_late = said
+        .lines()
+        .any(|line| line.contains("Epitaph cannot leave its programs: ") && line.contains(FILE));
     expect(
         is_late,
         true,
@@ -231,7 +230,7 @@ fn test() -> ! {
     expect(
         is_new,
         true,
-        "whether the one that keeps a tree started again",
+        "whether the one that keeps some started again",
     );
     say("nothing stopped for what ended by itself");
     stay()
@@ -271,7 +270,7 @@ fn starts() -> String {
     told
 }
 
-/// The unit has a tree at each look, but always another one. Only somebody who
+/// The unit has something open at each look, but always another one. Only somebody who
 /// knows it can say whether it may stop.
 fn never_ends() {
     systemctl(&["start", "loops.service"]);
@@ -280,7 +279,7 @@ fn never_ends() {
     let done = run(NEXT, &["start"]);
     let took = from.elapsed();
     let told = String::from_utf8_lossy(&done.stdout).into_owned();
-    let names = told.contains("\n  loops.service, ") && told.contains(" that is in no place");
+    let names = told.contains("\n  loops.service, ") && told.contains(FILE);
     let result = (done.status.code(), names, told.contains("Stopping"));
     expect(result, (Some(1), true, false), &told);
     let has_waited = took >= PATIENCE && took < 3 * PATIENCE;
