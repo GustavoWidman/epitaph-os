@@ -3,7 +3,7 @@
 //! sockets are in the first namespace. So all that they send passes the `lo`
 //! there, where the first process sees it. Two messages with one key and one
 //! counter would give the key away, so it looks at every one while both send as
-//! much as they can, until a kernel starts and from its start on.
+//! much as it can look at, until a kernel starts and from its start on.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::namespaces::CLONE_NEWNET;
-use cases::net::set_int;
-use cases::networks::{eventually, Machine, IFLA_NET_NS_FD};
+use cases::net::{get_opt, set_int};
+use cases::networks::{eventually, eventually_or, Machine, IFLA_NET_NS_FD};
 use cases::packet;
 use cases::raw::{call, Sys, EBUSY, ECANCELED};
 use cases::wireguard::{allow_all, device, endpoint, peer, Control, Key, Shown, PORT};
@@ -40,6 +40,10 @@ const FLOOD: u16 = 4000;
 const ECHO: u16 = 4001;
 /// How many datagrams go at once.
 const BURST: usize = 32;
+/// No more go while so many bytes wait for the reader of `lo`, with what the
+/// kernel counts for each packet. It has one thread, and on a slow machine the
+/// two send more than it can look at.
+const BEHIND: u32 = 256 << 10;
 const MESSAGE: usize = 1000;
 /// Nobody answers there.
 const SILENT: u16 = 9;
@@ -63,10 +67,11 @@ fn main() -> ! {
     add_more(&host, &rests);
     // Before there are threads, of which a child would have none.
     let children = [
-        Child::new("that answers in the tunnel", || talks(1, &guests[0])),
-        Child::new("that asks in the tunnel", || talks(2, &guests[1])),
+        Child::new("that answers in the tunnel", || talks(1, &guests[0], &all)),
+        Child::new("that asks in the tunnel", || talks(2, &guests[1], &all)),
     ];
     let begun = Instant::now();
+    let marks = Marks::new(&all);
     let seen = Seen::watch(all);
     let replayer = must(UdpSocket::bind("127.0.0.1:0"), "a socket");
     let wait = Some(Duration::from_millis(200));
@@ -99,7 +104,7 @@ fn main() -> ! {
         eventually("a handshake that nobody answers", || {
             must(seen.lock(), "what was seen").starts(SILENT) != 0
         });
-        let old = Seen::up_to_now(&seen, &replayer);
+        let old = marks.up_to_now(&seen);
         let before = shown();
         let left = wall();
         start(Ok(0));
@@ -124,7 +129,7 @@ fn main() -> ! {
         let answer = replayer.recv(&mut [0; 200]);
         expect(answer.is_err(), true, "whether what is old has no answer");
         children.iter().for_each(Child::look);
-        let now = Seen::up_to_now(&seen, &replayer);
+        let now = marks.up_to_now(&seen);
         let handshakes =
             |seen: &Seen| [PORT, PORT + 1].map(|port| (seen.starts(port), seen.answers(port)));
         if is_young && handshakes(&now) != handshakes(&old) {
@@ -373,18 +378,6 @@ impl Seen {
         seen
     }
 
-    /// What was seen, with all that went through `lo` before the call. The
-    /// reader may be thousands of messages behind, so `marker` sends it a mark
-    /// to wait for.
-    fn up_to_now(seen: &Mutex<Seen>, marker: &UdpSocket) -> Seen {
-        let look = || must(seen.lock(), "what was seen");
-        let mark = look().mark + 1;
-        let sent = marker.send_to(&mark.to_ne_bytes(), ("127.0.0.1", MARKS));
-        must(sent, "sending a mark");
-        eventually("the mark", || look().mark == mark);
-        look().clone_short()
-    }
-
     /// Adds an IPv4 packet, which is one message of WireGuard at most and came
     /// `at` that time.
     fn add(&mut self, packet: &[u8], at: Duration) {
@@ -454,6 +447,48 @@ impl Seen {
     }
 }
 
+/// Tells how far the reader of `lo` is.
+struct Marks {
+    sends: UdpSocket,
+    all: File,
+}
+
+impl Marks {
+    /// For the reader of `all`.
+    fn new(all: &File) -> Self {
+        Self {
+            sends: must(UdpSocket::bind("127.0.0.1:0"), "a socket"),
+            all: must(all.try_clone(), "the socket at lo"),
+        }
+    }
+
+    /// What was seen, with all that went through `lo` before the call. The
+    /// reader may be some hundred messages behind, so it gets a mark after them.
+    fn up_to_now(&self, seen: &Mutex<Seen>) -> Seen {
+        let look = || must(seen.lock(), "what was seen");
+        let mark = look().mark + 1;
+        let sent = self
+            .sends
+            .send_to(&mark.to_ne_bytes(), ("127.0.0.1", MARKS));
+        must(sent, "sending a mark");
+        let state = || {
+            let (bytes, lost) = waiting(&self.all);
+            format!(", {bytes} bytes wait and {lost} packets are lost")
+        };
+        eventually_or("the mark", || look().mark == mark, state);
+        expect(waiting(&self.all).1, 0, "packets that the reader never got");
+        look().clone_short()
+    }
+}
+
+/// How many bytes wait at `socket`, and how many packets it had no room for.
+fn waiting(socket: &File) -> (u32, u32) {
+    const SOL_SOCKET: i32 = 1;
+    const SO_MEMINFO: i32 = 55;
+    let memory: [u32; 9] = must(get_opt(socket, SOL_SOCKET, SO_MEMINFO), "SO_MEMINFO");
+    (memory[0], memory[8])
+}
+
 /// Gets all that passes `lo` from here on.
 fn listen() -> File {
     const SOCK_DGRAM: i32 = 2;
@@ -488,9 +523,11 @@ fn came_at(socket: &File) -> Result<Duration, i32> {
 }
 
 /// One of the two in the tunnel, the `number`th, which sends datagrams without
-/// an end and gets those of the other. The second one has a connection to the
-/// first, which sends back what it gets.
-fn talks(number: u8, machine: &Machine) -> impl FnMut() {
+/// an end and gets those of the other, but rests while the reader of `all` is
+/// behind. The second one has a connection to the first, which sends back what
+/// it gets.
+fn talks(number: u8, machine: &Machine, all: &File) -> impl FnMut() {
+    let all = must(all.try_clone(), "the socket at lo");
     let entered = call(Sys::setns, [machine.fd().into(), CLONE_NEWNET]);
     must(entered, "the network of a guest");
     let own = Ipv4Addr::new(10, 8, 0, number);
@@ -501,6 +538,9 @@ fn talks(number: u8, machine: &Machine) -> impl FnMut() {
     thread::spawn(move || {
         let mut number = 0u64;
         loop {
+            while waiting(&all).0 > BEHIND {
+                thread::sleep(Duration::from_millis(1));
+            }
             for _ in 0..BURST {
                 number += 1;
                 let sent = sender.send_to(&number.to_ne_bytes(), (other, FLOOD));
