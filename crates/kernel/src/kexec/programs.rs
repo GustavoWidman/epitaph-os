@@ -505,6 +505,15 @@ impl Programs {
     /// the pages that they have are a part of.
     #[inline(never)]
     pub fn leave(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
+        let programs = Self::write(holding, page, room)?;
+        programs.check(page)?;
+        Ok(programs)
+    }
+
+    /// Writes all of it. Never inlined, so that nothing of it lies on the stack
+    /// while it is read again, which goes deep.
+    #[inline(never)]
+    fn write(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
         let (written, record_sum) = write_record(holding.record())?;
         let mut bitmap = Bitmap::new(frames_end())?;
         let lists = [list(&written.0)?, list(&bitmap.memory)?];
@@ -552,14 +561,12 @@ impl Programs {
             bitmap: place(&lists[1], sum_of(&bitmap.memory)),
         };
         handover.write(page.page(0));
-        let programs = Self {
+        Ok(Self {
             holding,
             bitmap,
             written,
             lists,
-        };
-        programs.check(page)?;
-        Ok(programs)
+        })
     }
 
     /// Reads it all as the next kernel will, and looks at the programs once
