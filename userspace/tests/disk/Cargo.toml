@@ -11,6 +11,7 @@ cairn-check = { path = "../../../crates/cairn-check" }
 cairn-device = { path = "../../../crates/cairn-device" }
 cases = { path = "../cases" }
 epitaph = { path = "../../epitaph" }
+fuse = { path = "../../../crates/fuse" }
 
 # Programs xtask runs in boots of their own, not in the disk suite: they
 # live outside src/bin, where every program is a test of the suite.
@@ -145,6 +146,10 @@ path = "src/wireguard_stays.rs"
 [[bin]]
 name = "nfs_stays"
 path = "src/nfs_stays.rs"
+
+[[bin]]
+name = "fuse_stays"
+path = "src/fuse_stays.rs"
 
 [[bin]]
 name = "nfs_watched"
