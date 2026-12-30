@@ -5,9 +5,10 @@
 //! under each kernel whether it tells of the same ones.
 
 use std::fs::{self, File};
-use std::io::{PipeReader, PipeWriter};
+use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
@@ -204,6 +205,15 @@ fn waiters() -> Vec<Waiter> {
     push(Waiter::new(name, Ok(IN), waits, move |pid| {
         send(pid, signal);
     }));
+
+    let waits = || {
+        keep_only(&[]);
+        at_many_sockets()
+    };
+    let name = "epoll_wait with many sockets";
+    push(Waiter::new(name, Ok(IN), waits, move |pid| {
+        send(pid, signal);
+    }));
     all
 }
 
@@ -218,14 +228,42 @@ fn at_ring(file: &impl AsRawFd) -> Answer {
     Ok(events[0].res as u64)
 }
 
+/// Lets this program have `count` descriptors.
+fn allow_descriptors(count: u64) {
+    const NOFILE: u64 = 7;
+    let limits = [count; 2];
+    let args = [0, NOFILE, at(&limits), 0];
+    must(call(Sys::prlimit64, args), "RLIMIT_NOFILE");
+}
+
+/// So many sockets that the lists of them take more memory than a block has.
+/// The next kernel reads each list into a buffer that moves as it grows, and
+/// has the addresses that one left for another.
+fn at_many_sockets() -> Answer {
+    const PAIRS: u64 = 17_000;
+    allow_descriptors(2 * PAIRS + 100);
+    let pair = |number: u64| {
+        let (mut from, to) = must(UnixStream::pair(), "a pair of sockets");
+        must(from.write_all(&number.to_ne_bytes()), "a write to a socket");
+        (from, to)
+    };
+    let mut pairs: Vec<_> = (0..PAIRS).map(pair).collect();
+    let (epoll, signals) = (epoll(), signalfd(sys::SIGUSR1, 0));
+    watch(&epoll, &signals, EPOLLIN, DATA);
+    let events = wait(&epoll)?;
+    for (number, (_, to)) in (0..).zip(&mut pairs) {
+        let mut bytes = [0; 8];
+        must(to.read_exact(&mut bytes), "a read from a socket");
+        expect(u64::from_ne_bytes(bytes), number, "what a socket had");
+    }
+    Ok(events)
+}
+
 /// More files than one section of a record has room for. All but the signalfd
 /// have nothing to tell.
 fn at_many() -> Answer {
     const MANY: u64 = 60_000;
-    const NOFILE: u64 = 7;
-    let limits = [MANY + 100; 2];
-    let args = [0, NOFILE, at(&limits), 0];
-    must(call(Sys::prlimit64, args), "RLIMIT_NOFILE");
+    allow_descriptors(MANY + 100);
     let epoll = epoll();
     let mut pipes = Vec::new();
     // As a list of 60000 at one file would take long to go through.
