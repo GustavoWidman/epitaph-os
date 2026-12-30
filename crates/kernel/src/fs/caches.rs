@@ -15,12 +15,12 @@ use vfs::{
 
 use super::{cairn, clock::Clocked, ext4, fuse, nfs, served, vfat};
 use crate::{
-    cgroup::memory::{Account, Choice, Reclaimer},
+    cgroup::memory::{in_use, Account, Choice, Kind, Reclaimer},
     mm::{
         self,
         tally::{self, Use},
     },
-    sched::WaitQueue,
+    sched::{self, WaitQueue},
     time,
 };
 
@@ -90,6 +90,64 @@ pub(super) fn make_room(pages: usize) {
     sweep(&choice, pages.clamp(LEAST_ROOM, MOST_ROOM));
 }
 
+/// All that a look for memory goes over: how much there is of each kind.
+struct Everything {
+    /// Pages of files.
+    files: usize,
+    /// Of disks.
+    buffers: usize,
+    inodes: usize,
+}
+
+impl Everything {
+    fn now() -> Everything {
+        Everything {
+            files: in_use(Kind::File) as usize,
+            buffers: ext4::buffers(),
+            inodes: inodes().all,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.files + self.buffers + self.inodes
+    }
+
+    /// Looks at the next `visits` of everything, as many of each kind as its
+    /// part of all of them, and lets those of `choice` go that nobody needs
+    /// and nobody used since the last look at them. A page of a file goes for a
+    /// page, some inodes go for one, and names, which hold inodes, for none.
+    /// Returns about how many pages went, no more than `visits`.
+    fn look(&self, choice: &Choice, visits: usize) -> usize {
+        static LOOKED_AT: AtomicU64 = AtomicU64::new(0);
+        let share = Share {
+            from: LOOKED_AT.fetch_add(visits as u64, Ordering::Relaxed),
+            visits: visits as u64,
+            all: self.count().max(1) as u64,
+        };
+        let dropped = sweep_files(choice, visits, &mut share.of(self.files))
+            + ext4::sweep_disks(choice, visits, &share);
+        vfs::forget_idle_names(share.of(vfs::name_buckets()));
+        dropped + ext4::forget_idle(choice, &share) + cairn::forget_idle(choice, &share)
+    }
+}
+
+/// A part of all that there is, which a look goes over next: `visits` of
+/// `all`, after `from` of them.
+pub(super) struct Share {
+    from: u64,
+    visits: u64,
+    all: u64,
+}
+
+impl Share {
+    /// How many of `count` things, which are among all, are in it. Of few
+    /// things that is none most of the time.
+    pub(super) fn of(&self, count: usize) -> usize {
+        let before = |at: u64| u128::from(at) * count as u128 / u128::from(self.all);
+        (before(self.from + self.visits) - before(self.from)) as usize
+    }
+}
+
 /// Drops up to `want` clean pages of files of `choice` that no one maps and
 /// that were not used since the last sweep came by, for as long as `visits` are
 /// left, and returns how many. Goes on where the last one ended, over one
@@ -126,31 +184,99 @@ fn sweep_files(choice: &Choice, want: usize, visits: &mut usize) -> usize {
     dropped
 }
 
-/// Drops up to `want` clean pages of `choice` that no one maps and that were
-/// not used since the last sweep came by, and of the disks. Looks at some for
-/// each that it wants, from where that one ended, and returns how many it
-/// dropped.
+/// Drops up to about `want` pages of `choice` that no one maps and that were
+/// not used since the last look came by, and of what is known of files. Looks
+/// at some for each that it wants, from where the last look ended, and returns
+/// about how many went. Waits for spin locks only.
 fn sweep(choice: &Choice, want: usize) -> usize {
-    let mut visits = want.saturating_mul(VISITS);
-    let dropped = sweep_files(choice, want, &mut visits);
-    dropped + ext4::reclaim_disks(choice, want.saturating_sub(dropped))
+    look_at(
+        &Everything::now(),
+        choice,
+        want,
+        want.saturating_mul(VISITS),
+    )
+}
+
+/// Goes on with looks at `all` until about `want` pages went, or for as long
+/// as `visits` are left.
+fn look_at(all: &Everything, choice: &Choice, want: usize, mut visits: usize) -> usize {
+    let mut dropped = 0;
+    while dropped < want && visits > 0 {
+        let some = (want - dropped).clamp(LEAST_LOOK, MOST_LOOK).min(visits);
+        dropped += all.look(choice, some);
+        visits -= some;
+        sched::reschedule_if_needed();
+    }
+    dropped
 }
 
 /// Drops up to about `want` pages for a machine short of memory of what
-/// nobody uses: clean pages of files of `choice` that no one maps, then what
-/// is known of files. Returns how many went. Waits for spin locks only.
+/// nobody uses: clean pages of files of `choice` that no one maps, and what is
+/// known of files, each in proportion to how much there is of it. Returns about
+/// how many went, 0 only if nothing could. Waits for spin locks only.
 pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
-    let dropped = reclaim_of(choice, want);
-    if dropped >= want {
-        return dropped;
+    /// Whether nothing was left after the last call. Then what there is has to
+    /// stay, most likely still, and each page is looked at only once.
+    static IS_BARE: AtomicBool = AtomicBool::new(false);
+    let dropped = match IS_BARE.load(Ordering::Relaxed) {
+        true => drop_the_rest(choice, want),
+        false => match look_at_all(choice, want) {
+            dropped if dropped >= want => dropped,
+            // The looks pass over what is locked, and others that look at the
+            // same time take a part of each turn. What this says of nothing has
+            // a process end.
+            0 => drop_the_rest(choice, want),
+            dropped => dropped + drop_names(want - dropped),
+        },
+    };
+    if dropped > 0 || !choice.may_deepen() {
+        IS_BARE.store(dropped == 0, Ordering::Relaxed);
     }
-    super::forget_names();
-    let dropped = dropped + forget_unused(want - dropped);
     #[cfg(feature = "ktest")]
     if dropped == 0 {
         check_all_are_known();
     }
     dropped
+}
+
+/// The looks of [`drop_all_unused`] at everything in proportion.
+fn look_at_all(choice: &Choice, want: usize) -> usize {
+    let all = Everything::now();
+    // What was noted before says nothing of these looks.
+    choice.found_used();
+    let mut dropped = look_at(&all, choice, want, all.count());
+    // What was used lately goes the second time.
+    if dropped < want && choice.found_used() {
+        dropped += look_at(&all, choice, want - dropped, all.count());
+    }
+    dropped
+}
+
+/// Drops names that hold each other or inodes elsewhere, which are not in the
+/// looks, and leaves of trees for up to `want` pages.
+fn drop_names(want: usize) -> usize {
+    super::forget_names();
+    cairn::drop_leaves(want)
+}
+
+/// Goes over everything, and waits for the locks: over pages first, and over
+/// what is known of files only if none went.
+fn drop_the_rest(choice: &Choice, want: usize) -> usize {
+    match reclaim_of(choice, want) {
+        0 => match drop_names(want) {
+            0 => forget_unused(want),
+            leaves => leaves,
+        },
+        pages => pages,
+    }
+}
+
+/// Has looks for memory go over everything once.
+#[cfg(feature = "ktest")]
+pub fn look_at_everything() {
+    let all = Everything::now();
+    let choice = Choice::new(None, Reclaimer::Direct);
+    look_at(&all, &choice, usize::MAX, all.count());
 }
 
 /// Panics if a file has pages that no look for memory finds.
@@ -166,7 +292,9 @@ pub fn check_all_are_known() {
 /// [`drop_all_unused`] at a bounded cost. Where programs map most of the
 /// cache, a look at all of it takes long and finds next to nothing. So one is
 /// the last for [`REST`] times as long as it took, and until then each call
-/// only looks at a few pages more: 0 does not say that nothing could go.
+/// only looks at a few pages more: 0 does not say that nothing could go. It
+/// does look on while unused inodes are a good part of everything, so that no
+/// page of a program goes to swap in their place.
 pub fn drop_unused(choice: &Choice, want: usize) -> usize {
     /// When the next look at all of them may start, in ns since boot, or
     /// `u64::MAX` while one is under way.
@@ -179,7 +307,13 @@ pub fn drop_unused(choice: &Choice, want: usize) -> usize {
             .compare_exchange(next, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
     if !is_due {
-        return sweep(choice, want.min(MOST_SWEPT));
+        let all = Everything::now();
+        let want = want.min(MOST_SWEPT);
+        let visits = match inodes().unused_pages() * VISITS >= all.count() {
+            true => 2 * all.count(),
+            false => want * VISITS,
+        };
+        return look_at(&all, choice, want, visits);
     }
     let dropped = drop_all_unused(choice, want);
     let now = time::now();
@@ -187,6 +321,10 @@ pub fn drop_unused(choice: &Choice, want: usize) -> usize {
     NEXT.store((now + rest).as_nanos(), Ordering::Relaxed);
     dropped
 }
+
+/// How much one look goes over at least, and at most.
+const LEAST_LOOK: usize = 64;
+const MOST_LOOK: usize = 4096;
 
 /// The most pages that [`drop_unused`] wants from a sweep.
 const MOST_SWEPT: usize = 1024;
@@ -255,7 +393,9 @@ pub fn drop_used(choice: &Choice, want: usize) -> usize {
 /// failed, and returns how many: those that a sweep finds, or else any. Never
 /// waits for a lock.
 pub fn reclaim_at_once(want: usize) -> usize {
-    match sweep(&Choice::new(None, Reclaimer::Direct), want) {
+    let choice = Choice::new(None, Reclaimer::Direct);
+    let mut visits = want.saturating_mul(VISITS);
+    match sweep_files(&choice, want, &mut visits) {
         0 => reclaim(want),
         dropped => dropped,
     }
@@ -398,9 +538,8 @@ fn held_pages() -> usize {
     cairn::held_data() / PAGE_SIZE
 }
 
-/// Forgets about `want` pages' worth of inodes that nothing holds, then of
-/// what the filesystems know of their disks, and returns how many pages that
-/// may free.
+/// Forgets about `want` pages' worth of inodes that nothing holds, whoever used
+/// them, and returns how many pages that may free.
 pub fn forget_unused(want: usize) -> usize {
     in_turn(want, [&ext4::forget_unused, &cairn::forget_unused])
 }

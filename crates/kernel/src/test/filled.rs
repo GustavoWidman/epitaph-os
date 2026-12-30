@@ -1,4 +1,4 @@
-//! How reclaim finds the files that have pages.
+//! How reclaim finds the files that have pages, and which inodes it lets go.
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{
@@ -16,7 +16,7 @@ use crate::{
         pages::{self, Pages},
     },
     cgroup::memory::Choice,
-    fs::clock::{Clock, HasPages, Table},
+    fs::clock::{forget_any, Clock, Forgettable, HasPages, Table},
     percpu::{self, CpuSet},
     sched,
     sync::SpinLock,
@@ -28,17 +28,20 @@ pub(super) const TESTS: &[Test] = &[
     ("first_page_as_a_look_goes_on", first_page_as_a_look_goes_on),
     ("back_in_the_list", back_in_the_list),
     ("pages_of_a_few_files", pages_of_a_few_files),
+    ("inodes_in_turn", inodes_in_turn),
 ];
 
-/// A file of no filesystem.
+/// An inode of no filesystem.
 struct File {
     pages: Pages,
+    was_used: AtomicBool,
 }
 
 impl File {
     fn new(filled: &Arc<Filled>, number: u32) -> Arc<File> {
         Arc::new(File {
             pages: Pages::of_file(filled, number.into()),
+            was_used: AtomicBool::new(false),
         })
     }
 }
@@ -54,6 +57,16 @@ impl HasPages for File {
 
     fn may_be_unsaved(&self, _: u64) -> bool {
         false
+    }
+}
+
+impl Forgettable for File {
+    fn is_unused(self: &Arc<File>) -> bool {
+        Arc::strong_count(self) == 1
+    }
+
+    fn was_used(&self) -> &AtomicBool {
+        &self.was_used
     }
 }
 
@@ -211,5 +224,46 @@ fn pages_of_a_few_files() -> TestResult {
     check(
         table.reclaim(&Choice::all(), 1, true) == 1,
         "the page of the only file with one did not go",
+    )
+}
+
+/// Inodes go in the order of their numbers, but for those that somebody holds
+/// or that have pages. One that was used stays for one turn.
+fn inodes_in_turn() -> TestResult {
+    const FILES: u32 = 100;
+    const HELD: u32 = 3;
+    const USED: u32 = 5;
+    const FULL: u32 = 8;
+    let filled = Arc::<Filled>::default();
+    let files = SpinLock::new(BTreeMap::new());
+    for number in 0..FILES {
+        files.lock().insert(number, File::new(&filled, number));
+    }
+    let held = files.lock()[&HELD].clone();
+    files.lock()[&USED].was_used.store(true, Ordering::Relaxed);
+    files.lock()[&FULL].pages.insert(0, new_page()?);
+    let clock = Clock::new();
+    let is_there = |number: u32| files.lock().contains_key(&number);
+    check(
+        clock.forget(&files, &Choice::all(), 10) == 7,
+        "not seven of ten went",
+    )?;
+    check(
+        [HELD, USED, FULL, 10].into_iter().all(is_there) && !is_there(9),
+        "the wrong ones went",
+    )?;
+    check(
+        clock.forget(&files, &Choice::all(), 90) == 90,
+        "the others did not go",
+    )?;
+    drop(held);
+    // Who held it used it.
+    check(
+        clock.forget(&files, &Choice::all(), 3) == 1 && is_there(HELD) && !is_there(USED),
+        "one that was used did not go in the next turn, or one that was held did",
+    )?;
+    check(
+        forget_any(&files, 10) == 1 && is_there(FULL) && !is_there(HELD),
+        "one that nobody holds is left",
     )
 }

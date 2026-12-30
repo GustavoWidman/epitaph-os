@@ -30,6 +30,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    cell::Cell,
     marker::PhantomData,
     ptr::{self, null_mut},
     sync::atomic::{
@@ -875,6 +876,8 @@ pub struct Choice<'a> {
     by: Option<Reclaimer>,
     /// What it did with them, by their notes.
     looks: Batch<Payee>,
+    /// See [`Choice::found_used`].
+    found_used: Cell<bool>,
 }
 
 /// Where [`Choice::count`] adds what became of some pages of one kind.
@@ -925,6 +928,7 @@ impl<'a> Choice<'a> {
             protection: protects.then(|| Protection::new(account, super::files::is_recursive())),
             by: Some(by),
             looks: Batch::new(),
+            found_used: Cell::new(false),
         }
     }
 
@@ -935,6 +939,7 @@ impl<'a> Choice<'a> {
             protection: None,
             by: None,
             looks: Batch::new(),
+            found_used: Cell::new(false),
         }
     }
 
@@ -946,6 +951,7 @@ impl<'a> Choice<'a> {
             protection: self.protection.as_ref().map(Protection::again),
             by: None,
             looks: Batch::new(),
+            found_used: Cell::new(false),
         }
     }
 
@@ -994,6 +1000,18 @@ impl<'a> Choice<'a> {
             let add = |payee: &Payee, looks| payee.add(by, looks);
             self.looks.count(note, looks, || Payee::of(note), add);
         }
+    }
+
+    /// Notes that a look took the mark of use from something, which can go the
+    /// next time.
+    pub fn note_used(&self) {
+        self.found_used.set(true);
+    }
+
+    /// Whether a look did so since the last call. Without that another look
+    /// finds no more than the last.
+    pub fn found_used(&self) -> bool {
+        self.found_used.take()
     }
 
     /// Goes on to what `memory.low` protects, once nothing else is left.

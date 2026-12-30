@@ -7,7 +7,8 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    sync::atomic::{AtomicU64, Ordering},
+    ops::Bound,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -64,6 +65,40 @@ pub(crate) trait Number: Copy + Ord + Into<u64> + TryFrom<u64> {}
 
 impl<K: Copy + Ord + Into<u64> + TryFrom<u64>> Number for K {}
 
+/// An inode of a disk, which can be read again.
+pub(crate) trait Forgettable: HasPages {
+    /// Whether only the list of the filesystem, which is locked, holds the
+    /// inode, and nothing needs it there.
+    fn is_unused(self: &Arc<Self>) -> bool;
+
+    /// Whether somebody asked for the inode, or held it, since the hand came
+    /// by.
+    fn was_used(&self) -> &AtomicBool;
+}
+
+/// Whether a file by which a hand comes can go.
+enum Goes {
+    Now,
+    /// Once the hand comes by again, as somebody used it since it did last.
+    Later,
+    /// Something holds it, or it has pages.
+    Not,
+}
+
+fn goes<N: Forgettable>(file: &Arc<N>) -> Goes {
+    let was_used = file.was_used();
+    if !file.is_unused() {
+        was_used.store(true, Ordering::Relaxed);
+        return Goes::Not;
+    }
+    let was_used = was_used.load(Ordering::Relaxed) && was_used.swap(false, Ordering::Relaxed);
+    match file.pages().is_empty() {
+        true if was_used => Goes::Later,
+        true => Goes::Now,
+        false => Goes::Not,
+    }
+}
+
 /// A mounted filesystem whose files the clocks go over.
 pub(crate) trait Clocked {
     /// See [`Clock::drop_mapped`].
@@ -92,6 +127,9 @@ pub(crate) trait Files {
 const AT_ONCE: usize = Pages::AT_ONCE;
 /// What it costs to come to a file, in pages looked at.
 const COME_TO: usize = 8;
+/// How many inodes a look goes over before others may have their lock.
+const INODES_AT_ONCE: usize = 256;
+
 /// The files that a filesystem has in memory by their numbers, and those of
 /// them that have something that can go.
 pub(crate) struct Table<'a, K, N> {
@@ -224,17 +262,30 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
     /// every file that has some, and returns how many. Without `waits` it takes
     /// no lock it would wait for and allocates nothing.
     pub(crate) fn reclaim(&self, choice: &Choice, want: usize, waits: bool) -> usize {
-        let looks = |file: &N| match file.pages().has_of(choice.account()) {
-            true => 2 * file.pages().len(),
-            false => 0,
+        let looks = |file: &N| {
+            choice.found_used();
+            match file.pages().has_of(choice.account()) {
+                true => 2 * file.pages().len(),
+                false => 0,
+            }
         };
         self.take_from_all(want, waits, looks, |file, want, visits| {
             let keep = |index| match waits {
                 true => file.is_unsaved(index),
                 false => file.may_be_unsaved(index),
             };
-            file.pages()
-                .reclaim_step(choice, want, visits, waits, &keep)
+            let gone = file
+                .pages()
+                .reclaim_step(choice, want, visits, waits, &keep);
+            // The second time it comes to each it takes those that were used
+            // the first time.
+            if *visits > 0 && *visits <= file.pages().len() {
+                match choice.found_used() {
+                    true => choice.note_used(),
+                    false => *visits = 0,
+                }
+            }
+            gone
         })
     }
 
@@ -326,6 +377,8 @@ impl<K: Number, N: InMemory> Files for Table<'_, K, N> {
 pub(crate) struct Clock {
     /// Where the next [`Clock::sweep`] starts.
     sweep_from: AtomicU64,
+    /// The inode that the next [`Clock::forget`] starts with.
+    forget_from: AtomicU64,
     turn: SpinLock<Turn>,
 }
 
@@ -350,6 +403,7 @@ impl Clock {
     pub(crate) const fn new() -> Clock {
         Clock {
             sweep_from: AtomicU64::new(0),
+            forget_from: AtomicU64::new(0),
             turn: SpinLock::new(Turn {
                 number: 1,
                 began: Instant::from_nanos(0),
@@ -372,6 +426,44 @@ impl Clock {
             let keep = |index| file.may_be_unsaved(index);
             file.pages().sweep_on(choice, want, visits, &keep)
         })
+    }
+
+    /// Forgets those of `files` that nothing holds, that have no page in memory
+    /// and that nobody used since it came by last, from where that ended, for
+    /// as long as `visits` are left, each of which is one of them. Returns how
+    /// many went, and notes in `choice` whether it left some only because they
+    /// were used. Waits for spin locks only.
+    pub(crate) fn forget<K: Number, N: Forgettable>(
+        &self,
+        files: &SpinLock<BTreeMap<K, Arc<N>>>,
+        choice: &Choice,
+        visits: usize,
+    ) -> usize {
+        let mut left = visits;
+        let mut forgotten = 0;
+        while left > 0 {
+            let from = self.forget_from.load(Ordering::Relaxed);
+            let most = left.min(INODES_AT_ONCE);
+            let step = forget_some(files, from, most, |file| match goes(file) {
+                Goes::Now => true,
+                Goes::Later => {
+                    choice.note_used();
+                    false
+                }
+                Goes::Not => false,
+            });
+            let Some(step) = step else {
+                break;
+            };
+            let next = step.next.unwrap_or(0);
+            self.forget_from.store(next, Ordering::Relaxed);
+            forgotten += step.forgotten;
+            if step.seen == 0 && from == 0 {
+                break;
+            }
+            left -= step.seen;
+        }
+        forgotten
     }
 
     /// The number of the turn to go on with, and the inode; `None` until it
@@ -449,6 +541,73 @@ impl Clock {
         }
         (dropped, false)
     }
+}
+
+/// What a step over the inodes did.
+struct Step {
+    seen: usize,
+    forgotten: usize,
+    /// The number of the one after the last, if there is one.
+    next: Option<u64>,
+}
+
+/// Takes those that `goes` picks out of `files`, among the next `most` from the
+/// number `from` on. `None` without memory for that.
+fn forget_some<K: Number, N: Forgettable>(
+    files: &SpinLock<BTreeMap<K, Arc<N>>>,
+    from: u64,
+    most: usize,
+    goes: impl Fn(&Arc<N>) -> bool,
+) -> Option<Step> {
+    let mut step = Step {
+        seen: 0,
+        forgotten: 0,
+        next: None,
+    };
+    // They are freed after the lock is. It grows here, where that may reclaim.
+    let mut gone: Vec<Arc<N>> = Vec::new();
+    gone.try_reserve_exact(most).ok()?;
+    let Ok(first) = K::try_from(from) else {
+        return Some(step);
+    };
+    let mut files = files.lock();
+    let end = files.range(first..).nth(most).map(|(&number, _)| number);
+    let bounds = (
+        Bound::Included(first),
+        end.map_or(Bound::Unbounded, Bound::Excluded),
+    );
+    let picked = files.extract_if(bounds, |_, file| {
+        step.seen += 1;
+        goes(file)
+    });
+    gone.extend(picked.map(|(_, file)| file));
+    drop(files);
+    step.forgotten = gone.len();
+    step.next = end.map(Into::into);
+    Some(step)
+}
+
+/// Forgets up to about `want` of `files` that nothing holds and that have no
+/// page in memory, whoever used them, and returns how many. Goes over all of
+/// them if need be. Waits for spin locks only.
+pub(crate) fn forget_any<K: Number, N: Forgettable>(
+    files: &SpinLock<BTreeMap<K, Arc<N>>>,
+    want: usize,
+) -> usize {
+    let mut forgotten = 0;
+    let mut from = Some(0);
+    while let Some(first) = from.filter(|_| forgotten < want) {
+        let step = forget_some(files, first, INODES_AT_ONCE, |file| {
+            !matches!(goes(file), Goes::Not)
+        });
+        let Some(step) = step else {
+            break;
+        };
+        forgotten += step.forgotten;
+        from = step.next;
+        sched::reschedule_if_needed();
+    }
+    forgotten
 }
 
 /// [`Clock::drop_mapped`] for the file `node`: in one step, at most as many
