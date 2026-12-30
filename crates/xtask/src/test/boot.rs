@@ -21,10 +21,10 @@ use super::catalog::{
     KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND, KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST,
     MAIL_RESETS, MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST,
     NETWORK_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST,
-    PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST,
-    SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
-    SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST,
-    XFSTESTS_DISKS,
+    PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST,
+    SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST,
+    WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -241,6 +241,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (DISKS_TEST, run_disks_again),
         (PIPELINE_TEST, run_pipeline),
         (EVENT_LOOP_TEST, run_event_loop),
+        (QUEUES_TEST, run_queues),
         (TIMERS_TEST, run_timers),
         (PIDFDS_TEST, run_pidfds),
         (SOCKETS_TEST, run_sockets),
@@ -334,6 +335,13 @@ fn run_pipeline(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> 
 fn run_event_loop(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: epolls went on under 6 kernels";
     let options = "init=/libexec/event_loop panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// The same with programs that serve connections with queues of Epitaph's own.
+fn run_queues(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: queues went on under 6 kernels";
+    let options = "init=/libexec/queue_stays panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 

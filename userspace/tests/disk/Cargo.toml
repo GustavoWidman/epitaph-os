@@ -59,6 +59,10 @@ name = "event_loop"
 path = "src/event_loop.rs"
 
 [[bin]]
+name = "queue_stays"
+path = "src/queue_stays.rs"
+
+[[bin]]
 name = "timers"
 path = "src/timers.rs"
 

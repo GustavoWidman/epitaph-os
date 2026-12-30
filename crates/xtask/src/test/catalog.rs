@@ -1124,6 +1124,7 @@ pub(super) const FAMILY_TEST: &str = "kexec::family";
 pub(super) const DISKS_TEST: &str = "kexec::disks_again";
 pub(super) const PIPELINE_TEST: &str = "kexec::pipeline";
 pub(super) const EVENT_LOOP_TEST: &str = "kexec::event_loop";
+pub(super) const QUEUES_TEST: &str = "kexec::queues";
 pub(super) const TIMERS_TEST: &str = "kexec::timers";
 pub(super) const PIDFDS_TEST: &str = "kexec::pidfds";
 pub(super) const SOCKETS_TEST: &str = "kexec::sockets";
@@ -1161,6 +1162,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     DISKS_TEST,
     PIPELINE_TEST,
     EVENT_LOOP_TEST,
+    QUEUES_TEST,
     TIMERS_TEST,
     PIDFDS_TEST,
     SOCKETS_TEST,

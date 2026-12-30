@@ -46,10 +46,15 @@ fn main() {
 }
 
 fn waits() {
-    let mut turns = Turns::new(1 << 20);
+    let turns = Turns::new(1 << 20);
+    let mut events = [Event::default(); 32];
     let start = Instant::now();
-    let nothing = turns.next_within(Duration::from_millis(40));
-    expect(nothing.is_none(), true, "a wait");
+    // SAFETY: there are no ops.
+    let nothing = unsafe {
+        let patience = Some(Duration::from_millis(40));
+        turns.queue.turn(&[], &mut events, patience)
+    };
+    expect(nothing, Ok(0), "a wait");
     expect(
         start.elapsed() >= Duration::from_millis(40),
         true,
@@ -57,7 +62,6 @@ fn waits() {
     );
     // A signal ends the wait.
     signals::interrupt_after(Duration::from_millis(20));
-    let mut events = [Event::default(); 32];
     // SAFETY: there are no ops.
     let count = unsafe { turns.queue.turn(&[], &mut events, None) };
     expect(must(count, "a turn"), 0, "after a signal");
