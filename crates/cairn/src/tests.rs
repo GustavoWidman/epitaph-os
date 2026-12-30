@@ -1106,6 +1106,45 @@ fn one_superblock_is_enough() -> Result<()> {
     Ok(())
 }
 
+/// A volume is as long as its device was when it was made, whatever becomes of
+/// the device, mounted or not. It is good on a longer one, and refused on a
+/// shorter one until that is long enough again.
+#[test]
+fn a_volume_keeps_its_length() -> Result<()> {
+    const BLOCKS: u32 = BASE + 32768;
+    const GROUP: u32 = 1 << 18;
+    let store = |fs: &mut Volume<Disk>, name: &[u8]| {
+        let id = fs.file(ROOT, name, b"content")?;
+        fs.fsync(id)?;
+        fs.checkpoint()?;
+        fs.checkpoint()?;
+        fs.file(ROOT, &[name, b" in the log"].concat(), b"")
+            .and_then(|id| fs.fsync(id))
+    };
+    for other in [BLOCKS + 4096, BLOCKS + 2 * GROUP, BLOCKS - 4096] {
+        let mut fs = format_disk(Disk::default())?;
+        let total = fs.usage().total;
+        fs.disk.capacity = Some(other);
+        store(&mut fs, b"one")?;
+        if other < BLOCKS {
+            let refused = Volume::mount(fs.disk.clone());
+            assert!(matches!(refused, Err(Error::Short(BLOCKS))));
+            fs.disk.capacity = Some(BLOCKS);
+        }
+        let mut fs = mount(fs.disk)?;
+        assert_eq!(fs.usage().total, total);
+        store(&mut fs, b"two")?;
+        fs.disk.capacity = Some(BLOCKS);
+        let mut fs = mount(fs.disk)?;
+        for name in [b"one", b"two"] {
+            let id = fs.lookup(ROOT, name)?;
+            check(&mut fs, id, b"content");
+            fs.lookup(ROOT, &[&name[..], b" in the log"].concat())?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn nonzero_log_padding_ignored() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;

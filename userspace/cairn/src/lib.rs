@@ -114,6 +114,9 @@ pub fn explain(error: Error) -> String {
         Error::Features(bits) => {
             return format!("the volume uses features that are not known: {bits:#x}");
         }
+        Error::Short(blocks) => {
+            return format!("the volume has {blocks} blocks, and the device fewer");
+        }
         Error::Missing => "no such file",
         Error::Exists => "the file is there already",
         Error::Invalid => "invalid argument",

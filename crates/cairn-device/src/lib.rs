@@ -127,6 +127,8 @@ pub enum Error {
     Version,
     /// The volume uses features that are not known, each a bit of this.
     Features(u32),
+    /// The volume has this many blocks, which are more than the device has.
+    Short(u32),
     Missing,
     Exists,
     Invalid,

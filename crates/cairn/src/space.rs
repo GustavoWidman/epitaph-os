@@ -114,7 +114,7 @@ impl Space {
     pub fn new(end: u32) -> Result<Self> {
         let tail = end.saturating_sub(BASE) % GROUP;
         let end = if tail <= 2 * MAP { end - tail } else { end };
-        if end < BASE + 2 * MAP + tree::NODE_BLOCKS {
+        if end < LEAST_BLOCKS {
             return Err(Error::Full);
         }
         let mut maps = Vec::new();

@@ -116,7 +116,7 @@ fn errno(err: Error) -> Errno {
         Error::Io => Errno::EIO,
         Error::Full => Errno::ENOSPC,
         Error::Corrupt => Errno::EUCLEAN,
-        Error::Version | Error::Features(_) => Errno::EINVAL,
+        Error::Version | Error::Features(_) | Error::Short(_) => Errno::EINVAL,
         Error::Missing => Errno::ENOENT,
         Error::Exists => Errno::EEXIST,
         Error::Invalid => Errno::EINVAL,
@@ -1238,6 +1238,12 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Volume<Disk>, Errn
             Error::Features(bits) => log!(
                 Error,
                 "Epitaph cairn: the volume on {name} uses features that are not known: {bits:#x}"
+            ),
+            Error::Short(blocks) => log!(
+                Error,
+                "Epitaph cairn: the volume on {name} has {} bytes, and the device only {}",
+                u64::from(blocks) * PAGE,
+                device.bytes()
             ),
             _ => log!(Error, "Epitaph cairn: cannot mount {name}: {err:?}"),
         }
