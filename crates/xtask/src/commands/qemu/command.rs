@@ -426,17 +426,7 @@ fn terminal_options() -> Vec<String> {
 /// Copies `source` into `dir`, since QEMU writes to the image it boots.
 pub(crate) fn prepare_runtime_image(dir: &Path, source: &Path) -> Result<PathBuf, String> {
     let destination = dir.join("qemu-epitaph.img");
-    if destination.exists() {
-        fs::remove_file(&destination)
-            .map_err(|err| format!("failed to remove {}: {err}", destination.display()))?;
-    }
-    fs::copy(source, &destination).map_err(|err| {
-        format!(
-            "failed to copy {} to {}: {err}",
-            source.display(),
-            destination.display()
-        )
-    })?;
+    copy_file(source, &destination)?;
     Ok(destination)
 }
 
@@ -445,19 +435,8 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
     let source = required_env(target.firmware_vars_env())?;
     fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
 
-    if destination.exists() {
-        make_writable(&destination)?;
-        fs::remove_file(&destination)
-            .map_err(|err| format!("failed to remove {}: {err}", destination.display()))?;
-    }
-
-    fs::copy(&source, &destination).map_err(|err| {
-        format!(
-            "failed to copy firmware vars from {} to {}: {err}",
-            source.display(),
-            destination.display()
-        )
-    })?;
+    // The one for aarch64 has 64 MiB, nearly all of them zeros.
+    copy_file(&source, &destination)?;
     make_writable(&destination)?;
 
     Ok(destination)
