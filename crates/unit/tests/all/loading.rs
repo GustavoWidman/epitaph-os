@@ -1305,6 +1305,8 @@ fn some_mounts_need_the_mount_program() {
         ("ext4", "ro,loop"),
         ("fuse", "allow_other"),
         ("fuse.sshfs", ""),
+        ("nfs", "nofail"),
+        ("nfs4", "ro,remount"),
         ("btrfs", "X-mount.subdir=home"),
         ("none", "bind,x-mount.owner=alice"),
     ] {

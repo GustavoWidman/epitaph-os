@@ -104,11 +104,15 @@ impl Options {
 /// Whether only the `mount` program can make a mount: it sets up loop disks,
 /// finds the type that a disk has, and starts the program that serves the
 /// files of the types `fuse` and `fuse.NAME`. Such a mount has its server
-/// already when its options change.
+/// already when its options change. For the files of an NFS server it starts
+/// `mount.nfs`, which adds the server's address to the options.
 pub fn needs_program(kind: &str, text: &str) -> bool {
     let is_served = kind == "fuse" || kind.starts_with("fuse.");
     match options(text) {
-        Some(options) => matches!(kind, "" | "auto") || is_served && options.flags & REMOUNT == 0,
+        Some(options) => {
+            matches!(kind, "" | "auto" | "nfs" | "nfs4")
+                || is_served && options.flags & REMOUNT == 0
+        }
         None => true,
     }
 }
