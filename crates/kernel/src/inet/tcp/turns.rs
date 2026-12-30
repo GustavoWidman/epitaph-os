@@ -260,6 +260,11 @@ impl TcpSocket {
         self.is_served.swap(is_served, Ordering::AcqRel)
     }
 
+    /// Whether a queue serves it.
+    pub fn is_served(&self) -> bool {
+        self.is_served.load(Ordering::Acquire)
+    }
+
     /// The events of [`Self::head`] that a queue wants to hear of.
     pub const NEWS: vfs::PollEvents =
         vfs::PollEvents(READABLE.0 | WRITABLE.0 | vfs::PollEvents::RDHUP.0);

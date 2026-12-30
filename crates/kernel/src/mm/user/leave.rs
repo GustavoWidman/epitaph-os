@@ -4,11 +4,11 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use abi::Errno;
+use abi::{native::BLOCK, Errno};
 use handover::{
     parts::{
-        Contents, MappedFile, Mapping, Marks, Name, Object, Owner, Place, Protection as Rights,
-        Space,
+        self, Contents, LentBlock, MappedFile, Mapping, Marks, Name, Object, Owner, Place,
+        Protection as Rights, Space, To,
     },
     sort_by_key, Record,
 };
@@ -32,6 +32,11 @@ use crate::{
         paging::{self, Entry, Leaf, TABLE_SPAN},
         swap::record::Leaving as InSwap,
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+    },
+    native::{
+        self,
+        pool::{self, Pool},
+        queue::Queue,
     },
     process::{leave::shared::Shared, Mm},
     sched::reschedule_if_needed,
@@ -143,8 +148,9 @@ pub fn kept_open(spaces: &[Arc<Mm>]) -> Result<Vec<Arc<OpenFile>>, Errno> {
 }
 
 /// Adds to `record` what the mappings of all `spaces` show, and keeps the pages
-/// of those that are no files. It has the open files and the segments of
-/// `shmget` by then, which are `known` by these numbers.
+/// of those that are no files. It has the open files with their queues and the
+/// segments of `shmget` by then, which are `known` by these numbers. The queues
+/// get the numbers of their memory.
 pub fn objects<'a>(
     spaces: &[Arc<Mm>],
     known: (&'a Shared<OpenFile>, Segments),
@@ -152,8 +158,9 @@ pub fn objects<'a>(
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<Objects<'a>, Errno> {
+    let pools = pools_of(known.0, record)?;
     let mut objects = Objects::new(known);
-    for (object, sharing) in mapped(spaces)? {
+    for (object, sharing) in mapped(spaces, &pools)? {
         let object = &*object;
         if objects.number_of(object, sharing).is_some() {
             continue;
@@ -184,6 +191,19 @@ pub fn objects<'a>(
                 kept.add(&owner, index as u64, page, false)?;
             }
             (Contents::Ring, ring.len() as u64 * PAGE)
+        } else if let Some(pool) = object.pool() {
+            let serial = |(pool, _): &(Arc<Pool>, usize)| pool.serial();
+            // Without its queue nobody has anything of it.
+            if let Ok(at) = pools.binary_search_by_key(&pool.serial(), serial) {
+                let own = &mut record.native_queues[pools[at].1];
+                own.pool = number;
+                keep_lent(pool, &own.lent, &owner, kept)?;
+            }
+            let contents = Contents::Pool(parts::Pool {
+                revision: native::REVISION,
+                block: BLOCK as u32,
+            });
+            (contents, pool.len() as u64)
         } else if let (Some(name), Some(_)) = (object.file(), object.open_file()) {
             (Contents::File(places.place(name)?), 0)
         } else {
@@ -233,14 +253,55 @@ fn keep_memory(memory: &SharedAnonymous, owner: &Owner, kept: &mut Kept) -> Resu
     Ok(())
 }
 
+/// The memory of the queues in `record` that `files` lead to, by
+/// [`MemoryObject::serial`], and the place of each queue there.
+fn pools_of(files: &Shared<OpenFile>, record: &Record) -> Result<Vec<(Arc<Pool>, usize)>, Errno> {
+    let mut pools = Vec::new();
+    for ((_, file), left) in files.all().zip(&record.files) {
+        let (Some(queue), To::NativeQueue(number)) = (file.ops_as::<Queue>(), &left.to) else {
+            continue;
+        };
+        let all = &record.native_queues;
+        let at = all.binary_search_by_key(number, |own| own.number);
+        push(
+            &mut pools,
+            (queue.pool().clone(), at.map_err(|_| Errno::EAGAIN)?),
+        )?;
+    }
+    sort_by_key(&mut pools, |(pool, _)| pool.serial());
+    Ok(pools)
+}
+
+/// Keeps the pages of the blocks of `pool` that are `lent`. Those of others
+/// hold nothing that a program may read.
+fn keep_lent(pool: &Pool, lent: &[LentBlock], owner: &Owner, kept: &mut Kept) -> Result<(), Errno> {
+    for lent in lent {
+        kept.make_room(owner, pool::PAGES as usize)?;
+        let first = u64::from(lent.block) * pool::PAGES;
+        let mut result = Ok(());
+        pool.frames_in(first..first + pool::PAGES, &mut |index, frame| {
+            if result.is_ok() {
+                result = kept.add(owner, index, Page::Frame(frame), false);
+            }
+        });
+        result?;
+        reschedule_if_needed();
+    }
+    Ok(())
+}
+
 /// What a mapping shows, and whether others see what is stored there.
 type Seen = (Arc<dyn MemoryObject>, Sharing);
 
-/// What the mappings show, the rings of `io_setup`, whose programs may have
-/// unmapped them, and the vDSO that a copy for time namespaces is of. By
-/// [`MemoryObject::serial`], and many of them more than once.
-fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Seen>, Errno> {
-    let mut all: Vec<Seen> = Vec::new();
+/// What the mappings show, the rings of `io_setup` and the `pools`, whose
+/// programs may have unmapped them, and the vDSO that a copy for time
+/// namespaces is of. By [`MemoryObject::serial`], and many of them more than
+/// once.
+fn mapped(spaces: &[Arc<Mm>], pools: &[(Arc<Pool>, usize)]) -> Result<Vec<Seen>, Errno> {
+    let mut all: Vec<Seen> = list_of(pools.len())?;
+    for (pool, _) in pools {
+        all.push((pool.clone(), Sharing::Shared));
+    }
     for mm in spaces {
         make_room(&mut all, mm.with(|space| space.vmas.len()))?;
         mm.with(|space| {
@@ -403,10 +464,11 @@ fn shown_by(vma: &Vma, virt: u64) -> Option<(&dyn MemoryObject, u64)> {
 }
 
 /// Whether `frame` is page `index` of the file that `object` is of, which the
-/// next kernel finds there, or of a copy of the vDSO, which that one makes.
+/// next kernel finds there, or of a copy of the vDSO, which that one makes, or
+/// of a queue's memory, which that one fills anew where nothing is lent.
 fn is_made_again(object: &dyn MemoryObject, index: u64, frame: PhysAddr) -> bool {
     let mut is_its = false;
-    if object.file().is_some() {
+    if object.file().is_some() || object.pool().is_some() {
         object.frames_in(index..index + 1, &mut |_, own| is_its |= own == frame);
     } else if object.copied_from().is_some() {
         if let Ok(own) = object.frame(index, false) {

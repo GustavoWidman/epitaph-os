@@ -6,12 +6,14 @@
 //! has it until it says that it is done with it, and may send it on from
 //! there: then nobody copies it.
 
+pub mod record;
+
 #[cfg(feature = "ktest")]
 use alloc::sync::Weak;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::SocketAddr,
-    ops::{Deref, Range},
+    ops::{Deref, Range, RangeInclusive},
     time::Duration,
 };
 
@@ -38,6 +40,8 @@ use crate::{
     uaccess,
 };
 
+/// How many blocks a queue may have.
+const BLOCKS: RangeInclusive<u64> = 16..=1 << 14;
 /// How many bytes of one connection a program may have at a time.
 const CREDIT: usize = 512 << 10;
 /// Lent bytes up to this many are copied behind the others, as a share of
@@ -121,7 +125,7 @@ pub struct Queue {
 }
 
 pub fn make(bytes: u64, place: u64) -> Result<u64, Errno> {
-    let blocks = (bytes / BLOCK as u64).clamp(16, 1 << 14) as usize;
+    let blocks = (bytes / BLOCK as u64).clamp(*BLOCKS.start(), *BLOCKS.end()) as usize;
     let pool = Pool::new(blocks);
     if !pool.grow() {
         return Err(Errno::ENOMEM);
@@ -252,7 +256,9 @@ pub fn turn(
         let head = &queue.gate.head;
         match head.wait(READABLE, deadline, Restart::Never, has_some) {
             Ok(Some(())) => result = queue.step(&mut call, 0, 0),
-            Err(Errno::EINTR) if rest::stand_here(process::current().thread()) => {}
+            // What it carried out must not happen twice, so its call returns
+            // under another kernel.
+            Err(Errno::EINTR) if rest::stand_here(process::current().thread(), 0) => {}
             Ok(None) | Err(Errno::EINTR) => break,
             Err(error) => result = Err(error),
         }

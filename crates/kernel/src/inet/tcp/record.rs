@@ -7,7 +7,6 @@
 pub mod connection;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
 
 use abi::Errno;
 use handover::{
@@ -95,10 +94,6 @@ struct Before<'a> {
 impl TcpSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
-        let is_served = self.is_served.load(Ordering::Relaxed);
-        if is_served || self.destination.is_set() {
-            return Some("is served by a program that makes calls of Epitaph's own");
-        }
         if self.group().is_lost() {
             return Some("keeps to the BPF programs of a control group that is gone");
         }
@@ -186,7 +181,8 @@ impl TcpSocket {
             // `before` has its number.
             net: _,
             me: _,
-            // Those of one that it has would stand in the way.
+            // The queue has it in the record, and says where the other end puts
+            // what it sends.
             is_served: _,
             destination: _,
             // The next kernel makes a pair of the two ends again.

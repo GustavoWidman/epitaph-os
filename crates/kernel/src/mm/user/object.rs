@@ -15,6 +15,7 @@ use crate::{
         frame::{self, Purpose},
         PhysAddr, PAGE_SIZE,
     },
+    native::pool::Pool,
     process::work::DropInTask,
     sync::IrqSpinLock,
 };
@@ -122,6 +123,11 @@ pub trait MemoryObject: Send + Sync {
 
     /// The pages, if they are the ring of a context of `io_setup`.
     fn ring(&self) -> Option<&KernelPages> {
+        None
+    }
+
+    /// The memory, if a queue of connections lends it.
+    fn pool(&self) -> Option<&Pool> {
         None
     }
 

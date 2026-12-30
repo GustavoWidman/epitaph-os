@@ -45,6 +45,7 @@ use crate::{
     log::kmsg::Kmsg,
     mm::user,
     namespace::{self, NetNs},
+    native::queue::{self as native, record::Known},
     netdev::{netlink::NetlinkSocket, packet::PacketSocket, socket::LinkSocket, tun::TunFile},
     pidfd::{self, PidFd, Target},
     pipe::{
@@ -78,13 +79,14 @@ pub struct Behind {
     netlink_sockets: Shared<NetlinkSocket>,
     tuns: Shared<TunFile>,
     epolls: Shared<Epoll>,
+    native_queues: Shared<native::Queue>,
     unix: Shared<unix::Socket>,
 }
 
 /// The files that are open in `tables`, on their way through a socket or kept
-/// open by the mappings of `spaces`, by their requests of `io_submit`, by an
-/// autofs, as the translator or by a loop disk, and the UNIX sockets that they
-/// lead to.
+/// open by the mappings of `spaces`, by their requests of `io_submit`, by a
+/// queue of connections, by an autofs, as the translator or by a loop disk, and
+/// the UNIX sockets that they lead to.
 pub fn of(
     tables: &Shared<FdTable>,
     spaces: &[Arc<Mm>],
@@ -102,9 +104,14 @@ pub fn of(
         }
     }
     drop(seen);
+    let mut served = Vec::new();
+    for queue in reached.files.iter().filter_map(|file| native_queue(file)) {
+        queue.add_files(&mut served)?;
+    }
     let mapped = user::leave::kept_open(spaces)?;
     let pipes = autofs::record::pipes()?;
-    let all = reached.files.into_iter().chain(mapped).chain(pipes);
+    let all = reached.files.into_iter().chain(served);
+    let all = all.chain(mapped).chain(pipes);
     let all = all.chain(translator()).chain(loop_device::record::files()?);
     let files = Shared::of(all)?;
     Ok((files, Shared::of(reached.sockets.into_iter())?))
@@ -138,18 +145,24 @@ impl Behind {
             Some(master.terminal().clone())
         });
         let of_processes = processes.iter().filter_map(|process| job::of(process));
+        let native_queues = Shared::of(all().filter_map(|file| native_queue(file)))?;
+        let mut served = Vec::new();
+        for (_, queue) in native_queues.all() {
+            queue.add_connections(&mut served)?;
+        }
         boxed(Self {
             terminals: Shared::of(on_terminals.chain(of_masters).chain(of_processes))?,
             pipes: Shared::of(all().filter_map(|file| pipe::record::behind(file)))?,
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
-            tcp_sockets: sockets(all().filter_map(|file| file.ops_as()))?,
+            tcp_sockets: sockets(all().filter_map(|file| file.ops_as()).chain(served))?,
             udp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             raw_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             packet_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             netlink_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             tuns: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            native_queues,
             unix,
         })
     }
@@ -207,6 +220,7 @@ impl Behind {
             push(&mut record.epolls, epoll.recorded(number))?;
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
+        self.add_native_queues(files, processes, record)?;
         unix::record::add(
             &unix::record::Numbers::of(files, &self.unix, domains, views)?,
             places,
@@ -312,6 +326,31 @@ impl Behind {
         }
         Ok(())
     }
+
+    /// Adds the queues of connections, once the sockets are in `record`.
+    #[inline(never)]
+    fn add_native_queues(
+        &self,
+        files: &Shared<OpenFile>,
+        processes: &[Arc<Process>],
+        record: &mut Record,
+    ) -> Result<(), Errno> {
+        let known = Known {
+            files,
+            sockets: &self.tcp_sockets,
+            processes,
+        };
+        for (number, queue) in self.native_queues.all() {
+            queue.record(number, &known, record)?;
+        }
+        let served = self.tcp_sockets.all().filter(|(_, own)| own.is_served());
+        if served.count() != record.served_connections().count() {
+            return Err(refused(
+                &"a queue of connections that no descriptor leads to",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The places of all sockets at the ports of each network namespace that has
@@ -366,14 +405,20 @@ fn add_interests(
     Ok(())
 }
 
-/// The sockets of TCP that go on: those `of_files`, all that have a connection,
-/// and those in the queues of one that listens, whose connection may be over.
-fn sockets(of_files: impl Iterator<Item = Arc<TcpSocket>>) -> Result<Shared<TcpSocket>, Errno> {
+/// The queue that `file` leads to, if it is one of Epitaph's own calls.
+fn native_queue(file: &OpenFile) -> Option<Arc<native::Queue>> {
+    file.ops_as()
+}
+
+/// The sockets of TCP that go on: those `of_programs`, all that have a
+/// connection, and those in the queues of one that listens, whose connection
+/// may be over.
+fn sockets(of_programs: impl Iterator<Item = Arc<TcpSocket>>) -> Result<Shared<TcpSocket>, Errno> {
     let mut open = Vec::new();
     for net in namespace::net::all()? {
         join(&mut open, net.inet.connections.open()?)?;
     }
-    let all = Shared::of(of_files.chain(open))?;
+    let all = Shared::of(of_programs.chain(open))?;
     let mut queued = Vec::new();
     for (_, socket) in all.all() {
         for child in socket.accept_queue()? {
@@ -530,6 +575,8 @@ impl Numbers<'_> {
             To::NetlinkSocket(self.behind.netlink_sockets.number_of(&socket)?)
         } else if let Some(epoll) = file.ops_as::<Epoll>() {
             To::Epoll(self.behind.epolls.number_of(&epoll)?)
+        } else if let Some(queue) = native_queue(file) {
+            To::NativeQueue(self.behind.native_queues.number_of(&queue)?)
         } else if let Some(pidfd) = file.ops_as::<PidFd>() {
             To::PidFd(pidfd.serial())
         } else if let Some(socket) = file.ops_as::<unix::Socket>() {
