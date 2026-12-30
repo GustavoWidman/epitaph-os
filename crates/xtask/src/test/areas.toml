@@ -82,7 +82,7 @@ never = ["mail-epitaph::bench"]
 
 # Tests that a pull request has only if an area or a file names them, and not by
 # the suite that they are in. A whole run has them all.
-named = ["kexec::databases"]
+named = ["kexec::databases", "kexec::mariadb"]
 
 # What `@short` stands for below: the suites of x86_64 that take less than two
 # minutes, with a crash of each kind. The machines there have the CPUs of the
@@ -355,6 +355,12 @@ paths = [
     "userspace/tests/disk/src/databases_stay*",
 ]
 x86_64 = ["kexec::databases"]
+
+# A thread of MariaDB always waits for its ring without a timeout. It takes a disk
+# image of its own, so only a change to the test has it in a pull request.
+[area.mariadb]
+paths = ["userspace/tests/disk/src/mariadb_stays.rs"]
+x86_64 = ["kexec::mariadb"]
 
 # The service manager, what NixOS gives it, and all that it is built from.
 [area.manager]
