@@ -76,6 +76,7 @@ pub fn recorded(
         owes_memory: _,
         lacks_room: _,
         exit_requested: _,
+        is_helper: _,
         resting: _,
         work: _,
         is_leaving: _,

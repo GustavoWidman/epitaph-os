@@ -1794,6 +1794,8 @@ pub struct Thread {
     lacks_room: AtomicBool,
     /// Another thread's `execve` ends this one.
     exit_requested: AtomicBool,
+    /// It is a kernel thread that works for the process, whose number it has.
+    is_helper: bool,
     /// When the first timer on each clock of its own time is due.
     cpu_next: cputime::Next,
     /// Something holds the thread in the kernel for as long as a freeze of
@@ -1907,6 +1909,7 @@ impl Thread {
             owes_memory: AtomicBool::new(false),
             lacks_room: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            is_helper: false,
             cpu_next: cputime::Next::never(),
             resting: AtomicBool::new(false),
             work: work::Queue::new(),

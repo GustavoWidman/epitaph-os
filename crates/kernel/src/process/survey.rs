@@ -417,6 +417,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         owes_memory: _,
         lacks_room: _,
         exit_requested: _,
+        is_helper: _,
         resting: _,
         work: _,
         is_leaving: _,
