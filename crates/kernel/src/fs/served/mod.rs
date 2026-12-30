@@ -15,7 +15,7 @@ pub mod turns;
 mod unsaved;
 
 #[cfg(feature = "ktest")]
-pub use self::data::unknown;
+pub use self::data::{unknown, LOOKS};
 pub use self::{
     data::{
         dirty_pages, is_writing_of, reclaim, reclaim_of, sweep, wait_for, writeback_pages,

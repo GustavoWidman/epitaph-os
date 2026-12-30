@@ -16,8 +16,13 @@ use crate::{
         filled::{number_at, place_of, Filled},
         pages::{self, Pages},
     },
-    cgroup::memory::Choice,
-    fs::clock::{forget_any, Clock, Forgettable, HasPages, Table},
+    cgroup::memory::{Choice, Reclaimer},
+    fs::{
+        caches,
+        clock::{forget_any, Clock, Forgettable, HasPages, Table},
+        served,
+    },
+    log,
     percpu::{self, CpuSet},
     sched,
     sync::SpinLock,
@@ -31,6 +36,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_of_a_few_files", pages_of_a_few_files),
     ("files_from_the_hand_on", files_from_the_hand_on),
     ("inodes_in_turn", inodes_in_turn),
+    ("nothing_goes_but_stuck_pages", nothing_goes_but_stuck_pages),
 ];
 
 /// An inode of no filesystem.
@@ -308,5 +314,48 @@ fn inodes_in_turn() -> TestResult {
     check(
         forget_any(&files, 10) == 1 && is_there(FULL) && !is_there(HELD),
         "one that nobody holds is left",
+    )
+}
+
+/// With nothing left but pages that a server never takes, a look for memory
+/// says so, as a process ends only then. It comes to each page twice at most,
+/// and once if the last look found nothing either. What can go after that goes.
+fn nothing_goes_but_stuck_pages() -> TestResult {
+    const PAGES: u64 = 4096;
+    let file = served::Data::new();
+    for index in 0..=PAGES {
+        file.pages.insert(index, new_page()?);
+    }
+    file.have_stuck(0..PAGES);
+    let choice = Choice::new(None, Reclaimer::Direct);
+    let look = || {
+        let before = served::LOOKS.load(Ordering::Relaxed);
+        let dropped = caches::drop_all_unused(&choice, 1024);
+        let looks = served::LOOKS.load(Ordering::Relaxed) - before;
+        (dropped, looks as u64)
+    };
+    // What other tests left goes first.
+    let ends = (0..1000).any(|_| look().0 == 0);
+    let again = look();
+    file.pages.insert(PAGES, new_page()?);
+    let more = look().0;
+    let first = look();
+    let left = file.pages.len();
+    file.forget();
+    check(ends, "looks find something for ever")?;
+    check(more > 0, "a page that can go stays")?;
+    check(
+        again.0 == 0 && first.0 == 0,
+        "a look says that something went",
+    )?;
+    check(left == PAGES as usize, "a page went that has to stay")?;
+    log!(Info, "{} and {} looks at {PAGES} pages", first.1, again.1);
+    check(
+        first.1 <= 2 * PAGES + PAGES / 4,
+        "a look came to each page more often than twice",
+    )?;
+    check(
+        again.1 <= PAGES + PAGES / 4,
+        "one after a look that found nothing came to each page twice",
     )
 }
