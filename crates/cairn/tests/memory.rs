@@ -17,34 +17,56 @@ const FORMAT: Format = Format {
 };
 
 thread_local! {
+    /// The bytes in use, counted from the start of [`most_of`].
+    static USED: Cell<isize> = const { Cell::new(0) };
+    static MOST: Cell<isize> = const { Cell::new(0) };
     /// Whether this is the memory of the device.
     static IS_DEVICE: Cell<bool> = const { Cell::new(false) };
     /// There is no memory for more bytes than these in one piece.
     static LONGEST: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-struct Limited;
+struct Counted;
+
+impl Counted {
+    fn count(bytes: isize) {
+        if !IS_DEVICE.get() {
+            USED.set(USED.get() + bytes);
+            MOST.set(MOST.get().max(USED.get()));
+        }
+    }
+}
 
 // SAFETY: all of it is the system's, or null.
-unsafe impl GlobalAlloc for Limited {
+unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() > LONGEST.get() && !IS_DEVICE.get() {
             return ptr::null_mut();
         }
+        Counted::count(layout.size() as isize);
         // SAFETY: the caller's promise.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, start: *mut u8, layout: Layout) {
+        Counted::count(-(layout.size() as isize));
         // SAFETY: the caller's promise.
         unsafe { System.dealloc(start, layout) }
     }
 }
 
 #[global_allocator]
-static MEMORY: Limited = Limited;
+static MEMORY: Counted = Counted;
 
-/// A disk whose memory has no limit.
+/// How many bytes `work` has at most beyond those from before.
+fn most_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    USED.set(0);
+    MOST.set(0);
+    let done = work();
+    (done, MOST.get() as usize)
+}
+
+/// A disk whose memory does not count.
 struct Disk {
     blocks: u32,
     sectors: BTreeMap<u64, [u8; SECTOR]>,
@@ -101,4 +123,18 @@ fn a_mount_needs_no_long_buffer() {
     LONGEST.set(usize::MAX);
     let mut fs = mounted.unwrap();
     assert!(fs.look(|fs| fs.lookup(ROOT, b"009999")).is_ok());
+}
+
+/// What a checkpoint takes for one more file in a volume with `files`.
+fn taken_with(files: usize) -> usize {
+    let mut fs = with_files(files);
+    fs.file(ROOT, b"another", b"").unwrap();
+    most_of(|| fs.checkpoint().unwrap()).1
+}
+
+#[test]
+fn a_checkpoint_takes_little_memory_for_many_files() {
+    let (few, many) = (taken_with(100), taken_with(10_000));
+    println!("{few} bytes, {many} with a hundred times the files");
+    assert!(many < few + 8192, "{many} bytes, {few} for few files");
 }

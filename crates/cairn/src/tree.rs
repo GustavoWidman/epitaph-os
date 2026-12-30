@@ -664,40 +664,53 @@ impl Tree {
             disk.write(block, node)?;
             Ok(Pointer(block, crc(node), generation))
         };
-        let mut entries = Vec::new();
-        for (&key, slot) in &mut self.slots {
-            let saved = match (slot.saved, &mut slot.leaf) {
-                (Some(saved), _) => saved,
-                (None, Some(leaf)) => {
-                    let (node, size) = leaf.node();
-                    save(node, size, 0)?
-                }
-                (None, None) => return Err(Error::Corrupt),
+        for slot in self.slots.values_mut() {
+            if slot.saved.is_some() {
+                continue;
+            }
+            let leaf = slot.leaf.as_mut().ok_or(Error::Corrupt)?;
+            let (node, size) = leaf.node();
+            slot.saved = Some(save(node, size, 0)?);
+            self.clean += slot.memory();
+        }
+        // One node serves for all branches, and no list has all leaves, so
+        // that this takes little memory for a large tree.
+        let mut node = Vec::with_capacity(NODE);
+        let mut branch = |children: &mut dyn Iterator<Item = (Key, Pointer)>, level: u8| {
+            node.clear();
+            node.resize(HEADER, 0);
+            let mut first = None;
+            for (key, ptr) in children.take(FANOUT) {
+                first.get_or_insert(key);
+                key.encode(&mut node);
+                ptr.encode(&mut node);
+            }
+            let Some(first) = first else {
+                return Ok(None);
             };
-            if slot.saved.replace(saved).is_none() {
-                self.clean += slot.memory();
-            }
-            entries.push((key, saved));
+            let size = node.len();
+            node.resize(NODE, 0);
+            let ptr = save(&mut node, size, level)?;
+            self.obsolete.push(ptr.0);
+            Ok(Some((first, ptr)))
+        };
+        let mut leaves = (self.slots.iter()).filter_map(|(&key, slot)| Some((key, slot.saved?)));
+        if self.slots.len() < 2 {
+            return leaves.next().map(|leaf| leaf.1).ok_or(Error::Corrupt);
         }
-        let mut level = 0;
-        while entries.len() > 1 {
+        let mut level = 1;
+        let mut nodes = Vec::with_capacity(self.slots.len().div_ceil(FANOUT));
+        while let Some(node) = branch(&mut leaves, level)? {
+            nodes.push(node);
+        }
+        while nodes.len() > 1 {
             level += 1;
-            let mut parents = Vec::new();
-            for children in entries.chunks(FANOUT) {
-                let mut node = vec![0; HEADER];
-                for (key, ptr) in children {
-                    key.encode(&mut node);
-                    ptr.encode(&mut node);
-                }
-                let size = node.len();
-                node.resize(NODE, 0);
-                let ptr = save(&mut node, size, level)?;
-                self.obsolete.push(ptr.0);
-                parents.push((children[0].0, ptr));
+            let mut children = core::mem::take(&mut nodes).into_iter();
+            while let Some(node) = branch(&mut children, level)? {
+                nodes.push(node);
             }
-            entries = parents;
         }
-        entries.first().map(|e| e.1).ok_or(Error::Corrupt)
+        nodes.first().map(|node| node.1).ok_or(Error::Corrupt)
     }
 
     /// Reads the nodes above the leaves, [`READ`] of them at once where a
