@@ -10,6 +10,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     ops::Range,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use abi::Errno;
@@ -20,7 +21,7 @@ use crate::{
     block::{cache, Batch, BlockDevice, Completion, Op},
     log,
     mm::{self, contents, Row},
-    sched::WaitQueue,
+    sched::{self, WaitQueue},
     sync::SpinLock,
 };
 
@@ -43,6 +44,10 @@ const SCATTERED_UNDER_WAY: usize = 1 << 20;
 /// taken, whoever wrote it, so an `fsync` waits for up to this much of what
 /// the flusher and a checkpoint write beside it.
 const UNFLUSHED: usize = 8 << 20;
+
+/// How long to wait between two looks for the last page while another thread
+/// has it.
+const LOOK: Duration = Duration::from_millis(1);
 
 /// The least pages that [`Writes::blocks`] gives when memory is short, unless
 /// nobody wants as many. The volume takes no fewer at a time.
@@ -102,11 +107,15 @@ pub(super) struct Writes {
     /// checkpoint without it.
     saving: WaitQueue,
     failed: AtomicBool,
+    /// A page for a write when there is no other. It is free while nobody else
+    /// refers to it.
+    last: SpinLock<Arc<Page>>,
 }
 
 impl Writes {
-    pub(super) fn new(device: Arc<BlockDevice>) -> Arc<Writes> {
-        Arc::new(Writes {
+    pub(super) fn new(device: Arc<BlockDevice>) -> Result<Arc<Writes>, Errno> {
+        let last = Page::uninit().map_err(|_| Errno::ENOMEM)?;
+        Ok(Arc::new(Writes {
             device,
             under_way: SpinLock::new(UnderWay::default()),
             sent: AtomicU64::new(0),
@@ -114,7 +123,8 @@ impl Writes {
             discards: SpinLock::new(None),
             saving: WaitQueue::new(),
             failed: AtomicBool::new(false),
-        })
+            last: SpinLock::new(Arc::new(last)),
+        }))
     }
 
     /// How many writes have gone out so far.
@@ -287,6 +297,30 @@ impl Writes {
         Ok(Arc::new(page))
     }
 
+    /// [`page`](Self::page) for a write, which a volume does not survive
+    /// without: when there is none at all, the one that is kept for that.
+    ///
+    /// Who has that one needs no memory for another page until its write is
+    /// with the disk, as [`send`](Self::send) hands in what it has before it
+    /// comes here. So it comes back once the disk is done, whatever becomes of
+    /// that write, and nobody here waits for memory that somebody else is to
+    /// give back.
+    fn page_to_send(&self, row: &mut Row, index: u64, count: u64) -> Arc<Page> {
+        if let Ok(page) = self.page(row, index, count) {
+            return page;
+        }
+        loop {
+            // Whether they went well is seen later.
+            let _ = self.wait_for(self.sent());
+            let mut last = self.last.lock();
+            if Arc::get_mut(&mut last).is_some() {
+                return last.clone();
+            }
+            drop(last);
+            sched::sleep(LOOK);
+        }
+    }
+
     /// Pages for the volume to store, `count` of them, of which `fill` writes
     /// each as a whole. When memory is short they are fewer, but at least
     /// [`LEAST`] as long as what is kept for the kernel lasts.
@@ -336,7 +370,7 @@ impl Writes {
                         self.submit(part, Some(start..at), core::mem::take(&mut pages));
                         start = at;
                     }
-                    self.page(&mut row, index, count)?
+                    self.page_to_send(&mut row, index, count)
                 }
             };
             let size = PAGE_SIZE.min(len - index as usize * PAGE_SIZE);
