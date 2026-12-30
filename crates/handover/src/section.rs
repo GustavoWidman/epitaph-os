@@ -1,5 +1,6 @@
 //! The frame around each object: a kind, a version and a length.
 
+use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
@@ -226,23 +227,30 @@ impl<'a> Found<'a> {
         })
     }
 
-    pub fn read<T: Section>(self) -> Result<T, Error> {
-        self.whole().map_err(|why| why.of(T::NAME))
+    /// Reads the section into `list`, as an object may be large and those who
+    /// read have little on the stack. If it has more than an object, that is in
+    /// the list and the section is refused.
+    pub fn read_into<T: Section>(self, list: &mut Vec<T>) -> Result<(), Error> {
+        self.add_to(list).map_err(|why| why.of(T::NAME))
     }
 
-    fn whole<T: Section>(mut self) -> Result<T, Why> {
+    /// Never inlined, or whoever reads any kind has room on its stack for one of
+    /// each.
+    #[inline(never)]
+    fn add_to<T: Section>(mut self, list: &mut Vec<T>) -> Result<(), Why> {
         if !self.is_required {
             return Err(Why::Value("not marked as required"));
         }
-        let section = match self.version {
+        list.try_reserve(1).map_err(|_| Why::NoMemory)?;
+        list.push(match self.version {
             version if version == T::VERSION => T::get(&mut self.body)?,
             version if (T::READS.oldest..T::VERSION).contains(&version) => {
                 T::older(version, &mut self.body)?
             }
             version => return Err(Why::Version(version.into())),
-        };
+        });
         match self.body.is_empty() {
-            true => Ok(section),
+            true => Ok(()),
             false => Err(Why::Rest),
         }
     }
