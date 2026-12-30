@@ -771,8 +771,8 @@ fn go_on() -> ! {
             refuse();
         }
         let timed = timed(&mut words);
-        // They wait by the time that the next kernel starts.
-        thread::sleep(Duration::from_millis(300));
+        // The others wait by then too.
+        Timed::begin(&timed);
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[0].take_asleep()));
         expect(next::reboot(), Ok(0), "starting the next kernel");
         let after = now();

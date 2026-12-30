@@ -17,27 +17,28 @@ use cases::raw::{call, Sys};
 use cases::supervise::{close, pidfd_open, poll, POLLIN};
 use cases::sys::{self, Pid};
 
-use crate::next::{say, Look};
+use crate::next::{say, with_proc, Look};
 
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
 /// `CLOCK_MONOTONIC`
 pub const MONOTONIC: u64 = 1;
 
-/// The least that went by from the beginning of a [`Timed`] to the next kernel,
+/// The most that went by from the beginning of a [`Timed`] to the next kernel,
 /// in nanoseconds.
-static LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static MOST: AtomicU64 = AtomicU64::new(0);
 
 /// How long a call with a timeout waits that begins before the next kernel
-/// starts: as long as that took from there at the least, and some more, so that
-/// most of them end under that kernel. Nobody knows it before the first one, or
-/// how fast the machine is. Whole milliseconds, which `epoll_wait` takes.
+/// starts: longer than any start took from there, so that it ends under that
+/// kernel. Nobody knows how fast the machine is before the first one, so if that
+/// takes longer than its calls wait, those of the next one wait for longer.
+/// Whole milliseconds, which `epoll_wait` takes.
 pub fn timeout() -> Duration {
     const FIRST: Duration = Duration::from_secs(3);
     const MORE: Duration = Duration::from_millis(300);
-    match LEAST.load(Ordering::Relaxed) {
-        u64::MAX => FIRST,
-        least => Duration::from_millis((least + least / 4) / 1_000_000) + MORE,
+    match MOST.load(Ordering::Relaxed) {
+        0 => FIRST,
+        most => Duration::from_millis((most + most / 4) / 1_000_000) + MORE,
     }
 }
 
@@ -252,17 +253,18 @@ impl Worker {
     }
 }
 
-/// One whose call ends at its time.
+/// One whose call ends at its time. It makes it once [`Timed::begin`] says so.
 pub struct Timed {
     name: &'static str,
     pid: Pid,
+    may_begin: &'static AtomicU64,
     /// When its call began, and when it ended.
     times: [&'static AtomicU64; 2],
     timeout: Duration,
 }
 
 /// The calls of all [`Timed`], and whether one of each began under one kernel
-/// and ended under the next.
+/// and had time left under the next.
 static WENT_ON: Mutex<BTreeMap<&str, bool>> = Mutex::new(BTreeMap::new());
 
 impl Timed {
@@ -273,7 +275,11 @@ impl Timed {
         wait: impl FnOnce() -> Answer,
     ) -> Self {
         let times = [words.take(), words.take()];
+        let may_begin = words.take();
         let pid = sys::spawn(|| {
+            while may_begin.load(Ordering::SeqCst) == 0 {
+                let _ = wait_for(may_begin, 0);
+            }
             let time = |at: usize| times[at].store(now().as_nanos() as u64, Ordering::SeqCst);
             time(0);
             let answer = wait();
@@ -284,13 +290,59 @@ impl Timed {
         Self {
             name,
             pid,
+            may_begin,
             times,
             timeout: timeout(),
         }
     }
 
-    /// Fails if its call began anew under the kernel that started at `start`.
+    /// Has `all` make their calls, and returns once each sleeps in its own, so
+    /// that the next kernel starts meanwhile.
+    pub fn begin(all: &[Timed]) {
+        /// If a call begins anew under the next kernel, it ends too late by this
+        /// and the time of the start, which is more than a slow machine takes
+        /// to wake a program.
+        const APART: Duration = Duration::from_millis(300);
+        all.iter().for_each(|one| wake(one.may_begin));
+        with_proc(|| all.iter().for_each(Self::wait_until_asleep));
+        thread::sleep(APART);
+    }
+
+    fn wait_until_asleep(&self) {
+        let path = format!("/proc/{}/stat", self.pid);
+        let is_running = || {
+            let text = must(std::fs::read_to_string(&path), &path);
+            text.rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('R'))
+        };
+        let start = Instant::now();
+        // What it sleeps in once it has begun is its call.
+        while self.times[0].load(Ordering::SeqCst) == 0 || is_running() {
+            if start.elapsed() > GOES_ON {
+                fail(format!("{} does not begin", self.name));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Fails if its call did not go on under the kernel that started at `start`.
     pub fn end(self, start: Duration) {
+        let (name, timeout) = (self.name, self.timeout);
+        let took = start - self.end_after(start);
+        MOST.fetch_max(took.as_nanos() as u64, Ordering::Relaxed);
+        if took >= timeout {
+            say(&format!(
+                "{name} had {timeout:?}, and the start took {took:?}"
+            ));
+        }
+        let mut went_on = WENT_ON.lock().expect("nobody panics with it");
+        *went_on.entry(name).or_default() |= took < timeout;
+    }
+
+    /// Fails if its call began anew at `start`, when the last start was over,
+    /// whether that was given up or not. Returns when it began.
+    pub fn end_after(self, start: Duration) -> Duration {
         let status = sys::wait(self.pid);
         expect(status, 0, &format!("how the one with {} ended", self.name));
         let time = |at: usize| Duration::from_nanos(self.times[at].load(Ordering::SeqCst));
@@ -300,15 +352,12 @@ impl Timed {
             let took = ended - began;
             fail(format!("{} took {took:?} of {timeout:?}", self.name));
         }
-        if let Some(took) = start.checked_sub(began) {
-            LEAST.fetch_min(took.as_nanos() as u64, Ordering::Relaxed);
-        }
-        let mut went_on = WENT_ON.lock().expect("nobody panics with it");
-        *went_on.entry(self.name).or_default() |= began < start && start <= ended;
+        began
     }
 
-    /// Fails if a call ended before the next kernel ran each time. A slow host
-    /// may have that happen now and then.
+    /// Fails if the time of a call was over before the next kernel ran each
+    /// time. That takes a machine on which each start is slower by a quarter
+    /// than all before it.
     pub fn all_went_on() {
         let went_on = WENT_ON.lock().expect("nobody panics with it");
         let missed = went_on.iter().filter(|(_, went_on)| !**went_on);
