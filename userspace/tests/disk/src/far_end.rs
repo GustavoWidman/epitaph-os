@@ -2,10 +2,11 @@
 //! is at the end of the cable of the first card, sends back what it gets, and
 //! loses some segments. Five programs send all the while, by IPv4, by IPv6 and
 //! between addresses of the link, over connections that they opened or that the
-//! other machine did. The first process has others that are full, quiet or
+//! other machine did, and one over two connections that a queue of Epitaph's
+//! serves. The first process has others that are full, quiet or
 //! closed as a kernel starts the next, and a listener that takes connections
 //! by that card alone. The other machine looks whether a kernel resets one. It
-//! takes a silence for that between two kernels, so a sixth program never stops
+//! takes a silence for that between two kernels, so another program never stops
 //! speaking. A macvlan or a VLAN on the card has a hardware address of its
 //! own, and the other machine sends to that: a card drops such frames unless
 //! somebody asks it for them.
@@ -24,11 +25,15 @@ use cases::netlink::{IFLA_ADDRESS, NLM_F_CREATE, RTM_NEWNEIGH};
 use cases::networks::{Machine, IFLA_LINK};
 use cases::raw::{call, Sys};
 use cases::sys;
+use cases::turns::Turns;
 use disk::ends;
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::paths::settle;
 use disk::together::{around, at, comes_back, Words, Worker};
 use disk::written::Rng;
+use epitaph::{BEHIND, DATA, ROOM};
+
+epitaph::native!();
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -285,6 +290,40 @@ impl Moment {
     }
 }
 
+/// Sends over `streams` with a queue, over all at once, and gets it all back.
+fn by_queue(streams: [TcpStream; 2], name: &'static str, words: &mut Words) -> Worker {
+    const MOST: usize = 100_000;
+    let mut rng = Rng(name.len() as u64);
+    let bytes: &'static [u8] = rng.bytes(2 * MOST).leak();
+    let mut made = None;
+    Worker::new(name, words, move || {
+        let (turns, handles) = made.get_or_insert_with(|| {
+            let turns = Turns::new(4 << 20);
+            let handles = streams.each_ref().map(|stream| turns.attach(stream));
+            (turns, handles)
+        });
+        let mut left = handles.map(|handle| {
+            let from = rng.below(MOST);
+            let some = &bytes[from..][..=rng.below(MOST - 1)];
+            turns.send(handle, some);
+            (handle, some)
+        });
+        while left.iter().any(|(_, some)| !some.is_empty()) {
+            let event = turns.event();
+            if matches!(event.kind, BEHIND | ROOM) {
+                continue;
+            }
+            expect(event.kind, DATA, name);
+            let came = turns.lent(&event);
+            for (_, some) in left.iter_mut().filter(|(of, _)| *of == event.handle) {
+                let rest = some.strip_prefix(came);
+                *some = rest.unwrap_or_else(|| fail(format!("{name}: other bytes")));
+            }
+            turns.release(&event);
+        }
+    })
+}
+
 fn go_on() -> ! {
     let next = Next::found();
     let far = Far::reached();
@@ -298,16 +337,21 @@ fn go_on() -> ! {
         ("was called by IPv4", far.called(0, &listener)),
         ("was called on the link", far.called(2, &listener)),
     ];
-    let kept = streams
-        .each_ref()
-        .map(|(name, stream)| (*name, must(stream.try_clone(), "dup")));
-    let mut workers = streams.map(|(name, stream)| {
+    let of_queue = [0, 1].map(|which| far.connect(which, ECHO));
+    let of_all = streams.iter().map(|(name, stream)| (*name, stream));
+    let of_all = of_all.chain(["one of a queue"; 2].into_iter().zip(&of_queue));
+    let kept: Vec<_> = of_all
+        .map(|(name, stream)| (name, must(stream.try_clone(), "dup")))
+        .collect();
+    let workers = streams.map(|(name, stream)| {
         let mut rng = Rng(name.len() as u64);
         Worker::new(name, &mut words, move || {
             let count = 1 + rng.below(100_000);
             around(&stream, &rng.bytes(count), name);
         })
     });
+    let mut workers = Vec::from(workers);
+    workers.push(by_queue(of_queue, "sends by a queue", &mut words));
     let quiet = [0, 1, 2].map(|which| far.connect(which, ECHO));
     for number in 1..=KERNELS {
         next.load(number);
