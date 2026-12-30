@@ -439,8 +439,7 @@ pub fn available() -> u64 {
     let free = mm::stats().free_bytes / PAGE_SIZE as u64;
     let files = in_use(Kind::File).saturating_sub(caches::stuck_pages() as u64);
     let running = Short::Machine.spared().min(files / 2);
-    let known = caches::reclaimable_pages() as u64;
-    free.saturating_sub(frame::kept() as u64) + files - running + known
+    free.saturating_sub(frame::kept() as u64) + files - running + caches::Known::now().all()
 }
 
 /// Notes what the new page at `frame` holds, and charges it to the group of

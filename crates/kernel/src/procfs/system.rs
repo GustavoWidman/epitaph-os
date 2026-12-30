@@ -665,6 +665,21 @@ static SYS_NET_IPV6_ICMP: Table = Table {
 
 const FILE_MAX: u64 = i64::MAX as u64;
 
+/// How many dentries there are. One that nobody uses goes at once, unless the
+/// table of names has it, and one for a name that does not exist never comes.
+/// So there is nothing to say in the other fields, of which the third is how
+/// many seconds Linux says that it keeps one.
+fn dentry_state() -> String {
+    format!("{}\t0\t45\t0\t0\t0\n", vfs::dentries())
+}
+
+/// How many inodes of files on disks are in memory and how many of them
+/// nobody uses, then `rest`.
+fn inode_state(rest: &str) -> String {
+    let inodes = caches::inodes();
+    format!("{}\t{}{rest}\n", inodes.all, inodes.unused())
+}
+
 static SYS_FS: Table = Table {
     id: 3,
     entries: &[
@@ -681,8 +696,14 @@ static SYS_FS: Table = Table {
             "file-nr",
             Entry::File(|| format!("{}\t0\t{FILE_MAX}\n", vfs::OpenFile::allocated())),
         ),
+        ("dentry-state", Entry::File(dentry_state)),
         ("epoll", Entry::Dir(&SYS_FS_EPOLL)),
         ("fanotify", Entry::Dir(&SYS_FS_FANOTIFY)),
+        ("inode-nr", Entry::File(|| inode_state(""))),
+        (
+            "inode-state",
+            Entry::File(|| inode_state("\t0\t0\t0\t0\t0")),
+        ),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         (
             "lease-break-time",
@@ -1507,6 +1528,7 @@ fn vmstat(out: &mut Lines) {
     let faults = process::faults();
     let [input, output] = block::paging();
     let dirty = caches::dirty_thresholds();
+    let known = caches::Known::now();
     let shared = memory::in_use(Kind::Shared);
     let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
     for (name, value) in [
@@ -1524,8 +1546,8 @@ fn vmstat(out: &mut Lines) {
         ("nr_writeback", caches::writeback_pages() as u64),
         ("nr_dirty_threshold", dirty.most as u64),
         ("nr_dirty_background_threshold", dirty.background as u64),
-        ("nr_slab_reclaimable", 0),
-        ("nr_slab_unreclaimable", tally::pages(Use::Slabs)),
+        ("nr_slab_reclaimable", known.reclaimable()),
+        ("nr_slab_unreclaimable", known.slabs_that_stay()),
         (
             "nr_kernel_stack",
             tally::pages(Use::Stacks) * (mm::PAGE_SIZE as u64 / 1024),
@@ -1568,8 +1590,8 @@ fn meminfo(out: &mut Lines) {
     let pages = |pages: u64| pages * (mm::PAGE_SIZE as u64 / 1024);
     let shared = memory::in_use(Kind::Shared);
     let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
-    let slabs = tally::pages(Use::Slabs);
-    let reclaimable = caches::reclaimable_pages() as u64;
+    let known = caches::Known::now();
+    let (reclaimable, stays) = (known.reclaimable(), known.slabs_that_stay());
     // The fixed block of each online CPU occupies whole pages of the heap.
     // Its interrupt stack has its own allocation under KernelStack.
     let per_cpu = size_of::<percpu::PerCpu>().div_ceil(mm::PAGE_SIZE);
@@ -1589,9 +1611,9 @@ fn meminfo(out: &mut Lines) {
         ("AnonPages", pages(memory::in_use(Kind::Private))),
         ("Shmem", pages(shared)),
         ("KReclaimable", pages(reclaimable)),
-        ("Slab", pages(slabs + reclaimable)),
+        ("Slab", pages(stays + reclaimable)),
         ("SReclaimable", pages(reclaimable)),
-        ("SUnreclaim", pages(slabs)),
+        ("SUnreclaim", pages(stays)),
         ("KernelStack", pages(tally::pages(Use::Stacks))),
         ("PageTables", pages(tally::pages(Use::Tables))),
         ("SecPageTables", 0),
@@ -1604,13 +1626,7 @@ fn meminfo(out: &mut Lines) {
             "VmallocTotal",
             kib(mm::SCATTERED_END - mm::KERNEL_DYNAMIC_START),
         ),
-        (
-            "VmallocUsed",
-            pages(
-                tally::pages(Use::Buffers).saturating_sub(reclaimable)
-                    + caches::held_pages() as u64,
-            ),
-        ),
+        ("VmallocUsed", pages(known.buffers_that_stay())),
         ("VmallocChunk", 0),
         ("Percpu", pages((per_cpu * percpu::all().count()) as u64)),
         // There is no reserved contiguous memory area.

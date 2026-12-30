@@ -57,7 +57,7 @@ use vfs::{
 };
 
 use super::{
-    caches::{dirty_for_disks, dirty_thresholds, make_room, ForMemory, DIRTY_PERIODS},
+    caches::{dirty_for_disks, dirty_thresholds, make_room, ForMemory, Inodes, DIRTY_PERIODS},
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
@@ -1075,6 +1075,17 @@ pub(super) fn reclaim_of(choice: &Choice, want: usize) -> usize {
         dropped += reclaim(choice, want - dropped);
     }
     dropped
+}
+
+/// The inodes in memory, of every mounted filesystem.
+pub(super) fn inodes() -> Inodes {
+    let mounted = mounted();
+    let each = mounted.iter().map(|shared| {
+        let all = shared.nodes.lock().len();
+        let dirty = shared.dirty.lock().len();
+        Inodes::of::<Node>(all, dirty)
+    });
+    each.sum()
 }
 
 /// See [`super::caches::forget_unused`].

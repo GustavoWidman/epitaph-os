@@ -98,7 +98,7 @@ use crate::{
 
 use super::{
     caches::{
-        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, ForMemory, DIRTY,
+        dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, ForMemory, Inodes, DIRTY,
         DIRTY_PERIODS, WRITING,
     },
     clock::{Clock, Clocked, InMemory},
@@ -2297,6 +2297,23 @@ pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
         }
     }
     dropped
+}
+
+/// How many pages of disks the mounted filesystems have.
+pub(super) fn buffers() -> usize {
+    let mounted = mounted();
+    mounted.iter().map(|shared| shared.device.cache.len()).sum()
+}
+
+/// The inodes in memory, of every mounted filesystem.
+pub(super) fn inodes() -> Inodes {
+    let mounted = mounted();
+    let each = mounted.iter().map(|shared| {
+        let all = shared.nodes.lock().len();
+        let dirty = shared.dirty.lock().len();
+        Inodes::of::<Node>(all, dirty)
+    });
+    each.sum()
 }
 
 /// Forgets about `want` pages' worth of inodes that nothing holds, and
