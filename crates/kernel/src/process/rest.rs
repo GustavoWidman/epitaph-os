@@ -312,7 +312,8 @@ impl Freeze {
     /// Has all threads rest but for the calling `task`. `EBUSY` if one does
     /// not come, which the log names, or `EAGAIN` if all that do not come stand
     /// still for a tracer, which may rest itself. `EDEADLK` if they wait for a
-    /// server of FUSE, which may rest as well. `ENOMEM` if there is no
+    /// server of FUSE, which may rest as well: the log says nothing of that, as
+    /// the next try may do. `ENOMEM` if there is no
     /// memory for the list, and `EINTR` if the caller is killed. Then all go
     /// on.
     ///
@@ -389,7 +390,6 @@ impl Freeze {
             let is_quiet_for = now.saturating_duration_since(quiet.1);
             let is_late = now.saturating_duration_since(from) >= PATIENCE;
             if (is_quiet_for >= STUCK_AT_SERVER || is_late) && !fuse::gate::are_done() {
-                self.give_up(&"a thread waits for a server that rests");
                 return Err(Errno::EDEADLK);
             }
             if is_quiet_for >= STUCK || is_late {
