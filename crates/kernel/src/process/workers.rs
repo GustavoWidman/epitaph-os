@@ -264,7 +264,7 @@ impl Workers {
     }
 
     /// Ends every job and every worker, and waits until they are gone.
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         self.state.lock().closed = true;
         self.give_up(|_| true, |_| true);
         for come in &self.come {
@@ -308,6 +308,11 @@ impl Workers {
             };
         }
         old
+    }
+
+    /// Whether one of them is at a job.
+    pub fn are_at_work(&self) -> bool {
+        !self.state.lock().running.is_empty()
     }
 
     /// Has the workers, and those to come, run on `cpus`.
@@ -425,7 +430,7 @@ fn start_thread(
 /// what it is built from is not in the frame of the caller.
 #[inline(never)]
 fn new_thread(process: &Arc<Process>, name: &str) -> Box<Thread> {
-    let thread = Box::new(Thread::new(
+    let mut thread = Box::new(Thread::new(
         process.pid(),
         process.clone(),
         current().thread().cred(),
@@ -434,6 +439,7 @@ fn new_thread(process: &Arc<Process>, name: &str) -> Box<Thread> {
         ThreadSignals::new(u64::MAX, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     ));
+    thread.is_helper = true;
     thread.set_comm(name.as_bytes());
     thread
 }

@@ -163,9 +163,11 @@ impl Drop for Entry {
 }
 
 /// Whether the calling `thread` is to [`stand`] as soon as it can. A wait for
-/// another program ends with that, which rests as well.
+/// another program ends with that, which rests as well. A helper of a process
+/// never is, as it would stand for the first thread, whose number it has: those
+/// that it works for do not rest before it is done.
 pub fn is_due(thread: &Thread) -> bool {
-    thread.process().membership().is_held()
+    !thread.is_helper && thread.process().membership().is_held()
 }
 
 /// Has the calling `thread` rest for as long as its process is held, after

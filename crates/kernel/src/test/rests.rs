@@ -14,6 +14,7 @@ use cred::Cred;
 
 use super::{
     check,
+    last_pages::space_with_a_word,
     process::{Gone, Lone},
     rounds_of_race, Test, TestResult,
 };
@@ -25,7 +26,9 @@ use crate::{
     process::{
         current,
         rest::{self, Freeze, GoesOn},
-        signal, work, Life, Like, Restart, Rested,
+        signal, work,
+        workers::{Class, Identity, Job},
+        Life, Like, Restart, Rested,
     },
     sched::{self, Group, Place, WaitQueue},
     sync::Mutex,
@@ -44,6 +47,7 @@ pub(super) const TESTS: &[Test] = &[
     ("one_between_its_end", one_between_its_end),
     ("one_that_others_hold", one_that_others_hold),
     ("one_that_starts_others", one_that_starts_others),
+    ("one_with_a_worker", one_with_a_worker),
     ("one_that_rests_later", one_that_rests_later),
     ("one_that_never_rests_later", one_that_never_rests_later),
     ("one_without_time", one_without_time),
@@ -75,10 +79,14 @@ struct Programs {
 fn lone(body: impl FnOnce() + Send + 'static) -> Result<Lone, &'static str> {
     // All rest only once the work of threads that have ended is done.
     work::start_orphans();
-    let lone = Lone::new(&Arc::new(Gone::default()), body)?;
+    Ok(among_all(Lone::new(&Arc::new(Gone::default()), body)?))
+}
+
+/// Has `lone` rest with all others.
+fn among_all(lone: Lone) -> Lone {
     lone.process.publish();
     lone.process.begin_with(&lone.task);
-    Ok(lone)
+    lone
 }
 
 /// Rests whenever it is to, until the test is over or somebody ends it.
@@ -192,6 +200,50 @@ fn one_that_does_not_come() -> TestResult {
         let is_soon = (Duration::from_secs(1)..PATIENCE).contains(&took);
         check(is_soon, "it is given up at another time")?;
         gone_on
+    })
+}
+
+/// A worker of a program is at a job that takes no notice of the rest, and does
+/// not rest itself.
+fn one_with_a_worker() -> TestResult {
+    struct Watch(Arc<Shared>, AtomicBool);
+
+    impl Job for Watch {
+        fn perform(self: Arc<Self>) {
+            while !self.0.is_over.load(Ordering::Acquire) {
+                if rest::is_due(current().thread()) {
+                    self.1.store(true, Ordering::Release);
+                }
+                sched::sleep_until(time::now() + MOMENT);
+            }
+        }
+
+        fn withdrawn(self: Arc<Self>) {}
+    }
+
+    with(1, |programs| {
+        let job = Arc::new(Watch(programs.shared.clone(), AtomicBool::new(false)));
+        let (shared, its) = (programs.shared.clone(), job.clone());
+        // A worker takes the memory of its program.
+        let (mm, _) = space_with_a_word()?;
+        let lone = Lone::in_space(&Arc::new(Gone::default()), mm, move || {
+            let current = current();
+            let workers = current.process().workers();
+            workers.hand_in(Class::Unbounded, Identity::own(), its);
+            rests(&shared);
+            workers.close();
+        })?;
+        sched::wake(&lone.task);
+        programs.all.push(among_all(lone));
+        let process = &programs.all[1].process;
+        soon("no worker is at the job", || {
+            process.workers().are_at_work()
+        })?;
+        let freeze = programs.freeze().map_err(|_| "they do not rest")?;
+        sched::sleep_until(time::now() + 5 * MOMENT);
+        check(!job.1.load(Ordering::Acquire), "a worker is to rest")?;
+        drop(freeze);
+        programs.have_gone_on(1, 0)
     })
 }
 
