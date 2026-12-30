@@ -144,6 +144,10 @@ debug = false
 # as a whole, as in CI.
 [profile.quick.package.kernel]
 incremental = true
+# More than the kernel has, which is over 1200. Above this limit, by default 256,
+# rustc merges the smallest units, and after a small change not the same ones as
+# before, so that it knows nothing of half of them.
+codegen-units = 4096
 
 [profile.release]
 panic = "abort"

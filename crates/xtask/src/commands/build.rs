@@ -139,6 +139,20 @@ pub(crate) fn build_kernel(target: Target, flavor: Flavor) -> Result<PathBuf, St
     build_kernel_with(target, flavor, &[], &[], flavor.target_dir())
 }
 
+/// How large, in instructions of LLVM, a function of another codegen unit may
+/// be for a quick kernel to inline it: a tenth of the default. A unit is
+/// compiled again whenever a function that it inlined changes.
+const QUICK_INLINING: &str = "llvm-args=-import-instr-limit=10";
+
+/// The setting of cargo that gives the crates of a kernel one more option for
+/// the code, beside those in `.cargo/config.toml`.
+fn rustflags(target: Target, option: &str) -> String {
+    format!(
+        r#"target.{}.rustflags=["-C","{option}"]"#,
+        target.kernel_target()
+    )
+}
+
 /// The same with `features`, linked with `linker_args` as well. Cargo builds it
 /// in `target_dir`, into which it lets one command at a time.
 pub(crate) fn build_kernel_with(
@@ -163,6 +177,7 @@ pub(crate) fn build_kernel_with(
         Flavor::Debug => {}
         Flavor::Quick => {
             command.args(["--profile", "quick"]);
+            command.args(["--config", &rustflags(target, QUICK_INLINING)]);
         }
         Flavor::CheckHeap => features.push("check-heap"),
         Flavor::Release | Flavor::Profile => {
@@ -171,11 +186,7 @@ pub(crate) fn build_kernel_with(
     }
     if flavor == Flavor::Profile {
         features.push("profile");
-        let flags = format!(
-            r#"target.{}.rustflags=["-C","force-frame-pointers=yes"]"#,
-            target.kernel_target()
-        );
-        command.args(["--config", &flags]);
+        command.args(["--config", &rustflags(target, "force-frame-pointers=yes")]);
         command.args(["--config", r#"profile.release.debug="line-tables-only""#]);
     }
     if !features.is_empty() {
