@@ -340,12 +340,15 @@ fn asks(beside: &mut Beside) {
         });
         let waits = !has_waited.load(Ordering::Acquire);
         expect(waits, true, "whether the other one waits on");
+        // Whoever has these answers asks for the attributes again and for more
+        // of the file ahead. If that took as long as the reads, the file would
+        // be open until then.
+        beside.order("slow 1 1");
         is_over.store(true, Ordering::Release);
         say(&format!(
             "that was refused after {took:?}, with three reads"
         ));
     });
-    beside.order("slow 1 1");
     drop(file);
     // Nobody waits for the end of an opening.
     soon("the end of a file that rings read", || {
