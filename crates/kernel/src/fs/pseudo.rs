@@ -2,7 +2,7 @@
 //! programs that help the client of NFS, and hugetlbfs on a machine with one
 //! huge page size but no reserved pages.
 
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{any::Any, fmt::Write};
 
 use abi::Errno;
@@ -13,7 +13,7 @@ use vfs::{
     SetAttr,
 };
 
-use super::{attributes::Attributes, next_dev, Kernel};
+use super::{attributes::Attributes, next_dev, nfsd::nodes::Directory, Kernel};
 use crate::lkdtm;
 
 #[derive(Default)]
@@ -55,6 +55,11 @@ fn pages(value: &str) -> Result<u64> {
         bytes / HUGE_PAGE_SIZE
     })
 }
+
+/// The directories of rpc_pipefs that `rpc.idmapd` and `nfsdcld` watch for the
+/// pipe that each talks to the kernel through. They end without them. The
+/// kernel makes neither pipe, so both rest.
+const WATCHED: [&[u8]; 2] = [b"nfs", b"nfsd"];
 
 /// Whether a filesystem of `kind` has options.
 fn has_options(kind: &[u8]) -> bool {
@@ -155,6 +160,7 @@ fn single(
             root: Arc::new(Root {
                 own: Attributes::new(perm, 0, 0),
                 debugs: (name == "debugfs").then(Debugs::default),
+                watched: if name == "rpc_pipefs" { &WATCHED } else { &[] },
             }),
         })
     });
@@ -168,6 +174,8 @@ struct Root {
     own: Attributes,
     /// Only of debugfs.
     debugs: Option<Debugs>,
+    /// The names of the empty directories in it, whose numbers follow its own.
+    watched: &'static [&'static [u8]],
 }
 
 /// The files of debugfs, each of which is the same one at every lookup.
@@ -209,7 +217,11 @@ impl Inode for Root {
             lkdtm::NAME => Ok(self.debugs()?.crashes.clone()),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             crate::kcov::NAME => Ok(self.debugs()?.coverage.clone()),
-            _ => Err(Errno::ENOENT),
+            _ => {
+                let place = self.watched.iter().position(|watched| *watched == name);
+                let ino = 2 + place.ok_or(Errno::ENOENT)? as u64;
+                Ok(Arc::new(Directory::new(ino, || Ok(Vec::new()))))
+            }
         }
     }
 
@@ -225,6 +237,18 @@ impl Inode for Root {
                 name: lkdtm::NAME,
                 next: 1,
             });
+        }
+        for (name, place) in self.watched.iter().zip(1..) {
+            let is_new = place > pos;
+            let entry = DirEntry {
+                ino: place + 1,
+                file_type: Some(FileType::Directory),
+                name,
+                next: place,
+            };
+            if is_new && !emit(entry) {
+                break;
+            }
         }
         Ok(())
     }
