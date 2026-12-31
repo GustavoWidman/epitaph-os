@@ -126,6 +126,9 @@ onward() {
     # in quotes.
     test "$(readlink /proc/1/exe)" = "$manager"
     test "$(readlink -f /usr/lib/epitaph/init)" = "$manager"
+    # The command is that of the generation.
+    test "$(readlink -f "$(command -v epitaph-next-kernel)")" = \
+        "$(readlink -f /run/current-system/epitaph-programs/init)"
     nix-store --gc --print-roots | tr -d '"' |
         grep -x "/usr/lib/epitaph -> $(readlink /usr/lib/epitaph)"
 }
