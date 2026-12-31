@@ -984,6 +984,8 @@ QEMU's devices know nothing of that clock. It leaves out nothing while a disk ha
 
 `user::file_queries` checks descriptor queries and tmpfs attributes. `user::older_calls` makes calls that only `x86_64` has and that its C libraries made until a few years ago, `getdents`, `utime`, `utimes` and `futimesat`. `user::vsyscall` jumps into the page that such programs have for `gettimeofday`, `time` and `getcpu`, also with bad stacks and pointers and under filters and a tracer, and compares the registers that a handler sees. `console::vsyscall_none` and `console::vsyscall_emulate` boot with those options, run a program that asks there for the time, and look for the page in the maps and, for `emulate`, for the line in the log. `user::mount_options` checks option errors and mount expiry, and `user::root_mounts` unmounts the root of a private namespace.
 
+`user::perf_counts` opens events of `perf_event_open` and checks what a read of them gives: the clocks, page faults, switches and moves of a thread, of what it forks and starts, of another process and of a whole CPU, one by one and as a group, and what an `execve` and the end of a thread do to them. `user::perf_attributes` checks what the call takes and refuses: sizes of the attributes, flags, types, the levels of `perf_event_paranoid`, and events on other people's processes.
+
 Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`.
 
 A shell script is `userspace/tests/scripts/<name>.sh`, run by busybox `sh`:
