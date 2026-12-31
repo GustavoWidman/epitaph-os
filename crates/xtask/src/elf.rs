@@ -2,6 +2,8 @@ use std::ops::Range;
 
 use backtrace::{Machine, Text};
 
+use crate::names::function_name;
+
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LE: u8 = 1;
@@ -11,6 +13,7 @@ const EM_AARCH64: u16 = 183;
 const SHT_SYMTAB: u32 = 2;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
+const STT_NOTYPE: u8 = 0;
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 const ELF_HEADER_SIZE: usize = 64;
@@ -19,6 +22,25 @@ const SYMBOL_SIZE: usize = 24;
 
 /// The address of the function or variable `name` in the kernel's symbols.
 pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, String> {
+    let mut found = None;
+    symbols(data, |symbol| {
+        let is_sized = matches!(symbol.kind, STT_FUNC | STT_OBJECT) && symbol.size != 0;
+        if is_sized && symbol.name == name {
+            found.get_or_insert(symbol.address);
+        }
+    })?;
+    found.ok_or_else(|| format!("kernel ELF symbol not found: {name}"))
+}
+
+struct Symbol<'a> {
+    name: &'a str,
+    kind: u8,
+    address: u64,
+    size: u64,
+}
+
+/// Shows `each` every symbol that a kernel's file has.
+fn symbols<'a>(data: &'a [u8], mut each: impl FnMut(Symbol<'a>)) -> Result<(), String> {
     validate_kernel_elf(data)?;
 
     let shoff = to_usize(read_u64(data, 40)?)?;
@@ -57,27 +79,18 @@ pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, Stri
         checked_range(data.len(), symtab_offset, symtab_size)?;
 
         let strtab = section_data(data, shoff, shentsize, shnum, link)?;
-        let symbol_count = symtab_size / entry_size;
-        for symbol_index in 0..symbol_count {
-            let symbol_offset = symtab_offset + symbol_index * entry_size;
-            let symbol = &data[symbol_offset..symbol_offset + entry_size];
+        for symbol in data[symtab_offset..][..symtab_size].chunks(entry_size) {
             let name_offset = usize::try_from(read_u32(symbol, 0)?)
                 .map_err(|_| "kernel ELF symbol name offset does not fit usize".to_string())?;
-            let info = read_u8(symbol, 4)?;
-            let value = read_u64(symbol, 8)?;
-            let size = read_u64(symbol, 16)?;
-
-            if !matches!(info & 0x0f, STT_FUNC | STT_OBJECT) || size == 0 {
-                continue;
-            }
-
-            if read_c_string(strtab, name_offset)? == name {
-                return Ok(value);
-            }
+            each(Symbol {
+                name: read_c_string(strtab, name_offset)?,
+                kind: read_u8(symbol, 4)? & 0x0f,
+                address: read_u64(symbol, 8)?,
+                size: read_u64(symbol, 16)?,
+            });
         }
     }
-
-    Err(format!("kernel ELF symbol not found: {name}"))
+    Ok(())
 }
 
 /// The kernel's code, its one executable segment, and the address it runs
@@ -100,17 +113,57 @@ pub(crate) fn kernel_text(data: &[u8]) -> Result<Text<'_>, String> {
 }
 
 /// What a loader needs of the kernel: the file without its sections, whose
-/// symbols and debug information take more than the kernel itself.
+/// symbols and debug information take more than the kernel itself. The names of
+/// its functions are where the linker script has room for them.
 pub(crate) fn loadable_kernel(data: &[u8]) -> Result<Vec<u8>, String> {
     let segments = load_segments(data)?;
     let end = segments.iter().map(|segment| segment.file.end).max();
     let end = end.ok_or_else(|| "kernel ELF loads nothing".to_string())?;
-    let mut file = data[..end].to_vec();
+    let mut room = None;
+    symbols(data, |symbol| {
+        if symbol.name == "__names_start" {
+            room = Some(symbol.address);
+        }
+    })?;
+    let room = segments.iter().find(|it| Some(it.address) == room);
+    let room = room.ok_or_else(|| "kernel ELF has no room for names".to_string())?;
+    if room.file.end != end {
+        return Err("kernel ELF has something behind the names".to_string());
+    }
+    let mut file = data[..room.file.start].to_vec();
+    let names = function_names(data)?;
+    // How much there is in the file, and in memory.
+    let len = (names.len() as u64).to_le_bytes();
+    file[room.header + 32..][..16].copy_from_slice([len, len].as_flattened());
+    file.extend(names);
     // The offset of the section headers, then their number and which of them
     // has the names.
     file[40..48].fill(0);
     file[60..64].fill(0);
     Ok(file)
+}
+
+/// The table of the names that code has in the kernel's symbols, also code that
+/// is written in assembly.
+fn function_names(data: &[u8]) -> Result<Vec<u8>, String> {
+    let text = kernel_text(data)?;
+    let mut functions = Vec::new();
+    symbols(data, |symbol| {
+        let is_code = match symbol.kind {
+            STT_FUNC => true,
+            // Not what the linker script sets, nor what an assembler marks code
+            // and data with.
+            STT_NOTYPE => {
+                let is_mark = symbol.name.starts_with('$') || symbol.name.starts_with("__text_");
+                !symbol.name.is_empty() && !is_mark
+            }
+            _ => false,
+        };
+        if is_code && text.contains(symbol.address) {
+            functions.push((symbol.address, function_name(symbol.name)));
+        }
+    })?;
+    Ok(::names::table(text.base, functions))
 }
 
 /// Makes another kernel of the one in `data`, which does the same: the build ID
@@ -127,6 +180,8 @@ pub(crate) fn change_build_id(data: &mut [u8]) -> Result<(), String> {
 }
 
 struct Segment {
+    /// Where its header is in the file.
+    header: usize,
     flags: u32,
     address: u64,
     /// Where its bytes are in the file.
@@ -148,6 +203,7 @@ fn load_segments(data: &[u8]) -> Result<Vec<Segment>, String> {
         let size = to_usize(read_u64(data, header + 32)?)?;
         checked_range(data.len(), offset, size)?;
         segments.push(Segment {
+            header,
             flags: read_u32(data, header + 4)?,
             address: read_u64(data, header + 16)?,
             file: offset..offset + size,
@@ -256,9 +312,14 @@ fn to_usize(value: u64) -> Result<usize, String> {
 mod tests {
     use super::*;
 
-    /// A kernel with a segment of each size in `segments`, then `rest` bytes
-    /// of sections.
-    fn kernel(segments: &[usize], rest: usize) -> Vec<u8> {
+    /// Where the segment `index` of a [`kernel`] is.
+    const fn address(index: usize) -> u64 {
+        0x1000 * (index as u64 + 1)
+    }
+
+    /// A kernel with a segment of each size in `segments`, then its `symbols`:
+    /// their names, kinds and addresses.
+    fn kernel(segments: &[usize], symbols: &[(&str, u8, u64)]) -> Vec<u8> {
         let mut file = vec![0; ELF_HEADER_SIZE + 56 * segments.len()];
         file[..6].copy_from_slice(b"\x7fELF\x02\x01");
         file[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
@@ -273,27 +334,70 @@ mod tests {
             header[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
             header[4..8].copy_from_slice(&(index as u32).to_le_bytes());
             header[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+            header[16..24].copy_from_slice(&address(index).to_le_bytes());
             header[32..40].copy_from_slice(&(size as u64).to_le_bytes());
         }
-        let sections = file.len() as u64;
-        file[40..48].copy_from_slice(&sections.to_le_bytes());
-        file[60..62].copy_from_slice(&9u16.to_le_bytes());
-        file[62..64].copy_from_slice(&8u16.to_le_bytes());
-        file.resize(file.len() + rest, 0xee);
+        let mut table = Vec::new();
+        let mut names = Vec::new();
+        for &(name, kind, address) in symbols {
+            let mut symbol = [0; SYMBOL_SIZE];
+            symbol[..4].copy_from_slice(&(names.len() as u32).to_le_bytes());
+            symbol[4] = kind;
+            symbol[8..16].copy_from_slice(&address.to_le_bytes());
+            symbol[16..].copy_from_slice(&4u64.to_le_bytes());
+            table.extend(symbol);
+            names.extend([name.as_bytes(), &[0]].concat());
+        }
+        let mut sections = [[0; SECTION_HEADER_SIZE]; 2];
+        for (section, (kind, bytes)) in sections.iter_mut().zip([(SHT_SYMTAB, &table), (3, &names)])
+        {
+            section[4..8].copy_from_slice(&kind.to_le_bytes());
+            section[24..32].copy_from_slice(&(file.len() as u64).to_le_bytes());
+            section[32..40].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            section[40..44].copy_from_slice(&1u32.to_le_bytes());
+            section[56..].copy_from_slice(&(SYMBOL_SIZE as u64).to_le_bytes());
+            file.extend(bytes);
+        }
+        let start = file.len() as u64;
+        file[40..48].copy_from_slice(&start.to_le_bytes());
+        file[58..60].copy_from_slice(&(SECTION_HEADER_SIZE as u16).to_le_bytes());
+        file[60..62].copy_from_slice(&2u16.to_le_bytes());
+        file[62..64].copy_from_slice(&1u16.to_le_bytes());
+        file.extend(sections.as_flattened());
         file
     }
 
     #[test]
-    fn a_loadable_kernel_has_its_segments_and_no_sections() {
-        let whole = kernel(&[100, 20], 5000);
+    fn a_loadable_kernel_has_its_segments_and_names_but_no_sections() {
+        // The second segment is the one that may run.
+        let symbols = [
+            ("__names_start", STT_NOTYPE, address(2)),
+            ("__text_start", STT_NOTYPE, address(1)),
+            ("$x", STT_NOTYPE, address(1)),
+            ("_RNvNtCs1_6kernel4boot5begin", STT_FUNC, address(1)),
+            ("vector", STT_NOTYPE, address(1) + 8),
+            ("DATA", STT_OBJECT, address(1) + 12),
+            ("elsewhere", STT_FUNC, address(0)),
+        ];
+        let whole = kernel(&[100, 20, 4], &symbols);
         let loadable = loadable_kernel(&whole).unwrap();
-        assert_eq!(loadable.len(), whole.len() - 5000);
-        assert_eq!(loadable[64..], whole[64..loadable.len()]);
-        assert_eq!(loadable[..40], whole[..40]);
+        let segments = load_segments(&loadable).unwrap();
+        for (segment, before) in segments.iter().zip(load_segments(&whole).unwrap()).take(2) {
+            assert_eq!(segment.file, before.file);
+            assert_eq!(loadable[segment.file.clone()], whole[before.file]);
+        }
+        assert_eq!(kernel_text(&loadable).unwrap().bytes, [2; 20]);
+        assert_eq!(segments[2].file.end, loadable.len());
+        let table = ::names::Names::new(&loadable[segments[2].file.clone()]).unwrap();
+        let names = table.from(0).map(|it| (it.address, it.name.to_string()));
+        let found = [
+            (address(1), "kernel::boot::begin"),
+            (address(1) + 8, "vector"),
+        ];
+        assert!(names.eq(found.map(|(address, name)| (address, name.to_string()))));
         assert_eq!(read_u64(&loadable, 40), Ok(0));
         assert_eq!(read_u32(&loadable, 60), Ok(0));
-        // The second segment is the one that may run.
-        assert_eq!(kernel_text(&loadable).unwrap().bytes, [2; 20]);
-        assert!(loadable_kernel(&kernel(&[], 50)).is_err());
+        assert!(loadable_kernel(&kernel(&[], &[])).is_err());
+        assert!(loadable_kernel(&kernel(&[100, 20, 4], &symbols[1..])).is_err());
     }
 }

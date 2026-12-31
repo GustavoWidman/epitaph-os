@@ -1469,6 +1469,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "names"
+version = "0.0.0"
+
+[[package]]
 name = "net"
 version = "0.0.0"
 dependencies = [
@@ -2859,6 +2863,7 @@ dependencies = [
  "gpt 4.1.0",
  "jobserver",
  "libc",
+ "names",
  "net",
  "regex",
  "rustc-demangle",
