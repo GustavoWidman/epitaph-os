@@ -16,7 +16,6 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
-    mem,
     net::IpAddr,
     ops::Bound,
     sync::atomic::{AtomicU64, Ordering},
@@ -251,7 +250,7 @@ pub fn resolve(interface: &Interface, addr: IpAddr, packet: &mut Packet, mark: u
 #[inline(never)]
 fn resolve_slowly(interface: &Interface, key: Key, packet: &mut Packet, mark: u32) -> Option<Mac> {
     let pending = Pending {
-        packet: mem::take(packet),
+        packet: packet.take(),
         mark,
         bridge: None,
     };

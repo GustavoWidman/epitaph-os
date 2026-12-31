@@ -148,10 +148,12 @@ impl Queue<'_> {
     }
 }
 
-/// Takes a packet on from where it waited.
+/// Takes a packet on from where it waited. It is never inlined, as who sends
+/// other packets needs none of its stack.
+#[inline(never)]
 pub(in crate::inet) fn go_on(
     config: &Config,
-    waiting: Waiting<Next>,
+    waiting: Box<Waiting<Next>>,
     decision: Decision,
     out: &mut Queue,
 ) {
@@ -162,7 +164,7 @@ pub(in crate::inet) fn go_on(
         devices,
         ethernet,
         next,
-    } = waiting;
+    } = *waiting;
     let let_go = Some(LetGo { spot, decision });
     let link = config.link(devices[0]);
     let entrance = |host, kind| {
