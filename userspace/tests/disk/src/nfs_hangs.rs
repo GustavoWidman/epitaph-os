@@ -28,6 +28,7 @@ use cases::identity::{expect, must};
 use cases::nfs_beside::{numbers, serve, serves, try_mount_of, Beside, AT, SERVER};
 use cases::nfs_use::{drop_caches, look_at_survey, same, Mapped};
 use cases::raw::{at, call, text, Sys, EBUSY, ECANCELED, EIO};
+use cases::supervise::until;
 use cases::sys;
 use disk::next::{self, is_emulated, say, Next};
 use disk::stay::{self, make, mount, NODEV, NOEXEC, NOSUID};
@@ -318,15 +319,17 @@ fn starts(beside: &mut Beside) {
     let args = [u64::from(std::process::id()), of_stat.tid, SIGNAL];
     must(call(Sys::tgkill, args), "tgkill");
     start(&hangs, back);
-    expect(
-        SIGNALS.load(Ordering::Relaxed),
-        1,
-        "how often the handler ran",
-    );
+    // The thread has yet to go on under the next kernel when this one does.
+    let ran = || SIGNALS.load(Ordering::Relaxed);
+    until("a handler that runs before the server is back", || {
+        ran() != 0
+    });
+    hangs[1].waits();
     next::look_at_count(1);
     for hang in hangs {
         hang.ends();
     }
+    expect(ran(), 1, "how often the handler ran");
     ahead.has_all();
 }
 
