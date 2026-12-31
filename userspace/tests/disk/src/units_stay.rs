@@ -796,9 +796,9 @@ fn swap_stays_on(shell: &Shell, before: &Seen) {
     say("nothing stopped where swap stayed on");
 }
 
-/// A start fails, and says each of `whys`.
+/// A start fails, also of the kernel that runs, and says each of `whys`.
 fn fails(shell: &Shell, what: &str, whys: &[&str]) -> String {
-    let (told, status) = shell.types(&format!("{NEXT} start"));
+    let (told, status) = shell.types(&format!("{NEXT} start --again"));
     expect(
         status,
         1,

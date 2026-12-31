@@ -111,16 +111,39 @@ mains() {
     done
 }
 
-# onward GENERATION: starts its kernel under the running services.
+# onward GENERATION [--again]: starts its kernel under the running services,
+# with the word also if it is the one that runs.
 onward() {
     mains | tee /tmp/mains
     links /run/booted-system > /tmp/booted
-    epitaph-next-kernel start
+    epitaph-next-kernel start ${2+"$2"}
     mains | cmp - /tmp/mains
     system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
     grep -qw "epitaph.system=$system" /proc/cmdline
     # The service manager is still that of the first kernel.
     links /run/booted-system | cmp - /tmp/booted
+}
+
+# runs_already [SETTINGS]: that a start leaves the kernel of the default entry
+# alone, as it is the one that runs, and names SETTINGS that it has there alone.
+runs_already() {
+    mains > /tmp/mains
+    up > /tmp/up
+    ls $entries > /tmp/entries
+    chosen=$(cat /var/lib/epitaph/chosen)
+    {
+        echo "The kernel of the boot entry $chosen runs already."
+        [ $# = 0 ] || echo "The entry has other settings for it: $1. They need a restart of" \
+            "the machine, or \`epitaph-next-kernel start --again\`."
+    } > /tmp/wanted
+    epitaph-next-kernel start | tee /tmp/said
+    cmp /tmp/said /tmp/wanted
+    # The look has more to say, and finds the units of another generation.
+    epitaph-next-kernel look > /tmp/said 2>&1 || :
+    head -n $(($# + 1)) /tmp/said | cmp - /tmp/wanted
+    mains | cmp - /tmp/mains
+    up | cmp - /tmp/up
+    ls $entries | cmp - /tmp/entries
 }
 
 # held: that nobody confirms the boot of the kernel that runs.
@@ -667,6 +690,13 @@ case $step in
         started epitaph one
         confirmed
         remember
+        runs_already
+        # The unit looks as well, as a switch may come in between.
+        systemctl start epitaph-next-kernel
+        cmp /run/epitaph/next-kernel.log /tmp/wanted
+        # The same kernel without a watchdog, whose units do not even run.
+        to two boot
+        runs_already 'no epitaph.watchdog=300'
         # The entry of a generation whose units do not run.
         to newer boot
         for how in look start; do
@@ -740,12 +770,14 @@ EOF
         ls $entries | cmp - /tmp/entries
         systemctl --failed --no-legend --plain | tee /tmp/failed
         test ! -s /tmp/failed
+        runs_already
 
         # The next one crashes before anybody has confirmed it.
         : > /run/hold
-        onward newer
+        onward newer --again
         held
-        for how in look start; do
+        for how in look 'start --again'; do
+            # shellcheck disable=SC2086
             if epitaph-next-kernel $how > /tmp/said 2>&1; then exit 1; fi
             grep 'nobody has confirmed' /tmp/said
         done
@@ -760,7 +792,8 @@ EOF
         to brief switch
         # No check passes from now on.
         : > $test/hold
-        onward brief
+        # Only its deadline is another one.
+        onward brief --again
         held
         next rejected
         # The service manager restarts the machine before the deadline, and the

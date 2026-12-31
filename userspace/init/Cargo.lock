@@ -363,6 +363,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "epitaph-boot"
+version = "0.0.0"
+dependencies = [
+ "ram",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -675,6 +682,7 @@ dependencies = [
  "bpf",
  "dbus",
  "epitaph",
+ "epitaph-boot",
  "journal",
  "libc",
  "serde_json",
@@ -1049,6 +1057,10 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "ram"
+version = "0.0.0"
 
 [[package]]
 name = "rand"

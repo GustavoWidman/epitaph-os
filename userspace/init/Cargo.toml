@@ -12,6 +12,7 @@ autofs = { path = "../../crates/autofs" }
 bpf = { path = "../../crates/bpf" }
 dbus = { path = "../../crates/dbus" }
 epitaph = { path = "../epitaph" }
+epitaph-boot = { path = "../../crates/boot" }
 libc = "0.2"
 journal = { path = "../journal" }
 unit = { path = "../../crates/unit" }

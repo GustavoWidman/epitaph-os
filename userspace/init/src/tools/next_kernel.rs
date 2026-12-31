@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use epitaph_boot::elf::{build_id, KernelImage};
+use unit::entries::other_settings;
 use unit::next_kernel::{
     brief_at_rest, has_no_room, in_turn, is_swap, reasons, shortened, unit_of, Blocked, Moments,
     Plan, Survey, Units, PROPERTIES,
@@ -26,17 +28,25 @@ use super::kexec::{self, Next, Programs};
 
 const SURVEY: &str = "/sys/kernel/epitaph_handover";
 const TRIAL: &str = "/proc/sys/kernel/epitaph_trial";
+/// Has what tells the running kernel from all others.
+const NOTES: &str = "/sys/kernel/notes";
+/// The command line of the running kernel.
+const LINE: &str = "/proc/cmdline";
 /// The swap areas that are on.
 const SWAPS: &str = "/proc/swaps";
 /// Has the memory that is free.
 const MEMINFO: &str = "/proc/meminfo";
 /// The generation of NixOS whose units run.
 const SYSTEM: &str = "/run/current-system";
+/// Has the files of the unit.
+const DIRECTORY: &str = "/run/epitaph";
 /// The units that this has stopped, there from before the first one stops until
 /// all are back. A process that was killed in between leaves it behind.
 const STOPPED: &str = "/run/epitaph/next-kernel";
 /// What the unit says, for whoever started it.
 const TOLD: &str = "/run/epitaph/next-kernel.log";
+/// Has the unit start a kernel that runs already. It takes this away.
+const AGAIN: &str = "/run/epitaph/next-kernel-again";
 const SERVICE: &str = "epitaph-next-kernel.service";
 /// How often to try. A socket or a timer may start a unit again meanwhile.
 const TRIES: u32 = 4;
@@ -53,8 +63,11 @@ const LOOK: Duration = Duration::from_millis(500);
 
 const HELP: &str = "epitaph-next-kernel [COMMAND]
 
-  look      Show what would stop for another kernel and what stands in the way
-  start     Start the kernel of the default boot entry under the running programs
+  look             Show what would stop for another kernel and what stands in
+                   the way
+  start [--again]  Start the kernel of the default boot entry under the running
+                   programs, if it is another one than the one that runs. With
+                   --again, start it in any case
 
 Without a command it looks. `start` has epitaph-next-kernel.service do it, which
 goes on if the connection to this machine ends.";
@@ -63,7 +76,11 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
     let words: Vec<_> = arguments.iter().map(String::as_str).collect();
     let done = match words.as_slice() {
         [] | ["look"] => look(),
-        ["start"] => match start() {
+        ["start"] => match start(false) {
+            Ok(status) => return status,
+            Err(problem) => Err(problem),
+        },
+        ["start", "--again"] => match start_again() {
             Ok(status) => return status,
             Err(problem) => Err(problem),
         },
@@ -257,7 +274,40 @@ fn is_of_these_units(next: &Next) -> Result<(), String> {
     }
 }
 
+/// Whether the kernel of the default boot entry is the one that runs, which this
+/// says then. One without a build ID is another one. The service manager and the
+/// initramfs do not count, as they stay what they are under another kernel.
+fn says_that_it_runs() -> bool {
+    let Ok(next) = kexec::find_default() else {
+        return false;
+    };
+    if !is_the_running_one(&next).unwrap_or(false) {
+        return false;
+    }
+    say(&format!(
+        "The kernel of the boot entry {} runs already.",
+        next.entry()
+    ));
+    let line = fs::read_to_string(LINE).unwrap_or_default();
+    if let Some(other) = other_settings(&line, next.command_line()) {
+        say(&format!(
+            "The entry has other settings for it: {other}. They need a restart of the machine, or \
+             `epitaph-next-kernel start --again`."
+        ));
+    }
+    true
+}
+
+fn is_the_running_one(next: &Next) -> Option<bool> {
+    let mut file = Vec::new();
+    let (mut kernel, _) = next.files().ok()?;
+    kernel.read_to_end(&mut file).ok()?;
+    let notes = fs::read(NOTES).ok()?;
+    Some(KernelImage::parse(&file).ok()?.build_id()? == build_id(&notes)?)
+}
+
 fn look() -> Result<(), String> {
+    says_that_it_runs();
     let mut moments = Moments::default();
     let mut found = Found::now(&mut moments)?;
     let mut quiet = Ok(());
@@ -286,8 +336,19 @@ fn look() -> Result<(), String> {
     found.verdict().and(quiet)
 }
 
+/// Starts the kernel of the default boot entry, if it is another one or `again`,
+/// and gives an exit status. The unit runs the program that the machine booted
+/// with. That may be of an older release and start the same kernel once more, so
+/// this looks as well.
+fn start(again: bool) -> Result<i32, String> {
+    if !again && says_that_it_runs() {
+        return Ok(0);
+    }
+    ask_the_unit()
+}
+
 /// Has the unit do it and prints what that says, and gives its exit status.
-fn start() -> Result<i32, String> {
+fn ask_the_unit() -> Result<i32, String> {
     let mut told = Told::from_here();
     let mut child = Command::new("systemctl")
         .args(["start", SERVICE])
@@ -317,6 +378,19 @@ fn start() -> Result<i32, String> {
         eprint!("{why}");
     }
     Ok(status.code().unwrap_or(1))
+}
+
+/// The same, also with a kernel that runs already.
+fn start_again() -> Result<i32, String> {
+    let ask = || {
+        fs::create_dir_all(DIRECTORY)?;
+        File::create(AGAIN)
+    };
+    ask().map_err(|error| format!("cannot write {AGAIN}: {error}"))?;
+    let status = start(true);
+    // The unit may have been at work already.
+    let _ = fs::remove_file(AGAIN);
+    status
 }
 
 fn unit_state() -> Result<String, String> {
@@ -371,7 +445,8 @@ fn change() -> Result<(), String> {
     if unit_of(&group).as_deref() != Some(SERVICE) {
         return Err("only its unit can do that: epitaph-next-kernel start".into());
     }
-    let mut stopped = Stopped::new()?;
+    let made = fs::create_dir_all(DIRECTORY);
+    made.map_err(|error| format!("cannot make {DIRECTORY}: {error}"))?;
     let _ = fs::remove_file(TOLD);
     let mut new = OpenOptions::new();
     // The kernel shows root alone what is in the way.
@@ -379,6 +454,10 @@ fn change() -> Result<(), String> {
     if let Ok(file) = new.open(TOLD) {
         let _ = HEARD.set(file);
     }
+    if fs::remove_file(AGAIN).is_err() && says_that_it_runs() {
+        return Ok(());
+    }
+    let mut stopped = Stopped::new()?;
     let changed = stopped.change();
     match &changed {
         Ok(pause) => {
@@ -443,8 +522,6 @@ impl Stopped {
     /// Writes down what is to start again.
     fn note(&self) -> Result<(), String> {
         let write = || {
-            let directory = Path::new(STOPPED).parent().expect("it is in a directory");
-            fs::create_dir_all(directory)?;
             let new = format!("{STOPPED}.new");
             let mut file = File::create(&new)?;
             for unit in &self.units {

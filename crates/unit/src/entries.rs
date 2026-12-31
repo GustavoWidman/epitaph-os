@@ -7,6 +7,15 @@ use crate::pattern;
 /// not see that start, and took no try from the entry.
 pub const MARK: &str = "epitaph.kexec";
 
+/// What names a generation of a system or the files of its entry.
+const NAMES: [&str; 5] = [
+    "init=",
+    "epitaph.entry=",
+    "epitaph.initramfs=",
+    "epitaph.kernel=",
+    "epitaph.system=",
+];
+
 /// A file in `loader/entries`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -114,11 +123,42 @@ impl Entry {
 impl Kernel {
     /// The system that the kernel is to start, if the entry names one.
     pub fn system(&self) -> Option<&str> {
-        let own = self.command_line.split(' ');
-        own.take_while(|&word| word != "--")
-            .filter_map(|word| word.strip_prefix("epitaph.system="))
-            .last()
+        system(&self.command_line)
     }
+}
+
+/// The words on a command line that are for the kernel.
+fn words(command_line: &str) -> impl Iterator<Item = &str> {
+    let words = command_line.split_whitespace();
+    words.take_while(|&word| word != "--")
+}
+
+/// The system that a kernel with this command line starts, if that names one.
+pub fn system(command_line: &str) -> Option<&str> {
+    words(command_line)
+        .filter_map(|word| word.strip_prefix("epitaph.system="))
+        .last()
+}
+
+/// What the command line `next` sets in another way than `running`, but for the
+/// names of a generation and its files.
+pub fn other_settings(running: &str, next: &str) -> Option<String> {
+    let is_set = |word: &&str| *word != MARK && !NAMES.iter().any(|name| word.starts_with(name));
+    let [running, next] =
+        [running, next].map(|line| words(line).filter(is_set).collect::<Vec<_>>());
+    if running == next {
+        return None;
+    }
+    let only = |these: &[&str], others: &[&str]| {
+        let only = these.iter().copied().filter(|word| !others.contains(word));
+        only.collect::<Vec<_>>().join(" ")
+    };
+    Some(match (only(&next, &running), only(&running, &next)) {
+        (new, gone) if new.is_empty() && gone.is_empty() => "the same in another order".into(),
+        (new, gone) if gone.is_empty() => new,
+        (new, gone) if new.is_empty() => format!("no {gone}"),
+        (new, gone) => format!("{new} in place of {gone}"),
+    })
 }
 
 /// The entry that systemd-boot starts with `config` as its `loader.conf`:

@@ -352,10 +352,10 @@ ends() {
     check "the containers after a restart of Docker" '^same$' is_same people
 }
 
-# Has the next kernel start, and nothing stop for that.
+# Has the kernel start again, and nothing stop for that.
 start() {
     local said
-    if said=$(epitaph-next-kernel start 2>&1) && [[ $said != *Stopping* ]]; then
+    if said=$(epitaph-next-kernel start --again 2>&1) && [[ $said != *Stopping* ]]; then
         say "$said"
         return
     fi

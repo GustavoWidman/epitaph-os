@@ -113,6 +113,19 @@ pub(crate) fn loadable_kernel(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(file)
 }
 
+/// Makes another kernel of the one in `data`, which does the same: the build ID
+/// is all that tells them apart.
+pub(crate) fn change_build_id(data: &mut [u8]) -> Result<(), String> {
+    // The sizes of the note's name and of the ID, the type and the name.
+    let note = [4u32, 20, 3].map(u32::to_le_bytes).concat();
+    let note = [&note[..], b"GNU\0"].concat();
+    let start = data.windows(note.len()).position(|bytes| bytes == note);
+    let id = start.ok_or("kernel ELF has no build ID")? + note.len();
+    let first = data.get_mut(id).ok_or("kernel ELF has no build ID")?;
+    *first ^= 1;
+    Ok(())
+}
+
 struct Segment {
     flags: u32,
     address: u64,
