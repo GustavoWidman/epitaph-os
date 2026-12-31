@@ -546,6 +546,15 @@ impl<S: BlockSource> Filesystem<S> {
         self.read_inode(ino, true)
     }
 
+    /// Inode `ino`, or one without links, from its [bytes](Filesystem::bytes_of)
+    /// and not from the disk. They have the same checksum there.
+    pub fn inode_from(&self, ino: u32, bytes: &[u8]) -> Result<Inode, Error> {
+        if ino == 0 || ino > self.sb.inodes_count || bytes.len() != self.sb.inode_size as usize {
+            return Err(Error::Corrupt("inode number"));
+        }
+        inode::parse(&self.sb, ino, bytes, true)
+    }
+
     /// Inode `ino` if it is a file that was made with `generation`, wherever
     /// the caller has the two from. Nobody may hold it if it has no links.
     pub fn inode_made_with(&self, ino: u32, generation: u32) -> Result<Option<Inode>, Error> {

@@ -5,7 +5,7 @@ mod rw;
 
 use std::cell::RefCell;
 
-use ext4::{Error, Filesystem, NoResume, NodeKind, Options, Rest, Unlinked};
+use ext4::{Error, Filesystem, NoResume, NodeKind, Options, Rest, Unlinked, XattrSet};
 use rw::churn::{churn, Rng};
 use rw::cut::cut_at;
 use rw::{at, crashed, debugfs_script, ext4_image, Event, Mem, Rig};
@@ -169,6 +169,49 @@ fn a_name_after_a_resume() {
     };
     assert_eq!(rig.fs.orphans(), []);
     rig.finish();
+}
+
+/// The next kernel has each inode as it is in the table from what the last one
+/// had in memory, those of files without a name among them.
+#[test]
+fn inodes_from_memory_are_those_on_the_disk() {
+    let small = format!("none,{}", rw::EXT4).replace(",metadata_csum,metadata_csum_seed", "");
+    let images = [
+        (ext4_image(16 * MIB, &[]), true),
+        (rw::mkfs(16 * MIB, &["-I", "128", "-O", &small]), false),
+    ];
+    for (image, has_checksums) in images {
+        let mut rig = Rig::mount(image);
+        churn(&mut rig, 71, 60, 20_000);
+        let marked = rig.create(ROOT, b"marked", NodeKind::Regular).unwrap();
+        let now = rig.now();
+        let mark = rig
+            .fs
+            .set_xattr(marked, b"user.mark", b"some", XattrSet::Any, now);
+        mark.unwrap();
+        let held = [Held::new(&mut rig, 1, true)];
+        rig.fs.unmount().unwrap();
+        let last = |ino| rig.fs.unlinked_inode(ino);
+        let rest = rig.fs.check_rest().unwrap();
+        let next = Filesystem::resume_to_read(Mem::new(rig.dev.bytes()), rest);
+        let next = next.unwrap();
+        let all = 1..=next.stats().inodes;
+        let all: Vec<_> = all.filter_map(|ino| last(ino).ok()).collect();
+        assert!(all.len() > 15, "{} files", all.len());
+        assert!(all.iter().any(|inode| inode.ino == held[0].file.ino));
+        assert!(all.iter().any(ext4::Inode::may_have_xattrs));
+        for inode in all {
+            let ino = inode.ino;
+            let mut bytes = rig.fs.bytes_of(&inode).unwrap();
+            assert_eq!(next.inode_from(ino, &bytes), Ok(inode));
+            assert_eq!(next.inode_from(ino, &bytes), next.unlinked_inode(ino));
+            assert!(next.inode_from(ino, &bytes[1..]).is_err());
+            // The size.
+            bytes[4] ^= 1;
+            assert_eq!(next.inode_from(ino, &bytes).is_err(), has_checksums);
+        }
+        assert!(next.inode_from(0, &[0; 256]).is_err());
+    }
 }
 
 /// A filesystem that is only read is known by the same numbers as one that is
