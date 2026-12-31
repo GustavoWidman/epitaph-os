@@ -9,6 +9,7 @@ CPUQuota=50%
 MemoryMin=1M
 MemoryLow=2M
 StartupMemoryLow=3M
+IOAccounting=yes
 MemoryHigh=48M
 MemoryMax=64M
 MemorySwapMax=0

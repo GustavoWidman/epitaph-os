@@ -27,6 +27,9 @@ is_set $group/memory.max 67108864
 is_set $group/memory.swap.max 0
 is_set $group/memory.oom.group 1
 is_set $group/pids.max 8
+is_set $group/io.weight 'default 100'
+property limits.service IOAccounting yes
+property bound.slice IOAccounting no
 is_set $slice/memory.max 268435456
 is_set $slice/pids.max 20
 is_set $slice/bound-in.slice/pids.max max
@@ -37,6 +40,7 @@ property limits.service StartupMemoryLow 3145728
 property bound.slice TasksCurrent 1
 systemctl status limits.service > /tmp/status
 for line in 'Tasks: 1 (limit: 8)' \
+    'IO: .* read, .* written' \
     'Memory: .* (min: 1.0M low: 2.0M low (startup): 3.0M high: 48.0M max: 64.0M swap max: 0B peak: ' 'CPU: '; do
     grep -q "$line" /tmp/status || fail "no '$line' in $(cat /tmp/status)"
 done
