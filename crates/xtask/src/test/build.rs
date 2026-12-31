@@ -1310,6 +1310,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "nfs_stays",
     "nfs_watched",
     "nfs_carried",
+    "nfs_hangs",
     "pids_stay",
     "interfaces",
     "far_end",

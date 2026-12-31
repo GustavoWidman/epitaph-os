@@ -155,6 +155,10 @@ name = "nfs_carried"
 path = "src/nfs_carried.rs"
 
 [[bin]]
+name = "nfs_hangs"
+path = "src/nfs_hangs.rs"
+
+[[bin]]
 name = "pids_stay"
 path = "src/pids_stay.rs"
 
