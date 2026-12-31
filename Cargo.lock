@@ -2172,6 +2172,10 @@ name = "smbios"
 version = "0.0.0"
 
 [[package]]
+name = "sorted"
+version = "0.0.0"
+
+[[package]]
 name = "spcr"
 version = "0.0.0"
 

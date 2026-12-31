@@ -47,6 +47,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── asked/         # lists as long as a program likes, which fail when there is no memory
 │   ├── buffer/        # bytes that one owner fills and many share
 │   ├── order/         # a store that the other cpus see before this one looks elsewhere
+│   ├── sorted/        # members in the order of their keys, in a tree that takes no memory
 │   ├── lock/          # the lock under every spinlock
 │   ├── ram/           # where a machine has memory, and the holes between
 │   ├── swap/          # swap areas, their slots and the entries that stand for a page
