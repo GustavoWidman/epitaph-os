@@ -43,7 +43,11 @@ let
   inner = { config, lib, pkgs, ... }: {
     boot.epitaph = {
       enable = lib.mkForce false;
-      compiled.enable = true;
+      compiled = {
+        enable = true;
+        # It has work after a kernel that failed, of either half.
+        keepUnits = [ "systemd-pstore.service" ];
+      };
     };
     # The Linux half has these.
     boot.kernel.enable = lib.mkForce false;
