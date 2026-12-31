@@ -2,6 +2,7 @@
 //! without its owner.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use ::kvm::{
     control::{self, Control},
@@ -25,6 +26,7 @@ use crate::{
         user::{Access, Fault},
         VirtAddr,
     },
+    percpu,
     process::Mm,
     sched,
 };
@@ -342,8 +344,12 @@ impl Cpu {
                 return Exit::Wanted.into();
             }
             let steps = running.enter(memory, mm, asks_for_open);
-            // What ended the guest gets to its handler.
-            CurrentArch::cpu().enable_interrupts();
+            // What ended the guest gets to its handler. The time until then
+            // was the guest's.
+            let cpu = percpu::this();
+            cpu.has_run_guest.store(true, Ordering::Relaxed);
+            hardware::serve_interrupts();
+            cpu.has_run_guest.store(false, Ordering::Relaxed);
             match running.left(steps) {
                 Next::Enter => {}
                 next => return next,

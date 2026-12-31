@@ -502,6 +502,14 @@ impl Drop for Loaded<'_> {
     }
 }
 
+/// Unmasks the interrupts of this CPU, and comes back once those that waited
+/// were served.
+pub(crate) fn serve_interrupts() {
+    // SAFETY: no interrupt changes what the interrupted code relies on. None
+    // comes before the instruction after `sti` is over.
+    unsafe { asm!("sti", "nop") };
+}
+
 /// Runs the guest of the block at `block` with the registers at `registers`,
 /// but RAX and RSP, which the block has.
 ///

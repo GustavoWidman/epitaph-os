@@ -61,6 +61,10 @@ pub struct PerCpu {
     /// Set when a limit of the running task's groups leaves it no time on this
     /// CPU. It stops where it holds nothing that others wait for.
     pub(crate) starved: AtomicBool,
+    /// An interrupt that comes now ended a guest, whose time counts as that of
+    /// a program.
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    pub(crate) has_run_guest: AtomicBool,
     /// How many [`crate::sync::SpinLock`]s the CPU has.
     #[cfg(debug_assertions)]
     pub(crate) spinlocks: AtomicU32,
@@ -176,6 +180,8 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         traced: AtomicPtr::new(null_mut()),
         need_resched: AtomicBool::new(false),
         starved: AtomicBool::new(false),
+        #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+        has_run_guest: AtomicBool::new(false),
         #[cfg(debug_assertions)]
         spinlocks: AtomicU32::new(0),
         rank: AtomicU8::new(0),
