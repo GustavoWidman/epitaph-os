@@ -412,6 +412,7 @@ fn find_programs(still: &mut Still, takes: &Takes) -> Result<Holding, Errno> {
     let rested = freeze.lasts().as_micros();
     // This holds what programs have open, and one that ran and closed something
     // would find it open still.
+    still.in_the_way = process::survey::filter()?;
     let changed = look_around(takes, &mut still.in_the_way)?;
     let looked = freeze.lasts().as_micros();
     steps::end("nothing in the way");
@@ -609,9 +610,11 @@ fn quiet_network() -> Result<Quiet, Errno> {
 }
 
 /// The settings that somebody changed. Fails with `EBUSY` if something stands
-/// `in_the_way` of the next kernel, which has said what it `takes`.
+/// `in_the_way` of the next kernel, which has said what it `takes`. The lines
+/// about the packet filter are there already.
 fn look_around(takes: &Takes, in_the_way: &mut String) -> Result<Vec<Setting>, Errno> {
-    *in_the_way = process::survey::report()? + &zram::record::in_the_way(&takes.sections)?;
+    *in_the_way += &process::survey::report_without_filter()?;
+    *in_the_way += &zram::record::in_the_way(&takes.sections)?;
     let changed = settings::changed(&Net::INITIAL)?;
     let is_unknown = |setting: &&Setting| !has_setting(&takes.settings, &setting.path.0);
     let mut look = |changed: &[Setting]| {
