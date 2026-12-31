@@ -1107,11 +1107,12 @@ impl Shared {
     /// would read and write the file that gets them next.
     fn change<T>(
         &self,
+        without: Without,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
         self.takes_writes()?;
         self.after_change();
-        self.make(change)
+        self.make(without, change)
     }
 
     /// [`Shared::change`], but only if the transaction has room for it, see
@@ -1123,13 +1124,14 @@ impl Shared {
     ) -> Result<T, Errno> {
         self.takes_writes()?;
         self.room_for_change(without)?;
-        self.make(change)
+        self.make(without, change)
     }
 
     /// Makes `change` for [`Shared::change`], in the running transaction as it
     /// is.
     fn make<T>(
         &self,
+        without: Without,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
         let attempt = || {
@@ -1141,7 +1143,7 @@ impl Shared {
         };
         match attempt()? {
             Tried::Done(done) => Ok(done),
-            Tried::Lacks(blocks) => self.after_commits(blocks, attempt, |_| {
+            Tried::Lacks(blocks) => self.after_commits(without, blocks, attempt, |_| {
                 // It may be the transaction that has no room.
                 self.commit_frees() || self.fs.full()
             }),
@@ -1166,10 +1168,17 @@ impl Shared {
     /// [`COMMITS_FOR_ROOM`]. A caller that is killed gets `EINTR`, but for a
     /// change that has its blocks promised, which may be a writeback's.
     ///
+    /// Without memory for a commit it does as `without` says, and starts over
+    /// once there is some. The caller may hold locks of a file or a directory
+    /// meanwhile, as in [`Shared::room_for_change`]: no reclaim waits for them,
+    /// and if a process that is to end for its memory does, another one is
+    /// chosen after a while.
+    ///
     /// No trim holds blocks during these tries.
     fn after_commits<T>(
         &self,
-        mut lacks: u64,
+        without: Without,
+        lacks: u64,
         attempt: impl Fn() -> Result<Tried<T>, Errno>,
         frees: impl Fn(u64) -> bool,
     ) -> Result<T, Errno> {
@@ -1177,14 +1186,26 @@ impl Shared {
             return Err(Errno::EAGAIN);
         }
         pause::come_to(pause::Point::NoRoom);
+        self.with_memory(without, || self.commit_for_room(lacks, &attempt, &frees))?
+    }
+
+    /// [`Shared::after_commits`] while there is memory: the error of a commit,
+    /// or else what `attempt` came to in the end.
+    fn commit_for_room<T>(
+        &self,
+        mut lacks: u64,
+        attempt: impl Fn() -> Result<Tried<T>, Errno>,
+        frees: impl Fn(u64) -> bool,
+    ) -> Result<Result<T, Errno>, Errno> {
         let mut turn = self.turn_to_commit();
         let claim = Claim(self);
         claim.raise(lacks);
         for commits in 0.. {
             pause::come_to(pause::Point::Turn);
-            match attempt()? {
-                Tried::Done(done) => return Ok(done),
-                Tried::Lacks(blocks) => lacks = blocks,
+            match attempt() {
+                Ok(Tried::Done(done)) => return Ok(Ok(done)),
+                Ok(Tried::Lacks(blocks)) => lacks = blocks,
+                Err(err) => return Ok(Err(err)),
             }
             claim.raise(lacks);
             if commits == COMMITS_FOR_ROOM || !frees(lacks) {
@@ -1195,7 +1216,7 @@ impl Shared {
             }
             self.commit_in_turn(&mut turn, None)?;
         }
-        Err(Errno::ENOSPC)
+        Ok(Err(Errno::ENOSPC))
     }
 
     /// Whether a commit gives blocks back: those freed since the last one, or
@@ -1644,7 +1665,7 @@ impl Shared {
     /// those promised to pages, or fails with `ENOSPC`. Beside the blocks kept
     /// from the caller it only frees what it can: whether the change needs
     /// any block, and finds one, shows when it runs.
-    fn room_for_names(&self) -> Result<(), Errno> {
+    fn room_for_names(&self, without: Without) -> Result<(), Errno> {
         let taken = || {
             let promised = self.reserved.load(Ordering::Relaxed);
             promised + self.claimed.load(Ordering::Relaxed)
@@ -1655,12 +1676,12 @@ impl Shared {
         }
         match self.kept_from_caller() {
             0 => {}
-            kept => self.free_doomed(promised + kept + NAME_CHANGE_BLOCKS)?,
+            kept => self.free_doomed(without, promised + kept + NAME_CHANGE_BLOCKS)?,
         }
         if self.fs.space().fits(taken()) {
             return Ok(());
         }
-        self.with_room(|fs, claimed| {
+        self.with_room(without, |fs, claimed| {
             let stats = fs.stats();
             let space = mounted::Space::new(&stats);
             let promised = self.reserved.load(Ordering::Relaxed);
@@ -1703,6 +1724,7 @@ impl Shared {
             self.wait_for_removed()?;
         }
         self.after_commits(
+            Without::Waits,
             lacks,
             || attempt(true),
             |_| {
@@ -1720,20 +1742,23 @@ impl Shared {
     /// blocks of an unlinked file that nothing holds any more. Those freed
     /// since the last commit count as free where blocks are kept from the
     /// caller, so that for them there is no need to.
-    fn free_doomed(&self, needed: u64) -> Result<(), Errno> {
+    fn free_doomed(&self, without: Without, needed: u64) -> Result<(), Errno> {
         let lacks = || self.fs.read().stats().free_blocks < needed;
         if !sched::may_wait() || !lacks() {
             return Ok(());
         }
         self.wait_for_removed()?;
         let helps = || lacks() && self.any_doomed();
-        if helps() {
-            let mut turn = self.turn_to_commit();
-            if helps() {
-                self.commit_in_turn(&mut turn, None)?;
-            }
+        if !helps() {
+            return Ok(());
         }
-        Ok(())
+        self.with_memory(without, || {
+            let mut turn = self.turn_to_commit();
+            match helps() {
+                true => self.commit_in_turn(&mut turn, None).map(drop),
+                false => Ok(()),
+            }
+        })
     }
 
     /// That a caller lacks room for `lacks` blocks beside the `promised` ones,
@@ -1758,6 +1783,7 @@ impl Shared {
     /// lock.
     fn with_room<T>(
         &self,
+        without: Without,
         attempt: impl Fn(&Filesystem<Source>, u64) -> Result<Tried<T>, Errno>,
     ) -> Result<T, Errno> {
         let first = {
@@ -1772,7 +1798,8 @@ impl Shared {
             self.wait_for_removed()?;
         }
         let attempt = || attempt(&self.fs.read(), 0);
-        self.after_commits(lacks, attempt, |blocks| self.commit_makes_room(blocks))
+        let frees = |blocks| self.commit_makes_room(blocks);
+        self.after_commits(without, lacks, attempt, frees)
     }
 
     fn unreserve(&self, blocks: u64) {
@@ -3796,7 +3823,7 @@ impl Node {
             return;
         }
         self.shared.data_writes.fetch_add(1, Ordering::AcqRel);
-        let marked = self.shared.change(|fs| {
+        let marked = self.shared.change(Without::Fails, |fs| {
             // Others may have done it, and freed the blocks since.
             let is_left = |landing: &&Arc<Landing>| {
                 let landings = self.landings.lock();
@@ -3887,7 +3914,7 @@ impl Node {
         end: u64,
         time: ext4::Time,
     ) -> Result<(), Errno> {
-        self.shared.change(|fs| {
+        self.shared.change(Without::Waits, |fs| {
             fs.ranges_written(self.ino, &unwritten(&landing.runs), 0, None)?;
             let grows = end > self.raw.lock().size;
             let size = if grows { end } else { 0 };
@@ -4805,11 +4832,11 @@ impl Node {
     /// file can grow past what the inode holds. The block goes to the disk
     /// from page 0, which has the data, while the filesystem is locked: no
     /// commit names it before.
-    fn uninline(&self) -> Result<(), Errno> {
+    fn uninline(&self, without: Without) -> Result<(), Errno> {
         if !self.raw.lock().is_inline() {
             return Ok(());
         }
-        self.shared.room_for_names()?;
+        self.shared.room_for_names(without)?;
         let page = match self.page(0, 0..1) {
             Err(Errno::ENXIO) => None,
             page => Some(page?),
@@ -4895,14 +4922,14 @@ impl Node {
     /// Reserves a block for each hole of `range` that has none reserved yet,
     /// or fails with `ENOSPC`; writeback gives them blocks. Returns the holes
     /// it reserved for. The caller holds `io`.
-    fn delay(&self, range: Range<u64>) -> Result<PageSet, Errno> {
+    fn delay(&self, range: Range<u64>, without: Without) -> Result<PageSet, Errno> {
         // Whoever changes names would hold up a write over a file that has its
         // blocks. The caller holds `io`, without which none of them is freed.
         if self.has_blocks(range.clone()) {
             return Ok(PageSet::new());
         }
         let changes = self.to_change()?;
-        self.shared.with_room(|fs, claimed| {
+        self.shared.with_room(without, |fs, claimed| {
             let mut holes = PageSet::new();
             for hole in self.holes(fs, range.clone())? {
                 holes.insert(hole);
@@ -4928,7 +4955,7 @@ impl Node {
     /// Reserves the blocks an `fallocate` of `range` takes beside those its
     /// delayed pages have; the caller gives them back once it has run.
     fn reserve_holes(&self, range: Range<u64>) -> Result<u64, Errno> {
-        self.shared.with_room(|fs, claimed| {
+        self.shared.with_room(Without::Waits, |fs, claimed| {
             let blocks = self.unpromised(fs, &range)?;
             Ok(match self.shared.reserve(fs, blocks, claimed)? {
                 Tried::Done(()) => Tried::Done(blocks),
@@ -5156,7 +5183,7 @@ impl Node {
         let blocks = offset / bs..(offset + len as u64) / bs;
         // The reservation makes sure the blocks do not come out of what
         // delayed pages were promised.
-        let reserved = self.delay(blocks.clone())?;
+        let reserved = self.delay(blocks.clone(), Without::Waits)?;
         let runs = self.give_blocks(core::slice::from_ref(&blocks), Without::Waits);
         self.forget_reserved(&reserved, blocks.start);
         let mut runs = runs?;
@@ -5212,7 +5239,7 @@ impl Node {
         let len = self.fitting(offset, len)?;
         let end = offset + len as u64;
         let changes = self.to_change()?;
-        self.uninline()?;
+        self.uninline(Without::Waits)?;
         let old_size = self.size();
         let _held = self.hold_stores(changes, old_size..end);
         if offset > old_size {
@@ -5220,7 +5247,7 @@ impl Node {
         }
         let (first, last) = (offset / PAGE, (end - 1) / PAGE);
         let bs = self.shared.block_size;
-        let reserved = self.delay(offset / bs..end.div_ceil(bs))?;
+        let reserved = self.delay(offset / bs..end.div_ceil(bs), Without::Waits)?;
         // The pages are held until they are dirty, so reclaim cannot drop
         // them in between, and filled before the size covers them, so a
         // reader never sees a page this write has not reached.
@@ -5473,7 +5500,7 @@ impl Node {
                     self.pages.remove(0..1);
                     return Ok(());
                 }
-                Err(Error::FileTooBig) => self.uninline()?,
+                Err(Error::FileTooBig) => self.uninline(Without::Waits)?,
                 Err(err) => return Err(self.report(err)),
             }
         }
@@ -5981,7 +6008,7 @@ impl Inode for Node {
         let buf = &buf[..self.fitting(offset, buf.len())?];
         let end = offset + buf.len() as u64;
         let changes = self.to_change()?;
-        self.uninline()?;
+        self.uninline(Without::Waits)?;
         let (first, last) = (offset / PAGE, end.div_ceil(PAGE));
         if !offset.is_multiple_of(PAGE)
             || !end.is_multiple_of(PAGE)
@@ -6003,7 +6030,7 @@ impl Inode for Node {
         // delayed pages were promised.
         let bs = self.shared.block_size;
         let blocks = offset / bs..end / bs;
-        let reserved = self.delay(blocks.clone())?;
+        let reserved = self.delay(blocks.clone(), Without::Waits)?;
         // No truncate frees the blocks meanwhile: it needs `io`.
         let runs = self.give_blocks(core::slice::from_ref(&blocks), Without::Waits);
         self.forget_reserved(&reserved, blocks.start);
@@ -6170,10 +6197,11 @@ impl Inode for Node {
             return Err(Errno::EFBIG);
         }
         let changes = self.to_change()?;
-        self.uninline()?;
+        // The fault waits for memory itself, and holds nothing then.
+        self.uninline(Without::Fails)?;
         let page = self.page(index, index..index + 1)?;
         let blocks = self.page_blocks(index);
-        self.delay(blocks.clone())?;
+        self.delay(blocks.clone(), Without::Fails)?;
         self.modified();
         self.mark_dirty(changes, blocks);
         drop(page);
@@ -6255,7 +6283,7 @@ impl Inode for Node {
             let _io = self.alone();
             self.usage.check_swap()?;
             let changes = self.to_change()?;
-            self.uninline()?;
+            self.uninline(Without::Waits)?;
             let old_size = self.size();
             let bs = self.shared.block_size;
             let blocks = offset / bs..end.div_ceil(bs);
@@ -6481,7 +6509,7 @@ impl Inode for Node {
             gid,
             xattrs: &stored_acls(&node.acls),
         };
-        self.shared.room_for_names()?;
+        self.shared.room_for_names(Without::Waits)?;
         let child = self.shared.change_names(|fs| {
             let made = fs
                 .create(self.ino, name, new, now())
@@ -6500,7 +6528,7 @@ impl Inode for Node {
         let _changing = self.shared.start_change()?;
         self.dir()?;
         self.shared.writable()?;
-        self.shared.room_for_names()?;
+        self.shared.room_for_names(Without::Waits)?;
         let (perm, gid) = self.group_for(&node);
         let new = ext4::NewNode {
             kind: ext4::NodeKind::Regular,
@@ -6529,7 +6557,7 @@ impl Inode for Node {
         self.shared.writable()?;
         let _changing = self.known.changing(name);
         let target = self.of(inode)?;
-        self.shared.room_for_names()?;
+        self.shared.room_for_names(Without::Waits)?;
         {
             let mut fs = self.shared.write_as_caller();
             let first = target.raw.lock().links == 0;
@@ -6617,7 +6645,7 @@ impl Inode for Node {
                 ext4::Rename::Whiteout { replace, uid, gid }
             }
         };
-        self.shared.room_for_names()?;
+        self.shared.room_for_names(Without::Waits)?;
         if !mode.spares_target() && mode != RenameMode::Exchange {
             self.write_back_source(old_name, target, new_name)?;
         }

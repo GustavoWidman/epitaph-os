@@ -10,11 +10,14 @@ use core::{
     time::Duration,
 };
 
-use abi::{EpollEvent, EpollFlags, Errno, OpenFlags, Signal};
+use abi::{EpollEvent, EpollFlags, Errno, FallocFlags, OpenFlags, Signal};
 use buffer::Buffer;
 use cred::UserNs;
 use ext4::craft::{Builder, Options};
-use vfs::{FileSystem, Inode, NodeKind, OpenFile, Page, PollEvents, Watcher, WriteAt};
+use vfs::{
+    FileSystem, Inode, NodeKind, OpenFile, Page, PollEvents, SetAttr, Watcher, WriteAt,
+    XATTR_CREATE,
+};
 
 use super::{
     cairn, check,
@@ -65,6 +68,7 @@ pub(super) const TESTS: &[Test] = &[
     ("files_are_noted_without_memory", files_are_noted),
     ("commit_waits_for_memory", commit_waits),
     ("changes_wait_for_a_commit_without_memory", changes_wait),
+    ("room_waits_for_a_commit_without_memory", room_waits),
     ("start_does_not_wait_for_memory", start_does_not_wait),
     ("last_process_gives_up_on_memory", last_gives_up),
     ("reclaim_gets_files_of_loop_disks", gets_files_of_loop_disks),
@@ -789,6 +793,121 @@ fn commit_waits() -> TestResult {
     })?;
     check(!is_over, "a commit had more than the last pages")?;
     fs.sync().map_err(|_| "the filesystem failed")
+}
+
+/// Takes all blocks and inodes of `fs` with more of `files`, and removes the
+/// last of them, so that only a commit gives its blocks back.
+fn leave_no_room(fs: &Ext4Fs, files: &mut Vec<Arc<dyn Inode>>) -> TestResult {
+    let name = |number: usize| format!("full-{number}");
+    let root = fs.root();
+    loop {
+        match root.create(name(files.len()).as_bytes(), new_node(NodeKind::Regular)) {
+            Ok(file) => files.push(file),
+            Err(Errno::ENOSPC) => break,
+            Err(_) => return Err("a file was not made"),
+        }
+    }
+    let free = || fs.stats().map_or(0, |stats| stats.free_blocks);
+    let last = files.pop().ok_or("no inode was free")?;
+    let (mut at, mut pages) = (0, free());
+    while pages > 0 {
+        let len = pages * PAGE_SIZE as u64;
+        match last.fallocate(FallocFlags(0), at, len) {
+            Ok(()) => at += len,
+            Err(Errno::ENOSPC) => pages /= 2,
+            Err(_) => return Err("a file got no blocks"),
+        }
+    }
+    check(at > 0, "no block was free")?;
+    fs.sync().map_err(|_| "a sync failed")?;
+    // Some stay back for the extents of files. An attribute that does not fit
+    // in its inode takes one.
+    for (number, file) in files.iter().enumerate() {
+        if free() == 0 {
+            break;
+        }
+        let value = [number as u8; 1000];
+        match file.setxattr(b"user.large", &value, XATTR_CREATE) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(_) => return Err("an attribute got no block"),
+        }
+    }
+    check(free() == 0, "blocks are free on a full disk")?;
+    fs.sync().map_err(|_| "a sync failed")?;
+    // One that nobody has would be free at once.
+    let removed = root.unlink(name(files.len()).as_bytes());
+    drop(last);
+    removed.map_err(|_| "a file was not removed")
+}
+
+/// Runs `work` while no commit finds memory, for a tenth of a second, and has
+/// it end after that. Returns whether it was over before, and its result.
+fn without_commits(
+    work: impl FnOnce() -> Result<(), Errno> + Send + 'static,
+) -> Result<(bool, Result<(), Errno>), &'static str> {
+    let (came_to, join) = (Arc::new(IrqSpinLock::new(None)), Join::new());
+    let result = came_to.clone();
+    ext4fs::COMMITS_LACK_MEMORY.store(true, Ordering::Release);
+    let started = join.spawn(move || {
+        let ended = work();
+        *result.lock() = Some(ended);
+        Ok(())
+    });
+    sched::sleep(Duration::from_millis(100));
+    let was_over = came_to.lock().is_some();
+    ext4fs::COMMITS_LACK_MEMORY.store(false, Ordering::Release);
+    started?;
+    join.wait(1)?;
+    let result = came_to.lock().take();
+    Ok((was_over, result.ok_or("a thread did nothing")?))
+}
+
+/// On a full disk a new directory and a write wait for the memory of the commit
+/// that gives them the blocks of a removed file. A store to a mapped file does
+/// not: its fault waits, which holds nothing.
+fn room_waits() -> TestResult {
+    let image = Builder::new(Options {
+        blocks: 768,
+        inodes_per_group: 128,
+        ..Options::default()
+    });
+    let image = image.finish();
+    let size = image.len() as u64;
+    let (device, ram) = ram_device_with(image, size, |_| {});
+    let _disk = LastOf(ram);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false).map_err(|_| "no mount")?;
+    let root = fs.root();
+    let file = root.create(b"file", new_node(NodeKind::Regular));
+    let file = file.map_err(|_| "no file")?;
+    let sized = file.setattr(&SetAttr {
+        size: Some(4 * PAGE_SIZE as u64),
+        ..SetAttr::default()
+    });
+    sized.map_err(|_| "a file did not grow")?;
+
+    let (names, writes, stores) = (root.clone(), file.clone(), file.clone());
+    let mut files = Vec::new();
+    leave_no_room(&fs, &mut files)?;
+    let made = without_commits(move || {
+        let made = names.create(b"mine", new_node(NodeKind::Directory));
+        made.map(drop)
+    })?;
+    check(made.1.is_ok(), "a new directory failed for want of memory")?;
+    check(!made.0, "a new directory needed no commit")?;
+    // The next file to remove needs its inode.
+    root.rmdir(b"mine").map_err(|_| "a directory stayed")?;
+    leave_no_room(&fs, &mut files)?;
+    let written = without_commits(move || writes.write_at(WriteAt::Offset(0), b"x").map(drop))?;
+    check(written.1.is_ok(), "a write failed for want of memory")?;
+    check(!written.0, "a write needed no commit")?;
+    leave_no_room(&fs, &mut files)?;
+    let stored = without_commits(move || stores.page_mkwrite(1))?;
+    check(
+        stored == (true, Err(Errno::ENOMEM)),
+        "a store waited for memory with the lock of its file",
+    )?;
+    fs.unmounted();
+    Ok(())
 }
 
 /// Changes go on while there is no memory for a commit, until the transaction
