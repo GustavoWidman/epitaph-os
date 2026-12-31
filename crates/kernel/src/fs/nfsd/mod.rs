@@ -1,5 +1,4 @@
-//! The NFS server: files of this machine for clients of NFS 4.1 and 4.2, which
-//! can only read them.
+//! The NFS server: files of this machine for clients of NFS 4.1 and 4.2.
 //!
 //! What requests mean and what clients have is in the crate `nfsd`, which knows
 //! of no file and no socket. Here are its [files](files), its
@@ -15,11 +14,13 @@
 //! [`Limits`](nfsd::limits::Limits) and [`traffic`].
 
 mod caches;
+mod changes;
 mod channel;
 mod connection;
 pub mod control;
 mod files;
 mod identity;
+mod losses;
 pub(super) mod nodes;
 pub mod rpc;
 mod server;

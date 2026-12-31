@@ -483,6 +483,7 @@ impl Node {
     pub(super) fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
         self.shared.is_up()?;
         if self.kind != Kind::File {
+            // The changes of all other files, too: the NFS server relies on it.
             return self.shared.commit(None);
         }
         let written = self.write_back();

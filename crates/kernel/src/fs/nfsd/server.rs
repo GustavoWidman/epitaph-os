@@ -31,6 +31,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
 use super::{
     connection::{prepare, Arrived, Connection, Row},
     files::Files,
+    losses::Losses,
     traffic::{Bell, Load, Traffic},
     Nfsd,
 };
@@ -98,6 +99,7 @@ pub struct Server {
     /// Clients know it by this, also after it was started again.
     pub name: Vec<u8>,
     state: Mutex<State<Arc<OpenFile>>>,
+    pub losses: Losses,
     table: Mutex<Table>,
     row: Arc<Row>,
     pub traffic: Arc<Traffic>,
@@ -138,6 +140,7 @@ impl Server {
             limits,
             name,
             state: Mutex::new(State::new(limits, instance as u32, random())),
+            losses: Losses::new(),
             table: Mutex::new(Table {
                 known: Connections::new(limits.connections),
                 all: Vec::new(),
