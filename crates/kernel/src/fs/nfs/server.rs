@@ -241,6 +241,18 @@ enum Pause {
     Reached,
 }
 
+/// What comes of the order whose turn it is.
+enum Next {
+    /// It is on its way.
+    Goes,
+    /// There is none, or no place for it yet.
+    Waits,
+    /// The server does not want this client.
+    Fails(Status),
+    /// It opens a file, and the client needs room for so many first.
+    NeedsRoom(usize),
+}
+
 /// What goes out. Records follow each other whole, whoever sends them.
 #[derive(Default)]
 struct Out {
@@ -485,8 +497,7 @@ impl Server {
                 head: Head::new(),
                 news: SpinLock::new(News::NoneYet),
             });
-            let whom = Whom::Caller(waiting.clone());
-            self.submit(Order::new(request, leaves, body.cloned(), patience, whom)?);
+            self.submit_for(&waiting, request, leaves, body, patience)?;
             // It may be anywhere in a call, even in another socket that copies
             // from a mapped file of the server.
             if sched::has_room(SENDING) {
@@ -510,6 +521,22 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Has `request` of a caller go out in its turn. Apart from
+    /// [`Server::ask`], which sends with what is left of the stack.
+    #[inline(never)]
+    fn submit_for(
+        &self,
+        waiting: &Arc<Waiting>,
+        request: Request,
+        leaves: Leaves,
+        body: Option<&Arc<Body>>,
+        patience: &Patience,
+    ) -> Result<()> {
+        let whom = Whom::Caller(waiting.clone());
+        self.submit(Order::new(request, leaves, body.cloned(), patience, whom)?);
+        Ok(())
     }
 
     /// Has the server carry out `request`, not before the time `not_before`,
@@ -584,49 +611,81 @@ impl Server {
         );
     }
 
-    /// Sends as many of the orders as there is a place for, in their turn.
+    /// Sends as many of the orders as there is a place for, in their turn. It
+    /// is deep in the stack while the connection takes what they come to, so
+    /// all else is done by functions that are over by then.
     fn start_orders(&self) {
         loop {
-            let wanted = {
+            let next = {
                 let mut out = self.out.lock();
                 // The thread goes on once the connection took that.
                 if out.waiting() > MOST_WAITING && (!out.flush() || out.waiting() > MOST_WAITING) {
                     return;
                 }
-                let mut state = self.state.lock();
-                if state.pause != Pause::No {
-                    return;
+                let next = self.begin_next(&mut out);
+                if matches!(next, Next::Goes) {
+                    self.flush(&mut out);
+                    continue;
                 }
-                let now = now();
-                let is_due = |order: &Order| order.not_before <= now;
-                let Some(at) = state.orders.iter().position(is_due) else {
-                    return;
+                next
+            };
+            if !self.is_made_ready(next) {
+                return;
+            }
+        }
+    }
+
+    /// Puts the first order whose time has come in `out`, if there is a place
+    /// for it.
+    #[inline(never)]
+    fn begin_next(&self, out: &mut Out) -> Next {
+        let mut state = self.state.lock();
+        if state.pause != Pause::No {
+            return Next::Waits;
+        }
+        let now = now();
+        let is_due = |order: &Order| order.not_before <= now;
+        let Some(at) = state.orders.iter().position(is_due) else {
+            return Next::Waits;
+        };
+        let ask = state.orders.iter().nth(at).expect("the order").ask;
+        match state.client.begin(now, &ask) {
+            Begun::Go(sending) => {
+                let mut taken = take_at(&mut state.orders, at);
+                let order = taken.pop_front().expect("the order");
+                let message = state.keep(order.call, &sending);
+                drop(state);
+                self.put(out, &sending, message);
+                Next::Goes
+            }
+            Begun::Wait => Next::Waits,
+            Begun::Failed(status) => Next::Fails(status),
+            Begun::NeedsRoom => Next::NeedsRoom(state.client.room_wanted()),
+        }
+    }
+
+    /// Does what `next` asks for, without the locks that it was found under.
+    /// Returns whether another order may go out then.
+    #[inline(never)]
+    fn is_made_ready(&self, next: Next) -> bool {
+        match next {
+            Next::Goes => true,
+            Next::Waits => false,
+            Next::Fails(status) => {
+                self.end_orders(|| End::Refused(status), |_| true);
+                false
+            }
+            Next::NeedsRoom(wanted) => {
+                // Neither made nor freed under the lock.
+                let Ok(room) = Room::new(wanted) else {
+                    let opens = |order: &mut Order| order.ask.opening.is_some();
+                    self.end_orders(|| End::Unsent(Errno::ENOMEM), opens);
+                    return false;
                 };
-                let ask = state.orders.iter().nth(at).expect("the order").ask;
-                match state.client.begin(now, &ask) {
-                    Begun::Go(sending) => {
-                        let mut taken = take_at(&mut state.orders, at);
-                        let order = taken.pop_front().expect("the order");
-                        let message = state.keep(order.call, &sending);
-                        drop(state);
-                        self.push(&mut out, &sending, message);
-                        continue;
-                    }
-                    Begun::Wait => return,
-                    Begun::Failed(status) => {
-                        drop((state, out));
-                        return self.end_orders(|| End::Refused(status), |_| true);
-                    }
-                    Begun::NeedsRoom => state.client.room_wanted(),
-                }
-            };
-            // Neither made nor freed under the lock.
-            let Ok(room) = Room::new(wanted) else {
-                let opens = |order: &mut Order| order.ask.opening.is_some();
-                return self.end_orders(|| End::Unsent(Errno::ENOMEM), opens);
-            };
-            let old = self.state.lock().client.grow(room);
-            drop(old);
+                let old = self.state.lock().client.grow(room);
+                drop(old);
+                true
+            }
         }
     }
 
@@ -805,15 +864,22 @@ impl Server {
     /// Puts a request behind what goes out, and as much of that as there is room
     /// for into the socket. The thread sees to the rest.
     fn push(&self, out: &mut Out, sending: &Sending, message: Message) {
+        self.put(out, sending, message);
+        self.flush(out);
+    }
+
+    /// Puts `message` behind what waits for the connection.
+    #[inline(never)]
+    fn put(&self, out: &mut Out, sending: &Sending, message: Message) {
         match message.pieces() {
-            Some(pieces) => self.push_pieces(out, pieces),
+            Some(pieces) => out.left.extend(pieces),
             // Without memory it is as if it was lost on the way.
             None => self.state.lock().client.unsent(now(), sending),
         }
     }
 
-    fn push_pieces(&self, out: &mut Out, pieces: impl IntoIterator<Item = Bytes>) {
-        out.left.extend(pieces);
+    /// Gives the connection what waits for it, as much as it takes.
+    fn flush(&self, out: &mut Out) {
         if !out.flush() {
             self.bell.ring();
         }
@@ -1162,7 +1228,8 @@ impl Server {
         if out.left.len() >= MOST_LEFT {
             return Err(Errno::ENOBUFS);
         }
-        self.push_pieces(&mut out, [Bytes::from_vec(reply.bytes)]);
+        out.left.push_back(Bytes::from_vec(reply.bytes));
+        self.flush(&mut out);
         Ok(())
     }
 
