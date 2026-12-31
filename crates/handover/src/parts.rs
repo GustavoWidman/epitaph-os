@@ -221,6 +221,7 @@ sections! {
     8 Credentials "credentials" version 3,
     87 NetlinkSocket "netlink socket" version 2,
     81 PacketFilter "packet filter" version 2,
+    179 LegacyTables "tables of iptables-legacy" version 1,
     82 TrackedConnections "tracked connections" version 2,
     7 File "file" version 25 with the bytes of 22,
     148 LoopDisk "loop disk" version 1,

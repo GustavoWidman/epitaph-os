@@ -10,8 +10,8 @@ use crate::{
         DiskSettings, Epoll, EventFd, File, FrameMarks, Frames, FurtherOptions, FuseConnection,
         FuseFiles, FuseLockOwners, FuseOpens, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
         GroupReports, Groups, Handlers, Handles, Heard, Interests, Interface, InterfaceAddress,
-        Interfaces, IoRing, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log,
-        LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
+        Interfaces, IoRing, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, LegacyTables,
+        Locks, Log, LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
         MappedTarget, MemoryAttributes, MemoryDisk, MemoryFilesystem, MemoryFrames, MemoryInodes,
         MemoryNames, MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile,
         Namespace, NativeQueue, Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers,
@@ -114,6 +114,8 @@ pub struct Record {
     pub netlink_sockets: Vec<NetlinkSocket>,
     /// Its parts, in order.
     pub packet_filter: Vec<PacketFilter>,
+    /// The same of its tables of `iptables-legacy`.
+    pub legacy_tables: Vec<LegacyTables>,
     /// The same of the connections that it knows of.
     pub tracked_connections: Vec<TrackedConnections>,
     /// By their sockets, and those of one in their order.
@@ -363,6 +365,7 @@ impl Record {
             frames: Vec::new(),
             netlink_sockets: Vec::new(),
             packet_filter: Vec::new(),
+            legacy_tables: Vec::new(),
             tracked_connections: Vec::new(),
             notices: Vec::new(),
             epolls: Vec::new(),
@@ -564,6 +567,7 @@ impl Record {
         all(taker, &self.credentials)?;
         all(taker, &self.netlink_sockets)?;
         all(taker, &self.packet_filter)?;
+        all(taker, &self.legacy_tables)?;
         all(taker, &self.tracked_connections)?;
         all(taker, &self.files)?;
         all(taker, &self.loop_disks)?;
@@ -809,6 +813,7 @@ pub(crate) struct Parts {
     frames: Vec<Frames>,
     netlink_sockets: Vec<NetlinkSocket>,
     packet_filter: Vec<PacketFilter>,
+    legacy_tables: Vec<LegacyTables>,
     tracked_connections: Vec<TrackedConnections>,
     notices: Vec<Notices>,
     epolls: Vec<Epoll>,
@@ -966,6 +971,7 @@ impl Parts {
             Frames::KIND => found.read_into(&mut self.frames),
             NetlinkSocket::KIND => found.read_into(&mut self.netlink_sockets),
             PacketFilter::KIND => found.read_into(&mut self.packet_filter),
+            LegacyTables::KIND => found.read_into(&mut self.legacy_tables),
             TrackedConnections::KIND => found.read_into(&mut self.tracked_connections),
             Notices::KIND => found.read_into(&mut self.notices),
             Epoll::KIND => found.read_into(&mut self.epolls),
@@ -1142,6 +1148,7 @@ impl Parts {
             frames: self.frames,
             netlink_sockets: self.netlink_sockets,
             packet_filter: self.packet_filter,
+            legacy_tables: self.legacy_tables,
             tracked_connections: self.tracked_connections,
             notices: self.notices,
             epolls: self.epolls,

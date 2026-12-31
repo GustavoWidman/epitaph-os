@@ -1278,6 +1278,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
             record.packet_filter.clear();
+            record.legacy_tables.clear();
             record.tracked_connections.clear();
             super::native::remove(record);
             super::rings::remove(record);

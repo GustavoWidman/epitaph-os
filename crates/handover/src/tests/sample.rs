@@ -3039,6 +3039,7 @@ fn machine_and_program() -> Record {
         frames: Vec::new(),
         netlink_sockets: Vec::new(),
         packet_filter: Vec::new(),
+        legacy_tables: Vec::new(),
         tracked_connections: Vec::new(),
         notices: Vec::new(),
         epolls: vec![

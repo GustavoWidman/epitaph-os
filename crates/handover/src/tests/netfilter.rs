@@ -14,7 +14,8 @@ type Damage = fn(&mut Record);
 /// The port of the socket that tables of it belong to.
 const OWNER: u32 = 4242;
 
-/// Gives `record` a filter in two parts, and a socket that tables belong to.
+/// Gives `record` a filter in two parts with tables of `iptables-legacy`, and a
+/// socket that tables belong to.
 pub fn add(record: &mut Record) {
     let number = record.netlink_sockets.len() as u32 + 1;
     record.netlink_sockets.push(NetlinkSocket {
@@ -37,6 +38,11 @@ pub fn add(record: &mut Record) {
         messages: Bytes(messages.into()),
     };
     record.packet_filter = vec![part(vec![OWNER], b"rules"), part(vec![], b"more")];
+    let part = |messages: &[u8]| LegacyTables {
+        net: INITIAL,
+        messages: Bytes(messages.into()),
+    };
+    record.legacy_tables = vec![part(b"table"), part(b"entries")];
     let part = |connections: &[u8]| TrackedConnections {
         net: INITIAL,
         memory: 1024,
@@ -57,12 +63,24 @@ fn after(change: impl FnOnce(&mut Record)) -> String {
 #[test]
 fn a_filter_fits_its_owners() {
     let gone = "packet filter: a table of a socket that is not there";
-    let cases: [(&str, Damage); 11] = [
+    let cases: [(&str, Damage); 14] = [
         ("fits", |record| record.tracked_connections.clear()),
         ("tracked connections: a part that says nothing", |record| {
             record.tracked_connections[1].connections.0.clear()
         }),
-        ("fits", |record| record.packet_filter.clear()),
+        ("fits", |record| record.legacy_tables.clear()),
+        (
+            "tables of iptables-legacy: a part that says nothing",
+            |record| record.legacy_tables[1].messages.0.clear(),
+        ),
+        (
+            "tables of iptables-legacy: tables without a filter",
+            |record| record.packet_filter.clear(),
+        ),
+        ("fits", |record| {
+            record.packet_filter.clear();
+            record.legacy_tables.clear();
+        }),
         ("fits", |record| record.packet_filter[0].owners.clear()),
         ("packet filter: one that says nothing", |record| {
             record.packet_filter[1].messages.0.clear()

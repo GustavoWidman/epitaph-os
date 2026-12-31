@@ -165,6 +165,8 @@ fn add_twins(record: &mut Record, net: u32) {
     file(record, To::NetlinkSocket(number));
     let filter = record.packet_filter[0].clone();
     record.packet_filter.push(PacketFilter { net, ..filter });
+    let tables = record.legacy_tables[0].clone();
+    record.legacy_tables.push(LegacyTables { net, ..tables });
     let connections = record.tracked_connections[0].clone();
     let twin = TrackedConnections { net, ..connections };
     record.tracked_connections.push(twin);
