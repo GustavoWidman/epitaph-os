@@ -239,6 +239,7 @@ sections! {
     159 FuseConnection "connection of FUSE" version 1,
     160 FuseFiles "files of FUSE" version 1,
     161 FuseOpens "opens of FUSE" version 1,
+    162 FuseLockOwners "lock owners of FUSE" version 1,
     9 Process "process" version 7,
     142 ConsoleControl "control of virtual consoles" version 1,
     107 CallFilter "seccomp filter" version 1,

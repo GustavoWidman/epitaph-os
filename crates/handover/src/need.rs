@@ -172,10 +172,11 @@ pub struct Costs {
     pub nfs_open: u64,
     pub nfs_owner: u64,
     /// The connection to a server of FUSE with its filesystem, a file of one that
-    /// the kernel knows, and an open file or device.
+    /// the kernel knows, an open file or device, and who may have locks there.
     pub fuse_connection: u64,
     pub fuse_file: u64,
     pub fuse_open: u64,
+    pub fuse_lock_owner: u64,
     /// A control group, but for the bytes of its name.
     pub control_group: u64,
     /// Frames in a row that one of them pays for.
@@ -325,9 +326,12 @@ impl Record {
         let files = self.fuse_files.iter().map(|all| all.files.len());
         let opens = self.fuse_opens.iter();
         let opens = opens.map(|all| all.opens.len() + all.devices.len());
+        let owners = self.fuse_lock_owners.iter();
+        let owners = owners.map(|all| all.tables.len() + all.files.len());
         self.fuse_connections.len() as u64 * costs.fuse_connection
             + files.sum::<usize>() as u64 * costs.fuse_file
             + opens.sum::<usize>() as u64 * costs.fuse_open
+            + owners.sum::<usize>() as u64 * costs.fuse_lock_owner
     }
 
     /// The bytes that a kernel takes to make the disks that are made of files and
@@ -900,6 +904,7 @@ impl Costs {
             fuse_connection: 0,
             fuse_file: 0,
             fuse_open: 0,
+            fuse_lock_owner: 0,
             control_group: 0,
             payer: 0,
             swap_area: 0,
@@ -1230,6 +1235,7 @@ mod tests {
         assert_eq!(count(|costs| costs.fuse_connection = 1), 2);
         assert_eq!(count(|costs| costs.fuse_file = 1), 3);
         assert_eq!(count(|costs| costs.fuse_open = 1), 8);
+        assert_eq!(count(|costs| costs.fuse_lock_owner = 1), 4);
         // Two of a file, and one of the memory that programs share.
         assert_eq!(count(|costs| costs.page_of_file = 1), 2);
         let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));

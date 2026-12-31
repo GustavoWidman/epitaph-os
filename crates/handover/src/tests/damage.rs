@@ -175,6 +175,7 @@ fn least(mut record: Record) -> Vec<u8> {
     record.fuse_connections.clear();
     record.fuse_files.clear();
     record.fuse_opens.clear();
+    record.fuse_lock_owners.clear();
     record.autofs_files.clear();
     record.log = None;
     record.screens.clear();

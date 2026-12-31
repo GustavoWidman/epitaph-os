@@ -25,6 +25,8 @@ const ROOT: u64 = 1;
 const DATA: u64 = 4;
 const STALE: u64 = 9;
 
+const NOT_OPEN: &str = "a file that is not open at the server";
+
 /// What is wrong with it.
 type Damage = fn(&mut Record);
 
@@ -263,6 +265,24 @@ pub fn add(record: &mut Record) {
         ),
         opens(OVER, vec![], vec![device(open + 7, 0)]),
     ]);
+    let table = |descriptors, name| FuseLockTable { descriptors, name };
+    let locks_of = |file, name, is_whole| FuseLockFile {
+        file,
+        name,
+        is_whole,
+    };
+    record.fuse_lock_owners.extend([
+        FuseLockOwners {
+            connection: CONNECTION,
+            tables: vec![table(1, 1 << 63)],
+            files: vec![locks_of(open, 12, true), locks_of(open + 2, 11, false)],
+        },
+        FuseLockOwners {
+            connection: OVER,
+            tables: vec![table(1, 11)],
+            files: vec![],
+        },
+    ]);
 }
 
 /// Takes all of that from `record` again, for who adds other files and mounts.
@@ -288,6 +308,7 @@ pub fn take_away(record: &mut Record) {
     record.fuse_connections.clear();
     record.fuse_files.clear();
     record.fuse_opens.clear();
+    record.fuse_lock_owners.clear();
 }
 
 fn after(change: impl FnOnce(&mut Record)) -> String {
@@ -490,7 +511,7 @@ fn an_open_file_is_open_at_the_server() {
     let not = after(|record| {
         opens(record).remove(1);
     });
-    assert_eq!(not, "file: a file that is not open at the server");
+    assert_eq!(not, format!("file: {NOT_OPEN}"));
     let path = after(|record| {
         let open = opens(record).remove(1);
         let mut all = record.files.iter_mut();
@@ -498,6 +519,50 @@ fn an_open_file_is_open_at_the_server() {
         file.unwrap().flags |= 0o10_000_000;
     });
     assert_eq!(path, "fits");
+}
+
+fn owners(record: &mut Record) -> &mut FuseLockOwners {
+    &mut record.fuse_lock_owners[0]
+}
+
+#[test]
+fn a_server_knows_owners_of_locks_apart() {
+    let twice = "two owners with one name";
+    let none = "no such connection";
+    look(
+        "lock owners of FUSE",
+        &[
+            ("owners out of order", |record| {
+                owners(record).files.swap(0, 1);
+            }),
+            ("owners out of order", |record| {
+                let own = owners(record).clone();
+                record.fuse_lock_owners.insert(1, own);
+            }),
+            (none, |record| record.fuse_lock_owners[1].connection = 4),
+            (none, |record| {
+                let own = &mut record.fuse_lock_owners[1];
+                own.connection = 4;
+                own.tables.clear();
+                own.files = vec![FuseLockFile {
+                    file: 1,
+                    name: 1,
+                    is_whole: false,
+                }];
+            }),
+            ("no such descriptors", |record| {
+                owners(record).tables[0].descriptors = 77;
+            }),
+            // It is open at no server, or at another one.
+            (NOT_OPEN, |record| owners(record).files[1].file += 60_000),
+            (NOT_OPEN, |record| {
+                let file = owners(record).files.pop().unwrap();
+                record.fuse_lock_owners[1].files.push(file);
+            }),
+            (twice, |record| owners(record).files[0].name = 11),
+            (twice, |record| owners(record).tables[0].name = 11),
+        ],
+    );
 }
 
 /// The checks take no longer for each file and open file if there are more.
