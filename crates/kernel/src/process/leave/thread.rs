@@ -86,6 +86,7 @@ pub fn recorded(
         restart: _,
         may_restart: _,
         makes_again: _,
+        at: _,
         resume,
         stake: _,
         vfork: _,

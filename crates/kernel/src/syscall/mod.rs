@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{syscall_return, Errno, Personality, Syscall, Sysno, AT_FDCWD};
+use abi::{syscall_return, Errno, OpenFlags, Personality, Syscall, Sysno, AT_FDCWD};
 use vfs::Caller;
 
 use self::{attr::XattrTarget, remote::Direction};
@@ -64,7 +64,7 @@ use crate::{
     log,
     process::{
         count_read, count_write, current, signal::Left, trace, with_cred, with_files, with_fs,
-        with_thread, Like, Restart, Rested, Thread,
+        with_thread, Interrupted, Like, Restart, Rested, Thread,
     },
     profile::{self, Work},
     uaccess, uring,
@@ -152,6 +152,71 @@ pub(crate) fn begins_at_gate(frame: &TrapFrame) -> bool {
     })
 }
 
+/// Whether the call in `frame` changes nothing but what it says to its caller,
+/// so that it may end at any wait for a server and be made again.
+pub(crate) fn only_reads(frame: &TrapFrame) -> bool {
+    let number = frame.syscall_number();
+    if number & abi::native::CALL != 0 {
+        return false;
+    }
+    let call = HOST_PERSONALITY.decode_syscall(number, frame.syscall_args());
+    let changes = [
+        OpenFlags::O_ACCMODE,
+        OpenFlags::O_CREAT,
+        OpenFlags::O_TRUNC,
+        OpenFlags::__O_TMPFILE,
+    ];
+    let opens = |flags: u64| changes.iter().all(|bits| flags as u32 & bits.0 == 0);
+    call.is_ok_and(|call| match call.sysno {
+        Sysno::open => opens(call.args[1]),
+        Sysno::openat => opens(call.args[2]),
+        // These say how much of theirs has moved, and go on behind that.
+        Sysno::read
+        | Sysno::pread64
+        | Sysno::readv
+        | Sysno::preadv
+        | Sysno::preadv2
+        | Sysno::sendfile => true,
+        Sysno::stat
+        | Sysno::lstat
+        | Sysno::fstat
+        | Sysno::newfstatat
+        | Sysno::statx
+        | Sysno::statfs
+        | Sysno::fstatfs
+        | Sysno::access
+        | Sysno::faccessat
+        | Sysno::faccessat2
+        | Sysno::readlink
+        | Sysno::readlinkat
+        | Sysno::getdents
+        | Sysno::getdents64
+        | Sysno::getxattr
+        | Sysno::lgetxattr
+        | Sysno::fgetxattr
+        | Sysno::listxattr
+        | Sysno::llistxattr
+        | Sysno::flistxattr
+        | Sysno::chdir
+        | Sysno::fchdir => true,
+        _ => false,
+    })
+}
+
+/// The `result` of the call in `frame`, whose wait `gave_way` to a rest or not.
+/// If it did, the call has no answer, and what it made of that is no error of
+/// its own. But one that sends what it reads may fail at that too.
+fn without_way(frame: &TrapFrame, result: Result, gave_way: bool) -> Result {
+    if !gave_way || result.is_ok() {
+        return result;
+    }
+    let call = HOST_PERSONALITY.decode_syscall(frame.syscall_number(), frame.syscall_args());
+    match call.is_ok_and(|call| call.sysno == Sysno::sendfile) {
+        true => result,
+        false => Err(Errno::EINTR),
+    }
+}
+
 /// Makes the call in `frame` again, which nothing but a rest of all programs
 /// interrupted. The program does not see that, and neither does a filter or a
 /// tracer, which let the call through before.
@@ -184,8 +249,10 @@ pub(crate) fn make_again(frame: &mut TrapFrame, rested: Rested) -> Option<Restar
         Err(Errno::EAGAIN) if waits_on_word => Ok(0),
         result => result,
     };
-    let restart = with_thread(Thread::take_restart);
-    settle(frame, result, restart, left)
+    let interrupted = with_thread(Thread::take_interrupted);
+    let gave_way = interrupted.is_some_and(|it| it.gave_way);
+    let result = without_way(frame, result, gave_way);
+    settle(frame, result, interrupted.map(|it| it.restart), left)
 }
 
 /// How many bytes the `call` has moved of what it goes on with.
@@ -301,9 +368,22 @@ fn measured(call: Syscall, handle: impl FnOnce(Syscall) -> Result) -> Result {
 /// Has the program see the `result` of its call, and returns how the call
 /// starts over if a signal interrupted it.
 #[inline]
-fn interruption(frame: &mut TrapFrame, result: Result) -> Option<Restart> {
+pub(crate) fn interruption(frame: &mut TrapFrame, result: Result) -> Option<Restart> {
     frame.set_return(syscall_return(result));
-    let restart = with_thread(Thread::take_restart)?;
+    let interrupted = with_thread(Thread::take_interrupted)?;
+    after_interruption(frame, result, interrupted)
+}
+
+/// Apart from [`interruption`], as every call has the stack of that below it.
+#[cold]
+#[inline(never)]
+fn after_interruption(
+    frame: &mut TrapFrame,
+    result: Result,
+    interrupted: Interrupted,
+) -> Option<Restart> {
+    let Interrupted { restart, gave_way } = interrupted;
+    let result = without_way(frame, result, gave_way);
     settle(frame, result, Some(restart), Left::default())
 }
 

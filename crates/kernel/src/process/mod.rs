@@ -44,6 +44,7 @@ pub mod trace;
 pub mod translation;
 mod usage;
 mod wait;
+pub mod way;
 pub mod work;
 pub mod workers;
 
@@ -100,6 +101,7 @@ pub use self::usage::{
 };
 use self::usage::{FaultCounter, IoCounter};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
+use self::way::Unread;
 use crate::{
     aio,
     arch::{TrapFrame, UserContext},
@@ -1334,7 +1336,7 @@ impl Mm {
     /// `f`'s result as it was. Pages that a program may need after those
     /// that `f` mapped are read ahead, and `f` does not wait for them.
     pub fn with_faults<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> R {
-        let result = self.with_reads(FaultFrom::Kernel, || {
+        let (result, _) = self.with_reads(FaultFrom::Kernel, || {
             let mut space = self.alone();
             let result = f(&mut space);
             let (missing, remains) = (space.take_missing(), space.take_remains());
@@ -1344,7 +1346,7 @@ impl Mm {
             }
             (result, missing)
         });
-        result.0
+        result
     }
 
     /// Runs `copy` on each page's part of the `len` bytes at `start`, with
@@ -1382,17 +1384,19 @@ impl Mm {
     /// Runs `f`, which says what page it misses, until it misses none or
     /// that cannot be read, with none of the locks that `f` takes held while
     /// it is. Also says whether a page was read, or why the one it misses
-    /// cannot be.
+    /// is not there.
     fn with_reads<R>(
         &self,
         from: FaultFrom,
         mut f: impl FnMut() -> (R, Option<Missing>),
-    ) -> (R, Result<bool, Fault>) {
+    ) -> (R, Result<bool, Unread>) {
         let mut has_read = false;
         loop {
             let (result, missing) = f();
             let read = |missing: &Missing| {
-                profile::measure(Work::PAGE_READ, || sched::patiently(|| missing.resolve()))
+                way::read_page(from, || {
+                    profile::measure(Work::PAGE_READ, || sched::patiently(|| missing.resolve()))
+                })
             };
             match missing {
                 Some(next) if next.is_next() => {
@@ -1429,7 +1433,12 @@ impl Mm {
         from: FaultFrom,
     ) -> Result<(), Fault> {
         let (resolved, read) = self.with_reads(from, || self.resolve(address, access));
-        let has_read = read?;
+        let has_read = match read {
+            Ok(has_read) => has_read,
+            Err(Unread::Fault(why)) => return Err(why),
+            // The thread comes back for the page.
+            Err(Unread::GaveWay) => return Ok(()),
+        };
         resolved?;
         thread.faults.count(has_read);
         Ok(())
@@ -1785,6 +1794,16 @@ impl Completion {
     }
 }
 
+/// What ended a wait of a thread before it had what it waited for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Interrupted {
+    /// How the call goes on.
+    pub restart: Restart,
+    /// The wait [gave way](way) to a rest, which its call may have turned into
+    /// another error.
+    pub gave_way: bool,
+}
+
 /// The user side of a task.
 pub struct Thread {
     /// When this thread was created, on the host clock.
@@ -1836,12 +1855,14 @@ pub struct Thread {
     owes_stop: AtomicBool,
     pub translation: translation::Translation,
     /// How to restart the system call a signal interrupts.
-    restart: IrqSpinLock<Option<Restart>>,
+    restart: IrqSpinLock<Option<Interrupted>>,
     /// Whether `restart` says so, which is seldom and which every call asks.
     may_restart: AtomicBool,
     /// Whether the kernel makes a call of it again of which something is left.
     /// Only the thread itself changes and reads it.
     makes_again: AtomicBool,
+    /// What it does in the kernel, for its waits.
+    at: way::At,
     /// The interrupted call that `restart_syscall` or the kernel goes on with.
     resume: IrqSpinLock<Option<signal::Kept>>,
     /// What the thread waits for in `semop` while it rests.
@@ -1943,6 +1964,7 @@ impl Thread {
             restart: IrqSpinLock::new(None),
             may_restart: AtomicBool::new(false),
             makes_again: AtomicBool::new(false),
+            at: way::At::new(),
             resume: IrqSpinLock::new(None),
             semaphore_wait: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
@@ -2223,8 +2245,18 @@ impl Thread {
 
     /// Records how to restart the call a signal is interrupting.
     pub fn set_restart(&self, restart: Restart) {
-        *self.restart.lock() = Some(restart);
+        *self.restart.lock() = Some(Interrupted {
+            restart,
+            gave_way: false,
+        });
         self.may_restart.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that the wait that was just interrupted [gave way](way).
+    fn note_way(&self) {
+        if let Some(interrupted) = &mut *self.restart.lock() {
+            interrupted.gave_way = true;
+        }
     }
 
     /// Does `change` to what is left of the call, if a rest has interrupted it.
@@ -2235,7 +2267,10 @@ impl Thread {
             return false;
         }
         match &mut *self.restart.lock() {
-            Some(Restart::Rested(rested)) => {
+            Some(Interrupted {
+                restart: Restart::Rested(rested),
+                ..
+            }) => {
                 change(&mut rested.left);
                 true
             }
@@ -2250,6 +2285,12 @@ impl Thread {
 
     #[inline]
     pub fn take_restart(&self) -> Option<Restart> {
+        self.take_interrupted().map(|it| it.restart)
+    }
+
+    /// [`Thread::take_restart`], with the note on how the wait ended.
+    #[inline]
+    pub(crate) fn take_interrupted(&self) -> Option<Interrupted> {
         // Only the thread itself says so and asks.
         if !self.may_restart.load(Ordering::Relaxed) {
             return None;
