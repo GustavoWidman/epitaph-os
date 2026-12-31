@@ -21,10 +21,11 @@ pub const FILES: &str = "/tmp/nfsd/files";
 /// Seconds, the least that it takes.
 pub const LEASE: u64 = 10;
 /// Later than any test.
-const NEVER: u32 = i32::MAX as u32;
+pub const NEVER: u32 = i32::MAX as u32;
 /// Of an export: ports above 1023 are fine, a file is not looked for in the
 /// directory that is exported, and the export has a number for a name.
 const FLAGS: u32 = 0x2 | 0x400 | 0x2000;
+const READ_ONLY: u32 = 0x1;
 const ENODEV: i32 = 19;
 /// What is mounted here.
 const DIRS: [(&str, &str); 3] = [
@@ -60,6 +61,8 @@ pub struct Nfsd {
     clients: Vec<&'static str>,
     /// What it exports. The place of each is its number.
     exports: Vec<String>,
+    /// How it exports that.
+    flags: u32,
 }
 
 impl Nfsd {
@@ -70,9 +73,21 @@ impl Nfsd {
         Nfsd::serving("127.0.0.1")
     }
 
+    /// [`new`](Self::new) for a test that changes nothing over NFS, which a
+    /// server is enough for that only reads.
+    pub fn reading() -> Nfsd {
+        must(unshare(CLONE_NEWNET), "unshare");
+        Machine::of(unsafe { sys::getpid() }).raise("lo");
+        Nfsd::begin("127.0.0.1", false)
+    }
+
     /// Serves the machine with the address `client`, from the network that the
     /// caller is in.
     pub fn serving(client: &'static str) -> Nfsd {
+        Nfsd::begin(client, true)
+    }
+
+    fn begin(client: &'static str, writes: bool) -> Nfsd {
         must(unshare(CLONE_NEWNS), "unshare");
         must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
         for (dir, kind) in DIRS {
@@ -82,6 +97,10 @@ impl Nfsd {
                 Err(ENODEV) => skip(format!("the kernel has no {kind}")),
                 result => must(result, kind),
             };
+        }
+        // What a server has whose clients can keep a file from others.
+        if writes && fs::metadata(format!("{HERE}/control/unlock_filesystem")).is_err() {
+            skip("the NFS server only reads");
         }
         for name in ["nfsv4leasetime", "nfsv4gracetime"] {
             control(name, &LEASE.to_string());
@@ -100,6 +119,7 @@ impl Nfsd {
             known,
             clients: vec![client],
             exports: vec![FILES.into()],
+            flags: if writes { FLAGS } else { FLAGS | READ_ONLY },
         };
         server.start();
         server
@@ -109,7 +129,7 @@ impl Nfsd {
         // It forgets these with each stop.
         self.clients.iter().for_each(|client| allow(client));
         for (number, path) in self.exports.iter().enumerate() {
-            export(number, path);
+            export(number, path, self.flags);
         }
         control("portlist", "tcp 2049");
         control("threads", "8");
@@ -126,7 +146,7 @@ impl Nfsd {
         let path = format!("{FILES}/{name}");
         must(fs::create_dir(&path), &path);
         must(mount("tmpfs", &path, "tmpfs", 0), &path);
-        export(self.exports.len(), &path);
+        export(self.exports.len(), &path, self.flags);
         self.exports.push(path);
     }
 
@@ -191,7 +211,7 @@ impl Nfsd {
 }
 
 /// Tells the server something that it would ask a program for.
-fn tell(what: &str, line: &str) {
+pub fn tell(what: &str, line: &str) {
     let path = format!("/proc/self/net/rpc/{what}/channel");
     must(write(&path, line), &path);
 }
@@ -200,10 +220,10 @@ fn allow(client: &str) {
     tell("auth.unix.ip", &format!("nfsd {client} {NEVER} test"));
 }
 
-fn export(number: usize, path: &str) {
+fn export(number: usize, path: &str, flags: u32) {
     tell(
         "nfsd.export",
-        &format!("test {path} {NEVER} {FLAGS} 65534 65534 {number}"),
+        &format!("test {path} {NEVER} {flags} 65534 65534 {number}"),
     );
     // Its number as the four bytes that begin the handles of its files.
     tell(
@@ -258,8 +278,18 @@ fn clients() -> Vec<String> {
 }
 
 fn control(name: &str, line: &str) {
+    must(try_control(name, line), &format!("'{line}' to {name}"));
+}
+
+/// Writes a line to a file by which the server is run.
+pub fn try_control(name: &str, line: &str) -> io::Result<()> {
+    write(&format!("{HERE}/control/{name}"), line)
+}
+
+/// What such a file says.
+pub fn said(name: &str) -> String {
     let path = format!("{HERE}/control/{name}");
-    must(write(&path, line), &format!("'{line}' to {path}"));
+    must(fs::read_to_string(&path), &path)
 }
 
 /// Writes a line in one go, as these files want it.

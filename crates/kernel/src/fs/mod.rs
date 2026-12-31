@@ -15,6 +15,7 @@ pub mod memory;
 mod mounts;
 pub mod nameless;
 pub mod nfs;
+pub mod nfsd;
 pub mod nsfs;
 pub mod overlays;
 pub mod places;
@@ -492,6 +493,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"autofs" => autofs::Autofs::mount(next_dev(), options)?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         b"fusectl" => fuse::control(next_dev),
+        b"nfsd" => nfsd::control::filesystem(next_dev),
         _ => return Err(Errno::ENODEV),
     })
 }
@@ -546,7 +548,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 21] = [
+pub const TYPES: [&str; 22] = [
     "autofs",
     "configfs",
     "debugfs",
@@ -567,6 +569,7 @@ pub const TYPES: [&str; 21] = [
     "fusectl",
     "nfs",
     "nfs4",
+    "nfsd",
     "rpc_pipefs",
 ];
 

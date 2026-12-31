@@ -33,7 +33,7 @@ use crate::{
     epoll::Epoll,
     eventfd::EventFd,
     fs::{
-        self, fuse, nfs,
+        self, fuse, nfs, nfsd,
         nsfs::{self, NsFile},
         written,
     },
@@ -126,6 +126,7 @@ fn look_at_servers(lines: &mut Lines<'_>) {
         .iter()
         .for_each(|why| lines.add(why));
     nfs::in_the_way().iter().for_each(|why| lines.add(why));
+    nfsd::in_the_way().iter().for_each(|why| lines.add(why));
 }
 
 /// One line for each thing, and nothing if there is none. What no process has

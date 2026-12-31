@@ -74,6 +74,7 @@ pub(super) static ROOT: Table = Table {
         ("misc", Entry::File(misc)),
         ("diskstats", Entry::Lines(diskstats)),
         ("filesystems", Entry::File(filesystems)),
+        ("fs", Entry::Dir(&FS)),
         (
             "key-users",
             Entry::Lines(|out| keys::ALL.users(&process::user_ns(), out)),
@@ -102,6 +103,17 @@ pub(super) static ROOT: Table = Table {
         ("version", Entry::File(version)),
         ("vmstat", Entry::Lines(vmstat)),
     ],
+};
+
+/// Where programs mount what they run the NFS server by.
+static FS: Table = Table {
+    id: 26,
+    entries: &[("nfsd", Entry::Dir(&FS_NFSD))],
+};
+
+static FS_NFSD: Table = Table {
+    id: 27,
+    entries: &[],
 };
 
 pub(super) static PRESSURE: Table = Table {

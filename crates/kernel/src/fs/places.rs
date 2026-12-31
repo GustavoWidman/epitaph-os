@@ -159,6 +159,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
                 pseudo::why_not_left(&**filesystem)
             }
             pstore::NAME => pstore::why_not_left(&**filesystem),
+            "nfsd" => Some("the files that the NFS server is run by"),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
     };

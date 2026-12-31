@@ -1246,6 +1246,7 @@ dependencies = [
  "mapper",
  "net",
  "nfs",
+ "nfsd",
  "nvme",
  "order",
  "overlay",
