@@ -325,9 +325,10 @@ fn dead_disks_hold_nothing_up() -> TestResult {
     )
 }
 
-/// The log says which device took long to stop, which did not and for which no
-/// time was left, with what the disks on it had to do, and what all of the time
-/// went to.
+/// The log says which device took long to stop and which did not, with what the
+/// disks on it had to do, and what all of the time went to. Each has a limit of
+/// its own, however long all take together, and none begins to stop after one
+/// that does not.
 fn who_holds_a_stop_up_is_named() -> TestResult {
     const LIMIT: Duration = Duration::from_millis(200);
     let driver = Arc::new(Stubborn {
@@ -340,11 +341,12 @@ fn who_holds_a_stop_up_is_named() -> TestResult {
     // The flush stays under way.
     block::flush_within(Duration::from_millis(10), vec![disk.clone()]);
     let let_go = Arc::new(AtomicBool::new(false));
-    let step = |who: &str, is_done: fn(Duration, bool) -> bool| {
+    let step = |who: &str, limit, is_done: fn(Duration, bool) -> bool| {
         let let_go = let_go.clone();
         device::Step {
             who: who.into(),
             disks: vec![disk.clone()],
+            limit,
             work: Box::new(move || {
                 let start = time::now();
                 let took = || time::now().saturating_duration_since(start);
@@ -356,25 +358,38 @@ fn who_holds_a_stop_up_is_named() -> TestResult {
         }
     };
     let mut cursor = log::end();
-    let slow = step("ktest slow", |took, _| took >= LIMIT);
-    let slow = device::in_turn([slow].into_iter(), time::now() + 50 * LIMIT);
+    // Far more than each of those takes that stop.
+    const PATIENT: Duration = Duration::from_secs(1);
+    let steps = (0..4).map(|_| step("ktest slow", PATIENT, |took, _| took >= PATIENT * 3 / 10));
+    let start = time::now();
+    let slow = device::in_turn(steps);
+    let took_all = time::now().saturating_duration_since(start);
+    static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+    HAS_BEGUN.store(false, Ordering::Relaxed);
     let steps = [
-        step("ktest quick", |_, _| true),
-        step("ktest short", |took, _| took >= LIMIT / 4),
-        step("ktest stuck", |_, is_let_go| is_let_go),
-        step("ktest next", |_, _| true),
+        step("ktest quick", PATIENT, |_, _| true),
+        step("ktest short", PATIENT, |took, _| took >= LIMIT / 4),
+        step("ktest stuck", LIMIT, |_, is_let_go| is_let_go),
+        step("ktest next", PATIENT, |_, _| {
+            HAS_BEGUN.store(true, Ordering::Relaxed);
+            true
+        }),
     ];
-    let stuck = device::in_turn(steps.into_iter(), time::now() + LIMIT);
+    let stuck = device::in_turn(steps.into_iter());
     // Frees what waits, before anything can fail.
     let_go.store(true, Ordering::Relaxed);
     for request in core::mem::take(&mut *driver.kept.lock()) {
         request.done.complete(true);
     }
     check(
-        slow.is_ok(),
-        "a slow device counts as one that does not stop",
+        slow.is_ok() && took_all > PATIENT,
+        "slow devices count as ones that do not stop",
     )?;
     check(stuck.is_err(), "a device that does not stop goes unnoticed")?;
+    check(
+        !HAS_BEGUN.load(Ordering::Relaxed),
+        "a device stops after one that does not",
+    )?;
     let (mut said, mut spent) = (Vec::new(), None);
     let mut text = [0; 512];
     while let Some(len) = log::next(&mut cursor, &mut text) {
@@ -386,30 +401,32 @@ fn who_holds_a_stop_up_is_named() -> TestResult {
         }
     }
     let under_way = format!(", requests of {} under way: 1", disk.name);
-    let [slow, stuck, next] = &said[..] else {
-        kprintln!("the log has {said:?}");
-        return Err("the log does not have three devices");
+    let [slow @ .., stuck] = &said[..] else {
+        return Err("the log has no device");
     };
-    let took = slow.strip_prefix("Epitaph ktest slow: took ");
-    let took = took.and_then(|rest| rest.strip_suffix(&*under_way)?.strip_suffix(" ms to stop"));
-    let took = took
-        .and_then(|ms| ms.parse().ok())
-        .map(Duration::from_millis);
-    check(
-        took.is_some_and(|took| took >= LIMIT),
-        "how long the slow one took",
-    )?;
+    let took = |line: &String| {
+        let rest = line.strip_prefix("Epitaph ktest slow: took ")?;
+        let ms = rest
+            .strip_suffix(&*under_way)?
+            .strip_suffix(" ms to stop")?;
+        ms.parse().ok().map(Duration::from_millis)
+    };
+    let is_slow = |line| took(line).is_some_and(|took| took >= PATIENT * 3 / 10);
+    if slow.len() != 4 || !slow.iter().all(is_slow) {
+        kprintln!("the log has {said:?}");
+        return Err("how long the slow ones took");
+    }
     let wanted = format!("Epitaph ktest stuck: it does not stop in time{under_way}");
     check(*stuck == wanted, "which one is stuck")?;
-    let wanted = "Epitaph ktest next: no time is left to stop it";
-    check(next == wanted, "for which there is no time")?;
     let spent = spent.ok_or("the log does not say what the time went to")?;
     kprintln!("{spent}");
     let names = |who: &str| spent.contains(who);
     let is_right = names("ktest short ") && names(" ms (done after ") && names("ktest stuck ");
     check(is_right && names(" ms (not done), "), "who took the time")?;
     check(
-        !names("ktest quick") && !names("ktest slow"),
+        !["ktest quick", "ktest slow", "ktest next"]
+            .iter()
+            .any(|who| names(who)),
         "who took none of the time",
     )
 }
