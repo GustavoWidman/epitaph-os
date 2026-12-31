@@ -86,6 +86,15 @@ pub trait Device {
     fn block(&mut self, data: &[u8]) -> Result<Self::Block> {
         Self::Block::copy(data)
     }
+    /// [`write_blocks`](Self::write_blocks) of data that somebody stored for
+    /// `payer`, whatever that number means to the caller of the volume. 0 is
+    /// nobody.
+    fn write_data(&mut self, block: u32, blocks: Vec<Self::Block>, _payer: u64) -> Result<()> {
+        self.write_blocks(block, blocks)
+    }
+    /// Hears that `bytes` of what goes out with the next record or checkpoint,
+    /// together with what others changed, are data that was stored for `payer`.
+    fn shares(&mut self, _payer: u64, _bytes: usize) {}
     /// Writes `blocks`, which are 1 MiB at most, one after the other from
     /// `block` on.
     fn write_blocks(&mut self, block: u32, blocks: Vec<Self::Block>) -> Result<()> {
