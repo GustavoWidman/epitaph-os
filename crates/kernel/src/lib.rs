@@ -29,6 +29,7 @@ pub mod fatal;
 pub mod firmware;
 pub mod fs;
 pub mod futex;
+mod hwmon;
 pub mod inet;
 pub mod initrd;
 mod inotify;

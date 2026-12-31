@@ -28,6 +28,7 @@ use nvme::{
 };
 use spin::Once;
 
+mod heat;
 mod ioctl;
 #[cfg(feature = "ktest")]
 pub(crate) mod simulated;
@@ -254,6 +255,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     // A new disk is read for its partitions. If the controller loses such a
     // read, its reset takes this lock.
     drop(admin);
+    heat::watch(&on, &controller, &limits);
     for (name, namespace) in found {
         add_namespace(&on, &controller, &limits, name, &namespace);
     }
