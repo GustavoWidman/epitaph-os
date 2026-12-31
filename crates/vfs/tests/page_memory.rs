@@ -1,10 +1,10 @@
-//! What memory a [`PageMap`] takes beside itself.
+//! What memory a [`PageMap`] and a [`PageSet`] take beside themselves.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use vfs::PageMap;
+use vfs::{PageMap, PageSet};
 
 thread_local! {
     /// The pieces of memory in use, and the bytes they have.
@@ -90,6 +90,30 @@ fn a_map_gives_back_what_it_took() {
         assert!(map.is_empty());
         assert_eq!(USED.get(), before, "{indexes:?}");
     }
+}
+
+#[test]
+fn an_empty_set_has_no_memory() {
+    let before = USED.get();
+    let one = || {
+        let mut set = PageSet::new();
+        assert_eq!(set.insert(3..4), 1);
+        set
+    };
+    let mut set = one();
+    assert_eq!(set.remove(0..64), 1);
+    assert_eq!(USED.get(), before);
+    let mut set = one();
+    drop(set.take_first(1));
+    assert_eq!(USED.get(), before);
+    let (mut set, other) = (one(), one());
+    drop(set.take_common(&other));
+    drop(other);
+    assert_eq!(USED.get(), before);
+    // It takes pages again.
+    assert_eq!(set.insert(5..70), 65);
+    assert_eq!(set.remove(5..69), 64);
+    assert_eq!(set.len(), 1);
 }
 
 #[test]

@@ -79,8 +79,17 @@ impl PageSet {
             }
             at = next;
         }
-        self.len -= removed;
+        self.taken_out(removed);
         removed
+    }
+
+    /// Counts `count` pages that were taken out. An empty tree keeps its last
+    /// node, which a set without pages has no use for.
+    fn taken_out(&mut self, count: usize) {
+        self.len -= count;
+        if self.len == 0 {
+            self.words = BTreeMap::new();
+        }
     }
 
     /// Adds every page of `other`.
@@ -120,7 +129,7 @@ impl PageSet {
                 self.words.insert(key, word & !first);
             }
         }
-        self.len -= taken.len;
+        self.taken_out(taken.len);
         taken
     }
 
@@ -171,7 +180,7 @@ impl PageSet {
             taken.words.insert(key, common);
             taken.len += common.count_ones() as usize;
         }
-        self.len -= taken.len;
+        self.taken_out(taken.len);
         taken
     }
 
