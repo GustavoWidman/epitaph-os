@@ -38,6 +38,26 @@ impl<F: Frame> Objects<F> {
         })
     }
 
+    /// How many there are.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn list(&self) -> &Row<F> {
+        &self.frames
+    }
+
+    pub fn list_mut(&mut self) -> &mut Row<F> {
+        &mut self.frames
+    }
+
+    /// Has there be `count` objects in the frames that are in the list. False if
+    /// they are not as many as those take.
+    pub fn go_on(&mut self, count: u32) -> bool {
+        self.count = count;
+        self.frames_for(count as usize) == self.frames.len()
+    }
+
     pub fn frames(&self) -> usize {
         self.frames.len()
     }
