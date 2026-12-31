@@ -44,7 +44,7 @@ use crate::{
         rest::{self, Rest},
     },
     inet, kprintln, log,
-    mm::swap,
+    mm::{frame, swap},
     namespace::{self, Net, NetNs},
     netdev::{config, made, qdisc, quiet::Quiet, tun, wireguard},
     percpu::{self, CpuSet},
@@ -80,6 +80,9 @@ const MOST_COMMAND_LINE: u64 = 4096;
 /// How long the wipe of all keys may take. It is less than a tenth of a second
 /// for a million of them.
 const WIPE_LIMIT: Duration = Duration::from_secs(5);
+/// How long the start waits at most for the pages that the next kernel writes
+/// first. A machine with 1 TiB of memory has 4 GiB of them.
+const TOUCH_LIMIT: Duration = Duration::from_secs(2);
 
 /// `kernel.kexec_load_disabled`: if not zero, nobody loads a kernel or
 /// unloads the one there is.
@@ -207,6 +210,7 @@ pub fn start() -> Errno {
     // What fails here changes nothing, and all goes on once `still` goes.
     let mut still = Still::default();
     let left = next.leave_programs(|settings| {
+        touch_notes();
         rest::write_ahead()?;
         nfs::write_ahead()?;
         find_programs(&mut still, settings)
@@ -340,6 +344,25 @@ struct Still {
     held_from: Option<Instant>,
     /// Lines for the log, which come once all this goes on.
     in_the_way: String,
+}
+
+/// Has the host of a virtual machine bring in the pages of this kernel's notes
+/// on frames. It may have moved those that were not used for long to a disk,
+/// and brings each one back at the first store. The next kernel writes its own
+/// notes in their place before anything else, and would wait for each while
+/// programs stand still.
+fn touch_notes() {
+    let touched = frame::touch_notes(TOUCH_LIMIT);
+    if touched.late != 0 || touched.done < touched.pages {
+        log!(
+            Info,
+            "Epitaph waited {} us for {} pages of its notes on frames, and touched {} of {}",
+            touched.waited.as_micros(),
+            touched.late,
+            touched.done,
+            touched.pages
+        );
+    }
 }
 
 /// What the next kernel gets to go on with. From then on no program runs and no

@@ -2,10 +2,12 @@
 //! every usable frame.
 
 use core::{
+    hint::black_box,
     iter,
     ops::Range,
     ptr,
     sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use epitaph_boot::{
@@ -20,6 +22,7 @@ use crate::{
     arch::{Arch, Cpu, CurrentArch},
     cgroup::memory,
     percpu,
+    sched::reschedule_if_needed,
     sync::{relax, IrqSpinLock, IrqSpinLockGuard},
     time,
 };
@@ -910,6 +913,56 @@ pub fn put_frames(frames: PhysAddr) {
         // Only the swap cache has the page now.
         super::swap::unmapped(frames);
     }
+}
+
+/// What [`touch_notes`] did.
+pub struct Touched {
+    /// The pages that the notes on all frames take.
+    pub pages: usize,
+    /// Those that it stored to before its time was over.
+    pub done: usize,
+    /// Those of them that the machine did not have at hand.
+    pub late: usize,
+    /// How long it waited for these.
+    pub waited: Duration,
+}
+
+/// Stores to each page of the notes on all frames, but begins with none after
+/// `limit`. The notes do not change.
+pub fn touch_notes(limit: Duration) -> Touched {
+    /// Longer than a page takes that is in memory.
+    const LATE: Duration = Duration::from_micros(10);
+    const NOTES: usize = PAGE_SIZE / FRAME_NOTE_SIZE;
+    // SAFETY: `init` wrote both before anyone asked.
+    let (first, notes) = unsafe {
+        let runs = &raw const RUNS;
+        (PAGES, (&*runs).frames())
+    };
+    let mut touched = Touched {
+        pages: notes.div_ceil(NOTES),
+        done: 0,
+        late: 0,
+        waited: Duration::ZERO,
+    };
+    let begin = time::now();
+    for index in (0..notes).step_by(NOTES) {
+        let start = time::now();
+        if start.saturating_duration_since(begin) >= limit {
+            break;
+        }
+        // SAFETY: `init` wrote an entry for each of these.
+        let info = unsafe { &*first.add(index) };
+        // A compiler that knew the 0 could leave the store out.
+        info.refcount.fetch_or(black_box(0), Ordering::Relaxed);
+        let took = time::now().saturating_duration_since(start);
+        if took >= LATE {
+            touched.late += 1;
+            touched.waited += took;
+        }
+        touched.done += 1;
+        reschedule_if_needed();
+    }
+    touched
 }
 
 /// How many frames are free, with those that CPUs keep.

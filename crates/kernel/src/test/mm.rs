@@ -5,9 +5,10 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{alloc::Layout, arch::asm, hint::black_box, ptr::NonNull, slice};
+use core::{alloc::Layout, arch::asm, hint::black_box, ptr::NonNull, slice, time::Duration};
 
 use abi::Errno;
+use epitaph_boot::map::FRAME_NOTE_SIZE;
 use vfs::Page;
 
 use super::{check, memory::Memory, storage::short_of_memory, Test, TestResult};
@@ -26,6 +27,7 @@ pub(super) const TESTS: &[Test] = &[
     ("heap_objects", heap_objects),
     ("frame_blocks", frame_blocks),
     ("page_at_zero", page_at_zero),
+    ("touched_notes", touched_notes),
     ("scattered_buffers", scattered_buffers),
     ("largest_buffers", largest_buffers),
     ("asked_memory", asked_memory),
@@ -418,6 +420,25 @@ fn frame_blocks() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// All pages of the notes on frames are touched if there is time, and none once
+/// it is over. The notes stay as they are.
+fn touched_notes() -> TestResult {
+    let block = frame::alloc_frames(0).ok_or("frame allocation failed")?;
+    let info = frame::page_info(block);
+    let all = frame::touch_notes(Duration::MAX);
+    let is_same = info.refcount() == 1 && info.state() == FrameState::Allocated;
+    frame::put_frames(block);
+    check(is_same, "a note changed")?;
+    check(all.done == all.pages, "not all were touched")?;
+    let frames = mm::stats().total_bytes as usize / PAGE_SIZE;
+    check(
+        all.pages * PAGE_SIZE >= frames * FRAME_NOTE_SIZE,
+        "there are more",
+    )?;
+    let none = frame::touch_notes(Duration::ZERO);
+    check(none.done == 0, "touched after the time was over")
 }
 
 /// Nobody can get the page at address 0, which stands for none.
