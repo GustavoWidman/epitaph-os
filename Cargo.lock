@@ -1308,6 +1308,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "asked",
+ "iced-x86",
 ]
 
 [[package]]
