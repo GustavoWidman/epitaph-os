@@ -1,7 +1,8 @@
 //! `efivarfs`: the firmware's variables as files, which are named after a
 //! variable and whose it is, and hold its attributes in four bytes before its
 //! contents. The firmware is asked for the names once, when the filesystem is
-//! mounted, and for the contents at every read.
+//! mounted, or when somebody first looks at it after a hot restart, and for
+//! the contents at every read.
 
 use alloc::{
     collections::BTreeMap,
@@ -59,6 +60,9 @@ struct Variables {
     /// By [`variable::key`].
     files: IrqSpinLock<BTreeMap<Vec<u8>, Arc<File>>>,
     next_ino: AtomicU64,
+    /// What the last kernel had changed of the files, until somebody looks at
+    /// them. A call per name takes too long for the pause of a hot restart.
+    unseen: Mutex<Option<Vec<VariableFile>>>,
 }
 
 /// Whose the files are.
@@ -106,33 +110,23 @@ pub fn mount(options: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem>> {
 }
 
 /// The one that the last kernel had mounted with the number `dev`, with those
-/// `changed` that are still there. Without the firmware's help it has no files.
+/// `changed` that are still there once somebody looks.
 pub fn arrived<'a>(
     options: &[u8],
     dev: Dev,
     changed: impl Iterator<Item = &'a VariableFile>,
 ) -> Result<Arc<dyn FileSystem>> {
     let variables = Variables::new(dev, Options::parse(options, &Cred::root())?);
-    if let Err(why) = variables.find() {
-        log!(Error, "efivars: the firmware names no variables: {why:?}");
-    }
+    let mut unseen = Vec::new();
     for left in changed {
-        // Without `..`, as whoever adds a field has to see to it here.
-        let VariableFile {
-            filesystem: _,
-            name,
-            mode,
-            user,
-            group,
-            is_immutable,
-        } = left;
-        if name.0.is_empty() {
-            variables.root.attributes.reset(*mode, *user, *group);
-        } else if let Ok(file) = variables.root.file(&name.0) {
-            file.attributes.reset(*mode, *user, *group);
-            file.is_immutable.store(*is_immutable, Ordering::Relaxed);
+        if left.name.0.is_empty() {
+            let directory = &variables.root.attributes;
+            directory.reset(left.mode, left.user, left.group);
+        } else {
+            push(&mut unseen, again(left, left.filesystem)?)?;
         }
     }
+    *variables.unseen.lock() = Some(unseen);
     *MOUNTED.lock() = Arc::downgrade(&variables);
     Ok(variables)
 }
@@ -145,6 +139,12 @@ pub fn leave(filesystem: u32, files: &mut Vec<VariableFile>) -> Result<()> {
     let directory = &variables.root.attributes;
     if !directory.are_new(0o755, uid, gid) {
         push(files, recorded(filesystem, &[], directory, false)?)?;
+    }
+    if let Some(unseen) = &*variables.unseen.lock() {
+        for left in unseen {
+            push(files, again(left, filesystem)?)?;
+        }
+        return Ok(());
     }
     let mut changed: Vec<Arc<File>> = Vec::new();
     gather(&mut changed, |take| {
@@ -162,6 +162,15 @@ pub fn leave(filesystem: u32, files: &mut Vec<VariableFile>) -> Result<()> {
         push(files, file?)?;
     }
     Ok(())
+}
+
+fn again(left: &VariableFile, filesystem: u32) -> Result<VariableFile> {
+    let name = bytes_of(&left.name.0)?;
+    Ok(VariableFile {
+        filesystem,
+        name,
+        ..*left
+    })
 }
 
 fn recorded(
@@ -194,7 +203,36 @@ impl Variables {
             name_lock: NameLock::new(),
             files: IrqSpinLock::new(BTreeMap::new()),
             next_ino: AtomicU64::new(ROOT_INO + 1),
+            unseen: Mutex::new(None),
         })
+    }
+
+    /// Finds the files that a hot restart left for whoever looks first.
+    /// Without the firmware's help there are none.
+    fn look(self: &Arc<Self>) {
+        let mut unseen = self.unseen.lock();
+        let Some(changed) = unseen.take() else {
+            return;
+        };
+        if let Err(why) = self.find() {
+            log!(Error, "efivars: the firmware names no variables: {why:?}");
+        }
+        for left in changed {
+            // Without `..`, as whoever adds a field has to see to it here.
+            let VariableFile {
+                filesystem: _,
+                name,
+                mode,
+                user,
+                group,
+                is_immutable,
+            } = left;
+            let file = self.files.lock().get(&variable::key(&name.0)).cloned();
+            if let Some(file) = file {
+                file.attributes.reset(mode, user, group);
+                file.is_immutable.store(is_immutable, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Makes a file of every variable that the firmware names.
@@ -351,8 +389,11 @@ struct Root {
 }
 
 impl Root {
+    /// With all files.
     fn variables(&self) -> Result<Arc<Variables>> {
-        self.variables.upgrade().ok_or(Errno::ENOENT)
+        let variables = self.variables.upgrade().ok_or(Errno::ENOENT)?;
+        variables.look();
+        Ok(variables)
     }
 
     fn file(&self, name: &[u8]) -> Result<Arc<File>> {
