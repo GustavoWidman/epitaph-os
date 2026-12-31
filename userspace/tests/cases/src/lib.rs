@@ -44,6 +44,7 @@ pub mod nftables;
 pub mod overlays;
 pub mod packet;
 pub mod packet_queues;
+pub mod perf;
 pub mod pseudo;
 pub mod pty;
 pub mod raw;
