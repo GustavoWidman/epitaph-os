@@ -663,6 +663,11 @@ impl Mapped {
         control::remove_all(true);
     }
 
+    /// Whether there is any disk of the device mapper.
+    pub fn test_any() -> bool {
+        !DISKS.lock().is_empty()
+    }
+
     /// The number of its last event.
     pub fn test_events(&self) -> u32 {
         self.events.load(Ordering::Acquire)

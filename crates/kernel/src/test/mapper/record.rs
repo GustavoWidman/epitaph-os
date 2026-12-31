@@ -51,6 +51,8 @@ struct Cleared;
 impl Drop for Cleared {
     fn drop(&mut self) {
         Mapped::test_remove_all();
+        // The worker that takes a disk away closes those below it at the end.
+        device::poll(Duration::from_secs(5), || !Mapped::test_any());
     }
 }
 
