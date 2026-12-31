@@ -111,6 +111,7 @@ pub(crate) mod faults;
 mod fiemap;
 mod freeze;
 mod pressure;
+mod resize;
 pub mod rest;
 pub mod resume;
 mod shift;
@@ -235,6 +236,16 @@ impl BlockSource for Source {
     }
 }
 
+impl Source {
+    /// Drops what the cache of the device has of the byte ranges `runs`.
+    fn forget(&self, runs: &[(u64, u64)]) {
+        for &(start, len) in runs {
+            let pages = start / PAGE..(start + len).div_ceil(PAGE);
+            self.device.cache.forget(pages);
+        }
+    }
+}
+
 impl ext4::BlockDevice for Source {
     fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
         until_sent(|| self.device.cache.write_many(&self.device, blocks))
@@ -262,11 +273,17 @@ impl ext4::BlockDevice for Source {
         until_sent(|| self.device.cache.write_durable(&self.device, blocks))
     }
 
+    fn zero(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
+        self.forget(runs);
+        let sectors = |&(start, len): &(u64, u64)| (start / SECTOR_SIZE, len / SECTOR_SIZE);
+        let zeroed = until_sent(|| self.device.erase(Op::WriteZeroes, runs.iter().map(sectors)));
+        // A program may have read the device meanwhile.
+        self.forget(runs);
+        zeroed
+    }
+
     fn discard(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
-        for &(start, len) in runs {
-            let pages = start / PAGE..(start + len).div_ceil(PAGE);
-            self.device.cache.forget(pages);
-        }
+        self.forget(runs);
         if !self.discards {
             return Ok(());
         }
@@ -399,7 +416,7 @@ fn ext4_time(time: Timespec) -> ext4::Time {
 /// read guard.
 mod mounted {
     use alloc::sync::Arc;
-    use core::ops::{Deref, DerefMut};
+    use core::ops::{Deref, DerefMut, Range};
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use ext4::Filesystem;
@@ -418,6 +435,10 @@ mod mounted {
         /// The last durable transaction, as [`sequence_value`] stores it.
         committed: AtomicU64,
         takes_changes: AtomicBool,
+        /// See [`Mounted::data_blocks`]. The end moves when the filesystem
+        /// grows.
+        first_data_block: u64,
+        data_end: AtomicU64,
         found: Arc<Found>,
     }
 
@@ -453,6 +474,8 @@ mod mounted {
                 limit: AtomicUsize::new(fs.transaction_limit()),
                 committed: AtomicU64::new(sequence_value(fs.committed_sequence())),
                 takes_changes: AtomicBool::new(fs.takes_changes()),
+                first_data_block: fs.data_blocks().start,
+                data_end: AtomicU64::new(fs.data_blocks().end),
                 fs: RwLock::new(fs),
             }
         }
@@ -478,6 +501,11 @@ mod mounted {
         pub(super) fn has_committed(&self, sequence: u32) -> bool {
             let committed = sequence_of(self.committed.load(Ordering::Acquire));
             committed.is_some_and(|committed| !after(sequence, committed))
+        }
+
+        /// Where files may have their data.
+        pub(super) fn data_blocks(&self) -> Range<u64> {
+            self.first_data_block..self.data_end.load(Ordering::Acquire)
         }
 
         /// See [`Filesystem::takes_changes`].
@@ -558,6 +586,9 @@ mod mounted {
             self.mounted
                 .takes_changes
                 .store(self.takes_changes(), Ordering::Release);
+            self.mounted
+                .data_end
+                .store(self.data_blocks().end, Ordering::Release);
             if self.has_damage() {
                 self.mounted.found.act(false);
             }
@@ -570,8 +601,6 @@ struct Shared {
     block_size: u64,
     /// Whether inodes keep more than the seconds of their times.
     nanoseconds: bool,
-    /// Where files may have their data.
-    data_blocks: Range<u64>,
     fs: mounted::Mounted,
     device: Arc<BlockDevice>,
     name_lock: NameLock,
@@ -595,6 +624,8 @@ struct Shared {
     /// Those that found the transaction full. Woken when a commit took it
     /// out, and when `committing` is free.
     room: sched::WaitQueue,
+    /// One resize at a time.
+    resizing: Mutex<()>,
     /// Whether the filesystem takes changes; see [`Shared::freeze`].
     freezing: freeze::Freezing,
     pressure: pressure::Pressure,
@@ -2613,7 +2644,6 @@ fn share(
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
         nanoseconds: fs.has_nanoseconds(),
-        data_blocks: fs.data_blocks(),
         fs: mounted::Mounted::new(fs, found.clone()),
         device: claim.device.clone(),
         name_lock: NameLock::new(),
@@ -2625,6 +2655,7 @@ fn share(
         synchrony: vfs::Synchrony::default(),
         lost: WriteErrors::default(),
         committing: Mutex::new(()),
+        resizing: Mutex::new(()),
         room: sched::WaitQueue::new(),
         freezing: freeze::Freezing::new(),
         pressure: pressure::Pressure::new(),
@@ -3069,6 +3100,14 @@ impl FileSystem for Ext4Fs {
 
     fn thaw(&self) -> vfs::Result<()> {
         self.shared.thaw()
+    }
+
+    fn can_resize(&self) -> bool {
+        true
+    }
+
+    fn resize(&self, blocks: u64) -> vfs::Result<()> {
+        self.shared.resize(blocks)
     }
 
     fn can_shut_down(&self) -> bool {
@@ -4898,7 +4937,7 @@ impl Node {
         if !shared.fs.takes_changes() || self.changes().is_some_and(is_promised) {
             return None;
         }
-        self.raw().written_runs(ranges, &shared.data_blocks)
+        self.raw().written_runs(ranges, &shared.fs.data_blocks())
     }
 
     /// Where the blocks of `ranges` are, their holes given new ones, which
@@ -5015,7 +5054,7 @@ impl Node {
     /// has more extents than fit there may have them all the same.
     fn has_blocks(&self, range: Range<u64>) -> bool {
         let raw = self.raw.lock();
-        let Some(extents) = raw.extents(&self.shared.data_blocks) else {
+        let Some(extents) = raw.extents(&self.shared.fs.data_blocks()) else {
             return false;
         };
         let mut at = range.start;
@@ -5034,7 +5073,7 @@ impl Node {
         let mut at = range.start;
         // Whoever changes names is only waited for if the map is not in the
         // inode.
-        if let Some(extents) = raw.extents(&self.shared.data_blocks) {
+        if let Some(extents) = raw.extents(&self.shared.fs.data_blocks()) {
             for run in extents.filter(|run| !run.unwritten) {
                 if (run.logical..run.logical + run.len).contains(&at) {
                     at = run.logical + run.len;

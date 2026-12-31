@@ -774,6 +774,9 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
         Ioctl::EXT4_IOC_SHUTDOWN if !is_device(&file) => {
             shut_down(file.path().ok_or(Errno::ENOTTY)?, arg)
         }
+        Ioctl::EXT4_IOC_RESIZE_FS if !is_device(&file) => {
+            resize(file.path().ok_or(Errno::ENOTTY)?, arg)
+        }
         Ioctl::FS_IOC_GETFSLABEL | Ioctl::FS_IOC_SETFSLABEL if !is_device(&file) => {
             let sets = Ioctl(cmd) == Ioctl::FS_IOC_SETFSLABEL;
             label(file.path().ok_or(Errno::ENOTTY)?, sets, arg)
@@ -863,6 +866,21 @@ fn shut_down(path: &Path, arg: u64) -> Result {
         _ => return Err(Errno::EINVAL),
     };
     filesystem.shut_down(last)?;
+    Ok(0)
+}
+
+/// `EXT4_IOC_RESIZE_FS` on the filesystem of `path`.
+fn resize(path: &Path, arg: u64) -> Result {
+    let filesystem = path.filesystem();
+    if !filesystem.can_resize() {
+        return Err(Errno::ENOTTY);
+    }
+    let blocks = uaccess::read(arg)?;
+    process::require(Capability::SysResource)?;
+    if path.read_only() {
+        return Err(Errno::EROFS);
+    }
+    filesystem.resize(blocks)?;
     Ok(0)
 }
 

@@ -1845,6 +1845,18 @@ pub trait FileSystem: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// Whether [`FileSystem::resize`] does anything.
+    fn can_resize(&self) -> bool {
+        false
+    }
+
+    /// Makes the mounted filesystem `blocks` of its blocks long. `EINVAL` for
+    /// one that is longer already, `ENOSPC` if the disk is not as long, and
+    /// `EBUSY` while another call does the same.
+    fn resize(&self, _blocks: u64) -> Result<()> {
+        Err(Errno::ENOTTY)
+    }
+
     /// Whether [`FileSystem::shut_down`] does anything.
     fn can_shut_down(&self) -> bool {
         false
