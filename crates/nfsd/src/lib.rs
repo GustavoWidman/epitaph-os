@@ -4,11 +4,12 @@
 //! caller hands in the time and the bytes that came from a client. No client is
 //! trusted, and most of this runs before anybody knows who it is: whatever
 //! arrives, nothing here panics or asks for memory in proportion to a number
-//! that a client only claims. Every table has limits, and memory that is not
-//! there is an answer to the client and no more.
+//! that a client only claims. Every table has [`limits`], and memory that is
+//! not there is an answer to the client and no more.
 //!
-//! Which connection has to go if there are too many is decided by
-//! [`connections`].
+//! [`request`] reads what a client asks for. What the server knows of its
+//! clients is its [`state`]. Which connection has to go if there are too many
+//! is decided by [`connections`].
 //!
 //! Which files whom is shown is decided by a program, `rpc.mountd`. It is asked
 //! over [caches](cache) in [lines](mod@line) of text, which are about
@@ -36,7 +37,10 @@ pub mod connections;
 pub mod error;
 pub mod export;
 pub mod handle;
+pub mod limits;
 pub mod line;
+pub mod request;
+pub mod state;
 mod table;
 
 pub use nfs::status::Status;
