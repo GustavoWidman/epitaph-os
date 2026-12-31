@@ -61,7 +61,6 @@ const DEVICES: u32 = 6;
 const LINK_CREATE: u64 = 28;
 const ATTACH: u64 = 8;
 const LOCK_EX: u64 = 2;
-const LOCK_UN: u64 = 8;
 /// `IPPROTO_ICMP`
 const ICMP: i32 = 1;
 const MSG_MORE: u64 = 0x8000;
@@ -120,7 +119,7 @@ fn lines_with(pid: u32, thread: &str) -> Vec<String> {
 }
 
 /// A filesystem of FUSE goes on with its server and the files that are open on
-/// it, but not with one that the server has locked for a program.
+/// it, also with one that the server has locked for a program.
 fn look_at_servers() {
     let setup = Setup {
         flags: flags::FLOCK_LOCKS,
@@ -134,25 +133,17 @@ fn look_at_servers() {
     server.tree().put("file", S_IFREG | 0o644, b"some");
     let place = server.at("file");
     let file = must(File::open(&place), "a file at the server");
-    let lock = |how| {
-        let done = call(Sys::flock, [file.as_raw_fd() as u64, how]);
-        must(done, "a lock at the server");
-    };
-    let look = |wanted: &[String], when: &str| {
+    let look = |when: &str| {
         let mut own = lines(std::process::id());
         own.retain(|line| line.contains("/dev/fuse") || line.contains(&server.on));
-        if own != wanted {
-            fail(format!("{when} the survey says {own:?}, not {wanted:?}"));
+        if !own.is_empty() {
+            fail(format!("{when} the survey says {own:?}"));
         }
     };
-    look(&[], "of an open file");
-    lock(LOCK_EX);
-    let number = file.as_raw_fd();
-    let why = "a file that its server has locks on";
-    let line = format!("descriptor {number} leads to {place}, on {why}");
-    look(&[line], "of one with a lock");
-    lock(LOCK_UN);
-    look(&[], "of one without a lock again");
+    look("of an open file");
+    let done = call(Sys::flock, [file.as_raw_fd() as u64, LOCK_EX]);
+    must(done, "a lock at the server");
+    look("of one with a lock");
     drop(file);
     let on = server.on.clone();
     server.end();

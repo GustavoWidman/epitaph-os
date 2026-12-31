@@ -14,7 +14,7 @@ use ::fuse::{
 use abi::{Errno, LockType};
 use vfs::{Lock, LockKind, LockRequest, Span};
 
-use super::{node::own_table, open::View};
+use super::open::View;
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -25,28 +25,6 @@ impl View {
             false => flags::POSIX_LOCKS,
         };
         !self.node.is_dir() && self.node.connection.has(flag)
-    }
-
-    /// Whether the server may have locks on the file that programs here took. No
-    /// other kernel could let go of them, as it has another name for their
-    /// owner.
-    pub fn is_locked(&self) -> bool {
-        self.has_locks.load(Ordering::Relaxed) || !self.node.lockers.lock().is_empty()
-    }
-
-    /// The server has done what `lock` says, or may have.
-    fn note_lock(&self, lock: &LockRequest) {
-        let is_of_table = !lock.is_whole && lock.owner == own_table();
-        match (is_of_table, lock.kind) {
-            (true, Some(_)) => drop(self.node.lockers.lock().insert(lock.owner)),
-            (true, None) if lock.span == Span::FILE => {
-                self.node.lockers.lock().remove(&lock.owner);
-            }
-            (false, Some(_)) => self.has_locks.store(true, Ordering::Relaxed),
-            // What the open file has locked of single bytes may be left.
-            (false, None) if lock.is_whole => self.has_locks.store(false, Ordering::Relaxed),
-            (_, None) => {}
-        }
     }
 
     /// `lock` as servers read it, for the process `pid`.
@@ -105,10 +83,6 @@ impl View {
             // Others wait for it to go.
             None => node.connection.ask_owing(request),
         };
-        // Of one that was interrupted nobody knows.
-        if matches!(answer, Ok(_) | Err(Errno::EINTR)) {
-            self.note_lock(lock);
-        }
         answer.map(drop)
     }
 }

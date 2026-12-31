@@ -4,7 +4,6 @@
 mod record;
 
 use alloc::{
-    collections::BTreeSet,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -77,9 +76,6 @@ pub struct Node {
     pub names: Names,
     /// Of a regular file.
     pub data: Option<Arc<Data>>,
-    /// Who has locks of the file at the server, for one that keeps those: the
-    /// tables of descriptors, as [`own_table`] has them.
-    pub lockers: SpinLock<BTreeSet<u64>>,
     usage: FileUsage,
     tag: Tag,
     /// The next one of those that go away together with a directory.
@@ -165,7 +161,6 @@ impl Node {
             is_in_list: AtomicBool::new(false),
             names: Names::new(),
             data: (file_type == FileType::Regular).then(Data::new),
-            lockers: SpinLock::new(BTreeSet::new()),
             usage: FileUsage::default(),
             tag: Tag::default(),
             next_gone: SpinLock::new(None),

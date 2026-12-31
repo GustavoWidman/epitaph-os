@@ -782,10 +782,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         }
         _ => return Some(format!("leads to {}", name())),
     };
-    let is_locked = fuse::record::view_of(file).is_some_and(|view| view.is_locked());
-    let why = fs::places::in_the_way(path)
-        .or_else(|| file.why_not_left())
-        .or(is_locked.then_some(fuse::record::LOCKED))?;
+    let why = fs::places::in_the_way(path).or_else(|| file.why_not_left())?;
     Some(format!("leads to {}, on {why}", name()))
 }
 

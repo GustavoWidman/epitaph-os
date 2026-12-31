@@ -9,7 +9,7 @@ use alloc::{
 use core::{
     any::Any,
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use ::fuse::{
@@ -22,7 +22,7 @@ use ::fuse::{
 };
 use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
-use handover::parts::FuseOpen;
+use handover::parts::{FuseLockFile, FuseOpen};
 use spin::Once;
 use vfs::{
     ahead::Nearby, notify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
@@ -61,8 +61,6 @@ pub struct View {
     /// Who took a lock of the whole file through it, for servers that keep
     /// those; 0 if nobody did.
     pub flock_owner: AtomicU64,
-    /// The server has locks that go with this open file.
-    pub(super) has_locks: AtomicBool,
     /// Who waits for events of it, once somebody has.
     pub watch: Once<Arc<Watch>>,
 }
@@ -139,7 +137,6 @@ impl View {
             said,
             is_emptied,
             flock_owner: AtomicU64::new(0),
-            has_locks: AtomicBool::new(false),
             watch: Once::new(),
         })
     }
@@ -155,6 +152,18 @@ impl View {
             is_emptied: self.is_emptied,
             watch: self.watch.get().map(|watch| watch.number()),
         }
+    }
+
+    /// The open file with the number `file`, which is at `address`, as a record
+    /// has it if the server may have locks that go with it.
+    pub fn lock_owner(&self, file: u32, address: u64) -> Option<FuseLockFile> {
+        let is_whole = self.flock_owner.load(Ordering::Relaxed) != 0;
+        let is_owner = is_whole || self.has_own_locks(false);
+        is_owner.then(|| FuseLockFile {
+            file,
+            name: self.node.connection.lock_owner(address),
+            is_whole,
+        })
     }
 
     /// Of `node`, which the server has open since the last kernel.
@@ -489,7 +498,6 @@ impl Inode for View {
             Some(_) => return Err(Errno::EIO),
         }
         // The server lets go of all that the table has locked.
-        node.lockers.lock().remove(&table);
         let owner = node.connection.lock_owner(table);
         let request = Request::flush(node.id, self.handle(), owner);
         let answer = node.connection.ask_at_close(request, !is_short);
