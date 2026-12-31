@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use cases::fail;
 use cases::handles::Handle;
 use cases::identity::{expect, must};
-use cases::turns::is_epitaph;
 
 const IMAGE: &str = "/found-damage.img";
 const MADE: &str = "/found-damage.made";
@@ -156,16 +155,14 @@ fn start(options: &str) {
 /// Waits until a commit of the filesystem `root` is on has what the superblock
 /// tells.
 fn commit(root: &File) {
-    if !is_epitaph() {
-        wait_for_count();
-    }
+    wait_for_count();
     // SAFETY: the call takes a descriptor alone.
     let synced = unsafe { syncfs(root.as_raw_fd()) };
     expect(synced, 0, "syncfs");
 }
 
 /// Linux has a worker write to the superblock, and shows the count that this
-/// has written.
+/// has written. Epitaph shows it at once.
 fn wait_for_count() {
     must(fs::create_dir_all("/sys"), "mkdir /sys");
     run("mount", &["-t", "sysfs", "sysfs", "/sys"]);

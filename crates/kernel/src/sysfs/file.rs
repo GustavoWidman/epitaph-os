@@ -114,7 +114,7 @@ impl<T> File<T> {
 
 /// The `files` about `of` in its directory `directory`.
 pub struct Table<'a, T: 'static> {
-    pub directory: &'static str,
+    pub directory: &'a str,
     pub files: &'static [File<T>],
     pub of: &'a T,
 }

@@ -1,6 +1,6 @@
 //! What comes of damage that ext4 finds, as `errors=` or the superblock says.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -12,7 +12,9 @@ use vfs::{FileSystem, NodeKind, WriteAt, PAGE_SIZE};
 use super::{data_offset, new_node, ram_device, writable_image, Holding};
 use crate::{
     fs::ext4::{self as ext4fs, faults::PANICS, Ext4Fs, MountOptions},
+    namespace::Net,
     sched,
+    sysfs::SysFs,
     test::{check, sched::Join, TestResult},
     time,
 };
@@ -79,6 +81,18 @@ fn mount(
     fs.map_err(|_| "the image did not mount")
 }
 
+/// What the file `name` in `/sys/fs/ext4/ram` says.
+fn shown(name: &[u8]) -> Result<String, &'static str> {
+    let mut node = SysFs::new(&Net::INITIAL).root();
+    for part in [&b"fs"[..], b"ext4", b"ram", name] {
+        node = node.lookup(part).map_err(|_| "sysfs has no such file")?;
+    }
+    let mut text = [0; 64];
+    let len = node.read_at(0, &mut text).map_err(|_| "it was not read")?;
+    let text = str::from_utf8(&text[..len]).map_err(|_| "it is no text")?;
+    Ok(text.trim_end().into())
+}
+
 fn says(fs: &Ext4Fs, option: &str) -> bool {
     fs.options().split(',').any(|one| one == option)
 }
@@ -123,7 +137,18 @@ pub(super) fn ends_changes() -> TestResult {
         "the superblock does not tell of the damage",
     )?;
     find(&fs)?;
+    let told = [
+        shown(b"errors_count")?,
+        shown(b"first_error_block")?,
+        shown(b"last_error_func")?,
+        shown(b"last_error_errcode")?,
+    ];
     fs.unmounted();
+    check(
+        told == ["1", &alloc::format!("{block}"), "directory block", "4"],
+        "sysfs tells something else",
+    )?;
+    check(shown(b"errors_count").is_err(), "sysfs has it still")?;
 
     let image = ram.bytes.lock().clone();
     let many = {

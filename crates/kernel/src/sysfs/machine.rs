@@ -23,6 +23,7 @@ use crate::{
     block::zram,
     device::{self, Subsystem, What},
     dmi, firmware,
+    fs::ext4::faults,
     inet::netfilter,
     kexec,
     namespace::Net,
@@ -450,6 +451,15 @@ pub fn with_files<R>(at: &str, then: impl FnOnce(&[&dyn Files]) -> R) -> R {
     if firmware::is_there() {
         files.push(EFI);
     }
+    let ext4 = at.strip_prefix("fs/ext4/").and_then(faults::Watched::on);
+    let ext4 = ext4.as_ref().map(|of| Table {
+        directory: at,
+        files: faults::FILES,
+        of,
+    });
+    if let Some(ext4) = &ext4 {
+        files.push(ext4);
+    }
     let mut parts = at.split('/');
     let subsystem = match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("module"), Some(_), None, None) => "module",
@@ -479,9 +489,11 @@ pub fn directories(at: &str) -> Vec<String> {
         "dev" => &["block", "char"],
         // Where the firmware's variables mount.
         "firmware/efi" if firmware::is_there() => &["efivars"],
-        // Where the control groups mount, what controls the servers of
-        // filesystems, and the last lines of a kernel that failed.
-        "fs" => &["cgroup", "fuse", "pstore"],
+        // Where the control groups mount, what ext4 tells of damage, what
+        // controls the servers of filesystems, and the last lines of a kernel
+        // that failed.
+        "fs" => &["cgroup", "ext4", "fuse", "pstore"],
+        "fs/ext4" => return faults::Watched::names(),
         "fs/fuse" => &["connections"],
         _ => match at.strip_prefix("bus/").and_then(|bus| bus.split_once('/')) {
             None if at.starts_with("bus/") => &["devices", "drivers"],

@@ -3,6 +3,7 @@
 //! was found, and what the first and the last of it was. The fields are those
 //! of Linux, which `dumpe2fs` shows and `e2fsck` empties.
 
+use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::{ERROR_FS, STATE_AT};
@@ -167,6 +168,44 @@ fn set_errors(sb: &mut [u8]) {
     set16(sb, STATE_AT, state);
 }
 
+/// A fault as the superblock tells of it, all zeros if there was none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Told {
+    /// In seconds since 1970.
+    pub time: u64,
+    pub ino: u32,
+    pub block: u64,
+    /// The name of what is damaged, or of the function of Linux that found it,
+    /// up to a zero.
+    pub what: [u8; WHAT_LEN],
+    /// The line of that function.
+    pub line: u32,
+    pub code: u8,
+}
+
+impl Told {
+    fn read(sb: &[u8], place: &Place) -> Self {
+        let mut what = [0; WHAT_LEN];
+        what.copy_from_slice(&sb[place.what..place.what + WHAT_LEN]);
+        Self {
+            time: u64::from(sb[place.time_hi]) << 32 | u64::from(le32(sb, place.time)),
+            ino: le32(sb, place.ino),
+            block: u64::from(le32(sb, place.block + 4)) << 32 | u64::from(le32(sb, place.block)),
+            what,
+            line: le32(sb, place.line),
+            code: sb[place.code],
+        }
+    }
+}
+
+/// All that the superblock tells of damage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllTold {
+    pub count: u32,
+    pub first: Told,
+    pub last: Told,
+}
+
 /// Has the superblock `to` tell what `from` does if that counts more damage.
 fn copy_told(from: &[u8], to: &mut [u8]) {
     if le32(to, COUNT_AT) < le32(from, COUNT_AT) {
@@ -217,6 +256,33 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
+    /// What the superblock tells of damage, and is yet to tell of `faults`.
+    pub fn told(&self, faults: &Faults) -> Result<AllTold, Error> {
+        let (_, mut bytes, at) = self.superblock_with_told()?;
+        let sb = &mut bytes[at..at + superblock::LEN];
+        faults.put(sb);
+        Ok(AllTold {
+            count: le32(sb, COUNT_AT),
+            first: Told::read(sb, &FIRST),
+            last: Told::read(sb, &LAST),
+        })
+    }
+
+    /// The offset of the superblock's block on the disk, what that has there,
+    /// and where the superblock is in it, which tells, too, what a commit
+    /// told, or would have.
+    fn superblock_with_told(&self) -> Result<(u64, Vec<u8>, usize), Error> {
+        let (number, at) = self.superblock_place();
+        let (offset, len) = (number << self.sb.block_shift, self.sb.block_size as usize);
+        let mut bytes = copy_of(&crate::read_exact(&self.source, offset, len)?)?;
+        let latest = self.state.as_ref().and_then(|state| state.latest(number));
+        if let Some(latest) = latest {
+            let range = at..at + superblock::LEN;
+            copy_told(&latest[range.clone()], &mut bytes[range]);
+        }
+        Ok((offset, bytes, at))
+    }
+
     fn sum_superblock(&self, sb: &mut [u8]) {
         if self.sb.csum_seed.is_some() {
             let sum = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
@@ -238,14 +304,8 @@ impl<S: BlockDevice> Filesystem<S> {
     /// whose next mount replays what the journal has. It then tells, too, what
     /// a commit told, or would have. No commit or checkpoint is on its way.
     pub fn tell_faults_in_place(&self, faults: &Faults) -> Result<(), Error> {
-        let (number, at) = self.superblock_place();
-        let (offset, len) = (number << self.sb.block_shift, self.sb.block_size as usize);
-        let mut bytes = copy_of(&crate::read_exact(&self.source, offset, len)?)?;
+        let (offset, mut bytes, at) = self.superblock_with_told()?;
         let sb = &mut bytes[at..at + superblock::LEN];
-        let latest = self.state.as_ref().and_then(|state| state.latest(number));
-        if let Some(latest) = latest {
-            copy_told(&latest[at..at + superblock::LEN], sb);
-        }
         set_errors(sb);
         faults.put(sb);
         self.sum_superblock(sb);

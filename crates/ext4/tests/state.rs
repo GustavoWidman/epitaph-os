@@ -281,7 +281,16 @@ fn damage_that_ends_the_changes_is_told_in_place() {
         ..fault(Error::Io, 0, 1_700_000_500)
     };
     rig.fs.abort();
+    let soon = rig.fs.told(&faults(&[last])).unwrap();
     rig.fs.tell_faults_in_place(&faults(&[last])).unwrap();
+    let all = rig.fs.told(&Faults::new()).unwrap();
+    assert_eq!(all, soon);
+    assert_eq!(
+        (all.count, all.first.ino, all.first.time),
+        (3, 12, 1_700_000_300)
+    );
+    assert_eq!((all.last.block, all.last.code), ((1 << 33) + 7, 2));
+    assert!(all.last.what.starts_with(b"journal\0"));
     assert_eq!(rig.fs.commit(), Err(Error::Io));
 
     let mut rig = Rig::mount(rig.dev.bytes());
