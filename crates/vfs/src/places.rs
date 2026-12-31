@@ -2,10 +2,12 @@
 //! place that a mount or a program had it at, whether or not its name is
 //! still there.
 
+mod ahead;
 mod arrive;
 mod gone;
 mod leave;
 
+pub use ahead::{IsOnDisk, LookAhead};
 pub use arrive::{Arrived, Files, Mounts, Trees, NO_FILESYSTEM};
 pub use gone::Gone;
 pub use leave::{in_the_way, rule_in_the_way, Held, HeldFiles, Know, Known, Leaving, MADE};
