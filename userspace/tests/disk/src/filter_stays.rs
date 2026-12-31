@@ -1,13 +1,14 @@
 //! Has a packet filter go on under one kernel after another. Another machine,
 //! at the far end of the cable of the first card, sends all the while what the
 //! rules drop, and looks that nothing comes of it. This one looks that its
-//! sockets have none of it, and that `nft`, `iptables-save` and `ipset save`
-//! say of all rules and sets what they said before. The rules let in what
-//! belongs to a connection and little else, and connections with the other
-//! machine, which either has opened, go on through all starts, with the numbers
-//! that they have. Some of them have an end that a rule translates, or go
-//! through this machine from the other one and back to it. The last start is
-//! one with many rules, a large set and many connections.
+//! sockets have none of it, and that `nft`, `iptables-save`,
+//! `iptables-legacy-save` and `ipset save` say of all rules and sets what they
+//! said before. The rules let in what belongs to a connection and little else,
+//! and connections with the other machine, which either has opened, go on
+//! through all starts, with the numbers that they have. Some of them have an
+//! end that a rule translates, or go through this machine from the other one
+//! and back to it. The last start is one with many rules, a large set and many
+//! connections.
 
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -67,6 +68,8 @@ const BRIEFLY: u16 = 7008;
 
 const RULES: &str = include_str!("filter/rules.nft");
 const RULES_OF_IPTABLES: &str = include_str!("filter/rules.iptables");
+/// The tables of `iptables-legacy`, which are there beside those.
+const LEGACY_RULES: &str = include_str!("filter/rules.legacy");
 const SETS: &str = include_str!("filter/sets.ipset");
 /// The names that the tools look up.
 const PROTOCOLS: &str = "icmp 1\ntcp 6\nudp 17\nipv6-icmp 58\n";
@@ -208,7 +211,12 @@ impl Listing {
                 lines.push(line(text, false, is_counting));
             }
         }
-        for tool in ["iptables-save", "ip6tables-save"] {
+        for tool in [
+            "iptables-save",
+            "ip6tables-save",
+            "iptables-legacy-save",
+            "ip6tables-legacy-save",
+        ] {
             let said = run(tool, &["-c"], "");
             let said = said.lines().filter(|line| !line.starts_with('#'));
             lines.extend(said.map(|text| line(text, false, false)));
@@ -624,6 +632,10 @@ fn load_rules() {
     run("iptables-restore", &["-c"], RULES_OF_IPTABLES);
     let of_ipv6 = "*filter\n-A INPUT -i lo -p udp -j ACCEPT\nCOMMIT\n";
     run("ip6tables-restore", &["-c"], of_ipv6);
+    // Where they lock each other out.
+    must(std::fs::create_dir_all("/run"), "/run");
+    run("iptables-legacy-restore", &["-c"], LEGACY_RULES);
+    run("ip6tables-legacy-restore", &["-c"], of_ipv6);
     let brief = "table inet brief { set soon { type inet_service; flags timeout; }; }";
     run("nft", &["-f", "-"], brief);
 }
