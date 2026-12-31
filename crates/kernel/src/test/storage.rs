@@ -2764,9 +2764,9 @@ fn device_short_of_memory() -> TestResult {
 }
 
 /// Holds the writes back, or fails them, while it is told to.
-struct Holding {
+pub(super) struct Holding {
     ram: Arc<RamDisk>,
-    holds: AtomicBool,
+    pub(super) holds: AtomicBool,
     fails: AtomicBool,
     held: IrqSpinLock<Vec<Request>>,
 }
@@ -2787,7 +2787,7 @@ impl Driver for Holding {
 
 impl Holding {
     /// One that holds nothing yet, before a disk with `bytes`.
-    fn before(bytes: Vec<u8>) -> Arc<Self> {
+    pub(super) fn before(bytes: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             ram: Arc::new(RamDisk {
                 bytes: IrqSpinLock::new(bytes),
@@ -2801,7 +2801,7 @@ impl Holding {
     }
 
     /// The device that it serves, of `size` bytes.
-    fn device(self: &Arc<Self>, size: u64) -> Arc<BlockDevice> {
+    pub(super) fn device(self: &Arc<Self>, size: u64) -> Arc<BlockDevice> {
         let (device, _) = ram_device_with(Vec::new(), size, |disk| {
             disk.driver = crate::block::Backend::Hardware(self.clone());
             self.ram.limits.call_once(|| disk.limits);
@@ -2810,10 +2810,17 @@ impl Holding {
     }
 
     /// Waits for `count` writes that it holds.
-    fn wait(&self, count: usize) {
+    pub(super) fn wait(&self, count: usize) {
         while self.held.lock().len() < count {
             sched::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Holds no more writes, and lets all of them go on.
+    pub(super) fn end(&self) {
+        self.holds.store(false, Ordering::Relaxed);
+        let held = core::mem::take(&mut *self.held.lock());
+        self.ram.submit(held);
     }
 
     /// Lets the oldest of them go on.

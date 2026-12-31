@@ -582,23 +582,30 @@ pub fn write_back_of(account: Option<&Account>) {
 }
 
 /// Whether pages that are charged to `account` or below it, or any, may go
-/// soon, as a server or a flusher that [`write_back_of`] left them to is
-/// writing them, or such a flusher got through since [`left_written`] returned
-/// `before`. Waits for spin locks only.
+/// soon: a server or a flusher that [`write_back_of`] left them to is writing
+/// them, or since [`left_written`] returned `before` such a flusher got through
+/// or a file was passed over that somebody else writes. Waits for spin locks
+/// only.
 pub fn may_go_soon(account: Option<&Account>, before: usize) -> bool {
-    // In this order, as a flusher that is through counts itself first.
-    let is_left = || {
-        ext4::is_writing_for_memory() || cairn::is_writing_for_memory() || left_written() != before
-    };
-    served::is_writing_of(account) || account.is_none() && is_left()
+    let is_left = || ext4::is_writing_for_memory() || cairn::is_writing_for_memory();
+    // The count comes last, as a flusher that is through counts itself first.
+    served::is_writing_of(account) || account.is_none() && is_left() || left_written() != before
 }
 
-/// How often a flusher got through with what [`write_back_of`] left to it.
+/// How often a flusher got through with what [`write_back_of`] left to it, or
+/// that passed over a file as somebody else writes it.
 pub fn left_written() -> usize {
     LEFT_WRITTEN.load(Ordering::Acquire)
 }
 
 static LEFT_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A reclaim leaves a file to somebody else who writes it back, and whom it
+/// must not wait for, as that one may wait for memory. The pages may go once
+/// they are written.
+pub(super) fn pass_over() {
+    LEFT_WRITTEN.fetch_add(1, Ordering::Release);
+}
 
 /// What a reclaim leaves to the flusher of a filesystem.
 #[derive(Default)]
