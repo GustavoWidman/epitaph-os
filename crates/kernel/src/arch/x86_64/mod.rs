@@ -7,6 +7,7 @@ use crate::arch::contract;
 
 mod apic;
 mod bases;
+mod chipset;
 mod clock;
 mod context;
 mod control;
@@ -35,6 +36,7 @@ pub mod uaccess;
 mod user;
 pub(crate) mod vmgenid;
 
+pub(crate) use chipset::Chipset;
 pub use gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 pub use user::{TrapFrame, UserContext};
 

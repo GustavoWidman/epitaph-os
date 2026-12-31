@@ -214,7 +214,8 @@ one_cpu = ["ktest"]
 paths = ["crates/kernel/src/test/"]
 x86_64 = [
     "ktest", "exception", "console::console_input", "console::fail_early", "console::guests",
-    "console::hang_early", "console::hang_masked", "console::late_cpu",
+    "console::hang_early", "console::hang_masked", "console::hang_unseen",
+    "console::late_cpu",
 ]
 aarch64 = ["ktest", "exception"]
 one_cpu = ["ktest"]

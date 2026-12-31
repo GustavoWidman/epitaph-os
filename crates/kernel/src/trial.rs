@@ -18,6 +18,11 @@
 //! masked looks at the time itself, as all of them may hang like that. The
 //! reset syncs nothing. A service manager that wants a clean end restarts the
 //! machine before the time is up.
+//!
+//! If no CPU gets to look any more, [`hardware`] resets the machine a little
+//! later, on one with a timer for that.
+
+pub(crate) mod hardware;
 
 use alloc::{format, string::String, sync::Arc};
 use core::{
@@ -109,8 +114,13 @@ impl Limit {
 
     /// Resets the machine if the time is up.
     fn look(&self) {
+        let before = self.deadline.load(Ordering::Relaxed);
         if self.is_over(time::now()) {
             end(self.reason);
+        }
+        // It may have the grace.
+        if self.deadline.load(Ordering::Relaxed) != before {
+            hardware::follow();
         }
     }
 
@@ -151,6 +161,15 @@ impl Expiry for Watcher {
             timer::arm(deadline, self);
         }
     }
+}
+
+/// The first deadline, if there is any.
+#[cfg(target_arch = "x86_64")]
+fn next() -> Option<Instant> {
+    [&TRIAL, &WATCHDOG]
+        .into_iter()
+        .filter_map(Limit::next)
+        .min()
 }
 
 /// How often a CPU comes to [`look`] before it reads the clock, which takes
@@ -200,6 +219,15 @@ pub(crate) fn asked() -> Option<u32> {
     seconds.filter(|&seconds| seconds > 0)
 }
 
+/// Whether a kernel with the command line `text` sets a limit.
+pub(crate) fn is_limited(text: &[u8]) -> bool {
+    let text = core::str::from_utf8(text).unwrap_or_default();
+    ["epitaph.trial", "epitaph.watchdog"].iter().any(|key| {
+        let seconds = cmdline::value_in(text, key).and_then(|value| value.parse::<u32>().ok());
+        seconds.is_some_and(|seconds| seconds > 0)
+    })
+}
+
 /// Starts the trial of this boot, if it is on one. Runs once the clock does,
 /// which may go on from another kernel and be past any number of seconds.
 pub(crate) fn begin() {
@@ -222,9 +250,15 @@ pub(crate) fn left() -> String {
 
 /// Gives the boot `seconds` from now, or ends the trial with 0.
 pub(crate) fn set(seconds: u32) {
-    if TRIAL.set(seconds, time::now()) {
-        TRIAL.watch_everywhere();
+    set_limit(&TRIAL, seconds);
+}
+
+fn set_limit(limit: &'static Limit, seconds: u32) {
+    if limit.set(seconds, time::now()) {
+        limit.watch_everywhere();
     }
+    hardware::follow();
+    hardware::renew();
 }
 
 /// `/proc/sys/kernel/epitaph_watchdog`: the seconds that are left, rounded up,
@@ -236,13 +270,12 @@ pub(crate) fn watchdog_left() -> String {
 /// Resets the machine in `seconds`, unless this is called again before, or
 /// never with 0.
 pub(crate) fn set_watchdog(seconds: u32) {
-    if WATCHDOG.set(seconds, time::now()) {
-        WATCHDOG.watch_everywhere();
-    }
+    set_limit(&WATCHDOG, seconds);
 }
 
 /// Drops every deadline, for a machine that is told to stay down.
 pub(crate) fn call_off() {
     set(0);
     set_watchdog(0);
+    hardware::settle();
 }

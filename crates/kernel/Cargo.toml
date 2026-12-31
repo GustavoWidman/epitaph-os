@@ -100,3 +100,6 @@ zram = { path = "../zram" }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 spcr = { path = "../spcr" }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+watchdog = { path = "../watchdog" }

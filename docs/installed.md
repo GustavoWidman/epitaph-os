@@ -194,7 +194,7 @@ A confirmed boot has no deadline, but [a watchdog](boot.md#the-watchdog). If the
 
 The service manager renews the watchdog five times in each period, and the kernel waits half a minute more once it is over. So by default the reset comes 270 to 330 seconds after the hang. The firmware, the menu and the boot of the next system come on top.
 
-The watchdog is a deadline in the kernel, not a device. Each CPU looks at it in its timer interrupt and in the kernel's loops that wait with interrupts masked, such as those for a lock, so one CPU that still does either is enough. **Nothing resets the machine if every CPU is stuck with interrupts masked outside those loops, or if the timers of all CPUs have stopped.** Then only a reset from outside helps, such as that of a hypervisor or a management controller. Epitaph has no driver for a hardware watchdog.
+The watchdog is a deadline in the kernel. Each CPU looks at it in its timer interrupt and in the kernel's loops that wait with interrupts masked, such as those for a lock, so one CPU that still does either is enough. If every CPU is stuck with interrupts masked outside those loops, or if the timers of all CPUs have stopped, [a timer of the chipset](boot.md#the-hardware-watchdog) resets the machine 10 seconds after the deadline. Many Intel and AMD machines have one. **Nothing resets a machine without one from such a hang**, which includes every aarch64 machine. Then only a reset from outside helps, such as that of a hypervisor or a management controller.
 
 For these `epitaph-watch.service` runs the commands of `boot.epitaph.confirm` again, every two minutes. When they have failed for `boot.epitaph.patience` in a row, it restarts the machine in order. The module's own commands ask nothing of another machine: they fail when the default route is gone, as after a lease that was not renewed, when a service that brings the network up has failed, or when sshd does not answer. So an outage elsewhere does not restart the machine. A command of your own that needs another machine should succeed if `EPITAPH_CONFIRMED` is set, as it is in these rounds. In rescue and emergency mode the rounds are left out, as sshd is down there on purpose, and the time starts anew.
 
@@ -219,7 +219,7 @@ for cpu in $(seq 0 $(($(nproc) - 1))); do
 done
 ```
 
-[The other ways to fail](architecture.md#looking-into-a-hung-machine) are in the same file. `HARDLOCKUP` on every CPU is the hang that nothing ends.
+[The other ways to fail](architecture.md#looking-into-a-hung-machine) are in the same file. `HARDLOCKUP` on every CPU is the hang that only the timer of the chipset ends.
 
 ### Removing Epitaph
 

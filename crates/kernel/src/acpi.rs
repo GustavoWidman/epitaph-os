@@ -259,6 +259,13 @@ pub fn general_events(rsdp: u64) -> Option<GeneralEvents> {
     })
 }
 
+/// The first I/O port of the fixed events, whose status register it is. On
+/// Intel's chipsets the other registers of power management follow it.
+#[cfg(target_arch = "x86_64")]
+pub fn event_port(rsdp: u64) -> Option<u16> {
+    io_port(find_table(rsdp, b"FACP").ok()?, 148, 56)
+}
+
 /// QEMU's device that tells the copies of a machine apart, if there is one.
 pub fn generation_id(rsdp: u64) -> Option<vmgenid::Device> {
     tables(rsdp)

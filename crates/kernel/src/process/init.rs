@@ -38,7 +38,7 @@ use crate::{
     percpu::CpuSet,
     procfs::settings,
     sched::{self, Task},
-    time, vdso,
+    time, trial, vdso,
 };
 
 const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
@@ -218,6 +218,7 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
             );
         }
     }
+    trial::hardware::settle();
     // That one took one too, which is free again.
     set_next();
     steps::end("settings");
