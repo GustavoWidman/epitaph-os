@@ -30,6 +30,7 @@ use crate::{
     },
     log,
     mm::swap,
+    process::leave::ahead::look_up_names,
     sched::{self, WaitQueue},
     sync::SpinLock,
     time,
@@ -135,8 +136,9 @@ pub(crate) const LIMIT: Duration = match cfg!(feature = "ktest") {
 };
 
 /// Writes out all that programs changed, while they go on, so that little is
-/// left for [`begin`], for which they stand still. Takes as long as the disks
-/// need for it, but fails if one of them stops to answer.
+/// left for [`begin`], for which they stand still. Before that it has the disks
+/// read the directories that the record of programs asks for names. Takes as
+/// long as the disks need for it, but fails if one of them stops to answer.
 pub fn write_ahead() -> Result<(), Errno> {
     let all = upper_first()?.concat();
     may_wait_for_disks(&all)?;
@@ -148,6 +150,7 @@ pub fn write_ahead() -> Result<(), Errno> {
     let of_thread = (ahead.clone(), all.clone());
     let thread = sched::spawn("files-ahead", move || {
         let (ahead, all) = of_thread;
+        look_up_names();
         let result = write_out(&all);
         *ahead.result.lock() = Some(result);
         ahead.over.wake_all();

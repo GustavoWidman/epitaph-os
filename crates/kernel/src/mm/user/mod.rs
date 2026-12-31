@@ -324,6 +324,11 @@ impl AddressSpace {
         self.vmas.values()
     }
 
+    /// Those that start at `addr` or after it.
+    pub fn vmas_from(&self, addr: u64) -> impl Iterator<Item = &Vma> {
+        self.vmas.range(addr..).map(|(_, vma)| vma)
+    }
+
     /// The mapping that contains `addr`.
     pub fn vma_at(&self, addr: VirtAddr) -> Option<&Vma> {
         self.vmas
