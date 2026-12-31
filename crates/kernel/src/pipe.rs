@@ -29,12 +29,12 @@ use core::{
 
 use abi::{Errno, Ioctl, OpenFlags, Signal};
 use cred::Capability;
-use vfs::{AccessMode, FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
+use vfs::{AccessMode, FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead, BOUNCE_MAX};
 
 use crate::{
     cgroup::memory,
     fs::nameless::{pipe_inode, Nameless},
-    mm::{lent::Lent, VirtAddr, PAGE_SIZE},
+    mm::{asked, lent::Lent, VirtAddr, PAGE_SIZE},
     poll::{self, Head},
     process::{
         self, current,
@@ -626,6 +626,29 @@ impl FileOps for End {
             self.pipe.head.notify(DRAINED);
         }
         Ok(count)
+    }
+
+    /// Hands over all that is there up to `len` bytes, as there are programs
+    /// that take less for the end or an error. Without memory for that many the
+    /// read moves some of them.
+    fn read_to(
+        &self,
+        file: &OpenFile,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
+        if len > BOUNCE_MAX {
+            let there = when_filled(self, len, || file.nonblocking(), |ring| Ok(ring.len))?;
+            let len = there.min(len);
+            // In one piece, so that no other reader gets bytes from between.
+            if let (true, Ok(mut buf)) = (len > BOUNCE_MAX, asked::filled(0, len)) {
+                return match self.read(file, &mut buf)? {
+                    0 => Ok(0),
+                    read => sink(&buf[..read]),
+                };
+            }
+        }
+        vfs::read_buffered(self, file, len, sink)
     }
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
