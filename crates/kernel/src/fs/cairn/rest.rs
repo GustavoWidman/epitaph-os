@@ -45,7 +45,7 @@ impl CanRest for Shared {
 
     /// With a checkpoint, however old the last one is. The log would keep up to
     /// 30 s of changes for the one that programs stand still for.
-    fn sync(&self) -> Result<(), Errno> {
+    fn write_ahead(&self) -> Result<(), Errno> {
         self.is_up()?;
         if self.read_only.load(Ordering::Relaxed) {
             return Ok(());
@@ -249,6 +249,6 @@ impl super::CairnFs {
     /// Writes out and freezes as before a start, and returns what each came to.
     pub fn come_to_rest(&self) -> [Result<(), Errno>; 2] {
         let shared: &dyn CanRest = &**self.shared.filesystem();
-        [shared.sync(), shared.freeze()]
+        [shared.write_ahead(), shared.freeze()]
     }
 }

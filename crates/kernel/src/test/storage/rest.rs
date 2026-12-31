@@ -271,6 +271,40 @@ pub(super) fn beside_the_freeze_of_a_program() -> TestResult {
     Ok(())
 }
 
+/// What programs changed before is in its place by the time they stand still, so
+/// that few blocks are written meanwhile.
+pub(super) fn little_is_left_to_write() -> TestResult {
+    const FILES: usize = 40;
+    /// The superblocks of the filesystem and of its journal, and more.
+    const FEW: usize = 8;
+    let mut image = Builder::new(Options::default());
+    image.journal(1024);
+    let (fs, ram) = mounted(image.finish())?;
+    for file in 0..FILES {
+        let node = new_node(NodeKind::Directory);
+        let made = fs.root().create(format!("in-{file}").as_bytes(), node);
+        let made = made.map_err(|_| "making a directory failed")?;
+        write(&made, b"file", &pattern(file as u32, 70))?;
+    }
+    rest::write_ahead().map_err(|_| "writing ahead failed")?;
+    let ahead = ram.bytes.lock().clone();
+    let at_rest = begin()?;
+    let left = {
+        let disk = ram.bytes.lock();
+        let blocks = disk.chunks(PAGE_SIZE).zip(ahead.chunks(PAGE_SIZE));
+        blocks.filter(|(now, before)| now != before).count()
+    };
+    drop(at_rest);
+    fs.unmounted();
+    match left <= FEW {
+        true => Ok(()),
+        false => {
+            log!(Error, "{left} blocks were left to write");
+            Err("much was left to write")
+        }
+    }
+}
+
 /// Threads that write, write past the cache and give blocks back, with no
 /// pause, are held off at rest and go on after it, ten times in a row. The
 /// disk has whole writes.

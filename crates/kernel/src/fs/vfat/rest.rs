@@ -46,7 +46,7 @@ impl CanRest for Volume {
         false
     }
 
-    fn sync(&self) -> Result<(), Errno> {
+    fn write_ahead(&self) -> Result<(), Errno> {
         let is_open = self.is_open.lock();
         match *is_open && !OnDisk::is_read_only(self) {
             true => self.root.fsync(false),

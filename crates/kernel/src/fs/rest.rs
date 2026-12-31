@@ -9,7 +9,7 @@
 //! of its disk.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{mem, sync::atomic::Ordering, time::Duration};
+use core::{mem, time::Duration};
 
 use abi::Errno;
 use handover::{
@@ -17,7 +17,7 @@ use handover::{
     Record,
 };
 
-use super::{caches::DIRTY, cairn, ext4, resume::Mark, vfat};
+use super::{cairn, ext4, resume::Mark, vfat};
 use crate::{
     block::{
         self, known, loop_device,
@@ -29,7 +29,7 @@ use crate::{
         programs,
     },
     log,
-    mm::{swap, PAGE_SIZE},
+    mm::swap,
     sched::{self, WaitQueue},
     sync::SpinLock,
     time,
@@ -45,8 +45,9 @@ pub(super) trait CanRest: Send + Sync {
     /// thaws it.
     fn is_frozen(&self) -> bool;
 
-    /// Writes out what programs changed.
-    fn sync(&self) -> Result<(), Errno>;
+    /// Writes out what programs changed, while they go on. All of it goes to
+    /// where [`CanRest::freeze`] would have to bring it otherwise.
+    fn write_ahead(&self) -> Result<(), Errno>;
 
     /// What keeps the filesystem from coming to rest with all that programs
     /// gave it.
@@ -119,10 +120,11 @@ impl Parts {
 
 type Shared = dyn CanRest;
 
-/// How often [`write_ahead`] goes over all files, and what may be left for it
-/// to stop earlier.
-const PASSES: usize = 3;
-const LITTLE: usize = (32 << 20) / PAGE_SIZE;
+/// How often [`write_ahead`] goes over all files, unless a pass took no longer
+/// than this. About as long takes what programs changed meanwhile, for which
+/// they stand still.
+const PASSES: usize = 5;
+const SHORT: Duration = Duration::from_millis(20);
 
 /// How long the disks may take for [`begin`], for which programs stand still,
 /// and one request of [`write_ahead`]. A disk that does not answer has 30 s and
@@ -187,10 +189,12 @@ fn done_by(shared: &Arc<Shared>) -> u64 {
 
 fn write_out(all: &[Arc<Shared>]) -> Result<(), Errno> {
     for _ in 0..PASSES {
+        let start = time::now();
         for shared in all {
-            shared.sync().map_err(|err| refused_with(&**shared, err))?;
+            let written = shared.write_ahead();
+            written.map_err(|err| refused_with(&**shared, err))?;
         }
-        if DIRTY.load(Ordering::Relaxed) <= LITTLE {
+        if time::now().saturating_duration_since(start) <= SHORT {
             break;
         }
     }
