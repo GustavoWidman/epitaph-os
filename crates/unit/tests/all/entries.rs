@@ -1,6 +1,6 @@
 //! The kernel that `systemctl kexec` starts.
 
-use unit::entries::{default, spent, Entry, Kernel};
+use unit::entries::{default, other_settings, spent, Entry, Kernel};
 
 const EPITAPH: &str = "title Epitaph (NixOS)\nversion 3\nsort-key epitaph\n\
     linux /EFI/epitaph/aa-loader.efi\n\
@@ -59,6 +59,40 @@ fn an_entry_names_the_system_that_it_starts() {
     let twice = "epitaph.system=/a epitaph.system=/b -- epitaph.system=/c";
     assert_eq!(system(twice).as_deref(), Some("/b"));
     assert_eq!(system("ro -- epitaph.system=/c"), None);
+}
+
+#[test]
+fn a_generation_with_the_same_settings_has_other_names() {
+    let line = |name: &str, settings: &str| {
+        format!(
+            "epitaph.kernel=/{name}.elf epitaph.initramfs=/{name}.cpio epitaph.entry={name} \
+             init=/{name}/init {settings} epitaph.system=/{name} panic=5"
+        )
+    };
+    let running = line("one", "quiet console=tty0 console=ttyS0") + "\n";
+    let other = |settings| other_settings(&running, &line("two", settings));
+    let says = |settings| other(settings).unwrap();
+    assert_eq!(other("quiet console=tty0 console=ttyS0"), None);
+    // One was started by the kernel before it, and the manager has its own.
+    let ends = "quiet console=tty0 console=ttyS0 epitaph.kexec";
+    assert_eq!(other(ends), None);
+    let next = line("two", "quiet console=tty0 console=ttyS0") + " -- debug";
+    assert_eq!(other_settings(&running, &next), None);
+
+    assert_eq!(
+        says("quiet console=tty0 console=ttyS0 epitaph.watchdog=30"),
+        "epitaph.watchdog=30"
+    );
+    assert_eq!(says("console=tty0 console=ttyS0"), "no quiet");
+    assert_eq!(
+        says("debug console=tty0 console=ttyS1"),
+        "debug console=ttyS1 in place of quiet console=ttyS0"
+    );
+    // The last one is `/dev/console`.
+    assert_eq!(
+        says("quiet console=ttyS0 console=tty0"),
+        "the same in another order"
+    );
 }
 
 #[test]

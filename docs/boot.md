@@ -427,9 +427,12 @@ These begin anew, and nothing says so:
 `epitaph-next-kernel` starts the kernel of the default boot entry under the running programs. NixOS [has it on every Epitaph system](nixos.md#a-new-kernel-under-the-running-services). It asks the service manager through `systemctl` alone. A unit that cannot go on stops for that and starts again.
 
 ```console
-# epitaph-next-kernel          # what would stop, what goes on, what stands in the way
-# epitaph-next-kernel start    # does it
+# epitaph-next-kernel                  # what would stop, what goes on, what stands in the way
+# epitaph-next-kernel start            # does it if there is another kernel
+# epitaph-next-kernel start --again    # does it in any case
 ```
+
+If the kernel of that entry is the one that runs, `start` says so, stops nothing and ends with 0. The look says it as well. What counts is the GNU build ID, a checksum of the whole kernel: the one in `/sys/kernel/notes` and the one in the entry's file. `file` and `readelf --notes` show the latter. Where either is missing, the kernel is another one. The initramfs and the service manager in it do not count, as the running manager stays under any kernel. The entry may have other settings for the same kernel on its command line, apart from the names of its system and files. `start` names them, and they need a restart of the machine or `start --again`.
 
 `/sys/kernel/epitaph_handover` has a line for all that stands in the way of a start. The tool gives each line to the unit of its process. A kernel under which a network namespace cannot go on says of PID 1 that it holds those of units with `PrivateNetwork=`, so a line about that is the unit's. What stops along with such a unit by its dependencies is named as well. A line about a swap area belongs to the swap unit that leads to it, and the one about a disk that is there for such an area to the service that makes the disk before that unit starts. So both stop, the area first, and are back after the start. An encrypted area, as with `randomEncryption` or in `/etc/crypttab`, is in the way only under a kernel that leaves no mapped disks to the next, and then has a new key afterwards. That holds for one from `/etc/fstab` or with a file of its own, but not for one that the service manager made up for an area that somebody else switched on, as nothing would switch that on again. Before anything stops, `start` refuses for all of these reasons at once, and the look tells the same ones:
 

@@ -100,6 +100,11 @@ impl Next {
         self.options.system()
     }
 
+    /// What the kernel gets as its command line.
+    pub fn command_line(&self) -> &str {
+        &self.options.command_line
+    }
+
     /// Its own file and that of its initramfs.
     pub fn files(&self) -> Result<(File, Option<File>), String> {
         let options = &self.options;

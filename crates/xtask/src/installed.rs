@@ -8,6 +8,7 @@ use std::{env, fs};
 
 use crate::commands::{package, Compilers, Part};
 use crate::disk::{add_esp, make_once, write_disk, write_file, Size, MIB};
+use crate::elf::change_build_id;
 use crate::image::surtr_path;
 use crate::initramfs::build_disk_initramfs;
 use crate::linux_modules;
@@ -78,13 +79,19 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
     fs::create_dir(&initrd)
         .and_then(|()| fs::copy(&initramfs, initrd.join("initrd")))
         .map_err(|err| format!("failed to make {}: {err}", initrd.display()))?;
-    // Another release, which works the same: nothing reads the last byte.
+    // Another release, which works the same: nothing reads the last byte, and
+    // the build ID only tells one kernel from another.
     let release = dir.join("release");
     copy(&programs, &release)?;
     for name in ["kernel.elf", "loader.efi", "lib/epitaph/init"] {
         let file = release.join(name);
-        fs::read(&file)
-            .and_then(|bytes| fs::write(&file, [&bytes[..], &[0]].concat()))
+        let mut bytes =
+            fs::read(&file).map_err(|err| format!("failed to read {}: {err}", file.display()))?;
+        bytes.push(0);
+        if name == "kernel.elf" {
+            change_build_id(&mut bytes)?;
+        }
+        fs::write(&file, bytes)
             .map_err(|err| format!("failed to change {}: {err}", file.display()))?;
     }
     let (programs, release, initrd) = (add(&programs)?, add(&release)?, add(&initrd)?);
