@@ -208,9 +208,80 @@ fields! {
         pub uuid: Bytes,
         pub is_protected: bool,
     }
+
+    /// A disk whose sectors are in memory, in as few bytes as they come to.
+    pub struct MemoryDisk {
+        /// These four as a [`LoopDisk`] has them.
+        pub device: u64,
+        pub sequence: u64,
+        pub read_ahead: u64,
+        pub is_protected: bool,
+        /// The most bytes that what is written may take, or 0 for as many as
+        /// there are.
+        pub limit: u64,
+        /// None if it has no size yet.
+        pub store: Option<MemoryStore>,
+    }
+
+    /// What a disk in memory has. The frames stay where they are, and
+    /// [`MemoryFrames`] say which they are. A change to what the `zram` crate
+    /// has in them needs a new version of the disk's section.
+    pub struct MemoryStore {
+        /// How many pages the disk has.
+        pub pages: u64,
+        /// The way in which it makes them smaller, as programs call it.
+        pub algorithm: Bytes,
+        /// The most frames that there were, without those of tables.
+        pub most_frames: u64,
+        /// The requests that failed, and the pages that somebody said are of no
+        /// use any more.
+        pub failed_reads: u64,
+        pub failed_writes: u64,
+        pub erased: u64,
+        /// Page `n` of the disk is in part `n % parts`, as page `n / parts`.
+        pub parts: Vec<StorePart>,
+    }
+
+    pub struct StorePart {
+        /// The pages that are there, those of them that are four bytes over and
+        /// over, and those that ever took a whole frame.
+        pub pages: u64,
+        pub filled: u64,
+        pub whole_ever: u64,
+        /// The bytes that the pages came to.
+        pub bytes: u64,
+        /// How many objects there are of each size.
+        pub objects: Vec<u32>,
+    }
+
+    /// Frames of a disk in memory, which follow those in the section before if
+    /// that is of the same list. One section has [so many](MemoryFrames::MOST)
+    /// at the most, so that reading it takes no more than a page at a time.
+    pub struct MemoryFrames {
+        /// The device number of the disk, and which of its parts has them.
+        pub disk: u64,
+        pub part: u32,
+        pub list: FrameList,
+        /// By their numbers.
+        pub frames: Vec<u32>,
+        /// What each is for: a frame of the table for the entries at that place
+        /// among all such frames, and a whole page for the page with that number.
+        /// Nothing for objects.
+        pub uses: Vec<u32>,
+    }
 }
 
 choices! {
+    /// What some frames of a disk in memory have.
+    pub enum FrameList {
+        /// The entries of the pages. Those that are empty have no frame.
+        1 => Table,
+        /// The objects of the size at this place among all.
+        2 => Objects(u32),
+        /// A page each.
+        3 => Whole,
+    }
+
     pub enum TargetKind {
         1 => Linear(TargetPart),
         2 => Crypt(CryptTarget),
@@ -261,6 +332,21 @@ bits! {
 
 impl LowerDisk {
     pub const KNOWN_BY: usize = PAGE_SIZE;
+}
+
+impl MemoryFrames {
+    /// The most frames that one section names.
+    pub const MOST: usize = PAGE_SIZE / size_of::<u32>();
+
+    /// Which list they are of, in the order that the lists have.
+    pub fn list_of(&self) -> (u64, u32, u32, u32) {
+        let (kind, size) = match self.list {
+            FrameList::Table => (1, 0),
+            FrameList::Objects(size) => (2, size),
+            FrameList::Whole => (3, 0),
+        };
+        (self.disk, self.part, kind, size)
+    }
 }
 
 impl TargetKind {

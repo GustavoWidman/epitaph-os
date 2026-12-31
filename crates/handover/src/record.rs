@@ -12,19 +12,19 @@ use crate::{
         GroupReports, Groups, Handlers, Handles, Heard, Interests, Interface, InterfaceAddress,
         Interfaces, IoRing, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log,
         LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
-        MappedTarget, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, MessageQueue,
-        Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, NativeQueue,
-        Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
-        NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
-        PacketRing, PacketSocket, Payers, PciFunction, Pipe, Places, PosixQueue, Process,
-        ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents, RawSocket, Requests, Route,
-        RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
-        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter,
-        SocketProgram, Space, SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket,
-        Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue, TreeHolder,
-        TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
-        ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
-        WireguardPrefixes, X86Registers, READS,
+        MappedTarget, MemoryAttributes, MemoryDisk, MemoryFilesystem, MemoryFrames, MemoryInodes,
+        MemoryNames, MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile,
+        Namespace, NativeQueue, Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers,
+        Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles,
+        Owner, PacketFilter, PacketRing, PacketSocket, Payers, PciFunction, Pipe, Places,
+        PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents, RawSocket,
+        Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText,
+        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
+        SocketAttributes, SocketFilter, SocketProgram, Space, SwapArea, SwappedPages, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
+        TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
+        UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
+        WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -130,6 +130,11 @@ pub struct Record {
     pub files: Vec<File>,
     /// In the order of their device numbers.
     pub loop_disks: Vec<LoopDisk>,
+    /// The same.
+    pub memory_disks: Vec<MemoryDisk>,
+    /// By their disks, the parts of those and their lists, and those of a list
+    /// in its order.
+    pub memory_frames: Vec<MemoryFrames>,
     /// In the order of the files.
     pub tree_holders: Vec<TreeHolder>,
     pub interests: Vec<Interests>,
@@ -370,6 +375,8 @@ impl Record {
             unix_sockets: Vec::new(),
             files: Vec::new(),
             loop_disks: Vec::new(),
+            memory_disks: Vec::new(),
+            memory_frames: Vec::new(),
             tree_holders: Vec::new(),
             interests: Vec::new(),
             handles: Vec::new(),
@@ -560,6 +567,8 @@ impl Record {
         all(taker, &self.tracked_connections)?;
         all(taker, &self.files)?;
         all(taker, &self.loop_disks)?;
+        all(taker, &self.memory_disks)?;
+        all(taker, &self.memory_frames)?;
         all(taker, &self.tree_holders)?;
         all(taker, &self.handlers)?;
         all(taker, &self.places)?;
@@ -812,6 +821,8 @@ pub(crate) struct Parts {
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
     loop_disks: Vec<LoopDisk>,
+    memory_disks: Vec<MemoryDisk>,
+    memory_frames: Vec<MemoryFrames>,
     tree_holders: Vec<TreeHolder>,
     interests: Vec<Interests>,
     handles: Vec<Handles>,
@@ -967,6 +978,8 @@ impl Parts {
             UnixSocket::KIND => found.read_into(&mut self.unix_sockets),
             File::KIND => found.read_into(&mut self.files),
             LoopDisk::KIND => found.read_into(&mut self.loop_disks),
+            MemoryDisk::KIND => found.read_into(&mut self.memory_disks),
+            MemoryFrames::KIND => found.read_into(&mut self.memory_frames),
             TreeHolder::KIND => found.read_into(&mut self.tree_holders),
             Interests::KIND => found.read_into(&mut self.interests),
             Handles::KIND => found.read_into(&mut self.handles),
@@ -1141,6 +1154,8 @@ impl Parts {
             unix_sockets: self.unix_sockets,
             files: self.files,
             loop_disks: self.loop_disks,
+            memory_disks: self.memory_disks,
+            memory_frames: self.memory_frames,
             tree_holders: self.tree_holders,
             interests: self.interests,
             handles: self.handles,

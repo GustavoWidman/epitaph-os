@@ -9,17 +9,19 @@ use super::{
 };
 use crate::{
     parts::{
-        CryptKey, CryptOptions, CryptTarget, Faults, FlakeyTarget, LoopDisk, LoopFile, LoopOn,
-        LowerDisk, MappedDisk, MappedTable, MappedTarget, TargetKind, TargetPart, To,
+        CryptKey, CryptOptions, CryptTarget, Faults, FlakeyTarget, FrameList, LoopDisk, LoopFile,
+        LoopOn, LowerDisk, MappedDisk, MappedTable, MappedTarget, MemoryDisk, MemoryFrames,
+        TargetKind, TargetPart, To,
     },
     section::Section,
     stack::{lower_first, MadeDisks, Step},
-    Error, Record, Why,
+    Error, Record, Why, PAGE_SIZE,
 };
 
 const NO_DISK: &str = "no such disk";
 /// The bytes of a sector.
 const SECTOR: u64 = 512;
+const PAGE_SECTORS: u64 = PAGE_SIZE as u64 / SECTOR;
 /// The most sectors of a disk, whose bytes have to fit a file offset.
 const MOST_SECTORS: u64 = i64::MAX as u64 / SECTOR;
 /// The longest name and the longest UUID of a mapped disk.
@@ -39,6 +41,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.loop_disks, |disk| disk.device)?;
     rising(&record.mapped_disks, |disk| disk.device)?;
     rising(&record.lower_disks, |lower| lower.part.device)?;
+    check_in_memory(record)?;
     let made = MadeDisks::of(record).map_err(|why| why.of(LoopDisk::NAME))?;
     if !made.are_apart() {
         return Err(Why::Value("a number that is two devices'").of(LoopDisk::NAME));
@@ -46,10 +49,16 @@ pub fn check(record: &Record) -> Result<(), Error> {
     let is_sorted = |one: &MappedTarget, next: &MappedTarget| {
         (one.disk, one.is_next) <= (next.disk, next.is_next)
     };
+    let is_made = |disk: &MemoryDisk| made.find(disk.device).is_some();
+    if record.memory_disks.iter().any(is_made) {
+        return Err(Why::Value("a number that is two devices'").of(MemoryDisk::NAME));
+    }
     if !record.mapped_targets.is_sorted_by(is_sorted) {
         return Err(Why::Value("targets out of order").of(MappedTarget::NAME));
     }
-    each(&record.lower_disks, |lower| check_lower(lower, &made))?;
+    each(&record.lower_disks, |lower| {
+        check_lower(record, lower, &made)
+    })?;
     are_told_apart(&record.lower_disks).map_err(|why| why.of(LowerDisk::NAME))?;
     each(&record.mapped_disks, |disk| check_mapped(record, disk))?;
     each_once(&record.mapped_disks, |disk| &disk.name.0, "two of one name")?;
@@ -89,6 +98,43 @@ pub fn has_disk(record: &Record, device: u64) -> bool {
     (record.lower_disks.iter()).any(|lower| lower.part.device == device)
         || record.mapped_disks.iter().any(|disk| disk.device == device)
         || record.loop_disks.iter().any(has)
+        || in_memory(record, device).is_some()
+}
+
+/// The disk in memory with the number `device`.
+fn in_memory(record: &Record, device: u64) -> Option<&MemoryDisk> {
+    find(&record.memory_disks, |disk| disk.device, device)
+}
+
+/// Whether the frames of disks in memory are in lists that those have.
+fn check_in_memory(record: &Record) -> Result<(), Error> {
+    rising(&record.memory_disks, |disk| disk.device)?;
+    each(&record.memory_disks, |disk| match &disk.store {
+        Some(store) if store.pages == 0 || store.pages > MOST_SECTORS / PAGE_SECTORS => {
+            Err("no such length")
+        }
+        Some(store) if store.parts.is_empty() => Err("one without a part"),
+        _ => Ok(()),
+    })?;
+    let frames = &record.memory_frames;
+    if !frames.is_sorted_by_key(MemoryFrames::list_of) {
+        return Err(Why::Value("lists out of order").of(MemoryFrames::NAME));
+    }
+    each(frames, |own| {
+        let store = in_memory(record, own.disk).and_then(|disk| disk.store.as_ref());
+        let parts = store.ok_or(NO_DISK)?.parts.len();
+        if own.part as usize >= parts {
+            return Err("no such part");
+        }
+        let uses = match own.list {
+            FrameList::Objects(_) => 0,
+            FrameList::Table | FrameList::Whole => own.frames.len(),
+        };
+        match own.uses.len() == uses {
+            true => Ok(()),
+            false => Err("not a use for each"),
+        }
+    })
 }
 
 /// The place among those on disks of the filesystem that the open file `number`
@@ -108,9 +154,9 @@ pub(crate) fn filesystem_of_file(
     }
 }
 
-fn check_lower(lower: &LowerDisk, made: &MadeDisks) -> Checked {
+fn check_lower(record: &Record, lower: &LowerDisk, made: &MadeDisks) -> Checked {
     let part = &lower.part;
-    if made.find(part.device).is_some() {
+    if made.find(part.device).is_some() || in_memory(record, part.device).is_some() {
         return Err("one that is made of others");
     }
     let is_whole = part.partition == 0;
@@ -234,6 +280,10 @@ impl<'a> Lengths<'a> {
             }
             Some(Step::Filesystem(_)) => 0,
             None => {
+                if let Some(disk) = in_memory(self.record, device) {
+                    let store = disk.store.as_ref();
+                    return Ok(store.map_or(0, |store| store.pages * PAGE_SECTORS));
+                }
                 let lowers = &self.record.lower_disks;
                 let lower = find(lowers, |lower| lower.part.device, device);
                 lower.ok_or(NO_DISK)?.part.len / SECTOR

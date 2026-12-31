@@ -217,6 +217,8 @@ sections! {
     82 TrackedConnections "tracked connections" version 2,
     7 File "file" version 25 with the bytes of 22,
     148 LoopDisk "loop disk" version 1,
+    168 MemoryDisk "disk in memory" version 1,
+    171 MemoryFrames "frames of a disk in memory" version 1,
     157 TreeHolder "holder of a tree of mounts" version 1,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,

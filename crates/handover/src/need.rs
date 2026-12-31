@@ -227,6 +227,11 @@ pub struct Costs {
     /// partition of one.
     pub made_disk: u64,
     pub partition: u64,
+    /// What a disk in memory that has a size takes beside its frames, and what
+    /// each section of those and each frame add.
+    pub memory_store: u64,
+    pub memory_frames: u64,
+    pub memory_frame: u64,
     /// What serves the requests of a loop disk that has a file.
     pub loop_file: u64,
     /// A target of a mapped disk, what one that encrypts has more than that, and
@@ -345,8 +350,19 @@ impl Record {
         let targets = &self.mapped_targets;
         let is_cipher = |target: &&MappedTarget| matches!(target.kind, TargetKind::Crypt(_));
         let ciphers = targets.iter().filter(is_cipher).count() as u64;
-        let disks = self.loop_disks.len() + self.mapped_disks.len();
+        let disks = self.loop_disks.len() + self.mapped_disks.len() + self.memory_disks.len();
+        let stores = self
+            .memory_disks
+            .iter()
+            .filter_map(|disk| disk.store.as_ref());
+        // A place for each frame that the table may get.
+        let of_stores = stores.map(|store| costs.memory_store + store.pages / 32);
+        let frames = &self.memory_frames;
+        let of_frames = frames.iter().map(|own| own.frames.len() as u64);
         disks as u64 * costs.made_disk
+            + of_stores.sum::<u64>()
+            + frames.len() as u64 * costs.memory_frames
+            + of_frames.sum::<u64>() * costs.memory_frame
             + of_files.sum::<u64>()
             + targets.len() as u64 * costs.target
             + ciphers * costs.cipher
@@ -938,6 +954,9 @@ impl Costs {
             bpf_check: 0,
             bpf_programs: 0,
             made_disk: 0,
+            memory_store: 0,
+            memory_frames: 0,
+            memory_frame: 0,
             partition: 0,
             loop_file: 0,
             target: 0,
@@ -1251,8 +1270,19 @@ mod tests {
         let mut record = sample();
         let count =
             |record: &Record, change: fn(&mut Costs)| record.bytes_for_disks(&Costs::of(change));
-        let disks = record.loop_disks.len() + record.mapped_disks.len();
-        assert_eq!(count(&record, |costs| costs.made_disk = 1), disks as u64);
+        let disks = [
+            record.loop_disks.len(),
+            record.mapped_disks.len(),
+            record.memory_disks.len(),
+        ];
+        let disks = disks.iter().sum::<usize>() as u64;
+        // One disk in memory has a size, of 3000 pages.
+        let of_table = 3000 / 32;
+        let count = |record: &Record, change: fn(&mut Costs)| count(record, change) - of_table;
+        assert_eq!(count(&record, |costs| costs.made_disk = 1), disks);
+        assert_eq!(count(&record, |costs| costs.memory_store = 1), 1);
+        assert_eq!(count(&record, |costs| costs.memory_frames = 1), 4);
+        assert_eq!(count(&record, |costs| costs.memory_frame = 1), 5);
         // One of the three loop disks has no file.
         assert_eq!(count(&record, |costs| costs.loop_file = 1), 2);
         assert_eq!(count(&record, |costs| costs.partition = 1), 2);
