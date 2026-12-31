@@ -1603,6 +1603,21 @@ fn successor(mut value: Value) -> Option<Value> {
     None
 }
 
+/// The `values`, of which a [chunk](CHUNK) has few enough, in their order. Those
+/// that are equal are the same, so nobody sees which of them comes first.
+///
+/// It sorts their places: the sort of the library keeps a buffer of many items in
+/// its frame, which for values takes more than half of a page, and the kernel gets
+/// here deep in its stack.
+fn in_order(values: Vec<Value>) -> Result<Vec<Value>> {
+    const { assert!(2 * CHUNK <= u16::MAX as usize) };
+    let mut places = asked::list(values.len(), 0..values.len() as u16)?;
+    let value = |place: u16| &values[usize::from(place)];
+    places.sort_unstable_by(|&one, &other| value(one).cmp(value(other)));
+    let sorted = places.iter().map(|&place| *value(place));
+    Ok(asked::list(values.len(), sorted)?)
+}
+
 impl Field {
     fn build(field: (usize, usize), elements: &[Arc<Element>], words: usize) -> Result<Field> {
         let ranges = asked::list(
@@ -1617,7 +1632,7 @@ impl Field {
             starts.push(first);
             starts.extend(after);
         }
-        starts.sort_unstable();
+        let mut starts = in_order(starts)?;
         starts.dedup();
         let mut bits = row_of(0, starts.len() * words)?;
         for (index, (first, after)) in ranges.iter().enumerate() {
