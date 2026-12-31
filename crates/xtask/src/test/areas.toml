@@ -257,6 +257,7 @@ paths = [
     "crates/kernel/src/arch/x86_64/",
     "crates/kernel/src/asm/*x86_64*",
     "crates/microcode/",
+    "crates/thermal/",
 ]
 x86_64 = ["@short", "kexec"]
 one_cpu = ["ktest"]
