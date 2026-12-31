@@ -173,6 +173,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "crowded_group" => crowded_group(disk),
         "killed" => killed(disk),
         "low" => low(disk),
+        "swappiness" => swappiness(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1524,6 +1525,72 @@ fn low(disk: &str) {
     }
     must(umount(SYS, 0), "the end of the mount of sysfs");
     let _ = fs::remove_dir(SYS);
+    area.off();
+}
+
+/// Memory that its program does not use again stays with `vm.swappiness` 0 for as
+/// long as pages of files can go, while the program reads a large file and then
+/// while it takes more memory beside a file that it has mapped. With 200 much of
+/// what it does not use, from before or since, goes to swap when the program
+/// needs memory and goes on using that file.
+fn swappiness(disk: &str) {
+    const FILE: &str = "/swappiness";
+    const SETTING: &str = "/proc/sys/vm/swappiness";
+    let set = |value: u32| must(fs::write(SETTING, value.to_string()), SETTING);
+    let area = Area::on(disk, 0);
+    let all = pages_of(memory());
+    let file = File::create(FILE).and_then(|file| file.set_len((2 * all * PAGE) as u64));
+    must(file, FILE);
+    let file = File::open(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    let read = || {
+        let mut piece = vec![0; 64 * PAGE];
+        for at in (0..2 * all * PAGE).step_by(piece.len()) {
+            must(file.read_at(&mut piece, at as u64), "a read");
+        }
+    };
+    // Takes `more` pages in `steps`, before each of which it uses the file.
+    let take = |more: usize, steps: usize| {
+        let pages = all * 3 / 8;
+        let at = mapped(pages * PAGE, 1, 1, Some(&file));
+        let region = private(more);
+        for step in 0..steps {
+            for page in 0..pages {
+                // SAFETY: the file is mapped there, and nobody shortens it.
+                unsafe { ((at + page * PAGE) as *const u8).read_volatile() };
+            }
+            fill(&region, more * step / steps..more * (step + 1) / steps, 10);
+        }
+        region
+    };
+    must_lock();
+    for (value, load) in [(0, "read"), (0, "mapped"), (200, "in use")] {
+        set(value);
+        must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop_caches");
+        in_child(load, || {
+            unlock();
+            let idle = private(all / 4);
+            fill(&idle, 0..all / 4, 9);
+            let more = match load {
+                "read" => {
+                    read();
+                    0
+                }
+                "mapped" => count_swapped(&take(all / 4, 1), 0..all / 4),
+                _ => count_swapped(&take(all / 2, 16), 0..all / 2),
+            };
+            let gone = count_swapped(&idle, 0..all / 4);
+            eprintln!("{load}, {value}: {gone} and {more} of {all} pages on swap");
+            let is_right = match value {
+                0 => gone + more == 0,
+                _ => gone + more > all / 16,
+            };
+            check("what went to swap", is_right, true);
+            expect(&idle, 0..all / 4, Some(9), "memory that was idle");
+            0
+        });
+    }
+    set(60);
+    let _ = fs::remove_file(FILE);
     area.off();
 }
 

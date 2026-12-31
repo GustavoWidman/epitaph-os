@@ -376,9 +376,31 @@ pub fn drop_mapped(choice: &Choice, want: usize) -> usize {
 /// that programs map, and when they used all of them, drops those that are
 /// next. Returns 0 only if none can go.
 pub fn drop_used(choice: &Choice, want: usize) -> usize {
+    // The rest of a turn for either, and a whole one.
+    drop_in_turns(choice, want, &[false, true, true])
+}
+
+/// Drops pages of files that nobody uses, or if there are none, some that
+/// programs map and did not use since the last turn over all of them. However
+/// long that takes, it returns 0 only if there are none of either.
+pub fn drop_idle(choice: &Choice, want: usize) -> usize {
+    // A look for a group is always at all that it has.
+    let unused = match choice.account() {
+        None => drop_all_unused(choice, want),
+        Some(_) => 0,
+    };
+    match unused {
+        0 => drop_in_turns(choice, want, &[false]),
+        _ => unused,
+    }
+}
+
+/// Goes to the end of all pages that programs map once for each of `turns`,
+/// until some went: any page, or only one that no program used since the last
+/// turn.
+fn drop_in_turns(choice: &Choice, want: usize, turns: &[bool]) -> usize {
     for shared in clocked() {
-        // The rest of a turn for either, and a whole one.
-        for any in [false, true, true] {
+        for &any in turns {
             loop {
                 let mut visits = want.saturating_mul(VISITS);
                 match shared.drop_mapped(choice, want, &mut visits, any) {
