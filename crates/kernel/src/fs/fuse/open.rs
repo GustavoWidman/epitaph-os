@@ -248,6 +248,9 @@ impl OpenFile for View {
         Ok(u64::from(self.node.connection.session()?.readahead))
     }
 
+    /// A program behind the gate has its answer before it rests.
+    const LETS_GO: bool = false;
+
     fn is_congested(&self) -> bool {
         self.node.connection.with(|queue| queue.is_congested())
     }

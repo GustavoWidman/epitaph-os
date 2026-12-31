@@ -49,6 +49,8 @@ pub struct Entry<T> {
     /// It has to come to its end without its caller, as it makes, changes or
     /// ends something that the server keeps for the client.
     pub changes_state: bool,
+    /// Nothing is lost without the reply but what its caller wants to know.
+    pub only_reads: bool,
     /// How long its caller waits for a server that is away.
     pub limit: Option<Limit>,
     /// The last one after the server said "not now".
@@ -456,6 +458,7 @@ impl<T> Entry<T> {
         Entry {
             holder,
             changes_state,
+            only_reads: false,
             limit: None,
             pause: 0,
             xid: 0,

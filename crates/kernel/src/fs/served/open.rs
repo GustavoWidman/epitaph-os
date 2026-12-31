@@ -36,6 +36,10 @@ pub trait OpenFile: Send + Sync + Sized + 'static {
     /// should ask it for what is not needed yet.
     fn is_congested(&self) -> bool;
 
+    /// Whether who waits for the server to read may give way to a rest of all
+    /// programs, as it is asked again afterwards.
+    const LETS_GO: bool;
+
     /// Reads `pages` from the server. If the caller `waits`, the result is the
     /// server's; otherwise it may come before the pages do.
     fn read(self: &Arc<Self>, pages: Arriving, waits: bool) -> Result<()>;
@@ -80,7 +84,7 @@ pub trait OpenFile: Send + Sync + Sized + 'static {
             match data.pages.get(index) {
                 Lookup::Ready(page) => return Ok(page),
                 Lookup::Loading(page, done) => {
-                    wait_for(&done)?;
+                    wait_for(&done, Self::LETS_GO)?;
                     if done.succeeded() {
                         return Ok(page);
                     }
@@ -250,7 +254,7 @@ fn keep_part<O: OpenFile>(
         let (page, is_new) = match data.pages.get(part.index) {
             Lookup::Ready(page) => (page, false),
             Lookup::Loading(_, end) => {
-                wait_for(&end)?;
+                wait_for(&end, O::LETS_GO)?;
                 continue;
             }
             // Nothing of it is the server's to say.

@@ -348,6 +348,7 @@ impl Mount {
         let request = compound.finish().unwrap();
         let ask = Ask {
             changes_state: request.changes_state(),
+            only_reads: request.only_reads(),
             limit: None,
             opening,
             locking: None,

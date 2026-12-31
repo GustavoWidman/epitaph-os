@@ -32,7 +32,7 @@ use vfs::{Dev, NameLock, WriteErrors};
 
 use super::{
     node::Node,
-    server::{Body, End, Leaves, Patience, Server, Then, MOST_DATA},
+    server::{Aside, Body, End, Leaves, Patience, Server, Then, MOST_DATA},
     worker,
     write::Queue,
 };
@@ -44,8 +44,7 @@ use crate::{
         served::{Served, ServedFrom, Unsaved},
     },
     kexec::memory::gather,
-    process::signal,
-    sched,
+    process::way,
     sync::SpinLock,
     time,
 };
@@ -343,6 +342,7 @@ impl Export {
     ) -> Result<core::result::Result<(T, Option<OpenId>), Status>> {
         let mut pause = PAUSES.0;
         let leaves = opening.map_or(Leaves::Nothing, Leaves::Open);
+        let only_reads = opening.is_none() && body.is_none();
         loop {
             let (answer, open) = self.ask_once(cred, leaves, body, &add, &mut read)?;
             let failure = match answer {
@@ -357,7 +357,7 @@ impl Export {
                 Failure::Status(status) => return Ok(Err(status)),
                 Failure::Error(_) => return Err(Errno::EIO),
             }
-            sleep(pause)?;
+            way::pause(time::now() + pause, only_reads)?;
             pause = (pause * 2).min(PAUSES.1);
         }
     }
@@ -383,25 +383,17 @@ impl Export {
     /// Has the server carry out what `add` puts into a request, and `then`
     /// called with the end of it, maybe before this returns. Waits for nothing.
     pub fn start(&self, cred: &Cred, add: impl Fn(&mut Compound), then: Then) {
-        self.start_at(0, cred, None, add, then);
+        self.start_as(Aside::default(), cred, add, then);
     }
 
-    /// [`Export::start`] for a request that takes `body` along, and not before
-    /// the time `not_before`.
-    pub fn start_at(
-        &self,
-        not_before: u64,
-        cred: &Cred,
-        body: Option<Arc<Body>>,
-        add: impl Fn(&mut Compound),
-        then: Then,
-    ) {
+    /// [`Export::start`] for a request with more to it.
+    pub fn start_as(&self, aside: Aside, cred: &Cred, add: impl Fn(&mut Compound), then: Then) {
         let mut compound = Compound::new(credential(cred), self.server.place.minor);
         add(&mut compound);
         match compound.finish() {
             Ok(request) => {
                 let patience = &self.patience;
-                self.server.order(patience, request, body, not_before, then);
+                self.server.order(patience, request, aside, then);
             }
             Err(_) => then(End::Unsent(Errno::ENOMEM)),
         }
@@ -608,17 +600,6 @@ pub fn read_end<T>(
         End::Refused(status) => Err(Why::Status(status)),
         End::Unsent(error) => Err(Why::Unsent(error)),
         End::Late => Err(Why::Late),
-    }
-}
-
-/// `EINTR` if the caller is to end.
-fn sleep(pause: Duration) -> Result<()> {
-    let task = sched::current();
-    let gives_up = || task.user().is_some_and(signal::gives_up);
-    sched::sleep_until_woken(Some(time::now() + pause), gives_up);
-    match gives_up() {
-        true => Err(Errno::EINTR),
-        false => Ok(()),
     }
 }
 

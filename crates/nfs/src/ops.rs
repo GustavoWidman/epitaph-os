@@ -107,6 +107,27 @@ impl Operation {
                 | Operation::RECLAIM_COMPLETE
         )
     }
+
+    /// Whether the server is the same afterwards, so that nothing is lost if
+    /// nobody hears the answer.
+    fn only_reads(self) -> bool {
+        matches!(
+            self,
+            Operation::ACCESS
+                | Operation::GETATTR
+                | Operation::GETFH
+                | Operation::LOOKUP
+                | Operation::LOOKUPP
+                | Operation::PUTFH
+                | Operation::PUTROOTFH
+                | Operation::READ
+                | Operation::READDIR
+                | Operation::READLINK
+                | Operation::RESTOREFH
+                | Operation::SAVEFH
+                | Operation::SEQUENCE
+        )
+    }
 }
 
 /// What ACCESS asks for and what it grants.
@@ -313,6 +334,7 @@ pub struct Compound {
     turn: Option<usize>,
     is_once: bool,
     changes_state: bool,
+    only_reads: bool,
 }
 
 /// A request that lacks only its number and its place in a session.
@@ -323,6 +345,7 @@ pub struct Request {
     turn: Option<usize>,
     is_once: bool,
     changes_state: bool,
+    only_reads: bool,
 }
 
 impl Request {
@@ -360,6 +383,11 @@ impl Request {
     /// the client. Such a request has to come to its end without its caller.
     pub fn changes_state(&self) -> bool {
         self.changes_state
+    }
+
+    /// Whether nothing is lost if nobody hears the answer.
+    pub fn only_reads(&self) -> bool {
+        self.only_reads
     }
 }
 
@@ -403,6 +431,7 @@ impl Compound {
             turn: None,
             is_once: false,
             changes_state: false,
+            only_reads: true,
         }
     }
 
@@ -418,6 +447,7 @@ impl Compound {
             turn: self.turn,
             is_once: self.is_once,
             changes_state: self.changes_state,
+            only_reads: self.only_reads,
         })
     }
 
@@ -425,6 +455,7 @@ impl Compound {
         self.operations += 1;
         self.is_once |= operation.is_once();
         self.changes_state |= operation.changes_state();
+        self.only_reads &= operation.only_reads();
         self.writer.u32(operation.0);
         &mut self.writer
     }
